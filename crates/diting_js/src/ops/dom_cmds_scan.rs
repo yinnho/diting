@@ -158,7 +158,9 @@ impl ToV8Object for CompactScanPayload {
             | ((p.select_parent as i32) << 11)
             | ((p.has_base as i32) << 12)
             | ((p.has_dialog as i32) << 13)
-            | ((p.has_link as i32) << 14);
+            | ((p.has_link as i32) << 14)
+            | ((p.has_details as i32) << 15)
+            | ((p.has_csp as i32) << 16);
         if bits == 0 && p.e.is_empty() && p.a.is_empty() && p.sc.is_empty() {
             return Ok(v8::Integer::new(scope, 0).into());
         }
@@ -201,7 +203,9 @@ impl ToV8Object for ScanPayload {
             | ((self.select_parent as i32) << 11)
             | ((self.has_base as i32) << 12)
             | ((self.has_dialog as i32) << 13)
-            | ((self.has_link as i32) << 14);
+            | ((self.has_link as i32) << 14)
+            | ((self.has_details as i32) << 15)
+            | ((self.has_csp as i32) << 16);
         let kv: v8::Local<v8::Value> = v8::Integer::new(scope, bits).into();
         let cv: v8::Local<v8::Value> = v8::Boolean::new(scope, self.conn).into();
         let mcv: v8::Local<v8::Value> = v8::Boolean::new(scope, self.moved_conn).into();
@@ -407,6 +411,21 @@ fn is_base_el(dom: &DomTree, nid: NodeId) -> bool {
     .unwrap_or(false)
 }
 
+fn subtree_has_details(dom: &DomTree, root: NodeId) -> bool {
+    for nid in std::iter::once(root).chain(dom.descendants_iter(root)) {
+        if dom
+            .with_node(nid, |n| {
+                n.as_element()
+                    .is_some_and(|el| el.local.as_str() == "details")
+            })
+            .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn append_scan_impl(
     gs: &JsState,
     dom: &DomTree,
@@ -448,13 +467,18 @@ fn append_scan_impl(
     let mut payload = if deep_scan {
         scan_insertion(dom, parent, child, moved_conn, &nd, &gs.ce_state.borrow())
     } else {
-        detached_scan_payload(moved_conn, &nd)
+        let mut p = detached_scan_payload(moved_conn, &nd);
+        p.has_details = subtree_has_details(dom, child);
+        p
     };
     payload.mo = mo;
     payload.sc = sc;
     payload.select_parent = is_select_or_optgroup(dom, parent);
     if !payload.has_base {
         payload.has_base = is_base_el(dom, child);
+    }
+    if parent_conn {
+        payload.has_csp = !gs.csp.borrow().is_empty();
     }
     payload
 }
@@ -508,13 +532,18 @@ fn insert_before_scan_impl(
             &gs.ce_state.borrow(),
         )
     } else {
-        detached_scan_payload(moved_conn, &nd)
+        let mut p = detached_scan_payload(moved_conn, &nd);
+        p.has_details = subtree_has_details(dom, new_node);
+        p
     };
     payload.mo = mo;
     payload.sc = sc;
     payload.select_parent = is_select_or_optgroup(dom, parent);
     if !payload.has_base {
         payload.has_base = is_base_el(dom, new_node);
+    }
+    if parent_conn {
+        payload.has_csp = !gs.csp.borrow().is_empty();
     }
     payload
 }

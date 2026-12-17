@@ -647,7 +647,7 @@ fn pre_prepare_single_script_tt(
     }
 }
 
-fn pre_prepare_inserted_script_tt(
+pub(crate) fn pre_prepare_inserted_script_tt(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     parent: Local<'_, v8::Object>,
@@ -727,14 +727,48 @@ unsafe extern "C" fn cb_tt_head_insert_wrap(info: *const FunctionCallbackInfo) {
         }
     }
     let global = scope.get_current_context().global(scope);
-    let fwd: Vec<Local<v8::Value>> = (0..args.length()).map(|i| args.get(i)).collect();
-    for item in &fwd {
-        if let Ok(item_obj) = Local::<v8::Object>::try_from(*item) {
-            crate::webidl::csp_report_d2::record_inserted_subresource_meta(scope, global, *item);
-            pre_prepare_inserted_script_tt(scope, global, this, item_obj);
+    let nargs = args.length();
+    let check_subresource = |scope: &mut v8::PinScope<'_, '_>, item: Local<'_, v8::Value>| {
+        let Ok(item_obj) = Local::<v8::Object>::try_from(item) else {
+            return;
+        };
+        let Some(ip) = item_obj.get_prototype(scope) else {
+            return;
+        };
+        let is_sub = cfg
+            .get_index(scope, 1)
+            .is_some_and(|p| p.is_object() && ip.strict_equals(p))
+            || cfg
+                .get_index(scope, 2)
+                .is_some_and(|p| p.is_object() && ip.strict_equals(p))
+            || cfg
+                .get_index(scope, 4)
+                .is_some_and(|p| p.is_object() && ip.strict_equals(p))
+            || cfg
+                .get_index(scope, 5)
+                .is_some_and(|p| p.is_object() && ip.strict_equals(p));
+        if is_sub {
+            crate::webidl::csp_report_d2::record_inserted_subresource_meta(scope, global, item);
         }
-    }
-    let Some(res) = orig.call(scope, this.into(), &fwd) else {
+    };
+    let res = if nargs == 1 {
+        let a0 = args.get(0);
+        check_subresource(scope, a0);
+        orig.call(scope, this.into(), &[a0])
+    } else if nargs == 2 {
+        let a0 = args.get(0);
+        let a1 = args.get(1);
+        check_subresource(scope, a0);
+        check_subresource(scope, a1);
+        orig.call(scope, this.into(), &[a0, a1])
+    } else {
+        let fwd: Vec<Local<v8::Value>> = (0..nargs).map(|i| args.get(i)).collect();
+        for &item in &fwd {
+            check_subresource(scope, item);
+        }
+        orig.call(scope, this.into(), &fwd)
+    };
+    let Some(res) = res else {
         return;
     };
     if is_doc_head(scope, global, this) {
@@ -797,6 +831,12 @@ pub(super) fn install_trusted_types_sinks_ext(
     let svg_sp: Local<v8::Value> = get_proto_obj(scope, global, "SVGScriptElement")
         .map(Into::into)
         .unwrap_or_else(|| v8::undefined(scope).into());
+    let html_iframe_p: Local<v8::Value> = get_proto_obj(scope, global, "HTMLIFrameElement")
+        .map(Into::into)
+        .unwrap_or_else(|| v8::undefined(scope).into());
+    let html_link_p: Local<v8::Value> = get_proto_obj(scope, global, "HTMLLinkElement")
+        .map(Into::into)
+        .unwrap_or_else(|| v8::undefined(scope).into());
 
     if let Some(el_p) = get_proto_obj(scope, global, "Element") {
         wrap_accessor_getter(scope, global, el_p, "attributes", cb_tt_attrs_get_wrap);
@@ -818,12 +858,14 @@ pub(super) fn install_trusted_types_sinks_ext(
         );
         for m in ["append", "prepend"] {
             wrap_method(scope, global, el_p, m, cb_tt_head_insert_wrap, |s, o| {
-                let a = v8::Array::new(s, 4);
+                let a = v8::Array::new(s, 6);
                 let tv = v8::Boolean::new(s, true);
                 a.set_index(s, 0, o.into());
                 a.set_index(s, 1, html_sp);
                 a.set_index(s, 2, svg_sp);
                 a.set_index(s, 3, tv.into());
+                a.set_index(s, 4, html_iframe_p);
+                a.set_index(s, 5, html_link_p);
                 a.into()
             });
         }
@@ -832,12 +874,14 @@ pub(super) fn install_trusted_types_sinks_ext(
     if let Some(node_p) = get_proto_obj(scope, global, "Node") {
         for (m, taint) in [("appendChild", true), ("insertBefore", false)] {
             wrap_method(scope, global, node_p, m, cb_tt_head_insert_wrap, |s, o| {
-                let a = v8::Array::new(s, 4);
+                let a = v8::Array::new(s, 6);
                 let tv = v8::Boolean::new(s, taint);
                 a.set_index(s, 0, o.into());
                 a.set_index(s, 1, html_sp);
                 a.set_index(s, 2, svg_sp);
                 a.set_index(s, 3, tv.into());
+                a.set_index(s, 4, html_iframe_p);
+                a.set_index(s, 5, html_link_p);
                 a.into()
             });
         }

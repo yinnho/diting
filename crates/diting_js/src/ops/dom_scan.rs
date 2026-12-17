@@ -188,6 +188,10 @@ pub(crate) struct ScanPayload {
     pub has_dialog: bool,
     /// Removed subtree includes a `<link>` element (bit 0x4000).
     pub has_link: bool,
+    /// Mutated subtree includes a `<details>` element (bit 0x8000).
+    pub has_details: bool,
+    /// Connected insertion occurred while document CSP is active (bit 0x10000).
+    pub has_csp: bool,
 }
 
 pub(crate) type SlotSnapshot = Vec<(NodeId, Vec<(NodeId, Vec<NodeId>)>)>;
@@ -301,6 +305,7 @@ pub(crate) fn scan_families(
     // anyway. Order is the proven-identical preorder.
     let mut all: Vec<i32> = Vec::new();
     let mut has_base = false;
+    let mut has_details = false;
     for nid in std::iter::once(root).chain(dom.descendants_iter(root)) {
         dom.with_node(nid, |node| {
             all.push(nid.raw() as i32);
@@ -320,6 +325,7 @@ pub(crate) fn scan_families(
                 "style" => styles.push(nid.raw() as i32),
                 "iframe" | "frame" => iframes.push(nid.raw() as i32),
                 "base" => has_base = true,
+                "details" => has_details = true,
                 _ => {}
             }
         });
@@ -353,6 +359,8 @@ pub(crate) fn scan_families(
         has_base,
         has_dialog: false,
         has_link: false,
+        has_details,
+        has_csp: false,
     }
 }
 
@@ -372,6 +380,7 @@ pub(crate) fn scan_removal(
     let mut has_base = false;
     let mut has_dialog = false;
     let mut has_link = false;
+    let mut has_details = false;
     for nid in std::iter::once(root).chain(dom.descendants_iter(root)) {
         let Some(node) = dom.get_node(nid) else {
             continue;
@@ -384,6 +393,7 @@ pub(crate) fn scan_removal(
             "base" => has_base = true,
             "dialog" => has_dialog = true,
             "link" => has_link = true,
+            "details" => has_details = true,
             _ => {}
         }
         // `e` is live (the cancellation passes iterate it); the named
@@ -400,6 +410,7 @@ pub(crate) fn scan_removal(
         has_base,
         has_dialog,
         has_link,
+        has_details,
         ..ScanPayload::default()
     }
 }

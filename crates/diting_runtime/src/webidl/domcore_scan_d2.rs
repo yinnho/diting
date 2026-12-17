@@ -17,7 +17,10 @@ fn istr<'s>(scope: &mut v8::PinScope<'s, '_>, bytes: &[u8]) -> Local<'s, v8::Str
 }
 
 #[inline]
-fn ce_ever_fast(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> bool {
+pub(crate) fn ce_ever_fast(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) -> bool {
     let k = istr(scope, b"__diting_ceEver");
     global.get(scope, k.into()).is_some_and(|v| v.is_true())
 }
@@ -101,8 +104,10 @@ pub(crate) fn post_remove_scan_reactions_ex(
         is_elem_known,
     );
     super::face_d1q::sync_face_after_dom_mutation(scope, global, node_w);
-    if let Ok(no) = Local::<v8::Object>::try_from(node_w) {
-        super::dom_shims_d1d::on_details_inserted_subtree(scope, global, no, false);
+    if (bits & 0x8000) != 0 {
+        if let Ok(no) = Local::<v8::Object>::try_from(node_w) {
+            super::dom_shims_d1d::on_details_inserted_subtree(scope, global, no, false);
+        }
     }
 }
 
@@ -366,9 +371,6 @@ pub(crate) fn post_insert_scan_reactions_ex(
             }
         }
         super::face_d1q::sync_face_after_dom_mutation(scope, global, node_w);
-        if let Ok(no) = Local::<v8::Object>::try_from(node_w) {
-            super::dom_shims_d1d::on_details_inserted_subtree(scope, global, no, false);
-        }
         return;
     }
     let Ok(sc) = Local::<v8::Object>::try_from(scan_v) else {
@@ -462,8 +464,10 @@ pub(crate) fn post_insert_scan_reactions_ex(
         }
     }
     super::face_d1q::sync_face_after_dom_mutation(scope, global, node_w);
-    if let Ok(no) = Local::<v8::Object>::try_from(node_w) {
-        super::dom_shims_d1d::on_details_inserted_subtree(scope, global, no, false);
+    if (bits & 0x8000) != 0 {
+        if let Ok(no) = Local::<v8::Object>::try_from(node_w) {
+            super::dom_shims_d1d::on_details_inserted_subtree(scope, global, no, false);
+        }
     }
 }
 

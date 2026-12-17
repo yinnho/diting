@@ -269,6 +269,7 @@ fn ensure_children_changed_protos(
         (9u32, "HTMLScriptElement"),
         (10u32, "SVGScriptElement"),
         (11u32, "HTMLStyleElement"),
+        (12u32, "HTMLInputElement"),
     ] {
         let proto = get_prop(scope, global, name)
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -297,6 +298,26 @@ pub(crate) fn is_style_elem_fast(
     arr.get_index(scope, 11)
         .filter(|v| v.is_object())
         .is_some_and(|sp| proto.strict_equals(sp))
+}
+
+pub(crate) fn is_input_elem_fast(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    obj: Local<'_, v8::Object>,
+) -> bool {
+    let Some(arr) = sr_slot_arr(scope, global) else {
+        return false;
+    };
+    ensure_children_changed_protos(scope, global, arr);
+    let Some(to) = super::dispatch::unwrap_platform_proxy(scope, obj) else {
+        return false;
+    };
+    let Some(proto) = to.get_prototype(scope) else {
+        return false;
+    };
+    arr.get_index(scope, 12)
+        .filter(|v| v.is_object())
+        .is_some_and(|ip| proto.strict_equals(ip))
 }
 
 pub(crate) fn is_script_elem_fast(

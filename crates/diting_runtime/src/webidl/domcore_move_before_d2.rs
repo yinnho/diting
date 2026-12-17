@@ -1230,7 +1230,7 @@ pub(crate) fn is_elem_proto_fast(
     ep.is_some_and(|p| has_proto_fast(scope, obj, p))
 }
 
-fn set_scan_els_flag(
+pub(super) fn set_scan_els_flag(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     scan_v: Local<'_, v8::Value>,
@@ -1265,7 +1265,9 @@ pub(super) fn finish_fragment_insert_reactions<'s>(
     this: Local<'s, v8::Object>,
     inserted: Vec<(Local<'s, v8::Value>, Local<'s, v8::Value>, bool)>,
 ) {
-    use super::domcore_node_tree_d2::{scan_has_bit, sync_doc_base_uri};
+    use super::domcore_node_tree_d2::{
+        run_post_scan_csp_and_prefetch, run_pre_script_exec_hooks, scan_has_bit, sync_doc_base_uri,
+    };
     let any_script = inserted
         .iter()
         .any(|(_, sv, _)| scan_has_bit(scope, *sv, 0x008));
@@ -1287,9 +1289,20 @@ pub(super) fn finish_fragment_insert_reactions<'s>(
         }
         need_sel_reset |= scan_has_bit(scope, scan_v, 0x800);
         need_base_sync |= scan_has_bit(scope, scan_v, 0x1000);
+        if let Ok(k_o) = Local::<v8::Object>::try_from(k_v) {
+            run_pre_script_exec_hooks(scope, global, this, k_o, scan_v);
+        }
         super::domcore_scan_d2::post_insert_scan_reactions_ex(
             scope, global, sr_arr, k_v, scan_v, k_is_elem,
         );
+        if k_is_elem {
+            if let Ok(k_o) = Local::<v8::Object>::try_from(k_v) {
+                if super::domcore_node_d2::is_input_elem_fast(scope, global, k_o) {
+                    super::forms_act_d1i::enforce_radio_group_exclusivity(scope, k_o);
+                }
+            }
+        }
+        run_post_scan_csp_and_prefetch(scope, global, k_v, scan_v);
     }
     if any_script {
         for (_, sv, _) in &inserted {

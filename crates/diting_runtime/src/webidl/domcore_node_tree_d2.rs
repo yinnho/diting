@@ -15,12 +15,12 @@ use super::domcore_move_before_d2::{
     pre_remove_for_move_or_insert, req_dom_node_arg, validate_fragment_for_doc,
 };
 use super::domcore_node_d2::{
-    dom_checked, has_proto_fast, is_native_shadow_root, is_script_elem_fast, is_style_elem_fast,
-    maybe_mark_parser_script_started_before_mutation, nid_val, notify_element_children_changed,
-    ops_obj, sr_slot_arr, throw_dom_in_node_realm, wrap_node,
+    dom_checked, has_proto_fast, is_input_elem_fast, is_native_shadow_root, is_script_elem_fast,
+    is_style_elem_fast, maybe_mark_parser_script_started_before_mutation, nid_val,
+    notify_element_children_changed, ops_obj, sr_slot_arr, throw_dom_in_node_realm, wrap_node,
 };
 use super::domcore_scan_d2::{
-    post_insert_scan_reactions_ex, post_remove_scan_reactions_ex, scan_bits_of,
+    ce_ever_fast, post_insert_scan_reactions_ex, post_remove_scan_reactions_ex, scan_bits_of,
 };
 
 fn is_unwrappable_fragment(
@@ -347,6 +347,59 @@ fn note_cross_doc_move_before_reparent(
     }
 }
 
+#[inline]
+pub(super) fn run_pre_script_exec_hooks(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    parent: Local<'_, v8::Object>,
+    node_o: Local<'_, v8::Object>,
+    scan_v: Local<'_, v8::Value>,
+) {
+    if !scan_has_bit(scope, scan_v, 0x008) {
+        return;
+    }
+    super::domcore_move_before_d2::set_scan_els_flag(
+        scope,
+        global,
+        scan_v,
+        b"s",
+        "_ditingNonParserScript",
+        true,
+    );
+    if scan_has_bit(scope, scan_v, 0x10000) {
+        super::trusted_types_sinks_d2::ext::pre_prepare_inserted_script_tt(
+            scope, global, parent, node_o,
+        );
+    }
+}
+
+#[inline]
+pub(super) fn run_post_scan_csp_and_prefetch(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    node_v: Local<'_, v8::Value>,
+    scan_v: Local<'_, v8::Value>,
+) {
+    let bits = Local::<v8::Object>::try_from(scan_v)
+        .ok()
+        .and_then(|o| scan_bits_of(scope, o))
+        .unwrap_or(0);
+    if (bits & 0x001) == 0 {
+        return;
+    }
+    if (bits & 0x010) != 0 {
+        let _ = call_global(scope, global, "__diting_scanPrefetchSubtree", &[node_v]);
+    }
+    if (bits & 0x10000) != 0 {
+        let _ = call_global(
+            scope,
+            global,
+            "__diting_scanInsertedSubtreeForCsp",
+            &[node_v],
+        );
+    }
+}
+
 pub(super) fn sync_doc_base_uri(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     if let (Some(ops), Some(doc_base)) = (
         ops_obj(scope, global),
@@ -423,10 +476,12 @@ fn append_child_single(
     if this_is_elem {
         notify_element_children_changed(scope, global, this);
     }
+    run_pre_script_exec_hooks(scope, global, this, c, scan_v);
     post_insert_scan_reactions_ex(scope, global, sr_arr, c_v, scan_v, c_is_elem);
-    if c_is_elem {
+    if c_is_elem && is_input_elem_fast(scope, global, c) {
         super::forms_act_d1i::enforce_radio_group_exclusivity(scope, c);
     }
+    run_post_scan_csp_and_prefetch(scope, global, c_v, scan_v);
     if scan_has_bit(scope, scan_v, 0x800) {
         super::html_controls_sel_d1n::maybe_ask_select_reset(scope, global, this, Some(c));
     }
@@ -680,12 +735,7 @@ pub(super) unsafe extern "C" fn cb_node_remove_child(info: *const FunctionCallba
         return;
     }
     if scan_v.is_int32() && scan_v.int32_value(scope) == Some(0) {
-        if get_prop(scope, global, "customElements")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .and_then(|ce| get_prop(scope, ce, "_registry"))
-            .and_then(|v| Local::<v8::Map>::try_from(v).ok())
-            .is_some_and(|m| m.size() > 0)
-        {
+        if ce_ever_fast(scope, global) {
             let nv: Local<v8::Value> = v8::null(scope).into();
             let _ = call_global(scope, global, "__disconnectCustomElementsIn", &[c_v, nv]);
         }
@@ -1112,10 +1162,12 @@ pub(super) unsafe extern "C" fn cb_node_insert_before(info: *const FunctionCallb
     if this_is_elem {
         notify_element_children_changed(scope, global, this);
     }
+    run_pre_script_exec_hooks(scope, global, this, n_o, scan_v);
     post_insert_scan_reactions_ex(scope, global, sr_arr, n_v, scan_v, n_is_elem);
-    if n_is_elem {
+    if n_is_elem && is_input_elem_fast(scope, global, n_o) {
         super::forms_act_d1i::enforce_radio_group_exclusivity(scope, n_o);
     }
+    run_post_scan_csp_and_prefetch(scope, global, n_v, scan_v);
     if scan_has_bit(scope, scan_v, 0x800) {
         super::html_controls_sel_d1n::maybe_ask_select_reset(scope, global, this, Some(n_o));
     }

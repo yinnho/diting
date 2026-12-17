@@ -2,7 +2,7 @@
 //! wrappers, `SharedWorker`, `javascript:` URLs, and HTML §2.6.9 nonce hiding.
 
 #[path = "trusted_types_sinks_ext_d2.rs"]
-mod ext;
+pub(super) mod ext;
 
 use super::blob_form_d1e::{get_prop, set_prop, v8_str};
 use super::convert::throw_type_error;

@@ -847,87 +847,17 @@ function scanPrefetchSubtree(node) {
   walkSubtreeForTag(node, 'link', 'LINK', handlePrefetchLinkEl);
 }
 
-function markNonParserScripts(node) {
-  walkSubtreeForTag(node, 'script', 'SCRIPT', (el) => {
-    el._ditingNonParserScript = true;
-  });
-}
-
-const tagCache = new WeakMap();
-
-for (const [proto, meth] of [
-  [globalThis.Node && Node.prototype, 'appendChild'],
-  [globalThis.Node && Node.prototype, 'insertBefore'],
-  [globalThis.Element && Element.prototype, 'append'],
-  [globalThis.Element && Element.prototype, 'prepend'],
-]) {
-  if (proto && typeof proto[meth] === 'function' && !proto[meth].__ditingCspScanWrapped) {
-    const orig = proto[meth];
-    const isSingle = meth === 'appendChild' || meth === 'insertBefore';
-    const wrapped = function() {
-      const a0 = arguments[0];
-      let nt = 0;
-      let tag = '';
-      let hasKids = false;
-      try {
-        if (isSingle) {
-          if (a0 && typeof a0 === 'object') {
-            const cachedTag = tagCache.get(a0);
-            if (cachedTag !== undefined) {
-              nt = 1;
-              tag = cachedTag;
-            } else {
-              nt = a0.nodeType;
-              if (nt === 1) {
-                tag = a0.localName || a0.tagName || '';
-                tagCache.set(a0, tag);
-              }
-            }
-            if (nt === 1) {
-              if (tag === 'script' || tag === 'SCRIPT') a0._ditingNonParserScript = true;
-              hasKids = a0.firstElementChild !== null;
-              if (hasKids) markNonParserScripts(a0);
-            } else if (nt === 11) {
-              markNonParserScripts(a0);
-            }
-          }
-        } else {
-          for (let i = 0; i < arguments.length; i++) markNonParserScripts(arguments[i]);
-        }
-      } catch (_) {}
-      const res = orig.apply(this, arguments);
-      try {
-        if (isSingle) {
-          if (nt === 1) {
-            const isLink = tag === 'link' || tag === 'LINK';
-            const csp = hasDocCsp();
-            if ((csp || isLink || hasKids) && this && (this === globalThis.document || this.isConnected)) {
-              if (isLink) handlePrefetchLinkEl(a0);
-              if (hasKids) scanPrefetchSubtree(a0);
-              if (csp) scanInsertedSubtreeForCsp(a0);
-            }
-          } else if (nt === 11 && this && (this === globalThis.document || this.isConnected)) {
-            scanPrefetchSubtree(a0);
-            if (hasDocCsp()) scanInsertedSubtreeForCsp(a0);
-          }
-        } else if (this && (this === globalThis.document || this.isConnected)) {
-          const csp = hasDocCsp();
-          for (let i = 0; i < arguments.length; i++) {
-            scanPrefetchSubtree(arguments[i]);
-            if (csp) scanInsertedSubtreeForCsp(arguments[i]);
-          }
-        }
-      } catch (_) {}
-      return res;
-    };
-    try {
-      Object.defineProperty(wrapped, 'length', { value: orig.length, configurable: true });
-      Object.defineProperty(wrapped, 'name', { value: orig.name || meth, configurable: true });
-    } catch (_) {}
-    wrapped.__ditingCspScanWrapped = true;
-    try { proto[meth] = wrapped; } catch (_) {}
-  }
-}
+// Exposed as non-enumerable globals invoked directly by `domcore_node_tree_d2`
+// only when the Rust `ScanPayload` bitmask reports `<link>` (0x010) or active
+// document CSP (0x10000), keeping plain DOM mutations free of extra JS wrappers.
+Object.defineProperty(globalThis, '__diting_scanPrefetchSubtree', {
+  value: scanPrefetchSubtree,
+  configurable: true,
+});
+Object.defineProperty(globalThis, '__diting_scanInsertedSubtreeForCsp', {
+  value: scanInsertedSubtreeForCsp,
+  configurable: true,
+});
 
 // 4. Sync XHR post-redirect `connect-src` enforcement.
 if (typeof ops.op_fetch_url_sync === 'function' && !ops.op_fetch_url_sync.__ditingCspWrapped) {
