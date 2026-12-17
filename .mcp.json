@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "diting": {
+      "command": "diting",
+      "args": ["mcp"]
+    }
+  }
+}

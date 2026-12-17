@@ -72,6 +72,7 @@ __pycache__/
 !/Dockerfile
 !/.dockerignore
 !/glama.json
+!/.mcp.json
 !/PLUGIN_PROTOCOL.md
 !/server.json
 !/.cargo/
