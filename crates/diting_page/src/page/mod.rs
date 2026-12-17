@@ -326,7 +326,7 @@ pub struct Page {
     /// NetworkEvent request id (`{page}.{N}` for page-side fetches,
     /// `fetch-{N}` for script-initiated ones). LRU-bounded by
     /// `response_body_entry_limit` / `response_body_byte_limit`.
-    response_bodies: std::collections::HashMap<String, StoredResponseBody>,
+    response_bodies: std::collections::HashMap<String, net::RetainedResponseBody>,
     response_body_order: std::collections::VecDeque<String>,
     response_body_bytes: usize,
     /// `Network.setBlockedURLs` patterns: a hard block — matched static

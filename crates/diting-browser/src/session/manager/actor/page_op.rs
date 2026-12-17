@@ -114,7 +114,7 @@ impl SessionActor {
                 Ok(())
             }
             PageOp::FetchParserMedia { enabled } => {
-                self.page.inner.fetch_parser_media = enabled;
+                self.page.inner.set_fetch_parser_media(enabled);
                 Ok(())
             }
             PageOp::BypassCsp { enabled } => {

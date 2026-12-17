@@ -83,6 +83,7 @@ pub(crate) fn install_worker_heap_guard(
 
 pub struct JsRuntime {
     runtime: SerializedDropRuntime,
+    op_state: Rc<RefCell<diting_runtime::state::OpState>>,
     state: Rc<RefCell<JsState>>,
     pub(crate) worker_supervisor: std::sync::Arc<crate::worker_thread::JsWorkerSupervisorHandle>,
     pub(crate) bridge_waker_notify: std::sync::Arc<tokio::sync::Notify>,
@@ -284,11 +285,51 @@ impl JsRuntime {
         self.runtime.is_shared_isolate()
     }
 
-    /// #276 idle shrink: flush compiled module source strings and full-GC the
-    /// realm (delegates to Vm::shrink_heap).
+    /// #276 idle shrink: flush compiled module source strings, trim idle
+    /// fetch/cache buffers, clear stranded `FetchSettlements` when zero fetches
+    /// are in flight, and full-GC the realm (delegates to Vm::shrink_heap).
     pub fn shrink_heap(&mut self) {
         self.module_loader.clear_ready_cache();
-        if !self.runtime.shared_isolate().borrow().is_wedged() {
+        let wedged = self.runtime.shared_isolate().borrow().is_wedged();
+        if !wedged {
+            let inflight_zero = self.runtime.with_scope(|scope| {
+                let global = scope.get_current_context().global(scope);
+                let Some(key) = v8::String::new(scope, "__inflightFetches") else {
+                    return true;
+                };
+                global
+                    .get(scope, key.into())
+                    .and_then(|v| v8::Local::<v8::Map>::try_from(v).ok())
+                    .is_none_or(|m| m.size() == 0)
+            });
+            if inflight_zero {
+                if let Ok(mut ost) = self.op_state.try_borrow_mut() {
+                    if let Some(table) = ost.try_borrow_mut::<crate::ops::FetchSettlements>() {
+                        table.clear_and_shrink();
+                    }
+                }
+            }
+        }
+        {
+            let cache = self.state.borrow().http_cache.clone();
+            if let Ok(mut guard) = cache.lock() {
+                guard.trim_idle(
+                    crate::ops::http_cache::IDLE_JS_CACHE_TOTAL_BYTES,
+                    crate::ops::http_cache::IDLE_JS_CACHE_ENTRY_BYTES,
+                );
+            };
+        }
+        {
+            let mut state = self.state.borrow_mut();
+            if !state.cdp_network_enabled {
+                crate::ops::trim_js_network_response_bodies(
+                    &mut state,
+                    crate::ops::NON_CDP_JS_BODY_ENTRY_LIMIT,
+                    crate::ops::IDLE_NON_CDP_JS_BODY_TOTAL_BYTE_LIMIT,
+                );
+            }
+        }
+        if !wedged {
             self.runtime.shrink_heap();
         }
     }
@@ -520,6 +561,7 @@ impl JsRuntime {
 
         JsRuntime {
             runtime: SerializedDropRuntime::new(runtime),
+            op_state,
             state,
             worker_supervisor,
             bridge_waker_notify,
@@ -642,6 +684,13 @@ impl JsRuntime {
             self.sync_external_memory();
         }
         result.map_err(|e| format!("Event loop error: {}", e))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fetch_settlements_stats(&self) -> (usize, usize) {
+        let ost = self.op_state.borrow();
+        let table = ost.borrow::<crate::ops::FetchSettlements>();
+        (table.len(), table.total_bytes())
     }
 
     /// Attach the native V8 Inspector to this realm's isolate and return the

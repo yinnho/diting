@@ -337,6 +337,7 @@ pub(super) unsafe extern "C" fn cb_fetch_step(info: *const FunctionCallbackInfo)
                     .and_then(|v| Local::<v8::Map>::try_from(v).ok())
                 {
                     let _ = m.delete(scope, fk);
+                    super::async_shims_d1d::ack_fetch_settlement(scope, global, fk, m.size() == 0);
                 }
                 let val = if kind == 2 {
                     args.get(0)

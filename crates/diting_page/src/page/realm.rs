@@ -29,6 +29,7 @@ impl Page {
     /// slice done) and the call rides the session thread that owns the
     /// isolate.
     pub fn shrink_js_heap(&mut self) {
+        self.trim_network_memory_idle();
         if let Some(js) = self.js.as_mut() {
             js.shrink_heap();
         }
@@ -209,6 +210,9 @@ impl Page {
         }
         if self.bypass_service_worker {
             rt.set_bypass_service_worker(true);
+        }
+        if self.fetch_parser_media {
+            rt.set_cdp_network_enabled(true);
         }
         if !self.sw_registrations.is_empty() {
             rt.set_sw_registrations(self.sw_registrations.clone());

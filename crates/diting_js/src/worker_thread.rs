@@ -305,7 +305,7 @@ impl WorkerTelemetrySink {
         }
         if has_bodies {
             for (k, v) in state.network_response_bodies.drain() {
-                g.insert_response_body(k, v);
+                g.insert_response_body(k, v.into_stored());
             }
             state.network_response_body_order.clear();
             state.network_response_body_bytes = 0;
@@ -582,7 +582,9 @@ impl JsWorkerSupervisor {
     pub fn clear_response_bodies(&self) {
         if let Ok(mut g) = self.telemetry.lock() {
             g.response_bodies.clear();
+            g.response_bodies.shrink_to_fit();
             g.response_body_order.clear();
+            g.response_body_order.shrink_to_fit();
             g.response_body_bytes = 0;
         }
     }

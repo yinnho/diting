@@ -1010,14 +1010,21 @@ pub(super) async fn handle_network_session_op(
                     .ok()
                     .map(|p| (p.engine_session.clone(), p.target_id.clone()))
                     .map(|(eng, tid)| {
+                        let any_net = guard.sessions.values().any(|s| s.on(&tid) && s.network_on);
                         (
                             eng,
                             guard.effective_blocked_urls(&tid),
                             guard.effective_cache_disabled(&tid),
+                            any_net,
                         )
                     })
             };
-            if let Some((engine, urls, disabled)) = sync_net {
+            if let Some((engine, urls, disabled, any_net)) = sync_net {
+                let _ = send_command(&engine, |reply| SessionCommand::Page {
+                    op: PageOp::FetchParserMedia { enabled: any_net },
+                    reply,
+                })
+                .await;
                 let _ = send_command(&engine, |reply| SessionCommand::Page {
                     op: PageOp::BlockedUrls { urls },
                     reply,

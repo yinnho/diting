@@ -396,13 +396,15 @@ pub struct JsState {
     pub(crate) callbacks: Option<std::sync::Arc<diting_net::CallbackRegistry>>,
     /// Response bodies retained for script-initiated requests (fetch/XHR),
     /// keyed `fetch-{N}` — the same id the paired `js_network_events` entry
-    /// carries, so CDP `Network.getResponseBody` resolves. LRU-bounded by
-    /// `response_body_entry_limit` / `response_body_byte_limit`.
-    pub(crate) network_response_bodies:
-        std::collections::HashMap<String, StoredNetworkResponseBody>,
+    /// carries, so CDP `Network.getResponseBody` resolves. Stored as UTF-8 text
+    /// or raw binary bytes (lazily base64-encoded on read) and LRU-bounded.
+    pub(crate) network_response_bodies: std::collections::HashMap<String, RetainedNetworkBody>,
     pub(crate) network_response_body_order: std::collections::VecDeque<String>,
     pub(crate) network_response_body_bytes: usize,
     pub(crate) network_response_body_counter: u64,
+    /// True while a CDP client has `Network.enable` active on the owning page,
+    /// unlocking the full CDP response-body buffer budget.
+    pub(crate) cdp_network_enabled: bool,
     /// Network events recorded for script-initiated requests (fetch/XHR),
     /// drained into the owning Page's `network_events` by
     /// `Page::sync_js_network_events` so the CDP layer emits
@@ -702,6 +704,52 @@ pub struct StoredNetworkResponseBody {
     pub base64_encoded: bool,
 }
 
+/// Compact internal storage for `JsState.network_response_bodies`: keeps
+/// binary payloads as raw bytes (`1.0x`) instead of eagerly base64-encoding
+/// (`1.33x`), encoding to base64 only if `get_network_response_body` is read.
+#[derive(Debug, Clone)]
+pub(crate) enum RetainedNetworkBody {
+    Text(String),
+    Binary(Vec<u8>),
+}
+
+impl RetainedNetworkBody {
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Text(s) => s.len(),
+            Self::Binary(b) => b.len(),
+        }
+    }
+
+    pub(crate) fn to_stored(&self) -> StoredNetworkResponseBody {
+        use base64::Engine as _;
+        match self {
+            Self::Text(s) => StoredNetworkResponseBody {
+                body: s.clone(),
+                base64_encoded: false,
+            },
+            Self::Binary(b) => StoredNetworkResponseBody {
+                body: base64::engine::general_purpose::STANDARD.encode(b),
+                base64_encoded: true,
+            },
+        }
+    }
+
+    pub(crate) fn into_stored(self) -> StoredNetworkResponseBody {
+        use base64::Engine as _;
+        match self {
+            Self::Text(s) => StoredNetworkResponseBody {
+                body: s,
+                base64_encoded: false,
+            },
+            Self::Binary(b) => StoredNetworkResponseBody {
+                body: base64::engine::general_purpose::STANDARD.encode(&b),
+                base64_encoded: true,
+            },
+        }
+    }
+}
+
 pub(crate) use diting_env::env_knobs::{
     network_body_byte_limit as response_body_byte_limit,
     network_body_entry_limit as response_body_entry_limit,
@@ -959,6 +1007,7 @@ impl JsState {
             network_response_body_order: std::collections::VecDeque::new(),
             network_response_body_bytes: 0,
             network_response_body_counter: 0,
+            cdp_network_enabled: false,
             js_network_events: Vec::new(),
             ws_registry: Default::default(),
             sse_registry: Default::default(),
@@ -1044,7 +1093,7 @@ impl JsState {
                 super::cors::CorsPreflightCache::default(),
             )),
             http_cache: std::sync::Arc::new(std::sync::Mutex::new(
-                super::http_cache::HttpCache::new(),
+                super::http_cache::HttpCache::for_session(),
             )),
         }
     }

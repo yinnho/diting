@@ -22,7 +22,7 @@ use super::fetch_walk::{fetch_url_walk, FetchFailure, FetchNetworkEvent, FetchWa
 use super::referrer::resolve_document_referrer_policy;
 use super::state::{
     response_body_byte_limit, response_body_entry_limit, response_body_total_byte_limit,
-    InterceptedRequest, JsNetworkEvent, StoredNetworkResponseBody,
+    InterceptedRequest, JsNetworkEvent, RetainedNetworkBody,
 };
 use base64::engine::general_purpose::STANDARD as BASE64;
 
@@ -291,6 +291,72 @@ fn next_fetch_request_id() -> String {
     )
 }
 
+/// Tighter response-body retention caps when CDP `Network.enable` is not
+/// active and no `DITING_NETWORK_BODY_BUFFER_*` env override was supplied.
+pub(crate) const NON_CDP_JS_BODY_ENTRY_LIMIT: usize = 48;
+pub(crate) const NON_CDP_JS_BODY_BYTE_LIMIT: usize = 256 * 1024;
+pub(crate) const NON_CDP_JS_BODY_TOTAL_BYTE_LIMIT: usize = 512 * 1024;
+pub(crate) const IDLE_NON_CDP_JS_BODY_TOTAL_BYTE_LIMIT: usize = 256 * 1024;
+const NON_CDP_SUBRESOURCE_BODY_CAP: usize = 64 * 1024;
+
+pub(crate) fn effective_js_body_limits(cdp_enabled: bool) -> (usize, usize, usize) {
+    let entries = if cdp_enabled || std::env::var_os("DITING_NETWORK_BODY_BUFFER_ENTRIES").is_some()
+    {
+        response_body_entry_limit()
+    } else {
+        NON_CDP_JS_BODY_ENTRY_LIMIT
+    };
+    let max_bytes = if cdp_enabled || std::env::var_os("DITING_NETWORK_BODY_BUFFER_BYTES").is_some()
+    {
+        response_body_byte_limit()
+    } else {
+        NON_CDP_JS_BODY_BYTE_LIMIT
+    };
+    let max_total =
+        if cdp_enabled || std::env::var_os("DITING_NETWORK_BODY_BUFFER_TOTAL_BYTES").is_some() {
+            response_body_total_byte_limit()
+        } else {
+            NON_CDP_JS_BODY_TOTAL_BYTE_LIMIT
+        };
+    (entries, max_bytes, max_total)
+}
+
+pub(crate) fn trim_js_network_response_bodies(
+    gs: &mut super::state::JsState,
+    max_entries: usize,
+    max_total_bytes: usize,
+) {
+    while gs.network_response_body_order.len() > max_entries
+        || gs.network_response_body_bytes > max_total_bytes
+    {
+        let Some(oldest) = gs.network_response_body_order.pop_front() else {
+            break;
+        };
+        if let Some(evicted) = gs.network_response_bodies.remove(&oldest) {
+            gs.network_response_body_bytes =
+                gs.network_response_body_bytes.saturating_sub(evicted.len());
+        }
+    }
+    if gs.network_response_bodies.is_empty()
+        || gs.network_response_bodies.capacity()
+            > gs.network_response_bodies.len().saturating_mul(2).max(16)
+    {
+        gs.network_response_bodies.shrink_to_fit();
+        gs.network_response_body_order.shrink_to_fit();
+    }
+}
+
+fn is_large_non_api_subresource(ev: &FetchNetworkEvent) -> bool {
+    ev.body_size > NON_CDP_SUBRESOURCE_BODY_CAP
+        && ev.request_headers.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("sec-fetch-dest")
+                && matches!(
+                    v.to_ascii_lowercase().as_str(),
+                    "script" | "style" | "image" | "font"
+                )
+        })
+}
+
 /// Records a successful fetch's body + network event (upstream #406/#360):
 /// keyed `fetch-{N}`, LRU-bounded, so the CDP layer can emit Network events
 /// and resolve getResponseBody for fetch()/XHR traffic. Extracted from the
@@ -300,46 +366,37 @@ pub(super) fn record_fetch_network_event(state: &OpState, ev: &FetchNetworkEvent
     let mut gs = gs.borrow_mut();
     gs.network_response_body_counter += 1;
     let request_id = next_fetch_request_id();
-    let max_entries = response_body_entry_limit();
-    let max_bytes = response_body_byte_limit();
-    let max_total_bytes = response_body_total_byte_limit();
-    let (stored_body, base64_encoded) = match &ev.stored_text {
-        Some(text) => (text.clone(), false),
-        None => (ev.resp_body_base64.clone(), true),
-    };
-    let stored_len = stored_body.len();
-    if max_entries > 0
+    let (max_entries, max_bytes, max_total_bytes) =
+        effective_js_body_limits(gs.cdp_network_enabled);
+    let skip_body = !gs.cdp_network_enabled && is_large_non_api_subresource(ev);
+    if !skip_body
+        && max_entries > 0
         && max_bytes > 0
         && max_total_bytes > 0
         && ev.body_size <= max_bytes
-        && stored_len <= max_total_bytes
+        && ev.body_size <= max_total_bytes
     {
-        if let Some(prev) = gs.network_response_bodies.insert(
-            request_id.clone(),
-            StoredNetworkResponseBody {
-                body: stored_body,
-                base64_encoded,
-            },
-        ) {
-            gs.network_response_body_bytes = gs
-                .network_response_body_bytes
-                .saturating_sub(prev.body.len());
-            gs.network_response_body_order
-                .retain(|id| id != &request_id);
-        }
-        gs.network_response_body_bytes = gs.network_response_body_bytes.saturating_add(stored_len);
-        gs.network_response_body_order.push_back(request_id.clone());
-        while gs.network_response_body_order.len() > max_entries
-            || gs.network_response_body_bytes > max_total_bytes
-        {
-            let Some(oldest) = gs.network_response_body_order.pop_front() else {
-                break;
-            };
-            if let Some(evicted) = gs.network_response_bodies.remove(&oldest) {
-                gs.network_response_body_bytes = gs
-                    .network_response_body_bytes
-                    .saturating_sub(evicted.body.len());
+        let retained = match &ev.stored_text {
+            Some(text) => RetainedNetworkBody::Text(text.clone()),
+            None => {
+                RetainedNetworkBody::Binary(BASE64.decode(&ev.resp_body_base64).unwrap_or_default())
             }
+        };
+        let stored_len = retained.len();
+        if stored_len <= max_bytes && stored_len <= max_total_bytes {
+            if let Some(prev) = gs
+                .network_response_bodies
+                .insert(request_id.clone(), retained)
+            {
+                gs.network_response_body_bytes =
+                    gs.network_response_body_bytes.saturating_sub(prev.len());
+                gs.network_response_body_order
+                    .retain(|id| id != &request_id);
+            }
+            gs.network_response_body_bytes =
+                gs.network_response_body_bytes.saturating_add(stored_len);
+            gs.network_response_body_order.push_back(request_id.clone());
+            trim_js_network_response_bodies(&mut gs, max_entries, max_total_bytes);
         }
     }
     let timestamp = std::time::SystemTime::now()
@@ -408,6 +465,9 @@ pub(super) const FETCH_SETTLEMENT_MAX_ENTRIES: usize = 64;
 
 impl FetchSettlements {
     fn push(&mut self, key: String, payload: String) {
+        if payload.len() > FETCH_SETTLEMENT_MAX_BYTES {
+            return;
+        }
         self.total_bytes += payload.len();
         self.deque.push_back((key, payload));
         while self.deque.len() > FETCH_SETTLEMENT_MAX_ENTRIES
@@ -424,7 +484,47 @@ impl FetchSettlements {
         let pos = self.deque.iter().rposition(|(k, _)| k == key)?;
         let (_, payload) = self.deque.remove(pos)?;
         self.total_bytes = self.total_bytes.saturating_sub(payload.len());
+        if self.deque.is_empty() {
+            self.deque.shrink_to_fit();
+        }
         Some(payload)
+    }
+
+    /// Drop one settled key once the normal JS `fetch()` promise has received
+    /// its payload, freeing the cloned JSON string immediately.
+    pub(crate) fn ack(&mut self, key: &str) -> bool {
+        let Some(pos) = self.deque.iter().rposition(|(k, _)| k == key) else {
+            return false;
+        };
+        if let Some((_, payload)) = self.deque.remove(pos) {
+            self.total_bytes = self.total_bytes.saturating_sub(payload.len());
+        }
+        if self.deque.is_empty() {
+            self.deque.shrink_to_fit();
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.deque.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    /// Clear all mirrored settlements and release backing capacity when zero
+    /// fetches remain in flight.
+    pub(crate) fn clear_and_shrink(&mut self) {
+        if !self.deque.is_empty() {
+            self.deque.clear();
+        }
+        if self.deque.capacity() > 0 {
+            self.deque.shrink_to_fit();
+        }
+        self.total_bytes = 0;
     }
 }
 
@@ -459,13 +559,23 @@ pub(super) fn push_fetch_settlement(
 /// Probe-and-take one mirrored completion. `""` = not completed (or already
 /// evicted); a payload starting with NUL is a rejection notice, anything else
 /// is the op's JSON result verbatim.
+///
+/// Control keys starting with NUL (`"\0"` = clear & shrink all; `"\0<key>"` =
+/// ack/drop `<key>`) allow the JS fetch settlement path to free payloads
+/// immediately on normal completion without copying them back into V8.
 #[diting_op]
 #[string]
 pub(super) fn op_fetch_take(state: &mut OpState, #[string] key: String) -> String {
-    state
-        .borrow_mut::<FetchSettlements>()
-        .take(&key)
-        .unwrap_or_default()
+    let table = state.borrow_mut::<FetchSettlements>();
+    if let Some(rest) = key.strip_prefix('\0') {
+        if rest.is_empty() {
+            table.clear_and_shrink();
+        } else {
+            table.ack(rest);
+        }
+        return String::new();
+    }
+    table.take(&key).unwrap_or_default()
 }
 
 /// 10d host flip: the body runs on OUR Vm host — hand-called from
@@ -1334,4 +1444,172 @@ pub(super) fn op_fetch_url_sync(
         }
     }
     Ok(outcome.json)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fetch_settlements_ack_drops_normally_and_preserves_unacked_for_watchdog() {
+        let mut table = FetchSettlements::default();
+        table.push("fk1".to_string(), "a".repeat(1024));
+        table.push("fk2".to_string(), "b".repeat(2048));
+        assert_eq!(table.total_bytes, 3072);
+        assert_eq!(table.deque.len(), 2);
+
+        // Normal JS settlement acks fk1 without returning payload; fk2 stays for watchdog recovery.
+        assert!(table.ack("fk1"));
+        assert!(!table.ack("fk1"));
+        assert_eq!(table.total_bytes, 2048);
+        assert_eq!(table.deque.len(), 1);
+
+        // Watchdog recovery takes fk2 intact and shrinks empty deque.
+        let recovered = table.take("fk2").expect("fk2 must survive fk1 ack");
+        assert_eq!(recovered.len(), 2048);
+        assert_eq!(table.total_bytes, 0);
+        assert!(table.deque.is_empty());
+        assert_eq!(table.deque.capacity(), 0);
+    }
+
+    #[test]
+    fn fetch_settlements_clear_and_shrink_releases_capacity() {
+        let mut table = FetchSettlements::default();
+        for i in 0..16 {
+            table.push(format!("fk{i}"), "x".repeat(4096));
+        }
+        assert!(table.total_bytes > 0);
+        assert!(table.deque.capacity() >= 16);
+
+        table.clear_and_shrink();
+        assert_eq!(table.total_bytes, 0);
+        assert!(table.deque.is_empty());
+        assert_eq!(table.deque.capacity(), 0);
+    }
+
+    #[test]
+    fn record_fetch_network_event_stores_binary_raw_and_enforces_non_cdp_cap() {
+        let mut op_state = OpState::default();
+        let shared = Rc::new(RefCell::new(super::super::state::JsState::new()));
+        op_state.put(shared.clone());
+
+        let raw_bin = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        let b64 = BASE64.encode(&raw_bin);
+        let ev = FetchNetworkEvent {
+            url: "https://example.test/icon.png".to_string(),
+            method: "GET".to_string(),
+            status: 200,
+            response_headers: HashMap::new(),
+            request_headers: HashMap::new(),
+            body_size: raw_bin.len(),
+            stored_text: None,
+            resp_body_base64: b64.clone(),
+            final_url: "https://example.test/icon.png".to_string(),
+            redirects: Vec::new(),
+            started: 0.0,
+            post_data: None,
+        };
+        let rid = record_fetch_network_event(&op_state, &ev);
+        {
+            let gs = shared.borrow();
+            let stored = gs.network_response_bodies.get(&rid).expect("binary stored");
+            assert_eq!(
+                stored.len(),
+                raw_bin.len(),
+                "must store raw bytes, not inflated base64"
+            );
+            let wire = stored.to_stored();
+            assert!(wire.base64_encoded);
+            assert_eq!(wire.body, b64);
+        }
+
+        // Non-CDP mode skips large static script subresources (> 64 KiB).
+        let big_script = "a".repeat(NON_CDP_SUBRESOURCE_BODY_CAP + 1024);
+        let mut script_req_hdrs = HashMap::new();
+        script_req_hdrs.insert("sec-fetch-dest".to_string(), "script".to_string());
+        let script_ev = FetchNetworkEvent {
+            url: "https://example.test/chunk.js".to_string(),
+            method: "GET".to_string(),
+            status: 200,
+            response_headers: HashMap::new(),
+            request_headers: script_req_hdrs,
+            body_size: big_script.len(),
+            stored_text: Some(big_script),
+            resp_body_base64: String::new(),
+            final_url: "https://example.test/chunk.js".to_string(),
+            redirects: Vec::new(),
+            started: 0.0,
+            post_data: None,
+        };
+        let script_rid = record_fetch_network_event(&op_state, &script_ev);
+        assert!(
+            !shared
+                .borrow()
+                .network_response_bodies
+                .contains_key(&script_rid),
+            "large JS script subresource must not bloat non-CDP response buffer"
+        );
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn normal_js_fetch_drains_fetch_settlements_immediately_without_leaking() {
+        let _env_guard = crate::PRIVATE_NET_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body = "Z".repeat(32 * 1024);
+        let body_cl = body.clone();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let payload = body_cl.clone();
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                });
+            }
+        });
+
+        let mut rt = crate::runtime::JsRuntime::new();
+        rt.set_dom(diting_dom::parse_html("<html><body></body></html>"));
+        rt.set_url(&format!("http://127.0.0.1:{port}/page"));
+        let res = rt
+            .call_function_on_remote(
+                r#"async () => {
+                    const rs = await Promise.all([fetch('/a'), fetch('/b'), fetch('/c')]);
+                    let total = 0;
+                    for (const r of rs) {
+                        total += (await r.text()).length;
+                    }
+                    return total;
+                }"#,
+                None,
+                &[],
+                true,
+                true,
+            )
+            .await
+            .expect("fetch promise settled");
+
+        assert_eq!(res.value, Some(serde_json::json!(body.len() * 3)));
+        assert_eq!(
+            rt.fetch_settlements_stats(),
+            (0, 0),
+            "normal settled fetches must drain FetchSettlements to 0 bytes immediately"
+        );
+    }
 }

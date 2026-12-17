@@ -14,6 +14,13 @@ use super::fetch_ops::fetch_ops_preload::header_present;
 const MAX_CACHE_ENTRIES: usize = 256;
 const MAX_CACHE_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CACHE_ENTRY_BYTES: usize = 2 * 1024 * 1024;
+/// Tighter live budget for per-realm `JsState.http_cache` (larger GET responses
+/// already ride the shared `HttpClient.http_cache` in `default` mode, avoiding
+/// double-buffering megabyte bundles).
+pub(crate) const SESSION_JS_CACHE_TOTAL_BYTES: usize = 1024 * 1024;
+pub(crate) const SESSION_JS_CACHE_ENTRY_BYTES: usize = 256 * 1024;
+pub(crate) const IDLE_JS_CACHE_TOTAL_BYTES: usize = 256 * 1024;
+pub(crate) const IDLE_JS_CACHE_ENTRY_BYTES: usize = 128 * 1024;
 
 #[derive(Clone, Debug)]
 pub(crate) struct HttpCacheEntry {
@@ -82,15 +89,77 @@ pub(crate) enum CacheLookup {
     OnlyIfCachedMiss,
 }
 
-#[derive(Default)]
 pub(crate) struct HttpCache {
     entries: HashMap<(String, String), HttpCacheEntry>,
     total_bytes: usize,
+    max_total_bytes: usize,
+    max_entry_bytes: usize,
+}
+
+impl Default for HttpCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl HttpCache {
     pub(crate) fn new() -> Self {
-        Self::default()
+        Self::with_limits(MAX_CACHE_TOTAL_BYTES, MAX_CACHE_ENTRY_BYTES)
+    }
+
+    pub(crate) fn with_limits(max_total_bytes: usize, max_entry_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            total_bytes: 0,
+            max_total_bytes,
+            max_entry_bytes,
+        }
+    }
+
+    pub(crate) fn for_session() -> Self {
+        Self::with_limits(SESSION_JS_CACHE_TOTAL_BYTES, SESSION_JS_CACHE_ENTRY_BYTES)
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.entries.shrink_to_fit();
+        self.total_bytes = 0;
+    }
+
+    /// Idle-shrink trim: evict expired validatorless entries and entries whose
+    /// body exceeds `max_entry_bytes`, then evict oldest entries until
+    /// `total_bytes <= max_total_bytes`, and shrink map capacity.
+    pub(crate) fn trim_idle(&mut self, max_total_bytes: usize, max_entry_bytes: usize) {
+        if self.entries.is_empty() {
+            if self.entries.capacity() > 0 {
+                self.entries.shrink_to_fit();
+            }
+            return;
+        }
+        let mut retained_bytes = 0usize;
+        self.entries.retain(|_, e| {
+            let alive = e.is_fresh() || e.etag.is_some() || e.last_modified.is_some();
+            let keep = alive && e.body.len() <= max_entry_bytes;
+            if keep {
+                retained_bytes = retained_bytes.saturating_add(e.body.len());
+            }
+            keep
+        });
+        self.total_bytes = retained_bytes;
+        while self.total_bytes > max_total_bytes {
+            let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.stored_at)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(evicted) = self.entries.remove(&oldest_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.body.len());
+            }
+        }
+        self.entries.shrink_to_fit();
     }
 
     pub(crate) fn lookup(
@@ -183,7 +252,7 @@ impl HttpCache {
         if !should_store_response(effective_mode, method, status, resp_headers) {
             return;
         }
-        if body.len() > MAX_CACHE_ENTRY_BYTES {
+        if body.len() > self.max_entry_bytes || body.len() > self.max_total_bytes {
             return;
         }
         let now = Instant::now();
@@ -257,7 +326,7 @@ impl HttpCache {
             self.total_bytes = self.total_bytes.saturating_sub(old.body.len());
         }
         while self.entries.len() >= MAX_CACHE_ENTRIES
-            || self.total_bytes.saturating_add(new_len) > MAX_CACHE_TOTAL_BYTES
+            || self.total_bytes.saturating_add(new_len) > self.max_total_bytes
         {
             let Some(oldest_key) = self
                 .entries
@@ -648,5 +717,98 @@ mod tests {
             "h2",
         );
         assert_eq!(cache.entries.len(), 2);
+    }
+
+    #[test]
+    fn js_http_cache_trim_idle_and_clear_reclaim_memory() {
+        let mut cache = HttpCache::for_session();
+        let mut resp_headers = HashMap::new();
+        resp_headers.insert("cache-control".to_string(), "max-age=600".to_string());
+        let req_headers = HashMap::new();
+
+        // Entries > SESSION_JS_CACHE_ENTRY_BYTES (256 KiB) are skipped in session mode.
+        let huge = vec![b'h'; SESSION_JS_CACHE_ENTRY_BYTES + 1];
+        cache.store(
+            "https://app.example.test",
+            "https://app.example.test/huge.js",
+            "GET",
+            "default",
+            200,
+            "OK",
+            &resp_headers,
+            &req_headers,
+            &huge,
+            huge.len(),
+            "",
+            true,
+            "h2",
+        );
+        assert!(cache.entries.is_empty());
+
+        // Medium (200 KiB) + small (16 KiB) both store during active load.
+        let med = vec![b'm'; 200 * 1024];
+        let small = vec![b's'; 16 * 1024];
+        cache.store(
+            "https://app.example.test",
+            "https://app.example.test/med.js",
+            "GET",
+            "default",
+            200,
+            "OK",
+            &resp_headers,
+            &req_headers,
+            &med,
+            med.len(),
+            "",
+            true,
+            "h2",
+        );
+        cache.store(
+            "https://app.example.test",
+            "https://app.example.test/small.json",
+            "GET",
+            "default",
+            200,
+            "OK",
+            &resp_headers,
+            &req_headers,
+            &small,
+            small.len(),
+            "",
+            true,
+            "h2",
+        );
+        assert_eq!(cache.entries.len(), 2);
+
+        // Idle trim evicts > 128 KiB entries and keeps small ones.
+        cache.trim_idle(IDLE_JS_CACHE_TOTAL_BYTES, IDLE_JS_CACHE_ENTRY_BYTES);
+        assert_eq!(cache.entries.len(), 1);
+        assert!(matches!(
+            cache.lookup(
+                "https://app.example.test",
+                "https://app.example.test/med.js",
+                "GET",
+                "default",
+                &req_headers,
+                false,
+            ),
+            CacheLookup::Miss { .. }
+        ));
+        assert!(matches!(
+            cache.lookup(
+                "https://app.example.test",
+                "https://app.example.test/small.json",
+                "GET",
+                "default",
+                &req_headers,
+                false,
+            ),
+            CacheLookup::Hit(_)
+        ));
+
+        // clear() drops entries and shrinks map capacity.
+        cache.clear();
+        assert_eq!(cache.total_bytes, 0);
+        assert_eq!(cache.entries.capacity(), 0);
     }
 }

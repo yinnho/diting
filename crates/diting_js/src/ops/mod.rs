@@ -4,13 +4,15 @@
 //! 声明、桩和注册行——别再往这文件里写函数体（god-file 棘轮已退役 #75）。
 pub(crate) use cors::{combined_cors_header_value, cors_response_allows};
 pub(crate) use fetch_ops::{
-    glob_match, op_fetch_url_body, FetchCredentials, FetchSettlements, FETCH_REDIRECT_LIMIT,
+    effective_js_body_limits, glob_match, op_fetch_url_body, trim_js_network_response_bodies,
+    FetchCredentials, FetchSettlements, FETCH_REDIRECT_LIMIT,
+    IDLE_NON_CDP_JS_BODY_TOTAL_BYTE_LIMIT, NON_CDP_JS_BODY_ENTRY_LIMIT,
 };
 #[cfg(feature = "screenshot")]
 pub(crate) use layout_run::export_computed_styles_map;
 #[cfg(feature = "screenshot")]
 pub use layout_run::text_ink_extent;
-pub(crate) use state::fetch_body_byte_limit;
+pub(crate) use state::{fetch_body_byte_limit, RetainedNetworkBody};
 pub use state::{
     AbortOnDrop, DialogPause, DocumentPreloadOutcome, DocumentScriptPreload, InterceptResolution,
     InterceptedRequest, JsNetworkEvent, JsState, ResourceTimingRecord, SharedState,

@@ -436,16 +436,34 @@ impl JsRuntime {
             .borrow()
             .network_response_bodies
             .get(request_id)
-            .cloned()
+            .map(crate::ops::RetainedNetworkBody::to_stored)
             .or_else(|| self.worker_supervisor.get_response_body(request_id))
     }
 
     pub fn clear_network_response_bodies(&self) {
         let mut state = self.state.borrow_mut();
         state.network_response_bodies.clear();
+        state.network_response_bodies.shrink_to_fit();
         state.network_response_body_order.clear();
+        state.network_response_body_order.shrink_to_fit();
         state.network_response_body_bytes = 0;
         self.worker_supervisor.clear_response_bodies();
+    }
+
+    pub fn set_cdp_network_enabled(&self, enabled: bool) {
+        let mut state = self.state.borrow_mut();
+        state.cdp_network_enabled = enabled;
+        if !enabled {
+            let (max_entries, _, max_total) = crate::ops::effective_js_body_limits(false);
+            crate::ops::trim_js_network_response_bodies(&mut state, max_entries, max_total);
+        }
+    }
+
+    pub fn clear_http_cache(&self) {
+        let cache = self.state.borrow().http_cache.clone();
+        if let Ok(mut guard) = cache.lock() {
+            guard.clear();
+        };
     }
 
     pub fn take_js_network_events(&self) -> Vec<crate::ops::JsNetworkEvent> {

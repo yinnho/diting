@@ -82,6 +82,57 @@ pub struct StoredResponseBody {
     pub base64_encoded: bool,
 }
 
+/// Compact raw-byte body entry stored inside `Page.response_bodies`: avoids
+/// eager text decoding and 1.33x base64 inflation on every fetched resource,
+/// and lets `alias_response_body` share the same `Arc<Vec<u8>>` without copying.
+/// Decoding / base64 encoding runs lazily only when `get_response_body` is called.
+#[derive(Debug, Clone)]
+pub(super) struct RetainedResponseBody {
+    raw: Arc<Vec<u8>>,
+    content_type: Option<Arc<str>>,
+}
+
+impl RetainedResponseBody {
+    fn new(body: &[u8], content_type: Option<&str>) -> Self {
+        Self {
+            raw: Arc::new(body.to_vec()),
+            content_type: content_type.map(Arc::<str>::from),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.raw.len()
+    }
+
+    fn raw_bytes(&self) -> &[u8] {
+        &self.raw
+    }
+
+    fn into_raw(self) -> Vec<u8> {
+        Arc::try_unwrap(self.raw).unwrap_or_else(|arc| (*arc).clone())
+    }
+
+    pub(super) fn to_stored(&self) -> StoredResponseBody {
+        match diting_net::decode_devtools_body(&self.raw, self.content_type.as_deref()) {
+            Some(text) => StoredResponseBody {
+                body: text,
+                base64_encoded: false,
+            },
+            None => StoredResponseBody {
+                body: BASE64.encode(&*self.raw),
+                base64_encoded: true,
+            },
+        }
+    }
+
+    pub(super) fn to_utf8_text(&self) -> String {
+        match diting_net::decode_devtools_body(&self.raw, self.content_type.as_deref()) {
+            Some(text) => text,
+            None => String::from_utf8_lossy(&self.raw).into_owned(),
+        }
+    }
+}
+
 use diting_env::env_knobs::{
     network_body_byte_limit as response_body_byte_limit,
     network_body_entry_limit as response_body_entry_limit,
@@ -90,6 +141,14 @@ use diting_env::env_knobs::{
 
 /// Maximum retained network events for the current navigation.
 const MAX_NETWORK_EVENTS: usize = 2_048;
+/// Tighter response-body retention caps when CDP `Network.enable` is not
+/// active and no `DITING_NETWORK_BODY_BUFFER_*` env override is set.
+const NON_CDP_BODY_ENTRY_LIMIT: usize = 48;
+const NON_CDP_BODY_BYTE_LIMIT: usize = 256 * 1024;
+const NON_CDP_DOC_BODY_BYTE_LIMIT: usize = 512 * 1024;
+const NON_CDP_BODY_TOTAL_BYTE_LIMIT: usize = 512 * 1024;
+const NON_CDP_SUBRESOURCE_BODY_CAP: usize = 64 * 1024;
+const IDLE_NON_CDP_BODY_TOTAL_BYTE_LIMIT: usize = 256 * 1024;
 
 #[derive(Clone, Copy)]
 struct ResponseBodyLimits {
@@ -99,13 +158,61 @@ struct ResponseBodyLimits {
 }
 
 impl ResponseBodyLimits {
-    fn from_env() -> Self {
+    fn for_page(cdp_enabled: bool, is_document: bool) -> Self {
+        let max_entries =
+            if cdp_enabled || std::env::var_os("DITING_NETWORK_BODY_BUFFER_ENTRIES").is_some() {
+                response_body_entry_limit()
+            } else {
+                NON_CDP_BODY_ENTRY_LIMIT
+            };
+        let max_bytes =
+            if cdp_enabled || std::env::var_os("DITING_NETWORK_BODY_BUFFER_BYTES").is_some() {
+                response_body_byte_limit()
+            } else if is_document {
+                NON_CDP_DOC_BODY_BYTE_LIMIT
+            } else {
+                NON_CDP_BODY_BYTE_LIMIT
+            };
+        let max_total_bytes = if cdp_enabled
+            || std::env::var_os("DITING_NETWORK_BODY_BUFFER_TOTAL_BYTES").is_some()
+        {
+            response_body_total_byte_limit()
+        } else {
+            NON_CDP_BODY_TOTAL_BYTE_LIMIT
+        };
         Self {
-            max_entries: response_body_entry_limit(),
-            max_bytes: response_body_byte_limit(),
-            max_total_bytes: response_body_total_byte_limit(),
+            max_entries,
+            max_bytes,
+            max_total_bytes,
         }
     }
+}
+
+/// Non-allocating MIME classification matching `diting_net::decode_devtools_body`
+/// so binary bodies whose lazy base64 wire form would exceed budget are rejected
+/// before allocating.
+fn is_binary_devtools_mime(content_type: Option<&str>) -> bool {
+    let Some(header) = content_type else {
+        return false;
+    };
+    let mime = header.split(';').next().unwrap_or(header).trim();
+    if mime.is_empty() {
+        return false;
+    }
+    if mime.eq_ignore_ascii_case("text/vtt") {
+        return true;
+    }
+    if mime.len() >= 5 && mime[..5].eq_ignore_ascii_case("text/") {
+        return false;
+    }
+    let lower = mime.to_ascii_lowercase();
+    !(lower == "application/json"
+        || lower.ends_with("+json")
+        || lower.contains("javascript")
+        || lower.contains("ecmascript")
+        || lower == "application/xml"
+        || lower.ends_with("+xml")
+        || lower == "image/svg+xml")
 }
 
 /// One navigation's request log, copied out so the caller can keep using
@@ -289,6 +396,38 @@ impl Page {
 
     pub fn clear_cache(&self) {
         self.http_client.clear_cache();
+        if let Some(js) = &self.js {
+            js.clear_http_cache();
+        }
+    }
+
+    /// Toggle CDP `Network.enable` mode on this page and its live JS realm.
+    /// Disabling shrinks buffered response bodies back to the non-CDP budget.
+    pub fn set_fetch_parser_media(&mut self, enabled: bool) {
+        self.fetch_parser_media = enabled;
+        if let Some(js) = &self.js {
+            js.set_cdp_network_enabled(enabled);
+        }
+        if !enabled {
+            let limits = ResponseBodyLimits::for_page(false, false);
+            self.evict_response_bodies(limits.max_entries, limits.max_total_bytes);
+            self.shrink_response_bodies_storage();
+        }
+    }
+
+    /// Idle-shrink trim for page-side HTTP caches and non-CDP response bodies.
+    pub(super) fn trim_network_memory_idle(&mut self) {
+        self.http_client.trim_caches_idle();
+        if !self.fetch_parser_media {
+            let limits = ResponseBodyLimits::for_page(false, false);
+            self.evict_response_bodies(
+                limits.max_entries,
+                limits
+                    .max_total_bytes
+                    .min(IDLE_NON_CDP_BODY_TOTAL_BYTE_LIMIT),
+            );
+            self.shrink_response_bodies_storage();
+        }
     }
 
     pub fn set_ignore_cert_errors(&self, ignore: bool) {
@@ -430,19 +569,9 @@ impl Page {
             None
         };
         if let Some((initial_url, req_id, status)) = redirect_obs {
-            let decoded = self.response_bodies.get(&req_id).and_then(|stored| {
-                if stored.base64_encoded {
-                    BASE64.decode(stored.body.as_bytes()).ok()
-                } else {
-                    Some(stored.body.as_bytes().to_vec())
-                }
-            });
-            self.net_watch.observe_redirect_only(
-                &initial_url,
-                &final_url,
-                status,
-                decoded.as_deref(),
-            );
+            let raw = self.response_bodies.get(&req_id).map(|b| b.raw_bytes());
+            self.net_watch
+                .observe_redirect_only(&initial_url, &final_url, status, raw);
         }
         if let Some(row) = self.network_events.last_mut() {
             row.final_url = final_url;
@@ -542,11 +671,20 @@ impl Page {
             request_headers,
             body.len(),
         );
-        self.store_response_body(
-            request_id.clone(),
-            body,
-            response_headers.get("content-type").map(|s| s.as_str()),
-        );
+        let skip_large_subresource = !self.fetch_parser_media
+            && !self.net_watch.has_rules()
+            && matches!(resource_type, "Stylesheet" | "Script" | "Image" | "Font")
+            && body.len() > NON_CDP_SUBRESOURCE_BODY_CAP;
+        if !skip_large_subresource {
+            let limits =
+                ResponseBodyLimits::for_page(self.fetch_parser_media, resource_type == "Document");
+            self.store_response_body_with_limits(
+                request_id.clone(),
+                body,
+                response_headers.get("content-type").map(|s| s.as_str()),
+                limits,
+            );
+        }
         request_id
     }
 
@@ -558,12 +696,8 @@ impl Page {
         body: &[u8],
         content_type: Option<&str>,
     ) {
-        self.store_response_body_with_limits(
-            request_id,
-            body,
-            content_type,
-            ResponseBodyLimits::from_env(),
-        );
+        let limits = ResponseBodyLimits::for_page(self.fetch_parser_media, false);
+        self.store_response_body_with_limits(request_id, body, content_type, limits);
     }
 
     fn store_response_body_with_limits(
@@ -581,30 +715,16 @@ impl Page {
         {
             return;
         }
-        let stored = match diting_net::decode_devtools_body(body, content_type) {
-            Some(text) => StoredResponseBody {
-                body: text,
-                base64_encoded: false,
-            },
-            None => {
-                // Base64 expands binary payloads by ~4/3; skip before allocating
-                // if the encoded body would breach single-entry or total limits.
-                let encoded_len = body.len().div_ceil(3).saturating_mul(4);
-                if encoded_len > limits.max_bytes || encoded_len > limits.max_total_bytes {
-                    return;
-                }
-                StoredResponseBody {
-                    body: BASE64.encode(body),
-                    base64_encoded: true,
-                }
+        if is_binary_devtools_mime(content_type) {
+            let encoded_len = body.len().div_ceil(3).saturating_mul(4);
+            if encoded_len > limits.max_bytes || encoded_len > limits.max_total_bytes {
+                return;
             }
-        };
-        let stored_len = stored.body.len();
-        if stored_len > limits.max_bytes || stored_len > limits.max_total_bytes {
-            return;
         }
-        if let Some(prev) = self.response_bodies.insert(request_id.clone(), stored) {
-            self.response_body_bytes = self.response_body_bytes.saturating_sub(prev.body.len());
+        let retained = RetainedResponseBody::new(body, content_type);
+        let stored_len = retained.len();
+        if let Some(prev) = self.response_bodies.insert(request_id.clone(), retained) {
+            self.response_body_bytes = self.response_body_bytes.saturating_sub(prev.len());
             self.response_body_order.retain(|id| id != &request_id);
         }
         self.response_body_bytes = self.response_body_bytes.saturating_add(stored_len);
@@ -620,48 +740,51 @@ impl Page {
                 break;
             };
             if let Some(evicted) = self.response_bodies.remove(&oldest) {
-                self.response_body_bytes =
-                    self.response_body_bytes.saturating_sub(evicted.body.len());
+                self.response_body_bytes = self.response_body_bytes.saturating_sub(evicted.len());
             }
+        }
+    }
+
+    fn shrink_response_bodies_storage(&mut self) {
+        if self.response_bodies.is_empty()
+            || self.response_bodies.capacity()
+                > self.response_bodies.len().saturating_mul(2).max(16)
+        {
+            self.response_bodies.shrink_to_fit();
+            self.response_body_order.shrink_to_fit();
         }
     }
 
     /// Body stored for a request id: page-side (`{page}.{N}`) or
     /// script-initiated (`fetch-{N}`, retained in the JS runtime).
     pub fn get_response_body(&self, request_id: &str) -> Option<StoredResponseBody> {
-        self.response_bodies.get(request_id).cloned().or_else(|| {
-            self.js
-                .as_ref()?
-                .get_network_response_body(request_id)
-                .map(|body| StoredResponseBody {
-                    body: body.body,
-                    base64_encoded: body.base64_encoded,
-                })
-        })
+        self.response_bodies
+            .get(request_id)
+            .map(RetainedResponseBody::to_stored)
+            .or_else(|| {
+                self.js
+                    .as_ref()?
+                    .get_network_response_body(request_id)
+                    .map(|body| StoredResponseBody {
+                        body: body.body,
+                        base64_encoded: body.base64_encoded,
+                    })
+            })
     }
 
     /// Take a stored response body as raw bytes for CDP streaming
     /// (Fetch.takeResponseBodyAsStream). Removes it from the page-side cache
     /// and transfers ownership to the caller, so a large body is held once
     /// and freed when the stream is closed rather than lingering in this
-    /// long-running process (upstream #360). Binary bodies are stored base64
-    /// (byte-exact); text bodies return their UTF-8 bytes. Returns None if
-    /// the body was never cached (e.g. it exceeded
-    /// DITING_NETWORK_BODY_BUFFER_BYTES) or the id is unknown.
+    /// long-running process (upstream #360). Returns None if the body was
+    /// never cached (e.g. exceeded budget) or the id is unknown.
     pub fn take_response_body_raw(&mut self, request_id: &str) -> Option<Vec<u8>> {
-        let stored = if let Some(body) = self.response_bodies.remove(request_id) {
-            self.response_body_bytes = self.response_body_bytes.saturating_sub(body.body.len());
+        if let Some(body) = self.response_bodies.remove(request_id) {
+            self.response_body_bytes = self.response_body_bytes.saturating_sub(body.len());
             self.response_body_order.retain(|id| id != request_id);
-            body
-        } else {
-            self.js
-                .as_ref()?
-                .get_network_response_body(request_id)
-                .map(|b| StoredResponseBody {
-                    body: b.body,
-                    base64_encoded: b.base64_encoded,
-                })?
-        };
+            return Some(body.into_raw());
+        }
+        let stored = self.js.as_ref()?.get_network_response_body(request_id)?;
         if stored.base64_encoded {
             BASE64.decode(stored.body.as_bytes()).ok()
         } else {
@@ -675,11 +798,12 @@ impl Page {
     /// requestId (Chrome's `requestId === loaderId` convention). Without this
     /// alias, `Network.getResponseBody(loaderId)` misses (upstream #340).
     pub fn alias_response_body(&mut self, from_id: &str, to_id: &str) {
+        let limits = ResponseBodyLimits::for_page(self.fetch_parser_media, true);
         self.alias_response_body_with_limits(
             from_id,
             to_id,
-            response_body_entry_limit(),
-            response_body_total_byte_limit(),
+            limits.max_entries,
+            limits.max_total_bytes,
         );
     }
 
@@ -698,7 +822,7 @@ impl Page {
             return;
         }
         if let Some(body) = self.response_bodies.get(from_id).cloned() {
-            let added = body.body.len();
+            let added = body.len();
             if added > max_total_bytes {
                 return;
             }
@@ -711,7 +835,9 @@ impl Page {
 
     pub fn clear_response_bodies(&mut self) {
         self.response_bodies.clear();
+        self.response_bodies.shrink_to_fit();
         self.response_body_order.clear();
+        self.response_body_order.shrink_to_fit();
         self.response_body_bytes = 0;
         if let Some(js) = &self.js {
             js.clear_network_response_bodies();
@@ -1421,5 +1547,46 @@ mod round59_tests {
             "response_body_bytes {} exceeded cap 120",
             page.response_body_bytes
         );
+
+        // Alias shares the same Arc<Vec<u8>> without copying bytes.
+        let orig = page.response_bodies.get("bin-ok").unwrap();
+        let aliased = page.response_bodies.get("bin-alias").unwrap();
+        assert!(std::sync::Arc::ptr_eq(&orig.raw, &aliased.raw));
+        assert_eq!(
+            orig.len(),
+            60,
+            "binary body stored as raw 60 bytes, not 80-byte base64"
+        );
+
+        // Non-CDP sessions skip large Stylesheet/Script subresources (> 64 KiB)
+        // while CDP Network.enable sessions retain them.
+        let big_css = vec![b'a'; super::NON_CDP_SUBRESOURCE_BODY_CAP + 1024];
+        let mut css_hdrs = std::collections::HashMap::new();
+        css_hdrs.insert("content-type".to_string(), "text/css".to_string());
+        let non_cdp_rid = page.record_network_event_with_body(
+            "https://example.test/app.css",
+            "GET",
+            "Stylesheet",
+            200,
+            &css_hdrs,
+            &empty,
+            &big_css,
+        );
+        assert!(page.get_response_body(&non_cdp_rid).is_none());
+
+        page.set_fetch_parser_media(true);
+        let cdp_rid = page.record_network_event_with_body(
+            "https://example.test/app.css",
+            "GET",
+            "Stylesheet",
+            200,
+            &css_hdrs,
+            &empty,
+            &big_css,
+        );
+        assert!(page.get_response_body(&cdp_rid).is_some());
+
+        page.clear_response_bodies();
+        assert_eq!(page.response_bodies.capacity(), 0);
     }
 }

@@ -880,7 +880,6 @@ pub(super) struct ClassicScriptSecurity<'a> {
 
 impl Page {
     fn document_raw_html(&self) -> Option<String> {
-        use base64::Engine as _;
         let req_id = self
             .network_events
             .iter()
@@ -893,15 +892,9 @@ impl Page {
                     .find(|e| e.resource_type == "Document")
             })
             .map(|e| e.request_id.as_str())?;
-        let stored = self.response_bodies.get(req_id)?;
-        if stored.base64_encoded {
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(&stored.body)
-                .ok()?;
-            Some(String::from_utf8_lossy(&bytes).into_owned())
-        } else {
-            Some(stored.body.clone())
-        }
+        self.response_bodies
+            .get(req_id)
+            .map(super::net::RetainedResponseBody::to_utf8_text)
     }
 
     fn init_parser_style_positions(&mut self, raw_html: Option<&str>) {

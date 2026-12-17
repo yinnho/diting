@@ -110,6 +110,63 @@ pub(super) fn call_acc_helper(
 // 1. fetch_probe.js
 // ---------------------------------------------------------------------------
 
+fn call_fetch_take_control(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>, cmd: &str) {
+    if scope.is_execution_terminating() {
+        return;
+    }
+    let ok = v8::String::new(scope, "_OPS").unwrap();
+    let tk = v8::String::new(scope, "op_fetch_take").unwrap();
+    let Some(ops) = global
+        .get(scope, ok.into())
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let Some(take_fn) = ops
+        .get(scope, tk.into())
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    else {
+        return;
+    };
+    let Some(arg) = v8::String::new(scope, cmd) else {
+        return;
+    };
+    v8::tc_scope!(let tc, scope);
+    let _ = take_fn.call(tc, ops.into(), &[arg.into()]);
+    if tc.has_caught() {
+        tc.reset();
+    }
+}
+
+/// Acknowledge a normal JS `fetch()` settlement so the #226 watchdog-recovery
+/// mirror drops its cloned JSON payload immediately instead of retaining it
+/// for the realm's entire lifetime. Uses a NUL-prefixed control key on
+/// `op_fetch_take` (`"\0<key>"` drops one key; `"\0"` clears & shrinks when
+/// zero fetches remain in flight) so no response body is allocated in V8.
+pub(super) fn ack_fetch_settlement(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<v8::Object>,
+    key: Local<v8::Value>,
+    now_empty: bool,
+) {
+    if now_empty {
+        call_fetch_take_control(scope, global, "\0");
+        return;
+    }
+    let k = key.to_rust_string_lossy(scope);
+    if k.is_empty() {
+        return;
+    }
+    let mut cmd = String::with_capacity(k.len() + 1);
+    cmd.push('\0');
+    cmd.push_str(&k);
+    call_fetch_take_control(scope, global, &cmd);
+}
+
+fn clear_fetch_settlements(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
+    call_fetch_take_control(scope, global, "\0");
+}
+
 unsafe extern "C" fn cb_probe_inflight_fetches(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     v8::callback_scope!(unsafe scope, info);
@@ -122,6 +179,7 @@ unsafe extern "C" fn cb_probe_inflight_fetches(info: *const FunctionCallbackInfo
         return;
     };
     if map.size() == 0 {
+        clear_fetch_settlements(scope, global);
         return;
     }
     let ok = v8::String::new(scope, "_OPS").unwrap();
@@ -217,6 +275,9 @@ unsafe extern "C" fn cb_probe_inflight_fetches(info: *const FunctionCallbackInfo
             }
         }
     }
+    if map.size() == 0 {
+        clear_fetch_settlements(scope, global);
+    }
 }
 
 unsafe extern "C" fn cb_arm_fetch_probe(info: *const FunctionCallbackInfo) {
@@ -269,6 +330,7 @@ unsafe extern "C" fn cb_settle_quiet(info: *const FunctionCallbackInfo) {
             rv.set(v8::Boolean::new(scope, false).into());
             return;
         }
+        clear_fetch_settlements(scope, global);
     }
     let ifk = v8::String::new(scope, "__diting_inflightIframes").unwrap();
     if global

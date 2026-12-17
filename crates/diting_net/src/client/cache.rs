@@ -9,6 +9,17 @@ const MAX_ENTRIES: usize = 256;
 const MAX_VARIANTS_PER_URL: usize = 4;
 const MAX_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ENTRY_BYTES: usize = 2 * 1024 * 1024;
+/// Tighter live limits for standalone single-tab `HttpClient` instances (where
+/// `memory_cache` aliases `http_cache` and is not shared across tabs).
+const STANDALONE_MAX_TOTAL_BYTES: usize = 2 * 1024 * 1024;
+const STANDALONE_MAX_ENTRY_BYTES: usize = 512 * 1024;
+/// Tighter limits for the per-tab `memory_cache` when a shared context cache is attached.
+const MEMORY_CACHE_MAX_TOTAL_BYTES: usize = 1024 * 1024;
+const MEMORY_CACHE_MAX_ENTRY_BYTES: usize = 256 * 1024;
+/// Idle shrink budgets (`HttpClient::trim_caches_idle`).
+const IDLE_STANDALONE_MAX_TOTAL_BYTES: usize = 512 * 1024;
+const IDLE_SHARED_MEM_MAX_TOTAL_BYTES: usize = 256 * 1024;
+const IDLE_MAX_ENTRY_BYTES: usize = 128 * 1024;
 const MAX_TTL_SECS: u64 = 86_400;
 const MAX_VARY_HEADERS: usize = 16;
 
@@ -106,8 +117,105 @@ impl HttpCache {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         map.clear();
+        map.shrink_to_fit();
         self.total_bytes.store(0, Ordering::Relaxed);
         self.entry_count.store(0, Ordering::Relaxed);
+    }
+
+    /// Drop expired validatorless entries and reclaim excess map capacity
+    /// (safe for shared multi-tab caches).
+    pub fn trim_expired(&self) {
+        let mut map = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map.is_empty() {
+            if map.capacity() > 0 {
+                map.shrink_to_fit();
+            }
+            return;
+        }
+        let now = Instant::now();
+        map.retain(|_, variants| {
+            variants.retain(|v| {
+                let keep = v.expires_at.is_some_and(|exp| now < exp)
+                    || !extract_validators(&v.response.headers).is_empty();
+                if !keep {
+                    self.total_bytes.fetch_sub(v.entry_bytes, Ordering::Relaxed);
+                    self.entry_count.fetch_sub(1, Ordering::Relaxed);
+                }
+                keep
+            });
+            if !variants.is_empty() {
+                variants.shrink_to_fit();
+                true
+            } else {
+                false
+            }
+        });
+        if map.capacity() > map.len().saturating_mul(2).max(8) {
+            map.shrink_to_fit();
+        }
+    }
+
+    /// Idle-shrink eviction: drop expired validatorless entries and any entry
+    /// larger than `max_entry_bytes`, then evict largest entries until total
+    /// retained bytes are `<= max_total_bytes`, and shrink underlying storage.
+    pub fn trim_idle(&self, max_total_bytes: usize, max_entry_bytes: usize) {
+        let mut map = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map.is_empty() {
+            if map.capacity() > 0 {
+                map.shrink_to_fit();
+            }
+            return;
+        }
+        let now = Instant::now();
+        map.retain(|_, variants| {
+            variants.retain(|v| {
+                let alive = v.expires_at.is_some_and(|exp| now < exp)
+                    || !extract_validators(&v.response.headers).is_empty();
+                let keep = alive && v.entry_bytes <= max_entry_bytes;
+                if !keep {
+                    self.total_bytes.fetch_sub(v.entry_bytes, Ordering::Relaxed);
+                    self.entry_count.fetch_sub(1, Ordering::Relaxed);
+                }
+                keep
+            });
+            !variants.is_empty()
+        });
+        while self.total_bytes.load(Ordering::Relaxed) > max_total_bytes {
+            let victim = map
+                .iter()
+                .flat_map(|(url, variants)| {
+                    variants
+                        .iter()
+                        .enumerate()
+                        .map(move |(idx, v)| (v.entry_bytes, url.clone(), idx))
+                })
+                .max_by_key(|(bytes, _, _)| *bytes);
+            let Some((_, url, idx)) = victim else {
+                break;
+            };
+            let remove_url = if let Some(variants) = map.get_mut(&url) {
+                let evicted = variants.remove(idx);
+                self.total_bytes
+                    .fetch_sub(evicted.entry_bytes, Ordering::Relaxed);
+                self.entry_count.fetch_sub(1, Ordering::Relaxed);
+                variants.is_empty()
+            } else {
+                false
+            };
+            if remove_url {
+                map.remove(&url);
+            }
+        }
+        for variants in map.values_mut() {
+            variants.shrink_to_fit();
+        }
+        map.shrink_to_fit();
     }
 
     pub(crate) fn get(&self, url: &str) -> Option<Response> {
@@ -182,22 +290,31 @@ impl HttpCache {
         req_headers: Option<&HashMap<String, String>>,
         response: &Response,
     ) {
-        self.maybe_store_with_req_and_expiry(url, req_headers, response, None);
+        self.maybe_store_with_limits(
+            url,
+            req_headers,
+            response,
+            None,
+            MAX_TOTAL_BYTES,
+            MAX_ENTRY_BYTES,
+        );
     }
 
-    fn maybe_store_with_req_and_expiry(
+    fn maybe_store_with_limits(
         &self,
         url: &str,
         req_headers: Option<&HashMap<String, String>>,
         response: &Response,
         pinned_expires_at: Option<Instant>,
+        max_total_bytes: usize,
+        max_entry_bytes: usize,
     ) {
         if request_forbids_cache_storage(req_headers) {
             return;
         }
         if !(200..300).contains(&response.status)
             || !response.redirected_from.is_empty()
-            || response.body.len() > MAX_ENTRY_BYTES
+            || response.body.len() > max_entry_bytes
             || get_header_ci(&response.headers, "set-cookie").is_some()
         {
             return;
@@ -237,7 +354,7 @@ impl HttpCache {
             .collect();
         let req_cookie_fp = cookie_fingerprint(eff_req);
         let entry_bytes = compute_entry_bytes(url, response, &vary_snapshot);
-        if entry_bytes > MAX_ENTRY_BYTES {
+        if entry_bytes > max_entry_bytes || entry_bytes > max_total_bytes {
             return;
         }
 
@@ -276,7 +393,7 @@ impl HttpCache {
                 .total_bytes
                 .load(Ordering::Relaxed)
                 .saturating_add(entry_bytes)
-                > MAX_TOTAL_BYTES
+                > max_total_bytes
         {
             let now = Instant::now();
             map.retain(|_, variants| {
@@ -295,11 +412,14 @@ impl HttpCache {
                     .total_bytes
                     .load(Ordering::Relaxed)
                     .saturating_add(entry_bytes)
-                    > MAX_TOTAL_BYTES
+                    > max_total_bytes
             {
                 map.clear();
+                map.shrink_to_fit();
                 self.total_bytes.store(0, Ordering::Relaxed);
                 self.entry_count.store(0, Ordering::Relaxed);
+            } else if map.capacity() > map.len().saturating_mul(2).max(16) {
+                map.shrink_to_fit();
             }
         }
 
@@ -403,7 +523,22 @@ impl HttpClient {
     /// Clear both this client's shared context HTTP cache and its page-local memory cache.
     pub fn clear_cache(&self) {
         self.http_cache.clear();
-        self.memory_cache.clear();
+        if !Arc::ptr_eq(&self.http_cache, &self.memory_cache) {
+            self.memory_cache.clear();
+        }
+    }
+
+    /// Idle-shrink trim: evict expired entries and large cached bodies (> 128 KiB)
+    /// and shrink map capacity so idle tabs do not hold megabytes of cached assets.
+    pub fn trim_caches_idle(&self) {
+        if Arc::ptr_eq(&self.http_cache, &self.memory_cache) {
+            self.http_cache
+                .trim_idle(IDLE_STANDALONE_MAX_TOTAL_BYTES, IDLE_MAX_ENTRY_BYTES);
+        } else {
+            self.memory_cache
+                .trim_idle(IDLE_SHARED_MEM_MAX_TOTAL_BYTES, IDLE_MAX_ENTRY_BYTES);
+            self.http_cache.trim_expired();
+        }
     }
 
     pub(super) fn is_cache_disabled(&self) -> bool {
@@ -419,16 +554,25 @@ impl HttpClient {
         if self.is_cache_disabled() {
             return CacheLookup::Miss;
         }
-        if resource_type != ResourceType::Document {
+        let has_distinct_mem = !Arc::ptr_eq(&self.http_cache, &self.memory_cache);
+        if has_distinct_mem && resource_type != ResourceType::Document {
             if let CacheLookup::Fresh(resp) = self.memory_cache.lookup(url, req_headers) {
                 return CacheLookup::Fresh(resp);
             }
         }
         let (lookup, exp) = self.http_cache.lookup_inner(url, req_headers);
-        if let CacheLookup::Fresh(ref resp) = lookup {
-            if resource_type != ResourceType::Document {
-                self.memory_cache
-                    .maybe_store_with_req_and_expiry(url, req_headers, resp, exp);
+        if has_distinct_mem {
+            if let CacheLookup::Fresh(ref resp) = lookup {
+                if resource_type != ResourceType::Document {
+                    self.memory_cache.maybe_store_with_limits(
+                        url,
+                        req_headers,
+                        resp,
+                        exp,
+                        MEMORY_CACHE_MAX_TOTAL_BYTES,
+                        MEMORY_CACHE_MAX_ENTRY_BYTES,
+                    );
+                }
             }
         }
         lookup
@@ -441,11 +585,28 @@ impl HttpClient {
         response: &Response,
         resource_type: ResourceType,
     ) {
-        self.http_cache
-            .maybe_store_with_req(url, req_headers, response);
-        if resource_type != ResourceType::Document {
-            self.memory_cache
+        if Arc::ptr_eq(&self.http_cache, &self.memory_cache) {
+            self.http_cache.maybe_store_with_limits(
+                url,
+                req_headers,
+                response,
+                None,
+                STANDALONE_MAX_TOTAL_BYTES,
+                STANDALONE_MAX_ENTRY_BYTES,
+            );
+        } else {
+            self.http_cache
                 .maybe_store_with_req(url, req_headers, response);
+            if resource_type != ResourceType::Document {
+                self.memory_cache.maybe_store_with_limits(
+                    url,
+                    req_headers,
+                    response,
+                    None,
+                    MEMORY_CACHE_MAX_TOTAL_BYTES,
+                    MEMORY_CACHE_MAX_ENTRY_BYTES,
+                );
+            }
         }
     }
 
@@ -465,7 +626,9 @@ impl HttpClient {
             not_modified_headers,
             wire_request_headers,
         );
-        if resource_type != ResourceType::Document {
+        if !Arc::ptr_eq(&self.http_cache, &self.memory_cache)
+            && resource_type != ResourceType::Document
+        {
             let policy = parse_response_cache_policy(&merged.headers);
             let vary_ok = parse_vary_header_names(&merged.headers).is_some();
             if !policy.store
@@ -474,8 +637,14 @@ impl HttpClient {
             {
                 self.memory_cache.evict_matching_variant(url, req_headers);
             } else {
-                self.memory_cache
-                    .maybe_store_with_req(url, req_headers, &merged);
+                self.memory_cache.maybe_store_with_limits(
+                    url,
+                    req_headers,
+                    &merged,
+                    None,
+                    MEMORY_CACHE_MAX_TOTAL_BYTES,
+                    MEMORY_CACHE_MAX_ENTRY_BYTES,
+                );
             }
         }
         merged
@@ -484,6 +653,9 @@ impl HttpClient {
     pub fn cache_get(&self, url: &str) -> Option<Response> {
         if self.is_cache_disabled() {
             return None;
+        }
+        if Arc::ptr_eq(&self.http_cache, &self.memory_cache) {
+            return self.http_cache.get(url);
         }
         self.memory_cache
             .get(url)
@@ -1270,5 +1442,105 @@ mod tests {
             cache.lookup("https://cdn.example.com/chunk-5.js", None),
             CacheLookup::Fresh(_)
         ));
+    }
+
+    #[test]
+    fn http_cache_clear_shrinks_capacity_and_trim_idle_evicts_large_entries() {
+        let cache = HttpCache::new();
+        let small = vec![b's'; 4 * 1024];
+        let large = vec![b'L'; 300 * 1024];
+        for i in 0..32 {
+            let u = format!("https://cdn.example.com/small-{i}.json");
+            cache.maybe_store_with_req(
+                &u,
+                None,
+                &make_resp(&u, &[("cache-control", "max-age=600")], &small),
+            );
+        }
+        for i in 0..4 {
+            let u = format!("https://cdn.example.com/large-{i}.js");
+            cache.maybe_store_with_req(
+                &u,
+                None,
+                &make_resp(&u, &[("cache-control", "max-age=600")], &large),
+            );
+        }
+        assert!(cache.total_bytes.load(Ordering::Relaxed) > 1024 * 1024);
+
+        // Idle trim drops entries > 128 KiB and caps total <= 64 KiB.
+        cache.trim_idle(64 * 1024, 128 * 1024);
+        assert!(
+            cache.total_bytes.load(Ordering::Relaxed) <= 64 * 1024,
+            "trim_idle failed to cap bytes: {}",
+            cache.total_bytes.load(Ordering::Relaxed)
+        );
+        assert!(matches!(
+            cache.lookup("https://cdn.example.com/large-0.js", None),
+            CacheLookup::Miss
+        ));
+
+        // clear() must release HashMap capacity too.
+        cache.clear();
+        assert_eq!(cache.total_bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(cache.entry_count.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            cache.entries.lock().unwrap().capacity(),
+            0,
+            "HttpCache::clear() must shrink_to_fit() to release bucket capacity"
+        );
+    }
+
+    #[test]
+    fn standalone_client_cache_store_enforces_tight_budget_and_idle_trim() {
+        let client = HttpClient::new();
+        // > 512 KiB single entry is skipped on standalone single-tab HttpClient.
+        let oversized = vec![b'b'; STANDALONE_MAX_ENTRY_BYTES + 1];
+        client.cache_store(
+            "https://cdn.example.com/huge.js",
+            None,
+            &make_resp(
+                "https://cdn.example.com/huge.js",
+                &[("cache-control", "max-age=600")],
+                &oversized,
+            ),
+            ResourceType::Script,
+        );
+        assert!(client
+            .cache_get("https://cdn.example.com/huge.js")
+            .is_none());
+
+        // Entries <= 512 KiB cache up to 2 MiB, then trim_caches_idle drops > 128 KiB.
+        let med = vec![b'm'; 200 * 1024];
+        let small = vec![b's'; 8 * 1024];
+        client.cache_store(
+            "https://cdn.example.com/med.js",
+            None,
+            &make_resp(
+                "https://cdn.example.com/med.js",
+                &[("cache-control", "max-age=600")],
+                &med,
+            ),
+            ResourceType::Script,
+        );
+        client.cache_store(
+            "https://cdn.example.com/small.json",
+            None,
+            &make_resp(
+                "https://cdn.example.com/small.json",
+                &[("cache-control", "max-age=600")],
+                &small,
+            ),
+            ResourceType::Fetch,
+        );
+        assert!(client.cache_get("https://cdn.example.com/med.js").is_some());
+        assert!(client
+            .cache_get("https://cdn.example.com/small.json")
+            .is_some());
+
+        client.trim_caches_idle();
+        assert!(client.cache_get("https://cdn.example.com/med.js").is_none());
+        assert!(client
+            .cache_get("https://cdn.example.com/small.json")
+            .is_some());
     }
 }
