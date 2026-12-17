@@ -337,12 +337,21 @@ pub(crate) fn set_element_attr_native(
                     let _ = call_global(tc, global, "__prepareInsertedScript", &[this.into()]);
                 }
             } else {
-                let is_media_el = tag.eq_ignore_ascii_case("VIDEO")
-                    || tag.eq_ignore_ascii_case("AUDIO")
+                let is_video_or_audio =
+                    tag.eq_ignore_ascii_case("VIDEO") || tag.eq_ignore_ascii_case("AUDIO");
+                let is_media_el = is_video_or_audio
                     || tag.eq_ignore_ascii_case("SOURCE")
                     || tag.eq_ignore_ascii_case("TRACK");
                 if is_media_el && !val_s.to_rust_string_lossy(scope).trim().is_empty() {
                     super::js_nav_d2::schedule_media_src_csp(scope, global, this);
+                    if is_video_or_audio {
+                        super::htmlelem_media_img_d2::media_meta_load_for_el(
+                            scope,
+                            global,
+                            this,
+                            Some(val_s.into()),
+                        );
+                    }
                 }
             }
         }

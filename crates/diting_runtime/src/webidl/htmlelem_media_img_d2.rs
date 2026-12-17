@@ -50,14 +50,13 @@ pub(crate) fn htmlelem_media_img_external_refs() -> [RawCb; 27] {
         cb_body_win_on_set,
         cb_plain_win_on_get,
         cb_install_win_on_handlers,
-        cb_media_unused_1,
+        cb_media_seek_timer,
         cb_media_unused_2,
         cb_media_unused_3,
         cb_media_unused_4,
     ]
 }
 
-unsafe extern "C" fn cb_media_unused_1(_: *const FunctionCallbackInfo) {}
 unsafe extern "C" fn cb_media_unused_2(_: *const FunctionCallbackInfo) {}
 unsafe extern "C" fn cb_media_unused_3(_: *const FunctionCallbackInfo) {}
 unsafe extern "C" fn cb_media_unused_4(_: *const FunctionCallbackInfo) {}
@@ -82,9 +81,35 @@ pub(super) fn dispatch_simple_ev(
 
 // ---------- HTMLMediaElement & HTMLVideoElement -----------------------------
 // Prop getter modes:
-// 0=paused, 1=ended/seeking(false), 2=duration, 3=currentTime, 4=playbackRate,
+// 0=paused, 1=ended(false), 2=duration, 3=currentTime, 4=playbackRate,
 // 5=readyState, 6=networkState, 7=buffered, 8=played, 9=seekable,
-// 10=videoWidth, 11=videoHeight, 12=currentSrc
+// 10=videoWidth, 11=videoHeight, 12=currentSrc, 13=seeking
+
+fn single_range_pairs<'s>(scope: &mut v8::PinScope<'s, '_>, end: f64) -> Local<'s, v8::Array> {
+    let outer = v8::Array::new(scope, 1);
+    let pair = v8::Array::new(scope, 2);
+    let z = v8::Integer::new(scope, 0);
+    let dv = v8::Number::new(scope, end);
+    pair.set_index(scope, 0, z.into());
+    pair.set_index(scope, 1, dv.into());
+    outer.set_index(scope, 0, pair.into());
+    outer
+}
+
+fn local_media_time_range_pairs<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    el: Local<'_, v8::Object>,
+) -> Local<'s, v8::Value> {
+    let rs = get_num(scope, el, "_mediaReadyState")
+        .map(|n| n as i32)
+        .unwrap_or(0);
+    let d = get_num(scope, el, "_mediaDuration").unwrap_or(f64::NAN);
+    if rs >= 1 && d.is_finite() && d > 0.0 {
+        single_range_pairs(scope, d).into()
+    } else {
+        v8::Array::new(scope, 0).into()
+    }
+}
 
 unsafe extern "C" fn cb_media_prop_get(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
@@ -143,11 +168,15 @@ unsafe extern "C" fn cb_media_prop_get(info: *const FunctionCallbackInfo) {
             rv.set(v8::Integer::new(scope, ns).into());
         }
         7 => {
-            let pairs = get_prop(scope, this, "_mediaSource")
+            let pairs = if let Some(ms) = get_prop(scope, this, "_mediaSource")
                 .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .and_then(|ms| call_method(scope, ms, "_unionBuffered", &[]))
-                .unwrap_or_else(|| v8::Array::new(scope, 0).into());
+            {
+                call_method(scope, ms, "_unionBuffered", &[])
+                    .unwrap_or_else(|| v8::Array::new(scope, 0).into())
+            } else {
+                local_media_time_range_pairs(scope, this)
+            };
             if let Some(tr) = call_global(scope, global, "_mediaRanges", &[pairs]) {
                 rv.set(tr);
             }
@@ -159,30 +188,24 @@ unsafe extern "C" fn cb_media_prop_get(info: *const FunctionCallbackInfo) {
             }
         }
         9 => {
-            let Some(ms) = get_prop(scope, this, "_mediaSource")
+            if let Some(ms) = get_prop(scope, this, "_mediaSource")
                 .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
-                let empty = v8::Array::new(scope, 0);
-                if let Some(tr) = call_global(scope, global, "_mediaRanges", &[empty.into()]) {
-                    rv.set(tr);
+            {
+                let d = get_num(scope, ms, "duration").unwrap_or(f64::NAN);
+                if d.is_finite() && d > 0.0 {
+                    let outer = single_range_pairs(scope, d);
+                    if let Some(tr) = call_global(scope, global, "_mediaRanges", &[outer.into()]) {
+                        rv.set(tr);
+                    }
+                } else if let Some(er) = get_prop(scope, global, "_EMPTY_RANGES") {
+                    rv.set(er);
                 }
                 return;
-            };
-            let d = get_num(scope, ms, "duration").unwrap_or(f64::NAN);
-            if d.is_finite() && d > 0.0 {
-                let outer = v8::Array::new(scope, 1);
-                let pair = v8::Array::new(scope, 2);
-                let z = v8::Integer::new(scope, 0);
-                let dv = v8::Number::new(scope, d);
-                pair.set_index(scope, 0, z.into());
-                pair.set_index(scope, 1, dv.into());
-                outer.set_index(scope, 0, pair.into());
-                if let Some(tr) = call_global(scope, global, "_mediaRanges", &[outer.into()]) {
-                    rv.set(tr);
-                }
-            } else if let Some(er) = get_prop(scope, global, "_EMPTY_RANGES") {
-                rv.set(er);
+            }
+            let pairs = local_media_time_range_pairs(scope, this);
+            if let Some(tr) = call_global(scope, global, "_mediaRanges", &[pairs]) {
+                rv.set(tr);
             }
         }
         10 => {
@@ -196,6 +219,11 @@ unsafe extern "C" fn cb_media_prop_get(info: *const FunctionCallbackInfo) {
                 .map(|n| n as i32)
                 .unwrap_or(0);
             rv.set(v8::Integer::new(scope, h).into());
+        }
+        13 => {
+            let seeking = get_prop(scope, this, "_mediaSeeking")
+                .is_some_and(|v| v.is_boolean() && v.boolean_value(scope));
+            rv.set_bool(seeking);
         }
         _ => {
             let cs = get_prop(scope, this, "_mediaCurrentSrc")
@@ -232,7 +260,78 @@ unsafe extern "C" fn cb_media_curtime_set(info: *const FunctionCallbackInfo) {
         );
         return;
     }
-    set_num(scope, args.this(), "_currentTime", nv);
+    let this = args.this();
+    let rs = get_num(scope, this, "_mediaReadyState")
+        .map(|n| n as i32)
+        .unwrap_or(0);
+    if rs < 1 {
+        // HTML §4.8.11.6: before HAVE_METADATA, store raw default playback start position
+        // (no clamping, no seek — matches Chrome 157 htmlreflect truth).
+        set_num(scope, this, "_currentTime", nv);
+        return;
+    }
+    let dur = get_num(scope, this, "_mediaDuration").or_else(|| {
+        get_prop(scope, this, "_mediaSource")
+            .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(|ms| get_num(scope, ms, "duration"))
+    });
+    let clamped = match dur {
+        Some(d) if d.is_finite() && d >= 0.0 => nv.clamp(0.0, d),
+        _ => nv.max(0.0),
+    };
+    set_num(scope, this, "_currentTime", clamped);
+    let bt = v8::Boolean::new(scope, true);
+    def_own_hidden(scope, this, "_mediaSeeking", bt.into());
+    let next_tok = get_num(scope, this, "_mediaSeekToken").unwrap_or(0.0) + 1.0;
+    let tok_v = v8::Number::new(scope, next_tok);
+    def_own_hidden(scope, this, "_mediaSeekToken", tok_v.into());
+
+    let global = scope.get_current_context().global(scope);
+    let ctx = v8::Array::new(scope, 2);
+    ctx.set_index(scope, 0, this.into());
+    ctx.set_index(scope, 1, tok_v.into());
+    if let Some(cb) = v8::Function::builder_raw(cb_media_seek_timer)
+        .data(ctx.into())
+        .constructor_behavior(v8::ConstructorBehavior::Throw)
+        .build(scope)
+    {
+        let z = v8::Integer::new(scope, 0);
+        let _ = call_global(scope, global, "setTimeout", &[cb.into(), z.into()]);
+    }
+}
+
+unsafe extern "C" fn cb_media_seek_timer(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+        return;
+    };
+    let Some(el) = ctx
+        .get_index(scope, 0)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let tok = ctx
+        .get_index(scope, 1)
+        .and_then(|v| v.number_value(scope))
+        .unwrap_or(-1.0);
+    if get_num(scope, el, "_mediaSeekToken") != Some(tok) {
+        return;
+    }
+    let global = scope.get_current_context().global(scope);
+    v8::tc_scope!(let tc, scope);
+    dispatch_simple_ev(tc, global, el, "seeking");
+    if get_num(tc, el, "_mediaSeekToken") != Some(tok) {
+        return;
+    }
+    let fl = v8::Boolean::new(tc, false);
+    def_own_hidden(tc, el, "_mediaSeeking", fl.into());
+    dispatch_simple_ev(tc, global, el, "timeupdate");
+    dispatch_simple_ev(tc, global, el, "seeked");
 }
 
 fn fmt_playback_rate(scope: &mut v8::PinScope<'_, '_>, n: f64) -> String {
@@ -285,19 +384,130 @@ unsafe extern "C" fn cb_media_rate_set(info: *const FunctionCallbackInfo) {
     set_num(scope, args.this(), "_playbackRate", nv);
 }
 
-fn media_meta_load_impl(
+const MAX_MEDIA_PROBE_BYTES: usize = 128 * 1024 * 1024;
+
+fn find_media_source_child_src(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+) -> Option<String> {
+    let mut cur = get_prop(scope, el, "firstElementChild")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let mut steps = 0usize;
+    while let Some(child) = cur {
+        if steps >= 64 {
+            break;
+        }
+        steps += 1;
+        let is_source = get_prop(scope, child, "tagName")
+            .and_then(|v| v.to_string(scope))
+            .is_some_and(|s| s.to_rust_string_lossy(scope).eq_ignore_ascii_case("SOURCE"));
+        if is_source {
+            if let Some(src) = el_get_attr(scope, child, "src") {
+                let trimmed = src.trim();
+                if !trimmed.is_empty() {
+                    let type_ok = el_get_attr(scope, child, "type")
+                        .map(|t| t.trim().to_string())
+                        .filter(|t| !t.is_empty())
+                        .is_none_or(|t| !super::mp4_scan_d1n::cpt_answer(&t).is_empty());
+                    if type_ok {
+                        return Some(trimmed.to_string());
+                    }
+                }
+            }
+        }
+        cur = get_prop(scope, child, "nextElementSibling")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    }
+    None
+}
+
+fn probe_local_media_src(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    src: &str,
+) -> Option<crate::media_probe::MediaHeaderMeta> {
+    if src
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("blob:"))
+    {
+        let lookup = src.split('#').next().unwrap_or(src);
+        if get_prop(scope, global, "__mediaSources")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(|ms| get_prop(scope, ms, lookup))
+            .is_some_and(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
+        {
+            return None;
+        }
+        let (caller_origin, caller_part) = super::dom_ua_d1e::blob_caller_context(scope, global);
+        if let Some(entry) = crate::worker_bridge::blob_registry_get_for_context(
+            scope,
+            lookup,
+            &caller_origin,
+            &caller_part,
+        ) {
+            if entry.bytes.len() <= MAX_MEDIA_PROBE_BYTES {
+                return crate::media_probe::probe_media_header(&entry.bytes);
+            }
+            return None;
+        }
+        // Fallback for realms without a RealmBridge or blobs > 64 MiB
+        // (SharedBlobRegistry's per-entry cap), enforcing origin isolation.
+        let url_orig = crate::worker_bridge::extract_blob_url_origin(lookup);
+        if !crate::worker_bridge::blob_access_allowed(&url_orig, "", &caller_origin, "") {
+            return None;
+        }
+        let u8a = get_prop(scope, global, "__blobObjs")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(|bo| get_prop(scope, bo, lookup))
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(|b| get_prop(scope, b, "_bytes"))
+            .and_then(|v| Local::<v8::Uint8Array>::try_from(v).ok())?;
+        let byte_len = u8a.byte_length();
+        if byte_len > MAX_MEDIA_PROBE_BYTES {
+            return None;
+        }
+        let mut bytes = vec![0u8; byte_len];
+        u8a.copy_contents(&mut bytes);
+        return crate::media_probe::probe_media_header(&bytes);
+    }
+    if src
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+    {
+        if src.len() > (MAX_MEDIA_PROBE_BYTES / 3) * 4 + 256 {
+            return None;
+        }
+        let (_, bytes) = super::fetch_helpers_d1j::decode_data_url(src)?;
+        if bytes.len() > MAX_MEDIA_PROBE_BYTES {
+            return None;
+        }
+        return crate::media_probe::probe_media_header(&bytes);
+    }
+    None
+}
+
+pub(crate) fn media_meta_load_for_el(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
     src_hint: Option<Local<'_, v8::Value>>,
 ) {
-    let src = src_hint
-        .filter(|v| v.boolean_value(scope))
-        .and_then(|v| v.to_string(scope))
-        .map(|s| s.to_rust_string_lossy(scope))
-        .or_else(|| el_get_attr(scope, el, "src"))
-        .unwrap_or_default();
-    if !src.starts_with("blob:") {
+    let src = match src_hint {
+        Some(hint) => {
+            if !hint.boolean_value(scope) {
+                return;
+            }
+            hint.to_string(scope)
+                .map(|s| s.to_rust_string_lossy(scope).trim().to_string())
+                .unwrap_or_default()
+        }
+        None => el_get_attr(scope, el, "src")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| find_media_source_child_src(scope, el))
+            .unwrap_or_default(),
+    };
+    if src.is_empty() {
         return;
     }
     if get_prop(scope, el, "_mediaSource")
@@ -305,56 +515,10 @@ fn media_meta_load_impl(
     {
         return;
     }
-    if get_prop(scope, global, "__mediaSources")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|ms| get_prop(scope, ms, &src))
-        .is_some_and(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
-    {
-        return;
-    }
-    let Some(u8a) = get_prop(scope, global, "__blobObjs")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|bo| get_prop(scope, bo, &src))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|b| get_prop(scope, b, "_bytes"))
-        .and_then(|v| Local::<v8::Uint8Array>::try_from(v).ok())
-    else {
+    let Some(meta) = probe_local_media_src(scope, global, &src) else {
         return;
     };
-    let mut bytes = vec![0u8; u8a.byte_length()];
-    u8a.copy_contents(&mut bytes);
-    let b64 = base64_encode_u8(&bytes);
-
-    let info_obj = {
-        v8::tc_scope!(let tc, scope);
-        let Some(ops) =
-            get_prop(tc, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
-            return;
-        };
-        let bv = v8_str(tc, &b64);
-        let Some(raw) =
-            call_method(tc, ops, "op_video_info", &[bv.into()]).and_then(|v| v.to_string(tc))
-        else {
-            return;
-        };
-        v8::json::parse(tc, raw).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    };
-    let Some(info_o) = info_obj else { return };
-    if !get_prop(scope, info_o, "ok").is_some_and(|v| v.is_boolean() && v.boolean_value(scope)) {
-        return;
-    }
-    let dur = match get_prop(scope, info_o, "duration") {
-        Some(dv) if dv.is_object() => f64::INFINITY,
-        Some(dv) => dv.number_value(scope).unwrap_or(f64::NAN),
-        None => f64::NAN,
-    };
-    let vw = get_prop(scope, info_o, "width")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
-    let vh = get_prop(scope, info_o, "height")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
+    let dur = meta.duration_secs.unwrap_or(f64::INFINITY);
     let prev_tok = get_num(scope, el, "_mediaMetaToken").unwrap_or(0.0);
     let tok = prev_tok + 1.0;
     let tok_v = v8::Number::new(scope, tok);
@@ -365,8 +529,8 @@ fn media_meta_load_impl(
     ctx.set_index(scope, 1, tok_v.into());
     let sv = v8_str(scope, &src);
     ctx.set_index(scope, 2, sv.into());
-    let wv = v8::Integer::new(scope, vw);
-    let hv = v8::Integer::new(scope, vh);
+    let wv = v8::Integer::new_from_unsigned(scope, meta.width);
+    let hv = v8::Integer::new_from_unsigned(scope, meta.height);
     let dv = v8::Number::new(scope, dur);
     ctx.set_index(scope, 3, wv.into());
     ctx.set_index(scope, 4, hv.into());
@@ -420,6 +584,11 @@ unsafe extern "C" fn cb_media_meta_timer(info: *const FunctionCallbackInfo) {
     dispatch_simple_ev(tc, global, el, "emptied");
     let z0 = v8::Integer::new(tc, 0);
     let undef = v8::undefined(tc);
+    let fl = v8::Boolean::new(tc, false);
+    let next_seek_tok = get_num(tc, el, "_mediaSeekToken").unwrap_or(0.0) + 1.0;
+    let seek_tok_v = v8::Number::new(tc, next_seek_tok);
+    def_own_hidden(tc, el, "_mediaSeeking", fl.into());
+    def_own_hidden(tc, el, "_mediaSeekToken", seek_tok_v.into());
     def_own_hidden(tc, el, "_mediaNetworkState", z0.into());
     def_own_hidden(tc, el, "_mediaReadyState", z0.into());
     def_own_hidden(tc, el, "_videoW", z0.into());
@@ -464,7 +633,7 @@ unsafe extern "C" fn cb_media_meta_load_fn(info: *const FunctionCallbackInfo) {
         None
     };
     let global = scope.get_current_context().global(scope);
-    media_meta_load_impl(scope, global, el, hint);
+    media_meta_load_for_el(scope, global, el, hint);
 }
 
 // mode in arr[1]: 0 = play+playing, 1 = pause
@@ -561,7 +730,7 @@ unsafe extern "C" fn cb_media_load(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
-    media_meta_load_impl(scope, global, args.this(), None);
+    media_meta_load_for_el(scope, global, args.this(), None);
 }
 
 // ---------- Top-level `install_htmlelem` ------------------------------------
@@ -573,7 +742,7 @@ pub fn install_htmlelem(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::
     // HTMLMediaElement & HTMLVideoElement state + constants + methods
     if let Some((mc, mp)) = svg_proto(scope, global, "HTMLMediaElement") {
         let mc_obj: Local<v8::Object> = mc.into();
-        for (prop, mode) in [("paused", 0), ("ended", 1), ("seeking", 1)] {
+        for (prop, mode) in [("paused", 0), ("ended", 1), ("seeking", 13)] {
             let mv = v8::Integer::new(scope, mode);
             svg_dacc(scope, mp, prop, cb_media_prop_get, None, Some(mv.into()));
         }

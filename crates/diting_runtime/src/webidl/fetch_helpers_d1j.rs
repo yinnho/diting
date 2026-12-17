@@ -614,6 +614,29 @@ fn forgiving_base64_decode(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(decode_base64_clean(s))
 }
 
+/// Decode a WHATWG `data:` URL into `(mime, bytes)`, returning `None` on
+/// malformed syntax or an invalid base64 payload.
+pub(crate) fn decode_data_url(url: &str) -> Option<(String, Vec<u8>)> {
+    let no_frag = url.split('#').next().unwrap_or(url);
+    if !no_frag
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+    {
+        return None;
+    }
+    let comma = no_frag.find(',')?;
+    let raw_meta = no_frag.get(5..comma).unwrap_or("");
+    let (mime, is_b64) = parse_data_url_mime(raw_meta);
+    let payload = &no_frag[comma + 1..];
+    let decoded_payload = percent_decode_to_bytes(payload);
+    let bytes = if is_b64 {
+        forgiving_base64_decode(&decoded_payload)?
+    } else {
+        decoded_payload
+    };
+    Some((mime, bytes))
+}
+
 unsafe extern "C" fn cb_data_url_bytes(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();

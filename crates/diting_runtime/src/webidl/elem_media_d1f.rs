@@ -856,19 +856,7 @@ unsafe extern "C" fn cb_media_src_set(info: *const FunctionCallbackInfo) {
     if let Some(orig_set) = read_patch_slot(scope, global, orig_slot)
         .and_then(|f| Local::<v8::Function>::try_from(f).ok())
     {
-        if orig_set.call(scope, this.into(), &[v]).is_none() {
-            return;
-        }
-    }
-    if get_prop(scope, global, "__ditingMediaMetaLoad").is_some_and(|f| f.is_function()) {
-        if let Some(vs) = v.to_string(scope) {
-            let _ = call_global(
-                scope,
-                global,
-                "__ditingMediaMetaLoad",
-                &[this.into(), vs.into()],
-            );
-        }
+        let _ = orig_set.call(scope, this.into(), &[v]);
     }
 }
 

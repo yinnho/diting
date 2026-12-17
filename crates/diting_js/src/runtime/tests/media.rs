@@ -984,3 +984,341 @@ fn vttcue_matches_chrome_truth() {
         bad.join("\n")
     );
 }
+
+/// #59: Generic `HTMLVideoElement` / `HTMLAudioElement` local-source metadata,
+/// `buffered`/`seekable` TimeRanges, `data:` URLs, `<source>` selection +
+/// `load()`, `setAttribute('src', ...)`, `new Audio(url)`, WebM/EBML support,
+/// media fragments, revoked blob rejection, and `currentTime` seeking ->
+/// `seeking`/`timeupdate`/`seeked` event chain.
+#[tokio::test(flavor = "current_thread")]
+async fn video_and_audio_blob_data_source_ranges_and_seeking() {
+    use base64::Engine as _;
+
+    let box_of = |ty: &[u8; 4], payload: &[u8]| -> Vec<u8> {
+        let mut v = Vec::with_capacity(8 + payload.len());
+        v.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+        v.extend_from_slice(ty);
+        v.extend_from_slice(payload);
+        v
+    };
+    let ebml_elem = |id: &[u8], payload: &[u8]| -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(id);
+        assert!(payload.len() < 0x7F);
+        v.push(0x80 | (payload.len() as u8));
+        v.extend_from_slice(payload);
+        v
+    };
+
+    // 1. MP4 with moov at END (after mdat), stsd avc1 fallback (0x0 tkhd), 90° rotation -> 720x1280, duration 24.5s
+    let mut mvhd = vec![0u8; 20];
+    mvhd[12..16].copy_from_slice(&1000u32.to_be_bytes());
+    mvhd[16..20].copy_from_slice(&24500u32.to_be_bytes());
+    let mut tkhd = vec![0u8; 84];
+    tkhd[44..48].copy_from_slice(&0x0001_0000u32.to_be_bytes()); // 90° rotation
+    tkhd[52..56].copy_from_slice(&((-0x0001_0000i32) as u32).to_be_bytes());
+    let mut hdlr_v = vec![0u8; 24];
+    hdlr_v[8..12].copy_from_slice(b"vide");
+    let mut avc1_p = vec![0u8; 78];
+    avc1_p[24..26].copy_from_slice(&1280u16.to_be_bytes());
+    avc1_p[26..28].copy_from_slice(&720u16.to_be_bytes());
+    let mut stsd_p = vec![0u8; 8];
+    stsd_p[4..8].copy_from_slice(&1u32.to_be_bytes());
+    stsd_p.extend_from_slice(&box_of(b"avc1", &avc1_p));
+    let mdia = box_of(
+        b"mdia",
+        &[
+            box_of(b"hdlr", &hdlr_v),
+            box_of(b"minf", &box_of(b"stbl", &box_of(b"stsd", &stsd_p))),
+        ]
+        .concat(),
+    );
+    let mp4 = [
+        box_of(b"ftyp", b"isom"),
+        box_of(b"mdat", &[0u8; 24]),
+        box_of(
+            b"moov",
+            &[
+                box_of(b"mvhd", &mvhd),
+                box_of(b"trak", &[box_of(b"tkhd", &tkhd), mdia].concat()),
+            ]
+            .concat(),
+        ),
+    ]
+    .concat();
+    let mp4_b64 = base64::engine::general_purpose::STANDARD.encode(&mp4);
+
+    // 2. Audio-only MP4 (m4a): soun track, 18.25s duration
+    let mut mvhd_a = vec![0u8; 20];
+    mvhd_a[12..16].copy_from_slice(&1000u32.to_be_bytes());
+    mvhd_a[16..20].copy_from_slice(&18250u32.to_be_bytes());
+    let mut hdlr_a = vec![0u8; 24];
+    hdlr_a[8..12].copy_from_slice(b"soun");
+    let m4a = [
+        box_of(b"ftyp", b"M4A "),
+        box_of(
+            b"moov",
+            &[
+                box_of(b"mvhd", &mvhd_a),
+                box_of(
+                    b"trak",
+                    &[
+                        box_of(b"tkhd", &[0u8; 84]),
+                        box_of(b"mdia", &box_of(b"hdlr", &hdlr_a)),
+                    ]
+                    .concat(),
+                ),
+            ]
+            .concat(),
+        ),
+    ]
+    .concat();
+    let m4a_b64 = base64::engine::general_purpose::STANDARD.encode(&m4a);
+
+    // 3. WebM EBML container: 800x450, 9.5s duration
+    let ebml_hdr = ebml_elem(
+        &[0x1A, 0x45, 0xDF, 0xA3],
+        &ebml_elem(&[0x42, 0x82], b"webm"),
+    );
+    let info = ebml_elem(
+        &[0x15, 0x49, 0xA9, 0x66],
+        &ebml_elem(&[0x44, 0x89], &9500.0f64.to_be_bytes()),
+    );
+    let vid_el = ebml_elem(
+        &[0xE0],
+        &[
+            ebml_elem(&[0xB0], &800u16.to_be_bytes()),
+            ebml_elem(&[0xBA], &450u16.to_be_bytes()),
+        ]
+        .concat(),
+    );
+    let tracks = ebml_elem(
+        &[0x16, 0x54, 0xAE, 0x6B],
+        &ebml_elem(&[0xAE], &[ebml_elem(&[0x83], &[1]), vid_el].concat()),
+    );
+    let webm = [
+        ebml_hdr,
+        ebml_elem(&[0x18, 0x53, 0x80, 0x67], &[info, tracks].concat()),
+    ]
+    .concat();
+    let webm_b64 = base64::engine::general_purpose::STANDARD.encode(&webm);
+
+    let mut rt = setup_runtime("<html><body></body></html>");
+    rt.set_url("https://example.com/page");
+    let result = rt
+        .call_function_on_remote(
+            &format!(
+                r#"async () => {{
+                    const toU8 = (s) => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+                    const mp4File = new File([toU8("{mp4_b64}")], 'clip.mp4', {{ type: 'video/mp4' }});
+                    const mp4Url = URL.createObjectURL(mp4File);
+
+                    // A. Listener attached AFTER video.src assignment + TimeRanges + seeking/seeked
+                    const v = document.createElement('video');
+                    const preSeekableLen = v.seekable.length;
+                    const preBufferedLen = v.buffered.length;
+                    v.src = mp4Url + '#t=0.5';
+                    await new Promise(r => v.addEventListener('loadedmetadata', r, {{ once: true }}));
+                    const metaSnap = {{
+                        w: v.videoWidth, h: v.videoHeight, d: v.duration,
+                        rs: v.readyState, ns: v.networkState,
+                        csrcEndsFrag: v.currentSrc.endsWith('#t=0.5'),
+                        bLen: v.buffered.length, bStart: v.buffered.start(0), bEnd: v.buffered.end(0),
+                        sLen: v.seekable.length, sStart: v.seekable.start(0), sEnd: v.seekable.end(0),
+                    }};
+                    // Seek twice rapidly — coalesces to the second target, clamped to duration
+                    const seekLog = [];
+                    v.addEventListener('seeking', () => seekLog.push('seeking:' + v.seeking + ':' + v.currentTime));
+                    v.addEventListener('timeupdate', () => seekLog.push('timeupdate:' + v.seeking + ':' + v.currentTime));
+                    v.addEventListener('seeked', () => seekLog.push('seeked:' + v.seeking + ':' + v.currentTime));
+                    v.currentTime = -10;
+                    const clampedLow = v.currentTime;
+                    v.currentTime = 12.25;
+                    const syncSeeking = v.seeking;
+                    await new Promise(r => v.addEventListener('seeked', r, {{ once: true }}));
+                    // Clamp above duration
+                    v.currentTime = 999;
+                    const clampedHigh = v.currentTime;
+                    await new Promise(r => v.addEventListener('seeked', r, {{ once: true }}));
+                    // canvas.drawImage(video) must not throw
+                    const canvas = document.createElement('canvas');
+                    canvas.width = 64; canvas.height = 64;
+                    canvas.getContext('2d').drawImage(v, 0, 0, 64, 64);
+
+                    // B. data: URL with WebM EBML container
+                    const dv = document.createElement('video');
+                    dv.setAttribute('src', 'data:video/webm;base64,{webm_b64}');
+                    await new Promise(r => dv.addEventListener('loadedmetadata', r, {{ once: true }}));
+                    const dataSnap = {{
+                        w: dv.videoWidth, h: dv.videoHeight, d: dv.duration,
+                        rs: dv.readyState, sEnd: dv.seekable.end(0),
+                    }};
+
+                    // C. <source> child selection (skips unsupported theora, picks webm) + load()
+                    const sv = document.createElement('video');
+                    const badSrc = document.createElement('source');
+                    badSrc.src = mp4Url;
+                    badSrc.type = 'video/ogg; codecs="theora"';
+                    const goodSrc = document.createElement('source');
+                    goodSrc.src = URL.createObjectURL(new File([toU8("{webm_b64}")], 'c.webm', {{ type: 'video/webm' }}));
+                    goodSrc.type = 'video/webm; codecs="vp9"';
+                    sv.appendChild(badSrc);
+                    sv.appendChild(goodSrc);
+                    sv.load();
+                    await new Promise(r => sv.addEventListener('loadedmetadata', r, {{ once: true }}));
+                    const srcChildSnap = {{ w: sv.videoWidth, h: sv.videoHeight, d: sv.duration, rs: sv.readyState }};
+
+                    // D. new Audio(blobUrl) with M4A audio-only file (no resize event!)
+                    const m4aUrl = URL.createObjectURL(new File([toU8("{m4a_b64}")], 'a.m4a', {{ type: 'audio/mp4' }}));
+                    const aud = new Audio(m4aUrl);
+                    let audResize = 0;
+                    aud.addEventListener('resize', () => audResize++);
+                    await new Promise(r => aud.addEventListener('loadedmetadata', r, {{ once: true }}));
+                    const audSnap = {{
+                        d: aud.duration, rs: aud.readyState,
+                        sLen: aud.seekable.length, sEnd: aud.seekable.end(0),
+                        audResize,
+                    }};
+
+                    // E. Revoked blob URL must not load
+                    const revUrl = URL.createObjectURL(mp4File);
+                    URL.revokeObjectURL(revUrl);
+                    const rv = document.createElement('video');
+                    let revFired = 0;
+                    rv.addEventListener('loadedmetadata', () => revFired++);
+                    rv.src = revUrl;
+                    await new Promise(r => setTimeout(r, 40));
+
+                    return {{
+                        preSeekableLen, preBufferedLen, metaSnap,
+                        clampedLow, syncSeeking, clampedHigh,
+                        seekLog: seekLog.slice(0, 3).join(','),
+                        dataSnap, srcChildSnap, audSnap,
+                        revFired, revRs: rv.readyState,
+                    }};
+                }}"#
+            ),
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+
+    let v = result.value.unwrap();
+    assert_eq!(v["preSeekableLen"], serde_json::json!(0));
+    assert_eq!(v["preBufferedLen"], serde_json::json!(0));
+    assert_eq!(v["metaSnap"]["w"], serde_json::json!(720));
+    assert_eq!(v["metaSnap"]["h"], serde_json::json!(1280));
+    assert_eq!(v["metaSnap"]["d"].as_f64(), Some(24.5));
+    assert_eq!(v["metaSnap"]["rs"], serde_json::json!(4));
+    assert_eq!(v["metaSnap"]["csrcEndsFrag"], serde_json::json!(true));
+    assert_eq!(v["metaSnap"]["bLen"], serde_json::json!(1));
+    assert_eq!(v["metaSnap"]["bStart"].as_f64(), Some(0.0));
+    assert_eq!(v["metaSnap"]["bEnd"].as_f64(), Some(24.5));
+    assert_eq!(v["metaSnap"]["sLen"], serde_json::json!(1));
+    assert_eq!(v["metaSnap"]["sStart"].as_f64(), Some(0.0));
+    assert_eq!(v["metaSnap"]["sEnd"].as_f64(), Some(24.5));
+    assert_eq!(v["clampedLow"].as_f64(), Some(0.0));
+    assert_eq!(v["syncSeeking"], serde_json::json!(true));
+    assert_eq!(v["clampedHigh"].as_f64(), Some(24.5));
+    assert_eq!(
+        v["seekLog"],
+        serde_json::json!("seeking:true:12.25,timeupdate:false:12.25,seeked:false:12.25")
+    );
+    assert_eq!(v["dataSnap"]["w"], serde_json::json!(800));
+    assert_eq!(v["dataSnap"]["h"], serde_json::json!(450));
+    assert_eq!(v["dataSnap"]["d"].as_f64(), Some(9.5));
+    assert_eq!(v["dataSnap"]["rs"], serde_json::json!(4));
+    assert_eq!(v["dataSnap"]["sEnd"].as_f64(), Some(9.5));
+    assert_eq!(v["srcChildSnap"]["w"], serde_json::json!(800));
+    assert_eq!(v["srcChildSnap"]["h"], serde_json::json!(450));
+    assert_eq!(v["srcChildSnap"]["d"].as_f64(), Some(9.5));
+    assert_eq!(v["srcChildSnap"]["rs"], serde_json::json!(4));
+    assert_eq!(v["audSnap"]["d"].as_f64(), Some(18.25));
+    assert_eq!(v["audSnap"]["rs"], serde_json::json!(4));
+    assert_eq!(v["audSnap"]["sLen"], serde_json::json!(1));
+    assert_eq!(v["audSnap"]["sEnd"].as_f64(), Some(18.25));
+    assert_eq!(v["audSnap"]["audResize"], serde_json::json!(0));
+    assert_eq!(v["revFired"], serde_json::json!(0));
+    assert_eq!(v["revRs"], serde_json::json!(0));
+}
+
+/// #59: A `blob:` URL minted inside a dedicated Web Worker (`SharedBlobRegistry`)
+/// must resolve cleanly when assigned to a main-thread `<video>` element.
+#[tokio::test(flavor = "current_thread")]
+async fn video_loads_metadata_from_worker_shared_blob_registry() {
+    use base64::Engine as _;
+
+    let box_of = |ty: &[u8; 4], payload: &[u8]| -> Vec<u8> {
+        let mut v = Vec::with_capacity(8 + payload.len());
+        v.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+        v.extend_from_slice(ty);
+        v.extend_from_slice(payload);
+        v
+    };
+    let mut mvhd = vec![0u8; 20];
+    mvhd[12..16].copy_from_slice(&1000u32.to_be_bytes());
+    mvhd[16..20].copy_from_slice(&7500u32.to_be_bytes());
+    let mut tkhd = vec![0u8; 84];
+    tkhd[40..44].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    tkhd[56..60].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    tkhd[76..80].copy_from_slice(&(640u32 << 16).to_be_bytes());
+    tkhd[80..84].copy_from_slice(&(480u32 << 16).to_be_bytes());
+    let mp4 = [
+        box_of(b"ftyp", b"isom"),
+        box_of(
+            b"moov",
+            &[
+                box_of(b"mvhd", &mvhd),
+                box_of(b"trak", &box_of(b"tkhd", &tkhd)),
+            ]
+            .concat(),
+        ),
+    ]
+    .concat();
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&mp4);
+
+    let mut rt = setup_runtime("<html><body></body></html>");
+    rt.set_url("https://example.com/page");
+    let result = rt
+        .call_function_on_remote(
+            &format!(
+                r#"async () => {{
+                    const workerSrc = `
+                        const bin = Uint8Array.from(atob("{b64}"), c => c.charCodeAt(0));
+                        const url = URL.createObjectURL(new Blob([bin], {{ type: 'video/mp4' }}));
+                        postMessage(url);
+                    `;
+                    const wUrl = URL.createObjectURL(new Blob([workerSrc], {{ type: 'application/javascript' }}));
+                    const w = new Worker(wUrl);
+                    const blobUrl = await new Promise((resolve, reject) => {{
+                        w.onmessage = (e) => resolve(e.data);
+                        w.onerror = (e) => reject(new Error(e.message || 'worker error'));
+                    }});
+                    w.terminate();
+                    const v = document.createElement('video');
+                    v.src = blobUrl;
+                    await new Promise(r => v.addEventListener('loadedmetadata', r, {{ once: true }}));
+                    return {{
+                        w: v.videoWidth, h: v.videoHeight, d: v.duration,
+                        rs: v.readyState, sEnd: v.seekable.end(0),
+                    }};
+                }}"#
+            ),
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+
+    let v = result.value.unwrap();
+    assert_eq!(v["w"], serde_json::json!(640));
+    assert_eq!(v["h"], serde_json::json!(480));
+    assert_eq!(v["d"].as_f64(), Some(7.5));
+    assert_eq!(v["rs"], serde_json::json!(4));
+    assert_eq!(v["sEnd"].as_f64(), Some(7.5));
+}

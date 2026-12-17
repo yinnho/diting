@@ -756,7 +756,7 @@ fn js_math_random(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object
     0.0
 }
 
-fn blob_caller_context(
+pub(super) fn blob_caller_context(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) -> (String, String) {
