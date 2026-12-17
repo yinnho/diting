@@ -115,8 +115,8 @@ pub struct PreloadedModuleHandle {
     pub _abort_guard: Option<std::sync::Arc<crate::ops::AbortOnDrop>>,
 }
 
-const MAX_CACHED_MODULES: usize = 2048;
-const MAX_CACHED_MODULE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_CACHED_MODULES: usize = 512;
+const MAX_CACHED_MODULE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_INFLIGHT_MODULES: usize = 64;
 const MAX_INFLIGHT_WAITERS_PER_URL: usize = 256;
 
@@ -163,6 +163,12 @@ impl ModuleCache {
             self.ready_bytes = next_bytes;
             self.ready.insert(key, entry);
         }
+    }
+
+    fn clear_ready(&mut self) {
+        self.ready.clear();
+        self.ready.shrink_to_fit();
+        self.ready_bytes = 0;
     }
 }
 
@@ -377,10 +383,13 @@ impl DitingModuleLoader {
         }
     }
 
+    pub(crate) fn clear_ready_cache(&self) {
+        self.cache.borrow_mut().clear_ready();
+    }
+
     pub(crate) fn clear_cache(&self) {
         let mut cache = self.cache.borrow_mut();
-        cache.ready.clear();
-        cache.ready_bytes = 0;
+        cache.clear_ready();
         cache.preloaded.clear();
         cache.inflight.clear();
     }
@@ -986,7 +995,10 @@ impl ModuleLoader for DitingModuleLoader {
             }
             _ => {}
         }
-        // 1. Per-document cache hit keyed by `(url, module_type)`.
+        // 1. Per-document cache hit keyed by `(url, module_type)`. Kept during
+        //    an active module batch so concurrent roots importing a shared
+        //    transitive dependency fetch it once, then flushed via
+        //    `clear_ready_cache()` once scripts finish or the realm shrinks.
         let cache_key = (url.clone(), module_type);
         let cached = self.cache.borrow().ready.get(&cache_key).cloned();
         if let Some(entry) = cached {
@@ -1417,5 +1429,53 @@ mod tests {
             }
             _ => panic!("CSP-disallowed cross-origin module must be rejected synchronously"),
         }
+    }
+
+    #[test]
+    fn cached_module_flushed_on_clear_ready_releases_bytes_and_enforces_tighter_caps() {
+        assert_eq!(MAX_CACHED_MODULES, 512);
+        assert_eq!(MAX_CACHED_MODULE_BYTES, 16 * 1024 * 1024);
+
+        let loader = DitingModuleLoader::new("https://example.com/page/");
+        let spec = ModuleSpecifier::parse("https://example.com/assets/app.js").unwrap();
+        let code = "export const payload = 'hello-world';".to_string();
+        let code_len = code.len();
+        loader.seed_cache_entry(
+            spec.to_string(),
+            CachedModuleEntry {
+                code: code.clone(),
+                final_url: spec.to_string(),
+                content_type: "application/javascript".to_string(),
+            },
+        );
+        assert_eq!(loader.cache.borrow().ready.len(), 1);
+        assert_eq!(loader.cache.borrow().ready_bytes, code_len);
+
+        // Concurrent sibling module roots in the same batch both hit cache synchronously.
+        for _ in 0..2 {
+            match loader.load(&spec, None) {
+                ModuleLoadResponse::Sync(Ok(src)) => assert_eq!(src.code, code),
+                _ => panic!("expected synchronous cache hit during batch load"),
+            }
+        }
+        // Flushing once scripts compile releases all source bytes back to zero.
+        loader.clear_ready_cache();
+        assert!(loader.cache.borrow().ready.is_empty());
+        assert_eq!(loader.cache.borrow().ready_bytes, 0);
+
+        // Oversized entries above MAX_CACHED_MODULE_BYTES are never cached.
+        let mut cache = ModuleCache::default();
+        let oversized = "x".repeat(MAX_CACHED_MODULE_BYTES + 1);
+        cache.insert_ready(
+            "https://example.com/huge.js".to_string(),
+            RequestedModuleType::JavaScript,
+            CachedModuleEntry {
+                code: oversized,
+                final_url: "https://example.com/huge.js".to_string(),
+                content_type: "text/javascript".to_string(),
+            },
+        );
+        assert!(cache.ready.is_empty());
+        assert_eq!(cache.ready_bytes, 0);
     }
 }

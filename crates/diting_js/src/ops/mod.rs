@@ -17,6 +17,7 @@ pub use state::{
     StoredNetworkResponseBody, StoredSwRegistration, INTERCEPT_RESOLUTION_TIMEOUT_MS,
 };
 pub use storage::clear_storage_partition;
+pub(crate) use storage::flush_and_evict_idle_storage;
 pub use storage::flush_local_storage_now;
 #[cfg(test)]
 pub(crate) use storage::reset_local_storage_for_tests;
@@ -92,6 +93,7 @@ mod referrer;
 pub use referrer::{fetch_referer, last_valid_referrer_token, resolve_referrer_policy_from};
 mod fetch_client;
 pub use fetch_client::cached_request_client;
+pub(crate) use fetch_client::clear_fetch_client_cache;
 pub(crate) use fetch_client::select_request_client;
 mod cssom_used;
 mod cssom_value;

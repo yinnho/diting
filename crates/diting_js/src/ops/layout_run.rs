@@ -11,6 +11,37 @@ use url::Url;
 #[cfg(feature = "screenshot")]
 use super::JsState;
 
+/// Compact deterministic digest of the paint-stripped cascade (element count +
+/// two independent 64-bit hashes over sorted `(NodeId, layout_fields)`), stored
+/// beside `SolvedGeometry` in `JsState::geometry_cache` without cloning every
+/// element's `ComputedStyle`.
+#[cfg(feature = "screenshot")]
+pub(super) type LayoutIdentity = (usize, u64, u64);
+
+#[cfg(feature = "screenshot")]
+struct Fnv1aHasher(u64);
+
+#[cfg(feature = "screenshot")]
+impl Default for Fnv1aHasher {
+    fn default() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+#[cfg(feature = "screenshot")]
+impl std::hash::Hasher for Fnv1aHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+}
+
 /// One style+layout run over the live tree (see [`JsState::layout_cache`]):
 /// every element's border-box rect, the paint order, the cascaded
 /// ComputedStyle per element, the flat paint-item list in paint order
@@ -87,148 +118,182 @@ pub(super) fn layout_run_all(gs: &JsState, dom: &DomTree, solve: bool) -> Layout
     // so geometry agrees with what scripts read off `window` (and the ICB
     // has a definite size for fixed-box inset resolution — obscura#675).
     let (viewport_width, viewport_height) = gs.viewport;
-    let mut css = String::new();
-    // Sheets join in DOCUMENT order (a comma query returns exactly that):
-    // an earlier <link> loses equal-specificity ties to a later <style>,
-    // like Chrome's cascade. External sheet bodies come from the
-    // navigation-time fetch table (JsState::ext_sheets); a <link> whose
-    // fetch failed (or was blocked) contributes nothing, matching a
-    // browser that leaves the sheet empty rather than dropping the page's
-    // other styling.
-    if let Ok(els) = dom.query_selector_all("style, link") {
-        let mut preferred_title: Option<String> = None;
-        for el in els {
-            let meta = dom.with_node(el, |n| {
-                let tag = n.as_element()?.local.to_ascii_lowercase();
-                if &*tag == "link" && n.get_attribute("disabled").is_some() {
-                    return None;
-                }
-                Some((
-                    tag,
-                    n.get_attribute("rel").map(|v| v.to_ascii_lowercase()),
-                    n.get_attribute("href").map(|v| v.to_string()),
-                    n.get_attribute("media")
-                        .map(str::trim)
-                        .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("all"))
-                        .map(|m| m.to_string()),
-                    n.get_attribute("nonce").map(|v| v.to_string()),
-                    n.get_attribute("title")
-                        .filter(|t| !t.is_empty())
-                        .map(|t| t.to_string()),
-                ))
-            });
-            let Some((tag, rel, href, media, nonce, title)) = meta.flatten() else {
-                continue;
-            };
-            let push_sheet = |out: &mut String, body: &str, media: Option<&str>| {
-                if let Some(mq) = media {
-                    out.push_str("@media ");
-                    out.push_str(mq);
-                    out.push_str(" {\n");
-                    out.push_str(body);
-                    out.push_str("\n}\n");
-                } else {
-                    out.push_str(body);
-                    out.push('\n');
-                }
-            };
-            match &*tag {
-                "style" => {
-                    if let Some(ref t) = title {
-                        if preferred_title.is_none() {
-                            preferred_title = Some(t.clone());
-                        } else if preferred_title.as_deref() != Some(t.as_str()) {
-                            let edited_opt = gs
-                                .ext_sheets
-                                .borrow()
-                                .get(&format!("\u{0}style:{}", el.raw()))
-                                .and_then(|v| v.strip_prefix('\u{2}'))
-                                .map(str::to_string);
-                            if edited_opt.is_none() {
-                                continue;
-                            }
-                        }
+    let env_sig = format!(
+        "{:?}|{:?}|{:?}",
+        gs.viewport, gs.media_type, gs.media_overrides
+    );
+    let (css_key, light_css_key, css_bytes, shadow_groups, reg_props_snap, cached_or_css) = {
+        enum CssPiece<'a> {
+            Sheet {
+                body: std::borrow::Cow<'a, str>,
+                media: Option<String>,
+            },
+            Raw(&'a str),
+        }
+
+        fn push_sheet<'a>(
+            pieces: &mut Vec<CssPiece<'a>>,
+            css_bytes: &mut usize,
+            body: std::borrow::Cow<'a, str>,
+            media: Option<String>,
+        ) {
+            *css_bytes += body.len() + 1;
+            if let Some(ref mq) = media {
+                *css_bytes += mq.len() + 12;
+            }
+            pieces.push(CssPiece::Sheet { body, media });
+        }
+
+        let ext = gs.ext_sheets.borrow();
+        let ext_map: &HashMap<String, String> = &ext;
+        let mut pieces: Vec<CssPiece<'_>> = Vec::new();
+        let mut css_bytes = 0usize;
+
+        // Sheets join in DOCUMENT order (a comma query returns exactly that):
+        // an earlier <link> loses equal-specificity ties to a later <style>,
+        // like Chrome's cascade. External sheet bodies come from the
+        // navigation-time fetch table (JsState::ext_sheets); a <link> whose
+        // fetch failed (or was blocked) contributes nothing, matching a
+        // browser that leaves the sheet empty rather than dropping the page's
+        // other styling.
+        //
+        // Avoid eagerly concatenating multi-MB stylesheets on cache hits:
+        // borrow external sheet slices directly from `ext_sheets`, hash the
+        // slices incrementally against `sheet_parse_cache`, and materialize
+        // the joined `String` only on a cache miss.
+        if let Ok(els) = dom.query_selector_all("style, link") {
+            let mut preferred_title: Option<String> = None;
+            let mut doc_base: Option<Option<Url>> = None;
+            for el in els {
+                let meta = dom.with_node(el, |n| {
+                    let tag = n.as_element()?.local.to_ascii_lowercase();
+                    if &*tag == "link" && n.get_attribute("disabled").is_some() {
+                        return None;
                     }
-                    // A sheet edited through CSSOM (insertRule on style.sheet — how
-                    // CSS-in-JS libraries style) overrides the element's text.
-                    match gs
-                        .ext_sheets
-                        .borrow()
-                        .get(&format!("\u{0}style:{}", el.raw()))
-                        .and_then(|v| v.strip_prefix('\u{2}'))
-                    {
-                        Some(edited) => push_sheet(&mut css, edited, media.as_deref()),
-                        None => {
-                            let raw_css = dom.text_content(el);
-                            let csp_ok = {
-                                let csp = gs.csp.borrow();
-                                csp.is_empty()
-                                    || csp.allows_inline_style(&raw_css, nonce.as_deref())
-                            };
-                            if csp_ok {
-                                push_sheet(&mut css, &raw_css, media.as_deref());
-                            }
-                        }
-                    }
-                }
-                "link" => {
-                    let has_sheet = rel
-                        .as_deref()
-                        .is_some_and(|r| r.split_ascii_whitespace().any(|t| t == "stylesheet"));
-                    if !has_sheet {
-                        continue;
-                    }
-                    let is_alt = rel
-                        .as_deref()
-                        .is_some_and(|r| r.split_ascii_whitespace().any(|t| t == "alternate"));
-                    let explicitly_enabled = gs
-                        .ext_sheets
-                        .borrow()
-                        .get(&format!("\u{0}link_en:{}", el.raw()))
-                        .is_some_and(|v| v == "1");
-                    if !is_alt && !explicitly_enabled {
+                    Some((
+                        tag,
+                        n.get_attribute("rel").map(|v| v.to_ascii_lowercase()),
+                        n.get_attribute("href").map(|v| v.to_string()),
+                        n.get_attribute("media")
+                            .map(str::trim)
+                            .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("all"))
+                            .map(|m| m.to_string()),
+                        n.get_attribute("nonce").map(|v| v.to_string()),
+                        n.get_attribute("title")
+                            .filter(|t| !t.is_empty())
+                            .map(|t| t.to_string()),
+                    ))
+                });
+                let Some((tag, rel, href, media, nonce, title)) = meta.flatten() else {
+                    continue;
+                };
+                match &*tag {
+                    "style" => {
+                        let edited = ext_map
+                            .get(&format!("\u{0}style:{}", el.raw()))
+                            .and_then(|v| v.strip_prefix('\u{2}'));
                         if let Some(ref t) = title {
                             if preferred_title.is_none() {
                                 preferred_title = Some(t.clone());
-                            } else if preferred_title.as_deref() != Some(t.as_str()) {
+                            } else if preferred_title.as_deref() != Some(t.as_str())
+                                && edited.is_none()
+                            {
                                 continue;
                             }
                         }
-                    } else if is_alt && !explicitly_enabled {
-                        continue;
+                        // A sheet edited through CSSOM (insertRule on style.sheet — how
+                        // CSS-in-JS libraries style) overrides the element's text.
+                        match edited {
+                            Some(ed) => push_sheet(
+                                &mut pieces,
+                                &mut css_bytes,
+                                std::borrow::Cow::Borrowed(ed),
+                                media,
+                            ),
+                            None => {
+                                let raw_css = dom.text_content(el);
+                                let csp_ok = {
+                                    let csp = gs.csp.borrow();
+                                    csp.is_empty()
+                                        || csp.allows_inline_style(&raw_css, nonce.as_deref())
+                                };
+                                if csp_ok {
+                                    push_sheet(
+                                        &mut pieces,
+                                        &mut css_bytes,
+                                        std::borrow::Cow::Owned(raw_css),
+                                        media,
+                                    );
+                                }
+                            }
+                        }
                     }
-                    if let Some(edited) = gs
-                        .ext_sheets
-                        .borrow()
-                        .get(&format!("\u{0}link:{}", el.raw()))
-                        .and_then(|v| v.strip_prefix('\u{2}'))
-                    {
-                        push_sheet(&mut css, edited, media.as_deref());
-                        continue;
+                    "link" => {
+                        let has_sheet = rel
+                            .as_deref()
+                            .is_some_and(|r| r.split_ascii_whitespace().any(|t| t == "stylesheet"));
+                        if !has_sheet {
+                            continue;
+                        }
+                        let is_alt = rel
+                            .as_deref()
+                            .is_some_and(|r| r.split_ascii_whitespace().any(|t| t == "alternate"));
+                        let explicitly_enabled = ext_map
+                            .get(&format!("\u{0}link_en:{}", el.raw()))
+                            .is_some_and(|v| v == "1");
+                        if !is_alt && !explicitly_enabled {
+                            if let Some(ref t) = title {
+                                if preferred_title.is_none() {
+                                    preferred_title = Some(t.clone());
+                                } else if preferred_title.as_deref() != Some(t.as_str()) {
+                                    continue;
+                                }
+                            }
+                        } else if is_alt && !explicitly_enabled {
+                            continue;
+                        }
+                        if let Some(edited) = ext_map
+                            .get(&format!("\u{0}link:{}", el.raw()))
+                            .and_then(|v| v.strip_prefix('\u{2}'))
+                        {
+                            push_sheet(
+                                &mut pieces,
+                                &mut css_bytes,
+                                std::borrow::Cow::Borrowed(edited),
+                                media,
+                            );
+                            continue;
+                        }
+                        let Some(href) = href.filter(|h| !h.is_empty()) else {
+                            continue;
+                        };
+                        let base = doc_base
+                            .get_or_insert_with(|| {
+                                let doc_url = gs.document.url();
+                                sheet_base_url(dom, &doc_url)
+                            })
+                            .as_ref();
+                        let abs = base.and_then(|b| b.join(&href).ok()).map(|u| u.to_string());
+                        let Some(abs) = abs else { continue };
+                        if let Some(body) = ext_map.get(&abs) {
+                            push_sheet(
+                                &mut pieces,
+                                &mut css_bytes,
+                                std::borrow::Cow::Borrowed(body.as_str()),
+                                media,
+                            );
+                        }
                     }
-                    let Some(href) = href.filter(|h| !h.is_empty()) else {
-                        continue;
-                    };
-                    let doc_url = gs.document.url();
-                    let abs = sheet_base_url(dom, &doc_url)
-                        .and_then(|base| base.join(&href).ok())
-                        .map(|u| u.to_string());
-                    let Some(abs) = abs else { continue };
-                    if let Some(body) = gs.ext_sheets.borrow().get(&abs) {
-                        push_sheet(&mut css, body, media.as_deref());
-                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
-    }
-    let mut adopted_shadow_by_host: HashMap<u32, String> = HashMap::new();
-    {
-        let ext = gs.ext_sheets.borrow();
-        if let Some(adopted) = ext.get("\u{0}adopted") {
-            css.push_str(adopted);
+        let mut adopted_shadow_by_host: HashMap<u32, String> = HashMap::new();
+        if let Some(adopted) = ext_map.get("\u{0}adopted") {
+            css_bytes += adopted.len();
+            pieces.push(CssPiece::Raw(adopted.as_str()));
         }
-        for (k, v) in ext.iter() {
+        for (k, v) in ext_map.iter() {
             if let Some(rest) = k.strip_prefix("\u{0}adopted_shadow:") {
                 if let Ok(hnid) = rest.parse::<u32>() {
                     if !v.is_empty() {
@@ -237,55 +302,106 @@ pub(super) fn layout_run_all(gs: &JsState, dom: &DomTree, solve: bool) -> Layout
                 }
             }
         }
-    }
-    let shadow_groups = diting_layout::shadow_scoped_style_roots(dom, &adopted_shadow_by_host);
-    let reg_props_snap = gs.registered_props.borrow().clone();
+        let shadow_groups = diting_layout::shadow_scoped_style_roots(dom, &adopted_shadow_by_host);
+        let reg_props_snap = gs.registered_props.borrow().clone();
+
+        // Hash the sheet slices once in exact concatenated byte order.
+        let css_content_hash = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            for piece in &pieces {
+                match piece {
+                    CssPiece::Sheet { body, media } => {
+                        if let Some(mq) = media {
+                            h.write(b"@media ");
+                            h.write(mq.as_bytes());
+                            h.write(b" {\n");
+                            h.write(body.as_bytes());
+                            h.write(b"\n}\n");
+                        } else {
+                            h.write(body.as_bytes());
+                            h.write(b"\n");
+                        }
+                    }
+                    CssPiece::Raw(s) => h.write(s.as_bytes()),
+                }
+            }
+            css_bytes.hash(&mut h);
+            h.finish()
+        };
+        // Identity of the collected css bytes PLUS everything else that shapes
+        // the parsed rules (media emulation re-filters @media arms with the
+        // bytes unchanged, viewport re-folds vw/vh): unchanged key + tracked
+        // DOM mutations lets the rule match sets sync incrementally instead of
+        // re-matching the whole sheet (#111 — kissy's mount loop re-ran the
+        // 17k-rule match six times in one React commit).
+        let css_key = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            css_content_hash.hash(&mut hasher);
+            css_bytes.hash(&mut hasher);
+            shadow_groups.hash(&mut hasher);
+            reg_props_snap.hash(&mut hasher);
+            env_sig.hash(&mut hasher);
+            hasher.finish()
+        };
+        let light_css_key = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            css_content_hash.hash(&mut hasher);
+            css_bytes.hash(&mut hasher);
+            reg_props_snap.hash(&mut hasher);
+            env_sig.hash(&mut hasher);
+            hasher.finish()
+        };
+        let cached: Option<super::state::ParsedSheets> = gs
+            .sheet_parse_cache
+            .borrow()
+            .as_ref()
+            .filter(|(k, _)| *k == light_css_key)
+            .map(|(_, parsed)| parsed.clone());
+        let cached_or_css = match cached {
+            Some(parsed) => Ok(parsed),
+            None => {
+                let mut css = String::with_capacity(css_bytes);
+                for piece in pieces {
+                    match piece {
+                        CssPiece::Sheet { body, media } => {
+                            if let Some(mq) = media {
+                                css.push_str("@media ");
+                                css.push_str(&mq);
+                                css.push_str(" {\n");
+                                css.push_str(&body);
+                                css.push_str("\n}\n");
+                            } else {
+                                css.push_str(&body);
+                                css.push('\n');
+                            }
+                        }
+                        CssPiece::Raw(s) => css.push_str(s),
+                    }
+                }
+                Err(css)
+            }
+        };
+        (
+            css_key,
+            light_css_key,
+            css_bytes,
+            shadow_groups,
+            reg_props_snap,
+            cached_or_css,
+        )
+    };
     let t_css = t0.elapsed();
-    // Identity of the collected css bytes PLUS everything else that shapes
-    // the parsed rules (media emulation re-filters @media arms with the
-    // bytes unchanged, viewport re-folds vw/vh): unchanged key + tracked
-    // DOM mutations lets the rule match sets sync incrementally instead of
-    // re-matching the whole sheet (#111 — kissy's mount loop re-ran the
-    // 17k-rule match six times in one React commit).
-    let css_key = {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        css.hash(&mut hasher);
-        shadow_groups.hash(&mut hasher);
-        reg_props_snap.hash(&mut hasher);
-        format!(
-            "{:?}|{:?}|{:?}",
-            gs.viewport, gs.media_type, gs.media_overrides
-        )
-        .hash(&mut hasher);
-        hasher.finish()
-    };
-    let light_css_key = {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        css.hash(&mut hasher);
-        reg_props_snap.hash(&mut hasher);
-        format!(
-            "{:?}|{:?}|{:?}",
-            gs.viewport, gs.media_type, gs.media_overrides
-        )
-        .hash(&mut hasher);
-        hasher.finish()
-    };
-    let cached: Option<super::state::ParsedSheets> = gs
-        .sheet_parse_cache
-        .borrow()
-        .as_ref()
-        .filter(|(k, _)| *k == light_css_key)
-        .map(|(_, parsed)| parsed.clone());
-    let cache_hit = cached.is_some();
-    let parsed = match cached {
-        Some(parsed) => {
+    let cache_hit = cached_or_css.is_ok();
+    let parsed = match cached_or_css {
+        Ok(parsed) => {
             diting_css::props::restore_snapshot(&parsed.3);
             diting_css::props::sync_js_entries(&reg_props_snap);
             parsed
         }
-        _ => {
+        Err(css) => {
             diting_css::props::restore_snapshot(&diting_css::props::RegistrySnapshot::default());
             diting_css::props::sync_js_entries(&reg_props_snap);
             let (r, kf, c) = diting_css::parse_stylesheet_full(
@@ -321,10 +437,6 @@ pub(super) fn layout_run_all(gs: &JsState, dom: &DomTree, solve: bool) -> Layout
         let mut all_kf = keyframes.clone();
         let mut shadow_ranges: Vec<(usize, usize, Vec<NodeId>)> =
             Vec::with_capacity(shadow_groups.len());
-        let env_sig = format!(
-            "{:?}|{:?}|{:?}",
-            gs.viewport, gs.media_type, gs.media_overrides
-        );
         for (sheet_text, roots) in &shadow_groups {
             let skey = {
                 use std::hash::{Hash, Hasher};
@@ -623,7 +735,7 @@ pub(super) fn layout_run_all(gs: &JsState, dom: &DomTree, solve: bool) -> Layout
             t_parse - t_css,
             t_styles - t_parse,
             t_layout - t_styles,
-            css.len(),
+            css_bytes,
             rects.len(),
         );
     }
@@ -644,23 +756,27 @@ pub(super) fn layout_run_all(gs: &JsState, dom: &DomTree, solve: bool) -> Layout
     )
 }
 
-/// Paint-stripped cascade, sorted by node. Two of these compare equal when
-/// a class flip cannot move boxes. Stored beside the solve so the next run
-/// can decide without keeping the collected cache.
+/// Deterministic 128-bit digest of the paint-stripped cascade, sorted by node
+/// id. Two of these compare equal when a class flip cannot move boxes. Stored
+/// beside the solve (24 bytes total) so the next run decides without cloning
+/// every element's `ComputedStyle`.
 #[cfg(feature = "screenshot")]
-fn layout_identity(
-    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
-) -> Vec<(u32, diting_css::ComputedStyle)> {
-    let mut v: Vec<(u32, diting_css::ComputedStyle)> = styles
-        .iter()
-        .map(|(id, style)| {
-            let mut stripped = style.clone();
-            stripped.strip_paint_for_solve_eq();
-            (id.0, stripped)
-        })
-        .collect();
-    v.sort_by_key(|(id, _)| *id);
-    v
+fn layout_identity(styles: &HashMap<NodeId, diting_css::ComputedStyle>) -> LayoutIdentity {
+    use std::hash::{Hash, Hasher};
+    let mut entries: Vec<(u32, &diting_css::ComputedStyle)> =
+        styles.iter().map(|(id, style)| (id.0, style)).collect();
+    entries.sort_unstable_by_key(|(id, _)| *id);
+    let mut h1 = std::collections::hash_map::DefaultHasher::new();
+    let mut h2 = Fnv1aHasher::default();
+    entries.len().hash(&mut h1);
+    entries.len().hash(&mut h2);
+    for (id, style) in &entries {
+        id.hash(&mut h1);
+        style.hash_layout_fields(&mut h1);
+        id.hash(&mut h2);
+        style.hash_layout_fields(&mut h2);
+    }
+    (entries.len(), h1.finish(), h2.finish())
 }
 
 /// Run one layout pass only when the memoized run is stale for the tree's
@@ -908,10 +1024,7 @@ pub(crate) fn iframe_layout_run(
         };
         let miss = diting_css::props::missing_initials_with_fonts(&cs.custom, &fctx);
         if !miss.is_empty() {
-            let map = std::sync::Arc::make_mut(&mut cs.custom);
-            for (k, v) in miss {
-                map.entry(k).or_insert(v);
-            }
+            cs.custom.extend(miss);
         }
     }
     diting_css::props::restore_snapshot(&saved_props);

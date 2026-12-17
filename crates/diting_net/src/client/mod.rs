@@ -295,6 +295,10 @@ pub struct HttpClient {
     /// Shared context-level HTTP cache.
     pub(super) http_cache: Arc<cache::HttpCache>,
     /// Page-local subresource memory cache checked before `http_cache`.
+    /// Aliases `http_cache` on standalone clients so a single-tab `HttpClient`
+    /// never allocates two 8 MiB caches storing duplicate subresource copies;
+    /// `set_shared_http_cache` swaps only `http_cache`, preserving an
+    /// independent page-local `memory_cache` for multi-target contexts.
     pub(super) memory_cache: Arc<cache::HttpCache>,
     pub(super) cache_disabled: std::sync::atomic::AtomicBool,
     pub(super) last_failed_redirects: Arc<std::sync::Mutex<Vec<RedirectHop>>>,
@@ -326,6 +330,8 @@ impl HttpClient {
         proxy_url: Option<&str>,
         allow_private_network: bool,
     ) -> Self {
+        let http_cache = Arc::new(cache::HttpCache::new());
+        let memory_cache = Arc::clone(&http_cache);
         HttpClient {
             client: tokio::sync::OnceCell::new(),
             direct_client: tokio::sync::OnceCell::new(),
@@ -346,8 +352,8 @@ impl HttpClient {
             tls_fingerprint: None,
             emulate_chrome: false,
             stealth_transport: tokio::sync::OnceCell::new(),
-            http_cache: Arc::new(cache::HttpCache::new()),
-            memory_cache: Arc::new(cache::HttpCache::new()),
+            http_cache,
+            memory_cache,
             cache_disabled: std::sync::atomic::AtomicBool::new(false),
             last_failed_redirects: Arc::new(std::sync::Mutex::new(Vec::new())),
             ignore_cert_errors: std::sync::atomic::AtomicBool::new(false),
@@ -1371,3 +1377,24 @@ impl HttpClient {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod memory_cache_tests {
+    use super::*;
+
+    #[test]
+    fn standalone_client_aliases_memory_cache_and_shared_cache_separates_it() {
+        let mut client = HttpClient::new();
+        assert!(
+            Arc::ptr_eq(&client.http_cache, &client.memory_cache),
+            "standalone HttpClient should alias memory_cache to http_cache to avoid duplicate 8 MiB storage"
+        );
+        let shared = Arc::new(HttpCache::new());
+        client.set_shared_http_cache(Arc::clone(&shared));
+        assert!(Arc::ptr_eq(&client.http_cache, &shared));
+        assert!(
+            !Arc::ptr_eq(&client.http_cache, &client.memory_cache),
+            "set_shared_http_cache must leave a dedicated page-local memory_cache"
+        );
+    }
+}

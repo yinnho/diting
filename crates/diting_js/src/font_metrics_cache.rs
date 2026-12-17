@@ -204,13 +204,23 @@ impl Default for MetricsCache {
     }
 }
 
+static METRICS_CACHE: OnceLock<Mutex<MetricsCache>> = OnceLock::new();
+
 fn cache() -> &'static Mutex<MetricsCache> {
-    static C: OnceLock<Mutex<MetricsCache>> = OnceLock::new();
-    C.get_or_init(|| Mutex::new(MetricsCache::default()))
+    METRICS_CACHE.get_or_init(|| Mutex::new(MetricsCache::default()))
 }
 
 fn lock_cache() -> MutexGuard<'static, MetricsCache> {
     cache().lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Drop all parsed font-metrics structs from the process-wide `METRICS_CACHE`.
+/// Subsequent font measurements re-decode lazily from `font_tables`.
+pub(crate) fn clear_metrics_cache() {
+    if let Some(lock) = METRICS_CACHE.get() {
+        let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        *guard = MetricsCache::default();
+    }
 }
 
 pub(super) fn xp_index(cp: u32) -> Option<usize> {
@@ -842,5 +852,21 @@ mod tests {
             len <= MAX_METRICS_CACHE_ENTRIES,
             "names cache must not exceed {MAX_METRICS_CACHE_ENTRIES}, got {len}"
         );
+    }
+
+    #[test]
+    fn clear_metrics_cache_resets_tables_and_repopulates() {
+        let mut local = MetricsCache::default();
+        local.adv.insert(0, Arc::new(vec![1.0, 2.0]));
+        local.names.insert("test".to_string(), None);
+        assert_eq!(local.adv.len(), 1);
+        assert_eq!(local.names.len(), 1);
+        local = MetricsCache::default();
+        assert_eq!(local.adv.len(), 0);
+        assert_eq!(local.names.len(), 0);
+
+        let _ = lookup_family("__absent__");
+        clear_metrics_cache();
+        assert!(lookup_family("__absent__").is_some());
     }
 }

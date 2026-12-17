@@ -35,3 +35,20 @@ pub use diting_layout::diting_fonts;
 /// HEAD, the HEAD reflog, the exact branch ref, or packed-refs keep it fresh
 /// per commit.
 pub const BUILD_COMMIT: &str = env!("DITING_BUILD_COMMIT");
+
+/// Clear thread-local DOM, CSS, and (when `screenshot` is enabled) text layout
+/// caches on the calling thread before OS memory reclamation runs.
+pub fn clear_thread_caches() {
+    diting_dom::selector::clear_thread_selector_cache();
+    diting_css::props::clear_js();
+    #[cfg(feature = "screenshot")]
+    diting_layout::clear_thread_text_caches();
+}
+
+/// Flush dirty storage and drop idle process-global engine caches once no
+/// active sessions remain. Every evicted cache reloads lazily on demand.
+pub fn flush_idle_global_caches() {
+    diting_js::flush_idle_global_caches();
+    #[cfg(feature = "screenshot")]
+    diting_layout::clear_raster_cache();
+}

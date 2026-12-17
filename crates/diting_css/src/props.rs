@@ -16,7 +16,8 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::Arc;
+
+use crate::CustomProps;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Alt {
@@ -542,7 +543,7 @@ fn resolve_initial(p: &RegProp, fonts: &super::FontCtx) -> Option<String> {
 /// The value `var(name)` sees: the element's own/inherited value, else the
 /// registered initial value resolved against `fonts`.
 pub(crate) fn lookup_with_fonts(
-    custom: &HashMap<String, String>,
+    custom: &CustomProps,
     name: &str,
     fonts: &super::FontCtx,
 ) -> Option<String> {
@@ -559,7 +560,7 @@ pub(crate) fn lookup_with_fonts(
 
 /// The value `var(name)` sees: the element's own/inherited value, else the
 /// registered initial value.
-pub(crate) fn lookup(custom: &HashMap<String, String>, name: &str) -> Option<String> {
+pub(crate) fn lookup(custom: &CustomProps, name: &str) -> Option<String> {
     lookup_with_fonts(custom, name, &super::FontCtx::default())
 }
 
@@ -580,34 +581,43 @@ pub fn registered_prop_names() -> Vec<String> {
 }
 
 /// The custom-property map a child starts from: the parent's, minus the
-/// registered `inherits: false` names.
-pub(crate) fn inherit_custom(
-    parent: &Arc<HashMap<String, String>>,
-) -> Arc<HashMap<String, String>> {
+/// registered `inherits: false` names. Pushes a tiny tombstone overlay only
+/// when non-inherited keys are actually present in `parent`, avoiding full
+/// map clones.
+pub(crate) fn inherit_custom(parent: &CustomProps) -> CustomProps {
+    if parent.is_empty() {
+        return CustomProps::new();
+    }
     ACTIVE.with(|r| {
         let r = r.borrow();
-        if !r.non_inherit.iter().any(|n| parent.contains_key(n)) {
+        if r.non_inherit.is_empty() {
             return parent.clone();
         }
-        let mut m = (**parent).clone();
+        let mut tombstones: HashMap<String, Option<String>> = HashMap::new();
         for n in &r.non_inherit {
-            m.remove(n);
+            if parent.contains_key(n) {
+                tombstones.insert(n.clone(), None);
+            }
         }
-        Arc::new(m)
+        if tombstones.is_empty() {
+            parent.clone()
+        } else {
+            parent.with_overlay(tombstones)
+        }
     })
 }
 
 /// Registered initial values for names the element's map does not carry —
 /// resolving viewport-unit initials against `fonts`.
 pub fn missing_initials_with_fonts(
-    custom: &HashMap<String, String>,
+    custom: &CustomProps,
     fonts: &super::FontCtx,
 ) -> Vec<(String, String)> {
     ACTIVE.with(|r| {
         r.borrow()
             .map
             .iter()
-            .filter(|(n, _)| !custom.contains_key(*n))
+            .filter(|(n, _)| !custom.contains_key(n))
             .filter_map(|(n, p)| resolve_initial(p, fonts).map(|i| (n.clone(), i)))
             .collect()
     })
@@ -616,6 +626,6 @@ pub fn missing_initials_with_fonts(
 /// Registered initial values for names the element's map does not carry —
 /// the computed-style snapshot adds them so `getComputedStyle(el)
 /// .getPropertyValue('--x')` sees what `var(--x)` sees.
-pub fn missing_initials(custom: &HashMap<String, String>) -> Vec<(String, String)> {
+pub fn missing_initials(custom: &CustomProps) -> Vec<(String, String)> {
     missing_initials_with_fonts(custom, &super::FontCtx::default())
 }

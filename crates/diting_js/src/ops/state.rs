@@ -9,7 +9,7 @@ use diting_dom::{DomTree, NodeId};
 use diting_net::{CookieJar, HttpClient};
 
 #[cfg(feature = "screenshot")]
-use super::layout_run::LayoutRun;
+use super::layout_run::{LayoutIdentity, LayoutRun};
 
 // The interception types live in diting_net (the transport layer owns the
 // pause/resume contract); re-exported here so `ops::` paths keep working.
@@ -42,16 +42,11 @@ pub(crate) struct CeNodeState {
 #[cfg(feature = "screenshot")]
 type IframeLayoutCache =
     std::cell::RefCell<Option<(u64, NodeId, u32, u32, std::rc::Rc<LayoutRun>)>>;
-/// (epoch, solved geometry, paint-stripped cascade) — see
+/// (epoch, solved geometry, paint-stripped cascade digest) — see
 /// `JsState::geometry_cache`.
 #[cfg(feature = "screenshot")]
-type GeometryCache = std::cell::RefCell<
-    Option<(
-        u64,
-        diting_layout::SolvedGeometry,
-        Vec<(u32, diting_css::ComputedStyle)>,
-    )>,
->;
+type GeometryCache =
+    std::cell::RefCell<Option<(u64, diting_layout::SolvedGeometry, LayoutIdentity)>>;
 
 /// One REAL per-request timing sample for the JS `performance` resource
 /// buffer (#126): captured around the actual stylesheet/script fetches in

@@ -125,6 +125,21 @@ thread_local! {
     static NORMAL_LH_RATIOS: RefCell<HashMap<u64, [f32; 2]>> = RefCell::new(HashMap::new());
 }
 
+/// Reset thread-local text shaping, outline scaling, and line-height ratio
+/// caches on the current thread so exited/idle session threads release their
+/// swash buffers before memory reclamation runs.
+pub fn clear_thread_text_caches() {
+    SHAPE_CTX.with(|ctx| {
+        *ctx.borrow_mut() = ShapeContext::new();
+    });
+    NORMAL_LH_RATIOS.with(|memo| {
+        let mut m = memo.borrow_mut();
+        m.clear();
+        m.shrink_to_fit();
+    });
+    raster::clear_scale_ctx();
+}
+
 impl FontBook {
     /// Load a book from TTF/OTF bytes. Returns `None` if either face fails
     /// to parse (truncated file, wrong magic, …).
@@ -670,4 +685,29 @@ pub fn baseline_offset(ascent: f32, descent: f32, line_height: f32) -> f32 {
     let leading = line_height - (a + d);
     let above = (leading * 0.5).floor();
     a + above
+}
+
+#[cfg(test)]
+mod thread_cache_tests {
+    use super::*;
+
+    #[test]
+    fn clear_thread_text_caches_empties_lh_ratios_and_keeps_shaping_functional() {
+        let _held = super::tests::isolated();
+        let book = crate::diting_fonts::font_book();
+        let lh_before = book.normal_line_height(16.0, false);
+        let w_before = book.advance_width("hello world", 16.0, false, false, None);
+        let _ = book.rasterize("hello", 16.0, false, [0, 0, 0, 255], lh_before, false, None);
+        assert!(NORMAL_LH_RATIOS.with(|m| !m.borrow().is_empty()));
+
+        clear_thread_text_caches();
+        assert!(NORMAL_LH_RATIOS.with(|m| m.borrow().is_empty()));
+
+        // Re-populating after clear yields identical metrics and advances.
+        assert_eq!(book.normal_line_height(16.0, false), lh_before);
+        assert_eq!(
+            book.advance_width("hello world", 16.0, false, false, None),
+            w_before
+        );
+    }
 }

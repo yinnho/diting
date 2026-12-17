@@ -3,17 +3,20 @@
 //! The type stays re-exported from the crate root. This module names the
 //! keyword and length types the fields are written in.
 
+use std::hash::{Hash, Hasher};
+
 use crate::color_modern::ModernColor;
 use crate::content::{ContentValue, PseudoPair};
+use crate::custom_props::CustomProps;
 use crate::geom::{Color, Length, LineHeightSpec, Sides, SvgPaint, Transform2D};
 use crate::sheet::ContainerType;
 use crate::style_kw::{
     AlignContentMode, AlignMode, BorderCollapse, BorderStyle, BoxSizing, ClearSide, ColumnSpan,
     DecoStyle, DecoThick, Display, FlexDirection, FlexWrapMode, FloatSide, FontStyle,
-    FontVariantEmoji, FontVariantPosition, GridTrack, JustifyMode, ListStyleType, ObjectFit,
-    ObjectPositionPart, OutlineStyle, Overflow, OverflowWrap, PositionMode, TableLayout,
-    TextDecorations, TextOverflow, VerticalAlign, WebkitBoxKind, WhiteSpace, WhiteSpaceCollapse,
-    WritingMode,
+    FontVariantEmoji, FontVariantPosition, GridTrack, JustifyMode, ListStyleType, MathNode,
+    ObjectFit, ObjectPositionPart, OutlineStyle, Overflow, OverflowWrap, PositionMode, TableLayout,
+    TextDecorations, TextOverflow, TrackSize, VerticalAlign, WebkitBoxKind, WhiteSpace,
+    WhiteSpaceCollapse, WritingMode,
 };
 use crate::text_align::{TextAlign, TextAlignLast, TextDirection, TextTransform};
 use crate::transition::{add_len, mul_len, AnimationSpec, TransitionSpec};
@@ -464,12 +467,11 @@ pub struct ComputedStyle {
     pub outline_offset: Option<Length>,
     /// Custom properties (`--*`), which DO inherit: the var() substitution
     /// source. Values are stored raw (author tokens) — !important stripped at
-    /// insertion; resolution to colors/lengths happens at use sites. The map
-    /// is Arc-shared: inheritance bumps the refcount instead of deep-copying
-    /// (a 500-var design system made that copy the dominant cost of a
-    /// whole-document style pass), and a re-declaring element clones-on-write
-    /// via `Arc::make_mut` at the declaration site.
-    pub custom: std::sync::Arc<std::collections::HashMap<String, String>>,
+    /// insertion; resolution to colors/lengths happens at use sites. Stored as
+    /// a persistent `Arc`-linked parent chain ([`CustomProps`]) so inheritance
+    /// is O(1) and per-element overrides push a tiny local overlay instead of
+    /// cloning the full ancestor map.
+    pub custom: CustomProps,
     /// `content` (generated content batch): only pseudo boxes read it.
     /// `attr()` stays unresolved here — the host's attributes live outside
     /// this module — and resolves at the cascade's visit site.
@@ -695,6 +697,8 @@ impl ComputedStyle {
         self.svg_dashoffset = None;
         self.background_color = None;
         self.background_color_modern = None;
+        self.border_color = None;
+        self.border_color_modern = None;
         self.box_shadow = None;
         self.text_shadow = None;
         self.backdrop_blur = None;
@@ -747,6 +751,571 @@ impl ComputedStyle {
             }
         }
     }
+
+    /// Feed every layout-relevant (non-paint) field into `h`.
+    ///
+    /// Uses exhaustive destructuring so adding a new field to `ComputedStyle`
+    /// requires explicitly classifying it as layout-hashed or paint-ignored,
+    /// matching [`Self::strip_paint_for_solve_eq`] without cloning the style.
+    pub fn hash_layout_fields<H: Hasher>(&self, h: &mut H) {
+        let ComputedStyle {
+            display,
+            display_from_ua,
+            display_inline_flex,
+            display_inline_grid,
+            display_inline_table,
+            display_contents,
+            display_inline_list_item,
+            parent_blockifies,
+            color: _,
+            color_modern: _,
+            color_scheme: _,
+            scheme_dark_hint: _,
+            svg_fill: _,
+            svg_stroke: _,
+            svg_stroke_width: _,
+            svg_dasharray: _,
+            svg_dashoffset: _,
+            background_color: _,
+            background_color_modern: _,
+            box_shadow: _,
+            text_shadow: _,
+            backdrop_blur: _,
+            filter,
+            perspective,
+            mix_blend_mode: _,
+            margin,
+            padding,
+            border_width,
+            border_color: _,
+            border_color_modern: _,
+            border_style,
+            width,
+            width_expr,
+            min_width_expr,
+            max_width_expr,
+            height,
+            box_sizing,
+            background_clip_text: _,
+            box_decoration_clone: _,
+            font_size,
+            font_weight,
+            font_style,
+            font_stretch,
+            line_height,
+            word_spacing,
+            font_variant_caps,
+            font_variant_alternates: _,
+            font_variant_emoji: _,
+            font_variant_position: _,
+            overflow_wrap,
+            white_space_collapse,
+            writing_mode,
+            text_transform,
+            container_type,
+            container_name,
+            white_space,
+            lang,
+            text_overflow,
+            line_clamp,
+            webkit_box,
+            webkit_box_vertical,
+            text_align,
+            direction,
+            overflow_x,
+            overflow_y,
+            scrollbar_width,
+            scrollbar_gutter,
+            scrollbar_color: _,
+            used_scrollbar: _,
+            text_align_last,
+            flex_direction,
+            flex_wrap,
+            justify_content,
+            align_items,
+            align_content,
+            align_self,
+            justify_self,
+            justify_items,
+            flex_grow,
+            flex_shrink,
+            flex_basis,
+            column_gap,
+            row_gap,
+            column_width,
+            column_count,
+            column_span: _,
+            animation_timeline: _,
+            animation_range_start: _,
+            animation_range_end: _,
+            background_position_x: _,
+            grid_template_columns,
+            grid_template_rows,
+            grid_rows_specified,
+            grid_cols_specified,
+            grid_areas_specified,
+            grid_auto_flow_specified,
+            grid_auto_rows_specified,
+            grid_auto_cols_specified,
+            grid_template_areas,
+            grid_area,
+            grid_row_start,
+            grid_row_end,
+            grid_column_start,
+            grid_column_end,
+            position,
+            top,
+            right,
+            bottom,
+            left,
+            min_width,
+            max_width,
+            min_height,
+            max_height,
+            aspect_ratio,
+            object_fit: _,
+            object_position: _,
+            z_index: _,
+            zoom,
+            zoom_declared,
+            zoom_accum,
+            opacity: _,
+            transform: _,
+            transform_3d: _,
+            scroll_behavior_smooth,
+            translate_prop: _,
+            rotate_prop: _,
+            scale_prop: _,
+            transform_origin: _,
+            animation: _,
+            transition: _,
+            raw_custom_with_var: _,
+            border_radius: _,
+            corner_radii: _,
+            float_side,
+            clear_side,
+            background_image: _,
+            mask_image: _,
+            clip_path: _,
+            clip: _,
+            font_family,
+            border_collapse,
+            table_layout,
+            list_style_type,
+            vertical_align,
+            text_decoration_line: _,
+            text_decoration_style: _,
+            text_decoration_color: _,
+            text_decoration_thickness: _,
+            outline_style: _,
+            outline_color: _,
+            outline_width: _,
+            outline_offset: _,
+            custom: _,
+            content,
+            content_resolved,
+            counter_reset,
+            counter_increment,
+            quotes,
+            pseudos,
+            visibility,
+            visibility_declared,
+            content_visibility,
+            pointer_events_none: _,
+        } = self;
+
+        hash_opt_disc(display, h);
+        display_from_ua.hash(h);
+        display_inline_flex.hash(h);
+        display_inline_grid.hash(h);
+        display_inline_table.hash(h);
+        display_contents.hash(h);
+        display_inline_list_item.hash(h);
+        parent_blockifies.hash(h);
+        filter.hash(h);
+        perspective.hash(h);
+        hash_sides(*margin, h);
+        hash_sides(*padding, h);
+        hash_sides(*border_width, h);
+        hash_opt_disc(border_style, h);
+        hash_opt_length(*width, h);
+        width_expr.hash(h);
+        min_width_expr.hash(h);
+        max_width_expr.hash(h);
+        hash_opt_length(*height, h);
+        hash_opt_disc(box_sizing, h);
+        hash_opt_f32(*font_size, h);
+        font_weight.hash(h);
+        hash_opt_font_style(*font_style, h);
+        hash_opt_f32(*font_stretch, h);
+        hash_opt_line_height(*line_height, h);
+        hash_opt_f32(*word_spacing, h);
+        font_variant_caps.hash(h);
+        hash_opt_disc(overflow_wrap, h);
+        hash_opt_disc(white_space_collapse, h);
+        hash_opt_disc(writing_mode, h);
+        hash_opt_disc(text_transform, h);
+        std::mem::discriminant(container_type).hash(h);
+        container_name.hash(h);
+        hash_opt_disc(white_space, h);
+        lang.hash(h);
+        hash_opt_disc(text_overflow, h);
+        line_clamp.hash(h);
+        hash_opt_disc(webkit_box, h);
+        webkit_box_vertical.hash(h);
+        hash_opt_disc(text_align, h);
+        hash_opt_disc(direction, h);
+        hash_opt_disc(overflow_x, h);
+        hash_opt_disc(overflow_y, h);
+        hash_opt_disc(scrollbar_width, h);
+        match scrollbar_gutter {
+            None => 0u8.hash(h),
+            Some(g) => {
+                1u8.hash(h);
+                g.stable.hash(h);
+                g.both_edges.hash(h);
+            }
+        }
+        hash_opt_disc(text_align_last, h);
+        hash_opt_disc(flex_direction, h);
+        hash_opt_disc(flex_wrap, h);
+        hash_opt_disc(justify_content, h);
+        hash_opt_disc(align_items, h);
+        hash_opt_disc(align_content, h);
+        hash_opt_disc(align_self, h);
+        hash_opt_disc(justify_self, h);
+        hash_opt_disc(justify_items, h);
+        hash_opt_f32(*flex_grow, h);
+        hash_opt_f32(*flex_shrink, h);
+        hash_opt_length(*flex_basis, h);
+        hash_opt_length(*column_gap, h);
+        hash_opt_length(*row_gap, h);
+        hash_opt_length(*column_width, h);
+        column_count.hash(h);
+        hash_grid_tracks(grid_template_columns, h);
+        hash_grid_tracks(grid_template_rows, h);
+        grid_rows_specified.hash(h);
+        grid_cols_specified.hash(h);
+        grid_areas_specified.hash(h);
+        grid_auto_flow_specified.hash(h);
+        grid_auto_rows_specified.hash(h);
+        grid_auto_cols_specified.hash(h);
+        grid_template_areas.hash(h);
+        grid_area.hash(h);
+        grid_row_start.hash(h);
+        grid_row_end.hash(h);
+        grid_column_start.hash(h);
+        grid_column_end.hash(h);
+        hash_opt_disc(position, h);
+        hash_opt_length(*top, h);
+        hash_opt_length(*right, h);
+        hash_opt_length(*bottom, h);
+        hash_opt_length(*left, h);
+        hash_opt_length(*min_width, h);
+        hash_opt_length(*max_width, h);
+        hash_opt_length(*min_height, h);
+        hash_opt_length(*max_height, h);
+        hash_opt_f32(*aspect_ratio, h);
+        hash_opt_f32(*zoom, h);
+        hash_opt_f32(*zoom_declared, h);
+        hash_f32(*zoom_accum, h);
+        scroll_behavior_smooth.hash(h);
+        hash_opt_disc(float_side, h);
+        hash_opt_disc(clear_side, h);
+        font_family.hash(h);
+        hash_opt_disc(border_collapse, h);
+        hash_opt_disc(table_layout, h);
+        hash_opt_disc(list_style_type, h);
+        hash_opt_vertical_align(*vertical_align, h);
+        match content {
+            None => 0u8.hash(h),
+            Some(cv) => {
+                1u8.hash(h);
+                hash_content_value(cv, h);
+            }
+        }
+        content_resolved.hash(h);
+        counter_reset.hash(h);
+        counter_increment.hash(h);
+        quotes.hash(h);
+        match pseudos {
+            None => 0u8.hash(h),
+            Some(pair) => {
+                1u8.hash(h);
+                match &pair.before {
+                    None => 0u8.hash(h),
+                    Some(b) => {
+                        1u8.hash(h);
+                        b.hash_layout_fields(h);
+                    }
+                }
+                match &pair.after {
+                    None => 0u8.hash(h),
+                    Some(a) => {
+                        1u8.hash(h);
+                        a.hash_layout_fields(h);
+                    }
+                }
+            }
+        }
+        hash_opt_disc(visibility, h);
+        visibility_declared.hash(h);
+        hash_opt_disc(content_visibility, h);
+    }
+
+    /// 64-bit layout-only fingerprint (ignores paint-only fields).
+    pub fn layout_fingerprint(&self) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.hash_layout_fields(&mut h);
+        h.finish()
+    }
+}
+
+#[inline]
+fn hash_f32<H: Hasher>(v: f32, h: &mut H) {
+    let bits = if v == 0.0 {
+        0.0f32.to_bits()
+    } else if v.is_nan() {
+        f32::NAN.to_bits()
+    } else {
+        v.to_bits()
+    };
+    bits.hash(h);
+}
+
+#[inline]
+fn hash_opt_f32<H: Hasher>(v: Option<f32>, h: &mut H) {
+    match v {
+        None => 0u8.hash(h),
+        Some(x) => {
+            1u8.hash(h);
+            hash_f32(x, h);
+        }
+    }
+}
+
+#[inline]
+fn hash_opt_disc<T, H: Hasher>(v: &Option<T>, h: &mut H) {
+    match v {
+        None => 0u8.hash(h),
+        Some(x) => {
+            1u8.hash(h);
+            std::mem::discriminant(x).hash(h);
+        }
+    }
+}
+
+#[inline]
+fn hash_length<H: Hasher>(l: Length, h: &mut H) {
+    match l {
+        Length::Px(v) => {
+            0u8.hash(h);
+            hash_f32(v, h);
+        }
+        Length::Percent(v) => {
+            1u8.hash(h);
+            hash_f32(v, h);
+        }
+        Length::Calc { percent, px } => {
+            2u8.hash(h);
+            hash_f32(percent, h);
+            hash_f32(px, h);
+        }
+        Length::Auto => 3u8.hash(h),
+        Length::MinContent => 4u8.hash(h),
+        Length::MaxContent => 5u8.hash(h),
+        Length::FitContent => 6u8.hash(h),
+    }
+}
+
+#[inline]
+fn hash_opt_length<H: Hasher>(v: Option<Length>, h: &mut H) {
+    match v {
+        None => 0u8.hash(h),
+        Some(l) => {
+            1u8.hash(h);
+            hash_length(l, h);
+        }
+    }
+}
+
+#[inline]
+fn hash_sides<H: Hasher>(s: Sides, h: &mut H) {
+    hash_opt_length(s.top, h);
+    hash_opt_length(s.right, h);
+    hash_opt_length(s.bottom, h);
+    hash_opt_length(s.left, h);
+}
+
+fn hash_opt_font_style<H: Hasher>(v: Option<FontStyle>, h: &mut H) {
+    match v {
+        None => 0u8.hash(h),
+        Some(FontStyle::Normal) => 1u8.hash(h),
+        Some(FontStyle::Italic) => 2u8.hash(h),
+        Some(FontStyle::Oblique(deg)) => {
+            3u8.hash(h);
+            hash_f32(deg, h);
+        }
+    }
+}
+
+fn hash_opt_line_height<H: Hasher>(v: Option<LineHeightSpec>, h: &mut H) {
+    match v {
+        None => 0u8.hash(h),
+        Some(LineHeightSpec::Normal) => 1u8.hash(h),
+        Some(LineHeightSpec::Number(n)) => {
+            2u8.hash(h);
+            hash_f32(n, h);
+        }
+        Some(LineHeightSpec::Px(px)) => {
+            3u8.hash(h);
+            hash_f32(px, h);
+        }
+    }
+}
+
+fn hash_opt_vertical_align<H: Hasher>(v: Option<VerticalAlign>, h: &mut H) {
+    match v {
+        None => 0u8.hash(h),
+        Some(VerticalAlign::Top) => 1u8.hash(h),
+        Some(VerticalAlign::Middle) => 2u8.hash(h),
+        Some(VerticalAlign::Bottom) => 3u8.hash(h),
+        Some(VerticalAlign::Baseline) => 4u8.hash(h),
+        Some(VerticalAlign::Sub) => 5u8.hash(h),
+        Some(VerticalAlign::Super) => 6u8.hash(h),
+        Some(VerticalAlign::Length(px)) => {
+            7u8.hash(h);
+            hash_f32(px, h);
+        }
+        Some(VerticalAlign::Percent(p)) => {
+            8u8.hash(h);
+            hash_f32(p, h);
+        }
+    }
+}
+
+fn hash_math_node<H: Hasher>(n: &MathNode, h: &mut H) {
+    n.op.hash(h);
+    n.n.hash(h);
+    n.kids.hash(h);
+    hash_f32(n.percent, h);
+    hash_f32(n.px, h);
+}
+
+fn hash_track_size<H: Hasher>(t: &TrackSize, h: &mut H) {
+    match t {
+        TrackSize::Fr(v) => {
+            0u8.hash(h);
+            hash_f32(*v, h);
+        }
+        TrackSize::Px(v) => {
+            1u8.hash(h);
+            hash_f32(*v, h);
+        }
+        TrackSize::Percent(v) => {
+            2u8.hash(h);
+            hash_f32(*v, h);
+        }
+        TrackSize::Calc { percent, px } => {
+            3u8.hash(h);
+            hash_f32(*percent, h);
+            hash_f32(*px, h);
+        }
+        TrackSize::Math { root, nodes } => {
+            4u8.hash(h);
+            root.hash(h);
+            for n in nodes {
+                hash_math_node(n, h);
+            }
+        }
+        TrackSize::Auto => 5u8.hash(h),
+    }
+}
+
+fn hash_grid_tracks<H: Hasher>(v: &Option<Vec<GridTrack>>, h: &mut H) {
+    match v {
+        None => 0u8.hash(h),
+        Some(tracks) => {
+            1u8.hash(h);
+            tracks.len().hash(h);
+            for t in tracks {
+                match t {
+                    GridTrack::Fr(x) => {
+                        0u8.hash(h);
+                        hash_f32(*x, h);
+                    }
+                    GridTrack::Px(x) => {
+                        1u8.hash(h);
+                        hash_f32(*x, h);
+                    }
+                    GridTrack::Percent(x) => {
+                        2u8.hash(h);
+                        hash_f32(*x, h);
+                    }
+                    GridTrack::Calc { percent, px } => {
+                        3u8.hash(h);
+                        hash_f32(*percent, h);
+                        hash_f32(*px, h);
+                    }
+                    GridTrack::Math { root, nodes } => {
+                        4u8.hash(h);
+                        root.hash(h);
+                        for n in nodes {
+                            hash_math_node(n, h);
+                        }
+                    }
+                    GridTrack::FitContent { percent, px } => {
+                        5u8.hash(h);
+                        hash_f32(*percent, h);
+                        hash_f32(*px, h);
+                    }
+                    GridTrack::Auto => 6u8.hash(h),
+                    GridTrack::MinMax { min, max } => {
+                        7u8.hash(h);
+                        hash_track_size(min, h);
+                        hash_track_size(max, h);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn hash_content_value<H: Hasher>(cv: &ContentValue, h: &mut H) {
+    match cv {
+        ContentValue::Str(s) => {
+            0u8.hash(h);
+            s.hash(h);
+        }
+        ContentValue::Attr(a) => {
+            1u8.hash(h);
+            a.hash(h);
+        }
+        ContentValue::Counter { name, style } => {
+            2u8.hash(h);
+            name.hash(h);
+            std::mem::discriminant(style).hash(h);
+        }
+        ContentValue::Counters { name, sep, style } => {
+            3u8.hash(h);
+            name.hash(h);
+            sep.hash(h);
+            std::mem::discriminant(style).hash(h);
+        }
+        ContentValue::OpenQuote => 4u8.hash(h),
+        ContentValue::CloseQuote => 5u8.hash(h),
+        ContentValue::NoQuote { close } => {
+            6u8.hash(h);
+            close.hash(h);
+        }
+        ContentValue::List(items) => {
+            7u8.hash(h);
+            items.len().hash(h);
+            for item in items {
+                hash_content_value(item, h);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -762,7 +1331,9 @@ mod tests {
         };
         let mut paint_b = paint_a.clone();
         paint_b.color = Some(crate::Color(255, 0, 0, 255));
+        paint_b.border_color = Some(crate::Color(0, 255, 0, 255));
         paint_b.opacity = Some(0.5);
+        assert_eq!(paint_a.layout_fingerprint(), paint_b.layout_fingerprint());
         paint_a.strip_paint_for_solve_eq();
         paint_b.strip_paint_for_solve_eq();
         assert_eq!(paint_a, paint_b);
@@ -771,7 +1342,19 @@ mod tests {
             width: Some(crate::Length::Px(240.0)),
             ..ComputedStyle::default()
         };
+        assert_ne!(paint_a.layout_fingerprint(), wide.layout_fingerprint());
         wide.strip_paint_for_solve_eq();
         assert_ne!(paint_a, wide);
+
+        // -0.0 and +0.0 normalize identically, matching PartialEq.
+        let neg_zero = ComputedStyle {
+            width: Some(crate::Length::Px(-0.0)),
+            ..ComputedStyle::default()
+        };
+        let pos_zero = ComputedStyle {
+            width: Some(crate::Length::Px(0.0)),
+            ..ComputedStyle::default()
+        };
+        assert_eq!(neg_zero.layout_fingerprint(), pos_zero.layout_fingerprint());
     }
 }

@@ -79,12 +79,27 @@ impl CloseWait {
 /// across the thread-ack wait. The session is removed and its Close is queued
 /// in one short locked section; the bounded wait then runs lock-free, so a
 /// stuck navigation contains itself instead of freezing every other target.
+///
+/// Once the closing actor acknowledges (after dropping its Page/Isolate and
+/// purging its thread-local caches), if no live sessions remain we also flush
+/// idle process-global engine caches and release freed segments to the OS.
 pub(crate) async fn close_session_and_wait(session_id: &str) -> bool {
     let wait = {
         let mut mgr = SESSIONS.lock().await;
         mgr.begin_close(session_id)
     };
-    wait.finish().await
+    let closed = wait.finish().await;
+    if closed {
+        let no_active_sessions = {
+            let mgr = SESSIONS.lock().await;
+            mgr.sessions.is_empty()
+        };
+        if no_active_sessions {
+            diting::flush_idle_global_caches();
+            crate::release_mem::release_to_os();
+        }
+    }
+    closed
 }
 
 /// Await a session's reply, giving up once the engine declares its thread a

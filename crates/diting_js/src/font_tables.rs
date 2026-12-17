@@ -81,14 +81,36 @@ struct BlockCache {
     order: VecDeque<usize>,
 }
 
+impl BlockCache {
+    fn clear(&mut self) {
+        self.blocks.clear();
+        self.blocks.shrink_to_fit();
+        self.order.clear();
+        self.order.shrink_to_fit();
+    }
+}
+
+static CACHE: OnceLock<Mutex<BlockCache>> = OnceLock::new();
+
 fn cache() -> &'static Mutex<BlockCache> {
-    static CACHE: OnceLock<Mutex<BlockCache>> = OnceLock::new();
     CACHE.get_or_init(|| {
         Mutex::new(BlockCache {
             blocks: HashMap::new(),
             order: VecDeque::new(),
         })
     })
+}
+
+/// Drop all decompressed zstd font-metrics blocks (up to ~18.2 MiB) from the
+/// process-wide block cache while leaving the index metadata intact. Future
+/// lookups re-decode blocks lazily on demand.
+pub(crate) fn clear_decoded_cache() {
+    if let Some(lock) = CACHE.get() {
+        let mut guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.clear();
+    }
 }
 
 fn decoded_block(block_index: usize) -> Option<Arc<Vec<u8>>> {
@@ -186,5 +208,22 @@ mod tests {
             cached <= BLOCK_CACHE_CAPACITY,
             "block cache must stay within {BLOCK_CACHE_CAPACITY} blocks, got {cached}"
         );
+    }
+
+    #[test]
+    fn clear_decoded_cache_drops_blocks_and_reloads_on_demand() {
+        let mut local = super::BlockCache {
+            blocks: std::collections::HashMap::new(),
+            order: std::collections::VecDeque::new(),
+        };
+        local.blocks.insert(0, std::sync::Arc::new(vec![1, 2, 3]));
+        local.order.push_back(0);
+        local.clear();
+        assert!(local.blocks.is_empty());
+        assert!(local.order.is_empty());
+
+        assert!(decoded_block(0).is_some());
+        super::clear_decoded_cache();
+        assert!(lookup("ADV", "0").starts_with('['));
     }
 }

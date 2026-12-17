@@ -609,7 +609,9 @@ pub fn cascade_element(
     // UA baseline before applying surviving declarations.
     let pre_dialog_color = (style.color, style.color_modern);
     let pre_dialog_bg = (style.background_color, style.background_color_modern);
-    let needs_revert_pass = has_revert_any || style.custom.values().any(|v| contains_revert_ci(v));
+    let needs_revert_pass = has_revert_any
+        || (style.custom.may_contain_revert()
+            && style.custom.values().any(|v| contains_revert_ci(v)));
     if needs_revert_pass {
         apply_author_decls_with_revert(
             &mut style,
@@ -1198,7 +1200,7 @@ fn apply_author_decls_with_revert(
     parent: Option<&ComputedStyle>,
 ) {
     let mut seq: Vec<(LayerKey, String, String)> = Vec::new();
-    let custom_snapshot = (*style.custom).clone();
+    let custom_snapshot = style.custom.clone();
     let mut push_block = |lk: LayerKey, decls: &str, want_imp: bool| {
         for (name, raw_val) in split_declarations(decls) {
             if name.starts_with("--") {

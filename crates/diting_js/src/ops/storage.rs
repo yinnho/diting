@@ -386,6 +386,10 @@ impl OriginStorageCache {
         });
     }
 
+    fn shrink_to_fit(&mut self) {
+        self.buckets.shrink_to_fit();
+    }
+
     #[cfg(test)]
     fn clear(&mut self) {
         self.buckets.clear();
@@ -557,7 +561,7 @@ fn finalize_evicted_local(evicted: Vec<(String, HashMap<String, String>)>, drop_
             .unwrap_or_else(PoisonError::into_inner);
         for (path, entries) in to_write {
             let payload = serde_json::to_string(&entries).unwrap_or_else(|_| "{}".to_string());
-            write_storage_file(&path, &payload);
+            let _ = write_storage_file(&path, &payload);
         }
     }
 }
@@ -589,7 +593,7 @@ fn finalize_evicted_idb(evicted: Vec<(String, HashMap<String, String>)>, drop_fr
             .unwrap_or_else(PoisonError::into_inner);
         for (path, entries) in to_write {
             let payload = serde_json::to_string(&entries).unwrap_or_else(|_| "{}".to_string());
-            write_storage_file(&path, &payload);
+            let _ = write_storage_file(&path, &payload);
         }
     }
 }
@@ -958,9 +962,15 @@ fn mark_idb_dirty(origin: &str, path: std::path::PathBuf) {
 /// The background flusher calls this after its debounce; shutdown paths (and
 /// tests that read the file right after a setItem) call it directly.
 pub fn flush_local_storage_now() {
-    let _io = STORAGE_FLUSH_IO
+    let io_guard = STORAGE_FLUSH_IO
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
+    let _ = flush_local_storage_with_io_lock(&io_guard);
+}
+
+fn flush_local_storage_with_io_lock(
+    _io: &std::sync::MutexGuard<'_, ()>,
+) -> (HashSet<String>, HashSet<String>) {
     let dirty = std::mem::take(
         &mut *STORAGE_DIRTY
             .0
@@ -968,6 +978,8 @@ pub fn flush_local_storage_now() {
             .unwrap_or_else(PoisonError::into_inner),
     );
     let idb_dirty = std::mem::take(&mut *IDB_DIRTY.lock().unwrap_or_else(PoisonError::into_inner));
+    let mut failed_local = HashSet::new();
+    let mut failed_idb = HashSet::new();
     for (origin, path) in dirty {
         // Short lock: serialize this origin only. A missing entry (the map
         // was reset) is skipped — writing "{}" would wipe the disk copy.
@@ -980,7 +992,9 @@ pub fn flush_local_storage_now() {
                 None => continue,
             }
         };
-        write_storage_file(&path, &payload);
+        if !write_storage_file(&path, &payload) {
+            failed_local.insert(origin);
+        }
     }
     for (origin, path) in idb_dirty {
         let payload = {
@@ -992,11 +1006,61 @@ pub fn flush_local_storage_now() {
                 None => continue,
             }
         };
-        write_storage_file(&path, &payload);
+        if !write_storage_file(&path, &payload) {
+            failed_idb.insert(origin);
+        }
     }
+    (failed_local, failed_idb)
 }
 
-fn write_storage_file(path: &std::path::Path, payload: &str) {
+/// Flush all dirty `LOCAL_STORAGE` / `IDB_STORAGE` entries to disk, then evict
+/// clean disk-backed origins from the in-memory caches so zero-session
+/// processes do not retain megabytes of idle origin JSON in RAM. Subsequent
+/// sessions reload lazily from disk on first access.
+///
+/// Under `DITING_EPHEMERAL=1` (in-memory only, no disk backing), entries are
+/// preserved so cross-session ephemeral storage is not lost. Partitioned
+/// (`{part}::{origin}`) entries and origins marked dirty concurrently (or
+/// whose disk write failed) are also preserved.
+pub(crate) fn flush_and_evict_idle_storage() {
+    if diting_env::env_knobs::ephemeral() {
+        return;
+    }
+    let io_guard = STORAGE_FLUSH_IO
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let (failed_local, failed_idb) = flush_local_storage_with_io_lock(&io_guard);
+    // Lock order: STORAGE_FLUSH_IO -> *_LOADED -> *_STORAGE -> *_DIRTY
+    // (matches `storage_load_locked`'s LOADED -> STORAGE order).
+    {
+        let mut loaded = LOCAL_STORAGE_LOADED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut map = LOCAL_STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
+        let dirty = STORAGE_DIRTY
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        map.retain_keys(|k| k.contains("::") || dirty.contains_key(k) || failed_local.contains(k));
+        map.shrink_to_fit();
+        loaded.retain(|k| dirty.contains_key(k) || failed_local.contains(k));
+        loaded.shrink_to_fit();
+    }
+    {
+        let mut loaded = IDB_STORAGE_LOADED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut map = IDB_STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
+        let dirty = IDB_DIRTY.lock().unwrap_or_else(PoisonError::into_inner);
+        map.retain_keys(|k| k.contains("::") || dirty.contains_key(k) || failed_idb.contains(k));
+        map.shrink_to_fit();
+        loaded.retain(|k| dirty.contains_key(k) || failed_idb.contains(k));
+        loaded.shrink_to_fit();
+    }
+    drop(io_guard);
+}
+
+fn write_storage_file(path: &std::path::Path, payload: &str) -> bool {
     if let Some(parent) = path.parent() {
         if let Err(e) = std::fs::create_dir_all(parent) {
             // An unwritable store must be loud (obscura#855 item 1 shape):
@@ -1007,7 +1071,7 @@ fn write_storage_file(path: &std::path::Path, payload: &str) {
                 parent.display(),
                 e
             );
-            return;
+            return false;
         }
     }
     // tmp + rename so a mid-write kill never leaves a truncated store;
@@ -1044,9 +1108,13 @@ fn write_storage_file(path: &std::path::Path, payload: &str) {
                 path.display(),
                 e
             );
+            false
+        } else {
+            true
         }
     } else {
         tracing::warn!("localStorage persist: write to {} failed", tmp.display());
+        false
     }
 }
 
@@ -1369,5 +1437,179 @@ mod tests {
             .image_bytes
             .borrow()
             .contains_key("https://cdn.example/s4.png"));
+    }
+
+    #[test]
+    fn flush_and_evict_idle_storage_persists_disk_backed_and_preserves_ephemeral_and_partitions() {
+        use super::{
+            clear_storage_partition, flush_and_evict_idle_storage, idb_load_locked,
+            idb_storage_file, mark_idb_dirty, mark_storage_dirty, storage_file,
+            storage_load_locked, IDB_STORAGE, IDB_STORAGE_LOADED, LOCAL_STORAGE,
+            LOCAL_STORAGE_LOADED,
+        };
+        use std::sync::PoisonError;
+
+        struct EnvGuard {
+            prev_dir: Option<std::ffi::OsString>,
+            prev_eph: Option<std::ffi::OsString>,
+            temp_dir: std::path::PathBuf,
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match &self.prev_dir {
+                    Some(v) => std::env::set_var("DITING_STORAGE_DIR", v),
+                    None => std::env::remove_var("DITING_STORAGE_DIR"),
+                }
+                match &self.prev_eph {
+                    Some(v) => std::env::set_var("DITING_EPHEMERAL", v),
+                    None => std::env::remove_var("DITING_EPHEMERAL"),
+                }
+                let _ = std::fs::remove_dir_all(&self.temp_dir);
+            }
+        }
+
+        let _ephemeral = diting_env::env_knobs::EPHEMERAL_ENV_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let temp_dir =
+            std::env::temp_dir().join(format!("diting-idle-storage-evict-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let _guard = EnvGuard {
+            prev_dir: std::env::var_os("DITING_STORAGE_DIR"),
+            prev_eph: std::env::var_os("DITING_EPHEMERAL"),
+            temp_dir: temp_dir.clone(),
+        };
+        std::env::remove_var("DITING_EPHEMERAL");
+        std::env::set_var("DITING_STORAGE_DIR", &temp_dir);
+
+        let origin = "https://idle-evict-disk.example";
+        let part_key = "cdp:ctx:test::https://idle-evict-disk.example";
+        let ls_path = storage_file(origin).expect("disk-backed localStorage path");
+        let idb_path = idb_storage_file(origin).expect("disk-backed idb path");
+
+        {
+            let mut map = LOCAL_STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
+            let _ = map.apply_write(
+                origin,
+                &json!({"__diting_op": "set", "key": "tok", "value": "persisted"}),
+            );
+            let _ = map.apply_write(
+                part_key,
+                &json!({"__diting_op": "set", "key": "incog", "value": "kept"}),
+            );
+        }
+        LOCAL_STORAGE_LOADED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(origin.to_string());
+        mark_storage_dirty(origin, ls_path.clone());
+
+        {
+            let mut map = IDB_STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
+            let _ = map.apply_write(
+                origin,
+                &json!({"__diting_op": "set", "key": "db1", "value": "v1"}),
+            );
+        }
+        IDB_STORAGE_LOADED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(origin.to_string());
+        mark_idb_dirty(origin, idb_path.clone());
+
+        // Disk-backed flush + evict writes dirty origins to disk, drops them from
+        // RAM + *_LOADED, and preserves partitioned incognito entries.
+        flush_and_evict_idle_storage();
+
+        assert!(std::fs::read_to_string(&ls_path)
+            .expect("flushed localStorage file")
+            .contains("\"tok\":\"persisted\""));
+        assert!(std::fs::read_to_string(&idb_path)
+            .expect("flushed idb file")
+            .contains("\"db1\":\"v1\""));
+        {
+            let map = LOCAL_STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
+            assert!(!map.contains_key(origin), "idle disk-backed origin evicted");
+            assert!(
+                map.contains_key(part_key),
+                "partitioned entry must survive idle flush"
+            );
+        }
+        assert!(!LOCAL_STORAGE_LOADED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(origin));
+        assert!(!IDB_STORAGE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(origin));
+        assert!(!IDB_STORAGE_LOADED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(origin));
+
+        // Subsequent access lazily reloads both from disk.
+        storage_load_locked(origin);
+        idb_load_locked(origin);
+        assert_eq!(
+            LOCAL_STORAGE
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(origin)
+                .and_then(|m| m.get("tok"))
+                .map(String::as_str),
+            Some("persisted")
+        );
+        assert_eq!(
+            IDB_STORAGE
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(origin)
+                .and_then(|m| m.get("db1"))
+                .map(String::as_str),
+            Some("v1")
+        );
+
+        // Under DITING_EPHEMERAL=1 (no disk backing), idle flush must not discard
+        // in-memory storage.
+        std::env::set_var("DITING_EPHEMERAL", "1");
+        let eph_origin = "https://idle-evict-ephemeral.example";
+        {
+            let mut map = LOCAL_STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
+            let _ = map.apply_write(
+                eph_origin,
+                &json!({"__diting_op": "set", "key": "mem", "value": "stay"}),
+            );
+        }
+        flush_and_evict_idle_storage();
+        assert_eq!(
+            LOCAL_STORAGE
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(eph_origin)
+                .and_then(|m| m.get("mem"))
+                .map(String::as_str),
+            Some("stay"),
+            "ephemeral in-memory storage must not be evicted"
+        );
+
+        clear_storage_partition("cdp:ctx:test::");
+        LOCAL_STORAGE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain_keys(|k| k != origin && k != eph_origin);
+        LOCAL_STORAGE_LOADED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(origin);
+        IDB_STORAGE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain_keys(|k| k != origin);
+        IDB_STORAGE_LOADED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(origin);
     }
 }

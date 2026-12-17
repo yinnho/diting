@@ -47,11 +47,41 @@ struct StyleMemo {
 }
 
 struct FaceMemo {
-    rules: Vec<ParsedRule>,
+    /// 128-bit per-rule fingerprints `(h1, h2)` — tracks rule-table identity
+    /// and `insertRule` index remapping at 16 bytes/rule without cloning every
+    /// `ParsedRule`'s selector and declaration strings.
+    rule_hashes: Vec<(u64, u64)>,
     layer_ranks: Vec<u32>,
     registry: diting_css::props::RegistrySnapshot,
     viewport: (u32, u32),
     entries: Vec<Option<Entry>>,
+}
+
+/// Deterministic 128-bit fingerprint of a `ParsedRule` (SipHash-1-3 + FNV-1a
+/// over length-delimited `(layer, selector, declarations)`).
+fn rule_fingerprint(r: &ParsedRule) -> (u64, u64) {
+    use std::hash::{Hash, Hasher};
+    let mut h1 = std::collections::hash_map::DefaultHasher::new();
+    r.layer.hash(&mut h1);
+    r.selector.len().hash(&mut h1);
+    r.selector.as_bytes().hash(&mut h1);
+    r.declarations.len().hash(&mut h1);
+    r.declarations.as_bytes().hash(&mut h1);
+
+    let mut h2: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    mix(&mut h2, &r.layer.to_le_bytes());
+    mix(&mut h2, &(r.selector.len() as u64).to_le_bytes());
+    mix(&mut h2, r.selector.as_bytes());
+    mix(&mut h2, &(r.declarations.len() as u64).to_le_bytes());
+    mix(&mut h2, r.declarations.as_bytes());
+
+    (h1.finish(), h2)
 }
 
 impl FaceMemo {
@@ -63,16 +93,16 @@ impl FaceMemo {
     /// with no such twin poisons the lists that name it (`usize::MAX` never
     /// equals a live index): those entries miss, but keep their face for
     /// the version comparison.
-    fn remap(mut self, rules: &[ParsedRule], layer_ranks: Vec<u32>) -> FaceMemo {
-        let mut new_pos: HashMap<&ParsedRule, usize> = HashMap::with_capacity(rules.len());
-        for (j, r) in rules.iter().enumerate() {
-            new_pos.entry(r).or_insert(j);
+    fn remap(mut self, rule_hashes: Vec<(u64, u64)>, layer_ranks: Vec<u32>) -> FaceMemo {
+        let mut new_pos: HashMap<(u64, u64), usize> = HashMap::with_capacity(rule_hashes.len());
+        for (j, &fp) in rule_hashes.iter().enumerate() {
+            new_pos.entry(fp).or_insert(j);
         }
         let map: Vec<usize> = self
-            .rules
+            .rule_hashes
             .iter()
             .zip(&self.layer_ranks)
-            .map(|(r, rank)| match new_pos.get(r) {
+            .map(|(fp, rank)| match new_pos.get(fp) {
                 Some(&j) if layer_ranks[j] == *rank => j,
                 _ => usize::MAX,
             })
@@ -87,7 +117,7 @@ impl FaceMemo {
                 }
             }
         }
-        self.rules = rules.to_vec();
+        self.rule_hashes = rule_hashes;
         self.layer_ranks = layer_ranks;
         self
     }
@@ -160,14 +190,21 @@ impl MemoRun {
         let viewport = (viewport.0.to_bits(), viewport.1.to_bits());
         let face = match memo.faces[slot].take() {
             Some(f) if f.viewport == viewport && f.registry == registry => {
-                if f.rules == rules && f.layer_ranks == layer_ranks {
+                let same_rules = f.layer_ranks == layer_ranks
+                    && f.rule_hashes.len() == rules.len()
+                    && f.rule_hashes
+                        .iter()
+                        .zip(rules)
+                        .all(|(&fp, r)| fp == rule_fingerprint(r));
+                if same_rules {
                     f
                 } else {
-                    f.remap(rules, layer_ranks)
+                    let rule_hashes = rules.iter().map(rule_fingerprint).collect();
+                    f.remap(rule_hashes, layer_ranks)
                 }
             }
             _ => FaceMemo {
-                rules: rules.to_vec(),
+                rule_hashes: rules.iter().map(rule_fingerprint).collect(),
                 layer_ranks,
                 registry,
                 viewport,

@@ -1292,7 +1292,7 @@ mod shadow_match;
 pub(crate) use dirty::MatchDirty;
 pub(crate) use match_index::MatchCacheBox;
 pub use match_index::RuleMatchSets;
-pub use query::{parse_selector, CompiledSelector};
+pub use query::{clear_thread_selector_cache, parse_selector, CompiledSelector};
 pub(crate) use selector_pseudo::is_text_entry_node;
 pub use selector_pseudo::{parse_and_serialize_cssom_selector, supports_selector};
 #[cfg(test)]

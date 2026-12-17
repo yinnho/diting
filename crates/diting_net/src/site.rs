@@ -11,6 +11,7 @@
 //! Chrome uses; the matcher below is the PSL's own three-rule algorithm —
 //! longest matching suffix rule, `*` wildcards, `!` exceptions.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 use url::Url;
@@ -19,8 +20,10 @@ const PSL_DATA: &str = include_str!("public_suffix_list.dat");
 
 struct SuffixList {
     /// Rule key (lowercase, no `!` prefix, wildcards kept as `*` labels) →
-    /// whether it is an exception rule.
-    rules: HashMap<String, bool>,
+    /// whether it is an exception rule. Borrows directly from `PSL_DATA` for
+    /// already-lowercase lines, allocating only for Punycode IDN mirrors or
+    /// uppercase rules.
+    rules: HashMap<Cow<'static, str>, bool>,
     /// Maximum label count across all rules in `rules` (currently 7). Caps
     /// `suffix_match` to O(1) work even on adversarial thousand-label hosts.
     max_rule_labels: usize,
@@ -50,7 +53,7 @@ fn punycode_psl_rule(lc_rule: &str) -> Option<String> {
 fn suffix_list() -> &'static SuffixList {
     static LIST: OnceLock<SuffixList> = OnceLock::new();
     LIST.get_or_init(|| {
-        let mut rules = HashMap::new();
+        let mut rules: HashMap<Cow<'static, str>, bool> = HashMap::new();
         let mut max_rule_labels = 1usize;
         for line in PSL_DATA.lines() {
             let line = line.trim();
@@ -62,16 +65,27 @@ fn suffix_list() -> &'static SuffixList {
                     Some(r) => (r, true),
                     None => (rule, false),
                 };
-                let lc = rule.to_lowercase();
-                let label_count = lc.split('.').count();
+                let key: Cow<'static, str> = if rule.is_ascii() {
+                    if rule.bytes().any(|b| b.is_ascii_uppercase()) {
+                        Cow::Owned(rule.to_ascii_lowercase())
+                    } else {
+                        Cow::Borrowed(rule)
+                    }
+                } else if rule.chars().any(char::is_uppercase) {
+                    Cow::Owned(rule.to_lowercase())
+                } else {
+                    Cow::Borrowed(rule)
+                };
+                let label_count = key.split('.').count();
                 max_rule_labels = max_rule_labels.max(label_count);
-                if let Some(ascii_rule) = punycode_psl_rule(&lc) {
+                if let Some(ascii_rule) = punycode_psl_rule(&key) {
                     max_rule_labels = max_rule_labels.max(ascii_rule.split('.').count());
-                    rules.insert(ascii_rule, exception);
+                    rules.insert(Cow::Owned(ascii_rule), exception);
                 }
-                rules.insert(lc, exception);
+                rules.insert(key, exception);
             }
         }
+        rules.shrink_to_fit();
         SuffixList {
             rules,
             max_rule_labels,
@@ -97,7 +111,7 @@ fn suffix_match(labels: &[&str]) -> (usize, bool) {
             candidates.push(parts.join("."));
         }
         for cand in candidates {
-            match list.rules.get(&cand) {
+            match list.rules.get(cand.as_str()) {
                 Some(&true) => exception = Some(start),
                 // Longest rule wins: keep the smallest start index.
                 Some(&false) if best.is_none_or(|b| start < b) => best = Some(start),
@@ -359,5 +373,35 @@ mod tests {
             &u("https://alice.xn--55qx5d.cn/"),
             &u("https://bob.xn--55qx5d.cn/"),
         ));
+    }
+
+    #[test]
+    fn psl_ascii_suffixes_use_zero_alloc_borrowed_keys() {
+        let list = suffix_list();
+        for suffix in ["com", "co.uk", "github.io"] {
+            let (key, &is_exc) = list
+                .rules
+                .get_key_value(suffix)
+                .unwrap_or_else(|| panic!("expected PSL rule for {suffix}"));
+            assert!(!is_exc);
+            assert!(
+                matches!(key, Cow::Borrowed(_)),
+                "expected zero-alloc Cow::Borrowed key for {suffix}, got Owned"
+            );
+        }
+        let borrowed = list
+            .rules
+            .keys()
+            .filter(|k| matches!(k, Cow::Borrowed(_)))
+            .count();
+        let owned = list.rules.len() - borrowed;
+        assert!(
+            borrowed > 9_500,
+            "expected >9500 borrowed PSL keys, got {borrowed}"
+        );
+        assert!(
+            owned < 1_000,
+            "expected only IDN punycode keys to allocate, got {owned} owned keys"
+        );
     }
 }

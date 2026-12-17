@@ -112,7 +112,7 @@ fn is_valid_custom_name(name: &str) -> bool {
 #[cfg(feature = "screenshot")]
 fn substitute_vars_unmodeled(
     value: &str,
-    custom: &HashMap<String, String>,
+    custom: &diting_css::CustomProps,
     depth: usize,
 ) -> Option<String> {
     if depth > 12 {
@@ -240,13 +240,17 @@ fn populate_unmodeled_var_props(
     gs: &JsState,
     dom: &DomTree,
     nid: NodeId,
-    custom: &HashMap<String, String>,
+    custom: &diting_css::CustomProps,
     obj: &mut serde_json::Map<String, serde_json::Value>,
 ) {
-    let mut full_custom = custom.clone();
-    for (k, v) in diting_css::props::missing_initials(custom) {
-        full_custom.entry(k).or_insert(v);
-    }
+    let missing = diting_css::props::missing_initials(custom);
+    let full_custom = if missing.is_empty() {
+        custom.clone()
+    } else {
+        let mut c = custom.clone();
+        c.extend(missing);
+        c
+    };
     let mut normal_unmodeled: HashMap<String, String> = HashMap::new();
     let mut important_unmodeled: HashMap<String, String> = HashMap::new();
 

@@ -107,7 +107,8 @@ jobs:
           tool: cargo-zigbuild
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: release-${{ matrix.target }}
+          # v2: _ptrcomp librusty_v8.a ABI change in OUT_DIR (v8_enable_pointer_compression).
+          key: release-v2-${{ matrix.target }}
       - name: Build
         shell: bash
         run: |

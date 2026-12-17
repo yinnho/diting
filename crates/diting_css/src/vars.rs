@@ -4,6 +4,8 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
+use crate::CustomProps;
+
 /// Cap on a fully substituted value. Exceeding it (e.g. the exponential
 /// `--b: var(--a) var(--a); --c: var(--b) var(--b); …` blow-up) makes the
 /// value invalid at computed-value time instead of exhausting memory.
@@ -561,11 +563,7 @@ fn push_separated(out: &mut String, piece: &str) {
 /// `None` when any reference is unresolvable (no such property AND no
 /// usable fallback) or has invalid `var()` syntax — the caller then drops
 /// the declaration (IACVT).
-pub fn substitute_vars(
-    value: &str,
-    custom: &HashMap<String, String>,
-    depth: usize,
-) -> Option<String> {
+pub fn substitute_vars(value: &str, custom: &CustomProps, depth: usize) -> Option<String> {
     const MAX_DEPTH: usize = 16;
     if depth > MAX_DEPTH {
         return None;
@@ -631,7 +629,7 @@ enum RState {
 
 struct ResolveCtx<'a> {
     raw_custom: &'a HashMap<String, Vec<(u64, String)>>,
-    base_custom: &'a HashMap<String, String>,
+    base_custom: &'a CustomProps,
     fonts: &'a super::FontCtx,
     parent: Option<&'a super::ComputedStyle>,
     memo: HashMap<String, RState>,
@@ -799,7 +797,7 @@ fn resolve_one_custom(
                 let out = match value {
                     Some(v) if v.is_empty() => None,
                     Some(v) => Some(v.clone()),
-                    None => super::props::lookup_with_fonts(&HashMap::new(), name, ctx.fonts),
+                    None => super::props::lookup_with_fonts(&CustomProps::new(), name, ctx.fonts),
                 };
                 return (out, *chain_depth, false, *in_cycle);
             }
@@ -949,7 +947,7 @@ fn resolve_one_custom(
     let var_out = match &stored {
         Some(v) if v.is_empty() => None,
         Some(v) => Some(v.clone()),
-        None => super::props::lookup_with_fonts(&HashMap::new(), name, ctx.fonts),
+        None => super::props::lookup_with_fonts(&CustomProps::new(), name, ctx.fonts),
     };
     ctx.memo.insert(
         name.to_string(),
@@ -975,7 +973,7 @@ pub(crate) fn resolve_custom_properties_layered(
     if raw_custom.is_empty() {
         return;
     }
-    let base_custom = (*style.custom).clone();
+    let base_custom = style.custom.clone();
     let mut ctx = ResolveCtx {
         raw_custom,
         base_custom: &base_custom,
@@ -989,18 +987,26 @@ pub(crate) fn resolve_custom_properties_layered(
     for name in raw_custom.keys() {
         let _ = resolve_one_custom(name, &mut ctx, 0);
     }
-    let target = std::sync::Arc::make_mut(&mut style.custom);
+    let mut local_updates: HashMap<String, Option<String>> =
+        HashMap::with_capacity(raw_custom.len());
     for name in raw_custom.keys() {
         if let Some(RState::Done { value: val, .. }) = ctx.memo.get(name) {
             match val {
                 Some(v) => {
-                    target.insert(name.clone(), v.clone());
+                    if base_custom.get(name) != Some(v) {
+                        local_updates.insert(name.clone(), Some(v.clone()));
+                    }
                 }
                 None => {
-                    target.remove(name);
+                    if base_custom.contains_key(name) {
+                        local_updates.insert(name.clone(), None);
+                    }
                 }
             }
         }
+    }
+    if !local_updates.is_empty() {
+        style.custom = base_custom.with_overlay(local_updates);
     }
 }
 
@@ -1020,11 +1026,12 @@ pub(crate) fn resolve_custom_properties(
 #[cfg(test)]
 mod tests {
     use super::substitute_vars;
+    use crate::CustomProps;
     use std::collections::HashMap;
 
     #[test]
     fn many_refs_substitute_iteratively() {
-        let mut custom = HashMap::new();
+        let mut custom = CustomProps::new();
         custom.insert("--a".to_string(), "1px".to_string());
         let value = "var(--a) ".repeat(5000);
         let out = substitute_vars(&value, &custom, 0).expect("resolves");
@@ -1033,7 +1040,7 @@ mod tests {
 
     #[test]
     fn exponential_expansion_is_invalid() {
-        let mut custom = HashMap::new();
+        let mut custom = CustomProps::new();
         custom.insert("--v0".to_string(), "x".repeat(64));
         for i in 1..=8 {
             custom.insert(
@@ -1050,7 +1057,7 @@ mod tests {
 
     #[test]
     fn rejects_bare_double_dash_and_blocks_before_comma() {
-        let mut custom = HashMap::new();
+        let mut custom = CustomProps::new();
         custom.insert("--a".to_string(), "red".to_string());
         assert!(substitute_vars("var(--)", &custom, 0).is_none());
         assert!(substitute_vars("var(--, blue)", &custom, 0).is_none());
@@ -1076,7 +1083,7 @@ mod tests {
 
     #[test]
     fn token_separation_and_dynamic_var_names_and_ident() {
-        let mut custom = HashMap::new();
+        let mut custom = CustomProps::new();
         custom.insert("--gap".to_string(), "20".to_string());
         custom.insert("--a".to_string(), "23px".to_string());
         custom.insert("--b".to_string(), "59px".to_string());
@@ -1164,7 +1171,7 @@ mod tests {
 
         // CSS-wide keywords after substitution
         let mut parent = crate::ComputedStyle::default();
-        std::sync::Arc::make_mut(&mut parent.custom).insert("--k".into(), "from-parent".into());
+        parent.custom.insert("--k".into(), "from-parent".into());
         let mut child = crate::ComputedStyle::default();
         let mut raw_kw = HashMap::new();
         raw_kw.insert("--empty".into(), " ".into());

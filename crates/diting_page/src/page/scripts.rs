@@ -5,6 +5,8 @@
 
 mod helpers;
 
+use std::collections::{HashMap, HashSet};
+
 use url::Url;
 
 use super::load::{decode_data_uri, subresource_allowed};
@@ -18,6 +20,33 @@ use super::scripts_security::{
     PrefetchedModule,
 };
 use super::Page;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScriptKind {
+    Classic,
+    Module,
+    ImportMap,
+}
+
+#[derive(Debug)]
+struct ScriptInfo {
+    src: Option<String>,
+    inline: String,
+    is_defer: bool,
+    is_async: bool,
+    kind: ScriptKind,
+    nid: u32,
+    /// Document base URL at this element's parser encounter point.
+    /// A later <base href> must not rebase an earlier import map
+    /// (upstream 34373c3 temporal-base semantics).
+    base_url: String,
+    nonce: Option<String>,
+    integrity: Option<String>,
+    crossorigin: Option<String>,
+    charset: Option<String>,
+    in_head: bool,
+    blocking_render: bool,
+}
 
 impl Page {
     /// Resolve the document base URL per HTML spec:
@@ -81,37 +110,38 @@ impl Page {
         dropped
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn run_classic_with_ctx(
         &mut self,
         idx: usize,
-        is_ext: bool,
-        inline: &str,
-        nid: u32,
-        base_url: &str,
+        script: &ScriptInfo,
         ceiling: i64,
         deadline_ms: u64,
-        sec: ClassicScriptSecurity<'_>,
-        fetched: &mut std::collections::HashMap<usize, (String, String, diting_net::Response)>,
-        intercept_ids: &std::collections::HashMap<usize, String>,
+        fetched: &mut HashMap<usize, (String, String, diting_net::Response)>,
+        intercept_ids: &HashMap<usize, String>,
     ) {
-        if self.script_moved_from_prep_doc(nid) {
+        if self.script_moved_from_prep_doc(script.nid) {
             return;
         }
+        let is_ext = script.src.is_some();
+        let sec = ClassicScriptSecurity {
+            nonce: script.nonce.as_deref(),
+            integrity: script.integrity.as_deref(),
+            crossorigin: script.crossorigin.as_deref(),
+        };
         let (cb, cr) = if is_ext {
             fetched
                 .get(&idx)
                 .map(|(u, _, r)| (r.url.to_string(), Some(u.clone())))
-                .unwrap_or_else(|| (base_url.to_string(), None))
+                .unwrap_or_else(|| (script.base_url.clone(), None))
         } else {
-            (base_url.to_string(), None)
+            (script.base_url.clone(), None)
         };
         self.set_script_ctx(1, &cb, sec.nonce, cr.as_deref());
         self.run_classic_script_item(
             idx,
             is_ext,
-            inline,
-            nid,
+            &script.inline,
+            script.nid,
             ceiling,
             deadline_ms,
             sec,
@@ -158,33 +188,6 @@ impl Page {
         let nav_fetch_ceiling =
             (now_start + tokio::time::Duration::from_millis(fetch_cap_ms)).max(script_deadline);
 
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        enum ScriptKind {
-            Classic,
-            Module,
-            ImportMap,
-        }
-
-        #[derive(Debug)]
-        struct ScriptInfo {
-            src: Option<String>,
-            inline: String,
-            is_defer: bool,
-            is_async: bool,
-            kind: ScriptKind,
-            nid: u32,
-            /// Document base URL at this element's parser encounter point.
-            /// A later <base href> must not rebase an earlier import map
-            /// (upstream 34373c3 temporal-base semantics).
-            base_url: String,
-            nonce: Option<String>,
-            integrity: Option<String>,
-            crossorigin: Option<String>,
-            charset: Option<String>,
-            in_head: bool,
-            blocking_render: bool,
-        }
-
         let all_scripts = match &self.js {
             Some(js) => {
                 let document_url = self.url_string();
@@ -192,35 +195,33 @@ impl Page {
                     let script_ids = super::load::collect_script_nodes(dom);
                     // Walk the tree once tracking the <base href> in effect at
                     // each script's encounter position.
-                    let mut bases_at_script = std::collections::HashMap::new();
+                    let mut bases_at_script = HashMap::new();
                     let mut active_base = Url::parse(&document_url).ok();
                     let mut found_base = false;
-                    if let Some(root) = Some(dom.document()) {
-                        for nid in dom.descendants(root) {
-                            let Some(node) = dom.get_node(nid) else {
-                                continue;
-                            };
-                            let Some(name) = node.as_element() else {
-                                continue;
-                            };
-                            if name.local.as_str() == "base" && !found_base {
-                                if let Some(href) = node.get_attribute("href") {
-                                    found_base = true;
-                                    if let Some(resolved) =
-                                        active_base.as_ref().and_then(|base| base.join(href).ok())
-                                    {
-                                        active_base = Some(resolved);
-                                    }
+                    for nid in dom.descendants(dom.document()) {
+                        let Some(node) = dom.get_node(nid) else {
+                            continue;
+                        };
+                        let Some(name) = node.as_element() else {
+                            continue;
+                        };
+                        if name.local.as_str() == "base" && !found_base {
+                            if let Some(href) = node.get_attribute("href") {
+                                found_base = true;
+                                if let Some(resolved) =
+                                    active_base.as_ref().and_then(|base| base.join(href).ok())
+                                {
+                                    active_base = Some(resolved);
                                 }
-                            } else if name.local.as_str() == "script" {
-                                bases_at_script.insert(
-                                    nid.raw(),
-                                    active_base
-                                        .as_ref()
-                                        .map(ToString::to_string)
-                                        .unwrap_or_else(|| document_url.clone()),
-                                );
                             }
+                        } else if name.local.as_str() == "script" {
+                            bases_at_script.insert(
+                                nid.raw(),
+                                active_base
+                                    .as_ref()
+                                    .map(ToString::to_string)
+                                    .unwrap_or_else(|| document_url.clone()),
+                            );
                         }
                     }
                     let mut scripts = Vec::new();
@@ -321,12 +322,12 @@ impl Page {
                 .unwrap_or_default(),
             None => Vec::new(),
         };
-        let parser_idx: std::collections::HashMap<u32, usize> = parser_order
+        let parser_idx: HashMap<u32, usize> = parser_order
             .iter()
             .enumerate()
             .map(|(i, nid)| (*nid, i))
             .collect();
-        let exec_nids: std::collections::HashSet<u32> = all_scripts.iter().map(|s| s.nid).collect();
+        let exec_nids: HashSet<u32> = all_scripts.iter().map(|s| s.nid).collect();
         let non_exec_script_nids: Vec<u32> = parser_order
             .iter()
             .copied()
@@ -417,7 +418,6 @@ impl Page {
             async_classic_indices.len() + async_module_specs.len()
         );
 
-        let mut resolved: Vec<(usize, String)> = Vec::new();
         let mut fetch_tasks: Vec<(usize, String, diting_net::ResourceType)> = Vec::new();
 
         for (i, script) in all_to_execute.iter().enumerate() {
@@ -461,7 +461,6 @@ impl Page {
                 }
                 let script_rt =
                     diting_net::ResourceType::for_script(false, script.crossorigin.as_deref());
-                resolved.push((i, full_url.clone()));
                 fetch_tasks.push((i, full_url, script_rt));
             }
         }
@@ -473,10 +472,7 @@ impl Page {
         // preload entry once) instead of issuing redundant wire requests.
         let mut dedup_tasks: Vec<(Vec<usize>, String, diting_net::ResourceType)> =
             Vec::with_capacity(fetch_tasks.len());
-        let mut dedup_key_idx: std::collections::HashMap<
-            (String, diting_net::ResourceType),
-            usize,
-        > = std::collections::HashMap::new();
+        let mut dedup_key_idx: HashMap<(String, diting_net::ResourceType), usize> = HashMap::new();
         for (idx, url, script_rt) in fetch_tasks {
             if let Some(&slot) = dedup_key_idx.get(&(url.clone(), script_rt)) {
                 dedup_tasks[slot].0.push(idx);
@@ -492,7 +488,7 @@ impl Page {
         // URLs (`<script src="X">` + `<link rel="preload" as="script" href="X">`)
         // and preload-only dynamic bundles (`<link rel="preload" as="script" href="Y">`)
         // can be handed into `JsRuntime` before `__prepareInitialStylesheets()`.
-        let doc_script_preloads: std::collections::HashMap<
+        let doc_script_preloads: HashMap<
             (String, diting_net::ResourceType),
             diting_js::ops::DocumentScriptPreload,
         > = if !self.preloaded_scripts.is_empty() {
@@ -511,7 +507,7 @@ impl Page {
                     })
                 })
                 .unwrap_or_default();
-            let mut map = std::collections::HashMap::with_capacity(keys.len());
+            let mut map = HashMap::with_capacity(keys.len());
             for key in keys {
                 if let Some(p) = self.preloaded_scripts.get(&key) {
                     map.insert(key, p.document_preload_handle());
@@ -519,7 +515,7 @@ impl Page {
             }
             map
         } else {
-            std::collections::HashMap::new()
+            HashMap::new()
         };
 
         let transport = self.subresource_transport();
@@ -622,10 +618,8 @@ impl Page {
                 .filter(|s| !s.is_empty())
         });
 
-        let mut fetched: std::collections::HashMap<usize, (String, String, diting_net::Response)> =
-            std::collections::HashMap::new();
-        let mut intercept_ids: std::collections::HashMap<usize, String> =
-            std::collections::HashMap::new();
+        let mut fetched: HashMap<usize, (String, String, diting_net::Response)> = HashMap::new();
+        let mut intercept_ids: HashMap<usize, String> = HashMap::new();
         let page_url_snap = self.url.clone();
         let meta_for = |idx: usize| {
             all_to_execute
@@ -831,17 +825,9 @@ impl Page {
             }
             self.run_classic_with_ctx(
                 i,
-                script.src.is_some(),
-                &script.inline,
-                script.nid,
-                &script.base_url,
+                script,
                 ceiling,
                 script_deadline_ms,
-                ClassicScriptSecurity {
-                    nonce: script.nonce.as_deref(),
-                    integrity: script.integrity.as_deref(),
-                    crossorigin: script.crossorigin.as_deref(),
-                },
                 &mut fetched,
                 &intercept_ids,
             );
@@ -872,10 +858,7 @@ impl Page {
             }
         }
 
-        let mut module_sources: std::collections::HashMap<
-            String,
-            Result<PrefetchedModule, String>,
-        > = std::collections::HashMap::new();
+        let mut module_sources: HashMap<String, Result<PrefetchedModule, String>> = HashMap::new();
         // (url, resource_type, blocking) — `blocking` marks entry modules
         // (deferred `<script type="module" src>`, same-site async modules, and
         // direct static imports of inline modules) so live streams outlive
@@ -883,8 +866,7 @@ impl Page {
         // `<link rel="modulepreload">` hints and cross-site async modules use
         // `ASYNC_ONLY_GRACE` once entry modules settle.
         let mut network_urls: Vec<(String, diting_net::ResourceType, bool)> = Vec::new();
-        let mut seen_urls: std::collections::HashMap<String, usize> =
-            std::collections::HashMap::new();
+        let mut seen_urls: HashMap<String, usize> = HashMap::new();
         let mut push_mod_url =
             |full_url: String, rt: diting_net::ResourceType, is_blocking: bool| {
                 if let Some(&idx) = seen_urls.get(&full_url) {
@@ -937,7 +919,7 @@ impl Page {
                     module_sources.insert(
                         full_url.clone(),
                         Ok(PrefetchedModule {
-                            code: helpers::decode_utf8_bom_only(&body),
+                            code: String::new(),
                             raw_bytes: body,
                             final_url: full_url,
                             content_type,
@@ -1074,46 +1056,9 @@ impl Page {
         )
         .await;
         module_sources.extend(fetched_mod_res);
-        if let Some(js) = &self.js {
-            for (url, res) in &module_sources {
-                if let Ok(entry) = res {
-                    let code = if entry.raw_bytes.is_empty() {
-                        entry.code.clone()
-                    } else {
-                        helpers::decode_utf8_bom_only(&entry.raw_bytes)
-                    };
-                    js.seed_module_cache_entry(
-                        url.clone(),
-                        entry.final_url.clone(),
-                        entry.content_type.clone(),
-                        code,
-                    );
-                }
-            }
-            let mut combined_inflight = wave_inflight_handoff;
-            if let Some(graph) = self.preloaded_module_graph.take() {
-                let (completed, inflight) = graph.into_handoff();
-                for (url, entry) in completed {
-                    if !module_sources.contains_key(&url)
-                        && !entry.content_type.to_ascii_lowercase().contains("charset=")
-                    {
-                        js.seed_module_cache_entry(
-                            url,
-                            entry.final_url,
-                            entry.content_type,
-                            entry.code,
-                        );
-                    }
-                }
-                for (url, handle) in inflight {
-                    combined_inflight.entry(url).or_insert(handle);
-                }
-            }
-            if !combined_inflight.is_empty() {
-                js.seed_module_preloads(combined_inflight);
-            }
-        } else {
-            self.preloaded_module_graph = None;
+        // Drop unused `decode_non_html` buffers before SRI + single UTF-8 decode.
+        for entry in module_sources.values_mut().flatten() {
+            entry.code = String::new();
         }
         enum PlannedMod {
             Ext(String, u32, Option<String>),
@@ -1121,8 +1066,7 @@ impl Page {
             Fail(u32),
         }
         let mut batch_roots: Vec<(String, Option<String>)> = Vec::new();
-        let mut batch_idx_by_url: std::collections::HashMap<String, usize> =
-            std::collections::HashMap::new();
+        let mut batch_idx_by_url: HashMap<String, usize> = HashMap::new();
         let mut planned_by_mod: Vec<Option<(Option<usize>, PlannedMod)>> =
             Vec::with_capacity(module_scripts.len());
         for ms in &module_scripts {
@@ -1167,10 +1111,10 @@ impl Page {
                 };
                 if let Some(entry) = ok_entry {
                     let final_u = entry.final_url.clone();
-                    let decoded_code = helpers::decode_utf8_bom_only(&entry.raw_bytes);
                     let idx = *batch_idx_by_url.entry(full_url.clone()).or_insert_with(|| {
                         let i = batch_roots.len();
-                        let inline_code = (final_u == full_url).then_some(decoded_code);
+                        let inline_code = (final_u == full_url)
+                            .then(|| helpers::decode_utf8_bom_only(&entry.raw_bytes));
                         batch_roots.push((full_url.clone(), inline_code));
                         i
                     });
@@ -1204,6 +1148,66 @@ impl Page {
                 planned_by_mod.push(None);
             }
         }
+        let async_ext_urls: HashSet<String> = async_module_specs
+            .iter()
+            .filter_map(|ms| {
+                ms.src
+                    .as_deref()
+                    .map(|s| resolve_module_specifier(s, &ms.base_url))
+            })
+            .collect();
+        if let Some(js) = &self.js {
+            for (url, res) in &mut module_sources {
+                if let Ok(entry) = res {
+                    // Root 0 with inline code registers on pass 1 before any import runs.
+                    let root0_inline = batch_idx_by_url
+                        .get(url)
+                        .is_some_and(|&idx| idx == 0 && batch_roots[0].1.is_some());
+                    if !root0_inline {
+                        let code = batch_idx_by_url
+                            .get(url)
+                            .and_then(|&idx| batch_roots[idx].1.clone())
+                            .unwrap_or_else(|| helpers::decode_utf8_bom_only(&entry.raw_bytes));
+                        js.seed_module_cache_entry(
+                            url.clone(),
+                            entry.final_url.clone(),
+                            entry.content_type.clone(),
+                            code,
+                        );
+                    }
+                    if !async_ext_urls.contains(url) {
+                        entry.raw_bytes = Vec::new();
+                    }
+                }
+            }
+            let mut combined_inflight = wave_inflight_handoff;
+            if let Some(graph) = self.preloaded_module_graph.take() {
+                let (completed, inflight) = graph.into_handoff();
+                for (url, entry) in completed {
+                    if !module_sources.contains_key(&url)
+                        && !entry.content_type.to_ascii_lowercase().contains("charset=")
+                    {
+                        js.seed_module_cache_entry(
+                            url,
+                            entry.final_url,
+                            entry.content_type,
+                            entry.code,
+                        );
+                    }
+                }
+                for (url, handle) in inflight {
+                    combined_inflight.entry(url).or_insert(handle);
+                }
+            }
+            if !combined_inflight.is_empty() {
+                js.seed_module_preloads(combined_inflight);
+            }
+        } else {
+            self.preloaded_module_graph = None;
+        }
+        if async_module_specs.is_empty() {
+            module_sources.clear();
+        }
 
         let graph_budget_ms = script_deadline_ms
             .max(module_eval_budget_ms())
@@ -1218,8 +1222,7 @@ impl Page {
         // Fetch Wave 2 (`defer` + `async` external classic scripts together in
         // parallel so completion order distinguishes fast async scripts from
         // slow defer/async scripts per HTML §4.12.1.1).
-        let mut wave2_arrival_rank: std::collections::HashMap<usize, usize> =
-            std::collections::HashMap::new();
+        let mut wave2_arrival_rank: HashMap<usize, usize> = HashMap::new();
         if !post_parse_classic_tasks.is_empty() {
             let (wave2_results, wave2_cut) = super::preload::fetch_classic_script_wave(
                 post_parse_classic_tasks,
@@ -1304,17 +1307,9 @@ impl Page {
             let script = &all_to_execute[c_idx];
             self.run_classic_with_ctx(
                 c_idx,
-                script.src.is_some(),
-                &script.inline,
-                script.nid,
-                &script.base_url,
+                script,
                 -1,
                 script_deadline_ms,
-                ClassicScriptSecurity {
-                    nonce: script.nonce.as_deref(),
-                    integrity: script.integrity.as_deref(),
-                    crossorigin: script.crossorigin.as_deref(),
-                },
                 &mut fetched,
                 &intercept_ids,
             );
@@ -1332,17 +1327,9 @@ impl Page {
                     let script = &all_to_execute[c_idx];
                     self.run_classic_with_ctx(
                         c_idx,
-                        script.src.is_some(),
-                        &script.inline,
-                        script.nid,
-                        &script.base_url,
+                        script,
                         -1,
                         script_deadline_ms,
-                        ClassicScriptSecurity {
-                            nonce: script.nonce.as_deref(),
-                            integrity: script.integrity.as_deref(),
-                            crossorigin: script.crossorigin.as_deref(),
-                        },
                         &mut fetched,
                         &intercept_ids,
                     );
@@ -1382,7 +1369,7 @@ impl Page {
                             };
                             self.set_script_ctx(0, "", None, None);
                             if let Some(Ok(())) = res {
-                                let em = std::collections::HashMap::new();
+                                let em = HashMap::new();
                                 self.record_network_event(&url, "GET", "Script", 200, &em, &em, 0);
                                 self.dispatch_parser_script_event_sync(nid, "load");
                             } else if let Some(Err(e)) = res {
@@ -1434,6 +1421,10 @@ impl Page {
 
         if wait_until == crate::lifecycle::WaitUntil::DomContentLoaded {
             self.settle_until_idle(50).await;
+            if let Some(js) = &self.js {
+                js.set_document_script_preloads(HashMap::new());
+                js.clear_module_source_cache();
+            }
             return;
         }
 
@@ -1447,17 +1438,9 @@ impl Page {
             let script = &all_to_execute[c_idx];
             self.run_classic_with_ctx(
                 c_idx,
-                script.src.is_some(),
-                &script.inline,
-                script.nid,
-                &script.base_url,
+                script,
                 -1,
                 script_deadline_ms,
-                ClassicScriptSecurity {
-                    nonce: script.nonce.as_deref(),
-                    integrity: script.integrity.as_deref(),
-                    crossorigin: script.crossorigin.as_deref(),
-                },
                 &mut fetched,
                 &intercept_ids,
             );
@@ -1470,6 +1453,7 @@ impl Page {
             post_parse_deadline,
         )
         .await;
+        module_sources.clear();
 
         let pre_load_ceil = nav_deadline.checked_sub(tokio::time::Duration::from_millis(300));
         self.settle_pending_work_until(pre_load_ceil, None).await;
@@ -1492,6 +1476,10 @@ impl Page {
             let post_load_ceil = nav_deadline.checked_sub(tokio::time::Duration::from_millis(80));
             self.settle_pending_work_until(post_load_ceil, Some(1_000))
                 .await;
+        }
+        if let Some(js) = &self.js {
+            js.set_document_script_preloads(HashMap::new());
+            js.clear_module_source_cache();
         }
     }
 }

@@ -4,6 +4,7 @@
 //! module names the keyframe table, the transform parser, and `var()`.
 
 use crate::computed::ComputedStyle;
+use crate::custom_props::CustomProps;
 use crate::geom::{Color, FontCtx, Length, Transform2D};
 use crate::len_parse::CssF32;
 use crate::transform::parse_transform;
@@ -88,10 +89,7 @@ enum StopTransform {
     T(Transform2D),
 }
 
-fn stop_transform(
-    stop: &KeyframeStop,
-    custom: &std::collections::HashMap<String, String>,
-) -> StopTransform {
+fn stop_transform(stop: &KeyframeStop, custom: &CustomProps) -> StopTransform {
     let Some((_, raw)) = stop.decls.iter().rev().find(|(k, _)| k == "transform") else {
         return StopTransform::Absent;
     };
@@ -104,11 +102,7 @@ fn stop_transform(
         .unwrap_or(StopTransform::Absent)
 }
 
-fn stop_num(
-    stop: &KeyframeStop,
-    prop: &str,
-    custom: &std::collections::HashMap<String, String>,
-) -> Option<f32> {
+fn stop_num(stop: &KeyframeStop, prop: &str, custom: &CustomProps) -> Option<f32> {
     let (_, raw) = stop.decls.iter().rev().find(|(k, _)| k == prop)?;
     let sub = substitute_vars(raw, custom, 0).unwrap_or_else(|| raw.clone());
     sub.trim().css_f32().filter(|n| n.is_finite())
@@ -371,24 +365,20 @@ fn resolve_kf_custom_val(
     let trimmed = raw.trim();
     let low = trimmed.to_ascii_lowercase();
     if low == "initial" {
-        return crate::props::lookup_with_fonts(&std::collections::HashMap::new(), prop, fonts);
+        return crate::props::lookup_with_fonts(&CustomProps::new(), prop, fonts);
     }
     if low == "inherit" {
         return parent
             .and_then(|p| crate::props::lookup_with_fonts(&p.custom, prop, fonts))
-            .or_else(|| {
-                crate::props::lookup_with_fonts(&std::collections::HashMap::new(), prop, fonts)
-            });
+            .or_else(|| crate::props::lookup_with_fonts(&CustomProps::new(), prop, fonts));
     }
     if matches!(low.as_str(), "unset" | "revert" | "revert-layer") {
         if crate::props::is_non_inherited(prop) {
-            return crate::props::lookup_with_fonts(&std::collections::HashMap::new(), prop, fonts);
+            return crate::props::lookup_with_fonts(&CustomProps::new(), prop, fonts);
         }
         return parent
             .and_then(|p| crate::props::lookup_with_fonts(&p.custom, prop, fonts))
-            .or_else(|| {
-                crate::props::lookup_with_fonts(&std::collections::HashMap::new(), prop, fonts)
-            });
+            .or_else(|| crate::props::lookup_with_fonts(&CustomProps::new(), prop, fonts));
     }
     let sub = substitute_vars(trimmed, &style.custom, 0)?;
     match crate::props::compute_registered(prop, &sub, fonts) {
@@ -505,10 +495,7 @@ fn apply_stops(
             }
         }
         if !updates.is_empty() {
-            let map = std::sync::Arc::make_mut(&mut style.custom);
-            for (k, v) in updates {
-                map.insert(k, v);
-            }
+            style.custom.extend(updates);
             if let Some(with_var) = style.raw_custom_with_var.clone() {
                 for (k, raw_v) in with_var {
                     if let Some(sub) = substitute_vars(raw_v.trim(), &style.custom, 0) {
@@ -518,7 +505,7 @@ fn apply_stops(
                             Some(None) => None,
                         };
                         if let Some(rv) = resolved {
-                            std::sync::Arc::make_mut(&mut style.custom).insert(k, rv);
+                            style.custom.insert(k, rv);
                         }
                     }
                 }

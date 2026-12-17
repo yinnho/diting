@@ -28,6 +28,15 @@ const SELECTOR_CACHE_CAP: usize = 256;
 const SELECTOR_CACHE_MAX_LEN: usize = 4096;
 const MAX_SELECTOR_NESTING_DEPTH: usize = 64;
 
+/// Clear the current thread's parsed-selector cache and free its table buffer.
+pub fn clear_thread_selector_cache() {
+    SELECTOR_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        cache.clear();
+        cache.shrink_to_fit();
+    });
+}
+
 /// Reject pathologically nested selectors (e.g. `:is(:is(...))` × 4000) before
 /// entering `diting_selectors`'s recursive `parse_nested_block` parser so
 /// untrusted JS/CSS cannot overflow the native call stack.
@@ -422,5 +431,27 @@ impl DomTree {
             cur = parent;
         }
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_thread_selector_cache_empties_current_thread_cache() {
+        let _ = parse_selector_arc("div > p.cached-selector").expect("selector parses");
+        let populated = SELECTOR_CACHE.with(|c| c.borrow().contains_key("div > p.cached-selector"));
+        assert!(populated);
+
+        clear_thread_selector_cache();
+        let empty = SELECTOR_CACHE.with(|c| c.borrow().is_empty());
+        assert!(empty);
+
+        // Subsequent parses still succeed and repopulate the cache.
+        let _ = parse_selector_arc("div > p.cached-selector").expect("selector re-parses");
+        let repopulated =
+            SELECTOR_CACHE.with(|c| c.borrow().contains_key("div > p.cached-selector"));
+        assert!(repopulated);
     }
 }

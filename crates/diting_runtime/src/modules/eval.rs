@@ -2,13 +2,14 @@
 //!
 //! Mirrors deno_core 0.411 `modules/map/evaluation.rs`. The law:
 //! `module.evaluate()` on an instantiated module returns V8's INTERNAL
-//! TLA promise; we attach then2 handlers whose state rides in a
-//! `v8::External` (`Box::into_raw`), they clear
+//! TLA promise; we attach then2 handlers keyed by a monotonic eval id into
+//! an isolate-owned `PendingEvalSlot`, they clear
 //! `pending_mod_evaluation`, wake the host loop, and complete our
 //! oneshot; the returned future is the oneshot's receiver. Already
-//! `Evaluated` → immediately ready. Under terminate the sender is dropped
-//! un-sent → the receiver resolves `Terminated` (upstream's
-//! `ExecutionTerminated`).
+//! `Evaluated` → immediately ready. Under terminate or isolate teardown
+//! the slot drops any unsettled `EvalState` and its sender un-sent → the
+//! receiver resolves `Terminated` (upstream's `ExecutionTerminated`)
+//! without leaking `ModuleMap` or `ModuleLoader`.
 //!
 //! Dropped from upstream: the `main_module_callbacks` notify fan-out (our
 //! host has no main-module notify contract) and the
@@ -19,12 +20,13 @@
 //! The oneshot is ours, std-only: upstream reaches for tokio's.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
-use super::map::ModuleMap;
+use super::map::{module_map_from_scope, ModuleMap};
 use super::ModuleId;
 
 /// Why a module evaluation failed. `Threw` carries the exception's
@@ -145,15 +147,34 @@ impl Future for ModEvaluateFuture {
     }
 }
 
-/// The state riding in the handlers' External — recovered by
-/// `Box::from_raw` exactly once (the fulfilled/rejected pair each get
-/// their own External copy of the same raw pointer; whichever runs first
-/// consumes the Box, and both run at most once because a promise settles
-/// once — the same lifetime law upstream's ModEvaluate box obeys).
+/// Per-evaluation completion state stored in [`PendingEvalSlot`] on the
+/// isolate rather than `Box::into_raw` inside a `v8::External`.
+///
+/// Holding no `Rc<ModuleMap>` here (callbacks recover the map from
+/// `ModuleSlot` on the isolate) and owning the table in an isolate slot
+/// ensures `OwnedIsolate::drop` (`prepare_annex_for_dispose`) drops every
+/// unsettled `EvalState` — and its `OneshotSender` — with zero leaked
+/// bytes, zero `Rc` cycles, and zero `unsafe`.
 struct EvalState {
-    map: Rc<ModuleMap>,
     sender: Option<OneshotSender<Result<(), ModuleEvalError>>>,
     url: String,
+}
+
+#[derive(Default)]
+struct PendingEvalTable {
+    next_id: u64,
+    entries: HashMap<u64, EvalState>,
+}
+
+type PendingEvalSlot = Rc<RefCell<PendingEvalTable>>;
+
+fn ensure_pending_eval_slot(scope: &mut v8::PinScope<'_, '_>) -> PendingEvalSlot {
+    if let Some(slot) = scope.get_slot::<PendingEvalSlot>() {
+        return slot.clone();
+    }
+    let slot = Rc::new(RefCell::new(PendingEvalTable::default()));
+    scope.set_slot::<PendingEvalSlot>(slot.clone());
+    slot
 }
 
 fn report_module_uncaught_error(
@@ -183,11 +204,19 @@ fn report_module_uncaught_error(
     }
 }
 
-fn take_state(arg: v8::Local<v8::Value>) -> EvalState {
-    let external = v8::Local::<v8::External>::try_from(arg).unwrap();
-    // SAFETY: the pointer was created by Box::into_raw in mod_evaluate and
-    // is consumed exactly once (a promise settles once).
-    *unsafe { Box::from_raw(external.value() as *mut EvalState) }
+fn take_state(
+    scope: &mut v8::PinScope<'_, '_>,
+    arg: v8::Local<v8::Value>,
+) -> Option<(EvalState, bool)> {
+    let (id, lossless) = v8::Local::<v8::BigInt>::try_from(arg).ok()?.u64_value();
+    if !lossless {
+        return None;
+    }
+    let slot = scope.get_slot::<PendingEvalSlot>()?.clone();
+    let mut table = slot.borrow_mut();
+    let state = table.entries.remove(&id)?;
+    let still_pending = !table.entries.is_empty();
+    Some((state, still_pending))
 }
 
 fn on_fulfilled(
@@ -195,13 +224,16 @@ fn on_fulfilled(
     args: v8::FunctionCallbackArguments<'_>,
     _rv: v8::ReturnValue,
 ) {
-    let mut state = take_state(args.data());
-    state.map.pending_mod_evaluation.set(false);
-    state.map.wake();
+    let Some((mut state, still_pending)) = take_state(scope, args.data()) else {
+        return;
+    };
+    if let Some(map) = module_map_from_scope(scope) {
+        map.pending_mod_evaluation.set(still_pending);
+        map.wake();
+    }
     if let Some(sender) = state.sender.take() {
         sender.send(Ok(()));
     }
-    let _ = scope;
 }
 
 fn on_rejected(
@@ -209,9 +241,13 @@ fn on_rejected(
     args: v8::FunctionCallbackArguments<'_>,
     _rv: v8::ReturnValue,
 ) {
-    let mut state = take_state(args.data());
-    state.map.pending_mod_evaluation.set(false);
-    state.map.wake();
+    let Some((mut state, still_pending)) = take_state(scope, args.data()) else {
+        return;
+    };
+    if let Some(map) = module_map_from_scope(scope) {
+        map.pending_mod_evaluation.set(still_pending);
+        map.wake();
+    }
     let err = args.get(0);
     // HTML §8.1.6.5 "run a module script": an uncaught exception from a
     // `<script type="module">` is reported via "report an exception" on
@@ -290,20 +326,27 @@ impl ModuleMap {
         let promise = v8::Local::<v8::Promise>::try_from(value)
             .expect("module evaluation result is a promise under TLA");
 
-        let state = v8::External::new(
-            tc,
-            Box::into_raw(Box::new(EvalState {
-                map: self.clone(),
-                sender: Some(sender),
-                url: url.clone(),
-            })) as _,
-        );
+        let eval_slot = ensure_pending_eval_slot(tc);
+        let eval_id = {
+            let mut table = eval_slot.borrow_mut();
+            table.next_id = table.next_id.wrapping_add(1);
+            let id = table.next_id;
+            table.entries.insert(
+                id,
+                EvalState {
+                    sender: Some(sender),
+                    url: url.clone(),
+                },
+            );
+            id
+        };
 
+        let eval_id_val = v8::BigInt::new_from_u64(tc, eval_id);
         let on_fulfilled_fn = v8::FunctionBuilder::<v8::Function>::new(on_fulfilled)
-            .data(state.into())
+            .data(eval_id_val.into())
             .build(tc);
         let on_rejected_fn = v8::FunctionBuilder::<v8::Function>::new(on_rejected)
-            .data(state.into())
+            .data(eval_id_val.into())
             .build(tc);
 
         if on_fulfilled_fn.is_none()
@@ -312,22 +355,29 @@ impl ModuleMap {
                 .then2(tc, on_fulfilled_fn.unwrap(), on_rejected_fn.unwrap())
                 .is_none()
         {
-            // Attaching failed (shutdown-shape stack pressure). Consume the
-            // state box back and synthesize the verdict from the promise
+            // Attaching failed (shutdown-shape stack pressure). Reclaim the
+            // pending state and synthesize the verdict from the promise
             // itself, upstream's fallback ladder verbatim.
-            let state = take_state(state.into());
-            self.pending_mod_evaluation.set(false);
-            if let Some(sender) = state.sender {
-                match promise.state() {
-                    v8::PromiseState::Fulfilled => sender.send(Ok(())),
-                    v8::PromiseState::Rejected => {
-                        let result = promise.result(tc);
-                        let msg = value_to_message(tc, result);
-                        sender.send(Err(ModuleEvalError::Threw(msg)));
-                    }
-                    v8::PromiseState::Pending => {
-                        // Nothing to report and no way to be woken — the
-                        // sender drop is the terminated signal.
+            let (state, still_pending) = {
+                let mut table = eval_slot.borrow_mut();
+                let state = table.entries.remove(&eval_id);
+                let still_pending = !table.entries.is_empty();
+                (state, still_pending)
+            };
+            self.pending_mod_evaluation.set(still_pending);
+            if let Some(mut state) = state {
+                if let Some(sender) = state.sender.take() {
+                    match promise.state() {
+                        v8::PromiseState::Fulfilled => sender.send(Ok(())),
+                        v8::PromiseState::Rejected => {
+                            let result = promise.result(tc);
+                            let msg = value_to_message(tc, result);
+                            sender.send(Err(ModuleEvalError::Threw(msg)));
+                        }
+                        v8::PromiseState::Pending => {
+                            // Nothing to report and no way to be woken — the
+                            // sender drop is the terminated signal.
+                        }
                     }
                 }
             }
@@ -349,4 +399,212 @@ fn value_to_message(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) -> St
         .to_string(scope)
         .unwrap_or_else(|| v8::String::new(scope, "<unprintable exception>").unwrap());
     string.to_rust_string_lossy(scope)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::modules::map::ModuleSlot;
+    use crate::modules::{ModuleLoadResponse, ModuleLoader, ModuleLoaderError};
+    use crate::vm::Vm;
+    use std::sync::Arc;
+    use url::Url;
+
+    struct TrackingLoader {
+        token: Arc<()>,
+    }
+
+    impl ModuleLoader for TrackingLoader {
+        fn resolve(&self, specifier: &str, referrer: &str) -> Result<Url, ModuleLoaderError> {
+            Url::parse(specifier)
+                .or_else(|_| Url::parse(referrer).and_then(|base| base.join(specifier)))
+                .map_err(|_| ModuleLoaderError::generic(format!("invalid specifier {specifier:?}")))
+        }
+
+        fn load(&self, url: &Url, _maybe_referrer: Option<&str>) -> ModuleLoadResponse {
+            let _ = &self.token;
+            ModuleLoadResponse::Sync(Err(ModuleLoaderError::generic(format!(
+                "unexpected external load {url}"
+            ))))
+        }
+    }
+
+    fn block_on_sync<F: Future>(fut: F) -> F::Output {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut fut = Box::pin(fut);
+        loop {
+            match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(v) => return v,
+                Poll::Pending => std::hint::spin_loop(),
+            }
+        }
+    }
+
+    #[test]
+    fn unsettled_tla_drops_module_map_and_loader_on_vm_drop() {
+        let token = Arc::new(());
+        let loader: Rc<dyn ModuleLoader> = Rc::new(TrackingLoader {
+            token: Arc::clone(&token),
+        });
+        let loader_weak = Rc::downgrade(&loader);
+
+        let mut vm = Vm::new();
+        vm.install_modules(loader);
+
+        let map_weak = vm
+            .with_isolate(|iso| iso.get_slot::<ModuleSlot>().map(Rc::downgrade))
+            .expect("ModuleSlot installed");
+
+        let id = block_on_sync(vm.load_side_es_module_from_code(
+            "https://t.test/unsettled.js",
+            "await new Promise(() => {});".to_string(),
+        ))
+        .expect("module loads");
+
+        let mut eval_fut = Box::pin(vm.mod_evaluate(id));
+        let eval_slot_weak = vm
+            .with_isolate(|iso| iso.get_slot::<PendingEvalSlot>().map(Rc::downgrade))
+            .expect("PendingEvalSlot installed");
+
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(eval_fut.as_mut().poll(&mut cx), Poll::Pending));
+        assert!(vm.has_pending_module_evaluation());
+        assert_eq!(Arc::strong_count(&token), 2);
+        assert_eq!(loader_weak.strong_count(), 1);
+        assert_eq!(map_weak.strong_count(), 1);
+
+        // Dropping the Vm while TLA is still pending must free PendingEvalSlot,
+        // ModuleMap, and ModuleLoader — zero retained references.
+        drop(vm);
+
+        assert_eq!(
+            eval_slot_weak.strong_count(),
+            0,
+            "PendingEvalSlot must drop with the isolate"
+        );
+        assert_eq!(
+            map_weak.strong_count(),
+            0,
+            "ModuleMap must not leak when a TLA promise never settles"
+        );
+        assert_eq!(
+            loader_weak.strong_count(),
+            0,
+            "ModuleLoader must not leak when a TLA promise never settles"
+        );
+        assert_eq!(
+            Arc::strong_count(&token),
+            1,
+            "loader-owned Arc must drop on isolate teardown"
+        );
+        // The dropped OneshotSender resolves the pending future as Terminated.
+        assert_eq!(
+            eval_fut.as_mut().poll(&mut cx),
+            Poll::Ready(Err(ModuleEvalError::Terminated))
+        );
+    }
+
+    #[test]
+    fn settled_tla_fulfill_and_reject_clear_pending_eval_table() {
+        let token = Arc::new(());
+        let loader: Rc<dyn ModuleLoader> = Rc::new(TrackingLoader { token });
+        let mut vm = Vm::new();
+        vm.install_modules(loader);
+
+        let ok_id = block_on_sync(vm.load_side_es_module_from_code(
+            "https://t.test/ok.js",
+            "globalThis.okVal = await Promise.resolve('done');".to_string(),
+        ))
+        .expect("ok module loads");
+        let mut ok_fut = Box::pin(vm.mod_evaluate(ok_id));
+        let mut cx = Context::from_waker(Waker::noop());
+        let ok_res = loop {
+            if let Poll::Ready(r) = ok_fut.as_mut().poll(&mut cx) {
+                break r;
+            }
+            vm.poll().unwrap();
+        };
+        assert_eq!(ok_res, Ok(()));
+        assert!(!vm.has_pending_module_evaluation());
+        assert_eq!(vm.eval_string("globalThis.okVal").unwrap(), "done");
+
+        let err_id = block_on_sync(vm.load_side_es_module_from_code(
+            "https://t.test/err.js",
+            "await Promise.reject(new Error('tla-boom'));".to_string(),
+        ))
+        .expect("err module loads");
+        let mut err_fut = Box::pin(vm.mod_evaluate(err_id));
+        let err_res = loop {
+            if let Poll::Ready(r) = err_fut.as_mut().poll(&mut cx) {
+                break r;
+            }
+            vm.poll().unwrap();
+        };
+        match err_res {
+            Err(ModuleEvalError::Threw(msg)) => {
+                assert!(msg.contains("tla-boom"), "unexpected error: {msg}");
+            }
+            other => panic!("expected Threw, got {other:?}"),
+        }
+        assert!(!vm.has_pending_module_evaluation());
+        let remaining = vm.with_isolate(|iso| {
+            iso.get_slot::<PendingEvalSlot>()
+                .map(|s| s.borrow().entries.len())
+                .unwrap_or(0)
+        });
+        assert_eq!(remaining, 0);
+    }
+
+    #[test]
+    fn concurrent_tla_modules_stay_pending_until_last_settles() {
+        let token = Arc::new(());
+        let loader: Rc<dyn ModuleLoader> = Rc::new(TrackingLoader { token });
+        let mut vm = Vm::new();
+        vm.install_modules(loader);
+
+        let id_a = block_on_sync(
+            vm.load_side_es_module_from_code(
+                "https://t.test/a.js",
+                "await new Promise(r => { globalThis.__resA = r; }); globalThis.doneA = true;"
+                    .to_string(),
+            ),
+        )
+        .unwrap();
+        let id_b = block_on_sync(
+            vm.load_side_es_module_from_code(
+                "https://t.test/b.js",
+                "await new Promise(r => { globalThis.__resB = r; }); globalThis.doneB = true;"
+                    .to_string(),
+            ),
+        )
+        .unwrap();
+
+        let mut fut_a = Box::pin(vm.mod_evaluate(id_a));
+        let mut fut_b = Box::pin(vm.mod_evaluate(id_b));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(fut_a.as_mut().poll(&mut cx), Poll::Pending));
+        assert!(matches!(fut_b.as_mut().poll(&mut cx), Poll::Pending));
+        assert!(vm.has_pending_module_evaluation());
+
+        // Settle B first; A is still in flight so pending_mod_evaluation must stay true.
+        vm.eval_string("globalThis.__resB()").unwrap();
+        vm.poll().unwrap();
+        assert_eq!(fut_b.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+        assert!(matches!(fut_a.as_mut().poll(&mut cx), Poll::Pending));
+        assert!(
+            vm.has_pending_module_evaluation(),
+            "pending flag must remain true while module A is still awaiting"
+        );
+
+        // Settle A; now both are done and pending_mod_evaluation clears.
+        vm.eval_string("globalThis.__resA()").unwrap();
+        vm.poll().unwrap();
+        assert_eq!(fut_a.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+        assert!(!vm.has_pending_module_evaluation());
+        assert_eq!(
+            vm.eval_string("globalThis.doneA && globalThis.doneB")
+                .unwrap(),
+            "true"
+        );
+    }
 }

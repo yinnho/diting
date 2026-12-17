@@ -20,6 +20,14 @@ thread_local! {
     static SCALE_CTX: RefCell<ScaleContext> = RefCell::new(ScaleContext::new());
 }
 
+/// Reset the current thread's swash outline `ScaleContext` so exited/idle
+/// session threads drop cached glyph-scaling buffers.
+pub(super) fn clear_scale_ctx() {
+    SCALE_CTX.with(|ctx| {
+        *ctx.borrow_mut() = ScaleContext::new();
+    });
+}
+
 /// Glyphs whose swash raster panicked and was absorbed by [`render_guarded`].
 pub(super) static SWASH_PANIC_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 

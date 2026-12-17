@@ -33,7 +33,8 @@ jobs:
           # since failed at link. Fresh key = fresh cache = fresh download;
           # a stale cache self-heals on a key bump, so never reuse this key
           # across v8 asset changes.
-          key: test-screenshot-v3
+          # v4: _ptrcomp librusty_v8.a ABI change in OUT_DIR (v8_enable_pointer_compression).
+          key: test-screenshot-v4
       - name: Test
         # #64 ⑤-3: nextest over libtest = per-process isolation (feature
         # bleed between tests in one binary dies), retries (.config/
@@ -98,7 +99,8 @@ jobs:
         with:
           # Separate cache: clippy check fingerprints differ from the check/test
           # jobs; same v8 OUT_DIR poisoning caveat as the test job applies.
-          key: clippy-v3
+          # v4: _ptrcomp librusty_v8.a ABI change in OUT_DIR (v8_enable_pointer_compression).
+          key: clippy-v4
       - name: Clippy
         run: cargo clippy --workspace --all-targets --features stealth,screenshot -- -D warnings
       - name: Feature-combination compile gates

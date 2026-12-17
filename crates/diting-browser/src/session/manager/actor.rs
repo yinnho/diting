@@ -157,7 +157,7 @@ pub(super) fn session_thread(
         .build()
         .expect("failed to build session runtime");
 
-    rt.block_on(async {
+    let close_reply: Option<oneshot::Sender<()>> = rt.block_on(async {
         let local = tokio::task::LocalSet::new();
 
         local
@@ -370,8 +370,12 @@ pub(super) fn session_thread(
                 // #278: defer on-demand layout release until the session goes idle
                 // so back-to-back commands (e.g. Playwright locator/innerText bursts)
                 // reuse the warm cascade/layout caches instead of rebuilding per RPC.
+                // Also arm release after a non-blank initial `page.goto()` so
+                // `/session/create` reclaims layout caches even with no follow-up RPC.
                 #[cfg(feature = "screenshot")]
-                let mut layout_release_pending = false;
+                let mut layout_release_pending = pages_loaded > 0
+                    && !page.url().is_empty()
+                    && !page.url().eq_ignore_ascii_case("about:blank");
                 // #70: the background-budget clock — time since the last
                 // command, and the timer level currently applied.
                 let background_after = diting::env_knobs::background_after_secs();
@@ -406,6 +410,7 @@ pub(super) fn session_thread(
                     last_registered_realm: None,
                 };
                 actor.sync_isolate_handle();
+                let mut close_reply: Option<oneshot::Sender<()>> = None;
                 loop {
                     // hosted-incident 10-14: a realm the heap guard has
                     // terminated three times is unmanageable — each trip
@@ -645,7 +650,7 @@ pub(super) fn session_thread(
                         }
                         SessionCommand::Close { reply } => {
                             super::pause_eval::clear_session_worker_handles(&actor.session_id);
-                            let _ = reply.send(());
+                            close_reply = Some(reply);
                             break;
                         }
                     }
@@ -696,10 +701,16 @@ pub(super) fn session_thread(
                         tokio::time::sleep(std::time::Duration::from_nanos(duty_spent.saturating_mul(3))).await;
                     }
                 }
+                close_reply
             })
-            .await;
+            .await
     });
-    rt.shutdown_background();
+    // Wait briefly for short-lived blocking/DNS tasks to finish cleanly
+    // instead of keeping blocking pool threads alive for 10s in the background.
+    rt.shutdown_timeout(std::time::Duration::from_millis(50));
+    // Clear thread-local DOM/CSS/text caches BEFORE returning pages to the OS
+    // so their heap buffers are purged in the same `mi_collect(true)` pass.
+    diting::clear_thread_caches();
     // The page and its isolate are gone: return their pages to the OS.
     if std::env::var("DITING_REALM_HEAP_STATS")
         .map(|v| v != "0" && !v.is_empty())
@@ -708,6 +719,11 @@ pub(super) fn session_thread(
         eprintln!("actor task ended");
     }
     crate::release_mem::release_to_os();
+    // Acknowledge Close only after Page, V8 isolate, runtime, and TLS caches
+    // are dropped and purged so callers observe post-teardown RSS synchronously.
+    if let Some(reply) = close_reply {
+        let _ = reply.send(());
+    }
 }
 
 /// The session thread's per-session state, one handler method per

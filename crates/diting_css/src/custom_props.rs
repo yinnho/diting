@@ -1,0 +1,581 @@
+//! Persistent parent-chain scope for CSS custom properties (`--*`).
+//!
+//! Design systems (GitHub Primer, Tailwind, Material) declare hundreds of
+//! custom properties on `:root` and override a handful on descendants.
+//! Representing `ComputedStyle::custom` as an `Arc`-linked parent chain turns
+//! inheritance into an O(1) refcount bump and per-element overrides into a
+//! tiny local overlay map instead of cloning the full ancestor map.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+/// Maximum parent-chain depth before flattening into a fresh root scope.
+/// Bounds worst-case `get()` lookup to O(MAX_CHAIN_DEPTH) on deep trees.
+const MAX_CHAIN_DEPTH: u16 = 24;
+
+#[inline]
+fn value_has_revert_ci(s: &str) -> bool {
+    s.as_bytes()
+        .windows(6)
+        .any(|w| w.eq_ignore_ascii_case(b"revert"))
+}
+
+#[derive(Debug)]
+struct CustomScope {
+    parent: Option<Arc<CustomScope>>,
+    /// `Some(v)` binds `--k` to `v`; `None` is a tombstone masking any
+    /// ancestor binding (for removed or `inherits: false` `@property` names).
+    /// Invariant: root scopes (`parent.is_none()`) never store `None` entries.
+    local: HashMap<String, Option<String>>,
+    /// Chain depth (root scope = 1).
+    depth: u16,
+    /// Conservative over-approximation: true if any value written in this
+    /// scope or an ancestor contains ASCII-case-insensitive `"revert"`.
+    /// Fits inside alignment padding after `depth`.
+    may_contain_revert: bool,
+}
+
+/// Persistent parent-chain custom-property map (`--*`).
+#[derive(Clone, Default, Debug)]
+pub struct CustomProps(Option<Arc<CustomScope>>);
+
+/// Iterator over effective `(name, value)` pairs of a [`CustomProps`] chain.
+pub enum CustomPropsIter<'a> {
+    Empty,
+    Single(std::collections::hash_map::Iter<'a, String, Option<String>>),
+    Chained(std::vec::IntoIter<(&'a String, &'a String)>),
+}
+
+impl<'a> Iterator for CustomPropsIter<'a> {
+    type Item = (&'a String, &'a String);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Empty => None,
+            Self::Single(it) => it.find_map(|(k, v)| v.as_ref().map(|val| (k, val))),
+            Self::Chained(it) => it.next(),
+        }
+    }
+}
+
+/// Iterator over effective values of a [`CustomProps`] chain.
+pub struct CustomPropsValues<'a>(CustomPropsIter<'a>);
+
+impl<'a> Iterator for CustomPropsValues<'a> {
+    type Item = &'a String;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next().map(|(_, v)| v)
+    }
+}
+
+impl CustomProps {
+    /// Create an empty custom-property map (zero allocation).
+    pub fn new() -> Self {
+        Self(None)
+    }
+
+    /// Look up the effective value of `key`, walking up the parent chain.
+    /// Returns `None` immediately on a tombstone masking an ancestor binding.
+    pub fn get(&self, key: &str) -> Option<&String> {
+        let mut cur = self.0.as_deref();
+        while let Some(scope) = cur {
+            if let Some(entry) = scope.local.get(key) {
+                return entry.as_ref();
+            }
+            cur = scope.parent.as_deref();
+        }
+        None
+    }
+
+    /// True if `key` has an effective (non-tombstoned) binding.
+    pub fn contains_key(&self, key: &str) -> bool {
+        self.get(key).is_some()
+    }
+
+    /// True when both instances share the exact same underlying scope pointer
+    /// (or both are empty `None`).
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
+    /// Conservative O(1) gate for the cascade's `revert` / `revert-layer` scan:
+    /// false guarantees no effective value in the chain contains `"revert"`.
+    pub(crate) fn may_contain_revert(&self) -> bool {
+        self.0.as_deref().is_some_and(|s| s.may_contain_revert)
+    }
+
+    /// True if there are no effective (non-tombstoned) custom properties.
+    pub fn is_empty(&self) -> bool {
+        let Some(top) = self.0.as_deref() else {
+            return true;
+        };
+        if top.parent.is_none() {
+            return top.local.is_empty();
+        }
+        if top.local.values().any(Option::is_some) {
+            return false;
+        }
+        let mut masked: HashSet<&str> = top.local.keys().map(String::as_str).collect();
+        let mut cur = top.parent.as_deref();
+        while let Some(scope) = cur {
+            for (k, v) in &scope.local {
+                if masked.insert(k.as_str()) && v.is_some() {
+                    return false;
+                }
+            }
+            cur = scope.parent.as_deref();
+        }
+        true
+    }
+
+    /// Number of effective (non-shadowed, non-tombstoned) entries.
+    pub fn len(&self) -> usize {
+        let Some(top) = self.0.as_deref() else {
+            return 0;
+        };
+        if top.parent.is_none() {
+            return top.local.len();
+        }
+        let mut seen: HashSet<&str> = HashSet::with_capacity(top.local.len());
+        let mut count = 0usize;
+        let mut cur = Some(top);
+        while let Some(scope) = cur {
+            for (k, v) in &scope.local {
+                if seen.insert(k.as_str()) && v.is_some() {
+                    count += 1;
+                }
+            }
+            cur = scope.parent.as_deref();
+        }
+        count
+    }
+
+    /// Iterate over all effective `(name, value)` pairs.
+    /// Zero-allocation fast path when empty or backed by a single root scope.
+    pub fn iter(&self) -> CustomPropsIter<'_> {
+        let Some(top) = self.0.as_deref() else {
+            return CustomPropsIter::Empty;
+        };
+        if top.parent.is_none() {
+            return CustomPropsIter::Single(top.local.iter());
+        }
+        CustomPropsIter::Chained(self.collect_effective_pairs().into_iter())
+    }
+
+    /// Iterate over all effective values.
+    /// Zero-allocation fast path when empty or backed by a single root scope.
+    pub fn values(&self) -> CustomPropsValues<'_> {
+        CustomPropsValues(self.iter())
+    }
+
+    /// Push a local delta overlay (`Some(v)` = set, `None` = tombstone) on top
+    /// of `self` without cloning ancestor maps. Flattens into a fresh root
+    /// scope when chain depth reaches [`MAX_CHAIN_DEPTH`].
+    pub fn with_overlay(&self, mut local: HashMap<String, Option<String>>) -> Self {
+        if local.is_empty() {
+            return self.clone();
+        }
+        match self.0.as_ref() {
+            None => {
+                // Root scope invariant: never store tombstones.
+                local.retain(|_, v| v.is_some());
+                if local.is_empty() {
+                    return Self(None);
+                }
+                let may_contain_revert = local.values().flatten().any(|v| value_has_revert_ci(v));
+                Self(Some(Arc::new(CustomScope {
+                    parent: None,
+                    local,
+                    depth: 1,
+                    may_contain_revert,
+                })))
+            }
+            Some(parent_arc) => {
+                if parent_arc.depth >= MAX_CHAIN_DEPTH {
+                    return self.flatten_with(local);
+                }
+                let may_contain_revert = parent_arc.may_contain_revert
+                    || local.values().flatten().any(|v| value_has_revert_ci(v));
+                Self(Some(Arc::new(CustomScope {
+                    parent: Some(Arc::clone(parent_arc)),
+                    local,
+                    depth: parent_arc.depth + 1,
+                    may_contain_revert,
+                })))
+            }
+        }
+    }
+
+    /// Insert or overwrite a single binding. Mutates the top scope in place
+    /// when uniquely owned (`Arc::strong_count == 1`); otherwise pushes an
+    /// overlay scope.
+    pub fn insert(&mut self, key: String, value: String) {
+        let has_rev = value_has_revert_ci(&value);
+        if let Some(scope) = self.0.as_mut().and_then(Arc::get_mut) {
+            scope.local.insert(key, Some(value));
+            scope.may_contain_revert |= has_rev;
+            return;
+        }
+        let mut local = HashMap::with_capacity(1);
+        local.insert(key, Some(value));
+        *self = self.with_overlay(local);
+    }
+
+    /// Remove `key` from the effective map (masking any ancestor binding with
+    /// a tombstone). Mutates in place when uniquely owned.
+    pub fn remove(&mut self, key: &str) {
+        if !self.contains_key(key) {
+            return;
+        }
+        let mut mutated = false;
+        let mut became_empty = false;
+        if let Some(scope) = self.0.as_mut().and_then(Arc::get_mut) {
+            match scope.parent.as_deref() {
+                None => {
+                    scope.local.remove(key);
+                    became_empty = scope.local.is_empty();
+                }
+                Some(parent) => {
+                    if Self::scope_contains(parent, key) {
+                        scope.local.insert(key.to_string(), None);
+                    } else {
+                        scope.local.remove(key);
+                    }
+                }
+            }
+            mutated = true;
+        }
+        if became_empty {
+            self.0 = None;
+        }
+        if mutated {
+            return;
+        }
+        let mut local = HashMap::with_capacity(1);
+        local.insert(key.to_string(), None);
+        *self = self.with_overlay(local);
+    }
+
+    fn scope_contains(scope: &CustomScope, key: &str) -> bool {
+        let mut cur = Some(scope);
+        while let Some(s) = cur {
+            if let Some(entry) = s.local.get(key) {
+                return entry.is_some();
+            }
+            cur = s.parent.as_deref();
+        }
+        false
+    }
+
+    fn collect_effective_pairs(&self) -> Vec<(&String, &String)> {
+        let Some(top) = self.0.as_deref() else {
+            return Vec::new();
+        };
+        let mut seen: HashSet<&str> = HashSet::with_capacity(top.local.len());
+        let mut out: Vec<(&String, &String)> = Vec::with_capacity(top.local.len());
+        let mut cur = Some(top);
+        while let Some(scope) = cur {
+            for (k, v) in &scope.local {
+                if seen.insert(k.as_str()) {
+                    if let Some(val) = v.as_ref() {
+                        out.push((k, val));
+                    }
+                }
+            }
+            cur = scope.parent.as_deref();
+        }
+        out
+    }
+
+    fn flatten_with(&self, overlay: HashMap<String, Option<String>>) -> Self {
+        let mut flat: HashMap<String, Option<String>> = HashMap::new();
+        {
+            let mut seen: HashSet<&str> = overlay.keys().map(String::as_str).collect();
+            let mut cur = self.0.as_deref();
+            while let Some(scope) = cur {
+                for (k, v) in &scope.local {
+                    if seen.insert(k.as_str()) {
+                        if let Some(val) = v.as_ref() {
+                            flat.insert(k.clone(), Some(val.clone()));
+                        }
+                    }
+                }
+                cur = scope.parent.as_deref();
+            }
+        }
+        for (k, v) in overlay {
+            if v.is_some() {
+                flat.insert(k, v);
+            }
+        }
+        if flat.is_empty() {
+            return Self(None);
+        }
+        let may_contain_revert = flat.values().flatten().any(|v| value_has_revert_ci(v));
+        Self(Some(Arc::new(CustomScope {
+            parent: None,
+            local: flat,
+            depth: 1,
+            may_contain_revert,
+        })))
+    }
+}
+
+impl Extend<(String, String)> for CustomProps {
+    fn extend<T: IntoIterator<Item = (String, String)>>(&mut self, iter: T) {
+        let iter = iter.into_iter();
+        if let Some(scope) = self.0.as_mut().and_then(Arc::get_mut) {
+            for (k, v) in iter {
+                scope.may_contain_revert |= value_has_revert_ci(&v);
+                scope.local.insert(k, Some(v));
+            }
+            return;
+        }
+        let (lower, _) = iter.size_hint();
+        let mut local = HashMap::with_capacity(lower);
+        for (k, v) in iter {
+            local.insert(k, Some(v));
+        }
+        if !local.is_empty() {
+            *self = self.with_overlay(local);
+        }
+    }
+}
+
+impl FromIterator<(String, String)> for CustomProps {
+    fn from_iter<T: IntoIterator<Item = (String, String)>>(iter: T) -> Self {
+        let mut cp = Self::new();
+        cp.extend(iter);
+        cp
+    }
+}
+
+impl PartialEq for CustomProps {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (None, None) => true,
+            (Some(a), Some(b)) if Arc::ptr_eq(a, b) => true,
+            (None, Some(_)) => other.is_empty(),
+            (Some(_), None) => self.is_empty(),
+            (Some(a), Some(b)) if a.parent.is_none() && b.parent.is_none() => a.local == b.local,
+            (Some(a), Some(_)) if a.parent.is_none() => {
+                a.local.len() == other.len()
+                    && a.local
+                        .iter()
+                        .all(|(k, v)| v.as_ref().is_none_or(|val| other.get(k) == Some(val)))
+            }
+            (Some(_), Some(b)) if b.parent.is_none() => {
+                b.local.len() == self.len()
+                    && b.local
+                        .iter()
+                        .all(|(k, v)| v.as_ref().is_none_or(|val| self.get(k) == Some(val)))
+            }
+            _ => {
+                let pairs = self.collect_effective_pairs();
+                pairs.len() == other.len()
+                    && pairs.iter().all(|(k, v)| other.get(k.as_str()) == Some(*v))
+            }
+        }
+    }
+}
+
+impl Eq for CustomProps {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inheritance_shadowing_and_zero_clone_sharing() {
+        let mut root = CustomProps::new();
+        assert!(root.is_empty());
+        assert_eq!(root.len(), 0);
+
+        root.insert("--a".into(), "1".into());
+        root.insert("--b".into(), "2".into());
+        assert!(!root.is_empty());
+        assert_eq!(root.len(), 2);
+
+        // Sibling clone shares the exact same Arc pointer.
+        let sib1 = root.clone();
+        let sib2 = root.clone();
+        assert!(root.ptr_eq(&sib1));
+        assert!(sib1.ptr_eq(&sib2));
+        assert_eq!(sib1, sib2);
+
+        // Empty overlay keeps the same Arc pointer.
+        let same = sib1.with_overlay(HashMap::new());
+        assert!(sib1.ptr_eq(&same));
+
+        // Child shadows --b and adds --c without mutating parent.
+        let mut delta = HashMap::new();
+        delta.insert("--b".into(), Some("20".into()));
+        delta.insert("--c".into(), Some("3".into()));
+        let child = sib1.with_overlay(delta);
+
+        assert!(!child.ptr_eq(&sib1));
+        assert_eq!(sib1.get("--b").map(String::as_str), Some("2"));
+        assert_eq!(sib1.get("--c"), None);
+
+        assert_eq!(child.get("--a").map(String::as_str), Some("1"));
+        assert_eq!(child.get("--b").map(String::as_str), Some("20"));
+        assert_eq!(child.get("--c").map(String::as_str), Some("3"));
+        assert_eq!(child.len(), 3);
+
+        let pairs: HashMap<&str, &str> = child
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(pairs.len(), 3);
+        assert_eq!(pairs["--a"], "1");
+        assert_eq!(pairs["--b"], "20");
+        assert_eq!(pairs["--c"], "3");
+    }
+
+    #[test]
+    fn tombstones_mask_ancestors_and_compare_equal_to_empty() {
+        let mut root = CustomProps::new();
+        root.insert("--non-inh".into(), "10px".into());
+        root.insert("--inh".into(), "red".into());
+
+        // Masking --non-inh via tombstone (inherits: false @property).
+        let mut tomb = HashMap::new();
+        tomb.insert("--non-inh".into(), None);
+        let child = root.with_overlay(tomb);
+
+        assert_eq!(child.get("--non-inh"), None);
+        assert!(!child.contains_key("--non-inh"));
+        assert_eq!(child.get("--inh").map(String::as_str), Some("red"));
+        assert_eq!(child.len(), 1);
+        assert!(!child.is_empty());
+
+        // Grandchild re-binds --non-inh on top of tombstone.
+        let mut gc_delta = HashMap::new();
+        gc_delta.insert("--non-inh".into(), Some("20px".into()));
+        let grandchild = child.with_overlay(gc_delta);
+        assert_eq!(
+            grandchild.get("--non-inh").map(String::as_str),
+            Some("20px")
+        );
+        assert_eq!(grandchild.len(), 2);
+
+        // Masking all inherited keys yields an effectively empty map that
+        // compares equal to CustomProps::new().
+        let mut all_gone = HashMap::new();
+        all_gone.insert("--inh".into(), None);
+        let empty_chain = child.with_overlay(all_gone);
+        assert!(empty_chain.is_empty());
+        assert_eq!(empty_chain.len(), 0);
+        assert_eq!(empty_chain.iter().count(), 0);
+        assert_eq!(empty_chain, CustomProps::new());
+        assert_eq!(CustomProps::new(), empty_chain);
+    }
+
+    #[test]
+    fn partial_eq_across_different_chain_topologies() {
+        // Topology A: single root scope.
+        let mut flat = CustomProps::new();
+        flat.insert("--x".into(), "1".into());
+        flat.insert("--y".into(), "2".into());
+
+        // Topology B: multi-level chain with shadow + tombstone + re-insert.
+        let mut base = CustomProps::new();
+        base.insert("--x".into(), "old".into());
+        base.insert("--z".into(), "gone".into());
+        let mut d1 = HashMap::new();
+        d1.insert("--x".into(), Some("1".into()));
+        d1.insert("--z".into(), None);
+        let mid = base.with_overlay(d1);
+        let mut d2 = HashMap::new();
+        d2.insert("--y".into(), Some("2".into()));
+        let chained = mid.with_overlay(d2);
+
+        assert_eq!(flat, chained);
+        assert_eq!(chained, flat);
+
+        // Topology C: different chained shape with same effective bindings.
+        let mut base2 = CustomProps::new();
+        base2.insert("--y".into(), "2".into());
+        let mut d3 = HashMap::new();
+        d3.insert("--x".into(), Some("1".into()));
+        let chained2 = base2.with_overlay(d3);
+        assert_eq!(chained, chained2);
+
+        // Divergence breaks equality.
+        let mut diff = chained2.clone();
+        diff.insert("--y".into(), "3".into());
+        assert_ne!(chained, diff);
+        assert_ne!(flat, diff);
+    }
+
+    #[test]
+    fn depth_flattening_bounds_chain_and_preserves_effective_state() {
+        let mut cur = CustomProps::new();
+        cur.insert("--keep".into(), "root".into());
+        cur.insert("--drop".into(), "temp".into());
+
+        // Hold a clone at each step so overlays push rather than mutating in place.
+        let mut snapshots = Vec::new();
+        for i in 0..(MAX_CHAIN_DEPTH as usize + 5) {
+            snapshots.push(cur.clone());
+            let mut delta = HashMap::new();
+            delta.insert(format!("--k{i}"), Some(format!("v{i}")));
+            if i == 3 {
+                delta.insert("--drop".into(), None);
+            }
+            if i == 10 {
+                delta.insert("--keep".into(), Some("updated".into()));
+            }
+            cur = cur.with_overlay(delta);
+        }
+
+        // Depth must have been flattened back down below MAX_CHAIN_DEPTH.
+        let depth = cur.0.as_ref().map_or(0, |s| s.depth);
+        assert!(depth <= MAX_CHAIN_DEPTH, "depth was {depth}");
+
+        assert_eq!(cur.get("--keep").map(String::as_str), Some("updated"));
+        assert_eq!(cur.get("--drop"), None);
+        let total = MAX_CHAIN_DEPTH as usize + 5;
+        for i in 0..total {
+            assert_eq!(
+                cur.get(&format!("--k{i}")).map(String::as_str),
+                Some(format!("v{i}").as_str())
+            );
+        }
+        assert_eq!(cur.len(), total + 1);
+
+        // Earlier snapshots remain untouched.
+        assert_eq!(snapshots[0].get("--keep").map(String::as_str), Some("root"));
+        assert_eq!(snapshots[0].get("--drop").map(String::as_str), Some("temp"));
+    }
+
+    #[test]
+    fn unique_owner_mutates_in_place_and_may_contain_revert_tracks_values() {
+        let mut cp = CustomProps::new();
+        assert!(!cp.may_contain_revert());
+
+        cp.insert("--a".into(), "10px".into());
+        let ptr_before = Arc::as_ptr(cp.0.as_ref().unwrap());
+        cp.insert("--b".into(), "20px".into());
+        let ptr_after = Arc::as_ptr(cp.0.as_ref().unwrap());
+        assert_eq!(ptr_before, ptr_after, "unique owner mutates in place");
+        assert!(!cp.may_contain_revert());
+
+        let shared = cp.clone();
+        cp.insert("--c".into(), "ReVeRt-layer".into());
+        assert!(!shared.may_contain_revert());
+        assert!(cp.may_contain_revert());
+        assert_eq!(shared.get("--c"), None);
+        assert_eq!(cp.get("--c").map(String::as_str), Some("ReVeRt-layer"));
+
+        // Removing a key only in the unique child scope doesn't affect parent.
+        cp.remove("--c");
+        assert_eq!(cp.get("--c"), None);
+        assert_eq!(cp, shared);
+    }
+}

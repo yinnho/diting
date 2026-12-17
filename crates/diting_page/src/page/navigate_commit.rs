@@ -5,9 +5,7 @@ use diting_dom::{parse_html, parse_xml, DomTree};
 use url::Url;
 
 use super::load::{decode_data_uri, subresource_allowed};
-use super::navigate::{
-    escape_for_js_template_literal, plain_text_document, renders_as_text_document,
-};
+use super::navigate::{plain_text_document, renders_as_text_document};
 use super::{Page, PageError};
 use crate::lifecycle::LifecycleState;
 
@@ -966,7 +964,7 @@ impl Page {
 
         if let Some(js) = &mut self.js {
             let mut sheets: std::collections::HashMap<String, String> =
-                css_sources.iter().cloned().collect();
+                css_sources.into_iter().collect();
             for (k, v) in inline_expanded_sheets {
                 sheets.insert(k, v);
             }
@@ -976,26 +974,6 @@ impl Page {
             js.set_ext_sheets(sheets);
             // #126: hand the real fetch timings over with the sheet bodies.
             js.push_resource_timings(css_timings);
-        }
-        // Inject CSS as a global so any CSS-aware page shim can read the
-        // joined text directly (window.__diting_css).
-        if !css_sources.is_empty() {
-            if let Some(js) = &mut self.js {
-                let combined_css = css_sources
-                    .iter()
-                    .map(|(_, c)| c.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                // Use the thorough template-literal escape that
-                // covers U+2028 / U+2029 and other control chars.
-                // The previous escaper only handled `, \, and ${,
-                // letting attacker-controlled CSS containing a raw
-                // U+2028 break out of the template literal and run
-                // arbitrary JS in the page's V8 realm.
-                let escaped = escape_for_js_template_literal(&combined_css);
-                let code = format!("globalThis.__diting_css = `{}`;", escaped);
-                let _ = js.execute_script("<css>", &code);
-            }
         }
         let tail = Box::new(super::parser_park::NavTail {
             url_str: url_str.to_string(),

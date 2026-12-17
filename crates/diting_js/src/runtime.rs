@@ -225,6 +225,16 @@ pub(crate) fn v8_flags_before_first_isolate() {
             v8::V8::set_flags_from_string(&format!("--invocation-count-for-maglev={maglev_count}"));
         }
         v8::V8::set_flags_from_string("--memory-reducer");
+        // V8 15.2 isolate-group.cc unconditionally creates a MemoryPool on
+        // non-sandbox builds and defaults `memory_pool_share_memory_on_teardown`
+        // to true, moving torn-down isolate pages into `shared_pool_` where they
+        // stay stranded (~100 MB) when no other isolate exists. Disabling it
+        // unmaps pages immediately inside `Isolate::Dispose()`. Also shorten the
+        // idle per-isolate pool sweep from 8-16s to 2-4s (never 0: V8 treats 0
+        // as disabling the sweep task). Applied before `DITING_V8_FLAGS` so
+        // operators can still override either flag explicitly.
+        v8::V8::set_flags_from_string("--no-memory-pool-share-memory-on-teardown");
+        v8::V8::set_flags_from_string("--memory-pool-timeout=2");
     });
     static V8_EXTRA_FLAG: std::sync::Once = std::sync::Once::new();
     V8_EXTRA_FLAG.call_once(|| {
@@ -236,8 +246,10 @@ pub(crate) fn v8_flags_before_first_isolate() {
 }
 
 impl JsRuntime {
-    /// #276 idle shrink: full-GC the realm (delegates to Vm::shrink_heap).
+    /// #276 idle shrink: flush compiled module source strings and full-GC the
+    /// realm (delegates to Vm::shrink_heap).
     pub fn shrink_heap(&mut self) {
+        self.module_loader.clear_ready_cache();
         self.runtime.shrink_heap();
     }
 

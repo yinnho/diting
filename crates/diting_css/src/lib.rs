@@ -41,6 +41,7 @@ mod apply_layout;
 mod apply_visual;
 mod cascade;
 mod computed;
+mod custom_props;
 pub mod font_face;
 mod font_shorthand;
 mod geom;
@@ -63,6 +64,7 @@ pub use apply_decl::{apply_declarations, apply_declarations_with, scale_computed
 use apply_decl::{apply_one, css_wide_copy_field};
 pub use cascade::{cascade_element, rule_layer_ranks, SHADOW_ENCAPSULATED_SPEC_BIT};
 pub use computed::ComputedStyle;
+pub use custom_props::{CustomProps, CustomPropsIter, CustomPropsValues};
 pub use font_face::{
     parse_font_face_rules, parse_font_face_sources, CssFontFaceRule, FontFaceSource,
 };

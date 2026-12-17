@@ -56,11 +56,29 @@ impl<V> BoundedClientCache<V> {
         self.clients.insert(key.clone(), val);
         self.order.push_back(key);
     }
+
+    fn clear(&mut self) {
+        self.clients.clear();
+        self.clients.shrink_to_fit();
+        self.order.clear();
+        self.order.shrink_to_fit();
+    }
 }
 
 pub(super) static FETCH_CLIENT_CACHE: std::sync::OnceLock<
     std::sync::RwLock<BoundedClientCache<diting_net::wire::Client>>,
 > = std::sync::OnceLock::new();
+
+/// Drop all pooled HTTP clients from `FETCH_CLIENT_CACHE` when the process has
+/// no active sessions. Future fetches rebuild their pool lazily on demand.
+pub(crate) fn clear_fetch_client_cache() {
+    if let Some(lock) = FETCH_CLIENT_CACHE.get() {
+        let mut write = lock
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        write.clear();
+    }
+}
 
 /// Shared HTTP client cache for any code in diting-js that needs a
 /// diting_net::wire::Client (op_fetch_url for JS-side fetch/XHR, the ES module
@@ -197,5 +215,19 @@ mod tests {
             MAX_FETCH_CLIENTS
         );
         assert!(guard.order.len() <= MAX_FETCH_CLIENTS);
+    }
+
+    #[test]
+    fn clear_fetch_client_cache_empties_entries_and_rebuilds_on_demand() {
+        let mut cache = BoundedClientCache::new(3);
+        cache.insert("p0".to_string(), 0usize);
+        cache.insert("p1".to_string(), 1usize);
+        cache.clear();
+        assert!(cache.clients.is_empty());
+        assert!(cache.order.is_empty());
+
+        assert!(cached_request_client(None).is_ok());
+        clear_fetch_client_cache();
+        assert!(cached_request_client(None).is_ok());
     }
 }

@@ -8,13 +8,26 @@
 //! Routing Rust heap allocations through `mimalloc` (without overriding C
 //! `malloc`, so V8 / BoringSSL / SQLite keep their own allocators) lets
 //! `mi_collect(true)` return idle segments to the OS immediately across
-//! macOS, Linux, and Windows.
+//! macOS, Linux, and Windows. `libmimalloc-sys 0.1.49` compiles mimalloc v3
+//! by default, where `mi_option_purge_delay` raised its default from v2's
+//! 10 ms to 1000 ms; [`configure_allocator`] restores a 50 ms default once at
+//! startup (respecting `MIMALLOC_PURGE_DELAY` env overrides) so abandoned
+//! pages from torn-down session threads purge promptly.
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+/// Enum index of `mi_option_purge_delay` in `libmimalloc-sys 0.1.49`
+/// (`c_src/mimalloc/v3/include/mimalloc.h`, `typedef enum mi_option_e`).
+const MI_OPTION_PURGE_DELAY: i32 = 15;
+/// Default mimalloc v3 purge delay (ms) when `MIMALLOC_PURGE_DELAY` is unset.
+const DEFAULT_MIMALLOC_PURGE_DELAY_MS: std::ffi::c_long = 50;
+
 extern "C" {
     fn mi_collect(force: bool);
+    fn mi_option_set_default(option: i32, value: std::ffi::c_long);
+    #[cfg(test)]
+    fn mi_option_get(option: i32) -> std::ffi::c_long;
 }
 
 #[cfg(target_os = "macos")]
@@ -43,12 +56,29 @@ pub fn release_to_os() {
     }
 }
 
-/// Idempotently lift the process soft open-file limit once per process.
-/// Used by session creation so library/test harnesses that bypass `main()`
-/// still survive concurrent sessions under macOS's default 256-FD soft cap.
+/// Apply process-wide mimalloc v3 defaults once per process.
+///
+/// Uses `mi_option_set_default`, so an explicit `MIMALLOC_PURGE_DELAY` (or
+/// legacy `MIMALLOC_RESET_DELAY`) environment override always takes precedence.
+fn configure_allocator() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: `mi_option_set_default` updates mimalloc's process-global
+        // option table for a valid `mi_option_t` index and takes no pointers.
+        unsafe {
+            mi_option_set_default(MI_OPTION_PURGE_DELAY, DEFAULT_MIMALLOC_PURGE_DELAY_MS);
+        }
+    });
+}
+
+/// Idempotently configure the allocator and lift the process soft open-file
+/// limit once per process. Used by session creation so library/test harnesses
+/// that bypass `main()` still tune mimalloc v3 and survive concurrent sessions
+/// under macOS's default 256-FD soft cap.
 pub fn ensure_nofile_limit() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
+        configure_allocator();
         let _ = raise_nofile_limit();
     });
 }
@@ -77,6 +107,7 @@ fn configure_glibc_arenas() {
 /// fail DNS resolution with `EMFILE` (`net::ERR_NAME_NOT_RESOLVED`). Returns
 /// `Some((previous, raised))` when the limit increased.
 pub fn raise_nofile_limit() -> Option<(u64, u64)> {
+    configure_allocator();
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     configure_glibc_arenas();
     #[cfg(unix)]
@@ -193,6 +224,22 @@ pub fn current_rss_bytes() -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configure_allocator_sets_mimalloc_v3_purge_delay() {
+        configure_allocator();
+        // SAFETY: `mi_option_get` reads mimalloc's option table for a valid
+        // `mi_option_t` index and takes no pointers.
+        let delay = unsafe { mi_option_get(MI_OPTION_PURGE_DELAY) };
+        if std::env::var_os("MIMALLOC_PURGE_DELAY").is_none()
+            && std::env::var_os("MIMALLOC_RESET_DELAY").is_none()
+        {
+            assert_eq!(
+                delay, DEFAULT_MIMALLOC_PURGE_DELAY_MS,
+                "expected mimalloc v3 mi_option_purge_delay (index {MI_OPTION_PURGE_DELAY}) to be {DEFAULT_MIMALLOC_PURGE_DELAY_MS} ms, got {delay}"
+            );
+        }
+    }
 
     #[test]
     fn release_to_os_does_not_panic() {

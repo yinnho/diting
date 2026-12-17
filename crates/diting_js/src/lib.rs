@@ -42,6 +42,17 @@ pub fn v8_version() -> &'static str {
     v8::V8::get_version()
 }
 
+/// Flush dirty persistent web storage to disk and drop process-global idle
+/// caches (decompressed font-metrics blocks, parsed metrics tables, pooled
+/// fetch clients, and clean disk-backed storage mirrors) when no active
+/// sessions remain. All cleared caches repopulate lazily on next use.
+pub fn flush_idle_global_caches() {
+    font_tables::clear_decoded_cache();
+    font_metrics_cache::clear_metrics_cache();
+    ops::clear_fetch_client_cache();
+    ops::flush_and_evict_idle_storage();
+}
+
 /// Serializes this crate's tests that read or mutate
 /// `DITING_ALLOW_PRIVATE_NETWORK` — process env is shared across parallel
 /// test threads. Each engine crate's test binary is its own process since
