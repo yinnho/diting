@@ -49,6 +49,7 @@ pub(super) struct WorkerShared {
     active_atomic: AtomicUsize,
     cordoned: AtomicBool,
     active_session_id: Arc<Mutex<Option<String>>>,
+    last_shared_shrink: Mutex<Option<std::time::Instant>>,
 }
 
 impl WorkerShared {
@@ -57,6 +58,7 @@ impl WorkerShared {
             active_atomic: AtomicUsize::new(0),
             cordoned: AtomicBool::new(cordoned),
             active_session_id: Arc::new(Mutex::new(None)),
+            last_shared_shrink: Mutex::new(None),
         }
     }
 
@@ -95,6 +97,22 @@ impl WorkerTaskContext {
     /// synchronous poll/V8 turn (consumed by `pause_eval::terminate_execution`).
     pub(super) fn active_session_id(&self) -> &Arc<Mutex<Option<String>>> {
         &self.shared.active_session_id
+    }
+
+    /// Claim permission to run an isolate-wide STW GC (`low_memory_notification`)
+    /// on a shared worker, throttled to at most once per `min_interval` so
+    /// sibling sessions going idle back-to-back do not stall each other.
+    pub(super) fn try_claim_shared_shrink(&self, min_interval: Duration) -> bool {
+        let mut last = self
+            .shared
+            .last_shared_shrink
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|t| t.elapsed() < min_interval) {
+            return false;
+        }
+        *last = Some(std::time::Instant::now());
+        true
     }
 }
 
@@ -714,5 +732,22 @@ mod tests {
                 .await;
         });
         assert_eq!(*slot.lock().unwrap(), None);
+    }
+
+    #[test]
+    fn try_claim_shared_shrink_throttles_back_to_back_siblings() {
+        let shared = Arc::new(WorkerShared::new(false));
+        let ctx_a = WorkerTaskContext::new(Arc::clone(&shared));
+        let ctx_b = WorkerTaskContext::new(Arc::clone(&shared));
+
+        assert!(ctx_a.try_claim_shared_shrink(Duration::from_secs(10)));
+        assert!(
+            !ctx_b.try_claim_shared_shrink(Duration::from_secs(10)),
+            "sibling on same worker must not trigger immediate back-to-back STW GC"
+        );
+        assert!(
+            ctx_b.try_claim_shared_shrink(Duration::ZERO),
+            "elapsed interval allows the next shared shrink"
+        );
     }
 }

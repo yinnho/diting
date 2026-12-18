@@ -293,10 +293,12 @@ fn next_fetch_request_id() -> String {
 
 /// Tighter response-body retention caps when CDP `Network.enable` is not
 /// active and no `DITING_NETWORK_BODY_BUFFER_*` env override was supplied.
-pub(crate) const NON_CDP_JS_BODY_ENTRY_LIMIT: usize = 48;
-pub(crate) const NON_CDP_JS_BODY_BYTE_LIMIT: usize = 256 * 1024;
-pub(crate) const NON_CDP_JS_BODY_TOTAL_BYTE_LIMIT: usize = 512 * 1024;
-pub(crate) const IDLE_NON_CDP_JS_BODY_TOTAL_BYTE_LIMIT: usize = 256 * 1024;
+/// Large static subresources (> 64 KiB) are skipped while XHR/fetch API JSON
+/// payloads keep a 1 MiB single / 2 MiB total budget.
+pub(crate) const NON_CDP_JS_BODY_ENTRY_LIMIT: usize = 96;
+pub(crate) const NON_CDP_JS_BODY_BYTE_LIMIT: usize = 1024 * 1024;
+pub(crate) const NON_CDP_JS_BODY_TOTAL_BYTE_LIMIT: usize = 2 * 1024 * 1024;
+pub(crate) const IDLE_NON_CDP_JS_BODY_TOTAL_BYTE_LIMIT: usize = 1024 * 1024;
 const NON_CDP_SUBRESOURCE_BODY_CAP: usize = 64 * 1024;
 
 pub(crate) fn effective_js_body_limits(cdp_enabled: bool) -> (usize, usize, usize) {

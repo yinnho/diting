@@ -476,7 +476,10 @@ pub(super) async fn run_session_actor_task(
                             200
                         };
                         let quiet_grace_ms = if deep_idle { 2000 } else { 100 };
-                        let slice_ms = if shared_worker {
+                        // Keep active shared-worker slices short (20ms) for
+                        // sibling fairness, but never truncate `deep_idle`
+                        // (2000ms quiet sleep) into a 50Hz spin.
+                        let slice_ms = if shared_worker && !deep_idle {
                             base_slice_ms.min(20)
                         } else {
                             base_slice_ms
@@ -586,12 +589,18 @@ pub(super) async fn run_session_actor_task(
                             }
                             // #276 idle shrink: run once per quiet period (~1s
                             // parked) rather than repeating full V8 GC every 1s
-                            // forever on quiescent tabs.
+                            // forever on quiescent tabs. On a shared worker,
+                            // trim per-realm Rust caches immediately while
+                            // throttling isolate-wide STW GC across siblings.
                             if drain_budget == 0 && !shrunk_this_idle {
                                 idle_ms = idle_ms.saturating_add(elapsed_ms);
                                 if idle_ms >= 1000 {
                                     if diting::env_knobs::realm_shrink() {
-                                        actor.page.shrink_js_heap();
+                                        let run_gc = !shared_worker
+                                            || worker_ctx.try_claim_shared_shrink(
+                                                std::time::Duration::from_secs(10),
+                                            );
+                                        actor.page.shrink_js_heap_with_gc(run_gc);
                                     }
                                     crate::release_mem::release_to_os();
                                     shrunk_this_idle = true;

@@ -449,6 +449,9 @@ impl Page {
     /// async work a command kicks off (dialog mounts, module loads) runs in
     /// the idle pump, not in the command itself.
     pub fn note_command_arrived(&mut self) {
+        if let Some(js) = self.js.as_mut() {
+            js.clear_host_wait();
+        }
         if self.busy_frozen {
             self.busy_probe_pending = true;
         }

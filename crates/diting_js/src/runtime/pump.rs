@@ -206,10 +206,19 @@ impl super::JsRuntime {
         settled
     }
 
+    /// Clear leaked `host_wait` state if an async pump was cancelled mid-await
+    /// (e.g. `tokio::select!` command arrival). Zero JS cost when already off.
+    pub fn clear_host_wait(&mut self) {
+        if self.host_wait_active.get() {
+            self.set_host_wait(false);
+        }
+    }
+
     /// Ask the macrotask drain to (or no longer) yield a loop pass between
     /// tasks (timer_belt.js): while a host waits on a result, and while a
     /// throttled burst needs to end at a task boundary.
     fn set_host_wait(&mut self, on: bool) {
+        self.host_wait_active.set(on);
         let _ = self.runtime.execute_script(
             "<host-wait>",
             if on {

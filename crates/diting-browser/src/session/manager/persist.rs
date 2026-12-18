@@ -723,11 +723,38 @@ pub(super) async fn persist_after_success_unlocked(session_id: &str) {
             if serialized.len() > MAX_SNAPSHOT_BYTES {
                 return;
             }
-            let mgr = super::SESSIONS.lock().await;
-            // The RPCs ran unlocked: if the session was closed meanwhile its
+            // Check liveness and clone the store handle under a brief lock,
+            // then run SQLite I/O off-lock via `spawn_blocking` so concurrent
+            // sessions never stall behind multi-MB snapshot writes.
+            let snapshots = {
+                let mgr = super::SESSIONS.lock().await;
+                if !mgr
+                    .sessions
+                    .get(session_id)
+                    .is_some_and(|s| s.cmd_tx.same_channel(&cmd_tx))
+                {
+                    return;
+                }
+                mgr.snapshots.clone()
+            };
+            let sid = session_id.to_string();
+            let snapshots_save = snapshots.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                snapshots_save.save(&sid, &serialized);
+            })
+            .await;
+            // The write ran unlocked: if the session was closed meanwhile its
             // snapshot was deleted on purpose — don't resurrect it.
-            if mgr.sessions.contains_key(session_id) {
-                mgr.snapshots.save(session_id, &serialized);
+            let closed_meanwhile = {
+                let mgr = super::SESSIONS.lock().await;
+                !mgr.sessions.contains_key(session_id)
+            };
+            if closed_meanwhile {
+                let sid = session_id.to_string();
+                let _ = tokio::task::spawn_blocking(move || {
+                    snapshots.delete(&sid);
+                })
+                .await;
             }
         }
         None => {}

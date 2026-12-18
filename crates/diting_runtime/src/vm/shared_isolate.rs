@@ -15,8 +15,8 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate::dom_host::DomHostHandle;
 use crate::dom_wrapper::DomWrapperTable;
@@ -66,6 +66,10 @@ impl RejectionState {
     }
 }
 
+/// Monotonic non-zero realm IDs for cross-thread watchdog active-realm gating
+/// on [`SharedIsolate`].
+static NEXT_REALM_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Per-Context (`Vm`) slot bundle attached to every `v8::Context` (and its
 /// child popup / module-worker / AudioWorklet contexts) via
 /// `Context::set_slot::<RealmSlots>`, AND pushed into the Isolate's
@@ -77,6 +81,7 @@ impl RejectionState {
 /// clear every `v8::Global`-bearing table here AND call `clear_all_slots()` on
 /// the context (and its child contexts) BEFORE dropping `Global<Context>`.
 pub(crate) struct RealmSlots {
+    pub(crate) realm_id: u64,
     pub(crate) context_group_id: i32,
     pub(crate) driver: Rc<RefCell<OpDriver>>,
     pub(crate) rejections: Rc<RefCell<RejectionState>>,
@@ -92,6 +97,7 @@ pub(crate) struct RealmSlots {
 impl RealmSlots {
     pub(crate) fn new(context_group_id: i32) -> Self {
         Self {
+            realm_id: NEXT_REALM_ID.fetch_add(1, Ordering::Relaxed),
             context_group_id,
             driver: Rc::new(RefCell::new(OpDriver::new())),
             rejections: Rc::new(RefCell::new(RejectionState::default())),
@@ -241,11 +247,15 @@ pub(crate) fn realm_slots_from_scope(scope: &v8::PinScope<'_, '_>) -> Option<Rc<
 }
 
 /// RAII guard pushing a `Vm`'s [`RealmSlots`] into the isolate's
-/// [`ActiveRealmSlot`] and restoring the previous value on drop (supporting
-/// nested enters cleanly).
+/// [`ActiveRealmSlot`] (and cross-thread `active_realm_gate`) and restoring the
+/// previous value on drop (supporting nested enters cleanly).
 pub(crate) struct ActiveRealmGuard {
     slot: Rc<RefCell<Option<Rc<RealmSlots>>>>,
     prev: Option<Rc<RealmSlots>>,
+    active_realm_gate: Arc<Mutex<u64>>,
+    prev_realm_id: u64,
+    isolate_mut: *mut v8::Isolate,
+    cancel_termination_on_exit: bool,
     prev_op_state: Option<(usize, Rc<RefCell<OpState>>)>,
     prev_dom_host: Option<(usize, DomHostHandle)>,
     prev_dom_wrappers: Option<(usize, Rc<RefCell<DomWrapperTable>>)>,
@@ -254,10 +264,18 @@ pub(crate) struct ActiveRealmGuard {
 impl ActiveRealmGuard {
     #[inline]
     pub(crate) fn enter(
-        isolate: *const v8::Isolate,
+        isolate: *mut v8::Isolate,
         slot: &Rc<RefCell<Option<Rc<RealmSlots>>>>,
+        active_realm_gate: &Arc<Mutex<u64>>,
         realm: &Rc<RealmSlots>,
+        cancel_termination_on_exit: bool,
     ) -> Self {
+        let prev_realm_id = {
+            let mut g = active_realm_gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::replace(&mut *g, realm.realm_id)
+        };
         let prev = slot.borrow_mut().replace(realm.clone());
         let next_op_state = realm
             .op_state
@@ -279,6 +297,10 @@ impl ActiveRealmGuard {
         Self {
             slot: slot.clone(),
             prev,
+            active_realm_gate: Arc::clone(active_realm_gate),
+            prev_realm_id,
+            isolate_mut: isolate,
+            cancel_termination_on_exit,
             prev_op_state,
             prev_dom_host,
             prev_dom_wrappers,
@@ -294,6 +316,24 @@ impl ActiveRealmGuard {
 impl Drop for ActiveRealmGuard {
     #[inline]
     fn drop(&mut self) {
+        {
+            let mut g = self
+                .active_realm_gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *g = self.prev_realm_id;
+        }
+        // When exiting the outermost turn on a multi-context SharedIsolate,
+        // clear any isolate-wide termination that landed right before we
+        // released `active_realm_gate` so the next sibling realm starts clean.
+        // SAFETY: `ActiveRealmGuard` drops AFTER `TurnExitCpedGuard` and BEFORE
+        // `IsolateEnterGuard` while the isolate is entered and no inner borrow
+        // of `isolate` remains live.
+        if self.prev_realm_id == 0 && self.cancel_termination_on_exit {
+            unsafe {
+                (*self.isolate_mut).cancel_terminate_execution();
+            }
+        }
         *self.slot.borrow_mut() = self.prev.take();
         let prev_op_state = self.prev_op_state.take();
         ACTIVE_OP_STATE.with(|cell| {
@@ -363,6 +403,11 @@ pub struct SharedIsolate {
     pub(crate) inspector: Option<InspectorBridge>,
     pub(crate) next_context_group_id: i32,
     pub(crate) active_realm: Rc<RefCell<Option<Rc<RealmSlots>>>>,
+    /// Cross-thread mutex recording the currently entered realm's `realm_id`
+    /// (`0` when no realm is inside V8). Watchdogs on a `SharedIsolate` hold
+    /// this lock across `terminate_execution()` so an async-parked realm's
+    /// expired timer never terminates a sibling realm currently executing JS.
+    pub(crate) active_realm_gate: Arc<Mutex<u64>>,
     pub(crate) active_contexts: usize,
     pub(crate) disposed_contexts: usize,
     pub(crate) has_heap_guard: bool,
@@ -488,6 +533,7 @@ impl SharedIsolate {
             inspector: None,
             next_context_group_id: 1,
             active_realm,
+            active_realm_gate: Arc::new(Mutex::new(0)),
             active_contexts: 0,
             disposed_contexts: 0,
             has_heap_guard: false,
@@ -558,12 +604,20 @@ impl SharedIsolate {
         let SharedIsolate {
             isolate,
             active_realm,
+            active_realm_gate,
+            active_contexts,
             ..
         } = self;
         let iso = isolate.as_mut().expect("SharedIsolate has been disposed");
         let _enter = IsolateEnterGuard::new(iso);
-        let iso_ptr = &**iso as *const v8::Isolate;
-        let _realm = ActiveRealmGuard::enter(iso_ptr, active_realm, realm_slots);
+        let iso_ptr = &mut **iso as *mut v8::Isolate;
+        let _realm = ActiveRealmGuard::enter(
+            iso_ptr,
+            active_realm,
+            active_realm_gate,
+            realm_slots,
+            *active_contexts > 1,
+        );
         f(iso)
     }
 
@@ -618,12 +672,20 @@ impl SharedIsolate {
             isolate,
             inspector,
             active_realm,
+            active_realm_gate,
+            active_contexts,
             ..
         } = self;
         let iso = isolate.as_mut().expect("SharedIsolate has been disposed");
         let _enter = IsolateEnterGuard::new(iso);
-        let iso_ptr = &**iso as *const v8::Isolate;
-        let _realm = ActiveRealmGuard::enter(iso_ptr, active_realm, realm_slots);
+        let iso_ptr = &mut **iso as *mut v8::Isolate;
+        let _realm = ActiveRealmGuard::enter(
+            iso_ptr,
+            active_realm,
+            active_realm_gate,
+            realm_slots,
+            *active_contexts > 1,
+        );
         let _cped = TurnExitCpedGuard::new(iso, context, !_realm.was_nested());
         f(iso, context, inspector.as_ref())
     }
@@ -665,14 +727,22 @@ impl SharedIsolate {
             isolate,
             inspector,
             active_realm,
+            active_realm_gate,
+            active_contexts,
             active_js,
             cdp_terminated,
             ..
         } = self;
         let iso = isolate.as_mut().expect("SharedIsolate has been disposed");
         let _enter = IsolateEnterGuard::new(iso);
-        let iso_ptr = &**iso as *const v8::Isolate;
-        let _realm = ActiveRealmGuard::enter(iso_ptr, active_realm, realm_slots);
+        let iso_ptr = &mut **iso as *mut v8::Isolate;
+        let _realm = ActiveRealmGuard::enter(
+            iso_ptr,
+            active_realm,
+            active_realm_gate,
+            realm_slots,
+            *active_contexts > 1,
+        );
         let _cped = TurnExitCpedGuard::new(iso, context, !_realm.was_nested());
         let bridge = inspector.get_or_insert_with(|| {
             InspectorBridge::create(iso, active_js.clone(), cdp_terminated.clone())
@@ -720,6 +790,7 @@ impl SharedIsolate {
             isolate,
             inspector,
             active_realm,
+            active_realm_gate,
             active_contexts,
             disposed_contexts,
             ..
@@ -728,8 +799,14 @@ impl SharedIsolate {
         if let Some(iso) = isolate.as_mut() {
             let _enter = IsolateEnterGuard::new(iso);
             {
-                let iso_ptr = &**iso as *const v8::Isolate;
-                let _realm = ActiveRealmGuard::enter(iso_ptr, active_realm, realm_slots);
+                let iso_ptr = &mut **iso as *mut v8::Isolate;
+                let _realm = ActiveRealmGuard::enter(
+                    iso_ptr,
+                    active_realm,
+                    active_realm_gate,
+                    realm_slots,
+                    false,
+                );
                 if let Some(ctx_global) = context.as_ref() {
                     v8::scope_with_context!(cs, iso, ctx_global);
                     let undef: v8::Local<v8::Value> = v8::undefined(cs).into();

@@ -117,6 +117,10 @@ pub struct JsRuntime {
     /// (e.g. 8s) so a runaway recursive/allocation loop cannot ignore the
     /// fetch deadline and pin a V8 thread for 5 minutes.
     pump_task_watchdog_ms: std::cell::Cell<u64>,
+    /// Tracks whether `set_host_wait(true)` is active so `clear_host_wait()`
+    /// can reset leaked task-boundary mode after `tokio::select!` cancellation
+    /// with zero JS overhead on the common false path.
+    host_wait_active: std::cell::Cell<bool>,
     /// #71: when the last #240 stall post-mortem was written, and how many
     /// hits were folded since — the dump is rate-limited per realm.
     stall_log_at: std::cell::Cell<Option<std::time::Instant>>,
@@ -289,6 +293,13 @@ impl JsRuntime {
     /// fetch/cache buffers, clear stranded `FetchSettlements` when zero fetches
     /// are in flight, and full-GC the realm (delegates to Vm::shrink_heap).
     pub fn shrink_heap(&mut self) {
+        self.shrink_heap_with_gc(true);
+    }
+
+    /// Same per-realm cache trim as [`Self::shrink_heap`], allowing shared
+    /// workers to throttle isolate-wide STW `low_memory_notification()` GC
+    /// across sibling contexts while still trimming per-realm Rust caches.
+    pub fn shrink_heap_with_gc(&mut self, run_gc: bool) {
         self.module_loader.clear_ready_cache();
         let wedged = self.runtime.shared_isolate().borrow().is_wedged();
         if !wedged {
@@ -329,7 +340,7 @@ impl JsRuntime {
                 );
             }
         }
-        if !wedged {
+        if run_gc && !wedged {
             self.runtime.shrink_heap();
         }
     }
@@ -570,6 +581,7 @@ impl JsRuntime {
             realm_heap_guard,
             watchdog_fired_total: std::cell::Cell::new(0),
             pump_task_watchdog_ms: std::cell::Cell::new(Self::PUMP_TASK_WATCHDOG_MS),
+            host_wait_active: std::cell::Cell::new(false),
             stall_log_at: std::cell::Cell::new(None),
             stall_log_folded: std::cell::Cell::new(0),
             v8_active_ns: std::cell::Cell::new(0),

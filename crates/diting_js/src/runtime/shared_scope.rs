@@ -376,4 +376,43 @@ mod tests {
         assert!(!scope.is_wedged());
         drop(scope);
     }
+
+    #[test]
+    fn shared_scope_expired_watchdog_never_terminates_active_sibling() {
+        let scope = enter_shared_isolate_scope().expect("enter shared isolate scope");
+        let mut rt_a = JsRuntime::with_base_url("https://parked-a.example/");
+        let mut rt_b = JsRuntime::with_base_url("https://busy-b.example/");
+        assert_eq!(scope.active_contexts(), 2);
+
+        // Simulate Context A arming a short watchdog across an `.await` while
+        // Context B holds the shared isolate executing synchronous JS past A's
+        // deadline. Context A's expired watchdog MUST NOT terminate Context B.
+        let wd_a = rt_a.arm_watchdog(std::time::Duration::from_millis(40));
+        let b_res = rt_b.evaluate(
+            "(() => { const end = Date.now() + 140; let n = 0; while (Date.now() < end) { n++; } return n > 0 ? 'b-survived' : 'b-empty'; })()",
+        );
+        assert_eq!(
+            b_res.expect("sibling B must never be terminated by parked Context A's watchdog"),
+            serde_json::json!("b-survived")
+        );
+        assert!(
+            wd_a.fired(),
+            "Context A's watchdog still marks fired=true so A exits cleanly on next poll"
+        );
+        assert!(rt_a.disarm_watchdog(wd_a));
+        assert!(
+            !crate::runtime::is_zombie_thread(std::thread::current().id()),
+            "parked Context A's watchdog must not mark the shared thread a zombie"
+        );
+
+        // Both contexts remain completely healthy after disarming.
+        assert_eq!(rt_a.evaluate("'a-ok'").unwrap(), serde_json::json!("a-ok"));
+        assert_eq!(rt_b.evaluate("'b-ok'").unwrap(), serde_json::json!("b-ok"));
+
+        drop(rt_a);
+        drop(rt_b);
+        assert_eq!(scope.active_contexts(), 0);
+        assert!(!scope.is_wedged());
+        drop(scope);
+    }
 }

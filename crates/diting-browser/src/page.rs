@@ -66,9 +66,9 @@ impl Page {
         }
     }
 
-    /// #276 idle shrink (delegates to diting Page::shrink_js_heap).
-    pub(crate) fn shrink_js_heap(&mut self) {
-        self.inner.shrink_js_heap();
+    /// #276 idle shrink with optional isolate-wide V8 GC throttling on shared workers.
+    pub(crate) fn shrink_js_heap_with_gc(&mut self, run_gc: bool) {
+        self.inner.shrink_js_heap_with_gc(run_gc);
     }
 
     /// Navigate to URL and wait for load.

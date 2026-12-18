@@ -269,7 +269,7 @@ impl Store {
         conn.execute_batch(
             "PRAGMA synchronous=NORMAL;
              PRAGMA busy_timeout=5000;
-             PRAGMA cache_size=-512;
+             PRAGMA cache_size=-2048;
              CREATE TABLE IF NOT EXISTS pages (
                  id INTEGER PRIMARY KEY,
                  owner TEXT NOT NULL,
@@ -942,13 +942,13 @@ mod cache_shrink_tests {
     use super::*;
 
     #[test]
-    fn store_sets_512k_cache_size_and_shrink_memory_succeeds() {
+    fn store_sets_2m_cache_size_and_shrink_memory_succeeds() {
         let store = Store::open(std::path::Path::new(":memory:")).expect("open in-memory store");
         let cache_size: i64 = store
             .conn
             .query_row("PRAGMA cache_size", [], |r| r.get(0))
             .expect("query PRAGMA cache_size");
-        assert_eq!(cache_size, -512);
+        assert_eq!(cache_size, -2048);
 
         store.record_fetch(
             "t",

@@ -405,6 +405,7 @@ impl DormantSession {
 /// Where persistent-session snapshots live. Production delegates to the
 /// local SQLite store (store.rs); tests inject a shared in-memory map — two
 /// managers holding one Arc simulate a process restart.
+#[derive(Clone)]
 #[cfg_attr(not(test), allow(dead_code))] // Memory is only constructed in tests
 pub(super) enum SnapshotStore {
     Global,

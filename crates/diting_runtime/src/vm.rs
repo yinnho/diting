@@ -544,12 +544,19 @@ impl Vm {
             // isolate never poisons a sibling context's `take_cdp_terminated`.
             let cdp_terminated = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let active_realm_slot = guard.active_realm.clone();
+            let active_realm_gate = guard.active_realm_gate.clone();
 
             let (context, settle_fn, microtask_queue) = {
                 let iso = guard.isolate_mut();
                 let _enter = IsolateEnterGuard::new(iso);
-                let iso_ptr = &**iso as *const v8::Isolate;
-                let _realm = ActiveRealmGuard::enter(iso_ptr, &active_realm_slot, &realm_slots);
+                let iso_ptr = &mut **iso as *mut v8::Isolate;
+                let _realm = ActiveRealmGuard::enter(
+                    iso_ptr,
+                    &active_realm_slot,
+                    &active_realm_gate,
+                    &realm_slots,
+                    false,
+                );
 
                 let microtask_queue = v8::MicrotaskQueue::new(iso, v8::MicrotasksPolicy::Explicit);
                 let mq_ptr = (microtask_queue.as_ref() as *const v8::MicrotaskQueue).cast_mut();
@@ -630,6 +637,16 @@ impl Vm {
     /// or an external `SharedIsolate` pool handle.
     pub fn is_shared_isolate(&self) -> bool {
         self.shared.borrow().active_contexts > 1 || Rc::strong_count(&self.shared) > 1
+    }
+
+    /// Cross-thread active-realm gate and this realm's unique non-zero ID,
+    /// used by watchdogs on a [`SharedIsolate`] so an expired timer never
+    /// terminates a sibling realm currently executing JS.
+    pub fn active_realm_gate(&self) -> (std::sync::Arc<std::sync::Mutex<u64>>, u64) {
+        (
+            std::sync::Arc::clone(&self.shared.borrow().active_realm_gate),
+            self.realm_slots.realm_id,
+        )
     }
 
     /// Unique V8 Inspector context-group id assigned to this `Vm` context.

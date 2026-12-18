@@ -143,12 +143,15 @@ use diting_env::env_knobs::{
 const MAX_NETWORK_EVENTS: usize = 2_048;
 /// Tighter response-body retention caps when CDP `Network.enable` is not
 /// active and no `DITING_NETWORK_BODY_BUFFER_*` env override is set.
-const NON_CDP_BODY_ENTRY_LIMIT: usize = 48;
-const NON_CDP_BODY_BYTE_LIMIT: usize = 256 * 1024;
-const NON_CDP_DOC_BODY_BYTE_LIMIT: usize = 512 * 1024;
-const NON_CDP_BODY_TOTAL_BYTE_LIMIT: usize = 512 * 1024;
+/// Static bundles (`Stylesheet`/`Script`/`Image`/`Font`) above 64 KiB are
+/// skipped outright, while API/document payloads keep a 1 MiB single / 2 MiB
+/// total budget so large JSON tables and receipts are never dropped silently.
+const NON_CDP_BODY_ENTRY_LIMIT: usize = 96;
+const NON_CDP_BODY_BYTE_LIMIT: usize = 1024 * 1024;
+const NON_CDP_DOC_BODY_BYTE_LIMIT: usize = 1024 * 1024;
+const NON_CDP_BODY_TOTAL_BYTE_LIMIT: usize = 2 * 1024 * 1024;
 const NON_CDP_SUBRESOURCE_BODY_CAP: usize = 64 * 1024;
-const IDLE_NON_CDP_BODY_TOTAL_BYTE_LIMIT: usize = 256 * 1024;
+const IDLE_NON_CDP_BODY_TOTAL_BYTE_LIMIT: usize = 1024 * 1024;
 
 #[derive(Clone, Copy)]
 struct ResponseBodyLimits {

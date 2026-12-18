@@ -29,9 +29,15 @@ impl Page {
     /// slice done) and the call rides the session thread that owns the
     /// isolate.
     pub fn shrink_js_heap(&mut self) {
+        self.shrink_js_heap_with_gc(true);
+    }
+
+    /// Trim idle page/JS caches, optionally skipping V8's isolate-wide STW GC
+    /// when a shared worker recently ran one for a sibling context.
+    pub fn shrink_js_heap_with_gc(&mut self, run_gc: bool) {
         self.trim_network_memory_idle();
         if let Some(js) = self.js.as_mut() {
-            js.shrink_heap();
+            js.shrink_heap_with_gc(run_gc);
         }
     }
 

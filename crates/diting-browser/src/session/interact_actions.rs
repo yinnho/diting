@@ -776,7 +776,8 @@ pub(super) async fn wait(
             })
             .to_string());
         }
-        if std::time::Instant::now() >= deadline {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
             let what = selector
                 .map(|s| format!("selector \"{s}\""))
                 .unwrap_or_else(|| format!("predicate \"{}\"", predicate.unwrap_or("")));
@@ -786,7 +787,14 @@ pub(super) async fn wait(
             }
             return Err(msg);
         }
-        page.pump_event_loop_slice(150).await;
+        // Stay strictly within the caller's slice budget (notably the 120ms
+        // cooperative wait slices in `manager.rs`) and re-evaluate every
+        // 25-50ms so QR/DOM transitions resolve promptly without overshooting.
+        let pump_ms = (remaining.as_millis() as u64).clamp(1, 50);
+        let quiet_ms = pump_ms.min(25);
+        page.inner
+            .pump_event_loop_slice_with_grace(pump_ms, quiet_ms)
+            .await;
     }
 }
 

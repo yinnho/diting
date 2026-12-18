@@ -274,6 +274,39 @@ struct ArmedEntry {
     pushed: std::sync::Arc<std::sync::atomic::AtomicU64>,
     base: std::time::Instant,
     owner: std::thread::ThreadId,
+    /// When armed on a `SharedIsolate`, `(gate, owner_realm_id)` restricts
+    /// `terminate_execution()` to turns where `owner_realm_id` is actually
+    /// inside V8, preventing cross-await timers from terminating sibling realms.
+    realm_gate: Option<(std::sync::Arc<std::sync::Mutex<u64>>, u64)>,
+}
+
+fn try_terminate_if_owner_active(entry: &ArmedEntry, initial: bool) -> bool {
+    match &entry.realm_gate {
+        None => {
+            if let Some(stale) = entry.stale.as_ref() {
+                stale.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            if initial {
+                watchdog_terminate(&entry.handle);
+            } else {
+                entry.handle.terminate_execution();
+            }
+            true
+        }
+        Some((gate, my_realm_id)) => {
+            let current = gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *current != *my_realm_id {
+                return false;
+            }
+            if let Some(stale) = entry.stale.as_ref() {
+                stale.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            entry.handle.terminate_execution();
+            true
+        }
+    }
 }
 
 enum FiringHandle {
@@ -441,10 +474,13 @@ fn run_fired_watchdog(
         return;
     }
     entry.fired.store(true, std::sync::atomic::Ordering::SeqCst);
-    if let Some(stale) = entry.stale.as_ref() {
-        stale.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut active_fire_since: Option<std::time::Instant> = None;
+    let mut next_hammer = std::time::Instant::now();
+    if try_terminate_if_owner_active(&entry, true) {
+        let now = std::time::Instant::now();
+        active_fire_since = Some(now);
+        next_hammer = now + std::time::Duration::from_millis(500);
     }
-    watchdog_terminate(&entry.handle);
     // Post-fire grace: did the shot land? A terminate only takes effect at a
     // V8 stack check; a TurboFan-optimized loop that calls a builtin (e.g.
     // Array.prototype.fill) has none — rusty_v8 #2088, re-hammering every
@@ -455,6 +491,12 @@ fn run_fired_watchdog(
     // immediately via `resurface_wake` on normal recovery, polling at 100ms
     // otherwise.
     //
+    // On a SharedIsolate (`realm_gate.is_some()`), an expired watchdog whose
+    // owning realm is yielded at `.await` (so `*gate != my_realm_id`) must NOT
+    // terminate sibling realms or start the zombie clock: `entry.fired` is
+    // already `true` so the owner exits cleanly on its next poll, and if it
+    // re-enters V8 while still overdue we terminate only while `*gate == my_realm_id`.
+    //
     // Re-hammer from 500ms on: a single shot is not enough when the owner's
     // poll-boundary heal (#50) cancels the landed terminate and the event loop
     // moves on to the NEXT macrotask still inside the same pump — that task
@@ -464,8 +506,6 @@ fn run_fired_watchdog(
     // ~100s past one fire. The budget is spent the moment we fire; JS the
     // owner runs before stop() is overrun by contract (the 500ms lets its
     // short cleanup scripts pass).
-    let fired_at = std::time::Instant::now();
-    let mut next_hammer = fired_at + std::time::Duration::from_millis(500);
     let mut warned = false;
     let wait_resurface = |dur: std::time::Duration| {
         let (wlock, wcvar) = &*resurface_wake;
@@ -482,12 +522,27 @@ fn run_fired_watchdog(
             return;
         }
         let now = std::time::Instant::now();
-        if now >= next_hammer {
-            if let Some(stale) = entry.stale.as_ref() {
-                stale.store(true, std::sync::atomic::Ordering::SeqCst);
+        let Some(fired_at) = active_fire_since else {
+            if try_terminate_if_owner_active(&entry, false) {
+                active_fire_since = Some(now);
+                next_hammer = now + std::time::Duration::from_millis(500);
+                warned = false;
             }
-            entry.handle.terminate_execution();
-            next_hammer = now + std::time::Duration::from_millis(250);
+            wait_resurface(std::time::Duration::from_millis(100));
+            continue;
+        };
+        if now >= next_hammer {
+            if try_terminate_if_owner_active(&entry, false) {
+                next_hammer = now + std::time::Duration::from_millis(250);
+            } else {
+                // On a SharedIsolate the owner already exited V8 (not wedged in
+                // V8 — merely awaiting its next LocalSet poll to disarm). Reset
+                // the zombie clock instead of falsely indicting sibling realms.
+                active_fire_since = None;
+                warned = false;
+                wait_resurface(std::time::Duration::from_millis(100));
+                continue;
+            }
         }
         let since = now - fired_at;
         if !warned && since >= std::time::Duration::from_secs(3) {
@@ -520,10 +575,7 @@ fn run_fired_watchdog(
     while !entry.resurfaced.load(std::sync::atomic::Ordering::Acquire) {
         ticks += 1;
         if ticks.is_multiple_of(10) {
-            if let Some(stale) = entry.stale.as_ref() {
-                stale.store(true, std::sync::atomic::Ordering::SeqCst);
-            }
-            entry.handle.terminate_execution();
+            let _ = try_terminate_if_owner_active(&entry, false);
         }
         wait_resurface(std::time::Duration::from_millis(100));
     }
@@ -535,6 +587,16 @@ pub fn spawn_watchdog(
     budget: std::time::Duration,
     stale: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     wedge_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> WatchdogToken {
+    spawn_watchdog_with_gate(handle, budget, stale, wedge_flag, None)
+}
+
+fn spawn_watchdog_with_gate(
+    handle: IsolateHandle,
+    budget: std::time::Duration,
+    stale: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    wedge_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    realm_gate: Option<(std::sync::Arc<std::sync::Mutex<u64>>, u64)>,
 ) -> WatchdogToken {
     let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     // Debug sampler (DITING_WATCHDOG_STACK_DUMP=1): while this watchdog
@@ -574,6 +636,7 @@ pub fn spawn_watchdog(
         pushed: pushed.clone(),
         base,
         owner,
+        realm_gate,
     };
 
     let sched = shared_scheduler();
@@ -872,13 +935,20 @@ impl super::JsRuntime {
     /// `budget` elapses, forcing V8 to throw an uncatchable error and hand
     /// control back. Always balance with [`Self::disarm_watchdog`].
     pub fn arm_watchdog(&mut self, budget: std::time::Duration) -> WatchdogToken {
-        let mut token = spawn_watchdog(
+        let is_shared = self.runtime.is_shared_isolate();
+        let realm_gate = if is_shared {
+            Some(self.runtime.active_realm_gate())
+        } else {
+            None
+        };
+        let mut token = spawn_watchdog_with_gate(
             self.runtime.isolate_handle(),
             budget,
             Some(self.stale_termination.clone()),
             Some(self.watchdog_wedge.clone()),
+            realm_gate,
         );
-        if self.runtime.is_shared_isolate() {
+        if is_shared {
             token.auto_revive_on_drop = true;
             token.termination_unwound = Some(self.termination_unwound.clone());
         }
