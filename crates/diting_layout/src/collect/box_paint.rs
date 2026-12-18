@@ -291,7 +291,7 @@ pub(super) fn paint_replaced(
             render,
             alpha,
         });
-    } else if let Some(img) = images.get(dom_id) {
+    } else if let Some(img) = images.get(dom_id).filter(|i| i.has_pixels()) {
         let st = styles.get(dom_id);
         let fit = st.and_then(|s| s.object_fit).unwrap_or(ObjectFit::Fill);
         let pos = st

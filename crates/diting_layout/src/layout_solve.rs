@@ -14,7 +14,7 @@ use crate::composed::render_children;
 use crate::element_build::build_element;
 use crate::float_lines;
 use crate::flow_tree::FlowTree as TaffyTree;
-use crate::image::{self, DecodedImage};
+use crate::image::{DecodedImage, PersistentImageCache};
 use crate::layout_collect::layout_collect;
 use crate::paint_items::PaintItem;
 use crate::replaced::resolve_img_source;
@@ -546,10 +546,25 @@ pub fn layout_dom_with_paint_order_and_images(
 /// bit-identical to re-running the whole pipeline — which is what lets the
 /// video pump repaint per-seek frames without the full-page relayout it used
 /// to pay (43 solves × 114ms on the probe page).
+/// Whether `layout_solve*` decodes full RGBA8 pixel buffers (for painting /
+/// screenshots) or reads image headers only (for `GeometryOnly` queries).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageDecodeMode {
+    FullRgba,
+    DimensionsOnly,
+}
+
+/// The solved half of a layout run: taffy tree + per-node bookkeeping,
+/// independent of paint-only style writes (transform/opacity/color).
 pub struct SolvedGeometry {
     pub(crate) taffy_tree: TaffyTree<TextLeaf>,
     pub(crate) node_map: HashMap<diting_taffy::tree::NodeId, NodeId>,
     pub(crate) images: HashMap<NodeId, DecodedImage>,
+    /// `<img>` `(dom_id, resolved_src)` pairs captured during a `DimensionsOnly`
+    /// solve so a subsequent lazy paint upgrade can hydrate full RGBA8 pixels
+    /// without re-walking the DOM or re-solving Taffy.
+    pub(crate) img_srcs: Vec<(NodeId, String)>,
+    pub(crate) images_dims_only: bool,
     pub(crate) static_pos: HashMap<NodeId, (f32, f32)>,
     pub(crate) baseline_shifts: HashMap<diting_taffy::tree::NodeId, f32>,
     pub(crate) run_wrappers: Vec<diting_taffy::tree::NodeId>,
@@ -569,6 +584,44 @@ pub struct SolvedGeometry {
 }
 
 impl SolvedGeometry {
+    /// True when this solve was built in [`ImageDecodeMode::DimensionsOnly`]
+    /// and still has `<img>` elements whose RGBA8 pixel buffers need decoding
+    /// before paint collection.
+    pub fn needs_paint_images(&self) -> bool {
+        self.images_dims_only && !self.img_srcs.is_empty()
+    }
+
+    /// Upgrade a `DimensionsOnly` solve's `<img>` map to full RGBA8 pixels
+    /// using the persistent cache (decoding in parallel on cache misses).
+    /// Idempotent and a no-op once full pixels are present.
+    pub fn upgrade_images_for_paint(
+        &mut self,
+        cache: &PersistentImageCache,
+        network_bytes: Option<&HashMap<String, std::sync::Arc<Vec<u8>>>>,
+    ) {
+        if !self.images_dims_only {
+            return;
+        }
+        let img_srcs = std::mem::take(&mut self.img_srcs);
+        self.images.clear();
+        if !img_srcs.is_empty() {
+            let unique_srcs: Vec<String> = {
+                let mut seen = HashSet::with_capacity(img_srcs.len());
+                img_srcs
+                    .iter()
+                    .filter(|(_, s)| seen.insert(s.as_str()))
+                    .map(|(_, s)| s.clone())
+                    .collect()
+            };
+            cache.prefetch_rgba(&unique_srcs, network_bytes);
+            for (id, src) in img_srcs {
+                if let Some(img) = cache.resolve_rgba(&src, network_bytes) {
+                    self.images.insert(id, (*img).clone());
+                }
+            }
+        }
+        self.images_dims_only = false;
+    }
     /// DOM-side solved border boxes (DOM id → (w, h)): the container-query
     /// pass reads candidate container widths from here without a full
     /// collect. Display:none nodes have no taffy box and are absent — a
@@ -605,6 +658,8 @@ impl SolvedGeometry {
             taffy_tree: TaffyTree::new(),
             node_map: HashMap::new(),
             images: HashMap::new(),
+            img_srcs: Vec::new(),
+            images_dims_only: false,
             static_pos: HashMap::new(),
             baseline_shifts: HashMap::new(),
             run_wrappers: Vec::new(),
@@ -634,13 +689,41 @@ pub fn layout_solve(
     network_bytes: Option<&HashMap<String, std::sync::Arc<Vec<u8>>>>,
     base_url: Option<&str>,
 ) -> SolvedGeometry {
+    layout_solve_with_cache(
+        tree,
+        styles,
+        fonts,
+        viewport_width,
+        viewport_height,
+        network_bytes,
+        base_url,
+        None,
+        ImageDecodeMode::FullRgba,
+    )
+}
+
+/// [`layout_solve`] backed by a persistent [`PersistentImageCache`] and
+/// selectable [`ImageDecodeMode`] (`DimensionsOnly` for `GeometryOnly` layout
+/// solves, `FullRgba` for paint/screenshot runs).
+#[allow(clippy::too_many_arguments)]
+pub fn layout_solve_with_cache(
+    tree: &DomTree,
+    styles: &HashMap<NodeId, ComputedStyle>,
+    fonts: &FontBook,
+    viewport_width: f32,
+    viewport_height: f32,
+    network_bytes: Option<&HashMap<String, std::sync::Arc<Vec<u8>>>>,
+    base_url: Option<&str>,
+    image_cache: Option<&PersistentImageCache>,
+    decode_mode: ImageDecodeMode,
+) -> SolvedGeometry {
     // The document node is not an element; lay out from the first element
     // descendant (the <html> root), like upstream.
     let root = tree
         .children(tree.document())
         .into_iter()
         .find(|id| tree.with_node(*id, |n| n.is_element()).unwrap_or(false));
-    layout_solve_rooted(
+    layout_solve_rooted_with_cache(
         tree,
         styles,
         fonts,
@@ -649,6 +732,8 @@ pub fn layout_solve(
         network_bytes,
         base_url,
         root,
+        image_cache,
+        decode_mode,
     )
 }
 
@@ -667,6 +752,45 @@ pub fn layout_solve_rooted(
     base_url: Option<&str>,
     root: Option<NodeId>,
 ) -> SolvedGeometry {
+    layout_solve_rooted_with_cache(
+        tree,
+        styles,
+        fonts,
+        viewport_width,
+        viewport_height,
+        network_bytes,
+        base_url,
+        root,
+        None,
+        ImageDecodeMode::FullRgba,
+    )
+}
+
+/// [`layout_solve_rooted`] with a persistent [`PersistentImageCache`] and
+/// [`ImageDecodeMode`]. Even when `image_cache` is `None`, one local cache is
+/// shared across classic-scrollbar retry passes so images never re-decode
+/// within a single solve.
+#[allow(clippy::too_many_arguments)]
+pub fn layout_solve_rooted_with_cache(
+    tree: &DomTree,
+    styles: &HashMap<NodeId, ComputedStyle>,
+    fonts: &FontBook,
+    viewport_width: f32,
+    viewport_height: f32,
+    network_bytes: Option<&HashMap<String, std::sync::Arc<Vec<u8>>>>,
+    base_url: Option<&str>,
+    root: Option<NodeId>,
+    image_cache: Option<&PersistentImageCache>,
+    decode_mode: ImageDecodeMode,
+) -> SolvedGeometry {
+    let owned_cache;
+    let cache: &PersistentImageCache = match image_cache {
+        Some(c) => c,
+        None => {
+            owned_cache = PersistentImageCache::new();
+            &owned_cache
+        }
+    };
     // Classic scrollbars: an `overflow: auto` box (or the viewport) only
     // reserves its bar once its content is seen to overflow, so solve,
     // measure, and re-solve until no new bar appears. Each round only ever
@@ -688,6 +812,8 @@ pub fn layout_solve_rooted(
         base_url,
         root,
         vp,
+        cache,
+        decode_mode,
     );
     let Some(root_id) = root else {
         return solved;
@@ -707,6 +833,8 @@ pub fn layout_solve_rooted(
             base_url,
             root,
             vp,
+            cache,
+            decode_mode,
         );
     }
     if solved.icb_node.is_some() {
@@ -727,6 +855,8 @@ fn solve_pass(
     base_url: Option<&str>,
     root: Option<NodeId>,
     vp: diting_css::UsedScrollbar,
+    image_cache: &PersistentImageCache,
+    decode_mode: ImageDecodeMode,
 ) -> SolvedGeometry {
     text_src::reset();
     float_lines::reset();
@@ -734,24 +864,18 @@ fn solve_pass(
     let mut taffy_tree = TaffyTree::new();
     let mut node_map: HashMap<diting_taffy::tree::NodeId, NodeId> = HashMap::new();
 
-    // Pre-pass (batches 5b + 6c, parallelized by #112): resolve every img
-    // src through the ImageCache — data: URLs decode inline, http(s)/file
-    // URLs consult the fetched-byte table; results are cached so repeated
-    // srcs and layout re-runs decode once. Unresolvable imgs keep the
-    // batch-5a placeholder. #112: the decodes used to run inline in
-    // scan_images — serial, one image at a time on the layout thread, and
-    // invisible to the layout trace (which times styles/taffy, not this
-    // pass) — so an image-heavy page's screenshot wall clock was ~all
-    // decode. Collect the page's unique srcs first, decode them across the
-    // cores (ImageCache::prefetch), and the walk below only clones cached
-    // Arcs.
-    let empty: HashMap<String, std::sync::Arc<Vec<u8>>> = HashMap::new();
-    let cache = image::ImageCache::with_network(network_bytes.unwrap_or(&empty));
+    // Image pre-pass backed by the persistent realm cache:
+    // - `DimensionsOnly` (`GeometryOnly` layouts): reads only headers (0 RGBA8
+    //   buffers, cached across layouts) and records `(id, src)` for lazy paint
+    //   upgrade.
+    // - `FullRgba` (paint/screenshot): parallel-decodes only cache-missed srcs
+    //   across up to 8 worker threads (#112) and reuses cached Arcs on hits.
     let mut images: HashMap<NodeId, DecodedImage> = HashMap::new();
-    fn collect_img_srcs(
+    let mut img_srcs: Vec<(NodeId, String)> = Vec::new();
+    fn collect_img_nodes(
         tree: &DomTree,
         id: NodeId,
-        srcs: &mut HashSet<String>,
+        out: &mut Vec<(NodeId, String)>,
         viewport_width: f32,
         base_url: Option<&str>,
         depth: usize,
@@ -760,65 +884,45 @@ fn solve_pass(
             return;
         }
         let is_img = tree
-            .with_node(id, |n| n.as_element().map(|e| e.local.to_string() == "img"))
+            .with_node(id, |n| n.as_element().map(|e| e.local.as_str() == "img"))
             .flatten()
             .unwrap_or(false);
         if is_img {
             if let Some(src) = resolve_img_source(tree, id, viewport_width, base_url) {
-                srcs.insert(src);
+                out.push((id, src));
             }
         }
         for child in render_children(tree, id) {
-            collect_img_srcs(tree, child, srcs, viewport_width, base_url, depth + 1);
+            collect_img_nodes(tree, child, out, viewport_width, base_url, depth + 1);
         }
     }
-    fn scan_images(
-        tree: &DomTree,
-        id: NodeId,
-        cache: &image::ImageCache,
-        images: &mut HashMap<NodeId, DecodedImage>,
-        viewport_width: f32,
-        base_url: Option<&str>,
-        depth: usize,
-    ) {
-        if depth >= MAX_SOLVE_WALK_DEPTH {
-            return;
-        }
-        let is_img = tree
-            .with_node(id, |n| n.as_element().map(|e| e.local.to_string() == "img"))
-            .flatten()
-            .unwrap_or(false);
-        if is_img {
-            let src = resolve_img_source(tree, id, viewport_width, base_url);
-            if let Some(img) = src.as_deref().and_then(|s| cache.resolve(s)) {
-                images.insert(id, (*img).clone());
-            }
-        }
-        for child in render_children(tree, id) {
-            scan_images(
-                tree,
-                child,
-                cache,
-                images,
-                viewport_width,
-                base_url,
-                depth + 1,
-            );
-        }
-    }
+    let images_dims_only = decode_mode == ImageDecodeMode::DimensionsOnly;
     if let Some(root_id) = &root {
-        let mut srcs: HashSet<String> = HashSet::new();
-        collect_img_srcs(tree, *root_id, &mut srcs, viewport_width, base_url, 0);
-        cache.prefetch(&srcs.into_iter().collect::<Vec<_>>());
-        scan_images(
-            tree,
-            *root_id,
-            &cache,
-            &mut images,
-            viewport_width,
-            base_url,
-            0,
-        );
+        collect_img_nodes(tree, *root_id, &mut img_srcs, viewport_width, base_url, 0);
+        if !img_srcs.is_empty() {
+            if images_dims_only {
+                for (id, src) in &img_srcs {
+                    if let Some((w, h)) = image_cache.resolve_dimensions(src, network_bytes) {
+                        images.insert(*id, DecodedImage::dimensions_only(w, h));
+                    }
+                }
+            } else {
+                let unique_srcs: Vec<String> = {
+                    let mut seen = HashSet::with_capacity(img_srcs.len());
+                    img_srcs
+                        .iter()
+                        .filter(|(_, s)| seen.insert(s.as_str()))
+                        .map(|(_, s)| s.clone())
+                        .collect()
+                };
+                image_cache.prefetch_rgba(&unique_srcs, network_bytes);
+                for (id, src) in img_srcs.drain(..) {
+                    if let Some(img) = image_cache.resolve_rgba(&src, network_bytes) {
+                        images.insert(id, (*img).clone());
+                    }
+                }
+            }
+        }
     }
 
     // Flattened inline wrappers (see build_element) recorded as
@@ -994,6 +1098,8 @@ fn solve_pass(
         taffy_tree,
         node_map,
         images,
+        img_srcs,
+        images_dims_only,
         static_pos,
         baseline_shifts,
         run_wrappers,

@@ -10,8 +10,10 @@ use crate::geom::{
 };
 use crate::layers;
 use crate::len_parse::{font_size_px, parse_font_size_len, CssF32};
+use crate::parsed_decl::{
+    contains_revert_ci, parse_declaration_block, CssWideKeyword, ParsedDeclBlock,
+};
 use crate::props;
-use crate::split_declarations;
 use crate::style_kw::{Display, PositionMode, VerticalAlign, WhiteSpace};
 use crate::text_align::TextDirection;
 use crate::ua::{
@@ -31,9 +33,9 @@ use crate::ParsedRule;
 /// `!important`.
 pub const SHADOW_ENCAPSULATED_SPEC_BIT: u32 = 1 << 31;
 
-/// One candidate: a compiled rule plus how strongly it applies.
+/// One candidate: a compiled rule's pre-parsed declarations plus cascade rank.
 struct CascadeCandidate<'a> {
-    declarations: &'a str,
+    block: &'a ParsedDeclBlock,
     specificity: u32,
     source_order: usize,
     layer_rank: u32,
@@ -371,7 +373,7 @@ pub fn cascade_element(
         .iter()
         .enumerate()
         .map(|(order, (rule, spec))| CascadeCandidate {
-            declarations: &rule.declarations,
+            block: rule.decl_block(),
             specificity: *spec & !SHADOW_ENCAPSULATED_SPEC_BIT,
             source_order: order,
             layer_rank: layers::baked_rank(rule.layer),
@@ -383,16 +385,31 @@ pub fn cascade_element(
         })
         .collect();
     candidates.sort_by_key(|c| (c.encap_rank, c.layer_rank, c.specificity, c.source_order));
-    // !important inverts encapsulation context and layer order.
-    let mut important_order: Vec<&CascadeCandidate> = candidates.iter().collect();
-    important_order.sort_by_key(|c| {
-        (
-            std::cmp::Reverse(c.encap_rank),
-            std::cmp::Reverse(c.layer_rank),
-            c.specificity,
-            c.source_order,
-        )
-    });
+    // Parse inline style ONCE for the whole cascade (shared by font-size,
+    // custom-property, normal, !important, and revert passes).
+    let inline_block: Option<ParsedDeclBlock> = inline_css
+        .filter(|s| !s.is_empty())
+        .map(parse_declaration_block);
+    // !important inverts encapsulation context and layer order. Skip building
+    // the inverted order when no matched rule carries any `!important` decl.
+    let any_rule_important = candidates.iter().any(|c| c.block.has_any_important());
+    let important_order: Vec<&CascadeCandidate> = if any_rule_important {
+        let mut v: Vec<&CascadeCandidate> = candidates
+            .iter()
+            .filter(|c| c.block.has_any_important())
+            .collect();
+        v.sort_by_key(|c| {
+            (
+                std::cmp::Reverse(c.encap_rank),
+                std::cmp::Reverse(c.layer_rank),
+                c.specificity,
+                c.source_order,
+            )
+        });
+        v
+    } else {
+        Vec::new()
+    };
 
     // Font-size pre-pass: CSS computes font-size before every other
     // property (regardless of declaration order within a block), because
@@ -406,27 +423,30 @@ pub fn cascade_element(
         .unwrap_or(DEFAULT_ROOT_FONT_SIZE);
     let mut fs_decl: Option<CssLength> = None;
     let mut fs_inherit = false;
-    let has_revert_any = candidates
-        .iter()
-        .any(|c| contains_revert_ci(c.declarations))
-        || inline_css.is_some_and(contains_revert_ci);
+    let has_revert_any = candidates.iter().any(|c| c.block.has_revert())
+        || inline_block.as_ref().is_some_and(|b| b.has_revert());
     if !has_revert_any {
         for candidate in &candidates {
-            let (d, inherit) = last_font_size_decl(candidate.declarations);
-            if d.is_some() || inherit {
-                fs_decl = d;
-                fs_inherit = inherit;
+            if candidate.block.has_font_size() {
+                let (d, inherit) = last_font_size_decl(candidate.block);
+                if d.is_some() || inherit {
+                    fs_decl = d;
+                    fs_inherit = inherit;
+                }
             }
         }
-        if let Some(inline) = inline_css {
-            let (d, inherit) = last_font_size_decl(inline);
-            if d.is_some() || inherit {
-                fs_decl = d;
-                fs_inherit = inherit;
+        if let Some(ref inline) = inline_block {
+            if inline.has_font_size() {
+                let (d, inherit) = last_font_size_decl(inline);
+                if d.is_some() || inherit {
+                    fs_decl = d;
+                    fs_inherit = inherit;
+                }
             }
         }
     } else {
-        let (d, inherit) = resolve_font_size_with_revert(&candidates, &important_order, inline_css);
+        let (d, inherit) =
+            resolve_font_size_with_revert(&candidates, &important_order, inline_block.as_ref());
         fs_decl = d;
         fs_inherit = inherit;
     }
@@ -594,7 +614,7 @@ pub fn cascade_element(
     // empty-whitespace `--x: ;` values and layer-aware `revert`/`revert-layer`),
     // then resolve var() dependencies, syntax validation, and computed-value
     // normalization before normal properties read style.custom.
-    let raw_custom = collect_cascaded_custom(&candidates, &important_order, inline_css);
+    let raw_custom = collect_cascaded_custom(&candidates, &important_order, inline_block.as_ref());
     if !raw_custom.is_empty() {
         super::vars::resolve_custom_properties_layered(&mut style, &raw_custom, &fonts, parent);
     }
@@ -617,48 +637,56 @@ pub fn cascade_element(
             &mut style,
             &candidates,
             &important_order,
-            inline_css,
+            inline_block.as_ref(),
             &fonts,
             parent,
         );
     } else {
         for candidate in &candidates {
-            super::apply_decl::apply_declarations_importance_no_custom(
-                &mut style,
-                candidate.declarations,
-                &fonts,
-                Importance::Normal,
-                parent,
-            );
+            if candidate.block.has_normal_decl() {
+                super::apply_decl::apply_parsed_decls_no_custom(
+                    &mut style,
+                    candidate.block,
+                    &fonts,
+                    Importance::Normal,
+                    parent,
+                );
+            }
         }
         // Inline style (same font context: inline em resolves against the
         // element's own font-size too).
-        if let Some(inline) = inline_css {
-            super::apply_decl::apply_declarations_importance_no_custom(
-                &mut style,
-                inline,
-                &fonts,
-                Importance::Normal,
-                parent,
-            );
+        if let Some(ref inline) = inline_block {
+            if inline.has_normal_decl() {
+                super::apply_decl::apply_parsed_decls_no_custom(
+                    &mut style,
+                    inline,
+                    &fonts,
+                    Importance::Normal,
+                    parent,
+                );
+            }
         }
         for candidate in &important_order {
-            super::apply_decl::apply_declarations_importance_no_custom(
-                &mut style,
-                candidate.declarations,
-                &fonts,
-                Importance::Important,
-                parent,
-            );
+            if candidate.block.has_important_decl() {
+                super::apply_decl::apply_parsed_decls_no_custom(
+                    &mut style,
+                    candidate.block,
+                    &fonts,
+                    Importance::Important,
+                    parent,
+                );
+            }
         }
-        if let Some(inline) = inline_css {
-            super::apply_decl::apply_declarations_importance_no_custom(
-                &mut style,
-                inline,
-                &fonts,
-                Importance::Important,
-                parent,
-            );
+        if let Some(ref inline) = inline_block {
+            if inline.has_important_decl() {
+                super::apply_decl::apply_parsed_decls_no_custom(
+                    &mut style,
+                    inline,
+                    &fonts,
+                    Importance::Important,
+                    parent,
+                );
+            }
         }
     }
     // CSS Position 4 §2.1 (Top Layer): `position: static` and `position: relative`
@@ -725,16 +753,15 @@ pub fn cascade_element(
 /// keyword `inherit` is not a CssLength, so it rides its own flag: an
 /// author's explicit inherit must beat the UA default the blitz#940 rows
 /// install for form controls.
-fn last_font_size_decl(declarations: &str) -> (Option<CssLength>, bool) {
+fn last_font_size_decl(block: &ParsedDeclBlock) -> (Option<CssLength>, bool) {
     let mut found = None;
     let mut inherit = false;
-    for (name, value) in split_declarations(declarations) {
-        if name == "font-size" {
-            let (v, _) = strip_important_decl(&value);
-            if let Some(d) = parse_font_size_len(&v) {
+    for decl in block.decls() {
+        if decl.name == "font-size" {
+            if let Some(d) = parse_font_size_len(&decl.value) {
                 found = Some(d);
                 inherit = false;
-            } else if v.trim().eq_ignore_ascii_case("inherit") {
+            } else if decl.css_wide == Some(CssWideKeyword::Inherit) {
                 found = None;
                 inherit = true;
             }
@@ -751,136 +778,6 @@ struct LayerKey {
     inline: bool,
 }
 
-fn contains_revert_ci(s: &str) -> bool {
-    s.as_bytes()
-        .windows(6)
-        .any(|w| w.eq_ignore_ascii_case(b"revert"))
-}
-
-fn strip_important_decl(value: &str) -> (String, bool) {
-    let v = value.trim_end();
-    if v.len() >= 10 && v[v.len() - 10..].eq_ignore_ascii_case("!important") {
-        // Also strip whitespace before `!` if formatted as `! important`? Handle standard `!important`.
-        (v[..v.len() - 10].trim_end().to_string(), true)
-    } else {
-        // Handle `! important` with whitespace between `!` and `important`.
-        if let Some(bang) = v.rfind('!') {
-            if v[bang + 1..].trim().eq_ignore_ascii_case("important") {
-                return (v[..bang].trim_end().to_string(), true);
-            }
-        }
-        (value.to_string(), false)
-    }
-}
-
-/// Split raw declarations preserving exact whitespace on custom property values
-/// (so `--x: ;` preserves `" "` while empty `--x:;` is rejected).
-fn split_raw_custom_decls(css: &str) -> Vec<(String, String, bool)> {
-    let mut out = Vec::new();
-    let bytes = css.as_bytes();
-    let mut depth = 0i32;
-    let mut quote: Option<u8> = None;
-    let mut start = 0usize;
-    let mut i = 0usize;
-    let mut push_chunk = |chunk: &str| {
-        // Find top-level colon outside comments/quotes.
-        let mut q: Option<u8> = None;
-        let mut d = 0i32;
-        let cb = chunk.as_bytes();
-        let mut j = 0usize;
-        let mut colon = None;
-        while j < cb.len() {
-            let b = cb[j];
-            if let Some(qc) = q {
-                if b == b'\\' && j + 1 < cb.len() {
-                    j += 2;
-                    continue;
-                }
-                if b == qc {
-                    q = None;
-                }
-                j += 1;
-                continue;
-            }
-            if b == b'/' && j + 1 < cb.len() && cb[j + 1] == b'*' {
-                j += 2;
-                while j + 1 < cb.len() && !(cb[j] == b'*' && cb[j + 1] == b'/') {
-                    j += 1;
-                }
-                j = (j + 2).min(cb.len());
-                continue;
-            }
-            match b {
-                b'"' | b'\'' => q = Some(b),
-                b'(' | b'[' | b'{' => d += 1,
-                b')' | b']' | b'}' => d = (d - 1).max(0),
-                b':' if d == 0 => {
-                    colon = Some(j);
-                    break;
-                }
-                _ => {}
-            }
-            j += 1;
-        }
-        let Some(ci) = colon else {
-            return;
-        };
-        let raw_name = super::vars::strip_css_comments(&chunk[..ci]);
-        let name = raw_name.trim();
-        if !super::vars::is_valid_custom_prop_name(name) {
-            return;
-        }
-        let raw_val = &chunk[ci + 1..];
-        let (stripped_val, important) = strip_important_decl(raw_val);
-        // CSS Variables 1 (w3c/csswg-drafts#9847): empty `--x:;` and
-        // whitespace-only `--x: ;` both produce a valid `" "` custom value.
-        let val = if stripped_val.trim().is_empty() {
-            " ".to_string()
-        } else {
-            stripped_val.trim().to_string()
-        };
-        out.push((name.to_string(), val, important));
-    };
-
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
-            if b == q {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(bytes.len());
-            continue;
-        }
-        match b {
-            b'"' | b'\'' => quote = Some(b),
-            b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' => depth = (depth - 1).max(0),
-            b';' if depth == 0 => {
-                push_chunk(&css[start..i]);
-                start = i + 1;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    if start < css.len() {
-        push_chunk(&css[start..]);
-    }
-    out
-}
-
 fn layer_key_id(lk: LayerKey) -> u64 {
     ((lk.important as u64) << 48)
         | (((lk.encap as u8) as u64) << 40)
@@ -891,16 +788,25 @@ fn layer_key_id(lk: LayerKey) -> u64 {
 fn collect_cascaded_custom(
     candidates: &[CascadeCandidate<'_>],
     important_order: &[&CascadeCandidate<'_>],
-    inline_css: Option<&str>,
+    inline_block: Option<&ParsedDeclBlock>,
 ) -> std::collections::HashMap<String, Vec<(u64, String)>> {
+    if !candidates.iter().any(|c| c.block.has_custom_prop_decl())
+        && !inline_block.is_some_and(|b| b.has_custom_prop_decl())
+    {
+        return std::collections::HashMap::new();
+    }
     let mut seq: Vec<(LayerKey, String, String)> = Vec::new();
-    let mut push_block = |lk: LayerKey, declarations: &str, want_imp: bool| {
-        if !declarations.contains("--") {
+    let mut push_block = |lk: LayerKey, block: &ParsedDeclBlock, want_imp: bool| {
+        if want_imp {
+            if !block.has_custom_important() {
+                return;
+            }
+        } else if !block.has_custom_normal() {
             return;
         }
-        for (name, val, imp) in split_raw_custom_decls(declarations) {
-            if imp == want_imp {
-                seq.push((lk, name, val));
+        for decl in block.decls() {
+            if decl.is_custom && decl.important == want_imp {
+                seq.push((lk, decl.name.clone(), decl.value.clone()));
             }
         }
     };
@@ -911,9 +817,9 @@ fn collect_cascaded_custom(
             layer: c.layer_rank,
             inline: false,
         };
-        push_block(lk, c.declarations, false);
+        push_block(lk, c.block, false);
     }
-    if let Some(inline) = inline_css {
+    if let Some(inline) = inline_block {
         let lk = LayerKey {
             important: false,
             encap: 0,
@@ -929,9 +835,9 @@ fn collect_cascaded_custom(
             layer: c.layer_rank,
             inline: false,
         };
-        push_block(lk, c.declarations, true);
+        push_block(lk, c.block, true);
     }
-    if let Some(inline) = inline_css {
+    if let Some(inline) = inline_block {
         let lk = LayerKey {
             important: true,
             encap: 0,
@@ -988,20 +894,22 @@ fn collect_cascaded_custom(
     out
 }
 
-fn resolve_font_size_with_revert(
-    candidates: &[CascadeCandidate<'_>],
-    important_order: &[&CascadeCandidate<'_>],
-    inline_css: Option<&str>,
+fn resolve_font_size_with_revert<'a>(
+    candidates: &[CascadeCandidate<'a>],
+    important_order: &[&CascadeCandidate<'a>],
+    inline_block: Option<&'a ParsedDeclBlock>,
 ) -> (Option<CssLength>, bool) {
-    let mut entries: Vec<(LayerKey, String)> = Vec::new();
-    let mut push = |lk: LayerKey, decls: &str, want_imp: bool| {
-        for (name, val) in split_declarations(decls) {
-            if name != "font-size" && name != "all" {
+    let mut entries: Vec<(LayerKey, &'a str)> = Vec::new();
+    let mut push = |lk: LayerKey, block: &'a ParsedDeclBlock, want_imp: bool| {
+        if !block.has_font_size_or_all() {
+            return;
+        }
+        for decl in block.decls() {
+            if decl.important != want_imp {
                 continue;
             }
-            let (v, imp) = strip_important_decl(&val);
-            if imp == want_imp {
-                entries.push((lk, v));
+            if decl.name == "font-size" || decl.name == "all" {
+                entries.push((lk, decl.value.as_str()));
             }
         }
     };
@@ -1013,11 +921,11 @@ fn resolve_font_size_with_revert(
                 layer: c.layer_rank,
                 inline: false,
             },
-            c.declarations,
+            c.block,
             false,
         );
     }
-    if let Some(inline) = inline_css {
+    if let Some(inline) = inline_block {
         push(
             LayerKey {
                 important: false,
@@ -1037,11 +945,11 @@ fn resolve_font_size_with_revert(
                 layer: c.layer_rank,
                 inline: false,
             },
-            c.declarations,
+            c.block,
             true,
         );
     }
-    if let Some(inline) = inline_css {
+    if let Some(inline) = inline_block {
         push(
             LayerKey {
                 important: true,
@@ -1195,30 +1103,33 @@ fn apply_author_decls_with_revert(
     style: &mut ComputedStyle,
     candidates: &[CascadeCandidate<'_>],
     important_order: &[&CascadeCandidate<'_>],
-    inline_css: Option<&str>,
+    inline_block: Option<&ParsedDeclBlock>,
     fonts: &FontCtx,
     parent: Option<&ComputedStyle>,
 ) {
     let mut seq: Vec<(LayerKey, String, String)> = Vec::new();
     let custom_snapshot = style.custom.clone();
-    let mut push_block = |lk: LayerKey, decls: &str, want_imp: bool| {
-        for (name, raw_val) in split_declarations(decls) {
-            if name.starts_with("--") {
+    let mut push_block = |lk: LayerKey, block: &ParsedDeclBlock, want_imp: bool| {
+        if want_imp {
+            if !block.has_important_decl() {
+                return;
+            }
+        } else if !block.has_normal_decl() {
+            return;
+        }
+        for decl in block.decls() {
+            if decl.is_custom || decl.important != want_imp {
                 continue;
             }
-            let (v, imp) = strip_important_decl(&raw_val);
-            if imp != want_imp {
-                continue;
-            }
-            let resolved = if v.to_ascii_lowercase().contains("var(") {
-                match super::vars::substitute_vars(&v, &custom_snapshot, 0) {
+            let resolved = if decl.has_var {
+                match super::vars::substitute_vars(&decl.value, &custom_snapshot, 0) {
                     Some(sub) => sub,
                     None => "unset".to_string(),
                 }
             } else {
-                v
+                decl.value.clone()
             };
-            push_expanded_decl(&mut seq, lk, name, resolved);
+            push_expanded_decl(&mut seq, lk, decl.name.clone(), resolved);
         }
     };
     for c in candidates {
@@ -1229,11 +1140,11 @@ fn apply_author_decls_with_revert(
                 layer: c.layer_rank,
                 inline: false,
             },
-            c.declarations,
+            c.block,
             false,
         );
     }
-    if let Some(inline) = inline_css {
+    if let Some(inline) = inline_block {
         push_block(
             LayerKey {
                 important: false,
@@ -1253,11 +1164,11 @@ fn apply_author_decls_with_revert(
                 layer: c.layer_rank,
                 inline: false,
             },
-            c.declarations,
+            c.block,
             true,
         );
     }
-    if let Some(inline) = inline_css {
+    if let Some(inline) = inline_block {
         push_block(
             LayerKey {
                 important: true,
@@ -1293,23 +1204,10 @@ fn apply_author_decls_with_revert(
         }
     }
 
-    let mut replay = String::new();
     for (i, (_, name, val)) in seq.into_iter().enumerate() {
         if killed[i] {
             continue;
         }
-        replay.push_str(&name);
-        replay.push(':');
-        replay.push_str(&val);
-        replay.push(';');
-    }
-    if !replay.is_empty() {
-        super::apply_decl::apply_declarations_importance_no_custom(
-            style,
-            &replay,
-            fonts,
-            Importance::Any,
-            parent,
-        );
+        super::apply_decl::apply_resolved_normal_decl(style, &name, &val, fonts, parent);
     }
 }

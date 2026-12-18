@@ -9,10 +9,8 @@ use super::flow_tree::FlowTree as TaffyTree;
 use diting_css::ComputedStyle;
 use diting_dom::tree::{DomTree, NodeId};
 
-use super::text_run::{
-    build_word_leaves, color_context, decoration_context, font_context, han_context, mono_context,
-    small_caps_context, valign_shift, word_spacing_context, TextLeaf,
-};
+use super::text_ctx::resolve_text_context;
+use super::text_run::{build_word_leaves, TextLeaf};
 use super::FontBook;
 
 /// Chrome's UA sheet gives `q::before/::after` the `open-quote`/`close-quote`
@@ -229,20 +227,37 @@ pub(crate) fn wrap_q_quotes(
         return;
     }
     let (open, close) = q_quote_pair(q_ancestor_quote_depth(tree, child));
-    let (fs, b, lh) = font_context(tree, child, styles, fonts);
-    let col = color_context(tree, child, styles);
-    let deco = decoration_context(tree, child, styles);
-    let vs = valign_shift(tree, child, styles, fonts);
-    let mono = mono_context(tree, child, styles);
-    let ws = word_spacing_context(tree, child, styles);
-    let sc = small_caps_context(tree, child, styles);
-    let han = han_context(tree, child, styles);
+    let ctx = resolve_text_context(tree, child, styles, fonts);
     let mut wrapped = build_word_leaves(
-        open, fs, b, col, lh, deco, vs, mono, ws, sc, han, fonts, taffy_tree,
+        open,
+        ctx.font_size,
+        ctx.bold,
+        ctx.color,
+        ctx.line_height,
+        ctx.decorations,
+        ctx.valign_shift,
+        ctx.mono,
+        ctx.word_spacing,
+        ctx.small_caps,
+        ctx.han,
+        fonts,
+        taffy_tree,
     );
     wrapped.append(sub_children);
     wrapped.extend(build_word_leaves(
-        close, fs, b, col, lh, deco, vs, mono, ws, sc, han, fonts, taffy_tree,
+        close,
+        ctx.font_size,
+        ctx.bold,
+        ctx.color,
+        ctx.line_height,
+        ctx.decorations,
+        ctx.valign_shift,
+        ctx.mono,
+        ctx.word_spacing,
+        ctx.small_caps,
+        ctx.han,
+        fonts,
+        taffy_tree,
     ));
     *sub_children = wrapped;
 }

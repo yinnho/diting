@@ -25,13 +25,14 @@ use crate::replaced::{build_replaced_leaf, is_replaced_tag, pct_height_resolves}
 use crate::style_map::{resolve_sizing_keywords, to_taffy_style};
 use crate::table::{build_table, TableBuildMeta};
 use crate::text::{self, FontBook};
+use crate::text_ctx::{
+    resolve_text_context, resolve_text_context_for_children_of, ResolvedTextCtx,
+};
 use crate::text_run::{
     blockifies_for_block_child, br_strut_leaf, build_word_leaves,
-    collapse_adjacent_sibling_margins, color_context, decoration_context, fix_flex_basis_carry,
-    font_context, han_context, ifc_white_space, is_alignment_promote, leaf_descent, mono_context,
-    pin_leaf_widths, run_wrapper_style, small_caps_context,
-    stretch_block_children_in_aligned_parent, text_transform_context, valign_shift,
-    word_spacing_context, ws_rank, TextLeaf,
+    collapse_adjacent_sibling_margins, fix_flex_basis_carry, font_context, ifc_white_space,
+    is_alignment_promote, leaf_descent, pin_leaf_widths, run_wrapper_style,
+    stretch_block_children_in_aligned_parent, ws_rank, TextLeaf,
 };
 use crate::text_src::{self, trim_run_edge_whitespace};
 
@@ -61,6 +62,35 @@ pub(crate) fn build_element(
     run_wrappers: &mut Vec<diting_taffy::tree::NodeId>,
     meta: &mut TableBuildMeta,
 ) -> Option<diting_taffy::tree::NodeId> {
+    build_element_with_ctx(
+        tree,
+        id,
+        styles,
+        images,
+        fonts,
+        taffy_tree,
+        node_map,
+        flattened,
+        run_wrappers,
+        meta,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_element_with_ctx(
+    tree: &DomTree,
+    id: NodeId,
+    styles: &HashMap<NodeId, ComputedStyle>,
+    images: &HashMap<NodeId, DecodedImage>,
+    fonts: &FontBook,
+    taffy_tree: &mut TaffyTree<TextLeaf>,
+    node_map: &mut HashMap<diting_taffy::tree::NodeId, NodeId>,
+    flattened: &mut HashMap<NodeId, Vec<diting_taffy::tree::NodeId>>,
+    run_wrappers: &mut Vec<diting_taffy::tree::NodeId>,
+    meta: &mut TableBuildMeta,
+    parent_ctx: Option<(NodeId, ResolvedTextCtx)>,
+) -> Option<diting_taffy::tree::NodeId> {
     let cur_depth = BUILD_DEPTH.with(|d| d.get());
     if cur_depth >= MAX_BUILD_DEPTH {
         return None;
@@ -82,6 +112,7 @@ pub(crate) fn build_element(
         flattened,
         run_wrappers,
         meta,
+        parent_ctx,
     );
     float_flow::set_env(env_saved);
     let node = node?;
@@ -337,8 +368,7 @@ fn build_flow_children(
     child_ids: &[NodeId],
     atomic_container: bool,
     float_host: bool,
-    font_size: f32,
-    lh_elem: f32,
+    elem_ctx: ResolvedTextCtx,
     wrap_v2: bool,
     run_frame: u32,
     flush_run: &impl Fn(
@@ -352,6 +382,8 @@ fn build_flow_children(
     run: &mut Vec<RunSeg>,
     run_clip: &mut Option<NodeId>,
 ) {
+    let font_size = elem_ctx.font_size;
+    let lh_elem = elem_ctx.line_height;
     for &child in child_ids {
         let is_text = tree.with_node(child, |n| n.is_text()).unwrap_or(false);
         let child_tag = tree
@@ -387,37 +419,24 @@ fn build_flow_children(
             // as first segment) still donates the run's real font. The
             // unclamped path keeps the block-model flush below (#146).
             if styles.get(&id).is_some_and(|s| s.clamp_lines().is_some()) {
-                let (fs, b, lh) = font_context(tree, child, styles, fonts);
-                let fs = if styles.get(&child).is_some() {
-                    fs
-                } else {
-                    font_size
-                };
-                let lh = if styles.get(&child).is_some() {
-                    lh
-                } else {
-                    lh_elem
-                };
-                let nws = tree
-                    .with_node(child, |n| n.parent)
-                    .flatten()
-                    .and_then(|p| styles.get(&p))
-                    .and_then(|s| s.white_space)
-                    .unwrap_or(WhiteSpace::Normal);
+                let ctx = resolve_text_context(tree, child, styles, fonts);
+                let has_own = styles.contains_key(&child);
+                let fs = if has_own { ctx.font_size } else { font_size };
+                let lh = if has_own { ctx.line_height } else { lh_elem };
                 text_src::note_seg(run_frame, child);
                 run.push(RunSeg::Text(
                     "\u{2028}".to_string(),
                     fs,
-                    b,
-                    color_context(tree, child, styles),
+                    ctx.bold,
+                    ctx.color,
                     lh,
-                    decoration_context(tree, child, styles),
-                    valign_shift(tree, child, styles, fonts),
-                    mono_context(tree, child, styles),
-                    word_spacing_context(tree, child, styles),
-                    nws,
-                    small_caps_context(tree, child, styles),
-                    han_context(tree, child, styles),
+                    ctx.decorations,
+                    ctx.valign_shift,
+                    ctx.mono,
+                    ctx.word_spacing,
+                    ctx.white_space,
+                    ctx.small_caps,
+                    ctx.han,
                 ));
                 continue;
             }
@@ -482,51 +501,48 @@ fn build_flow_children(
             continue;
         }
         if is_text {
-            let text = tree
+            let (text, child_parent) = tree
                 .with_node(child, |n| {
-                    n.text_content_of_text_node().unwrap_or("").to_string()
+                    (
+                        n.text_content_of_text_node().unwrap_or("").to_string(),
+                        n.parent,
+                    )
                 })
                 .unwrap_or_default();
+            // Fast O(1) path: direct DOM child of `id` without its own style
+            // reuses `elem_ctx` computed top-down (0 upward DOM walks). Slotted
+            // shadow-DOM text nodes whose DOM parent differs fall back to a
+            // single fused upward walk instead of 10 separate walks.
+            let has_own = styles.contains_key(&child);
+            let ctx = if child_parent == Some(id) && !has_own {
+                elem_ctx
+            } else {
+                resolve_text_context(tree, child, styles, fonts)
+            };
             // text-transform folds into the string before the run sees it
             // (批240) — same per-segment posture as the other run builder.
-            let text = {
-                let tt = text_transform_context(tree, child, styles);
-                if tt == TextTransform::None {
-                    text
-                } else {
-                    text::apply_text_transform(&text, tt)
-                }
-            };
-            let (fs, b, lh) = font_context(tree, child, styles, fonts);
-            let fs = if styles.get(&child).is_some() {
-                fs
+            let text = if ctx.text_transform == TextTransform::None {
+                text
             } else {
-                font_size
+                text::apply_text_transform(&text, ctx.text_transform)
             };
-            let lh = if styles.get(&child).is_some() {
-                lh
-            } else {
-                lh_elem
-            };
-            // First segment's node donates the whole run's color — the same
-            // first-segment approximation fs/bold already use.
-            let col = color_context(tree, child, styles);
-            let deco = decoration_context(tree, child, styles);
-            let vs = valign_shift(tree, child, styles, fonts);
-            let mono = mono_context(tree, child, styles);
-            let ws = word_spacing_context(tree, child, styles);
-            let nws = tree
-                .with_node(child, |n| n.parent)
-                .flatten()
-                .and_then(|p| styles.get(&p))
-                .and_then(|s| s.white_space)
-                .unwrap_or(WhiteSpace::Normal);
-            let sc = small_caps_context(tree, child, styles);
-            let han = han_context(tree, child, styles);
+            let fs = if has_own { ctx.font_size } else { font_size };
+            let lh = if has_own { ctx.line_height } else { lh_elem };
             *run_clip = Some(child);
             text_src::note_seg(run_frame, child);
             run.push(RunSeg::Text(
-                text, fs, b, col, lh, deco, vs, mono, ws, nws, sc, han,
+                text,
+                fs,
+                ctx.bold,
+                ctx.color,
+                lh,
+                ctx.decorations,
+                ctx.valign_shift,
+                ctx.mono,
+                ctx.word_spacing,
+                ctx.white_space,
+                ctx.small_caps,
+                ctx.han,
             ));
         } else if child_display == Some(CssDisplay::InlineBlock)
             && !atomic_container
@@ -539,7 +555,7 @@ fn build_flow_children(
             // (min(max-content, available)) against the run — and our wrapping
             // runs can't build the overflow bomb upstream's NoWrap rows did
             // (obscura#750).
-            if let Some(sub) = build_element(
+            if let Some(sub) = build_element_with_ctx(
                 tree,
                 child,
                 styles,
@@ -550,6 +566,7 @@ fn build_flow_children(
                 flattened,
                 run_wrappers,
                 meta,
+                Some((id, elem_ctx)),
             ) {
                 run.push(RunSeg::Nodes(vec![sub]));
             }
@@ -560,7 +577,7 @@ fn build_flow_children(
         {
             // A plain inline wrapper flattens into the enclosing run (upstream
             // is_flattenable_inline): the words wrap at the real block level.
-            let sub = build_element(
+            let sub = build_element_with_ctx(
                 tree,
                 child,
                 styles,
@@ -571,6 +588,7 @@ fn build_flow_children(
                 flattened,
                 run_wrappers,
                 meta,
+                Some((id, elem_ctx)),
             );
             if let Some(sub) = sub {
                 let mut sub_children: Vec<_> =
@@ -754,7 +772,7 @@ fn build_flow_children(
             }
         } else {
             flush_run(run, direct, taffy_tree, run_wrappers, run_clip.take());
-            if let Some(node) = build_element(
+            if let Some(node) = build_element_with_ctx(
                 tree,
                 child,
                 styles,
@@ -765,6 +783,7 @@ fn build_flow_children(
                 flattened,
                 run_wrappers,
                 meta,
+                Some((id, elem_ctx)),
             ) {
                 // wrap_v2 children carry their float/clear into taffy. A
                 // plain-path container (no direct float children, so no zone
@@ -794,6 +813,7 @@ fn build_element_inner(
     flattened: &mut HashMap<NodeId, Vec<diting_taffy::tree::NodeId>>,
     run_wrappers: &mut Vec<diting_taffy::tree::NodeId>,
     meta: &mut TableBuildMeta,
+    parent_ctx: Option<(NodeId, ResolvedTextCtx)>,
 ) -> Option<diting_taffy::tree::NodeId> {
     // #187: an element missing from the styles map used to fall to
     // ComputedStyle::default(), whose display is None ≠ Some(None) — the
@@ -915,7 +935,14 @@ fn build_element_inner(
         )
     };
 
-    let (font_size, _bold, lh_elem) = font_context(tree, id, styles, fonts);
+    let elem_ctx = match parent_ctx {
+        Some((pid, pctx)) if tree.with_node(id, |n| n.parent).flatten() == Some(pid) => {
+            pctx.step_element(styles.get(&id), fonts)
+        }
+        _ => resolve_text_context_for_children_of(tree, id, styles, fonts),
+    };
+    let font_size = elem_ctx.font_size;
+    let lh_elem = elem_ctx.line_height;
 
     // --- float zone (batch 8b/8c/8h) -------------------------------------
     // taffy has no floats, so float shapes are REIFIED at tree-build time
@@ -968,8 +995,7 @@ fn build_element_inner(
             &child_ids,
             atomic_container,
             float_host,
-            font_size,
-            lh_elem,
+            elem_ctx,
             wrap_v2,
             run_frame,
             &flush_run,
@@ -1155,43 +1181,42 @@ pub(crate) fn build_normal_sibling(
                     n.text_content_of_text_node().unwrap_or("").to_string()
                 })
                 .unwrap_or_default();
+            let ctx = resolve_text_context(tree, child, styles, fonts);
             // text-transform folds into the string here so measure and paint
             // agree (批240); the DOM keeps the original text.
-            let text = {
-                let tt = text_transform_context(tree, child, styles);
-                if tt == TextTransform::None {
-                    text
-                } else {
-                    text::apply_text_transform(&text, tt)
-                }
+            let text = if ctx.text_transform == TextTransform::None {
+                text
+            } else {
+                text::apply_text_transform(&text, ctx.text_transform)
             };
             // Formatting-whitespace-only text generates no box (CSS white-
             // space processing — keeps adjoining block margins adjacent).
             if text.trim().is_empty() {
                 return;
             }
-            let (fs, b, lh) = font_context(tree, child, styles, fonts);
-            let fs = if styles.get(&child).is_some() {
-                fs
-            } else {
-                font_size
-            };
-            let lh = if styles.get(&child).is_some() {
-                lh
+            let has_own = styles.contains_key(&child);
+            let fs = if has_own { ctx.font_size } else { font_size };
+            let lh = if has_own {
+                ctx.line_height
             } else {
                 line_height
             };
-            let col = color_context(tree, child, styles);
-            let deco = decoration_context(tree, child, styles);
-            let vs = valign_shift(tree, child, styles, fonts);
-            let mono = mono_context(tree, child, styles);
-            let ws = word_spacing_context(tree, child, styles);
-            let sc = small_caps_context(tree, child, styles);
-            let han = han_context(tree, child, styles);
             text_src::set_cur(Some(child));
             crate::web_fonts::with_node_web_font(tree, child, styles, || {
                 leaves.extend(build_word_leaves(
-                    &text, fs, b, col, lh, deco, vs, mono, ws, sc, han, fonts, taffy_tree,
+                    &text,
+                    fs,
+                    ctx.bold,
+                    ctx.color,
+                    lh,
+                    ctx.decorations,
+                    ctx.valign_shift,
+                    ctx.mono,
+                    ctx.word_spacing,
+                    ctx.small_caps,
+                    ctx.han,
+                    fonts,
+                    taffy_tree,
                 ));
             });
             text_src::set_cur(None);

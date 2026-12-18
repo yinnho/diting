@@ -6,7 +6,11 @@
 //! into `diting_layout::web_fonts::with_web_fonts` during layout solves.
 
 #[cfg(feature = "screenshot")]
+use std::borrow::Cow;
+#[cfg(feature = "screenshot")]
 use std::collections::{HashMap, VecDeque};
+#[cfg(feature = "screenshot")]
+use std::hash::{Hash, Hasher};
 #[cfg(feature = "screenshot")]
 use std::sync::Arc;
 
@@ -40,6 +44,24 @@ pub(crate) struct SyncedFace {
     pub is_manual: bool,
 }
 
+#[cfg(feature = "screenshot")]
+#[derive(Debug, Clone)]
+struct ParsedSheetFontFace {
+    rule: diting_css::CssFontFaceRule,
+    resolved: Vec<(&'static str, String)>,
+    sig: String,
+}
+
+#[cfg(feature = "screenshot")]
+type SheetFontCacheKey = (u64, usize, u64);
+
+#[cfg(feature = "screenshot")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FontCacheKey {
+    LayoutHint(u64),
+    DocSheets(u64),
+}
+
 #[derive(Default)]
 pub(crate) struct WebFontRegistry {
     #[cfg(feature = "screenshot")]
@@ -52,6 +74,28 @@ pub(crate) struct WebFontRegistry {
     data_url_bytes: usize,
     #[cfg(feature = "screenshot")]
     per_doc: HashMap<u32, Vec<SyncedFace>>,
+    /// Monotonic generation bumped on `validate_and_store` / `sync_doc_faces`
+    /// so memoized layout `WebFontFace` lists invalidate immediately on
+    /// dynamic `document.fonts.add` / `FontFace.load` changes.
+    #[cfg(feature = "screenshot")]
+    sync_gen: u64,
+    /// Per-stylesheet parsed `@font-face` cache keyed by
+    /// `(css_content_hash, css_len, base_url_hash)`. Even sheets with no
+    /// `@font-face` rules cache an empty `Arc` so multi-MB stylesheets are not
+    /// re-scanned on repeated layouts.
+    #[cfg(feature = "screenshot")]
+    sheet_rules_cache: HashMap<SheetFontCacheKey, Arc<Vec<ParsedSheetFontFace>>>,
+    #[cfg(feature = "screenshot")]
+    sheet_rules_order: VecDeque<SheetFontCacheKey>,
+    /// Per-document memoized active `WebFontFace` list keyed by `doc_nid`.
+    #[cfg(feature = "screenshot")]
+    layout_faces_cache: HashMap<u32, (FontCacheKey, u64, Arc<Vec<WebFontFace>>)>,
+    /// Last validated `(dom_epoch, layout_rev, hint_key)` for `doc_nid == 0`
+    /// so lazy paint upgrades hit `layout_faces_cache` in O(1).
+    #[cfg(feature = "screenshot")]
+    last_doc0_hint: Option<(u64, u64, u64)>,
+    #[cfg(all(test, feature = "screenshot"))]
+    pub(crate) sheet_parse_misses: u64,
 }
 
 #[cfg(feature = "screenshot")]
@@ -68,10 +112,80 @@ const MAX_DATA_URL_CACHE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SYNCED_FACES_PER_DOC: usize = 512;
 #[cfg(feature = "screenshot")]
 const MAX_FONT_DOCS: usize = 128;
+#[cfg(feature = "screenshot")]
+const MAX_SHEET_RULES_CACHE: usize = 64;
 
 impl WebFontRegistry {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    #[cfg(feature = "screenshot")]
+    pub(crate) fn clear_parse_caches(&mut self) {
+        self.sheet_rules_cache.clear();
+        self.sheet_rules_cache.shrink_to_fit();
+        self.sheet_rules_order.clear();
+        self.sheet_rules_order.shrink_to_fit();
+        self.layout_faces_cache.clear();
+        self.layout_faces_cache.shrink_to_fit();
+        self.last_doc0_hint = None;
+    }
+
+    #[cfg(feature = "screenshot")]
+    pub(crate) fn has_parse_caches(&self) -> bool {
+        !self.sheet_rules_cache.is_empty() || !self.layout_faces_cache.is_empty()
+    }
+
+    #[cfg(feature = "screenshot")]
+    pub(crate) fn record_doc0_hint(&mut self, epoch: u64, layout_rev: u64, hint_key: Option<u64>) {
+        self.last_doc0_hint = hint_key.map(|k| (epoch, layout_rev, k));
+    }
+
+    #[cfg(feature = "screenshot")]
+    pub(crate) fn doc0_hint_for(&self, epoch: u64, layout_rev: u64) -> Option<u64> {
+        self.last_doc0_hint
+            .and_then(|(e, r, k)| (e == epoch && r == layout_rev).then_some(k))
+    }
+
+    #[cfg(feature = "screenshot")]
+    fn parse_sheet_cached(
+        &mut self,
+        css_text: &str,
+        css_hash: u64,
+        base_url: &str,
+        base_hash: u64,
+    ) -> Arc<Vec<ParsedSheetFontFace>> {
+        let key: SheetFontCacheKey = (css_hash, css_text.len(), base_hash);
+        if let Some(hit) = self.sheet_rules_cache.get(&key) {
+            return Arc::clone(hit);
+        }
+        #[cfg(test)]
+        {
+            self.sheet_parse_misses = self.sheet_parse_misses.saturating_add(1);
+        }
+        let parsed = if contains_font_face_ci(css_text) {
+            let rules = diting_css::parse_font_face_rules(css_text);
+            let mut entries = Vec::with_capacity(rules.len());
+            for rule in rules {
+                let (resolved, sig) = resolve_sources(&rule.src, base_url);
+                entries.push(ParsedSheetFontFace {
+                    rule,
+                    resolved,
+                    sig,
+                });
+            }
+            Arc::new(entries)
+        } else {
+            Arc::new(Vec::new())
+        };
+        if self.sheet_rules_cache.len() >= MAX_SHEET_RULES_CACHE {
+            if let Some(oldest) = self.sheet_rules_order.pop_front() {
+                self.sheet_rules_cache.remove(&oldest);
+            }
+        }
+        self.sheet_rules_order.push_back(key);
+        self.sheet_rules_cache.insert(key, Arc::clone(&parsed));
+        parsed
     }
 
     #[cfg(feature = "screenshot")]
@@ -156,6 +270,7 @@ impl WebFontRegistry {
                 return false;
             }
             self.decoded.insert(id, sfnt);
+            self.sync_gen = self.sync_gen.wrapping_add(1);
             true
         } else {
             false
@@ -234,6 +349,7 @@ impl WebFontRegistry {
             });
         }
         self.per_doc.insert(doc_nid, faces);
+        self.sync_gen = self.sync_gen.wrapping_add(1);
     }
 
     #[cfg(not(feature = "screenshot"))]
@@ -244,7 +360,78 @@ impl WebFontRegistry {
 use super::layout_run::sheet_base_url as doc_base_url;
 
 #[cfg(feature = "screenshot")]
-fn collect_doc_sheets(gs: &JsState, dom: &DomTree, doc_nid: u32) -> Vec<(String, String, String)> {
+#[inline]
+fn hash_str(s: &str) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish()
+}
+
+/// Zero-allocation ASCII case-insensitive check for `"@font-face"`.
+#[cfg(feature = "screenshot")]
+#[inline]
+fn contains_font_face_ci(css: &str) -> bool {
+    css.as_bytes()
+        .windows(10)
+        .any(|w| w.eq_ignore_ascii_case(b"@font-face"))
+}
+
+/// Collect light-tree `<style>` and `<link>` elements in exact document
+/// pre-order via a single `DomReadView` borrow (avoiding full selector matching).
+#[cfg(feature = "screenshot")]
+fn collect_doc_style_link_nodes(dom: &DomTree) -> Vec<NodeId> {
+    let view = dom.read_view();
+    let cap = view.node_slot_count();
+    let mut out = Vec::new();
+    let mut stack = Vec::new();
+    let doc = view.document();
+    let mut c = view.get(doc).and_then(|n| n.last_child);
+    let mut steps = 0usize;
+    while let Some(cid) = c {
+        steps += 1;
+        if steps > cap {
+            break;
+        }
+        stack.push(cid);
+        c = view.get(cid).and_then(|n| n.prev_sibling);
+    }
+    let mut visited = 0usize;
+    while let Some(nid) = stack.pop() {
+        visited += 1;
+        if visited > cap {
+            break;
+        }
+        let Some(node) = view.get(nid) else {
+            continue;
+        };
+        if let Some(el) = node.as_element() {
+            if el.local.as_str().eq_ignore_ascii_case("style")
+                || el.local.as_str().eq_ignore_ascii_case("link")
+            {
+                out.push(nid);
+            }
+        }
+        let mut child = node.last_child;
+        let mut sibs = 0usize;
+        while let Some(cid) = child {
+            sibs += 1;
+            if sibs > cap {
+                break;
+            }
+            stack.push(cid);
+            child = view.get(cid).and_then(|n| n.prev_sibling);
+        }
+    }
+    out
+}
+
+#[cfg(feature = "screenshot")]
+fn collect_doc_sheets<'a>(
+    gs: &JsState,
+    dom: &DomTree,
+    doc_nid: u32,
+    ext: &'a HashMap<String, String>,
+) -> Vec<(String, String, Cow<'a, str>)> {
     let mut out = Vec::new();
     let doc_url = gs.document.url();
     if doc_nid == 0 {
@@ -252,69 +439,72 @@ fn collect_doc_sheets(gs: &JsState, dom: &DomTree, doc_nid: u32) -> Vec<(String,
             .map(|u| u.to_string())
             .unwrap_or_else(|| doc_url.clone());
         let base_parsed = Url::parse(&base_str).ok();
-        if let Ok(els) = dom.query_selector_all("style, link") {
-            for el in els {
-                let meta = dom.with_node(el, |n| {
-                    let tag = n.as_element()?.local.to_ascii_lowercase();
-                    if &*tag == "link" && n.get_attribute("disabled").is_some() {
-                        return None;
-                    }
-                    Some((
-                        tag,
-                        n.get_attribute("rel").map(|v| v.to_ascii_lowercase()),
-                        n.get_attribute("href").map(|v| v.to_string()),
-                    ))
-                });
-                let Some((tag, rel, href)) = meta.flatten() else {
-                    continue;
-                };
-                match &*tag {
-                    "style" => {
-                        let edited = gs
-                            .ext_sheets
-                            .borrow()
-                            .get(&format!("\u{0}style:{}", el.raw()))
-                            .and_then(|v| v.strip_prefix('\u{2}'))
-                            .map(|s| s.to_string());
-                        let body = edited.unwrap_or_else(|| dom.text_content(el));
-                        out.push((format!("style:{}", el.raw()), base_str.clone(), body));
-                    }
-                    "link" => {
-                        let is_sheet = rel.as_deref().is_some_and(|r| {
-                            let has_sheet = r.split_ascii_whitespace().any(|t| t == "stylesheet");
-                            let is_alt = r.split_ascii_whitespace().any(|t| t == "alternate");
-                            has_sheet && !is_alt
-                        });
-                        if !is_sheet {
-                            continue;
-                        }
-                        let Some(href) = href.filter(|h| !h.is_empty()) else {
-                            continue;
-                        };
-                        let abs = base_parsed
-                            .as_ref()
-                            .and_then(|b| b.join(&href).ok())
-                            .map(|u| u.to_string())
-                            .unwrap_or(href);
-                        let edited = gs
-                            .ext_sheets
-                            .borrow()
-                            .get(&format!("\u{0}link:{}", el.raw()))
-                            .and_then(|v| v.strip_prefix('\u{2}'))
-                            .map(|s| s.to_string());
-                        let body = edited.or_else(|| gs.ext_sheets.borrow().get(&abs).cloned());
-                        if let Some(body) = body {
-                            out.push((format!("link:{}:{}", el.raw(), abs), abs, body));
-                        }
-                    }
-                    _ => {}
+        let els = collect_doc_style_link_nodes(dom);
+        for el in els {
+            let meta = dom.with_node(el, |n| {
+                let tag = n.as_element()?.local.to_ascii_lowercase();
+                if &*tag == "link" && n.get_attribute("disabled").is_some() {
+                    return None;
                 }
+                Some((
+                    tag,
+                    n.get_attribute("rel").map(|v| v.to_ascii_lowercase()),
+                    n.get_attribute("href").map(|v| v.to_string()),
+                ))
+            });
+            let Some((tag, rel, href)) = meta.flatten() else {
+                continue;
+            };
+            match &*tag {
+                "style" => {
+                    let edited = ext
+                        .get(&format!("\u{0}style:{}", el.raw()))
+                        .and_then(|v| v.strip_prefix('\u{2}'));
+                    let body = match edited {
+                        Some(ed) => Cow::Borrowed(ed),
+                        None => Cow::Owned(dom.text_content(el)),
+                    };
+                    out.push((format!("style:{}", el.raw()), base_str.clone(), body));
+                }
+                "link" => {
+                    let is_sheet = rel.as_deref().is_some_and(|r| {
+                        let has_sheet = r.split_ascii_whitespace().any(|t| t == "stylesheet");
+                        let is_alt = r.split_ascii_whitespace().any(|t| t == "alternate");
+                        has_sheet && !is_alt
+                    });
+                    if !is_sheet {
+                        continue;
+                    }
+                    let Some(href) = href.filter(|h| !h.is_empty()) else {
+                        continue;
+                    };
+                    let abs = base_parsed
+                        .as_ref()
+                        .and_then(|b| b.join(&href).ok())
+                        .map(|u| u.to_string())
+                        .unwrap_or(href);
+                    let edited = ext
+                        .get(&format!("\u{0}link:{}", el.raw()))
+                        .and_then(|v| v.strip_prefix('\u{2}'));
+                    let body = edited.or_else(|| ext.get(&abs).map(String::as_str));
+                    if let Some(body) = body {
+                        out.push((
+                            format!("link:{}:{}", el.raw(), abs),
+                            abs,
+                            Cow::Borrowed(body),
+                        ));
+                    }
+                }
+                _ => {}
             }
         }
-        let adopted = gs.ext_sheets.borrow().get("\u{0}adopted").cloned();
-        if let Some(adopted) = adopted {
+        if let Some(adopted) = ext.get("\u{0}adopted") {
             if !adopted.is_empty() {
-                out.push(("adopted".to_string(), base_str, adopted));
+                out.push((
+                    "adopted".to_string(),
+                    base_str,
+                    Cow::Borrowed(adopted.as_str()),
+                ));
             }
         }
     } else {
@@ -334,7 +524,11 @@ fn collect_doc_sheets(gs: &JsState, dom: &DomTree, doc_nid: u32) -> Vec<(String,
                 .unwrap_or(false);
             if is_style {
                 let body = dom.text_content(cur);
-                out.push((format!("style:{}", cur.raw()), doc_url.clone(), body));
+                out.push((
+                    format!("style:{}", cur.raw()),
+                    doc_url.clone(),
+                    Cow::Owned(body),
+                ));
             }
         }
     }
@@ -385,67 +579,84 @@ pub(crate) fn collect_css_font_face_rules_json(
     dom: &DomTree,
     doc_nid: u32,
 ) -> String {
-    let sheets = collect_doc_sheets(gs, dom, doc_nid);
+    let ext = gs.ext_sheets.borrow();
+    let sheets = collect_doc_sheets(gs, dom, doc_nid, &ext);
+    let mut reg = gs.web_fonts.borrow_mut();
     let mut out = Vec::new();
     for (sheet_id, base_url, css_text) in sheets {
-        if !css_text.contains("@font-face") && !css_text.contains("@FONT-FACE") {
-            let lower = css_text.to_ascii_lowercase();
-            if !lower.contains("@font-face") {
-                continue;
-            }
-        }
-        let rules = diting_css::parse_font_face_rules(&css_text);
-        for (rule_idx, rule) in rules.into_iter().enumerate() {
-            let (resolved, sig) = resolve_sources(&rule.src, &base_url);
-            let key = format!("{sheet_id}#{rule_idx}|{}|{sig}", rule.family);
-            let sources_json: Vec<serde_json::Value> = resolved
-                .into_iter()
+        let css_hash = hash_str(&css_text);
+        let base_hash = hash_str(&base_url);
+        let parsed = reg.parse_sheet_cached(&css_text, css_hash, &base_url, base_hash);
+        for (rule_idx, entry) in parsed.iter().enumerate() {
+            let rule = &entry.rule;
+            let key = format!("{sheet_id}#{rule_idx}|{}|{}", rule.family, entry.sig);
+            let sources_json: Vec<serde_json::Value> = entry
+                .resolved
+                .iter()
                 .map(|(kind, val)| serde_json::json!([kind, val]))
                 .collect();
             let mut obj = serde_json::Map::new();
             obj.insert("key".into(), serde_json::Value::String(key));
-            obj.insert("family".into(), serde_json::Value::String(rule.family));
-            obj.insert("src".into(), serde_json::Value::String(rule.src));
+            obj.insert(
+                "family".into(),
+                serde_json::Value::String(rule.family.clone()),
+            );
+            obj.insert("src".into(), serde_json::Value::String(rule.src.clone()));
             obj.insert(
                 "baseUrl".into(),
                 serde_json::Value::String(base_url.clone()),
             );
             obj.insert("sources".into(), serde_json::Value::Array(sources_json));
-            if let Some(v) = rule.style {
-                obj.insert("style".into(), serde_json::Value::String(v));
+            if let Some(ref v) = rule.style {
+                obj.insert("style".into(), serde_json::Value::String(v.clone()));
             }
-            if let Some(v) = rule.weight {
-                obj.insert("weight".into(), serde_json::Value::String(v));
+            if let Some(ref v) = rule.weight {
+                obj.insert("weight".into(), serde_json::Value::String(v.clone()));
             }
-            if let Some(v) = rule.stretch {
-                obj.insert("stretch".into(), serde_json::Value::String(v));
+            if let Some(ref v) = rule.stretch {
+                obj.insert("stretch".into(), serde_json::Value::String(v.clone()));
             }
-            if let Some(v) = rule.unicode_range {
-                obj.insert("unicodeRange".into(), serde_json::Value::String(v));
+            if let Some(ref v) = rule.unicode_range {
+                obj.insert("unicodeRange".into(), serde_json::Value::String(v.clone()));
             }
-            if let Some(v) = rule.display {
-                obj.insert("display".into(), serde_json::Value::String(v));
+            if let Some(ref v) = rule.display {
+                obj.insert("display".into(), serde_json::Value::String(v.clone()));
             }
-            if let Some(v) = rule.variant {
-                obj.insert("variant".into(), serde_json::Value::String(v));
+            if let Some(ref v) = rule.variant {
+                obj.insert("variant".into(), serde_json::Value::String(v.clone()));
             }
-            if let Some(v) = rule.feature_settings {
-                obj.insert("featureSettings".into(), serde_json::Value::String(v));
+            if let Some(ref v) = rule.feature_settings {
+                obj.insert(
+                    "featureSettings".into(),
+                    serde_json::Value::String(v.clone()),
+                );
             }
-            if let Some(v) = rule.variation_settings {
-                obj.insert("variationSettings".into(), serde_json::Value::String(v));
+            if let Some(ref v) = rule.variation_settings {
+                obj.insert(
+                    "variationSettings".into(),
+                    serde_json::Value::String(v.clone()),
+                );
             }
-            if let Some(v) = rule.ascent_override {
-                obj.insert("ascentOverride".into(), serde_json::Value::String(v));
+            if let Some(ref v) = rule.ascent_override {
+                obj.insert(
+                    "ascentOverride".into(),
+                    serde_json::Value::String(v.clone()),
+                );
             }
-            if let Some(v) = rule.descent_override {
-                obj.insert("descentOverride".into(), serde_json::Value::String(v));
+            if let Some(ref v) = rule.descent_override {
+                obj.insert(
+                    "descentOverride".into(),
+                    serde_json::Value::String(v.clone()),
+                );
             }
-            if let Some(v) = rule.line_gap_override {
-                obj.insert("lineGapOverride".into(), serde_json::Value::String(v));
+            if let Some(ref v) = rule.line_gap_override {
+                obj.insert(
+                    "lineGapOverride".into(),
+                    serde_json::Value::String(v.clone()),
+                );
             }
-            if let Some(v) = rule.size_adjust {
-                obj.insert("sizeAdjust".into(), serde_json::Value::String(v));
+            if let Some(ref v) = rule.size_adjust {
+                obj.insert("sizeAdjust".into(), serde_json::Value::String(v.clone()));
             }
             out.push(serde_json::Value::Object(obj));
         }
@@ -501,20 +712,57 @@ fn build_web_font_face(
     }
 }
 
-/// Build the active `WebFontFace` list for a document layout solve.
+/// Build (or recall from cache) the active `WebFontFace` list for a document
+/// layout solve.
 ///
 /// CSS `@font-face` rules stay in exact stylesheet order (whether loaded via
 /// `document.fonts` or decoded directly from pure-CSS `data:` URLs without
 /// ever accessing `document.fonts`), followed by manually added `FontFace`
 /// entries in `FontFaceSet` insertion order.
+///
+/// When `layout_hint_key` is `Some(k)` (provided by `layout_run_all` from its
+/// already-hashed stylesheet set), a cache hit returns in O(1) without walking
+/// the DOM, borrowing `ext_sheets`, or re-scanning any CSS bytes.
 #[cfg(feature = "screenshot")]
-pub(crate) fn active_faces_for_layout(
+pub(crate) fn active_faces_for_layout_keyed(
     gs: &JsState,
     dom: &DomTree,
     doc_nid: u32,
-) -> Vec<WebFontFace> {
-    let sheets = collect_doc_sheets(gs, dom, doc_nid);
+    layout_hint_key: Option<u64>,
+) -> Arc<Vec<WebFontFace>> {
+    if let Some(hkey) = layout_hint_key {
+        let reg = gs.web_fonts.borrow();
+        if let Some((stored_key, stored_gen, faces)) = reg.layout_faces_cache.get(&doc_nid) {
+            if *stored_key == FontCacheKey::LayoutHint(hkey) && *stored_gen == reg.sync_gen {
+                return Arc::clone(faces);
+            }
+        }
+    }
+
+    let ext = gs.ext_sheets.borrow();
+    let sheets = collect_doc_sheets(gs, dom, doc_nid, &ext);
     let mut reg = gs.web_fonts.borrow_mut();
+
+    let mut sheet_hashes: Vec<(u64, u64)> = Vec::with_capacity(sheets.len());
+    let mut doc_hasher = std::collections::hash_map::DefaultHasher::new();
+    for (sheet_id, base_url, css_text) in &sheets {
+        let css_hash = hash_str(css_text);
+        let base_hash = hash_str(base_url);
+        sheet_id.hash(&mut doc_hasher);
+        base_hash.hash(&mut doc_hasher);
+        css_text.len().hash(&mut doc_hasher);
+        css_hash.hash(&mut doc_hasher);
+        sheet_hashes.push((css_hash, base_hash));
+    }
+    let cache_key = match layout_hint_key {
+        Some(hkey) => FontCacheKey::LayoutHint(hkey),
+        None => FontCacheKey::DocSheets(doc_hasher.finish()),
+    };
+    if let Some((stored_key, stored_gen, faces)) = reg.layout_faces_cache.get(&doc_nid) {
+        if *stored_key == cache_key && *stored_gen == reg.sync_gen {
+            return Arc::clone(faces);
+        }
+    }
 
     let synced_doc = reg.per_doc.get(&doc_nid).cloned().unwrap_or_default();
     let mut synced_css_by_key: HashMap<String, SyncedFace> = HashMap::new();
@@ -530,14 +778,13 @@ pub(crate) fn active_faces_for_layout(
     let mut active = Vec::new();
     let mut order_counter = 0u64;
 
-    for (sheet_id, base_url, css_text) in sheets {
-        if !css_text.to_ascii_lowercase().contains("@font-face") {
-            continue;
-        }
-        let rules = diting_css::parse_font_face_rules(&css_text);
-        for (rule_idx, rule) in rules.into_iter().enumerate() {
-            let (resolved, sig) = resolve_sources(&rule.src, &base_url);
-            let key = format!("{sheet_id}#{rule_idx}|{}|{sig}", rule.family);
+    for ((sheet_id, base_url, css_text), (css_hash, base_hash)) in
+        sheets.into_iter().zip(sheet_hashes)
+    {
+        let parsed = reg.parse_sheet_cached(&css_text, css_hash, &base_url, base_hash);
+        for (rule_idx, entry) in parsed.iter().enumerate() {
+            let rule = &entry.rule;
+            let key = format!("{sheet_id}#{rule_idx}|{}|{}", rule.family, entry.sig);
             let cur_order = order_counter;
             order_counter += 1;
 
@@ -560,25 +807,25 @@ pub(crate) fn active_faces_for_layout(
             // Pure-CSS `data:` URL auto-decode (used when page never reads
             // `document.fonts`, e.g. `run_css_font_order_contract`).
             let mut found_data: Option<Option<Arc<Vec<u8>>>> = None;
-            for (kind, val) in resolved {
-                if kind == "url" && val.starts_with("data:") {
+            for (kind, val) in &entry.resolved {
+                if *kind == "url" && val.starts_with("data:") {
                     if val.len() > MAX_FONT_PAYLOAD_BYTES {
                         continue;
                     }
-                    if let Some(cached) = reg.data_url_cache.get(&val) {
+                    if let Some(cached) = reg.data_url_cache.get(val) {
                         if cached.is_some() {
                             found_data = Some(cached.clone());
                             break;
                         }
-                    } else if let Some(dec) = decode_data_url_font(&val) {
+                    } else if let Some(dec) = decode_data_url_font(val) {
                         let b = dec.sfnt_bytes();
                         if val.len() <= 2 * 1024 * 1024 {
-                            reg.cache_data_url(val, b.clone());
+                            reg.cache_data_url(val.clone(), b.clone());
                         }
                         found_data = Some(b);
                         break;
                     } else if val.len() <= 4096 {
-                        reg.cache_data_url(val, None);
+                        reg.cache_data_url(val.clone(), None);
                     }
                 }
             }
@@ -614,7 +861,16 @@ pub(crate) fn active_faces_for_layout(
         }
     }
 
-    active
+    let arc = Arc::new(active);
+    if reg.layout_faces_cache.len() >= MAX_FONT_DOCS
+        && !reg.layout_faces_cache.contains_key(&doc_nid)
+    {
+        reg.layout_faces_cache.clear();
+    }
+    let gen = reg.sync_gen;
+    reg.layout_faces_cache
+        .insert(doc_nid, (cache_key, gen, Arc::clone(&arc)));
+    arc
 }
 
 #[cfg(feature = "screenshot")]
@@ -624,7 +880,18 @@ pub(crate) fn with_doc_web_fonts<R>(
     doc_nid: u32,
     f: impl FnOnce() -> R,
 ) -> R {
-    let active = active_faces_for_layout(gs, dom, doc_nid);
+    with_doc_web_fonts_keyed(gs, dom, doc_nid, None, f)
+}
+
+#[cfg(feature = "screenshot")]
+pub(crate) fn with_doc_web_fonts_keyed<R>(
+    gs: &JsState,
+    dom: &DomTree,
+    doc_nid: u32,
+    layout_hint_key: Option<u64>,
+    f: impl FnOnce() -> R,
+) -> R {
+    let active = active_faces_for_layout_keyed(gs, dom, doc_nid, layout_hint_key);
     diting_layout::web_fonts::with_web_fonts(&active, f)
 }
 
@@ -705,5 +972,63 @@ mod tests {
         assert_eq!(reg.data_url_cache.len(), 2);
         assert!(reg.data_url_cache.contains_key("data:font/ttf;base64,big3"));
         assert!(reg.data_url_cache.contains_key("data:font/ttf;base64,big4"));
+    }
+
+    #[test]
+    fn font_face_parse_cache_reuses_unchanged_sheets_and_invalidates_on_edits_and_sync() {
+        let dom = diting_dom::parse_html(
+            "<html><head>\
+             <link rel='stylesheet' href='https://example.test/main.css'>\
+             <style id='s'>@font-face { font-family: 'InlineFace'; src: url('inline.woff2'); }</style>\
+             </head><body><p>hi</p></body></html>",
+        );
+        let gs = JsState::new();
+        gs.document.set_url("https://example.test/");
+        gs.ext_sheets.borrow_mut().insert(
+            "https://example.test/main.css".to_string(),
+            "@font-face { font-family: 'ExtFace'; src: url('ext.woff2'); } .x { color: red; }"
+                .to_string(),
+        );
+
+        // Cold pass parses both sheets once.
+        let json1 = collect_css_font_face_rules_json(&gs, &dom, 0);
+        assert!(json1.contains("ExtFace") && json1.contains("InlineFace"));
+        assert_eq!(gs.web_fonts.borrow().sheet_parse_misses, 2);
+
+        // Repeat query + active_faces_for_layout_keyed hit sheet cache with zero re-parses.
+        let json2 = collect_css_font_face_rules_json(&gs, &dom, 0);
+        assert_eq!(json1, json2);
+        let _faces1 = active_faces_for_layout_keyed(&gs, &dom, 0, Some(12345));
+        let _faces2 = active_faces_for_layout_keyed(&gs, &dom, 0, Some(12345));
+        assert_eq!(
+            gs.web_fonts.borrow().sheet_parse_misses,
+            2,
+            "unchanged sheets must not re-parse @font-face rules"
+        );
+
+        // Editing the <style> via CSSOM re-parses ONLY the edited sheet, not the <link> sheet.
+        let style_el = dom.get_element_by_id("s").unwrap();
+        gs.ext_sheets.borrow_mut().insert(
+            format!("\u{0}style:{}", style_el.raw()),
+            "\u{2}@font-face { font-family: 'EditedFace'; src: url('edited.woff2'); }".to_string(),
+        );
+        let json3 = collect_css_font_face_rules_json(&gs, &dom, 0);
+        assert!(json3.contains("ExtFace") && json3.contains("EditedFace"));
+        assert!(!json3.contains("InlineFace"));
+        assert_eq!(
+            gs.web_fonts.borrow().sheet_parse_misses,
+            3,
+            "only the modified sheet should re-parse"
+        );
+
+        // sync_doc_faces bumps sync_gen so layout_faces_cache refreshes immediately.
+        let gen_before = gs.web_fonts.borrow().sync_gen;
+        gs.web_fonts.borrow_mut().sync_doc_faces(0, "[]");
+        assert_ne!(gs.web_fonts.borrow().sync_gen, gen_before);
+
+        // release_layout_quiet clears parse caches cleanly.
+        assert!(gs.web_fonts.borrow().has_parse_caches());
+        gs.release_layout_quiet();
+        assert!(!gs.web_fonts.borrow().has_parse_caches());
     }
 }

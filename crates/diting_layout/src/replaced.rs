@@ -323,8 +323,17 @@ pub(crate) fn pct_height_resolves(
     styles: &HashMap<NodeId, ComputedStyle>,
     id: NodeId,
 ) -> bool {
+    let Some(s) = styles.get(&id) else {
+        return false;
+    };
+    if !matches!(
+        s.height,
+        Some(diting_css::Length::Percent(_) | diting_css::Length::Calc { .. })
+    ) {
+        return false;
+    }
     let abspos = matches!(
-        styles.get(&id).and_then(|s| s.position),
+        s.position,
         Some(PositionMode::Absolute) | Some(PositionMode::Fixed)
     );
     abspos || cb_height_definite(tree, styles, id)

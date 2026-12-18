@@ -59,7 +59,7 @@ pub mod web_fonts;
 #[cfg(test)]
 pub(crate) use counters::q_quote_pair;
 pub use face_bytes::FaceBytes;
-pub use image::DecodedImage;
+pub use image::{decode_image_dimensions, DecodedImage, PersistentImageCache};
 pub use paint_items::{FormRun, FormWidget, PaintItem, TextGradient};
 pub use sticky::LayoutCollect;
 pub use sticky::{apply_sticky_to_items, sticky_axis_shift, sticky_inset_px, StickySpan};
@@ -81,6 +81,7 @@ mod style_map;
 mod style_memo;
 #[cfg(test)]
 mod style_memo_tests;
+mod text_ctx;
 mod text_run;
 pub use cascade::{
     compute_styles, compute_styles_gated, compute_styles_shadow_scoped,
@@ -96,7 +97,8 @@ pub use layout_collect::{
 };
 pub use layout_solve::{
     layout_dom, layout_dom_with_paint, layout_dom_with_paint_and_images,
-    layout_dom_with_paint_order_and_images, layout_solve, layout_solve_rooted, SolvedGeometry,
+    layout_dom_with_paint_order_and_images, layout_solve, layout_solve_rooted,
+    layout_solve_rooted_with_cache, layout_solve_with_cache, ImageDecodeMode, SolvedGeometry,
 };
 pub use replaced::{media_matches_width, object_paint_rect, resolve_img_source};
 pub use scrollbar_paint::{scrollbar_items, ScrollbarGeom};

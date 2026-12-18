@@ -524,11 +524,11 @@ fn gated_container_face_matches_cold() {
     let rig = Rig::new();
     let base = rig.rules.len();
     let mut rules = rig.rules.clone();
-    rules.push(ParsedRule {
-        selector: "div".into(),
-        declarations: "color: rgb(77, 77, 77); padding: 1em".into(),
-        layer: 0,
-    });
+    rules.push(ParsedRule::new(
+        "div".into(),
+        "color: rgb(77, 77, 77); padding: 1em".into(),
+        0,
+    ));
     let divs: Vec<usize> = rig
         .elements()
         .into_iter()

@@ -26,8 +26,10 @@
 //! (colorspace selection, first-frame GIF composition, RGB→RGBA
 //! promotion), so decoded pixels are unchanged from the intake baseline.
 
+mod headers;
 mod jpeg_encode;
 
+pub use headers::{decode_data_url_dimensions, decode_image_dimensions};
 pub use jpeg_encode::encode_jpeg_rgb;
 
 /// Encode an 8-bit RGBA frame as PNG — the one encoder the full-page
@@ -55,9 +57,9 @@ pub fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, 
     Ok(out)
 }
 
-use std::cell::RefCell;
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, OnceLock, Weak};
 
 use base64::Engine as _;
 
@@ -78,6 +80,353 @@ impl DecodedImage {
             rgba: Arc::new(rgba),
         }
     }
+
+    /// Lightweight dimensions-only placeholder for `GeometryOnly` layout solves
+    /// (zero RGBA8 buffer allocation — shares a single empty `Arc<Vec<u8>>`).
+    pub fn dimensions_only(width: u32, height: u32) -> Self {
+        static EMPTY_RGBA: OnceLock<Arc<Vec<u8>>> = OnceLock::new();
+        Self {
+            width,
+            height,
+            rgba: Arc::clone(EMPTY_RGBA.get_or_init(|| Arc::new(Vec::new()))),
+        }
+    }
+
+    /// True when this image holds decoded RGBA8 pixel data (false for
+    /// header-only `GeometryOnly` entries).
+    #[inline]
+    pub fn has_pixels(&self) -> bool {
+        !self.rgba.is_empty()
+    }
+}
+
+/// Cap on header-only `(width, height)` entries retained across layouts.
+const MAX_PERSISTENT_DIMS_ENTRIES: usize = 2048;
+/// Cap on decoded RGBA8 image entries retained across layouts.
+const MAX_PERSISTENT_RGBA_ENTRIES: usize = 512;
+/// Total decoded RGBA8 pixel byte cap across layouts (32 MiB).
+const MAX_PERSISTENT_RGBA_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Clone)]
+enum SourceStamp {
+    DataUrl,
+    Network(Weak<Vec<u8>>),
+}
+
+impl SourceStamp {
+    #[inline]
+    fn matches(&self, net_arc: Option<&Arc<Vec<u8>>>) -> bool {
+        match (self, net_arc) {
+            (Self::DataUrl, None) => true,
+            (Self::Network(weak), Some(arc)) => {
+                weak.strong_count() > 0 && std::ptr::eq(weak.as_ptr(), Arc::as_ptr(arc))
+            }
+            _ => false,
+        }
+    }
+}
+
+struct CachedDimsEntry {
+    stamp: SourceStamp,
+    dims: Option<(u32, u32)>,
+}
+
+struct CachedRgbaEntry {
+    stamp: SourceStamp,
+    image: Arc<DecodedImage>,
+    bytes: usize,
+}
+
+/// Persistent image decode cache owned by a realm (`JsState`) across repeated
+/// layout solves on the same page.
+///
+/// Separates cheap header-only dimension reads (`dims`, used by `GeometryOnly`
+/// layouts with zero RGBA8 allocation) from full RGBA8 pixel decodes (`rgba`,
+/// bounded to 32 MiB with FIFO eviction, used by paint/screenshot passes).
+/// Network entries stamp the exact `Arc<Vec<u8>>` allocation via `Weak` so
+/// replaced or newly fetched bytes invalidate automatically.
+#[derive(Default)]
+pub struct PersistentImageCache {
+    dims: RefCell<HashMap<String, CachedDimsEntry>>,
+    dims_order: RefCell<VecDeque<String>>,
+    rgba: RefCell<HashMap<String, CachedRgbaEntry>>,
+    rgba_order: RefCell<VecDeque<String>>,
+    rgba_bytes: Cell<usize>,
+    #[cfg(test)]
+    dims_decode_count: Cell<u64>,
+    #[cfg(test)]
+    rgba_decode_count: Cell<u64>,
+}
+
+impl PersistentImageCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Clear all cached dimensions and RGBA8 pixel buffers (called on
+    /// navigation reset / Tier 2 `release_layout_quiet`).
+    pub fn clear(&self) {
+        {
+            let mut d = self.dims.borrow_mut();
+            d.clear();
+            d.shrink_to_fit();
+        }
+        {
+            let mut o = self.dims_order.borrow_mut();
+            o.clear();
+            o.shrink_to_fit();
+        }
+        {
+            let mut r = self.rgba.borrow_mut();
+            r.clear();
+            r.shrink_to_fit();
+        }
+        {
+            let mut o = self.rgba_order.borrow_mut();
+            o.clear();
+            o.shrink_to_fit();
+        }
+        self.rgba_bytes.set(0);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.dims.borrow().is_empty() && self.rgba.borrow().is_empty()
+    }
+
+    pub fn rgba_cached_bytes(&self) -> usize {
+        self.rgba_bytes.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dims_decode_count(&self) -> u64 {
+        self.dims_decode_count.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rgba_decode_count(&self) -> u64 {
+        self.rgba_decode_count.get()
+    }
+
+    fn lookup_source<'b>(
+        src: &str,
+        network_bytes: Option<&'b HashMap<String, Arc<Vec<u8>>>>,
+    ) -> Option<Option<&'b Arc<Vec<u8>>>> {
+        if src.starts_with("data:") {
+            Some(None)
+        } else if src.starts_with("http://")
+            || src.starts_with("https://")
+            || src.starts_with("file://")
+        {
+            let arc = network_bytes?.get(src)?;
+            Some(Some(arc))
+        } else {
+            None
+        }
+    }
+
+    fn insert_dims(&self, src: &str, stamp: SourceStamp, dims: Option<(u32, u32)>) {
+        let mut map = self.dims.borrow_mut();
+        let mut order = self.dims_order.borrow_mut();
+        if let Some(existing) = map.get_mut(src) {
+            existing.stamp = stamp;
+            existing.dims = dims;
+            return;
+        }
+        while map.len() >= MAX_PERSISTENT_DIMS_ENTRIES {
+            let Some(oldest) = order.pop_front() else {
+                break;
+            };
+            map.remove(&oldest);
+        }
+        order.push_back(src.to_string());
+        map.insert(src.to_string(), CachedDimsEntry { stamp, dims });
+    }
+
+    fn insert_rgba(&self, src: &str, stamp: SourceStamp, image: Arc<DecodedImage>) {
+        let img_bytes = image.rgba.len();
+        if img_bytes > MAX_PERSISTENT_RGBA_BYTES {
+            return;
+        }
+        let mut map = self.rgba.borrow_mut();
+        let mut order = self.rgba_order.borrow_mut();
+        if let Some(prev) = map.remove(src) {
+            self.rgba_bytes
+                .set(self.rgba_bytes.get().saturating_sub(prev.bytes));
+            if let Some(pos) = order.iter().position(|k| k == src) {
+                order.remove(pos);
+            }
+        }
+        while map.len() >= MAX_PERSISTENT_RGBA_ENTRIES
+            || self.rgba_bytes.get().saturating_add(img_bytes) > MAX_PERSISTENT_RGBA_BYTES
+        {
+            let Some(oldest) = order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = map.remove(&oldest) {
+                self.rgba_bytes
+                    .set(self.rgba_bytes.get().saturating_sub(removed.bytes));
+            }
+        }
+        self.rgba_bytes
+            .set(self.rgba_bytes.get().saturating_add(img_bytes));
+        order.push_back(src.to_string());
+        map.insert(
+            src.to_string(),
+            CachedRgbaEntry {
+                stamp,
+                image,
+                bytes: img_bytes,
+            },
+        );
+    }
+
+    /// Resolve `(width, height)` for `src` without allocating or decoding RGBA8
+    /// pixel buffers. Reuses cached RGBA8 or dimension entries on repeat layouts.
+    pub fn resolve_dimensions(
+        &self,
+        src: &str,
+        network_bytes: Option<&HashMap<String, Arc<Vec<u8>>>>,
+    ) -> Option<(u32, u32)> {
+        let net_arc = Self::lookup_source(src, network_bytes)?;
+        if let Some(hit) = self
+            .rgba
+            .borrow()
+            .get(src)
+            .filter(|e| e.stamp.matches(net_arc))
+            .map(|e| (e.image.width, e.image.height))
+        {
+            return Some(hit);
+        }
+        if let Some(hit) = self
+            .dims
+            .borrow()
+            .get(src)
+            .filter(|e| e.stamp.matches(net_arc))
+            .map(|e| e.dims)
+        {
+            return hit;
+        }
+        #[cfg(test)]
+        self.dims_decode_count
+            .set(self.dims_decode_count.get().saturating_add(1));
+        let dims = match net_arc {
+            None => decode_data_url_dimensions(src),
+            Some(bytes) => decode_image_dimensions(bytes),
+        };
+        let stamp = match net_arc {
+            None => SourceStamp::DataUrl,
+            Some(arc) => SourceStamp::Network(Arc::downgrade(arc)),
+        };
+        self.insert_dims(src, stamp, dims);
+        dims
+    }
+
+    /// Resolve full RGBA8 pixels for `src`, reusing any cached entry whose
+    /// source bytes match.
+    pub fn resolve_rgba(
+        &self,
+        src: &str,
+        network_bytes: Option<&HashMap<String, Arc<Vec<u8>>>>,
+    ) -> Option<Arc<DecodedImage>> {
+        let net_arc = Self::lookup_source(src, network_bytes)?;
+        if let Some(hit) = self
+            .rgba
+            .borrow()
+            .get(src)
+            .filter(|e| e.stamp.matches(net_arc))
+            .map(|e| Arc::clone(&e.image))
+        {
+            return Some(hit);
+        }
+        #[cfg(test)]
+        self.rgba_decode_count
+            .set(self.rgba_decode_count.get().saturating_add(1));
+        let decoded = match net_arc {
+            None => decode_data_url_png(src),
+            Some(bytes) => decode_bytes(bytes),
+        }?;
+        let arc = Arc::new(decoded);
+        let stamp = match net_arc {
+            None => SourceStamp::DataUrl,
+            Some(a) => SourceStamp::Network(Arc::downgrade(a)),
+        };
+        self.insert_dims(src, stamp.clone(), Some((arc.width, arc.height)));
+        self.insert_rgba(src, stamp, Arc::clone(&arc));
+        Some(arc)
+    }
+
+    /// Parallel-decode all unique `srcs` not yet present in the RGBA8 cache.
+    pub fn prefetch_rgba(
+        &self,
+        srcs: &[String],
+        network_bytes: Option<&HashMap<String, Arc<Vec<u8>>>>,
+    ) {
+        let mut seen = HashSet::new();
+        let todo: Vec<&String> = {
+            let rgba_map = self.rgba.borrow();
+            srcs.iter()
+                .filter(|s| {
+                    if !seen.insert(s.as_str()) {
+                        return false;
+                    }
+                    let Some(net_arc) = Self::lookup_source(s, network_bytes) else {
+                        return false;
+                    };
+                    !rgba_map
+                        .get(s.as_str())
+                        .is_some_and(|e| e.stamp.matches(net_arc))
+                })
+                .collect()
+        };
+        if todo.is_empty() {
+            return;
+        }
+        #[cfg(test)]
+        self.rgba_decode_count.set(
+            self.rgba_decode_count
+                .get()
+                .saturating_add(todo.len() as u64),
+        );
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 8)
+            .min(todo.len());
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..threads)
+                .map(|t| {
+                    let chunk: Vec<String> = todo
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| i % threads == t)
+                        .map(|(_, s)| (*s).clone())
+                        .collect();
+                    scope.spawn(move || {
+                        chunk
+                            .into_iter()
+                            .filter_map(|src| {
+                                decode_src_uncached(&src, network_bytes).map(|d| (src, d))
+                            })
+                            .collect::<Vec<(String, DecodedImage)>>()
+                    })
+                })
+                .collect();
+            for handle in handles {
+                if let Ok(rows) = handle.join() {
+                    for (src, decoded) in rows {
+                        let stamp = match Self::lookup_source(&src, network_bytes) {
+                            Some(Some(a)) => SourceStamp::Network(Arc::downgrade(a)),
+                            Some(None) => SourceStamp::DataUrl,
+                            None => continue,
+                        };
+                        let arc = Arc::new(decoded);
+                        self.insert_dims(&src, stamp.clone(), Some((arc.width, arc.height)));
+                        self.insert_rgba(&src, stamp, arc);
+                    }
+                }
+            }
+        });
+    }
 }
 
 /// Decoded-image store shared across layouts (batch 6c). `resolve(src)`
@@ -90,14 +439,18 @@ impl DecodedImage {
 ///   network.
 pub struct ImageCache<'a> {
     network_bytes: Option<&'a HashMap<String, std::sync::Arc<Vec<u8>>>>,
+    dimensions_only: bool,
     cache: RefCell<HashMap<String, Arc<DecodedImage>>>,
+    dims_cache: RefCell<HashMap<String, Option<(u32, u32)>>>,
 }
 
 impl Default for ImageCache<'_> {
     fn default() -> Self {
         Self {
             network_bytes: None,
+            dimensions_only: false,
             cache: RefCell::new(HashMap::new()),
+            dims_cache: RefCell::new(HashMap::new()),
         }
     }
 }
@@ -108,12 +461,48 @@ impl<'a> ImageCache<'a> {
     pub fn with_network(bytes: &'a HashMap<String, std::sync::Arc<Vec<u8>>>) -> Self {
         Self {
             network_bytes: Some(bytes),
+            dimensions_only: false,
             cache: RefCell::new(HashMap::new()),
+            dims_cache: RefCell::new(HashMap::new()),
         }
+    }
+
+    /// A header-only cache for `GeometryOnly` solves: reads only image
+    /// dimensions without decoding RGBA8 pixel buffers.
+    pub fn with_network_dimensions_only(
+        bytes: &'a HashMap<String, std::sync::Arc<Vec<u8>>>,
+    ) -> Self {
+        Self {
+            network_bytes: Some(bytes),
+            dimensions_only: true,
+            cache: RefCell::new(HashMap::new()),
+            dims_cache: RefCell::new(HashMap::new()),
+        }
+    }
+
+    pub fn is_dimensions_only(&self) -> bool {
+        self.dimensions_only
+    }
+
+    /// Header-only `(width, height)` lookup without RGBA8 pixel decode.
+    pub fn resolve_dimensions(&self, src: &str) -> Option<(u32, u32)> {
+        if let Some(hit) = self.cache.borrow().get(src) {
+            return Some((hit.width, hit.height));
+        }
+        if let Some(hit) = self.dims_cache.borrow().get(src).copied() {
+            return hit;
+        }
+        let dims = decode_src_dimensions(src, self.network_bytes);
+        self.dims_cache.borrow_mut().insert(src.to_string(), dims);
+        dims
     }
 
     /// Decode (or recall from cache) the image behind an `<img src>`.
     pub fn resolve(&self, src: &str) -> Option<Arc<DecodedImage>> {
+        if self.dimensions_only {
+            let (w, h) = self.resolve_dimensions(src)?;
+            return Some(Arc::new(DecodedImage::dimensions_only(w, h)));
+        }
         if let Some(hit) = self.cache.borrow().get(src) {
             return Some(Arc::clone(hit));
         }
@@ -140,6 +529,12 @@ impl<'a> ImageCache<'a> {
     /// Arcs. A src that fails to decode simply stays uncached — the caller
     /// keeps the placeholder path, same as a serial miss.
     pub fn prefetch(&self, srcs: &[String]) {
+        if self.dimensions_only {
+            for src in srcs {
+                let _ = self.resolve_dimensions(src);
+            }
+            return;
+        }
         let todo: Vec<&String> = {
             let cached = self.cache.borrow();
             srcs.iter().filter(|s| !cached.contains_key(*s)).collect()
@@ -186,6 +581,22 @@ impl<'a> ImageCache<'a> {
             }
         });
     }
+}
+
+fn decode_src_dimensions(
+    src: &str,
+    network_bytes: Option<&HashMap<String, std::sync::Arc<Vec<u8>>>>,
+) -> Option<(u32, u32)> {
+    if src.starts_with("data:") {
+        return decode_data_url_dimensions(src);
+    }
+    if src.starts_with("http://") || src.starts_with("https://") || src.starts_with("file://") {
+        if let Some(table) = network_bytes {
+            let bytes = table.get(src)?;
+            return decode_image_dimensions(bytes);
+        }
+    }
+    None
 }
 
 /// The pure half of the cache's decode path — `(src, byte table) → decoded
@@ -1009,5 +1420,122 @@ mod tests {
         let cands = parse_srcset("half.png 0.5x, bare.png, hi.png 2x");
         let picked = select_srcset_candidate(&cands, 800.0).expect("picks 1x");
         assert_eq!(picked.url, "bare.png");
+    }
+
+    #[test]
+    fn header_only_dimension_decode_supports_png_jpeg_gif_webp_bmp_and_svg() {
+        // 1. PNG + data:image/png;base64 prefix-only decode.
+        let (png_bytes, _) = two_by_one_png();
+        assert_eq!(decode_image_dimensions(&png_bytes), Some((2, 1)));
+        let data_url = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&png_bytes)
+        );
+        assert_eq!(decode_data_url_dimensions(&data_url), Some((2, 1)));
+
+        // 2. Baseline + progressive JPEG.
+        let mut jpeg_bytes = Vec::new();
+        encode_jpeg_rgb(&mut jpeg_bytes, &[128u8; 7 * 5 * 3], 7, 5, 75).expect("encodes jpeg");
+        assert_eq!(decode_image_dimensions(&jpeg_bytes), Some((7, 5)));
+        let prog = include_bytes!("fixtures/progressive.jpg");
+        assert_eq!(decode_image_dimensions(prog), Some((60, 40)));
+
+        // 3. GIF (valid + truncated rejection).
+        assert_eq!(decode_image_dimensions(&gif_bytes(13, 9)), Some((13, 9)));
+        assert_eq!(decode_image_dimensions(b"GIF89a-truncated"), None);
+        assert_eq!(decode_image_dimensions(&gif_bytes(65535, 65535)), None);
+
+        // 4. WebP (VP8L fixture + synthetic VP8X + synthetic VP8 lossy).
+        let webp_vp8l = include_bytes!("fixtures/lossless.webp");
+        assert_eq!(decode_image_dimensions(webp_vp8l), Some((6, 4)));
+        let mut vp8x = Vec::new();
+        vp8x.extend_from_slice(b"RIFF\x20\x00\x00\x00WEBPVP8X\x0A\x00\x00\x00");
+        vp8x.extend_from_slice(&[0u8; 4]); // flags
+        vp8x.extend_from_slice(&[319u32.to_le_bytes()[0], 319u32.to_le_bytes()[1], 0]); // w=320
+        vp8x.extend_from_slice(&[199u32.to_le_bytes()[0], 199u32.to_le_bytes()[1], 0]); // h=200
+        assert_eq!(decode_image_dimensions(&vp8x), Some((320, 200)));
+        let mut vp8 = vec![0u8; 30];
+        vp8[0..4].copy_from_slice(b"RIFF");
+        vp8[8..12].copy_from_slice(b"WEBP");
+        vp8[12..16].copy_from_slice(b"VP8 ");
+        vp8[20] = 0x00; // keyframe
+        vp8[23..26].copy_from_slice(&[0x9D, 0x01, 0x2A]);
+        vp8[26..28].copy_from_slice(&123u16.to_le_bytes());
+        vp8[28..30].copy_from_slice(&45u16.to_le_bytes());
+        assert_eq!(decode_image_dimensions(&vp8), Some((123, 45)));
+
+        // 5. BMP (BITMAPINFOHEADER bottom-up + negative top-down height + BITMAPCOREHEADER).
+        let mut bmp = vec![0u8; 54];
+        bmp[0..2].copy_from_slice(b"BM");
+        bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bmp[18..22].copy_from_slice(&640i32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&(-480i32).to_le_bytes());
+        assert_eq!(decode_image_dimensions(&bmp), Some((640, 480)));
+        let mut bmp_core = vec![0u8; 26];
+        bmp_core[0..2].copy_from_slice(b"BM");
+        bmp_core[14..18].copy_from_slice(&12u32.to_le_bytes());
+        bmp_core[18..20].copy_from_slice(&32u16.to_le_bytes());
+        bmp_core[20..22].copy_from_slice(&16u16.to_le_bytes());
+        assert_eq!(decode_image_dimensions(&bmp_core), Some((32, 16)));
+
+        // 6. SVG (explicit attrs, viewBox-only, width+viewBox aspect transfer, XML prolog).
+        assert_eq!(
+            decode_image_dimensions(b"<svg width=\"120px\" height=\"80px\"></svg>"),
+            Some((120, 80))
+        );
+        assert_eq!(
+            decode_image_dimensions(
+                b"<?xml version=\"1.0\"?><!-- comment --><svg viewBox=\"0 0 200 100\"></svg>"
+            ),
+            Some((200, 100))
+        );
+        assert_eq!(
+            decode_image_dimensions(b"<svg width=\"50\" viewBox=\"0 0 200 100\"/>"),
+            Some((50, 25))
+        );
+    }
+
+    #[test]
+    fn persistent_image_cache_reuses_dims_and_rgba_and_invalidates_on_replaced_bytes() {
+        let (png_bytes, _) = two_by_one_png();
+        let mut table: HashMap<String, Arc<Vec<u8>>> = HashMap::new();
+        let url = "https://example.test/photo.png".to_string();
+        table.insert(url.clone(), Arc::new(png_bytes));
+
+        let cache = PersistentImageCache::new();
+        // GeometryOnly reads dimensions once without allocating RGBA8 pixels.
+        assert_eq!(cache.resolve_dimensions(&url, Some(&table)), Some((2, 1)));
+        assert_eq!(cache.resolve_dimensions(&url, Some(&table)), Some((2, 1)));
+        assert_eq!(cache.dims_decode_count(), 1);
+        assert_eq!(cache.rgba_decode_count(), 0);
+        assert_eq!(cache.rgba_cached_bytes(), 0);
+
+        // Full paint decodes RGBA8 once and caches across repeat solves.
+        let img1 = cache
+            .resolve_rgba(&url, Some(&table))
+            .expect("rgba decodes");
+        let img2 = cache.resolve_rgba(&url, Some(&table)).expect("rgba cached");
+        assert!(Arc::ptr_eq(&img1, &img2));
+        assert_eq!(cache.rgba_decode_count(), 1);
+        assert_eq!(cache.rgba_cached_bytes(), 8);
+
+        // Replacing the bytes behind the same URL invalidates the cached Arc.
+        let mut png4x3 = Vec::new();
+        {
+            let mut enc = diting_png::Encoder::new(&mut png4x3, 4, 3);
+            enc.set_color(diting_png::ColorType::Rgba);
+            enc.set_depth(diting_png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            writer.write_image_data(&[9u8; 4 * 3 * 4]).unwrap();
+        }
+        table.insert(url.clone(), Arc::new(png4x3));
+        assert_eq!(cache.resolve_dimensions(&url, Some(&table)), Some((4, 3)));
+        let img3 = cache.resolve_rgba(&url, Some(&table)).expect("new rgba");
+        assert_eq!((img3.width, img3.height), (4, 3));
+        assert!(!Arc::ptr_eq(&img1, &img3));
+
+        cache.clear();
+        assert!(cache.is_empty());
+        assert_eq!(cache.rgba_cached_bytes(), 0);
     }
 }

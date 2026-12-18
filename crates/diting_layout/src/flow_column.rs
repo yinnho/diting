@@ -17,11 +17,10 @@ use crate::image::DecodedImage;
 use crate::replaced::{build_replaced_leaf, is_replaced_tag};
 use crate::table::TableBuildMeta;
 use crate::text::{self, FontBook};
+use crate::text_ctx::resolve_text_context;
 use crate::text_run::{
-    blockifies_for_block_child, br_strut_leaf, build_word_leaves, color_context,
-    decoration_context, font_context, han_context, mono_context, pin_leaf_widths,
-    run_wrapper_style, small_caps_context, text_transform_context, valign_shift,
-    word_spacing_context, ws_rank, TextLeaf,
+    blockifies_for_block_child, br_strut_leaf, build_word_leaves, font_context, pin_leaf_widths,
+    run_wrapper_style, ws_rank, TextLeaf,
 };
 use crate::text_src::{self, trim_run_edge_whitespace};
 
@@ -259,46 +258,34 @@ pub(crate) fn build_flow_column(
                     n.text_content_of_text_node().unwrap_or("").to_string()
                 })
                 .unwrap_or_default();
+            let ctx = resolve_text_context(tree, child, styles, fonts);
             // text-transform folds into the string before the run sees it
             // (批240) — per segment is exact for upper/lower (stateless) and
             // per-node for capitalize (cross-element words are a documented
             // v1 divergence).
-            let text = {
-                let tt = text_transform_context(tree, child, styles);
-                if tt == TextTransform::None {
-                    text
-                } else {
-                    text::apply_text_transform(&text, tt)
-                }
-            };
-            let (fs, b, lh) = font_context(tree, child, styles, fonts);
-            let fs = if styles.get(&child).is_some() {
-                fs
+            let text = if ctx.text_transform == TextTransform::None {
+                text
             } else {
-                font_size
+                text::apply_text_transform(&text, ctx.text_transform)
             };
-            let lh = if styles.get(&child).is_some() {
-                lh
-            } else {
-                lh_elem
-            };
-            let col = color_context(tree, child, styles);
-            let deco = decoration_context(tree, child, styles);
-            let vs = valign_shift(tree, child, styles, fonts);
-            let mono = mono_context(tree, child, styles);
-            let ws = word_spacing_context(tree, child, styles);
-            let nws = tree
-                .with_node(child, |n| n.parent)
-                .flatten()
-                .and_then(|p| styles.get(&p))
-                .and_then(|s| s.white_space)
-                .unwrap_or(WhiteSpace::Normal);
-            let sc = small_caps_context(tree, child, styles);
-            let han = han_context(tree, child, styles);
+            let has_own = styles.contains_key(&child);
+            let fs = if has_own { ctx.font_size } else { font_size };
+            let lh = if has_own { ctx.line_height } else { lh_elem };
             run_clip = Some(child);
             text_src::note_seg(run_frame, child);
             run.push(RunSeg::Text(
-                text, fs, b, col, lh, deco, vs, mono, ws, nws, sc, han,
+                text,
+                fs,
+                ctx.bold,
+                ctx.color,
+                lh,
+                ctx.decorations,
+                ctx.valign_shift,
+                ctx.mono,
+                ctx.word_spacing,
+                ctx.white_space,
+                ctx.small_caps,
+                ctx.han,
             ));
         } else if child_display == Some(CssDisplay::InlineBlock) && !out_of_flow {
             // Atomic inline-level box (obscura#750 family): keeps its own

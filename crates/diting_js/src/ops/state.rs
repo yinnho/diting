@@ -614,6 +614,11 @@ pub struct JsState {
     /// clearing wholesale would thrash pages with more images than the cap).
     #[cfg(feature = "screenshot")]
     pub(crate) image_order: std::cell::RefCell<std::collections::VecDeque<String>>,
+    /// Persistent decoded image dimensions & RGBA8 pixel cache (32 MiB cap)
+    /// reused across layout solves on the same page, cleared on navigation and
+    /// Tier 2 `release_layout_quiet`.
+    #[cfg(feature = "screenshot")]
+    pub(crate) image_decode_cache: diting_layout::PersistentImageCache,
     /// Canvas playback bitmaps (#210), keyed by the canvas element's nid.
     /// The 2D buffer lives in the JS realm, so the host pushes a snapshot in
     /// before it renders (`op_canvas_store`); `layout_collect_with_images`
@@ -950,6 +955,8 @@ impl JsState {
         self.last_layout_solve_at.set(None);
         *self.sheet_parse_cache.borrow_mut() = None;
         *self.var_rules_cache.borrow_mut() = None;
+        self.web_fonts.borrow_mut().clear_parse_caches();
+        self.image_decode_cache.clear();
         {
             let mut shadow_cache = self.shadow_sheet_parse_cache.borrow_mut();
             shadow_cache.clear();
@@ -981,6 +988,8 @@ impl JsState {
         self.sheet_parse_cache.borrow().is_some()
             || self.var_rules_cache.borrow().is_some()
             || !self.shadow_sheet_parse_cache.borrow().is_empty()
+            || self.web_fonts.borrow().has_parse_caches()
+            || !self.image_decode_cache.is_empty()
     }
 
     /// Whether a layout or style solve ran within `within`, even if a
@@ -1110,6 +1119,8 @@ impl JsState {
             image_bytes: std::cell::RefCell::new(HashMap::new()),
             #[cfg(feature = "screenshot")]
             image_order: std::cell::RefCell::new(std::collections::VecDeque::new()),
+            #[cfg(feature = "screenshot")]
+            image_decode_cache: diting_layout::PersistentImageCache::new(),
             #[cfg(feature = "screenshot")]
             canvas_images: std::cell::RefCell::new(HashMap::new()),
             // External stylesheet bodies fetched at navigation, keyed by

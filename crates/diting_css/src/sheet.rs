@@ -4,23 +4,77 @@
 //! from the crate root. This module names the media, layer, nesting, and
 //! keyframe helpers a stylesheet walk calls.
 
+use std::sync::Arc;
+
 use crate::animation::parse_keyframes_body;
 use crate::layers;
 use crate::media::{media_query_applies_with, parse_px};
 use crate::nesting;
+use crate::parsed_decl::{parse_declaration_block, ParsedDecl, ParsedDeclBlock};
 use crate::props;
 use crate::scope;
 use crate::supports_cond::supports_condition_applies;
 use crate::{CssMediaType, KeyframesMap, MediaOverrides};
 
 /// One flattened stylesheet rule: selector text plus its declaration block.
-/// Selectors are compiled lazily by the cascade via diting_dom.
+/// Selectors are compiled lazily by the cascade via diting_dom; declarations
+/// are pre-parsed once at rule construction so cascade hot loops never
+/// re-tokenize `declarations` per element.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct ParsedRule {
     pub selector: String,
     pub declarations: String,
     /// `@layer` the rule was written in (0 = unlayered); see `layers`.
     pub layer: u32,
+    parsed: Arc<ParsedDeclBlock>,
+}
+
+impl ParsedRule {
+    /// Construct a `ParsedRule` and pre-parse its declaration block once.
+    pub fn new(selector: String, declarations: String, layer: u32) -> Self {
+        let parsed = Arc::new(parse_declaration_block(&declarations));
+        Self {
+            selector,
+            declarations,
+            layer,
+            parsed,
+        }
+    }
+
+    /// Clone this rule with a replacement declaration block (re-parsing once).
+    pub fn with_declarations(&self, declarations: String) -> Self {
+        Self::new(self.selector.clone(), declarations, self.layer)
+    }
+
+    /// Pre-parsed declarations in source order.
+    #[inline]
+    pub fn parsed_decls(&self) -> &[ParsedDecl] {
+        self.parsed.decls()
+    }
+
+    /// True ONLY when this rule declares at least one `--*` custom property
+    /// (never triggered merely by values referencing `var(--token)`).
+    #[inline]
+    pub fn has_custom_prop_decl(&self) -> bool {
+        self.parsed.has_custom_prop_decl()
+    }
+
+    /// True when at least one declaration value references `var(`.
+    #[inline]
+    pub fn has_var_ref(&self) -> bool {
+        self.parsed.has_var_ref()
+    }
+
+    /// True when at least one declaration carries `!important`.
+    #[inline]
+    pub fn has_important(&self) -> bool {
+        self.parsed.has_any_important()
+    }
+
+    #[inline]
+    pub(crate) fn decl_block(&self) -> &ParsedDeclBlock {
+        &self.parsed
+    }
 }
 
 /// Attribute names referenced by attribute selectors in a rule pool
@@ -339,11 +393,11 @@ fn parse_stylesheet_with_containers(
                     rules.extend(r);
                     keyframes.extend(k);
                 } else {
-                    rules.push(ParsedRule {
-                        selector: sel.to_string(),
-                        declarations: decls.to_string(),
-                        layer: layers::current(),
-                    });
+                    rules.push(ParsedRule::new(
+                        sel.to_string(),
+                        decls.to_string(),
+                        layers::current(),
+                    ));
                 }
                 current_selector.clear();
                 current_decls.clear();

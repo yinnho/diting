@@ -101,6 +101,15 @@ pub(super) fn sheet_base_url(dom: &DomTree, doc_url: &str) -> Option<Url> {
 }
 
 #[cfg(feature = "screenshot")]
+fn upgrade_solved_images(gs: &JsState, solved: &mut diting_layout::SolvedGeometry) {
+    if solved.needs_paint_images() {
+        let bytes_map = gs.image_bytes.borrow();
+        let net = (!bytes_map.is_empty()).then_some(&*bytes_map);
+        solved.upgrade_images_for_paint(&gs.image_decode_cache, net);
+    }
+}
+
+#[cfg(feature = "screenshot")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum LayoutMode {
     StyleOnly,
@@ -179,11 +188,14 @@ pub(super) fn layout_run_all(
         "{:?}|{:?}|{:?}",
         gs.viewport, gs.media_type, gs.media_overrides
     );
-    let (css_key, light_css_key, css_bytes, shadow_groups, cache_hit, t_css, parsed) = {
+    let (css_key, light_css_key, font_hint_key, css_bytes, shadow_groups, cache_hit, t_css, parsed) = {
+        use std::hash::{Hash, Hasher};
         let ext = gs.ext_sheets.borrow();
         let ext_map: &HashMap<String, String> = &ext;
         let mut pieces: Vec<sheet_cache::CssPiece<'_>> = Vec::new();
         let mut css_bytes = 0usize;
+        let mut font_meta_h = std::collections::hash_map::DefaultHasher::new();
+        let mut font_hint_exact = true;
 
         // Sheets join in DOCUMENT order: an earlier <link> loses
         // equal-specificity ties to a later <style>, like Chrome's cascade.
@@ -197,9 +209,9 @@ pub(super) fn layout_run_all(
         // slices incrementally against `sheet_parse_cache`, and on a miss
         // reuse per-sheet cached parses for unchanged large bundles.
         let els = sheet_cache::collect_style_and_link_elements(dom);
+        let mut doc_base: Option<Option<Url>> = None;
         if !els.is_empty() {
             let mut preferred_title: Option<String> = None;
-            let mut doc_base: Option<Option<Url>> = None;
             for el in els {
                 let meta = dom.with_node(el, |n| {
                     let tag = n.as_element()?.local.to_ascii_lowercase();
@@ -234,18 +246,22 @@ pub(super) fn layout_run_all(
                             } else if preferred_title.as_deref() != Some(t.as_str())
                                 && edited.is_none()
                             {
+                                font_hint_exact = false;
                                 continue;
                             }
                         }
                         // A sheet edited through CSSOM (insertRule on style.sheet — how
                         // CSS-in-JS libraries style) overrides the element's text.
                         match edited {
-                            Some(ed) => sheet_cache::push_sheet(
-                                &mut pieces,
-                                &mut css_bytes,
-                                std::borrow::Cow::Borrowed(ed),
-                                media,
-                            ),
+                            Some(ed) => {
+                                el.raw().hash(&mut font_meta_h);
+                                sheet_cache::push_sheet(
+                                    &mut pieces,
+                                    &mut css_bytes,
+                                    std::borrow::Cow::Borrowed(ed),
+                                    media,
+                                );
+                            }
                             None => {
                                 let raw_css = dom.text_content(el);
                                 let csp_ok = {
@@ -254,12 +270,15 @@ pub(super) fn layout_run_all(
                                         || csp.allows_inline_style(&raw_css, nonce.as_deref())
                                 };
                                 if csp_ok {
+                                    el.raw().hash(&mut font_meta_h);
                                     sheet_cache::push_sheet(
                                         &mut pieces,
                                         &mut css_bytes,
                                         std::borrow::Cow::Owned(raw_css),
                                         media,
                                     );
+                                } else {
+                                    font_hint_exact = false;
                                 }
                             }
                         }
@@ -282,16 +301,20 @@ pub(super) fn layout_run_all(
                                 if preferred_title.is_none() {
                                     preferred_title = Some(t.clone());
                                 } else if preferred_title.as_deref() != Some(t.as_str()) {
+                                    font_hint_exact = false;
                                     continue;
                                 }
                             }
                         } else if is_alt && !explicitly_enabled {
                             continue;
+                        } else if is_alt {
+                            font_hint_exact = false;
                         }
                         if let Some(edited) = ext_map
                             .get(&format!("\u{0}link:{}", el.raw()))
                             .and_then(|v| v.strip_prefix('\u{2}'))
                         {
+                            font_hint_exact = false;
                             sheet_cache::push_sheet(
                                 &mut pieces,
                                 &mut css_bytes,
@@ -312,6 +335,8 @@ pub(super) fn layout_run_all(
                         let abs = base.and_then(|b| b.join(&href).ok()).map(|u| u.to_string());
                         let Some(abs) = abs else { continue };
                         if let Some(body) = ext_map.get(&abs) {
+                            el.raw().hash(&mut font_meta_h);
+                            abs.hash(&mut font_meta_h);
                             sheet_cache::push_sheet(
                                 &mut pieces,
                                 &mut css_bytes,
@@ -400,9 +425,22 @@ pub(super) fn layout_run_all(
                 (false, parsed)
             }
         };
+        let font_hint_key = font_hint_exact.then(|| {
+            let doc_url = gs.document.url();
+            let base = doc_base
+                .get_or_insert_with(|| sheet_base_url(dom, &doc_url))
+                .as_ref();
+            base.map(Url::as_str)
+                .unwrap_or(&doc_url)
+                .hash(&mut font_meta_h);
+            css_content_hash.hash(&mut font_meta_h);
+            css_bytes.hash(&mut font_meta_h);
+            font_meta_h.finish()
+        });
         (
             css_key,
             light_css_key,
+            font_hint_key,
             css_bytes,
             shadow_groups,
             cache_hit,
@@ -530,7 +568,7 @@ pub(super) fn layout_run_all(
                 let doc_url = gs.document.url();
                 let probe =
                     diting_layout::with_scrollbars_hidden(gs.scrollbars_hidden.get(), || {
-                        diting_layout::layout_solve(
+                        diting_layout::layout_solve_with_cache(
                             dom,
                             &styles_map,
                             &fonts_probe,
@@ -538,6 +576,8 @@ pub(super) fn layout_run_all(
                             viewport_height,
                             network_bytes,
                             Some(doc_url.as_str()),
+                            Some(&gs.image_decode_cache),
+                            diting_layout::ImageDecodeMode::DimensionsOnly,
                         )
                     });
                 let boxes = probe.dom_boxes();
@@ -673,8 +713,11 @@ pub(super) fn layout_run_all(
         .as_ref()
         .is_some_and(|(e, _, key)| *e == epoch && *key == ident);
     let solve_src = if reuse { "cached" } else { "full" };
+    gs.web_fonts
+        .borrow_mut()
+        .record_doc0_hint(epoch, gs.layout_rev.get(), font_hint_key);
     let ((rects, items, paint_order, local_geom, sticky_spans, scroller_spans), ink_extent) =
-        super::fonts::with_doc_web_fonts(gs, dom, 0, || {
+        super::fonts::with_doc_web_fonts_keyed(gs, dom, 0, font_hint_key, || {
             let collect_from =
                 |solved: &diting_layout::SolvedGeometry,
                  styles: &HashMap<NodeId, diting_css::ComputedStyle>| {
@@ -713,6 +756,11 @@ pub(super) fn layout_run_all(
                     }
                 };
             if reuse {
+                if collect_paint {
+                    let mut guard = gs.geometry_cache.borrow_mut();
+                    let (_, solved, _) = guard.as_mut().expect("freshness checked above");
+                    upgrade_solved_images(gs, solved);
+                }
                 let guard = gs.geometry_cache.borrow();
                 let (_, solved, _) = guard.as_ref().expect("freshness checked above");
                 solved.annotate_styles(&mut styles_map);
@@ -722,17 +770,17 @@ pub(super) fn layout_run_all(
                 // so old and new TaffyTree / decoded image maps never coexist.
                 *gs.geometry_cache.borrow_mut() = None;
                 let bytes_map = gs.image_bytes.borrow();
-                let network_bytes: Option<&HashMap<String, std::sync::Arc<Vec<u8>>>> =
-                    if bytes_map.is_empty() {
-                        None
-                    } else {
-                        Some(&bytes_map)
-                    };
+                let network_bytes = (!bytes_map.is_empty()).then_some(&*bytes_map);
                 let doc_url = gs.document.url();
-                let solved = match probe_solved.take() {
+                let decode_mode = if collect_paint {
+                    diting_layout::ImageDecodeMode::FullRgba
+                } else {
+                    diting_layout::ImageDecodeMode::DimensionsOnly
+                };
+                let mut solved = match probe_solved.take() {
                     Some(probe) if !container_extended => probe,
                     _ => diting_layout::with_scrollbars_hidden(gs.scrollbars_hidden.get(), || {
-                        diting_layout::layout_solve(
+                        diting_layout::layout_solve_with_cache(
                             dom,
                             &styles_map,
                             &fonts,
@@ -740,9 +788,14 @@ pub(super) fn layout_run_all(
                             viewport_height,
                             network_bytes,
                             Some(doc_url.as_str()),
+                            Some(&gs.image_decode_cache),
+                            decode_mode,
                         )
                     }),
                 };
+                if collect_paint {
+                    solved.upgrade_images_for_paint(&gs.image_decode_cache, network_bytes);
+                }
                 drop(bytes_map);
                 gs.solves.set(gs.solves.get() + 1);
                 solved.annotate_styles(&mut styles_map);
@@ -1035,8 +1088,17 @@ pub(crate) fn ensure_paint_layout_run(gs: &JsState, dom: &DomTree, epoch: u64) {
         if let Some((e, (_, _, styles_map, _, _, _, _))) = taken {
             let fonts = diting_layout::diting_fonts::font_book();
             let (viewport_width, _) = gs.viewport;
+            let font_hint = gs
+                .web_fonts
+                .borrow()
+                .doc0_hint_for(epoch, gs.layout_rev.get());
             let (rects, items, paint_order, local_geom, sticky_spans, scroller_spans) =
-                super::fonts::with_doc_web_fonts(gs, dom, 0, || {
+                super::fonts::with_doc_web_fonts_keyed(gs, dom, 0, font_hint, || {
+                    {
+                        let mut guard = gs.geometry_cache.borrow_mut();
+                        let (_, solved, _) = guard.as_mut().expect("freshness checked above");
+                        upgrade_solved_images(gs, solved);
+                    }
                     let guard = gs.geometry_cache.borrow();
                     let (_, solved, _) = guard.as_ref().expect("freshness checked above");
                     let canvases = gs.canvas_images.borrow();
@@ -1188,7 +1250,7 @@ pub(crate) fn iframe_layout_run(
     let (rects, items, paint_order, local_geom, sticky_spans, scroller_spans) =
         super::fonts::with_doc_web_fonts(gs, dom, root.raw(), || {
             let solved = diting_layout::with_scrollbars_hidden(gs.scrollbars_hidden.get(), || {
-                diting_layout::layout_solve_rooted(
+                diting_layout::layout_solve_rooted_with_cache(
                     dom,
                     &styles_map,
                     &fonts,
@@ -1197,6 +1259,8 @@ pub(crate) fn iframe_layout_run(
                     None,
                     None,
                     Some(root),
+                    Some(&gs.image_decode_cache),
+                    diting_layout::ImageDecodeMode::FullRgba,
                 )
             });
             solved.annotate_styles(&mut styles_map);
@@ -1729,5 +1793,63 @@ mod tests {
             Some(diting_css::Color(11, 22, 33, 255)),
             "@layer theme from ext_a must still beat later @layer base rule"
         );
+    }
+
+    #[test]
+    fn geometry_only_reads_image_headers_without_rgba_and_lazy_paint_upgrades_pixels() {
+        let mut rgba = Vec::with_capacity(24 * 12 * 4);
+        for _ in 0..(24 * 12) {
+            rgba.extend_from_slice(&[10, 120, 220, 255]);
+        }
+        let png_bytes = diting_layout::image::encode_png_rgba(24, 12, &rgba).expect("encode png");
+        let dom = diting_dom::parse_html(
+            "<html><body style='margin:0'><img id='pic' src='https://img.test/hero.png'></body></html>",
+        );
+        let gs = JsState {
+            layout_policy: crate::LayoutPolicy::OnDemand,
+            ..Default::default()
+        };
+        gs.document.set_url("https://img.test/");
+        gs.image_bytes.borrow_mut().insert(
+            "https://img.test/hero.png".to_string(),
+            std::sync::Arc::new(png_bytes),
+        );
+        let pic = dom.get_element_by_id("pic").unwrap();
+        let epoch = dom.layout_epoch();
+
+        // GeometryOnly layout sizes <img> from header-only decode with 0 RGBA bytes cached.
+        ensure_layout_run(&gs, &dom, epoch);
+        assert_eq!(gs.solves.get(), 1);
+        assert_eq!(
+            gs.image_decode_cache.rgba_cached_bytes(),
+            0,
+            "GeometryOnly must not decode RGBA8 pixel buffers"
+        );
+        {
+            let guard = gs.layout_cache.borrow();
+            let (_, run) = guard.as_ref().expect("layout_cache");
+            let r = run.0.get(&pic).copied().expect("img rect");
+            assert!((r[2] - 24.0).abs() < 0.5 && (r[3] - 12.0).abs() < 0.5);
+        }
+
+        // Lazy paint upgrade hydrates real RGBA8 pixels and emits PaintItem::Image
+        // without re-running Taffy solve.
+        ensure_paint_layout_run(&gs, &dom, epoch);
+        assert_eq!(gs.solves.get(), 1, "lazy upgrade must not re-solve Taffy");
+        assert_eq!(gs.image_decode_cache.rgba_cached_bytes(), 24 * 12 * 4);
+        {
+            let guard = gs.layout_cache.borrow();
+            let (_, run) = guard.as_ref().expect("layout_cache");
+            let img_item = run.3.iter().find_map(|it| match it {
+                diting_layout::PaintItem::Image { image, .. } => Some(image),
+                _ => None,
+            });
+            let img = img_item.expect("paint upgrade must emit PaintItem::Image");
+            assert_eq!((img.width, img.height), (24, 12));
+            assert_eq!(&img.rgba[0..4], &[10, 120, 220, 255]);
+        }
+
+        gs.release_layout_quiet();
+        assert!(gs.image_decode_cache.is_empty());
     }
 }

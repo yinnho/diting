@@ -1707,31 +1707,11 @@ fn keyframes_and_import_do_not_bleed_into_next_selector() {
 #[test]
 fn collect_selector_attr_names_extracts_bracket_idents() {
     let rules = vec![
-        ParsedRule {
-            selector: "[data-x]".into(),
-            declarations: String::new(),
-            ..Default::default()
-        },
-        ParsedRule {
-            selector: ".a[aria-expanded=\"true\"]:hover".into(),
-            declarations: String::new(),
-            ..Default::default()
-        },
-        ParsedRule {
-            selector: "[TabIndex]".into(),
-            declarations: String::new(),
-            ..Default::default()
-        },
-        ParsedRule {
-            selector: "[lang|=en]".into(),
-            declarations: String::new(),
-            ..Default::default()
-        },
-        ParsedRule {
-            selector: ".plain > #id".into(),
-            declarations: String::new(),
-            ..Default::default()
-        },
+        ParsedRule::new("[data-x]".into(), String::new(), 0),
+        ParsedRule::new(".a[aria-expanded=\"true\"]:hover".into(), String::new(), 0),
+        ParsedRule::new("[TabIndex]".into(), String::new(), 0),
+        ParsedRule::new("[lang|=en]".into(), String::new(), 0),
+        ParsedRule::new(".plain > #id".into(), String::new(), 0),
     ];
     let names = collect_selector_attr_names(&rules);
     assert!(names.contains("data-x"), "{names:?}");
@@ -1826,21 +1806,9 @@ fn cascade_specificity_then_source_order_then_inline() {
     let node = tree.get_element_by_id("main").unwrap();
 
     let rules = [
-        ParsedRule {
-            selector: "p".into(),
-            declarations: "color: #111111".into(),
-            ..Default::default()
-        },
-        ParsedRule {
-            selector: ".intro".into(),
-            declarations: "color: #222222".into(),
-            ..Default::default()
-        },
-        ParsedRule {
-            selector: "#main".into(),
-            declarations: "color: #333333".into(),
-            ..Default::default()
-        },
+        ParsedRule::new("p".into(), "color: #111111".into(), 0),
+        ParsedRule::new(".intro".into(), "color: #222222".into(), 0),
+        ParsedRule::new("#main".into(), "color: #333333".into(), 0),
     ];
     // Compile through our own diting_dom selectors for specificity truth.
     let matched: Vec<(&ParsedRule, u32)> = rules
@@ -1902,11 +1870,11 @@ fn parse_transform_folds_vw_vh_against_viewport() {
 fn cascade_important_beats_inline_and_important_inline_wins() {
     let tree = diting_dom::tree_sink::parse_html(r#"<p id="main" class="slide">x</p>"#);
     let node = tree.get_element_by_id("main").unwrap();
-    let rules = [ParsedRule {
-        selector: ".slide".into(),
-        declarations: "margin-top: 1px !important; transform: none !important".into(),
-        ..Default::default()
-    }];
+    let rules = [ParsedRule::new(
+        ".slide".into(),
+        "margin-top: 1px !important; transform: none !important".into(),
+        0,
+    )];
     let matched: Vec<(&ParsedRule, u32)> = rules
         .iter()
         .filter_map(|rule| {
@@ -1983,11 +1951,7 @@ fn inheritance_flows_from_parent_and_author_overrides() {
     assert_eq!(child.display, Some(Display::Inline), "UA default for <em>");
 
     // Author rule on the child overrides the inherited color only.
-    let rule = ParsedRule {
-        selector: "em".into(),
-        declarations: "color: red".into(),
-        ..Default::default()
-    };
+    let rule = ParsedRule::new("em".into(), "color: red".into(), 0);
     let spec = tree.compile_rule_selector("em").unwrap().specificity();
     let overridden = cascade_element(
         "em",
@@ -2104,11 +2068,11 @@ fn form_controls_carry_ua_font_not_inherited() {
 
     // The reset contract: author declarations override every UA slot, and an
     // author em still folds against the parent (the UA row is absolute only).
-    let rule = ParsedRule {
-        selector: "input".into(),
-        declarations: "font-size: 2em; font-family: serif; font-weight: 700; line-height: 2".into(),
-        ..Default::default()
-    };
+    let rule = ParsedRule::new(
+        "input".into(),
+        "font-size: 2em; font-family: serif; font-weight: 700; line-height: 2".into(),
+        0,
+    );
     let spec = tree.compile_rule_selector("input").unwrap().specificity();
     let authored = cascade_element(
         "input",
@@ -2310,11 +2274,11 @@ fn var_substitutes_from_custom_properties_and_inherits() {
     let section = tree.query_selector("section").unwrap().unwrap();
     let span = tree.query_selector("span").unwrap().unwrap();
 
-    let root_rule = ParsedRule {
-        selector: "section".into(),
-        declarations: "--main-color: #ff0000; color: var(--main-color)".into(),
-        ..Default::default()
-    };
+    let root_rule = ParsedRule::new(
+        "section".into(),
+        "--main-color: #ff0000; color: var(--main-color)".into(),
+        0,
+    );
     let spec = tree.compile_rule_selector("section").unwrap().specificity();
     let parent = cascade_element(
         "section",
@@ -2354,11 +2318,7 @@ fn var_substitutes_from_custom_properties_and_inherits() {
     );
 
     // Child rule USING the inherited custom property.
-    let use_rule = ParsedRule {
-        selector: "span".into(),
-        declarations: "color: var(--main-color)".into(),
-        ..Default::default()
-    };
+    let use_rule = ParsedRule::new("span".into(), "color: var(--main-color)".into(), 0);
     let use_spec = tree.compile_rule_selector("span").unwrap().specificity();
     let styled = cascade_element(
         "span",
@@ -2382,12 +2342,11 @@ fn var_fallback_and_unresolved_behavior() {
     let tree = diting_dom::tree_sink::parse_html(r#"<p>x</p>"#);
     let p = tree.query_selector("p").unwrap().unwrap();
 
-    let rule = ParsedRule {
-        selector: "p".into(),
-        declarations: "color: var(--missing, rgb(0, 0, 255)); background-color: var(--missing)"
-            .into(),
-        ..Default::default()
-    };
+    let rule = ParsedRule::new(
+        "p".into(),
+        "color: var(--missing, rgb(0, 0, 255)); background-color: var(--missing)".into(),
+        0,
+    );
     let spec = tree.compile_rule_selector("p").unwrap().specificity();
 
     let parent = ComputedStyle {
@@ -2422,12 +2381,11 @@ fn var_in_dimensions_and_chained_custom_properties() {
     let tree = diting_dom::tree_sink::parse_html(r#"<div>x</div>"#);
     let div = tree.query_selector("div").unwrap().unwrap();
 
-    let rule = ParsedRule {
-        selector: "div".into(),
-        declarations:
-            "--w: 100px; width: var(--w); --a: var(--b); --b: 10px; padding-top: var(--a)".into(),
-        ..Default::default()
-    };
+    let rule = ParsedRule::new(
+        "div".into(),
+        "--w: 100px; width: var(--w); --a: var(--b); --b: 10px; padding-top: var(--a)".into(),
+        0,
+    );
     let spec = tree.compile_rule_selector("div").unwrap().specificity();
     let cs = cascade_element(
         "div",
@@ -2486,11 +2444,7 @@ fn line_height_parses_all_forms_and_inherits_as_number() {
     let outer = tree.query_selector("#outer").unwrap().unwrap();
     let inner = tree.query_selector("#inner").unwrap().unwrap();
 
-    let rule = ParsedRule {
-        selector: "#outer".into(),
-        declarations: "line-height: 1.6".into(),
-        ..Default::default()
-    };
+    let rule = ParsedRule::new("#outer".into(), "line-height: 1.6".into(), 0);
     let spec = tree.compile_rule_selector("#outer").unwrap().specificity();
     let parent = cascade_element(
         "div",
@@ -2519,11 +2473,11 @@ fn line_height_parses_all_forms_and_inherits_as_number() {
     assert_eq!(child.line_height, Some(LineHeightSpec::Number(1.6)));
 
     // Length forms collapse to absolute px (em against own font-size).
-    let px_rule = ParsedRule {
-        selector: "#inner".into(),
-        declarations: "font-size: 20px; line-height: 1.5em".into(),
-        ..Default::default()
-    };
+    let px_rule = ParsedRule::new(
+        "#inner".into(),
+        "font-size: 20px; line-height: 1.5em".into(),
+        0,
+    );
     let spec2 = tree.compile_rule_selector("#inner").unwrap().specificity();
     let sized = cascade_element(
         "div",
@@ -3291,11 +3245,7 @@ fn ua_box_defaults_match_browser_sheet() {
     );
 
     // Author margin overrides per side.
-    let rule = ParsedRule {
-        selector: "p".into(),
-        declarations: "margin-top: 0".into(),
-        ..Default::default()
-    };
+    let rule = ParsedRule::new("p".into(), "margin-top: 0".into(), 0);
     let spec = tree.compile_rule_selector("p").unwrap().specificity();
     let authored = cascade_element(
         "p",
@@ -3360,14 +3310,7 @@ fn font_size_em_percent_against_parent_rem_against_root() {
             "p",
             &tree,
             p,
-            &[(
-                &ParsedRule {
-                    selector: "p".into(),
-                    declarations: decl.into(),
-                    ..Default::default()
-                },
-                1,
-            )],
+            &[(&ParsedRule::new("p".into(), decl.into(), 0), 1)],
             Some(&parent),
             None,
             root,
@@ -3472,11 +3415,7 @@ fn font_size_computes_before_em_lengths_same_block() {
         &tree,
         p,
         &[(
-            &ParsedRule {
-                selector: "p".into(),
-                declarations: "width: 10em; font-size: 24px".into(),
-                ..Default::default()
-            },
+            &ParsedRule::new("p".into(), "width: 10em; font-size: 24px".into(), 0),
             1,
         )],
         None,
@@ -3500,16 +3439,8 @@ fn cascade_font_size_wins_by_specificity_not_prepass_order() {
     let tree = diting_dom::tree_sink::parse_html(r#"<p id="m" class="c">x</p>"#);
     let p = tree.get_element_by_id("m").unwrap();
     let rules = [
-        ParsedRule {
-            selector: "p.c".into(),
-            declarations: "font-size: 10px; width: 2em".into(),
-            ..Default::default()
-        },
-        ParsedRule {
-            selector: "#m".into(),
-            declarations: "font-size: 30px".into(),
-            ..Default::default()
-        },
+        ParsedRule::new("p.c".into(), "font-size: 10px; width: 2em".into(), 0),
+        ParsedRule::new("#m".into(), "font-size: 30px".into(), 0),
     ];
     let matched: Vec<(&ParsedRule, u32)> = rules
         .iter()
@@ -6621,4 +6552,105 @@ fn extreme_css_values_and_list_caps_stay_bounded() {
     // 6. calc() argument count cap rejects thousands of min() args cleanly.
     let many_min = format!("min({})", vec!["1px"; 2000].join(", "));
     assert!(crate::calc::eval_math_call(&many_min, &fonts).is_none());
+}
+
+#[test]
+fn parsed_rule_flags_avoid_var_false_positives_and_match_raw_apply() {
+    // 1. Rules referencing var(--token) MUST NOT set has_custom_prop_decl().
+    let consumer = ParsedRule::new(
+        ".btn".into(),
+        "color: var(--fg, rgb(1, 2, 3)); background-color: var(--bg)".into(),
+        0,
+    );
+    assert!(
+        !consumer.has_custom_prop_decl(),
+        "var(--token) consumer must not trigger custom-property declaration pass"
+    );
+    assert!(consumer.has_var_ref());
+    assert!(!consumer.has_important());
+
+    // 2. Rules declaring a --* property DO set has_custom_prop_decl().
+    let declarer = ParsedRule::new(
+        ":root".into(),
+        "--Empty: ; --bare:; --spaced:  10px  20px  ! IMPORTANT; --braces: { a: 1 }; color: red !important".into(),
+        0,
+    );
+    assert!(declarer.has_custom_prop_decl());
+    assert!(declarer.has_important());
+    assert!(!declarer.has_var_ref());
+    let decls = declarer.parsed_decls();
+    assert_eq!(decls.len(), 5);
+    assert_eq!(decls[0].name, "--Empty");
+    assert_eq!(decls[0].value, " ");
+    assert!(decls[0].is_custom && !decls[0].important);
+    assert_eq!(decls[1].name, "--bare");
+    assert_eq!(decls[1].value, " ");
+    assert!(decls[1].is_custom && !decls[1].important);
+    assert_eq!(decls[2].name, "--spaced");
+    assert_eq!(decls[2].value, "10px  20px");
+    assert!(decls[2].is_custom && decls[2].important);
+    assert_eq!(decls[3].name, "--braces");
+    assert_eq!(decls[3].value, "{ a: 1 }");
+    assert!(decls[3].is_custom && !decls[3].important);
+    assert_eq!(decls[4].name, "color");
+    assert_eq!(decls[4].value, "red");
+    assert!(!decls[4].is_custom && decls[4].important);
+
+    // 3. Edge cases: escaped semicolons, quoted strings/URLs with `;`/`:`,
+    // nested var() with fallback commas/colons, `! important` whitespace,
+    // quoted braces kept, unquoted nested braces dropped.
+    let tricky = concat!(
+        r#"content: "a;b:c { d }"; "#,
+        r#"background-image: url("https://example.test/x;y:z.png"); "#,
+        r#"font-family: foo\;bar, sans-serif; "#,
+        r#"color: var(--missing, var(--also-missing, rgb(12, 34, 56))) ! important; "#,
+        r#"padding-left: 14px !IMPORTANT; "#,
+        r#"&:hover { color: green; }; "#,
+        r#"margin-top: 8px"#,
+    );
+    let rule = ParsedRule::new("div".into(), tricky.into(), 0);
+    assert!(!rule.has_custom_prop_decl());
+    assert!(rule.has_var_ref());
+    assert!(rule.has_important());
+    assert_eq!(rule.parsed_decls().len(), 6);
+    assert_eq!(rule.parsed_decls()[0].name, "content");
+    assert_eq!(rule.parsed_decls()[0].value, r#""a;b:c { d }""#);
+    assert_eq!(rule.parsed_decls()[2].name, "font-family");
+    assert_eq!(rule.parsed_decls()[2].value, r#"foo\;bar, sans-serif"#);
+    assert_eq!(rule.parsed_decls()[3].name, "color");
+    assert_eq!(
+        rule.parsed_decls()[3].value,
+        "var(--missing, var(--also-missing, rgb(12, 34, 56)))"
+    );
+    assert!(rule.parsed_decls()[3].important);
+
+    // 4. Compare pre-parsed cascade output against raw apply_declarations.
+    let tree = diting_dom::parse_html("<div>hi</div>");
+    let div = tree.query_selector("div").unwrap().unwrap();
+    let cascaded = cascade_element(
+        "div",
+        &tree,
+        div,
+        &[(&rule, 1)],
+        None,
+        None,
+        DEFAULT_ROOT_FONT_SIZE,
+        DEFAULT_VIEWPORT,
+    );
+    let mut raw = ComputedStyle::default();
+    apply_declarations(&mut raw, tricky);
+    assert_eq!(cascaded.color, raw.color);
+    assert_eq!(cascaded.color, Some(Color(12, 34, 56, 255)));
+    assert_eq!(cascaded.padding.left, raw.padding.left);
+    assert_eq!(cascaded.padding.left, Some(Length::Px(14.0)));
+    assert_eq!(cascaded.margin.top, raw.margin.top);
+    assert_eq!(cascaded.margin.top, Some(Length::Px(8.0)));
+    assert_eq!(cascaded.font_family, raw.font_family);
+    assert_eq!(cascaded.background_image, raw.background_image);
+
+    // 5. with_declarations re-parses declarations cleanly (container-unit bake).
+    let baked = consumer.with_declarations("--baked: 42px; width: 42px".into());
+    assert!(baked.has_custom_prop_decl());
+    assert!(!baked.has_var_ref());
+    assert_eq!(baked.parsed_decls().len(), 2);
 }

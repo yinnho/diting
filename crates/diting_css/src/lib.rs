@@ -50,6 +50,7 @@ mod grid_areas;
 mod len_parse;
 pub use grid_areas::{explicit_track_line_names, grid_layout_tracks, LaidTrack};
 mod media;
+mod parsed_decl;
 mod shadow_parse;
 mod sheet;
 mod style_kw;
@@ -80,6 +81,7 @@ fn eval_calc(expr: &str, fonts: &FontCtx) -> Option<Length> {
 pub use geom::{Color, CssLength, FontCtx, Length, LineHeightSpec, Sides, SvgPaint, Transform2D};
 pub use geom::{DEFAULT_ROOT_FONT_SIZE, DEFAULT_VIEWPORT};
 pub use media::{media_query_applies, media_query_applies_with, CssMediaType, MediaOverrides};
+pub use parsed_decl::{parse_declaration_block, CssWideKeyword, ParsedDecl, ParsedDeclBlock};
 pub use shadow_parse::{
     parse_backdrop_blur, parse_box_shadow, parse_mix_blend_mode, parse_text_shadow, BoxShadow,
     MixBlendMode, TextShadow,

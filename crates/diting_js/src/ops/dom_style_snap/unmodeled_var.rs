@@ -459,25 +459,24 @@ pub(super) fn cached_unmodeled_var_rules_with_key(
         let (_, parsed) = guard.as_ref()?;
         let mut out = Vec::new();
         for r in &parsed.0 {
-            if !contains_var_ci(&r.declarations)
+            if !r.has_var_ref()
                 && !contains_ascii_ci(&r.declarations, b"background-attachment")
                 && !contains_ascii_ci(&r.declarations, b"perspective-origin")
             {
                 continue;
             }
             let mut decls = Vec::new();
-            for (prop, raw_val) in diting_css::split_declarations(&r.declarations) {
-                if prop.starts_with("--") || is_always_emitted_prop(&prop) {
+            for d in r.parsed_decls() {
+                if d.is_custom || is_always_emitted_prop(&d.name) {
                     continue;
                 }
-                let (val_no_imp, is_imp) = strip_important_tail(&raw_val);
-                if contains_var_ci(val_no_imp)
+                if d.has_var
                     || matches!(
-                        prop.as_str(),
+                        d.name.as_str(),
                         "background-attachment" | "perspective-origin"
                     )
                 {
-                    decls.push((prop, val_no_imp.to_string(), is_imp));
+                    decls.push((d.name.clone(), d.value.clone(), d.important));
                 }
             }
             if !decls.is_empty() {

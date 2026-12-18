@@ -9,7 +9,7 @@ use crate::apply_visual::{
 };
 use crate::computed::ComputedStyle;
 use crate::geom::{FontCtx, Length, LineHeightSpec, Sides};
-use crate::split_declarations;
+use crate::parsed_decl::{parse_declaration_block, CssWideKeyword, ParsedDeclBlock};
 use crate::vars::substitute_vars;
 
 /// The element's used color-scheme, as a dark-branch bool for
@@ -484,22 +484,27 @@ fn apply_css_wide_keyword(
     applied
 }
 
-pub(crate) fn collect_custom_declarations(
-    declarations: &str,
+fn collect_custom_from_block(
+    block: &ParsedDeclBlock,
     imp: Importance,
     out: &mut std::collections::HashMap<String, String>,
 ) {
-    for (name, value) in split_declarations(declarations) {
-        if !name.starts_with("--") {
+    match imp {
+        Importance::Normal if !block.has_custom_normal() => return,
+        Importance::Important if !block.has_custom_important() => return,
+        Importance::Any if !block.has_custom_prop_decl() => return,
+        _ => {}
+    }
+    for decl in block.decls() {
+        if !decl.is_custom {
             continue;
         }
-        let (value, important) = strip_important(&value);
         match imp {
-            Importance::Normal if important => continue,
-            Importance::Important if !important => continue,
+            Importance::Normal if decl.important => continue,
+            Importance::Important if !decl.important => continue,
             _ => {}
         }
-        out.insert(name, value.to_string());
+        out.insert(decl.name.clone(), decl.value.clone());
     }
 }
 
@@ -510,22 +515,40 @@ pub(crate) fn apply_declarations_importance(
     imp: Importance,
     parent: Option<&ComputedStyle>,
 ) -> bool {
-    apply_declarations_importance_inner(style, declarations, fonts, imp, parent, false)
+    let block = parse_declaration_block(declarations);
+    apply_parsed_decls_inner(style, &block, fonts, imp, parent, false)
 }
 
-pub(crate) fn apply_declarations_importance_no_custom(
+pub(crate) fn apply_parsed_decls_no_custom(
     style: &mut ComputedStyle,
-    declarations: &str,
+    block: &ParsedDeclBlock,
     fonts: &FontCtx,
     imp: Importance,
     parent: Option<&ComputedStyle>,
 ) -> bool {
-    apply_declarations_importance_inner(style, declarations, fonts, imp, parent, true)
+    apply_parsed_decls_inner(style, block, fonts, imp, parent, true)
 }
 
-fn apply_declarations_importance_inner(
+/// Apply one already-`var()`-substituted normal declaration (used by the
+/// `revert`/`revert-layer` replay path without re-stringifying/re-splitting).
+pub(crate) fn apply_resolved_normal_decl(
     style: &mut ComputedStyle,
-    declarations: &str,
+    name: &str,
+    value: &str,
+    fonts: &FontCtx,
+    parent: Option<&ComputedStyle>,
+) -> bool {
+    if let Some(kw) = CssWideKeyword::from_trimmed(value.trim()) {
+        if apply_css_wide_keyword(style, name, kw.as_str(), parent) {
+            return true;
+        }
+    }
+    apply_one(style, name, value, fonts)
+}
+
+fn apply_parsed_decls_inner(
+    style: &mut ComputedStyle,
+    block: &ParsedDeclBlock,
     fonts: &FontCtx,
     imp: Importance,
     parent: Option<&ComputedStyle>,
@@ -534,24 +557,28 @@ fn apply_declarations_importance_inner(
     let mut applied = false;
     if !skip_custom {
         let mut raw_custom = std::collections::HashMap::new();
-        collect_custom_declarations(declarations, imp, &mut raw_custom);
+        collect_custom_from_block(block, imp, &mut raw_custom);
         if !raw_custom.is_empty() {
             super::vars::resolve_custom_properties(style, &raw_custom, fonts, parent);
             applied = true;
         }
     }
-    for (name, value) in split_declarations(declarations) {
-        // Strip a trailing !important before anything sees the value: the
-        // flag reorders the cascade passes, and the suffix would otherwise
-        // poison every parser (`none !important` != `none`).
-        let (value, important) = strip_important(&value);
-        match imp {
-            Importance::Normal if important => continue,
-            Importance::Important if !important => continue,
-            _ => {}
+    match imp {
+        Importance::Normal if !block.has_normal_decl() => return applied,
+        Importance::Important if !block.has_important_decl() => return applied,
+        Importance::Any if !block.has_normal_decl() && !block.has_important_decl() => {
+            return applied
         }
-        if name.starts_with("--") {
+        _ => {}
+    }
+    for decl in block.decls() {
+        if decl.is_custom {
             continue;
+        }
+        match imp {
+            Importance::Normal if decl.important => continue,
+            Importance::Important if !decl.important => continue,
+            _ => {}
         }
         // Normal property: substitute var() references against the custom
         // map (inherited + already-applied declarations). Unresolved without
@@ -559,50 +586,34 @@ fn apply_declarations_importance_inner(
         // which behaves as `unset` on the winning declaration rather than
         // parse-time drop (so an inherited property resets to inherited,
         // clobbering an earlier rule on the same element).
-        let value = if value.to_ascii_lowercase().contains("var(") {
-            match substitute_vars(&value, &style.custom, 0) {
-                Some(v) => v,
-                None => {
-                    if apply_css_wide_keyword(style, &name, "unset", parent) {
+        if decl.has_var {
+            match substitute_vars(&decl.value, &style.custom, 0) {
+                Some(v) => {
+                    if apply_resolved_normal_decl(style, &decl.name, &v, fonts, parent) {
                         applied = true;
                     }
-                    continue;
+                }
+                None => {
+                    if apply_css_wide_keyword(style, &decl.name, "unset", parent) {
+                        applied = true;
+                    }
                 }
             }
-        } else {
-            value.to_string()
-        };
-        // CSS-wide keywords (#218): initial/inherit/unset/revert/revert-layer
-        // resolve by field copy before apply_one ever sees the value.
-        let kw = value.trim().to_ascii_lowercase();
-        if matches!(
-            kw.as_str(),
-            "initial" | "inherit" | "unset" | "revert" | "revert-layer"
-        ) && apply_css_wide_keyword(style, &name, &kw, parent)
-        {
-            applied = true;
             continue;
         }
-        if apply_one(style, &name, &value, fonts) {
+        // CSS-wide keywords (#218): initial/inherit/unset/revert/revert-layer
+        // resolve by field copy before apply_one ever sees the value.
+        if let Some(kw) = decl.css_wide {
+            if apply_css_wide_keyword(style, &decl.name, kw.as_str(), parent) {
+                applied = true;
+                continue;
+            }
+        }
+        if apply_one(style, &decl.name, &decl.value, fonts) {
             applied = true;
         }
     }
     applied
-}
-
-/// Split a trailing `!important` off a declaration value (case-insensitive,
-/// whitespace-tolerant). Returns the stripped value plus whether the flag
-/// was present.
-fn strip_important(value: &str) -> (String, bool) {
-    let v = value.trim_end();
-    if v.to_ascii_lowercase().ends_with("!important") {
-        (
-            v[..v.len() - "!important".len()].trim_end().to_string(),
-            true,
-        )
-    } else {
-        (value.to_string(), false)
-    }
 }
 
 pub(super) fn apply_one(

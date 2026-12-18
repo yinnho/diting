@@ -247,10 +247,11 @@ pub fn container_plan(
                 let idx = base_len + extra_rules.len();
                 nodes.sort_unstable();
                 nodes.dedup();
-                extra_rules.push(diting_css::ParsedRule {
-                    declarations: bake_container_units(&rule.declarations, w, h),
-                    ..rule.clone()
-                });
+                extra_rules.push(rule.with_declarations(bake_container_units(
+                    &rule.declarations,
+                    w,
+                    h,
+                )));
                 gates.insert(idx, nodes);
             }
         }
@@ -297,30 +298,18 @@ impl RuleBuckets {
     }
 }
 
-fn contains_ascii_ci(haystack: &str, needle: &[u8]) -> bool {
-    let hb = haystack.as_bytes();
-    needle.len() <= hb.len()
-        && hb
-            .windows(needle.len())
-            .any(|w| w.eq_ignore_ascii_case(needle))
-}
-
 /// True when a rule's declaration block can set `content`, `counter-reset`, or
 /// `counter-increment`. Rules without any of those (e.g. `*, ::before, ::after
 /// { box-sizing: border-box }`) can never generate a pseudo box or mutate
 /// counter state on their own.
-fn rule_declares_content_or_counter(decls: &str) -> bool {
-    if !contains_ascii_ci(decls, b"content") && !contains_ascii_ci(decls, b"counter-") {
-        return false;
-    }
-    diting_css::split_declarations(decls)
-        .iter()
-        .any(|(name, _)| {
-            matches!(
-                name.as_str(),
+fn rule_declares_content_or_counter(rule: &diting_css::ParsedRule) -> bool {
+    rule.parsed_decls().iter().any(|d| {
+        !d.is_custom
+            && matches!(
+                d.name.as_str(),
                 "content" | "counter-reset" | "counter-increment"
             )
-        })
+    })
 }
 
 pub fn compute_styles(
@@ -1136,7 +1125,7 @@ fn compute_styles_impl(
                 for &(hi, ri, _) in &pseudo_rows[slot] {
                     let has = match checked[ri] {
                         0 => {
-                            let h = rule_declares_content_or_counter(&rules[ri].declarations);
+                            let h = rule_declares_content_or_counter(&rules[ri]);
                             checked[ri] = if h { 2 } else { 1 };
                             h
                         }

@@ -5,9 +5,10 @@
 
 use std::collections::HashMap;
 
+#[cfg(test)]
+use diting_css::TextTransform;
 use diting_css::{
-    ComputedStyle, Display as CssDisplay, PositionMode, TextAlign, TextDecorations, TextTransform,
-    WhiteSpace,
+    ComputedStyle, Display as CssDisplay, PositionMode, TextAlign, TextDecorations, WhiteSpace,
 };
 use diting_dom::tree::{DomTree, NodeId};
 use diting_taffy::prelude::{
@@ -392,6 +393,7 @@ pub(crate) fn color_context(
 /// cascade inherits it, but text nodes carry no ComputedStyle. Any family
 /// list member naming monospace/ui-monospace selects the face (per-char
 /// fallback keeps CJK on the primary pair). Defaults to false.
+#[cfg(test)]
 pub(crate) fn mono_context(
     tree: &DomTree,
     id: NodeId,
@@ -410,6 +412,7 @@ pub(crate) fn mono_context(
 /// Inherited `word-spacing` for a text node (px): the same nearest-set
 /// ancestor walk as [`mono_context`] — the cascade inherits it, but text
 /// nodes carry no ComputedStyle of their own. Defaults to 0.0 (`normal`).
+#[cfg(test)]
 pub(crate) fn word_spacing_context(
     tree: &DomTree,
     id: NodeId,
@@ -427,6 +430,7 @@ pub(crate) fn word_spacing_context(
 
 /// `font-variant-caps` inherits, so a text node's synthesis flag walks the
 /// ancestor chain like word-spacing does (None = unset → no synthesis).
+#[cfg(test)]
 pub(crate) fn small_caps_context(
     tree: &DomTree,
     id: NodeId,
@@ -446,6 +450,7 @@ pub(crate) fn small_caps_context(
 /// precedent) — nearest styled ancestor's declared value. A declared
 /// `TextTransform::None` resets an inherited transform; no declaration
 /// anywhere falls through to no transform.
+#[cfg(test)]
 pub(crate) fn text_transform_context(
     tree: &DomTree,
     id: NodeId,
@@ -466,6 +471,7 @@ pub(crate) fn text_transform_context(
 /// nearest ancestor's lang attribute down (see `cascade_element`), so the
 /// FIRST style hit is the answer; non-CJK languages map to None (the plain
 /// per-char cascade, the pre-#139 order).
+#[cfg(test)]
 pub(crate) fn han_context(
     tree: &DomTree,
     id: NodeId,
@@ -487,6 +493,7 @@ pub(crate) fn han_context(
 /// atomic inline (inline-block) or out-of-flow (absolute/fixed/float)
 /// boundary: the boundary element's own text still carries its own
 /// declaration, but nothing crosses such an element inward OR outward.
+#[cfg(test)]
 pub(crate) fn decoration_context(
     tree: &DomTree,
     id: NodeId,
@@ -542,6 +549,7 @@ pub(crate) fn own_decorations(p: &ComputedStyle) -> TextDecorations {
 /// −0.4×parent_fs; an authored length flips sign (CSS: positive raises); a
 /// percentage resolves against the element's own line-height; the baseline/
 /// top/middle/bottom keywords are 0 (the line-baseline machinery owns them).
+#[cfg(test)]
 pub(crate) fn valign_shift(
     tree: &DomTree,
     id: NodeId,
