@@ -56,6 +56,9 @@ fn emit_rerun_recursive(dir: &std::path::Path) {
     }
 }
 
+static WRAPPED_LADDERS: std::sync::Mutex<Vec<(&'static str, &'static str)>> =
+    std::sync::Mutex::new(Vec::new());
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     emit_rerun_recursive(std::path::Path::new("../diting_runtime/src"));
@@ -290,7 +293,8 @@ fn main() {
         );
         diting_runtime::webidl::install_text_cue(cs, global);
         diting_runtime::webidl::install_opfs(cs, global);
-        diting_runtime::webidl::apply_method_ladders(cs, global, fin.method_ladders);
+        let wrapped = diting_runtime::webidl::apply_method_ladders(cs, global, fin.method_ladders);
+        *WRAPPED_LADDERS.lock().unwrap() = wrapped;
         diting_runtime::webidl::apply_sym_fix(cs, global, fin.syms);
         diting_runtime::webidl::apply_window_extras(cs, global);
         diting_runtime::webidl::install_html_insert(cs, global);
@@ -317,6 +321,13 @@ fn main() {
         snap_digest,
     ));
     blob_rs.push_str("pub(crate) static SNAPSHOT: &[u8] = unsafe { &DITING_SNAPSHOT };\n");
+    let wrapped_ladders = WRAPPED_LADDERS.lock().unwrap();
+    blob_rs
+        .push_str("#[cfg(test)]\npub(crate) const METHOD_LADDERS_WRAPPED: &[(&str, &str)] = &[\n");
+    for &(iface, method) in wrapped_ladders.iter() {
+        blob_rs.push_str(&format!("    ({iface:?}, {method:?}),\n"));
+    }
+    blob_rs.push_str("];\n");
     std::fs::write(out_dir.join("snapshot_blob.rs"), blob_rs)
         .expect("Failed to write snapshot_blob.rs");
 

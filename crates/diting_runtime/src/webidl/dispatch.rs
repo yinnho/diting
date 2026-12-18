@@ -930,18 +930,54 @@ match member.handler {
     }
 });
 
+/// Chrome 157 `METHOD_LADDERS` `(min_args, is_promise)` specs for table-driven
+/// `StubSync` / `StubPromise` methods installed by `patch_missing_segment`.
+pub(super) fn stub_ladder_spec(iface: &str, method: &str) -> Option<(i32, bool)> {
+    match (iface, method) {
+        ("BarcodeDetector", "detect") | ("CaptureController", "forwardWheel") => Some((1, true)),
+        ("CaptureController", "setFocusBehavior")
+        | ("Origin", "isSameOrigin")
+        | ("Origin", "isSameSite")
+        | ("TaskController", "setPriority")
+        | ("TrustedTypePolicyFactory", "isHTML")
+        | ("TrustedTypePolicyFactory", "isScript")
+        | ("TrustedTypePolicyFactory", "isScriptURL") => Some((1, false)),
+        ("TrustedTypePolicyFactory", "getAttributeType")
+        | ("TrustedTypePolicyFactory", "getPropertyType") => Some((2, false)),
+        _ => None,
+    }
+}
+
 webidl_cb!(pub(crate) fn cb_stub_sync(scope, args, mut rv) {
     let raw = args.data().int32_value(scope).unwrap_or(0);
     let Some((_reg, iface, member)) = resolve_member(raw) else {
         illegal_invocation(scope);
         return;
     };
+    let mname = member_name_str(member);
+    if let Some((min_args, is_promise)) = stub_ladder_spec(iface.name, mname) {
+        let ok = if is_promise {
+            super::finalize_ladders::check_min_args_promise(
+                scope,
+                &mut rv,
+                args.length(),
+                min_args,
+                iface.name,
+                mname,
+            )
+        } else {
+            super::finalize_ladders::check_min_args(scope, args.length(), min_args, iface.name, mname)
+        };
+        if !ok {
+            return;
+        }
+    }
     if !is_iface_instance(scope, args.this(), iface) {
         illegal_invocation(scope);
         return;
     }
     if let MemberHandler::StubSync(ret) = member.handler {
-if let Some(v) = stub_value(scope, ret, iface.name, member_name_str(member)) {
+        if let Some(v) = stub_value(scope, ret, iface.name, mname) {
             rv.set(v);
         }
     }
@@ -953,11 +989,29 @@ webidl_cb!(pub(crate) fn cb_stub_promise(scope, args, mut rv) {
         illegal_invocation(scope);
         return;
     };
+    let mname = member_name_str(member);
+    if let Some((min_args, is_promise)) = stub_ladder_spec(iface.name, mname) {
+        let ok = if is_promise {
+            super::finalize_ladders::check_min_args_promise(
+                scope,
+                &mut rv,
+                args.length(),
+                min_args,
+                iface.name,
+                mname,
+            )
+        } else {
+            super::finalize_ladders::check_min_args(scope, args.length(), min_args, iface.name, mname)
+        };
+        if !ok {
+            return;
+        }
+    }
     if !is_iface_instance(scope, args.this(), iface) {
         illegal_invocation(scope);
         return;
     }
     if let MemberHandler::StubPromise(ret) = member.handler {
-emit_stub_promise(scope, ret, iface.name, member_name_str(member), &mut rv);
+        emit_stub_promise(scope, ret, iface.name, mname, &mut rv);
     }
 });

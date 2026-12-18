@@ -1074,11 +1074,7 @@ impl super::JsRuntime {
             self.runtime.revive();
         }
         if unwound || stale_entry {
-            let _ = self.runtime.execute_script(
-                "<mt-recover>",
-                "if (globalThis.__diting_mt_recover_termination) \
-                 globalThis.__diting_mt_recover_termination()",
-            );
+            self.runtime.recover_mt_termination();
             tracing::warn!("#39: reset macrotask depth after V8 termination");
         }
         // #227: the flags above only carry FIRES. A severed chain can
@@ -1105,14 +1101,7 @@ impl super::JsRuntime {
         // it, and the dump below rides the warn line so an unattended flow
         // wedge leaves the ring tail + wheel counters in the log — the
         // post-mortem previously required a human eval against a dead page.
-        let stalled = self
-            .evaluate(
-                "globalThis.__diting_mt_stalled ? \
-                 (__diting_mt_stalled() || __diting_wheel_stalled() \
-                  || (globalThis.__diting_fetch_stalled && __diting_fetch_stalled())) : false",
-            )
-            .map(|v| v == serde_json::Value::Bool(true))
-            .unwrap_or(false);
+        let stalled = self.runtime.is_event_loop_stalled();
         if stalled {
             // #71: the recover always runs; the post-mortem (a multi-KB line)
             // is written at most once a minute per realm, with the hits
@@ -1123,9 +1112,7 @@ impl super::JsRuntime {
                 .get()
                 .is_none_or(|t| now.duration_since(t) >= std::time::Duration::from_secs(60));
             if due {
-                if let Ok(serde_json::Value::String(s)) =
-                    self.evaluate("globalThis.__diting_mt_dump ? __diting_mt_dump() : null")
-                {
+                if let Some(s) = self.runtime.mt_dump() {
                     tracing::warn!(
                         "#240 stall post-mortem (mt/wheel/fetch ring; {} more hits folded since the last): {}",
                         self.stall_log_folded.get(),
@@ -1137,11 +1124,7 @@ impl super::JsRuntime {
             } else {
                 self.stall_log_folded.set(self.stall_log_folded.get() + 1);
             }
-            let _ = self.runtime.execute_script(
-                "<mt-force-recover>",
-                "if (globalThis.__diting_mt_recover_termination) \
-                 globalThis.__diting_mt_recover_termination()",
-            );
+            self.runtime.recover_mt_termination();
             if due {
                 tracing::warn!("#227/#240: re-armed stalled macrotask chain / timer wheel");
             }
@@ -1162,26 +1145,16 @@ impl super::JsRuntime {
 
     /// The realm's macrotask backlog depth (#66 work-conservation witness):
     /// the trampoline's queue length, 0 when the realm predates the
-    /// diagnostic or the eval fails. One eval per busy-window check — the
-    /// freeze decision itself is a 30s-cadence event, so the cost is noise.
+    /// diagnostic.
     pub fn realm_macrotask_backlog(&mut self) -> u64 {
-        // v8 numbers surface as f64 JSON — as_u64() on a float is always
-        // None, which silently zeroed the witness on its first live
-        // measurement (2026-11-29) and the exemption never fired.
-        self.evaluate("globalThis.__MT_STATE ? __MT_STATE().qlen : 0")
-            .ok()
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0) as u64
+        self.runtime.macrotask_backlog()
     }
 
     /// In-flight fetch count — the loading half of the #66 witness. A page
     /// with network in flight is loading, and real browsers never throttle
     /// loading; a pure CPU burner never touches the wire.
     pub fn realm_inflight_fetches(&mut self) -> u64 {
-        self.evaluate("(typeof __inflightFetches !== 'undefined') ? __inflightFetches.size : 0")
-            .ok()
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0) as u64
+        self.runtime.inflight_fetches()
     }
 
     /// Queue a console entry from the Rust side (level, message), tagged

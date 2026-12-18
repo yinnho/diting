@@ -146,11 +146,13 @@ webidl_cb!(fn cb_svg_geom_total_len(scope, args, mut rv) {
 
 webidl_cb!(fn cb_svg_geom_pt_at_len(scope, args, mut rv) {
     const PRE: &str = "Failed to execute 'getPointAtLength' on 'SVGGeometryElement'";
-    if args.length() < 1 {
-        svg_throw_type(
-            scope,
-            &format!("{PRE}: 1 argument required, but only 0 present."),
-        );
+    if !super::finalize_ladders::check_min_args(
+        scope,
+        args.length(),
+        1,
+        "SVGGeometryElement",
+        "getPointAtLength",
+    ) {
         return;
     }
     let Some(len_f32) = super::convert::float(scope, args.get(0), PRE) else {
@@ -442,6 +444,14 @@ pub(crate) fn install_svg_and_canvas(
         1,
         cb_svg_geom_pt_at_len,
         None,
+    );
+    super::finalize_ladders::mark_proto_self_arity(
+        scope,
+        geom_p,
+        "SVGGeometryElement",
+        "getPointAtLength",
+        1,
+        false,
     );
 
     let Some((svg_svg_ctor, _)) = mint_svg_sub(scope, global, "SVGSVGElement", gfx_ctor) else {

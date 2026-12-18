@@ -104,6 +104,15 @@ webidl_cb!(pub(super) fn cb_ac_acc_method(scope, global, args, mut rv) {
             }
         }
         5 => {
+            if !super::finalize_ladders::check_min_args(
+                scope,
+                args.length(),
+                1,
+                "AudioContext",
+                "createMediaElementSource",
+            ) {
+                return;
+            }
             let el = if args.get(0).boolean_value(scope) {
                 args.get(0)
             } else {
@@ -148,6 +157,15 @@ webidl_cb!(pub(super) fn cb_ac_acc_method(scope, global, args, mut rv) {
             }
         }
         7 => {
+            if !super::finalize_ladders::check_min_args(
+                scope,
+                args.length(),
+                1,
+                "AudioContext",
+                "createMediaStreamSource",
+            ) {
+                return;
+            }
             let s = if args.get(0).boolean_value(scope) {
                 args.get(0)
             } else {
@@ -682,6 +700,16 @@ pub(crate) fn install_audio_contexts<'s>(
                 let k = v8_str(scope, name);
                 let _ =
                     proto.define_own_property(scope, k.into(), f.into(), PropertyAttribute::NONE);
+                if matches!(op, 5 | 7) {
+                    super::finalize_ladders::mark_self_arity(
+                        scope,
+                        f,
+                        "AudioContext",
+                        name,
+                        1,
+                        false,
+                    );
+                }
             }
         }
         seal_iface(scope, ctor, proto);

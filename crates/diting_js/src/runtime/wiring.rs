@@ -477,14 +477,22 @@ impl JsRuntime {
         self.worker_supervisor
             .update_env(|e| e.timezone = clean.map(str::to_string));
         self.worker_supervisor.broadcast_env_overrides();
-        let source = match clean {
-            Some(tz) => {
-                let tz_lit = serde_json::to_string(tz).unwrap_or_else(|_| "\"\"".to_string());
-                format!("globalThis.__diting_tz = {tz_lit};")
+        self.runtime.with_scope(|scope| {
+            let g = scope.get_current_context().global(scope);
+            let Some(k) = v8::String::new(scope, "__diting_tz") else {
+                return;
+            };
+            match clean {
+                Some(tz) => {
+                    if let Some(v) = v8::String::new(scope, tz) {
+                        let _ = g.set(scope, k.into(), v.into());
+                    }
+                }
+                None => {
+                    let _ = g.delete(scope, k.into());
+                }
             }
-            None => "delete globalThis.__diting_tz;".to_string(),
-        };
-        let _ = self.runtime.execute_script("<set-tz>", &source);
+        });
     }
 
     pub fn set_locale(&mut self, locale: Option<&str>) {
@@ -492,14 +500,183 @@ impl JsRuntime {
         self.worker_supervisor
             .update_env(|e| e.locale = clean.map(str::to_string));
         self.worker_supervisor.broadcast_env_overrides();
-        let source = match clean {
-            Some(locale) => {
-                let loc_lit = serde_json::to_string(locale).unwrap_or_else(|_| "\"\"".to_string());
-                format!("globalThis.__diting_locale = {loc_lit};")
+        self.runtime.with_scope(|scope| {
+            let g = scope.get_current_context().global(scope);
+            let Some(k) = v8::String::new(scope, "__diting_locale") else {
+                return;
+            };
+            match clean {
+                Some(locale) => {
+                    if let Some(v) = v8::String::new(scope, locale) {
+                        let _ = g.set(scope, k.into(), v.into());
+                    }
+                }
+                None => {
+                    let _ = g.delete(scope, k.into());
+                }
             }
-            None => "delete globalThis.__diting_locale;".to_string(),
-        };
-        let _ = self.runtime.execute_script("<set-locale>", &source);
+        });
+    }
+
+    /// Put this realm's timer wheel on background budget `level` (0 foreground,
+    /// 1 1Hz, 2 1-min chained timers) natively without compiling JS.
+    pub fn set_timer_background(&mut self, level: u8) {
+        self.runtime.set_timer_background(level);
+    }
+
+    /// Assign `globalThis.__documentReadyState__ = state` natively.
+    pub fn set_ready_state(&mut self, state: &str) {
+        self.runtime.set_ready_state(state);
+    }
+
+    /// Construct and dispatch a trusted lifecycle `Event` on `document` or
+    /// `window` natively without compiling JS.
+    pub fn dispatch_lifecycle_event(
+        &mut self,
+        target: diting_runtime::vm::LifecycleTarget,
+        event_type: &str,
+        bubbles: bool,
+        cancelable: bool,
+    ) {
+        self.runtime
+            .dispatch_lifecycle_event(target, event_type, bubbles, cancelable);
+    }
+
+    /// Invoke a zero-arg global helper if present and callable (zero JS compile).
+    pub fn call_global_void(&mut self, fn_name: &str) {
+        self.runtime.call_global_void(fn_name);
+    }
+
+    /// Set an `i32` property on `globalThis` without compiling JS.
+    pub fn set_global_i32(&mut self, prop: &str, value: i32) {
+        self.runtime.set_global_i32(prop, value);
+    }
+
+    /// Read `document.characterSet` natively without compiling JS.
+    pub fn document_charset(&mut self) -> Option<String> {
+        self.runtime.document_charset()
+    }
+
+    /// Advance the CSS animation clock directly on `JsState` without entering V8.
+    #[cfg(feature = "screenshot")]
+    pub fn set_css_time(&self, t: f64) {
+        if t.is_finite() && t >= 0.0 {
+            let mut gs = self.state.borrow_mut();
+            if gs.css_time != Some(t) {
+                gs.css_time = Some(t);
+                gs.drop_paint_only();
+            }
+        }
+    }
+
+    /// Apply touch emulation natively (`__diting_setTouch(enabled, points)`).
+    pub fn set_touch_emulation(&mut self, enabled: bool, points: u32) {
+        self.runtime.with_scope(|scope| {
+            v8::tc_scope!(let tc, scope);
+            let g = tc.get_current_context().global(tc);
+            if let Some(k) = v8::String::new(tc, "__diting_setTouch") {
+                if let Some(f) = g
+                    .get(tc, k.into())
+                    .and_then(|v| v.try_cast::<v8::Function>().ok())
+                {
+                    let e = v8::Boolean::new(tc, enabled);
+                    let p = v8::Integer::new_from_unsigned(tc, points);
+                    let _ = f.call(tc, g.into(), &[e.into(), p.into()]);
+                }
+            }
+            if tc.has_caught() {
+                tc.reset();
+            }
+        });
+    }
+
+    /// Apply emulated media features natively (`__diting_setMediaFeatures`).
+    pub fn set_media_features(&mut self, features_json: &str, media: &str) {
+        self.runtime.with_scope(|scope| {
+            v8::tc_scope!(let tc, scope);
+            let g = tc.get_current_context().global(tc);
+            if let (Some(k), Some(fj), Some(m)) = (
+                v8::String::new(tc, "__diting_setMediaFeatures"),
+                v8::String::new(tc, features_json),
+                v8::String::new(tc, media),
+            ) {
+                if let Some(f) = g
+                    .get(tc, k.into())
+                    .and_then(|v| v.try_cast::<v8::Function>().ok())
+                {
+                    let _ = f.call(tc, g.into(), &[fj.into(), m.into()]);
+                }
+            }
+            if tc.has_caught() {
+                tc.reset();
+            }
+        });
+    }
+
+    /// Clear viewport override natively (`__diting_clearViewport()`).
+    pub fn clear_viewport_emulation(&mut self) {
+        self.runtime.call_global_void("__diting_clearViewport");
+    }
+
+    /// Apply viewport override natively (`__diting_setViewport`).
+    pub fn set_viewport_emulation(&mut self, w: f32, h: f32, mobile: bool, dpr: f64) {
+        self.runtime.with_scope(|scope| {
+            v8::tc_scope!(let tc, scope);
+            let g = tc.get_current_context().global(tc);
+            if let Some(k) = v8::String::new(tc, "__diting_setViewport") {
+                if let Some(f) = g
+                    .get(tc, k.into())
+                    .and_then(|v| v.try_cast::<v8::Function>().ok())
+                {
+                    let wv = v8::Number::new(tc, f64::from(w));
+                    let hv = v8::Number::new(tc, f64::from(h));
+                    let mv = v8::Boolean::new(tc, mobile);
+                    let dv = v8::Number::new(tc, dpr);
+                    let _ = f.call(tc, g.into(), &[wv.into(), hv.into(), mv.into(), dv.into()]);
+                }
+            }
+            if tc.has_caught() {
+                tc.reset();
+            }
+        });
+    }
+
+    /// Apply screen override natively (`__diting_screenOverride`).
+    pub fn set_screen_emulation(
+        &mut self,
+        panel: Option<(f32, f32)>,
+        orientation: Option<(&str, i64)>,
+    ) {
+        self.runtime.with_scope(|scope| {
+            v8::tc_scope!(let tc, scope);
+            let g = tc.get_current_context().global(tc);
+            if let Some(k) = v8::String::new(tc, "__diting_screenOverride") {
+                if let Some(f) = g
+                    .get(tc, k.into())
+                    .and_then(|v| v.try_cast::<v8::Function>().ok())
+                {
+                    let undef: v8::Local<v8::Value> = v8::undefined(tc).into();
+                    let (wv, hv) = match panel {
+                        Some((w, h)) => (
+                            v8::Number::new(tc, f64::from(w)).into(),
+                            v8::Number::new(tc, f64::from(h)).into(),
+                        ),
+                        None => (undef, undef),
+                    };
+                    let (kv, av) = match orientation {
+                        Some((kind, angle)) => (
+                            v8::String::new(tc, kind).map(Into::into).unwrap_or(undef),
+                            v8::Number::new(tc, angle as f64).into(),
+                        ),
+                        None => (undef, undef),
+                    };
+                    let _ = f.call(tc, g.into(), &[wv, hv, kv, av]);
+                }
+            }
+            if tc.has_caught() {
+                tc.reset();
+            }
+        });
     }
 
     pub fn export_markdown_styles(

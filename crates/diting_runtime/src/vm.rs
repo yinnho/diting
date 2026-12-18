@@ -37,6 +37,7 @@ use entry::{
     deliver_batch, drive_side_es_modules_batch, eval_string_impl, execute_script_impl,
     module_error_to_eval, read_rejection_handler,
 };
+pub use entry::{LifecycleTarget, SettleStateSnapshot};
 pub use shared_isolate::SharedIsolate;
 pub(crate) use shared_isolate::{
     active_dom_host_fast, active_dom_wrappers_fast, active_op_state_fast, active_realm_slots,

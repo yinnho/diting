@@ -6,20 +6,38 @@ use super::JsRuntime;
 
 impl JsRuntime {
     pub fn set_user_agent(&mut self, ua: &str) {
-        let ua_lit = serde_json::to_string(ua).unwrap_or_else(|_| "\"\"".to_string());
         // After the UA lands, refresh the platform persona (GPU pool, screen,
         // dpr, hw/memory). The runtime constructor ran __diting_init before
         // any UA was known, so the persona materialized from the linux
         // default — leaving Mesa GL strings behind a macOS UA.
-        let _ = self.runtime.execute_script(
-            "<set-ua>",
-            &format!(
-                "globalThis.__diting_ua = {}; \
-                 globalThis._fpCache = null; globalThis.__diting_hw_plat = undefined; \
-                 globalThis.__diting_setPersona();",
-                ua_lit
-            ),
-        );
+        self.runtime.with_scope(|scope| {
+            v8::tc_scope!(let tc, scope);
+            let g = tc.get_current_context().global(tc);
+            if let (Some(k), Some(v)) =
+                (v8::String::new(tc, "__diting_ua"), v8::String::new(tc, ua))
+            {
+                let _ = g.set(tc, k.into(), v.into());
+            }
+            if let Some(k) = v8::String::new(tc, "_fpCache") {
+                let nv = v8::null(tc);
+                let _ = g.set(tc, k.into(), nv.into());
+            }
+            if let Some(k) = v8::String::new(tc, "__diting_hw_plat") {
+                let uv = v8::undefined(tc);
+                let _ = g.set(tc, k.into(), uv.into());
+            }
+            if let Some(k) = v8::String::new(tc, "__diting_setPersona") {
+                if let Some(f) = g
+                    .get(tc, k.into())
+                    .and_then(|v| v.try_cast::<v8::Function>().ok())
+                {
+                    let _ = f.call(tc, g.into(), &[]);
+                }
+            }
+            if tc.has_caught() {
+                tc.reset();
+            }
+        });
     }
 
     /// Re-pin the hardware-persona seed on a freshly booted realm. The realm
@@ -28,10 +46,22 @@ impl JsRuntime {
     /// the Page handing the same seed back every time (see Page::fp_seed).
     pub fn set_fingerprint_seed(&mut self, seed: u64) {
         let s32 = (seed & 0xFFFF_FFFF) as u32;
-        let _ = self.runtime.execute_script(
-            "<set-fp-seed>",
-            &format!("globalThis.__diting_setFpSeed({});", s32),
-        );
+        self.runtime.with_scope(|scope| {
+            v8::tc_scope!(let tc, scope);
+            let g = tc.get_current_context().global(tc);
+            if let Some(k) = v8::String::new(tc, "__diting_setFpSeed") {
+                if let Some(f) = g
+                    .get(tc, k.into())
+                    .and_then(|v| v.try_cast::<v8::Function>().ok())
+                {
+                    let arg = v8::Integer::new_from_unsigned(tc, s32);
+                    let _ = f.call(tc, g.into(), &[arg.into()]);
+                }
+            }
+            if tc.has_caught() {
+                tc.reset();
+            }
+        });
     }
 
     /// Move only the navigator.language(s) persona (the `__diting_lang`
@@ -46,11 +76,15 @@ impl JsRuntime {
         self.worker_supervisor
             .update_env(|e| e.navigator_lang = lang_opt);
         self.worker_supervisor.broadcast_env_overrides();
-        let lang_lit = serde_json::to_string(lang).unwrap_or_else(|_| "\"\"".to_string());
-        let _ = self.runtime.execute_script(
-            "<set-lang>",
-            &format!("globalThis.__diting_lang = {lang_lit};"),
-        );
+        self.runtime.with_scope(|scope| {
+            let g = scope.get_current_context().global(scope);
+            if let (Some(k), Some(v)) = (
+                v8::String::new(scope, "__diting_lang"),
+                v8::String::new(scope, lang),
+            ) {
+                let _ = g.set(scope, k.into(), v.into());
+            }
+        });
     }
 
     /// Move only the navigator.platform persona (the CDP `platform` field of
@@ -58,11 +92,15 @@ impl JsRuntime {
     /// only, never the UA string, the transport headers, or
     /// userAgentData.platform, which is userAgentMetadata territory).
     pub fn set_navigator_platform(&mut self, platform: &str) {
-        let plat_lit = serde_json::to_string(platform).unwrap_or_else(|_| "\"\"".to_string());
-        let _ = self.runtime.execute_script(
-            "<set-platform>",
-            &format!("globalThis.__diting_platform_override = {plat_lit};"),
-        );
+        self.runtime.with_scope(|scope| {
+            let g = scope.get_current_context().global(scope);
+            if let (Some(k), Some(v)) = (
+                v8::String::new(scope, "__diting_platform_override"),
+                v8::String::new(scope, platform),
+            ) {
+                let _ = g.set(scope, k.into(), v.into());
+            }
+        });
     }
 
     pub fn set_language(&mut self, lang: &str) {

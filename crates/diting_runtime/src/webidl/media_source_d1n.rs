@@ -89,6 +89,15 @@ fn make_time_ranges<'s>(
 }
 
 webidl_cb!(fn cb_can_play_type(scope, args, mut rv) {
+    if !super::finalize_ladders::check_min_args(
+        scope,
+        args.length(),
+        1,
+        "HTMLMediaElement",
+        "canPlayType",
+    ) {
+        return;
+    }
     let s = args.get(0).to_rust_string_lossy(scope);
     let ans = cpt_answer(&s);
     rv.set(v8_str(scope, ans).into());
@@ -678,6 +687,15 @@ unsafe extern "C" fn cb_ms_method(info: *const FunctionCallbackInfo) {
         }
         1 => {
             // addSourceBuffer(mime)
+            if !super::finalize_ladders::check_min_args(
+                scope,
+                args.length(),
+                1,
+                "MediaSource",
+                "addSourceBuffer",
+            ) {
+                return;
+            }
             let rs = prop_str_lossy(scope, this, "readyState").unwrap_or_default();
             if rs != "open" {
                 throw_dom_exception(
@@ -702,6 +720,15 @@ unsafe extern "C" fn cb_ms_method(info: *const FunctionCallbackInfo) {
         }
         2 => {
             // removeSourceBuffer(sb)
+            if !super::finalize_ladders::check_min_args(
+                scope,
+                args.length(),
+                1,
+                "MediaSource",
+                "removeSourceBuffer",
+            ) {
+                return;
+            }
             let sb = args.get(0);
             let Some(sbs) = prop_obj(scope, this, "sourceBuffers") else {
                 return;
@@ -740,6 +767,15 @@ unsafe extern "C" fn cb_ms_method(info: *const FunctionCallbackInfo) {
             }
         }
         4 => {}
+        9 => {
+            let _ = super::finalize_ladders::check_min_args(
+                scope,
+                args.length(),
+                2,
+                "MediaSource",
+                "setLiveSeekableRange",
+            );
+        }
         5 => {
             // _attachToElement(el)
             let rs = prop_str_lossy(scope, this, "readyState").unwrap_or_default();
@@ -925,6 +961,14 @@ pub fn install_media_source(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
         if let Some(cpt_fn) = make_native_fn(scope, cb_can_play_type, "canPlayType", 1, None) {
             let _ = call_global(scope, global, "_markNative", &[cpt_fn.into()]);
             set_prop(scope, host_proto, "canPlayType", cpt_fn.into());
+            super::finalize_ladders::mark_self_arity(
+                scope,
+                cpt_fn,
+                "HTMLMediaElement",
+                "canPlayType",
+                1,
+                false,
+            );
         }
     }
 
@@ -1054,7 +1098,7 @@ pub fn install_media_source(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
             ("addSourceBuffer", 1, 1),
             ("removeSourceBuffer", 1, 2),
             ("endOfStream", 0, 3),
-            ("setLiveSeekableRange", 0, 4),
+            ("setLiveSeekableRange", 0, 9),
             ("clearLiveSeekableRange", 0, 4),
             ("_attachToElement", 1, 5),
             ("_unionBuffered", 0, 6),
@@ -1070,6 +1114,20 @@ pub fn install_media_source(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
                     f.into(),
                     PropertyAttribute::NONE,
                 );
+                if let Some(min_args) = match op {
+                    1 | 2 => Some(1u8),
+                    9 => Some(2u8),
+                    _ => None,
+                } {
+                    super::finalize_ladders::mark_self_arity(
+                        scope,
+                        f,
+                        "MediaSource",
+                        name,
+                        min_args,
+                        false,
+                    );
+                }
             }
         }
         seal_iface(scope, ms_ctor, ms_proto);

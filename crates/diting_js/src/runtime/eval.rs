@@ -46,53 +46,33 @@ impl super::JsRuntime {
         if self.worker_supervisor.has_active_work() {
             return false;
         }
-        self.evaluate(&format!("globalThis.__diting_settle_quiet({window_ms})"))
-            .map(|v| v == serde_json::Value::Bool(true))
-            .unwrap_or(false)
+        self.recover_heap_limit();
+        self.runtime.settle_quiet(window_ms)
     }
 
     /// Whether any `<iframe>` subdocument navigation or script phase is still
     /// in flight (`__diting_inflightIframes > 0`).
     pub fn has_pending_iframe_loads(&mut self) -> bool {
-        self.evaluate("(globalThis.__diting_inflightIframes || 0) > 0")
-            .map(|v| v == serde_json::Value::Bool(true))
-            .unwrap_or(false)
+        self.runtime.has_pending_iframe_loads()
     }
 
     /// Probe the JS timer-wheel (`armedIn`, `heap`), macrotask/fetch quiescence,
-    /// and `document.readyState` in one compact call for `wait_dom_stable` and
+    /// and `document.readyState` in one native call for `wait_dom_stable` and
     /// `wait_network_idle`.
     pub fn probe_settle_timers(&mut self) -> SettleTimerProbe {
         let worker_active = self.worker_supervisor.has_active_work();
-        const EXPR: &str = "(function(){\
-            var rs=(typeof document!=='undefined'&&document&&document.readyState)||'complete';\
-            var stage=rs==='complete'?2:(rs==='interactive'?1:0);\
-            var q0=globalThis.__diting_settle_quiet?!!globalThis.__diting_settle_quiet(0):true;\
-            var st=globalThis.__MT_STATE?globalThis.__MT_STATE():null;\
-            var w=st&&st.wheel;\
-            var heap=(w&&w.heap)||0;\
-            var armed=-1;\
-            if(heap>0&&w&&w.armedIn!==null&&w.armedIn!==undefined&&isFinite(w.armedIn)){\
-                armed=Math.max(0,Math.min(600000,Math.floor(w.armedIn)));\
-            }\
-            return [stage,heap>0?1:0,(q0&&heap===0)?1:0,armed];\
-        })()";
-        let Ok(serde_json::Value::Array(arr)) = self.evaluate(EXPR) else {
-            return SettleTimerProbe {
-                completely_quiet: false,
-                ..SettleTimerProbe::default()
-            };
+        self.recover_heap_limit();
+        let snap = self.runtime.probe_settle_state(0);
+        let stage = snap.ready_state_stage.min(2);
+        let has_any_timer = snap.heap_len > 0;
+        let completely_quiet = !worker_active && snap.quiet_now && snap.heap_len == 0;
+        let ms_to_next_timeout = if has_any_timer {
+            snap.armed_in_ms
+                .filter(|a| a.is_finite())
+                .map(|a| a.floor().clamp(0.0, 600_000.0) as u64)
+        } else {
+            None
         };
-        let as_i64 = |idx: usize| -> Option<i64> {
-            arr.get(idx).and_then(|v| {
-                v.as_i64()
-                    .or_else(|| v.as_f64().filter(|f| f.is_finite()).map(|f| f as i64))
-            })
-        };
-        let stage = as_i64(0).unwrap_or(2).clamp(0, 2) as u8;
-        let has_any_timer = as_i64(1).unwrap_or(0) != 0;
-        let completely_quiet = !worker_active && (as_i64(2).unwrap_or(0) != 0);
-        let ms_to_next_timeout = as_i64(3).filter(|&v| v >= 0).map(|v| v as u64);
         SettleTimerProbe {
             ms_to_next_timeout,
             has_any_timer,
@@ -101,42 +81,37 @@ impl super::JsRuntime {
         }
     }
 
-    /// Collect all JS-realm readiness signals in a single evaluation.
+    /// Collect all JS-realm readiness signals in a single native call.
     pub fn probe_runtime_readiness(
         &mut self,
         soon_window_ms: u64,
         delayed_max_ms: u64,
     ) -> RuntimeReadiness {
         let pending_module = self.has_pending_module_load() || self.has_pending_dynamic_scripts();
-        let expr = format!(
-            "(function(){{\
-                var quiet=globalThis.__diting_settle_quiet?!!globalThis.__diting_settle_quiet({soon_window_ms}):true;\
-                var st=globalThis.__MT_STATE?globalThis.__MT_STATE():null;\
-                var w=st&&st.wheel;\
-                var dly=!!(w&&w.heap>0&&w.heap<=4&&!w.intervals&&w.armedIn!==null&&w.armedIn!==undefined&&w.armedIn<={delayed_max_ms});\
-                var ifr=(globalThis.__diting_inflightIframes||0)>0;\
-                var inf=(globalThis.__inflightFetches&&globalThis.__inflightFetches.size)||0;\
-                var ivOnly=!!(!quiet&&!ifr&&!inf&&st&&!st.depth&&!st.armed&&!st.qlen&&w&&w.intervals>0&&w.heap<=w.intervals);\
-                return (quiet?1:0)|(dly?2:0)|(ifr?4:0)|(ivOnly?8:0);\
-            }})()"
-        );
-        let mask = self
-            .evaluate(&expr)
-            .ok()
-            .and_then(|v| {
-                v.as_u64().or_else(|| {
-                    v.as_f64()
-                        .filter(|f| f.is_finite() && *f >= 0.0)
-                        .map(|f| f as u64)
-                })
-            })
-            .unwrap_or(1);
+        self.recover_heap_limit();
+        let snap = self.runtime.probe_settle_state(soon_window_ms);
+        let worker_active = self.worker_supervisor.has_active_work();
+        let delayed_oneshot = snap.heap_len > 0
+            && snap.heap_len <= 4
+            && snap.intervals == 0
+            && snap
+                .armed_in_ms
+                .is_some_and(|a| !a.is_nan() && a <= delayed_max_ms as f64);
+        let intervals_only = !worker_active
+            && !snap.quiet_within_window
+            && !snap.pending_iframe_loads
+            && snap.inflight_fetches == 0
+            && snap.mt_depth == 0.0
+            && !snap.mt_armed
+            && snap.mt_qlen == 0
+            && snap.intervals > 0
+            && snap.heap_len <= snap.intervals;
         RuntimeReadiness {
             pending_module,
-            quiet_within_window: !self.worker_supervisor.has_active_work() && ((mask & 1) != 0),
-            delayed_oneshot: (mask & 2) != 0,
-            pending_iframe_loads: (mask & 4) != 0,
-            intervals_only: !self.worker_supervisor.has_active_work() && ((mask & 8) != 0),
+            quiet_within_window: !worker_active && snap.quiet_within_window,
+            delayed_oneshot,
+            pending_iframe_loads: snap.pending_iframe_loads,
+            intervals_only,
         }
     }
 

@@ -541,6 +541,24 @@ webidl_cb!(fn cb_pc_on_acc(scope, global, args, mut rv) {
 webidl_cb!(fn cb_pc_method(scope, global, args, mut rv) {
     let this = args.this();
     let op = args.data().int32_value(scope).unwrap_or(-1);
+    let min_name = match op {
+        5 => Some("createDataChannel"),
+        15 => Some("addStream"),
+        16 => Some("removeStream"),
+        18 => Some("addTransceiver"),
+        _ => None,
+    };
+    if let Some(mname) = min_name {
+        if !super::finalize_ladders::check_min_args(
+            scope,
+            args.length(),
+            1,
+            "RTCPeerConnection",
+            mname,
+        ) {
+            return;
+        }
+    }
     let Some(ps) = lift_slot(scope, global, this) else {
         return;
     };
@@ -1269,6 +1287,16 @@ pub(super) fn install_rtc_peer_connection(
             let _ = call_global(scope, global, "_markNative", &[f.into()]);
             let k = v8_str(scope, name);
             let _ = p.define_own_property(scope, k.into(), f.into(), PropertyAttribute::NONE);
+            if matches!(op, 5 | 15 | 16 | 18) {
+                super::finalize_ladders::mark_self_arity(
+                    scope,
+                    f,
+                    "RTCPeerConnection",
+                    name,
+                    1,
+                    false,
+                );
+            }
         }
     }
 

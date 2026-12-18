@@ -611,12 +611,7 @@ impl Page {
             );
         }
 
-        let doc_charset: Option<String> = self.js.as_mut().and_then(|js| {
-            js.evaluate("typeof document==='object'&&document?document.characterSet:''")
-                .ok()
-                .and_then(|v| v.as_str().map(str::to_string))
-                .filter(|s| !s.is_empty())
-        });
+        let doc_charset: Option<String> = self.js.as_mut().and_then(|js| js.document_charset());
 
         let mut fetched: HashMap<usize, (String, String, diting_net::Response)> = HashMap::new();
         let mut intercept_ids: HashMap<usize, String> = HashMap::new();
@@ -660,36 +655,24 @@ impl Page {
             if !doc_script_preloads.is_empty() {
                 js.set_document_script_preloads(doc_script_preloads);
             }
-            let _ = js.execute_script(
-                "<ready-state>",
-                "globalThis.__documentReadyState__ = 'loading';",
-            );
+            js.set_ready_state("loading");
             // #48: window named access must be live before ANY page script
             // runs — Chrome resolves id/name elements onto the global before
             // the first script, and a script's first statement may be a bare
             // identifier (`hero.focus()`), which never touches `document`.
             // The JS side is idempotent (_namedScanned), so this is a no-op
             // after the first navigation script phase.
-            let _ = js.execute_script(
-                "<named-boot>",
-                "globalThis._namedBoot&&globalThis._namedBoot();",
-            );
+            js.call_global_void("_namedBoot");
             // The document URL (including its fragment) is stamped after the
             // JS snapshot boots, so :target is still empty until this runs.
             // Page scripts and the load listener both read it.
-            let _ = js.execute_script(
-                "<css-target>",
-                "if (typeof __diting_syncCssTarget === 'function') __diting_syncCssTarget();",
-            );
+            js.call_global_void("__diting_syncCssTarget");
             // Parser-built stylesheets never pass through the JS insertion
             // hooks (js/bootstrap.js), so their load events only fire if we
             // enumerate them here — before the script loop, so inline scripts
             // that register listeners still catch the queued tasks, matching
             // Chrome's task-after-sheet-applies ordering.
-            let _ = js.execute_script(
-                "<initial-sheets>",
-                "if (typeof __prepareInitialStylesheets === 'function') __prepareInitialStylesheets();",
-            );
+            js.call_global_void("__prepareInitialStylesheets");
         }
 
         // CDP `Page.addScriptToEvaluateOnNewDocument` contract: preload
@@ -844,7 +827,7 @@ impl Page {
         // the full document visible. Also covers the budget-break path, where
         // the last classic script's ceiling would otherwise stay armed.
         if let Some(js) = &mut self.js {
-            let _ = js.execute_script("<parser-clear>", "globalThis.__parserScriptCeiling=-1;");
+            js.set_global_i32("__parserScriptCeiling", -1);
         }
 
         if let Some(token) = exec_wd.take() {
@@ -1289,10 +1272,12 @@ impl Page {
 
         if let Some(js) = &mut self.js {
             let rs_wd = js.arm_watchdog(std::time::Duration::from_secs(5));
-            let _ = js.execute_script(
-                "<ready-interactive>",
-                "globalThis.__documentReadyState__ = 'interactive';\n\
-                 try { var __rs = new Event('readystatechange', {bubbles:false,cancelable:false}); if (typeof __diting_markTrusted === 'function') __diting_markTrusted(__rs); document.dispatchEvent(__rs); } catch(e) {}",
+            js.set_ready_state("interactive");
+            js.dispatch_lifecycle_event(
+                diting_js::LifecycleTarget::Document,
+                "readystatechange",
+                false,
+                false,
             );
             js.disarm_watchdog(rs_wd);
         }
@@ -1413,9 +1398,13 @@ impl Page {
         if let Some(js) = &mut self.js {
             js.clear_pending_module_preloads();
             let dcl_wd = js.arm_watchdog(std::time::Duration::from_secs(5));
-            let _ = js.execute_script("<dcl-events>",
-                "globalThis.__documentReadyState__ = 'interactive';\n\
-                 try { var __dcl = new Event('DOMContentLoaded', {bubbles:true,cancelable:false}); if (typeof __diting_markTrusted === 'function') __diting_markTrusted(__dcl); document.dispatchEvent(__dcl); } catch(e) {}");
+            js.set_ready_state("interactive");
+            js.dispatch_lifecycle_event(
+                diting_js::LifecycleTarget::Document,
+                "DOMContentLoaded",
+                true,
+                false,
+            );
             js.disarm_watchdog(dcl_wd);
         }
 
@@ -1460,10 +1449,19 @@ impl Page {
             self.settle_pending_work_until(pre_load_ceil, None).await;
             if let Some(js) = &mut self.js {
                 let load_wd = js.arm_watchdog(std::time::Duration::from_secs(5));
-                let _ = js.execute_script("<load-events>",
-                    "globalThis.__documentReadyState__ = 'complete';\n\
-                     try { var __rs = new Event('readystatechange', {bubbles:false,cancelable:false}); if (typeof __diting_markTrusted === 'function') __diting_markTrusted(__rs); document.dispatchEvent(__rs); } catch(e) {}\n\
-                     try { var __ld = new Event('load', {bubbles:false,cancelable:false}); if (typeof __diting_markTrusted === 'function') __diting_markTrusted(__ld); window.dispatchEvent(__ld); } catch(e) {}");
+                js.set_ready_state("complete");
+                js.dispatch_lifecycle_event(
+                    diting_js::LifecycleTarget::Document,
+                    "readystatechange",
+                    false,
+                    false,
+                );
+                js.dispatch_lifecycle_event(
+                    diting_js::LifecycleTarget::Window,
+                    "load",
+                    false,
+                    false,
+                );
                 js.disarm_watchdog(load_wd);
             }
 

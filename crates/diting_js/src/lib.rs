@@ -14,6 +14,7 @@ pub mod xpath_eval;
 
 pub use diting_css::{media_query_applies_with, CssMediaType, MediaOverrides};
 pub use diting_runtime::inspector::{InspectorCommand, NotificationSink};
+pub use diting_runtime::vm::LifecycleTarget;
 pub use diting_runtime::ModuleId;
 pub use document::Document;
 pub use import_map::ImportMap;

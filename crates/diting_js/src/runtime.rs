@@ -73,6 +73,11 @@ pub(crate) fn snapshot_bytes() -> &'static [u8] {
     SNAPSHOT
 }
 
+#[cfg(test)]
+pub(crate) fn method_ladders_wrapped() -> &'static [(&'static str, &'static str)] {
+    snapshot_blob::METHOD_LADDERS_WRAPPED
+}
+
 pub(crate) fn install_worker_heap_guard(
     vm: &mut Vm,
     isolate_handle: IsolateHandle,
@@ -505,21 +510,72 @@ impl JsRuntime {
                     || h == "[::1]"
                     || h.starts_with("127.");
                 if !trustworthy {
-                    let _ = runtime.execute_script(
-                        "<anonymous>",
-                        "delete globalThis.SubtleCrypto; delete globalThis.CryptoKey; \
-                         if (globalThis.crypto) delete globalThis.crypto.subtle; \
-                         if (globalThis.Crypto && globalThis.Crypto.prototype) delete globalThis.Crypto.prototype.subtle;",
-                    );
+                    runtime.with_scope(|scope| {
+                        let g = scope.get_current_context().global(scope);
+                        for k in ["SubtleCrypto", "CryptoKey"] {
+                            if let Some(ks) = v8::String::new(scope, k) {
+                                let _ = g.delete(scope, ks.into());
+                            }
+                        }
+                        if let (Some(ck), Some(sk)) = (
+                            v8::String::new(scope, "crypto"),
+                            v8::String::new(scope, "subtle"),
+                        ) {
+                            if let Some(c) = g
+                                .get(scope, ck.into())
+                                .and_then(|v| v.try_cast::<v8::Object>().ok())
+                            {
+                                let _ = c.delete(scope, sk.into());
+                            }
+                            if let (Some(cck), Some(pk)) = (
+                                v8::String::new(scope, "Crypto"),
+                                v8::String::new(scope, "prototype"),
+                            ) {
+                                if let Some(cp) = g
+                                    .get(scope, cck.into())
+                                    .and_then(|v| v.try_cast::<v8::Object>().ok())
+                                    .and_then(|c| c.get(scope, pk.into()))
+                                    .and_then(|v| v.try_cast::<v8::Object>().ok())
+                                {
+                                    let _ = cp.delete(scope, sk.into());
+                                }
+                            }
+                        }
+                    });
                 }
             }
         }
 
         let t_natives = std::time::Instant::now();
-        if let Err(e) = runtime.execute_script(
-            "<anonymous>",
-            "globalThis.__diting_install_all(); delete globalThis.__diting_install_all;",
-        ) {
+        let install_all_err = runtime.with_scope(|scope| {
+            v8::tc_scope!(let tc, scope);
+            let g = tc.get_current_context().global(tc);
+            let Some(k) = v8::String::new(tc, "__diting_install_all") else {
+                return Some("key allocation failed".to_string());
+            };
+            let Some(f) = g
+                .get(tc, k.into())
+                .and_then(|v| v.try_cast::<v8::Function>().ok())
+            else {
+                return Some("__diting_install_all missing".to_string());
+            };
+            let ok = f.call(tc, g.into(), &[]).is_some();
+            let err = if !ok {
+                Some(
+                    tc.message()
+                        .map(|m| m.get(tc).to_rust_string_lossy(tc))
+                        .unwrap_or_else(|| "unknown error".to_string()),
+                )
+            } else {
+                None
+            };
+            if tc.has_caught() {
+                tc.reset();
+            }
+            let _ = g.delete(tc, k.into());
+            err
+        });
+        if let Some(e) = install_all_err {
             tracing::warn!("document.all undetectable object not installed: {}", e);
         }
         let natives_ms = t_natives.elapsed().as_micros();

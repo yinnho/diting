@@ -241,5 +241,10 @@ mod tests {
             out["promiseFails"]
         );
         assert_eq!(out["wideOk"], true, "wide (>8) arg forwarding failed");
+        assert_eq!(
+            crate::runtime::method_ladders_wrapped(),
+            &[],
+            "all 270 METHOD_LADDERS entries should enforce arity natively without cb_method_ladder"
+        );
     }
 }

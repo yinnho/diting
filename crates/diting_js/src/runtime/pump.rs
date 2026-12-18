@@ -215,17 +215,10 @@ impl super::JsRuntime {
     }
 
     /// Ask the macrotask drain to (or no longer) yield a loop pass between
-    /// tasks (timer_belt.js): while a host waits on a result, and while a
+    /// tasks (`timer_belt_d1n`): while a host waits on a result, and while a
     /// throttled burst needs to end at a task boundary.
     fn set_host_wait(&mut self, on: bool) {
         self.host_wait_active.set(on);
-        let _ = self.runtime.execute_script(
-            "<host-wait>",
-            if on {
-                "globalThis.__diting_mt_host_wait && globalThis.__diting_mt_host_wait(true)"
-            } else {
-                "globalThis.__diting_mt_host_wait && globalThis.__diting_mt_host_wait(false)"
-            },
-        );
+        self.runtime.set_mt_host_wait(on);
     }
 }

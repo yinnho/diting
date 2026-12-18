@@ -757,6 +757,15 @@ unsafe extern "C" fn cb_an_get(info: *const FunctionCallbackInfo) {
     let this = args.this();
     match idx {
         6 => {
+            if !super::finalize_ladders::check_min_args(
+                scope,
+                args.length(),
+                1,
+                "AudioNode",
+                "connect",
+            ) {
+                return;
+            }
             if let Some(res) = get_fn(scope, global, "__diting_anConnect")
                 .and_then(|f| f.call(scope, this.into(), &[args.get(0)]))
             {
@@ -1098,6 +1107,14 @@ pub(super) fn install_tail_dom_canvas(
         if get_prop(scope, global, "__diting_anConnect").is_some_and(|v| v.is_function()) {
             let d6 = v8::Integer::new(scope, 6);
             define_method_on(scope, anp, "connect", cb_an_get, 1, Some(d6.into()));
+            super::finalize_ladders::mark_proto_self_arity(
+                scope,
+                anp,
+                "AudioNode",
+                "connect",
+                1,
+                false,
+            );
             define_method_on(scope, anp, "disconnect", cb_noop, 0, None);
         }
         for (i, &name) in AN_GET_PROPS.iter().enumerate() {

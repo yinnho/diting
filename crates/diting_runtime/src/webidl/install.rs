@@ -425,6 +425,7 @@ pub fn patch_missing_segment(
 
     let patch_one = |scope: &mut v8::PinScope<'_, '_>,
                      target: Local<v8::Object>,
+                     iface_name: &str,
                      midx: u32,
                      m: &MemberDesc,
                      is_static: bool| {
@@ -486,22 +487,92 @@ pub fn patch_missing_segment(
                 desc.set(scope, k_conf.into(), if is_conf { v_true } else { v_false });
             }
             MemberHandler::StubSync(_) if !is_static => {
-                let mt = fn_tmpl(scope, cb_stub_sync, data, i32::from(m.arity));
-                let mn = v8::String::new(scope, &fn_label("", m.key)).unwrap();
-                mt.set_class_name(mn);
-                let Some(f) = mt.get_function(scope) else {
-                    return;
+                let f = if let MemberKey::Str(mname) = m.key {
+                    if let Some((min_args, is_promise)) =
+                        super::dispatch::stub_ladder_spec(iface_name, mname)
+                    {
+                        let dv: Local<v8::Value> = v8::Integer::new(scope, data).into();
+                        let Some(f) = super::finalize_window::make_native_fn(
+                            scope,
+                            cb_stub_sync,
+                            mname,
+                            i32::from(m.arity),
+                            Some(dv),
+                        ) else {
+                            return;
+                        };
+                        super::finalize_ladders::mark_self_arity(
+                            scope,
+                            f,
+                            iface_name,
+                            mname,
+                            min_args as u8,
+                            is_promise,
+                        );
+                        f
+                    } else {
+                        let mt = fn_tmpl(scope, cb_stub_sync, data, i32::from(m.arity));
+                        let mn = v8::String::new(scope, &fn_label("", m.key)).unwrap();
+                        mt.set_class_name(mn);
+                        let Some(f) = mt.get_function(scope) else {
+                            return;
+                        };
+                        f
+                    }
+                } else {
+                    let mt = fn_tmpl(scope, cb_stub_sync, data, i32::from(m.arity));
+                    let mn = v8::String::new(scope, &fn_label("", m.key)).unwrap();
+                    mt.set_class_name(mn);
+                    let Some(f) = mt.get_function(scope) else {
+                        return;
+                    };
+                    f
                 };
                 desc.set(scope, k_val.into(), f.into());
                 desc.set(scope, k_writ.into(), if is_writ { v_true } else { v_false });
                 desc.set(scope, k_conf.into(), if is_conf { v_true } else { v_false });
             }
             MemberHandler::StubPromise(_) if !is_static => {
-                let mt = fn_tmpl(scope, cb_stub_promise, data, i32::from(m.arity));
-                let mn = v8::String::new(scope, &fn_label("", m.key)).unwrap();
-                mt.set_class_name(mn);
-                let Some(f) = mt.get_function(scope) else {
-                    return;
+                let f = if let MemberKey::Str(mname) = m.key {
+                    if let Some((min_args, is_promise)) =
+                        super::dispatch::stub_ladder_spec(iface_name, mname)
+                    {
+                        let dv: Local<v8::Value> = v8::Integer::new(scope, data).into();
+                        let Some(f) = super::finalize_window::make_native_fn(
+                            scope,
+                            cb_stub_promise,
+                            mname,
+                            i32::from(m.arity),
+                            Some(dv),
+                        ) else {
+                            return;
+                        };
+                        super::finalize_ladders::mark_self_arity(
+                            scope,
+                            f,
+                            iface_name,
+                            mname,
+                            min_args as u8,
+                            is_promise,
+                        );
+                        f
+                    } else {
+                        let mt = fn_tmpl(scope, cb_stub_promise, data, i32::from(m.arity));
+                        let mn = v8::String::new(scope, &fn_label("", m.key)).unwrap();
+                        mt.set_class_name(mn);
+                        let Some(f) = mt.get_function(scope) else {
+                            return;
+                        };
+                        f
+                    }
+                } else {
+                    let mt = fn_tmpl(scope, cb_stub_promise, data, i32::from(m.arity));
+                    let mn = v8::String::new(scope, &fn_label("", m.key)).unwrap();
+                    mt.set_class_name(mn);
+                    let Some(f) = mt.get_function(scope) else {
+                        return;
+                    };
+                    f
                 };
                 desc.set(scope, k_val.into(), f.into());
                 desc.set(scope, k_writ.into(), if is_writ { v_true } else { v_false });
@@ -552,13 +623,27 @@ pub fn patch_missing_segment(
             let (p_start, p_len) = it.proto_members;
             for offset in 0..p_len {
                 let midx = p_start + offset;
-                patch_one(scope, proto_obj, midx, &reg.members[midx as usize], false);
+                patch_one(
+                    scope,
+                    proto_obj,
+                    it.name,
+                    midx,
+                    &reg.members[midx as usize],
+                    false,
+                );
             }
         }
         let (s_start, s_len) = it.static_members;
         for offset in 0..s_len {
             let midx = s_start + offset;
-            patch_one(scope, ctor_obj, midx, &reg.members[midx as usize], true);
+            patch_one(
+                scope,
+                ctor_obj,
+                it.name,
+                midx,
+                &reg.members[midx as usize],
+                true,
+            );
         }
     }
 }

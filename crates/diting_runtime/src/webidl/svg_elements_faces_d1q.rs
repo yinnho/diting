@@ -324,6 +324,19 @@ fn install_svg_element_faces(scope: &mut v8::PinScope<'_, '_>, global: Local<'_,
             cb_tc_char_oor,
             Some(sel_s.into()),
         );
+        super::finalize_ladders::mark_proto_self_arity_batch(
+            scope,
+            p,
+            "SVGTextContentElement",
+            &[
+                ("getEndPositionOfChar", 1, false),
+                ("getExtentOfChar", 1, false),
+                ("getRotationOfChar", 1, false),
+                ("getStartPositionOfChar", 1, false),
+                ("getSubStringLength", 2, false),
+                ("selectSubString", 2, false),
+            ],
+        );
         ctor_last(scope, p);
     }
 

@@ -38,7 +38,7 @@ pub struct GlobalSurfaceSpec {
     pub et_singleton: &'static [(&'static str, &'static str)],
 }
 
-pub(crate) fn surface_external_refs() -> [RawCb; 7] {
+pub(crate) fn surface_external_refs() -> [RawCb; 8] {
     [
         cb_throw_ctor,
         cb_ok_ctor,
@@ -47,6 +47,7 @@ pub(crate) fn surface_external_refs() -> [RawCb; 7] {
         cb_window_event_get,
         cb_window_event_set,
         cb_noop_setter,
+        cb_window_stub_method,
     ]
 }
 
@@ -295,6 +296,27 @@ webidl_cb!(fn cb_window_event_set(scope, args) {
 
 unsafe extern "C" fn cb_noop_setter(_info: *const v8::FunctionCallbackInfo) {}
 
+webidl_cb!(fn cb_window_stub_method(scope, args) {
+    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+        return;
+    };
+    let min_args = idx_i32(scope, data, 1).unwrap_or(0);
+    if args.length() < min_args {
+        let name = data
+            .get_index(scope, 0)
+            .and_then(as_str)
+            .map(|s| s.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        let _ = super::finalize_ladders::check_min_args(
+            scope,
+            args.length(),
+            min_args,
+            "Window",
+            &name,
+        );
+    }
+});
+
 fn relocate_window_proto_members(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -464,13 +486,35 @@ pub fn apply_global_surface(
         if has_in_global(scope, global, row.name) {
             continue;
         }
-        if let Some(f) = make_native_fn(
-            scope,
-            cb_const_getter,
-            row.name,
-            i32::from(row.len),
-            Some(v_undef),
-        ) {
+        let f = if row.len > 0 {
+            let data = v8::Array::new(scope, 2);
+            let name_s = v8::String::new(scope, row.name).unwrap();
+            data.set_index(scope, 0, name_s.into());
+            data.set_index(scope, 1, v8::Integer::new(scope, i32::from(row.len)).into());
+            let slot_idx = alloc_patch_slot(scope, global, data.into());
+            let f = make_native_fn(
+                scope,
+                cb_window_stub_method,
+                row.name,
+                i32::from(row.len),
+                Some(slot_idx),
+            );
+            if let Some(func) = f {
+                super::finalize_ladders::mark_self_arity(
+                    scope, func, "Window", row.name, row.len, false,
+                );
+            }
+            f
+        } else {
+            make_native_fn(
+                scope,
+                cb_const_getter,
+                row.name,
+                i32::from(row.len),
+                Some(v_undef),
+            )
+        };
+        if let Some(f) = f {
             let k = v8::String::new(scope, row.name).unwrap();
             let _ = global.define_own_property(scope, k.into(), f.into(), PropertyAttribute::NONE);
         }

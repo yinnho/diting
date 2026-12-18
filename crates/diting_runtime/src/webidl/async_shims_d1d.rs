@@ -263,23 +263,56 @@ webidl_cb!(fn cb_arm_fetch_probe(scope, global, args) {
     }
 });
 
-webidl_cb!(fn cb_settle_quiet(scope, global, args, mut rv) {
+pub(crate) fn inflight_fetches_native(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) -> u64 {
     let mk = istr(scope, b"__inflightFetches");
-    if let Some(map) = global.get(scope, mk.into()).and_then(as_map) {
-        if map.size() > 0 {
-            rv.set(v8::Boolean::new(scope, false).into());
-            return;
-        }
-        clear_fetch_settlements(scope, global);
-    }
+    global
+        .get(scope, mk.into())
+        .and_then(as_map)
+        .map(|m| m.size() as u64)
+        .unwrap_or(0)
+}
+
+pub(crate) fn pending_iframe_loads_native(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) -> bool {
     let ifk = istr(scope, b"__diting_inflightIframes");
-    if global
+    global
         .get(scope, ifk.into())
         .and_then(|v| v.number_value(scope))
         .is_some_and(|n| n.is_finite() && n > 0.0)
-    {
-        rv.set(v8::Boolean::new(scope, false).into());
-        return;
+}
+
+pub(crate) fn settle_quiet_native(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    window_ms: f64,
+) -> bool {
+    let mk = istr(scope, b"__inflightFetches");
+    if let Some(map) = global.get(scope, mk.into()).and_then(as_map) {
+        if map.size() > 0 {
+            return false;
+        }
+        clear_fetch_settlements(scope, global);
+    }
+    if pending_iframe_loads_native(scope, global) {
+        return false;
+    }
+    if let Some(snap) = super::timer_belt_d1n::timer_belt_snapshot(scope, global) {
+        if snap.depth != 0.0 || snap.armed || snap.qlen != 0 {
+            return false;
+        }
+        if snap.heap_len == 0 {
+            return true;
+        }
+        return match snap.armed_in {
+            None => true,
+            Some(armed_in) if armed_in.is_nan() => true,
+            Some(armed_in) => armed_in > window_ms,
+        };
     }
     let mtk = istr(scope, b"__MT_STATE");
     let Some(s) = global
@@ -288,8 +321,7 @@ webidl_cb!(fn cb_settle_quiet(scope, global, args, mut rv) {
         .and_then(|f| f.call(scope, global.into(), &[]))
         .and_then(as_obj)
     else {
-        rv.set(v8::Boolean::new(scope, false).into());
-        return;
+        return false;
     };
     for flag in ["depth", "armed", "qlen"] {
         let k = v8::String::new(scope, flag).unwrap();
@@ -297,14 +329,12 @@ webidl_cb!(fn cb_settle_quiet(scope, global, args, mut rv) {
             .map(|v| v.boolean_value(scope))
             .unwrap_or(false)
         {
-            rv.set(v8::Boolean::new(scope, false).into());
-            return;
+            return false;
         }
     }
     let wk = istr(scope, b"wheel");
     let Some(w) = s.get(scope, wk.into()).and_then(as_obj) else {
-        rv.set(v8::Boolean::new(scope, true).into());
-        return;
+        return true;
     };
     let hk = istr(scope, b"heap");
     if !w
@@ -312,25 +342,106 @@ webidl_cb!(fn cb_settle_quiet(scope, global, args, mut rv) {
         .map(|v| v.boolean_value(scope))
         .unwrap_or(false)
     {
-        rv.set(v8::Boolean::new(scope, true).into());
-        return;
+        return true;
     }
     let ak = istr(scope, b"armedIn");
-    let quiet = match w.get(scope, ak.into()) {
+    match w.get(scope, ak.into()) {
         None => true,
         Some(v) if v.is_null_or_undefined() => true,
-        Some(v) => {
-            let win = args
-                .get(0)
-                .number_value(scope)
-                .filter(|n| !n.is_nan())
-                .unwrap_or(0.0);
-            match v.number_value(scope).filter(|n| !n.is_nan()) {
-                Some(armed_in) => armed_in > win,
-                None => true,
-            }
+        Some(v) => match v.number_value(scope).filter(|n| !n.is_nan()) {
+            Some(armed_in) => armed_in > window_ms,
+            None => true,
+        },
+    }
+}
+
+pub(crate) fn probe_settle_state_native(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    soon_window_ms: f64,
+) -> crate::vm::SettleStateSnapshot {
+    let dk = istr(scope, b"document");
+    let rk = istr(scope, b"readyState");
+    let ready_state_stage = global
+        .get(scope, dk.into())
+        .and_then(as_obj)
+        .and_then(|doc| doc.get(scope, rk.into()))
+        .filter(|v| v.is_string())
+        .map(|v| match v.to_rust_string_lossy(scope).as_str() {
+            "loading" => 0u8,
+            "interactive" => 1u8,
+            _ => 2u8,
+        })
+        .unwrap_or(2);
+    let inflight_fetches = inflight_fetches_native(scope, global);
+    if inflight_fetches == 0 {
+        let mk = istr(scope, b"__inflightFetches");
+        if global.get(scope, mk.into()).and_then(as_map).is_some() {
+            clear_fetch_settlements(scope, global);
         }
+    }
+    let pending_iframe_loads = pending_iframe_loads_native(scope, global);
+    if let Some(snap) = super::timer_belt_d1n::timer_belt_snapshot(scope, global) {
+        let base_quiet = inflight_fetches == 0
+            && !pending_iframe_loads
+            && snap.depth == 0.0
+            && !snap.armed
+            && snap.qlen == 0;
+        let quiet_for = |win: f64| -> bool {
+            if !base_quiet {
+                return false;
+            }
+            if snap.heap_len == 0 {
+                return true;
+            }
+            match snap.armed_in {
+                None => true,
+                Some(a) if a.is_nan() => true,
+                Some(a) => a > win,
+            }
+        };
+        return crate::vm::SettleStateSnapshot {
+            ready_state_stage,
+            quiet_now: quiet_for(0.0),
+            quiet_within_window: quiet_for(soon_window_ms),
+            heap_len: snap.heap_len,
+            intervals: snap.intervals,
+            armed_in_ms: snap.armed_in,
+            pending_iframe_loads,
+            inflight_fetches,
+            mt_depth: snap.depth,
+            mt_armed: snap.armed,
+            mt_qlen: snap.qlen,
+        };
+    }
+    let quiet_now = settle_quiet_native(scope, global, 0.0);
+    let quiet_within_window = if soon_window_ms == 0.0 {
+        quiet_now
+    } else {
+        settle_quiet_native(scope, global, soon_window_ms)
     };
+    crate::vm::SettleStateSnapshot {
+        ready_state_stage,
+        quiet_now,
+        quiet_within_window,
+        heap_len: 0,
+        intervals: 0,
+        armed_in_ms: None,
+        pending_iframe_loads,
+        inflight_fetches,
+        mt_depth: 0.0,
+        mt_armed: false,
+        mt_qlen: 0,
+    }
+}
+
+webidl_cb!(fn cb_settle_quiet(scope, global, args, mut rv) {
+    let win = args
+        .get(0)
+        .number_value(scope)
+        .filter(|n| !n.is_nan())
+        .unwrap_or(0.0);
+    let quiet = settle_quiet_native(scope, global, win);
     rv.set(v8::Boolean::new(scope, quiet).into());
 });
 

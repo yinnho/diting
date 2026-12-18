@@ -224,15 +224,17 @@ unsafe extern "C" fn cb_mstp_ctor(info: *const FunctionCallbackInfo) {
 
 unsafe extern "C" fn cb_tt_create_policy(info: *const FunctionCallbackInfo) {
     cb_enter!(info => scope, args, rv, global);
-    let this = args.this();
-    if !check_brand(scope, global, this.into(), "TrustedTypePolicyFactory") {
+    if !super::finalize_ladders::check_min_args(
+        scope,
+        args.length(),
+        1,
+        "TrustedTypePolicyFactory",
+        "createPolicy",
+    ) {
         return;
     }
-    if args.length() < 1 {
-        fail(
-            scope,
-            "Failed to execute 'createPolicy' on 'TrustedTypePolicyFactory': 1 argument required, but only 0 present.",
-        );
+    let this = args.this();
+    if !check_brand(scope, global, this.into(), "TrustedTypePolicyFactory") {
         return;
     }
     let options = args.get(1);
@@ -640,6 +642,14 @@ pub(super) fn install_tail_chrome157(scope: &mut v8::PinScope<'_, '_>, global: L
         if let Some(tt_wm) = new_wm(scope, global) {
             let wm_slot = alloc_patch_slot(scope, global, tt_wm.into());
             def_m_i32(scope, fp, "createPolicy", 1, cb_tt_create_policy, wm_slot);
+            super::finalize_ladders::mark_proto_self_arity(
+                scope,
+                fp,
+                "TrustedTypePolicyFactory",
+                "createPolicy",
+                1,
+                false,
+            );
             def_ro_i32(scope, pp, "name", cb_tt_policy_op, wm_slot << 1);
             def_m_i32(
                 scope,

@@ -869,11 +869,7 @@ fn is_worker_turn_quiescent(vm: &mut Vm) -> bool {
     if vm.has_pending_module_evaluation() || vm.has_pending_dynamic_imports() {
         return false;
     }
-    vm.eval_string(
-        "globalThis.__diting_settle_quiet ? !!globalThis.__diting_settle_quiet(50) : true",
-    )
-    .map(|s| s == "true")
-    .unwrap_or(true)
+    vm.settle_quiet(50)
 }
 
 #[allow(clippy::too_many_arguments)]

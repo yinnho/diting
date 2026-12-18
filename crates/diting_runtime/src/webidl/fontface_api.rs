@@ -55,8 +55,16 @@ pub(crate) fn fontface_external_refs() -> [RawCb; 22] {
     ]
 }
 
-pub(crate) fn fontface_extra_external_refs() -> [RawCb; 4] {
-    [cb_ffs_has, cb_ffs_keys, cb_ffs_values, cb_doc_fonts_get]
+pub(crate) fn fontface_extra_external_refs() -> [RawCb; 6] {
+    let [l0, l1] = super::fontface_load::fontface_load_external_refs();
+    [
+        cb_ffs_has,
+        cb_ffs_keys,
+        cb_ffs_values,
+        cb_doc_fonts_get,
+        l0,
+        l1,
+    ]
 }
 
 // ---------------------------------------------------------------------------
@@ -95,157 +103,6 @@ const FF_DESC_PROPS: &[(&str, &str)] = &[
     ("variationSettings", "variationSettings"),
 ];
 
-const FONT_HELPERS_JS: &str = r#"(function(faceWm) {
-  let seq = 1;
-  function nextId() { return seq++; }
-  function docNidOf(doc) {
-    if (doc && doc._root && typeof doc._root._nid === 'number' && doc._root._nid > 0) {
-      return doc._root._nid;
-    }
-    return 0;
-  }
-  function syncFfs(ffsSt) {
-    if (!ffsSt) return;
-    const out = [];
-    const pushFace = (f, isManual) => {
-      const fst = faceWm.get(f);
-      if (!fst || fst.status !== 'loaded') return;
-      const d = fst.desc;
-      out.push({
-        id: fst.id,
-        cssKey: isManual ? '' : (fst.cssKey || ''),
-        family: fst.family,
-        weight: d.weight,
-        stretch: d.stretch,
-        style: d.style,
-        unicodeRange: d.unicodeRange,
-        isManual,
-        status: 'loaded',
-      });
-    };
-    if (ffsSt.cssList) {
-      for (const f of ffsSt.cssList) pushFace(f, false);
-    }
-    if (ffsSt.faces) {
-      for (const f of ffsSt.faces) pushFace(f, true);
-    }
-    _domRaw('font_sync', String(docNidOf(ffsSt.doc)), JSON.stringify(out));
-  }
-  function syncOwners(st) {
-    if (st && st.owners) {
-      for (const ffsSt of st.owners) syncFfs(ffsSt);
-    }
-  }
-  function toBase64(buf) {
-    const bytes = new Uint8Array(buf);
-    let bin = '';
-    const chunk = 0x8000;
-    for (let i = 0; i < bytes.length; i += chunk) {
-      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
-    }
-    return btoa(bin);
-  }
-  async function asyncLoad(face, st, sources, startIdx) {
-    for (let i = startIdx; i < sources.length; i++) {
-      const pair = sources[i];
-      const kind = pair[0], raw = pair[1];
-      try {
-        if (kind === 'local') {
-          if (_domRaw('font_validate', String(st.id), 'local:' + raw) === 'ok') {
-            st.status = 'loaded';
-            syncOwners(st);
-            st.resolve(face);
-            return face;
-          }
-        } else if (kind === 'url') {
-          if (raw.startsWith('data:')) {
-            if (_domRaw('font_validate', String(st.id), raw) === 'ok') {
-              st.status = 'loaded';
-              syncOwners(st);
-              st.resolve(face);
-              return face;
-            }
-          } else {
-            const base = st.baseUrl || (typeof document !== 'undefined' && document.baseURI) || (typeof location !== 'undefined' && location.href) || 'about:blank';
-            const resolved = new URL(raw, base).href;
-            let b64 = null;
-            let swHandled = false;
-            if (typeof fetch === 'function') {
-              try {
-                const swResp = await fetch(resolved, { __diting_sw_only: true, mode: 'cors', credentials: 'same-origin' });
-                if (swResp !== null && swResp !== undefined) {
-                  swHandled = true;
-                  const ab = await swResp.arrayBuffer();
-                  const swB64 = toBase64(ab);
-                  const swHdrs = {};
-                  if (swResp.headers && typeof swResp.headers.forEach === 'function') {
-                    swResp.headers.forEach((v, k) => { swHdrs[k] = v; });
-                  }
-                  if (typeof _OPS !== 'undefined' && _OPS && typeof _OPS.op_fetch_url === 'function') {
-                    await _OPS.op_fetch_url(
-                      resolved,
-                      '__DITING_SW_RECORD',
-                      JSON.stringify({ __diting_resource_type: 'Font', __diting_sw_status: swResp.status || 200, __diting_sw_headers: swHdrs }),
-                      swB64,
-                      '',
-                      'cors',
-                      'same-origin',
-                      '\0about:client'
-                    );
-                  }
-                  if (swResp.status >= 200 && swResp.status < 300) {
-                    b64 = swB64;
-                  }
-                }
-              } catch (_) {
-                swHandled = true;
-                if (typeof _OPS !== 'undefined' && _OPS && typeof _OPS.op_fetch_url === 'function') {
-                  await _OPS.op_fetch_url(
-                    resolved,
-                    '__DITING_SW_FAIL',
-                    '{"__diting_resource_type":"Font"}',
-                    '',
-                    '',
-                    'cors',
-                    'same-origin',
-                    '\0about:client'
-                  );
-                }
-              }
-            }
-            if (!swHandled) {
-              if (typeof _OPS !== 'undefined' && _OPS && typeof _OPS.op_fetch_url === 'function') {
-                const origin = (typeof location !== 'undefined' && location.origin && location.origin !== 'null') ? location.origin : '';
-                const rawRes = await _OPS.op_fetch_url(
-                  resolved, 'GET', '{"__diting_resource_type":"Font"}', '', origin, 'cors', 'same-origin', '\0about:client'
-                );
-                const parsed = typeof rawRes === 'string' ? JSON.parse(rawRes) : rawRes;
-                if (parsed && parsed.status >= 200 && parsed.status < 300 && typeof parsed.bodyBase64 === 'string') {
-                  b64 = parsed.bodyBase64;
-                }
-              } else {
-                const resp = await fetch(resolved);
-                if (resp && resp.ok) {
-                  b64 = toBase64(await resp.arrayBuffer());
-                }
-              }
-            }
-            if (b64 !== null && _domRaw('font_validate', String(st.id), b64) === 'ok') {
-              st.status = 'loaded';
-              syncOwners(st);
-              st.resolve(face);
-              return face;
-            }
-          }
-        }
-      } catch (_) {}
-    }
-    st.status = 'error';
-    st.reject(new DOMException('A network error occurred.', 'NetworkError'));
-  }
-  return { nextId, docNidOf, syncFfs, syncOwners, asyncLoad };
-})"#;
-
 pub(super) fn read_cfg<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     slot_val: Local<'_, v8::Value>,
@@ -260,9 +117,7 @@ pub(super) fn alloc_face_id(
     scope: &mut v8::PinScope<'_, '_>,
     helpers: Local<'_, v8::Object>,
 ) -> u64 {
-    call_method(scope, helpers, "nextId", &[])
-        .and_then(|v| v.integer_value(scope))
-        .unwrap_or(1) as u64
+    super::fontface_load::next_face_id(scope, helpers)
 }
 
 pub(super) fn call_sync_owners(
@@ -270,11 +125,7 @@ pub(super) fn call_sync_owners(
     helpers: Local<'_, v8::Object>,
     st: Local<'_, v8::Object>,
 ) {
-    v8::tc_scope!(let tc, scope);
-    let _ = call_method(tc, helpers, "syncOwners", &[st.into()]);
-    if tc.has_caught() {
-        tc.reset();
-    }
+    super::fontface_load::sync_owners_native(scope, helpers, st);
 }
 
 pub(super) fn call_sync_ffs(
@@ -282,11 +133,7 @@ pub(super) fn call_sync_ffs(
     helpers: Local<'_, v8::Object>,
     ffs_st: Local<'_, v8::Object>,
 ) {
-    v8::tc_scope!(let tc, scope);
-    let _ = call_method(tc, helpers, "syncFfs", &[ffs_st.into()]);
-    if tc.has_caught() {
-        tc.reset();
-    }
+    super::fontface_load::sync_ffs_native(scope, helpers, ffs_st);
 }
 
 pub(super) fn call_font_validate(
@@ -787,12 +634,8 @@ webidl_cb!(fn cb_ff_load(scope, args, mut rv) {
                         }
                     } else {
                         let _ = st.set(scope, sk.into(), istr(scope, b"loading").into());
-                        let start_idx = v8::Integer::new_from_unsigned(scope, i);
-                        let _ = call_method(
-                            scope,
-                            helpers,
-                            "asyncLoad",
-                            &[this.into(), st.into(), srcs.into(), start_idx.into()],
+                        super::fontface_load::start_async_font_load(
+                            scope, global, helpers, this, st, srcs, i,
                         );
                         started_async = true;
                         break;
@@ -818,19 +661,6 @@ webidl_cb!(fn cb_ff_load(scope, args, mut rv) {
     }
 });
 
-fn build_font_helpers<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    face_wm: Local<'_, v8::Object>,
-) -> Option<Local<'s, v8::Object>> {
-    let src = v8::String::new(scope, FONT_HELPERS_JS)?;
-    let script = v8::Script::compile(scope, src, None)?;
-    let factory_v = script.run(scope)?;
-    let factory = as_fn(factory_v)?;
-    let undef: Local<v8::Value> = v8::undefined(scope).into();
-    let res = factory.call(scope, undef, &[face_wm.into()])?;
-    as_obj(res)
-}
-
 pub fn install_fontface_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let Some(h) = obj_helpers(scope, global) else {
         return;
@@ -842,9 +672,7 @@ pub fn install_fontface_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
     ) else {
         return;
     };
-    let Some(helpers) = build_font_helpers(scope, face_wm) else {
-        return;
-    };
+    let helpers = super::fontface_load::new_font_helpers(scope, face_wm);
 
     let cfg = v8::Array::new(scope, 4);
     cfg.set_index(scope, 0, face_wm.into());

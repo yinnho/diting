@@ -18,7 +18,8 @@ use super::perf_observer_d1n::{parse_measure_args, po_emit, sort_entries_by_star
 use super::value_families::{build_sub_iface, is_instance_of_global, seal_iface};
 use v8::{Local, PropertyAttribute};
 
-pub(crate) fn perf_api_external_refs() -> [RawCb; 9] {
+pub(crate) fn perf_api_external_refs() -> [RawCb; 11] {
+    let [p0, p1] = super::perf_popup_d1n::perf_popup_external_refs();
     [
         cb_perf_ctor,
         cb_perf_acc,
@@ -29,6 +30,8 @@ pub(crate) fn perf_api_external_refs() -> [RawCb; 9] {
         cb_popups_get,
         cb_popups_set,
         cb_popups_wrap_open,
+        p0,
+        p1,
     ]
 }
 
@@ -1173,99 +1176,5 @@ webidl_cb!(fn cb_popups_set(scope, global, args) {
 });
 
 webidl_cb!(fn cb_popups_wrap_open(scope) {
-    v8::tc_scope!(let tc, scope);
-    let src = v8_str(
-        tc,
-        r#"(function(){
-            var origOpen = window.open;
-            if (typeof origOpen !== 'function' || origOpen.__ditingTimingWrapped) return;
-            var wrapped = function open(url, target, features) {
-                var h = origOpen.apply(this, arguments);
-                if (!h || h === window || h.__ditingTimingAttached) return h;
-                h.__ditingTimingAttached = true;
-                var origin = Date.now();
-                var marks = [];
-                var timing = { navigationStart: origin, loadEventStart: 0, loadEventEnd: 0 };
-                var navEntry = {
-                    entryType: 'navigation',
-                    startTime: 0,
-                    get loadEventStart() { return timing.loadEventStart > 0 ? Math.max(0, timing.loadEventStart - origin) : 0; },
-                    get loadEventEnd() { return timing.loadEventEnd > 0 ? Math.max(0, timing.loadEventEnd - origin) : 0; },
-                    get duration() { return this.loadEventEnd; }
-                };
-                var perf = {
-                    get timeOrigin() { return origin; },
-                    get timing() { return timing; },
-                    now: function() { return Math.max(0, Date.now() - origin); },
-                    mark: function(n) { marks.push({ name: String(n), entryType: 'mark', startTime: perf.now(), duration: 0 }); },
-                    getEntriesByName: function(n) { var s = String(n); return marks.filter(function(m){ return m.name === s; }); },
-                    getEntriesByType: function(t) { return t === 'navigation' ? [navEntry] : t === 'mark' ? marks.slice() : []; }
-                };
-                h.Array = Array;
-                h.performance = perf;
-                var initialHref = (h.location && h.location.href) || 'about:blank';
-                var isSameOrigin = (initialHref === 'about:blank');
-                if (!isSameOrigin) {
-                    try {
-                        isSameOrigin = new URL(initialHref, location.href).origin === location.origin;
-                    } catch (e) {}
-                }
-                if (isSameOrigin && document && document.implementation && typeof document.implementation.createHTMLDocument === 'function') {
-                    try {
-                        var pdoc = document.implementation.createHTMLDocument('');
-                        Object.defineProperty(pdoc, 'defaultView', { value: h, configurable: true });
-                        Object.defineProperty(pdoc, 'URL', { get: function() { return (h.location && h.location.href) || 'about:blank'; }, configurable: true });
-                        h.document = pdoc;
-                        h.top = h;
-                        h.self = h;
-                        h.window = h;
-                        h.parent = h;
-                        h.origin = location.origin;
-                    } catch (e) {}
-                }
-                var onloadCb = null;
-                var loadStarted = false;
-                function startLoadIfNeeded() {
-                    if (loadStarted) return;
-                    var href = h.location && h.location.href;
-                    if (!href || href === 'about:blank') return;
-                    try {
-                        var u = new URL(href, location.href);
-                        if (u.origin !== location.origin) return;
-                    } catch (e) { return; }
-                    loadStarted = true;
-                    fetch(href).then(function(r){ return r.text().catch(function(){}); }, function(){}).then(function(){
-                        if (h.closed) return;
-                        var tStart = Math.max(origin + 1, Date.now());
-                        timing.loadEventStart = tStart;
-                        timing.loadEventEnd = 0;
-                        if (typeof onloadCb === 'function') {
-                            try { onloadCb.call(h, new Event('load')); } catch (e) {}
-                        }
-                        Promise.resolve().then(function(){
-                            timing.loadEventEnd = Math.max(tStart, Date.now());
-                        });
-                    });
-                }
-                Object.defineProperty(h, 'onload', {
-                    configurable: true,
-                    enumerable: true,
-                    get: function() { return onloadCb; },
-                    set: function(fn) {
-                        onloadCb = (typeof fn === 'function') ? fn : null;
-                        if (onloadCb) startLoadIfNeeded();
-                    }
-                });
-                return h;
-            };
-            wrapped.__ditingTimingWrapped = true;
-            window.open = wrapped;
-        })()"#,
-    );
-    if let Some(script) = v8::Script::compile(tc, src, None) {
-        let _ = script.run(tc);
-    }
-    if tc.has_caught() {
-        tc.reset();
-    }
+    super::perf_popup_d1n::wrap_window_open_for_popups(scope);
 });

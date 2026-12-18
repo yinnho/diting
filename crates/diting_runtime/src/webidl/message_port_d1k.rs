@@ -1010,21 +1010,39 @@ webidl_cb!(fn cb_mp_interval_sweep(scope, args) {
     mp_port_sweep(scope, global, slot);
 });
 
-webidl_cb!(fn cb_mp_recover_wrap(scope, args, mut rv) {
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
-    let global = scope.get_current_context().global(scope);
-    if let Some(st) = mp_state(scope, global, slot) {
-        if let Some(reg) = idx_set(scope, st, 1) {
-            let arr = reg.as_array(scope);
-            for i in 0..arr.length() {
-                if let Some(p) = idx_obj(scope, arr, i) {
-                    if let Some(rec) = mp_rec(scope, global, slot, p) {
-                        v8::tc_scope!(let tc, scope);
-                        let _ = mp_recover_stalled(tc, global, p, rec, true);
-                    }
+fn recover_stalled_ports_for_slot<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    slot: i32,
+) -> Option<Local<'s, v8::Array>> {
+    let st = mp_state(scope, global, slot)?;
+    if let Some(reg) = idx_set(scope, st, 1) {
+        let arr = reg.as_array(scope);
+        for i in 0..arr.length() {
+            if let Some(p) = idx_obj(scope, arr, i) {
+                if let Some(rec) = mp_rec(scope, global, slot, p) {
+                    v8::tc_scope!(let tc, scope);
+                    let _ = mp_recover_stalled(tc, global, p, rec, true);
                 }
             }
         }
+    }
+    Some(st)
+}
+
+pub(crate) fn recover_stalled_ports_native(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) {
+    if let Some(slot) = mp_slot_of(scope, global) {
+        let _ = recover_stalled_ports_for_slot(scope, global, slot);
+    }
+}
+
+webidl_cb!(fn cb_mp_recover_wrap(scope, args, mut rv) {
+    let slot = args.data().int32_value(scope).unwrap_or(-1);
+    let global = scope.get_current_context().global(scope);
+    if let Some(st) = recover_stalled_ports_for_slot(scope, global, slot) {
         if let Some(orig) = idx_fn(scope, st, 3) {
             let mut a = Vec::with_capacity(args.length() as usize);
             for i in 0..args.length() {

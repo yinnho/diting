@@ -503,11 +503,13 @@ match tag {
             }
         }
         2 => {
-            if !require_args(
+            if !super::finalize_ladders::check_min_args_promise(
                 scope,
+                &mut rv,
                 args.length(),
                 1,
-                "Failed to execute 'setSinkId' on 'HTMLMediaElement'",
+                "HTMLMediaElement",
+                "setSinkId",
             ) {
                 return;
             }
@@ -520,11 +522,13 @@ match tag {
             }
         }
         3 => {
-            if !require_args(
+            if !super::finalize_ladders::check_min_args_promise(
                 scope,
+                &mut rv,
                 args.length(),
                 1,
-                "Failed to execute 'setMediaKeys' on 'HTMLMediaElement'",
+                "HTMLMediaElement",
+                "setMediaKeys",
             ) {
                 return;
             }
@@ -957,6 +961,12 @@ pub fn install_htmlmedia_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
     add_fn(scope, med, "setSinkId", 1, 2);
     add_get(scope, med, "mediaKeys", 4);
     add_fn(scope, med, "setMediaKeys", 1, 3);
+    super::finalize_ladders::mark_proto_self_arity_batch(
+        scope,
+        med,
+        "HTMLMediaElement",
+        &[("setSinkId", 1, true), ("setMediaKeys", 1, true)],
+    );
     reseat_proto(
         scope,
         &h,

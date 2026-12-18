@@ -169,6 +169,15 @@ webidl_cb!(fn cb_ms_method(scope, global, args, mut rv) {
         }
         3 => {
             // addTrack(track)
+            if !super::finalize_ladders::check_min_args(
+                scope,
+                args.length(),
+                1,
+                "MediaStream",
+                "addTrack",
+            ) {
+                return;
+            }
             let Some(track) = as_obj(args.get(0)) else {
                 return;
             };
@@ -191,6 +200,15 @@ webidl_cb!(fn cb_ms_method(scope, global, args, mut rv) {
         }
         4 => {
             // removeTrack(track)
+            if !super::finalize_ladders::check_min_args(
+                scope,
+                args.length(),
+                1,
+                "MediaStream",
+                "removeTrack",
+            ) {
+                return;
+            }
             let target = args.get(0);
             let Some(l) = list else {
                 return;
@@ -1066,6 +1084,16 @@ pub(super) fn install_webrtc_media(
                 let k = v8_str(scope, name);
                 let _ =
                     proto.define_own_property(scope, k.into(), f.into(), PropertyAttribute::NONE);
+                if matches!(op, 3 | 4) {
+                    super::finalize_ladders::mark_self_arity(
+                        scope,
+                        f,
+                        "MediaStream",
+                        name,
+                        1,
+                        false,
+                    );
+                }
             }
         }
         seal_iface(scope, ctor, proto);

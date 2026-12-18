@@ -86,10 +86,7 @@ impl Page {
         // Live change both ways: disabling has to actively restore the
         // realm's answers (apply_* below is a no-op when the pin is None).
         if let Some(js) = &mut self.js {
-            let _ = js.execute_script(
-                "<touch-emulation>",
-                &format!("__diting_setTouch({enabled}, {})", points.max(1)),
-            );
+            js.set_touch_emulation(enabled, points.max(1));
         }
     }
 
@@ -101,10 +98,7 @@ impl Page {
             return;
         };
         if let Some(js) = &mut self.js {
-            let _ = js.execute_script(
-                "<touch-emulation>",
-                &format!("__diting_setTouch(true, {points})"),
-            );
+            js.set_touch_emulation(true, points);
         }
     }
 
@@ -182,10 +176,7 @@ impl Page {
             _ => "screen",
         };
         if let Some(js) = &mut self.js {
-            let _ = js.execute_script(
-                "<emulated-media>",
-                &format!("__diting_setMediaFeatures({features:?}, {media:?})"),
-            );
+            js.set_media_features(&features, media);
         }
     }
 
@@ -422,11 +413,9 @@ impl Page {
     /// their finished state (poster semantics).
     #[cfg(feature = "screenshot")]
     pub fn set_css_time(&mut self, t: f64) {
-        let Some(js) = &mut self.js else { return };
-        let _ = js.execute_script(
-            "<css-time>",
-            &format!("__diting_domRaw('set_css_time', '{t:.6}')"),
-        );
+        if let Some(js) = &self.js {
+            js.set_css_time(t);
+        }
     }
 
     /// Longest CSS animation on the page (max delay+duration over every
@@ -547,7 +536,7 @@ impl Page {
         self.dpr_override = None;
         self.screen_override = None;
         if let Some(js) = &mut self.js {
-            let _ = js.execute_script("<viewport>", "__diting_clearViewport()");
+            js.clear_viewport_emulation();
         }
     }
 
@@ -572,23 +561,13 @@ impl Page {
         let Some(screen) = self.screen_override.clone() else {
             return;
         };
-        // The bootstrap reads `undefined` as "left out".
-        let (w, h) = match screen.panel {
-            Some((w, h)) => (w.to_string(), h.to_string()),
-            None => ("undefined".to_string(), "undefined".to_string()),
-        };
-        let kind = match &screen.orientation {
-            Some((kind, _)) => format!("'{kind}'"),
-            None => "undefined".to_string(),
-        };
-        let angle = screen
-            .orientation
-            .map(|(_, angle)| angle.to_string())
-            .unwrap_or_else(|| "undefined".to_string());
         if let Some(js) = &mut self.js {
-            let _ = js.execute_script(
-                "<viewport>",
-                &format!("__diting_screenOverride({w}, {h}, {kind}, {angle})"),
+            js.set_screen_emulation(
+                screen.panel,
+                screen
+                    .orientation
+                    .as_ref()
+                    .map(|(kind, angle)| (kind.as_str(), *angle)),
             );
         }
     }
@@ -601,15 +580,9 @@ impl Page {
         };
         // 0 = "persona default" per the CDP deviceScaleFactor semantics the
         // bootstrap side implements; a pinned dpr rides every replay.
-        let dpr = self
-            .dpr_override
-            .map(|d| d.to_string())
-            .unwrap_or_else(|| "0".into());
+        let dpr = self.dpr_override.unwrap_or(0.0);
         if let Some(js) = &mut self.js {
-            let _ = js.execute_script(
-                "<viewport>",
-                &format!("__diting_setViewport({w}, {h}, {mobile}, {dpr})"),
-            );
+            js.set_viewport_emulation(w, h, mobile, dpr);
         }
         self.apply_screen_override();
     }

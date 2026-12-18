@@ -301,6 +301,16 @@ webidl_cb!(pub(super) fn cb_tc_char_oor(scope, args) {
         .to_string(scope)
         .map(|s| s.to_rust_string_lossy(scope))
         .unwrap_or_default();
+    let min_args = if m == "selectSubString" { 2 } else { 1 };
+    if !super::finalize_ladders::check_min_args(
+        scope,
+        args.length(),
+        min_args,
+        "SVGTextContentElement",
+        &m,
+    ) {
+        return;
+    }
     svg_throw_dom(
         scope,
         &format!("Failed to execute '{m}' on 'SVGTextContentElement': The charnum provided (0) is out of range."),
@@ -309,6 +319,15 @@ webidl_cb!(pub(super) fn cb_tc_char_oor(scope, args) {
 });
 
 webidl_cb!(pub(super) fn cb_tc_substr_len(scope, args, mut rv) {
+    if !super::finalize_ladders::check_min_args(
+        scope,
+        args.length(),
+        2,
+        "SVGTextContentElement",
+        "getSubStringLength",
+    ) {
+        return;
+    }
     let a0 = args.get(0);
     let a1 = args.get(1);
     if a0.is_number()

@@ -594,13 +594,16 @@ webidl_cb!(fn cb_ctor_ladder(scope, args, mut rv) {
 });
 
 /// Replaces `method_ladders.js`: wraps methods with Chrome 157 required-argument ladders.
+/// Returns the `(iface, method)` pairs that still required a `cb_method_ladder` wrapper
+/// (i.e. were not already self-arity enforced).
 pub fn apply_method_ladders(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<v8::Object>,
     specs: &[MethodLadderSpec],
-) {
+) -> Vec<(&'static str, &'static str)> {
+    let mut wrapped = Vec::new();
     let Some(h) = obj_helpers(scope, global) else {
-        return;
+        return wrapped;
     };
     let loc_k = istr(scope, b"location");
     let location_obj = global.get(scope, loc_k.into()).and_then(as_obj);
@@ -696,10 +699,12 @@ pub fn apply_method_ladders(
         let _ = h
             .def
             .call(tc, h.object.into(), &[obj.into(), mk.into(), nd.into()]);
+        wrapped.push((spec.iface, spec.method));
     }
     if self_arity_map.is_some() {
         let _ = global.delete_private(scope, map_pk);
     }
+    wrapped
 }
 
 webidl_cb!(fn cb_method_ladder(scope, args, mut rv) {

@@ -31,6 +31,355 @@ pub(crate) fn timer_belt_d1n_external_refs() -> [RawCb; 7] {
     ]
 }
 
+fn timer_belt_slot_priv_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
+    let k = v8::String::new_from_one_byte(
+        scope,
+        b"diting:timerBeltSlot",
+        v8::NewStringType::Internalized,
+    )
+    .unwrap();
+    v8::Private::for_api(scope, Some(k))
+}
+
+fn lookup_timer_belt<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+) -> Option<(
+    Local<'s, v8::Value>,
+    Local<'s, v8::Array>,
+    Local<'s, v8::Object>,
+)> {
+    let pk = timer_belt_slot_priv_key(scope);
+    let slot_v = global.get_private(scope, pk)?;
+    if slot_v.is_undefined() {
+        return None;
+    }
+    let st = st_arr(scope, slot_v)?;
+    let sc = st_obj(scope, st, ST_SCALARS)?;
+    Some((slot_v, st, sc))
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TimerBeltSnapshot {
+    pub depth: f64,
+    pub armed: bool,
+    pub qlen: u32,
+    pub heap_len: u32,
+    pub intervals: u32,
+    pub armed_in: Option<f64>,
+}
+
+fn set_timer_background_in(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    slot_v: Local<'_, v8::Value>,
+    st: Local<'_, v8::Array>,
+    sc: Local<'_, v8::Object>,
+    level: i32,
+) {
+    let prev = sc_f64(scope, sc, "timerBackground") as i32;
+    if level == prev {
+        return;
+    }
+    sc_set_f64(scope, sc, "timerBackground", level as f64);
+    let Some(heap) = st_vec(scope, st, ST_HEAP) else {
+        return;
+    };
+    let hlen = heap.length();
+    if hlen == 0 {
+        return;
+    }
+    let mut entries = Vec::with_capacity(hlen as usize);
+    for i in 0..hlen {
+        if let Some(e) = idx_obj(scope, heap, i) {
+            if let Some(ov) = e.get_index(scope, 0).filter(|v| !v.is_undefined()) {
+                let o = ov.number_value(scope).unwrap_or(0.0);
+                let l = idx_i32(scope, e, 1).unwrap_or(0);
+                let aligned = timer_align(level, o, l);
+                set_prop_f64(scope, e, "d", aligned);
+            }
+            let d = prop_f64(scope, e, "d").unwrap_or(0.0);
+            let s = idx_f64(scope, e, 2).unwrap_or(0.0);
+            entries.push((d, s, e));
+        }
+    }
+    entries.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    for (i, (_, _, e)) in entries.into_iter().enumerate() {
+        heap.set_index(scope, i as u32, e.into());
+    }
+    sc_set_f64(scope, sc, "timerArmed", f64::INFINITY);
+    timer_arm_next(scope, global, slot_v, st);
+}
+
+fn set_mt_host_wait_in(scope: &mut v8::PinScope<'_, '_>, sc: Local<'_, v8::Object>, on: bool) {
+    let cur = sc_f64(scope, sc, "mtHostWait");
+    let next = if on { cur + 1.0 } else { (cur - 1.0).max(0.0) };
+    sc_set_f64(scope, sc, "mtHostWait", next);
+}
+
+fn recover_mt_termination_in(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    slot_v: Local<'_, v8::Value>,
+    st: Local<'_, v8::Array>,
+    sc: Local<'_, v8::Object>,
+) {
+    sc_set_f64(scope, sc, "mtDepth", 0.0);
+    let _ = call_global(scope, global, "__probeInflightFetches", &[]);
+    {
+        v8::tc_scope!(let tc, scope);
+        let _ = call_global(tc, global, "_animHealAfterBehead", &[]);
+        if tc.has_caught() {
+            tc.reset();
+        }
+    }
+    if mt_qlen(scope, st) > 0 {
+        mt_arm(scope, global, slot_v, st);
+    }
+    sc_set_bool(scope, sc, "timerPatrol", false);
+    if let Some(heap) = st_vec(scope, st, ST_HEAP) {
+        if heap.length() > 0 {
+            sc_set_f64(scope, sc, "timerArmed", f64::INFINITY);
+            let now = now_ms(scope, global);
+            while let Some(top) = idx_obj(scope, heap, 0) {
+                if scope.is_execution_terminating() {
+                    return;
+                }
+                let ed = prop_f64(scope, top, "d").unwrap_or(f64::INFINITY);
+                if ed > now {
+                    break;
+                }
+                let Some(e) = timer_pop(scope, heap) else {
+                    break;
+                };
+                let rd = sc_f64(scope, sc, "wheelRecoverDelivers") + 1.0;
+                sc_set_f64(scope, sc, "wheelRecoverDelivers", rd);
+                let (caught, can_cont) = {
+                    v8::tc_scope!(let tc, scope);
+                    if let Some(fv) = e.get_index(tc, 3) {
+                        if let Some(f) = as_fn(fv) {
+                            let _ = f.call(tc, global.into(), &[]);
+                        } else if let Some(fcfg) = as_arr(fv) {
+                            fire_tb_timer(tc, global, fcfg);
+                        }
+                    }
+                    let cc = tc.can_continue();
+                    let ex = if tc.has_caught() {
+                        let ex = tc.exception();
+                        tc.reset();
+                        ex
+                    } else {
+                        None
+                    };
+                    (ex, cc)
+                };
+                if !can_cont || scope.is_execution_terminating() {
+                    return;
+                }
+                if let Some(err) = caught {
+                    let t = sc_f64(scope, sc, "wheelThrows") + 1.0;
+                    sc_set_f64(scope, sc, "wheelThrows", t);
+                    let _ = call_global(scope, global, "__diting_reportUncaughtError", &[err]);
+                }
+            }
+            timer_arm_next(scope, global, slot_v, st);
+        }
+    }
+}
+
+fn is_mt_stalled_in(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    st: Local<'_, v8::Array>,
+    sc: Local<'_, v8::Object>,
+) -> bool {
+    sc_bool(scope, sc, "mtArmed")
+        && mt_qlen(scope, st) > 0
+        && (now_ms(scope, global) - sc_f64(scope, sc, "mtLastBeat")) > 600.0
+}
+
+fn is_wheel_stalled_in(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    st: Local<'_, v8::Array>,
+    sc: Local<'_, v8::Object>,
+) -> bool {
+    let now = now_ms(scope, global);
+    let top_d = st_vec(scope, st, ST_HEAP)
+        .and_then(|h| h.get_index(scope, 0))
+        .and_then(as_obj)
+        .and_then(|e| get_prop(scope, e, "d"))
+        .and_then(|v| v.number_value(scope));
+    if top_d.map(|d| d > now - 600.0).unwrap_or(true) {
+        sc_set_f64(scope, sc, "wheelSeenProgress", -1.0);
+        return false;
+    }
+    let progress = sc_f64(scope, sc, "wheelWakes") + sc_f64(scope, sc, "wheelRecoverDelivers");
+    if progress != sc_f64(scope, sc, "wheelSeenProgress") {
+        sc_set_f64(scope, sc, "wheelSeenProgress", progress);
+        sc_set_f64(scope, sc, "wheelSeenAt", now);
+        return false;
+    }
+    (now - sc_f64(scope, sc, "wheelSeenAt")) > 1500.0
+}
+
+fn is_fetch_stalled_in(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    st: Local<'_, v8::Array>,
+) -> bool {
+    let now = (now_ms(scope, global) as i64) % 100000;
+    let mut seen = std::collections::HashSet::new();
+    let mut stalled = false;
+    if let (Some(ring), Some(rep)) = (
+        st_vec(scope, st, ST_FETCH_RING),
+        st_obj(scope, st, ST_FETCH_REPORTED),
+    ) {
+        for i in (0..ring.length()).rev() {
+            let Some(row) = idx_obj(scope, ring, i) else {
+                continue;
+            };
+            let tag = idx_str_lossy(scope, row, 0).unwrap_or_default();
+            let Some(fk_v) = row.get_index(scope, 1) else {
+                continue;
+            };
+            let fk_s = fk_v.to_rust_string_lossy(scope);
+            let t = row
+                .get_index(scope, 2)
+                .and_then(|v| v.integer_value(scope))
+                .unwrap_or(0);
+            if !seen.insert(fk_s) {
+                continue;
+            }
+            let age = if t <= now { now - t } else { now + 100000 - t };
+            if matches!(tag.as_str(), "opok" | "operr" | "takeok") && age > 8000 {
+                let already = call_method(scope, rep, "has", &[fk_v])
+                    .map(|v| v.boolean_value(scope))
+                    .unwrap_or(false);
+                if !already {
+                    let _ = call_method(scope, rep, "add", &[fk_v]);
+                    stalled = true;
+                }
+            }
+        }
+    }
+    stalled
+}
+
+fn mt_dump_in<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    st: Local<'_, v8::Array>,
+) -> Option<Local<'s, v8::Value>> {
+    let o = v8::Object::new(scope);
+    let mt_v =
+        call_global(scope, global, "__MT_STATE", &[]).unwrap_or_else(|| v8::null(scope).into());
+    let infl = prop_obj(scope, global, "__inflightFetches")
+        .and_then(|s| get_prop(scope, s, "size"))
+        .unwrap_or_else(|| v8::null(scope).into());
+    let tail = st_vec(scope, st, ST_FETCH_RING)
+        .and_then(|r| {
+            let n16 = v8::Integer::new(scope, -16);
+            call_method(scope, r.into(), "slice", &[n16.into()])
+        })
+        .unwrap_or_else(|| v8::Array::new(scope, 0).into());
+    set_prop(scope, o, "mt", mt_v);
+    set_prop(scope, o, "inflight", infl);
+    set_prop(scope, o, "fetchTail", tail);
+    let json = prop_obj(scope, global, "JSON")?;
+    call_method(scope, json, "stringify", &[o.into()])
+}
+
+pub(crate) fn set_mt_host_wait_native(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    on: bool,
+) {
+    if let Some((_, _, sc)) = lookup_timer_belt(scope, global) {
+        set_mt_host_wait_in(scope, sc, on);
+    }
+}
+
+pub(crate) fn set_timer_background_native(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    level: u8,
+) {
+    if let Some((slot_v, st, sc)) = lookup_timer_belt(scope, global) {
+        set_timer_background_in(scope, global, slot_v, st, sc, i32::from(level));
+    }
+}
+
+pub(crate) fn recover_mt_termination_native(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) {
+    super::message_port_d1k::recover_stalled_ports_native(scope, global);
+    if let Some((slot_v, st, sc)) = lookup_timer_belt(scope, global) {
+        recover_mt_termination_in(scope, global, slot_v, st, sc);
+    }
+}
+
+pub(crate) fn is_event_loop_stalled_native(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) -> bool {
+    let Some((_, st, sc)) = lookup_timer_belt(scope, global) else {
+        return false;
+    };
+    is_mt_stalled_in(scope, global, st, sc)
+        || is_wheel_stalled_in(scope, global, st, sc)
+        || is_fetch_stalled_in(scope, global, st)
+}
+
+pub(crate) fn mt_dump_native(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) -> Option<String> {
+    let (_, st, _) = lookup_timer_belt(scope, global)?;
+    let v = mt_dump_in(scope, global, st)?;
+    v.is_string().then(|| v.to_rust_string_lossy(scope))
+}
+
+pub(crate) fn macrotask_backlog_native(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) -> u64 {
+    let Some((_, st, _)) = lookup_timer_belt(scope, global) else {
+        return 0;
+    };
+    u64::from(mt_qlen(scope, st))
+}
+
+pub(crate) fn timer_belt_snapshot(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) -> Option<TimerBeltSnapshot> {
+    let (_, st, sc) = lookup_timer_belt(scope, global)?;
+    let now = now_ms(scope, global);
+    let depth = sc_f64(scope, sc, "mtDepth");
+    let armed = sc_bool(scope, sc, "mtArmed");
+    let qlen = mt_qlen(scope, st);
+    let heap_len = st_vec(scope, st, ST_HEAP).map(|h| h.length()).unwrap_or(0);
+    let intervals = idx_set(scope, st, ST_INTERVALS)
+        .map(|s| s.size() as u32)
+        .unwrap_or(0);
+    let armed_d = sc_f64(scope, sc, "timerArmed");
+    let armed_in = if armed_d == f64::INFINITY {
+        None
+    } else {
+        Some(armed_d - now)
+    };
+    Some(TimerBeltSnapshot {
+        depth,
+        armed,
+        qlen,
+        heap_len,
+        intervals,
+        armed_in,
+    })
+}
+
 webidl_cb!(fn cb_tb_global_fn(scope, global, args, mut rv) {
     let Some(cfg) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
@@ -70,47 +419,11 @@ webidl_cb!(fn cb_tb_global_fn(scope, global, args, mut rv) {
         }
         3 => {
             let level = args.get(0).int32_value(scope).unwrap_or(0);
-            let prev = sc_f64(scope, sc, "timerBackground") as i32;
-            if level == prev {
-                return;
-            }
-            sc_set_f64(scope, sc, "timerBackground", level as f64);
-            let Some(heap) = st_vec(scope, st, ST_HEAP) else {
-                return;
-            };
-            let hlen = heap.length();
-            if hlen == 0 {
-                return;
-            }
-            let mut entries = Vec::with_capacity(hlen as usize);
-            for i in 0..hlen {
-                if let Some(e) = idx_obj(scope, heap, i) {
-                    if let Some(ov) = e.get_index(scope, 0).filter(|v| !v.is_undefined()) {
-                        let o = ov.number_value(scope).unwrap_or(0.0);
-                        let l = idx_i32(scope, e, 1).unwrap_or(0);
-                        let aligned = timer_align(level, o, l);
-                        set_prop_f64(scope, e, "d", aligned);
-                    }
-                    let d = prop_f64(scope, e, "d").unwrap_or(0.0);
-                    let s = idx_f64(scope, e, 2).unwrap_or(0.0);
-                    entries.push((d, s, e));
-                }
-            }
-            entries.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
-            for (i, (_, _, e)) in entries.into_iter().enumerate() {
-                heap.set_index(scope, i as u32, e.into());
-            }
-            sc_set_f64(scope, sc, "timerArmed", f64::INFINITY);
-            timer_arm_next(scope, global, slot_v, st);
+            set_timer_background_in(scope, global, slot_v, st, sc, level);
         }
         4 => {
-            let cur = sc_f64(scope, sc, "mtHostWait");
-            let next = if args.get(0).boolean_value(scope) {
-                cur + 1.0
-            } else {
-                (cur - 1.0).max(0.0)
-            };
-            sc_set_f64(scope, sc, "mtHostWait", next);
+            let on = args.get(0).boolean_value(scope);
+            set_mt_host_wait_in(scope, sc, on);
         }
         5 => run_as_macrotask(scope, global, slot_v, st, args.get(0)),
         6 => {
@@ -141,156 +454,23 @@ webidl_cb!(fn cb_tb_global_fn(scope, global, args, mut rv) {
             }
         }
         7 => {
-            sc_set_f64(scope, sc, "mtDepth", 0.0);
-            let _ = call_global(scope, global, "__probeInflightFetches", &[]);
-            {
-                v8::tc_scope!(let tc, scope);
-                let _ = call_global(tc, global, "_animHealAfterBehead", &[]);
-                if tc.has_caught() {
-                    tc.reset();
-                }
-            }
-            if mt_qlen(scope, st) > 0 {
-                mt_arm(scope, global, slot_v, st);
-            }
-            sc_set_bool(scope, sc, "timerPatrol", false);
-            if let Some(heap) = st_vec(scope, st, ST_HEAP) {
-                if heap.length() > 0 {
-                    sc_set_f64(scope, sc, "timerArmed", f64::INFINITY);
-                    let now = now_ms(scope, global);
-                    while let Some(top) = idx_obj(scope, heap, 0) {
-                        if scope.is_execution_terminating() {
-                            return;
-                        }
-                        let ed = prop_f64(scope, top, "d").unwrap_or(f64::INFINITY);
-                        if ed > now {
-                            break;
-                        }
-                        let Some(e) = timer_pop(scope, heap) else {
-                            break;
-                        };
-                        let rd = sc_f64(scope, sc, "wheelRecoverDelivers") + 1.0;
-                        sc_set_f64(scope, sc, "wheelRecoverDelivers", rd);
-                        let (caught, can_cont) = {
-                            v8::tc_scope!(let tc, scope);
-                            if let Some(fv) = e.get_index(tc, 3) {
-                                if let Some(f) = as_fn(fv) {
-                                    let _ = f.call(tc, global.into(), &[]);
-                                } else if let Some(fcfg) = as_arr(fv) {
-                                    fire_tb_timer(tc, global, fcfg);
-                                }
-                            }
-                            let cc = tc.can_continue();
-                            let ex = if tc.has_caught() {
-                                let ex = tc.exception();
-                                tc.reset();
-                                ex
-                            } else {
-                                None
-                            };
-                            (ex, cc)
-                        };
-                        if !can_cont || scope.is_execution_terminating() {
-                            return;
-                        }
-                        if let Some(err) = caught {
-                            let t = sc_f64(scope, sc, "wheelThrows") + 1.0;
-                            sc_set_f64(scope, sc, "wheelThrows", t);
-                            let _ =
-                                call_global(scope, global, "__diting_reportUncaughtError", &[err]);
-                        }
-                    }
-                    timer_arm_next(scope, global, slot_v, st);
-                }
-            }
+            recover_mt_termination_in(scope, global, slot_v, st, sc);
         }
         8 => {
-            let stalled = sc_bool(scope, sc, "mtArmed")
-                && mt_qlen(scope, st) > 0
-                && (now_ms(scope, global) - sc_f64(scope, sc, "mtLastBeat")) > 600.0;
+            let stalled = is_mt_stalled_in(scope, global, st, sc);
             rv.set(v8::Boolean::new(scope, stalled).into());
         }
         9 => {
-            let now = now_ms(scope, global);
-            let top_d = st_vec(scope, st, ST_HEAP)
-                .and_then(|h| h.get_index(scope, 0))
-                .and_then(as_obj)
-                .and_then(|e| get_prop(scope, e, "d"))
-                .and_then(|v| v.number_value(scope));
-            if top_d.map(|d| d > now - 600.0).unwrap_or(true) {
-                sc_set_f64(scope, sc, "wheelSeenProgress", -1.0);
-                rv.set(v8::Boolean::new(scope, false).into());
-                return;
-            }
-            let progress =
-                sc_f64(scope, sc, "wheelWakes") + sc_f64(scope, sc, "wheelRecoverDelivers");
-            if progress != sc_f64(scope, sc, "wheelSeenProgress") {
-                sc_set_f64(scope, sc, "wheelSeenProgress", progress);
-                sc_set_f64(scope, sc, "wheelSeenAt", now);
-                rv.set(v8::Boolean::new(scope, false).into());
-                return;
-            }
-            let stalled = (now - sc_f64(scope, sc, "wheelSeenAt")) > 1500.0;
+            let stalled = is_wheel_stalled_in(scope, global, st, sc);
             rv.set(v8::Boolean::new(scope, stalled).into());
         }
         10 => {
-            let now = (now_ms(scope, global) as i64) % 100000;
-            let mut seen = std::collections::HashSet::new();
-            let mut stalled = false;
-            if let (Some(ring), Some(rep)) = (
-                st_vec(scope, st, ST_FETCH_RING),
-                st_obj(scope, st, ST_FETCH_REPORTED),
-            ) {
-                for i in (0..ring.length()).rev() {
-                    let Some(row) = idx_obj(scope, ring, i) else {
-                        continue;
-                    };
-                    let tag = idx_str_lossy(scope, row, 0).unwrap_or_default();
-                    let Some(fk_v) = row.get_index(scope, 1) else {
-                        continue;
-                    };
-                    let fk_s = fk_v.to_rust_string_lossy(scope);
-                    let t = row
-                        .get_index(scope, 2)
-                        .and_then(|v| v.integer_value(scope))
-                        .unwrap_or(0);
-                    if !seen.insert(fk_s) {
-                        continue;
-                    }
-                    let age = if t <= now { now - t } else { now + 100000 - t };
-                    if matches!(tag.as_str(), "opok" | "operr" | "takeok") && age > 8000 {
-                        let already = call_method(scope, rep, "has", &[fk_v])
-                            .map(|v| v.boolean_value(scope))
-                            .unwrap_or(false);
-                        if !already {
-                            let _ = call_method(scope, rep, "add", &[fk_v]);
-                            stalled = true;
-                        }
-                    }
-                }
-            }
+            let stalled = is_fetch_stalled_in(scope, global, st);
             rv.set(v8::Boolean::new(scope, stalled).into());
         }
         11 => {
-            let o = v8::Object::new(scope);
-            let mt_v = call_global(scope, global, "__MT_STATE", &[])
-                .unwrap_or_else(|| v8::null(scope).into());
-            let infl = prop_obj(scope, global, "__inflightFetches")
-                .and_then(|s| get_prop(scope, s, "size"))
-                .unwrap_or_else(|| v8::null(scope).into());
-            let tail = st_vec(scope, st, ST_FETCH_RING)
-                .and_then(|r| {
-                    let n16 = v8::Integer::new(scope, -16);
-                    call_method(scope, r.into(), "slice", &[n16.into()])
-                })
-                .unwrap_or_else(|| v8::Array::new(scope, 0).into());
-            set_prop(scope, o, "mt", mt_v);
-            set_prop(scope, o, "inflight", infl);
-            set_prop(scope, o, "fetchTail", tail);
-            if let Some(json) = prop_obj(scope, global, "JSON") {
-                if let Some(s) = call_method(scope, json, "stringify", &[o.into()]) {
-                    rv.set(s);
-                }
+            if let Some(s) = mt_dump_in(scope, global, st) {
+                rv.set(s);
             }
         }
         12 => {
@@ -871,6 +1051,8 @@ pub fn install_timer_belt(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
     st.set_index(scope, ST_SCALARS, sc.into());
 
     let slot_v = alloc_patch_slot(scope, global, st.into());
+    let slot_pk = timer_belt_slot_priv_key(scope);
+    let _ = global.set_private(scope, slot_pk, slot_v);
 
     if let Some(nf) = make_native_fn(scope, cb_tb_noop, "", 0, None) {
         st.set_index(scope, ST_NOOP, nf.into());

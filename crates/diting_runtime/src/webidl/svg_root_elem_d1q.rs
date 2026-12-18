@@ -111,11 +111,31 @@ webidl_cb!(pub(super) fn cb_svg_root_zero(scope, mut rv) {
     rv.set(v8::Integer::new(scope, 0).into());
 });
 
-webidl_cb!(pub(super) fn cb_svg_root_one(scope, mut rv) {
+webidl_cb!(pub(super) fn cb_svg_root_one(scope, args, mut rv) {
+    if !super::finalize_ladders::check_min_args(
+        scope,
+        args.length(),
+        1,
+        "SVGSVGElement",
+        "suspendRedraw",
+    ) {
+        return;
+    }
     rv.set(v8::Integer::new(scope, 1).into());
 });
 
-pub(super) unsafe extern "C" fn cb_svg_root_noop(_: *const v8::FunctionCallbackInfo) {}
+webidl_cb!(pub(super) fn cb_svg_root_noop(scope, args) {
+    if args.data().is_string() {
+        let m = args.data().to_rust_string_lossy(scope);
+        let _ = super::finalize_ladders::check_min_args(
+            scope,
+            args.length(),
+            1,
+            "SVGSVGElement",
+            &m,
+        );
+    }
+});
 
 fn is_real_svg_svg_element(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8::Object>) -> bool {
     if crate::dom_wrapper::dom_node_nid(scope, this).is_none() {
@@ -148,6 +168,15 @@ webidl_cb!(pub(super) fn cb_svg_root_factory(scope, args, mut rv) {
 });
 
 webidl_cb!(pub(super) fn cb_svg_root_xf_from_matrix(scope, global, args, mut rv) {
+    if !super::finalize_ladders::check_min_args(
+        scope,
+        args.length(),
+        1,
+        "SVGSVGElement",
+        "createSVGTransformFromMatrix",
+    ) {
+        return;
+    }
     let t = mk_svg_transform(scope, global);
     xf_apply_matrix_val(scope, global, t.into(), args.get(0));
     rv.set(t.into());
@@ -194,6 +223,15 @@ fn walk_get_by_id_depth<'s>(
 }
 
 webidl_cb!(pub(super) fn cb_svg_root_get_by_id(scope, args, mut rv) {
+    if !super::finalize_ladders::check_min_args(
+        scope,
+        args.length(),
+        1,
+        "SVGSVGElement",
+        "getElementById",
+    ) {
+        return;
+    }
     let Some(id_js) = args.get(0).to_string(scope) else {
         return;
     };
@@ -414,6 +452,14 @@ fn box_matches(b: [f64; 4], r: [f64; 4], enclosure: bool) -> bool {
 
 webidl_cb!(pub(super) fn cb_svg_root_check_geom(scope, args, mut rv) {
     let enclosure = args.data().int32_value(scope).unwrap_or(0) == 1;
+    let m = if enclosure {
+        "checkEnclosure"
+    } else {
+        "checkIntersection"
+    };
+    if !super::finalize_ladders::check_min_args(scope, args.length(), 2, "SVGSVGElement", m) {
+        return;
+    }
     let Some(b) = gbox(scope, args.get(0)) else {
         rv.set_bool(false);
         return;
@@ -467,6 +513,14 @@ fn walk_list_by_depth<'s>(
 
 webidl_cb!(pub(super) fn cb_svg_root_list_geom(scope, args, mut rv) {
     let enclosure = args.data().int32_value(scope).unwrap_or(0) == 1;
+    let m = if enclosure {
+        "getEnclosureList"
+    } else {
+        "getIntersectionList"
+    };
+    if !super::finalize_ladders::check_min_args(scope, args.length(), 2, "SVGSVGElement", m) {
+        return;
+    }
     let r = rbox(scope, args.get(0));
     let root = as_obj(args.get(1))
         .filter(|ro| prop_bool(scope, *ro, "children"))
@@ -609,11 +663,43 @@ pub(super) fn install_svg_root_proto(
             Some(i0.into()),
         );
         svg_dmth(scope, sp, "pauseAnimations", 0, cb_svg_root_noop, None);
-        svg_dmth(scope, sp, "setCurrentTime", 1, cb_svg_root_noop, None);
+        let sct_s = v8_str(scope, "setCurrentTime");
+        svg_dmth(
+            scope,
+            sp,
+            "setCurrentTime",
+            1,
+            cb_svg_root_noop,
+            Some(sct_s.into()),
+        );
         svg_dmth(scope, sp, "suspendRedraw", 1, cb_svg_root_one, None);
         svg_dmth(scope, sp, "unpauseAnimations", 0, cb_svg_root_noop, None);
-        svg_dmth(scope, sp, "unsuspendRedraw", 1, cb_svg_root_noop, None);
+        let usr_s = v8_str(scope, "unsuspendRedraw");
+        svg_dmth(
+            scope,
+            sp,
+            "unsuspendRedraw",
+            1,
+            cb_svg_root_noop,
+            Some(usr_s.into()),
+        );
         svg_dmth(scope, sp, "unsuspendRedrawAll", 0, cb_svg_root_noop, None);
+        super::finalize_ladders::mark_proto_self_arity_batch(
+            scope,
+            sp,
+            "SVGSVGElement",
+            &[
+                ("checkEnclosure", 2, false),
+                ("checkIntersection", 2, false),
+                ("createSVGTransformFromMatrix", 1, false),
+                ("getElementById", 1, false),
+                ("getEnclosureList", 2, false),
+                ("getIntersectionList", 2, false),
+                ("setCurrentTime", 1, false),
+                ("suspendRedraw", 1, false),
+                ("unsuspendRedraw", 1, false),
+            ],
+        );
         ctor_last(scope, sp);
     }
 }
