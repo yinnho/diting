@@ -736,25 +736,72 @@ fn css_seconds(raw: &str) -> f64 {
     0.0
 }
 
+fn el_nid(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> Option<i32> {
+    get_prop(scope, el, "_nid")
+        .filter(|v| !v.is_null_or_undefined())
+        .and_then(|v| v.int32_value(scope))
+        .filter(|&n| n >= 0)
+}
+
+fn el_is_connected(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+    nid_opt: Option<i32>,
+) -> bool {
+    if let Some(nid) = nid_opt {
+        if crate::dom_host::with_dom_host(scope, |h| h.is_connected(nid)).unwrap_or(false) {
+            return true;
+        }
+    }
+    get_prop(scope, el, "isConnected").is_some_and(|v| v.boolean_value(scope))
+}
+
 fn fetch_rendered_snapshot<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
-    el: Local<'_, v8::Object>,
+    nid: i32,
 ) -> Option<Local<'s, v8::Object>> {
-    let nid = get_prop(scope, el, "_nid")
-        .filter(|v| !v.is_null_or_undefined())
-        .and_then(|v| v.int32_value(scope))?;
     v8::tc_scope!(let tc, scope);
-    let cmd = v8_str(tc, "computed_style");
-    let ns = v8_str(tc, &nid.to_string());
-    let ps = v8_str(tc, "");
-    let raw_s = call_global(tc, global, "_domRaw", &[cmd.into(), ns.into(), ps.into()])
-        .and_then(|v| Local::<v8::String>::try_from(v).ok())?;
-    let txt = raw_s.to_rust_string_lossy(tc);
-    if txt.is_empty() || txt == "null" {
-        return None;
-    }
+    let raw_s = if let Some(txt) =
+        crate::dom_host::with_dom_host(tc, |h| h.computed_style_json(nid, "|style_only"))
+    {
+        if txt.is_empty() || txt == "null" {
+            return None;
+        }
+        v8_str(tc, &txt)
+    } else {
+        let cmd = v8_str(tc, "computed_style");
+        let ns = v8_str(tc, &nid.to_string());
+        let ps = v8_str(tc, "|style_only");
+        let s = call_global(tc, global, "_domRaw", &[cmd.into(), ns.into(), ps.into()])
+            .and_then(|v| Local::<v8::String>::try_from(v).ok())?;
+        let txt = s.to_rust_string_lossy(tc);
+        if txt.is_empty() || txt == "null" {
+            return None;
+        }
+        s
+    };
     v8::json::parse(tc, raw_s).and_then(|v| Local::<v8::Object>::try_from(v).ok())
+}
+
+fn read_style_prop(
+    scope: &mut v8::PinScope<'_, '_>,
+    rend_opt: Option<Local<'_, v8::Object>>,
+    nid_opt: Option<i32>,
+    key: &str,
+) -> String {
+    if let Some(rend) = rend_opt {
+        return read_rendered_str(scope, rend, key);
+    }
+    if let Some(nid) = nid_opt {
+        let arg2 = format!("{key}|style_only");
+        if let Some(val) =
+            crate::dom_host::with_dom_host(scope, |h| h.computed_style_prop(nid, &arg2))
+        {
+            return val;
+        }
+    }
+    String::new()
 }
 
 fn read_rendered_str(
@@ -910,7 +957,8 @@ fn flush_transitions_for_el(
     if is_in_flush(scope, global) {
         return;
     }
-    if !get_prop(scope, el, "isConnected").is_some_and(|v| v.boolean_value(scope)) {
+    let nid_opt = el_nid(scope, el);
+    if !el_is_connected(scope, el, nid_opt) {
         return;
     }
     let Some(actx) = get_actx(scope, global) else {
@@ -924,9 +972,7 @@ fn flush_transitions_for_el(
     else {
         return;
     };
-    let now_ep = call_global(scope, global, "_ditingEpochNow", &[])
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0);
+    let now_ep = super::bootstrap_d2::current_mutation_epoch(scope, global);
     let last_ep = get_prop(scope, before_rec, "_epoch")
         .and_then(|v| v.number_value(scope))
         .unwrap_or(-1.0);
@@ -937,14 +983,24 @@ fn flush_transitions_for_el(
     let ep_v = v8::Number::new(scope, now_ep);
     set_prop(scope, before_rec, "_epoch", ep_v.into());
 
-    let rend_opt = snap_hint
+    let mut rend_opt = snap_hint
         .and_then(|s| get_prop(scope, s, "rendered"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .or_else(|| fetch_rendered_snapshot(scope, global, el));
-    let Some(rend) = rend_opt else {
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let has_host =
+        nid_opt.is_some() && crate::dom_host::with_dom_host(scope, |_| true).unwrap_or(false);
+    if rend_opt.is_none() && !has_host {
+        rend_opt = nid_opt.and_then(|nid| fetch_rendered_snapshot(scope, global, nid));
+        if rend_opt.is_none() {
+            set_in_flush(scope, global, false);
+            return;
+        }
+    }
+
+    let prop_raw = read_style_prop(scope, rend_opt, nid_opt, "transition-property");
+    if rend_opt.is_none() && prop_raw.is_empty() {
         set_in_flush(scope, global, false);
         return;
-    };
+    }
 
     let Some(active_wm) = get_or_init_wm(scope, global, "diting:trans_active_map") else {
         set_in_flush(scope, global, false);
@@ -970,11 +1026,10 @@ fn flush_transitions_for_el(
         }
     };
 
-    let prop_raw = read_rendered_str(scope, rend, "transition-property");
-    let dur_raw = read_rendered_str(scope, rend, "transition-duration");
-    let del_raw = read_rendered_str(scope, rend, "transition-delay");
-    let ease_raw = read_rendered_str(scope, rend, "transition-timing-function");
-    let beh_raw = read_rendered_str(scope, rend, "transition-behavior");
+    let dur_raw = read_style_prop(scope, rend_opt, nid_opt, "transition-duration");
+    let del_raw = read_style_prop(scope, rend_opt, nid_opt, "transition-delay");
+    let ease_raw = read_style_prop(scope, rend_opt, nid_opt, "transition-timing-function");
+    let beh_raw = read_style_prop(scope, rend_opt, nid_opt, "transition-behavior");
 
     let tprops: Vec<String> = if prop_raw.is_empty() {
         vec!["all".to_string()]
@@ -1105,91 +1160,93 @@ fn flush_transitions_for_el(
         }
     }
 
-    let cc = parse_color_rgba(&read_rendered_str(scope, rend, "color"), None);
-    for prop in candidates {
-        let pk = v8_str(scope, &prop);
-        let after_v = read_rendered_str(scope, rend, &prop);
-        let had_before = vals_obj.has_own_property(scope, pk.into()).unwrap_or(false);
-        let before_v = if had_before {
-            vals_obj
-                .get(scope, pk.into())
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default()
-        } else {
-            // Seed untracked property so future mutations see it.
-            let av_js = v8_str(scope, &after_v);
-            let _ = vals_obj.set(scope, pk.into(), av_js.into());
-            continue;
-        };
-
-        let Some((dur, del, eas, allow_disc)) = spec_for(&prop) else {
-            let av_js = v8_str(scope, &after_v);
-            let _ = vals_obj.set(scope, pk.into(), av_js.into());
-            continue;
-        };
-
-        // If an active transition exists and targets the SAME after_v, keep it running.
-        if let Some(existing_slot) = active_obj
-            .get(scope, pk.into())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            if get_str_opt(scope, existing_slot, "transitionTarget").as_deref()
-                == Some(after_v.as_str())
-            {
+    if !candidates.is_empty() {
+        let cc = parse_color_rgba(&read_style_prop(scope, rend_opt, nid_opt, "color"), None);
+        for prop in candidates {
+            let pk = v8_str(scope, &prop);
+            let after_v = read_style_prop(scope, rend_opt, nid_opt, &prop);
+            let had_before = vals_obj.has_own_property(scope, pk.into()).unwrap_or(false);
+            let before_v = if had_before {
+                vals_obj
+                    .get(scope, pk.into())
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .unwrap_or_default()
+            } else {
+                // Seed untracked property so future mutations see it.
+                let av_js = v8_str(scope, &after_v);
+                let _ = vals_obj.set(scope, pk.into(), av_js.into());
                 continue;
-            }
-        }
+            };
 
-        if before_v == after_v {
-            continue;
-        }
+            let Some((dur, del, eas, allow_disc)) = spec_for(&prop) else {
+                let av_js = v8_str(scope, &after_v);
+                let _ = vals_obj.set(scope, pk.into(), av_js.into());
+                continue;
+            };
 
-        // Determine if transition should start (smoothly interpolable or allow-discrete).
-        let reg = lookup_reg_meta(scope, global, &prop);
-        let syn_ref = reg.as_ref().map(|r| r.syntax.as_str());
-        let is_custom = prop.starts_with("--");
-        let can_start = if is_custom {
-            match syn_ref {
-                None | Some("*") => allow_disc && !before_v.is_empty() && !after_v.is_empty(),
-                Some(syn) => {
-                    let pa = parse_for_syntax(syn, &before_v, cc);
-                    let pb = parse_for_syntax(syn, &after_v, cc);
-                    match (pa, pb) {
-                        (Some(va), Some(vb)) => {
-                            if can_smooth_lerp(&va, &vb) {
-                                true
-                            } else {
-                                allow_disc
-                            }
-                        }
-                        _ => false,
-                    }
+            // If an active transition exists and targets the SAME after_v, keep it running.
+            if let Some(existing_slot) = active_obj
+                .get(scope, pk.into())
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                if get_str_opt(scope, existing_slot, "transitionTarget").as_deref()
+                    == Some(after_v.as_str())
+                {
+                    continue;
                 }
             }
-        } else {
-            TRANS_WATCHED.contains(&prop.as_str()) || allow_disc
-        };
 
-        // Cancel any previous active transition for this property before starting a new one.
-        if active_obj
-            .has_own_property(scope, pk.into())
-            .unwrap_or(false)
-        {
-            cancel_active_transition(scope, actx, active_obj, &prop);
-        }
-
-        if can_start {
-            if let Some(new_slot) = create_css_transition(
-                scope, global, actx, el, &prop, &before_v, &after_v, dur, del, &eas, syn_ref,
-            ) {
-                let _ = active_obj.set(scope, pk.into(), new_slot.into());
+            if before_v == after_v {
+                continue;
             }
+
+            // Determine if transition should start (smoothly interpolable or allow-discrete).
+            let reg = lookup_reg_meta(scope, global, &prop);
+            let syn_ref = reg.as_ref().map(|r| r.syntax.as_str());
+            let is_custom = prop.starts_with("--");
+            let can_start = if is_custom {
+                match syn_ref {
+                    None | Some("*") => allow_disc && !before_v.is_empty() && !after_v.is_empty(),
+                    Some(syn) => {
+                        let pa = parse_for_syntax(syn, &before_v, cc);
+                        let pb = parse_for_syntax(syn, &after_v, cc);
+                        match (pa, pb) {
+                            (Some(va), Some(vb)) => {
+                                if can_smooth_lerp(&va, &vb) {
+                                    true
+                                } else {
+                                    allow_disc
+                                }
+                            }
+                            _ => false,
+                        }
+                    }
+                }
+            } else {
+                TRANS_WATCHED.contains(&prop.as_str()) || allow_disc
+            };
+
+            // Cancel any previous active transition for this property before starting a new one.
+            if active_obj
+                .has_own_property(scope, pk.into())
+                .unwrap_or(false)
+            {
+                cancel_active_transition(scope, actx, active_obj, &prop);
+            }
+
+            if can_start {
+                if let Some(new_slot) = create_css_transition(
+                    scope, global, actx, el, &prop, &before_v, &after_v, dur, del, &eas, syn_ref,
+                ) {
+                    let _ = active_obj.set(scope, pk.into(), new_slot.into());
+                }
+            }
+            // Update stored before-change snapshot to current animated or final value.
+            let cur_now = sample_waapi_prop(scope, global, el, None, &prop, &after_v)
+                .unwrap_or_else(|| after_v.clone());
+            let cv_js = v8_str(scope, &cur_now);
+            let _ = vals_obj.set(scope, pk.into(), cv_js.into());
         }
-        // Update stored before-change snapshot to current animated or final value.
-        let cur_now = sample_waapi_prop(scope, global, el, None, &prop, &after_v)
-            .unwrap_or_else(|| after_v.clone());
-        let cv_js = v8_str(scope, &cur_now);
-        let _ = vals_obj.set(scope, pk.into(), cv_js.into());
     }
     set_in_flush(scope, global, false);
 }
@@ -1217,7 +1274,8 @@ pub(crate) fn flush_pending_transitions(
         else {
             continue;
         };
-        if !get_prop(scope, el, "isConnected").is_some_and(|v| v.boolean_value(scope)) {
+        let nid_opt = el_nid(scope, el);
+        if !el_is_connected(scope, el, nid_opt) {
             let _ = seeded.delete(scope, el.into());
             continue;
         }
@@ -1235,15 +1293,14 @@ fn seed_before_prop(
     if is_in_flush(scope, global) {
         return;
     }
-    if !get_prop(scope, el, "isConnected").is_some_and(|v| v.boolean_value(scope)) {
+    let nid_opt = el_nid(scope, el);
+    if !el_is_connected(scope, el, nid_opt) {
         return;
     }
     let Some(before_wm) = get_or_init_wm(scope, global, "diting:trans_before_map") else {
         return;
     };
-    let now_ep = call_global(scope, global, "_ditingEpochNow", &[])
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0);
+    let now_ep = super::bootstrap_d2::current_mutation_epoch(scope, global);
     let rec = match wm_get(scope, before_wm, el.into())
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
