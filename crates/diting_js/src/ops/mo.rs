@@ -499,7 +499,7 @@ pub(super) fn op_mo_flush_drain(state: &OpState) -> String {
 /// Compact layout/scroll/viewport stamp for internal IO/RO recheck gating.
 /// Empty when layout is burst-borrowed or screenshot layout state is absent
 /// (callers treat empty as "always re-evaluate").
-fn observer_geom_stamp(st: &super::JsState) -> String {
+pub(super) fn observer_geom_stamp(st: &super::JsState) -> String {
     #[cfg(feature = "screenshot")]
     {
         if st.layout_burst_borrowed.get() {

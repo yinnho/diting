@@ -626,32 +626,30 @@ pub(super) fn op_set_attribute(
     #[string] value: String,
     #[string] ns: String,
 ) -> Result<SetAttrOutcome, deno_error::JsErrorBox> {
-    let nid = NodeId::new(nid.max(0) as u32);
-    #[cfg(feature = "screenshot")]
-    set_attr_layout_triage(state, nid, &name, &value, &ns);
     let gs = state.borrow::<SharedState>().clone();
-    let gs = gs.borrow();
-    let dom = match &gs.dom {
-        Some(d) => d,
-        None => {
-            return Ok(SetAttrOutcome(super::dom_cmds::SetAttrWrite::default()));
-        }
-    };
-    let ns_opt = if ns.is_empty() {
-        None
-    } else {
-        Some(ns.as_str())
-    };
-    Ok(SetAttrOutcome(super::dom_cmds::set_attribute_impl(
-        &gs, dom, nid, &name, &value, ns_opt,
+    Ok(SetAttrOutcome(set_attribute_shared(
+        &gs, nid, &name, &value, &ns,
     )))
 }
 
-/// removeAttribute in one typed crossing (Phase 5 刀13): symmetric to the
-/// set_attribute migration — same payload shape, same null-when-empty
-/// return, plus the remove-side layout triage (no style identity/paint
-/// diff exists for removal: the legacy command skips that arm entirely).
-/// `has_ns` reproduces the legacy wire's second-field presence exactly.
+pub(super) fn set_attribute_shared(
+    gs: &SharedState,
+    nid: i32,
+    name: &str,
+    value: &str,
+    ns: &str,
+) -> super::dom_cmds::SetAttrWrite {
+    let nid = NodeId::new(nid.max(0) as u32);
+    #[cfg(feature = "screenshot")]
+    set_attr_layout_triage(gs, nid, name, value, ns);
+    let gsr = gs.borrow();
+    let Some(dom) = &gsr.dom else {
+        return super::dom_cmds::SetAttrWrite::default();
+    };
+    let ns_opt = if ns.is_empty() { None } else { Some(ns) };
+    super::dom_cmds::set_attribute_impl(&gsr, dom, nid, name, value, ns_opt)
+}
+
 #[diting_op]
 #[object]
 pub(super) fn op_remove_attribute(
@@ -661,12 +659,22 @@ pub(super) fn op_remove_attribute(
     has_ns: bool,
     #[string] ns: String,
 ) -> Result<SetAttrOutcome, deno_error::JsErrorBox> {
+    let gs = state.borrow::<SharedState>().clone();
+    Ok(SetAttrOutcome(remove_attribute_shared(
+        &gs, nid, &name, has_ns, &ns,
+    )))
+}
+
+pub(super) fn remove_attribute_shared(
+    gs: &SharedState,
+    nid: i32,
+    name: &str,
+    has_ns: bool,
+    ns: &str,
+) -> super::dom_cmds::SetAttrWrite {
     let nid = NodeId::new(nid.max(0) as u32);
     #[cfg(feature = "screenshot")]
     {
-        // Remove-side triage: detached writes only invalidate iframe cache;
-        // absent attrs skip; inert writes skip; class/id drop paint only.
-        let gs = state.borrow::<SharedState>().clone();
         let gsr = gs.borrow();
         let connected = gsr.dom.as_ref().is_some_and(|d| d.is_connected(nid));
         if !connected {
@@ -676,12 +684,12 @@ pub(super) fn op_remove_attribute(
                 || gsr
                     .dom
                     .as_ref()
-                    .and_then(|d| d.with_node(nid, |n| n.get_attribute(&name).is_some()))
+                    .and_then(|d| d.with_node(nid, |n| n.get_attribute(name).is_some()))
                     .unwrap_or(false);
             if present {
                 let inert = {
                     let names = gsr.attr_selector_names.borrow();
-                    attr_write_is_layout_inert(&name, names.as_ref())
+                    attr_write_is_layout_inert(name, names.as_ref())
                 };
                 if !inert {
                     if name.eq_ignore_ascii_case("class") || name.eq_ignore_ascii_case("id") {
@@ -693,22 +701,12 @@ pub(super) fn op_remove_attribute(
             }
         }
     }
-    let gs = state.borrow::<SharedState>().clone();
-    let gs = gs.borrow();
-    let dom = match &gs.dom {
-        Some(d) => d,
-        None => {
-            return Ok(SetAttrOutcome(super::dom_cmds::SetAttrWrite::default()));
-        }
+    let gsr = gs.borrow();
+    let Some(dom) = &gsr.dom else {
+        return super::dom_cmds::SetAttrWrite::default();
     };
-    let ns_opt = if ns.is_empty() {
-        None
-    } else {
-        Some(ns.as_str())
-    };
-    Ok(SetAttrOutcome(super::dom_cmds::remove_attribute_impl(
-        &gs, dom, nid, &name, has_ns, ns_opt,
-    )))
+    let ns_opt = if ns.is_empty() { None } else { Some(ns) };
+    super::dom_cmds::remove_attribute_impl(&gsr, dom, nid, name, has_ns, ns_opt)
 }
 
 /// characterData write in one typed crossing (Phase 5 刀13): React-style
@@ -1178,8 +1176,18 @@ pub(super) fn op_dom(
     // inconsistent tree node degrades to a null result for that single call.
     // No per-call clone: on the happy path this is just a landing pad, so the
     // hot DOM path (querySelector/getAttribute/...) pays nothing measurable.
+    let shared = state.borrow::<SharedState>().clone();
+    op_dom_shared_catch(&shared, cmd, arg1, arg2)
+}
+
+pub(super) fn op_dom_shared_catch(
+    shared: &SharedState,
+    cmd: String,
+    arg1: String,
+    arg2: String,
+) -> String {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-        op_dom_inner(state, cmd, arg1, arg2)
+        op_dom_inner(shared, cmd, arg1, arg2)
     }))
     .unwrap_or_else(|_| {
         tracing::error!("op_dom panicked; returning null");
@@ -1187,30 +1195,21 @@ pub(super) fn op_dom(
     })
 }
 
-pub(super) fn op_dom_inner(state: &OpState, cmd: String, arg1: String, arg2: String) -> String {
-    // Font-metrics truth tables (font_tables.rs): pure data, no DOM or
-    // shared state needed — answered before the no-dom guard so a canvas in
-    // a DOM-less realm still measures.
+pub(super) fn op_dom_inner(gs_rc: &SharedState, cmd: String, arg1: String, arg2: String) -> String {
     if cmd == "font_table" {
         return crate::font_tables::lookup(&arg1, &arg2);
     }
-    // Title write goes to the shared document (the getter reads the same
-    // cell), so it must happen before the immutable borrow below — and
-    // before the `gs.dom` early return, since a document always has a
-    // title even with an empty tree.
     if cmd == "set_document_title" {
-        let gs = state.borrow::<SharedState>().clone();
-        gs.borrow().document.set_title(&arg1);
+        gs_rc.borrow().document.set_title(&arg1);
         return "null".into();
     }
     #[cfg(feature = "screenshot")]
-    drop_layout_on_write(state, &cmd, &arg1, &arg2);
-    let (arg1, arg2) = match dom_cmd_mut_state(state, &cmd, arg1, arg2) {
+    drop_layout_on_write(gs_rc, &cmd, &arg1, &arg2);
+    let (arg1, arg2) = match dom_cmd_mut_state(gs_rc, &cmd, arg1, arg2) {
         Ok(answer) => return answer,
         Err(args) => args,
     };
-    let gs = state.borrow::<SharedState>().clone();
-    let gs = gs.borrow();
+    let gs = gs_rc.borrow();
     // The history seed answers without a DOM tree and must survive the
     // no-dom guard: bootstrap reads these to re-seed its history stack
     // before any page script runs (obscura#1105).
@@ -1258,13 +1257,12 @@ pub(super) fn op_dom_inner(state: &OpState, cmd: String, arg1: String, arg2: Str
 /// wire's trailing NUL-namespace tail never corrupts the style compare.
 #[cfg(feature = "screenshot")]
 pub(super) fn set_attr_layout_triage(
-    state: &OpState,
+    gs: &SharedState,
     nid: NodeId,
     name: &str,
     value: &str,
     ns: &str,
 ) {
-    let gs = state.borrow::<SharedState>().clone();
     let gsr = gs.borrow();
     let connected = gsr.dom.as_ref().is_some_and(|d| d.is_connected(nid));
     if !connected {
@@ -1299,12 +1297,11 @@ pub(super) fn set_attr_layout_triage(
 }
 
 #[cfg(feature = "screenshot")]
-pub(super) fn drop_layout_on_write(state: &OpState, cmd: &str, arg1: &str, _arg2: &str) {
+pub(super) fn drop_layout_on_write(gs: &SharedState, cmd: &str, arg1: &str, _arg2: &str) {
     if matches!(
         cmd,
         "set_inner_html" | "set_html_unsafe" | "set_contextual_fragment"
     ) {
-        let gs = state.borrow::<SharedState>().clone();
         let gsr = gs.borrow();
         let connected = arg1
             .split(':')
@@ -1323,7 +1320,6 @@ pub(super) fn drop_layout_on_write(state: &OpState, cmd: &str, arg1: &str, _arg2
         cmd,
         "set_focused" | "set_selection" | "document_write_reset"
     ) {
-        let gs = state.borrow::<SharedState>().clone();
         gs.borrow().drop_layout();
     }
 }
@@ -1332,12 +1328,11 @@ pub(super) fn drop_layout_on_write(state: &OpState, cmd: &str, arg1: &str, _arg2
 /// (viewport, media env, root scroll, CSS clock, transition registry), so
 /// they answer before the read-only borrow the families share.
 #[cfg_attr(not(feature = "screenshot"), allow(unused_variables))]
-pub(super) fn dom_cmd_mut_state(state: &OpState, cmd: &str, arg1: String, arg2: String) -> DomCmd {
+pub(super) fn dom_cmd_mut_state(gs: &SharedState, cmd: &str, arg1: String, arg2: String) -> DomCmd {
     // Persona viewport: needs a mutable borrow, so it runs before the main
     // read-only `gs` alias below (same pattern as set_document_title).
     #[cfg(feature = "screenshot")]
     if cmd == "set_viewport" {
-        let gs = state.borrow::<SharedState>().clone();
         let w = arg1.parse::<f32>().unwrap_or(1920.0);
         let h = arg2.parse::<f32>().unwrap_or(1000.0);
         if w.is_finite() && w > 0.0 && h.is_finite() && h > 0.0 {
@@ -1355,7 +1350,6 @@ pub(super) fn dom_cmd_mut_state(state: &OpState, cmd: &str, arg1: String, arg2: 
     // on the next layout run.
     #[cfg(feature = "screenshot")]
     if cmd == "set_media_env" {
-        let gs = state.borrow::<SharedState>().clone();
         let features: Vec<(String, String)> = serde_json::from_str(&arg1).unwrap_or_default();
         let media_type = if arg2.eq_ignore_ascii_case("print") {
             diting_css::CssMediaType::Print
@@ -1374,7 +1368,6 @@ pub(super) fn dom_cmd_mut_state(state: &OpState, cmd: &str, arg1: String, arg2: 
     // t=0 (the pre-delay state) is a legal sample.
     #[cfg(feature = "screenshot")]
     if cmd == "set_css_time" {
-        let gs = state.borrow::<SharedState>().clone();
         let t = arg1.parse::<f64>().unwrap_or(f64::NAN);
         if t.is_finite() && t >= 0.0 {
             let mut gs = gs.borrow_mut();
@@ -1393,7 +1386,6 @@ pub(super) fn dom_cmd_mut_state(state: &OpState, cmd: &str, arg1: String, arg2: 
     // no-ops (end state stands) — the settled-posture collapse.
     #[cfg(feature = "screenshot")]
     if cmd == "add_css_transition" {
-        let gs = state.borrow::<SharedState>().clone();
         let Some(nid) = arg1.parse::<u32>().ok().map(NodeId::new) else {
             return Ok("ok".into());
         };

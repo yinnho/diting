@@ -37,8 +37,8 @@ use entry::{
 };
 pub use shared_isolate::SharedIsolate;
 pub(crate) use shared_isolate::{
-    active_op_state_fast, active_realm_slots, realm_slots_from_scope, ActiveRealmGuard,
-    ActiveRealmSlot, RealmSlots, RejectionState,
+    active_dom_host_fast, active_op_state_fast, active_realm_slots, realm_slots_from_scope,
+    ActiveRealmGuard, ActiveRealmSlot, RealmSlots, RejectionState,
 };
 use std::cell::{Cell, RefCell};
 use std::future::Future;
@@ -818,6 +818,12 @@ impl Vm {
         }
         self.ops = Some(set);
         state
+    }
+
+    /// Install a direct Rust-to-Rust [`crate::dom_host::DomHost`] on this
+    /// realm so hot WebIDL DOM/style callbacks bypass the `_OPS` V8 trampoline.
+    pub fn set_dom_host(&mut self, host: crate::dom_host::DomHostHandle) {
+        *self.realm_slots.dom_host.borrow_mut() = Some(host);
     }
 
     /// Raw isolate access under the enter/exit discipline — the host's

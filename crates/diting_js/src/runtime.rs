@@ -472,6 +472,7 @@ impl JsRuntime {
                 worker_supervisor.clone();
             ost.put(host_slot);
         }
+        runtime.set_dom_host(Rc::new(crate::ops::JsDomHost::new(state.clone())));
 
         runtime.install_modules(module_loader.clone());
         let ops_ms = t_ops.elapsed().as_micros();

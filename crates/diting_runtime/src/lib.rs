@@ -52,6 +52,7 @@
 //! - terminate 打断一切 catch——停泊态就是中断现场，cancel 后下一轮
 //!   poll 自动重投，无需特殊处理。
 
+pub mod dom_host;
 pub mod driver;
 pub mod foreground;
 pub mod inspector;

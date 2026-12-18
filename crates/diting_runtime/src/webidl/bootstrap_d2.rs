@@ -162,23 +162,29 @@ fn dom_raw_exec<'s>(
             st.set_index(scope, 1, nv.into());
         }
     }
+    let s1 = if a1.is_null_or_undefined() {
+        String::new()
+    } else {
+        a1.to_string(scope)?.to_rust_string_lossy(scope)
+    };
+    let s2 = if a2.is_null_or_undefined() {
+        String::new()
+    } else {
+        a2.to_string(scope)?.to_rust_string_lossy(scope)
+    };
+    let cmd_s = cmd.to_string(scope)?.to_rust_string_lossy(scope);
+    if let Some(out) = crate::dom_host::with_dom_host(scope, |h| h.dom_raw(&cmd_s, &s1, &s2)) {
+        return Some(v8_str(scope, &out).into());
+    }
     let ops = st
         .get_index(scope, 0)
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .or_else(|| {
             get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
         })?;
-    let s1 = if a1.is_null_or_undefined() {
-        v8_str(scope, "")
-    } else {
-        a1.to_string(scope)?
-    };
-    let s2 = if a2.is_null_or_undefined() {
-        v8_str(scope, "")
-    } else {
-        a2.to_string(scope)?
-    };
-    call_method(scope, ops, "op_dom", &[cmd, s1.into(), s2.into()])
+    let v1 = v8_str(scope, &s1);
+    let v2 = v8_str(scope, &s2);
+    call_method(scope, ops, "op_dom", &[cmd, v1.into(), v2.into()])
 }
 
 unsafe extern "C" fn cb_dom_raw(info: *const FunctionCallbackInfo) {
