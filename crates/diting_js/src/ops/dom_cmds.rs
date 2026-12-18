@@ -202,20 +202,6 @@ pub(crate) fn document_base_url_impl(gs: &JsState, dom: &DomTree) -> String {
     folded.unwrap_or(doc_url)
 }
 
-/// `op_dom` family: document-level reads (remaining callers in non-5C-1 modules).
-pub(crate) fn dom_cmd_document(
-    gs: &JsState,
-    _dom: &DomTree,
-    cmd: &str,
-    arg1: String,
-    arg2: String,
-) -> DomCmd {
-    Ok(match cmd {
-        "document_url" => serde_json::to_string(&gs.document.url()).unwrap_or("\"\"".into()),
-        _ => return Err((arg1, arg2)),
-    })
-}
-
 /// `op_dom` family: node identity and tree/shadow navigation.
 pub(crate) fn dom_cmd_tree(
     _gs: &JsState,
@@ -243,22 +229,6 @@ pub(crate) fn dom_cmd_tree(
             let root = NodeId::new(arg1.parse::<u32>().unwrap_or(0));
             let current = NodeId::new(arg2.parse::<u32>().unwrap_or(0));
             dom.prev_in_subtree(root, current)
-                .map(|id| id.raw().to_string())
-                .unwrap_or("-1".into())
-        }
-        // Root of the local tree scope: ordinary parents only, so a shadow
-        // descendant resolves to its ShadowRoot (getRootNode default).
-        "tree_scope_root" => {
-            let nid = arg1.parse::<u32>().unwrap_or(0);
-            dom.tree_scope_root(NodeId::new(nid))
-                .map(|id| id.raw().to_string())
-                .unwrap_or("-1".into())
-        }
-        // Topmost root after crossing ShadowRoot-to-host edges
-        // (getRootNode({ composed: true })).
-        "shadow_including_root" => {
-            let nid = arg1.parse::<u32>().unwrap_or(0);
-            dom.shadow_including_root(NodeId::new(nid))
                 .map(|id| id.raw().to_string())
                 .unwrap_or("-1".into())
         }

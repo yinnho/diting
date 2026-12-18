@@ -613,20 +613,6 @@ pub(crate) fn wrap_elem<'s>(
     call_global(scope, global, "_wrapEl", &[nid]).unwrap_or_else(|| v8::null(scope).into())
 }
 
-pub(crate) fn dom_checked<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    cmd: &str,
-    a1: Local<'s, v8::Value>,
-    a2: Option<Local<'s, v8::Value>>,
-) -> Option<Local<'s, v8::Value>> {
-    let cv = v8_str(scope, cmd);
-    match a2 {
-        Some(v2) => call_global(scope, global, "_dom", &[cv.into(), a1, v2]),
-        None => call_global(scope, global, "_dom", &[cv.into(), a1]),
-    }
-}
-
 pub(crate) fn build_dom_root_ctor<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     name: &str,

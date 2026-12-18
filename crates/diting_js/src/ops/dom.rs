@@ -6,34 +6,13 @@ use diting_ops::diting_op;
 use diting_runtime::op_glue::{EncodeError, ToV8Object};
 use diting_runtime::state::OpState;
 
-use super::dom_cmds::{
-    dom_cmd_attr_state, dom_cmd_create, dom_cmd_document, dom_cmd_mutate, dom_cmd_tree,
-};
+use super::dom_cmds::{dom_cmd_attr_state, dom_cmd_create, dom_cmd_mutate, dom_cmd_tree};
 #[cfg(feature = "screenshot")]
 use super::dom_style::{
     attr_write_is_layout_inert, hit_test_point_impl, style_write_is_paint_only,
 };
 use super::dom_style::{dom_cmd_geometry, dom_cmd_scroll_style, dom_cmd_sheets};
 use super::SharedState;
-
-/// Shadow-including connectivity in one crossing (Phase 5 刀1): the JS
-/// getter used to chain-walk parentNode hop by hop — each hop a memoized
-/// edge read, making this the edge memo's hottest consumer — replicating
-/// tree semantics in JS. The tree already knows the answer; one typed op
-/// replaces the whole chain and nothing is cached anywhere.
-#[diting_op]
-pub(super) fn op_is_connected(state: &OpState, nid: i32) -> bool {
-    let gs = state.borrow::<SharedState>().clone();
-    let gs = gs.borrow();
-    let dom = match &gs.dom {
-        Some(d) => d,
-        None => return false,
-    };
-    let nid = NodeId::new(nid.max(0) as u32);
-    dom.shadow_including_root(nid)
-        .and_then(|r| dom.with_node(r, |n| matches!(n.data, NodeData::Document)))
-        .unwrap_or(false)
-}
 
 /// First ancestor element with a given local name in one crossing (Phase 5
 /// 刀2): the form/select owner walks this replaces paid a parentNode edge
@@ -66,33 +45,6 @@ pub(super) fn op_ancestor_local_name(state: &OpState, nid: i32, #[string] local:
     -1
 }
 
-fn query_root(dom: &DomTree, nid: i32) -> NodeId {
-    if nid < 0 {
-        dom.document()
-    } else {
-        NodeId::new(nid as u32)
-    }
-}
-
-#[diting_op]
-#[object]
-pub(super) fn op_query_selector_all(
-    state: &OpState,
-    nid: i32,
-    #[string] selector: String,
-) -> Result<NodeIdList, deno_error::JsErrorBox> {
-    let gs = state.borrow::<SharedState>().clone();
-    let gs = gs.borrow();
-    let dom = match &gs.dom {
-        Some(d) => d,
-        None => return Ok(NodeIdList(Vec::new())),
-    };
-    let ids = dom
-        .query_selector_all_from(query_root(dom, nid), &selector)
-        .map_err(|e| deno_error::JsErrorBox::new("SyntaxError", e))?;
-    Ok(NodeIdList(ids.iter().map(|id| id.raw() as i32).collect()))
-}
-
 fn tree_node<R>(
     state: &OpState,
     nid: i32,
@@ -112,33 +64,7 @@ fn tree_node<R>(
         .unwrap_or_else(missing)
 }
 
-#[diting_op]
-pub(super) fn op_parent_node(state: &OpState, nid: i32) -> i32 {
-    tree_node(
-        state,
-        nid,
-        || -1,
-        |_, n| n.parent.map(|p| p.raw() as i32).unwrap_or(-1),
-    )
-}
-
-#[diting_op]
-#[string]
-pub(super) fn op_tag_name(state: &OpState, nid: i32) -> String {
-    tree_node(state, nid, String::new, |_, n| {
-        n.as_element()
-            .map(|name| {
-                if name.ns == diting_html5ever::ns!(html) {
-                    name.local.as_str().to_ascii_uppercase()
-                } else {
-                    name.local.as_str().to_string()
-                }
-            })
-            .unwrap_or_default()
-    })
-}
-
-/// Nullable string return for attribute reads: absent (null) and
+/// Nullable string return for form live-value reads: absent (null) and
 /// empty-valued ("") are different answers, and the op framework's string
 /// channel has no Option shape — the object channel constructs either side
 /// directly.
@@ -157,26 +83,6 @@ impl ToV8Object for NullableStr {
             None => Ok(v8::null(scope).into()),
         }
     }
-}
-
-/// Attribute value read in one typed crossing (Phase 5 continuation):
-/// getAttribute is the scraping workload's hottest read (href/src/data-*
-/// extraction) and the string op paid a JSON encode + JS-side parse per
-/// call. Exact-match only, same as the legacy command — case folding stays
-/// in the JS face's retry, so the fast path never pays for it.
-#[diting_op]
-#[object]
-pub(super) fn op_get_attribute(
-    state: &OpState,
-    nid: i32,
-    #[string] name: String,
-) -> Result<NullableStr, deno_error::JsErrorBox> {
-    Ok(tree_node(
-        state,
-        nid,
-        || NullableStr(None),
-        |_, n| NullableStr(n.get_attribute(&name).map(|s| s.to_string())),
-    ))
 }
 
 pub(super) fn create_element_shared(gs: &SharedState, name: &str, ns: &str) -> i32 {
@@ -199,36 +105,6 @@ pub(super) fn create_element_shared(gs: &SharedState, name: &str, ns: &str) -> i
         live_indeterminate: false,
     })
     .raw() as i32
-}
-
-/// Element creation in one typed crossing: createElement is the framework
-/// boot path's hottest mint (React/vdom render loops) and the string op
-/// paid the round-trip serialization per node. Namespace mapping is exactly
-/// the legacy command's: the XHTML namespace passes verbatim, anything else
-/// (including the empty string for the null namespace) is taken as given.
-#[diting_op]
-pub(super) fn op_create_element(
-    state: &OpState,
-    #[string] name: String,
-    #[string] ns: String,
-) -> i32 {
-    let gs = state.borrow::<SharedState>().clone();
-    create_element_shared(&gs, &name, &ns)
-}
-
-/// Text-node mint in one typed crossing: framework render loops create far
-/// more text nodes than elements, and each one paid the string round trip.
-/// The legacy command is a plain NodeData::Text mint with no fixups, so the
-/// typed op is the same construction verbatim.
-#[diting_op]
-pub(super) fn op_create_text_node(state: &OpState, #[string] data: String) -> i32 {
-    let gs = state.borrow::<SharedState>().clone();
-    let gs = gs.borrow();
-    let dom = match &gs.dom {
-        Some(d) => d,
-        None => return -1,
-    };
-    dom.new_node(NodeData::Text { contents: data }).raw() as i32
 }
 
 #[diting_op]
@@ -266,122 +142,6 @@ pub(super) fn op_create_doctype(
         system_id,
     })
     .raw() as i32
-}
-
-/// setAttribute in one typed crossing (Phase 5 刀11): the mutation-storm
-/// workload's hottest write (classList add/remove and style writes all
-/// funnel through here — 4 ops per mutation-loop iteration in the census).
-/// The pipeline is shared verbatim with the legacy string command; only the
-/// wire changes: name/value/ns cross as separate typed strings instead of a
-/// NUL-packed positional (which also fixes the fidelity leak of values that
-/// themselves contain a NUL), and the outcome crosses as a direct v8 object
-/// instead of a serde_json string the JS side re-parsed.
-pub(crate) struct SetAttrOutcome(pub(crate) super::dom_cmds::SetAttrWrite);
-
-impl ToV8Object for SetAttrOutcome {
-    fn to_v8_object<'a, 'i>(
-        self,
-        scope: &mut v8::PinScope<'a, 'i>,
-    ) -> Result<v8::Local<'a, v8::Value>, EncodeError> {
-        let w = self.0;
-        // Null-when-empty: the overwhelming write fires nothing (no observer
-        // watching, no CE upgraded, no id/name/href semantics), and the
-        // object+keystring construction measured SLOWER than the legacy
-        // string round trip it replaced (0.7 vs 0.38µs). v8 null crosses
-        // free and the JS guards already read it as the legacy "true" case.
-        if w.nd.is_none() && w.ce.is_none() && !w.sh && !w.mo && w.sc.is_none() {
-            return Ok(if w.conn {
-                v8::Boolean::new(scope, true).into()
-            } else {
-                v8::null(scope).into()
-            });
-        }
-        let obj = v8::Object::new(scope);
-        let scv: v8::Local<v8::Value> = match &w.sc {
-            Some(ids) => {
-                let arr = v8::Array::new(scope, ids.len() as i32);
-                for (i, id) in ids.iter().enumerate() {
-                    let nv: v8::Local<v8::Value> = v8::Integer::new(scope, *id).into();
-                    arr.set_index(scope, i as u32, nv)
-                        .ok_or(EncodeError("array set"))?;
-                }
-                arr.into()
-            }
-            None => v8::null(scope).into(),
-        };
-        let sc_k = v8::String::new(scope, "sc").ok_or(EncodeError("key alloc"))?;
-        obj.set(scope, sc_k.into(), scv)
-            .ok_or(EncodeError("field set"))?;
-        // nd: array of touched names or v8 null — JS gates on Array.isArray.
-        let ndv: v8::Local<v8::Value> = match &w.nd {
-            Some(names) => {
-                let arr = v8::Array::new(scope, names.len() as i32);
-                for (i, n) in names.iter().enumerate() {
-                    let s = v8::String::new(scope, n).ok_or(EncodeError("str alloc"))?;
-                    arr.set_index(scope, i as u32, s.into())
-                        .ok_or(EncodeError("array set"))?;
-                }
-                arr.into()
-            }
-            None => v8::null(scope).into(),
-        };
-        // ce: positional [nid, local, old, new, ns] exactly as the legacy
-        // json array — old/new/ns are v8 null when absent.
-        let cev: v8::Local<v8::Value> = match &w.ce {
-            Some(rec) => {
-                let arr = v8::Array::new(scope, 5);
-                let nv: v8::Local<v8::Value> = v8::Integer::new(scope, rec.nid).into();
-                arr.set_index(scope, 0, nv)
-                    .ok_or(EncodeError("array set"))?;
-                let lv = v8::String::new(scope, &rec.local).ok_or(EncodeError("str alloc"))?;
-                arr.set_index(scope, 1, lv.into())
-                    .ok_or(EncodeError("array set"))?;
-                for (idx, opt) in [(2u32, &rec.old), (3, &rec.new), (4, &rec.ns)] {
-                    let v: v8::Local<v8::Value> = match opt {
-                        Some(s) => {
-                            let sv = v8::String::new(scope, s).ok_or(EncodeError("str alloc"))?;
-                            sv.into()
-                        }
-                        None => v8::null(scope).into(),
-                    };
-                    arr.set_index(scope, idx, v)
-                        .ok_or(EncodeError("array set"))?;
-                }
-                arr.into()
-            }
-            None => v8::null(scope).into(),
-        };
-        let shv: v8::Local<v8::Value> = v8::Boolean::new(scope, w.sh).into();
-        let mov: v8::Local<v8::Value> = v8::Boolean::new(scope, w.mo).into();
-        let cv: v8::Local<v8::Value> = v8::Boolean::new(scope, w.conn).into();
-        for (name, v) in [
-            ("nd", ndv),
-            ("ce", cev),
-            ("sh", shv),
-            ("mo", mov),
-            ("c", cv),
-        ] {
-            let key = v8::String::new(scope, name).ok_or(EncodeError("key alloc"))?;
-            obj.set(scope, key.into(), v)
-                .ok_or(EncodeError("field set"))?;
-        }
-        Ok(obj.into())
-    }
-}
-
-#[diting_op]
-#[object]
-pub(super) fn op_set_attribute(
-    state: &OpState,
-    nid: i32,
-    #[string] name: String,
-    #[string] value: String,
-    #[string] ns: String,
-) -> Result<SetAttrOutcome, deno_error::JsErrorBox> {
-    let gs = state.borrow::<SharedState>().clone();
-    Ok(SetAttrOutcome(set_attribute_shared(
-        &gs, nid, &name, &value, &ns,
-    )))
 }
 
 pub(super) fn set_attribute_shared(
@@ -465,37 +225,6 @@ pub(super) fn set_text_content_shared(gs: &SharedState, nid: i32, text: &str) ->
         }
     }
     super::dom_cmds::set_text_content_impl(&gs, dom, nid, text)
-}
-
-/// characterData write in one typed crossing (Phase 5 刀13): React-style
-/// text patching pays this per text update (the vdom census's hottest
-/// remaining string op). The whole legacy payload was one bool — the MO
-/// arm flag — so the typed return is the bare bool, no object at all.
-#[diting_op]
-pub(super) fn op_set_text_content(state: &OpState, nid: i32, #[string] text: String) -> bool {
-    let gs = state.borrow::<SharedState>().clone();
-    set_text_content_shared(&gs, nid, &text)
-}
-
-/// Per-node namespace read in one typed crossing: platform_bundle's isHtml
-/// canon pays this per attribute operation through the namespaceURI getter.
-/// Empty string crosses as-is — the null-namespace mapping stays in the JS
-/// getter, exactly as the legacy command's wire.
-#[diting_op]
-#[object]
-pub(super) fn op_namespace_uri(
-    state: &OpState,
-    nid: i32,
-) -> Result<NullableStr, deno_error::JsErrorBox> {
-    Ok(tree_node(
-        state,
-        nid,
-        || NullableStr(None),
-        // Null for non-elements exactly as the legacy command (as_element
-        // gate) — the empty string is the element's own null namespace, a
-        // different verdict the JS getter maps to null itself.
-        |_, n| NullableStr(n.as_element().map(|name| name.ns.as_str().to_string())),
-    ))
 }
 
 /// Form control dirty value (`NodeData::Element::live_value`), single-sourced
@@ -636,18 +365,6 @@ fn set_scroll_axis(state: &OpState, nid: i32, is_root: bool, val: f64, y_axis: b
 /// (screenshot) or `DomTree::scroll_offsets`, and element scrollers live in
 /// `DomTree::scroll_offsets`. No JS `_scrollLeft`/`_scrollTop` mirror exists.
 #[diting_op]
-pub(super) fn op_get_scroll_x(state: &OpState, nid: i32, is_root: bool) -> f64 {
-    let gs = state.borrow::<SharedState>().clone();
-    get_scroll_axis_shared(&gs, nid, is_root, false)
-}
-
-#[diting_op]
-pub(super) fn op_get_scroll_y(state: &OpState, nid: i32, is_root: bool) -> f64 {
-    let gs = state.borrow::<SharedState>().clone();
-    get_scroll_axis_shared(&gs, nid, is_root, true)
-}
-
-#[diting_op]
 pub(super) fn op_set_scroll_x(state: &OpState, nid: i32, is_root: bool, x: f64) -> bool {
     set_scroll_axis(state, nid, is_root, x, false)
 }
@@ -733,30 +450,6 @@ fn child_id_list(state: &OpState, nid: i32, elements_only: bool) -> NodeIdList {
             )
         },
     )
-}
-
-/// Child-list reads as direct v8 arrays (Phase 5 continuation): the scan-op
-/// family already established that native object/array construction beats
-/// JSON encode + JS parse once the payload is structured. The JS face still
-/// owns wrapper identity (`_wrap` / `_wrapEl`); Rust only crosses the tree's
-/// id list without serializing it through a string.
-#[diting_op]
-#[object]
-pub(super) fn op_child_nodes(
-    state: &OpState,
-    nid: i32,
-) -> Result<NodeIdList, deno_error::JsErrorBox> {
-    Ok(child_id_list(state, nid, false))
-}
-
-#[diting_op]
-pub(super) fn op_dom_mutation_epoch(state: &OpState) -> f64 {
-    let gs = state.borrow::<SharedState>();
-    let gs = gs.borrow();
-    gs.dom
-        .as_ref()
-        .map(|d| d.mutation_epoch() as f64)
-        .unwrap_or(0.0)
 }
 
 #[diting_op]
@@ -883,8 +576,7 @@ pub(super) fn op_dom_inner(gs_rc: &SharedState, cmd: String, arg1: String, arg2:
         None => return "null".to_string(),
     };
 
-    dom_cmd_document(&gs, dom, &cmd, arg1, arg2)
-        .or_else(|(arg1, arg2)| dom_cmd_tree(&gs, dom, &cmd, arg1, arg2))
+    dom_cmd_tree(&gs, dom, &cmd, arg1, arg2)
         .or_else(|(arg1, arg2)| dom_cmd_attr_state(&gs, dom, &cmd, arg1, arg2))
         .or_else(|(arg1, arg2)| dom_cmd_mutate(&gs, dom, &cmd, arg1, arg2))
         .or_else(|(arg1, arg2)| dom_cmd_create(&gs, dom, &cmd, arg1, arg2))

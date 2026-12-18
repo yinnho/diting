@@ -15,8 +15,6 @@ use std::sync::Arc;
 
 #[cfg(feature = "screenshot")]
 use diting_dom::{DomTree, NodeId};
-use diting_ops::diting_op;
-use diting_runtime::state::OpState;
 
 #[cfg(feature = "screenshot")]
 use self::unmodeled_var::{cond_prop_bit, populate_unmodeled_var_props, push_json_kv};
@@ -27,7 +25,7 @@ use super::layout_run::{ensure_layout_run_needed, ensure_styles_needed};
 #[cfg(all(test, feature = "screenshot"))]
 use super::state::CachedUnmodeledVarRule;
 #[cfg(feature = "screenshot")]
-use super::{JsState, SharedState};
+use super::JsState;
 
 #[cfg(all(test, feature = "screenshot"))]
 fn cached_unmodeled_var_rules(gs: &JsState) -> Option<Arc<Vec<CachedUnmodeledVarRule>>> {
@@ -89,7 +87,7 @@ fn style_needs_cb_inline(s: &diting_css::ComputedStyle) -> bool {
         || side_needs_cb(&s.margin.left)
 }
 
-#[cfg(feature = "screenshot")]
+#[cfg(all(test, feature = "screenshot"))]
 fn parse_pseudo_and_vp(arg2: &str) -> (u8, Option<&str>) {
     let (pseudo_kind, vp_override, _) = parse_pseudo_vp_and_mode(arg2);
     (pseudo_kind, vp_override)
@@ -257,13 +255,13 @@ fn custom_prop_lookup_parts(
     .unwrap_or_default()
 }
 
-#[cfg(feature = "screenshot")]
+#[cfg(all(test, feature = "screenshot"))]
 fn custom_prop_lookup(gs: &JsState, dom: &DomTree, nid: NodeId, arg2: &str, prop: &str) -> String {
     let (pseudo_kind, vp_override) = parse_pseudo_and_vp(arg2);
     custom_prop_lookup_parts(gs, dom, nid, pseudo_kind, vp_override, prop)
 }
 
-#[cfg(feature = "screenshot")]
+#[cfg(all(test, feature = "screenshot"))]
 fn custom_props_all_json(gs: &JsState, dom: &DomTree, nid: NodeId, arg2: &str) -> String {
     let (pseudo_kind, vp_override) = parse_pseudo_and_vp(arg2);
     with_style_for_custom(gs, dom, nid, vp_override, |s, vp, is_iframe_node| {
@@ -296,74 +294,6 @@ fn custom_props_all_json(gs: &JsState, dom: &DomTree, nid: NodeId, arg2: &str) -
         out
     })
     .unwrap_or_else(|| "{}".to_string())
-}
-
-/// Fast single-property lookup for `getComputedStyle(el).getPropertyValue('--*')`
-/// without serializing all inherited `--*` custom properties into the base JSON
-/// snapshot.
-#[diting_op]
-#[string]
-pub(super) fn op_dom_custom_prop(
-    state: &OpState,
-    nid: u32,
-    #[string] pseudo: String,
-    #[string] prop: String,
-) -> String {
-    #[cfg(feature = "screenshot")]
-    {
-        if !prop.starts_with("--") {
-            return String::new();
-        }
-        let Some(shared) = state.try_borrow::<SharedState>().cloned() else {
-            return String::new();
-        };
-        let gs = shared.borrow();
-        let Some(dom) = gs.dom.as_ref() else {
-            return String::new();
-        };
-        let id = NodeId::new(nid);
-        if !dom.has_node(id) {
-            return String::new();
-        }
-        custom_prop_lookup(&gs, dom, id, &pseudo, &prop)
-    }
-    #[cfg(not(feature = "screenshot"))]
-    {
-        let _ = (state, nid, pseudo, prop);
-        String::new()
-    }
-}
-
-/// Lazy full custom-property JSON map (`{ "--k": "v", ... }`) invoked only
-/// when JS enumerates a `CSSStyleDeclaration` (`.length`, `.item(i)`,
-/// `ownKeys`, `i in cs`).
-#[diting_op]
-#[string]
-pub(super) fn op_dom_custom_props_all(
-    state: &OpState,
-    nid: u32,
-    #[string] pseudo: String,
-) -> String {
-    #[cfg(feature = "screenshot")]
-    {
-        let Some(shared) = state.try_borrow::<SharedState>().cloned() else {
-            return "{}".to_string();
-        };
-        let gs = shared.borrow();
-        let Some(dom) = gs.dom.as_ref() else {
-            return "{}".to_string();
-        };
-        let id = NodeId::new(nid);
-        if !dom.has_node(id) {
-            return "{}".to_string();
-        }
-        custom_props_all_json(&gs, dom, id, &pseudo)
-    }
-    #[cfg(not(feature = "screenshot"))]
-    {
-        let _ = (state, nid, pseudo);
-        "{}".to_string()
-    }
 }
 
 #[cfg(feature = "screenshot")]

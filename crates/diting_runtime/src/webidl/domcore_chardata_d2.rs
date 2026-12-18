@@ -10,8 +10,7 @@ use super::bootstrap_d2::bump_mutation_epoch;
 use super::dom_shims_d1c::install_hidden_val;
 use super::dom_wrap_sel_d1h::wrap_nid_fast;
 use super::domcore_node_d2::{
-    cb_dom_nid_ctor, cb_node_text_content_get, dom_checked, nid_i32, nid_val, v8_text_str,
-    wrap_node,
+    cb_dom_nid_ctor, cb_node_text_content_get, nid_i32, v8_text_str, wrap_node,
 };
 use super::domcore_node_ns_d2::{
     cb_node_is_default_ns, cb_node_is_equal_node, cb_node_is_same_node, cb_node_lookup_ns_uri,
@@ -78,24 +77,24 @@ unsafe extern "C" fn cb_node_get_root_node(info: *const FunctionCallbackInfo) {
         .ok()
         .and_then(|o| get_prop(scope, o, "composed"))
         .is_some_and(|v| v.boolean_value(scope));
-    let cmd = if composed {
-        "shadow_including_root"
-    } else {
-        "tree_scope_root"
-    };
     let this = args.this();
     let global = scope.get_current_context().global(scope);
-    let a1 = nid_val(scope, this);
-    let Some(rn_s) = dom_checked(scope, global, cmd, a1, None) else {
-        return;
-    };
-    let rn = rn_s.number_value(scope).unwrap_or(-1.0);
-    if rn >= 0.0 {
-        let nv = v8::Number::new(scope, rn);
-        let w = wrap_node(scope, global, nv.into());
-        if w.boolean_value(scope) {
-            rv.set(w);
-            return;
+    if let Some(nid) = nid_i32(scope, this) {
+        let rn = crate::dom_host::with_dom_host_ref(scope, |h| {
+            if composed {
+                h.shadow_including_root(nid)
+            } else {
+                h.tree_scope_root(nid)
+            }
+        })
+        .unwrap_or(-1);
+        if rn >= 0 {
+            let nv = v8::Integer::new(scope, rn);
+            let w = wrap_node(scope, global, nv.into());
+            if w.boolean_value(scope) {
+                rv.set(w);
+                return;
+            }
         }
     }
     rv.set(this.into());
