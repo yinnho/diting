@@ -74,15 +74,12 @@ pub(crate) use ed25519::{
     op_subtle_ed25519_check, op_subtle_ed25519_public, op_subtle_ed25519_sign,
     op_subtle_ed25519_verify, op_subtle_x25519_derive, op_subtle_x25519_public,
 };
-mod mlkem;
-pub(crate) use mlkem::{
-    op_subtle_mlkem_decap, op_subtle_mlkem_encap, op_subtle_mlkem_generate, op_subtle_mlkem_public,
-};
 mod crypto_aead;
 mod crypto_argon2;
 mod crypto_keccak;
 mod crypto_mldsa;
 mod crypto_pq_kem;
+mod mlkem;
 pub(crate) use crypto_aead::{op_subtle_aes_ocb, op_subtle_chacha20_poly1305};
 pub(crate) use crypto_argon2::op_subtle_argon2;
 pub(crate) use crypto_keccak::{op_subtle_kmac, op_subtle_xof_digest};
@@ -110,8 +107,6 @@ pub(crate) use crypto_secret::{
 };
 pub use fetch_gate::validate_fetch_url;
 pub(crate) use image_info::op_image_info;
-mod video_info;
-pub(crate) use video_info::op_video_info;
 mod crypto_rsa;
 pub(crate) use crypto_rsa::{
     op_subtle_rsa_import_pkcs8, op_subtle_rsa_import_private, op_subtle_rsa_import_public,
@@ -130,7 +125,6 @@ pub fn our_decls() -> Vec<diting_runtime::op_reg::OpDecl> {
         css::op_css_supports(),
         props::op_register_property(),
         dom::op_dom(),
-        compression::op_inflate(),
         compression::op_codec_create(),
         compression::op_codec_step(),
         timers::op_clock_ms(),
@@ -139,27 +133,15 @@ pub fn our_decls() -> Vec<diting_runtime::op_reg::OpDecl> {
         dom::op_shadow_attach(),
         dom::op_is_connected(),
         dom::op_parent_node(),
-        dom::op_first_child(),
-        dom::op_last_child(),
-        dom::op_next_sibling(),
-        dom::op_prev_sibling(),
-        dom::op_node_type(),
-        dom::op_node_name(),
         dom::op_tag_name(),
-        dom::op_raw_tag_name(),
-        dom::op_text_content(),
         dom::op_child_nodes(),
         dom::op_dom_mutation_epoch(),
         dom::op_element_children(),
         dom::op_element_nav(),
         dom::op_ancestor_local_name(),
-        dom::op_closest_selector(),
-        dom::op_matches_selector(),
         dom::op_get_attribute(),
-        dom::op_get_element_by_id(),
         dom::op_create_element(),
         dom::op_create_text_node(),
-        dom::op_create_comment_node(),
         dom::op_create_processing_instruction(),
         dom::op_create_doctype(),
         dom::op_doctype_info(),
@@ -167,9 +149,7 @@ pub fn our_decls() -> Vec<diting_runtime::op_reg::OpDecl> {
         dom_named::op_named_resolve_batch(),
         dom::op_remove_attribute(),
         dom::op_set_text_content(),
-        dom::op_set_element_text_fast(),
         dom::op_namespace_uri(),
-        dom::op_document_url_typed(),
         dom::op_get_live_value(),
         dom::op_set_live_value(),
         dom::op_get_live_checked(),
@@ -182,7 +162,6 @@ pub fn our_decls() -> Vec<diting_runtime::op_reg::OpDecl> {
         dom_state::op_get_focus_state(),
         dom_state::op_set_user_interacted(),
         dom_state::op_set_active_node(),
-        dom_state::op_selector_valid(),
         dom_state::op_selector_normalize(),
         dom_state::op_registered_prop_info(),
         dom_state::op_registered_prop_names(),
@@ -194,11 +173,7 @@ pub fn our_decls() -> Vec<diting_runtime::op_reg::OpDecl> {
         dom::op_set_scroll_x(),
         dom::op_set_scroll_y(),
         dom::op_hit_test_point(),
-        dom::op_query_selector(),
         dom::op_query_selector_all(),
-        dom::op_document_body(),
-        dom_cmds_scan::op_document_is_quirks(),
-        dom::op_free_subtree(),
         xpath::op_xpath_prefixes(),
         xpath::op_xpath_eval(),
         console::op_console_msg(),
@@ -213,10 +188,6 @@ pub fn our_decls() -> Vec<diting_runtime::op_reg::OpDecl> {
         mo::op_mo_notify(),
         mo::op_mo_flush_drain(),
         mo::op_mo_take_records(),
-        dom_cmds_scan::op_scan_append(),
-        dom_cmds_scan::op_scan_insert_before(),
-        dom_cmds_scan::op_scan_remove(),
-        dom_cmds_scan::op_scan_subtree(),
         script_start::op_script_async_clear(),
         script_start::op_script_async_cleared_q(),
         script_start::op_script_iorder_complete(),
@@ -228,7 +199,6 @@ pub fn our_decls() -> Vec<diting_runtime::op_reg::OpDecl> {
         fetch_ops::op_fetch_take(),
         fetch_ops::op_fetch_url_sync(),
         op_image_info(),
-        op_video_info(),
         op_canvas_png(),
         op_canvas_jpeg(),
         #[cfg(feature = "screenshot")]
@@ -246,7 +216,6 @@ pub fn our_decls() -> Vec<diting_runtime::op_reg::OpDecl> {
         storage::op_idb_write(),
         nav::op_navigate(),
         nav::op_history_jump_to(),
-        nav::op_binding_called(),
         nav::op_bypass_service_worker(),
         nav::op_sw_state_flags(),
         nav::op_sw_list_regs(),
@@ -283,10 +252,6 @@ pub fn our_decls() -> Vec<diting_runtime::op_reg::OpDecl> {
         op_subtle_ed448_verify(),
         op_subtle_x448_public(),
         op_subtle_x448_derive(),
-        op_subtle_mlkem_generate(),
-        op_subtle_mlkem_public(),
-        op_subtle_mlkem_encap(),
-        op_subtle_mlkem_decap(),
         op_subtle_xof_digest(),
         op_subtle_kmac(),
         op_subtle_chacha20_poly1305(),

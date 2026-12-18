@@ -50,23 +50,12 @@ fn resolve_elem_global<'s>(
     global: Local<'_, v8::Object>,
     this: Local<'_, v8::Object>,
 ) -> Local<'s, v8::Object> {
-    if with_dom_host(scope, |_| ()).is_some() {
-        if let Some(cctx) = this.get_creation_context(scope) {
-            if cctx != scope.get_current_context() {
-                return cctx.global(scope);
-            }
+    if let Some(cctx) = this.get_creation_context(scope) {
+        if cctx != scope.get_current_context() {
+            return cctx.global(scope);
         }
-        return v8::Local::new(scope, global);
     }
-    if ops_obj(scope, global)
-        .and_then(|ops| get_prop(scope, ops, "op_get_attribute"))
-        .is_some_and(|v| v.is_function())
-    {
-        return v8::Local::new(scope, global);
-    }
-    this.get_creation_context(scope)
-        .map(|ctx| ctx.global(scope))
-        .unwrap_or_else(|| v8::Local::new(scope, global))
+    v8::Local::new(scope, global)
 }
 
 pub(crate) fn get_element_attr_native<'s>(
@@ -76,68 +65,39 @@ pub(crate) fn get_element_attr_native<'s>(
     n_arg: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Value>> {
     let global = resolve_elem_global(scope, global, this);
-    if let Some(nid) = nid_i32(scope, this).filter(|&n| n >= 0) {
-        let n_js = n_arg.to_string(scope)?;
-        let n_rust = n_js.to_rust_string_lossy(scope);
-        if let Some((val_opt, is_nonce, host_conn)) = with_dom_host(scope, |h| {
-            let val = h.get_attribute(nid, &n_rust).or_else(|| {
-                if n_rust.bytes().any(|b| b.is_ascii_uppercase()) && h.wrap_meta(nid).is_html_ns {
-                    let lower = n_rust.to_ascii_lowercase();
-                    h.get_attribute(nid, &lower)
-                } else {
-                    None
-                }
-            });
-            let is_nonce = val.is_some() && n_rust.eq_ignore_ascii_case("nonce");
-            let host_conn = is_nonce && h.is_connected(nid);
-            (val, is_nonce, host_conn)
-        }) {
-            let Some(val_s) = val_opt else {
-                return Some(v8::null(scope).into());
-            };
-            let res: Local<v8::Value> = v8_str(scope, &val_s).into();
-            // HTML §2.6.9 cryptographic nonce hiding: connected elements hide their
-            // `nonce` content attribute (returning "") while preserving [[CryptographicNonce]].
-            if is_nonce {
-                if super::trusted_types_d2::get_crypto_nonce_slot(scope, this).is_none()
-                    && !val_s.is_empty()
-                {
-                    super::trusted_types_d2::set_crypto_nonce_slot(scope, this, res);
-                }
-                if is_elem_connected_fast(scope, global, this, Some(nid), Some(host_conn)) {
-                    return Some(v8::String::empty(scope).into());
-                }
-            }
-            return Some(res);
-        }
-    }
-    let ops = ops_obj(scope, global)?;
-    let nid = nid_val(scope, this);
-    let v = call_method(scope, ops, "op_get_attribute", &[nid, n_arg])?;
-    let res = if v.is_null() {
-        if let Some(ln) = call_global(scope, global, "_htmlAttrName", &[this.into(), n_arg])
-            .filter(|x| !x.strict_equals(n_arg))
-        {
-            call_method(scope, ops, "op_get_attribute", &[nid, ln]).unwrap_or(v)
-        } else {
-            v
-        }
-    } else {
-        v
+    let n_js = n_arg.to_string(scope)?;
+    let n_rust = n_js.to_rust_string_lossy(scope);
+    let Some(nid) = nid_i32(scope, this).filter(|&n| n >= 0) else {
+        return Some(v8::null(scope).into());
     };
+    let Some((val_opt, is_nonce, host_conn)) = with_dom_host(scope, |h| {
+        let val = h.get_attribute(nid, &n_rust).or_else(|| {
+            if n_rust.bytes().any(|b| b.is_ascii_uppercase()) && h.wrap_meta(nid).is_html_ns {
+                let lower = n_rust.to_ascii_lowercase();
+                h.get_attribute(nid, &lower)
+            } else {
+                None
+            }
+        });
+        let is_nonce = val.is_some() && n_rust.eq_ignore_ascii_case("nonce");
+        let host_conn = is_nonce && h.is_connected(nid);
+        (val, is_nonce, host_conn)
+    }) else {
+        return Some(v8::null(scope).into());
+    };
+    let Some(val_s) = val_opt else {
+        return Some(v8::null(scope).into());
+    };
+    let res: Local<v8::Value> = v8_str(scope, &val_s).into();
     // HTML §2.6.9 cryptographic nonce hiding: connected elements hide their
     // `nonce` content attribute (returning "") while preserving [[CryptographicNonce]].
-    if !res.is_null_or_undefined()
-        && n_arg
-            .to_string(scope)
-            .is_some_and(|s| s.to_rust_string_lossy(scope).eq_ignore_ascii_case("nonce"))
-    {
+    if is_nonce {
         if super::trusted_types_d2::get_crypto_nonce_slot(scope, this).is_none()
-            && !res.to_rust_string_lossy(scope).is_empty()
+            && !val_s.is_empty()
         {
             super::trusted_types_d2::set_crypto_nonce_slot(scope, this, res);
         }
-        if get_prop(scope, this, "isConnected").is_some_and(|c| c.boolean_value(scope)) {
+        if is_elem_connected_fast(scope, global, this, Some(nid), Some(host_conn)) {
             return Some(v8::String::empty(scope).into());
         }
     }
@@ -282,13 +242,11 @@ fn normalize_html_attr_name<'s>(
         return Some((raw_s, raw));
     }
     if let Some(nid) = nid_i32(scope, this).filter(|&n| n >= 0) {
-        if let Some(is_html) = with_dom_host(scope, |h| h.wrap_meta(nid).is_html_ns) {
-            if is_html {
-                let lower = raw.to_ascii_lowercase();
-                return Some((v8_str(scope, &lower), lower));
-            }
-            return Some((raw_s, raw));
+        if with_dom_host(scope, |h| h.wrap_meta(nid).is_html_ns).unwrap_or(false) {
+            let lower = raw.to_ascii_lowercase();
+            return Some((v8_str(scope, &lower), lower));
         }
+        return Some((raw_s, raw));
     }
     let n_v = call_global(scope, global, "_htmlAttrName", &[this.into(), raw_s.into()])
         .and_then(|v| v.to_string(scope))?;
@@ -311,35 +269,19 @@ fn normalized_input_type(
     scope: &mut v8::PinScope<'_, '_>,
     el: Local<'_, v8::Object>,
 ) -> Option<String> {
-    if let Some(nid) = nid_i32(scope, el).filter(|&n| n >= 0) {
-        if let Some(res) = with_dom_host(scope, |h| {
-            let raw_tag = h.raw_tag_name(nid);
-            let ln = raw_tag.split_once(':').map(|(_, r)| r).unwrap_or(&raw_tag);
-            if ln != "input" {
-                return None;
-            }
-            let raw = h
-                .get_attribute(nid, "type")
-                .map(|s| s.to_ascii_lowercase())
-                .unwrap_or_else(|| "text".to_string());
-            Some(normalize_input_type_str(raw))
-        }) {
-            return res;
+    let nid = nid_i32(scope, el).filter(|&n| n >= 0)?;
+    with_dom_host(scope, |h| {
+        let raw_tag = h.raw_tag_name(nid);
+        let ln = raw_tag.split_once(':').map(|(_, r)| r).unwrap_or(&raw_tag);
+        if ln != "input" {
+            return None;
         }
-    }
-    if get_prop(scope, el, "localName")
-        .map(|v| v.to_rust_string_lossy(scope))
-        .as_deref()
-        != Some("input")
-    {
-        return None;
-    }
-    let tk = v8_str(scope, "type");
-    let raw = call_method(scope, el, "getAttribute", &[tk.into()])
-        .filter(|v| !v.is_null_or_undefined())
-        .map(|v| v.to_rust_string_lossy(scope).to_ascii_lowercase())
-        .unwrap_or_else(|| "text".to_string());
-    Some(normalize_input_type_str(raw))
+        let raw = h
+            .get_attribute(nid, "type")
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_else(|| "text".to_string());
+        Some(normalize_input_type_str(raw))
+    })?
 }
 
 pub(crate) fn set_element_attr_native(
@@ -379,19 +321,13 @@ pub(crate) fn set_element_attr_native(
         let _ = super::csp_report_d2::check_element_csp(scope, global, "style-attr", "", &style_s);
     }
     if n_str == "href" {
-        let is_base_conn = if let Some(nid) = nid_opt {
-            with_dom_host(scope, |h| {
-                h.raw_tag_name(nid).eq_ignore_ascii_case("base") && h.is_connected(nid)
+        let is_base_conn = nid_opt
+            .and_then(|nid| {
+                with_dom_host(scope, |h| {
+                    h.raw_tag_name(nid).eq_ignore_ascii_case("base") && h.is_connected(nid)
+                })
             })
-        } else {
-            None
-        }
-        .unwrap_or_else(|| {
-            get_prop(scope, this, "tagName")
-                .filter(|v| v.is_string())
-                .is_some_and(|v| v.to_rust_string_lossy(scope).eq_ignore_ascii_case("BASE"))
-                && get_prop(scope, this, "isConnected").is_some_and(|c| c.boolean_value(scope))
-        });
+            .unwrap_or(false);
         if is_base_conn {
             let href_s = val_s.to_rust_string_lossy(scope);
             let _ = super::csp_report_d2::check_element_csp(scope, global, "base-uri", &href_s, "");
@@ -407,16 +343,10 @@ pub(crate) fn set_element_attr_native(
     } else {
         None
     };
-    let details_had_open = if n_str == "open" {
-        nid_opt
+    let details_had_open = n_str == "open"
+        && nid_opt
             .and_then(|nid| with_dom_host(scope, |h| h.get_attribute(nid, "open").is_some()))
-            .unwrap_or_else(|| {
-                call_method(scope, this, "hasAttribute", &[n_v.into()])
-                    .is_some_and(|v| v.boolean_value(scope))
-            })
-    } else {
-        false
-    };
+            .unwrap_or(false);
     bump_mutation_epoch(scope, global);
     // `slot`/`name` can emit shadow-DOM `slotchange` (`sc`) which `DomAttrWrite`
     // does not carry; route those rare writes through `_OPS`.
@@ -742,26 +672,14 @@ pub(crate) fn remove_element_attr_native(
         None
     };
     let nid_opt = nid_i32(scope, this).filter(|&n| n >= 0);
-    let details_had_open = if n_str == "open" {
-        nid_opt
+    let details_had_open = n_str == "open"
+        && nid_opt
             .and_then(|nid| with_dom_host(scope, |h| h.get_attribute(nid, "open").is_some()))
-            .unwrap_or_else(|| {
-                call_method(scope, this, "hasAttribute", &[n_v.into()])
-                    .is_some_and(|v| v.boolean_value(scope))
-            })
-    } else {
-        false
-    };
-    let had_on_attr = if n_str.starts_with("on") {
-        nid_opt
+            .unwrap_or(false);
+    let had_on_attr = n_str.starts_with("on")
+        && nid_opt
             .and_then(|nid| with_dom_host(scope, |h| h.get_attribute(nid, &n_str).is_some()))
-            .unwrap_or_else(|| {
-                call_method(scope, this, "getAttribute", &[n_v.into()])
-                    .is_some_and(|v| !v.is_null())
-            })
-    } else {
-        false
-    };
+            .unwrap_or(false);
     bump_mutation_epoch(scope, global);
     let host_write = if n_str != "slot" && n_str != "name" {
         nid_opt.and_then(|nid| with_dom_host(scope, |h| h.remove_attribute(nid, &n_str, false, "")))
@@ -871,45 +789,24 @@ pub(super) unsafe extern "C" fn cb_el_rm_attr_ns(info: *const FunctionCallbackIn
     let n_rust = n_s.to_rust_string_lossy(scope);
     let ln = n_rust.to_ascii_lowercase();
     let nid_opt = nid_i32(scope, this).filter(|&n| n >= 0);
-    let had_on_attr = if ns_arg.is_null_or_undefined() && ln.starts_with("on") {
-        nid_opt
+    let had_on_attr = ns_arg.is_null_or_undefined()
+        && ln.starts_with("on")
+        && nid_opt
             .and_then(|nid| with_dom_host(scope, |h| h.get_attribute(nid, &n_rust).is_some()))
-            .unwrap_or_else(|| {
-                call_method(scope, this, "getAttribute", &[n_s.into()])
-                    .is_some_and(|v| !v.is_null())
-            })
-    } else {
-        false
-    };
+            .unwrap_or(false);
     bump_mutation_epoch(scope, global);
-    let host_write = nid_opt.and_then(|nid| {
+    let Some(w) = nid_opt.and_then(|nid| {
         let ns_rust = if ns_arg.is_null_or_undefined() {
             String::new()
         } else {
             ns_s.to_rust_string_lossy(scope)
         };
         with_dom_host(scope, |h| h.remove_attribute(nid, &n_rust, true, &ns_rust))
-    });
-    let is_conn = if let Some(w) = host_write {
-        handle_dom_attr_write(scope, global, this, &w, false);
-        w.conn
-    } else {
-        let Some(ops) = ops_obj(scope, global) else {
-            return;
-        };
-        let nid = nid_val(scope, this);
-        let bt = v8::Boolean::new(scope, true);
-        let Some(ar_v) = call_method(
-            scope,
-            ops,
-            "op_remove_attribute",
-            &[nid, n_s.into(), bt.into(), ns_s.into()],
-        ) else {
-            return;
-        };
-        handle_attr_op_result(scope, global, this, ar_v, false);
-        attr_result_connected(scope, ar_v)
+    }) else {
+        return;
     };
+    handle_dom_attr_write(scope, global, this, &w, false);
+    let is_conn = w.conn;
     if ns_arg.is_null_or_undefined() && ln.starts_with("on") {
         super::domcore_elem_query_d2::invalidate_inline_handler(
             scope,
@@ -966,25 +863,16 @@ pub(super) unsafe extern "C" fn cb_el_has_attrs(info: *const FunctionCallbackInf
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    let nid_opt = nid_i32(scope, args.this()).filter(|&n| n >= 0);
-    if let Some(nid) = nid_opt {
-        if let Some(non_empty) = with_dom_host(scope, |h| {
-            h.dom_raw("has_attributes", &nid.to_string(), "") == "1"
-        }) {
-            rv.set_bool(non_empty);
-            return;
-        }
-    }
-    let global = scope.get_current_context().global(scope);
-    let cmd = v8_str(scope, "has_attributes");
-    let nid = nid_val(scope, args.this());
-    let Some(res) = call_global(scope, global, "_dom", &[cmd.into(), nid]) else {
+    if let Some(nid) = nid_i32(scope, args.this()).filter(|&n| n >= 0) {
+        let non_empty = with_dom_host(scope, |h| h.attribute_count(nid) > 0).unwrap_or(false);
+        rv.set_bool(non_empty);
         return;
-    };
-    let non_empty = res
-        .to_string(scope)
-        .is_some_and(|s| s.to_rust_string_lossy(scope) == "1");
-    rv.set_bool(non_empty);
+    }
+    let nid = nid_val(scope, args.this());
+    if !super::bootstrap_d2::check_dom_numeric_arg_val(scope, nid) {
+        return;
+    }
+    rv.set_bool(false);
 }
 
 pub(super) unsafe extern "C" fn cb_el_toggle_attr(info: *const FunctionCallbackInfo) {

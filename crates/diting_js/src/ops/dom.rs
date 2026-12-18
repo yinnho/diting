@@ -66,69 +66,12 @@ pub(super) fn op_ancestor_local_name(state: &OpState, nid: i32, #[string] local:
     -1
 }
 
-/// Element.closest() in one crossing (Phase 5 刀2): the generic selector
-/// chain-walk is the remaining parentNode consumer shape from the #225 hot
-/// ring — a memoized edge read plus a matches_selector string crossing per
-/// hop. The tree parses once and walks itself; :scope stays bound to the
-/// closest() receiver (the binding Chrome gives `:has(> :scope)`) instead of
-/// rebounding per ancestor as the emulation did. Parse/unsupported-selector
-/// errors keep the legacy op_dom face's verdict: no match.
-#[diting_op]
-pub(super) fn op_closest_selector(
-    state: &OpState,
-    nid: i32,
-    #[string] selector: String,
-) -> Result<i32, deno_error::JsErrorBox> {
-    let gs = state.borrow::<SharedState>().clone();
-    let gs = gs.borrow();
-    let dom = match &gs.dom {
-        Some(d) => d,
-        None => return Ok(-1),
-    };
-    dom.closest_selector(NodeId::new(nid.max(0) as u32), &selector)
-        .map(|opt| opt.map(|id| id.raw() as i32).unwrap_or(-1))
-        .map_err(|e| deno_error::JsErrorBox::new("SyntaxError", e))
-}
-
 fn query_root(dom: &DomTree, nid: i32) -> NodeId {
     if nid < 0 {
         dom.document()
     } else {
         NodeId::new(nid as u32)
     }
-}
-
-#[diting_op]
-pub(super) fn op_matches_selector(
-    state: &OpState,
-    nid: i32,
-    #[string] selector: String,
-) -> Result<bool, deno_error::JsErrorBox> {
-    let gs = state.borrow::<SharedState>().clone();
-    let gs = gs.borrow();
-    let dom = match &gs.dom {
-        Some(d) => d,
-        None => return Ok(false),
-    };
-    dom.matches_selector(NodeId::new(nid.max(0) as u32), &selector)
-        .map_err(|e| deno_error::JsErrorBox::new("SyntaxError", e))
-}
-
-#[diting_op]
-pub(super) fn op_query_selector(
-    state: &OpState,
-    nid: i32,
-    #[string] selector: String,
-) -> Result<i32, deno_error::JsErrorBox> {
-    let gs = state.borrow::<SharedState>().clone();
-    let gs = gs.borrow();
-    let dom = match &gs.dom {
-        Some(d) => d,
-        None => return Ok(-1),
-    };
-    dom.query_selector_from(query_root(dom, nid), &selector)
-        .map(|opt| opt.map(|id| id.raw() as i32).unwrap_or(-1))
-        .map_err(|e| deno_error::JsErrorBox::new("SyntaxError", e))
 }
 
 #[diting_op]
@@ -150,75 +93,6 @@ pub(super) fn op_query_selector_all(
     Ok(NodeIdList(ids.iter().map(|id| id.raw() as i32).collect()))
 }
 
-/// Phase 5 刀17: free a detached component's arena slots. The JS-side
-/// wrapper GC (weak cache + FinalizationRegistry) drives this: a detached
-/// tree component whose members have no live wrappers can never be reached
-/// again — new references cannot form from outside a detached component —
-/// so its slots recycle. Safety rails, all cheap:
-///   1. root must resolve (a dead/alien nid refuses),
-///   2. root must have no parent (the component root, not a member),
-///   3. root must not be the document node,
-///   4. root must not be a shadow root (host-owned lifetime).
-/// Reference liveness cannot be verified Rust-side, but connectivity can —
-/// and the single-threaded JS caller makes the decision synchronously with
-/// this call, so no re-attachment can interleave. Generation tagging makes
-/// every side table safe even if a caller bug slips past the rails.
-#[diting_op]
-pub(super) fn op_free_subtree(state: &OpState, root: i32) -> i32 {
-    let gs = state.borrow::<SharedState>().clone();
-    let gs = gs.borrow();
-    let Some(dom) = &gs.dom else { return 0 };
-    let nid = NodeId::new(root.max(0) as u32);
-    let Some(node) = dom.get_node(nid) else {
-        return 0;
-    };
-    if node.parent.is_some() {
-        return 0;
-    }
-    if nid == dom.document() || dom.is_shadow_root(nid) {
-        return 0;
-    }
-    dom.remove(nid);
-    1
-}
-
-#[diting_op]
-pub(super) fn op_document_body(state: &OpState) -> i32 {
-    let gs = state.borrow::<SharedState>().clone();
-    let gs = gs.borrow();
-    let dom = match &gs.dom {
-        Some(d) => d,
-        None => return -1,
-    };
-    let html = dom.children(dom.document()).into_iter().find(|id| {
-        dom.with_node(*id, |n| match &n.data {
-            NodeData::Element { name, .. } => {
-                name.ns == diting_html5ever::ns!(html) && name.local.as_str() == "html"
-            }
-            _ => false,
-        })
-        .unwrap_or(false)
-    });
-    let Some(html) = html else {
-        return -1;
-    };
-    for id in dom.children(html) {
-        let hit = dom
-            .with_node(id, |n| match &n.data {
-                NodeData::Element { name, .. } => {
-                    name.ns == diting_html5ever::ns!(html)
-                        && matches!(name.local.as_str(), "body" | "frameset")
-                }
-                _ => false,
-            })
-            .unwrap_or(false);
-        if hit {
-            return id.raw() as i32;
-        }
-    }
-    -1
-}
-
 fn tree_node<R>(
     state: &OpState,
     nid: i32,
@@ -238,92 +112,14 @@ fn tree_node<R>(
         .unwrap_or_else(missing)
 }
 
-fn tree_edge(state: &OpState, nid: i32, pick: impl FnOnce(&DomNode) -> Option<NodeId>) -> i32 {
+#[diting_op]
+pub(super) fn op_parent_node(state: &OpState, nid: i32) -> i32 {
     tree_node(
         state,
         nid,
         || -1,
-        |_, n| pick(n).map(|p| p.raw() as i32).unwrap_or(-1),
+        |_, n| n.parent.map(|p| p.raw() as i32).unwrap_or(-1),
     )
-}
-
-/// Tree-edge reads in one typed crossing each (Phase 5 刀2): the string
-/// multiplexer paid arg-stringify + parse + result-alloc + JS coercion per
-/// access, which is what forced the parentNode edge memo into existence
-/// (#225). parentNode's memo stays for now — hit cost still beats any
-/// crossing — while the uncached child/sibling edges drop the string tax
-/// directly. Fresh-binary probe: string edge reads cost ~1.7µs against
-/// ~0.36-0.46µs for this typed shape.
-#[diting_op]
-pub(super) fn op_parent_node(state: &OpState, nid: i32) -> i32 {
-    tree_edge(state, nid, |n| n.parent)
-}
-
-#[diting_op]
-pub(super) fn op_first_child(state: &OpState, nid: i32) -> i32 {
-    tree_edge(state, nid, |n| n.first_child)
-}
-
-#[diting_op]
-pub(super) fn op_last_child(state: &OpState, nid: i32) -> i32 {
-    tree_edge(state, nid, |n| n.last_child)
-}
-
-#[diting_op]
-pub(super) fn op_next_sibling(state: &OpState, nid: i32) -> i32 {
-    tree_edge(state, nid, |n| n.next_sibling)
-}
-
-#[diting_op]
-pub(super) fn op_prev_sibling(state: &OpState, nid: i32) -> i32 {
-    tree_edge(state, nid, |n| n.prev_sibling)
-}
-
-/// Leaf data reads in one typed crossing each (Phase 5 continuation): the
-/// string path paid command parse plus JSON encode/decode for what is often
-/// a fixed token. `_wrap` itself reads nodeType/tagName for every fresh
-/// wrapper, so these are bootstrap-hot even when page script never touches
-/// the getters directly.
-#[diting_op]
-pub(super) fn op_node_type(state: &OpState, nid: i32) -> i32 {
-    tree_node(
-        state,
-        nid,
-        || 0,
-        |_, n| match &n.data {
-            NodeData::Document => 9,
-            NodeData::DocumentFragment => 11,
-            NodeData::Element { .. } => 1,
-            NodeData::Text { .. } => 3,
-            NodeData::Comment { .. } => 8,
-            NodeData::Doctype { .. } => 10,
-            NodeData::ProcessingInstruction { .. } => 7,
-        },
-    )
-}
-
-fn dom_node_name(data: &NodeData) -> String {
-    match data {
-        NodeData::Document => "#document".to_string(),
-        NodeData::DocumentFragment => "#document-fragment".to_string(),
-        NodeData::Element { name, .. } => {
-            if name.ns == diting_html5ever::ns!(html) {
-                name.local.as_str().to_ascii_uppercase()
-            } else {
-                name.local.as_str().to_string()
-            }
-        }
-        NodeData::Text { .. } => "#text".to_string(),
-        NodeData::Comment { .. } => "#comment".to_string(),
-        NodeData::Doctype { name, .. } => name.clone(),
-        NodeData::ProcessingInstruction { target, .. } => target.clone(),
-    }
-}
-
-#[diting_op]
-#[string]
-pub(super) fn op_node_name(state: &OpState, nid: i32) -> String {
-    tree_node(state, nid, String::new, |_, n| dom_node_name(&n.data))
 }
 
 #[diting_op]
@@ -339,24 +135,6 @@ pub(super) fn op_tag_name(state: &OpState, nid: i32) -> String {
                 }
             })
             .unwrap_or_default()
-    })
-}
-
-#[diting_op]
-#[string]
-pub(super) fn op_raw_tag_name(state: &OpState, nid: i32) -> String {
-    tree_node(state, nid, String::new, |_, n| {
-        n.as_element()
-            .map(|name| name.local.as_str().to_string())
-            .unwrap_or_default()
-    })
-}
-
-#[diting_op]
-#[string]
-pub(super) fn op_text_content(state: &OpState, nid: i32) -> String {
-    tree_node(state, nid, String::new, |dom, _| {
-        dom.text_content(NodeId::new(nid.max(0) as u32))
     })
 }
 
@@ -401,6 +179,28 @@ pub(super) fn op_get_attribute(
     ))
 }
 
+pub(super) fn create_element_shared(gs: &SharedState, name: &str, ns: &str) -> i32 {
+    let gs = gs.borrow();
+    let Some(dom) = &gs.dom else {
+        return -1;
+    };
+    let ns = if ns == "http://www.w3.org/1999/xhtml" {
+        diting_html5ever::ns!(html)
+    } else {
+        diting_html5ever::Namespace::from(ns)
+    };
+    dom.new_node(NodeData::Element {
+        name: diting_html5ever::QualName::new(None, ns, diting_html5ever::LocalName::from(name)),
+        attrs: vec![],
+        template_contents: None,
+        mathml_annotation_xml_integration_point: false,
+        live_value: None,
+        live_checked: None,
+        live_indeterminate: false,
+    })
+    .raw() as i32
+}
+
 /// Element creation in one typed crossing: createElement is the framework
 /// boot path's hottest mint (React/vdom render loops) and the string op
 /// paid the round-trip serialization per node. Namespace mapping is exactly
@@ -413,30 +213,7 @@ pub(super) fn op_create_element(
     #[string] ns: String,
 ) -> i32 {
     let gs = state.borrow::<SharedState>().clone();
-    let gs = gs.borrow();
-    let dom = match &gs.dom {
-        Some(d) => d,
-        None => return -1,
-    };
-    let ns = if ns == "http://www.w3.org/1999/xhtml" {
-        diting_html5ever::ns!(html)
-    } else {
-        diting_html5ever::Namespace::from(ns.as_str())
-    };
-    dom.new_node(NodeData::Element {
-        name: diting_html5ever::QualName::new(
-            None,
-            ns,
-            diting_html5ever::LocalName::from(name.as_str()),
-        ),
-        attrs: vec![],
-        template_contents: None,
-        mathml_annotation_xml_integration_point: false,
-        live_value: None,
-        live_checked: None,
-        live_indeterminate: false,
-    })
-    .raw() as i32
+    create_element_shared(&gs, &name, &ns)
 }
 
 /// Text-node mint in one typed crossing: framework render loops create far
@@ -452,18 +229,6 @@ pub(super) fn op_create_text_node(state: &OpState, #[string] data: String) -> i3
         None => return -1,
     };
     dom.new_node(NodeData::Text { contents: data }).raw() as i32
-}
-
-/// Comment mint in one typed crossing — same shape as the text op.
-#[diting_op]
-pub(super) fn op_create_comment_node(state: &OpState, #[string] data: String) -> i32 {
-    let gs = state.borrow::<SharedState>().clone();
-    let gs = gs.borrow();
-    let dom = match &gs.dom {
-        Some(d) => d,
-        None => return -1,
-    };
-    dom.new_node(NodeData::Comment { contents: data }).raw() as i32
 }
 
 #[diting_op]
@@ -709,18 +474,11 @@ pub(super) fn remove_attribute_shared(
     super::dom_cmds::remove_attribute_impl(&gsr, dom, nid, name, has_ns, ns_opt)
 }
 
-/// characterData write in one typed crossing (Phase 5 刀13): React-style
-/// text patching pays this per text update (the vdom census's hottest
-/// remaining string op). The whole legacy payload was one bool — the MO
-/// arm flag — so the typed return is the bare bool, no object at all.
-#[diting_op]
-pub(super) fn op_set_text_content(state: &OpState, nid: i32, #[string] text: String) -> bool {
+pub(super) fn set_text_content_shared(gs: &SharedState, nid: i32, text: &str) -> bool {
     let nid = NodeId::new(nid.max(0) as u32);
-    let gs = state.borrow::<SharedState>().clone();
     let gs = gs.borrow();
-    let dom = match &gs.dom {
-        Some(d) => d,
-        None => return false,
+    let Some(dom) = &gs.dom else {
+        return false;
     };
     #[cfg(feature = "screenshot")]
     {
@@ -729,7 +487,7 @@ pub(super) fn op_set_text_content(state: &OpState, nid: i32, #[string] text: Str
         } else {
             let same = dom
                 .with_node(nid, |n| match &n.data {
-                    NodeData::Text { contents } => contents == &text,
+                    NodeData::Text { contents } => contents == text,
                     _ => false,
                 })
                 .unwrap_or(false);
@@ -738,19 +496,17 @@ pub(super) fn op_set_text_content(state: &OpState, nid: i32, #[string] text: Str
             }
         }
     }
-    super::dom_cmds::set_text_content_impl(&gs, dom, nid, &text)
+    super::dom_cmds::set_text_content_impl(&gs, dom, nid, text)
 }
 
-/// Fast single-op path for simple `Element.textContent = "..."` writes.
+/// characterData write in one typed crossing (Phase 5 刀13): React-style
+/// text patching pays this per text update (the vdom census's hottest
+/// remaining string op). The whole legacy payload was one bool — the MO
+/// arm flag — so the typed return is the bare bool, no object at all.
 #[diting_op]
-pub(super) fn op_set_element_text_fast(state: &OpState, nid: i32, #[string] text: String) -> bool {
-    let nid = NodeId::new(nid.max(0) as u32);
+pub(super) fn op_set_text_content(state: &OpState, nid: i32, #[string] text: String) -> bool {
     let gs = state.borrow::<SharedState>().clone();
-    let gs = gs.borrow();
-    let Some(dom) = &gs.dom else {
-        return false;
-    };
-    super::dom_cmds::set_element_text_fast_impl(&gs, dom, nid, &text)
+    set_text_content_shared(&gs, nid, &text)
 }
 
 /// Per-node namespace read in one typed crossing: platform_bundle's isHtml
@@ -774,18 +530,6 @@ pub(super) fn op_namespace_uri(
     ))
 }
 
-/// Document URL in one typed crossing: contentType derivation reads it per
-/// isHtml verdict in the platform attr layer.
-#[diting_op]
-#[object]
-pub(super) fn op_document_url_typed(
-    state: &OpState,
-) -> Result<NullableStr, deno_error::JsErrorBox> {
-    let gs = state.borrow::<SharedState>().clone();
-    let gs = gs.borrow();
-    Ok(NullableStr(Some(gs.document.url().to_string())))
-}
-
 /// Form control dirty value (`NodeData::Element::live_value`), single-sourced
 /// in Rust so JS accessors, CSS selectors, and paint share one copy.
 #[diting_op]
@@ -802,8 +546,7 @@ pub(super) fn op_get_live_value(
     ))
 }
 
-#[diting_op]
-pub(super) fn op_set_live_value(state: &OpState, nid: i32, #[string] value: String) {
+fn mutate_live_node(state: &OpState, nid: i32, f: impl FnOnce(&DomTree, NodeId)) {
     let nid = NodeId::new(nid.max(0) as u32);
     let gs = state.borrow::<SharedState>().clone();
     let gs = gs.borrow();
@@ -814,9 +557,16 @@ pub(super) fn op_set_live_value(state: &OpState, nid: i32, #[string] value: Stri
         } else {
             gs.drop_iframe_layout();
         }
-        dom.with_node_mut(nid, |n| n.set_live_value(value));
+        f(dom, nid);
         dom.note_live_change();
     }
+}
+
+#[diting_op]
+pub(super) fn op_set_live_value(state: &OpState, nid: i32, #[string] value: String) {
+    mutate_live_node(state, nid, |dom, id| {
+        dom.with_node_mut(id, |n| n.set_live_value(value));
+    });
 }
 
 /// Form control dirty checkedness (`-1` = unset, `0` = false, `1` = true).
@@ -836,19 +586,9 @@ pub(super) fn op_get_live_checked(state: &OpState, nid: i32) -> i32 {
 
 #[diting_op]
 pub(super) fn op_set_live_checked(state: &OpState, nid: i32, checked: bool) {
-    let nid = NodeId::new(nid.max(0) as u32);
-    let gs = state.borrow::<SharedState>().clone();
-    let gs = gs.borrow();
-    if let Some(dom) = &gs.dom {
-        #[cfg(feature = "screenshot")]
-        if dom.is_connected(nid) {
-            gs.drop_layout();
-        } else {
-            gs.drop_iframe_layout();
-        }
-        dom.with_node_mut(nid, |n| n.set_live_checked(checked));
-        dom.note_live_change();
-    }
+    mutate_live_node(state, nid, |dom, id| {
+        dom.with_node_mut(id, |n| n.set_live_checked(checked));
+    });
 }
 
 #[diting_op]
@@ -858,36 +598,75 @@ pub(super) fn op_get_live_indeterminate(state: &OpState, nid: i32) -> bool {
 
 #[diting_op]
 pub(super) fn op_set_live_indeterminate(state: &OpState, nid: i32, indeterminate: bool) {
-    let nid = NodeId::new(nid.max(0) as u32);
-    let gs = state.borrow::<SharedState>().clone();
-    let gs = gs.borrow();
-    if let Some(dom) = &gs.dom {
-        #[cfg(feature = "screenshot")]
-        if dom.is_connected(nid) {
-            gs.drop_layout();
-        } else {
-            gs.drop_iframe_layout();
-        }
-        dom.with_node_mut(nid, |n| n.set_live_indeterminate(indeterminate));
-        dom.note_live_change();
-    }
+    mutate_live_node(state, nid, |dom, id| {
+        dom.with_node_mut(id, |n| n.set_live_indeterminate(indeterminate));
+    });
 }
 
 #[diting_op]
 pub(super) fn op_set_popover_open(state: &OpState, nid: i32, open: bool) {
-    let nid = NodeId::new(nid.max(0) as u32);
-    let gs = state.borrow::<SharedState>().clone();
+    mutate_live_node(state, nid, |dom, id| dom.set_popover_open(id, open));
+}
+
+pub(super) fn get_scroll_axis_shared(
+    gs: &SharedState,
+    nid: i32,
+    is_root: bool,
+    y_axis: bool,
+) -> f64 {
     let gs = gs.borrow();
-    if let Some(dom) = &gs.dom {
-        #[cfg(feature = "screenshot")]
-        if dom.is_connected(nid) {
-            gs.drop_layout();
+    #[cfg(feature = "screenshot")]
+    if is_root {
+        return (if y_axis {
+            gs.scroll_offset.1
         } else {
-            gs.drop_iframe_layout();
-        }
-        dom.set_popover_open(nid, open);
-        dom.note_live_change();
+            gs.scroll_offset.0
+        }) as f64;
     }
+    #[cfg(not(feature = "screenshot"))]
+    let _ = is_root;
+    let Some(dom) = &gs.dom else {
+        return 0.0;
+    };
+    dom.node_scroll(NodeId::new(nid.max(0) as u32))[usize::from(y_axis)] as f64
+}
+
+fn set_scroll_axis(state: &OpState, nid: i32, is_root: bool, val: f64, y_axis: bool) -> bool {
+    let nv = if val.is_finite() && val > 0.0 {
+        val as f32
+    } else {
+        0.0
+    };
+    let gs = state.borrow::<SharedState>().clone();
+    #[cfg(feature = "screenshot")]
+    if is_root {
+        let mut gs = gs.borrow_mut();
+        let slot = if y_axis {
+            &mut gs.scroll_offset.1
+        } else {
+            &mut gs.scroll_offset.0
+        };
+        let changed = *slot != nv;
+        *slot = nv;
+        return changed;
+    }
+    #[cfg(not(feature = "screenshot"))]
+    let _ = is_root;
+    let gs = gs.borrow();
+    let Some(dom) = &gs.dom else {
+        return false;
+    };
+    let id = NodeId::new(nid.max(0) as u32);
+    let cur = dom.node_scroll(id);
+    if cur[usize::from(y_axis)] == nv {
+        return false;
+    }
+    if y_axis {
+        dom.set_node_scroll(id, cur[0], nv);
+    } else {
+        dom.set_node_scroll(id, nv, cur[1]);
+    }
+    true
 }
 
 /// Single-source scroll offsets: viewport root lives in `SharedState::scroll_offset`
@@ -896,108 +675,23 @@ pub(super) fn op_set_popover_open(state: &OpState, nid: i32, open: bool) {
 #[diting_op]
 pub(super) fn op_get_scroll_x(state: &OpState, nid: i32, is_root: bool) -> f64 {
     let gs = state.borrow::<SharedState>().clone();
-    let gs = gs.borrow();
-    #[cfg(feature = "screenshot")]
-    if is_root {
-        return gs.scroll_offset.0 as f64;
-    }
-    #[cfg(not(feature = "screenshot"))]
-    let _ = is_root;
-    let Some(dom) = &gs.dom else {
-        return 0.0;
-    };
-    dom.node_scroll(NodeId::new(nid.max(0) as u32))[0] as f64
+    get_scroll_axis_shared(&gs, nid, is_root, false)
 }
 
 #[diting_op]
 pub(super) fn op_get_scroll_y(state: &OpState, nid: i32, is_root: bool) -> f64 {
     let gs = state.borrow::<SharedState>().clone();
-    let gs = gs.borrow();
-    #[cfg(feature = "screenshot")]
-    if is_root {
-        return gs.scroll_offset.1 as f64;
-    }
-    #[cfg(not(feature = "screenshot"))]
-    let _ = is_root;
-    let Some(dom) = &gs.dom else {
-        return 0.0;
-    };
-    dom.node_scroll(NodeId::new(nid.max(0) as u32))[1] as f64
+    get_scroll_axis_shared(&gs, nid, is_root, true)
 }
 
 #[diting_op]
 pub(super) fn op_set_scroll_x(state: &OpState, nid: i32, is_root: bool, x: f64) -> bool {
-    let nx = if x.is_finite() && x > 0.0 {
-        x as f32
-    } else {
-        0.0
-    };
-    let gs = state.borrow::<SharedState>().clone();
-    #[cfg(feature = "screenshot")]
-    if is_root {
-        let mut gs = gs.borrow_mut();
-        let changed = gs.scroll_offset.0 != nx;
-        gs.scroll_offset.0 = nx;
-        return changed;
-    }
-    #[cfg(not(feature = "screenshot"))]
-    let _ = is_root;
-    let gs = gs.borrow();
-    let Some(dom) = &gs.dom else {
-        return false;
-    };
-    let id = NodeId::new(nid.max(0) as u32);
-    let cur = dom.node_scroll(id);
-    if cur[0] == nx {
-        return false;
-    }
-    dom.set_node_scroll(id, nx, cur[1]);
-    true
+    set_scroll_axis(state, nid, is_root, x, false)
 }
 
 #[diting_op]
 pub(super) fn op_set_scroll_y(state: &OpState, nid: i32, is_root: bool, y: f64) -> bool {
-    let ny = if y.is_finite() && y > 0.0 {
-        y as f32
-    } else {
-        0.0
-    };
-    let gs = state.borrow::<SharedState>().clone();
-    #[cfg(feature = "screenshot")]
-    if is_root {
-        let mut gs = gs.borrow_mut();
-        let changed = gs.scroll_offset.1 != ny;
-        gs.scroll_offset.1 = ny;
-        return changed;
-    }
-    #[cfg(not(feature = "screenshot"))]
-    let _ = is_root;
-    let gs = gs.borrow();
-    let Some(dom) = &gs.dom else {
-        return false;
-    };
-    let id = NodeId::new(nid.max(0) as u32);
-    let cur = dom.node_scroll(id);
-    if cur[1] == ny {
-        return false;
-    }
-    dom.set_node_scroll(id, cur[0], ny);
-    true
-}
-
-/// getElementById in one typed crossing: the tree already resolves through
-/// the id index in O(1); the string op only serialized the round trip.
-#[diting_op]
-pub(super) fn op_get_element_by_id(state: &OpState, #[string] id: String) -> i32 {
-    let gs = state.borrow::<SharedState>().clone();
-    let gs = gs.borrow();
-    let dom = match &gs.dom {
-        Some(d) => d,
-        None => return -1,
-    };
-    dom.get_element_by_id(&id)
-        .map(|n| n.raw() as i32)
-        .unwrap_or(-1)
+    set_scroll_axis(state, nid, is_root, y, true)
 }
 
 pub(super) struct NodeIdList(Vec<i32>);

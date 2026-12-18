@@ -11,9 +11,7 @@ use super::cssom_value;
 use super::dom::parse_nid;
 use super::dom::DomCmd;
 #[cfg(feature = "screenshot")]
-use super::dom_style_snap::{
-    computed_style_prop_str, computed_style_snapshot_json, css_zoom_str, inner_text_style_json,
-};
+use super::dom_style_snap::inner_text_style_json;
 #[cfg(feature = "screenshot")]
 pub(super) use super::hit_test::hit_test_point_impl;
 #[cfg(feature = "screenshot")]
@@ -239,6 +237,59 @@ fn is_svg_descendant(dom: &DomTree, nid: NodeId) -> bool {
     .unwrap_or(false)
 }
 
+#[cfg(feature = "screenshot")]
+pub(super) fn layout_rect_vals(gs: &JsState, dom: &DomTree, nid: NodeId) -> Option<[f32; 4]> {
+    if !gs.layout_policy.uses_real_layout() {
+        return None;
+    }
+    let epoch = dom.layout_epoch();
+    ensure_layout_run(gs, dom, epoch);
+    let read_rect = || {
+        gs.layout_cache
+            .borrow()
+            .as_ref()
+            .map(|(e, (m, _, styles, ..))| {
+                if *e == epoch {
+                    let r = m.get(&nid).copied();
+                    let missing_borrowed = r.is_none()
+                        && gs.layout_burst_borrowed.get()
+                        && !styles.contains_key(&nid)
+                        && dom.is_connected(nid);
+                    (r, true, missing_borrowed)
+                } else {
+                    (None, false, false)
+                }
+            })
+            .unwrap_or((None, false, false))
+    };
+    let (mut rect, mut has_epoch, mut missing_in_borrowed) = read_rect();
+    // SVG descendant bounding boxes (`<rect>`, `<circle>`, `<path>`, …)
+    // are populated by SVG compilation during paint collect — upgrade
+    // lazily only when JS explicitly measures an SVG child.
+    if rect.is_none() && !gs.layout_paint_ready.get() && is_svg_descendant(dom, nid) {
+        ensure_paint_layout_run(gs, dom, epoch);
+        (rect, has_epoch, missing_in_borrowed) = read_rect();
+    }
+    match rect {
+        // Sticky v1: the border-box rect carries the scroll-dependent
+        // shift so gBCR/offsetTop track the visual position (the
+        // same in-flow + sticky pairing the paint side applies).
+        // Plain elements read a zero entry — bytes unchanged.
+        Some([x, y, w, h]) => {
+            let sh = *sticky_shifts(gs, dom).get(&nid).unwrap_or(&[0.0, 0.0]);
+            Some([x + sh[0], y + sh[1], w, h])
+        }
+        // A valid layout run for this epoch says the element has NO box
+        // (display:none, detached, or composed-tree-hidden: an unslotted
+        // light child / a slot element) — Chrome answers an all-zero DOMRect.
+        // None stays reserved for an invalid nid, a failed layout run, or a
+        // connected node inserted during a borrowed burst cooldown, where the
+        // JS side falls back to the mock/CSS box estimator.
+        None if has_epoch && !missing_in_borrowed => Some([0.0, 0.0, 0.0, 0.0]),
+        None => None,
+    }
+}
+
 /// `op_dom` family: layout geometry: rects, paint order, local geometry, event offsets.
 pub(crate) fn dom_cmd_geometry(
     gs: &JsState,
@@ -249,74 +300,11 @@ pub(crate) fn dom_cmd_geometry(
 ) -> DomCmd {
     Ok(match cmd {
         "text_rects" | "elem_rects" => text_geom::run(gs, dom, cmd, &arg1, &arg2),
-        // Real layout geometry for one element, from the diting_css +
-        // diting_layout pipeline. Memoized per tree epoch; a stale epoch
-        // (any node allocation/free since the last run) re-lays-out. Returns
-        // "[x,y,width,height]" or "null". Gated behind the screenshot
-        // feature because diting_layout pulls taffy/swash; without it the
-        // bootstrap falls back to its synthetic hit-test grid.
         #[cfg(feature = "screenshot")]
-        "layout_rect" => {
-            if !gs.layout_policy.uses_real_layout() {
-                return Ok("null".into());
-            }
-            let nid = match parse_nid(&arg1) {
-                Some(id) => id,
-                None => return Ok("null".into()),
-            };
-            let epoch = dom.layout_epoch();
-            ensure_layout_run(gs, dom, epoch);
-            let read_rect = || {
-                gs.layout_cache
-                    .borrow()
-                    .as_ref()
-                    .map(|(e, (m, _, styles, ..))| {
-                        if *e == epoch {
-                            let r = m.get(&nid).copied();
-                            let missing_borrowed = r.is_none()
-                                && gs.layout_burst_borrowed.get()
-                                && !styles.contains_key(&nid)
-                                && dom.is_connected(nid);
-                            (r, true, missing_borrowed)
-                        } else {
-                            (None, false, false)
-                        }
-                    })
-                    .unwrap_or((None, false, false))
-            };
-            let (mut rect, mut has_epoch, mut missing_in_borrowed) = read_rect();
-            // SVG descendant bounding boxes (`<rect>`, `<circle>`, `<path>`, …)
-            // are populated by SVG compilation during paint collect — upgrade
-            // lazily only when JS explicitly measures an SVG child.
-            if rect.is_none() && !gs.layout_paint_ready.get() && is_svg_descendant(dom, nid) {
-                ensure_paint_layout_run(gs, dom, epoch);
-                (rect, has_epoch, missing_in_borrowed) = read_rect();
-            }
-            match rect {
-                // Sticky v1: the border-box rect carries the scroll-dependent
-                // shift so gBCR/offsetTop track the visual position (the
-                // same in-flow + sticky pairing the paint side applies).
-                // Plain elements read a zero entry — bytes unchanged.
-                Some([x, y, w, h]) => {
-                    let sh = *sticky_shifts(gs, dom).get(&nid).unwrap_or(&[0.0, 0.0]);
-                    fmt_f32_array(&[x + sh[0], y + sh[1], w, h])
-                }
-                None => {
-                    // A valid layout run for this epoch says the element has
-                    // NO box (display:none, detached, or composed-tree-hidden:
-                    // an unslotted light child / a slot element) — Chrome
-                    // answers an all-zero DOMRect there. "null" stays reserved
-                    // for an invalid nid, a failed layout run, or a connected
-                    // node inserted during a borrowed burst cooldown, where
-                    // the JS side falls back to the mock/CSS box estimator.
-                    if has_epoch && !missing_in_borrowed {
-                        "[0,0,0,0]".into()
-                    } else {
-                        "null".into()
-                    }
-                }
-            }
-        }
+        "layout_rect" => match parse_nid(&arg1).and_then(|nid| layout_rect_vals(gs, dom, nid)) {
+            Some(r) => fmt_f32_array(&r),
+            None => "null".into(),
+        },
         // Elements in paint order (ascending), from the same layout run as
         // `layout_rect`. Backs elementFromPoint: document order is not paint
         // order once positioned z-index siblings hoist out of it (obscura
@@ -630,19 +618,11 @@ pub(crate) fn dom_cmd_geometry(
             };
             super::scrollbar_items::scrollbar_hit(gs, dom, nid, &arg2)
         }
-        #[cfg(feature = "screenshot")]
-        "client_offset_geom" => match client_offset_geom_vals(gs, dom, parse_nid(&arg1), &arg2) {
-            Some(v) => format!(
-                "[{},{},{},{},{},{}]",
-                v[0] as i32, v[1] as i32, v[2] as i32, v[3] as i32, v[4] as i32, v[5] as i32
-            ),
-            None => return Ok("null".into()),
-        },
         _ => return Err((arg1, arg2)),
     })
 }
 
-/// `op_dom` family: scroll extents/containers and computed style.
+/// `op_dom` family: scroll containers, innerText, and mock-box hints.
 #[cfg_attr(not(feature = "screenshot"), allow(unused_variables))] // only the null stubs remain
 pub(crate) fn dom_cmd_scroll_style(
     gs: &JsState,
@@ -652,33 +632,6 @@ pub(crate) fn dom_cmd_scroll_style(
     arg2: String,
 ) -> DomCmd {
     Ok(match cmd {
-        // CSSOM scrollWidth/scrollHeight for one element as "[w,h]", from
-        // the same layout run as `layout_rect`: the element's own box
-        // unioned with every laid-out DOM descendant's overflow extent
-        // relative to the element's origin (blitz #444 — scroll ranges that
-        // ignore overflowing content clamp agents out of the bottom of the
-        // page). html/body additionally clamp up to the viewport: Chrome's
-        // scrolling area is never smaller than the window, while its
-        // client* stay the viewport contract. Element boxes carry the
-        // content extent (blocks include their text, abspos kids have their
-        // own rects), so the element-rect walk approximates the CSSOM
-        // scrollable overflow region without per-margin-box geometry.
-        #[cfg(feature = "screenshot")]
-        "scroll_extent" => match scroll_extent_vals(gs, dom, parse_nid(&arg1), &arg2) {
-            Some([w, h]) => fmt_f32_array(&[w as f32, h as f32]),
-            None => return Ok("null".into()),
-        },
-        // What the viewport (the `html` root of this document) reserves for
-        // classic scrollbars/gutters, as `[vbar, hbar, left, right, top,
-        // bottom]` px: the bar thicknesses actually showing, then the edge
-        // reservations (bars plus `scrollbar-gutter`). The root's client box
-        // is the window less the bars; its layout box is the window less the
-        // reservations.
-        #[cfg(feature = "screenshot")]
-        "viewport_bars" => match viewport_bars_vals(gs, dom, parse_nid(&arg1), &arg2) {
-            Some(v) => format!("[{},{},{},{},{},{}]", v[0], v[1], v[2], v[3], v[4], v[5]),
-            None => return Ok("null".into()),
-        },
         // Sticky v2: gate for the bootstrap's scrollTop/scrollLeft setters —
         // is this element a real scroll container the shift walk will
         // honor? "1"/"0"; bare builds answer "null" (falls through to the
@@ -735,21 +688,12 @@ pub(crate) fn dom_cmd_scroll_style(
         // white-space, and text-transform; the full computed-style table
         // is a hundred properties plus used geometry, and building it once
         // per node held a GitHub-sized innerText past the fetch deadline.
-        // Spellings come from the same serializer as `computed_style`.
-        // visibility is not in that table, so it stays absent here too.
         #[cfg(feature = "screenshot")]
         "inner_text_style" => {
             let Some(nid) = parse_nid(&arg1) else {
                 return Ok("null".into());
             };
             inner_text_style_json(gs, dom, nid)
-        }
-        #[cfg(feature = "screenshot")]
-        "css_zoom" => {
-            let Some(nid) = parse_nid(&arg1) else {
-                return Ok("1".into());
-            };
-            css_zoom_str(gs, dom, nid)
         }
         // Compact Mock-layout width sizing hint from the cached CSS cascade:
         // returns an explicit CSS pixel width (e.g. "240"), "shrink" for
@@ -769,71 +713,14 @@ pub(crate) fn dom_cmd_scroll_style(
             };
             super::mock_box::mock_offset_top(gs, dom, nid)
         }
-        // Cascaded computed values for one element as a single JSON object,
-        // from the same style+layout run as layout_rect — the layer
-        // getComputedStyle was missing: only inline styles were consulted,
-        // so values from a <style> block (z-index, position, …) read back
-        // as the initial value (obscura #738's companion trap). Snapshot
-        // shape follows upstream's op_computed_style: one call returns the
-        // whole table, so a style object costs one native round-trip
-        // instead of one per property. Covers the layout-decision
-        // properties the ComputedStyle carries (inline style attr is
-        // folded in by compute_styles); unknown properties stay absent and
-        // the JS caller falls through to its own tables. Used value for
-        // width/height stays the bounding rect's job, so those are
-        // deliberately not in the table.
-        #[cfg(feature = "screenshot")]
-        "computed_style" => {
-            let nid = match parse_nid(&arg1) {
-                Some(id) => id,
-                None => return Ok("null".into()),
-            };
-            computed_style_snapshot_json(gs, dom, nid, &arg2)
-        }
-        #[cfg(feature = "screenshot")]
-        "computed_style_prop" => {
-            let nid = match parse_nid(&arg1) {
-                Some(id) => id,
-                None => return Ok(String::new()),
-            };
-            computed_style_prop_str(gs, dom, nid, &arg2)
-        }
         #[cfg(not(feature = "screenshot"))]
-        "computed_style" => "null".into(),
-        #[cfg(not(feature = "screenshot"))]
-        "computed_style_prop" => String::new(),
-        #[cfg(not(feature = "screenshot"))]
-        "inner_text_style" => "null".into(),
-        #[cfg(not(feature = "screenshot"))]
-        "css_zoom" => "1".into(),
-        #[cfg(not(feature = "screenshot"))]
-        "mock_box_width" => "null".into(),
-        #[cfg(not(feature = "screenshot"))]
-        "mock_offset_top" => "null".into(),
-        #[cfg(not(feature = "screenshot"))]
-        "layout_rect" => "null".into(),
-        #[cfg(not(feature = "screenshot"))]
-        "paint_order" => "null".into(),
-        #[cfg(not(feature = "screenshot"))]
-        "scroll_extent" => "null".into(),
-        #[cfg(not(feature = "screenshot"))]
-        "viewport_bars" => "null".into(),
-        #[cfg(not(feature = "screenshot"))]
-        "local_geom" => "null".into(),
-        #[cfg(not(feature = "screenshot"))]
-        "event_offset" => "null".into(),
-        #[cfg(not(feature = "screenshot"))]
-        "iframe_layout_rect" => "null".into(),
-        #[cfg(not(feature = "screenshot"))]
-        "iframe_local_geom" => "null".into(),
-        #[cfg(not(feature = "screenshot"))]
-        "iframe_host_geom" | "client_offset_geom" | "scrollbar_hit" => "null".into(),
+        "inner_text_style" | "mock_box_width" | "mock_offset_top" | "layout_rect"
+        | "paint_order" | "local_geom" | "event_offset" | "iframe_layout_rect"
+        | "iframe_local_geom" | "iframe_host_geom" | "scrollbar_hit" => "null".into(),
         _ => return Err((arg1, arg2)),
     })
 }
 
-/// Inline style string as an effective property map (lowercased names,
-/// trimmed values, last declaration wins; colon-less garbage stays raw).
 #[cfg(feature = "screenshot")]
 fn parse_json_f64_array<const N: usize>(raw: &str) -> Option<[f64; N]> {
     let s = raw.trim().strip_prefix('[')?.strip_suffix(']')?;

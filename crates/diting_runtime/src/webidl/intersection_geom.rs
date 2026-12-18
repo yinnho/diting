@@ -897,38 +897,13 @@ pub(super) fn accum_css_zoom(
 
 pub(super) fn query_local_geom_full(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<v8::Object>,
+    _global: Local<v8::Object>,
     el: Local<v8::Object>,
 ) -> Option<[f64; 10]> {
     let nid = super::domcore_node_d2::nid_i32(scope, el)?;
-    if let Some(raw) =
-        crate::dom_host::with_dom_host(scope, |h| h.dom_raw("local_geom", &nid.to_string(), ""))
-    {
-        return super::font_presence_d1l::parse_f64_array_str(&raw, false);
-    }
-    v8::tc_scope!(let tc, scope);
-    let cmd = v8_str(tc, "local_geom");
-    let a1 = v8_str(tc, &nid.to_string());
-    let emp = v8_str(tc, "");
-    let raw = call_global(tc, global, "_domRaw", &[cmd.into(), a1.into(), emp.into()])?;
-    let val = if let Ok(s) = Local::<v8::String>::try_from(raw) {
-        v8::json::parse(tc, s)?
-    } else {
-        raw
-    };
-    let arr = Local::<v8::Array>::try_from(val).ok()?;
-    if arr.length() < 10 {
-        return None;
-    }
-    let mut out = [0.0f64; 10];
-    for (i, dst) in out.iter_mut().enumerate() {
-        let v = arr.get_index(tc, i as u32)?.number_value(tc)?;
-        if !v.is_finite() {
-            return None;
-        }
-        *dst = v;
-    }
-    Some(out)
+    let raw =
+        crate::dom_host::with_dom_host(scope, |h| h.dom_raw("local_geom", &nid.to_string(), ""))?;
+    super::font_presence_d1l::parse_f64_array_str(&raw, false)
 }
 
 fn svg_attr_wh(

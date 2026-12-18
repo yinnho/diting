@@ -272,10 +272,6 @@ pub struct JsState {
     pub pending_history_jump: Option<i32>,
     pub intercept_tx: Option<tokio::sync::mpsc::UnboundedSender<InterceptedRequest>>,
     pub intercept_enabled: bool,
-    // Queue of (binding_name, payload) calls made by page JS via the
-    // `op_binding_called` op. Drained by the CDP layer after each dispatch
-    // and emitted as `Runtime.bindingCalled` events.
-    pub pending_binding_calls: Vec<(String, String)>,
     // Queue of (level, message) console calls made by page JS via the
     // `op_console_msg` op. Drained by the CDP layer after each dispatch and
     // emitted as `Runtime.consoleAPICalled` events so console output is
@@ -1029,7 +1025,6 @@ impl JsState {
             pending_history_jump: None,
             intercept_tx: None,
             intercept_enabled: false,
-            pending_binding_calls: Vec::new(),
             pending_console_calls: Vec::new(),
             pending_write_nav: std::cell::Cell::new(false),
             named_reg: std::cell::RefCell::new(super::named_reg::NamedRegistry::default()),

@@ -7,8 +7,8 @@ use super::cors::{
 };
 use super::crypto_secret::{pbkdf2_derive, PBKDF2_MAX_ITERATIONS, PBKDF2_MAX_OUTPUT_BYTES};
 use super::image_info::image_header_dimensions;
-use super::video_info::video_header_meta;
 use super::{validate_fetch_url, FetchCredentials};
+use diting_runtime::media_probe::probe_media_header as video_header_meta;
 
 /// Header-only dimension parsing for the four formats op_image_info
 /// serves. Byte layouts pinned against the spec tables: PNG IHDR (BE
@@ -610,15 +610,8 @@ fn on_demand_borrowed_layout_does_not_report_zero_rect_for_new_connected_node() 
         "null"
     );
     assert_eq!(
-        dom_cmd_geometry(
-            &gs,
-            &dom,
-            "client_offset_geom",
-            connected_new.raw().to_string(),
-            String::new()
-        )
-        .unwrap(),
-        "null"
+        super::dom_style::client_offset_geom_vals(&gs, &dom, Some(connected_new), ""),
+        None
     );
     // Detached node and pre-existing display:none node still report exact all-zero geometry.
     assert_eq!(
@@ -644,15 +637,8 @@ fn on_demand_borrowed_layout_does_not_report_zero_rect_for_new_connected_node() 
         "[0,0,0,0]"
     );
     assert_eq!(
-        dom_cmd_geometry(
-            &gs,
-            &dom,
-            "client_offset_geom",
-            hid_id.raw().to_string(),
-            String::new()
-        )
-        .unwrap(),
-        "[0,0,0,0,0,0]"
+        super::dom_style::client_offset_geom_vals(&gs, &dom, Some(hid_id), ""),
+        Some([0.0; 6])
     );
 }
 

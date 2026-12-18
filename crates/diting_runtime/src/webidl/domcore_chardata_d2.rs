@@ -8,8 +8,10 @@ use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::bootstrap_d2::bump_mutation_epoch;
 use super::dom_shims_d1c::install_hidden_val;
+use super::dom_wrap_sel_d1h::wrap_nid_fast;
 use super::domcore_node_d2::{
-    cb_dom_nid_ctor, cb_node_text_content_get, dom_checked, nid_val, ops_obj, wrap_node,
+    cb_dom_nid_ctor, cb_node_text_content_get, dom_checked, nid_i32, nid_val, v8_text_str,
+    wrap_node,
 };
 use super::domcore_node_ns_d2::{
     cb_node_is_default_ns, cb_node_is_equal_node, cb_node_is_same_node, cb_node_lookup_ns_uri,
@@ -230,7 +232,6 @@ pub(crate) fn sync_cd_u16_slot(
 
 fn read_cd_string<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
     this: Local<'_, v8::Object>,
 ) -> Local<'s, v8::String> {
     let pk = cd_u16_key(scope);
@@ -239,12 +240,12 @@ fn read_cd_string<'s>(
             return s;
         }
     }
-    let nid = nid_val(scope, this);
-    ops_obj(scope, global)
-        .and_then(|ops| call_method(scope, ops, "op_text_content", &[nid]))
-        .filter(|v| !v.is_null_or_undefined())
-        .and_then(|v| v.to_string(scope))
-        .unwrap_or_else(|| v8_str(scope, ""))
+    if let Some(nid) = nid_i32(scope, this).filter(|&n| n >= 0) {
+        if let Some(s) = crate::dom_host::with_dom_host(scope, |h| h.text_content(nid)) {
+            return v8_text_str(scope, &s);
+        }
+    }
+    v8::String::empty(scope)
 }
 
 fn utf16_slice_js<'s>(
@@ -285,10 +286,9 @@ pub(crate) fn set_character_data_raw(
 ) {
     bump_mutation_epoch(scope, global);
     sync_cd_u16_slot(scope, this, sv);
-    let nid = nid_val(scope, this);
-    if let Some(ops) = ops_obj(scope, global) {
-        if call_method(scope, ops, "op_set_text_content", &[nid, sv.into()])
-            .is_some_and(|r| r.boolean_value(scope))
+    if let Some(nid_i) = nid_i32(scope, this) {
+        let s = sv.to_rust_string_lossy(scope);
+        if crate::dom_host::with_dom_host(scope, |h| h.set_text_content(nid_i, &s)).unwrap_or(false)
         {
             let _ = call_global(scope, global, "__moArm", &[]);
         }
@@ -304,11 +304,8 @@ pub(crate) fn replace_character_data_impl(
     ins: Local<'_, v8::String>,
 ) {
     bump_mutation_epoch(scope, global);
-    let nid = nid_val(scope, this);
-    let Some(ops) = ops_obj(scope, global) else {
-        return;
-    };
-    let ds = read_cd_string(scope, global, this);
+    let nid_i = nid_i32(scope, this);
+    let ds = read_cd_string(scope, this);
     let old_len = ds.length();
     let off = offset.min(old_len);
     let actual_count = count.min(old_len - off);
@@ -330,22 +327,21 @@ pub(crate) fn replace_character_data_impl(
             .unwrap_or_else(|| v8_str(scope, ""))
     };
     sync_cd_u16_slot(scope, this, next_js);
-    if call_method(scope, ops, "op_set_text_content", &[nid, next_js.into()])
-        .is_some_and(|r| r.boolean_value(scope))
-    {
-        let _ = call_global(scope, global, "__moArm", &[]);
-    }
-    if nid.is_number() {
-        if let Some(nid_i) = nid.int32_value(scope) {
-            super::range_d1n::adjust_ranges_for_replace_data(
-                scope,
-                global,
-                nid_i,
-                off as u32,
-                actual_count as u32,
-                ins_len as u32,
-            );
+    if let Some(id) = nid_i {
+        let next_s = next_js.to_rust_string_lossy(scope);
+        if crate::dom_host::with_dom_host(scope, |h| h.set_text_content(id, &next_s))
+            .unwrap_or(false)
+        {
+            let _ = call_global(scope, global, "__moArm", &[]);
         }
+        super::range_d1n::adjust_ranges_for_replace_data(
+            scope,
+            global,
+            id,
+            off as u32,
+            actual_count as u32,
+            ins_len as u32,
+        );
     }
 }
 
@@ -613,13 +609,12 @@ unsafe extern "C" fn cb_text_split_text(info: *const FunctionCallbackInfo) {
     let tv = utf16_slice_js(scope, &buf, off, buf.len());
     let global = scope.get_current_context().global(scope);
     set_character_data_raw(scope, global, this, hv);
-    let Some(ops) = ops_obj(scope, global) else {
+    let tv_s = tv.to_rust_string_lossy(scope);
+    let Some(new_nid_i) = crate::dom_host::with_dom_host(scope, |h| h.create_text_node(&tv_s))
+    else {
         return;
     };
-    let Some(new_nid) = call_method(scope, ops, "op_create_text_node", &[tv.into()]) else {
-        return;
-    };
-    let new_w = wrap_node(scope, global, new_nid);
+    let new_w = wrap_nid_fast(scope, global, new_nid_i);
     let parent_opt =
         get_prop(scope, this, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok());
     let parent_with_idx = parent_opt.map(|p| {
@@ -686,13 +681,9 @@ unsafe extern "C" fn cb_leaf_clone_node(info: *const FunctionCallbackInfo) {
         }
         2 => {
             let data_s = data_v.to_rust_string_lossy(scope);
-            let nid_i = crate::dom_host::with_dom_host(scope, |h| h.create_text_node(&data_s))
-                .or_else(|| {
-                    ops_obj(scope, global)
-                        .and_then(|ops| call_method(scope, ops, "op_create_text_node", &[data_v]))
-                        .and_then(|v| v.int32_value(scope))
-                });
-            if let Some(nid_i) = nid_i {
+            if let Some(nid_i) =
+                crate::dom_host::with_dom_host(scope, |h| h.create_text_node(&data_s))
+            {
                 if let Some(inst) = super::dom_wrap_sel_d1h::mint_cdata(scope, global, nid_i) {
                     crate::dom_wrapper::wrapper_insert_strong(scope, nid_i, inst);
                     rv.set(inst.into());
@@ -702,13 +693,9 @@ unsafe extern "C" fn cb_leaf_clone_node(info: *const FunctionCallbackInfo) {
         _ => {
             let tgt = get_prop(scope, this, "_target").unwrap_or_else(|| v8_str(scope, "").into());
             let data_s = data_v.to_rust_string_lossy(scope);
-            let nid_i = crate::dom_host::with_dom_host(scope, |h| h.create_text_node(&data_s))
-                .or_else(|| {
-                    ops_obj(scope, global)
-                        .and_then(|ops| call_method(scope, ops, "op_create_text_node", &[data_v]))
-                        .and_then(|v| v.int32_value(scope))
-                });
-            if let Some(nid_i) = nid_i {
+            if let Some(nid_i) =
+                crate::dom_host::with_dom_host(scope, |h| h.create_text_node(&data_s))
+            {
                 if let Some(inst) = super::dom_wrap_sel_d1h::mint_pi(scope, global, nid_i, tgt) {
                     crate::dom_wrapper::wrapper_insert_strong(scope, nid_i, inst);
                     rv.set(inst.into());

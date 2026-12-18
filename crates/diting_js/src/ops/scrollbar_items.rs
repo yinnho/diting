@@ -494,17 +494,11 @@ pub(crate) fn scrollbar_hit(gs: &super::JsState, dom: &DomTree, nid: NodeId, arg
         if Some(nid) == html {
             let (vw, vh) = gs.viewport;
             drop(guard);
-            let Some(scroll) = super::dom_style::dom_cmd_scroll_style(
-                gs,
-                dom,
-                "scroll_extent",
-                nid.raw().to_string(),
-                String::new(),
-            )
-            .ok()
-            .and_then(|s| parse_pair(&s)) else {
+            let Some([sw, sh]) = super::dom_style::scroll_extent_vals(gs, dom, Some(nid), "")
+            else {
                 return "null".into();
             };
+            let scroll = [sw as f32, sh as f32];
             let off = [gs.scroll_offset.0, gs.scroll_offset.1];
             return match hit_bar_geom(x, y, [0.0, 0.0, vw, vh], [0.0; 4], u, scroll, off, false) {
                 Some((ax, v)) => format!("[{ax},{v}]"),

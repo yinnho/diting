@@ -15,7 +15,7 @@ use super::domcore_doc_d2::{
 };
 use super::domcore_doc_ops_d2::install_document_ops;
 use super::domcore_elem_query_d2::{cb_el_by_class_name, cb_el_by_tag_name, cb_el_by_tag_name_ns};
-use super::domcore_node_d2::{dom_checked, ops_obj};
+use super::domcore_node_d2::ops_obj;
 use super::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot};
 use super::htmlelem_core_d2::{build_elem_sub_ctor, def_own_hidden, push_hide_list};
 use super::svg_values_d1q::{svg_dacc, svg_dmth, svg_throw_dom};
@@ -67,15 +67,7 @@ pub(super) unsafe extern "C" fn cb_doc_create_leaf(info: *const FunctionCallback
                 return;
             };
             let s = ts.to_rust_string_lossy(scope);
-            let nid_i =
-                crate::dom_host::with_dom_host(scope, |h| h.create_text_node(&s)).or_else(|| {
-                    ops_obj(scope, global)
-                        .and_then(|ops| {
-                            call_method(scope, ops, "op_create_text_node", &[ts.into()])
-                        })
-                        .and_then(|v| v.int32_value(scope))
-                });
-            if let Some(nid_i) = nid_i {
+            if let Some(nid_i) = crate::dom_host::with_dom_host(scope, |h| h.create_text_node(&s)) {
                 if let Some(inst) = super::dom_wrap_sel_d1h::mint_text(scope, global, nid_i) {
                     crate::dom_wrapper::wrapper_insert_strong(scope, nid_i, inst);
                     set_owner(scope, inst.into());
@@ -88,15 +80,9 @@ pub(super) unsafe extern "C" fn cb_doc_create_leaf(info: *const FunctionCallback
                 return;
             };
             let s = ts.to_rust_string_lossy(scope);
-            let nid_i = crate::dom_host::with_dom_host(scope, |h| h.create_comment_node(&s))
-                .or_else(|| {
-                    ops_obj(scope, global)
-                        .and_then(|ops| {
-                            call_method(scope, ops, "op_create_comment_node", &[ts.into()])
-                        })
-                        .and_then(|v| v.int32_value(scope))
-                });
-            if let Some(nid_i) = nid_i {
+            if let Some(nid_i) =
+                crate::dom_host::with_dom_host(scope, |h| h.create_comment_node(&s))
+            {
                 if let Some(inst) = super::dom_wrap_sel_d1h::mint_comment(scope, global, nid_i) {
                     crate::dom_wrapper::wrapper_insert_strong(scope, nid_i, inst);
                     set_owner(scope, inst.into());
@@ -130,15 +116,7 @@ pub(super) unsafe extern "C" fn cb_doc_create_leaf(info: *const FunctionCallback
                 );
                 return;
             }
-            let nid_i =
-                crate::dom_host::with_dom_host(scope, |h| h.create_text_node(&s)).or_else(|| {
-                    ops_obj(scope, global)
-                        .and_then(|ops| {
-                            call_method(scope, ops, "op_create_text_node", &[ds.into()])
-                        })
-                        .and_then(|v| v.int32_value(scope))
-                });
-            if let Some(nid_i) = nid_i {
+            if let Some(nid_i) = crate::dom_host::with_dom_host(scope, |h| h.create_text_node(&s)) {
                 if let Some(inst) = super::dom_wrap_sel_d1h::mint_cdata(scope, global, nid_i) {
                     crate::dom_wrapper::wrapper_insert_strong(scope, nid_i, inst);
                     let cset = get_prop(scope, global, "__diting_cdataNids")
@@ -198,14 +176,9 @@ pub(super) unsafe extern "C" fn cb_doc_create_leaf(info: *const FunctionCallback
             }
         }
         _ => {
-            let nid_i = crate::dom_host::with_dom_host(scope, |h| h.create_document_fragment())
-                .or_else(|| {
-                    let emp = v8_str(scope, "");
-                    dom_checked(scope, global, "create_document_fragment", emp.into(), None)
-                        .and_then(|ns| ns.number_value(scope))
-                        .map(|n| n as i32)
-                });
-            if let Some(nid_i) = nid_i {
+            if let Some(nid_i) =
+                crate::dom_host::with_dom_host(scope, |h| h.create_document_fragment())
+            {
                 if let Some(frag) = super::dom_wrap_sel_d1h::mint_doc_fragment(scope, global, nid_i)
                 {
                     crate::dom_wrapper::wrapper_insert_strong(scope, nid_i, frag);

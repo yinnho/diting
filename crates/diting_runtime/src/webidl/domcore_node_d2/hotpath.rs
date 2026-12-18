@@ -6,10 +6,8 @@
 
 use v8::{Local, ReturnValue};
 
-use super::super::blob_form_d1e::{call_method, get_prop, v8_str};
-use super::{
-    dom_checked, is_foreign_doc_connected_v2, istr, nid_i32, nid_val, ops_obj, wrap_elem, wrap_node,
-};
+use super::super::blob_form_d1e::{get_prop, v8_str};
+use super::{is_foreign_doc_connected_v2, istr, nid_i32, nid_val, wrap_elem, wrap_node};
 
 /// No foreign document has ever been created or assigned in this realm.
 pub(crate) const FOREIGN_DOC_NONE: i32 = 0;
@@ -72,29 +70,12 @@ pub(crate) fn raise_foreign_doc_state(
 }
 
 #[inline]
-pub(super) fn call_op_is_connected(
-    scope: &mut v8::PinScope<'_, '_>,
-    ops: Local<'_, v8::Object>,
-    nid: Local<'_, v8::Value>,
-) -> Option<bool> {
-    let k = istr(scope, b"op_is_connected");
-    let f = Local::<v8::Function>::try_from(ops.get(scope, k.into())?).ok()?;
-    Some(f.call(scope, ops.into(), &[nid])?.is_true())
-}
-
-#[inline]
 pub(super) fn host_or_op_is_connected(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
     nid: Local<'_, v8::Value>,
 ) -> Option<bool> {
-    if let Some(nid_i) = nid.int32_value(scope) {
-        if let Some(c) = crate::dom_host::with_dom_host(scope, |h| h.is_connected(nid_i)) {
-            return Some(c);
-        }
-    }
-    let ops = ops_obj(scope, global)?;
-    call_op_is_connected(scope, ops, nid)
+    let nid_i = nid.int32_value(scope)?;
+    crate::dom_host::with_dom_host(scope, |h| h.is_connected(nid_i))
 }
 
 /// Allocate a normal (non-internalized) V8 string for arbitrary DOM text or
@@ -224,7 +205,7 @@ pub(crate) fn main_doc_connected_fast(
     if fstate > FOREIGN_DOC_DETACHED || !nid.is_number() {
         return None;
     }
-    let conn = host_or_op_is_connected(scope, global, nid)?;
+    let conn = host_or_op_is_connected(scope, nid)?;
     if conn {
         Some(true)
     } else if fstate == FOREIGN_DOC_NONE {
@@ -271,21 +252,6 @@ fn od_map_lookup<'s>(
 }
 
 #[inline]
-pub(super) fn wrap_node_fast<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    nid: Local<'s, v8::Value>,
-) -> Local<'s, v8::Value> {
-    let Some(nid_i) = nid.int32_value(scope).filter(|&n| n >= 0) else {
-        return v8::null(scope).into();
-    };
-    if let Some(hit) = crate::dom_wrapper::wrapper_get(scope, nid_i) {
-        return hit.into();
-    }
-    wrap_node(scope, global, nid)
-}
-
-#[inline]
 pub(crate) fn wrap_node_fast_i32<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
@@ -329,7 +295,7 @@ pub(super) fn resolve_foreign_owner_doc<'s>(
     let start_nid = nid_val(scope, start);
     if fstate == Some(FOREIGN_DOC_DETACHED)
         && start_nid.is_number()
-        && host_or_op_is_connected(scope, global, start_nid) == Some(true)
+        && host_or_op_is_connected(scope, start_nid) == Some(true)
     {
         return None;
     }
@@ -379,30 +345,7 @@ pub(super) fn resolve_foreign_owner_doc<'s>(
                     };
                     pn = next_pn;
                 }
-                return None;
             }
-        }
-        let ops = ops_obj(scope, global)?;
-        let k_par = istr(scope, b"op_parent_node");
-        let op_parent = Local::<v8::Function>::try_from(ops.get(scope, k_par.into())?).ok()?;
-        let mut cur_nid = start_nid;
-        for _ in 0..255 {
-            let Some(pn_val) = op_parent.call(scope, ops.into(), &[cur_nid]) else {
-                break;
-            };
-            let pn_i = pn_val.int32_value(scope).unwrap_or(-1);
-            if pn_i < 0 {
-                break;
-            }
-            if let Some(node_obj) = crate::dom_wrapper::wrapper_get(scope, pn_i) {
-                if let Some(d) = own_owner_doc(scope, node_obj, k_od) {
-                    return Some(d);
-                }
-                if let Some(d) = od_map_lookup(scope, od_map, node_obj) {
-                    return Some(d);
-                }
-            }
-            cur_nid = pn_val;
         }
         return None;
     }
@@ -474,24 +417,14 @@ pub(super) fn tag_node_method(
 #[inline]
 pub(super) fn node_type_get_impl(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     this: Local<'_, v8::Object>,
     rv: &mut ReturnValue<v8::Value>,
 ) {
-    let nid = nid_val(scope, this);
-    if nid.is_number() {
-        if let Some(nid_i) = nid.int32_value(scope) {
-            if let Some(nt) = crate::dom_host::with_dom_host(scope, |h| h.node_type(nid_i)) {
-                rv.set_int32(nt);
-                return;
-            }
-        }
-    }
-    if let Some(ops) = ops_obj(scope, global) {
-        if let Some(v) = call_method(scope, ops, "op_node_type", &[nid]) {
-            rv.set(v);
-        }
-    }
+    let nt = nid_i32(scope, this)
+        .and_then(|nid_i| crate::dom_host::with_dom_host(scope, |h| h.node_type(nid_i)))
+        .unwrap_or(0);
+    rv.set_int32(nt);
 }
 
 #[inline]
@@ -554,26 +487,7 @@ pub(super) fn node_name_get_impl(
             return;
         }
     }
-    let nid = nid_val(scope, this);
-    let Some(ops) = ops_obj(scope, global) else {
-        return;
-    };
-    if call_method(scope, ops, "op_node_type", &[nid]).and_then(|v| v.int32_value(scope)) == Some(1)
-    {
-        if let Some(tn) = get_prop(scope, this, "tagName").filter(|v| v.is_string()) {
-            rv.set(tn);
-            return;
-        }
-    }
-    let Some(raw) = call_method(scope, ops, "op_node_name", &[nid]) else {
-        return;
-    };
-    let v = if raw.boolean_value(scope) {
-        raw
-    } else {
-        v8::String::empty(scope).into()
-    };
-    rv.set(v);
+    rv.set(v8::String::empty(scope).into());
 }
 
 #[inline]
@@ -636,18 +550,15 @@ pub(super) fn node_is_connected_get_impl(
             return;
         }
     }
-    let ok = ops_obj(scope, global)
-        .and_then(|ops| call_op_is_connected(scope, ops, nid))
-        .unwrap_or(false)
-        || (foreign_doc_state(scope, global) != Some(FOREIGN_DOC_NONE)
-            && is_foreign_doc_connected_v2(scope, global, this));
+    let ok = foreign_doc_state(scope, global) != Some(FOREIGN_DOC_NONE)
+        && is_foreign_doc_connected_v2(scope, global, this);
     rv.set_bool(ok);
 }
 
 #[inline]
 pub(super) fn node_text_content_get_impl(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     this: Local<'_, v8::Object>,
     rv: &mut ReturnValue<v8::Value>,
 ) {
@@ -676,27 +587,15 @@ pub(super) fn node_text_content_get_impl(
         .unwrap_or(0);
     if nt == 9 || nt == 10 {
         rv.set_null();
-        return;
-    }
-    let nid = nid_val(scope, this);
-    let Some(ops) = ops_obj(scope, global) else {
-        return;
-    };
-    let Some(raw) = call_method(scope, ops, "op_text_content", &[nid]) else {
-        return;
-    };
-    let v = if raw.is_null_or_undefined() {
-        v8::String::empty(scope).into()
     } else {
-        raw
-    };
-    rv.set(v);
+        rv.set(v8::String::empty(scope).into());
+    }
 }
 
 #[inline]
 pub(super) fn node_value_get_impl(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     this: Local<'_, v8::Object>,
     rv: &mut ReturnValue<v8::Value>,
 ) {
@@ -724,12 +623,7 @@ pub(super) fn node_value_get_impl(
         .and_then(|v| v.int32_value(scope))
         .unwrap_or(0);
     if matches!(t, 3 | 4 | 7 | 8) {
-        let nid = nid_val(scope, this);
-        let v = ops_obj(scope, global)
-            .and_then(|ops| call_method(scope, ops, "op_text_content", &[nid]))
-            .filter(|x| !x.is_null_or_undefined())
-            .unwrap_or_else(|| v8::String::empty(scope).into());
-        rv.set(v);
+        rv.set(v8::String::empty(scope).into());
     } else {
         rv.set_null();
     }
@@ -760,12 +654,7 @@ pub(super) fn node_parent_node_get_impl(
             }
         }
     }
-    let nid = nid_val(scope, this);
-    if !nid.is_number() {
-        rv.set_null();
-        return;
-    }
-    if let Some(nid_i) = nid.int32_value(scope) {
+    if let Some(nid_i) = nid_i32(scope, this) {
         if let Some(p) = crate::dom_host::with_dom_host(scope, |h| h.parent_node(nid_i)) {
             if p >= 0 {
                 rv.set(wrap_node_fast_i32(scope, global, p));
@@ -775,14 +664,7 @@ pub(super) fn node_parent_node_get_impl(
             return;
         }
     }
-    let p = ops_obj(scope, global)
-        .and_then(|ops| call_method(scope, ops, "op_parent_node", &[nid]))
-        .filter(|v| v.int32_value(scope).unwrap_or(-1) >= 0);
-    if let Some(pn) = p {
-        rv.set(wrap_node_fast(scope, global, pn));
-    } else {
-        rv.set_null();
-    }
+    rv.set_null();
 }
 
 #[inline]
@@ -846,12 +728,7 @@ pub(super) fn node_rel_get_impl(
     mode: i32,
     rv: &mut ReturnValue<v8::Value>,
 ) {
-    let nid = nid_val(scope, this);
-    if !nid.is_number() {
-        rv.set_null();
-        return;
-    }
-    if let Some(nid_i) = nid.int32_value(scope) {
+    if let Some(nid_i) = nid_i32(scope, this) {
         if let Some(rn) = crate::dom_host::with_dom_host(scope, |h| match mode {
             0 => h.first_child(nid_i),
             1 => h.last_child(nid_i),
@@ -866,42 +743,27 @@ pub(super) fn node_rel_get_impl(
             return;
         }
     }
-    let op_name = match mode {
-        0 => "op_first_child",
-        1 => "op_last_child",
-        2 => "op_next_sibling",
-        _ => "op_prev_sibling",
-    };
-    if let Some(ops) = ops_obj(scope, global) {
-        if let Some(rn) = call_method(scope, ops, op_name, &[nid]) {
-            rv.set(wrap_node_fast(scope, global, rn));
-            return;
-        }
-    }
     rv.set_null();
 }
 
 #[inline]
 pub(super) fn node_has_child_nodes_impl(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     this: Local<'_, v8::Object>,
     rv: &mut ReturnValue<v8::Value>,
 ) {
     if let Some(nid) = nid_i32(scope, this).filter(|&n| n >= 0) {
-        if let Some(ok) = crate::dom_host::with_dom_host(scope, |h| h.first_child(nid) >= 0) {
-            rv.set_bool(ok);
-            return;
-        }
+        let ok =
+            crate::dom_host::with_dom_host(scope, |h| h.first_child(nid) >= 0).unwrap_or(false);
+        rv.set_bool(ok);
+        return;
     }
     let a1 = nid_val(scope, this);
-    let Some(res) = dom_checked(scope, global, "has_child_nodes", a1, None) else {
+    if !super::super::bootstrap_d2::check_dom_numeric_arg_val(scope, a1) {
         return;
-    };
-    let ok = res
-        .to_string(scope)
-        .is_some_and(|s| s.to_rust_string_lossy(scope) == "true");
-    rv.set_bool(ok);
+    }
+    rv.set_bool(false);
 }
 
 /// Direct Rust dispatch target for `cb_nodelevel_get` when the receiver uses

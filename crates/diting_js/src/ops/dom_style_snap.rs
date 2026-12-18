@@ -1118,7 +1118,7 @@ pub(super) fn computed_style_prop_str(
 /// `Element.currentCSSZoom` and `IntersectionObserver` clipping) without
 /// building the full `computed_style` JSON snapshot.
 #[cfg(feature = "screenshot")]
-pub(super) fn css_zoom_str(gs: &JsState, dom: &DomTree, nid: NodeId) -> String {
+pub(super) fn css_zoom_val(gs: &JsState, dom: &DomTree, nid: NodeId) -> f64 {
     let epoch = dom.layout_epoch();
     ensure_styles_needed(gs, dom, epoch, Some(nid));
     let zoom = gs
@@ -1138,8 +1138,8 @@ pub(super) fn css_zoom_str(gs: &JsState, dom: &DomTree, nid: NodeId) -> String {
             })
         });
     match zoom {
-        Some(z) if z.is_finite() && z > 0.0 && (z - 1.0).abs() > 1e-6 => z.to_string(),
-        _ => "1".to_string(),
+        Some(z) if z.is_finite() && z > 0.0 => f64::from(z),
+        _ => 1.0,
     }
 }
 
@@ -1384,8 +1384,8 @@ mod tests {
         let inner = dom.query_selector("#inner").unwrap().unwrap();
         let gs = JsState::new();
 
-        assert_eq!(css_zoom_str(&gs, &dom, plain), "1");
-        assert_eq!(css_zoom_str(&gs, &dom, inner), "1.5");
+        assert_eq!(css_zoom_val(&gs, &dom, plain), 1.0);
+        assert_eq!(css_zoom_val(&gs, &dom, inner), 1.5);
 
         let snap_raw = computed_style_snapshot_json(&gs, &dom, inner, "");
         let snap: serde_json::Value = serde_json::from_str(&snap_raw).unwrap();

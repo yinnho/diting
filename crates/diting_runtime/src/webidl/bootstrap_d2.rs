@@ -173,18 +173,8 @@ fn dom_raw_exec<'s>(
         a2.to_string(scope)?.to_rust_string_lossy(scope)
     };
     let cmd_s = cmd.to_string(scope)?.to_rust_string_lossy(scope);
-    if let Some(out) = crate::dom_host::with_dom_host(scope, |h| h.dom_raw(&cmd_s, &s1, &s2)) {
-        return Some(v8_str(scope, &out).into());
-    }
-    let ops = st
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .or_else(|| {
-            get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        })?;
-    let v1 = v8_str(scope, &s1);
-    let v2 = v8_str(scope, &s2);
-    call_method(scope, ops, "op_dom", &[cmd, v1.into(), v2.into()])
+    let out = crate::dom_host::with_dom_host(scope, |h| h.dom_raw(&cmd_s, &s1, &s2))?;
+    Some(v8_str(scope, &out).into())
 }
 
 unsafe extern "C" fn cb_dom_raw(info: *const FunctionCallbackInfo) {
@@ -202,6 +192,14 @@ unsafe extern "C" fn cb_dom_raw(info: *const FunctionCallbackInfo) {
     if let Some(res) = dom_raw_exec(scope, global, st, args.get(0), args.get(1), args.get(2)) {
         rv.set(res);
     }
+}
+
+pub(crate) fn check_dom_numeric_arg_val(
+    scope: &mut v8::PinScope<'_, '_>,
+    v: Local<'_, v8::Value>,
+) -> bool {
+    let empty_s = v8::String::empty(scope);
+    check_dom_numeric_arg(scope, v, empty_s)
 }
 
 fn check_dom_numeric_arg(

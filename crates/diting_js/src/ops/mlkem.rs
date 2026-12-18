@@ -6,8 +6,6 @@
 //! one call. What crosses back to JS is the 64-byte seed and the encoded
 //! public key.
 
-use diting_ops::diting_op;
-
 use super::crypto_secret::crypto_err;
 
 const SEED: usize = 64;
@@ -219,42 +217,6 @@ pub(crate) fn mlkem_decap(
         ),
         _ => return Err(bad()),
     })
-}
-
-#[diting_op]
-#[buffer]
-pub(crate) fn op_subtle_mlkem_generate(
-    #[string] name: &str,
-) -> Result<Vec<u8>, deno_error::JsErrorBox> {
-    mlkem_generate(name)
-}
-
-#[diting_op]
-#[buffer]
-pub(crate) fn op_subtle_mlkem_public(
-    #[string] name: &str,
-    #[buffer] seed: &[u8],
-) -> Result<Vec<u8>, deno_error::JsErrorBox> {
-    mlkem_public(name, seed)
-}
-
-#[diting_op]
-#[buffer]
-pub(crate) fn op_subtle_mlkem_encap(
-    #[string] name: &str,
-    #[buffer] public_key: &[u8],
-) -> Result<Vec<u8>, deno_error::JsErrorBox> {
-    mlkem_encap(name, public_key)
-}
-
-#[diting_op]
-#[buffer]
-pub(crate) fn op_subtle_mlkem_decap(
-    #[string] name: &str,
-    #[buffer] seed: &[u8],
-    #[buffer] ciphertext: &[u8],
-) -> Result<Vec<u8>, deno_error::JsErrorBox> {
-    mlkem_decap(name, seed, ciphertext)
 }
 
 #[cfg(test)]

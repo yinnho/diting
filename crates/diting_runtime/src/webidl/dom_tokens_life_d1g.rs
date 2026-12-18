@@ -1007,27 +1007,6 @@ fn encode_dom_scan_payload<'s>(
     v8::Object::with_prototype_and_properties(scope, null_p, &names, &vals).into()
 }
 
-fn collect_nids_from_scan_arr(
-    scope: &mut v8::PinScope<'_, '_>,
-    scan: Local<'_, v8::Object>,
-) -> Vec<i32> {
-    let ak = istr_lt(scope, b"a");
-    let Some(arr) = scan
-        .get(scope, ak.into())
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
-        return Vec::new();
-    };
-    let len = arr.length();
-    let mut out = Vec::with_capacity(len as usize);
-    for i in 0..len {
-        if let Some(nid) = arr.get_index(scope, i).and_then(|v| v.int32_value(scope)) {
-            out.push(nid);
-        }
-    }
-    out
-}
-
 pub(crate) fn run_scan_op<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
@@ -1037,94 +1016,38 @@ pub(crate) fn run_scan_op<'s>(
     batch: bool,
     hint_node: Option<(i32, Local<'_, v8::Object>)>,
 ) -> Option<Local<'s, v8::Value>> {
-    // Direct Rust-to-Rust DomHost fast path: zero `_OPS` lookup, zero `v8::Function::Call`,
-    // and zero V8 Array allocation for wrapper promote/demote (`a`) or slotchange (`sc`).
-    if a0.is_number() {
-        if let Some(n0) = a0.int32_value(scope) {
-            let n1 = if a1.is_number() {
-                a1.int32_value(scope).unwrap_or(-1)
-            } else {
-                -1
-            };
-            let direct = with_dom_host(scope, |h| match kind {
-                0 => Some(Some(h.scan_append(n0, n1, batch))),
-                1 => Some(Some(h.scan_insert_before(n0, n1, batch))),
-                2 => Some(h.scan_remove(n0, n1, batch)),
-                3 => Some(Some(h.scan_subtree(n0))),
-                _ => None,
-            });
-            if let Some(Some(payload_opt)) = direct {
-                let Some(payload) = payload_opt else {
-                    return Some(v8::Integer::new(scope, -1).into());
-                };
-                if kind != 3 {
-                    super::bootstrap_d2::bump_mutation_epoch(scope, global);
-                }
-                match kind {
-                    0 | 1 => wrapper_promote_nids(scope, &payload.a, hint_node),
-                    2 => wrapper_demote_nids(scope, &payload.a),
-                    _ => {}
-                }
-                if kind != 3 && !payload.sc.is_empty() {
-                    super::domcore_sub_d2::enqueue_slotchange_i32s(scope, global, &payload.sc);
-                }
-                drain_pending_gc(scope);
-                return Some(encode_dom_scan_payload(scope, &payload, kind));
-            }
-        }
+    if !a0.is_number() {
+        return None;
     }
-
-    // Standalone fallback when no `DomHost` is installed.
-    let ok = istr_lt(scope, b"_OPS");
-    let ops = global
-        .get(scope, ok.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    let op_bytes: &[u8] = match kind {
-        0 => b"op_scan_append",
-        1 => b"op_scan_insert_before",
-        2 => b"op_scan_remove",
-        3 => b"op_scan_subtree",
-        _ => return None,
+    let n0 = a0.int32_value(scope)?;
+    let n1 = if a1.is_number() {
+        a1.int32_value(scope).unwrap_or(-1)
+    } else {
+        -1
     };
-    let fk = istr_lt(scope, op_bytes);
-    let op_fn = ops
-        .get(scope, fk.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
-    let scan_val = match kind {
-        0..=2 => {
-            let b = v8::Boolean::new(scope, batch);
-            op_fn.call(scope, ops.into(), &[a0, a1, b.into()])?
-        }
-        3 => op_fn.call(scope, ops.into(), &[a0])?,
-        _ => return None,
+    let payload_opt = with_dom_host(scope, |h| match kind {
+        0 => Some(Some(h.scan_append(n0, n1, batch))),
+        1 => Some(Some(h.scan_insert_before(n0, n1, batch))),
+        2 => Some(h.scan_remove(n0, n1, batch)),
+        3 => Some(Some(h.scan_subtree(n0))),
+        _ => None,
+    })??;
+    let Some(payload) = payload_opt else {
+        return Some(v8::Integer::new(scope, -1).into());
     };
-    if kind == 2 && scan_val.is_int32() && scan_val.int32_value(scope) == Some(-1) {
-        return Some(scan_val);
-    }
     if kind != 3 {
         super::bootstrap_d2::bump_mutation_epoch(scope, global);
     }
-    if let Ok(scan_obj) = Local::<v8::Object>::try_from(scan_val) {
-        match kind {
-            0 | 1 => {
-                let nids = collect_nids_from_scan_arr(scope, scan_obj);
-                wrapper_promote_nids(scope, &nids, hint_node);
-            }
-            2 => {
-                let nids = collect_nids_from_scan_arr(scope, scan_obj);
-                wrapper_demote_nids(scope, &nids);
-            }
-            _ => {}
-        }
-        if kind != 3 {
-            let sc_k = istr_lt(scope, b"sc");
-            if let Some(sc_v) = scan_obj.get(scope, sc_k.into()).filter(|v| v.is_array()) {
-                super::domcore_sub_d2::enqueue_slotchange_nids(scope, global, sc_v);
-            }
-        }
+    match kind {
+        0 | 1 => wrapper_promote_nids(scope, &payload.a, hint_node),
+        2 => wrapper_demote_nids(scope, &payload.a),
+        _ => {}
+    }
+    if kind != 3 && !payload.sc.is_empty() {
+        super::domcore_sub_d2::enqueue_slotchange_i32s(scope, global, &payload.sc);
     }
     drain_pending_gc(scope);
-    Some(scan_val)
+    Some(encode_dom_scan_payload(scope, &payload, kind))
 }
 
 pub fn install_wrap_lifetime(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {

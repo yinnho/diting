@@ -4,7 +4,6 @@ use diting_dom::{DomTree, NodeData, NodeId, ShadowRootMode};
 
 use super::dom::{parse_nid, DomCmd};
 use super::node_order::{compare_node_order, node_child_index};
-use super::referrer::resolve_referrer_policy_from;
 use super::script_start::{mark_script_subtree_started, propagate_script_start_state};
 use super::state::CeNodeState;
 use super::JsState;
@@ -189,18 +188,10 @@ pub(crate) fn dom_cmd_document(
 ) -> DomCmd {
     Ok(match cmd {
         "document_node_id" => dom.document().raw().to_string(),
-        "document_title" => serde_json::to_string(&gs.document.title()).unwrap_or("\"\"".into()),
         "document_referrer" => {
             serde_json::to_string(&gs.document.referrer()).unwrap_or("\"\"".into())
         }
         "document_url" => serde_json::to_string(&gs.document.url()).unwrap_or("\"\"".into()),
-        // Document referrer policy (Referrer Policy §"Determine request's
-        // Referrer Policy"): header-delivered policy beats every <meta
-        // name=referrer>; "" = no policy (callers apply the spec default).
-        "document_referrer_policy" => {
-            let policy = resolve_referrer_policy_from(gs, dom);
-            serde_json::to_string(&policy).unwrap_or("\"\"".into())
-        }
         // Document BASE url (HTML §document-base-url): the document URL with
         // the first <base href> folded in. This is what relative URL
         // resolution (anchor/area href, form action, iframe src, fetch) must
@@ -249,27 +240,6 @@ pub(crate) fn dom_cmd_document(
                 }
             }
             "-1".into()
-        }
-        "document_doctype" => {
-            for cid in dom.children(dom.document()) {
-                if let Some(n) = dom.get_node(cid) {
-                    if let diting_dom::NodeData::Doctype {
-                        name,
-                        public_id,
-                        system_id,
-                    } = &n.data
-                    {
-                        return Ok(serde_json::json!({
-                            "name": name,
-                            "publicId": public_id,
-                            "systemId": system_id,
-                            "nodeId": cid.raw(),
-                        })
-                        .to_string());
-                    }
-                }
-            }
-            "null".into()
         }
         _ => return Err((arg1, arg2)),
     })
@@ -435,39 +405,6 @@ pub(crate) fn dom_cmd_tree(
             serde_json::to_string(&changed.into_iter().map(|id| id.raw()).collect::<Vec<_>>())
                 .unwrap_or("[]".into())
         }
-        "slots_of_host" => {
-            let host_nid = arg1.parse::<u32>().unwrap_or(0);
-            let rows: Vec<(u32, Vec<u32>)> = dom
-                .shadow_root(NodeId::new(host_nid))
-                .map(|sr| {
-                    dom.slots_in_shadow_root(sr)
-                        .into_iter()
-                        .map(|s| {
-                            let assigned = dom
-                                .assigned_nodes(s)
-                                .unwrap_or_default()
-                                .into_iter()
-                                .map(|id| id.raw())
-                                .collect();
-                            (s.raw(), assigned)
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            serde_json::to_string(&rows).unwrap_or("[]".into())
-        }
-        // True per-node namespace from the tree (parsed SVG children inherit
-        // theirs from the html5ever foreign-content parse; create_element
-        // records what the caller passed). The JS-side namespaceURI getter
-        // reads this — a JS-only heuristic used to report XHTML for every
-        // parsed <path>/<g>/... (#28).
-        "namespace_uri" => {
-            let nid = arg1.parse::<u32>().unwrap_or(0);
-            let ns = dom
-                .get_node(NodeId::new(nid))
-                .and_then(|n| n.as_element().map(|name| name.ns.as_str().to_string()));
-            serde_json::to_string(&ns).unwrap_or("null".into())
-        }
         _ => return Err((arg1, arg2)),
     })
 }
@@ -481,91 +418,6 @@ pub(crate) fn dom_cmd_attr_state(
     arg2: String,
 ) -> DomCmd {
     Ok(match cmd {
-        // Namespace reads now that the tree owns attribute namespaces
-        // (刀4): arg2 for the pair lookups is "ns\0local" with an empty ns
-        // standing for the null namespace. get_attribute_ns is the value
-        // read, attr_qname_ns the reverse (namespace, local) -> qualified
-        // name the Attr bookkeeping detaches by, attr_ns_of the forward
-        // qualified-name -> namespace the Attr object carries.
-        "get_attribute_ns" => {
-            let nid = arg1.parse::<u32>().unwrap_or(0);
-            let mut parts = arg2.split('\0');
-            let (ns, local) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-            let val = dom
-                .get_node(NodeId::new(nid))
-                .and_then(|n| n.get_attribute_ns(ns, local).map(|s| s.to_string()));
-            serde_json::to_string(&val).unwrap_or("null".into())
-        }
-        "attr_qname_ns" => {
-            let nid = arg1.parse::<u32>().unwrap_or(0);
-            let mut parts = arg2.split('\0');
-            let (ns, local) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-            let qname = dom.get_node(NodeId::new(nid)).and_then(|n| {
-                n.attrs()?
-                    .iter()
-                    .find(|a| a.name.ns.as_str() == ns && a.name.local.as_str() == local)
-                    .map(
-                        |a| match a.name.prefix.as_deref().filter(|p| !p.is_empty()) {
-                            Some(prefix) => {
-                                format!("{}:{}", prefix, a.name.local.as_str())
-                            }
-                            None => a.name.local.as_str().to_string(),
-                        },
-                    )
-            });
-            serde_json::to_string(&qname).unwrap_or("null".into())
-        }
-        "attr_ns_of" => {
-            let nid = arg1.parse::<u32>().unwrap_or(0);
-            let ns = dom.get_node(NodeId::new(nid)).and_then(|n| {
-                n.attrs()?
-                    .iter()
-                    .find(|a| a.qualified_name_eq(&arg2))
-                    .and_then(|a| {
-                        let ns = a.name.ns.as_str();
-                        (!ns.is_empty()).then(|| ns.to_string())
-                    })
-            });
-            serde_json::to_string(&ns).unwrap_or("null".into())
-        }
-        "has_attributes" => {
-            let nid = arg1.parse::<u32>().unwrap_or(0);
-            let has = dom
-                .with_node(NodeId::new(nid), |n| {
-                    n.attrs().is_some_and(|a| !a.is_empty())
-                })
-                .unwrap_or(false);
-            if has { "1" } else { "0" }.to_string()
-        }
-        "attributes_info" => {
-            let nid = arg1.parse::<u32>().unwrap_or(0);
-            let rows: Vec<_> = dom
-                .get_node(NodeId::new(nid))
-                .and_then(|n| {
-                    n.attrs().map(|a| {
-                        a.iter()
-                            .map(|x| {
-                                let ns_s = x.name.ns.as_str();
-                                let ns_opt = (!ns_s.is_empty()).then(|| ns_s.to_string());
-                                let pfx = x
-                                    .name
-                                    .prefix
-                                    .as_deref()
-                                    .filter(|p| !p.is_empty())
-                                    .map(|p| p.to_string());
-                                let local = x.name.local.as_str().to_string();
-                                let qname = match &pfx {
-                                    Some(p) => format!("{p}:{local}"),
-                                    None => local.clone(),
-                                };
-                                (ns_opt, pfx, local, qname, x.value.clone())
-                            })
-                            .collect()
-                    })
-                })
-                .unwrap_or_default();
-            serde_json::to_string(&rows).unwrap_or("[]".into())
-        }
         "attribute_names" => {
             let nid = arg1.parse::<u32>().unwrap_or(0);
             let names: Vec<String> = dom
@@ -1165,7 +1017,6 @@ pub(crate) fn dom_cmd_create(
     arg2: String,
 ) -> DomCmd {
     Ok(match cmd {
-        "create_document_fragment" => dom.new_node(NodeData::DocumentFragment).raw().to_string(),
         // DOMParser/createHTMLDocument synthesize real documents — their
         // elements ARE connected in spec terms (the shadow-including root
         // is a Document), unlike fragments. The CE adopt-document
@@ -1190,53 +1041,6 @@ pub(crate) fn dom_cmd_create(
             dom.template_contents(NodeId::new(nid))
                 .map(|id| id.raw().to_string())
                 .unwrap_or("-1".into())
-        }
-        "pi_target" => {
-            let nid = arg1.parse::<u32>().unwrap_or(0);
-            let val = dom
-                .get_node(NodeId::new(nid))
-                .and_then(|n| match &n.data {
-                    NodeData::ProcessingInstruction { target, .. } => Some(target.clone()),
-                    _ => None,
-                })
-                .unwrap_or_default();
-            serde_json::to_string(&val).unwrap_or("\"\"".into())
-        }
-        "doctype_name" => {
-            let nid = arg1.parse::<u32>().unwrap_or(0);
-            let val = dom
-                .get_node(NodeId::new(nid))
-                .and_then(|n| match &n.data {
-                    NodeData::Doctype { name, .. } => Some(name.clone()),
-                    _ => None,
-                })
-                .unwrap_or_default();
-            serde_json::to_string(&val).unwrap_or("\"\"".into())
-        }
-        "doctype_public_id" => {
-            let nid = arg1.parse::<u32>().unwrap_or(0);
-            let val = dom
-                .get_node(NodeId::new(nid))
-                .and_then(|n| match &n.data {
-                    NodeData::Doctype { public_id, .. } => Some(public_id.clone()),
-                    _ => None,
-                })
-                .unwrap_or_default();
-            serde_json::to_string(&val).unwrap_or("\"\"".into())
-        }
-        "has_child_nodes" => {
-            let nid = arg1.parse::<u32>().unwrap_or(0);
-            dom.get_node(NodeId::new(nid))
-                .map(|n| n.first_child.is_some())
-                .unwrap_or(false)
-                .to_string()
-        }
-        "contains" => {
-            let nid = arg1.parse::<u32>().unwrap_or(0);
-            let other = arg2.parse::<u32>().unwrap_or(0);
-            dom.descendants(NodeId::new(nid))
-                .contains(&NodeId::new(other))
-                .to_string()
         }
         // Index of a node among its parent's children. Walks prev siblings in
         // Rust, avoiding the per-step JS->op round trips a Range comparison

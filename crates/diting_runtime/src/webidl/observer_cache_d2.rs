@@ -170,26 +170,15 @@ pub(crate) fn mo_has_full_observers(
 // 2. Geometry epoch stamps & document-membership / clock helpers
 // ---------------------------------------------------------------------------
 
-fn raw_geom_stamp(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> String {
-    if let Some(stamp) = crate::dom_host::with_dom_host(scope, |h| h.observer_geom_stamp()) {
-        return stamp;
-    }
-    get_prop(scope, global, "_OPS")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|ops| {
-            let z = v8::Integer::new(scope, 0);
-            call_method(scope, ops, "op_mo_take_records", &[z.into()])
-        })
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default()
+fn raw_geom_stamp(scope: &mut v8::PinScope<'_, '_>) -> String {
+    crate::dom_host::with_dom_host(scope, |h| h.observer_geom_stamp()).unwrap_or_default()
 }
 
 pub(crate) fn current_io_stamp(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) -> String {
-    let base = raw_geom_stamp(scope, global);
+    let base = raw_geom_stamp(scope);
     if base.is_empty() {
         return String::new();
     }
@@ -208,7 +197,7 @@ pub(crate) fn current_ro_stamp(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) -> String {
-    let base = raw_geom_stamp(scope, global);
+    let base = raw_geom_stamp(scope);
     if base.is_empty() {
         return String::new();
     }

@@ -656,29 +656,14 @@ pub(crate) unsafe extern "C" fn cb_dom_nid_ctor(info: *const FunctionCallbackInf
             };
             s.to_rust_string_lossy(scope)
         };
-        let nid_i = if let Some(n) = crate::dom_host::with_dom_host(scope, |h| {
+        let Some(nid_i) = crate::dom_host::with_dom_host(scope, |h| {
             if nm == "Text" {
                 h.create_text_node(&data_str)
             } else {
                 h.create_comment_node(&data_str)
             }
-        }) {
-            n
-        } else {
-            let global = scope.get_current_context().global(scope);
-            let op_name = if nm == "Text" {
-                "op_create_text_node"
-            } else {
-                "op_create_comment_node"
-            };
-            let Some(ops) = ops_obj(scope, global) else {
-                return;
-            };
-            let data_s = v8_text_str(scope, &data_str);
-            let Some(n) = call_method(scope, ops, op_name, &[data_s.into()]) else {
-                return;
-            };
-            n.int32_value(scope).unwrap_or(-1)
+        }) else {
+            return;
         };
         let brand = if nm == "Text" {
             crate::dom_wrapper::DOM_BRAND_TEXT
@@ -970,30 +955,13 @@ unsafe extern "C" fn cb_node_text_content_set(info: *const FunctionCallbackInfo)
             };
             Some(s)
         };
-        let fast_ok = if let Some(nid_i) = nid_i_opt {
+        let fast_ok = nid_i_opt.is_some_and(|nid_i| {
             let text_s = fast_sv
                 .map(|s| s.to_rust_string_lossy(scope))
                 .unwrap_or_default();
-            match crate::dom_host::with_dom_host(scope, |h| h.set_element_text_fast(nid_i, &text_s))
-            {
-                Some(ok) => ok,
-                None => {
-                    let sv = fast_sv.unwrap_or_else(|| v8::String::empty(scope));
-                    ops_obj(scope, global)
-                        .and_then(|ops| {
-                            call_method(scope, ops, "op_set_element_text_fast", &[nid, sv.into()])
-                        })
-                        .is_some_and(|r| r.boolean_value(scope))
-                }
-            }
-        } else {
-            let sv = fast_sv.unwrap_or_else(|| v8::String::empty(scope));
-            ops_obj(scope, global)
-                .and_then(|ops| {
-                    call_method(scope, ops, "op_set_element_text_fast", &[nid, sv.into()])
-                })
-                .is_some_and(|r| r.boolean_value(scope))
-        };
+            crate::dom_host::with_dom_host(scope, |h| h.set_element_text_fast(nid_i, &text_s))
+                .unwrap_or(false)
+        });
         if fast_ok {
             bump_mutation_epoch(scope, global);
             notify_element_children_changed(scope, global, this);
@@ -1024,10 +992,9 @@ unsafe extern "C" fn cb_node_text_content_set(info: *const FunctionCallbackInfo)
         };
         let s_rust = sv.to_rust_string_lossy(scope);
         if !s_rust.is_empty() {
-            let tn = crate::dom_host::with_dom_host(scope, |h| h.create_text_node(&s_rust))
-                .map(|id| Local::<v8::Value>::from(v8::Integer::new(scope, id)))
-                .or_else(|| call_method(scope, ops, "op_create_text_node", &[sv.into()]));
-            if let Some(tn) = tn {
+            if let Some(id) = crate::dom_host::with_dom_host(scope, |h| h.create_text_node(&s_rust))
+            {
+                let tn: Local<v8::Value> = v8::Integer::new(scope, id).into();
                 let _ = call_global(scope, global, "_scanAppend", &[nid, tn, bt.into()]);
                 added.set_index(scope, 0, tn);
             }

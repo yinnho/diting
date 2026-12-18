@@ -625,7 +625,6 @@ fn round50_element_text_content_fast_path_detaches_old_text_and_respects_mo() {
     let v = rt
         .evaluate(
             r#"(() => {
-                const hasFastOp = typeof _OPS.op_set_element_text_fast === 'function';
                 const a = document.createElement('a');
                 a.textContent = 'first';
                 const oldText = a.firstChild;
@@ -644,14 +643,13 @@ fn round50_element_text_content_fast_path_detaches_old_text_and_respects_mo() {
                 host.textContent = 'observed2';
                 const recs = mo.takeRecords();
                 mo.disconnect();
-                return { hasFastOp, detachedOld, newTextOk, clearedOk, recsLen: recs.length, text: host.textContent };
+                return { detachedOld, newTextOk, clearedOk, recsLen: recs.length, text: host.textContent };
             })()"#,
         )
         .unwrap();
     assert_eq!(
         v,
         serde_json::json!({
-            "hasFastOp": true,
             "detachedOld": true,
             "newTextOk": true,
             "clearedOk": true,

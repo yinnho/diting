@@ -282,63 +282,21 @@ pub(super) fn refresh_rendered(
                 tc.reset();
             }
         }
-        return;
-    }
-    v8::tc_scope!(let tc, scope);
-    let cmd = v8_str(tc, "computed_style");
-    let ns = v8_str(tc, &nid.to_string());
-    let ps = v8_str(tc, &arg2_str);
-    if let Some(raw_s) = call_global(tc, global, "_domRaw", &[cmd.into(), ns.into(), ps.into()])
-        .and_then(|v| Local::<v8::String>::try_from(v).ok())
-    {
-        let txt = raw_s.to_rust_string_lossy(tc);
-        if !txt.is_empty() && txt != "null" {
-            if let Some(parsed) = v8::json::parse(tc, raw_s) {
-                set_prop(tc, snapshot, "rendered", parsed);
-            }
-        }
-    }
-    if tc.has_caught() {
-        tc.reset();
     }
 }
 
 pub(super) fn perspective_origin_local_wh(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     nid: i32,
 ) -> Option<(f64, f64)> {
-    if let Some(raw) =
-        crate::dom_host::with_dom_host(scope, |h| h.dom_raw("local_geom", &nid.to_string(), ""))
-    {
-        let inner = raw.trim().strip_prefix('[')?.strip_suffix(']')?;
-        let mut parts = inner.split(',');
-        let _x = parts.next()?;
-        let _y = parts.next()?;
-        let w = parts.next()?.trim().parse::<f64>().ok()?;
-        let h = parts.next()?.trim().parse::<f64>().ok()?;
-        return (w.is_finite() && h.is_finite()).then_some((w, h));
-    }
-    v8::tc_scope!(let tc, scope);
-    let c = v8_str(tc, "local_geom");
-    let ns = v8_str(tc, &nid.to_string());
-    let es = v8_str(tc, "");
-    let g = call_global(tc, global, "_domRaw", &[c.into(), ns.into(), es.into()])
-        .and_then(|v| Local::<v8::String>::try_from(v).ok())
-        .filter(|s| {
-            let t = s.to_rust_string_lossy(tc);
-            !t.is_empty() && t != "null"
-        })
-        .and_then(|s| v8::json::parse(tc, s))
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        .filter(|a| a.length() >= 4)
-        .and_then(|a| {
-            let w = a.get_index(tc, 2)?.number_value(tc)?;
-            let h = a.get_index(tc, 3)?.number_value(tc)?;
-            Some((w, h))
-        });
-    if tc.has_caught() {
-        tc.reset();
-    }
-    g
+    let raw =
+        crate::dom_host::with_dom_host(scope, |h| h.dom_raw("local_geom", &nid.to_string(), ""))?;
+    let inner = raw.trim().strip_prefix('[')?.strip_suffix(']')?;
+    let mut parts = inner.split(',');
+    let _x = parts.next()?;
+    let _y = parts.next()?;
+    let w = parts.next()?.trim().parse::<f64>().ok()?;
+    let h = parts.next()?.trim().parse::<f64>().ok()?;
+    (w.is_finite() && h.is_finite()).then_some((w, h))
 }

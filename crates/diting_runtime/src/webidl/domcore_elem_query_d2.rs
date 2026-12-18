@@ -15,8 +15,7 @@ pub(crate) use super::domcore_elem_aria_d2::{
     cb_refl_null_get, cb_refl_null_set, install_element_aria_and_shadow, SR_CTOR_SLOT_KEY,
 };
 use super::domcore_node_d2::{
-    nid_i32, nid_val, ops_obj, throw_dom_in_node_realm, throw_type_in_node_realm, wrap_elem,
-    wrap_node,
+    nid_i32, nid_val, throw_dom_in_node_realm, throw_type_in_node_realm, wrap_node,
 };
 use super::finalize_window::RawCb;
 use super::htmlelem_core_d2::def_own_hidden;
@@ -74,27 +73,19 @@ fn make_static_nodelist<'s>(
 #[inline]
 fn eval_matches_selector(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
     this: Local<'_, v8::Object>,
     nid: Local<'_, v8::Value>,
     sel_str: &str,
-    sel_v8: Option<Local<'_, v8::Value>>,
 ) -> Option<bool> {
-    if let Some(id) = nid.int32_value(scope) {
-        if let Some(res) = with_dom_host(scope, |h| h.matches_selector(id, sel_str)) {
-            return match res {
-                Ok(m) => Some(m),
-                Err(msg) => {
-                    throw_dom_in_node_realm(scope, this, &msg, "SyntaxError");
-                    None
-                }
-            };
+    let id = nid.int32_value(scope)?;
+    let res = with_dom_host(scope, |h| h.matches_selector(id, sel_str))?;
+    match res {
+        Ok(m) => Some(m),
+        Err(msg) => {
+            throw_dom_in_node_realm(scope, this, &msg, "SyntaxError");
+            None
         }
     }
-    let sv = sel_v8.unwrap_or_else(|| v8_str(scope, sel_str).into());
-    let ops = ops_obj(scope, global)?;
-    call_selector_op(scope, this, ops, "op_matches_selector", &[nid, sv])
-        .map(|r| r.boolean_value(scope))
 }
 
 pub(crate) fn domcore_elem_query_external_refs() -> [RawCb; 19] {
@@ -122,48 +113,6 @@ pub(crate) fn domcore_elem_query_external_refs() -> [RawCb; 19] {
 }
 
 // ---------- Selector & collection queries -----------------------------------
-
-fn call_selector_op<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    receiver: Local<'_, v8::Object>,
-    ops: Local<'_, v8::Object>,
-    op_name: &str,
-    args: &[Local<'_, v8::Value>],
-) -> Option<Local<'s, v8::Value>> {
-    let mut syntax_msg: Option<String> = None;
-    let mut other_ex: Option<Local<'s, v8::Value>> = None;
-    {
-        v8::tc_scope!(let tc, scope);
-        let res = call_method(tc, ops, op_name, args);
-        if !tc.has_caught() {
-            return res;
-        }
-        let ex = tc.exception();
-        tc.reset();
-        if let Some(eo) = ex.and_then(|v| Local::<v8::Object>::try_from(v).ok()) {
-            let name = get_prop(tc, eo, "name")
-                .map(|v| v.to_rust_string_lossy(tc))
-                .unwrap_or_default();
-            if name == "SyntaxError" {
-                syntax_msg = Some(
-                    get_prop(tc, eo, "message")
-                        .map(|v| v.to_rust_string_lossy(tc))
-                        .unwrap_or_else(|| "Invalid selector".to_string()),
-                );
-            } else {
-                other_ex = ex;
-            }
-        } else {
-            other_ex = ex;
-        }
-    }
-    if let Some(msg) = syntax_msg {
-        throw_dom_in_node_realm(scope, receiver, &msg, "SyntaxError");
-    } else if let Some(e) = other_ex {
-        scope.throw_exception(e);
-    }
-    None
-}
 
 fn iframe_doc_for_node<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -306,53 +255,35 @@ pub(crate) fn query_selector_on<'s>(
             );
         }
     }
-    if let Some(root_i32) = root_nid.int32_value(scope) {
-        if let Some(res) = with_dom_host(scope, |h| h.query_selector(root_i32, &sel_trim)) {
-            let id = match res {
-                Ok(id) => id,
-                Err(msg) => {
-                    throw_dom_in_node_realm(scope, this, &msg, "SyntaxError");
-                    return None;
-                }
-            };
-            if id < 0 {
-                return Some(v8::null(scope).into());
-            }
-            if let Some((ceil, map_v)) = parser_script_filter(scope, global) {
-                let id_v: Local<v8::Value> = v8::Integer::new(scope, id).into();
-                if parser_map_idx(scope, map_v, id_v).is_some_and(|idx| idx > ceil) {
-                    let nl = call_method(scope, this, "querySelectorAll", &[sel_s.into()])
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-                    return Some(
-                        nl.get_index(scope, 0)
-                            .filter(|v| v.boolean_value(scope))
-                            .unwrap_or_else(|| v8::null(scope).into()),
-                    );
-                }
-            }
-            return Some(wrap_nid_fast(scope, global, id));
+    let Some(root_i32) = root_nid.int32_value(scope) else {
+        return Some(v8::null(scope).into());
+    };
+    let Some(res) = with_dom_host(scope, |h| h.query_selector(root_i32, &sel_trim)) else {
+        return Some(v8::null(scope).into());
+    };
+    let id = match res {
+        Ok(id) => id,
+        Err(msg) => {
+            throw_dom_in_node_realm(scope, this, &msg, "SyntaxError");
+            return None;
+        }
+    };
+    if id < 0 {
+        return Some(v8::null(scope).into());
+    }
+    if let Some((ceil, map_v)) = parser_script_filter(scope, global) {
+        let id_v: Local<v8::Value> = v8::Integer::new(scope, id).into();
+        if parser_map_idx(scope, map_v, id_v).is_some_and(|idx| idx > ceil) {
+            let nl = call_method(scope, this, "querySelectorAll", &[sel_s.into()])
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+            return Some(
+                nl.get_index(scope, 0)
+                    .filter(|v| v.boolean_value(scope))
+                    .unwrap_or_else(|| v8::null(scope).into()),
+            );
         }
     }
-    let ops = ops_obj(scope, global)?;
-    let id = call_selector_op(
-        scope,
-        this,
-        ops,
-        "op_query_selector",
-        &[root_nid, sel_s.into()],
-    )?;
-    if call_global(scope, global, "_parserScriptHidden", &[id])
-        .is_some_and(|v| v.boolean_value(scope))
-    {
-        let nl = call_method(scope, this, "querySelectorAll", &[sel_s.into()])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-        return Some(
-            nl.get_index(scope, 0)
-                .filter(|v| v.boolean_value(scope))
-                .unwrap_or_else(|| v8::null(scope).into()),
-        );
-    }
-    Some(wrap_elem(scope, global, id))
+    Some(wrap_nid_fast(scope, global, id))
 }
 
 pub(crate) fn query_selector_all_on<'s>(
@@ -373,72 +304,48 @@ pub(crate) fn query_selector_all_on<'s>(
             return make_static_nodelist(scope, global, out);
         }
     }
-    if let Some(root_i32) = root_nid.int32_value(scope) {
-        if let Some(res) = with_dom_host(scope, |h| h.query_selector_all(root_i32, &sel_trim)) {
-            let ids = match res {
-                Ok(ids) => ids,
-                Err(msg) => {
-                    throw_dom_in_node_realm(scope, this, &msg, "SyntaxError");
-                    return None;
-                }
-            };
-            if ids.is_empty() {
-                let empty = v8::Array::new(scope, 0);
-                return make_static_nodelist(scope, global, empty);
-            }
-            let pfilter = parser_script_filter(scope, global);
-            let mut elems: Vec<Local<v8::Value>> = Vec::with_capacity(ids.len());
-            for id in ids {
-                if id < 0 {
-                    continue;
-                }
-                if let Some((ceil, map_v)) = pfilter {
-                    let id_v: Local<v8::Value> = v8::Integer::new(scope, id).into();
-                    if parser_map_idx(scope, map_v, id_v).is_some_and(|idx| idx > ceil) {
-                        continue;
-                    }
-                }
-                if let Some(hit) = crate::dom_wrapper::wrapper_get(scope, id) {
-                    elems.push(hit.into());
-                    continue;
-                }
-                let w = wrap_nid_fast(scope, global, id);
-                if w.boolean_value(scope) {
-                    elems.push(w);
-                }
-            }
-            let out = v8::Array::new_with_elements(scope, &elems);
-            return make_static_nodelist(scope, global, out);
-        }
-    }
-    let ops = ops_obj(scope, global)?;
-    let raw_ids = call_selector_op(
-        scope,
-        this,
-        ops,
-        "op_query_selector_all",
-        &[root_nid, sel_s.into()],
-    )?;
-    let raw_arr: Local<v8::Value> = if raw_ids.boolean_value(scope) {
-        raw_ids
-    } else {
-        v8::Array::new(scope, 0).into()
+    let Some(root_i32) = root_nid.int32_value(scope) else {
+        let empty = v8::Array::new(scope, 0);
+        return make_static_nodelist(scope, global, empty);
     };
-    let vis = call_global(scope, global, "_parserVisibleIds", &[raw_arr])
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        .unwrap_or_else(|| v8::Array::new(scope, 0));
-    let out = v8::Array::new(scope, 0);
-    let mut oi = 0u32;
-    for i in 0..vis.length() {
-        if let Some(iv) = vis.get_index(scope, i) {
-            let w = wrap_elem(scope, global, iv);
-            if w.boolean_value(scope) {
-                out.set_index(scope, oi, w);
-                oi += 1;
+    let Some(res) = with_dom_host(scope, |h| h.query_selector_all(root_i32, &sel_trim)) else {
+        let empty = v8::Array::new(scope, 0);
+        return make_static_nodelist(scope, global, empty);
+    };
+    let ids = match res {
+        Ok(ids) => ids,
+        Err(msg) => {
+            throw_dom_in_node_realm(scope, this, &msg, "SyntaxError");
+            return None;
+        }
+    };
+    if ids.is_empty() {
+        let empty = v8::Array::new(scope, 0);
+        return make_static_nodelist(scope, global, empty);
+    }
+    let pfilter = parser_script_filter(scope, global);
+    let mut elems: Vec<Local<v8::Value>> = Vec::with_capacity(ids.len());
+    for id in ids {
+        if id < 0 {
+            continue;
+        }
+        if let Some((ceil, map_v)) = pfilter {
+            let id_v: Local<v8::Value> = v8::Integer::new(scope, id).into();
+            if parser_map_idx(scope, map_v, id_v).is_some_and(|idx| idx > ceil) {
+                continue;
             }
         }
+        if let Some(hit) = crate::dom_wrapper::wrapper_get(scope, id) {
+            elems.push(hit.into());
+            continue;
+        }
+        let w = wrap_nid_fast(scope, global, id);
+        if w.boolean_value(scope) {
+            elems.push(w);
+        }
     }
-    call_global(scope, global, "_nodeList", &[out.into()])
+    let out = v8::Array::new_with_elements(scope, &elems);
+    make_static_nodelist(scope, global, out)
 }
 
 #[inline]
@@ -663,7 +570,6 @@ pub(crate) unsafe fn el_matches_entry(info: *const FunctionCallbackInfo, mth: &s
         return;
     }
     let s_arg = args.get(0);
-    let global = scope.get_current_context().global(scope);
     let nid = nid_val(scope, this);
     let mut cached_str: Option<(Local<v8::String>, String)> = None;
     if s_arg.is_string() {
@@ -704,7 +610,7 @@ pub(crate) unsafe fn el_matches_entry(info: *const FunctionCallbackInfo, mth: &s
                     rv.set_bool(showing);
                     return;
                 }
-                if let Some(r) = eval_matches_selector(scope, global, this, nid, trimmed, None) {
+                if let Some(r) = eval_matches_selector(scope, this, nid, trimmed) {
                     rv.set_bool(showing && r);
                 }
                 return;
@@ -717,7 +623,7 @@ pub(crate) unsafe fn el_matches_entry(info: *const FunctionCallbackInfo, mth: &s
                     rv.set_bool(modal);
                     return;
                 }
-                if let Some(r) = eval_matches_selector(scope, global, this, nid, trimmed, None) {
+                if let Some(r) = eval_matches_selector(scope, this, nid, trimmed) {
                     rv.set_bool(modal && r);
                 }
                 return;
@@ -725,7 +631,7 @@ pub(crate) unsafe fn el_matches_entry(info: *const FunctionCallbackInfo, mth: &s
             cached_str = Some((s_v8, s_rust));
         }
     }
-    let (s_coerced, s_rust) = match cached_str {
+    let (_, s_rust) = match cached_str {
         Some(pair) => pair,
         None => {
             let Some(s_v8) = s_arg.to_string(scope) else {
@@ -735,9 +641,7 @@ pub(crate) unsafe fn el_matches_entry(info: *const FunctionCallbackInfo, mth: &s
             (s_v8, s_r)
         }
     };
-    if let Some(matched) =
-        eval_matches_selector(scope, global, this, nid, &s_rust, Some(s_coerced.into()))
-    {
+    if let Some(matched) = eval_matches_selector(scope, this, nid, &s_rust) {
         rv.set_bool(matched);
     }
 }
@@ -799,7 +703,7 @@ unsafe extern "C" fn cb_el_closest(info: *const FunctionCallbackInfo) {
             cached_str = Some((s_v8, s_rust));
         }
     }
-    let (s_coerced, s_rust) = match cached_str {
+    let (_, s_rust) = match cached_str {
         Some(pair) => pair,
         None => {
             let Some(s_v8) = s_arg.to_string(scope) else {
@@ -821,24 +725,7 @@ unsafe extern "C" fn cb_el_closest(info: *const FunctionCallbackInfo) {
             return;
         }
     }
-    let Some(ops) = ops_obj(scope, global) else {
-        rv.set_null();
-        return;
-    };
-    let Some(res) = call_selector_op(
-        scope,
-        this,
-        ops,
-        "op_closest_selector",
-        &[nid, s_coerced.into()],
-    ) else {
-        return;
-    };
-    if res.int32_value(scope).unwrap_or(-1) >= 0 {
-        rv.set(wrap_node(scope, global, res));
-    } else {
-        rv.set_null();
-    }
+    rv.set_null();
 }
 
 // ---------- insertAdjacentHTML / Element / Text -----------------------------
@@ -907,13 +794,13 @@ unsafe extern "C" fn cb_el_insert_adj_html(info: *const FunctionCallbackInfo) {
         return;
     }
     let global = scope.get_current_context().global(scope);
-    let Some(ops) = ops_obj(scope, global) else {
+    let Some(this_nid_i) = this_nid.int32_value(scope) else {
         return;
     };
     let needs_parent = pos == "beforebegin" || pos == "afterend";
-    let parent_nid_i32 = call_method(scope, ops, "op_parent_node", &[this_nid])
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
+    let Some(parent_nid_i32) = with_dom_host(scope, |h| h.parent_node(this_nid_i)) else {
+        return;
+    };
     if needs_parent {
         if parent_nid_i32 < 0 {
             svg_throw_dom(
@@ -923,10 +810,7 @@ unsafe extern "C" fn cb_el_insert_adj_html(info: *const FunctionCallbackInfo) {
             );
             return;
         }
-        let p_nid_v: Local<v8::Value> = v8::Integer::new(scope, parent_nid_i32).into();
-        let p_type = call_method(scope, ops, "op_node_type", &[p_nid_v])
-            .and_then(|v| v.int32_value(scope))
-            .unwrap_or(0);
+        let p_type = with_dom_host(scope, |h| h.node_type(parent_nid_i32)).unwrap_or(0);
         if p_type == 9 {
             svg_throw_dom(
                 scope,
@@ -936,52 +820,35 @@ unsafe extern "C" fn cb_el_insert_adj_html(info: *const FunctionCallbackInfo) {
             return;
         }
     }
-    let ctx_nid_v: Local<v8::Value> = if needs_parent {
-        v8::Integer::new(scope, parent_nid_i32).into()
+    let ctx_nid_i = if needs_parent {
+        parent_nid_i32
     } else {
-        this_nid
+        this_nid_i
     };
-    let ctx_type = call_method(scope, ops, "op_node_type", &[ctx_nid_v])
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
-    let tag = if ctx_type == 1 {
-        let raw = call_method(scope, ops, "op_tag_name", &[ctx_nid_v])
-            .and_then(|v| v.to_string(scope))
-            .map(|s| s.to_rust_string_lossy(scope).to_ascii_lowercase())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "body".to_string());
-        if raw == "html" {
-            "body".to_string()
+    let tag = with_dom_host(scope, |h| {
+        if h.node_type(ctx_nid_i) == 1 {
+            let raw = h.raw_tag_name(ctx_nid_i).to_ascii_lowercase();
+            if raw.is_empty() || raw == "html" {
+                "body".to_string()
+            } else {
+                raw
+            }
         } else {
-            raw
+            "body".to_string()
         }
-    } else {
-        "body".to_string()
+    })
+    .unwrap_or_else(|| "body".to_string());
+    let Some(holder_nid_i) = with_dom_host(scope, |h| {
+        if tag == "template" {
+            h.create_document_fragment()
+        } else {
+            h.create_element(&tag, "http://www.w3.org/1999/xhtml")
+        }
+    })
+    .filter(|&id| id >= 0) else {
+        return;
     };
-    let holder_nid_v: Local<v8::Value> = if tag == "template" {
-        let cdf = v8_str(scope, "create_document_fragment");
-        let Some(fid) = call_global(scope, global, "_dom", &[cdf.into()])
-            .and_then(|v| v.int32_value(scope))
-            .filter(|&id| id >= 0)
-        else {
-            return;
-        };
-        v8::Integer::new(scope, fid).into()
-    } else {
-        let tv = v8_str(scope, &tag);
-        let xhtml_ns = v8_str(scope, "http://www.w3.org/1999/xhtml");
-        let Some(eid) = call_method(
-            scope,
-            ops,
-            "op_create_element",
-            &[tv.into(), xhtml_ns.into()],
-        )
-        .and_then(|v| v.int32_value(scope))
-        .filter(|&id| id >= 0) else {
-            return;
-        };
-        v8::Integer::new(scope, eid).into()
-    };
+    let holder_nid_v: Local<v8::Value> = v8::Integer::new(scope, holder_nid_i).into();
     let sih = v8_str(scope, "set_inner_html");
     if call_global(
         scope,
@@ -993,41 +860,42 @@ unsafe extern "C" fn cb_el_insert_adj_html(info: *const FunctionCallbackInfo) {
     {
         return;
     }
-    let Some(child_ids_arr) = call_method(scope, ops, "op_child_nodes", &[holder_nid_v])
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
-        return;
-    };
-    let mut child_ids = Vec::with_capacity(child_ids_arr.length() as usize);
-    for i in 0..child_ids_arr.length() {
-        if let Some(cid) = child_ids_arr.get_index(scope, i) {
-            child_ids.push(cid);
+    let child_i32s = with_dom_host(scope, |h| {
+        let mut out = Vec::new();
+        let mut c = h.first_child(holder_nid_i);
+        while c >= 0 {
+            out.push(c);
+            c = h.next_sibling(c);
         }
-    }
-    if child_ids.is_empty() {
+        out
+    })
+    .unwrap_or_default();
+    if child_i32s.is_empty() {
         return;
     }
     match pos.as_str() {
         "beforebegin" => {
             let p_nid_v: Local<v8::Value> = v8::Integer::new(scope, parent_nid_i32).into();
-            let ref_id = this_nid.int32_value(scope);
-            for cid in child_ids {
+            let ref_id = Some(this_nid_i);
+            for cid_i in child_i32s {
+                let cid: Local<v8::Value> = v8::Integer::new(scope, cid_i).into();
                 if !insert_adj_node_native(scope, global, p_nid_v, ref_id, cid) {
                     return;
                 }
             }
         }
         "afterbegin" => {
-            let first_id = call_method(scope, ops, "op_first_child", &[this_nid])
-                .and_then(|v| v.int32_value(scope));
-            for cid in child_ids {
+            let first_id = with_dom_host(scope, |h| h.first_child(this_nid_i));
+            for cid_i in child_i32s {
+                let cid: Local<v8::Value> = v8::Integer::new(scope, cid_i).into();
                 if !insert_adj_node_native(scope, global, this_nid, first_id, cid) {
                     return;
                 }
             }
         }
         "beforeend" => {
-            for cid in child_ids {
+            for cid_i in child_i32s {
+                let cid: Local<v8::Value> = v8::Integer::new(scope, cid_i).into();
                 if !insert_adj_node_native(scope, global, this_nid, None, cid) {
                     return;
                 }
@@ -1035,9 +903,9 @@ unsafe extern "C" fn cb_el_insert_adj_html(info: *const FunctionCallbackInfo) {
         }
         _ => {
             let p_nid_v: Local<v8::Value> = v8::Integer::new(scope, parent_nid_i32).into();
-            let next_id = call_method(scope, ops, "op_next_sibling", &[this_nid])
-                .and_then(|v| v.int32_value(scope));
-            for cid in child_ids {
+            let next_id = with_dom_host(scope, |h| h.next_sibling(this_nid_i));
+            for cid_i in child_i32s {
+                let cid: Local<v8::Value> = v8::Integer::new(scope, cid_i).into();
                 if !insert_adj_node_native(scope, global, p_nid_v, next_id, cid) {
                     return;
                 }
@@ -1262,19 +1130,9 @@ pub(super) unsafe extern "C" fn cb_resolve_inline_handler(info: *const FunctionC
         .filter(|v| v.is_string())
     {
         let base_s = doc_base.to_rust_string_lossy(scope);
-        if with_dom_host(scope, |h| {
+        let _ = with_dom_host(scope, |h| {
             h.dom_raw("script_ctx_sync_doc_base", &base_s, "")
-        })
-        .is_none()
-        {
-            if let Some(ops) =
-                get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                let cmd = v8_str(scope, "script_ctx_sync_doc_base");
-                let em = v8_str(scope, "");
-                let _ = call_method(scope, ops, "op_dom", &[cmd.into(), doc_base, em.into()]);
-            }
-        }
+        });
     }
     let mut compile_err: Option<Local<v8::Value>> = None;
     let fn_val = {

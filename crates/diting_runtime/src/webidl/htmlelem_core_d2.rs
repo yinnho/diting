@@ -194,16 +194,9 @@ pub(super) unsafe extern "C" fn cb_htmlelement_ctor(info: *const FunctionCallbac
                     .map(|s| s.to_rust_string_lossy(scope).to_ascii_lowercase())
                     .unwrap_or_default();
                 let tv = v8_str(scope, &tag_lc);
-                let nid_i =
+                if let Some(nid_i) =
                     crate::dom_host::with_dom_host(scope, |h| h.create_element(&tag_lc, XHTML_NS))
-                        .or_else(|| {
-                            let ops = get_prop(scope, global, "_OPS")
-                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-                            let nsv = v8_str(scope, XHTML_NS);
-                            call_method(scope, ops, "op_create_element", &[tv.into(), nsv.into()])
-                                .and_then(|v| v.int32_value(scope))
-                        });
-                if let Some(nid_i) = nid_i {
+                {
                     let fresh_v = super::dom_wrap_sel_d1h::wrap_new_html_elem_direct(
                         scope, global, nid_i, &tag_lc, tv,
                     );

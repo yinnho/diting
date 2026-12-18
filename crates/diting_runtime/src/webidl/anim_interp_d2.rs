@@ -753,34 +753,6 @@ fn el_is_connected(
     get_prop(scope, el, "isConnected").is_some_and(|v| v.boolean_value(scope))
 }
 
-fn fetch_rendered_snapshot<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    nid: i32,
-) -> Option<Local<'s, v8::Object>> {
-    v8::tc_scope!(let tc, scope);
-    let raw_s = if let Some(txt) =
-        crate::dom_host::with_dom_host(tc, |h| h.computed_style_json(nid, "|style_only"))
-    {
-        if txt.is_empty() || txt == "null" {
-            return None;
-        }
-        v8_str(tc, &txt)
-    } else {
-        let cmd = v8_str(tc, "computed_style");
-        let ns = v8_str(tc, &nid.to_string());
-        let ps = v8_str(tc, "|style_only");
-        let s = call_global(tc, global, "_domRaw", &[cmd.into(), ns.into(), ps.into()])
-            .and_then(|v| Local::<v8::String>::try_from(v).ok())?;
-        let txt = s.to_rust_string_lossy(tc);
-        if txt.is_empty() || txt == "null" {
-            return None;
-        }
-        s
-    };
-    v8::json::parse(tc, raw_s).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-}
-
 fn read_style_prop(
     scope: &mut v8::PinScope<'_, '_>,
     rend_opt: Option<Local<'_, v8::Object>>,
@@ -980,17 +952,14 @@ fn flush_transitions_for_el(
     let ep_v = v8::Number::new(scope, now_ep);
     set_prop(scope, before_rec, "_epoch", ep_v.into());
 
-    let mut rend_opt = snap_hint
+    let rend_opt = snap_hint
         .and_then(|s| get_prop(scope, s, "rendered"))
         .and_then(|v| Local::<v8::Object>::try_from(v).ok());
     let has_host =
         nid_opt.is_some() && crate::dom_host::with_dom_host(scope, |_| true).unwrap_or(false);
     if rend_opt.is_none() && !has_host {
-        rend_opt = nid_opt.and_then(|nid| fetch_rendered_snapshot(scope, global, nid));
-        if rend_opt.is_none() {
-            set_in_flush(scope, global, false);
-            return;
-        }
+        set_in_flush(scope, global, false);
+        return;
     }
 
     let prop_raw = read_style_prop(scope, rend_opt, nid_opt, "transition-property");

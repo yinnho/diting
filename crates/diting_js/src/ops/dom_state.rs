@@ -142,11 +142,6 @@ pub(super) fn op_set_active_node(state: &OpState, nid: i32) {
 }
 
 #[diting_op]
-pub(super) fn op_selector_valid(#[string] sel: String) -> bool {
-    diting_dom::selector::parse_and_serialize_cssom_selector(&sel).is_some()
-}
-
-#[diting_op]
 #[string]
 pub(super) fn op_selector_normalize(#[string] sel: String) -> String {
     diting_dom::selector::parse_and_serialize_cssom_selector(&sel).unwrap_or_default()

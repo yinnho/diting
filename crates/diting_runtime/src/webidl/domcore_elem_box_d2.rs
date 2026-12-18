@@ -17,11 +17,11 @@ use super::domcore_elem_scroll_d2::{
     cb_el_scroll_by, cb_el_scroll_into_view, cb_el_scroll_pos_get, cb_el_scroll_pos_set,
     cb_el_scroll_to, cb_fire_scroll_timer, cb_smooth_scroll_tick,
 };
-use super::domcore_node_d2::{nid_i32, ops_obj};
+use super::domcore_node_d2::nid_i32;
 use super::finalize_window::{alloc_patch_slot, RawCb};
 use super::font_presence_d1l::{
     clean_f32_coord, clean_rect4, display_none_rust, font_box_wh, has_element_child_fast,
-    inline_px_rust, is_iframe_doc_fast, parse_rect4_str,
+    inline_px_rust, is_iframe_doc_fast, parse_f64_array_str, parse_rect4_str,
 };
 use super::svg_values_d1q::{svg_dacc, svg_dmth};
 
@@ -54,32 +54,16 @@ pub(crate) fn domcore_elem_box_external_refs() -> [RawCb; 22] {
 
 pub(super) fn query_node_css_zoom(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
 ) -> f64 {
     let Some(nid) = nid_i32(scope, el) else {
         return 1.0;
     };
-    if let Some(z) = crate::dom_host::with_dom_host(scope, |h| h.css_zoom(nid)) {
-        return if z.is_finite() && z > 0.0 {
-            clean_f32_coord(z)
-        } else {
-            1.0
-        };
+    match crate::dom_host::with_dom_host(scope, |h| h.css_zoom(nid)) {
+        Some(z) if z.is_finite() && z > 0.0 => clean_f32_coord(z),
+        _ => 1.0,
     }
-    v8::tc_scope!(let tc, scope);
-    let cmd = v8_str(tc, "css_zoom");
-    let a1 = v8_str(tc, &nid.to_string());
-    let emp = v8_str(tc, "");
-    let raw = call_global(tc, global, "_domRaw", &[cmd.into(), a1.into(), emp.into()]);
-    if tc.has_terminated() || !tc.can_continue() {
-        tc.rethrow();
-        return 1.0;
-    }
-    raw.and_then(|v| Local::<v8::String>::try_from(v).ok())
-        .and_then(|s| s.to_rust_string_lossy(tc).parse::<f64>().ok())
-        .filter(|z| z.is_finite() && *z > 0.0)
-        .unwrap_or(1.0)
 }
 
 pub(super) fn query_current_css_zoom(
@@ -132,95 +116,36 @@ pub(super) fn is_viewport_root(
 
 pub(super) fn is_node_viewport_fixed(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     nid: i32,
 ) -> bool {
-    if let Some(fixed) = crate::dom_host::with_dom_host(scope, |h| {
+    crate::dom_host::with_dom_host(scope, |h| {
         h.dom_raw("is_viewport_fixed", &nid.to_string(), "") == "1"
-    }) {
-        return fixed;
-    }
-    v8::tc_scope!(let tc, scope);
-    let cmd = v8_str(tc, "is_viewport_fixed");
-    let a1 = v8_str(tc, &nid.to_string());
-    let emp = v8_str(tc, "");
-    call_global(tc, global, "_domRaw", &[cmd.into(), a1.into(), emp.into()])
-        .and_then(|v| v.to_string(tc))
-        .is_some_and(|s| s.to_rust_string_lossy(tc) == "1")
+    })
+    .unwrap_or(false)
 }
 
 pub(super) fn root_scroll_xy(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) -> (f64, f64) {
-    let rnid = get_prop(scope, global, "document")
+    let rnid_i = get_prop(scope, global, "document")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .and_then(|doc| get_prop(scope, doc, "documentElement"))
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .and_then(|root| get_prop(scope, root, "_nid"))
-        .filter(|v| !v.is_null_or_undefined());
-    let rnid_i = rnid.and_then(|v| v.int32_value(scope)).unwrap_or(0);
-    if let Some((sx, sy)) = crate::dom_host::with_dom_host(scope, |h| {
+        .filter(|v| !v.is_null_or_undefined())
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0);
+    crate::dom_host::with_dom_host(scope, |h| {
         let x = h.scroll_x(rnid_i, true);
         let y = h.scroll_y(rnid_i, true);
         (
             if x.is_nan() { 0.0 } else { x },
             if y.is_nan() { 0.0 } else { y },
         )
-    }) {
-        return (sx, sy);
-    }
-    let rnid = rnid.unwrap_or_else(|| v8::Integer::new(scope, 0).into());
-    if let Some(ops) = ops_obj(scope, global) {
-        let bt = v8::Boolean::new(scope, true);
-        let sx = call_method(scope, ops, "op_get_scroll_x", &[rnid, bt.into()])
-            .and_then(|v| v.number_value(scope))
-            .filter(|n| !n.is_nan())
-            .unwrap_or(0.0);
-        let sy = call_method(scope, ops, "op_get_scroll_y", &[rnid, bt.into()])
-            .and_then(|v| v.number_value(scope))
-            .filter(|n| !n.is_nan())
-            .unwrap_or(0.0);
-        (sx, sy)
-    } else {
-        (0.0, 0.0)
-    }
-}
-
-fn dom_raw_f64_array<const N: usize>(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    cmd_name: &str,
-    nid: i32,
-    arg2: &str,
-) -> Option<[f64; N]> {
-    v8::tc_scope!(let tc, scope);
-    let cmd = v8_str(tc, cmd_name);
-    let a1 = v8_str(tc, &nid.to_string());
-    let a2 = v8_str(tc, arg2);
-    let raw = call_global(tc, global, "_domRaw", &[cmd.into(), a1.into(), a2.into()]);
-    if tc.has_terminated() || !tc.can_continue() {
-        tc.rethrow();
-        return None;
-    }
-    let raw = raw?;
-    let arr_v = if let Ok(s) = Local::<v8::String>::try_from(raw) {
-        v8::json::parse(tc, s)?
-    } else {
-        raw
-    };
-    let arr = Local::<v8::Array>::try_from(arr_v).ok()?;
-    if arr.length() != N as u32 {
-        return None;
-    }
-    let mut out = [0.0f64; N];
-    for (i, dst) in out.iter_mut().enumerate() {
-        *dst = arr
-            .get_index(tc, i as u32)?
-            .number_value(tc)
-            .filter(|v| v.is_finite())?;
-    }
-    Some(out)
+    })
+    .unwrap_or((0.0, 0.0))
 }
 
 pub(super) fn query_client_offset_geom(
@@ -250,11 +175,7 @@ pub(super) fn query_client_offset_geom(
         op_arg.push('@');
         op_arg.push_str(&ivp_s);
     }
-    if let Some(opt) = crate::dom_host::with_dom_host(scope, |h| h.client_offset_geom(nid, &op_arg))
-    {
-        return opt;
-    }
-    dom_raw_f64_array::<6>(scope, global, "client_offset_geom", nid, &op_arg)
+    crate::dom_host::with_dom_host(scope, |h| h.client_offset_geom(nid, &op_arg)).flatten()
 }
 
 pub(super) fn root_scroller<'s>(
@@ -312,10 +233,7 @@ fn viewport_reserve(
     } else {
         String::new()
     };
-    if let Some(opt) = crate::dom_host::with_dom_host(scope, |h| h.viewport_bars(ni, &a2_str)) {
-        return opt;
-    }
-    dom_raw_f64_array::<6>(scope, global, "viewport_bars", ni, &a2_str)
+    crate::dom_host::with_dom_host(scope, |h| h.viewport_bars(ni, &a2_str)).flatten()
 }
 
 /// Classic scrollbar thickness (px) the viewport shows along an axis, for
@@ -348,13 +266,7 @@ pub(super) fn el_scroll_extent(
     } else {
         String::new()
     };
-    let pair = if let Some(opt) =
-        crate::dom_host::with_dom_host(scope, |h| h.scroll_extent(ni, &a2_str))
-    {
-        opt?
-    } else {
-        dom_raw_f64_array::<2>(scope, global, "scroll_extent", ni, &a2_str)?
-    };
+    let pair = crate::dom_host::with_dom_host(scope, |h| h.scroll_extent(ni, &a2_str)).flatten()?;
     let chosen = if axis_w { pair[0] } else { pair[1] };
     let z = query_current_css_zoom(scope, global, el);
     let unzoomed = if (z - 1.0).abs() > 1e-6 {
@@ -400,34 +312,20 @@ struct MockBoxInfo {
 
 fn query_mock_offset_top(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
 ) -> Option<f64> {
     let nid = nid_i32(scope, el)?;
-    v8::tc_scope!(let tc, scope);
-    let cmd = v8_str(tc, "mock_offset_top");
-    let a1 = v8_str(tc, &nid.to_string());
-    let emp = v8_str(tc, "");
-    let raw = call_global(tc, global, "_domRaw", &[cmd.into(), a1.into(), emp.into()])
-        .and_then(|v| v.to_string(tc))
-        .map(|s| s.to_rust_string_lossy(tc));
-    if tc.has_terminated() || !tc.can_continue() {
-        tc.rethrow();
-        return None;
-    }
-    raw.as_deref()?
-        .trim()
+    let raw = crate::dom_host::with_dom_host(scope, |h| {
+        h.dom_raw("mock_offset_top", &nid.to_string(), "")
+    })?;
+    raw.trim()
         .parse::<f64>()
         .ok()
         .filter(|v| v.is_finite())
         .map(|v| v.round())
 }
 
-fn query_mock_box_info(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    el: Local<'_, v8::Object>,
-) -> MockBoxInfo {
+fn query_mock_box_info(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> MockBoxInfo {
     let unknown = MockBoxInfo {
         width: MockBoxWidth::Unknown,
         float_align: MockFloatAlign::None,
@@ -435,20 +333,12 @@ fn query_mock_box_info(
     let Some(nid) = nid_i32(scope, el) else {
         return unknown;
     };
-    v8::tc_scope!(let tc, scope);
-    let cmd = v8_str(tc, "mock_box_width");
-    let a1 = v8_str(tc, &nid.to_string());
-    let emp = v8_str(tc, "");
-    let raw = call_global(tc, global, "_domRaw", &[cmd.into(), a1.into(), emp.into()])
-        .and_then(|v| v.to_string(tc))
-        .map(|s| s.to_rust_string_lossy(tc));
-    if tc.has_terminated() || !tc.can_continue() {
-        tc.rethrow();
-        return unknown;
-    }
-    let Some(raw_s) = raw.as_deref() else {
+    let Some(raw) = crate::dom_host::with_dom_host(scope, |h| {
+        h.dom_raw("mock_box_width", &nid.to_string(), "")
+    }) else {
         return unknown;
     };
+    let raw_s = raw.as_str();
     let (base, float_align) = if let Some((b, rest)) = raw_s.rsplit_once(":fl") {
         let off = rest
             .strip_prefix('+')
@@ -541,71 +431,21 @@ fn is_mock_block_container_tag_checked(
 
 fn query_layout_rect_fast(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
     nid: i32,
 ) -> Option<(f64, f64, f64, f64)> {
-    if let Some(rect_opt) = crate::dom_host::with_dom_host(scope, |h| h.layout_rect(nid)) {
-        return rect_opt.map(clean_rect4);
-    }
-    v8::tc_scope!(let tc, scope);
-    let cmd = v8_str(tc, "layout_rect");
-    let a1 = v8_str(tc, &nid.to_string());
-    let emp = v8_str(tc, "");
-    let raw = call_global(tc, global, "_domRaw", &[cmd.into(), a1.into(), emp.into()]);
-    if tc.has_terminated() || !tc.can_continue() {
-        tc.rethrow();
-        return None;
-    }
-    let raw = raw?;
-    if let Ok(s) = Local::<v8::String>::try_from(raw) {
-        return parse_rect4_str(&s.to_rust_string_lossy(tc));
-    }
-    let arr = Local::<v8::Array>::try_from(raw).ok()?;
-    if arr.length() != 4 {
-        return None;
-    }
-    let x = arr.get_index(tc, 0)?.number_value(tc)?;
-    if !x.is_finite() {
-        return None;
-    }
-    let y = arr.get_index(tc, 1)?.number_value(tc)?;
-    let w = arr.get_index(tc, 2)?.number_value(tc)?;
-    let h = arr.get_index(tc, 3)?.number_value(tc)?;
-    Some((x, y, w, h))
+    crate::dom_host::with_dom_host(scope, |h| h.layout_rect(nid))
+        .flatten()
+        .map(clean_rect4)
 }
 
 fn query_local_rect_fast(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
     nid: i32,
 ) -> Option<(f64, f64, f64, f64)> {
-    v8::tc_scope!(let tc, scope);
-    let cmd = v8_str(tc, "local_geom");
-    let a1 = v8_str(tc, &nid.to_string());
-    let emp = v8_str(tc, "");
-    let raw = call_global(tc, global, "_domRaw", &[cmd.into(), a1.into(), emp.into()]);
-    if tc.has_terminated() || !tc.can_continue() {
-        tc.rethrow();
-        return None;
-    }
-    let raw = raw?;
-    let val = if let Ok(s) = Local::<v8::String>::try_from(raw) {
-        v8::json::parse(tc, s)?
-    } else {
-        raw
-    };
-    let arr = Local::<v8::Array>::try_from(val).ok()?;
-    if arr.length() < 4 {
-        return None;
-    }
-    let x = arr.get_index(tc, 0)?.number_value(tc)?;
-    if !x.is_finite() {
-        return None;
-    }
-    let y = arr.get_index(tc, 1)?.number_value(tc)?;
-    let w = arr.get_index(tc, 2)?.number_value(tc)?;
-    let h = arr.get_index(tc, 3)?.number_value(tc)?;
-    Some((x, y, w, h))
+    let raw =
+        crate::dom_host::with_dom_host(scope, |h| h.dom_raw("local_geom", &nid.to_string(), ""))?;
+    let a = parse_f64_array_str::<4>(&raw, false)?;
+    Some((a[0], a[1], a[2], a[3]))
 }
 
 pub(super) fn el_extent(
@@ -648,8 +488,8 @@ pub(super) fn el_extent(
             }
         }
     } else if let Some(nid) = nid_i32(scope, el) {
-        if let Some((_, _, w, h)) = query_local_rect_fast(scope, global, nid)
-            .or_else(|| query_layout_rect_fast(scope, global, nid))
+        if let Some((_, _, w, h)) =
+            query_local_rect_fast(scope, nid).or_else(|| query_layout_rect_fast(scope, nid))
         {
             let raw = if axis_w { w } else { h };
             let z = query_current_css_zoom(scope, global, el);
@@ -661,7 +501,7 @@ pub(super) fn el_extent(
         && fallback == 100.0
         && is_mock_block_container_tag_checked(scope, global, el, false)
     {
-        match query_mock_box_info(scope, global, el).width {
+        match query_mock_box_info(scope, el).width {
             MockBoxWidth::Explicit(px) => px,
             MockBoxWidth::Shrink => fallback,
             MockBoxWidth::Block | MockBoxWidth::Unknown => {
@@ -689,13 +529,11 @@ pub(super) fn is_native_scroll_container(
     let Some(ni) = nid_i32(scope, el) else {
         return false;
     };
-    let a2 = iframe_vp_arg(scope, global, el);
-    v8::tc_scope!(let tc, scope);
-    let cmd = v8_str(tc, "is_scroll_container");
-    let a1 = v8_str(tc, &ni.to_string());
-    call_global(tc, global, "_domRaw", &[cmd.into(), a1.into(), a2])
-        .and_then(|v| v.to_string(tc))
-        .is_some_and(|s| s.to_rust_string_lossy(tc) == "1")
+    let a2_s = iframe_vp_arg(scope, global, el).to_rust_string_lossy(scope);
+    crate::dom_host::with_dom_host(scope, |h| {
+        h.dom_raw("is_scroll_container", &ni.to_string(), &a2_s) == "1"
+    })
+    .unwrap_or(false)
 }
 
 // mode: 0=offsetWidth, 1=offsetHeight, 2=offsetTop, 3=offsetLeft, 4=offsetParent,
@@ -756,12 +594,12 @@ unsafe extern "C" fn cb_el_geom_get(info: *const FunctionCallbackInfo) {
                     && get_prop(scope, this, "isConnected").is_some_and(|v| v.boolean_value(scope))
                     && !display_none_rust(scope, global, this)
                 {
-                    query_mock_offset_top(scope, global, this).unwrap_or(0.0)
+                    query_mock_offset_top(scope, this).unwrap_or(0.0)
                 } else if !is_top
                     && !display_none_rust(scope, global, this)
                     && is_mock_block_container_tag_checked(scope, global, this, false)
                 {
-                    match query_mock_box_info(scope, global, this).float_align {
+                    match query_mock_box_info(scope, this).float_align {
                         MockFloatAlign::Left(off) if off > 0.0 => off.round(),
                         MockFloatAlign::Right(off) => {
                             let vw = win_dim(scope, global, true);
@@ -916,16 +754,13 @@ unsafe extern "C" fn cb_el_gbcr(info: *const FunctionCallbackInfo) {
                     }
                     return;
                 }
-                let ivp_arg =
-                    get_prop(scope, ivp, "arg").unwrap_or_else(|| v8_str(scope, "").into());
-                let rect_opt = {
-                    v8::tc_scope!(let tc, scope);
-                    let cmd = v8_str(tc, "iframe_layout_rect");
-                    let a1 = v8_str(tc, &nid.to_string());
-                    call_global(tc, global, "_domRaw", &[cmd.into(), a1.into(), ivp_arg])
-                        .and_then(|raw| Local::<v8::String>::try_from(raw).ok())
-                        .and_then(|s| parse_rect4_str(&s.to_rust_string_lossy(tc)))
-                };
+                let ivp_arg_s = get_prop(scope, ivp, "arg")
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .unwrap_or_default();
+                let rect_opt = crate::dom_host::with_dom_host(scope, |h| {
+                    h.dom_raw("iframe_layout_rect", &nid.to_string(), &ivp_arg_s)
+                })
+                .and_then(|s| parse_rect4_str(&s));
                 if let Some((x, y, w, h)) = rect_opt {
                     if let Some(r) = new_dom_rect(scope, global, x, y, w, h) {
                         rv.set(r.into());
@@ -956,7 +791,7 @@ unsafe extern "C" fn cb_el_gbcr(info: *const FunctionCallbackInfo) {
     // 2. Real layout rect (document-space -> viewport-relative by subtracting root scroll,
     // except for viewport-fixed subtrees which remain anchored to the viewport).
     if let Some(nid) = nid_opt {
-        if let Some(rect_opt) = crate::dom_host::with_dom_host(scope, |h| {
+        if let Some((x, y, w, h)) = crate::dom_host::with_dom_host(scope, |h| {
             let (mut x, mut y, w, bh) = clean_rect4(h.layout_rect(nid)?);
             let (sx, sy) = (h.scroll_x(0, true), h.scroll_y(0, true));
             let (sx, sy) = (
@@ -970,19 +805,9 @@ unsafe extern "C" fn cb_el_gbcr(info: *const FunctionCallbackInfo) {
                 y -= sy;
             }
             Some((x, y, w, bh))
-        }) {
-            if let Some((x, y, w, h)) = rect_opt {
-                if let Some(r) = new_dom_rect(scope, global, x, y, w, h) {
-                    rv.set(r.into());
-                }
-                return;
-            }
-        } else if let Some((mut x, mut y, w, h)) = query_layout_rect_fast(scope, global, nid) {
-            let (sx, sy) = root_scroll_xy(scope, global);
-            if (sx != 0.0 || sy != 0.0) && !is_node_viewport_fixed(scope, global, nid) {
-                x -= sx;
-                y -= sy;
-            }
+        })
+        .flatten()
+        {
             if let Some(r) = new_dom_rect(scope, global, x, y, w, h) {
                 rv.set(r.into());
             }
@@ -1012,7 +837,7 @@ unsafe extern "C" fn cb_el_gbcr(info: *const FunctionCallbackInfo) {
         if let Some((fw, fh)) = font_box_wh(scope, global, this) {
             let block_tag = is_mock_block_container_tag_checked(scope, global, this, true);
             let mock_info = if block_tag {
-                query_mock_box_info(scope, global, this)
+                query_mock_box_info(scope, this)
             } else {
                 MockBoxInfo {
                     width: MockBoxWidth::Shrink,
@@ -1027,7 +852,7 @@ unsafe extern "C" fn cb_el_gbcr(info: *const FunctionCallbackInfo) {
         } else {
             let block_tag = is_mock_block_container_tag_checked(scope, global, this, true);
             let mock_info = if block_tag {
-                query_mock_box_info(scope, global, this)
+                query_mock_box_info(scope, this)
             } else {
                 MockBoxInfo {
                     width: MockBoxWidth::Shrink,

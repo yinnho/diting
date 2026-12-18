@@ -33,25 +33,6 @@ pub(super) fn op_history_jump_to(state: &OpState, target: i32) {
     gs.pending_history_jump = Some(target);
 }
 
-// Records a binding call from page JS. The CDP layer drains this queue
-// after every dispatch and emits one `Runtime.bindingCalled` event per
-// entry, that's how puppeteer's `page.exposeFunction` callbacks fire.
-#[diting_op]
-pub(super) fn op_binding_called(state: &OpState, #[string] name: &str, #[string] payload: &str) {
-    let gs = state.borrow::<SharedState>().clone();
-    let mut gs = gs.borrow_mut();
-    gs.pending_binding_calls
-        .push((name.to_string(), payload.to_string()));
-    // The CDP layer drains this after every dispatch, but a page can loop
-    // calling an exposed binding many times inside one long evaluate — same
-    // unbounded-queue shape as js_network_events (obscura #705 class).
-    const MAX_PENDING_BINDING_CALLS: usize = 4096;
-    if gs.pending_binding_calls.len() > MAX_PENDING_BINDING_CALLS {
-        let overflow = gs.pending_binding_calls.len() - MAX_PENDING_BINDING_CALLS;
-        gs.pending_binding_calls.drain(0..overflow);
-    }
-}
-
 #[diting_op]
 pub(super) fn op_bypass_service_worker(state: &OpState) -> bool {
     state

@@ -529,16 +529,11 @@ pub(super) fn observer_geom_stamp(st: &super::JsState) -> String {
 }
 
 /// takeRecords: synchronous drain of one observer's queue.
-/// Reserved `moid == 0` returns the internal geometry stamp (observer ids
-/// start at 1, so author `takeRecords()` never passes 0).
 #[diting_op]
 #[string]
 pub(super) fn op_mo_take_records(state: &OpState, moid: u32) -> String {
     let shared = state.borrow::<SharedState>().clone();
     let st = shared.borrow();
-    if moid == 0 {
-        return observer_geom_stamp(&st);
-    }
     let mut reg = st.mo_registry.borrow_mut();
     let Some((_, obs)) = reg.observers.iter_mut().find(|(id, _)| *id == moid) else {
         return "[]".into();

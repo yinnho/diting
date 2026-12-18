@@ -12,10 +12,8 @@ use std::io::Write as _;
 use base64::Engine as _;
 use diting_ops::diting_op;
 use diting_runtime::state::OpState;
-use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
 use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
 use flate2::{Compression, Crc, Decompress, FlushDecompress, Status};
-use std::io::Read as _;
 
 use super::state::SharedState;
 
@@ -690,44 +688,4 @@ pub(super) fn op_codec_step(
         }
         StepOutcome::Err => String::new(),
     }
-}
-
-/// Legacy stateless inflate op kept for backwards compatibility.
-#[diting_op]
-#[string]
-pub(super) fn op_inflate(
-    state: &OpState,
-    #[string] format: String,
-    #[string] data_b64: String,
-) -> String {
-    let _ = state;
-    if data_b64.len() > MAX_INFLATE_IN_B64 {
-        return String::new();
-    }
-    std::panic::catch_unwind(|| {
-        let raw = match base64::engine::general_purpose::STANDARD.decode(data_b64) {
-            Ok(v) => v,
-            Err(_) => return String::new(),
-        };
-        let mut out = Vec::new();
-        let read = match format.as_str() {
-            "gzip" => GzDecoder::new(&raw[..])
-                .take(MAX_CODEC_OUT + 1)
-                .read_to_end(&mut out),
-            "deflate" => ZlibDecoder::new(&raw[..])
-                .take(MAX_CODEC_OUT + 1)
-                .read_to_end(&mut out),
-            "deflate-raw" => DeflateDecoder::new(&raw[..])
-                .take(MAX_CODEC_OUT + 1)
-                .read_to_end(&mut out),
-            _ => return String::new(),
-        };
-        match read {
-            Ok(n) if (n as u64) <= MAX_CODEC_OUT => {
-                base64::engine::general_purpose::STANDARD.encode(&out)
-            }
-            _ => String::new(),
-        }
-    })
-    .unwrap_or_default()
 }

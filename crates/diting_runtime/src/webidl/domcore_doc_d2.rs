@@ -181,13 +181,7 @@ fn doc_content_type_str(
         .get(scope, k_det.into())
         .is_some_and(|v| v.boolean_value(scope));
     let url = if !is_det {
-        with_dom_host(scope, |h| h.document_url()).unwrap_or_else(|| {
-            get_prop(scope, this, "URL")
-                .filter(|v| v.boolean_value(scope))
-                .and_then(|v| v.to_string(scope))
-                .map(|s| s.to_rust_string_lossy(scope))
-                .unwrap_or_default()
-        })
+        with_dom_host(scope, |h| h.document_url()).unwrap_or_default()
     } else {
         get_prop(scope, this, "URL")
             .filter(|v| v.boolean_value(scope))
@@ -440,13 +434,7 @@ pub(super) unsafe extern "C" fn cb_doc_get(info: *const FunctionCallbackInfo) {
                     return;
                 }
             }
-            let emp = v8_str(scope, "");
-            let Some(s) = dom_checked(scope, global, "document_element", emp.into(), None) else {
-                return;
-            };
-            let n = s.number_value(scope).unwrap_or(f64::NAN);
-            let nv = v8::Number::new(scope, n);
-            rv.set(wrap_elem(scope, global, nv.into()));
+            rv.set_null();
         }
         1 => {
             if let Some(col) =
@@ -541,15 +529,8 @@ pub(super) unsafe extern "C" fn cb_doc_get(info: *const FunctionCallbackInfo) {
                 rv.set(u);
                 return;
             }
-            if let Some(u) = with_dom_host(scope, |h| h.document_url()) {
-                rv.set(v8_str(scope, &u).into());
-                return;
-            }
-            let v = ops_obj(scope, global)
-                .and_then(|ops| call_method(scope, ops, "op_document_url_typed", &[]))
-                .filter(|x| !x.is_null_or_undefined())
-                .unwrap_or_else(|| v8_str(scope, "").into());
-            rv.set(v);
+            let u = with_dom_host(scope, |h| h.document_url()).unwrap_or_default();
+            rv.set(v8_str(scope, &u).into());
         }
         10 => {
             if !is_detached {
@@ -626,12 +607,8 @@ pub(super) unsafe extern "C" fn cb_doc_get(info: *const FunctionCallbackInfo) {
                 return;
             }
             let is_html = doc_content_type_str(scope, global, this) == "text/html";
-            let quirks = is_html
-                && with_dom_host(scope, |h| h.document_is_quirks()).unwrap_or_else(|| {
-                    ops_obj(scope, global)
-                        .and_then(|ops| call_method(scope, ops, "op_document_is_quirks", &[]))
-                        .is_some_and(|v| v.boolean_value(scope))
-                });
+            let quirks =
+                is_html && with_dom_host(scope, |h| h.document_is_quirks()).unwrap_or(false);
             rv.set(v8_str(scope, if quirks { "BackCompat" } else { "CSS1Compat" }).into());
         }
         19 => {
@@ -1046,15 +1023,9 @@ pub(super) unsafe extern "C" fn cb_doc_query_mth(info: *const FunctionCallbackIn
             }
             if let Some(found_nid) = with_dom_host(scope, |h| h.get_element_by_id(&id_str)) {
                 rv.set(wrap_nid_fast(scope, global, found_nid));
-                return;
+            } else {
+                rv.set_null();
             }
-            if let Some(ops) = ops_obj(scope, global) {
-                if let Some(id_v) = call_method(scope, ops, "op_get_element_by_id", &[ns.into()]) {
-                    rv.set(wrap_elem(scope, global, id_v));
-                    return;
-                }
-            }
-            rv.set_null();
         }
         1 => {
             if args.length() < 1 {
@@ -1198,27 +1169,13 @@ pub(super) unsafe extern "C" fn cb_doc_create_elem(info: *const FunctionCallback
         (Cow::Borrowed(raw.as_str()), ts, is_tpl)
     };
     let ns_str = if use_html_ns { HTML_NS } else { "" };
-    let el_v = if let Some(nid_i32) = with_dom_host(scope, |h| h.create_element(&tag_str, ns_str)) {
-        if use_html_ns {
-            wrap_new_html_elem_direct(scope, global, nid_i32, &tag_str, lv)
-        } else {
-            wrap_nid_fast(scope, global, nid_i32)
-        }
+    let Some(nid_i32) = with_dom_host(scope, |h| h.create_element(&tag_str, ns_str)) else {
+        return;
+    };
+    let el_v = if use_html_ns {
+        wrap_new_html_elem_direct(scope, global, nid_i32, &tag_str, lv)
     } else {
-        let Some(ops) = ops_obj(scope, global) else {
-            return;
-        };
-        let ns_v = v8_str(scope, ns_str);
-        let Some(nid_v) = call_method(scope, ops, "op_create_element", &[lv.into(), ns_v.into()])
-        else {
-            return;
-        };
-        if use_html_ns {
-            call_global(scope, global, "_wrapEl", &[nid_v, lv.into()])
-                .unwrap_or_else(|| v8::null(scope).into())
-        } else {
-            wrap_elem(scope, global, nid_v)
-        }
+        wrap_nid_fast(scope, global, nid_i32)
     };
     if tag_str.contains(':') {
         if let Ok(el_o) = Local::<v8::Object>::try_from(el_v) {
@@ -1268,28 +1225,13 @@ pub(super) unsafe extern "C" fn cb_doc_create_elem_ns(info: *const FunctionCallb
     } else {
         v8_str(scope, &lname)
     };
-    let el_v = if let Some(nid_i32) = with_dom_host(scope, |h| h.create_element(&name_rust, ns_str))
-    {
-        if is_html_ns {
-            wrap_new_html_elem_direct(scope, global, nid_i32, &lname, lnv)
-        } else {
-            wrap_nid_fast(scope, global, nid_i32)
-        }
+    let Some(nid_i32) = with_dom_host(scope, |h| h.create_element(&name_rust, ns_str)) else {
+        return;
+    };
+    let el_v = if is_html_ns {
+        wrap_new_html_elem_direct(scope, global, nid_i32, &lname, lnv)
     } else {
-        let Some(ops) = ops_obj(scope, global) else {
-            return;
-        };
-        let ns_s = v8_str(scope, ns_str);
-        let Some(nid_v) = call_method(scope, ops, "op_create_element", &[ts.into(), ns_s.into()])
-        else {
-            return;
-        };
-        if is_html_ns {
-            call_global(scope, global, "_wrapEl", &[nid_v, lnv.into()])
-                .unwrap_or_else(|| wrap_elem(scope, global, nid_v))
-        } else {
-            wrap_elem(scope, global, nid_v)
-        }
+        wrap_nid_fast(scope, global, nid_i32)
     };
     if pfx_opt.is_some() || name_rust.contains(':') {
         if let Ok(el_o) = Local::<v8::Object>::try_from(el_v) {

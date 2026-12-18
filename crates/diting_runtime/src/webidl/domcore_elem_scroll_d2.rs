@@ -221,16 +221,10 @@ fn resolve_scroll_target_and_vp<'s>(
 ) -> (Local<'s, v8::Object>, bool, Local<'s, v8::Value>) {
     let nid = nid_val(scope, el);
     if nid.is_number() {
-        let raw_opt = nid
+        if let Some(raw) = nid
             .int32_value(scope)
             .and_then(|ni| crate::dom_host::with_dom_host(scope, |h| h.raw_tag_name(ni)))
-            .or_else(|| {
-                ops_obj(scope, global)
-                    .and_then(|o| call_method(scope, o, "op_raw_tag_name", &[nid]))
-                    .filter(|v| v.is_string())
-                    .map(|v| v.to_rust_string_lossy(scope))
-            });
-        if let Some(raw) = raw_opt {
+        {
             if !raw.eq_ignore_ascii_case("body") {
                 let is_vp = raw.eq_ignore_ascii_case("html") && is_viewport_root(scope, el);
                 return (el, is_vp, nid);
@@ -263,35 +257,22 @@ pub(super) unsafe extern "C" fn cb_el_scroll_pos_get(info: *const FunctionCallba
         .and_then(|v| v.number_value(scope))
         .filter(|n| n.is_finite())
         .unwrap_or(0.0);
-    let (pos_val_opt, pos_v) = if nid.is_null_or_undefined() {
-        (None, 0.0)
+    let pos_v = if nid.is_null_or_undefined() {
+        0.0
     } else {
         let is_main_vp = is_vp && !is_iframe_doc_fast(scope, global, t);
-        if let Some(n) = nid.int32_value(scope).and_then(|ni| {
-            crate::dom_host::with_dom_host(scope, |h| {
-                if is_x {
-                    h.scroll_x(ni, is_main_vp)
-                } else {
-                    h.scroll_y(ni, is_main_vp)
-                }
+        nid.int32_value(scope)
+            .and_then(|ni| {
+                crate::dom_host::with_dom_host(scope, |h| {
+                    if is_x {
+                        h.scroll_x(ni, is_main_vp)
+                    } else {
+                        h.scroll_y(ni, is_main_vp)
+                    }
+                })
             })
-        }) {
-            (None, if n.is_finite() { n } else { 0.0 })
-        } else {
-            let op = if is_x {
-                "op_get_scroll_x"
-            } else {
-                "op_get_scroll_y"
-            };
-            let ir = v8::Boolean::new(scope, is_main_vp);
-            let raw =
-                ops_obj(scope, global).and_then(|o| call_method(scope, o, op, &[nid, ir.into()]));
-            let num = raw
-                .and_then(|v| v.number_value(scope))
-                .filter(|n| n.is_finite())
-                .unwrap_or(0.0);
-            (raw, num)
-        }
+            .filter(|n| n.is_finite())
+            .unwrap_or(0.0)
     };
     // Unscrolled element on both positive and negative tracks always yields 0,
     // regardless of display:none, disconnected state, or RTL/writing-mode.
@@ -307,11 +288,7 @@ pub(super) unsafe extern "C" fn cb_el_scroll_pos_get(info: *const FunctionCallba
         rv.set_double(neg_v);
         return;
     }
-    if let Some(v) = pos_val_opt {
-        rv.set(v);
-    } else {
-        rv.set_double(pos_v);
-    }
+    rv.set_double(pos_v);
 }
 
 pub(super) unsafe extern "C" fn cb_el_scroll_pos_set(info: *const FunctionCallbackInfo) {

@@ -9,9 +9,7 @@ use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str}
 use super::dom_shims_d1c::install_hidden_val;
 use super::dom_wrap_sel_d1h::mk_fn;
 use super::domcore_elem_d2::elem_nav_op;
-use super::domcore_node_d2::ops_obj;
 use super::finalize_window::RawCb;
-use super::tail_dom_canvas::{alloc_patch_slot, read_patch_slot};
 
 pub(crate) fn font_presence_d1l_external_refs() -> [RawCb; 9] {
     [
@@ -192,17 +190,6 @@ const LINUX_FONTS: &[&str] = &[
     "WenQuanYi Zen Hei",
 ];
 
-fn fp_ops<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    slot: i32,
-) -> Option<Local<'s, v8::Object>> {
-    read_patch_slot(scope, global, slot)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        .and_then(|a| a.get_index(scope, 0))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-}
-
 fn font_platform(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> &'static str {
     let p = call_global(scope, global, "__ditingPlatformFromUA", &[])
         .map(|v| v.to_rust_string_lossy(scope))
@@ -295,7 +282,7 @@ fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
 
 fn raw_style_attr_fast(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
 ) -> Option<String> {
     if let Some(nid_v) = get_prop(scope, el, "_nid").filter(|v| !v.is_null_or_undefined()) {
@@ -304,16 +291,6 @@ fn raw_style_attr_fast(
             .and_then(|id| crate::dom_host::with_dom_host(scope, |h| h.get_attribute(id, "style")))
         {
             return attr_opt.filter(|s| !s.is_empty());
-        }
-        if let Some(ops) = ops_obj(scope, global) {
-            let sk = v8_str(scope, "style");
-            let v = call_method(scope, ops, "op_get_attribute", &[nid_v, sk.into()])?;
-            return if v.is_string() {
-                let s = v.to_rust_string_lossy(scope);
-                (!s.is_empty()).then_some(s)
-            } else {
-                None
-            };
         }
     }
     if !get_prop(scope, el, "getAttribute").is_some_and(|v| v.is_function()) {
@@ -547,22 +524,16 @@ unsafe extern "C" fn cb_font_box(info: *const FunctionCallbackInfo) {
 fn iframe_doc_impl<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
-    slot: i32,
     el: Local<'s, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
     if !get_prop(scope, global, "__diting_iframeDocCount").is_some_and(|v| v.boolean_value(scope)) {
         return None;
     }
     if let Some(nid) = get_prop(scope, el, "_nid").filter(|v| !v.is_null_or_undefined()) {
-        let is_conn = match nid
+        let is_conn = nid
             .int32_value(scope)
             .and_then(|id| crate::dom_host::with_dom_host(scope, |h| h.is_connected(id)))
-        {
-            Some(c) => c,
-            None => fp_ops(scope, global, slot)
-                .and_then(|ops| call_method(scope, ops, "op_is_connected", &[nid]))
-                .is_some_and(|v| v.boolean_value(scope)),
-        };
+            .unwrap_or(false);
         if is_conn {
             return None;
         }
@@ -584,51 +555,24 @@ unsafe extern "C" fn cb_iframe_doc(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     let Ok(el) = Local::<v8::Object>::try_from(args.get(0)) else {
         rv.set_null();
         return;
     };
-    if let Some(doc) = iframe_doc_impl(scope, global, slot, el) {
+    if let Some(doc) = iframe_doc_impl(scope, global, el) {
         rv.set(doc.into());
     } else {
         rv.set_null();
     }
 }
 
-use super::v8_util::dom_raw_parse_arr;
-
-fn dom_raw_parse_obj<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    op: &str,
-    a1: &str,
-) -> Option<Local<'s, v8::Object>> {
-    let op_s = v8_str(scope, op);
-    let s1 = v8_str(scope, a1);
-    let s2 = v8_str(scope, "");
-    let raw = call_global(
-        scope,
-        global,
-        "_domRaw",
-        &[op_s.into(), s1.into(), s2.into()],
-    )?;
-    let val = if let Ok(s) = Local::<v8::String>::try_from(raw) {
-        v8::json::parse(scope, s)?
-    } else {
-        raw
-    };
-    Local::<v8::Object>::try_from(val).ok()
-}
-
 fn iframe_viewport_wh<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
-    slot: i32,
     el: Local<'s, v8::Object>,
 ) -> (f64, f64) {
-    if let Some(doc) = iframe_doc_impl(scope, global, slot, el) {
+    if let Some(doc) = iframe_doc_impl(scope, global, el) {
         if let Some(ifr) =
             get_prop(scope, doc, "_iframeEl").and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
@@ -636,21 +580,9 @@ fn iframe_viewport_wh<'s>(
             {
                 let nid = nid_v.int32_value(scope).unwrap_or(0);
                 v8::tc_scope!(let tc, scope);
-                let wh_opt = match crate::dom_host::with_dom_host(tc, |h| h.layout_rect(nid)) {
-                    Some(opt) => opt.map(|r| (clean_f32_coord(r[2]), clean_f32_coord(r[3]))),
-                    None => dom_raw_parse_arr(tc, global, "layout_rect", &nid.to_string(), "")
-                        .filter(|arr| arr.length() == 4)
-                        .map(|arr| {
-                            (
-                                arr.get_index(tc, 2)
-                                    .and_then(|v| v.number_value(tc))
-                                    .unwrap_or(0.0),
-                                arr.get_index(tc, 3)
-                                    .and_then(|v| v.number_value(tc))
-                                    .unwrap_or(0.0),
-                            )
-                        }),
-                };
+                let wh_opt = crate::dom_host::with_dom_host(tc, |h| h.layout_rect(nid))
+                    .flatten()
+                    .map(|r| (clean_f32_coord(r[2]), clean_f32_coord(r[3])));
                 if let Some((a2, a3)) = wh_opt {
                     if a2 > 0.0 && a3 > 0.0 {
                         if let Some(cs) = call_global(tc, global, "getComputedStyle", &[ifr.into()])
@@ -695,10 +627,9 @@ unsafe extern "C" fn cb_iframe_viewport(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     let (w, h) = match Local::<v8::Object>::try_from(args.get(0)) {
-        Ok(el) => iframe_viewport_wh(scope, global, slot, el),
+        Ok(el) => iframe_viewport_wh(scope, global, el),
         Err(_) => (300.0, 150.0),
     };
     let out = v8::Object::new(scope);
@@ -715,58 +646,24 @@ unsafe extern "C" fn cb_iframe_viewport(info: *const FunctionCallbackInfo) {
 fn layout_box_impl<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
-    slot: i32,
     el: Local<'s, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
     v8::tc_scope!(let tc, scope);
     let nid_v = get_prop(tc, el, "_nid").filter(|v| !v.is_null_or_undefined())?;
     let nid = nid_v.int32_value(tc).unwrap_or(0);
-    let idoc = iframe_doc_impl(tc, global, slot, el);
+    let idoc = iframe_doc_impl(tc, global, el);
     let (a0, a1, a2, a3) = if idoc.is_none() {
-        if let Some(rect_opt) = crate::dom_host::with_dom_host(tc, |h| h.layout_rect(nid)) {
-            let r = rect_opt?;
-            if !r[0].is_finite() {
-                return None;
-            }
-            clean_rect4(r)
-        } else {
-            let arr = dom_raw_parse_arr(tc, global, "layout_rect", &nid.to_string(), "")?;
-            if arr.length() != 4 {
-                return None;
-            }
-            let a0 = arr.get_index(tc, 0)?.number_value(tc)?;
-            if !a0.is_finite() {
-                return None;
-            }
-            (
-                a0,
-                arr.get_index(tc, 1)?.number_value(tc)?,
-                arr.get_index(tc, 2)?.number_value(tc)?,
-                arr.get_index(tc, 3)?.number_value(tc)?,
-            )
+        let r = crate::dom_host::with_dom_host(tc, |h| h.layout_rect(nid)).flatten()?;
+        if !r[0].is_finite() {
+            return None;
         }
+        clean_rect4(r)
     } else {
-        let (w, h) = iframe_viewport_wh(tc, global, slot, el);
-        let arr = dom_raw_parse_arr(
-            tc,
-            global,
-            "iframe_layout_rect",
-            &nid.to_string(),
-            &format!("{w},{h}"),
-        )?;
-        if arr.length() != 4 {
-            return None;
-        }
-        let a0 = arr.get_index(tc, 0)?.number_value(tc)?;
-        if !a0.is_finite() {
-            return None;
-        }
-        (
-            a0,
-            arr.get_index(tc, 1)?.number_value(tc)?,
-            arr.get_index(tc, 2)?.number_value(tc)?,
-            arr.get_index(tc, 3)?.number_value(tc)?,
-        )
+        let (w, h) = iframe_viewport_wh(tc, global, el);
+        let raw = crate::dom_host::with_dom_host(tc, |host| {
+            host.dom_raw("iframe_layout_rect", &nid.to_string(), &format!("{w},{h}"))
+        })?;
+        parse_rect4_str(&raw)?
     };
     let out = v8::Object::new(tc);
     let x = v8::Number::new(tc, a0);
@@ -786,13 +683,12 @@ unsafe extern "C" fn cb_layout_box(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     let Ok(el) = Local::<v8::Object>::try_from(args.get(0)) else {
         rv.set_null();
         return;
     };
-    if let Some(o) = layout_box_impl(scope, global, slot, el) {
+    if let Some(o) = layout_box_impl(scope, global, el) {
         rv.set(o.into());
     } else {
         rv.set_null();
@@ -805,7 +701,6 @@ unsafe extern "C" fn cb_local_box(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     let Ok(el) = Local::<v8::Object>::try_from(args.get(0)) else {
         rv.set_null();
@@ -816,30 +711,19 @@ unsafe extern "C" fn cb_local_box(info: *const FunctionCallbackInfo) {
         (|| -> Option<(f64, f64, f64, f64)> {
             let nid_v = get_prop(tc, el, "_nid").filter(|v| !v.is_null_or_undefined())?;
             let nid = nid_v.int32_value(tc).unwrap_or(0);
-            let idoc = iframe_doc_impl(tc, global, slot, el);
-            let arr = if idoc.is_some() {
-                let (w, h) = iframe_viewport_wh(tc, global, slot, el);
-                dom_raw_parse_arr(
-                    tc,
-                    global,
-                    "iframe_local_geom",
-                    &nid.to_string(),
-                    &format!("{w},{h}"),
-                )
+            let idoc = iframe_doc_impl(tc, global, el);
+            let raw = if idoc.is_some() {
+                let (w, h) = iframe_viewport_wh(tc, global, el);
+                crate::dom_host::with_dom_host(tc, |host| {
+                    host.dom_raw("iframe_local_geom", &nid.to_string(), &format!("{w},{h}"))
+                })
             } else {
-                dom_raw_parse_arr(tc, global, "local_geom", &nid.to_string(), "")
+                crate::dom_host::with_dom_host(tc, |host| {
+                    host.dom_raw("local_geom", &nid.to_string(), "")
+                })
             }?;
-            if arr.length() != 10 {
-                return None;
-            }
-            let a0 = arr.get_index(tc, 0)?.number_value(tc)?;
-            if !a0.is_finite() {
-                return None;
-            }
-            let a1 = arr.get_index(tc, 1)?.number_value(tc)?;
-            let a2 = arr.get_index(tc, 2)?.number_value(tc)?;
-            let a3 = arr.get_index(tc, 3)?.number_value(tc)?;
-            Some((a0, a1, a2, a3))
+            let a = parse_f64_array_str::<10>(&raw, true)?;
+            Some((a[0], a[1], a[2], a[3]))
         })()
     };
     if let Some((a0, a1, a2, a3)) = local_o {
@@ -853,7 +737,7 @@ unsafe extern "C" fn cb_local_box(info: *const FunctionCallbackInfo) {
         set_prop(scope, out, "w", w.into());
         set_prop(scope, out, "h", h.into());
         rv.set(out.into());
-    } else if let Some(o) = layout_box_impl(scope, global, slot, el) {
+    } else if let Some(o) = layout_box_impl(scope, global, el) {
         rv.set(o.into());
     } else {
         rv.set_null();
@@ -869,15 +753,10 @@ pub(super) fn is_iframe_doc_fast(
         return false;
     }
     if let Some(nid) = get_prop(scope, el, "_nid").filter(|v| !v.is_null_or_undefined()) {
-        let is_conn = match nid
+        let is_conn = nid
             .int32_value(scope)
             .and_then(|id| crate::dom_host::with_dom_host(scope, |h| h.is_connected(id)))
-        {
-            Some(c) => c,
-            None => ops_obj(scope, global)
-                .and_then(|ops| call_method(scope, ops, "op_is_connected", &[nid]))
-                .is_some_and(|v| v.boolean_value(scope)),
-        };
+            .unwrap_or(false);
         if is_conn {
             return false;
         }
@@ -1018,28 +897,11 @@ pub(super) fn display_none_rust(
     if let Some(disp) =
         crate::dom_host::with_dom_host(tc, |h| h.computed_style_prop(nid, "display|style_only"))
     {
-        return if !disp.is_empty() {
-            disp == "none"
-        } else {
-            inline_style_display_is_none(tc, global, el)
-        };
+        if !disp.is_empty() {
+            return disp == "none";
+        }
     }
-    // Fallback when no DomHost is installed: lightweight 3-property
-    // `inner_text_style` read without V8 JSON parsing.
-    let op_s = v8_str(tc, "inner_text_style");
-    let s1 = v8_str(tc, &nid.to_string());
-    let s2 = v8_str(tc, "");
-    let raw = call_global(tc, global, "_domRaw", &[op_s.into(), s1.into(), s2.into()])
-        .and_then(|v| Local::<v8::String>::try_from(v).ok())
-        .map(|s| s.to_rust_string_lossy(tc));
-    if tc.has_terminated() || !tc.can_continue() {
-        tc.rethrow();
-        return false;
-    }
-    match raw.as_deref() {
-        Some(s) if !s.is_empty() && s != "null" => s.contains("\"display\":\"none\""),
-        _ => inline_style_display_is_none(tc, global, el),
-    }
+    inline_style_display_is_none(tc, global, el)
 }
 
 unsafe extern "C" fn cb_display_none(info: *const FunctionCallbackInfo) {
@@ -1063,7 +925,6 @@ unsafe extern "C" fn cb_offset_parent(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
     v8::tc_scope!(let tc, scope);
     let Ok(el) = Local::<v8::Object>::try_from(args.get(0)) else {
         rv.set_null();
@@ -1094,22 +955,13 @@ unsafe extern "C" fn cb_offset_parent(info: *const FunctionCallbackInfo) {
         return;
     }
     let read_disp_pos = |sc: &mut v8::PinScope<'_, '_>, nid: i32| -> Option<(String, String)> {
-        if let Some((d, p)) = crate::dom_host::with_dom_host(sc, |h| {
+        let (d, p) = crate::dom_host::with_dom_host(sc, |h| {
             (
                 h.computed_style_prop(nid, "display|style_only"),
                 h.computed_style_prop(nid, "position|style_only"),
             )
-        }) {
-            return (!d.is_empty() || !p.is_empty()).then_some((d, p));
-        }
-        let st = dom_raw_parse_obj(sc, global, "computed_style", &nid.to_string())?;
-        let d = get_prop(sc, st, "display")
-            .map(|v| v.to_rust_string_lossy(sc))
-            .unwrap_or_default();
-        let p = get_prop(sc, st, "position")
-            .map(|v| v.to_rust_string_lossy(sc))
-            .unwrap_or_default();
-        Some((d, p))
+        })?;
+        (!d.is_empty() || !p.is_empty()).then_some((d, p))
     };
     let self_nid = nid_v.int32_value(tc).unwrap_or(0);
     if let Some((disp, pos)) = read_disp_pos(tc, self_nid) {
@@ -1157,17 +1009,7 @@ unsafe extern "C" fn cb_offset_parent(info: *const FunctionCallbackInfo) {
 }
 
 pub fn install_font_presence(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
-    let state = v8::Array::new(scope, 1);
-    if let Some(ops) = get_prop(scope, global, "Deno")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|d| get_prop(scope, d, "core"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|c| get_prop(scope, c, "ops"))
-    {
-        state.set_index(scope, 0, ops);
-    }
-    let slot = alloc_patch_slot(scope, global, state.into());
-    let slot_v: Local<v8::Value> = v8::Integer::new(scope, slot).into();
+    let undef: Local<v8::Value> = v8::undefined(scope).into();
 
     let defs: &[(&str, RawCb, i32)] = &[
         ("_installedFontFactor", cb_installed_font_factor, 1),
@@ -1181,7 +1023,7 @@ pub fn install_font_presence(scope: &mut v8::PinScope<'_, '_>, global: Local<'_,
         ("_ditingOffsetParent", cb_offset_parent, 1),
     ];
     for &(name, cb, len) in defs {
-        let f = mk_fn(scope, cb, name, len, slot_v);
+        let f = mk_fn(scope, cb, name, len, undef);
         install_hidden_val(scope, global, name, f.into());
     }
 }

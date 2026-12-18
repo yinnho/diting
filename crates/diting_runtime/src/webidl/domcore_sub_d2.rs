@@ -71,15 +71,8 @@ unsafe extern "C" fn cb_doc_frag_ctor(info: *const FunctionCallbackInfo) {
         );
         return;
     }
-    let nid_i =
-        crate::dom_host::with_dom_host(scope, |h| h.create_document_fragment()).or_else(|| {
-            let global = scope.get_current_context().global(scope);
-            let emp = v8_str(scope, "");
-            dom_checked(scope, global, "create_document_fragment", emp.into(), None)
-                .and_then(|ns| ns.number_value(scope))
-                .map(|n| n as i32)
-        });
-    let Some(nid_i) = nid_i else {
+    let Some(nid_i) = crate::dom_host::with_dom_host(scope, |h| h.create_document_fragment())
+    else {
         return;
     };
     let this = args.this();
