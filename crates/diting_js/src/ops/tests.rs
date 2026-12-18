@@ -735,8 +735,12 @@ fn cors_unsafe_header_names_sorted_and_lowercased() {
     assert!(cors_unsafe_request_header_names(&simple).is_empty());
 }
 
-// The preflight gate itself: "*" is consent for anonymous requests only,
-// and never for the Authorization header (Fetch standard).
+// The preflight gate itself: "*" is consent for anonymous (uncredentialed)
+// requests only — matching Chromium's production default where
+// `kCorsNonWildcardRequestHeadersSupport` is disabled by default so cloud
+// storage multipart gateways returning `Access-Control-Allow-Headers: *` work
+// with anonymous `Authorization` upload tokens, while credentialed preflights
+// still reject wildcards for every header including `Authorization`.
 #[test]
 fn preflight_permissions_respect_credentials_and_authorization() {
     let put: diting_net::wire::Method = diting_net::wire::Method::PUT;
@@ -755,7 +759,8 @@ fn preflight_permissions_respect_credentials_and_authorization() {
     ));
     assert!(preflight_allows_header("x-custom", &["*"], false));
     assert!(!preflight_allows_header("x-custom", &["*"], true));
-    assert!(!preflight_allows_header("authorization", &["*"], false));
+    assert!(preflight_allows_header("authorization", &["*"], false));
+    assert!(!preflight_allows_header("authorization", &["*"], true));
 }
 
 #[test]
@@ -1251,7 +1256,8 @@ fn phase3_cors_preflight_cache_and_safelist_rules() {
     let put = Method::PUT;
     let hdrs = vec!["x-token".to_string()];
 
-    // Uncredentialed wildcard caches non-Authorization headers & methods,
+    // Uncredentialed wildcard caches headers & methods (matching Chromium's
+    // default `kCorsNonWildcardRequestHeadersSupport = DISABLED_BY_DEFAULT`),
     // while credentialed lookups reject wildcards and require exact matches.
     cache.record(
         "https://a.test",
@@ -1262,9 +1268,16 @@ fn phase3_cors_preflight_cache_and_safelist_rules() {
         60,
     );
     assert!(cache.allows("https://a.test", false, "https://api.test/v1", &put, &hdrs));
-    assert!(!cache.allows(
+    assert!(cache.allows(
         "https://a.test",
         false,
+        "https://api.test/v1",
+        &put,
+        &["authorization".to_string()],
+    ));
+    assert!(!cache.allows(
+        "https://a.test",
+        true,
         "https://api.test/v1",
         &put,
         &["authorization".to_string()],

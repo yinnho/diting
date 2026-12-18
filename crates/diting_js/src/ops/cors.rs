@@ -276,11 +276,16 @@ impl CorsPreflightCache {
         if !method_ok {
             return false;
         }
+        // Match Chromium's default (`kCorsNonWildcardRequestHeadersSupport` =
+        // DISABLED_BY_DEFAULT in `services/network/public/cpp/features.cc`):
+        // on uncredentialed CORS preflights, `Access-Control-Allow-Headers: *`
+        // covers `Authorization` as well (required by real-world S3/COS/ROS
+        // multipart upload gateways such as `ros-upload.xiaohongshu.com` that
+        // emit `Access-Control-Allow-Headers: *` on anonymous `GET ?uploads`).
+        // Credentialed preflights still never accept `*` for any header.
         unsafe_header_names.iter().all(|h| {
             entry.headers.get(h).is_some_and(|exp| *exp > now)
-                || (!credentialed
-                    && h != "authorization"
-                    && entry.wildcard_headers_until.is_some_and(|exp| exp > now))
+                || (!credentialed && entry.wildcard_headers_until.is_some_and(|exp| exp > now))
         })
     }
 
@@ -374,11 +379,19 @@ pub(crate) fn preflight_allows_method(
             .any(|allowed| *allowed == method.as_str() || (*allowed == "*" && !credentialed))
 }
 
+/// Match Chromium's production default (`kCorsNonWildcardRequestHeadersSupport`
+/// = `FEATURE_DISABLED_BY_DEFAULT` in `services/network/public/cpp/features.cc`
+/// and `PreflightResult::EnsureAllowedCrossOriginHeaders`): on uncredentialed
+/// preflights (`!credentialed`), `Access-Control-Allow-Headers: *` permits all
+/// request headers including `Authorization` (needed by real-world cloud
+/// multipart upload endpoints like Tencent COS/EdgeOne and Xiaohongshu ROS that
+/// respond with `Access-Control-Allow-Headers: *`). Credentialed preflights
+/// (`credentialed == true`) never match `*`.
 pub(crate) fn preflight_allows_header(name: &str, allowed: &[&str], credentialed: bool) -> bool {
     allowed
         .iter()
         .any(|allowed| allowed.eq_ignore_ascii_case(name))
-        || (!name.eq_ignore_ascii_case("authorization") && !credentialed && allowed.contains(&"*"))
+        || (!credentialed && allowed.contains(&"*"))
 }
 
 /// Convert a buffered `diting_net::Response` (the stealth-first preflight,
