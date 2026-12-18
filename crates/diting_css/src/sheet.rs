@@ -71,6 +71,18 @@ impl ParsedRule {
         self.parsed.has_any_important()
     }
 
+    /// True when at least one declaration targets `animation` / `animation-*`.
+    #[inline]
+    pub fn has_animation_decl(&self) -> bool {
+        self.parsed.has_animation_decl()
+    }
+
+    /// True when at least one declaration targets `transition` / `transition-*`.
+    #[inline]
+    pub fn has_transition_decl(&self) -> bool {
+        self.parsed.has_transition_decl()
+    }
+
     #[inline]
     pub(crate) fn decl_block(&self) -> &ParsedDeclBlock {
         &self.parsed

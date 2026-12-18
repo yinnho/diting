@@ -103,19 +103,15 @@ fn canon_name(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>, name: &st
     }
 }
 
-struct AttrRow {
-    ns: Option<String>,
-    prefix: Option<String>,
-    local: String,
-    qname: String,
-    value: String,
-}
+type AttrRow = crate::dom_host::DomAttrRow;
 
 fn attr_rows(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>) -> Vec<AttrRow> {
-    let nid_k = v8::String::new(scope, "_nid").unwrap();
-    let nid = el
-        .get(scope, nid_k.into())
-        .unwrap_or_else(|| v8::undefined(scope).into());
+    if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el) {
+        if let Some(rows) = crate::dom_host::with_dom_host(scope, |h| h.attributes_info(nid)) {
+            return rows;
+        }
+    }
+    let nid = crate::dom_wrapper::dom_node_nid_val(scope, el);
     let op_k: Local<v8::Value> = v8::String::new(scope, "attributes_info").unwrap().into();
     let Some(arr) = call_global_fn(scope, "_domParse", &[op_k, nid])
         .and_then(|v| Local::<v8::Array>::try_from(v).ok())
@@ -161,6 +157,43 @@ fn attr_rows(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>) -> Vec<Att
         });
     }
     out
+}
+
+fn attr_count_fast(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>) -> usize {
+    if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el) {
+        if let Some(n) = crate::dom_host::with_dom_host(scope, |h| h.attribute_count(nid)) {
+            return n;
+        }
+    }
+    attr_rows(scope, el).len()
+}
+
+fn attr_at_fast(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<v8::Object>,
+    idx: usize,
+) -> Option<AttrRow> {
+    if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el) {
+        if let Some(res) = crate::dom_host::with_dom_host(scope, |h| h.attribute_at(nid, idx)) {
+            return res;
+        }
+    }
+    attr_rows(scope, el).into_iter().nth(idx)
+}
+
+fn attr_by_qname_fast(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<v8::Object>,
+    qname: &str,
+) -> Option<AttrRow> {
+    if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el) {
+        if let Some(res) =
+            crate::dom_host::with_dom_host(scope, |h| h.attribute_by_qname(nid, qname))
+        {
+            return res;
+        }
+    }
+    attr_rows(scope, el).into_iter().find(|r| r.qname == qname)
 }
 
 fn row_key(ns: Option<&str>, local: &str) -> String {
@@ -326,7 +359,7 @@ fn find_row_by_name(
     name: &str,
 ) -> Option<AttrRow> {
     let want = canon_name(scope, el, name);
-    attr_rows(scope, el).into_iter().find(|r| r.qname == want)
+    attr_by_qname_fast(scope, el, &want)
 }
 
 fn find_row_by_ns(
@@ -488,9 +521,8 @@ unsafe extern "C" fn cb_nnm_proxy_get(info: *const FunctionCallbackInfo) {
                 rv.set(v8::undefined(scope).into());
                 return;
             };
-            let rows = attr_rows(scope, el);
-            if let Some(row) = rows.get(idx as usize) {
-                if let Some(a) = attr_of_row(scope, ctx, el, row) {
+            if let Some(row) = attr_at_fast(scope, el, idx as usize) {
+                if let Some(a) = attr_of_row(scope, ctx, el, &row) {
                     rv.set(a);
                 }
             } else {
@@ -500,9 +532,8 @@ unsafe extern "C" fn cb_nnm_proxy_get(info: *const FunctionCallbackInfo) {
         }
         if let (Some(el), Ok(t_obj)) = (el, Local::<v8::Object>::try_from(t)) {
             if !t_obj.has(scope, k).unwrap_or(false) && is_named_prop(is_html_el(scope, el), &ks) {
-                let rows = attr_rows(scope, el);
-                if let Some(row) = rows.iter().find(|r| r.qname == ks) {
-                    if let Some(a) = attr_of_row(scope, ctx, el, row) {
+                if let Some(row) = attr_by_qname_fast(scope, el, &ks) {
+                    if let Some(a) = attr_of_row(scope, ctx, el, &row) {
                         rv.set(a);
                     }
                     return;
@@ -533,12 +564,14 @@ unsafe extern "C" fn cb_nnm_proxy_has(info: *const FunctionCallbackInfo) {
             .and_then(|ow| wm_get(scope, ow, t))
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
-            let rows = attr_rows(scope, el);
             if let Some(idx) = parse_index(&ks) {
-                rv.set(v8::Boolean::new(scope, (idx as usize) < rows.len()).into());
+                let has = (idx as usize) < attr_count_fast(scope, el);
+                rv.set(v8::Boolean::new(scope, has).into());
                 return;
             }
-            if is_named_prop(is_html_el(scope, el), &ks) && rows.iter().any(|r| r.qname == ks) {
+            if is_named_prop(is_html_el(scope, el), &ks)
+                && attr_by_qname_fast(scope, el, &ks).is_some()
+            {
                 rv.set(v8::Boolean::new(scope, true).into());
                 return;
             }
@@ -612,16 +645,15 @@ unsafe extern "C" fn cb_nnm_proxy_gopd(info: *const FunctionCallbackInfo) {
             .and_then(|ow| wm_get(scope, ow, t))
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
-            let rows = attr_rows(scope, el);
             let target = if let Some(idx) = parse_index(&ks) {
-                rows.get(idx as usize).map(|r| (r, true))
+                attr_at_fast(scope, el, idx as usize).map(|r| (r, true))
             } else if is_named_prop(is_html_el(scope, el), &ks) {
-                rows.iter().find(|r| r.qname == ks).map(|r| (r, false))
+                attr_by_qname_fast(scope, el, &ks).map(|r| (r, false))
             } else {
                 None
             };
             if let Some((row, enumerable)) = target {
-                if let Some(a) = attr_of_row(scope, ctx, el, row) {
+                if let Some(a) = attr_of_row(scope, ctx, el, &row) {
                     let d = v8::Object::new(scope);
                     let vk = v8::String::new(scope, "value").unwrap();
                     let wk = v8::String::new(scope, "writable").unwrap();
@@ -660,7 +692,7 @@ unsafe extern "C" fn cb_nnm_length_get(info: *const FunctionCallbackInfo) {
     let Some(el) = el_of(scope, ctx, args.this().into()) else {
         return;
     };
-    let len = attr_rows(scope, el).len() as u32;
+    let len = attr_count_fast(scope, el) as u32;
     ReturnValue::from_function_callback_info(info)
         .set(v8::Integer::new_from_unsigned(scope, len).into());
 }
@@ -686,9 +718,8 @@ unsafe extern "C" fn cb_nnm_item(info: *const FunctionCallbackInfo) {
     let Some(n) = unsigned_long(scope, args.get(0), pre) else {
         return;
     };
-    let rows = attr_rows(scope, el);
-    if let Some(row) = rows.get(n as usize) {
-        if let Some(a) = attr_of_row(scope, ctx, el, row) {
+    if let Some(row) = attr_at_fast(scope, el, n as usize) {
+        if let Some(a) = attr_of_row(scope, ctx, el, &row) {
             rv.set(a);
         }
     } else {

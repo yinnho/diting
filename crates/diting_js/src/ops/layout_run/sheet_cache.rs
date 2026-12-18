@@ -36,7 +36,7 @@ const MAX_SINGLE_PIECE_RULES: usize = 25_000;
 const MAX_CACHE_TOTAL_RULES: usize = 30_000;
 
 #[cfg(feature = "screenshot")]
-pub(super) enum CssPiece<'a> {
+pub(in crate::ops) enum CssPiece<'a> {
     Sheet {
         body: Cow<'a, str>,
         media: Option<String>,
@@ -62,7 +62,7 @@ impl CssPiece<'_> {
 }
 
 #[cfg(feature = "screenshot")]
-pub(super) fn push_sheet<'a>(
+pub(in crate::ops) fn push_sheet<'a>(
     pieces: &mut Vec<CssPiece<'a>>,
     css_bytes: &mut usize,
     body: Cow<'a, str>,
@@ -79,7 +79,7 @@ pub(super) fn push_sheet<'a>(
 /// pre-order via a single `DomReadView` borrow, avoiding full Stylo selector
 /// matching and per-node `RefCell` churn on every layout run.
 #[cfg(feature = "screenshot")]
-pub(super) fn collect_style_and_link_elements(dom: &DomTree) -> Vec<NodeId> {
+pub(in crate::ops) fn collect_style_and_link_elements(dom: &DomTree) -> Vec<NodeId> {
     let view = dom.read_view();
     let cap = view.node_slot_count();
     let mut out = Vec::new();
@@ -126,7 +126,7 @@ pub(super) fn collect_style_and_link_elements(dom: &DomTree) -> Vec<NodeId> {
 /// Hash the sheet slices in exact concatenated byte order so `sheet_parse_cache`
 /// hits without materializing a multi-MB joined string.
 #[cfg(feature = "screenshot")]
-pub(super) fn hash_css_pieces(pieces: &[CssPiece<'_>], css_bytes: usize) -> u64 {
+pub(in crate::ops) fn hash_css_pieces(pieces: &[CssPiece<'_>], css_bytes: usize) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     for piece in pieces {
         match piece {
@@ -515,7 +515,7 @@ enum PiecePlan {
 /// Parse collected stylesheet pieces, reusing cached per-sheet parses for large
 /// self-contained sheets whenever provably equivalent to concatenated parsing.
 #[cfg(feature = "screenshot")]
-pub(super) fn parse_css_pieces(
+pub(in crate::ops) fn parse_css_pieces(
     pieces: &[CssPiece<'_>],
     css_bytes: usize,
     viewport: (f32, f32),

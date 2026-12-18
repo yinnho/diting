@@ -138,6 +138,14 @@ fn fire_observer(
         return outcome;
     };
 
+    if is_initial
+        && targets
+            .iter()
+            .all(|&target| wm_get(scope, sent_wm, target).is_some_and(|v| v.is_string()))
+    {
+        return outcome;
+    }
+
     let root_ctx = build_root_clip_context(scope, global, st, pass_cache);
 
     let mut thresholds: Vec<f64> = Vec::new();

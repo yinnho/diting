@@ -11,7 +11,7 @@ use url::Url;
 #[cfg(feature = "screenshot")]
 use super::JsState;
 
-mod sheet_cache;
+pub(super) mod sheet_cache;
 
 #[cfg(feature = "screenshot")]
 pub(crate) use sheet_cache::clear_thread_piece_cache as clear_thread_sheet_piece_cache;

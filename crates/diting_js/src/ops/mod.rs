@@ -31,6 +31,7 @@ use storage::storage_file;
 pub use storage::store_image_bytes;
 pub(crate) use timers::{op_sleep_body, MAX_SLEEP_MS};
 
+mod anim_selectors;
 mod band;
 mod canvas;
 mod compression;

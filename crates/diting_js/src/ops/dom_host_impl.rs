@@ -5,7 +5,8 @@
 
 use diting_dom::{NodeData, NodeId};
 use diting_runtime::dom_host::{
-    DomAttrWrite, DomCeAttrRecord, DomHost, DomIoStyleProps, DomScanPayload, DomWrapMeta,
+    DomAttrRow, DomAttrWrite, DomCeAttrRecord, DomHost, DomIoStyleProps, DomScanPayload,
+    DomWrapMeta,
 };
 
 use super::SharedState;
@@ -41,6 +42,22 @@ fn convert_scan_payload(p: super::dom_scan::ScanPayload) -> DomScanPayload {
         has_link: p.has_link,
         has_details: p.has_details,
         has_csp: p.has_csp,
+    }
+}
+
+fn build_attr_row(ns_s: &str, prefix: Option<&str>, local: &str, value: &str) -> DomAttrRow {
+    let ns = (!ns_s.is_empty()).then(|| ns_s.to_string());
+    let prefix = prefix.filter(|p| !p.is_empty()).map(str::to_string);
+    let qname = match &prefix {
+        Some(p) => format!("{p}:{local}"),
+        None => local.to_string(),
+    };
+    DomAttrRow {
+        ns,
+        prefix,
+        local: local.to_string(),
+        qname,
+        value: value.to_string(),
     }
 }
 
@@ -357,6 +374,98 @@ impl DomHost for JsDomHost {
         let dom = gs.dom.as_ref()?;
         dom.with_node(NodeId::new(nid as u32), |n| {
             n.get_attribute(name).map(str::to_string)
+        })
+        .flatten()
+    }
+
+    fn attributes_info(&self, nid: i32) -> Vec<DomAttrRow> {
+        if nid < 0 {
+            return Vec::new();
+        }
+        let gs = self.shared.borrow();
+        let Some(dom) = gs.dom.as_ref() else {
+            return Vec::new();
+        };
+        dom.with_node(NodeId::new(nid as u32), |n| {
+            n.attrs()
+                .map(|a| {
+                    a.iter()
+                        .map(|x| {
+                            build_attr_row(
+                                x.name.ns.as_str(),
+                                x.name.prefix.as_deref(),
+                                x.name.local.as_str(),
+                                &x.value,
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+        .unwrap_or_default()
+    }
+
+    fn attribute_count(&self, nid: i32) -> usize {
+        if nid < 0 {
+            return 0;
+        }
+        let gs = self.shared.borrow();
+        let Some(dom) = gs.dom.as_ref() else {
+            return 0;
+        };
+        dom.with_node(NodeId::new(nid as u32), |n| {
+            n.attrs().map_or(0, |a| a.len())
+        })
+        .unwrap_or(0)
+    }
+
+    fn attribute_at(&self, nid: i32, idx: usize) -> Option<DomAttrRow> {
+        if nid < 0 {
+            return None;
+        }
+        let gs = self.shared.borrow();
+        let dom = gs.dom.as_ref()?;
+        dom.with_node(NodeId::new(nid as u32), |n| {
+            n.attrs().and_then(|a| a.get(idx)).map(|x| {
+                build_attr_row(
+                    x.name.ns.as_str(),
+                    x.name.prefix.as_deref(),
+                    x.name.local.as_str(),
+                    &x.value,
+                )
+            })
+        })
+        .flatten()
+    }
+
+    fn attribute_by_qname(&self, nid: i32, qname: &str) -> Option<DomAttrRow> {
+        if nid < 0 {
+            return None;
+        }
+        let gs = self.shared.borrow();
+        let dom = gs.dom.as_ref()?;
+        dom.with_node(NodeId::new(nid as u32), |n| {
+            n.attrs().and_then(|a| {
+                a.iter().find_map(|x| {
+                    let matches = match x.name.prefix.as_deref().filter(|p| !p.is_empty()) {
+                        Some(p) => {
+                            qname.len() == p.len() + 1 + x.name.local.len()
+                                && qname.starts_with(p)
+                                && qname.as_bytes()[p.len()] == b':'
+                                && qname[p.len() + 1..] == *x.name.local
+                        }
+                        None => qname == &*x.name.local,
+                    };
+                    matches.then(|| {
+                        build_attr_row(
+                            x.name.ns.as_str(),
+                            x.name.prefix.as_deref(),
+                            x.name.local.as_str(),
+                            &x.value,
+                        )
+                    })
+                })
+            })
         })
         .flatten()
     }
@@ -756,6 +865,70 @@ impl DomHost for JsDomHost {
         }
     }
 
+    fn client_offset_geom(&self, nid: i32, arg2: &str) -> Option<[f64; 6]> {
+        #[cfg(feature = "screenshot")]
+        {
+            if nid < 0 {
+                return None;
+            }
+            let gs = self.shared.borrow();
+            let dom = gs.dom.as_ref()?;
+            super::dom_style::client_offset_geom_vals(&gs, dom, Some(NodeId::new(nid as u32)), arg2)
+        }
+        #[cfg(not(feature = "screenshot"))]
+        {
+            let _ = (nid, arg2);
+            None
+        }
+    }
+
+    fn viewport_bars(&self, nid: i32, arg2: &str) -> Option<[f64; 6]> {
+        #[cfg(feature = "screenshot")]
+        {
+            if nid < 0 {
+                return None;
+            }
+            let gs = self.shared.borrow();
+            let dom = gs.dom.as_ref()?;
+            super::dom_style::viewport_bars_vals(&gs, dom, Some(NodeId::new(nid as u32)), arg2)
+        }
+        #[cfg(not(feature = "screenshot"))]
+        {
+            let _ = (nid, arg2);
+            None
+        }
+    }
+
+    fn scroll_extent(&self, nid: i32, arg2: &str) -> Option<[f64; 2]> {
+        #[cfg(feature = "screenshot")]
+        {
+            if nid < 0 {
+                return None;
+            }
+            let gs = self.shared.borrow();
+            let dom = gs.dom.as_ref()?;
+            super::dom_style::scroll_extent_vals(&gs, dom, Some(NodeId::new(nid as u32)), arg2)
+        }
+        #[cfg(not(feature = "screenshot"))]
+        {
+            let _ = (nid, arg2);
+            None
+        }
+    }
+
+    fn implicit_root_viewport(&self) -> Option<(f64, f64)> {
+        #[cfg(feature = "screenshot")]
+        {
+            let gs = self.shared.borrow();
+            let dom = gs.dom.as_ref()?;
+            super::dom_style::implicit_root_viewport_vals(&gs, dom)
+        }
+        #[cfg(not(feature = "screenshot"))]
+        {
+            None
+        }
+    }
+
     fn css_zoom(&self, nid: i32) -> f64 {
         #[cfg(feature = "screenshot")]
         {
@@ -822,6 +995,19 @@ impl DomHost for JsDomHost {
         gs.dom
             .as_ref()
             .is_some_and(diting_dom::DomTree::has_inline_style)
+    }
+
+    fn anim_candidate_selectors(&self) -> Option<(String, String)> {
+        #[cfg(feature = "screenshot")]
+        {
+            let gs = self.shared.borrow();
+            let dom = gs.dom.as_ref()?;
+            super::anim_selectors::extract_anim_candidate_selectors(&gs, dom)
+        }
+        #[cfg(not(feature = "screenshot"))]
+        {
+            None
+        }
     }
 }
 

@@ -194,6 +194,13 @@ pub(super) fn implicit_root_viewport(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<v8::Object>,
 ) -> (f64, f64) {
+    if let Some(Some((vw, vh))) =
+        crate::dom_host::with_dom_host(scope, |h| h.implicit_root_viewport())
+    {
+        if vw.is_finite() && vw > 0.0 && vh.is_finite() && vh > 0.0 {
+            return (vw, vh);
+        }
+    }
     let dk = v8::String::new(scope, "document").unwrap();
     let dek = v8::String::new(scope, "documentElement").unwrap();
     let cwk = v8::String::new(scope, "clientWidth").unwrap();

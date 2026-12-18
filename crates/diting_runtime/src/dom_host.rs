@@ -43,6 +43,17 @@ pub struct DomAttrWrite {
     pub conn: bool,
 }
 
+/// One element attribute row returned directly by [`DomHost`] for
+/// `NamedNodeMap` / `Element.attributes` without JSON serialization.
+#[derive(Clone, Debug, Default)]
+pub struct DomAttrRow {
+    pub ns: Option<String>,
+    pub prefix: Option<String>,
+    pub local: String,
+    pub qname: String,
+    pub value: String,
+}
+
 /// Five style properties needed by `IntersectionObserver` ancestor/target
 /// evaluation, read in a single Rust borrow with zero `getComputedStyle` JS
 /// Proxy or JSON serialization.
@@ -103,6 +114,10 @@ pub trait DomHost {
     fn tag_name_for_doc(&self, nid: i32, doc_is_html: bool) -> String;
     fn wrap_meta(&self, nid: i32) -> DomWrapMeta;
     fn get_attribute(&self, nid: i32, name: &str) -> Option<String>;
+    fn attributes_info(&self, nid: i32) -> Vec<DomAttrRow>;
+    fn attribute_count(&self, nid: i32) -> usize;
+    fn attribute_at(&self, nid: i32, idx: usize) -> Option<DomAttrRow>;
+    fn attribute_by_qname(&self, nid: i32, qname: &str) -> Option<DomAttrRow>;
     fn text_content(&self, nid: i32) -> String;
     fn get_element_by_id(&self, id: &str) -> i32;
     fn document_url(&self) -> String;
@@ -137,10 +152,15 @@ pub trait DomHost {
     fn computed_style_json(&self, nid: i32, arg2: &str) -> String;
     fn io_style_props(&self, nid: i32) -> Option<DomIoStyleProps>;
     fn layout_rect(&self, nid: i32) -> Option<[f64; 4]>;
+    fn client_offset_geom(&self, nid: i32, arg2: &str) -> Option<[f64; 6]>;
+    fn viewport_bars(&self, nid: i32, arg2: &str) -> Option<[f64; 6]>;
+    fn scroll_extent(&self, nid: i32, arg2: &str) -> Option<[f64; 2]>;
+    fn implicit_root_viewport(&self) -> Option<(f64, f64)>;
     fn css_zoom(&self, nid: i32) -> f64;
     fn observer_geom_stamp(&self) -> String;
     fn stylesheet_epoch(&self) -> u64;
     fn has_inline_style(&self) -> bool;
+    fn anim_candidate_selectors(&self) -> Option<(String, String)>;
 }
 
 /// Shared trait-object handle stored on each realm's `RealmSlots` and mirrored

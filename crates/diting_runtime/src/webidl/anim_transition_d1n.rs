@@ -1037,6 +1037,17 @@ pub(super) fn anim_candidate_selector(
         st_set_f64(scope, state, ST_ANIM_SEL_SHEET_EPOCH, sheet_ep_f);
         st_set_i32(scope, state, ST_ANIM_SEL_CSSOM_GEN, gen);
         st_set_f64(scope, state, ST_ANIM_SEL_ADOPTED_SIG, adopted_sig);
+        if gen == 0 && adopted_sig == 0.0 {
+            if let Some(Some((anim_joined, trans_joined))) =
+                with_dom_host(scope, |h| h.anim_candidate_selectors())
+            {
+                let av = v8_str(scope, &anim_joined);
+                let tv = v8_str(scope, &trans_joined);
+                state.set_index(scope, ST_ANIM_SEL, av.into());
+                state.set_index(scope, ST_TRANS_SEL, tv.into());
+                return Some(if trans { trans_joined } else { anim_joined });
+            }
+        }
         return rebuild_anim_candidate_selectors(scope, doc, state, trans);
     }
 

@@ -21,7 +21,7 @@ use super::domcore_node_d2::{nid_i32, ops_obj};
 use super::finalize_window::{alloc_patch_slot, RawCb};
 use super::font_presence_d1l::{
     clean_f32_coord, clean_rect4, display_none_rust, font_box_wh, has_element_child_fast,
-    inline_px_rust, is_iframe_doc_fast, parse_f64_array_str, parse_rect4_str,
+    inline_px_rust, is_iframe_doc_fast, parse_rect4_str,
 };
 use super::svg_values_d1q::{svg_dacc, svg_dmth};
 
@@ -187,6 +187,42 @@ pub(super) fn root_scroll_xy(
     }
 }
 
+fn dom_raw_f64_array<const N: usize>(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    cmd_name: &str,
+    nid: i32,
+    arg2: &str,
+) -> Option<[f64; N]> {
+    v8::tc_scope!(let tc, scope);
+    let cmd = v8_str(tc, cmd_name);
+    let a1 = v8_str(tc, &nid.to_string());
+    let a2 = v8_str(tc, arg2);
+    let raw = call_global(tc, global, "_domRaw", &[cmd.into(), a1.into(), a2.into()]);
+    if tc.has_terminated() || !tc.can_continue() {
+        tc.rethrow();
+        return None;
+    }
+    let raw = raw?;
+    let arr_v = if let Ok(s) = Local::<v8::String>::try_from(raw) {
+        v8::json::parse(tc, s)?
+    } else {
+        raw
+    };
+    let arr = Local::<v8::Array>::try_from(arr_v).ok()?;
+    if arr.length() != N as u32 {
+        return None;
+    }
+    let mut out = [0.0f64; N];
+    for (i, dst) in out.iter_mut().enumerate() {
+        *dst = arr
+            .get_index(tc, i as u32)?
+            .number_value(tc)
+            .filter(|v| v.is_finite())?;
+    }
+    Some(out)
+}
+
 pub(super) fn query_client_offset_geom(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -214,34 +250,11 @@ pub(super) fn query_client_offset_geom(
         op_arg.push('@');
         op_arg.push_str(&ivp_s);
     }
-    if let Some(raw) = crate::dom_host::with_dom_host(scope, |h| {
-        h.dom_raw("client_offset_geom", &nid.to_string(), &op_arg)
-    }) {
-        return parse_f64_array_str(&raw, true);
+    if let Some(opt) = crate::dom_host::with_dom_host(scope, |h| h.client_offset_geom(nid, &op_arg))
+    {
+        return opt;
     }
-    v8::tc_scope!(let tc, scope);
-    let cmd = v8_str(tc, "client_offset_geom");
-    let a1 = v8_str(tc, &nid.to_string());
-    let a2 = v8_str(tc, &op_arg);
-    let raw = call_global(tc, global, "_domRaw", &[cmd.into(), a1.into(), a2.into()])?;
-    let arr_v = if let Ok(s) = Local::<v8::String>::try_from(raw) {
-        v8::json::parse(tc, s)?
-    } else {
-        raw
-    };
-    let arr = Local::<v8::Array>::try_from(arr_v).ok()?;
-    if arr.length() != 6 {
-        return None;
-    }
-    let mut out = [0.0f64; 6];
-    for (i, dst) in out.iter_mut().enumerate() {
-        let v = arr.get_index(tc, i as u32)?.number_value(tc)?;
-        if !v.is_finite() {
-            return None;
-        }
-        *dst = v;
-    }
-    Some(out)
+    dom_raw_f64_array::<6>(scope, global, "client_offset_geom", nid, &op_arg)
 }
 
 pub(super) fn root_scroller<'s>(
@@ -294,26 +307,15 @@ fn viewport_reserve(
     el: Local<'_, v8::Object>,
 ) -> Option<[f64; 6]> {
     let ni = nid_i32(scope, el)?;
-    let a2 = iframe_vp_arg(scope, global, el);
-    v8::tc_scope!(let tc, scope);
-    let cmd = v8_str(tc, "viewport_bars");
-    let a1 = v8_str(tc, &ni.to_string());
-    let raw = call_global(tc, global, "_domRaw", &[cmd.into(), a1.into(), a2]);
-    if tc.has_terminated() || !tc.can_continue() {
-        tc.rethrow();
-        return None;
+    let a2_str = if is_iframe_doc_fast(scope, global, el) {
+        iframe_vp_arg(scope, global, el).to_rust_string_lossy(scope)
+    } else {
+        String::new()
+    };
+    if let Some(opt) = crate::dom_host::with_dom_host(scope, |h| h.viewport_bars(ni, &a2_str)) {
+        return opt;
     }
-    let raw = raw.filter(|v| v.is_string())?;
-    let rs = raw.to_string(tc)?;
-    let arr = Local::<v8::Array>::try_from(v8::json::parse(tc, rs)?).ok()?;
-    let mut out = [0.0; 6];
-    for (i, slot) in out.iter_mut().enumerate() {
-        *slot = arr
-            .get_index(tc, i as u32)?
-            .number_value(tc)
-            .filter(|v| v.is_finite())?;
-    }
-    Some(out)
+    dom_raw_f64_array::<6>(scope, global, "viewport_bars", ni, &a2_str)
 }
 
 /// Classic scrollbar thickness (px) the viewport shows along an axis, for
@@ -341,36 +343,20 @@ pub(super) fn el_scroll_extent(
     axis_w: bool,
 ) -> Option<f64> {
     let ni = nid_i32(scope, el)?;
-    let a2 = iframe_vp_arg(scope, global, el);
-    v8::tc_scope!(let tc, scope);
-    let cmd = v8_str(tc, "scroll_extent");
-    let a1 = v8_str(tc, &ni.to_string());
-    let raw = call_global(tc, global, "_domRaw", &[cmd.into(), a1.into(), a2]);
-    if tc.has_terminated() || !tc.can_continue() {
-        tc.rethrow();
-        return None;
-    }
-    let raw = raw?;
-    let arr_v = if raw.is_string() {
-        let rs = raw.to_string(tc)?;
-        v8::json::parse(tc, rs)?
+    let a2_str = if is_iframe_doc_fast(scope, global, el) {
+        iframe_vp_arg(scope, global, el).to_rust_string_lossy(scope)
     } else {
-        raw
+        String::new()
     };
-    let arr = Local::<v8::Array>::try_from(arr_v).ok()?;
-    if arr.length() != 2 {
-        return None;
-    }
-    let v0 = arr.get_index(tc, 0)?.number_value(tc)?;
-    if !v0.is_finite() {
-        return None;
-    }
-    let chosen = if axis_w {
-        v0
+    let pair = if let Some(opt) =
+        crate::dom_host::with_dom_host(scope, |h| h.scroll_extent(ni, &a2_str))
+    {
+        opt?
     } else {
-        arr.get_index(tc, 1)?.number_value(tc)?
+        dom_raw_f64_array::<2>(scope, global, "scroll_extent", ni, &a2_str)?
     };
-    let z = query_current_css_zoom(tc, global, el);
+    let chosen = if axis_w { pair[0] } else { pair[1] };
+    let z = query_current_css_zoom(scope, global, el);
     let unzoomed = if (z - 1.0).abs() > 1e-6 {
         chosen / z
     } else {
@@ -819,14 +805,21 @@ unsafe extern "C" fn cb_el_geom_get(info: *const FunctionCallbackInfo) {
                                 | "embed"
                         )
                     })
-                && call_global(scope, global, "getComputedStyle", &[this.into()])
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    .and_then(|cs| get_prop(scope, cs, "display"))
-                    .filter(|v| v.is_string())
-                    .is_some_and(|v| {
-                        let d = v.to_rust_string_lossy(scope);
-                        d == "inline" || d == "inline list-item"
-                    });
+                && nid_i32(scope, this)
+                    .and_then(|nid| {
+                        crate::dom_host::with_dom_host(scope, |h| {
+                            h.computed_style_prop(nid, "display|style_only")
+                        })
+                    })
+                    .filter(|d| !d.is_empty())
+                    .or_else(|| {
+                        call_global(scope, global, "getComputedStyle", &[this.into()])
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                            .and_then(|cs| get_prop(scope, cs, "display"))
+                            .filter(|v| v.is_string())
+                            .map(|v| v.to_rust_string_lossy(scope))
+                    })
+                    .is_some_and(|d| d == "inline" || d == "inline list-item");
             let n = if is_non_replaced_inline {
                 0.0
             } else if !is_viewport_root(scope, this) {

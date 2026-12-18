@@ -631,146 +631,13 @@ pub(crate) fn dom_cmd_geometry(
             super::scrollbar_items::scrollbar_hit(gs, dom, nid, &arg2)
         }
         #[cfg(feature = "screenshot")]
-        "client_offset_geom" => {
-            if !gs.layout_policy.uses_real_layout() {
-                return Ok("null".into());
-            }
-            let Some(nid) = parse_nid(&arg1) else {
-                return Ok("null".into());
-            };
-            if let Some((op_s, ivp_s)) = arg2.split_once('@') {
-                return Ok(super::scrollbar_items::iframe_client_offset_geom(
-                    gs, dom, nid, op_s, ivp_s,
-                ));
-            }
-            let epoch = dom.layout_epoch();
-            ensure_layout_run(gs, dom, epoch);
-            let shifts = sticky_shifts(gs, dom);
-            let guard = gs.layout_cache.borrow();
-            let Some((_, run)) = guard.as_ref().filter(|(e, _)| *e == epoch) else {
-                return Ok("null".into());
-            };
-            let box_rect = run
-                .4
-                .get(&nid)
-                .map(|(r, _)| *r)
-                .or_else(|| run.0.get(&nid).copied());
-            let Some([bx, by, bw, bh]) = box_rect else {
-                if gs.layout_burst_borrowed.get()
-                    && !run.2.contains_key(&nid)
-                    && dom.is_connected(nid)
-                {
-                    return Ok("null".into());
-                }
-                return Ok("[0,0,0,0,0,0]".into());
-            };
-            let scrolls = dom.scroll_offsets();
-            let unscrolled_shift = |id: NodeId| -> [f32; 2] {
-                let mut sh = shifts.get(&id).copied().unwrap_or([0.0, 0.0]);
-                if !scrolls.is_empty() {
-                    let gated = {
-                        let mut g = false;
-                        let mut c = Some(id);
-                        while let Some(a) = c {
-                            if run.2.get(&a).is_some_and(|s| {
-                                s.position == Some(diting_css::PositionMode::Fixed)
-                                    || s.effective_transform().is_some()
-                            }) {
-                                g = true;
-                                break;
-                            }
-                            c = dom.get_node(a).and_then(|nd| nd.parent);
-                        }
-                        g
-                    };
-                    if !gated {
-                        let mut cur = dom.get_node(id).and_then(|nd| nd.parent);
-                        while let Some(anc) = cur {
-                            if let Some(o) = scrolls.get(&anc) {
-                                if (o[0] != 0.0 || o[1] != 0.0)
-                                    && is_element_scroller(dom, &run.0, &run.2, anc)
-                                {
-                                    sh[0] += o[0];
-                                    sh[1] += o[1];
-                                }
-                            }
-                            cur = dom.get_node(anc).and_then(|nd| nd.parent);
-                        }
-                    }
-                }
-                sh
-            };
-            let sh = unscrolled_shift(nid);
-            let (lx, ly) = (bx + sh[0], by + sh[1]);
-            let style = run.2.get(&nid);
-            let zoom = style
-                .map(|s| s.zoom_accum)
-                .filter(|z| z.is_finite() && *z > 0.0)
-                .unwrap_or(1.0);
-            let inv_z = if (zoom - 1.0).abs() > 1e-6 {
-                1.0 / zoom
-            } else {
-                1.0
-            };
-            let (ct, cl, cw, ch) = match style {
-                Some(st) if is_non_replaced_inline(dom, nid, st) => (0, 0, 0, 0),
-                Some(st) => {
-                    let [bt, br, bb, bl] = border_sides_px(st);
-                    // Classic scrollbars/gutters sit inside the border and
-                    // outside the client box (CSSOM View §7.1).
-                    let [ut, ur, ub, ul] = st
-                        .used_scrollbar
-                        .map_or([0.0; 4], |u| [u.top, u.right, u.bottom, u.left]);
-                    (
-                        ((bt + ut) * inv_z).round() as i32,
-                        ((bl + ul) * inv_z).round() as i32,
-                        ((bw - bl - br - ul - ur).max(0.0) * inv_z).round() as i32,
-                        ((bh - bt - bb - ut - ub).max(0.0) * inv_z).round() as i32,
-                    )
-                }
-                None => (
-                    0,
-                    0,
-                    (bw.max(0.0) * inv_z).round() as i32,
-                    (bh.max(0.0) * inv_z).round() as i32,
-                ),
-            };
-            let mut ox = 0.0f32;
-            let mut oy = 0.0f32;
-            if let Some(op_nid) = parse_nid(&arg2) {
-                let is_body = dom
-                    .with_node(op_nid, |n| {
-                        n.as_element()
-                            .is_some_and(|e| e.local.as_str().eq_ignore_ascii_case("body"))
-                    })
-                    .unwrap_or(false);
-                let op_pos = run.2.get(&op_nid).and_then(|s| s.position);
-                let is_static_body =
-                    is_body && matches!(op_pos, None | Some(diting_css::PositionMode::Static));
-                if !is_static_body {
-                    if let Some([px, py, _, _]) = run
-                        .4
-                        .get(&op_nid)
-                        .map(|(r, _)| *r)
-                        .or_else(|| run.0.get(&op_nid).copied())
-                    {
-                        let psh = unscrolled_shift(op_nid);
-                        if is_body {
-                            ox = px + psh[0];
-                            oy = py + psh[1];
-                        } else {
-                            let [pbt, _, _, pbl] =
-                                run.2.get(&op_nid).map(border_sides_px).unwrap_or([0.0; 4]);
-                            ox = px + psh[0] + pbl;
-                            oy = py + psh[1] + pbt;
-                        }
-                    }
-                }
-            }
-            let ot = ((ly - oy) * inv_z).round() as i32;
-            let ol = ((lx - ox) * inv_z).round() as i32;
-            format!("[{ct},{cl},{cw},{ch},{ot},{ol}]")
-        }
+        "client_offset_geom" => match client_offset_geom_vals(gs, dom, parse_nid(&arg1), &arg2) {
+            Some(v) => format!(
+                "[{},{},{},{},{},{}]",
+                v[0] as i32, v[1] as i32, v[2] as i32, v[3] as i32, v[4] as i32, v[5] as i32
+            ),
+            None => return Ok("null".into()),
+        },
         _ => return Err((arg1, arg2)),
     })
 }
@@ -797,102 +664,10 @@ pub(crate) fn dom_cmd_scroll_style(
         // own rects), so the element-rect walk approximates the CSSOM
         // scrollable overflow region without per-margin-box geometry.
         #[cfg(feature = "screenshot")]
-        "scroll_extent" => {
-            if !gs.layout_policy.uses_real_layout() {
-                return Ok("null".into());
-            }
-            let nid = match parse_nid(&arg1) {
-                Some(id) => id,
-                None => return Ok("null".into()),
-            };
-            let mut root = nid;
-            while let Some(p) = dom.get_node(root).and_then(|n| n.parent) {
-                root = p;
-            }
-            if root != dom.document() && !arg2.is_empty() {
-                return Ok(super::scrollbar_items::iframe_scroll_extent(
-                    gs, dom, nid, root, &arg2,
-                ));
-            }
-            let epoch = dom.layout_epoch();
-            ensure_layout_run(gs, dom, epoch);
-            let guard = gs.layout_cache.borrow();
-            let Some((_, (rects, _, styles, _items, _, _, _))) =
-                guard.as_ref().filter(|(e, _)| *e == epoch)
-            else {
-                return Ok("null".into());
-            };
-            let Some(&[ox, oy, ow, oh]) = rects.get(&nid) else {
-                return Ok("null".into());
-            };
-            let is_root = dom
-                .with_node(nid, |n| {
-                    n.as_element()
-                        .map(|e| matches!(e.local.to_ascii_lowercase().as_str(), "html" | "body"))
-                })
-                .flatten()
-                .unwrap_or(false);
-            // The scrolling area never undercuts the client box: the border
-            // box less borders and any classic bars/gutters the box reserves.
-            let [bt, br, bb, bl] = if !is_root {
-                styles.get(&nid).map(border_sides_px).unwrap_or([0.0; 4])
-            } else {
-                [0.0; 4]
-            };
-            let reserved = styles
-                .get(&nid)
-                .and_then(|st| st.used_scrollbar)
-                .filter(|_| !is_root)
-                .unwrap_or_default();
-            let origin_x = ox + bl + reserved.left;
-            let origin_y = oy + bt + reserved.top;
-            let mut max_w = (ow - bl - br - reserved.left - reserved.right).max(0.0);
-            let mut max_h = (oh - bt - bb - reserved.top - reserved.bottom).max(0.0);
-            let mut stack = dom.children(nid);
-            while let Some(cur) = stack.pop() {
-                // blitz#841: a viewport-fixed box never contributes to any
-                // scroller's overflow — its containing block is the viewport,
-                // so its (possibly transformed) rect must stay out of the
-                // union. The whole subtree skips: everything under it is
-                // pinned with it.
-                if is_viewport_fixed(dom, styles, cur, nid) {
-                    continue;
-                }
-                stack.extend(dom.children(cur));
-                if let Some(&[x, y, w, h]) = rects.get(&cur) {
-                    max_w = max_w.max((x + w - origin_x).max(0.0));
-                    max_h = max_h.max((y + h - origin_y).max(0.0));
-                }
-            }
-            if is_root {
-                let (mut vw, mut vh) = gs.viewport;
-                // The scrolling area is never smaller than the client box:
-                // the window less whatever the viewport's bars/gutters take.
-                let html = dom
-                    .children(dom.document())
-                    .into_iter()
-                    .find(|c| styles.contains_key(c));
-                if let Some(u) = html
-                    .and_then(|h| styles.get(&h))
-                    .and_then(|st| st.used_scrollbar)
-                {
-                    vw = (vw - u.left - u.right).max(0.0);
-                    vh = (vh - u.top - u.bottom).max(0.0);
-                }
-                max_w = max_w.max(vw);
-                max_h = max_h.max(vh);
-                // The element walk can't see bare text — html/body stretch
-                // to the viewport, so a text-only body's ink never lifts the
-                // union past vh and the page can't scroll past its first
-                // screenful. Fold the Text items' wrap-model extent in (the
-                // same fold `band_frame` applies, so JS scrollHeight and the
-                // pump's clamp agree on the range).
-                let (ink_w, ink_h) = gs.layout_text_ink_extent.get();
-                max_w = max_w.max(ink_w);
-                max_h = max_h.max(ink_h);
-            }
-            fmt_f32_array(&[max_w, max_h])
-        }
+        "scroll_extent" => match scroll_extent_vals(gs, dom, parse_nid(&arg1), &arg2) {
+            Some([w, h]) => fmt_f32_array(&[w as f32, h as f32]),
+            None => return Ok("null".into()),
+        },
         // What the viewport (the `html` root of this document) reserves for
         // classic scrollbars/gutters, as `[vbar, hbar, left, right, top,
         // bottom]` px: the bar thicknesses actually showing, then the edge
@@ -900,55 +675,10 @@ pub(crate) fn dom_cmd_scroll_style(
         // is the window less the bars; its layout box is the window less the
         // reservations.
         #[cfg(feature = "screenshot")]
-        "viewport_bars" => {
-            if !gs.layout_policy.uses_real_layout() {
-                return Ok("null".into());
-            }
-            let Some(nid) = parse_nid(&arg1) else {
-                return Ok("null".into());
-            };
-            let mut root = nid;
-            while let Some(p) = dom.get_node(root).and_then(|n| n.parent) {
-                root = p;
-            }
-            let fmt = |html: Option<NodeId>,
-                       styles: &HashMap<NodeId, diting_css::ComputedStyle>| {
-                let u = html
-                    .and_then(|h| styles.get(&h))
-                    .and_then(|s| s.used_scrollbar)
-                    .unwrap_or_default();
-                format!(
-                    "[{},{},{},{},{},{}]",
-                    if u.vertical { u.thickness } else { 0.0 },
-                    if u.horizontal { u.thickness } else { 0.0 },
-                    u.left,
-                    u.right,
-                    u.top,
-                    u.bottom
-                )
-            };
-            let html_of = |styles: &HashMap<NodeId, diting_css::ComputedStyle>| {
-                if styles.contains_key(&root) {
-                    Some(root)
-                } else {
-                    dom.children(root)
-                        .into_iter()
-                        .find(|c| styles.contains_key(c))
-                }
-            };
-            if root != dom.document() && !arg2.is_empty() {
-                let (vw, vh) = parse_iframe_viewport(&arg2);
-                let run = iframe_layout_run(gs, dom, root, vw, vh);
-                return Ok(fmt(html_of(&run.2), &run.2));
-            }
-            let epoch = dom.layout_epoch();
-            ensure_layout_run(gs, dom, epoch);
-            let guard = gs.layout_cache.borrow();
-            let Some((_, run)) = guard.as_ref().filter(|(e, _)| *e == epoch) else {
-                return Ok("null".into());
-            };
-            fmt(html_of(&run.2), &run.2)
-        }
+        "viewport_bars" => match viewport_bars_vals(gs, dom, parse_nid(&arg1), &arg2) {
+            Some(v) => format!("[{},{},{},{},{},{}]", v[0], v[1], v[2], v[3], v[4], v[5]),
+            None => return Ok("null".into()),
+        },
         // Sticky v2: gate for the bootstrap's scrollTop/scrollLeft setters —
         // is this element a real scroll container the shift walk will
         // honor? "1"/"0"; bare builds answer "null" (falls through to the
@@ -1100,6 +830,325 @@ pub(crate) fn dom_cmd_scroll_style(
         "iframe_host_geom" | "client_offset_geom" | "scrollbar_hit" => "null".into(),
         _ => return Err((arg1, arg2)),
     })
+}
+
+/// Inline style string as an effective property map (lowercased names,
+/// trimmed values, last declaration wins; colon-less garbage stays raw).
+#[cfg(feature = "screenshot")]
+fn parse_json_f64_array<const N: usize>(raw: &str) -> Option<[f64; N]> {
+    let s = raw.trim().strip_prefix('[')?.strip_suffix(']')?;
+    let mut out = [0.0f64; N];
+    let mut count = 0usize;
+    for part in s.split(',') {
+        if count >= N {
+            return None;
+        }
+        let v = part.trim().parse::<f64>().ok()?;
+        if !v.is_finite() {
+            return None;
+        }
+        out[count] = v;
+        count += 1;
+    }
+    (count == N).then_some(out)
+}
+
+#[cfg(feature = "screenshot")]
+pub(super) fn client_offset_geom_vals(
+    gs: &JsState,
+    dom: &DomTree,
+    nid: Option<NodeId>,
+    arg2: &str,
+) -> Option<[f64; 6]> {
+    if !gs.layout_policy.uses_real_layout() {
+        return None;
+    }
+    let nid = nid?;
+    if let Some((op_s, ivp_s)) = arg2.split_once('@') {
+        let raw = super::scrollbar_items::iframe_client_offset_geom(gs, dom, nid, op_s, ivp_s);
+        return parse_json_f64_array::<6>(&raw);
+    }
+    let epoch = dom.layout_epoch();
+    ensure_layout_run(gs, dom, epoch);
+    let shifts = sticky_shifts(gs, dom);
+    let guard = gs.layout_cache.borrow();
+    let (_, run) = guard.as_ref().filter(|(e, _)| *e == epoch)?;
+    let box_rect = run
+        .4
+        .get(&nid)
+        .map(|(r, _)| *r)
+        .or_else(|| run.0.get(&nid).copied());
+    let Some([bx, by, bw, bh]) = box_rect else {
+        if gs.layout_burst_borrowed.get() && !run.2.contains_key(&nid) && dom.is_connected(nid) {
+            return None;
+        }
+        return Some([0.0; 6]);
+    };
+    let scrolls = dom.scroll_offsets();
+    let unscrolled_shift = |id: NodeId| -> [f32; 2] {
+        let mut sh = shifts.get(&id).copied().unwrap_or([0.0, 0.0]);
+        if !scrolls.is_empty() {
+            let gated = {
+                let mut g = false;
+                let mut c = Some(id);
+                while let Some(a) = c {
+                    if run.2.get(&a).is_some_and(|s| {
+                        s.position == Some(diting_css::PositionMode::Fixed)
+                            || s.effective_transform().is_some()
+                    }) {
+                        g = true;
+                        break;
+                    }
+                    c = dom.get_node(a).and_then(|nd| nd.parent);
+                }
+                g
+            };
+            if !gated {
+                let mut cur = dom.get_node(id).and_then(|nd| nd.parent);
+                while let Some(anc) = cur {
+                    if let Some(o) = scrolls.get(&anc) {
+                        if (o[0] != 0.0 || o[1] != 0.0)
+                            && is_element_scroller(dom, &run.0, &run.2, anc)
+                        {
+                            sh[0] += o[0];
+                            sh[1] += o[1];
+                        }
+                    }
+                    cur = dom.get_node(anc).and_then(|nd| nd.parent);
+                }
+            }
+        }
+        sh
+    };
+    let sh = unscrolled_shift(nid);
+    let (lx, ly) = (bx + sh[0], by + sh[1]);
+    let style = run.2.get(&nid);
+    let zoom = style
+        .map(|s| s.zoom_accum)
+        .filter(|z| z.is_finite() && *z > 0.0)
+        .unwrap_or(1.0);
+    let inv_z = if (zoom - 1.0).abs() > 1e-6 {
+        1.0 / zoom
+    } else {
+        1.0
+    };
+    let (ct, cl, cw, ch) = match style {
+        Some(st) if is_non_replaced_inline(dom, nid, st) => (0, 0, 0, 0),
+        Some(st) => {
+            let [bt, br, bb, bl] = border_sides_px(st);
+            let [ut, ur, ub, ul] = st
+                .used_scrollbar
+                .map_or([0.0; 4], |u| [u.top, u.right, u.bottom, u.left]);
+            (
+                ((bt + ut) * inv_z).round() as i32,
+                ((bl + ul) * inv_z).round() as i32,
+                ((bw - bl - br - ul - ur).max(0.0) * inv_z).round() as i32,
+                ((bh - bt - bb - ut - ub).max(0.0) * inv_z).round() as i32,
+            )
+        }
+        None => (
+            0,
+            0,
+            (bw.max(0.0) * inv_z).round() as i32,
+            (bh.max(0.0) * inv_z).round() as i32,
+        ),
+    };
+    let mut ox = 0.0f32;
+    let mut oy = 0.0f32;
+    if let Some(op_nid) = parse_nid(arg2) {
+        let is_body = dom
+            .with_node(op_nid, |n| {
+                n.as_element()
+                    .is_some_and(|e| e.local.as_str().eq_ignore_ascii_case("body"))
+            })
+            .unwrap_or(false);
+        let op_pos = run.2.get(&op_nid).and_then(|s| s.position);
+        let is_static_body =
+            is_body && matches!(op_pos, None | Some(diting_css::PositionMode::Static));
+        if !is_static_body {
+            if let Some([px, py, _, _]) = run
+                .4
+                .get(&op_nid)
+                .map(|(r, _)| *r)
+                .or_else(|| run.0.get(&op_nid).copied())
+            {
+                let psh = unscrolled_shift(op_nid);
+                if is_body {
+                    ox = px + psh[0];
+                    oy = py + psh[1];
+                } else {
+                    let [pbt, _, _, pbl] =
+                        run.2.get(&op_nid).map(border_sides_px).unwrap_or([0.0; 4]);
+                    ox = px + psh[0] + pbl;
+                    oy = py + psh[1] + pbt;
+                }
+            }
+        }
+    }
+    let ot = ((ly - oy) * inv_z).round() as i32;
+    let ol = ((lx - ox) * inv_z).round() as i32;
+    Some([
+        f64::from(ct),
+        f64::from(cl),
+        f64::from(cw),
+        f64::from(ch),
+        f64::from(ot),
+        f64::from(ol),
+    ])
+}
+
+#[cfg(feature = "screenshot")]
+pub(super) fn scroll_extent_vals(
+    gs: &JsState,
+    dom: &DomTree,
+    nid: Option<NodeId>,
+    arg2: &str,
+) -> Option<[f64; 2]> {
+    if !gs.layout_policy.uses_real_layout() {
+        return None;
+    }
+    let nid = nid?;
+    let mut root = nid;
+    while let Some(p) = dom.get_node(root).and_then(|n| n.parent) {
+        root = p;
+    }
+    if root != dom.document() && !arg2.is_empty() {
+        let raw = super::scrollbar_items::iframe_scroll_extent(gs, dom, nid, root, arg2);
+        return parse_json_f64_array::<2>(&raw);
+    }
+    let epoch = dom.layout_epoch();
+    ensure_layout_run(gs, dom, epoch);
+    let guard = gs.layout_cache.borrow();
+    let (_, (rects, _, styles, _items, _, _, _)) = guard.as_ref().filter(|(e, _)| *e == epoch)?;
+    let &[ox, oy, ow, oh] = rects.get(&nid)?;
+    let is_root = dom
+        .with_node(nid, |n| {
+            n.as_element()
+                .map(|e| matches!(e.local.to_ascii_lowercase().as_str(), "html" | "body"))
+        })
+        .flatten()
+        .unwrap_or(false);
+    let [bt, br, bb, bl] = if !is_root {
+        styles.get(&nid).map(border_sides_px).unwrap_or([0.0; 4])
+    } else {
+        [0.0; 4]
+    };
+    let reserved = styles
+        .get(&nid)
+        .and_then(|st| st.used_scrollbar)
+        .filter(|_| !is_root)
+        .unwrap_or_default();
+    let origin_x = ox + bl + reserved.left;
+    let origin_y = oy + bt + reserved.top;
+    let mut max_w = (ow - bl - br - reserved.left - reserved.right).max(0.0);
+    let mut max_h = (oh - bt - bb - reserved.top - reserved.bottom).max(0.0);
+    let mut stack = dom.children(nid);
+    while let Some(cur) = stack.pop() {
+        if is_viewport_fixed(dom, styles, cur, nid) {
+            continue;
+        }
+        stack.extend(dom.children(cur));
+        if let Some(&[x, y, w, h]) = rects.get(&cur) {
+            max_w = max_w.max((x + w - origin_x).max(0.0));
+            max_h = max_h.max((y + h - origin_y).max(0.0));
+        }
+    }
+    if is_root {
+        let (mut vw, mut vh) = gs.viewport;
+        let html = dom
+            .children(dom.document())
+            .into_iter()
+            .find(|c| styles.contains_key(c));
+        if let Some(u) = html
+            .and_then(|h| styles.get(&h))
+            .and_then(|st| st.used_scrollbar)
+        {
+            vw = (vw - u.left - u.right).max(0.0);
+            vh = (vh - u.top - u.bottom).max(0.0);
+        }
+        max_w = max_w.max(vw);
+        max_h = max_h.max(vh);
+        let (ink_w, ink_h) = gs.layout_text_ink_extent.get();
+        max_w = max_w.max(ink_w);
+        max_h = max_h.max(ink_h);
+    }
+    Some([f64::from(max_w), f64::from(max_h)])
+}
+
+#[cfg(feature = "screenshot")]
+pub(super) fn viewport_bars_vals(
+    gs: &JsState,
+    dom: &DomTree,
+    nid: Option<NodeId>,
+    arg2: &str,
+) -> Option<[f64; 6]> {
+    if !gs.layout_policy.uses_real_layout() {
+        return None;
+    }
+    let nid = nid?;
+    if gs.scrollbars_hidden.get() {
+        return Some([0.0; 6]);
+    }
+    let mut root = nid;
+    while let Some(p) = dom.get_node(root).and_then(|n| n.parent) {
+        root = p;
+    }
+    let pack = |html: Option<NodeId>, styles: &HashMap<NodeId, diting_css::ComputedStyle>| {
+        let u = html
+            .and_then(|h| styles.get(&h))
+            .and_then(|s| s.used_scrollbar)
+            .unwrap_or_default();
+        [
+            f64::from(if u.vertical { u.thickness } else { 0.0 }),
+            f64::from(if u.horizontal { u.thickness } else { 0.0 }),
+            f64::from(u.left),
+            f64::from(u.right),
+            f64::from(u.top),
+            f64::from(u.bottom),
+        ]
+    };
+    let html_of = |styles: &HashMap<NodeId, diting_css::ComputedStyle>| {
+        if styles.contains_key(&root) {
+            Some(root)
+        } else {
+            dom.children(root)
+                .into_iter()
+                .find(|c| styles.contains_key(c))
+        }
+    };
+    if root != dom.document() && !arg2.is_empty() {
+        let (vw, vh) = parse_iframe_viewport(arg2);
+        let run = iframe_layout_run(gs, dom, root, vw, vh);
+        return Some(pack(html_of(&run.2), &run.2));
+    }
+    let epoch = dom.layout_epoch();
+    ensure_layout_run(gs, dom, epoch);
+    let guard = gs.layout_cache.borrow();
+    let (_, run) = guard.as_ref().filter(|(e, _)| *e == epoch)?;
+    Some(pack(html_of(&run.2), &run.2))
+}
+
+#[cfg(feature = "screenshot")]
+pub(super) fn implicit_root_viewport_vals(gs: &JsState, dom: &DomTree) -> Option<(f64, f64)> {
+    if !gs.layout_policy.uses_real_layout() {
+        return None;
+    }
+    let (vw, vh) = gs.viewport;
+    if !(vw.is_finite() && vw > 0.0 && vh.is_finite() && vh > 0.0) {
+        return None;
+    }
+    let html_nid = dom.children(dom.document()).into_iter().find(|&c| {
+        dom.with_node(c, |n| {
+            n.as_element()
+                .is_some_and(|e| e.local.as_str().eq_ignore_ascii_case("html"))
+        })
+        .unwrap_or(false)
+    })?;
+    let bars = viewport_bars_vals(gs, dom, Some(html_nid), "")?;
+    Some((
+        (f64::from(vw) - bars[0]).max(0.0),
+        (f64::from(vh) - bars[1]).max(0.0),
+    ))
 }
 
 /// Inline style string as an effective property map (lowercased names,

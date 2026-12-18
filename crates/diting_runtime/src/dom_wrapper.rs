@@ -1012,6 +1012,18 @@ mod tests {
         fn get_attribute(&self, _: i32, _: &str) -> Option<String> {
             None
         }
+        fn attributes_info(&self, _: i32) -> Vec<crate::dom_host::DomAttrRow> {
+            Vec::new()
+        }
+        fn attribute_count(&self, _: i32) -> usize {
+            0
+        }
+        fn attribute_at(&self, _: i32, _: usize) -> Option<crate::dom_host::DomAttrRow> {
+            None
+        }
+        fn attribute_by_qname(&self, _: i32, _: &str) -> Option<crate::dom_host::DomAttrRow> {
+            None
+        }
         fn text_content(&self, _: i32) -> String {
             String::new()
         }
@@ -1091,6 +1103,18 @@ mod tests {
         fn layout_rect(&self, _: i32) -> Option<[f64; 4]> {
             None
         }
+        fn client_offset_geom(&self, _: i32, _: &str) -> Option<[f64; 6]> {
+            None
+        }
+        fn viewport_bars(&self, _: i32, _: &str) -> Option<[f64; 6]> {
+            None
+        }
+        fn scroll_extent(&self, _: i32, _: &str) -> Option<[f64; 2]> {
+            None
+        }
+        fn implicit_root_viewport(&self) -> Option<(f64, f64)> {
+            None
+        }
         fn css_zoom(&self, _: i32) -> f64 {
             1.0
         }
@@ -1102,6 +1126,9 @@ mod tests {
         }
         fn has_inline_style(&self) -> bool {
             false
+        }
+        fn anim_candidate_selectors(&self) -> Option<(String, String)> {
+            None
         }
     }
 

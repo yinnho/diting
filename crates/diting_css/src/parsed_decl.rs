@@ -72,6 +72,8 @@ const FLAG_HAS_VAR_REF: u16 = 1 << 4;
 const FLAG_HAS_REVERT: u16 = 1 << 5;
 const FLAG_HAS_FONT_SIZE: u16 = 1 << 6;
 const FLAG_HAS_ALL: u16 = 1 << 7;
+const FLAG_HAS_ANIMATION_DECL: u16 = 1 << 8;
+const FLAG_HAS_TRANSITION_DECL: u16 = 1 << 9;
 
 /// Pre-parsed declarations plus O(1) summary flags for one declaration block.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
@@ -134,6 +136,16 @@ impl ParsedDeclBlock {
     #[inline]
     pub fn has_font_size_or_all(&self) -> bool {
         (self.flags & (FLAG_HAS_FONT_SIZE | FLAG_HAS_ALL)) != 0
+    }
+
+    #[inline]
+    pub fn has_animation_decl(&self) -> bool {
+        (self.flags & FLAG_HAS_ANIMATION_DECL) != 0
+    }
+
+    #[inline]
+    pub fn has_transition_decl(&self) -> bool {
+        (self.flags & FLAG_HAS_TRANSITION_DECL) != 0
     }
 }
 
@@ -308,6 +320,18 @@ pub fn parse_declaration_block(css: &str) -> ParsedDeclBlock {
             flags |= FLAG_HAS_FONT_SIZE;
         } else if name_lower == "all" {
             flags |= FLAG_HAS_ALL;
+        } else if name_lower == "animation"
+            || name_lower.starts_with("animation-")
+            || name_lower == "-webkit-animation"
+            || name_lower.starts_with("-webkit-animation-")
+        {
+            flags |= FLAG_HAS_ANIMATION_DECL;
+        } else if name_lower == "transition"
+            || name_lower.starts_with("transition-")
+            || name_lower == "-webkit-transition"
+            || name_lower.starts_with("-webkit-transition-")
+        {
+            flags |= FLAG_HAS_TRANSITION_DECL;
         }
         decls.push(ParsedDecl {
             name: name_lower,
