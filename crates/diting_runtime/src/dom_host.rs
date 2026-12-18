@@ -55,6 +55,33 @@ pub struct DomIoStyleProps {
     pub clip_path: String,
 }
 
+/// Plain Rust scan payload returned directly by [`DomHost::scan_append`],
+/// [`DomHost::scan_insert_before`], [`DomHost::scan_remove`], and
+/// [`DomHost::scan_subtree`] without crossing `_OPS` or allocating V8 arrays
+/// for `a` (wrapper promote/demote) or `sc` (slotchange).
+#[derive(Clone, Debug, Default)]
+pub struct DomScanPayload {
+    pub conn: bool,
+    pub moved_conn: bool,
+    pub mo: bool,
+    pub s: Vec<i32>,
+    pub l: Vec<i32>,
+    pub y: Vec<i32>,
+    pub f: Vec<i32>,
+    pub e: Vec<i32>,
+    pub a: Vec<i32>,
+    pub ce: Vec<(i32, u8)>,
+    pub dce: Vec<i32>,
+    pub nd: Vec<String>,
+    pub sc: Vec<i32>,
+    pub select_parent: bool,
+    pub has_base: bool,
+    pub has_dialog: bool,
+    pub has_link: bool,
+    pub has_details: bool,
+    pub has_csp: bool,
+}
+
 /// Direct Rust-side DOM & layout host installed on each browser realm.
 pub trait DomHost {
     // --- Pure integer / bool tree & state queries ---
@@ -91,6 +118,13 @@ pub trait DomHost {
     fn set_text_content(&self, nid: i32, text: &str) -> bool;
     fn set_element_text_fast(&self, nid: i32, text: &str) -> bool;
     fn dom_raw(&self, cmd: &str, arg1: &str, arg2: &str) -> String;
+
+    // --- Wrapper GC & direct tree-mutation scans ---
+    fn free_subtree(&self, root: i32) -> bool;
+    fn scan_append(&self, parent: i32, child: i32, batch: bool) -> DomScanPayload;
+    fn scan_insert_before(&self, new_node: i32, ref_node: i32, batch: bool) -> DomScanPayload;
+    fn scan_remove(&self, child: i32, expected_parent: i32, batch: bool) -> Option<DomScanPayload>;
+    fn scan_subtree(&self, nid: i32) -> DomScanPayload;
 
     // --- Selectors ---
     fn matches_selector(&self, nid: i32, selector: &str) -> Result<bool, String>;

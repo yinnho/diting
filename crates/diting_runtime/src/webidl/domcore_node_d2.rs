@@ -21,7 +21,7 @@ use v8::{
 };
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
-use super::bootstrap_d2::{bump_mutation_epoch, hide_own_underscore_props};
+use super::bootstrap_d2::bump_mutation_epoch;
 use super::dom_shims_d1c::install_hidden_val;
 use super::domcore_chardata_d2::install_node_tail_and_chardata;
 pub(crate) use super::domcore_node_tree_d2::collect_array_like;
@@ -555,17 +555,12 @@ pub(crate) fn nid_val<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     obj: Local<'_, v8::Object>,
 ) -> Local<'s, v8::Value> {
-    let k = istr(scope, b"_nid");
-    obj.get(scope, k.into())
-        .unwrap_or_else(|| v8::undefined(scope).into())
+    crate::dom_wrapper::dom_node_nid_val(scope, obj)
 }
 
 #[inline]
 pub(crate) fn nid_i32(scope: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>) -> Option<i32> {
-    let k = istr(scope, b"_nid");
-    obj.get(scope, k.into())
-        .filter(|v| v.is_number())
-        .and_then(|v| v.int32_value(scope))
+    crate::dom_wrapper::dom_node_nid(scope, obj)
 }
 
 pub(crate) fn wrap_node<'s>(
@@ -609,6 +604,7 @@ pub(crate) fn build_dom_root_ctor<'s>(
         b = b.data(d);
     }
     let tmpl = b.build(scope);
+    tmpl.instance_template(scope).set_internal_field_count(2);
     let ns = v8_str(scope, name);
     tmpl.set_class_name(ns);
     let ctor = tmpl.get_function(scope)?;
@@ -628,6 +624,7 @@ pub(crate) fn build_dom_root_ctor<'s>(
     cdesc.set_configurable(true);
     let ck: Local<Name> = v8_str(scope, "constructor").into();
     let _ = proto.define_property(scope, ck, &cdesc);
+    crate::dom_wrapper::attach_dom_allocator(scope, proto);
     Some((ctor, proto))
 }
 
@@ -645,77 +642,57 @@ pub(crate) unsafe extern "C" fn cb_dom_nid_ctor(info: *const FunctionCallbackInf
     if !args.is_construct_call() {
         svg_throw_type(
             scope,
-            &format!("Class constructor {nm} cannot be invoked without 'new'"),
+            &format!("Failed to construct '{nm}': Please use the 'new' operator, this DOM object constructor cannot be called as a function."),
         );
         return;
     }
-    let this = args.this();
     if nm == "Text" || nm == "Comment" {
-        let global = scope.get_current_context().global(scope);
-        let mint = get_prop(scope, global, "__diting_ctorMint");
-        let is_minted = args.length() >= 2
-            && mint.is_some_and(|m| args.get(0).strict_equals(m))
-            && args.get(1).is_number();
-        let nid = if is_minted {
-            args.get(1)
+        let this = args.this();
+        let data_str = if args.length() == 0 || args.get(0).is_undefined() {
+            String::new()
         } else {
-            let data_str = if args.length() == 0 || args.get(0).is_undefined() {
-                String::new()
-            } else {
-                let Some(s) = args.get(0).to_string(scope) else {
-                    return;
-                };
-                s.to_rust_string_lossy(scope)
+            let Some(s) = args.get(0).to_string(scope) else {
+                return;
             };
-            let new_nid: Local<v8::Value> = if let Some(nid_i) =
-                crate::dom_host::with_dom_host(scope, |h| {
-                    if nm == "Text" {
-                        h.create_text_node(&data_str)
-                    } else {
-                        h.create_comment_node(&data_str)
-                    }
-                }) {
-                v8::Integer::new(scope, nid_i).into()
-            } else {
-                let op_name = if nm == "Text" {
-                    "op_create_text_node"
-                } else {
-                    "op_create_comment_node"
-                };
-                let Some(ops) = ops_obj(scope, global) else {
-                    return;
-                };
-                let data_s = v8_text_str(scope, &data_str);
-                let Some(n) = call_method(scope, ops, op_name, &[data_s.into()]) else {
-                    return;
-                };
-                n
-            };
-            if let Some(cache) =
-                get_prop(scope, global, "_cache").and_then(|v| Local::<v8::Map>::try_from(v).ok())
-            {
-                let _ = cache.set(scope, new_nid, this.into());
-            }
-            new_nid
+            s.to_rust_string_lossy(scope)
         };
-        def_own_hidden(scope, this, "_nid", nid);
-        hide_own_underscore_props(scope, this);
+        let nid_i = if let Some(n) = crate::dom_host::with_dom_host(scope, |h| {
+            if nm == "Text" {
+                h.create_text_node(&data_str)
+            } else {
+                h.create_comment_node(&data_str)
+            }
+        }) {
+            n
+        } else {
+            let global = scope.get_current_context().global(scope);
+            let op_name = if nm == "Text" {
+                "op_create_text_node"
+            } else {
+                "op_create_comment_node"
+            };
+            let Some(ops) = ops_obj(scope, global) else {
+                return;
+            };
+            let data_s = v8_text_str(scope, &data_str);
+            let Some(n) = call_method(scope, ops, op_name, &[data_s.into()]) else {
+                return;
+            };
+            n.int32_value(scope).unwrap_or(-1)
+        };
+        let brand = if nm == "Text" {
+            crate::dom_wrapper::DOM_BRAND_TEXT
+        } else {
+            crate::dom_wrapper::DOM_BRAND_COMMENT
+        };
+        crate::dom_wrapper::write_dom_fields(scope, this, nid_i, brand);
+        crate::dom_wrapper::wrapper_insert_strong(scope, nid_i, this);
         return;
     }
-    let global = scope.get_current_context().global(scope);
-    let mint = get_prop(scope, global, "__diting_ctorMint");
-    let is_minted = args.length() >= 2
-        && mint.is_some_and(|m| args.get(0).strict_equals(m))
-        && args.get(1).is_number();
-    if !is_minted {
-        svg_throw_type(
-            scope,
-            &format!("Failed to construct '{nm}': Illegal constructor"),
-        );
-        return;
-    }
-    def_own_hidden(scope, this, "_nid", args.get(1));
-    hide_own_underscore_props(scope, this);
+    svg_throw_type(
+        scope,
+        &format!("Failed to construct '{nm}': Illegal constructor"),
+    );
 }
 
 // ---------- Node accessors --------------------------------------------------
@@ -1186,6 +1163,7 @@ pub(crate) fn install_node_and_chardata<'s>(
     let node_ns = v8_str(scope, "Node");
     let nslot = alloc_patch_slot(scope, global, node_ns.into());
     let (node_ctor, np) = build_dom_root_ctor(scope, "Node", cb_dom_nid_ctor, Some(nslot))?;
+    crate::dom_wrapper::install_node_nid_accessor(scope, np);
     if let Some(et_ctor) = get_prop(scope, global, "EventTarget") {
         let _ = node_ctor.set_prototype(scope, et_ctor);
     }

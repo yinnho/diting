@@ -45,24 +45,9 @@ unsafe extern "C" fn cb_static_nl_make(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
-    let nk = v8::String::new(scope, "NodeList").unwrap();
-    let mk = v8::String::new(scope, "__diting_ctorMint").unwrap();
-    let Some(nl_ctor) = global
-        .get(scope, nk.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(nl) = super::dom_shims_d1d::alloc_nodelist_obj(scope, global) else {
         return;
     };
-    let mint = global
-        .get(scope, mk.into())
-        .unwrap_or_else(|| v8::undefined(scope).into());
-    let Some(nl) = nl_ctor.new_instance(scope, &[mint]) else {
-        return;
-    };
-    // Remove mutable `_len` own property installed by the base ctor so
-    // script mutations to `nl._len` cannot influence `nl.length`.
-    let old_lk = v8::String::new(scope, "_len").unwrap();
-    let _ = nl.delete(scope, old_lk.into());
 
     let mut len = 0u32;
     let items_copy = v8::Array::new(scope, 0);

@@ -101,7 +101,6 @@ unsafe extern "C" fn cb_xml_build_tree(info: *const FunctionCallbackInfo) {
     let mut stack: Vec<Local<v8::Object>> = Vec::new();
     let mut scopes: Vec<NsScope> = Vec::new();
     let mut entities: HashMap<String, String> = HashMap::new();
-    let cache = get_prop(tc, global, "_cache").and_then(|v| Local::<v8::Map>::try_from(v).ok());
     let doc = get_prop(tc, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok());
 
     let mut i = 0usize;
@@ -136,21 +135,15 @@ unsafe extern "C" fn cb_xml_build_tree(info: *const FunctionCallbackInfo) {
                 rv.set_null();
                 return;
             };
-            let Some(cd_ctor) = get_prop(tc, global, "CDATASection")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            else {
+            let Some(nid_i) = nid.int32_value(tc) else {
                 rv.set_null();
                 return;
             };
-            let mint = get_prop(tc, global, "__diting_ctorMint")
-                .unwrap_or_else(|| v8::undefined(tc).into());
-            let Some(cdata) = cd_ctor.new_instance(tc, &[mint, nid]) else {
+            let Some(cdata) = super::dom_wrap_sel_d1h::mint_cdata(tc, global, nid_i) else {
                 rv.set_null();
                 return;
             };
-            if let Some(c) = cache {
-                let _ = c.set(tc, nid, cdata.into());
-            }
+            crate::dom_wrapper::wrapper_insert_strong(tc, nid_i, cdata);
             let cset = get_prop(tc, global, "__diting_cdataNids")
                 .and_then(|v| Local::<v8::Set>::try_from(v).ok())
                 .unwrap_or_else(|| {
@@ -176,19 +169,12 @@ unsafe extern "C" fn cb_xml_build_tree(info: *const FunctionCallbackInfo) {
             if let (Some(&parent), false) = (stack.last(), target.is_empty()) {
                 let dv = v8_str(tc, pi_data);
                 if let Some(pid) = call_method(tc, ops, "op_create_text_node", &[dv.into()]) {
-                    if let Some(pi_ctor) = super::dom_wrap_sel_d1h::intrinsic_dom_ctor(
-                        tc,
-                        global,
-                        2,
-                        "ProcessingInstruction",
-                    ) {
-                        let mint = get_prop(tc, global, "__diting_ctorMint")
-                            .unwrap_or_else(|| v8::undefined(tc).into());
+                    if let Some(pid_i) = pid.int32_value(tc) {
                         let tv = v8_str(tc, target);
-                        if let Some(pin) = pi_ctor.new_instance(tc, &[mint, pid, tv.into()]) {
-                            if let Some(c) = cache {
-                                let _ = c.set(tc, pid, pin.into());
-                            }
+                        if let Some(pin) =
+                            super::dom_wrap_sel_d1h::mint_pi(tc, global, pid_i, tv.into())
+                        {
+                            crate::dom_wrapper::wrapper_insert_strong(tc, pid_i, pin);
                             let _ = call_method(tc, parent, "appendChild", &[pin.into()]);
                         }
                     }

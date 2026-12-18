@@ -44,29 +44,19 @@ unsafe extern "C" fn cb_um_ctor(info: *const FunctionCallbackInfo) {
     v8::callback_scope!(unsafe scope, info);
     let idx = args.data().int32_value(scope).unwrap_or(0) as usize;
     let name = UM_NAMES.get(idx).copied().unwrap_or("HTMLCameraElement");
-    let global = scope.get_current_context().global(scope);
-    let mk = v8::String::new(scope, "__diting_ctorMint").unwrap();
-    let mint = global.get(scope, mk.into());
-    let is_minted = args.length() >= 2
-        && mint.is_some_and(|m| args.get(0).strict_equals(m))
-        && args.get(1).is_number();
-    if !is_minted {
+    if !args.is_construct_call() {
         fail(
             scope,
-            &format!("Failed to construct '{name}': Illegal constructor"),
+            &format!(
+                "Failed to construct '{name}': Please use the 'new' operator, this DOM object constructor cannot be called as a function."
+            ),
         );
         return;
     }
-    let nt = args.new_target();
-    if let Some(inst) = reflect_construct(
+    fail(
         scope,
-        global,
-        "HTMLElement",
-        &[args.get(0), args.get(1)],
-        nt,
-    ) {
-        ReturnValue::from_function_callback_info(info).set(inst);
-    }
+        &format!("Failed to construct '{name}': Illegal constructor"),
+    );
 }
 
 unsafe extern "C" fn cb_um_has_instance(info: *const FunctionCallbackInfo) {
@@ -616,6 +606,7 @@ pub(super) fn install_tail_xr_events(
                 let Some(proto) = obj_create_proto(scope, he_proto) else {
                     continue;
                 };
+                crate::dom_wrapper::attach_dom_allocator(scope, proto);
                 let ck = v8::String::new(scope, "constructor").unwrap();
                 let pk = v8::String::new(scope, "prototype").unwrap();
                 let _ = proto.define_own_property(

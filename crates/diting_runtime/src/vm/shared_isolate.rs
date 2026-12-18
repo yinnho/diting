@@ -19,6 +19,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use crate::dom_host::DomHostHandle;
+use crate::dom_wrapper::DomWrapperTable;
 use crate::driver::OpDriver;
 use crate::foreground::ForegroundEntry;
 use crate::inspector::InspectorBridge;
@@ -81,6 +82,7 @@ pub(crate) struct RealmSlots {
     pub(crate) rejections: Rc<RefCell<RejectionState>>,
     pub(crate) op_state: RefCell<Option<Rc<RefCell<OpState>>>>,
     pub(crate) dom_host: RefCell<Option<DomHostHandle>>,
+    pub(crate) dom_wrappers: Rc<RefCell<DomWrapperTable>>,
     pub(crate) modules: RefCell<Option<Rc<ModuleMap>>>,
     pub(crate) pending_eval: Rc<RefCell<PendingEvalTable>>,
     pub(crate) worker_modules: RefCell<Option<Rc<RefCell<WorkerModuleRegistry>>>>,
@@ -95,6 +97,7 @@ impl RealmSlots {
             rejections: Rc::new(RefCell::new(RejectionState::default())),
             op_state: RefCell::new(None),
             dom_host: RefCell::new(None),
+            dom_wrappers: Rc::new(RefCell::new(DomWrapperTable::new())),
             modules: RefCell::new(None),
             pending_eval: Rc::new(RefCell::new(PendingEvalTable::default())),
             worker_modules: RefCell::new(None),
@@ -128,6 +131,7 @@ impl RealmSlots {
 
     fn clear_non_context_tables(&self) {
         self.rejections.borrow_mut().clear();
+        self.dom_wrappers.borrow_mut().clear();
         if let Some(map) = self.modules.borrow_mut().take() {
             map.clear_globals();
         }
@@ -139,6 +143,9 @@ impl RealmSlots {
             let _ = cell.borrow_mut().take();
         });
         ACTIVE_DOM_HOST.with(|cell| {
+            let _ = cell.borrow_mut().take();
+        });
+        ACTIVE_DOM_WRAPPERS.with(|cell| {
             let _ = cell.borrow_mut().take();
         });
     }
@@ -156,6 +163,27 @@ thread_local! {
     /// compare + `Rc` clone (zero `OpState` borrow or V8 slot lookup).
     static ACTIVE_DOM_HOST: RefCell<Option<(usize, DomHostHandle)>> =
         const { RefCell::new(None) };
+    /// Fast thread-local mirror of `(isolate_ptr, active_realm.dom_wrappers)`
+    /// so DOM wrapper lookups hit a single pointer compare + `Vec` index.
+    static ACTIVE_DOM_WRAPPERS: RefCell<Option<(usize, Rc<RefCell<DomWrapperTable>>)>> =
+        const { RefCell::new(None) };
+}
+
+/// Fast path for [`crate::dom_wrapper`] realm table lookups.
+#[inline]
+pub(crate) fn active_dom_wrappers_fast(
+    scope: &v8::Isolate,
+) -> Option<Rc<RefCell<DomWrapperTable>>> {
+    let addr = scope as *const v8::Isolate as usize;
+    ACTIVE_DOM_WRAPPERS.with(|cell| {
+        let guard = cell.borrow();
+        let (cached_addr, tbl) = guard.as_ref()?;
+        if *cached_addr == addr {
+            Some(tbl.clone())
+        } else {
+            None
+        }
+    })
 }
 
 /// Fast path for [`crate::dom_host::with_dom_host`].
@@ -220,6 +248,7 @@ pub(crate) struct ActiveRealmGuard {
     prev: Option<Rc<RealmSlots>>,
     prev_op_state: Option<(usize, Rc<RefCell<OpState>>)>,
     prev_dom_host: Option<(usize, DomHostHandle)>,
+    prev_dom_wrappers: Option<(usize, Rc<RefCell<DomWrapperTable>>)>,
 }
 
 impl ActiveRealmGuard {
@@ -240,15 +269,19 @@ impl ActiveRealmGuard {
             .borrow()
             .as_ref()
             .map(|h| (isolate as usize, h.clone()));
+        let next_dom_wrappers = Some((isolate as usize, realm.dom_wrappers.clone()));
         let prev_op_state =
             ACTIVE_OP_STATE.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), next_op_state));
         let prev_dom_host =
             ACTIVE_DOM_HOST.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), next_dom_host));
+        let prev_dom_wrappers = ACTIVE_DOM_WRAPPERS
+            .with(|cell| std::mem::replace(&mut *cell.borrow_mut(), next_dom_wrappers));
         Self {
             slot: slot.clone(),
             prev,
             prev_op_state,
             prev_dom_host,
+            prev_dom_wrappers,
         }
     }
 
@@ -269,6 +302,10 @@ impl Drop for ActiveRealmGuard {
         let prev_dom_host = self.prev_dom_host.take();
         ACTIVE_DOM_HOST.with(|cell| {
             *cell.borrow_mut() = prev_dom_host;
+        });
+        let prev_dom_wrappers = self.prev_dom_wrappers.take();
+        ACTIVE_DOM_WRAPPERS.with(|cell| {
+            *cell.borrow_mut() = prev_dom_wrappers;
         });
     }
 }

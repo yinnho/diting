@@ -24,14 +24,12 @@ use v8::{
     FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, PropertyAttribute, ReturnValue,
 };
 
-pub(crate) fn webapi_shims_d1c_external_refs() -> [RawCb; 19] {
+pub(crate) fn webapi_shims_d1c_external_refs() -> [RawCb; 17] {
     [
         cb_cookie_gate,
         cb_crypto_get_random_values,
         cb_crypto_random_uuid,
-        cb_tag_wrapper_ctor,
         cb_math_el_class,
-        cb_math_el_ctor,
         cb_speech_voice_get,
         cb_make_speech_voice,
         cb_is_speech_voice,
@@ -289,111 +287,6 @@ pub fn install_crypto_fallback(scope: &mut v8::PinScope<'_, '_>, global: Local<v
 // 3. svg_tags.js
 // ---------------------------------------------------------------------------
 
-// data: 0 = SVGElement, 1 = HTMLElement
-unsafe extern "C" fn cb_tag_wrapper_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let mint_k = v8::String::new(scope, "__diting_ctorMint").unwrap();
-    let mint = global.get(scope, mint_k.into());
-    if args.is_construct_call()
-        && args.length() >= 2
-        && mint.is_some_and(|m| args.get(0).strict_equals(m))
-        && args.get(1).is_number()
-    {
-        // O(1) internal minted path (identical to `cb_html_sub_ctor` /
-        // `cb_svg_element_ctor`): immune to user-land `window.HTMLElement`
-        // monkey-patching (e.g. `@webcomponents/custom-elements-es5-adapter`)
-        // and avoids V8 derived-map WeakFixedArray growth.
-        let this = args.this();
-        super::htmlelem_core_d2::def_own_hidden(scope, this, "_nid", args.get(1));
-        return;
-    }
-    let parent = if args.data().int32_value(scope).unwrap_or(0) == 0 {
-        "SVGElement"
-    } else {
-        "HTMLElement"
-    };
-    let mut argv = Vec::with_capacity(args.length() as usize);
-    for i in 0..args.length() {
-        argv.push(args.get(i));
-    }
-    let nt = args.new_target();
-    let dn_k = v8::String::new(scope, "__diting_domNative").unwrap();
-    let pk = v8::String::new(scope, parent).unwrap();
-    let native_parent = global
-        .get(scope, dn_k.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|dn| dn.get(scope, pk.into()))
-        .filter(|v| v.is_function());
-    if let Some(target_fn) = native_parent {
-        let rk = v8::String::new(scope, "Reflect").unwrap();
-        let ck = v8::String::new(scope, "construct").unwrap();
-        if let Some(refl) = global
-            .get(scope, rk.into())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            if let Some(c_fn) = refl
-                .get(scope, ck.into())
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            {
-                let js_args = v8::Array::new(scope, argv.len() as i32);
-                for (i, v) in argv.iter().enumerate() {
-                    js_args.set_index(scope, i as u32, *v);
-                }
-                if let Some(el) = c_fn.call(scope, refl.into(), &[target_fn, js_args.into(), nt]) {
-                    ReturnValue::from_function_callback_info(info).set(el);
-                }
-                return;
-            }
-        }
-    }
-    if let Some(el) = reflect_construct(scope, global, parent, &argv, nt) {
-        ReturnValue::from_function_callback_info(info).set(el);
-    }
-}
-
-unsafe extern "C" fn cb_math_el_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let mint_k = v8::String::new(scope, "__diting_ctorMint").unwrap();
-    let mint = global.get(scope, mint_k.into());
-    if args.is_construct_call()
-        && args.length() >= 2
-        && mint.is_some_and(|m| args.get(0).strict_equals(m))
-        && args.get(1).is_number()
-    {
-        let this = args.this();
-        super::htmlelem_core_d2::def_own_hidden(scope, this, "_nid", args.get(1));
-        return;
-    }
-    let mut argv = Vec::with_capacity(args.length() as usize);
-    for i in 0..args.length() {
-        argv.push(args.get(i));
-    }
-    let nt = args.new_target();
-    let Some(el_v) = reflect_construct(scope, global, "Element", &argv, nt) else {
-        return;
-    };
-    if let Ok(el) = Local::<v8::Object>::try_from(el_v) {
-        v8::tc_scope!(let tc, scope);
-        let sk = v8::String::new(tc, "_style").unwrap();
-        let existing = el
-            .get(tc, sk.into())
-            .unwrap_or_else(|| v8::undefined(tc).into());
-        let _ = el.define_own_property(tc, sk.into(), existing, PropertyAttribute::DONT_ENUM);
-        if tc.has_caught() {
-            tc.reset();
-        }
-    }
-    ReturnValue::from_function_callback_info(info).set(el_v);
-}
-
 unsafe extern "C" fn cb_math_el_class(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -414,26 +307,18 @@ unsafe extern "C" fn cb_math_el_class(info: *const FunctionCallbackInfo) {
     }
     let mk = v8::String::new(scope, "MathMLElement").unwrap();
     let ek = v8::String::new(scope, "Element").unwrap();
+    let m_ctor = global.get(scope, mk.into()).filter(|v| v.is_function());
     let m_proto = proto_of(scope, global, "MathMLElement");
-    let el_ctor = global.get(scope, ek.into());
-    if m_proto.is_none()
-        || !global
-            .get(scope, mk.into())
-            .map(|v| v.is_function())
-            .unwrap_or(false)
-    {
-        if let Some(ec) = el_ctor {
-            rv.set(ec);
+    if let (Some(mc), Some(mp)) = (m_ctor, m_proto) {
+        let _ = crate::dom_wrapper::get_or_attach_dom_allocator(scope, mp);
+        if let Some(c) = cell {
+            c.set_index(scope, 0, mc);
         }
+        rv.set(mc);
         return;
     }
-    if let Some(w) = make_ctor(scope, cb_math_el_ctor, "", 1, None) {
-        let pk = v8::String::new(scope, "prototype").unwrap();
-        w.set(scope, pk.into(), m_proto.unwrap().into());
-        if let Some(c) = cell {
-            c.set_index(scope, 0, w.into());
-        }
-        rv.set(w.into());
+    if let Some(ec) = global.get(scope, ek.into()) {
+        rv.set(ec);
     }
 }
 
@@ -498,7 +383,6 @@ fn wire_tag_map(
     global: Local<v8::Object>,
     map_name: &str,
     base_name: &str,
-    base_code: i32,
     entries: &[(&str, &str)],
 ) {
     let mk = v8::String::new(scope, map_name).unwrap();
@@ -532,9 +416,20 @@ fn wire_tag_map(
         return;
     };
     for &(tag, iface) in entries {
-        let Some(c_proto) = proto_of(scope, global, iface) else {
+        let ik = v8::String::new(scope, iface).unwrap();
+        let Some(c_ctor) = global
+            .get(scope, ik.into())
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        else {
             continue;
         };
+        let Some(c_proto) = c_ctor
+            .get(scope, pk.into())
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        else {
+            continue;
+        };
+        let _ = crate::dom_wrapper::get_or_attach_dom_allocator(scope, c_proto);
         let ts = v8::String::new(scope, tag).unwrap();
         if let Some(existing) = map_get
             .call(scope, map.into(), &[ts.into()])
@@ -548,11 +443,7 @@ fn wire_tag_map(
                 continue;
             }
         }
-        let d = v8::Integer::new(scope, base_code);
-        if let Some(w) = make_ctor(scope, cb_tag_wrapper_ctor, "", 1, Some(d.into())) {
-            w.set(scope, pk.into(), c_proto.into());
-            let _ = map_set.call(scope, map.into(), &[ts.into(), w.into()]);
-        }
+        let _ = map_set.call(scope, map.into(), &[ts.into(), c_ctor.into()]);
     }
 }
 
@@ -562,7 +453,6 @@ pub fn install_svg_tags(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obje
         global,
         "__diting_svgTagMap",
         "SVGElement",
-        0,
         SVG_TAG_WIRING,
     );
     let cell = v8::Array::new(scope, 1);
@@ -582,7 +472,6 @@ pub fn install_svg_tags(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obje
         global,
         "__diting_htmlTagMap",
         "HTMLElement",
-        1,
         HTML_TAG_WIRING,
     );
 }

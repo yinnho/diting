@@ -771,40 +771,36 @@ unsafe extern "C" fn cb_dp_doc_method(info: *const FunctionCallbackInfo) {
                 );
                 return;
             }
-            if let (Some(ops), Some(ctor)) = (
-                get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-                get_prop(scope, global, "CDATASection")
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
-            ) {
+            if let Some(ops) =
+                get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
                 let sv = v8_str(scope, &s);
                 if let Some(nid) = call_method(scope, ops, "op_create_text_node", &[sv.into()]) {
-                    let mint = get_prop(scope, global, "__diting_ctorMint")
-                        .unwrap_or_else(|| v8::undefined(scope).into());
-                    if let Some(cd) = ctor.new_instance(scope, &[mint, nid]) {
-                        let cset = get_prop(scope, global, "__diting_cdataNids")
-                            .and_then(|v| Local::<v8::Set>::try_from(v).ok())
-                            .unwrap_or_else(|| {
-                                let s = v8::Set::new(scope);
-                                super::dom_shims_d1c::install_hidden_val(
-                                    scope,
-                                    global,
-                                    "__diting_cdataNids",
-                                    s.into(),
-                                );
-                                s
-                            });
-                        let _ = cset.add(scope, nid);
-                        if let Some(c) = get_prop(scope, global, "_cache")
-                            .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+                    if let Some(nid_i) = nid.int32_value(scope) {
+                        if let Some(cd) = super::dom_wrap_sel_d1h::mint_cdata(scope, global, nid_i)
                         {
-                            let _ = c.set(scope, nid, cd.into());
+                            let cset = get_prop(scope, global, "__diting_cdataNids")
+                                .and_then(|v| Local::<v8::Set>::try_from(v).ok())
+                                .unwrap_or_else(|| {
+                                    let s = v8::Set::new(scope);
+                                    super::dom_shims_d1c::install_hidden_val(
+                                        scope,
+                                        global,
+                                        "__diting_cdataNids",
+                                        s.into(),
+                                    );
+                                    s
+                                });
+                            let _ = cset.add(scope, nid);
+                            crate::dom_wrapper::wrapper_insert_strong(scope, nid_i, cd);
+                            if let Some(od) = get_prop(scope, global, "__diting_ownerDocs")
+                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                            {
+                                let _ =
+                                    call_method(scope, od, "set", &[cd.into(), args.this().into()]);
+                            }
+                            rv.set(cd.into());
                         }
-                        if let Some(od) = get_prop(scope, global, "__diting_ownerDocs")
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                        {
-                            let _ = call_method(scope, od, "set", &[cd.into(), args.this().into()]);
-                        }
-                        rv.set(cd.into());
                     }
                 }
             }
@@ -816,35 +812,28 @@ unsafe extern "C" fn cb_dp_doc_method(info: *const FunctionCallbackInfo) {
             else {
                 return;
             };
-            if let (Some(ops), Some(ctor)) = (
-                get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-                super::dom_wrap_sel_d1h::intrinsic_dom_ctor(
-                    scope,
-                    global,
-                    2,
-                    "ProcessingInstruction",
-                ),
-            ) {
+            if let Some(ops) =
+                get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
                 if let Some(nid) = call_method(
                     scope,
                     ops,
                     "op_create_processing_instruction",
                     &[tv.into(), sv.into()],
                 ) {
-                    let mint = get_prop(scope, global, "__diting_ctorMint")
-                        .unwrap_or_else(|| v8::undefined(scope).into());
-                    if let Some(pi) = ctor.new_instance(scope, &[mint, nid, tv.into()]) {
-                        if let Some(c) = get_prop(scope, global, "_cache")
-                            .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+                    if let Some(nid_i) = nid.int32_value(scope) {
+                        if let Some(pi) =
+                            super::dom_wrap_sel_d1h::mint_pi(scope, global, nid_i, tv.into())
                         {
-                            let _ = c.set(scope, nid, pi.into());
+                            crate::dom_wrapper::wrapper_insert_strong(scope, nid_i, pi);
+                            if let Some(od) = get_prop(scope, global, "__diting_ownerDocs")
+                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                            {
+                                let _ =
+                                    call_method(scope, od, "set", &[pi.into(), args.this().into()]);
+                            }
+                            rv.set(pi.into());
                         }
-                        if let Some(od) = get_prop(scope, global, "__diting_ownerDocs")
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                        {
-                            let _ = call_method(scope, od, "set", &[pi.into(), args.this().into()]);
-                        }
-                        rv.set(pi.into());
                     }
                 }
             }
@@ -1267,7 +1256,16 @@ unsafe extern "C" fn cb_dp_parse(info: *const FunctionCallbackInfo) {
         }
     }
 
-    let doc_node = v8::Object::new(scope);
+    let cd_cmd = v8_str(scope, "create_document");
+    let doc_nid = call_global(scope, global, "_dom", &[cd_cmd.into()])
+        .and_then(|v| v.number_value(scope))
+        .unwrap_or(0.0) as i32;
+    let doc_node = if is_xml {
+        super::dom_wrap_sel_d1h::mint_doc(scope, global, doc_nid)
+    } else {
+        super::dom_wrap_sel_d1h::mint_html_doc(scope, global, doc_nid)
+    }
+    .unwrap_or_else(|| v8::Object::new(scope));
     let def_data =
         |sc: &mut v8::PinScope<'_, '_>, name: &str, val: Local<'_, v8::Value>, w: bool| {
             let ks: Local<v8::Name> = v8_str(sc, name).into();
@@ -1441,12 +1439,6 @@ unsafe extern "C" fn cb_dp_parse(info: *const FunctionCallbackInfo) {
         stamp_owner_doc(scope, global, dt_obj, doc_node);
     }
     stamp_owner_doc(scope, global, root, doc_node);
-    let cd_cmd = v8_str(scope, "create_document");
-    let doc_nid = call_global(scope, global, "_dom", &[cd_cmd.into()])
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0);
-    let nid_v = v8::Number::new(scope, doc_nid);
-    def_data(scope, "_nid", nid_v.into(), false);
 
     if get_prop(scope, global, "__diting_ceBind").is_some_and(|v| v.is_function()) {
         let _ = call_global(

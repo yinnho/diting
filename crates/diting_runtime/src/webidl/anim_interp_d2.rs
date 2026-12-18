@@ -737,10 +737,7 @@ fn css_seconds(raw: &str) -> f64 {
 }
 
 fn el_nid(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> Option<i32> {
-    get_prop(scope, el, "_nid")
-        .filter(|v| !v.is_null_or_undefined())
-        .and_then(|v| v.int32_value(scope))
-        .filter(|&n| n >= 0)
+    crate::dom_wrapper::dom_node_nid(scope, el).filter(|&n| n >= 0)
 }
 
 fn el_is_connected(

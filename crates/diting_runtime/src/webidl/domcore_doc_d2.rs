@@ -8,7 +8,6 @@ use v8::{
 };
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
-use super::bootstrap_d2::hide_own_underscore_props;
 use super::dom_wrap_sel_d1h::{is_main_document_fast, wrap_new_html_elem_direct, wrap_nid_fast};
 pub(crate) use super::domcore_doc_impl_d2::install_document;
 use crate::dom_host::with_dom_host;
@@ -68,30 +67,20 @@ pub(super) unsafe extern "C" fn cb_document_ctor(info: *const FunctionCallbackIn
     }
     let global = scope.get_current_context().global(scope);
     let this = args.this();
-    let mint = get_prop(scope, global, "__diting_ctorMint");
-    let is_minted = args.length() >= 2
-        && mint.is_some_and(|m| args.get(0).strict_equals(m))
-        && args.get(1).is_number();
-    if is_minted {
-        super::webmcp_api::stamp_document_brand(scope, this);
-        def_own_hidden(scope, this, "_nid", args.get(1));
-        hide_own_underscore_props(scope, this);
-        return;
-    }
     let emp = v8_str(scope, "");
     let Some(ns) = dom_checked(scope, global, "create_document", emp.into(), None) else {
         return;
     };
-    let n = ns.number_value(scope).unwrap_or(f64::NAN);
-    let nv = v8::Number::new(scope, n);
-    if let Some(cache) =
-        get_prop(scope, global, "_cache").and_then(|v| Local::<v8::Map>::try_from(v).ok())
-    {
-        let _ = cache.set(scope, nv.into(), this.into());
-    }
+    let nid_i = ns.number_value(scope).map(|n| n as i32).unwrap_or(-1);
+    crate::dom_wrapper::write_dom_fields(
+        scope,
+        this,
+        nid_i,
+        crate::dom_wrapper::DOM_BRAND_DOCUMENT,
+    );
+    crate::dom_wrapper::wrapper_insert_strong(scope, nid_i, this);
     let xml_ct = v8_str(scope, "application/xml");
     let bt = v8::Boolean::new(scope, true);
-    def_own_hidden(scope, this, "_nid", nv.into());
     def_own_hidden(scope, this, "_contentType", xml_ct.into());
     def_own_hidden(scope, this, "_detachedDoc", bt.into());
     if get_prop(scope, global, "__diting_ceBind").is_some_and(|v| v.is_function()) {
@@ -116,7 +105,6 @@ pub(super) unsafe extern "C" fn cb_document_ctor(info: *const FunctionCallbackIn
         );
     }
     super::webmcp_api::stamp_document_brand(scope, this);
-    hide_own_underscore_props(scope, this);
 }
 
 pub(super) unsafe extern "C" fn cb_doc_loc_get(info: *const FunctionCallbackInfo) {

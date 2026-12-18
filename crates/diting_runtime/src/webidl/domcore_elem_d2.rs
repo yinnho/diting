@@ -342,8 +342,8 @@ pub(crate) fn get_node_html_with_options_native<'s>(
                 }
                 if let Some(rn) = Local::<v8::Object>::try_from(item)
                     .ok()
-                    .and_then(|o| get_prop(scope, o, "_nid"))
-                    .and_then(|v| v.uint32_value(scope))
+                    .and_then(|o| crate::dom_wrapper::dom_node_nid(scope, o))
+                    .and_then(|n| u32::try_from(n).ok())
                 {
                     explicit_nids.push(rn.to_string());
                 }

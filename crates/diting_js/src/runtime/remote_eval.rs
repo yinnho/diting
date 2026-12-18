@@ -769,9 +769,7 @@ impl JsRuntime {
                     format!(
                         "(function() {{ \
                             var nid = {nid}; \
-                            var cache = globalThis._cache || new Map(); \
-                            if (cache.has(nid)) return cache.get(nid); \
-                            return null; \
+                            return typeof globalThis._cacheLive === 'function' ? globalThis._cacheLive(nid) : null; \
                         }})()"
                     )
                 } else {

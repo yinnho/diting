@@ -844,22 +844,38 @@ unsafe extern "C" fn cb_oc_transfer_to_bitmap(info: *const FunctionCallbackInfo)
     ReturnValue::from_function_callback_info(info).set(v8::Object::new(scope).into());
 }
 
+/// Allocate a raw `ImageBitmap` instance directly via its private native
+/// allocator (zero JS constructor call, immune to `delete globalThis.ImageBitmap`).
+pub(crate) fn alloc_image_bitmap_raw<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    let proto = crate::dom_wrapper::get_priv_proto(scope, global, b"diting::imageBitmapProto")
+        .or_else(|| {
+            get_prop(scope, global, "ImageBitmap")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(|c| get_prop(scope, c, "prototype"))
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        })?;
+    crate::dom_wrapper::alloc_plain_instance(scope, proto)
+}
+
 unsafe extern "C" fn cb_image_bitmap_ctor(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
-    let this = args.this();
-    if let Some(ib) = call_global(scope, global, "__diting_liftSlot", &[this.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        let z = v8::Integer::new(scope, 0);
-        set_prop(scope, ib, "width", z.into());
-        set_prop(scope, ib, "height", z.into());
+    if !args.is_construct_call() {
+        super::convert::throw_type_error(
+            scope,
+            "Failed to construct 'ImageBitmap': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
+        );
+        return;
     }
-    rv.set(this.into());
+    super::convert::throw_type_error(
+        scope,
+        "Failed to construct 'ImageBitmap': Illegal constructor",
+    );
 }
 
 unsafe extern "C" fn cb_ib_close(info: *const FunctionCallbackInfo) {
@@ -903,11 +919,7 @@ fn ib_mint_bitmap<'s>(
     if w.is_nan() || w <= 0.0 || h.is_nan() || h <= 0.0 {
         return None;
     }
-    let mint =
-        get_prop(scope, global, "__diting_ctorMint").unwrap_or_else(|| v8::undefined(scope).into());
-    let ib_ctor = get_prop(scope, global, "ImageBitmap")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
-    let bmp = ib_ctor.new_instance(scope, &[mint])?;
+    let bmp = alloc_image_bitmap_raw(scope, global)?;
     if let Some(slot) = call_global(scope, global, "__diting_liftSlot", &[bmp.into()])
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
@@ -1155,6 +1167,8 @@ pub fn install_image_bitmap(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                 .unwrap();
             define_method_on(scope, proto, "close", cb_ib_close, 0, None);
+            crate::dom_wrapper::attach_plain_allocator(scope, proto);
+            crate::dom_wrapper::store_priv_proto(scope, global, b"diting::imageBitmapProto", proto);
             set_prop(scope, global, "ImageBitmap", ctor.into());
         }
         if let Some(f) = make_native_fn(scope, cb_create_image_bitmap, "createImageBitmap", 1, None)

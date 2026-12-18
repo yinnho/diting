@@ -661,10 +661,7 @@ pub(crate) fn run_native<'s>(
     let map = resolve_map(scope, src, resolver, pre)?;
     let map_json = v8::json::stringify(scope, map.into())?;
 
-    let nid_k = v8::String::new(scope, "_nid").unwrap();
-    let raw_nid = node
-        .get(scope, nid_k.into())
-        .unwrap_or_else(|| v8::undefined(scope).into());
+    let raw_nid = crate::dom_wrapper::dom_node_nid_val(scope, node);
     let (cnid, aname): (Local<v8::Value>, String) = if !raw_nid.is_null_or_undefined() {
         (raw_nid, String::new())
     } else {
@@ -684,8 +681,8 @@ pub(crate) fn run_native<'s>(
                 .get(scope, oek.into())
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
-                let onid = oe
-                    .get(scope, nid_k.into())
+                let onid = crate::dom_wrapper::dom_node_nid(scope, oe)
+                    .map(|n| v8::Integer::new(scope, n).into())
                     .unwrap_or_else(|| v8::Integer::new(scope, -1).into());
                 (onid, nm)
             } else {

@@ -70,6 +70,12 @@ pub(crate) fn dom_wrap_sel_d1h_external_refs() -> [RawCb; 9] {
 
 use super::v8_util::read_slot_obj;
 use crate::dom_host::{with_dom_host, DomWrapMeta};
+use crate::dom_wrapper::{
+    alloc_dom_node_from_ctor, dom_node_nid_val, wrapper_birth, wrapper_get, wrapper_insert_strong,
+    DOM_BRAND_CDATA, DOM_BRAND_COMMENT, DOM_BRAND_DOCTYPE, DOM_BRAND_DOCUMENT, DOM_BRAND_ELEMENT,
+    DOM_BRAND_FRAGMENT, DOM_BRAND_HTML, DOM_BRAND_MATHML, DOM_BRAND_PI, DOM_BRAND_SHADOW_ROOT,
+    DOM_BRAND_SVG, DOM_BRAND_TEXT,
+};
 
 #[inline]
 fn istr<'s>(scope: &mut v8::PinScope<'s, '_>, bytes: &[u8]) -> Local<'s, v8::String> {
@@ -133,108 +139,153 @@ pub(crate) fn is_main_document_fast(
 }
 
 #[inline]
-fn cache_map_from_state<'s>(
+pub(crate) fn mint_comment<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
-    state: Option<Local<'_, v8::Object>>,
-) -> Option<Local<'s, v8::Map>> {
-    if let Some(st) = state {
-        if let Some(m) =
-            get_key(scope, st, b"cache").and_then(|v| Local::<v8::Map>::try_from(v).ok())
-        {
-            return Some(m);
-        }
-    }
-    get_key(scope, global, b"_cacheRef").and_then(|v| Local::<v8::Map>::try_from(v).ok())
+    nid: i32,
+) -> Option<Local<'s, v8::Object>> {
+    let ctor = intrinsic_dom_ctor(scope, global, 0, "Comment")?;
+    alloc_dom_node_from_ctor(scope, ctor.into(), nid, DOM_BRAND_COMMENT)
 }
 
-/// Direct C++ `_cacheRef` lookup matching `_cacheLive` (`dom_tokens_life_d1g.rs`),
-/// avoiding the `v8::Function::Call` trampoline and skipping `WeakRef` checks on
-/// direct live wrappers (own `_nid`, non-proxy).
 #[inline]
-pub(crate) fn cache_live_in_map<'s>(
+pub(crate) fn mint_cdata<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
-    cache: Local<'_, v8::Map>,
-    nid: Local<'_, v8::Value>,
-) -> Option<Local<'s, v8::Value>> {
-    let e = cache.get(scope, nid)?;
-    if e.is_undefined() {
-        return None;
-    }
-    let Ok(eo) = Local::<v8::Object>::try_from(e) else {
-        return Some(e);
-    };
-    if !eo.is_proxy() {
-        let k_nid = istr(scope, b"_nid");
-        if eo.has_own_property(scope, k_nid.into()) == Some(true) {
-            return Some(e);
-        }
-        let is_wr_k = istr(scope, b"diting:iswr");
-        let is_wr_priv = v8::Private::for_api(scope, Some(is_wr_k));
-        let is_wr = eo.has_private(scope, is_wr_priv).unwrap_or(false)
-            || super::value_families::is_instance_of_global(scope, global, e, "WeakRef");
-        if is_wr {
-            let dk = istr(scope, b"deref");
-            if let Some(dfn) = eo
-                .get(scope, dk.into())
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            {
-                if let Some(w) = dfn.call(scope, eo.into(), &[]) {
-                    if !w.is_undefined() {
-                        return Some(w);
-                    }
-                }
-            }
-            let _ = cache.delete(scope, nid);
-            return None;
-        }
-        return Some(e);
-    }
-    if super::value_families::is_instance_of_global(scope, global, e, "WeakRef") {
-        let dk = istr(scope, b"deref");
-        if let Some(dfn) = eo
-            .get(scope, dk.into())
+    nid: i32,
+) -> Option<Local<'s, v8::Object>> {
+    let ctor = intrinsic_dom_ctor(scope, global, 1, "CDATASection")?;
+    alloc_dom_node_from_ctor(scope, ctor.into(), nid, DOM_BRAND_TEXT | DOM_BRAND_CDATA)
+}
+
+#[inline]
+pub(crate) fn mint_pi<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    nid: i32,
+    target: Local<'_, v8::Value>,
+) -> Option<Local<'s, v8::Object>> {
+    let ctor = intrinsic_dom_ctor(scope, global, 2, "ProcessingInstruction")?;
+    let obj = alloc_dom_node_from_ctor(scope, ctor.into(), nid, DOM_BRAND_PI)?;
+    super::htmlelem_core_d2::def_own_hidden(scope, obj, "_target", target);
+    Some(obj)
+}
+
+#[inline]
+pub(crate) fn mint_doc_fragment<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    nid: i32,
+) -> Option<Local<'s, v8::Object>> {
+    let ctor = intrinsic_dom_ctor(scope, global, 3, "DocumentFragment")?;
+    alloc_dom_node_from_ctor(scope, ctor.into(), nid, DOM_BRAND_FRAGMENT)
+}
+
+#[inline]
+pub(crate) fn mint_text<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    nid: i32,
+) -> Option<Local<'s, v8::Object>> {
+    let ctor = intrinsic_dom_ctor(scope, global, 4, "Text")?;
+    alloc_dom_node_from_ctor(scope, ctor.into(), nid, DOM_BRAND_TEXT)
+}
+
+#[inline]
+pub(crate) fn mint_html_doc<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    nid: i32,
+) -> Option<Local<'s, v8::Object>> {
+    let ctor = intrinsic_dom_ctor(scope, global, 5, "HTMLDocument")?;
+    let obj = alloc_dom_node_from_ctor(scope, ctor.into(), nid, DOM_BRAND_DOCUMENT)?;
+    super::webmcp_api::stamp_document_brand(scope, obj);
+    Some(obj)
+}
+
+#[inline]
+pub(crate) fn mint_doc<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    nid: i32,
+) -> Option<Local<'s, v8::Object>> {
+    let ctor = intrinsic_dom_ctor(scope, global, 11, "Document")?;
+    let obj = alloc_dom_node_from_ctor(scope, ctor.into(), nid, DOM_BRAND_DOCUMENT)?;
+    super::webmcp_api::stamp_document_brand(scope, obj);
+    Some(obj)
+}
+
+#[inline]
+pub(crate) fn mint_node<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    nid: i32,
+) -> Option<Local<'s, v8::Object>> {
+    let ctor = intrinsic_dom_ctor(scope, global, 6, "Node")?;
+    alloc_dom_node_from_ctor(scope, ctor.into(), nid, 0)
+}
+
+#[inline]
+pub(crate) fn mint_doctype<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    nid: i32,
+    name: Local<'_, v8::Value>,
+    public_id: Local<'_, v8::Value>,
+    system_id: Local<'_, v8::Value>,
+) -> Option<Local<'s, v8::Object>> {
+    let ctor = intrinsic_dom_ctor(scope, global, 7, "DocumentType").or_else(|| {
+        get_key(scope, global, b"__diting_dtCtorSlot")
+            .and_then(|sv| super::finalize_window::read_patch_slot(scope, sv))
             .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        {
-            if let Some(w) = dfn.call(scope, eo.into(), &[]) {
-                if !w.is_undefined() {
-                    return Some(w);
-                }
-            }
-        }
-        let _ = cache.delete(scope, nid);
-        return None;
-    }
-    Some(e)
+    })?;
+    let obj = alloc_dom_node_from_ctor(scope, ctor.into(), nid, DOM_BRAND_DOCTYPE)?;
+    super::htmlelem_core_d2::def_own_hidden(scope, obj, "_name", name);
+    super::htmlelem_core_d2::def_own_hidden(scope, obj, "_publicId", public_id);
+    super::htmlelem_core_d2::def_own_hidden(scope, obj, "_systemId", system_id);
+    Some(obj)
 }
 
-#[inline]
-fn cache_live_fast<'s>(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn mint_shadow_root<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
-    state: Option<Local<'_, v8::Object>>,
-    nid: Local<'_, v8::Value>,
-) -> Option<Local<'s, v8::Value>> {
-    let cache = cache_map_from_state(scope, global, state)?;
-    cache_live_in_map(scope, global, cache, nid)
-}
-
-#[inline]
-fn call_wrap_birth<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    nid: Local<'_, v8::Value>,
-    n: Local<'s, v8::Value>,
-) -> Local<'s, v8::Value> {
-    if let Some(f) =
-        get_key(scope, global, b"_wrapBirth").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
-        if let Some(res) = f.call(scope, global.into(), &[nid, n]) {
-            return res;
-        }
-    }
-    n
+    nid: i32,
+    host: Local<'_, v8::Value>,
+    is_closed: bool,
+    is_manual: bool,
+    delegates_focus: bool,
+    clonable: bool,
+    serializable: bool,
+) -> Option<Local<'s, v8::Object>> {
+    let ctor = intrinsic_dom_ctor(scope, global, 8, "ShadowRoot").or_else(|| {
+        get_prop(
+            scope,
+            global,
+            super::domcore_elem_query_d2::SR_CTOR_SLOT_KEY,
+        )
+        .and_then(|sv| super::finalize_window::read_patch_slot(scope, sv))
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    })?;
+    let obj = alloc_dom_node_from_ctor(
+        scope,
+        ctor.into(),
+        nid,
+        DOM_BRAND_FRAGMENT | DOM_BRAND_SHADOW_ROOT,
+    )?;
+    super::domcore_node_d2::mark_native_shadow_root(scope, global, obj.into());
+    super::htmlelem_core_d2::def_own_hidden(scope, obj, "_host", host);
+    let mv = v8_str(scope, if is_closed { "closed" } else { "open" });
+    super::htmlelem_core_d2::def_own_hidden(scope, obj, "_mode", mv.into());
+    let dfv = v8::Boolean::new(scope, delegates_focus);
+    super::htmlelem_core_d2::def_own_hidden(scope, obj, "_delegatesFocus", dfv.into());
+    let sav = v8_str(scope, if is_manual { "manual" } else { "named" });
+    super::htmlelem_core_d2::def_own_hidden(scope, obj, "_slotAssignment", sav.into());
+    let clv = v8::Boolean::new(scope, clonable);
+    super::htmlelem_core_d2::def_own_hidden(scope, obj, "_clonable", clv.into());
+    let srv = v8::Boolean::new(scope, serializable);
+    super::htmlelem_core_d2::def_own_hidden(scope, obj, "_serializable", srv.into());
+    Some(obj)
 }
 
 #[inline]
@@ -332,6 +383,9 @@ fn element_class_for_meta<'s>(
             .unwrap_or_else(|| v8::undefined(scope).into());
     }
     if meta.is_mathml_ns {
+        if let Some(mc) = intrinsic_dom_ctor(scope, global, 9, "MathMLElement") {
+            return mc.into();
+        }
         if let Some(mfn) = get_key(scope, global, b"__diting_mathElementClass")
             .and_then(|v| Local::<v8::Function>::try_from(v).ok())
         {
@@ -340,7 +394,9 @@ fn element_class_for_meta<'s>(
             }
         }
     }
-    get_key(scope, global, b"Element").unwrap_or_else(|| v8::undefined(scope).into())
+    intrinsic_dom_ctor(scope, global, 10, "Element")
+        .map(Into::into)
+        .unwrap_or_else(|| v8::undefined(scope).into())
 }
 
 fn element_class_for_impl<'s>(
@@ -463,14 +519,21 @@ fn wrap_elem_from_meta<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     state: Local<'_, v8::Object>,
-    nid: Local<'s, v8::Value>,
+    nid_i32: i32,
     meta: &DomWrapMeta,
-) -> Option<Local<'s, v8::Value>> {
-    let mint =
-        get_key(scope, global, b"__diting_ctorMint").unwrap_or_else(|| v8::undefined(scope).into());
+) -> Option<Local<'s, v8::Object>> {
     let ctor_v = element_class_for_meta(scope, global, state, meta);
-    let ctor = Local::<v8::Function>::try_from(ctor_v).ok()?;
-    let el = ctor.new_instance(scope, &[mint, nid])?;
+    let ctor_obj = Local::<v8::Object>::try_from(ctor_v).ok()?;
+    let brand = if meta.is_html_ns {
+        DOM_BRAND_ELEMENT | DOM_BRAND_HTML
+    } else if meta.is_svg_ns {
+        DOM_BRAND_ELEMENT | DOM_BRAND_SVG
+    } else if meta.is_mathml_ns {
+        DOM_BRAND_ELEMENT | DOM_BRAND_MATHML
+    } else {
+        DOM_BRAND_ELEMENT
+    };
+    let el = alloc_dom_node_from_ctor(scope, ctor_obj, nid_i32, brand)?;
     let ln = meta
         .raw_tag
         .split_once(':')
@@ -480,9 +543,10 @@ fn wrap_elem_from_meta<'s>(
         attach_mathml_a_rellist(scope, el);
     }
     if meta.is_html_ns && (ln == "form" || ln == "select") {
-        Some(maybe_proxy_form(scope, global, ctor_v, el))
+        let proxied = maybe_proxy_form(scope, global, ctor_v, el);
+        Local::<v8::Object>::try_from(proxied).ok()
     } else {
-        Some(el.into())
+        Some(el)
     }
 }
 
@@ -495,11 +559,13 @@ fn wrap_impl<'s>(
     if is_invalid_nid(scope, nid) {
         return v8::null(scope).into();
     }
-    if let Some(hit) = cache_live_fast(scope, global, Some(state), nid) {
-        return hit;
+    let Some(nid_i32) = nid.int32_value(scope).filter(|&n| n >= 0) else {
+        return v8::null(scope).into();
+    };
+    if let Some(hit) = wrapper_get(scope, nid_i32) {
+        return hit.into();
     }
-    let nid_i32_opt = nid.int32_value(scope).filter(|&n| n >= 0);
-    let meta_opt = nid_i32_opt.and_then(|id| with_dom_host(scope, |h| h.wrap_meta(id)));
+    let meta_opt = with_dom_host(scope, |h| h.wrap_meta(nid_i32));
     let ops = if meta_opt.is_none() {
         get_key(scope, global, b"_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     } else {
@@ -512,60 +578,41 @@ fn wrap_impl<'s>(
             .and_then(|v| v.int32_value(scope))
             .unwrap_or(0),
     };
-    let node_val: Option<Local<'s, v8::Value>> = match t {
+    let node_obj: Option<Local<'s, v8::Object>> = match t {
         1 => {
             if let Some(meta) = &meta_opt {
-                wrap_elem_from_meta(scope, global, state, nid, meta)
+                wrap_elem_from_meta(scope, global, state, nid_i32, meta)
             } else {
-                let mint = get_key(scope, global, b"__diting_ctorMint")
-                    .unwrap_or_else(|| v8::undefined(scope).into());
                 let ctor_v = element_class_for_impl(scope, global, state, nid);
-                if let Ok(ctor) = Local::<v8::Function>::try_from(ctor_v) {
-                    ctor.new_instance(scope, &[mint, nid]).map(|el| {
-                        maybe_attach_mathml_a_rellist(scope, global, el, nid);
-                        maybe_proxy_form(scope, global, ctor_v, el)
-                    })
+                if let Ok(ctor_obj) = Local::<v8::Object>::try_from(ctor_v) {
+                    alloc_dom_node_from_ctor(scope, ctor_obj, nid_i32, DOM_BRAND_ELEMENT).and_then(
+                        |el| {
+                            maybe_attach_mathml_a_rellist(scope, global, el, nid);
+                            let proxied = maybe_proxy_form(scope, global, ctor_v, el);
+                            Local::<v8::Object>::try_from(proxied).ok()
+                        },
+                    )
                 } else {
                     None
                 }
             }
         }
         3 => {
-            let mint = get_key(scope, global, b"__diting_ctorMint")
-                .unwrap_or_else(|| v8::undefined(scope).into());
             let is_cdata = get_key(scope, global, b"__diting_cdataNids")
                 .and_then(|v| Local::<v8::Set>::try_from(v).ok())
                 .and_then(|s| s.has(scope, nid))
                 .unwrap_or(false);
             if is_cdata {
-                intrinsic_dom_ctor(scope, global, 1, "CDATASection")
-                    .and_then(|c| c.new_instance(scope, &[mint, nid]))
-                    .map(Into::into)
+                mint_cdata(scope, global, nid_i32)
             } else {
-                intrinsic_dom_ctor(scope, global, 4, "Text")
-                    .and_then(|c| c.new_instance(scope, &[mint, nid]))
-                    .map(Into::into)
+                mint_text(scope, global, nid_i32)
             }
         }
-        8 => {
-            let mint = get_key(scope, global, b"__diting_ctorMint")
-                .unwrap_or_else(|| v8::undefined(scope).into());
-            intrinsic_dom_ctor(scope, global, 0, "Comment")
-                .and_then(|c| c.new_instance(scope, &[mint, nid]))
-                .map(Into::into)
-        }
-        9 => {
-            let mint = get_key(scope, global, b"__diting_ctorMint")
-                .unwrap_or_else(|| v8::undefined(scope).into());
-            intrinsic_dom_ctor(scope, global, 5, "HTMLDocument")
-                .and_then(|c| c.new_instance(scope, &[mint, nid]))
-                .map(Into::into)
-        }
+        8 => mint_comment(scope, global, nid_i32),
+        9 => mint_html_doc(scope, global, nid_i32),
         7 => {
-            let mint = get_key(scope, global, b"__diting_ctorMint")
-                .unwrap_or_else(|| v8::undefined(scope).into());
-            let nm: Local<v8::Value> = if let Some(id) = nid_i32_opt {
-                if let Some(s) = with_dom_host(scope, |h| h.node_name(id)) {
+            let nm: Local<v8::Value> =
+                if let Some(s) = with_dom_host(scope, |h| h.node_name(nid_i32)) {
                     v8_str(scope, &s).into()
                 } else {
                     let ops_f = ops.or_else(|| {
@@ -576,38 +623,30 @@ fn wrap_impl<'s>(
                         .and_then(|o| call_method(scope, o, "op_node_name", &[nid]))
                         .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
                         .unwrap_or_else(|| v8_str(scope, "").into())
-                }
-            } else {
-                ops.and_then(|o| call_method(scope, o, "op_node_name", &[nid]))
-                    .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
-                    .unwrap_or_else(|| v8_str(scope, "").into())
-            };
-            intrinsic_dom_ctor(scope, global, 2, "ProcessingInstruction")
-                .and_then(|c| c.new_instance(scope, &[mint, nid, nm]))
-                .map(Into::into)
+                };
+            mint_pi(scope, global, nid_i32, nm)
         }
         11 => {
-            let host_s = nid_i32_opt
-                .and_then(|id| {
-                    let id_s = id.to_string();
-                    with_dom_host(scope, |h| h.dom_raw("shadow_host_of", &id_s, ""))
-                })
-                .unwrap_or_else(|| {
-                    let ops_f = ops.or_else(|| {
-                        get_key(scope, global, b"_OPS")
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    });
-                    ops_f
-                        .and_then(|o| {
-                            let cmd = v8_str(scope, "shadow_host_of");
-                            let ns = nid.to_string(scope).unwrap_or_else(|| v8_str(scope, "-1"));
-                            let emp = v8_str(scope, "");
-                            call_method(scope, o, "op_dom", &[cmd.into(), ns.into(), emp.into()])
-                        })
-                        .and_then(|v| v.to_string(scope))
-                        .map(|s| s.to_rust_string_lossy(scope))
-                        .unwrap_or_else(|| "-1".to_string())
+            let host_s = {
+                let id_s = nid_i32.to_string();
+                with_dom_host(scope, |h| h.dom_raw("shadow_host_of", &id_s, ""))
+            }
+            .unwrap_or_else(|| {
+                let ops_f = ops.or_else(|| {
+                    get_key(scope, global, b"_OPS")
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                 });
+                ops_f
+                    .and_then(|o| {
+                        let cmd = v8_str(scope, "shadow_host_of");
+                        let ns = nid.to_string(scope).unwrap_or_else(|| v8_str(scope, "-1"));
+                        let emp = v8_str(scope, "");
+                        call_method(scope, o, "op_dom", &[cmd.into(), ns.into(), emp.into()])
+                    })
+                    .and_then(|v| v.to_string(scope))
+                    .map(|s| s.to_rust_string_lossy(scope))
+                    .unwrap_or_else(|| "-1".to_string())
+            });
             if let Some(host_nid) = host_s.parse::<i32>().ok().filter(|&n| n >= 0) {
                 let host_v = v8::Integer::new(scope, host_nid);
                 let host_obj = wrap_impl(scope, global, state, host_v.into());
@@ -636,48 +675,26 @@ fn wrap_impl<'s>(
                     });
                 let mut fields = info_s.split('|');
                 let _ = fields.next();
-                let mode_str = fields.next().unwrap_or("open");
+                let is_closed = fields.next() == Some("closed");
                 let del_f = fields.next() == Some("1");
                 let clon = fields.next() == Some("1");
                 let ser = fields.next() == Some("1");
-                let slot_a = fields.next().unwrap_or("named");
-                let sr_ctor = get_prop(
-                    scope,
-                    global,
-                    super::domcore_elem_query_d2::SR_CTOR_SLOT_KEY,
+                let is_manual = fields.next() == Some("manual");
+                mint_shadow_root(
+                    scope, global, nid_i32, host_obj, is_closed, is_manual, del_f, clon, ser,
                 )
-                .and_then(|sv| super::finalize_window::read_patch_slot(scope, sv))
-                .or_else(|| get_key(scope, global, b"ShadowRoot"))
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok());
-                sr_ctor.and_then(|ctor| {
-                    let opts = v8::Object::new(scope);
-                    let mv = v8_str(scope, mode_str);
-                    let sv = v8_str(scope, slot_a);
-                    let df = v8::Boolean::new(scope, del_f);
-                    let cl = v8::Boolean::new(scope, clon);
-                    let sr = v8::Boolean::new(scope, ser);
-                    set_prop(scope, opts, "mode", mv.into());
-                    set_prop(scope, opts, "slotAssignment", sv.into());
-                    set_prop(scope, opts, "delegatesFocus", df.into());
-                    set_prop(scope, opts, "clonable", cl.into());
-                    set_prop(scope, opts, "serializable", sr.into());
-                    let sr_obj = ctor.new_instance(scope, &[nid, host_obj, opts.into()])?;
+                .inspect(|sr_obj| {
                     if let Ok(ho) = Local::<v8::Object>::try_from(host_obj) {
                         super::htmlelem_core_d2::def_own_hidden(
                             scope,
                             ho,
                             "_shadowRoot",
-                            sr_obj.into(),
+                            (*sr_obj).into(),
                         );
                     }
-                    Some(sr_obj.into())
                 })
             } else {
-                let mint = get_key(scope, global, b"__diting_ctorMint")
-                    .unwrap_or_else(|| v8::undefined(scope).into());
-                intrinsic_dom_ctor(scope, global, 3, "DocumentFragment")
-                    .and_then(|c| c.new_instance(scope, &[mint, nid]))
-                    .map(Into::into)
+                mint_doc_fragment(scope, global, nid_i32)
             }
         }
         10 => {
@@ -693,47 +710,44 @@ fn wrap_impl<'s>(
             let nm = v8_str(scope, parts.next().unwrap_or(""));
             let pub_s = v8_str(scope, parts.next().unwrap_or(""));
             let sys_s = v8_str(scope, parts.next().unwrap_or(""));
-            get_key(scope, global, b"__diting_dtCtorSlot")
-                .and_then(|sv| super::finalize_window::read_patch_slot(scope, sv))
-                .or_else(|| get_key(scope, global, b"DocumentType"))
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                .and_then(|c| c.new_instance(scope, &[nid, nm.into(), pub_s.into(), sys_s.into()]))
-                .map(Into::into)
+            mint_doctype(
+                scope,
+                global,
+                nid_i32,
+                nm.into(),
+                pub_s.into(),
+                sys_s.into(),
+            )
         }
-        _ => {
-            let mint = get_key(scope, global, b"__diting_ctorMint")
-                .unwrap_or_else(|| v8::undefined(scope).into());
-            intrinsic_dom_ctor(scope, global, 6, "Node")
-                .and_then(|c| c.new_instance(scope, &[mint, nid]))
-                .map(Into::into)
-        }
+        _ => mint_node(scope, global, nid_i32),
     };
-    let n = match node_val {
-        Some(v) => v,
-        None => return v8::undefined(scope).into(),
+    let Some(n) = node_obj else {
+        return v8::undefined(scope).into();
     };
-    call_wrap_birth(scope, global, nid, n)
+    wrapper_birth(scope, nid_i32, n);
+    n.into()
 }
 
 fn wrap_new_html_elem_with_state<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     state: Local<'_, v8::Object>,
-    nid: Local<'s, v8::Value>,
+    nid_i32: i32,
     lower_tag: &str,
     lower_v: Local<'s, v8::Value>,
 ) -> Option<Local<'s, v8::Value>> {
     let ctor_v = resolve_html_ctor_for_tag(scope, global, state, lower_tag, lower_v, true);
-    let ctor = Local::<v8::Function>::try_from(ctor_v).ok()?;
-    let mint =
-        get_key(scope, global, b"__diting_ctorMint").unwrap_or_else(|| v8::undefined(scope).into());
-    let el = ctor.new_instance(scope, &[mint, nid])?;
-    let n = if lower_tag == "form" || lower_tag == "select" {
-        maybe_proxy_form(scope, global, ctor_v, el)
+    let ctor_obj = Local::<v8::Object>::try_from(ctor_v).ok()?;
+    let el =
+        alloc_dom_node_from_ctor(scope, ctor_obj, nid_i32, DOM_BRAND_ELEMENT | DOM_BRAND_HTML)?;
+    let n_obj = if lower_tag == "form" || lower_tag == "select" {
+        let proxied = maybe_proxy_form(scope, global, ctor_v, el);
+        Local::<v8::Object>::try_from(proxied).unwrap_or(el)
     } else {
-        el.into()
+        el
     };
-    Some(call_wrap_birth(scope, global, nid, n))
+    wrapper_insert_strong(scope, nid_i32, n_obj);
+    Some(n_obj.into())
 }
 
 /// Direct Rust entry point to wrap an existing node ID without crossing V8's
@@ -747,6 +761,9 @@ pub(crate) fn wrap_nid_fast<'s>(
     if nid_i32 < 0 {
         return v8::null(scope).into();
     }
+    if let Some(hit) = wrapper_get(scope, nid_i32) {
+        return hit.into();
+    }
     let nid_v: Local<v8::Value> = v8::Integer::new(scope, nid_i32).into();
     let ws_pk = wrap_state_priv_key(scope);
     if let Some(state) = global
@@ -759,7 +776,7 @@ pub(crate) fn wrap_nid_fast<'s>(
 }
 
 /// Direct Rust entry point for brand-new HTML elements (`document.createElement`
-/// / `createElementNS(HTML_NS, ...)`), skipping `_cacheLive`, `_OPS`, and V8's
+/// / `createElementNS(HTML_NS, ...)`), skipping cache lookup, `_OPS`, and V8's
 /// `_wrapEl` callback hop.
 #[inline]
 pub(crate) fn wrap_new_html_elem_direct<'s>(
@@ -772,7 +789,6 @@ pub(crate) fn wrap_new_html_elem_direct<'s>(
     if nid_i32 < 0 {
         return v8::null(scope).into();
     }
-    let nid_v: Local<v8::Value> = v8::Integer::new(scope, nid_i32).into();
     let ws_pk = wrap_state_priv_key(scope);
     if let Some(state) = global
         .get_private(scope, ws_pk)
@@ -782,12 +798,13 @@ pub(crate) fn wrap_new_html_elem_direct<'s>(
             scope,
             global,
             state,
-            nid_v,
+            nid_i32,
             lower_tag,
             lower_v.into(),
         )
         .unwrap_or_else(|| v8::null(scope).into());
     }
+    let nid_v: Local<v8::Value> = v8::Integer::new(scope, nid_i32).into();
     call_global(scope, global, "_wrapEl", &[nid_v, lower_v.into()])
         .unwrap_or_else(|| v8::null(scope).into())
 }
@@ -852,45 +869,46 @@ unsafe extern "C" fn cb_wrap_el(info: *const FunctionCallbackInfo) {
         ReturnValue::from_function_callback_info(info).set(v8::null(scope).into());
         return;
     }
+    let Some(nid_i32) = nid.int32_value(scope).filter(|&n| n >= 0) else {
+        ReturnValue::from_function_callback_info(info).set(v8::null(scope).into());
+        return;
+    };
     // Fast path for brand-new HTML elements (`document.createElement`): the
     // caller passes the already-lowercased HTML tag name as arg 1, skipping
-    // `_cacheLive` (guaranteed miss) and `op_tag_name` (redundant bridge hop).
+    // cache lookup and `op_tag_name` (redundant bridge hop).
     if args.length() >= 2 && args.get(1).is_string() {
         let lower_v = args.get(1);
         let lower_s = lower_v.to_rust_string_lossy(scope);
         if let Some(res) =
-            wrap_new_html_elem_with_state(scope, global, state, nid, &lower_s, lower_v)
+            wrap_new_html_elem_with_state(scope, global, state, nid_i32, &lower_s, lower_v)
         {
             ReturnValue::from_function_callback_info(info).set(res);
         }
         return;
     }
-    if let Some(hit) = cache_live_fast(scope, global, Some(state), nid) {
-        ReturnValue::from_function_callback_info(info).set(hit);
+    if let Some(hit) = wrapper_get(scope, nid_i32) {
+        ReturnValue::from_function_callback_info(info).set(hit.into());
         return;
     }
-    if let Some(nid_i32) = nid.int32_value(scope).filter(|&n| n >= 0) {
-        if let Some(meta) = with_dom_host(scope, |h| h.wrap_meta(nid_i32)) {
-            if let Some(n) = wrap_elem_from_meta(scope, global, state, nid, &meta) {
-                let res = call_wrap_birth(scope, global, nid, n);
-                ReturnValue::from_function_callback_info(info).set(res);
-            }
-            return;
+    if let Some(meta) = with_dom_host(scope, |h| h.wrap_meta(nid_i32)) {
+        if let Some(n) = wrap_elem_from_meta(scope, global, state, nid_i32, &meta) {
+            wrapper_birth(scope, nid_i32, n);
+            ReturnValue::from_function_callback_info(info).set(n.into());
         }
+        return;
     }
     let ctor_v = element_class_for_impl(scope, global, state, nid);
-    let Ok(ctor) = Local::<v8::Function>::try_from(ctor_v) else {
+    let Ok(ctor_obj) = Local::<v8::Object>::try_from(ctor_v) else {
         return;
     };
-    let mint =
-        get_key(scope, global, b"__diting_ctorMint").unwrap_or_else(|| v8::undefined(scope).into());
-    let Some(el) = ctor.new_instance(scope, &[mint, nid]) else {
+    let Some(el) = alloc_dom_node_from_ctor(scope, ctor_obj, nid_i32, DOM_BRAND_ELEMENT) else {
         return;
     };
     maybe_attach_mathml_a_rellist(scope, global, el, nid);
     let n = maybe_proxy_form(scope, global, ctor_v, el);
-    let res = call_wrap_birth(scope, global, nid, n);
-    ReturnValue::from_function_callback_info(info).set(res);
+    let n_obj = Local::<v8::Object>::try_from(n).unwrap_or(el);
+    wrapper_birth(scope, nid_i32, n_obj);
+    ReturnValue::from_function_callback_info(info).set(n_obj.into());
 }
 
 unsafe extern "C" fn cb_doc_get(info: *const FunctionCallbackInfo) {
@@ -1009,27 +1027,18 @@ unsafe extern "C" fn cb_doc_set(info: *const FunctionCallbackInfo) {
 }
 
 pub fn install_domwrap(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    let cache = v8::Map::new(scope);
     let html_tags = v8::Map::new(scope);
     let svg_tags = v8::Map::new(scope);
 
     let state = v8::Object::new(scope);
     set_prop(scope, state, "htmlTags", html_tags.into());
     set_prop(scope, state, "svgTags", svg_tags.into());
-    set_prop(scope, state, "cache", cache.into());
     let null_v = v8::null(scope);
     set_prop(scope, state, "doc", null_v.into());
     let ws_pk = wrap_state_priv_key(scope);
     let _ = global.set_private(scope, ws_pk, state.into());
     let slot = alloc_patch_slot(scope, global, state.into());
     let slot_v: Local<v8::Value> = v8::Integer::new(scope, slot).into();
-
-    // _cacheRef (writable: false, enumerable: false, configurable: true)
-    let cr_k = v8_str(scope, "_cacheRef");
-    let mut cr_desc = v8::PropertyDescriptor::new_from_value_writable(cache.into(), false);
-    cr_desc.set_enumerable(false);
-    cr_desc.set_configurable(true);
-    let _ = global.define_property(scope, cr_k.into(), &cr_desc);
 
     // __diting_htmlTagMap & __diting_svgTagMap (writable: true, enumerable: false, configurable: true)
     for (name, val) in [
@@ -1048,7 +1057,6 @@ pub fn install_domwrap(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Objec
     let f_wrap_el = mk_fn(scope, cb_wrap_el, "_wrapEl", 1, slot_v);
 
     set_prop(scope, global, "_wrap", f_wrap.into());
-    install_hidden_val(scope, global, "_cache", cache.into());
     install_hidden_val(scope, global, "_elementClassFor", f_class.into());
     install_hidden_val(scope, global, "_tagInterfaces", html_tags.into());
     install_hidden_val(scope, global, "_wrap", f_wrap.into());
@@ -1237,9 +1245,10 @@ unsafe extern "C" fn cb_ns_mirror_selection(info: *const FunctionCallbackInfo) {
         return;
     };
     v8::tc_scope!(let tc, scope);
-    let Some(nid) = get_prop(tc, el, "_nid").filter(|v| !v.is_undefined()) else {
+    let nid = dom_node_nid_val(tc, el);
+    if nid.is_undefined() {
         return;
-    };
+    }
     let s = get_prop(tc, state, "start")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .and_then(|wm| wm_get(tc, wm, el.into()))

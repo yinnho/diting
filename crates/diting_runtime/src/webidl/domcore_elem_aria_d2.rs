@@ -5,7 +5,6 @@
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, ReturnValue};
 
 use super::blob_form_d1e::{call_method, get_prop, v8_str};
-use super::crypto_keys_d1p::set_str;
 use super::dom_shims_d1c::install_hidden_val;
 use super::domcore_elem_query_d2::cb_resolve_inline_handler;
 use super::domcore_node_d2::{nid_val, ops_obj};
@@ -228,31 +227,38 @@ pub(super) unsafe extern "C" fn cb_attach_shadow(info: *const FunctionCallbackIn
         );
         return;
     }
-    let Some(sr_ctor) = get_prop(scope, global, SR_CTOR_SLOT_KEY)
-        .and_then(|sv| read_patch_slot(scope, sv))
-        .or_else(|| get_prop(scope, global, "ShadowRoot"))
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
-        return;
-    };
-    let Some(shadow) = sr_ctor.new_instance(scope, &[rn_v, this.into(), opts_v]) else {
+    let opts_obj = Local::<v8::Object>::try_from(opts_v).ok();
+    let is_closed = opts_obj
+        .and_then(|o| get_prop(scope, o, "mode"))
+        .and_then(|v| v.to_string(scope))
+        .is_some_and(|s| s.to_rust_string_lossy(scope) == "closed");
+    let del_f = opts_obj
+        .and_then(|o| get_prop(scope, o, "delegatesFocus"))
+        .is_some_and(|v| v.boolean_value(scope));
+    let clon = opts_obj
+        .and_then(|o| get_prop(scope, o, "clonable"))
+        .is_some_and(|v| v.boolean_value(scope));
+    let ser = opts_obj
+        .and_then(|o| get_prop(scope, o, "serializable"))
+        .is_some_and(|v| v.boolean_value(scope));
+    let man = opts_obj
+        .and_then(|o| get_prop(scope, o, "slotAssignment"))
+        .and_then(|v| v.to_string(scope))
+        .is_some_and(|s| s.to_rust_string_lossy(scope) == "manual");
+    let Some(shadow) = super::dom_wrap_sel_d1h::mint_shadow_root(
+        scope,
+        global,
+        rn,
+        this.into(),
+        is_closed,
+        man,
+        del_f,
+        clon,
+        ser,
+    ) else {
         return;
     };
     {
-        let opts_obj = Local::<v8::Object>::try_from(opts_v).ok();
-        let del_f = opts_obj
-            .and_then(|o| get_prop(scope, o, "delegatesFocus"))
-            .is_some_and(|v| v.boolean_value(scope));
-        let clon = opts_obj
-            .and_then(|o| get_prop(scope, o, "clonable"))
-            .is_some_and(|v| v.boolean_value(scope));
-        let ser = opts_obj
-            .and_then(|o| get_prop(scope, o, "serializable"))
-            .is_some_and(|v| v.boolean_value(scope));
-        let man = opts_obj
-            .and_then(|o| get_prop(scope, o, "slotAssignment"))
-            .and_then(|v| v.to_string(scope))
-            .is_some_and(|s| s.to_rust_string_lossy(scope) == "manual");
         let cmd = v8_str(scope, "set_shadow_flags");
         let rn_s = v8_str(scope, &rn.to_string());
         let fl_s = v8_str(
@@ -272,11 +278,7 @@ pub(super) unsafe extern "C" fn cb_attach_shadow(info: *const FunctionCallbackIn
             &[cmd.into(), rn_s.into(), fl_s.into()],
         );
     }
-    if let Some(cache) =
-        get_prop(scope, global, "_cache").and_then(|v| Local::<v8::Map>::try_from(v).ok())
-    {
-        let _ = cache.set(scope, rn_v, shadow.into());
-    }
+    crate::dom_wrapper::wrapper_insert_strong(scope, rn, shadow);
     let main_doc = get_prop(scope, global, "document");
     if let Some(host_doc) = get_prop(scope, this, "ownerDocument")
         .filter(|v| v.is_object() && !v.is_null())
@@ -327,36 +329,21 @@ pub(super) unsafe extern "C" fn cb_shadow_root_get(info: *const FunctionCallback
             let clon = fields.next() == Some("1");
             let ser = fields.next() == Some("1");
             let slot_a = fields.next().unwrap_or("named");
-            if let Ok(rn_num) = rn_str.parse::<f64>() {
-                if let Some(sr_ctor) = get_prop(scope, global, SR_CTOR_SLOT_KEY)
-                    .and_then(|sv| read_patch_slot(scope, sv))
-                    .or_else(|| get_prop(scope, global, "ShadowRoot"))
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                {
-                    let rnv = v8::Number::new(scope, rn_num);
-                    let opts = v8::Object::new(scope);
-                    set_str(scope, opts, "mode", mode_str);
-                    set_str(scope, opts, "slotAssignment", slot_a);
-                    let df_v = v8::Boolean::new(scope, del_f);
-                    let cl_v = v8::Boolean::new(scope, clon);
-                    let sr_v = v8::Boolean::new(scope, ser);
-                    let df_k: Local<Name> = v8_str(scope, "delegatesFocus").into();
-                    let cl_k: Local<Name> = v8_str(scope, "clonable").into();
-                    let sr_k: Local<Name> = v8_str(scope, "serializable").into();
-                    let _ = opts.set(scope, df_k.into(), df_v.into());
-                    let _ = opts.set(scope, cl_k.into(), cl_v.into());
-                    let _ = opts.set(scope, sr_k.into(), sr_v.into());
-                    if let Some(sr) =
-                        sr_ctor.new_instance(scope, &[rnv.into(), this.into(), opts.into()])
-                    {
-                        if let Some(cache) = get_prop(scope, global, "_cache")
-                            .and_then(|v| Local::<v8::Map>::try_from(v).ok())
-                        {
-                            let _ = cache.set(scope, rnv.into(), sr.into());
-                        }
-                        def_own_hidden(scope, this, "_shadowRoot", sr.into());
-                        sr_opt = Some(sr);
-                    }
+            if let Ok(rn_i32) = rn_str.parse::<i32>() {
+                if let Some(sr) = super::dom_wrap_sel_d1h::mint_shadow_root(
+                    scope,
+                    global,
+                    rn_i32,
+                    this.into(),
+                    mode_str == "closed",
+                    slot_a == "manual",
+                    del_f,
+                    clon,
+                    ser,
+                ) {
+                    crate::dom_wrapper::wrapper_insert_strong(scope, rn_i32, sr);
+                    def_own_hidden(scope, this, "_shadowRoot", sr.into());
+                    sr_opt = Some(sr);
                 }
             }
         }

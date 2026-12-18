@@ -1450,14 +1450,6 @@ fn preserve_cdata_wrappers_in_clone(
     if cdata_set.size() == 0 {
         return;
     }
-    let Some(cd_ctor) = get_prop(scope, global, "CDATASection")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
-        return;
-    };
-    let cache = get_prop(scope, global, "_cache").and_then(|v| Local::<v8::Map>::try_from(v).ok());
-    let mint =
-        get_prop(scope, global, "__diting_ctorMint").unwrap_or_else(|| v8::undefined(scope).into());
     let mut stack: Vec<(Local<v8::Object>, Local<v8::Object>)> = vec![(src_root, dst_root)];
     while let Some((src, dst)) = stack.pop() {
         let (Some(sk), Some(dk)) = (
@@ -1472,11 +1464,11 @@ fn preserve_cdata_wrappers_in_clone(
             let s_nid = nid_val(scope, sc);
             if cdata_set.has(scope, s_nid).unwrap_or(false) {
                 let d_nid = nid_val(scope, dc);
-                if let Some(cd) = cd_ctor.new_instance(scope, &[mint, d_nid]) {
-                    if let Some(c) = cache {
-                        let _ = c.set(scope, d_nid, cd.into());
+                if let Some(d_nid_i) = d_nid.int32_value(scope) {
+                    if let Some(cd) = super::dom_wrap_sel_d1h::mint_cdata(scope, global, d_nid_i) {
+                        crate::dom_wrapper::wrapper_insert_strong(scope, d_nid_i, cd);
+                        let _ = cdata_set.add(scope, d_nid);
                     }
-                    let _ = cdata_set.add(scope, d_nid);
                 }
             } else if get_prop(scope, sc, "nodeType").and_then(|v| v.int32_value(scope)) == Some(1)
             {

@@ -37,8 +37,8 @@ use entry::{
 };
 pub use shared_isolate::SharedIsolate;
 pub(crate) use shared_isolate::{
-    active_dom_host_fast, active_op_state_fast, active_realm_slots, realm_slots_from_scope,
-    ActiveRealmGuard, ActiveRealmSlot, RealmSlots, RejectionState,
+    active_dom_host_fast, active_dom_wrappers_fast, active_op_state_fast, active_realm_slots,
+    realm_slots_from_scope, ActiveRealmGuard, ActiveRealmSlot, RealmSlots, RejectionState,
 };
 use std::cell::{Cell, RefCell};
 use std::future::Future;
@@ -1052,6 +1052,13 @@ impl Vm {
     /// (`DITING_REALM_SHRINK`, #276).
     pub fn shrink_heap(&mut self) {
         self.shared.borrow_mut().shrink_heap();
+        crate::dom_wrapper::drain_pending_gc_for_realm(&self.realm_slots);
+    }
+
+    /// Drain any pending detached DOM wrapper GC finalizers, freeing
+    /// unreachable detached subtrees in the realm's [`crate::dom_host::DomHost`].
+    pub fn drain_dom_wrapper_gc(&mut self) {
+        crate::dom_wrapper::drain_pending_gc_for_realm(&self.realm_slots);
     }
 
     /// Report a net change (in bytes) in embedder-owned memory associated with
@@ -1189,6 +1196,7 @@ impl Vm {
         };
         let delivered = delivered?;
         rej_res?;
+        crate::dom_wrapper::drain_pending_gc_for_realm(&self.realm_slots);
         let pending_rejections = {
             let st = self.realm_slots.rejections.borrow();
             !st.pending.is_empty() || !st.pending_handled.is_empty()

@@ -90,41 +90,28 @@ pub(super) unsafe extern "C" fn cb_template_content_get(info: *const FunctionCal
     let this = args.this();
     let global = scope.get_current_context().global(scope);
     let cmd = v8_str(scope, "template_contents");
-    let nid_in = get_prop(scope, this, "_nid").unwrap_or_else(|| v8::undefined(scope).into());
+    let nid_in = crate::dom_wrapper::dom_node_nid_val(scope, this);
     let nid_opt = call_global(scope, global, "_dom", &[cmd.into(), nid_in])
         .and_then(|v| v.number_value(scope))
         .filter(|n| !n.is_nan() && *n >= 0.0);
     if let Some(nid_f) = nid_opt {
-        let nid_v = v8::Number::new(scope, nid_f);
-        if let Some(cache) =
-            get_prop(scope, global, "_cache").and_then(|v| Local::<v8::Map>::try_from(v).ok())
-        {
-            let hit = cache
-                .get(scope, nid_v.into())
-                .filter(|v| !v.is_undefined())
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-            let content = match hit {
-                Some(c) => c,
-                None => {
-                    let Some(df_ctor) = get_prop(scope, global, "DocumentFragment")
-                        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                    else {
-                        return;
-                    };
-                    let mint = get_prop(scope, global, "__diting_ctorMint")
-                        .unwrap_or_else(|| v8::undefined(scope).into());
-                    let Some(c) = df_ctor.new_instance(scope, &[mint, nid_v.into()]) else {
-                        return;
-                    };
-                    let _ = cache.set(scope, nid_v.into(), c.into());
-                    assign_template_content_owner(scope, global, this, c);
-                    c
-                }
-            };
-            set_str(scope, content, "_fragmentContext", "template");
-            rv.set(content.into());
-            return;
-        }
+        let nid_i = nid_f as i32;
+        let hit = crate::dom_wrapper::wrapper_get(scope, nid_i);
+        let content = match hit {
+            Some(c) => c,
+            None => {
+                let Some(c) = super::dom_wrap_sel_d1h::mint_doc_fragment(scope, global, nid_i)
+                else {
+                    return;
+                };
+                crate::dom_wrapper::wrapper_insert_strong(scope, nid_i, c);
+                assign_template_content_owner(scope, global, this, c);
+                c
+            }
+        };
+        set_str(scope, content, "_fragmentContext", "template");
+        rv.set(content.into());
+        return;
     }
     if let Some(tc) = get_prop(scope, this, "_templateContent")
         .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
@@ -173,7 +160,7 @@ fn slot_walk_depth<'s>(
     }
     let _ = seen.add(scope, el.into());
     let cmd = v8_str(scope, "assigned_nodes");
-    let nid = get_prop(scope, el, "_nid").unwrap_or_else(|| v8::undefined(scope).into());
+    let nid = crate::dom_wrapper::dom_node_nid_val(scope, el);
     let raw = call_global(scope, global, "_domParse", &[cmd.into(), nid]);
     let mut kid_nids: Vec<Local<v8::Value>> = Vec::new();
     match raw {
@@ -204,8 +191,8 @@ fn slot_walk_depth<'s>(
                                 .get_index(scope, i)
                                 .and_then(|x| Local::<v8::Object>::try_from(x).ok())
                             {
-                                if let Some(kn) = get_prop(scope, co, "_nid") {
-                                    kid_nids.push(kn);
+                                if let Some(kn) = crate::dom_wrapper::dom_node_nid(scope, co) {
+                                    kid_nids.push(v8::Integer::new(scope, kn).into());
                                 }
                             }
                         }
@@ -279,7 +266,7 @@ pub(super) unsafe extern "C" fn cb_slot_assigned_elements(info: *const FunctionC
             let valid_nid = Local::<v8::Object>::try_from(arg).ok().and_then(|o| {
                 let nt = get_prop(scope, o, "nodeType").and_then(|v| v.int32_value(scope))?;
                 if nt == 1 || nt == 3 {
-                    get_prop(scope, o, "_nid").and_then(|v| v.uint32_value(scope))
+                    crate::dom_wrapper::dom_node_nid(scope, o).and_then(|n| u32::try_from(n).ok())
                 } else {
                     None
                 }
@@ -293,7 +280,9 @@ pub(super) unsafe extern "C" fn cb_slot_assigned_elements(info: *const FunctionC
             };
             nids.push(nid.to_string());
         }
-        let Some(slot_nid) = get_prop(scope, this, "_nid") else {
+        let Some(slot_nid) = crate::dom_wrapper::dom_node_nid(scope, this)
+            .map(|n| v8::Integer::new(scope, n).into())
+        else {
             return;
         };
         let cmd = v8_str(scope, "assign_manual_slot");

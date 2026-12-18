@@ -10,7 +10,7 @@ use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::finalize_window::{alloc_patch_slot, read_patch_slot, RawCb};
 use super::htmlelem_core_d2::{
-    build_elem_sub_ctor, cb_elem_sheet_get, def_own_hidden, new_target_name, reflect_construct_val,
+    build_elem_sub_ctor, cb_elem_sheet_get, def_own_hidden, new_target_name,
 };
 use super::svg_values_d1q::{
     el_get_attr, el_has_attr, el_rm_attr, el_set_attr, set_num, svg_dacc, svg_dmth, svg_proto,
@@ -62,16 +62,6 @@ unsafe extern "C" fn cb_svg_element_ctor(info: *const FunctionCallbackInfo) {
         );
         return;
     }
-    let global = scope.get_current_context().global(scope);
-    let mint = get_prop(scope, global, "__diting_ctorMint");
-    if args.length() >= 2
-        && mint.is_some_and(|m| args.get(0).strict_equals(m))
-        && args.get(1).is_number()
-    {
-        let this = args.this();
-        def_own_hidden(scope, this, "_nid", args.get(1));
-        return;
-    }
     let nm = new_target_name(scope, args.new_target(), "SVGElement");
     svg_throw_type(
         scope,
@@ -83,35 +73,19 @@ unsafe extern "C" fn cb_svg_pass_ctor(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    let nm = new_target_name(scope, args.new_target(), "SVGElement");
     if !args.is_construct_call() {
         svg_throw_type(
             scope,
-            "Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
+            &format!("Failed to construct '{nm}': Please use the 'new' operator, this DOM object constructor cannot be called as a function."),
         );
         return;
     }
-    let global = scope.get_current_context().global(scope);
-    let mint = get_prop(scope, global, "__diting_ctorMint");
-    if args.length() >= 2
-        && mint.is_some_and(|m| args.get(0).strict_equals(m))
-        && args.get(1).is_number()
-    {
-        let this = args.this();
-        def_own_hidden(scope, this, "_nid", args.get(1));
-        return;
-    }
-    let Some(base_ctor) = read_patch_slot(scope, args.data()) else {
-        return;
-    };
-    let mut argv = Vec::with_capacity(args.length() as usize);
-    for i in 0..args.length() {
-        argv.push(args.get(i));
-    }
-    if let Some(inst) = reflect_construct_val(scope, global, base_ctor, &argv, args.new_target()) {
-        rv.set(inst);
-    }
+    svg_throw_type(
+        scope,
+        &format!("Failed to construct '{nm}': Illegal constructor"),
+    );
 }
 
 fn mint_svg_sub<'s>(
@@ -182,9 +156,7 @@ unsafe extern "C" fn cb_svg_geom_total_len(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    let nid = get_prop(scope, args.this(), "_nid")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
+    let nid = crate::dom_wrapper::dom_node_nid(scope, args.this()).unwrap_or(0);
     let global = scope.get_current_context().global(scope);
     if let Some(ops) =
         get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -214,9 +186,7 @@ unsafe extern "C" fn cb_svg_geom_pt_at_len(info: *const FunctionCallbackInfo) {
         return;
     };
     let len = f64::from(len_f32);
-    let nid = get_prop(scope, args.this(), "_nid")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
+    let nid = crate::dom_wrapper::dom_node_nid(scope, args.this()).unwrap_or(0);
     let global = scope.get_current_context().global(scope);
     let mut px = 0.0;
     let mut py = 0.0;

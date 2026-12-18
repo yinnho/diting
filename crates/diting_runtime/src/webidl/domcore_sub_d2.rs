@@ -10,15 +10,14 @@ use v8::{
 };
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
-use super::bootstrap_d2::hide_own_underscore_props;
 use super::dom_shims_d1c::install_hidden_val;
 use super::domcore_chardata_d2::{cb_const_int_get, cb_const_str_get};
 use super::domcore_doc_d2::install_document;
 use super::domcore_elem_d2::install_element;
 use super::domcore_elem_query_d2::SR_CTOR_SLOT_KEY;
 use super::domcore_node_d2::{
-    cb_dom_nid_ctor, dom_checked, install_node_and_chardata, is_native_shadow_root,
-    mark_native_shadow_root, nid_val, wrap_node,
+    cb_dom_nid_ctor, dom_checked, install_node_and_chardata, is_native_shadow_root, nid_val,
+    wrap_node,
 };
 use super::finalize_window::{
     alloc_patch_slot, make_native_fn, new_weak_map, read_patch_slot, wm_get, wm_set, RawCb,
@@ -72,31 +71,25 @@ unsafe extern "C" fn cb_doc_frag_ctor(info: *const FunctionCallbackInfo) {
         );
         return;
     }
-    let global = scope.get_current_context().global(scope);
-    let mint = get_prop(scope, global, "__diting_ctorMint");
-    let is_minted = args.length() >= 2
-        && mint.is_some_and(|m| args.get(0).strict_equals(m))
-        && args.get(1).is_number();
-    let nid_v: Local<v8::Value> = if is_minted {
-        args.get(1)
-    } else {
-        let emp = v8_str(scope, "");
-        let Some(ns) = dom_checked(scope, global, "create_document_fragment", emp.into(), None)
-        else {
-            return;
-        };
-        let n = ns.number_value(scope).unwrap_or(0.0);
-        let nv = v8::Number::new(scope, n);
-        if let Some(cache) =
-            get_prop(scope, global, "_cache").and_then(|v| Local::<v8::Map>::try_from(v).ok())
-        {
-            let _ = cache.set(scope, nv.into(), args.this().into());
-        }
-        nv.into()
+    let nid_i =
+        crate::dom_host::with_dom_host(scope, |h| h.create_document_fragment()).or_else(|| {
+            let global = scope.get_current_context().global(scope);
+            let emp = v8_str(scope, "");
+            dom_checked(scope, global, "create_document_fragment", emp.into(), None)
+                .and_then(|ns| ns.number_value(scope))
+                .map(|n| n as i32)
+        });
+    let Some(nid_i) = nid_i else {
+        return;
     };
     let this = args.this();
-    def_own_hidden(scope, this, "_nid", nid_v);
-    hide_own_underscore_props(scope, this);
+    crate::dom_wrapper::write_dom_fields(
+        scope,
+        this,
+        nid_i,
+        crate::dom_wrapper::DOM_BRAND_FRAGMENT,
+    );
+    crate::dom_wrapper::wrapper_insert_strong(scope, nid_i, this);
 }
 
 unsafe extern "C" fn cb_frag_by_id(info: *const FunctionCallbackInfo) {
@@ -238,16 +231,14 @@ unsafe extern "C" fn cb_doctype_ctor(info: *const FunctionCallbackInfo) {
     if !args.is_construct_call() {
         svg_throw_type(
             scope,
-            "Class constructor DocumentType cannot be invoked without 'new'",
+            "Failed to construct 'DocumentType': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
         );
         return;
     }
-    let this = args.this();
-    def_own_hidden(scope, this, "_nid", args.get(0));
-    def_own_hidden(scope, this, "_name", args.get(1));
-    def_own_hidden(scope, this, "_publicId", args.get(2));
-    def_own_hidden(scope, this, "_systemId", args.get(3));
-    hide_own_underscore_props(scope, this);
+    svg_throw_type(
+        scope,
+        "Failed to construct 'DocumentType': Illegal constructor",
+    );
 }
 
 // mode: 0=_name, 1=_publicId, 2=_systemId, 3=nodeValue(null), 4=ownerDocument
@@ -307,23 +298,11 @@ unsafe extern "C" fn cb_htmldoc_ctor(info: *const FunctionCallbackInfo) {
         );
         return;
     }
-    let global = scope.get_current_context().global(scope);
-    let mint = get_prop(scope, global, "__diting_ctorMint");
-    let ok = args.length() >= 2
-        && mint.is_some_and(|m| args.get(0).strict_equals(m))
-        && args.get(1).is_number();
-    if !ok {
-        let nm = new_target_name(scope, args.new_target(), "?");
-        svg_throw_type(
-            scope,
-            &format!("Failed to construct '{nm}': Illegal constructor"),
-        );
-        return;
-    }
-    let this = args.this();
-    super::webmcp_api::stamp_document_brand(scope, this);
-    def_own_hidden(scope, this, "_nid", args.get(1));
-    hide_own_underscore_props(scope, this);
+    let nm = new_target_name(scope, args.new_target(), "HTMLDocument");
+    svg_throw_type(
+        scope,
+        &format!("Failed to construct '{nm}': Illegal constructor"),
+    );
 }
 
 unsafe extern "C" fn cb_mathml_ctor(info: *const FunctionCallbackInfo) {
@@ -359,51 +338,11 @@ unsafe extern "C" fn cb_shadow_root_ctor(info: *const FunctionCallbackInfo) {
         );
         return;
     }
-    let host = args.get(1);
-    if host.is_null_or_undefined() {
-        let nm = new_target_name(scope, args.new_target(), "?");
-        svg_throw_type(
-            scope,
-            &format!("Failed to construct '{nm}': Illegal constructor"),
-        );
-        return;
-    }
-    let global = scope.get_current_context().global(scope);
-    let this = args.this();
-    def_own_hidden(scope, this, "_nid", args.get(0));
-    mark_native_shadow_root(scope, global, this.into());
-
-    let opts = Local::<v8::Object>::try_from(args.get(2)).ok();
-    let is_closed = opts
-        .and_then(|o| get_prop(scope, o, "mode"))
-        .and_then(|v| v.to_string(scope))
-        .is_some_and(|s| s.to_rust_string_lossy(scope) == "closed");
-    let is_manual = opts
-        .and_then(|o| get_prop(scope, o, "slotAssignment"))
-        .and_then(|v| v.to_string(scope))
-        .is_some_and(|s| s.to_rust_string_lossy(scope) == "manual");
-    let del_f = opts
-        .and_then(|o| get_prop(scope, o, "delegatesFocus"))
-        .is_some_and(|v| v.boolean_value(scope));
-    let clon = opts
-        .and_then(|o| get_prop(scope, o, "clonable"))
-        .is_some_and(|v| v.boolean_value(scope));
-    let ser = opts
-        .and_then(|o| get_prop(scope, o, "serializable"))
-        .is_some_and(|v| v.boolean_value(scope));
-
-    def_own_hidden(scope, this, "_host", host);
-    let mv = v8_str(scope, if is_closed { "closed" } else { "open" });
-    def_own_hidden(scope, this, "_mode", mv.into());
-    let dfv = v8::Boolean::new(scope, del_f);
-    def_own_hidden(scope, this, "_delegatesFocus", dfv.into());
-    let sav = v8_str(scope, if is_manual { "manual" } else { "named" });
-    def_own_hidden(scope, this, "_slotAssignment", sav.into());
-    let clv = v8::Boolean::new(scope, clon);
-    def_own_hidden(scope, this, "_clonable", clv.into());
-    let srv = v8::Boolean::new(scope, ser);
-    def_own_hidden(scope, this, "_serializable", srv.into());
-    hide_own_underscore_props(scope, this);
+    let nm = new_target_name(scope, args.new_target(), "ShadowRoot");
+    svg_throw_type(
+        scope,
+        &format!("Failed to construct '{nm}': Illegal constructor"),
+    );
 }
 
 // 0=_host, 1=_mode, 2=innerHTML, 3=_delegatesFocus, 4=_slotAssignment,
@@ -529,6 +468,39 @@ fn flush_slotchange_cb(
         let _ = init.set(scope, bk.into(), bt.into());
         if let Some(ev) = ev_ctor.new_instance(scope, &[ty.into(), init.into()]) {
             let _ = call_method(scope, slot_obj, "dispatchEvent", &[ev.into()]);
+        }
+    }
+}
+
+pub(crate) fn enqueue_slotchange_i32s(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    sc_nids: &[i32],
+) {
+    if sc_nids.is_empty() {
+        return;
+    }
+    let set_obj = match get_prop(scope, global, "__diting_pendingSlotChange")
+        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
+    {
+        Some(s) => s,
+        None => {
+            let s = v8::Set::new(scope);
+            def_own_hidden(scope, global, "__diting_pendingSlotChange", s.into());
+            s
+        }
+    };
+    for &nid in sc_nids {
+        let nv: Local<v8::Value> = v8::Integer::new(scope, nid).into();
+        let _ = set_obj.add(scope, nv);
+    }
+    let armed =
+        get_prop(scope, global, "__diting_slotChangeArmed").is_some_and(|v| v.boolean_value(scope));
+    if !armed {
+        let bt = v8::Boolean::new(scope, true);
+        def_own_hidden(scope, global, "__diting_slotChangeArmed", bt.into());
+        if let Some(cb) = v8::Function::new(scope, flush_slotchange_cb) {
+            scope.enqueue_microtask(cb);
         }
     }
 }
@@ -777,15 +749,9 @@ unsafe extern "C" fn cb_sr_get_selection(info: *const FunctionCallbackInfo) {
         rv.set(hit);
         return;
     }
-    if let Some(sel_ctor) =
-        get_prop(scope, global, "Selection").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
-        let mint = get_prop(scope, global, "__diting_ctorMint")
-            .unwrap_or_else(|| v8::undefined(scope).into());
-        if let Some(inst) = sel_ctor.new_instance(scope, &[this.into(), mint]) {
-            wm_set(scope, wm, this.into(), inst.into());
-            rv.set(inst.into());
-        }
+    if let Some(inst) = super::selection_d1n::mint_selection(scope, global, this.into()) {
+        wm_set(scope, wm, this.into(), inst.into());
+        rv.set(inst.into());
     }
 }
 
@@ -986,31 +952,6 @@ pub fn install_domcore(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::O
     }
     set_prop(scope, global, "self", global.into());
 
-    // Snapshot-bound intrinsic DOM constructors:
-    // `[Comment, CDATASection, ProcessingInstruction, DocumentFragment, Text, HTMLDocument, Node]`
-    {
-        let leaf_arr = v8::Array::new(scope, 7);
-        for (idx, cn) in [
-            "Comment",
-            "CDATASection",
-            "ProcessingInstruction",
-            "DocumentFragment",
-            "Text",
-            "HTMLDocument",
-            "Node",
-        ]
-        .iter()
-        .enumerate()
-        {
-            if let Some(c) = get_prop(scope, global, cn) {
-                leaf_arr.set_index(scope, idx as u32, c);
-            }
-        }
-        let lslot = alloc_patch_slot(scope, global, leaf_arr.into());
-        install_hidden_val(scope, global, "__diting_domLeafCtors", lslot);
-        push_hide_list(scope, global, "__diting_domLeafCtors");
-    }
-
     // ShadowRoot extends DocumentFragment
     if let Some((sr_ctor, srp)) = build_elem_sub_ctor(
         scope,
@@ -1158,6 +1099,39 @@ pub fn install_domcore(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::O
         None,
     ) {
         set_prop(scope, global, "MathMLElement", mm_ctor.into());
+    }
+
+    // Snapshot-bound intrinsic DOM constructors (immutable regardless of global
+    // monkey-patching; every prototype carries its private native allocator):
+    // 0:Comment, 1:CDATASection, 2:ProcessingInstruction, 3:DocumentFragment,
+    // 4:Text, 5:HTMLDocument, 6:Node, 7:DocumentType, 8:ShadowRoot,
+    // 9:MathMLElement, 10:Element, 11:Document
+    {
+        let leaf_arr = v8::Array::new(scope, 12);
+        for (idx, cn) in [
+            "Comment",
+            "CDATASection",
+            "ProcessingInstruction",
+            "DocumentFragment",
+            "Text",
+            "HTMLDocument",
+            "Node",
+            "DocumentType",
+            "ShadowRoot",
+            "MathMLElement",
+            "Element",
+            "Document",
+        ]
+        .iter()
+        .enumerate()
+        {
+            if let Some(c) = get_prop(scope, global, cn) {
+                leaf_arr.set_index(scope, idx as u32, c);
+            }
+        }
+        let lslot = alloc_patch_slot(scope, global, leaf_arr.into());
+        install_hidden_val(scope, global, "__diting_domLeafCtors", lslot);
+        push_hide_list(scope, global, "__diting_domLeafCtors");
     }
 
     // ParentNode mixin: share Element.prototype.{append, prepend, replaceChildren}

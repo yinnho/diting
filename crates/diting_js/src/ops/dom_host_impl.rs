@@ -5,7 +5,7 @@
 
 use diting_dom::{NodeData, NodeId};
 use diting_runtime::dom_host::{
-    DomAttrWrite, DomCeAttrRecord, DomHost, DomIoStyleProps, DomWrapMeta,
+    DomAttrWrite, DomCeAttrRecord, DomHost, DomIoStyleProps, DomScanPayload, DomWrapMeta,
 };
 
 use super::SharedState;
@@ -17,6 +17,30 @@ pub(crate) struct JsDomHost {
 impl JsDomHost {
     pub(crate) fn new(shared: SharedState) -> Self {
         Self { shared }
+    }
+}
+
+fn convert_scan_payload(p: super::dom_scan::ScanPayload) -> DomScanPayload {
+    DomScanPayload {
+        conn: p.conn,
+        moved_conn: p.moved_conn,
+        mo: p.mo,
+        s: p.s,
+        l: p.l,
+        y: p.y,
+        f: p.f,
+        e: p.e,
+        a: p.a,
+        ce: p.ce,
+        dce: p.dce,
+        nd: p.nd,
+        sc: p.sc,
+        select_parent: p.select_parent,
+        has_base: p.has_base,
+        has_dialog: p.has_dialog,
+        has_link: p.has_link,
+        has_details: p.has_details,
+        has_csp: p.has_csp,
     }
 }
 
@@ -484,6 +508,52 @@ impl DomHost for JsDomHost {
             arg1.to_string(),
             arg2.to_string(),
         )
+    }
+
+    fn free_subtree(&self, root: i32) -> bool {
+        if root < 0 {
+            return false;
+        }
+        let gs = self.shared.borrow();
+        let Some(dom) = &gs.dom else {
+            return false;
+        };
+        let nid = NodeId::new(root as u32);
+        let Some(node) = dom.get_node(nid) else {
+            return false;
+        };
+        if node.parent.is_some() || nid == dom.document() || dom.is_shadow_root(nid) {
+            return false;
+        }
+        dom.remove(nid);
+        true
+    }
+
+    fn scan_append(&self, parent: i32, child: i32, batch: bool) -> DomScanPayload {
+        convert_scan_payload(super::dom_cmds_scan::scan_append_shared(
+            &self.shared,
+            parent,
+            child,
+            batch,
+        ))
+    }
+
+    fn scan_insert_before(&self, new_node: i32, ref_node: i32, batch: bool) -> DomScanPayload {
+        convert_scan_payload(super::dom_cmds_scan::scan_insert_before_shared(
+            &self.shared,
+            new_node,
+            ref_node,
+            batch,
+        ))
+    }
+
+    fn scan_remove(&self, child: i32, expected_parent: i32, batch: bool) -> Option<DomScanPayload> {
+        super::dom_cmds_scan::scan_remove_shared(&self.shared, child, expected_parent, batch)
+            .map(convert_scan_payload)
+    }
+
+    fn scan_subtree(&self, nid: i32) -> DomScanPayload {
+        convert_scan_payload(super::dom_cmds_scan::scan_subtree_shared(&self.shared, nid))
     }
 
     fn matches_selector(&self, nid: i32, selector: &str) -> Result<bool, String> {

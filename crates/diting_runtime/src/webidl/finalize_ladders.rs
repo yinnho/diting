@@ -305,7 +305,7 @@ pub fn apply_ctor_ladders(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
         "SourceBuffer",
         "XMLHttpRequestEventTarget",
     ];
-    const MINT: &[&str] = &["NodeList", "ImageBitmap"];
+    const ILLEGAL_ALL: &[&str] = &["NodeList", "ImageBitmap"];
 
     let Some(h) = obj_helpers(scope, global) else {
         return;
@@ -331,7 +331,7 @@ pub fn apply_ctor_ladders(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
     for &name in ILLEGAL0 {
         wrap_ctor(scope, global, &h, reflect, own_keys_fn, name, 1, 0);
     }
-    for &name in MINT {
+    for &name in ILLEGAL_ALL {
         wrap_ctor(scope, global, &h, reflect, own_keys_fn, name, 2, 0);
     }
 }
@@ -574,18 +574,12 @@ unsafe extern "C" fn cb_ctor_ladder(info: *const FunctionCallbackInfo) {
             }
         }
         2 => {
-            let global = scope.get_current_context().global(scope);
-            let mk = v8::String::new(scope, "__diting_ctorMint").unwrap();
-            let mint = global.get(scope, mk.into());
-            let ok = argc > 0 && mint.map(|m| args.get(0).strict_equals(m)).unwrap_or(false);
-            if !ok {
-                let name = read_slot_string(scope, data, 3);
-                throw_type_error(
-                    scope,
-                    &format!("Failed to construct '{name}': Illegal constructor"),
-                );
-                return;
-            }
+            let name = read_slot_string(scope, data, 3);
+            throw_type_error(
+                scope,
+                &format!("Failed to construct '{name}': Illegal constructor"),
+            );
+            return;
         }
         _ => {}
     }

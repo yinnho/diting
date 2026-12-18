@@ -318,7 +318,7 @@ pub(crate) fn el_get_attr(
     attr: &str,
 ) -> Option<String> {
     let ak = v8_str(scope, attr);
-    let v = if get_prop(scope, el, "_nid").is_some_and(|n| n.is_number()) {
+    let v = if crate::dom_wrapper::dom_node_nid(scope, el).is_some() {
         let global = scope.get_current_context().global(scope);
         super::domcore_elem_d2::get_element_attr_native(scope, global, el, ak.into())?
     } else {
@@ -353,7 +353,7 @@ pub(crate) fn el_set_attr(
 ) {
     let ak = v8_str(scope, attr);
     let vv = v8_str(scope, val);
-    if get_prop(scope, el, "_nid").is_some_and(|n| n.is_number()) {
+    if crate::dom_wrapper::dom_node_nid(scope, el).is_some() {
         let global = scope.get_current_context().global(scope);
         super::domcore_elem_d2::set_element_attr_native(scope, global, el, ak.into(), vv.into());
     } else {
@@ -363,7 +363,7 @@ pub(crate) fn el_set_attr(
 
 pub(crate) fn el_rm_attr(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>, attr: &str) {
     let ak = v8_str(scope, attr);
-    if get_prop(scope, el, "_nid").is_some_and(|n| n.is_number()) {
+    if crate::dom_wrapper::dom_node_nid(scope, el).is_some() {
         let global = scope.get_current_context().global(scope);
         super::domcore_elem_d2::remove_element_attr_native(scope, global, el, ak.into());
     } else {
@@ -377,7 +377,7 @@ pub(crate) fn el_has_attr(
     attr: &str,
 ) -> bool {
     let ak = v8_str(scope, attr);
-    if get_prop(scope, el, "_nid").is_some_and(|n| n.is_number()) {
+    if crate::dom_wrapper::dom_node_nid(scope, el).is_some() {
         let global = scope.get_current_context().global(scope);
         super::domcore_elem_d2::has_element_attr_native(scope, global, el, ak.into())
     } else {

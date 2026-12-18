@@ -41,7 +41,6 @@ const CACHED_INTRINSICS: &[&str] = &[
     "ReadableStream",
     "Node",
     "DOMException",
-    "__diting_ctorMint",
     "__diting_liftSlot",
     "FormData",
     "Navigator",
@@ -243,10 +242,7 @@ fn mint_cloned_image_bitmap<'s>(
     global: Local<'_, v8::Object>,
     src: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    let ib_ctor = sc_intrinsic_fn(scope, global, "ImageBitmap")?;
-    let mint = sc_intrinsic_val(scope, global, "__diting_ctorMint")
-        .unwrap_or_else(|| v8::undefined(scope).into());
-    let bmp = ib_ctor.new_instance(scope, &[mint])?;
+    let bmp = super::console_img_d1g::alloc_image_bitmap_raw(scope, global)?;
     let w = get_prop(scope, src, "width")
         .and_then(|v| v.number_value(scope))
         .unwrap_or(0.0);

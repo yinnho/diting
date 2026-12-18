@@ -1,6 +1,6 @@
 //! Native Rust implementations of 4 DOM/event JS files (Phase D1d):
 //! - `event_facade.js` (`_eventState`, `__diting_markTrusted`, `window.{add,remove}EventListener`/`dispatchEvent`)
-//! - `nodelist.js` (`NodeList`, `_nodeList`, `__diting_mkNodeList`, `__diting_ctorMint`)
+//! - `nodelist.js` (`NodeList`, `_nodeList`, `__diting_mkNodeList`)
 //! - `domattr.js` (`Attr`, `__diting_mkAttr`)
 //! - `details_summary.js` (`HTMLDetailsElement.{open, name}`, `__detailsAttr`, `__summaryActivation`)
 
@@ -104,15 +104,30 @@ pub fn install_event_facade(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
 // 2. nodelist.js
 // ---------------------------------------------------------------------------
 
+/// Allocate a plain `NodeList` instance directly via its private native
+/// allocator (zero JS constructor call, immune to global monkey-patching).
+pub(crate) fn alloc_nodelist_obj<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    let proto = crate::dom_wrapper::get_priv_proto(scope, global, b"diting::nodeListProto")
+        .or_else(|| proto_of(scope, global, "NodeList"))?;
+    crate::dom_wrapper::alloc_plain_instance(scope, proto)
+}
+
 unsafe extern "C" fn cb_nodelist_ctor(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
-    let this = args.this();
-    let k = v8::String::new(scope, "_len").unwrap();
-    let z = v8::Integer::new(scope, 0);
-    let _ = this.define_own_property(scope, k.into(), z.into(), PropertyAttribute::DONT_ENUM);
+    if !args.is_construct_call() {
+        fail(
+            scope,
+            "Failed to construct 'NodeList': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
+        );
+        return;
+    }
+    fail(scope, "Failed to construct 'NodeList': Illegal constructor");
 }
 
 unsafe extern "C" fn cb_nodelist_make(info: *const FunctionCallbackInfo) {
@@ -121,18 +136,7 @@ unsafe extern "C" fn cb_nodelist_make(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
-    let nk = v8::String::new(scope, "NodeList").unwrap();
-    let mk = v8::String::new(scope, "__diting_ctorMint").unwrap();
-    let Some(nl_ctor) = global
-        .get(scope, nk.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
-        return;
-    };
-    let mint = global
-        .get(scope, mk.into())
-        .unwrap_or_else(|| v8::undefined(scope).into());
-    let Some(nl) = nl_ctor.new_instance(scope, &[mint]) else {
+    let Some(nl) = alloc_nodelist_obj(scope, global) else {
         return;
     };
     let mut len = 0u32;
@@ -150,7 +154,12 @@ unsafe extern "C" fn cb_nodelist_make(info: *const FunctionCallbackInfo) {
     }
     let lenk = v8::String::new(scope, "_len").unwrap();
     let lenv = v8::Integer::new_from_unsigned(scope, len);
-    nl.set(scope, lenk.into(), lenv.into());
+    let _ = nl.define_own_property(
+        scope,
+        lenk.into(),
+        lenv.into(),
+        PropertyAttribute::DONT_ENUM,
+    );
     ReturnValue::from_function_callback_info(info).set(nl.into());
 }
 
@@ -275,11 +284,6 @@ unsafe extern "C" fn cb_nodelist_tag(info: *const FunctionCallbackInfo) {
 }
 
 pub fn install_nodelist(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    let sym_desc = v8::String::new(scope, "ctor-mint").unwrap();
-    let mint = v8::Symbol::new(scope, Some(sym_desc));
-    let mk = v8::String::new(scope, "__diting_ctorMint").unwrap();
-    global.set(scope, mk.into(), mint.into());
-
     let apk = v8::String::new(scope, "__diting_accPrivs").unwrap();
     if let Some(set) = global
         .get(scope, apk.into())
@@ -299,6 +303,8 @@ pub fn install_nodelist(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obje
         .get(scope, pk.into())
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
+        crate::dom_wrapper::attach_plain_allocator(scope, proto);
+        crate::dom_wrapper::store_priv_proto(scope, global, b"diting::nodeListProto", proto);
         if let Some(lg) = make_native_fn(scope, cb_nodelist_len, "get length", 0, None) {
             let lk: Local<Name> = v8::String::new(scope, "length").unwrap().into();
             define_accessor(scope, proto, lk, Some(lg), None);
@@ -363,21 +369,37 @@ unsafe extern "C" fn cb_attr_ctor(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let tok_slot = args.data().int32_value(scope).unwrap_or(-1);
-    let tok_ok = read_patch_slot(scope, global, tok_slot)
-        .map(|expected| args.get(4).strict_equals(expected))
-        .unwrap_or(false);
-    if !tok_ok {
-        fail(scope, "Failed to construct 'Attr': Illegal constructor");
+    if !args.is_construct_call() {
+        fail(
+            scope,
+            "Failed to construct 'Attr': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
+        );
         return;
     }
-    let this = args.this();
+    fail(scope, "Failed to construct 'Attr': Illegal constructor");
+}
+
+unsafe extern "C" fn cb_mk_attr(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    let Some(proto) = crate::dom_wrapper::get_priv_proto(scope, global, b"diting::attrProto")
+        .or_else(|| proto_of(scope, global, "Attr"))
+    else {
+        return;
+    };
+    let Some(inst) =
+        crate::dom_wrapper::alloc_dom_node_no_nid(scope, proto, crate::dom_wrapper::DOM_BRAND_ATTR)
+    else {
+        return;
+    };
     let lsk = v8::String::new(scope, "__diting_liftSlot").unwrap();
     let as_obj = global
         .get(scope, lsk.into())
         .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        .and_then(|f| f.call(scope, global.into(), &[this.into()]))
+        .and_then(|f| f.call(scope, global.into(), &[inst.into()]))
         .and_then(|v| Local::<v8::Object>::try_from(v).ok());
     let name = args.get(0);
     let val_arg = args.get(1);
@@ -402,7 +424,7 @@ unsafe extern "C" fn cb_attr_ctor(info: *const FunctionCallbackInfo) {
         pfx_arg
     };
     let vk = v8::String::new(scope, "_v").unwrap();
-    this.set(scope, vk.into(), val_s.into());
+    inst.set(scope, vk.into(), val_s.into());
     if let Some(as_o) = as_obj {
         let k0 = v8::String::new(scope, "name").unwrap();
         let k1 = v8::String::new(scope, "localName").unwrap();
@@ -419,31 +441,7 @@ unsafe extern "C" fn cb_attr_ctor(info: *const FunctionCallbackInfo) {
         as_o.set(scope, k4.into(), nv.into());
         as_o.set(scope, k5.into(), tv.into());
     }
-}
-
-unsafe extern "C" fn cb_mk_attr(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let tok_slot = args.data().int32_value(scope).unwrap_or(-1);
-    let Some(tok) = read_patch_slot(scope, global, tok_slot) else {
-        return;
-    };
-    let ak = v8::String::new(scope, "Attr").unwrap();
-    let Some(ac) = global
-        .get(scope, ak.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
-        return;
-    };
-    if let Some(inst) = ac.new_instance(
-        scope,
-        &[args.get(0), args.get(1), args.get(2), args.get(3), tok],
-    ) {
-        ReturnValue::from_function_callback_info(info).set(inst.into());
-    }
+    ReturnValue::from_function_callback_info(info).set(inst.into());
 }
 
 unsafe extern "C" fn cb_attr_value_get(info: *const FunctionCallbackInfo) {
@@ -661,17 +659,19 @@ pub fn install_domattr(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Objec
     {
         return;
     }
-    let sym_desc = v8::String::new(scope, "attr").unwrap();
-    let tok = v8::Symbol::new(scope, Some(sym_desc));
-    let tok_slot = alloc_patch_slot(scope, global, tok.into());
-    let tsmi = v8::Integer::new(scope, tok_slot);
-    if let Some(mk) = make_native_fn(scope, cb_mk_attr, "__diting_mkAttr", 4, Some(tsmi.into())) {
+    if let Some(mk) = make_native_fn(scope, cb_mk_attr, "__diting_mkAttr", 4, None) {
         let mk_k = v8::String::new(scope, "__diting_mkAttr").unwrap();
         global.set(scope, mk_k.into(), mk.into());
     }
-    let Some(ctor) = make_ctor(scope, cb_attr_ctor, "Attr", 1, Some(tsmi.into())) else {
+    let tmpl = v8::FunctionTemplate::builder_raw(cb_attr_ctor)
+        .length(1)
+        .build(scope);
+    tmpl.instance_template(scope).set_internal_field_count(2);
+    tmpl.set_class_name(ak);
+    let Some(ctor) = tmpl.get_function(scope) else {
         return;
     };
+    ctor.set_name(ak);
     global.set(scope, ak.into(), ctor.into());
     let pk = v8::String::new(scope, "prototype").unwrap();
     let Some(proto) = ctor
@@ -680,6 +680,8 @@ pub fn install_domattr(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Objec
     else {
         return;
     };
+    crate::dom_wrapper::attach_dom_allocator(scope, proto);
+    crate::dom_wrapper::store_priv_proto(scope, global, b"diting::attrProto", proto);
     let def_acc = |sc: &mut v8::PinScope<'_, '_>, name: &str, g: RawCb, s: Option<RawCb>| {
         let nk: Local<Name> = v8::String::new(sc, name).unwrap().into();
         let gf = make_native_fn(sc, g, &format!("get {name}"), 0, None);

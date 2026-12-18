@@ -161,7 +161,7 @@ fn convert_nodes<'s>(
     for i in 0..args.length() {
         let n = args.get(i);
         if let Ok(no) = Local::<v8::Object>::try_from(n) {
-            if get_prop(scope, no, "_nid").is_some_and(|v| v.is_number()) {
+            if crate::dom_wrapper::dom_node_nid(scope, no).is_some() {
                 out.push(no);
                 continue;
             }

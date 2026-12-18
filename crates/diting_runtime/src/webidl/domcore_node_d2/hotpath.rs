@@ -8,8 +8,7 @@ use v8::{Local, ReturnValue};
 
 use super::super::blob_form_d1e::{call_method, get_prop, v8_str};
 use super::{
-    dom_checked, is_foreign_doc_connected_v2, istr, nid_i32, nid_val, ops_obj, sr_slot_arr,
-    wrap_elem, wrap_node,
+    dom_checked, is_foreign_doc_connected_v2, istr, nid_i32, nid_val, ops_obj, wrap_elem, wrap_node,
 };
 
 /// No foreign document has ever been created or assigned in this realm.
@@ -272,31 +271,16 @@ fn od_map_lookup<'s>(
 }
 
 #[inline]
-fn cache_ref_lookup_strong<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    nid: Local<'s, v8::Value>,
-) -> Option<Local<'s, v8::Value>> {
-    let ck = istr(scope, b"_cacheRef");
-    let cache = global
-        .get(scope, ck.into())
-        .and_then(|v| Local::<v8::Map>::try_from(v).ok())?;
-    let entry = cache.get(scope, nid)?;
-    let eo = Local::<v8::Object>::try_from(entry).ok()?;
-    has_own_prop_bytes(scope, eo, b"_nid").then_some(entry)
-}
-
-#[inline]
 pub(super) fn wrap_node_fast<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     nid: Local<'s, v8::Value>,
 ) -> Local<'s, v8::Value> {
-    if nid.int32_value(scope).unwrap_or(-1) < 0 {
+    let Some(nid_i) = nid.int32_value(scope).filter(|&n| n >= 0) else {
         return v8::null(scope).into();
-    }
-    if let Some(hit) = cache_ref_lookup_strong(scope, global, nid) {
-        return hit;
+    };
+    if let Some(hit) = crate::dom_wrapper::wrapper_get(scope, nid_i) {
+        return hit.into();
     }
     wrap_node(scope, global, nid)
 }
@@ -310,10 +294,10 @@ pub(crate) fn wrap_node_fast_i32<'s>(
     if nid_i < 0 {
         return v8::null(scope).into();
     }
-    let nid: Local<'s, v8::Value> = v8::Integer::new(scope, nid_i).into();
-    if let Some(hit) = cache_ref_lookup_strong(scope, global, nid) {
-        return hit;
+    if let Some(hit) = crate::dom_wrapper::wrapper_get(scope, nid_i) {
+        return hit.into();
     }
+    let nid: Local<'s, v8::Value> = v8::Integer::new(scope, nid_i).into();
     wrap_node(scope, global, nid)
 }
 
@@ -326,46 +310,11 @@ pub(crate) fn wrap_elem_fast_i32<'s>(
     if nid_i < 0 {
         return v8::null(scope).into();
     }
+    if let Some(hit) = crate::dom_wrapper::wrapper_get(scope, nid_i) {
+        return hit.into();
+    }
     let nid: Local<'s, v8::Value> = v8::Integer::new(scope, nid_i).into();
-    if let Some(hit) = cache_ref_lookup_strong(scope, global, nid) {
-        return hit;
-    }
     wrap_elem(scope, global, nid)
-}
-
-fn unwrap_cache_node<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    entry: Local<'s, v8::Value>,
-    k_nid: Local<'_, v8::Name>,
-    deref_fn_slot: &mut Option<Option<Local<'s, v8::Function>>>,
-) -> Option<Local<'s, v8::Object>> {
-    let eo = Local::<v8::Object>::try_from(entry).ok()?;
-    if eo.has_own_property(scope, k_nid) == Some(true) {
-        return Some(eo);
-    }
-    let deref_fn = match deref_fn_slot {
-        Some(cached) => *cached,
-        None => {
-            let f = sr_slot_arr(scope, global)
-                .and_then(|arr| arr.get_index(scope, 8))
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok());
-            *deref_fn_slot = Some(f);
-            f
-        }
-    };
-    if let Some(df) = deref_fn {
-        v8::tc_scope!(let tc, scope);
-        let res = df.call(tc, eo.into(), &[]);
-        if tc.has_caught() {
-            tc.reset();
-            return Some(eo);
-        }
-        return res
-            .filter(|v| v.is_object() && !v.is_null())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    }
-    Some(eo)
 }
 
 pub(super) fn resolve_foreign_owner_doc<'s>(
@@ -411,29 +360,16 @@ pub(super) fn resolve_foreign_owner_doc<'s>(
                 if pn < 0 {
                     return None;
                 }
-                let ck = istr(scope, b"_cacheRef");
-                let cache = global
-                    .get(scope, ck.into())
-                    .and_then(|v| Local::<v8::Map>::try_from(v).ok())?;
-                let k_nid: Local<v8::Name> = istr(scope, b"_nid").into();
-                let mut deref_fn_slot: Option<Option<Local<v8::Function>>> = None;
                 for _ in 0..255 {
                     if pn < 0 {
                         break;
                     }
-                    let pn_val: Local<v8::Value> = v8::Integer::new(scope, pn).into();
-                    if let Some(entry) = cache.get(scope, pn_val) {
-                        if !entry.is_undefined() {
-                            if let Some(node_obj) =
-                                unwrap_cache_node(scope, global, entry, k_nid, &mut deref_fn_slot)
-                            {
-                                if let Some(d) = own_owner_doc(scope, node_obj, k_od) {
-                                    return Some(d);
-                                }
-                                if let Some(d) = od_map_lookup(scope, od_map, node_obj) {
-                                    return Some(d);
-                                }
-                            }
+                    if let Some(node_obj) = crate::dom_wrapper::wrapper_get(scope, pn) {
+                        if let Some(d) = own_owner_doc(scope, node_obj, k_od) {
+                            return Some(d);
+                        }
+                        if let Some(d) = od_map_lookup(scope, od_map, node_obj) {
+                            return Some(d);
                         }
                     }
                     let Some(next_pn) =
@@ -449,32 +385,21 @@ pub(super) fn resolve_foreign_owner_doc<'s>(
         let ops = ops_obj(scope, global)?;
         let k_par = istr(scope, b"op_parent_node");
         let op_parent = Local::<v8::Function>::try_from(ops.get(scope, k_par.into())?).ok()?;
-        let ck = istr(scope, b"_cacheRef");
-        let cache = global
-            .get(scope, ck.into())
-            .and_then(|v| Local::<v8::Map>::try_from(v).ok())?;
-        let k_nid: Local<v8::Name> = istr(scope, b"_nid").into();
-        let mut deref_fn_slot: Option<Option<Local<v8::Function>>> = None;
         let mut cur_nid = start_nid;
         for _ in 0..255 {
             let Some(pn_val) = op_parent.call(scope, ops.into(), &[cur_nid]) else {
                 break;
             };
-            if pn_val.int32_value(scope).unwrap_or(-1) < 0 {
+            let pn_i = pn_val.int32_value(scope).unwrap_or(-1);
+            if pn_i < 0 {
                 break;
             }
-            if let Some(entry) = cache.get(scope, pn_val) {
-                if !entry.is_undefined() {
-                    if let Some(node_obj) =
-                        unwrap_cache_node(scope, global, entry, k_nid, &mut deref_fn_slot)
-                    {
-                        if let Some(d) = own_owner_doc(scope, node_obj, k_od) {
-                            return Some(d);
-                        }
-                        if let Some(d) = od_map_lookup(scope, od_map, node_obj) {
-                            return Some(d);
-                        }
-                    }
+            if let Some(node_obj) = crate::dom_wrapper::wrapper_get(scope, pn_i) {
+                if let Some(d) = own_owner_doc(scope, node_obj, k_od) {
+                    return Some(d);
+                }
+                if let Some(d) = od_map_lookup(scope, od_map, node_obj) {
+                    return Some(d);
                 }
             }
             cur_nid = pn_val;

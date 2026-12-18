@@ -15,8 +15,12 @@ use super::tail_chrome157::make_ctor;
 use super::tail_dom_canvas::{
     alloc_patch_slot, define_accessor, define_method_on, new_wm, read_patch_slot,
 };
+use crate::dom_host::{with_dom_host, DomScanPayload};
+use crate::dom_wrapper::{
+    drain_pending_gc, wrapper_demote_nids, wrapper_get, wrapper_promote_nids,
+};
 
-pub(crate) fn dom_tokens_life_d1g_external_refs() -> [RawCb; 25] {
+pub(crate) fn dom_tokens_life_d1g_external_refs() -> [RawCb; 21] {
     [
         cb_dtl_ctor,
         cb_dtl_proxy_get,
@@ -39,10 +43,6 @@ pub(crate) fn dom_tokens_life_d1g_external_refs() -> [RawCb; 25] {
         cb_dtl_entries,
         cb_dtl_to_string,
         cb_cache_live,
-        cb_wrap_fin_cb,
-        cb_wrap_birth,
-        cb_wrap_promote,
-        cb_wrap_demote,
     ]
 }
 
@@ -850,72 +850,12 @@ pub fn install_domtokenlist(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
 }
 
 // ============================================================================
-// 2. wrap_lifetime.js
+// 2. Native wrapper lifetime & direct DomHost tree-mutation scan bridge
 // ============================================================================
-
-fn is_weak_ref(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    val: Local<'_, v8::Value>,
-) -> bool {
-    if !val.is_object() {
-        return false;
-    }
-    super::value_families::is_instance_of_global(scope, global, val, "WeakRef")
-}
 
 #[inline]
 fn istr_lt<'s>(scope: &mut v8::PinScope<'s, '_>, bytes: &[u8]) -> Local<'s, v8::String> {
     v8::String::new_from_one_byte(scope, bytes, v8::NewStringType::Internalized).unwrap()
-}
-
-#[inline]
-fn wr_priv_keys<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-) -> (Local<'s, v8::Private>, Local<'s, v8::Private>) {
-    let wr_k = istr_lt(scope, b"diting:wr");
-    let is_k = istr_lt(scope, b"diting:iswr");
-    (
-        v8::Private::for_api(scope, Some(wr_k)),
-        v8::Private::for_api(scope, Some(is_k)),
-    )
-}
-
-fn cache_live_lookup<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    nid: Local<'_, v8::Value>,
-) -> Option<Local<'s, v8::Value>> {
-    let ck = istr_lt(scope, b"_cacheRef");
-    let cache = global
-        .get(scope, ck.into())
-        .and_then(|v| Local::<v8::Map>::try_from(v).ok())?;
-    let e = cache.get(scope, nid)?;
-    if e.is_undefined() {
-        return None;
-    }
-    let (_, is_wr_priv) = wr_priv_keys(scope);
-    let is_wr = if let Ok(eo) = Local::<v8::Object>::try_from(e) {
-        if !eo.is_proxy() && eo.has_private(scope, is_wr_priv).unwrap_or(false) {
-            true
-        } else {
-            is_weak_ref(scope, global, e)
-        }
-    } else {
-        false
-    };
-    if is_wr {
-        if let Ok(wr) = Local::<v8::Object>::try_from(e) {
-            if let Some(w) = call_method(scope, wr, "deref", &[]) {
-                if !w.is_undefined() {
-                    return Some(w);
-                }
-            }
-        }
-        let _ = cache.delete(scope, nid);
-        return None;
-    }
-    Some(e)
 }
 
 unsafe extern "C" fn cb_cache_live(info: *const FunctionCallbackInfo) {
@@ -924,255 +864,168 @@ unsafe extern "C" fn cb_cache_live(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
-    match cache_live_lookup(scope, global, args.get(0)) {
-        Some(w) => rv.set(w),
-        None => rv.set_null(),
-    }
-}
-
-unsafe extern "C" fn cb_wrap_fin_cb(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    // On a SharedIsolate, V8 GC can deliver a closed context's
-    // FinalizationRegistry task during a sibling context's foreground drain.
-    // Check THIS context's own slot directly (never fall back to the isolate's
-    // ActiveRealmSlot, which belongs to the sibling): once `teardown_context`
-    // has cleared the slot / OpState, the DOM tree is already dropped.
-    let current_ctx = scope.get_current_context();
-    let realm_alive = current_ctx
-        .get_slot::<crate::vm::RealmSlots>()
-        .is_some_and(|r| r.op_state.borrow().is_some());
-    if !realm_alive {
-        return;
-    }
-    let global = current_ctx.global(scope);
-    v8::tc_scope!(let tc, scope);
-    let nid_v = args.get(0);
-    if cache_live_lookup(tc, global, nid_v).is_some() {
-        return;
-    }
-    let Some(ops) =
-        get_prop(tc, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
-        return;
-    };
-    let mut root = nid_v.int32_value(tc).unwrap_or(-1);
-    if root < 0 {
-        return;
-    }
-    for _ in 0..100_000 {
-        let rv = v8::Integer::new(tc, root);
-        let p = call_method(tc, ops, "op_parent_node", &[rv.into()])
-            .and_then(|v| v.int32_value(tc))
-            .unwrap_or(-1);
-        if p < 0 {
-            break;
-        }
-        root = p;
-    }
-    let mut stack = vec![root];
-    let mut seen: HashSet<i32> = HashSet::new();
-    while let Some(n) = stack.pop() {
-        if seen.contains(&n) || seen.len() > 200_000 {
-            continue;
-        }
-        seen.insert(n);
-        let nv = v8::Integer::new(tc, n);
-        if cache_live_lookup(tc, global, nv.into()).is_some() {
+    if let Some(nid) = args.get(0).int32_value(scope) {
+        if let Some(w) = wrapper_get(scope, nid) {
+            rv.set(w.into());
             return;
         }
-        let mut c = call_method(tc, ops, "op_first_child", &[nv.into()])
-            .and_then(|v| v.int32_value(tc))
-            .unwrap_or(-1);
-        while c >= 0 {
-            if c == n {
-                break;
-            }
-            stack.push(c);
-            let cv = v8::Integer::new(tc, c);
-            c = call_method(tc, ops, "op_next_sibling", &[cv.into()])
-                .and_then(|v| v.int32_value(tc))
-                .unwrap_or(-1);
-        }
     }
-    let rv = v8::Integer::new(tc, root);
-    let _ = call_method(tc, ops, "op_free_subtree", &[rv.into()]);
-    if tc.has_caught() {
-        tc.reset();
-    }
+    rv.set_null();
 }
 
-unsafe extern "C" fn cb_wrap_birth(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
-    let nid = args.get(0);
-    let w = args.get(1);
-    if let Some(cache) =
-        get_prop(scope, global, "_cacheRef").and_then(|v| Local::<v8::Map>::try_from(v).ok())
-    {
-        let _ = cache.set(scope, nid, w);
+#[inline]
+fn scan_nid_array<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    list: &[i32],
+    empty: Local<'s, v8::Value>,
+) -> Local<'s, v8::Value> {
+    if list.is_empty() {
+        return empty;
     }
-    let fin_slot = args.data().int32_value(scope).unwrap_or(-1);
-    if let Some(fin) =
-        read_patch_slot(scope, global, fin_slot).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        let _ = call_method(scope, fin, "register", &[w, nid, w]);
+    let arr = v8::Array::new(scope, list.len() as i32);
+    for (i, &nid) in list.iter().enumerate() {
+        let v: Local<v8::Value> = v8::Integer::new(scope, nid).into();
+        arr.set_index(scope, i as u32, v);
     }
-    rv.set(w);
+    arr.into()
 }
 
-pub(crate) fn wrap_promote_scan(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    scan: Local<'_, v8::Object>,
-    hint_node: Option<(i32, Local<'_, v8::Object>)>,
-) {
-    let ak = istr_lt(scope, b"a");
-    let Some(arr) = scan
-        .get(scope, ak.into())
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
-        return;
-    };
-    let len = arr.length();
-    if len == 0 {
-        return;
-    }
-    let ck = istr_lt(scope, b"_cacheRef");
-    let Some(cache) = global
-        .get(scope, ck.into())
-        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
-    else {
-        return;
-    };
-    let (_, is_wr_priv) = wr_priv_keys(scope);
-    if len == 1 {
-        if let (Some((hnid, hobj)), Some(nid)) = (hint_node, arr.get_index(scope, 0)) {
-            if nid.int32_value(scope) == Some(hnid) {
-                if let Some(eo) = cache
-                    .get(scope, nid)
-                    .and_then(|e| Local::<v8::Object>::try_from(e).ok())
-                {
-                    if !eo.is_proxy() && eo.has_private(scope, is_wr_priv).unwrap_or(false) {
-                        let _ = cache.set(scope, nid, hobj.into());
-                        return;
-                    }
-                    if !eo.is_proxy() {
-                        return;
-                    }
-                } else {
-                    return;
-                }
-            }
+fn encode_dom_scan_payload<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    p: &DomScanPayload,
+    kind: i32,
+) -> Local<'s, v8::Value> {
+    let bits: i32 = (p.conn as i32)
+        | ((p.moved_conn as i32) << 1)
+        | ((p.mo as i32) << 2)
+        | ((!p.s.is_empty() as i32) << 3)
+        | ((!p.l.is_empty() as i32) << 4)
+        | ((!p.y.is_empty() as i32) << 5)
+        | ((!p.f.is_empty() as i32) << 6)
+        | ((!p.ce.is_empty() as i32) << 7)
+        | ((!p.dce.is_empty() as i32) << 8)
+        | ((!p.nd.is_empty() as i32) << 9)
+        | (((p.e.len() > 1) as i32) << 10)
+        | ((p.select_parent as i32) << 11)
+        | ((p.has_base as i32) << 12)
+        | ((p.has_dialog as i32) << 13)
+        | ((p.has_link as i32) << 14)
+        | ((p.has_details as i32) << 15)
+        | ((p.has_csp as i32) << 16);
+
+    if kind != 3 {
+        if bits == 0 && p.e.is_empty() {
+            return v8::Integer::new(scope, 0).into();
+        }
+        if bits == 1 && p.e.is_empty() {
+            let kv: Local<v8::Value> = v8::Integer::new(scope, 1).into();
+            let names: [Local<Name>; 1] = [istr_lt(scope, b"k").into()];
+            let vals = [kv];
+            let null_p: Local<v8::Value> = v8::null(scope).into();
+            return v8::Object::with_prototype_and_properties(scope, null_p, &names, &vals).into();
         }
     }
-    let dk = istr_lt(scope, b"deref");
-    for i in 0..len {
-        let Some(nid) = arr.get_index(scope, i) else {
-            continue;
-        };
-        let Some(e) = cache.get(scope, nid) else {
-            continue;
-        };
-        let Ok(eo) = Local::<v8::Object>::try_from(e) else {
-            continue;
-        };
-        let is_wr = if !eo.is_proxy() && eo.has_private(scope, is_wr_priv).unwrap_or(false) {
-            true
+
+    let empty: Local<v8::Value> = v8::Array::new(scope, 0).into();
+    let kv: Local<v8::Value> = v8::Integer::new(scope, bits).into();
+    let cv: Local<v8::Value> = v8::Boolean::new(scope, p.conn).into();
+    let mcv: Local<v8::Value> = v8::Boolean::new(scope, p.moved_conn).into();
+    let mov: Local<v8::Value> = v8::Boolean::new(scope, p.mo).into();
+    let sv = scan_nid_array(scope, &p.s, empty);
+    let lv = scan_nid_array(scope, &p.l, empty);
+    let yv = scan_nid_array(scope, &p.y, empty);
+    let fv = scan_nid_array(scope, &p.f, empty);
+    let ev = scan_nid_array(scope, &p.e, empty);
+    let (ce_v, dce_v) = if p.ce.is_empty() && p.dce.is_empty() {
+        (empty, empty)
+    } else {
+        let tag_u = istr_lt(scope, b"u");
+        let tag_c = istr_lt(scope, b"c");
+        let tag_d = istr_lt(scope, b"d");
+        let ce_v = if p.ce.is_empty() {
+            empty
         } else {
-            is_weak_ref(scope, global, e)
-        };
-        if is_wr {
-            if let Some(dfn) = eo
-                .get(scope, dk.into())
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            {
-                if let Some(w) = dfn.call(scope, eo.into(), &[]) {
-                    if !w.is_undefined() {
-                        let _ = cache.set(scope, nid, w);
-                    }
-                }
+            let ce_arr = v8::Array::new(scope, p.ce.len() as i32);
+            for (i, &(nid, tag)) in p.ce.iter().enumerate() {
+                let pair = v8::Array::new(scope, 2);
+                pair.set_index(scope, 0, v8::Integer::new(scope, nid).into());
+                let ts = match tag {
+                    2 => tag_c,
+                    3 => tag_d,
+                    _ => tag_u,
+                };
+                pair.set_index(scope, 1, ts.into());
+                ce_arr.set_index(scope, i as u32, pair.into());
             }
+            ce_arr.into()
+        };
+        let dce_v = if p.dce.is_empty() {
+            empty
+        } else {
+            let dce_arr = v8::Array::new(scope, p.dce.len() as i32);
+            for (i, &nid) in p.dce.iter().enumerate() {
+                let pair = v8::Array::new(scope, 2);
+                pair.set_index(scope, 0, v8::Integer::new(scope, nid).into());
+                pair.set_index(scope, 1, tag_d.into());
+                dce_arr.set_index(scope, i as u32, pair.into());
+            }
+            dce_arr.into()
+        };
+        (ce_v, dce_v)
+    };
+    let nd_v = if p.nd.is_empty() {
+        empty
+    } else {
+        let nd_arr = v8::Array::new(scope, p.nd.len() as i32);
+        for (i, name) in p.nd.iter().enumerate() {
+            let s = v8_str(scope, name);
+            nd_arr.set_index(scope, i as u32, s.into());
         }
-    }
+        nd_arr.into()
+    };
+    let sc_v = scan_nid_array(scope, &p.sc, empty);
+    let names: [Local<Name>; 14] = [
+        istr_lt(scope, b"k").into(),
+        istr_lt(scope, b"c").into(),
+        istr_lt(scope, b"mc").into(),
+        istr_lt(scope, b"mo").into(),
+        istr_lt(scope, b"s").into(),
+        istr_lt(scope, b"l").into(),
+        istr_lt(scope, b"y").into(),
+        istr_lt(scope, b"f").into(),
+        istr_lt(scope, b"e").into(),
+        istr_lt(scope, b"a").into(),
+        istr_lt(scope, b"ce").into(),
+        istr_lt(scope, b"dce").into(),
+        istr_lt(scope, b"nd").into(),
+        istr_lt(scope, b"sc").into(),
+    ];
+    let vals = [
+        kv, cv, mcv, mov, sv, lv, yv, fv, ev, empty, ce_v, dce_v, nd_v, sc_v,
+    ];
+    let null_p: Local<v8::Value> = v8::null(scope).into();
+    v8::Object::with_prototype_and_properties(scope, null_p, &names, &vals).into()
 }
 
-pub(crate) fn wrap_demote_scan(
+fn collect_nids_from_scan_arr(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
     scan: Local<'_, v8::Object>,
-) {
+) -> Vec<i32> {
     let ak = istr_lt(scope, b"a");
     let Some(arr) = scan
         .get(scope, ak.into())
         .and_then(|v| Local::<v8::Array>::try_from(v).ok())
     else {
-        return;
+        return Vec::new();
     };
     let len = arr.length();
-    if len == 0 {
-        return;
-    }
-    let ck = istr_lt(scope, b"_cacheRef");
-    let Some(cache) = global
-        .get(scope, ck.into())
-        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
-    else {
-        return;
-    };
-    let (wr_priv, is_wr_priv) = wr_priv_keys(scope);
-    let mut wr_ctor: Option<Local<v8::Function>> = None;
-    let tv: Local<v8::Value> = v8::Boolean::new(scope, true).into();
+    let mut out = Vec::with_capacity(len as usize);
     for i in 0..len {
-        let Some(nid) = arr.get_index(scope, i) else {
-            continue;
-        };
-        let Some(e) = cache.get(scope, nid) else {
-            continue;
-        };
-        let Ok(eo) = Local::<v8::Object>::try_from(e) else {
-            continue;
-        };
-        if !eo.is_proxy() {
-            if eo.has_private(scope, is_wr_priv).unwrap_or(false) {
-                continue;
-            }
-            if let Some(cached_wr) = eo.get_private(scope, wr_priv).filter(|v| v.is_object()) {
-                let _ = cache.set(scope, nid, cached_wr);
-                continue;
-            }
-        } else if is_weak_ref(scope, global, e) {
-            continue;
-        }
-        let ctor = match wr_ctor {
-            Some(c) => c,
-            None => {
-                let wk = istr_lt(scope, b"WeakRef");
-                let Some(c) = global
-                    .get(scope, wk.into())
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                else {
-                    return;
-                };
-                wr_ctor = Some(c);
-                c
-            }
-        };
-        if let Some(wr) = ctor.new_instance(scope, &[e]) {
-            let _ = wr.set_private(scope, is_wr_priv, tv);
-            if !eo.is_proxy() {
-                let _ = eo.set_private(scope, wr_priv, wr.into());
-            }
-            let _ = cache.set(scope, nid, wr.into());
+        if let Some(nid) = arr.get_index(scope, i).and_then(|v| v.int32_value(scope)) {
+            out.push(nid);
         }
     }
+    out
 }
 
 pub(crate) fn run_scan_op<'s>(
@@ -1184,6 +1037,44 @@ pub(crate) fn run_scan_op<'s>(
     batch: bool,
     hint_node: Option<(i32, Local<'_, v8::Object>)>,
 ) -> Option<Local<'s, v8::Value>> {
+    // Direct Rust-to-Rust DomHost fast path: zero `_OPS` lookup, zero `v8::Function::Call`,
+    // and zero V8 Array allocation for wrapper promote/demote (`a`) or slotchange (`sc`).
+    if a0.is_number() {
+        if let Some(n0) = a0.int32_value(scope) {
+            let n1 = if a1.is_number() {
+                a1.int32_value(scope).unwrap_or(-1)
+            } else {
+                -1
+            };
+            let direct = with_dom_host(scope, |h| match kind {
+                0 => Some(Some(h.scan_append(n0, n1, batch))),
+                1 => Some(Some(h.scan_insert_before(n0, n1, batch))),
+                2 => Some(h.scan_remove(n0, n1, batch)),
+                3 => Some(Some(h.scan_subtree(n0))),
+                _ => None,
+            });
+            if let Some(Some(payload_opt)) = direct {
+                let Some(payload) = payload_opt else {
+                    return Some(v8::Integer::new(scope, -1).into());
+                };
+                if kind != 3 {
+                    super::bootstrap_d2::bump_mutation_epoch(scope, global);
+                }
+                match kind {
+                    0 | 1 => wrapper_promote_nids(scope, &payload.a, hint_node),
+                    2 => wrapper_demote_nids(scope, &payload.a),
+                    _ => {}
+                }
+                if kind != 3 && !payload.sc.is_empty() {
+                    super::domcore_sub_d2::enqueue_slotchange_i32s(scope, global, &payload.sc);
+                }
+                drain_pending_gc(scope);
+                return Some(encode_dom_scan_payload(scope, &payload, kind));
+            }
+        }
+    }
+
+    // Standalone fallback when no `DomHost` is installed.
     let ok = istr_lt(scope, b"_OPS");
     let ops = global
         .get(scope, ok.into())
@@ -1200,11 +1091,7 @@ pub(crate) fn run_scan_op<'s>(
         .get(scope, fk.into())
         .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
     let scan_val = match kind {
-        0 | 1 => {
-            let b = v8::Boolean::new(scope, batch);
-            op_fn.call(scope, ops.into(), &[a0, a1, b.into()])?
-        }
-        2 => {
+        0..=2 => {
             let b = v8::Boolean::new(scope, batch);
             op_fn.call(scope, ops.into(), &[a0, a1, b.into()])?
         }
@@ -1219,8 +1106,14 @@ pub(crate) fn run_scan_op<'s>(
     }
     if let Ok(scan_obj) = Local::<v8::Object>::try_from(scan_val) {
         match kind {
-            0 | 1 => wrap_promote_scan(scope, global, scan_obj, hint_node),
-            2 => wrap_demote_scan(scope, global, scan_obj),
+            0 | 1 => {
+                let nids = collect_nids_from_scan_arr(scope, scan_obj);
+                wrapper_promote_nids(scope, &nids, hint_node);
+            }
+            2 => {
+                let nids = collect_nids_from_scan_arr(scope, scan_obj);
+                wrapper_demote_nids(scope, &nids);
+            }
             _ => {}
         }
         if kind != 3 {
@@ -1230,54 +1123,12 @@ pub(crate) fn run_scan_op<'s>(
             }
         }
     }
+    drain_pending_gc(scope);
     Some(scan_val)
 }
 
-unsafe extern "C" fn cb_wrap_promote(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(scan) = Local::<v8::Object>::try_from(args.get(0)) else {
-        return;
-    };
-    let global = scope.get_current_context().global(scope);
-    wrap_promote_scan(scope, global, scan, None);
-}
-
-unsafe extern "C" fn cb_wrap_demote(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(scan) = Local::<v8::Object>::try_from(args.get(0)) else {
-        return;
-    };
-    let global = scope.get_current_context().global(scope);
-    wrap_demote_scan(scope, global, scan);
-}
-
 pub fn install_wrap_lifetime(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    let fin_val: Local<'_, v8::Value> = get_prop(scope, global, "FinalizationRegistry")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        .and_then(|ctor| {
-            let cb = make_native_fn(scope, cb_wrap_fin_cb, "", 1, None)?;
-            ctor.new_instance(scope, &[cb.into()]).map(|o| o.into())
-        })
-        .unwrap_or_else(|| v8::undefined(scope).into());
-    let fin_slot = alloc_patch_slot(scope, global, fin_val);
-    let fin_smi = v8::Integer::new(scope, fin_slot);
-
     if let Some(f) = make_native_fn(scope, cb_cache_live, "_cacheLive", 1, None) {
         install_hidden_val(scope, global, "_cacheLive", f.into());
-    }
-    if let Some(f) = make_native_fn(scope, cb_wrap_birth, "_wrapBirth", 2, Some(fin_smi.into())) {
-        install_hidden_val(scope, global, "_wrapBirth", f.into());
-    }
-    if let Some(f) = make_native_fn(scope, cb_wrap_promote, "_wrapPromote", 1, None) {
-        install_hidden_val(scope, global, "_wrapPromote", f.into());
-    }
-    if let Some(f) = make_native_fn(scope, cb_wrap_demote, "_wrapDemote", 1, None) {
-        install_hidden_val(scope, global, "_wrapDemote", f.into());
     }
 }

@@ -137,39 +137,32 @@ fn hit_universe<'s>(
             }
         }
     }
-    let cache =
-        get_prop(scope, global, "_cache").and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    let sr_ctor =
-        get_prop(scope, global, "ShadowRoot").and_then(|v| Local::<v8::Function>::try_from(v).ok());
     let star = v8_str(scope, "*");
     let mut oi = 0usize;
     while oi < out.len() {
         let cur = out[oi];
         oi += 1;
-        let nid = get_prop(scope, cur, "_nid")
-            .and_then(|v| v.int32_value(scope))
-            .unwrap_or(0);
+        let nid = crate::dom_wrapper::dom_node_nid(scope, cur).unwrap_or(0);
         let Some((root_nid, mode)) = by_host.get(&nid).cloned() else {
             continue;
         };
-        let rn = v8::Integer::new(scope, root_nid);
-        let mut root = cache
-            .and_then(|c| call_method(scope, c, "get", &[rn.into()]))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        let mut root = crate::dom_wrapper::wrapper_get(scope, root_nid);
         if root.is_none() {
-            if let Some(ctor) = sr_ctor {
-                let init = v8::Object::new(scope);
-                let mv = v8_str(scope, &mode);
-                set_prop(scope, init, "mode", mv.into());
-                if let Some(r) = ctor.new_instance(scope, &[rn.into(), cur.into(), init.into()]) {
-                    if let Some(c) = cache {
-                        let _ = call_method(scope, c, "set", &[rn.into(), r.into()]);
-                    }
-                    let srk = v8_str(scope, "_shadowRoot");
-                    let _ =
-                        call_global(scope, global, "__def", &[cur.into(), srk.into(), r.into()]);
-                    root = Some(r);
-                }
+            if let Some(r) = super::dom_wrap_sel_d1h::mint_shadow_root(
+                scope,
+                global,
+                root_nid,
+                cur.into(),
+                mode == "closed",
+                false,
+                false,
+                false,
+                false,
+            ) {
+                crate::dom_wrapper::wrapper_insert_strong(scope, root_nid, r);
+                let srk = v8_str(scope, "_shadowRoot");
+                let _ = call_global(scope, global, "__def", &[cur.into(), srk.into(), r.into()]);
+                root = Some(r);
             }
         }
         if let Some(r) = root {

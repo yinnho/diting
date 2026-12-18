@@ -53,6 +53,7 @@
 //!   poll 自动重投，无需特殊处理。
 
 pub mod dom_host;
+pub mod dom_wrapper;
 pub mod driver;
 pub mod foreground;
 pub mod inspector;

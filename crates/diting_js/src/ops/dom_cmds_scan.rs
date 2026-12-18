@@ -610,81 +610,64 @@ fn scan_guard(f: impl FnOnce() -> ScanPayload + std::panic::UnwindSafe) -> ScanP
     std::panic::catch_unwind(f).unwrap_or_default()
 }
 
-/// Borrow the realm's shared state + dom the way op_dom_inner does — the
-/// tree mutates through interior mutability, no clone. The returned tuple
-/// borrows `shared`, which the caller must keep alive in a local.
-macro_rules! scan_op_state {
-    ($state:expr, $shared:ident, $gs:ident, $dom:ident) => {
-        let $shared = $state.borrow::<SharedState>().clone();
-        let $gs = $shared.borrow();
-        // `return` exits the closure (yielding the empty scan), not the op —
-        // the Ok() wrap happens at the op body.
-        let $dom = match &$gs.dom {
-            Some(d) => d,
-            None => return ScanPayload::default(),
-        };
-    };
-}
-
-#[diting_op]
-#[object]
-pub(super) fn op_scan_append(
-    state: &OpState,
+pub(super) fn scan_append_shared(
+    shared: &SharedState,
     parent: i32,
     child: i32,
     batch: bool,
-) -> Result<CompactScanPayload, deno_error::JsErrorBox> {
-    Ok(CompactScanPayload(scan_guard(
-        std::panic::AssertUnwindSafe(|| {
-            scan_op_state!(state, shared, gs, dom);
-            let parent_id = NodeId::new(parent.max(0) as u32);
-            let child_id = NodeId::new(child.max(0) as u32);
-            #[cfg(feature = "screenshot")]
-            if dom.is_connected(parent_id) || dom.is_connected(child_id) {
-                gs.drop_layout();
-            } else {
-                gs.drop_iframe_layout();
-            }
-            append_scan_impl(&gs, dom, parent_id, child_id, batch)
-        }),
-    )))
+) -> ScanPayload {
+    scan_guard(std::panic::AssertUnwindSafe(|| {
+        let gs = shared.borrow();
+        let Some(dom) = &gs.dom else {
+            return ScanPayload::default();
+        };
+        let parent_id = NodeId::new(parent.max(0) as u32);
+        let child_id = NodeId::new(child.max(0) as u32);
+        #[cfg(feature = "screenshot")]
+        if dom.is_connected(parent_id) || dom.is_connected(child_id) {
+            gs.drop_layout();
+        } else {
+            gs.drop_iframe_layout();
+        }
+        append_scan_impl(&gs, dom, parent_id, child_id, batch)
+    }))
 }
 
-#[diting_op]
-#[object]
-pub(super) fn op_scan_insert_before(
-    state: &OpState,
+pub(super) fn scan_insert_before_shared(
+    shared: &SharedState,
     new_node: i32,
     ref_node: i32,
     batch: bool,
-) -> Result<CompactScanPayload, deno_error::JsErrorBox> {
-    Ok(CompactScanPayload(scan_guard(
-        std::panic::AssertUnwindSafe(|| {
-            scan_op_state!(state, shared, gs, dom);
-            let new_id = NodeId::new(new_node.max(0) as u32);
-            let ref_id = NodeId::new(ref_node.max(0) as u32);
-            #[cfg(feature = "screenshot")]
-            if dom.is_connected(ref_id) || dom.is_connected(new_id) {
-                gs.drop_layout();
-            } else {
-                gs.drop_iframe_layout();
-            }
-            insert_before_scan_impl(&gs, dom, new_id, ref_id, batch)
-        }),
-    )))
+) -> ScanPayload {
+    scan_guard(std::panic::AssertUnwindSafe(|| {
+        let gs = shared.borrow();
+        let Some(dom) = &gs.dom else {
+            return ScanPayload::default();
+        };
+        let new_id = NodeId::new(new_node.max(0) as u32);
+        let ref_id = NodeId::new(ref_node.max(0) as u32);
+        #[cfg(feature = "screenshot")]
+        if dom.is_connected(ref_id) || dom.is_connected(new_id) {
+            gs.drop_layout();
+        } else {
+            gs.drop_iframe_layout();
+        }
+        insert_before_scan_impl(&gs, dom, new_id, ref_id, batch)
+    }))
 }
 
-#[diting_op]
-#[object]
-pub(super) fn op_scan_remove(
-    state: &OpState,
+pub(super) fn scan_remove_shared(
+    shared: &SharedState,
     child: i32,
     expected_parent: i32,
     batch: bool,
-) -> Result<RemoveScanPayload, deno_error::JsErrorBox> {
+) -> Option<ScanPayload> {
     let mut not_child = false;
     let payload = scan_guard(std::panic::AssertUnwindSafe(|| {
-        scan_op_state!(state, shared, gs, dom);
+        let gs = shared.borrow();
+        let Some(dom) = &gs.dom else {
+            return ScanPayload::default();
+        };
         let child_id = NodeId::new(child.max(0) as u32);
         if expected_parent >= 0 {
             let actual_p = dom.with_node(child_id, |n| n.parent).flatten();
@@ -701,11 +684,78 @@ pub(super) fn op_scan_remove(
         }
         remove_scan_impl(&gs, dom, child_id, batch)
     }));
-    Ok(RemoveScanPayload(if not_child {
+    if not_child {
         None
     } else {
         Some(payload)
+    }
+}
+
+pub(super) fn scan_subtree_shared(shared: &SharedState, nid: i32) -> ScanPayload {
+    scan_guard(std::panic::AssertUnwindSafe(|| {
+        let gs = shared.borrow();
+        let Some(dom) = &gs.dom else {
+            return ScanPayload::default();
+        };
+        let nid = NodeId::new(nid.max(0) as u32);
+        let conn = dom
+            .shadow_including_root(nid)
+            .is_some_and(|r| r == dom.document());
+        let ce_states = gs.ce_state.borrow();
+        scan_families(
+            dom,
+            nid,
+            conn,
+            false,
+            &super::named_reg::NamedDelta::default(),
+            &ce_states,
+        )
     }))
+}
+
+#[diting_op]
+#[object]
+pub(super) fn op_scan_append(
+    state: &OpState,
+    parent: i32,
+    child: i32,
+    batch: bool,
+) -> Result<CompactScanPayload, deno_error::JsErrorBox> {
+    let shared = state.borrow::<SharedState>().clone();
+    Ok(CompactScanPayload(scan_append_shared(
+        &shared, parent, child, batch,
+    )))
+}
+
+#[diting_op]
+#[object]
+pub(super) fn op_scan_insert_before(
+    state: &OpState,
+    new_node: i32,
+    ref_node: i32,
+    batch: bool,
+) -> Result<CompactScanPayload, deno_error::JsErrorBox> {
+    let shared = state.borrow::<SharedState>().clone();
+    Ok(CompactScanPayload(scan_insert_before_shared(
+        &shared, new_node, ref_node, batch,
+    )))
+}
+
+#[diting_op]
+#[object]
+pub(super) fn op_scan_remove(
+    state: &OpState,
+    child: i32,
+    expected_parent: i32,
+    batch: bool,
+) -> Result<RemoveScanPayload, deno_error::JsErrorBox> {
+    let shared = state.borrow::<SharedState>().clone();
+    Ok(RemoveScanPayload(scan_remove_shared(
+        &shared,
+        child,
+        expected_parent,
+        batch,
+    )))
 }
 
 /// Standalone subtree scan for insertion paths whose mutation is not a
@@ -716,29 +766,8 @@ pub(super) fn op_scan_subtree(
     state: &OpState,
     nid: i32,
 ) -> Result<ScanPayload, deno_error::JsErrorBox> {
-    Ok(scan_guard(std::panic::AssertUnwindSafe(|| {
-        let shared = state.borrow::<SharedState>().clone();
-        let gs = shared.borrow();
-        let dom = match &gs.dom {
-            Some(d) => d,
-            None => return ScanPayload::default(),
-        };
-        let nid = NodeId::new(nid.max(0) as u32);
-        let conn = dom
-            .shadow_including_root(nid)
-            .is_some_and(|r| r == dom.document());
-        // Hoist the guard out of the tail expression — closure tails drop
-        // temporaries before locals, which the borrow checker rejects.
-        let ce_states = gs.ce_state.borrow();
-        scan_families(
-            dom,
-            nid,
-            conn,
-            false,
-            &super::named_reg::NamedDelta::default(),
-            &ce_states,
-        )
-    })))
+    let shared = state.borrow::<SharedState>().clone();
+    Ok(scan_subtree_shared(&shared, nid))
 }
 
 /// Returns `true` if the active document's `DomTree` was parsed in quirks mode

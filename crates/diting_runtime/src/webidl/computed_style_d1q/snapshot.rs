@@ -37,11 +37,11 @@ pub(super) fn el_nid_and_arg2(
     let el_o = Local::<v8::Object>::try_from(el)
         .ok()
         .filter(|_| !el.is_null_or_undefined())?;
-    let nid_v = get_prop(scope, el_o, "_nid").filter(|v| !v.is_null_or_undefined())?;
-    let nid_i = nid_v.int32_value(scope).unwrap_or(0);
+    let nid_i = crate::dom_wrapper::dom_node_nid(scope, el_o)?;
     if nid_i < 0 {
         return None;
     }
+    let nid_v: Local<v8::Value> = v8::Integer::new(scope, nid_i).into();
     let has_iframes =
         get_prop(scope, global, "__diting_iframeDocCount").is_some_and(|v| v.boolean_value(scope));
     let vp_suffix = if has_iframes {

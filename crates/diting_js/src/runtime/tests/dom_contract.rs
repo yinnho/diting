@@ -660,3 +660,239 @@ fn round50_element_text_content_fast_path_detaches_old_text_and_respects_mo() {
         })
     );
 }
+
+#[test]
+fn native_dom_wrapper_internal_fields_zero_own_nid_and_ctors() {
+    let mut rt = setup_runtime(
+        r#"<html><body><div id="box"></div><form id="frm"><select id="sel"></select></form></body></html>"#,
+    );
+    let js_res = rt
+        .evaluate(
+            r#"(() => {
+                const div = document.getElementById('box');
+                const frm = document.getElementById('frm');
+                const sel = document.getElementById('sel');
+                const txt = new Text('a');
+                const com = new Comment('b');
+                const frag = new DocumentFragment();
+                const doc2 = new Document();
+                const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+                const math = document.createElementNS('http://www.w3.org/1998/Math/MathML', 'math');
+                const attr = document.createAttribute('data-k');
+                const img = new Image(10, 20);
+                const opt = new Option('lbl', 'val');
+                const aud = new Audio();
+                class XNativeEl extends HTMLElement {
+                    constructor() { super(); this.flag = 7; }
+                }
+                customElements.define('x-native-el', XNativeEl);
+                const ce = new XNativeEl();
+
+                globalThis.__probeNodes = [div, frm, sel, txt, com, frag, doc2, svg, math, ce];
+                globalThis.__probeAttr = attr;
+
+                // Plain DOM nodes have ZERO own properties (no own `_nid`).
+                // `<form>` exposes indexed/named own keys per HTML spec and `Document`
+                // exposes `[LegacyUnforgeable] location`, but neither has an own `_nid`.
+                const plainNodes = [div, sel, txt, com, frag, svg, math, img, opt, aud];
+                const nonEmptyOwn = plainNodes
+                    .map((n, i) => [i, n.nodeName, Object.getOwnPropertyNames(n)])
+                    .filter(([, , ks]) => ks.length > 0);
+                const noOwnNid = [div, frm, sel, txt, com, frag, doc2, svg, math, img, opt, aud].every(
+                    (n) => !Object.prototype.hasOwnProperty.call(n, '_nid')
+                        && typeof n._nid === 'number'
+                        && n._nid >= 0
+                );
+                const ownNamesOk = nonEmptyOwn.length === 0 && noOwnNid;
+                const ceOk = ce instanceof XNativeEl
+                    && ce instanceof HTMLElement
+                    && ce.flag === 7
+                    && !Object.prototype.hasOwnProperty.call(ce, '_nid')
+                    && typeof ce._nid === 'number';
+                const nodeProtoHidesNid = !Object.getOwnPropertyNames(Node.prototype).includes('_nid');
+                const attrNoNid = attr._nid === undefined && !Object.prototype.hasOwnProperty.call(attr, '_nid');
+
+                const illegalCtors = [
+                    'HTMLDivElement', 'HTMLElement', 'Node', 'Element',
+                    'CharacterData', 'CDATASection', 'ProcessingInstruction',
+                    'DocumentType', 'ShadowRoot', 'HTMLDocument', 'XMLDocument',
+                    'SVGElement', 'SVGSVGElement', 'MathMLElement',
+                    'Attr', 'NodeList', 'ImageBitmap', 'Selection',
+                ];
+                const illegalResults = {};
+                for (const name of illegalCtors) {
+                    const C = globalThis[name];
+                    let zeroOk = false;
+                    let argOk = false;
+                    try { new C(); } catch (e) {
+                        zeroOk = e instanceof TypeError && /Illegal constructor/.test(e.message);
+                    }
+                    try { new C(Symbol('fake'), 1); } catch (e) {
+                        argOk = e instanceof TypeError && /Illegal constructor/.test(e.message);
+                    }
+                    if (!zeroOk || !argOk) illegalResults[name] = { zeroOk, argOk };
+                }
+
+                const legacyGone = typeof globalThis['__diting_' + 'ctorMint'] === 'undefined'
+                    && typeof globalThis['_cache' + 'Ref'] === 'undefined'
+                    && typeof globalThis['_wrap' + 'Birth'] === 'undefined'
+                    && typeof globalThis['_wrap' + 'Promote'] === 'undefined'
+                    && typeof globalThis['_wrap' + 'Demote'] === 'undefined';
+
+                return {
+                    ownNamesOk,
+                    nonEmptyOwn,
+                    ceOk,
+                    nodeProtoHidesNid,
+                    attrNoNid,
+                    textData: txt.data,
+                    commentData: com.data,
+                    optVal: opt.value,
+                    illegalFailed: Object.keys(illegalResults),
+                    legacyGone,
+                };
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(
+        js_res,
+        serde_json::json!({
+            "ownNamesOk": true,
+            "nonEmptyOwn": [],
+            "ceOk": true,
+            "nodeProtoHidesNid": true,
+            "attrNoNid": true,
+            "textData": "a",
+            "commentData": "b",
+            "optVal": "val",
+            "illegalFailed": [],
+            "legacyGone": true,
+        })
+    );
+
+    // Inspect V8 internal fields directly from Rust.
+    rt.runtime.with_scope(|scope| {
+        let global = scope.get_current_context().global(scope);
+        let pk = v8::String::new(scope, "__probeNodes").unwrap();
+        let arr: v8::Local<v8::Array> = global.get(scope, pk.into()).unwrap().try_into().unwrap();
+        let nk = v8::String::new(scope, "_nid").unwrap();
+        for i in 0..arr.length() {
+            let obj: v8::Local<v8::Object> = arr.get_index(scope, i).unwrap().try_into().unwrap();
+            let raw_target = if obj.is_proxy() {
+                v8::Local::<v8::Proxy>::try_from(obj)
+                    .unwrap()
+                    .get_target(scope)
+                    .try_into()
+                    .unwrap()
+            } else {
+                obj
+            };
+            assert!(
+                raw_target.internal_field_count() >= 2,
+                "probe node {i} must have >= 2 internal fields"
+            );
+            assert!(
+                diting_runtime::dom_wrapper::is_dom_wrapper_unwrapped(scope, raw_target),
+                "probe node {i} must carry native DOM brand in InternalField(1)"
+            );
+            let field_nid = diting_runtime::dom_wrapper::dom_node_nid(scope, obj).unwrap();
+            let getter_nid = obj
+                .get(scope, nk.into())
+                .unwrap()
+                .int32_value(scope)
+                .unwrap();
+            assert_eq!(
+                field_nid, getter_nid,
+                "InternalField(0) must match Node.prototype._nid"
+            );
+        }
+        let ak = v8::String::new(scope, "__probeAttr").unwrap();
+        let attr: v8::Local<v8::Object> = global.get(scope, ak.into()).unwrap().try_into().unwrap();
+        assert!(attr.internal_field_count() >= 2);
+        assert!(diting_runtime::dom_wrapper::is_dom_wrapper_unwrapped(
+            scope, attr
+        ));
+        assert_eq!(diting_runtime::dom_wrapper::dom_node_nid(scope, attr), None);
+    });
+}
+
+#[test]
+fn native_dom_wrapper_identity_and_detached_subtree_gc() {
+    let mut rt = setup_runtime(r#"<html><body><div id="box"></div></body></html>"#);
+    let setup = rt
+        .evaluate(
+            r#"(() => {
+                const a = document.getElementById('box');
+                const b = document.querySelector('#box');
+                a.expando = 42;
+                const sameIdentity = a === b && b.expando === 42;
+
+                // Detach + re-attach preserves wrapper identity and expando.
+                a.remove();
+                document.body.appendChild(a);
+                const survivedReattach = document.querySelector('#box') === a && a.expando === 42;
+
+                // Create a connected subtree, remove it, and drop all JS refs.
+                const sub = document.createElement('div');
+                const leaf = document.createElement('span');
+                sub.appendChild(leaf);
+                document.body.appendChild(sub);
+                const subNid = sub._nid;
+                const leafNid = leaf._nid;
+                sub.remove();
+                return { sameIdentity, survivedReattach, subNid, leafNid };
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(setup["sameIdentity"], serde_json::json!(true));
+    assert_eq!(setup["survivedReattach"], serde_json::json!(true));
+    let sub_nid = setup["subNid"].as_u64().unwrap() as u32;
+    let leaf_nid = setup["leafNid"].as_u64().unwrap() as u32;
+
+    // Drain end-of-turn microtasks (context MicrotaskQueue, e.g. animation
+    // insertion pending queue) before triggering V8 GC + DomWrapperTable
+    // weak-finalizer drain (no JS FinalizationRegistry!).
+    rt.runtime.with_scope(|scope| {
+        let ctx = scope.get_current_context();
+        if let Some(mq) = ctx.get_microtask_queue() {
+            mq.perform_checkpoint(scope);
+        } else {
+            scope.perform_microtask_checkpoint();
+        }
+        scope.clear_kept_objects();
+    });
+    let mut freed = false;
+    for _ in 0..4 {
+        rt.shrink_heap();
+        let is_freed = {
+            let st = rt.state.borrow();
+            let dom = st.dom.as_ref().expect("dom attached");
+            dom.get_node(diting_dom::NodeId::new(sub_nid)).is_none()
+                && dom.get_node(diting_dom::NodeId::new(leaf_nid)).is_none()
+        };
+        if is_freed {
+            freed = true;
+            break;
+        }
+    }
+    assert!(
+        freed,
+        "detached subtree ({sub_nid}, {leaf_nid}) should be freed via v8::Weak finalizer"
+    );
+
+    // Confirm generational slot recycling: allocating a fresh element reuses
+    // a freed 24-bit slot with an incremented 7-bit generation, and our
+    // DomWrapperTable keeps the new wrapper distinct from the freed nid.
+    let next_nid = rt
+        .evaluate("({ nid: document.createElement('div')._nid })")
+        .unwrap()["nid"]
+        .as_u64()
+        .unwrap() as u32;
+    assert_ne!(next_nid, sub_nid);
+    assert_ne!(next_nid, leaf_nid);
+    let slot_recycled_gen = (next_nid >> 24) > 0;
+    assert!(
+        slot_recycled_gen,
+        "expected fresh element nid ({next_nid:#x}) to recycle a freed DomTree slot with bumped generation"
+    );
+}

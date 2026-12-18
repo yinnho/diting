@@ -158,8 +158,7 @@ pub(super) unsafe extern "C" fn cb_svg_root_one(info: *const FunctionCallbackInf
 pub(super) unsafe extern "C" fn cb_svg_root_noop(_: *const FunctionCallbackInfo) {}
 
 fn is_real_svg_svg_element(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8::Object>) -> bool {
-    let nid_k = v8::String::new(scope, "_nid").unwrap();
-    if !this.has_own_property(scope, nid_k.into()).unwrap_or(false) {
+    if crate::dom_wrapper::dom_node_nid(scope, this).is_none() {
         return false;
     }
     let ln = get_prop(scope, this, "localName")

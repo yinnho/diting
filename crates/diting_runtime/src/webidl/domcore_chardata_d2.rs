@@ -6,7 +6,7 @@
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
-use super::bootstrap_d2::{bump_mutation_epoch, hide_own_underscore_props};
+use super::bootstrap_d2::bump_mutation_epoch;
 use super::dom_shims_d1c::install_hidden_val;
 use super::domcore_node_d2::{
     cb_dom_nid_ctor, cb_node_text_content_get, dom_checked, nid_val, ops_obj, wrap_node,
@@ -16,7 +16,7 @@ use super::domcore_node_ns_d2::{
     cb_node_lookup_prefix,
 };
 use super::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot, RawCb};
-use super::htmlelem_core_d2::{build_elem_sub_ctor, def_own_hidden, push_hide_list};
+use super::htmlelem_core_d2::{build_elem_sub_ctor, push_hide_list};
 use super::svg_values_d1q::{svg_dacc, svg_dmth, svg_throw_dom, svg_throw_type};
 
 pub(crate) fn domcore_chardata_external_refs() -> [RawCb; 24] {
@@ -56,21 +56,14 @@ unsafe extern "C" fn cb_pi_ctor(info: *const FunctionCallbackInfo) {
     if !args.is_construct_call() {
         svg_throw_type(
             scope,
-            "Class constructor ProcessingInstruction cannot be invoked without 'new'",
+            "Failed to construct 'ProcessingInstruction': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
         );
         return;
     }
-    let global = scope.get_current_context().global(scope);
-    let mint = get_prop(scope, global, "__diting_ctorMint");
-    let is_minted = args.length() >= 3 && mint.is_some_and(|m| args.get(0).strict_equals(m));
-    if !is_minted {
-        svg_throw_type(scope, "Illegal constructor");
-        return;
-    }
-    let this = args.this();
-    def_own_hidden(scope, this, "_nid", args.get(1));
-    def_own_hidden(scope, this, "_target", args.get(2));
-    hide_own_underscore_props(scope, this);
+    svg_throw_type(
+        scope,
+        "Failed to construct 'ProcessingInstruction': Illegal constructor",
+    );
 }
 
 unsafe extern "C" fn cb_node_get_root_node(info: *const FunctionCallbackInfo) {
@@ -692,34 +685,33 @@ unsafe extern "C" fn cb_leaf_clone_node(info: *const FunctionCallbackInfo) {
             }
         }
         2 => {
-            if let (Some(ops), Some(ctor)) = (
-                ops_obj(scope, global),
-                cfg.get_index(scope, 1)
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
-            ) {
-                if let Some(nid) = call_method(scope, ops, "op_create_text_node", &[data_v]) {
-                    let mint = get_prop(scope, global, "__diting_ctorMint")
-                        .unwrap_or_else(|| v8::undefined(scope).into());
-                    if let Some(inst) = ctor.new_instance(scope, &[mint, nid]) {
-                        rv.set(inst.into());
-                    }
+            let data_s = data_v.to_rust_string_lossy(scope);
+            let nid_i = crate::dom_host::with_dom_host(scope, |h| h.create_text_node(&data_s))
+                .or_else(|| {
+                    ops_obj(scope, global)
+                        .and_then(|ops| call_method(scope, ops, "op_create_text_node", &[data_v]))
+                        .and_then(|v| v.int32_value(scope))
+                });
+            if let Some(nid_i) = nid_i {
+                if let Some(inst) = super::dom_wrap_sel_d1h::mint_cdata(scope, global, nid_i) {
+                    crate::dom_wrapper::wrapper_insert_strong(scope, nid_i, inst);
+                    rv.set(inst.into());
                 }
             }
         }
         _ => {
-            if let (Some(ops), Some(ctor)) = (
-                ops_obj(scope, global),
-                cfg.get_index(scope, 1)
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
-            ) {
-                let tgt =
-                    get_prop(scope, this, "_target").unwrap_or_else(|| v8_str(scope, "").into());
-                if let Some(nid) = call_method(scope, ops, "op_create_text_node", &[data_v]) {
-                    let mint = get_prop(scope, global, "__diting_ctorMint")
-                        .unwrap_or_else(|| v8::undefined(scope).into());
-                    if let Some(inst) = ctor.new_instance(scope, &[mint, nid, tgt]) {
-                        rv.set(inst.into());
-                    }
+            let tgt = get_prop(scope, this, "_target").unwrap_or_else(|| v8_str(scope, "").into());
+            let data_s = data_v.to_rust_string_lossy(scope);
+            let nid_i = crate::dom_host::with_dom_host(scope, |h| h.create_text_node(&data_s))
+                .or_else(|| {
+                    ops_obj(scope, global)
+                        .and_then(|ops| call_method(scope, ops, "op_create_text_node", &[data_v]))
+                        .and_then(|v| v.int32_value(scope))
+                });
+            if let Some(nid_i) = nid_i {
+                if let Some(inst) = super::dom_wrap_sel_d1h::mint_pi(scope, global, nid_i, tgt) {
+                    crate::dom_wrapper::wrapper_insert_strong(scope, nid_i, inst);
+                    rv.set(inst.into());
                 }
             }
         }

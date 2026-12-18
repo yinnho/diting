@@ -430,31 +430,56 @@ fn sel_anchor_or_focus<'s>(
     }
 }
 
+pub(crate) fn mint_selection<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    doc_val: Local<'_, v8::Value>,
+) -> Option<Local<'s, v8::Object>> {
+    let proto = crate::dom_wrapper::get_priv_proto(scope, global, b"diting::selectionProto")
+        .or_else(|| {
+            get_prop(scope, global, "Selection")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(|c| get_prop(scope, c, "prototype"))
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        })?;
+    let inst = crate::dom_wrapper::alloc_plain_instance(scope, proto)?;
+    let k_doc = v8_str(scope, "_doc");
+    let k_range = v8_str(scope, "_range");
+    let k_dir = v8_str(scope, "_direction");
+    let nl = v8::null(scope);
+    let none = v8_str(scope, "none");
+    let _ = inst.define_own_property(scope, k_doc.into(), doc_val, PropertyAttribute::DONT_ENUM);
+    let _ = inst.define_own_property(
+        scope,
+        k_range.into(),
+        nl.into(),
+        PropertyAttribute::DONT_ENUM,
+    );
+    let _ = inst.define_own_property(
+        scope,
+        k_dir.into(),
+        none.into(),
+        PropertyAttribute::DONT_ENUM,
+    );
+    Some(inst)
+}
+
 unsafe extern "C" fn cb_selection_ctor(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let mint = get_prop(scope, global, "__diting_ctorMint");
-    let has_mint = args.is_construct_call()
-        && mint.is_some_and(|m| !m.is_undefined() && args.get(1).strict_equals(m));
-    if !has_mint {
+    if !args.is_construct_call() {
         throw_type_error(
             scope,
-            "Failed to construct 'Selection': Illegal constructor",
+            "Failed to construct 'Selection': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
         );
         return;
     }
-    let this = args.this();
-    let nl = v8::null(scope);
-    let none = v8_str(scope, "none");
-    set_prop(scope, this, "_doc", args.get(0));
-    set_prop(scope, this, "_range", nl.into());
-    set_prop(scope, this, "_direction", none.into());
-    let _ = call_global(scope, global, "__hideOwn", &[this.into()]);
-    rv.set(this.into());
+    throw_type_error(
+        scope,
+        "Failed to construct 'Selection': Illegal constructor",
+    );
 }
 
 // Getters:
@@ -1280,15 +1305,9 @@ fn selection_for<'s>(
             return existing;
         }
     }
-    if let Some(ctor) =
-        get_prop(scope, global, "Selection").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
-        let mint = get_prop(scope, global, "__diting_ctorMint")
-            .unwrap_or_else(|| v8::undefined(scope).into());
-        if let Some(inst) = ctor.new_instance(scope, &[doc.into(), mint]) {
-            set_prop(scope, doc, "_selection", inst.into());
-            return inst.into();
-        }
+    if let Some(inst) = mint_selection(scope, global, doc.into()) {
+        set_prop(scope, doc, "_selection", inst.into());
+        return inst.into();
     }
     v8::null(scope).into()
 }
@@ -1338,7 +1357,7 @@ pub(super) unsafe extern "C" fn cb_doc_get_selection_v2(info: *const FunctionCal
     let this = args.this();
     let is_doc = get_prop(scope, global, "document").is_some_and(|d| d.strict_equals(this.into()))
         || (is_instance_of_global(scope, global, this.into(), "Document")
-            && get_prop(scope, this, "_nid").is_some_and(|v| v.is_number()))
+            && crate::dom_wrapper::dom_node_nid(scope, this).is_some())
         || get_prop(scope, this, "_iframeEl").is_some_and(|v| v.is_object() && !v.is_null());
     if !is_doc {
         throw_type_error(scope, "Illegal invocation");
@@ -1455,6 +1474,8 @@ pub fn install_range_selection(scope: &mut v8::PinScope<'_, '_>, global: Local<v
             }
         }
         seal_iface(scope, ctor, proto);
+        crate::dom_wrapper::attach_plain_allocator(scope, proto);
+        crate::dom_wrapper::store_priv_proto(scope, global, b"diting::selectionProto", proto);
         let _ = call_global(scope, global, "_markNative", &[ctor.into()]);
     }
 

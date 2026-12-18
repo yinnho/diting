@@ -109,12 +109,15 @@ pub(crate) fn build_elem_sub_ctor<'s>(
     cb: RawCb,
     data: Option<Local<'s, v8::Value>>,
 ) -> Option<(Local<'s, v8::Function>, Local<'s, v8::Object>)> {
-    let mut b = v8::Function::builder_raw(cb).length(0);
+    let mut b = v8::FunctionTemplate::builder_raw(cb).length(0);
     if let Some(d) = data {
         b = b.data(d);
     }
-    let ctor = b.build(scope)?;
+    let tmpl = b.build(scope);
+    tmpl.instance_template(scope).set_internal_field_count(2);
     let nm = v8_str(scope, name);
+    tmpl.set_class_name(nm);
+    let ctor = tmpl.get_function(scope)?;
     ctor.set_name(nm);
     mark_native(scope, global, ctor);
     let ctor_obj: Local<v8::Object> = ctor.into();
@@ -134,6 +137,7 @@ pub(crate) fn build_elem_sub_ctor<'s>(
     let _ = proto.define_property(scope, ck, &cdesc);
 
     inherit_iface(scope, ctor.into(), proto, Some(parent_ctor.into()));
+    crate::dom_wrapper::attach_dom_allocator(scope, proto);
     Some((ctor, proto))
 }
 
@@ -168,19 +172,6 @@ pub(super) unsafe extern "C" fn cb_htmlelement_ctor(info: *const FunctionCallbac
         return;
     }
     let global = scope.get_current_context().global(scope);
-    let mint = get_prop(scope, global, "__diting_ctorMint");
-    if args.length() >= 2
-        && mint.is_some_and(|m| args.get(0).strict_equals(m))
-        && args.get(1).is_number()
-    {
-        // Fast minted path: V8 already allocated `args.this()` with the right
-        // prototype (`new_target.prototype`) via the constructor's cached initial_map
-        // in O(1); avoid chaining `Reflect.construct(Element, ..., new_target)` which
-        // leaks derived Maps into V8's `PrototypeInfo::derived_maps` WeakFixedArray.
-        let this = args.this();
-        def_own_hidden(scope, this, "_nid", args.get(1));
-        return;
-    }
     if let Some(upg) = get_prop(scope, global, "__ceUpgradeTarget")
         .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
     {
@@ -202,33 +193,36 @@ pub(super) unsafe extern "C" fn cb_htmlelement_ctor(info: *const FunctionCallbac
                     .to_string(scope)
                     .map(|s| s.to_rust_string_lossy(scope).to_ascii_lowercase())
                     .unwrap_or_default();
-                if let Some(ops) = get_prop(scope, global, "_OPS")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
-                    let tv = v8_str(scope, &tag_lc);
-                    let nsv = v8_str(scope, XHTML_NS);
-                    if let Some(nid_v) =
-                        call_method(scope, ops, "op_create_element", &[tv.into(), nsv.into()])
-                    {
-                        if let Some(fresh_o) = call_global(scope, global, "_wrapEl", &[nid_v])
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                let tv = v8_str(scope, &tag_lc);
+                let nid_i =
+                    crate::dom_host::with_dom_host(scope, |h| h.create_element(&tag_lc, XHTML_NS))
+                        .or_else(|| {
+                            let ops = get_prop(scope, global, "_OPS")
+                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+                            let nsv = v8_str(scope, XHTML_NS);
+                            call_method(scope, ops, "op_create_element", &[tv.into(), nsv.into()])
+                                .and_then(|v| v.int32_value(scope))
+                        });
+                if let Some(nid_i) = nid_i {
+                    let fresh_v = super::dom_wrap_sel_d1h::wrap_new_html_elem_direct(
+                        scope, global, nid_i, &tag_lc, tv,
+                    );
+                    if let Ok(fresh_o) = Local::<v8::Object>::try_from(fresh_v) {
+                        if let Some(nt_p) = Local::<v8::Object>::try_from(nt)
+                            .ok()
+                            .and_then(|nto| get_prop(scope, nto, "prototype"))
+                            .filter(|v| v.is_object())
                         {
-                            if let Some(nt_p) = Local::<v8::Object>::try_from(nt)
-                                .ok()
-                                .and_then(|nto| get_prop(scope, nto, "prototype"))
-                                .filter(|v| v.is_object())
-                            {
-                                let _ = fresh_o.set_prototype(scope, nt_p);
-                            }
-                            let _ = call_global(
-                                scope,
-                                global,
-                                "_ceSetUpgraded",
-                                &[fresh_o.into(), ce.into()],
-                            );
-                            rv.set(fresh_o.into());
-                            return;
+                            let _ = fresh_o.set_prototype(scope, nt_p);
                         }
+                        let _ = call_global(
+                            scope,
+                            global,
+                            "_ceSetUpgraded",
+                            &[fresh_o.into(), ce.into()],
+                        );
+                        rv.set(fresh_o.into());
+                        return;
                     }
                 }
             }
@@ -246,7 +240,6 @@ pub(super) unsafe extern "C" fn cb_html_sub_ctor(info: *const FunctionCallbackIn
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
     let Some(cfg) =
         read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
     else {
@@ -264,21 +257,10 @@ pub(super) unsafe extern "C" fn cb_html_sub_ctor(info: *const FunctionCallbackIn
         );
         return;
     }
-    let mint = get_prop(scope, global, "__diting_ctorMint");
-    let is_minted = args.length() >= 2
-        && mint.is_some_and(|m| args.get(0).strict_equals(m))
-        && args.get(1).is_number();
-    if !is_minted {
-        svg_throw_type(
-            scope,
-            &format!("Failed to construct '{name}': Illegal constructor"),
-        );
-        return;
-    }
-    // Fast minted path: V8 already allocated `args.this()` with `new_target.prototype`
-    // in O(1); skip nested `Reflect.construct` chains (HTML* -> HTMLElement -> Element).
-    let this = args.this();
-    def_own_hidden(scope, this, "_nid", args.get(1));
+    svg_throw_type(
+        scope,
+        &format!("Failed to construct '{name}': Illegal constructor"),
+    );
 }
 
 unsafe extern "C" fn cb_html_has_instance(info: *const FunctionCallbackInfo) {

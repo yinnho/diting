@@ -233,6 +233,7 @@ pub fn external_refs() -> Vec<v8::ExternalReference> {
     refs.extend(super::worklet_d2::worklet_d2_external_refs());
     refs.extend(super::js_nav_d2::js_nav_d2_external_refs());
     refs.extend(super::ws_stream_d2::ws_stream_d2_external_refs());
+    refs.extend(crate::dom_wrapper::dom_wrapper_external_refs());
     refs.into_iter()
         .map(|f| v8::ExternalReference { function: f })
         .collect()
@@ -330,6 +331,11 @@ fn is_brand_unwrapped(
     if obj.internal_field_count() < 1 {
         return false;
     }
+    // Native DOM wrappers store `nid` in InternalField(0) and `DOM_BRAND_MAGIC`
+    // in InternalField(1); never mistake a DOM `nid` for a WebIDL Euler brand ID.
+    if crate::dom_wrapper::is_dom_wrapper_unwrapped(scope, obj) {
+        return false;
+    }
     let Some(raw) = obj.get_internal_field(scope, 0) else {
         return false;
     };
@@ -368,13 +374,14 @@ pub fn is_iface_instance(
     if is_brand_unwrapped(scope, obj, iface.brand_id, iface.subtree_end) {
         return true;
     }
-    // Transitional Phase B fallback: for legacy JS-constructed classes patched
-    // via `patch_missing_segment`, instances have 0 internal fields; enforce the
-    // exact prototype-chain check (`obj !== P && P.isPrototypeOf(obj)`).
+    // Transitional Phase B fallback: for legacy JS-constructed classes AND native
+    // DOM wrappers patched via `patch_missing_segment`, enforce the exact
+    // prototype-chain check (`obj !== P && P.isPrototypeOf(obj)`).
     if iface
         .flags
         .contains(super::desc::IfaceFlags::PATCH_MISSING_ONLY)
-        && obj.internal_field_count() == 0
+        && (obj.internal_field_count() == 0
+            || crate::dom_wrapper::is_dom_wrapper_unwrapped(scope, obj))
     {
         let global = scope.get_current_context().global(scope);
         let k = v8::String::new(scope, iface.name).unwrap();

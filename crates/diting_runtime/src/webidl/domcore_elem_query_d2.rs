@@ -387,11 +387,6 @@ pub(crate) fn query_selector_all_on<'s>(
                 return make_static_nodelist(scope, global, empty);
             }
             let pfilter = parser_script_filter(scope, global);
-            let ck = istr(scope, b"_cacheRef");
-            let cache = global
-                .get(scope, ck.into())
-                .and_then(|v| Local::<v8::Map>::try_from(v).ok());
-            let k_nid = istr(scope, b"_nid");
             let mut elems: Vec<Local<v8::Value>> = Vec::with_capacity(ids.len());
             for id in ids {
                 if id < 0 {
@@ -403,18 +398,9 @@ pub(crate) fn query_selector_all_on<'s>(
                         continue;
                     }
                 }
-                if let Some(c) = cache {
-                    let nv = v8::Integer::new(scope, id);
-                    if let Some(entry) = c.get(scope, nv.into()) {
-                        if let Ok(eo) = Local::<v8::Object>::try_from(entry) {
-                            if !eo.is_proxy()
-                                && eo.has_own_property(scope, k_nid.into()) == Some(true)
-                            {
-                                elems.push(entry);
-                                continue;
-                            }
-                        }
-                    }
+                if let Some(hit) = crate::dom_wrapper::wrapper_get(scope, id) {
+                    elems.push(hit.into());
+                    continue;
                 }
                 let w = wrap_nid_fast(scope, global, id);
                 if w.boolean_value(scope) {
