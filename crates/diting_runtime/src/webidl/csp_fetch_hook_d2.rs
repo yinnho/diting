@@ -1209,7 +1209,6 @@ pub(crate) fn record_inserted_subresource_meta(
     if !is_script && !is_link {
         return;
     }
-    ensure_ops_fetch_hooked(scope, global);
     let attr_str = |s: &mut v8::PinScope<'_, '_>, name: &str| -> String {
         let k = v8_str(s, name);
         call_method(s, el, "getAttribute", &[k.into()])
@@ -1241,6 +1240,7 @@ pub(crate) fn record_inserted_subresource_meta(
         }
         ("style", raw)
     };
+    ensure_ops_fetch_hooked(scope, global);
     let integrity = attr_str(scope, "integrity");
     let nonce = get_prop(scope, el, "nonce")
         .filter(|v| v.is_string())

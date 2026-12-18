@@ -1105,6 +1105,8 @@ pub(crate) fn prepare_inserted_subtree_direct(
                 }
             }
             let fl = v8::Boolean::new(scope, false);
+            let no_csp_fast = scripts.len() == 1 && (bits & 0x10000) == 0;
+            let no_csp_v: Local<v8::Value> = v8::Boolean::new(scope, no_csp_fast).into();
             for script in scripts {
                 if !frames.is_empty() {
                     for &fr in &frames {
@@ -1118,7 +1120,12 @@ pub(crate) fn prepare_inserted_subtree_direct(
                     }
                 }
                 if get_prop(scope, script, "isConnected").is_some_and(|v| v.boolean_value(scope)) {
-                    let _ = call_global(scope, global, "__prepareInsertedScript", &[script.into()]);
+                    let _ = call_global(
+                        scope,
+                        global,
+                        "__prepareInsertedScript",
+                        &[script.into(), no_csp_v],
+                    );
                 }
             }
             for fr in frames {

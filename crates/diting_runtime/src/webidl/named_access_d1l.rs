@@ -345,23 +345,30 @@ fn named_install<'s>(
         return;
     };
     let cur = map.get(scope, name).filter(|v| !v.is_undefined());
-    let d = call_method(
-        scope,
-        oc,
-        "getOwnPropertyDescriptor",
-        &[holder.into(), name],
-    )
-    .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    if let (Some(c), Some(desc)) = (cur, d) {
-        if get_prop(scope, desc, "get").is_some_and(|g| g.strict_equals(c)) {
-            return;
+    let skip_desc = cur.is_none()
+        && Local::<v8::Name>::try_from(name)
+            .ok()
+            .and_then(|k| holder.has_own_property(scope, k))
+            == Some(false);
+    if !skip_desc {
+        let d = call_method(
+            scope,
+            oc,
+            "getOwnPropertyDescriptor",
+            &[holder.into(), name],
+        )
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        if let (Some(c), Some(desc)) = (cur, d) {
+            if get_prop(scope, desc, "get").is_some_and(|g| g.strict_equals(c)) {
+                return;
+            }
         }
-    }
-    if let Some(desc) = d {
-        let matches_cur =
-            cur.is_some_and(|c| get_prop(scope, desc, "get").is_some_and(|g| g.strict_equals(c)));
-        if !matches_cur {
-            return;
+        if let Some(desc) = d {
+            let matches_cur = cur
+                .is_some_and(|c| get_prop(scope, desc, "get").is_some_and(|g| g.strict_equals(c)));
+            if !matches_cur {
+                return;
+            }
         }
     }
     let get = mk_fn(scope, cb_named_get, "", 0, name);
@@ -465,7 +472,13 @@ fn doc_stamp_resolved<'s>(
             }
         }
     }
-    if let Some(oc) =
+    if let Ok(name_k) = Local::<v8::Name>::try_from(name) {
+        v8::tc_scope!(let tc, scope);
+        let ok = doc.define_own_property(tc, name_k, value, v8::PropertyAttribute::NONE);
+        if !tc.has_caught() && ok == Some(true) {
+            let _ = installed.add(tc, name);
+        }
+    } else if let Some(oc) =
         get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
         let desc = v8::Object::new(scope);

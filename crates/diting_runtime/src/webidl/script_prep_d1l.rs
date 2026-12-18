@@ -1098,6 +1098,7 @@ unsafe extern "C" fn cb_prepare_inserted_script(info: *const FunctionCallbackInf
     let Ok(script) = Local::<v8::Object>::try_from(args.get(0)) else {
         return;
     };
+    let no_csp_fast = args.length() >= 2 && args.get(1).is_true();
     if get_prop(scope, script, "_ditingIframeScriptStarted").is_some_and(|v| v.boolean_value(scope))
         || get_prop(scope, script, "_ditingMovedDoc").is_some_and(|v| v.boolean_value(scope))
         || !get_prop(scope, script, "isConnected").is_some_and(|v| v.boolean_value(scope))
@@ -1379,24 +1380,29 @@ unsafe extern "C" fn cb_prepare_inserted_script(info: *const FunctionCallbackInf
         let _ = run_fn.call(scope, undef, &[]);
     } else if let Some(raw_code) = child_text.filter(|s| !s.is_empty()) {
         let code_v: Local<v8::Value> = v8_str(scope, &raw_code).into();
-        let Some(code_v) =
-            super::trusted_types_d2::check_script_text_on_prepare(scope, global, script, code_v)
-        else {
-            return;
+        let code_v = if no_csp_fast {
+            code_v
+        } else {
+            let Some(code_v) = super::trusted_types_d2::check_script_text_on_prepare(
+                scope, global, script, code_v,
+            ) else {
+                return;
+            };
+            let kv = v8_str(scope, "script");
+            let nv_csp = v8_str(scope, &nonce_s);
+            let inline_ok = call_method(
+                scope,
+                ops,
+                "op_csp_allows_inline",
+                &[kv.into(), nv_csp.into(), code_v],
+            )
+            .is_none_or(|v| v.boolean_value(scope));
+            super::csp_report_d2::flush_csp_violations(scope, global);
+            if !inline_ok {
+                return;
+            }
+            code_v
         };
-        let kv = v8_str(scope, "script");
-        let nv_csp = v8_str(scope, &nonce_s);
-        let inline_ok = call_method(
-            scope,
-            ops,
-            "op_csp_allows_inline",
-            &[kv.into(), nv_csp.into(), code_v],
-        )
-        .is_none_or(|v| v.boolean_value(scope));
-        super::csp_report_d2::flush_csp_violations(scope, global);
-        if !inline_ok {
-            return;
-        }
         if is_module {
             let code_s = code_v.to_rust_string_lossy(scope);
             let b64 = encode_base64(code_s.as_bytes());

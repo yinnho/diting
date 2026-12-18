@@ -459,6 +459,7 @@ if (typeof ops.op_csp_allows_inline === 'function' && !ops.op_csp_allows_inline.
   const origAllowsInline = ops.op_csp_allows_inline.bind(ops);
   origAllowsInlineRef = origAllowsInline;
   const wrappedAllowsInline = function op_csp_allows_inline(kind, nonce, source) {
+    if (!hasDocCsp()) return true;
     if (kind === 'style') {
       const srcStr = String(source || '');
       const q = sweptStyleResults.get(srcStr);
