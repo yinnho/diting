@@ -126,7 +126,10 @@ pub(crate) fn extras_api_d1i_external_refs() -> [RawCb; 12] {
     ]
 }
 
-use super::v8_util::read_slot_obj;
+use super::v8_util::{
+    as_fn, as_map, as_obj, prop_bool, prop_fn, prop_i32, prop_map, prop_obj, prop_u32,
+    read_slot_obj, set_prop_i32, set_prop_str, webidl_cb,
+};
 
 // ============================================================================
 // 1. canvas_face.js
@@ -154,7 +157,7 @@ fn buf_is_blank(scope: &mut v8::PinScope<'_, '_>, canvas: Local<'_, v8::Object>)
         Some(v) if !v.is_null_or_undefined() && v.is_object() => v,
         _ => return true,
     };
-    let Ok(ctx) = Local::<v8::Object>::try_from(ctx_v) else {
+    let Some(ctx) = as_obj(ctx_v) else {
         return true;
     };
     let buf_v = match get_prop(tc, ctx, "_buf") {
@@ -170,10 +173,8 @@ fn buf_is_blank(scope: &mut v8::PinScope<'_, '_>, canvas: Local<'_, v8::Object>)
         let copied = view.copy_contents(&mut raw);
         return raw[..copied].iter().all(|&b| b == 0);
     }
-    if let Ok(arr) = Local::<v8::Object>::try_from(buf_v) {
-        let len = get_prop(tc, arr, "length")
-            .and_then(|v| v.uint32_value(tc))
-            .unwrap_or(0) as usize;
+    if let Some(arr) = as_obj(buf_v) {
+        let len = prop_u32(tc, arr, "length").unwrap_or(0) as usize;
         if len > MAX_BLANK_SCAN {
             return false;
         }
@@ -232,12 +233,7 @@ fn decode_b64_bytes(b64: &str) -> Vec<u8> {
     out
 }
 
-unsafe extern "C" fn cb_canvas_to_data_url(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_canvas_to_data_url(scope, global, args, mut rv) {
     let this = args.this();
     {
         v8::tc_scope!(let tc, scope);
@@ -245,7 +241,7 @@ unsafe extern "C" fn cb_canvas_to_data_url(info: *const FunctionCallbackInfo) {
         if buf_is_blank(tc, this) {
             if let Some(url) = lookup_blank_const(tc, this, t) {
                 let s = v8_str(tc, url);
-                ReturnValue::from_function_callback_info(info).set(s.into());
+                rv.set(s.into());
                 return;
             }
         }
@@ -254,24 +250,18 @@ unsafe extern "C" fn cb_canvas_to_data_url(info: *const FunctionCallbackInfo) {
         }
     }
     let slot = args.data().int32_value(scope).unwrap_or(-1);
-    if let Some(prev) =
-        read_patch_slot(scope, global, slot).and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    if let Some(prev) = read_patch_slot(scope, global, slot).and_then(as_fn) {
         let mut call_args: Vec<Local<v8::Value>> = Vec::with_capacity(args.length() as usize);
         for i in 0..args.length() {
             call_args.push(args.get(i));
         }
         if let Some(res) = prev.call(scope, this.into(), &call_args) {
-            ReturnValue::from_function_callback_info(info).set(res);
+            rv.set(res);
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_canvas_to_blob(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_canvas_to_blob(scope, args, mut rv) {
     if !super::finalize_ladders::check_min_args(
         scope,
         args.length(),
@@ -299,15 +289,12 @@ unsafe extern "C" fn cb_canvas_to_blob(info: *const FunctionCallbackInfo) {
                             let parts_arr = v8::Array::new(tc, 1);
                             parts_arr.set_index(tc, 0, u8a.into());
                             let opts = v8::Object::new(tc);
-                            let mime = v8_str(tc, &format!("image/{t}"));
-                            set_prop(tc, opts, "type", mime.into());
-                            if let Some(blob_ctor) = get_prop(tc, global, "Blob")
-                                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                            {
+                            set_prop_str(tc, opts, "type", &format!("image/{t}"));
+                            if let Some(blob_ctor) = prop_fn(tc, global, "Blob") {
                                 if let Some(blob) =
                                     blob_ctor.new_instance(tc, &[parts_arr.into(), opts.into()])
                                 {
-                                    if let Ok(cb) = Local::<v8::Function>::try_from(args.get(0)) {
+                                    if let Some(cb) = as_fn(args.get(0)) {
                                         let undef = v8::undefined(tc);
                                         let _ = cb.call(tc, undef.into(), &[blob.into()]);
                                         return;
@@ -324,21 +311,18 @@ unsafe extern "C" fn cb_canvas_to_blob(info: *const FunctionCallbackInfo) {
         }
     }
     let slot = args.data().int32_value(scope).unwrap_or(-1);
-    if let Some(prev) =
-        read_patch_slot(scope, global, slot).and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    if let Some(prev) = read_patch_slot(scope, global, slot).and_then(as_fn) {
         if let Some(res) = super::finalize_ladders::call_forwarded(scope, prev, this.into(), &args)
         {
-            ReturnValue::from_function_callback_info(info).set(res);
+            rv.set(res);
         }
     }
-}
+});
 
 pub fn install_canvas_face(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    let Some(proto) = get_prop(scope, global, "HTMLCanvasElement")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let Some(proto) = prop_obj(scope, global, "HTMLCanvasElement")
         .and_then(|c| get_prop(scope, c, "prototype"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     else {
         return;
     };
@@ -361,12 +345,7 @@ pub fn install_canvas_face(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
 // 2. webgl_ext.js
 // ============================================================================
 
-unsafe extern "C" fn cb_gl_ext_method(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_gl_ext_method(scope, global, args, mut rv) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let ext_idx = (packed >> 10) as usize;
     let mem_idx = (packed & 0x3FF) as usize;
@@ -399,9 +378,9 @@ unsafe extern "C" fn cb_gl_ext_method(info: *const FunctionCallbackInfo) {
             arg_arr.into(),
         ],
     ) {
-        ReturnValue::from_function_callback_info(info).set(res);
+        rv.set(res);
     }
-}
+});
 
 fn gl_ext_proto_for<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -411,10 +390,7 @@ fn gl_ext_proto_for<'s>(
     spec: &WebGlExtSpec,
 ) -> Local<'s, v8::Object> {
     let nk = v8_str(scope, spec.ext_name);
-    if let Some(existing) = protos
-        .get(scope, nk.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(existing) = protos.get(scope, nk.into()).and_then(as_obj) {
         return existing;
     }
     let p = v8::Object::new(scope);
@@ -447,19 +423,14 @@ fn gl_ext_proto_for<'s>(
     p
 }
 
-unsafe extern "C" fn cb_gl_ext_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_gl_ext_get(scope, global, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(state) = read_slot_obj(scope, global, slot) else {
-        ReturnValue::from_function_callback_info(info).set(v8::null(scope).into());
+        rv.set(v8::null(scope).into());
         return;
     };
     let Some(host) = EXTRAS_HOST.get() else {
-        ReturnValue::from_function_callback_info(info).set(v8::null(scope).into());
+        rv.set(v8::null(scope).into());
         return;
     };
     let name_arg = args.get(0);
@@ -470,34 +441,28 @@ unsafe extern "C" fn cb_gl_ext_get(info: *const FunctionCallbackInfo) {
         .enumerate()
         .find(|(_, e)| e.ext_name == name_str)
     else {
-        ReturnValue::from_function_callback_info(info).set(v8::null(scope).into());
+        rv.set(v8::null(scope).into());
         return;
     };
     let key = args.get(1);
     let keyed = !key.is_null() && (key.is_object() || key.is_function());
-    let caches =
-        get_prop(scope, state, "caches").and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    let links = get_prop(scope, state, "links").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let caches = prop_obj(scope, state, "caches");
+    let links = prop_obj(scope, state, "links");
     let mut ctx_map: Option<Local<v8::Map>> = None;
     if keyed {
-        if let Some(cm) = caches
-            .and_then(|c| wm_get(scope, c, key))
-            .and_then(|v| Local::<v8::Map>::try_from(v).ok())
-        {
+        if let Some(cm) = caches.and_then(|c| wm_get(scope, c, key)).and_then(as_map) {
             let nk = v8_str(scope, &name_str);
             if cm.has(scope, nk.into()).unwrap_or(false) {
                 if let Some(hit) = cm.get(scope, nk.into()) {
-                    ReturnValue::from_function_callback_info(info).set(hit);
+                    rv.set(hit);
                     return;
                 }
             }
             ctx_map = Some(cm);
         }
     }
-    let Some(protos) =
-        get_prop(scope, state, "protos").and_then(|v| Local::<v8::Map>::try_from(v).ok())
-    else {
-        ReturnValue::from_function_callback_info(info).set(v8::null(scope).into());
+    let Some(protos) = prop_map(scope, state, "protos") else {
+        rv.set(v8::null(scope).into());
         return;
     };
     let proto = gl_ext_proto_for(scope, global, protos, ext_idx, spec);
@@ -520,24 +485,19 @@ unsafe extern "C" fn cb_gl_ext_get(info: *const FunctionCallbackInfo) {
             wm_set(scope, l, ext.into(), key);
         }
     }
-    ReturnValue::from_function_callback_info(info).set(ext.into());
-}
+    rv.set(ext.into());
+});
 
-unsafe extern "C" fn cb_gl_ext_base_of(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_gl_ext_base_of(scope, global, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let out = read_slot_obj(scope, global, slot)
         .and_then(|st| get_prop(scope, st, "links"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .and_then(|links| wm_get(scope, links, args.get(0)))
         .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
         .unwrap_or_else(|| v8::null(scope).into());
-    ReturnValue::from_function_callback_info(info).set(out);
-}
+    rv.set(out);
+});
 
 pub fn install_webgl_ext(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let Some(caches) = new_wm(scope, global) else {
@@ -612,15 +572,12 @@ unsafe extern "C" fn cb_svg_int_get(info: *const FunctionCallbackInfo) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(st) = read_slot_obj(scope, global, slot)
         .and_then(|wm| wm_get(scope, wm, args.this().into()))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     else {
         return;
     };
-    let def = get_prop(scope, st, "def")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
-    let attr_val = get_prop(scope, st, "el")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let def = prop_i32(scope, st, "def").unwrap_or(0);
+    let attr_val = prop_obj(scope, st, "el")
         .and_then(|el| {
             let ak = get_prop(scope, st, "attr")?;
             call_method(scope, el, "getAttribute", &[ak])
@@ -654,7 +611,7 @@ unsafe extern "C" fn cb_svg_int_set(info: *const FunctionCallbackInfo) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(st) = read_slot_obj(scope, global, slot)
         .and_then(|wm| wm_get(scope, wm, args.this().into()))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     else {
         return;
     };
@@ -664,8 +621,7 @@ unsafe extern "C" fn cb_svg_int_set(info: *const FunctionCallbackInfo) {
     } else {
         "0".to_string()
     };
-    let Some(el) = get_prop(scope, st, "el").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(el) = prop_obj(scope, st, "el") else {
         return;
     };
     let Some(ak) = get_prop(scope, st, "attr") else {
@@ -676,10 +632,7 @@ unsafe extern "C" fn cb_svg_int_set(info: *const FunctionCallbackInfo) {
         .and_then(|v| v.uint32_value(scope))
         .map(|u| u as usize);
     if let Some(idx) = pi {
-        let def = get_prop(scope, st, "def")
-            .and_then(|v| v.int32_value(scope))
-            .unwrap_or(0)
-            .to_string();
+        let def = prop_i32(scope, st, "def").unwrap_or(0).to_string();
         let cur_s = call_method(scope, el, "getAttribute", &[ak])
             .filter(|v| !v.is_null_or_undefined())
             .map(|v| v.to_rust_string_lossy(scope))
@@ -699,24 +652,16 @@ unsafe extern "C" fn cb_svg_int_set(info: *const FunctionCallbackInfo) {
     }
 }
 
-unsafe extern "C" fn cb_svg_bool_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_svg_bool_get(scope, global, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(st) = read_slot_obj(scope, global, slot)
         .and_then(|wm| wm_get(scope, wm, args.this().into()))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     else {
         return;
     };
-    let def = get_prop(scope, st, "def")
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(false);
-    let attr_val = get_prop(scope, st, "el")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let def = prop_bool(scope, st, "def");
+    let attr_val = prop_obj(scope, st, "el")
         .and_then(|el| {
             let ak = get_prop(scope, st, "attr")?;
             call_method(scope, el, "getAttribute", &[ak])
@@ -728,24 +673,18 @@ unsafe extern "C" fn cb_svg_bool_get(info: *const FunctionCallbackInfo) {
         Some("false") => false,
         _ => def,
     };
-    ReturnValue::from_function_callback_info(info).set(v8::Boolean::new(scope, out).into());
-}
+    rv.set(v8::Boolean::new(scope, out).into());
+});
 
-unsafe extern "C" fn cb_svg_bool_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_svg_bool_set(scope, global, args) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(st) = read_slot_obj(scope, global, slot)
         .and_then(|wm| wm_get(scope, wm, args.this().into()))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     else {
         return;
     };
-    let Some(el) = get_prop(scope, st, "el").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(el) = prop_obj(scope, st, "el") else {
         return;
     };
     let Some(ak) = get_prop(scope, st, "attr") else {
@@ -758,7 +697,7 @@ unsafe extern "C" fn cb_svg_bool_set(info: *const FunctionCallbackInfo) {
     };
     let sv = v8_str(scope, ser);
     let _ = call_method(scope, el, "setAttribute", &[ak, sv.into()]);
-}
+});
 
 fn check_svg_brand(
     scope: &mut v8::PinScope<'_, '_>,
@@ -766,8 +705,7 @@ fn check_svg_brand(
     iface: &str,
     this: Local<'_, v8::Object>,
 ) -> bool {
-    let ok = get_prop(scope, global, iface)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let ok = prop_obj(scope, global, iface)
         .and_then(|c| Local::<v8::Value>::from(this).instance_of(scope, c))
         .unwrap_or(false);
     if !ok {
@@ -788,8 +726,7 @@ fn svg_make_view<'s>(
         SvgFilterKind::Enum { def, max, kw } => {
             let kw_obj = v8::Object::new(scope);
             for &(k, v) in kw {
-                let kv = v8::Integer::new(scope, v);
-                set_prop(scope, kw_obj, k, kv.into());
+                set_prop_i32(scope, kw_obj, k, v);
             }
             let dv = v8::Integer::new(scope, def);
             let nl = v8::null(scope);
@@ -828,16 +765,13 @@ fn svg_make_view<'s>(
             )
         }
         SvgFilterKind::Int { def, pair_idx } => {
-            let proto = get_prop(scope, global, "SVGAnimatedInteger")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            let proto = prop_obj(scope, global, "SVGAnimatedInteger")
                 .and_then(|c| get_prop(scope, c, "prototype"));
             let obj = v8::Object::new(scope);
             if let Some(p) = proto {
                 let _ = obj.set_prototype(scope, p);
             }
-            if let Some(wm) =
-                get_prop(scope, state, "viewWm").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(wm) = prop_obj(scope, state, "viewWm") {
                 let vs = v8::Object::new(scope);
                 let dv = v8::Integer::new(scope, def);
                 let pv: Local<v8::Value> = match pair_idx {
@@ -853,16 +787,13 @@ fn svg_make_view<'s>(
             Some(obj.into())
         }
         SvgFilterKind::Bool { def } => {
-            let proto = get_prop(scope, global, "SVGAnimatedBoolean")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            let proto = prop_obj(scope, global, "SVGAnimatedBoolean")
                 .and_then(|c| get_prop(scope, c, "prototype"));
             let obj = v8::Object::new(scope);
             if let Some(p) = proto {
                 let _ = obj.set_prototype(scope, p);
             }
-            if let Some(wm) =
-                get_prop(scope, state, "viewWm").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(wm) = prop_obj(scope, state, "viewWm") {
                 let vs = v8::Object::new(scope);
                 let dv = v8::Boolean::new(scope, def);
                 set_prop(scope, vs, "el", el.into());
@@ -917,12 +848,7 @@ fn svg_make_view<'s>(
 
 // Packing: (state_slot << 14) | (iface_idx << 6) | member_idx
 // Supports up to 256 interfaces, 64 members per interface, 131k patch slots!
-unsafe extern "C" fn cb_svg_filter_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_svg_filter_get(scope, global, args, mut rv) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let state_slot = packed >> 14;
     let iface_idx = ((packed >> 6) & 0xFF) as usize;
@@ -943,14 +869,10 @@ unsafe extern "C" fn cb_svg_filter_get(info: *const FunctionCallbackInfo) {
     let Some(state) = read_slot_obj(scope, global, state_slot) else {
         return;
     };
-    let Some(cache_wm) =
-        get_prop(scope, state, "cacheWm").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(cache_wm) = prop_obj(scope, state, "cacheWm") else {
         return;
     };
-    let bag = match wm_get(scope, cache_wm, this.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    let bag = match wm_get(scope, cache_wm, this.into()).and_then(as_obj) {
         Some(b) => b,
         None => {
             let b = v8::Object::new(scope);
@@ -960,22 +882,17 @@ unsafe extern "C" fn cb_svg_filter_get(info: *const FunctionCallbackInfo) {
     };
     if let Some(hit) = get_prop(scope, bag, mem.name) {
         if !hit.is_null_or_undefined() && hit.boolean_value(scope) {
-            ReturnValue::from_function_callback_info(info).set(hit);
+            rv.set(hit);
             return;
         }
     }
     if let Some(val) = svg_make_view(scope, global, state, this, mem) {
         set_prop(scope, bag, mem.name, val);
-        ReturnValue::from_function_callback_info(info).set(val);
+        rv.set(val);
     }
-}
+});
 
-unsafe extern "C" fn cb_svg_filter_plain_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_svg_filter_plain_get(scope, global, args, mut rv) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let state_slot = packed >> 14;
     let iface_idx = ((packed >> 6) & 0xFF) as usize;
@@ -995,13 +912,13 @@ unsafe extern "C" fn cb_svg_filter_plain_get(info: *const FunctionCallbackInfo) 
     }
     if let Some(ov) = read_slot_obj(scope, global, state_slot)
         .and_then(|st| get_prop(scope, st, "plainWm"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .and_then(|wm| wm_get(scope, wm, this.into()))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .and_then(|bag| get_prop(scope, bag, mem.name))
     {
         if !ov.is_undefined() {
-            ReturnValue::from_function_callback_info(info).set(ov);
+            rv.set(ov);
             return;
         }
     }
@@ -1030,15 +947,10 @@ unsafe extern "C" fn cb_svg_filter_plain_get(info: *const FunctionCallbackInfo) 
         }
         _ => v8::undefined(scope).into(),
     };
-    ReturnValue::from_function_callback_info(info).set(out);
-}
+    rv.set(out);
+});
 
-unsafe extern "C" fn cb_svg_filter_plain_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_svg_filter_plain_set(scope, global, args) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let state_slot = packed >> 14;
     let iface_idx = ((packed >> 6) & 0xFF) as usize;
@@ -1077,11 +989,9 @@ unsafe extern "C" fn cb_svg_filter_plain_set(info: *const FunctionCallbackInfo) 
             let nv = v8::Number::new(scope, if n.is_finite() { n } else { 0.0 });
             if let Some(pwm) = read_slot_obj(scope, global, state_slot)
                 .and_then(|st| get_prop(scope, st, "plainWm"))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
             {
-                let bag = match wm_get(scope, pwm, this.into())
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
+                let bag = match wm_get(scope, pwm, this.into()).and_then(as_obj) {
                     Some(b) => b,
                     None => {
                         let b = v8::Object::new(scope);
@@ -1094,7 +1004,7 @@ unsafe extern "C" fn cb_svg_filter_plain_set(info: *const FunctionCallbackInfo) 
         }
         _ => {}
     }
-}
+});
 
 fn def_marked_acc<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -1140,10 +1050,9 @@ pub fn install_svg_filters(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
     let view_slot_v: Local<v8::Value> = v8::Integer::new(scope, view_slot).into();
 
     // Install SVGAnimatedInteger & SVGAnimatedBoolean baseVal/animVal accessors
-    if let Some(ip) = get_prop(scope, global, "SVGAnimatedInteger")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(ip) = prop_obj(scope, global, "SVGAnimatedInteger")
         .and_then(|c| get_prop(scope, c, "prototype"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     {
         def_marked_acc(
             scope,
@@ -1164,10 +1073,9 @@ pub fn install_svg_filters(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
             view_slot_v,
         );
     }
-    if let Some(bp) = get_prop(scope, global, "SVGAnimatedBoolean")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(bp) = prop_obj(scope, global, "SVGAnimatedBoolean")
         .and_then(|c| get_prop(scope, c, "prototype"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     {
         def_marked_acc(
             scope,
@@ -1195,14 +1103,12 @@ pub fn install_svg_filters(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
     set_prop(scope, state, "plainWm", plain_wm.into());
     let state_slot = alloc_patch_slot(scope, global, state.into());
 
-    let obj_ctor =
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let obj_ctor = prop_obj(scope, global, "Object");
 
     for (ii, ispec) in host.svg_filters.iter().enumerate() {
-        let Some(proto) = get_prop(scope, global, ispec.iface)
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        let Some(proto) = prop_fn(scope, global, ispec.iface)
             .and_then(|c| get_prop(scope, c.into(), "prototype"))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
         else {
             continue;
         };
@@ -1225,17 +1131,10 @@ pub fn install_svg_filters(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
                 }
                 if let Some(desc) =
                     call_method(scope, oc, "getOwnPropertyDescriptor", &[proto.into(), kv])
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        .and_then(as_obj)
                 {
-                    let cfg = get_prop(scope, desc, "configurable")
-                        .map(|v| v.boolean_value(scope))
-                        .unwrap_or(false);
-                    let has_acc = get_prop(scope, desc, "get")
-                        .map(|v| v.boolean_value(scope))
-                        .unwrap_or(false)
-                        || get_prop(scope, desc, "set")
-                            .map(|v| v.boolean_value(scope))
-                            .unwrap_or(false);
+                    let cfg = prop_bool(scope, desc, "configurable");
+                    let has_acc = prop_bool(scope, desc, "get") || prop_bool(scope, desc, "set");
                     if cfg && has_acc {
                         let _ = proto.delete(scope, kv);
                     }
@@ -1283,11 +1182,9 @@ pub fn install_svg_filters(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
                 "getOwnPropertyDescriptor",
                 &[proto.into(), ck.into()],
             )
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
             {
-                let cfg = get_prop(scope, cd, "configurable")
-                    .map(|v| v.boolean_value(scope))
-                    .unwrap_or(false);
+                let cfg = prop_bool(scope, cd, "configurable");
                 if cfg {
                     let _ = proto.delete(scope, ck.into());
                     let _ = call_method(

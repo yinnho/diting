@@ -6,8 +6,9 @@ use super::anim_math::{compute_timing_progress, ends_of, Timing};
 use super::convert::new_dom_exception;
 use super::finalize_window::{wm_get, wm_set, RawCb};
 use super::notification_api::call_event_state_trusted;
+use super::v8_util::{as_arr, as_fn, as_obj, idx_arr, idx_fn, idx_obj, istr, webidl_cb};
 use super::value_families::{call_method, reflect_construct};
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local};
+use v8::Local;
 
 const FRAME_MS: i32 = 16;
 
@@ -80,13 +81,12 @@ pub(super) fn make_deferred<'s>(
     resolved: bool,
 ) -> Option<Local<'s, v8::Object>> {
     let global = scope.get_current_context().global(scope);
-    let pk = v8::String::new(scope, "Promise").unwrap();
-    let p_ctor = Local::<v8::Object>::try_from(global.get(scope, pk.into())?).ok()?;
-    let wr =
-        Local::<v8::Object>::try_from(call_method(scope, p_ctor, "withResolvers", &[])?).ok()?;
-    let prk = v8::String::new(scope, "promise").unwrap();
-    let rsk = v8::String::new(scope, "resolve").unwrap();
-    let rjk = v8::String::new(scope, "reject").unwrap();
+    let pk = istr(scope, b"Promise");
+    let p_ctor = as_obj(global.get(scope, pk.into())?)?;
+    let wr = as_obj(call_method(scope, p_ctor, "withResolvers", &[])?)?;
+    let prk = istr(scope, b"promise");
+    let rsk = istr(scope, b"resolve");
+    let rjk = istr(scope, b"reject");
     let promise = wr.get(scope, prk.into())?;
     if let (Ok(po), Some(noop)) = (
         Local::<v8::Object>::try_from(promise),
@@ -95,7 +95,7 @@ pub(super) fn make_deferred<'s>(
         call_method(scope, po, "catch", &[noop]);
     }
     let d = v8::Object::new(scope);
-    let sk = v8::String::new(scope, "settled").unwrap();
+    let sk = istr(scope, b"settled");
     let bv: Local<v8::Value> = v8::Boolean::new(scope, resolved).into();
     d.set(scope, sk.into(), bv);
     d.set(scope, prk.into(), promise);
@@ -113,7 +113,7 @@ pub(super) fn settle_deferred(
     d: Local<v8::Object>,
     val: Local<v8::Value>,
 ) {
-    let sk = v8::String::new(scope, "settled").unwrap();
+    let sk = istr(scope, b"settled");
     if d.get(scope, sk.into())
         .map(|v| v.boolean_value(scope))
         .unwrap_or(false)
@@ -122,18 +122,15 @@ pub(super) fn settle_deferred(
     }
     let tv: Local<v8::Value> = v8::Boolean::new(scope, true).into();
     d.set(scope, sk.into(), tv);
-    let rsk = v8::String::new(scope, "resolve").unwrap();
-    if let Some(rf) = d
-        .get(scope, rsk.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    let rsk = istr(scope, b"resolve");
+    if let Some(rf) = d.get(scope, rsk.into()).and_then(as_fn) {
         let u: Local<v8::Value> = v8::undefined(scope).into();
         rf.call(scope, u, &[val]);
     }
 }
 
 fn reject_deferred(scope: &mut v8::PinScope<'_, '_>, d: Local<v8::Object>, err: Local<v8::Value>) {
-    let sk = v8::String::new(scope, "settled").unwrap();
+    let sk = istr(scope, b"settled");
     if d.get(scope, sk.into())
         .map(|v| v.boolean_value(scope))
         .unwrap_or(false)
@@ -142,11 +139,8 @@ fn reject_deferred(scope: &mut v8::PinScope<'_, '_>, d: Local<v8::Object>, err: 
     }
     let tv: Local<v8::Value> = v8::Boolean::new(scope, true).into();
     d.set(scope, sk.into(), tv);
-    let rjk = v8::String::new(scope, "reject").unwrap();
-    if let Some(rf) = d
-        .get(scope, rjk.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    let rjk = istr(scope, b"reject");
+    if let Some(rf) = d.get(scope, rjk.into()).and_then(as_fn) {
         let u: Local<v8::Value> = v8::undefined(scope).into();
         rf.call(scope, u, &[err]);
     }
@@ -157,11 +151,11 @@ fn ensure_pending_ready(
     actx: Local<v8::Array>,
     a: Local<v8::Object>,
 ) {
-    let rk = v8::String::new(scope, "ready").unwrap();
-    let sk = v8::String::new(scope, "settled").unwrap();
+    let rk = istr(scope, b"ready");
+    let sk = istr(scope, b"settled");
     let settled = a
         .get(scope, rk.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .and_then(|d| d.get(scope, sk.into()))
         .map(|v| v.boolean_value(scope))
         .unwrap_or(true);
@@ -179,7 +173,7 @@ fn call_global_timer<'s>(
 ) -> Option<Local<'s, v8::Value>> {
     let global = scope.get_current_context().global(scope);
     let k = v8::String::new(scope, name).unwrap();
-    let f = Local::<v8::Function>::try_from(global.get(scope, k.into())?).ok()?;
+    let f = as_fn(global.get(scope, k.into())?)?;
     f.call(scope, global.into(), argv)
 }
 
@@ -192,13 +186,13 @@ pub(super) fn tl_now(
     actx: Local<v8::Array>,
     a: Local<v8::Object>,
 ) -> Option<f64> {
-    let tlk = v8::String::new(scope, "timeline").unwrap();
+    let tlk = istr(scope, b"timeline");
     let tl = a
         .get(scope, tlk.into())
         .filter(|v| !v.is_null_or_undefined())?;
     let tl_wm = actx_obj(scope, actx, 1)?;
-    let s = Local::<v8::Object>::try_from(wm_get(scope, tl_wm, tl)?).ok()?;
-    let ok = v8::String::new(scope, "origin").unwrap();
+    let s = as_obj(wm_get(scope, tl_wm, tl)?)?;
+    let ok = istr(scope, b"origin");
     let origin = s
         .get(scope, ok.into())
         .and_then(|v| v.number_value(scope))
@@ -211,12 +205,12 @@ pub(super) fn eff_slot_of<'s>(
     actx: Local<'_, v8::Array>,
     a: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    let ek = v8::String::new(scope, "effect").unwrap();
+    let ek = istr(scope, b"effect");
     let eff = a
         .get(scope, ek.into())
         .filter(|v| !v.is_null_or_undefined())?;
     let wm = actx_obj(scope, actx, 0)?;
-    Local::<v8::Object>::try_from(wm_get(scope, wm, eff)?).ok()
+    as_obj(wm_get(scope, wm, eff)?)
 }
 
 pub(super) fn eff_end(
@@ -227,10 +221,10 @@ pub(super) fn eff_end(
     let Some(es) = eff_slot_of(scope, actx, a) else {
         return 0.0;
     };
-    let tk = v8::String::new(scope, "timing").unwrap();
+    let tk = istr(scope, b"timing");
     let t = es
         .get(scope, tk.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .map(|o| Timing::from_js(scope, o))
         .unwrap_or_else(Timing::default_timing);
     ends_of(&t).1
@@ -301,7 +295,7 @@ fn fire_event(
 }
 
 fn schedule_task(scope: &mut v8::PinScope<'_, '_>, actx: Local<v8::Array>, a: Local<v8::Object>) {
-    let fk = v8::String::new(scope, "frame").unwrap();
+    let fk = istr(scope, b"frame");
     if a.get(scope, fk.into())
         .and_then(|v| v.int32_value(scope))
         .unwrap_or(0)
@@ -325,7 +319,7 @@ fn schedule_task(scope: &mut v8::PinScope<'_, '_>, actx: Local<v8::Array>, a: Lo
 }
 
 pub(super) fn cancel_task(scope: &mut v8::PinScope<'_, '_>, a: Local<v8::Object>) {
-    let fk = v8::String::new(scope, "frame").unwrap();
+    let fk = istr(scope, b"frame");
     let tid = a
         .get(scope, fk.into())
         .and_then(|v| v.int32_value(scope))
@@ -344,7 +338,7 @@ fn run_task(scope: &mut v8::PinScope<'_, '_>, actx: Local<v8::Array>, a: Local<v
         return;
     };
     let Some(t) = tl_now(scope, actx, a) else {
-        let fk = v8::String::new(scope, "frame").unwrap();
+        let fk = istr(scope, b"frame");
         let zero: Local<v8::Value> = v8::Integer::new(scope, 0).into();
         a.set(scope, fk.into(), zero);
         schedule_task(scope, actx, a);
@@ -390,11 +384,10 @@ fn run_task(scope: &mut v8::PinScope<'_, '_>, actx: Local<v8::Array>, a: Local<v
         }
     }
     set_null(scope, a, "task");
-    let rk = v8::String::new(scope, "ready").unwrap();
-    let sk = v8::String::new(scope, "self").unwrap();
+    let rk = istr(scope, b"ready");
+    let sk = istr(scope, b"self");
     if let (Some(rd), Some(self_v)) = (
-        a.get(scope, rk.into())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        a.get(scope, rk.into()).and_then(as_obj),
         a.get(scope, sk.into()),
     ) {
         settle_deferred(scope, rd, self_v);
@@ -407,7 +400,7 @@ fn arm_finish_timer(
     actx: Local<v8::Array>,
     a: Local<v8::Object>,
 ) {
-    let tk = v8::String::new(scope, "timer").unwrap();
+    let tk = istr(scope, b"timer");
     let tid = a
         .get(scope, tk.into())
         .and_then(|v| v.int32_value(scope))
@@ -461,10 +454,10 @@ fn in_effect(
     let Some(es) = eff_slot_of(scope, actx, a) else {
         return false;
     };
-    let tk = v8::String::new(scope, "timing").unwrap();
+    let tk = istr(scope, b"timing");
     let t = es
         .get(scope, tk.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .map(|o| Timing::from_js(scope, o))
         .unwrap_or_else(Timing::default_timing);
     let cur = anim_current_time(scope, actx, a);
@@ -480,7 +473,7 @@ pub(super) fn is_relevant(
     if get_str_opt(scope, a, "replace").as_deref() == Some("removed") {
         return false;
     }
-    let ek = v8::String::new(scope, "effect").unwrap();
+    let ek = istr(scope, b"effect");
     if a.get(scope, ek.into())
         .map(|v| v.is_null_or_undefined())
         .unwrap_or(true)
@@ -492,10 +485,7 @@ pub(super) fn is_relevant(
 }
 
 fn live_add(scope: &mut v8::PinScope<'_, '_>, actx: Local<v8::Array>, a: Local<v8::Object>) {
-    let Some(live) = actx
-        .get_index(scope, 5)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(live) = idx_arr(scope, actx, 5) else {
         return;
     };
     let len = live.length();
@@ -512,10 +502,7 @@ fn live_add(scope: &mut v8::PinScope<'_, '_>, actx: Local<v8::Array>, a: Local<v
 }
 
 fn live_delete(scope: &mut v8::PinScope<'_, '_>, actx: Local<v8::Array>, a: Local<v8::Object>) {
-    let Some(live) = actx
-        .get_index(scope, 5)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(live) = idx_arr(scope, actx, 5) else {
         return;
     };
     let len = live.length();
@@ -531,7 +518,7 @@ fn live_delete(scope: &mut v8::PinScope<'_, '_>, actx: Local<v8::Array>, a: Loca
         }
     }
     if found {
-        let lk = v8::String::new(scope, "length").unwrap();
+        let lk = istr(scope, b"length");
         let nl: Local<v8::Value> = v8::Integer::new_from_unsigned(scope, kept.len() as u32).into();
         live.set(scope, lk.into(), nl);
         for (i, v) in kept.into_iter().enumerate() {
@@ -541,21 +528,16 @@ fn live_delete(scope: &mut v8::PinScope<'_, '_>, actx: Local<v8::Array>, a: Loca
 }
 
 pub(super) fn anim_props(scope: &mut v8::PinScope<'_, '_>, es: Local<v8::Object>) -> Vec<String> {
-    let kfk = v8::String::new(scope, "keyframes").unwrap();
-    let pk = v8::String::new(scope, "props").unwrap();
+    let kfk = istr(scope, b"keyframes");
+    let pk = istr(scope, b"props");
     let mut out = Vec::new();
-    let Some(arr) = es
-        .get(scope, kfk.into())
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(arr) = es.get(scope, kfk.into()).and_then(as_arr) else {
         return out;
     };
     for i in 0..arr.length() {
-        let Some(po) = arr
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        let Some(po) = idx_obj(scope, arr, i)
             .and_then(|o| o.get(scope, pk.into()))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
         else {
             continue;
         };
@@ -574,20 +556,14 @@ pub(super) fn anim_props(scope: &mut v8::PinScope<'_, '_>, es: Local<v8::Object>
 }
 
 fn sweep_replaced(scope: &mut v8::PinScope<'_, '_>, actx: Local<v8::Array>) {
-    let Some(live) = actx
-        .get_index(scope, 5)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(live) = idx_arr(scope, actx, 5) else {
         return;
     };
     let mut fin: Vec<(i32, Local<v8::Object>)> = Vec::new();
-    let tgk = v8::String::new(scope, "target").unwrap();
-    let seqk = v8::String::new(scope, "seq").unwrap();
+    let tgk = istr(scope, b"target");
+    let seqk = istr(scope, b"seq");
     for i in 0..live.length() {
-        let Some(a) = live
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(a) = idx_obj(scope, live, i) else {
             continue;
         };
         if get_str_opt(scope, a, "replace").as_deref() != Some("active")
@@ -612,8 +588,8 @@ fn sweep_replaced(scope: &mut v8::PinScope<'_, '_>, actx: Local<v8::Array>) {
         fin.push((seq, a));
     }
     fin.sort_by_key(|(s, _)| *s);
-    let cmk = v8::String::new(scope, "composite").unwrap();
-    let kfk = v8::String::new(scope, "keyframes").unwrap();
+    let cmk = istr(scope, b"composite");
+    let kfk = istr(scope, b"keyframes");
 
     for i in 0..fin.len() {
         let x = fin[i].1;
@@ -644,11 +620,10 @@ fn sweep_replaced(scope: &mut v8::PinScope<'_, '_>, actx: Local<v8::Array>) {
             }
             let non_replace_kf = ys
                 .get(scope, kfk.into())
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                .and_then(as_arr)
                 .map(|arr| {
                     (0..arr.length()).any(|idx| {
-                        arr.get_index(scope, idx)
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        idx_obj(scope, arr, idx)
                             .and_then(|k| k.get(scope, cmk.into()))
                             .map(|c| {
                                 !matches!(
@@ -693,7 +668,7 @@ pub(super) fn anim_changed(
         }
     }
     let ps = play_state_of(scope, actx, a);
-    let fnk = v8::String::new(scope, "finishNotified").unwrap();
+    let fnk = istr(scope, b"finishNotified");
     if ps == "finished" && get_str_opt(scope, a, "task").is_none() {
         let end = eff_end(scope, actx, a);
         if get_f(scope, a, "hold").is_none() {
@@ -723,7 +698,7 @@ pub(super) fn anim_changed(
         let fv: Local<v8::Value> = v8::Boolean::new(scope, false).into();
         a.set(scope, fnk.into(), fv);
     }
-    let ek = v8::String::new(scope, "effect").unwrap();
+    let ek = istr(scope, b"effect");
     let has_eff = a
         .get(scope, ek.into())
         .map(|v| !v.is_null_or_undefined())
@@ -752,11 +727,10 @@ pub(super) fn seek_anim(
             set_opt_f(scope, a, "rate", Some(pr));
             set_null(scope, a, "pendingRate");
         }
-        let rk = v8::String::new(scope, "ready").unwrap();
-        let sk = v8::String::new(scope, "self").unwrap();
+        let rk = istr(scope, b"ready");
+        let sk = istr(scope, b"self");
         if let (Some(rd), Some(self_v)) = (
-            a.get(scope, rk.into())
-                .and_then(|x| Local::<v8::Object>::try_from(x).ok()),
+            a.get(scope, rk.into()).and_then(as_obj),
             a.get(scope, sk.into()),
         ) {
             settle_deferred(scope, rd, self_v);
@@ -818,11 +792,11 @@ pub(super) fn do_play(
         anim_changed(scope, actx, a);
         return true;
     }
-    let fk = v8::String::new(scope, "finished").unwrap();
-    let sk = v8::String::new(scope, "settled").unwrap();
+    let fk = istr(scope, b"finished");
+    let sk = istr(scope, b"settled");
     let fin_settled = a
         .get(scope, fk.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .and_then(|d| d.get(scope, sk.into()))
         .map(|v| v.boolean_value(scope))
         .unwrap_or(false);
@@ -831,7 +805,7 @@ pub(super) fn do_play(
             a.set(scope, fk.into(), nd.into());
         }
     }
-    let fnk = v8::String::new(scope, "finishNotified").unwrap();
+    let fnk = istr(scope, b"finishNotified");
     let fv: Local<v8::Value> = v8::Boolean::new(scope, false).into();
     a.set(scope, fnk.into(), fv);
     set_str(scope, a, "task", "play");
@@ -886,21 +860,15 @@ pub(super) fn do_cancel(
     a: Local<v8::Object>,
 ) {
     if play_state_of(scope, actx, a) != "idle" {
-        let fk = v8::String::new(scope, "finished").unwrap();
-        let rk = v8::String::new(scope, "ready").unwrap();
-        let sk = v8::String::new(scope, "self").unwrap();
+        let fk = istr(scope, b"finished");
+        let rk = istr(scope, b"ready");
+        let sk = istr(scope, b"self");
         let err1 = new_dom_exception(scope, "The user aborted a request.", "AbortError");
-        if let Some(fd) = a
-            .get(scope, fk.into())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(fd) = a.get(scope, fk.into()).and_then(as_obj) {
             reject_deferred(scope, fd, err1);
         }
         let err2 = new_dom_exception(scope, "The user aborted a request.", "AbortError");
-        if let Some(rd) = a
-            .get(scope, rk.into())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(rd) = a.get(scope, rk.into()).and_then(as_obj) {
             reject_deferred(scope, rd, err2);
         }
         fire_event(scope, actx, a, "cancel");
@@ -908,10 +876,9 @@ pub(super) fn do_cancel(
             a.set(scope, fk.into(), nf.into());
         }
         if let Some(nr) = make_deferred(scope, actx, true) {
-            let rsk = v8::String::new(scope, "resolve").unwrap();
+            let rsk = istr(scope, b"resolve");
             if let (Some(rf), Some(self_v)) = (
-                nr.get(scope, rsk.into())
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
+                nr.get(scope, rsk.into()).and_then(as_fn),
                 a.get(scope, sk.into()),
             ) {
                 let u: Local<v8::Value> = v8::undefined(scope).into();
@@ -927,7 +894,7 @@ pub(super) fn do_cancel(
     }
     set_null(scope, a, "hold");
     set_null(scope, a, "startTime");
-    let fnk = v8::String::new(scope, "finishNotified").unwrap();
+    let fnk = istr(scope, b"finishNotified");
     let fv: Local<v8::Value> = v8::Boolean::new(scope, false).into();
     a.set(scope, fnk.into(), fv);
     anim_changed(scope, actx, a);
@@ -969,17 +936,14 @@ pub(super) fn make_animation<'s>(
     let global = scope.get_current_context().global(scope);
     let self_v = reflect_construct(scope, global, "EventTarget", &[], new_target)?;
     let ready = make_deferred(scope, actx, true)?;
-    let rsk = v8::String::new(scope, "resolve").unwrap();
-    if let Some(rf) = ready
-        .get(scope, rsk.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    let rsk = istr(scope, b"resolve");
+    if let Some(rf) = ready.get(scope, rsk.into()).and_then(as_fn) {
         let u: Local<v8::Value> = v8::undefined(scope).into();
         rf.call(scope, u, &[self_v]);
     }
     let finished = make_deferred(scope, actx, false)?;
     let st = actx_obj(scope, actx, 4)?;
-    let seqk = v8::String::new(scope, "seq").unwrap();
+    let seqk = istr(scope, b"seq");
     let seq = st
         .get(scope, seqk.into())
         .and_then(|v| v.int32_value(scope))
@@ -1024,13 +988,10 @@ pub(super) fn make_animation<'s>(
     if !effect.is_null_or_undefined() {
         if let Some(es) = actx_obj(scope, actx, 0)
             .and_then(|wm| wm_get(scope, wm, effect))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
         {
-            let ak = v8::String::new(scope, "animation").unwrap();
-            if let Some(old_a) = es
-                .get(scope, ak.into())
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            let ak = istr(scope, b"animation");
+            if let Some(old_a) = es.get(scope, ak.into()).and_then(as_obj) {
                 set_null(scope, old_a, "effect");
                 anim_changed(scope, actx, old_a);
             }
@@ -1044,19 +1005,13 @@ pub(super) fn make_animation<'s>(
 // Timer & microtask callbacks
 // ---------------------------------------------------------------------------
 
-unsafe extern "C" fn cb_anim_fire_timer(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(data) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_anim_fire_timer(scope, args) {
+    let Some(data) = as_arr(args.data()) else {
         return;
     };
     let (Some(actx), Some(a), Some(kind_v)) = (
-        data.get_index(scope, 0)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok()),
-        data.get_index(scope, 1)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        idx_arr(scope, data, 0),
+        idx_obj(scope, data, 1),
         data.get_index(scope, 2),
     ) else {
         return;
@@ -1068,15 +1023,12 @@ unsafe extern "C" fn cb_anim_fire_timer(info: *const FunctionCallbackInfo) {
     } else {
         anim_current_time(scope, actx, a)
     };
-    let Some(ape_ctor) = actx
-        .get_index(scope, 9)
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(ape_ctor) = idx_fn(scope, actx, 9) else {
         return;
     };
     let init = v8::Object::new(scope);
-    let ck = v8::String::new(scope, "currentTime").unwrap();
-    let tk = v8::String::new(scope, "timelineTime").unwrap();
+    let ck = istr(scope, b"currentTime");
+    let tk = istr(scope, b"timelineTime");
     let cv: Local<v8::Value> = cur
         .map(|n| v8::Number::new(scope, n).into())
         .unwrap_or_else(|| v8::null(scope).into());
@@ -1090,85 +1042,54 @@ unsafe extern "C" fn cb_anim_fire_timer(info: *const FunctionCallbackInfo) {
     };
     let global = scope.get_current_context().global(scope);
     call_event_state_trusted(scope, global, ev.into());
-    let sk = v8::String::new(scope, "self").unwrap();
-    if let Some(self_o) = a
-        .get(scope, sk.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    let sk = istr(scope, b"self");
+    if let Some(self_o) = a.get(scope, sk.into()).and_then(as_obj) {
         v8::tc_scope!(let tc, scope);
         let _ = call_method(tc, self_o, "dispatchEvent", &[ev.into()]);
     }
-}
+});
 
-unsafe extern "C" fn cb_anim_task_timer(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(data) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_anim_task_timer(scope, args) {
+    let Some(data) = as_arr(args.data()) else {
         return;
     };
-    let (Some(actx), Some(a)) = (
-        data.get_index(scope, 0)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok()),
-        data.get_index(scope, 1)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-    ) else {
+    let (Some(actx), Some(a)) = (idx_arr(scope, data, 0), idx_obj(scope, data, 1)) else {
         return;
     };
-    let fk = v8::String::new(scope, "frame").unwrap();
+    let fk = istr(scope, b"frame");
     let zero: Local<v8::Value> = v8::Integer::new(scope, 0).into();
     a.set(scope, fk.into(), zero);
     run_task(scope, actx, a);
-}
+});
 
-unsafe extern "C" fn cb_anim_arm_timer(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(data) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_anim_arm_timer(scope, args) {
+    let Some(data) = as_arr(args.data()) else {
         return;
     };
-    let (Some(actx), Some(a)) = (
-        data.get_index(scope, 0)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok()),
-        data.get_index(scope, 1)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-    ) else {
+    let (Some(actx), Some(a)) = (idx_arr(scope, data, 0), idx_obj(scope, data, 1)) else {
         return;
     };
-    let tk = v8::String::new(scope, "timer").unwrap();
+    let tk = istr(scope, b"timer");
     let zero: Local<v8::Value> = v8::Integer::new(scope, 0).into();
     a.set(scope, tk.into(), zero);
     anim_changed(scope, actx, a);
-}
+});
 
-unsafe extern "C" fn cb_anim_finish_microtask(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(data) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_anim_finish_microtask(scope, args) {
+    let Some(data) = as_arr(args.data()) else {
         return;
     };
-    let (Some(actx), Some(a)) = (
-        data.get_index(scope, 0)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok()),
-        data.get_index(scope, 1)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-    ) else {
+    let (Some(actx), Some(a)) = (idx_arr(scope, data, 0), idx_obj(scope, data, 1)) else {
         return;
     };
     if play_state_of(scope, actx, a) == "finished" {
-        let fk = v8::String::new(scope, "finished").unwrap();
-        let sk = v8::String::new(scope, "self").unwrap();
+        let fk = istr(scope, b"finished");
+        let sk = istr(scope, b"self");
         if let (Some(fd), Some(self_v)) = (
-            a.get(scope, fk.into())
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+            a.get(scope, fk.into()).and_then(as_obj),
             a.get(scope, sk.into()),
         ) {
             settle_deferred(scope, fd, self_v);
         }
     }
-}
+});

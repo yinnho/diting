@@ -15,8 +15,12 @@ use super::trusted_types_d2::{
     is_skip_attr_tt_check, priv_key, set_crypto_nonce_slot, tt_sink_flags, with_skip_attr_tt_check,
     PRIV_SCRIPT_TAINTED, PRIV_SCRIPT_TEXT, PRIV_SVG_SCRIPT_HREF,
 };
+use super::v8_util::{
+    as_arr, as_fn, as_obj, idx_bool, idx_fn, idx_i32, idx_str_lossy, prop_bool, prop_fn, prop_i32,
+    prop_obj, prop_str, webidl_cb,
+};
 use super::worker_d1m::call_method;
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
+use v8::{Local, PropertyAttribute};
 
 pub(crate) fn trusted_types_sinks_d2_external_refs() -> [RawCb; 23] {
     [
@@ -46,21 +50,11 @@ pub(crate) fn trusted_types_sinks_d2_external_refs() -> [RawCb; 23] {
     ]
 }
 
-unsafe extern "C" fn cb_tt_setter_wrap(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Some(cfg) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_tt_setter_wrap(scope, global, args) {
+    let Some(cfg) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
-    let Some(orig) = cfg
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(orig) = idx_fn(scope, cfg, 0) else {
         return;
     };
     let this = args.this();
@@ -68,33 +62,19 @@ unsafe extern "C" fn cb_tt_setter_wrap(info: *const FunctionCallbackInfo) {
         let _ = orig.call(scope, this.into(), &[args.get(0)]);
         return;
     }
-    let script_only = cfg
-        .get_index(scope, 4)
-        .is_some_and(|v| v.boolean_value(scope));
+    let script_only = idx_bool(scope, cfg, 4);
     if script_only && !is_script_element(scope, this) {
         let _ = orig.call(scope, this.into(), &[args.get(0)]);
         return;
     }
-    let kind = cfg
-        .get_index(scope, 1)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
-    let sink = cfg
-        .get_index(scope, 2)
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    let legacy_null = cfg
-        .get_index(scope, 3)
-        .is_some_and(|v| v.boolean_value(scope));
-    let save_script_text = cfg
-        .get_index(scope, 5)
-        .is_some_and(|v| v.boolean_value(scope));
+    let kind = idx_i32(scope, cfg, 1).unwrap_or(0);
+    let sink = idx_str_lossy(scope, cfg, 2).unwrap_or_default();
+    let legacy_null = idx_bool(scope, cfg, 3);
+    let save_script_text = idx_bool(scope, cfg, 5);
 
     let val_arg = args.get(0);
     let iframe_ctx = find_owner_iframe_csp(scope, global, this);
-    let is_expected_tt = Local::<v8::Object>::try_from(val_arg)
-        .ok()
-        .is_some_and(|o| read_tt_kind(scope, o) == Some(kind));
+    let is_expected_tt = as_obj(val_arg).is_some_and(|o| read_tt_kind(scope, o) == Some(kind));
     if iframe_ctx.is_none() && !is_expected_tt && tt_sink_flags(scope, global) == 0 {
         if save_script_text || (kind == 0 && is_script_element(scope, this)) {
             let pk = priv_key(scope, PRIV_SCRIPT_TEXT);
@@ -148,38 +128,18 @@ unsafe extern "C" fn cb_tt_setter_wrap(info: *const FunctionCallbackInfo) {
     if kind == 0 && ext::is_doc_head(scope, global, this) {
         ext::scan_head_meta_csp(scope, global, this);
     }
-}
+});
 
-unsafe extern "C" fn cb_tt_method_wrap(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Some(cfg) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_tt_method_wrap(scope, global, args, mut rv) {
+    let Some(cfg) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
-    let Some(orig) = cfg
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(orig) = idx_fn(scope, cfg, 0) else {
         return;
     };
-    let arg_idx = cfg
-        .get_index(scope, 1)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
-    let kind = cfg
-        .get_index(scope, 2)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
-    let sink = cfg
-        .get_index(scope, 3)
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let arg_idx = idx_i32(scope, cfg, 1).unwrap_or(0);
+    let kind = idx_i32(scope, cfg, 2).unwrap_or(0);
+    let sink = idx_str_lossy(scope, cfg, 3).unwrap_or_default();
 
     let mut fwd: Vec<Local<v8::Value>> = (0..args.length()).map(|i| args.get(i)).collect();
     if is_skip_attr_tt_check() {
@@ -216,17 +176,10 @@ unsafe extern "C" fn cb_tt_method_wrap(info: *const FunctionCallbackInfo) {
         }
         rv.set(res);
     }
-}
+});
 
-unsafe extern "C" fn cb_tt_attr_setter_wrap(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Some(orig) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_tt_attr_setter_wrap(scope, global, args) {
+    let Some(orig) = read_patch_slot(scope, args.data()).and_then(as_fn) else {
         return;
     };
     let this = args.this();
@@ -237,17 +190,13 @@ unsafe extern "C" fn cb_tt_attr_setter_wrap(info: *const FunctionCallbackInfo) {
         return;
     };
     let mut val: Local<v8::Value> = val_s.into();
-    if let Some(owner) =
-        get_prop(scope, this, "ownerElement").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(owner) = prop_obj(scope, this, "ownerElement") {
         let attr_local = get_prop(scope, this, "localName")
             .or_else(|| get_prop(scope, this, "name"))
             .filter(|v| v.is_string())
             .map(|v| v.to_rust_string_lossy(scope))
             .unwrap_or_default();
-        let attr_ns = get_prop(scope, this, "namespaceURI")
-            .filter(|v| v.is_string())
-            .map(|v| v.to_rust_string_lossy(scope));
+        let attr_ns = prop_str(scope, this, "namespaceURI");
         let Some(checked) =
             check_element_attribute_tt(scope, global, owner, &attr_local, attr_ns.as_deref(), val)
         else {
@@ -258,35 +207,22 @@ unsafe extern "C" fn cb_tt_attr_setter_wrap(info: *const FunctionCallbackInfo) {
     with_skip_attr_tt_check(|| {
         let _ = orig.call(scope, this.into(), &[val]);
     });
-}
+});
 
-unsafe extern "C" fn cb_tt_attr_node_wrap(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Some(cfg) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_tt_attr_node_wrap(scope, global, args, mut rv) {
+    let Some(cfg) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
-    let Some(orig) = cfg
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(orig) = idx_fn(scope, cfg, 0) else {
         return;
     };
-    let is_nnm = cfg
-        .get_index(scope, 1)
-        .is_some_and(|v| v.boolean_value(scope));
+    let is_nnm = idx_bool(scope, cfg, 1);
     let this = args.this();
     let owner_opt = if is_nnm {
         ext::lookup_nnm_owner(scope, global, this).or_else(|| {
             get_prop(scope, this, "_owner")
                 .or_else(|| get_prop(scope, this, "_el"))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
         })
     } else {
         Some(this)
@@ -297,9 +233,7 @@ unsafe extern "C" fn cb_tt_attr_node_wrap(info: *const FunctionCallbackInfo) {
             .filter(|v| v.is_string())
             .map(|v| v.to_rust_string_lossy(scope))
             .unwrap_or_default();
-        let attr_ns = get_prop(scope, attr, "namespaceURI")
-            .filter(|v| v.is_string())
-            .map(|v| v.to_rust_string_lossy(scope));
+        let attr_ns = prop_str(scope, attr, "namespaceURI");
         let cur_val = get_prop(scope, attr, "value").unwrap_or_else(|| v8_str(scope, "").into());
         let Some(checked) = check_element_attribute_tt(
             scope,
@@ -321,39 +255,25 @@ unsafe extern "C" fn cb_tt_attr_node_wrap(info: *const FunctionCallbackInfo) {
     if let Some(res) = with_skip_attr_tt_check(|| orig.call(scope, this.into(), &fwd)) {
         rv.set(res);
     }
-}
+});
 
-unsafe extern "C" fn cb_tt_svg_href_get_wrap(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(orig) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_tt_svg_href_get_wrap(scope, args, mut rv) {
+    let Some(orig) = read_patch_slot(scope, args.data()).and_then(as_fn) else {
         return;
     };
     let Some(res) = orig.call(scope, args.this().into(), &[]) else {
         return;
     };
-    if let Ok(anim_str) = Local::<v8::Object>::try_from(res) {
+    if let Some(anim_str) = as_obj(res) {
         let pk = priv_key(scope, PRIV_SVG_SCRIPT_HREF);
         let tv = v8::Boolean::new(scope, true);
         let _ = anim_str.set_private(scope, pk, tv.into());
     }
     rv.set(res);
-}
+});
 
-unsafe extern "C" fn cb_tt_svg_baseval_wrap(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Some(orig) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_tt_svg_baseval_wrap(scope, global, args) {
+    let Some(orig) = read_patch_slot(scope, args.data()).and_then(as_fn) else {
         return;
     };
     let this = args.this();
@@ -370,36 +290,18 @@ unsafe extern "C" fn cb_tt_svg_baseval_wrap(info: *const FunctionCallbackInfo) {
     with_skip_attr_tt_check(|| {
         let _ = orig.call(scope, this.into(), &[val]);
     });
-}
+});
 
-unsafe extern "C" fn cb_tt_js_url_wrap(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Some(cfg) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_tt_js_url_wrap(scope, global, args, mut rv) {
+    let Some(cfg) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
-    let Some(orig) = cfg
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(orig) = idx_fn(scope, cfg, 0) else {
         return;
     };
-    let _sink = cfg
-        .get_index(scope, 1)
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    let is_iframe_src = cfg
-        .get_index(scope, 2)
-        .is_some_and(|v| v.boolean_value(scope));
-    let is_immediate_nav = cfg
-        .get_index(scope, 3)
-        .is_some_and(|v| v.boolean_value(scope));
+    let _sink = idx_str_lossy(scope, cfg, 1).unwrap_or_default();
+    let is_iframe_src = idx_bool(scope, cfg, 2);
+    let is_immediate_nav = idx_bool(scope, cfg, 3);
 
     let this = args.this();
     let arg0 = args.get(0);
@@ -415,7 +317,7 @@ unsafe extern "C" fn cb_tt_js_url_wrap(info: *const FunctionCallbackInfo) {
             && low != "about:blank"
             && low != "about:srcdoc"
             && !low.starts_with("javascript:")
-            && get_prop(scope, this, "isConnected").is_some_and(|v| v.boolean_value(scope))
+            && prop_bool(scope, this, "isConnected")
             && !super::csp_report_d2::check_element_csp(scope, global, "frame", trimmed, "")
         {
             let sk = v8_str(scope, "src");
@@ -436,17 +338,10 @@ unsafe extern "C" fn cb_tt_js_url_wrap(info: *const FunctionCallbackInfo) {
     if let Some(res) = with_skip_attr_tt_check(|| orig.call(scope, this.into(), &[arg0])) {
         rv.set(res);
     }
-}
+});
 
-unsafe extern "C" fn cb_tt_fn_ctor_wrap(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(orig) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_tt_fn_ctor_wrap(scope, args, mut rv) {
+    let Some(orig) = read_patch_slot(scope, args.data()).and_then(as_fn) else {
         return;
     };
     let argc = args.length();
@@ -454,11 +349,9 @@ unsafe extern "C" fn cb_tt_fn_ctor_wrap(info: *const FunctionCallbackInfo) {
     let mut call_args: Vec<Local<v8::Value>> = Vec::with_capacity(argc as usize);
     for i in 0..argc {
         let a = args.get(i);
-        let is_ts = Local::<v8::Object>::try_from(a)
-            .ok()
-            .is_some_and(|o| read_tt_kind(scope, o) == Some(1));
+        let is_ts = as_obj(a).is_some_and(|o| read_tt_kind(scope, o) == Some(1));
         if is_ts {
-            if let Ok(o) = Local::<v8::Object>::try_from(a) {
+            if let Some(o) = as_obj(a) {
                 call_args.push(read_tt_val_v8_str(scope, o).into());
                 continue;
             }
@@ -484,14 +377,8 @@ unsafe extern "C" fn cb_tt_fn_ctor_wrap(info: *const FunctionCallbackInfo) {
             let global = s.get_current_context().global(s);
             let rk = v8_str(s, "Reflect");
             let ck = v8_str(s, "construct");
-            if let Some(reflect) = global
-                .get(s, rk.into())
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                if let Some(cf) = reflect
-                    .get(s, ck.into())
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                {
+            if let Some(reflect) = global.get(s, rk.into()).and_then(as_obj) {
+                if let Some(cf) = reflect.get(s, ck.into()).and_then(as_fn) {
                     let arr = v8::Array::new(s, call_args.len() as i32);
                     for (idx, v) in call_args.iter().enumerate() {
                         arr.set_index(s, idx as u32, *v);
@@ -516,18 +403,10 @@ unsafe extern "C" fn cb_tt_fn_ctor_wrap(info: *const FunctionCallbackInfo) {
             invoke(s);
         }
     });
-}
+});
 
-unsafe extern "C" fn cb_tt_shared_worker_wrap(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Some(orig) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_tt_shared_worker_wrap(scope, global, args, mut rv) {
+    let Some(orig) = read_patch_slot(scope, args.data()).and_then(as_fn) else {
         return;
     };
     if !args.is_construct_call() {
@@ -561,20 +440,13 @@ unsafe extern "C" fn cb_tt_shared_worker_wrap(info: *const FunctionCallbackInfo)
     if let Some(inst) = orig.new_instance(scope, &fwd) {
         rv.set(inst.into());
     }
-}
+});
 
 // ---- Nonce hiding wrappers (HTML §2.6.9) ----
 
-unsafe extern "C" fn cb_nonce_get_wrap(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_nonce_get_wrap(scope, args, mut rv) {
     let this = args.this();
-    let Some(orig) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(orig) = read_patch_slot(scope, args.data()).and_then(as_fn) else {
         return;
     };
     let Some(orig_v) = orig.call(scope, this.into(), &[]) else {
@@ -602,17 +474,11 @@ unsafe extern "C" fn cb_nonce_get_wrap(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set(orig_v);
-}
+});
 
-unsafe extern "C" fn cb_nonce_set_wrap(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_nonce_set_wrap(scope, args) {
     let this = args.this();
-    let Some(orig) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(orig) = read_patch_slot(scope, args.data()).and_then(as_fn) else {
         return;
     };
     let val = args.get(0);
@@ -622,28 +488,21 @@ unsafe extern "C" fn cb_nonce_set_wrap(info: *const FunctionCallbackInfo) {
     if let Some(s) = val.to_string(scope) {
         set_crypto_nonce_slot(scope, this, s.into());
     }
-}
+});
 
-unsafe extern "C" fn cb_clone_node_nonce_wrap(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_clone_node_nonce_wrap(scope, args, mut rv) {
     let this = args.this();
-    let Some(orig) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(orig) = read_patch_slot(scope, args.data()).and_then(as_fn) else {
         return;
     };
     let fwd: Vec<Local<v8::Value>> = (0..args.length()).map(|i| args.get(i)).collect();
     let Some(cloned) = orig.call(scope, this.into(), &fwd) else {
         return;
     };
-    if let Ok(cloned_obj) = Local::<v8::Object>::try_from(cloned) {
+    if let Some(cloned_obj) = as_obj(cloned) {
         if let Some(n) = get_crypto_nonce_slot(scope, this) {
             set_crypto_nonce_slot(scope, cloned_obj, n.into());
-        } else if get_prop(scope, this, "nodeType").and_then(|v| v.int32_value(scope)) == Some(1) {
+        } else if prop_i32(scope, this, "nodeType") == Some(1) {
             let global = scope.get_current_context().global(scope);
             if let Some(ops) = ops_obj(scope, global) {
                 let nid = nid_val(scope, this);
@@ -657,7 +516,7 @@ unsafe extern "C" fn cb_clone_node_nonce_wrap(info: *const FunctionCallbackInfo)
         }
     }
     rv.set(cloned);
-}
+});
 
 // ---- Snapshot installation helpers ----
 
@@ -666,10 +525,9 @@ pub(super) fn get_proto_obj<'s>(
     global: Local<'_, v8::Object>,
     ctor_name: &str,
 ) -> Option<Local<'s, v8::Object>> {
-    get_prop(scope, global, ctor_name)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    prop_obj(scope, global, ctor_name)
         .and_then(|c| get_prop(scope, c, "prototype"))
-        .and_then(|p| Local::<v8::Object>::try_from(p).ok())
+        .and_then(as_obj)
 }
 
 pub(super) fn wrap_accessor_setter<'s, 'i>(
@@ -680,9 +538,7 @@ pub(super) fn wrap_accessor_setter<'s, 'i>(
     cb: RawCb,
     build_data: impl FnOnce(&mut v8::PinScope<'s, 'i>, Local<'s, v8::Function>) -> Local<'s, v8::Value>,
 ) {
-    let Some(oc) =
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(oc) = prop_obj(scope, global, "Object") else {
         return;
     };
     let pk = v8_str(scope, prop_name);
@@ -692,12 +548,10 @@ pub(super) fn wrap_accessor_setter<'s, 'i>(
         "getOwnPropertyDescriptor",
         &[obj.into(), pk.into()],
     )
-    .and_then(|v| Local::<v8::Object>::try_from(v).ok()) else {
+    .and_then(as_obj) else {
         return;
     };
-    let Some(orig_set) =
-        get_prop(scope, desc, "set").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(orig_set) = prop_fn(scope, desc, "set") else {
         return;
     };
     let data = build_data(scope, orig_set);
@@ -728,9 +582,7 @@ pub(super) fn wrap_accessor_getter(
     prop_name: &str,
     cb: RawCb,
 ) {
-    let Some(oc) =
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(oc) = prop_obj(scope, global, "Object") else {
         return;
     };
     let pk = v8_str(scope, prop_name);
@@ -740,12 +592,10 @@ pub(super) fn wrap_accessor_getter(
         "getOwnPropertyDescriptor",
         &[obj.into(), pk.into()],
     )
-    .and_then(|v| Local::<v8::Object>::try_from(v).ok()) else {
+    .and_then(as_obj) else {
         return;
     };
-    let Some(orig_get) =
-        get_prop(scope, desc, "get").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(orig_get) = prop_fn(scope, desc, "get") else {
         return;
     };
     let slot = alloc_patch_slot(scope, global, orig_get.into());
@@ -776,9 +626,7 @@ pub(super) fn wrap_method<'s, 'i>(
     cb: RawCb,
     build_data: impl FnOnce(&mut v8::PinScope<'s, 'i>, Local<'s, v8::Function>) -> Local<'s, v8::Value>,
 ) {
-    let Some(oc) =
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(oc) = prop_obj(scope, global, "Object") else {
         return;
     };
     let mk = v8_str(scope, method_name);
@@ -788,17 +636,13 @@ pub(super) fn wrap_method<'s, 'i>(
         "getOwnPropertyDescriptor",
         &[obj.into(), mk.into()],
     )
-    .and_then(|v| Local::<v8::Object>::try_from(v).ok()) else {
+    .and_then(as_obj) else {
         return;
     };
-    let Some(orig_fn) =
-        get_prop(scope, desc, "value").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(orig_fn) = prop_fn(scope, desc, "value") else {
         return;
     };
-    let arity = get_prop(scope, orig_fn.into(), "length")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(1);
+    let arity = prop_i32(scope, orig_fn.into(), "length").unwrap_or(1);
     let data = build_data(scope, orig_fn);
     let slot = alloc_patch_slot(scope, global, data);
     let Some(wrapped) = make_native_fn(scope, cb, method_name, arity, Some(slot)) else {
@@ -839,12 +683,8 @@ fn wrap_js_url_cfg<'s>(
 
 fn wrap_function_ctor_family(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     let mut targets: Vec<(Option<&str>, Local<v8::Function>, Local<v8::Object>)> = Vec::new();
-    if let Some(fctor) =
-        get_prop(scope, global, "Function").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
-        if let Some(fproto) = get_prop(scope, fctor.into(), "prototype")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+    if let Some(fctor) = prop_fn(scope, global, "Function") {
+        if let Some(fproto) = prop_obj(scope, fctor.into(), "prototype") {
             targets.push((Some("Function"), fctor, fproto));
         }
     }
@@ -859,21 +699,13 @@ fn wrap_function_ctor_family(scope: &mut v8::PinScope<'_, '_>, global: Local<'_,
         let Some(script) = v8::Script::compile(scope, src, None) else {
             continue;
         };
-        let Some(fn_obj) = script
-            .run(scope)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(fn_obj) = script.run(scope).and_then(as_obj) else {
             continue;
         };
-        let Some(proto) = fn_obj
-            .get_prototype(scope)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(proto) = fn_obj.get_prototype(scope).and_then(as_obj) else {
             continue;
         };
-        let Some(ctor) = get_prop(scope, proto, "constructor")
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        else {
+        let Some(ctor) = prop_fn(scope, proto, "constructor") else {
             continue;
         };
         targets.push((None, ctor, proto));
@@ -881,10 +713,8 @@ fn wrap_function_ctor_family(scope: &mut v8::PinScope<'_, '_>, global: Local<'_,
 
     let mut wrapped_function_ctor: Option<Local<v8::Object>> = None;
     for (global_key, orig_ctor, proto) in targets {
-        let cname = get_prop(scope, orig_ctor.into(), "name")
-            .filter(|v| v.is_string())
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_else(|| "Function".to_string());
+        let cname =
+            prop_str(scope, orig_ctor.into(), "name").unwrap_or_else(|| "Function".to_string());
         let slot = alloc_patch_slot(scope, global, orig_ctor.into());
         let name_v = v8_str(scope, &cname);
         let tmpl = v8::FunctionTemplate::builder_raw(cb_tt_fn_ctor_wrap)
@@ -1086,7 +916,7 @@ pub fn install_trusted_types_sinks(
         let target = if on_proto {
             get_proto_obj(scope, global, iface)
         } else {
-            get_prop(scope, global, iface).and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            prop_obj(scope, global, iface)
         };
         if let Some(obj) = target {
             wrap_method(scope, global, obj, method, cb_tt_method_wrap, |s, orig| {
@@ -1169,9 +999,7 @@ pub fn install_trusted_types_sinks(
             });
         }
     }
-    if let Some(loc_obj) =
-        get_prop(scope, global, "location").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(loc_obj) = prop_obj(scope, global, "location") {
         wrap_accessor_setter(
             scope,
             global,
@@ -1187,12 +1015,8 @@ pub fn install_trusted_types_sinks(
         });
     }
 
-    if let Some(sw_ctor) = get_prop(scope, global, "SharedWorker")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
-        if let Some(sw_proto) = get_prop(scope, sw_ctor.into(), "prototype")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+    if let Some(sw_ctor) = prop_fn(scope, global, "SharedWorker") {
+        if let Some(sw_proto) = prop_obj(scope, sw_ctor.into(), "prototype") {
             let slot = alloc_patch_slot(scope, global, sw_ctor.into());
             let name_v = v8_str(scope, "SharedWorker");
             let tmpl = v8::FunctionTemplate::builder_raw(cb_tt_shared_worker_wrap)

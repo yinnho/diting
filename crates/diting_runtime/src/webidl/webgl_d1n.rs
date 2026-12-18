@@ -16,7 +16,7 @@ use super::webgl_ext_d1n::{
 use super::webgl_tables_d1n::{
     GL_CONSTS1, GL_CONSTS2, GL_EXTS1, GL_EXTS2, GL_METHODS1, GL_METHODS2,
 };
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
+use v8::{Local, PropertyAttribute};
 
 pub(crate) fn webgl_d1n_external_refs() -> [RawCb; 12] {
     [
@@ -41,8 +41,7 @@ fn new_typed_array<'s>(
     ctor_name: &str,
     vals: &[f64],
 ) -> Option<Local<'s, v8::Value>> {
-    let ctor =
-        get_prop(scope, global, ctor_name).and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let ctor = prop_fn(scope, global, ctor_name)?;
     let arr = v8::Array::new(scope, vals.len() as i32);
     for (i, &x) in vals.iter().enumerate() {
         let nv = v8::Number::new(scope, x);
@@ -119,12 +118,8 @@ fn gl_handle<'s>(
     global: Local<'_, v8::Object>,
     cls: &str,
 ) -> Local<'s, v8::Object> {
-    if let Some(c) =
-        get_prop(scope, global, cls).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        if let Some(p) =
-            get_prop(scope, c, "prototype").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+    if let Some(c) = prop_obj(scope, global, cls) {
+        if let Some(p) = prop_obj(scope, c, "prototype") {
             if let Some(o) = object_create(scope, p) {
                 return o;
             }
@@ -153,29 +148,15 @@ fn set_has_str(
 // 4: readPixels
 // 5: shaderSource
 // 6: compileShader
-unsafe extern "C" fn cb_gl_method(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Some(cfg) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_gl_method(scope, global, args, mut rv) {
+    let Some(cfg) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
     let Some(slot_v) = cfg.get_index(scope, 0) else {
         return;
     };
-    let is_gl2 = cfg
-        .get_index(scope, 1)
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(false);
-    let op = cfg
-        .get_index(scope, 2)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
+    let is_gl2 = idx_bool(scope, cfg, 1);
+    let op = idx_i32(scope, cfg, 2).unwrap_or(-1);
     let Some(st) = get_state(scope, slot_v) else {
         return;
     };
@@ -194,10 +175,7 @@ unsafe extern "C" fn cb_gl_method(info: *const FunctionCallbackInfo) {
             let Some(xst) = gl_x_state(scope, global, st, b) else {
                 return;
             };
-            if get_prop(scope, xst, "lost")
-                .map(|v| v.boolean_value(scope))
-                .unwrap_or(false)
-            {
+            if prop_bool(scope, xst, "lost") {
                 rv.set(v8::null(scope).into());
                 return;
             }
@@ -214,8 +192,7 @@ unsafe extern "C" fn cb_gl_method(info: *const FunctionCallbackInfo) {
                     _ => None,
                 };
                 if let Some((ext_name, kind)) = xp_hit {
-                    let en = get_prop(scope, xst, "en")
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+                    let en = prop_obj(scope, xst, "en");
                     let on = if let Some(en_set) = en {
                         if ext_name.is_empty() {
                             set_has_str(scope, en_set, "EXT_disjoint_timer_query")
@@ -249,14 +226,9 @@ unsafe extern "C" fn cb_gl_method(info: *const FunctionCallbackInfo) {
             if pname == 0x0BA2 {
                 // GL_VIEWPORT (2978): return a fresh Int32Array copy of context-local viewport.
                 let mut vals = [0.0, 0.0, 300.0, 150.0];
-                if let Some(vp) =
-                    get_prop(scope, xst, "vp").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                {
+                if let Some(vp) = prop_arr(scope, xst, "vp") {
                     for (i, slot_v) in vals.iter_mut().enumerate() {
-                        *slot_v = vp
-                            .get_index(scope, i as u32)
-                            .and_then(|v| v.int32_value(scope))
-                            .unwrap_or(0) as f64;
+                        *slot_v = idx_i32(scope, vp, i as u32).unwrap_or(0) as f64;
                     }
                 }
                 if let Some(ta) = new_typed_array(scope, global, "Int32Array", &vals) {
@@ -305,16 +277,11 @@ unsafe extern "C" fn cb_gl_method(info: *const FunctionCallbackInfo) {
             let Some(xst) = gl_x_state(scope, global, st, b) else {
                 return;
             };
-            if get_prop(scope, xst, "lost")
-                .map(|v| v.boolean_value(scope))
-                .unwrap_or(false)
-            {
+            if prop_bool(scope, xst, "lost") {
                 rv.set(v8::null(scope).into());
                 return;
             }
-            if let Some(en) =
-                get_prop(scope, xst, "en").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(en) = prop_obj(scope, xst, "en") {
                 let hk = v8_str(scope, hit_name);
                 let _ = call_method(scope, en, "add", &[hk.into()]);
             }
@@ -336,10 +303,7 @@ unsafe extern "C" fn cb_gl_method(info: *const FunctionCallbackInfo) {
             let Some(xst) = gl_x_state(scope, global, st, b) else {
                 return;
             };
-            if get_prop(scope, xst, "lost")
-                .map(|v| v.boolean_value(scope))
-                .unwrap_or(false)
-            {
+            if prop_bool(scope, xst, "lost") {
                 rv.set(v8::Array::new(scope, 0).into());
                 return;
             }
@@ -370,10 +334,8 @@ unsafe extern "C" fn cb_gl_method(info: *const FunctionCallbackInfo) {
                 .saturating_mul(4)
                 .min(16 * 1024 * 1024);
             if args.get(6).is_array_buffer_view() {
-                if let Ok(d) = Local::<v8::Object>::try_from(args.get(6)) {
-                    let len = get_prop(scope, d, "length")
-                        .and_then(|v| v.uint32_value(scope))
-                        .unwrap_or(0) as usize;
+                if let Some(d) = as_obj(args.get(6)) {
+                    let len = prop_u32(scope, d, "length").unwrap_or(0) as usize;
                     let zero = v8::Integer::new(scope, 0);
                     for i in 0..len.min(max_elems) {
                         d.set_index(scope, i as u32, zero.into());
@@ -430,19 +392,13 @@ unsafe extern "C" fn cb_gl_method(info: *const FunctionCallbackInfo) {
             let Some(xst) = gl_x_state(scope, global, st, b) else {
                 return;
             };
-            if get_prop(scope, xst, "lost")
-                .map(|v| v.boolean_value(scope))
-                .unwrap_or(false)
-            {
+            if prop_bool(scope, xst, "lost") {
                 return;
             }
             if iv[2] < 0 || iv[3] < 0 {
-                let cur_err = get_prop(scope, xst, "err")
-                    .and_then(|v| v.int32_value(scope))
-                    .unwrap_or(0);
+                let cur_err = prop_i32(scope, xst, "err").unwrap_or(0);
                 if cur_err == 0 {
-                    let ev = v8::Integer::new(scope, 1281);
-                    set_prop(scope, xst, "err", ev.into());
+                    set_prop_i32(scope, xst, "err", 1281);
                 }
                 return;
             }
@@ -461,22 +417,16 @@ unsafe extern "C" fn cb_gl_method(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
-unsafe extern "C" fn cb_gl_noop(_info: *const FunctionCallbackInfo) {}
+unsafe extern "C" fn cb_gl_noop(_info: *const v8::FunctionCallbackInfo) {}
 
 // cb_gl_handle_creator data: class name string
-unsafe extern "C" fn cb_gl_handle_creator(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_gl_handle_creator(scope, global, args, mut rv) {
     let cls = args.data().to_rust_string_lossy(scope);
     let o = gl_handle(scope, global, &cls);
     rv.set(o.into());
-}
+});
 
 // cb_gl_ret data: [state_slot, kind_int]
 // 0: true
@@ -489,25 +439,14 @@ unsafe extern "C" fn cb_gl_handle_creator(info: *const FunctionCallbackInfo) {
 // 7: getError
 // 8: isContextLost
 // 9: getContextAttributes
-unsafe extern "C" fn cb_gl_ret(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Some(cfg) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_gl_ret(scope, global, args, mut rv) {
+    let Some(cfg) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
     let Some(slot_v) = cfg.get_index(scope, 0) else {
         return;
     };
-    let kind = cfg
-        .get_index(scope, 1)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
+    let kind = idx_i32(scope, cfg, 1).unwrap_or(-1);
     match kind {
         0 => rv.set(v8::Boolean::new(scope, true).into()),
         1 => rv.set(v8::Integer::new(scope, 0).into()),
@@ -532,18 +471,12 @@ unsafe extern "C" fn cb_gl_ret(info: *const FunctionCallbackInfo) {
             let Some(xst) = gl_x_state(scope, global, st, b) else {
                 return;
             };
-            if get_prop(scope, xst, "lost")
-                .map(|v| v.boolean_value(scope))
-                .unwrap_or(false)
-            {
+            if prop_bool(scope, xst, "lost") {
                 rv.set(v8::Integer::new(scope, 37442).into());
                 return;
             }
-            let e = get_prop(scope, xst, "err")
-                .and_then(|v| v.int32_value(scope))
-                .unwrap_or(0);
-            let zero = v8::Integer::new(scope, 0);
-            set_prop(scope, xst, "err", zero.into());
+            let e = prop_i32(scope, xst, "err").unwrap_or(0);
+            set_prop_i32(scope, xst, "err", 0);
             rv.set(v8::Integer::new(scope, e).into());
         }
         8 => {
@@ -562,9 +495,7 @@ unsafe extern "C" fn cb_gl_ret(info: *const FunctionCallbackInfo) {
             let Some(xst) = gl_x_state(scope, global, st, b) else {
                 return;
             };
-            let lost = get_prop(scope, xst, "lost")
-                .map(|v| v.boolean_value(scope))
-                .unwrap_or(false);
+            let lost = prop_bool(scope, xst, "lost");
             rv.set(v8::Boolean::new(scope, lost).into());
         }
         9 => {
@@ -582,7 +513,7 @@ unsafe extern "C" fn cb_gl_ret(info: *const FunctionCallbackInfo) {
             }
             let a = st_obj(scope, st, ST_ATTRS)
                 .and_then(|m| wm_get(scope, m, b))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+                .and_then(as_obj);
             let not_false = |sc: &mut v8::PinScope<'_, '_>, k: &str| -> bool {
                 if let Some(obj) = a {
                     if let Some(v) = get_prop(sc, obj, k) {
@@ -677,14 +608,9 @@ unsafe extern "C" fn cb_gl_ret(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
-unsafe extern "C" fn cb_gl_canvas_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_gl_canvas_get(scope, args, mut rv) {
     let Some(st) = get_state(scope, args.data()) else {
         return;
     };
@@ -703,14 +629,9 @@ unsafe extern "C" fn cb_gl_canvas_get(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set(v8::null(scope).into());
-}
+});
 
-unsafe extern "C" fn cb_gl_buf_width_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_gl_buf_width_get(scope, args, mut rv) {
     let Some(st) = get_state(scope, args.data()) else {
         return;
     };
@@ -722,21 +643,16 @@ unsafe extern "C" fn cb_gl_buf_width_get(info: *const FunctionCallbackInfo) {
         throw_type_error(scope, "Illegal invocation");
         return;
     }
-    if let Some(c) = wm_get(scope, cmap, b).and_then(|v| Local::<v8::Object>::try_from(v).ok()) {
+    if let Some(c) = wm_get(scope, cmap, b).and_then(as_obj) {
         if let Some(w) = get_prop(scope, c, "width") {
             rv.set(w);
             return;
         }
     }
     rv.set(v8::Integer::new(scope, 300).into());
-}
+});
 
-unsafe extern "C" fn cb_gl_buf_height_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_gl_buf_height_get(scope, args, mut rv) {
     let Some(st) = get_state(scope, args.data()) else {
         return;
     };
@@ -748,21 +664,16 @@ unsafe extern "C" fn cb_gl_buf_height_get(info: *const FunctionCallbackInfo) {
         throw_type_error(scope, "Illegal invocation");
         return;
     }
-    if let Some(c) = wm_get(scope, cmap, b).and_then(|v| Local::<v8::Object>::try_from(v).ok()) {
+    if let Some(c) = wm_get(scope, cmap, b).and_then(as_obj) {
         if let Some(h) = get_prop(scope, c, "height") {
             rv.set(h);
             return;
         }
     }
     rv.set(v8::Integer::new(scope, 150).into());
-}
+});
 
-unsafe extern "C" fn cb_gl_buf_format_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_gl_buf_format_get(scope, args, mut rv) {
     let Some(st) = get_state(scope, args.data()) else {
         return;
     };
@@ -775,27 +686,17 @@ unsafe extern "C" fn cb_gl_buf_format_get(info: *const FunctionCallbackInfo) {
         return;
     }
     rv.set(v8::Integer::new(scope, 0x8058).into());
-}
+});
 
 // data: [state_slot, prop_name]
-unsafe extern "C" fn cb_gl_cs_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(cfg) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_gl_cs_get(scope, args, mut rv) {
+    let Some(cfg) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
     let Some(slot_v) = cfg.get_index(scope, 0) else {
         return;
     };
-    let name = cfg
-        .get_index(scope, 1)
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let name = idx_str_lossy(scope, cfg, 1).unwrap_or_default();
     let Some(st) = get_state(scope, slot_v) else {
         return;
     };
@@ -808,9 +709,7 @@ unsafe extern "C" fn cb_gl_cs_get(info: *const FunctionCallbackInfo) {
         return;
     }
     if let Some(cs_map) = st_obj(scope, st, ST_COLOR_SPACE) {
-        if let Some(cs_obj) =
-            wm_get(scope, cs_map, b).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(cs_obj) = wm_get(scope, cs_map, b).and_then(as_obj) {
             if let Some(v) = get_prop(scope, cs_obj, &name) {
                 if v.boolean_value(scope) {
                     rv.set(v);
@@ -820,25 +719,16 @@ unsafe extern "C" fn cb_gl_cs_get(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set(v8_str(scope, "srgb").into());
-}
+});
 
-unsafe extern "C" fn cb_gl_cs_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(cfg) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_gl_cs_set(scope, args) {
+    let Some(cfg) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
     let Some(slot_v) = cfg.get_index(scope, 0) else {
         return;
     };
-    let name = cfg
-        .get_index(scope, 1)
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let name = idx_str_lossy(scope, cfg, 1).unwrap_or_default();
     let Some(st) = get_state(scope, slot_v) else {
         return;
     };
@@ -857,8 +747,7 @@ unsafe extern "C" fn cb_gl_cs_set(info: *const FunctionCallbackInfo) {
     let Some(cs_map) = st_obj(scope, st, ST_COLOR_SPACE) else {
         return;
     };
-    let cs_obj = match wm_get(scope, cs_map, b).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    let cs_obj = match wm_get(scope, cs_map, b).and_then(as_obj) {
         Some(o) => o,
         None => {
             let o = v8::Object::new(scope);
@@ -866,30 +755,18 @@ unsafe extern "C" fn cb_gl_cs_set(info: *const FunctionCallbackInfo) {
             o
         }
     };
-    let sv_js = v8_str(scope, &sv);
-    set_prop(scope, cs_obj, &name, sv_js.into());
-}
+    set_prop_str(scope, cs_obj, &name, &sv);
+});
 
 // data: [state_slot, iface_name]
-unsafe extern "C" fn cb_gl_make_xr(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Some(cfg) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_gl_make_xr(scope, global, args, mut rv) {
+    let Some(cfg) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
     let Some(slot_v) = cfg.get_index(scope, 0) else {
         return;
     };
-    let iface = cfg
-        .get_index(scope, 1)
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let iface = idx_str_lossy(scope, cfg, 1).unwrap_or_default();
     let Some(st) = get_state(scope, slot_v) else {
         return;
     };
@@ -917,9 +794,7 @@ unsafe extern "C" fn cb_gl_make_xr(info: *const FunctionCallbackInfo) {
             return;
         }
     }
-    if let Some(pr_ctor) =
-        get_prop(scope, global, "Promise").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    if let Some(pr_ctor) = prop_fn(scope, global, "Promise") {
         if let Some(noop) = make_native_fn(scope, cb_gl_noop, "", 0, None) {
             if let Some(pr) = pr_ctor.new_instance(scope, &[noop.into()]) {
                 wm_set(scope, xr_map, b, pr.into());
@@ -927,27 +802,17 @@ unsafe extern "C" fn cb_gl_make_xr(info: *const FunctionCallbackInfo) {
             }
         }
     }
-}
+});
 
 // data: [state_slot, iface_name]
-unsafe extern "C" fn cb_gl_tex_elem_sub(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Some(cfg) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_gl_tex_elem_sub(scope, global, args) {
+    let Some(cfg) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
     let Some(slot_v) = cfg.get_index(scope, 0) else {
         return;
     };
-    let iface = cfg
-        .get_index(scope, 1)
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let iface = idx_str_lossy(scope, cfg, 1).unwrap_or_default();
     let Some(st) = get_state(scope, slot_v) else {
         return;
     };
@@ -982,7 +847,7 @@ unsafe extern "C" fn cb_gl_tex_elem_sub(info: *const FunctionCallbackInfo) {
             if tc.has_caught() {
                 let em = tc
                     .exception()
-                    .and_then(|e| Local::<v8::Object>::try_from(e).ok())
+                    .and_then(as_obj)
                     .and_then(|o| get_prop(tc, o, "message"))
                     .map(|m| m.to_rust_string_lossy(tc))
                     .unwrap_or_default();
@@ -1012,9 +877,12 @@ unsafe extern "C" fn cb_gl_tex_elem_sub(info: *const FunctionCallbackInfo) {
         );
         throw_type_error(scope, &msg);
     }
-}
+});
 
-use super::v8_util::def_acc_prop as def_accessor;
+use super::v8_util::{
+    as_arr, as_obj, def_acc_prop as def_accessor, idx_bool, idx_i32, idx_str_lossy, prop_arr,
+    prop_bool, prop_fn, prop_i32, prop_obj, prop_u32, set_prop_i32, set_prop_str, webidl_cb,
+};
 
 fn make_gl_method<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -1121,14 +989,10 @@ pub fn install_webgl(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>
     ];
 
     for (iface_name, is_gl2, consts, methods) in targets {
-        let Some(glc) =
-            get_prop(scope, global, iface_name).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(glc) = prop_obj(scope, global, iface_name) else {
             continue;
         };
-        let Some(proto) =
-            get_prop(scope, glc, "prototype").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(proto) = prop_obj(scope, glc, "prototype") else {
             continue;
         };
 

@@ -18,6 +18,7 @@ use super::super::crypto_keys_d1p::{
     OCTET, ULONG,
 };
 use super::super::fetch_helpers_d1j::{read_bytes_from_val, vec_to_u8_array};
+use crate::webidl::v8_util::{as_obj, prop_obj, set_prop_f64};
 
 pub(crate) fn is_argon2(name: &str) -> bool {
     matches!(name, "Argon2d" | "Argon2i" | "Argon2id")
@@ -118,8 +119,7 @@ fn clone_usages_arr<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     key: Local<'_, v8::Object>,
 ) -> Local<'s, v8::Value> {
-    get_prop(scope, key, "usages")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    prop_obj(scope, key, "usages")
         .and_then(|o| call_method(scope, o, "slice", &[]))
         .unwrap_or_else(|| v8::Array::new(scope, 0).into())
 }
@@ -356,8 +356,7 @@ pub(crate) fn mldsa_import_key<'s>(
             (read_bytes_from_val(scope, pv), Some(seed), "private")
         }
         "jwk" => {
-            let Ok(jwk) = Local::<v8::Object>::try_from(key_data)
-                .ok()
+            let Ok(jwk) = as_obj(key_data)
                 .filter(|_| !key_data.is_null_or_undefined())
                 .ok_or(())
             else {
@@ -673,8 +672,7 @@ pub(crate) fn kmac_generate_key<'s>(
     let bv = call_op_raw(scope, global, "op_random_bytes", &[lv.into()])?;
     let ka = v8::Object::new(scope);
     set_str(scope, ka, "name", alg_name);
-    let len_v = v8::Number::new(scope, actual_bits as f64);
-    set_prop(scope, ka, "length", len_v.into());
+    set_prop_f64(scope, ka, "length", actual_bits as f64);
     let k = make_key(scope, global, "secret", extractable, ka.into(), usages, bv)
         .ok_or_else(|| sc_dom_err(scope, global, "", "OperationError"))?;
     Ok(k.into())

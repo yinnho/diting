@@ -11,7 +11,7 @@ use super::html_controls_label_d1n::{
 };
 use super::html_controls_sel_d1n::{cb_option_factory, cb_select_opt_acc, cb_text_sel_acc};
 use super::value_families::{call_method, is_instance_of_global};
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
+use v8::{Local, PropertyAttribute};
 
 pub(crate) fn html_controls_d1n_external_refs() -> [RawCb; 8] {
     [
@@ -26,15 +26,13 @@ pub(crate) fn html_controls_d1n_external_refs() -> [RawCb; 8] {
     ]
 }
 
-use super::v8_util::parse_array_index as parse_select_idx;
+use super::v8_util::{
+    as_obj, idx_obj, parse_array_index as parse_select_idx, prop_f64, prop_fn, prop_obj,
+    prop_str_lossy, prop_u32, set_prop_f64, set_prop_str, webidl_cb,
+};
 
-unsafe extern "C" fn cb_select_px_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(target) = Local::<v8::Object>::try_from(args.get(0)) else {
+webidl_cb!(fn cb_select_px_get(scope, args, mut rv) {
+    let Some(target) = as_obj(args.get(0)) else {
         return;
     };
     let prop = args.get(1);
@@ -42,9 +40,7 @@ unsafe extern "C" fn cb_select_px_get(info: *const FunctionCallbackInfo) {
     if prop.is_string() {
         let ks = prop.to_rust_string_lossy(scope);
         if let Some(idx) = parse_select_idx(&ks) {
-            if let Some(opts) = get_prop(scope, target, "options")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(opts) = prop_obj(scope, target, "options") {
                 if let Some(v) = opts.get_index(scope, idx) {
                     rv.set(v);
                     return;
@@ -55,22 +51,15 @@ unsafe extern "C" fn cb_select_px_get(info: *const FunctionCallbackInfo) {
         }
     }
     let global = scope.get_current_context().global(scope);
-    if let Some(refl) =
-        get_prop(scope, global, "Reflect").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(refl) = prop_obj(scope, global, "Reflect") {
         if let Some(v) = call_method(scope, refl, "get", &[target.into(), prop, receiver]) {
             rv.set(v);
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_select_px_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(target) = Local::<v8::Object>::try_from(args.get(0)) else {
+webidl_cb!(fn cb_select_px_set(scope, args, mut rv) {
+    let Some(target) = as_obj(args.get(0)) else {
         return;
     };
     let prop = args.get(1);
@@ -79,9 +68,7 @@ unsafe extern "C" fn cb_select_px_set(info: *const FunctionCallbackInfo) {
     if prop.is_string() {
         let ks = prop.to_rust_string_lossy(scope);
         if parse_select_idx(&ks).is_some() {
-            if let Some(opts) = get_prop(scope, target, "options")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(opts) = prop_obj(scope, target, "options") {
                 let ok = opts.set(scope, prop, val).unwrap_or(false);
                 rv.set_bool(ok);
                 return;
@@ -89,19 +76,15 @@ unsafe extern "C" fn cb_select_px_set(info: *const FunctionCallbackInfo) {
         }
     }
     let global = scope.get_current_context().global(scope);
-    if let Some(refl) =
-        get_prop(scope, global, "Reflect").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(refl) = prop_obj(scope, global, "Reflect") {
         if let Some(v) = call_method(scope, refl, "set", &[target.into(), prop, val, receiver]) {
             rv.set(v);
         }
     }
-}
+});
 
 pub(super) fn input_type(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> String {
-    let ln = get_prop(scope, el, "localName")
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let ln = prop_str_lossy(scope, el, "localName").unwrap_or_default();
     if ln != "input" {
         return String::new();
     }
@@ -113,18 +96,15 @@ pub(super) fn input_type(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Obj
 }
 
 fn bump_mutation_epoch(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
-    let cur = get_prop(scope, global, "_ditingMutationEpoch")
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0);
-    let next = v8::Number::new(scope, cur + 1.0);
-    set_prop(scope, global, "_ditingMutationEpoch", next.into());
+    let cur = prop_f64(scope, global, "_ditingMutationEpoch").unwrap_or(0.0);
+    set_prop_f64(scope, global, "_ditingMutationEpoch", cur + 1.0);
 }
 
 pub(super) fn ops_obj<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    prop_obj(scope, global, "_OPS")
 }
 
 fn is_valid_input_type(raw: &str) -> bool {
@@ -165,28 +145,16 @@ use super::html_input_sanitize_d1n::{
     set_checked_clean_after_reset, set_input_files_value,
 };
 
-unsafe extern "C" fn cb_ctrl_form(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_ctrl_form(scope, global, args, mut rv) {
     rv.set(resolve_control_form_owner(scope, global, args.this()));
-}
+});
 
 // HTMLInputElement accessors:
 // 0=get type, 1=set type, 2=get value, 3=set value, 4=get files, 5=set files,
 // 6=get valueAsNumber, 7=set valueAsNumber, 8=get valueAsDate, 9=set valueAsDate,
 // 10=get checked, 11=set checked, 12=get indeterminate, 13=set indeterminate,
 // 14=get size, 15=set size, 16=get textarea.value, 17=set textarea.value
-unsafe extern "C" fn cb_input_acc(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_input_acc(scope, global, args, mut rv) {
     let this = args.this();
     let op = args.data().int32_value(scope).unwrap_or(-1);
 
@@ -213,24 +181,12 @@ unsafe extern "C" fn cb_input_acc(info: *const FunctionCallbackInfo) {
             let itype = input_type(scope, this);
             let nid = get_prop(scope, this, "_nid").unwrap_or_else(|| v8::undefined(scope).into());
             if itype == "file" {
-                if let Some(fi) = get_prop(scope, global, "_fileInputs")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
-                    if let Some(fs) = fi
-                        .get(scope, nid)
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    {
-                        let len = get_prop(scope, fs, "length")
-                            .and_then(|v| v.uint32_value(scope))
-                            .unwrap_or(0);
+                if let Some(fi) = prop_obj(scope, global, "_fileInputs") {
+                    if let Some(fs) = fi.get(scope, nid).and_then(as_obj) {
+                        let len = prop_u32(scope, fs, "length").unwrap_or(0);
                         if len > 0 {
-                            if let Some(f0) = fs
-                                .get_index(scope, 0)
-                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                            {
-                                let nm = get_prop(scope, f0, "name")
-                                    .map(|v| v.to_rust_string_lossy(scope))
-                                    .unwrap_or_default();
+                            if let Some(f0) = idx_obj(scope, fs, 0) {
+                                let nm = prop_str_lossy(scope, f0, "name").unwrap_or_default();
                                 rv.set(v8_str(scope, &format!("C:\\fakepath\\{nm}")).into());
                                 return;
                             }
@@ -295,9 +251,7 @@ unsafe extern "C" fn cb_input_acc(info: *const FunctionCallbackInfo) {
             let nid = get_prop(scope, this, "_nid").unwrap_or_else(|| v8::undefined(scope).into());
             if itype == "file" {
                 if raw_s.is_empty() {
-                    if let Some(fi) = get_prop(scope, global, "_fileInputs")
-                        .and_then(|x| Local::<v8::Object>::try_from(x).ok())
-                    {
+                    if let Some(fi) = prop_obj(scope, global, "_fileInputs") {
                         let _ = fi.delete(scope, nid);
                     }
                     clear_cached_file_list(scope, global, this);
@@ -324,9 +278,7 @@ unsafe extern "C" fn cb_input_acc(info: *const FunctionCallbackInfo) {
                 let raw_js = v8_str(scope, &raw_s);
                 let clean_s = sanitize_input_value_mode(scope, global, this, &itype, &raw_s);
                 let clean = v8_str(scope, &clean_s);
-                if let Some(dd) = get_prop(scope, global, "_ns_dateDraft")
-                    .and_then(|x| Local::<v8::Object>::try_from(x).ok())
-                {
+                if let Some(dd) = prop_obj(scope, global, "_ns_dateDraft") {
                     if clean_s.is_empty() {
                         let _ = call_method(scope, dd, "set", &[this.into(), raw_js.into()]);
                     } else {
@@ -339,14 +291,10 @@ unsafe extern "C" fn cb_input_acc(info: *const FunctionCallbackInfo) {
                 }
                 let raw_len = raw_s.encode_utf16().count() as u32;
                 let lv = v8::Integer::new_from_unsigned(scope, raw_len);
-                if let Some(ss) = get_prop(scope, global, "_ns_selectionStart")
-                    .and_then(|x| Local::<v8::Object>::try_from(x).ok())
-                {
+                if let Some(ss) = prop_obj(scope, global, "_ns_selectionStart") {
                     let _ = call_method(scope, ss, "set", &[this.into(), lv.into()]);
                 }
-                if let Some(se) = get_prop(scope, global, "_ns_selectionEnd")
-                    .and_then(|x| Local::<v8::Object>::try_from(x).ok())
-                {
+                if let Some(se) = prop_obj(scope, global, "_ns_selectionEnd") {
                     let _ = call_method(scope, se, "set", &[this.into(), lv.into()]);
                 }
                 let _ = call_global(scope, global, "_ns_mirrorSelection", &[this.into()]);
@@ -379,19 +327,13 @@ unsafe extern "C" fn cb_input_acc(info: *const FunctionCallbackInfo) {
             if is_te && shown != prev_val {
                 let len = shown.encode_utf16().count() as u32;
                 let lv = v8::Integer::new_from_unsigned(scope, len);
-                if let Some(ss) = get_prop(scope, global, "_ns_selectionStart")
-                    .and_then(|x| Local::<v8::Object>::try_from(x).ok())
-                {
+                if let Some(ss) = prop_obj(scope, global, "_ns_selectionStart") {
                     let _ = call_method(scope, ss, "set", &[this.into(), lv.into()]);
                 }
-                if let Some(se) = get_prop(scope, global, "_ns_selectionEnd")
-                    .and_then(|x| Local::<v8::Object>::try_from(x).ok())
-                {
+                if let Some(se) = prop_obj(scope, global, "_ns_selectionEnd") {
                     let _ = call_method(scope, se, "set", &[this.into(), lv.into()]);
                 }
-                if let Some(sd) = get_prop(scope, global, "_ns_selectionDir")
-                    .and_then(|x| Local::<v8::Object>::try_from(x).ok())
-                {
+                if let Some(sd) = prop_obj(scope, global, "_ns_selectionDir") {
                     let none = v8_str(scope, "none");
                     let _ = call_method(scope, sd, "set", &[this.into(), none.into()]);
                 }
@@ -428,8 +370,7 @@ unsafe extern "C" fn cb_input_acc(info: *const FunctionCallbackInfo) {
         6 => {
             // get valueAsNumber
             let t = input_type(scope, this);
-            let ok = get_prop(scope, global, "_INPUT_NUM_TYPES")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            let ok = prop_obj(scope, global, "_INPUT_NUM_TYPES")
                 .and_then(|m| get_prop(scope, m, &t))
                 .map(|v| v.boolean_value(scope))
                 .unwrap_or(false);
@@ -502,8 +443,7 @@ unsafe extern "C" fn cb_input_acc(info: *const FunctionCallbackInfo) {
                 return;
             }
             let t = input_type(scope, this);
-            let ok = get_prop(scope, global, "_INPUT_NUM_TYPES")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            let ok = prop_obj(scope, global, "_INPUT_NUM_TYPES")
                 .and_then(|m| get_prop(scope, m, &t))
                 .map(|v| v.boolean_value(scope))
                 .unwrap_or(false);
@@ -516,8 +456,7 @@ unsafe extern "C" fn cb_input_acc(info: *const FunctionCallbackInfo) {
                 return;
             }
             if n.is_nan() {
-                let empty = v8_str(scope, "");
-                set_prop(scope, this, "value", empty.into());
+                set_prop_str(scope, this, "value", "");
                 return;
             }
             let ts = v8_str(scope, &t);
@@ -531,8 +470,7 @@ unsafe extern "C" fn cb_input_acc(info: *const FunctionCallbackInfo) {
         8 => {
             // get valueAsDate
             let t = input_type(scope, this);
-            let ok = get_prop(scope, global, "_INPUT_DATE_TYPES")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            let ok = prop_obj(scope, global, "_INPUT_DATE_TYPES")
                 .and_then(|m| get_prop(scope, m, &t))
                 .map(|v| v.boolean_value(scope))
                 .unwrap_or(false);
@@ -549,9 +487,7 @@ unsafe extern "C" fn cb_input_acc(info: *const FunctionCallbackInfo) {
                 rv.set(v8::null(scope).into());
                 return;
             }
-            let Some(date_ctor) = get_prop(scope, global, "Date")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            else {
+            let Some(date_ctor) = prop_fn(scope, global, "Date") else {
                 return;
             };
             if t == "month" {
@@ -589,8 +525,7 @@ unsafe extern "C" fn cb_input_acc(info: *const FunctionCallbackInfo) {
                 return;
             }
             let t = input_type(scope, this);
-            let ok = get_prop(scope, global, "_INPUT_DATE_TYPES")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            let ok = prop_obj(scope, global, "_INPUT_DATE_TYPES")
                 .and_then(|m| get_prop(scope, m, &t))
                 .map(|v| v.boolean_value(scope))
                 .unwrap_or(false);
@@ -603,19 +538,17 @@ unsafe extern "C" fn cb_input_acc(info: *const FunctionCallbackInfo) {
                 return;
             }
             if d.is_null() || d.is_undefined() {
-                let empty = v8_str(scope, "");
-                set_prop(scope, this, "value", empty.into());
+                set_prop_str(scope, this, "value", "");
                 return;
             }
-            let Ok(dobj) = Local::<v8::Object>::try_from(d) else {
+            let Some(dobj) = as_obj(d) else {
                 return;
             };
             let ms = call_method(scope, dobj, "getTime", &[])
                 .and_then(|v| v.number_value(scope))
                 .unwrap_or(f64::NAN);
             if ms.is_nan() {
-                let empty = v8_str(scope, "");
-                set_prop(scope, this, "value", empty.into());
+                set_prop_str(scope, this, "value", "");
                 return;
             }
             let ts = v8_str(scope, &t);
@@ -789,19 +722,13 @@ unsafe extern "C" fn cb_input_acc(info: *const FunctionCallbackInfo) {
             if shown != prev_val {
                 let len = shown.encode_utf16().count() as u32;
                 let lv = v8::Integer::new_from_unsigned(scope, len);
-                if let Some(ss) = get_prop(scope, global, "_ns_selectionStart")
-                    .and_then(|x| Local::<v8::Object>::try_from(x).ok())
-                {
+                if let Some(ss) = prop_obj(scope, global, "_ns_selectionStart") {
                     let _ = call_method(scope, ss, "set", &[this.into(), lv.into()]);
                 }
-                if let Some(se) = get_prop(scope, global, "_ns_selectionEnd")
-                    .and_then(|x| Local::<v8::Object>::try_from(x).ok())
-                {
+                if let Some(se) = prop_obj(scope, global, "_ns_selectionEnd") {
                     let _ = call_method(scope, se, "set", &[this.into(), lv.into()]);
                 }
-                if let Some(sd) = get_prop(scope, global, "_ns_selectionDir")
-                    .and_then(|x| Local::<v8::Object>::try_from(x).ok())
-                {
+                if let Some(sd) = prop_obj(scope, global, "_ns_selectionDir") {
                     let none = v8_str(scope, "none");
                     let _ = call_method(scope, sd, "set", &[this.into(), none.into()]);
                 }
@@ -810,14 +737,10 @@ unsafe extern "C" fn cb_input_acc(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
-unsafe extern "C" fn cb_mark_user_edit(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(el) = Local::<v8::Object>::try_from(args.get(0)) else {
+webidl_cb!(fn cb_mark_user_edit(scope, args) {
+    let Some(el) = as_obj(args.get(0)) else {
         return;
     };
     let raw = args
@@ -827,15 +750,10 @@ unsafe extern "C" fn cb_mark_user_edit(info: *const FunctionCallbackInfo) {
         .unwrap_or_default();
     let global = scope.get_current_context().global(scope);
     mark_user_edit(scope, global, el, &raw);
-}
+});
 
 // 0=stepUp, 1=stepDown
-unsafe extern "C" fn cb_input_step(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_input_step(scope, global, args) {
     let is_down = args.data().int32_value(scope).unwrap_or(0) != 0;
     let n: i64 = if args.get(0).is_undefined() {
         1
@@ -851,7 +769,7 @@ unsafe extern "C" fn cb_input_step(info: *const FunctionCallbackInfo) {
         i64::from(v)
     };
     step_by(scope, global, args.this(), n, is_down);
-}
+});
 
 // Select / Option / Label / DataList accessors & methods:
 // 0=select.options, 1=select.add, 2=get select.selectedIndex, 3=set select.selectedIndex,
@@ -902,17 +820,14 @@ fn mint_html_iface<'s>(
         "__diting_htmlInterface",
         &[ns.into(), tags.into()],
     )
-    .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    .and_then(as_obj)?;
     set_prop(scope, global, name, ctor.into());
-    let proto =
-        get_prop(scope, ctor, "prototype").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let proto = prop_obj(scope, ctor, "prototype")?;
     Some((ctor, proto))
 }
 
 pub fn install_html_controls(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    let Some(oc) =
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(oc) = prop_obj(scope, global, "Object") else {
         return;
     };
     let Some((_c_in, p_in)) = mint_html_iface(scope, global, "HTMLInputElement", "input") else {

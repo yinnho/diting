@@ -1,6 +1,6 @@
 //! Phase D1p: Native `IDBFactory`, `globalThis.indexedDB`, and `install_indexeddb`.
 
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
+use v8::{Local, PropertyAttribute};
 
 use super::blob_form_d1e::{get_prop, set_prop, v8_str};
 use super::finalize_window::{wm_get, wm_set, RawCb};
@@ -17,6 +17,11 @@ use super::idb_range_d1p::{
 };
 use super::idb_store_d1p::install_idb_store;
 use super::idb_tx_d1p::{idb_abort, idb_new_req, idb_new_tx, install_idb_tx};
+use super::v8_util::{
+    as_arr, as_map, as_obj, as_str, idx_bool, idx_f64, idx_map, idx_obj, prop_arr, prop_bool,
+    prop_f64, prop_fn, prop_i32, prop_map, prop_obj, set_prop_bool, set_prop_f64, set_prop_i32,
+    set_prop_str, webidl_cb,
+};
 use super::value_families::{build_iface, seal_iface};
 
 pub(crate) fn idb_factory_external_refs() -> [RawCb; 9] {
@@ -44,8 +49,7 @@ fn new_vc_event<'s>(
     old_v: f64,
     new_v: Option<f64>,
 ) -> Option<Local<'s, v8::Object>> {
-    let ctor = get_prop(scope, global, "IDBVersionChangeEvent")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let ctor = prop_fn(scope, global, "IDBVersionChangeEvent")?;
     let tv = v8_str(scope, ty);
     let init = v8::Object::new(scope);
     let ov = v8::Number::new(scope, old_v);
@@ -67,10 +71,8 @@ fn factory_succeed(
     req: Local<'_, v8::Object>,
     rs: Local<'_, v8::Object>,
 ) {
-    if !get_prop(scope, d, "closed").is_some_and(|v| v.boolean_value(scope)) {
-        let conns = match get_prop(scope, rec, "conns")
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        {
+    if !prop_bool(scope, d, "closed") {
+        let conns = match prop_arr(scope, rec, "conns") {
             Some(a) => a,
             None => {
                 let a = v8::Array::new(scope, 0);
@@ -91,22 +93,15 @@ fn factory_succeed(
     }
 }
 
-unsafe extern "C" fn cb_fa_upgrade_undo(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_fa_upgrade_undo(scope, args) {
+    let Some(ctx) = as_arr(args.data()) else {
         return;
     };
     let (Some(rec), Some(cur_v), Some(snap_stores), Some(snap_idx)) = (
-        ctx.get_index(scope, 0)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        idx_obj(scope, ctx, 0),
         ctx.get_index(scope, 1),
-        ctx.get_index(scope, 2)
-            .and_then(|v| Local::<v8::Map>::try_from(v).ok()),
-        ctx.get_index(scope, 3)
-            .and_then(|v| Local::<v8::Map>::try_from(v).ok()),
+        idx_map(scope, ctx, 2),
+        idx_map(scope, ctx, 3),
     ) else {
         return;
     };
@@ -119,34 +114,25 @@ unsafe extern "C" fn cb_fa_upgrade_undo(info: *const FunctionCallbackInfo) {
             if let Some(sr) = snap_stores
                 .get(scope, n)
                 .filter(|v| !v.is_undefined())
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
             {
                 set_prop(scope, sr, "indexes", m);
             }
         }
         i += 2;
     }
-}
+});
 
-unsafe extern "C" fn cb_fa_upgrade_ondone(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_fa_upgrade_ondone(scope, args) {
+    let Some(ctx) = as_arr(args.data()) else {
         return;
     };
     let (Some(rec), Some(db), Some(d), Some(req), Some(rs)) = (
-        ctx.get_index(scope, 0)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        ctx.get_index(scope, 1)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        ctx.get_index(scope, 2)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        ctx.get_index(scope, 3)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        ctx.get_index(scope, 4)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        idx_obj(scope, ctx, 0),
+        idx_obj(scope, ctx, 1),
+        idx_obj(scope, ctx, 2),
+        idx_obj(scope, ctx, 3),
+        idx_obj(scope, ctx, 4),
     ) else {
         return;
     };
@@ -154,7 +140,7 @@ unsafe extern "C" fn cb_fa_upgrade_ondone(info: *const FunctionCallbackInfo) {
     let nul = v8::null(scope);
     set_prop(scope, d, "vtx", nul.into());
     let how = args.get(0).to_rust_string_lossy(scope);
-    let was_closed = get_prop(scope, d, "closed").is_some_and(|v| v.boolean_value(scope));
+    let was_closed = prop_bool(scope, d, "closed");
     if how == "complete" && !was_closed {
         idb_persist_meta(scope, global, rec);
         factory_succeed(scope, global, rec, db, d, req, rs);
@@ -162,8 +148,7 @@ unsafe extern "C" fn cb_fa_upgrade_ondone(info: *const FunctionCallbackInfo) {
         if how == "complete" {
             idb_persist_meta(scope, global, rec);
         }
-        let tru = v8::Boolean::new(scope, true);
-        set_prop(scope, d, "closed", tru.into());
+        set_prop_bool(scope, d, "closed", true);
         let undef = v8::undefined(scope);
         set_prop(scope, rs, "result", undef.into());
         set_prop(scope, rs, "tx", nul.into());
@@ -174,7 +159,7 @@ unsafe extern "C" fn cb_fa_upgrade_ondone(info: *const FunctionCallbackInfo) {
         }
         idb_drain(scope, rec);
     }
-}
+});
 
 fn start_upgrade_impl(
     scope: &mut v8::PinScope<'_, '_>,
@@ -182,44 +167,29 @@ fn start_upgrade_impl(
     ctx: Local<'_, v8::Array>,
 ) {
     let (Some(rec), Some(db), Some(d), Some(req), Some(rs)) = (
-        ctx.get_index(scope, 0)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        ctx.get_index(scope, 1)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        ctx.get_index(scope, 2)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        ctx.get_index(scope, 3)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        ctx.get_index(scope, 4)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        idx_obj(scope, ctx, 0),
+        idx_obj(scope, ctx, 1),
+        idx_obj(scope, ctx, 2),
+        idx_obj(scope, ctx, 3),
+        idx_obj(scope, ctx, 4),
     ) else {
         return;
     };
-    let current = ctx
-        .get_index(scope, 5)
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0);
-    let tv = ctx
-        .get_index(scope, 6)
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(1.0);
+    let current = idx_f64(scope, ctx, 5).unwrap_or(0.0);
+    let tv = idx_f64(scope, ctx, 6).unwrap_or(1.0);
 
-    let tru = v8::Boolean::new(scope, true);
-    set_prop(scope, rs, "done", tru.into());
+    set_prop_bool(scope, rs, "done", true);
     let snap_stores = v8::Map::new(scope);
     let snap_idx = v8::Map::new(scope);
-    if let Some(stores) =
-        get_prop(scope, rec, "stores").and_then(|v| Local::<v8::Map>::try_from(v).ok())
-    {
+    if let Some(stores) = prop_map(scope, rec, "stores") {
         let sa = stores.as_array(scope);
         let mut i = 0;
         while i + 1 < sa.length() {
             if let (Some(n), Some(sr_v)) = (sa.get_index(scope, i), sa.get_index(scope, i + 1)) {
                 let _ = snap_stores.set(scope, n, sr_v);
-                if let Some(ix_m) = Local::<v8::Object>::try_from(sr_v)
-                    .ok()
+                if let Some(ix_m) = as_obj(sr_v)
                     .and_then(|sr| get_prop(scope, sr, "indexes"))
-                    .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+                    .and_then(as_map)
                 {
                     let ic = v8::Map::new(scope);
                     let ia = ix_m.as_array(scope);
@@ -244,7 +214,7 @@ fn start_upgrade_impl(
     };
     let Some(vt) = idb_wm(scope, global, WM_TX)
         .and_then(|wm| wm_get(scope, wm, vtx.into()))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     else {
         return;
     };
@@ -256,7 +226,7 @@ fn start_upgrade_impl(
     uctx.set_index(scope, 2, snap_stores.into());
     uctx.set_index(scope, 3, snap_idx.into());
     if let (Some(undo), Some(uf)) = (
-        get_prop(scope, vt, "undo").and_then(|v| Local::<v8::Array>::try_from(v).ok()),
+        prop_arr(scope, vt, "undo"),
         v8::Function::builder_raw(cb_fa_upgrade_undo)
             .data(uctx.into())
             .constructor_behavior(v8::ConstructorBehavior::Throw)
@@ -281,25 +251,20 @@ fn start_upgrade_impl(
 
     set_prop(scope, rs, "result", db.into());
     set_prop(scope, rs, "tx", vtx.into());
-    set_prop(scope, rec, "version", v8::Number::new(scope, tv).into());
+    set_prop_f64(scope, rec, "version", tv);
 
-    let tap = get_prop(scope, global, "__diting_etErrTap")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let tap = prop_obj(scope, global, "__diting_etErrTap");
     if let Some(tp) = tap {
-        let act = get_prop(scope, tp, "active")
-            .and_then(|v| v.int32_value(scope))
-            .unwrap_or(0);
-        set_prop(scope, tp, "active", v8::Integer::new(scope, act + 1).into());
+        let act = prop_i32(scope, tp, "active").unwrap_or(0);
+        set_prop_i32(scope, tp, "active", act + 1);
         set_prop(scope, tp, "err", v8::null(scope).into());
     }
     if let Some(ev) = new_vc_event(scope, global, "upgradeneeded", current, Some(tv)) {
         idb_fire(scope, req, ev);
     }
     if let Some(tp) = tap {
-        let act = get_prop(scope, tp, "active")
-            .and_then(|v| v.int32_value(scope))
-            .unwrap_or(1);
-        set_prop(scope, tp, "active", v8::Integer::new(scope, act - 1).into());
+        let act = prop_i32(scope, tp, "active").unwrap_or(1);
+        set_prop_i32(scope, tp, "active", act - 1);
         let had_err = get_prop(scope, tp, "err").is_some_and(|v| !v.is_null_or_undefined());
         if had_err {
             set_prop(scope, tp, "err", v8::null(scope).into());
@@ -314,30 +279,21 @@ fn start_upgrade_impl(
     }
 }
 
-unsafe extern "C" fn cb_fa_upgrade_run(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    if let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) {
+webidl_cb!(fn cb_fa_upgrade_run(scope, args) {
+    if let Some(ctx) = as_arr(args.data()) {
         let global = scope.get_current_context().global(scope);
         start_upgrade_impl(scope, global, ctx);
     }
-}
+});
 
-unsafe extern "C" fn cb_fa_open_mt(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_fa_open_mt(scope, args) {
+    let Some(ctx) = as_arr(args.data()) else {
         return;
     };
     let (Some(nm_v), Some(target_v), Some(req)) = (
         ctx.get_index(scope, 0),
         ctx.get_index(scope, 1),
-        ctx.get_index(scope, 2)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        idx_obj(scope, ctx, 2),
     ) else {
         return;
     };
@@ -347,14 +303,12 @@ unsafe extern "C" fn cb_fa_open_mt(info: *const FunctionCallbackInfo) {
         idb_record(scope, global, &nm),
         idb_wm(scope, global, WM_RQ)
             .and_then(|wm| wm_get(scope, wm, req.into()))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+            .and_then(as_obj),
     ) else {
         return;
     };
 
-    let current = get_prop(scope, rec, "version")
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0);
+    let current = prop_f64(scope, rec, "version").unwrap_or(0.0);
     let tv = if target_v.is_undefined() {
         if current == 0.0 {
             1.0
@@ -366,8 +320,7 @@ unsafe extern "C" fn cb_fa_open_mt(info: *const FunctionCallbackInfo) {
     };
 
     if tv < current {
-        let tru = v8::Boolean::new(scope, true);
-        set_prop(scope, rs, "done", tru.into());
+        set_prop_bool(scope, rs, "done", true);
         let err = idb_err(
             scope,
             global,
@@ -395,8 +348,7 @@ unsafe extern "C" fn cb_fa_open_mt(info: *const FunctionCallbackInfo) {
     let h = v8::Object::with_prototype_and_properties(scope, nul.into(), &[], &[]);
     set_prop(scope, d, "rec", rec.into());
     set_prop(scope, d, "db", db.into());
-    let fls = v8::Boolean::new(scope, false);
-    set_prop(scope, d, "closed", fls.into());
+    set_prop_bool(scope, d, "closed", false);
     set_prop(scope, d, "vtx", nul.into());
     set_prop(scope, d, "h", h.into());
     wm_set(scope, db_wm, db.into(), d.into());
@@ -415,7 +367,7 @@ unsafe extern "C" fn cb_fa_open_mt(info: *const FunctionCallbackInfo) {
         if !blockers.is_empty() {
             for c in blockers {
                 if let (Some(cdb), Some(ev)) = (
-                    get_prop(scope, c, "db").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+                    prop_obj(scope, c, "db"),
                     new_vc_event(scope, global, "versionchange", current, Some(tv)),
                 ) {
                     idb_fire(scope, cdb, ev);
@@ -439,7 +391,7 @@ unsafe extern "C" fn cb_fa_open_mt(info: *const FunctionCallbackInfo) {
     } else {
         factory_succeed(scope, global, rec, db, d, req, rs);
     }
-}
+});
 
 fn factory_gate(
     scope: &mut v8::PinScope<'_, '_>,
@@ -456,13 +408,7 @@ fn factory_gate(
     true
 }
 
-unsafe extern "C" fn cb_fa_open(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_fa_open(scope, global, args, mut rv) {
     if !factory_gate(scope, global, args.this().into()) {
         return;
     }
@@ -506,44 +452,30 @@ unsafe extern "C" fn cb_fa_open(info: *const FunctionCallbackInfo) {
     ctx.set_index(scope, 2, req.into());
     enqueue_mt(scope, cb_fa_open_mt, ctx.into());
     rv.set(req.into());
-}
+});
 
-unsafe extern "C" fn cb_fa_delete_mt(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_fa_delete_mt(scope, args) {
+    let Some(ctx) = as_arr(args.data()) else {
         return;
     };
-    let (Some(nm_v), Some(req)) = (
-        ctx.get_index(scope, 0),
-        ctx.get_index(scope, 1)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-    ) else {
+    let (Some(nm_v), Some(req)) = (ctx.get_index(scope, 0), idx_obj(scope, ctx, 1)) else {
         return;
     };
-    let is_parked_run = ctx
-        .get_index(scope, 2)
-        .is_some_and(|v| v.boolean_value(scope));
+    let is_parked_run = idx_bool(scope, ctx, 2);
     let global = scope.get_current_context().global(scope);
     let nm = nm_v.to_rust_string_lossy(scope);
     let (Some(rec), Some(rs)) = (
         idb_record(scope, global, &nm),
         idb_wm(scope, global, WM_RQ)
             .and_then(|wm| wm_get(scope, wm, req.into()))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+            .and_then(as_obj),
     ) else {
         return;
     };
     let old_v = if is_parked_run {
-        ctx.get_index(scope, 3)
-            .and_then(|v| v.number_value(scope))
-            .unwrap_or(0.0)
+        idx_f64(scope, ctx, 3).unwrap_or(0.0)
     } else {
-        get_prop(scope, rec, "version")
-            .and_then(|v| v.number_value(scope))
-            .unwrap_or(0.0)
+        prop_f64(scope, rec, "version").unwrap_or(0.0)
     };
 
     if !is_parked_run {
@@ -551,7 +483,7 @@ unsafe extern "C" fn cb_fa_delete_mt(info: *const FunctionCallbackInfo) {
         if !blockers.is_empty() {
             for c in blockers {
                 if let (Some(cdb), Some(ev)) = (
-                    get_prop(scope, c, "db").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+                    prop_obj(scope, c, "db"),
                     new_vc_event(scope, global, "versionchange", old_v, None),
                 ) {
                     idb_fire(scope, cdb, ev);
@@ -587,26 +519,19 @@ unsafe extern "C" fn cb_fa_delete_mt(info: *const FunctionCallbackInfo) {
     }
     if let Some(reg_map) = idb_st(scope, global)
         .and_then(|a| a.get_index(scope, MAP_REGISTRY))
-        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+        .and_then(as_map)
     {
         let _ = reg_map.delete(scope, nm_v);
     }
-    let tru = v8::Boolean::new(scope, true);
-    set_prop(scope, rs, "done", tru.into());
+    set_prop_bool(scope, rs, "done", true);
     let undef = v8::undefined(scope);
     set_prop(scope, rs, "result", undef.into());
     if let Some(ev) = new_vc_event(scope, global, "success", old_v, None) {
         idb_fire(scope, req, ev);
     }
-}
+});
 
-unsafe extern "C" fn cb_fa_delete_db(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_fa_delete_db(scope, global, args, mut rv) {
     if !factory_gate(scope, global, args.this().into()) {
         return;
     }
@@ -626,15 +551,9 @@ unsafe extern "C" fn cb_fa_delete_db(info: *const FunctionCallbackInfo) {
     ctx.set_index(scope, 1, req.into());
     enqueue_mt(scope, cb_fa_delete_mt, ctx.into());
     rv.set(req.into());
-}
+});
 
-unsafe extern "C" fn cb_fa_databases(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_fa_databases(scope, global, args, mut rv) {
     if idb_wm(scope, global, WM_FA)
         .and_then(|wm| wm_get(scope, wm, args.this().into()))
         .is_none_or(|v| v.is_undefined())
@@ -659,15 +578,9 @@ unsafe extern "C" fn cb_fa_databases(info: *const FunctionCallbackInfo) {
                     if let Some(kv) = keys.get_index(tc, i).filter(|v| v.is_string()) {
                         let nm = kv.to_rust_string_lossy(tc);
                         let mut ver = 0.0;
-                        if let Some(raw) = entries
-                            .get(tc, kv)
-                            .and_then(|v| Local::<v8::String>::try_from(v).ok())
-                        {
-                            if let Some(parsed) = v8::json::parse(tc, raw)
-                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                            {
-                                ver = get_prop(tc, parsed, "v")
-                                    .and_then(|v| v.number_value(tc))
+                        if let Some(raw) = entries.get(tc, kv).and_then(as_str) {
+                            if let Some(parsed) = v8::json::parse(tc, raw).and_then(as_obj) {
+                                ver = prop_f64(tc, parsed, "v")
                                     .filter(|n| n.is_finite() && *n >= 0.0)
                                     .map(|n| n.trunc())
                                     .unwrap_or(0.0);
@@ -677,10 +590,8 @@ unsafe extern "C" fn cb_fa_databases(info: *const FunctionCallbackInfo) {
                             tc.reset();
                         }
                         let entry = v8::Object::new(tc);
-                        let nv = v8_str(tc, &nm);
-                        set_prop(tc, entry, "name", nv.into());
-                        let vv = v8::Number::new(tc, ver);
-                        set_prop(tc, entry, "version", vv.into());
+                        set_prop_str(tc, entry, "name", &nm);
+                        set_prop_f64(tc, entry, "version", ver);
                         out.set_index(tc, idx, entry.into());
                         idx += 1;
                     }
@@ -696,15 +607,9 @@ unsafe extern "C" fn cb_fa_databases(info: *const FunctionCallbackInfo) {
         res.resolve(scope, out.into());
         rv.set(p.into());
     }
-}
+});
 
-unsafe extern "C" fn cb_fa_cmp(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_fa_cmp(scope, global, args, mut rv) {
     if !factory_gate(scope, global, args.this().into()) {
         return;
     }
@@ -734,7 +639,7 @@ unsafe extern "C" fn cb_fa_cmp(info: *const FunctionCallbackInfo) {
     let c = idb_cmp(scope, a, b);
     let cv = v8::Integer::new(scope, c);
     rv.set(cv.into());
-}
+});
 
 // ============================================================================
 // Public installer

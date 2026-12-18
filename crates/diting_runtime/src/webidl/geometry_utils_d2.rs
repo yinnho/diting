@@ -5,7 +5,7 @@
 //! - `convertRectFromNode(rect, from, options?)`
 //! - `convertPointFromNode(point, from, options?)`
 
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::{FunctionCallbackArguments, Local, ReturnValue};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, v8_str};
 use super::convert::{illegal_invocation, throw_type_error};
@@ -18,6 +18,9 @@ use super::intersection_geom::{
     rect_nums,
 };
 use super::svg_values_d1q::{svg_dmth, svg_proto};
+use super::v8_util::{
+    as_arr, as_obj, idx_obj, prop_bool, prop_f64, prop_fn, prop_i32, prop_obj, prop_u32, webidl_cb,
+};
 use super::value_families::{is_instance_of_global, parse_optional_dict, require_args};
 
 pub(crate) fn geometry_utils_external_refs() -> [RawCb; 4] {
@@ -134,20 +137,18 @@ fn iframe_content_offset(
         return (0.0, 0.0);
     }
     let Some(iframe_el) = call_global(scope, global, "_ditingIframeDoc", &[node.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .and_then(|d| get_prop(scope, d, "_iframeEl"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     else {
         return (0.0, 0.0);
     };
-    let Some(bcr) = call_method(scope, iframe_el, "getBoundingClientRect", &[])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let Some(bcr) = call_method(scope, iframe_el, "getBoundingClientRect", &[]).and_then(as_obj)
     else {
         return (0.0, 0.0);
     };
     let (bx, by, _, _) = rect_nums(scope, bcr);
-    let cs = call_global(scope, global, "getComputedStyle", &[iframe_el.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let cs = call_global(scope, global, "getComputedStyle", &[iframe_el.into()]).and_then(as_obj);
     let (bl, bt, pl, pt) = cs.map_or((0.0, 0.0, 0.0, 0.0), |c| {
         (
             cs_px(scope, c, "borderLeftWidth"),
@@ -198,25 +199,18 @@ fn node_viewport_quads(
     node: Local<'_, v8::Object>,
     css_box: CssBox,
 ) -> (Vec<[(f64, f64); 4]>, Affine2D) {
-    let nt = get_prop(scope, node, "nodeType")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
+    let nt = prop_i32(scope, node, "nodeType").unwrap_or(0);
 
     // Document (nodeType == 9)
     if nt == 9 {
         let (ox, oy) = iframe_content_offset(scope, global, node);
         let (vw, vh) = if is_iframe_doc_fast(scope, global, node) {
-            get_prop(scope, node, "documentElement")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            prop_obj(scope, node, "documentElement")
                 .and_then(|de| call_global(scope, global, "_ditingIframeViewport", &[de.into()]))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
                 .map(|ivp| {
-                    let w = get_prop(scope, ivp, "w")
-                        .and_then(|v| v.number_value(scope))
-                        .unwrap_or(300.0);
-                    let h = get_prop(scope, ivp, "h")
-                        .and_then(|v| v.number_value(scope))
-                        .unwrap_or(150.0);
+                    let w = prop_f64(scope, ivp, "w").unwrap_or(300.0);
+                    let h = prop_f64(scope, ivp, "h").unwrap_or(150.0);
                     (w, h)
                 })
                 .unwrap_or((300.0, 150.0))
@@ -234,41 +228,28 @@ fn node_viewport_quads(
 
     // Text node (nodeType == 3)
     if nt == 3 {
-        let conn = get_prop(scope, node, "isConnected").is_some_and(|v| v.boolean_value(scope));
+        let conn = prop_bool(scope, node, "isConnected");
         if !conn {
             return (Vec::new(), Affine2D::IDENTITY);
         }
-        if let Some(pe) = get_prop(scope, node, "parentElement")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(pe) = prop_obj(scope, node, "parentElement") {
             if has_display_none_in_chain(scope, global, pe) {
                 return (Vec::new(), Affine2D::IDENTITY);
             }
         }
-        let doc = get_prop(scope, node, "ownerDocument")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .or_else(|| {
-                get_prop(scope, global, "document")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            });
+        let doc =
+            prop_obj(scope, node, "ownerDocument").or_else(|| prop_obj(scope, global, "document"));
         let (ox, oy) = iframe_content_offset(scope, global, node);
         let mut quads = Vec::new();
         if let Some(range) = doc
             .and_then(|d| call_method(scope, d, "createRange", &[]))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
         {
             let _ = call_method(scope, range, "selectNodeContents", &[node.into()]);
-            if let Some(rects) = call_method(scope, range, "getClientRects", &[])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                let len = get_prop(scope, rects, "length")
-                    .and_then(|v| v.uint32_value(scope))
-                    .unwrap_or(0);
+            if let Some(rects) = call_method(scope, range, "getClientRects", &[]).and_then(as_obj) {
+                let len = prop_u32(scope, rects, "length").unwrap_or(0);
                 for i in 0..len {
-                    if let Some(r) = rects
-                        .get_index(scope, i)
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    {
+                    if let Some(r) = idx_obj(scope, rects, i) {
                         let (rx, ry, rw, rh) = rect_nums(scope, r);
                         quads.push([
                             (ox + rx, oy + ry),
@@ -292,18 +273,16 @@ fn node_viewport_quads(
     }
 
     // Element (nodeType == 1)
-    let conn = get_prop(scope, node, "isConnected").is_some_and(|v| v.boolean_value(scope));
+    let conn = prop_bool(scope, node, "isConnected");
     if !conn || has_display_none_in_chain(scope, global, node) {
         return (Vec::new(), Affine2D::IDENTITY);
     }
-    let cs = call_global(scope, global, "getComputedStyle", &[node.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let cs = call_global(scope, global, "getComputedStyle", &[node.into()]).and_then(as_obj);
     let display = cs.map(|c| cs_str(scope, c, "display")).unwrap_or_default();
     if display == "none" || display == "contents" {
         return (Vec::new(), Affine2D::IDENTITY);
     }
-    let zoom = get_prop(scope, node, "currentCSSZoom")
-        .and_then(|v| v.number_value(scope))
+    let zoom = prop_f64(scope, node, "currentCSSZoom")
         .filter(|z| z.is_finite() && *z > 0.0)
         .unwrap_or(1.0);
     let (dx0, dy0, dx1, dy1) = cs.map_or((0.0, 0.0, 0.0, 0.0), |c| {
@@ -314,19 +293,12 @@ fn node_viewport_quads(
 
     // Inline multi-fragment fallback via getClientRects() when > 1 rect.
     if display == "inline" {
-        if let Some(rects) = call_method(scope, node, "getClientRects", &[])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            let len = get_prop(scope, rects, "length")
-                .and_then(|v| v.uint32_value(scope))
-                .unwrap_or(0);
+        if let Some(rects) = call_method(scope, node, "getClientRects", &[]).and_then(as_obj) {
+            let len = prop_u32(scope, rects, "length").unwrap_or(0);
             if len > 1 {
                 let mut quads = Vec::with_capacity(len as usize);
                 for i in 0..len {
-                    if let Some(r) = rects
-                        .get_index(scope, i)
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    {
+                    if let Some(r) = idx_obj(scope, rects, i) {
                         let (rx, ry, rw, rh) = rect_nums(scope, r);
                         let x0 = ox + rx + dx0;
                         let y0 = oy + ry + dy0;
@@ -400,9 +372,7 @@ fn node_viewport_quads(
     }
 
     // Fallback: getBoundingClientRect() + CSS box offsets.
-    let Some(bcr) = call_method(scope, node, "getBoundingClientRect", &[])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(bcr) = call_method(scope, node, "getBoundingClientRect", &[]).and_then(as_obj) else {
         return (Vec::new(), Affine2D::IDENTITY);
     };
     let (rx, ry, rw, rh) = rect_nums(scope, bcr);
@@ -437,8 +407,7 @@ fn new_dom_point<'s>(
     z: f64,
     w: f64,
 ) -> Option<Local<'s, v8::Object>> {
-    let ctor = get_prop(scope, global, "DOMPoint")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let ctor = prop_fn(scope, global, "DOMPoint")?;
     let xv = v8::Number::new(scope, x);
     let yv = v8::Number::new(scope, y);
     let zv = v8::Number::new(scope, z);
@@ -451,8 +420,7 @@ fn new_dom_quad<'s>(
     global: Local<'_, v8::Object>,
     pts: [(f64, f64, f64, f64); 4],
 ) -> Option<Local<'s, v8::Object>> {
-    let ctor =
-        get_prop(scope, global, "DOMQuad").and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let ctor = prop_fn(scope, global, "DOMQuad")?;
     let p0 = new_dom_point(scope, global, pts[0].0, pts[0].1, pts[0].2, pts[0].3)?;
     let p1 = new_dom_point(scope, global, pts[1].0, pts[1].1, pts[1].2, pts[1].3)?;
     let p2 = new_dom_point(scope, global, pts[2].0, pts[2].1, pts[2].2, pts[2].3)?;
@@ -475,7 +443,7 @@ fn read_point_init(
         );
         return None;
     }
-    let o = Local::<v8::Object>::try_from(val).ok()?;
+    let o = as_obj(val)?;
     let mut out = [0.0, 0.0, 0.0, 1.0];
     for (i, k) in ["x", "y", "z", "w"].iter().enumerate() {
         let ks = v8_str(scope, k);
@@ -487,13 +455,7 @@ fn read_point_init(
     Some((out[0], out[1], out[2], out[3]))
 }
 
-unsafe extern "C" fn cb_gu_get_box_quads(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_gu_get_box_quads(scope, global, args, mut rv) {
     let this = args.this();
     if !is_geometry_node(scope, global, this.into()) {
         illegal_invocation(scope);
@@ -521,7 +483,7 @@ unsafe extern "C" fn cb_gu_get_box_quads(info: *const FunctionCallbackInfo) {
                 );
                 return;
             }
-            Local::<v8::Object>::try_from(rv_val).ok()
+            as_obj(rv_val)
         }
     } else {
         None
@@ -534,9 +496,7 @@ unsafe extern "C" fn cb_gu_get_box_quads(info: *const FunctionCallbackInfo) {
     }
     let rel_m = if let Some(rel) = rel_node {
         node_viewport_quads(scope, global, rel, CssBox::Border).1
-    } else if let Some(od) =
-        get_prop(scope, this, "ownerDocument").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    } else if let Some(od) = prop_obj(scope, this, "ownerDocument") {
         node_viewport_quads(scope, global, od, CssBox::Border).1
     } else {
         Affine2D::IDENTITY
@@ -561,7 +521,7 @@ unsafe extern "C" fn cb_gu_get_box_quads(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set(out.into());
-}
+});
 
 fn parse_convert_common<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -580,20 +540,14 @@ fn parse_convert_common<'s>(
         );
         return None;
     }
-    let from = Local::<v8::Object>::try_from(from_v).ok()?;
+    let from = as_obj(from_v)?;
     let opt = parse_optional_dict(scope, args.get(2), "ConvertCoordinateOptions", pre)?;
     let from_box = parse_box_opt(scope, opt, "fromBox", "ConvertCoordinateOptions", pre)?;
     let to_box = parse_box_opt(scope, opt, "toBox", "ConvertCoordinateOptions", pre)?;
     Some((from, from_box, to_box))
 }
 
-unsafe extern "C" fn cb_gu_convert_point(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_gu_convert_point(scope, global, args, mut rv) {
     let this = args.this();
     if !is_geometry_node(scope, global, this.into()) {
         illegal_invocation(scope);
@@ -613,15 +567,9 @@ unsafe extern "C" fn cb_gu_convert_point(info: *const FunctionCallbackInfo) {
     if let Some(pt) = new_dom_point(scope, global, tx, ty, z, w) {
         rv.set(pt.into());
     }
-}
+});
 
-unsafe extern "C" fn cb_gu_convert_quad(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_gu_convert_quad(scope, global, args, mut rv) {
     let this = args.this();
     if !is_geometry_node(scope, global, this.into()) {
         illegal_invocation(scope);
@@ -643,7 +591,7 @@ unsafe extern "C" fn cb_gu_convert_quad(info: *const FunctionCallbackInfo) {
     let m_to = node_viewport_quads(scope, global, this, to_box).1;
     let mut pts = [(0.0, 0.0, 0.0, 1.0); 4];
     for (i, k) in ["p1", "p2", "p3", "p4"].iter().enumerate() {
-        let pv = if let Ok(qo) = Local::<v8::Object>::try_from(q_val) {
+        let pv = if let Some(qo) = as_obj(q_val) {
             let ks = v8_str(scope, k);
             let Some(v) = qo.get(scope, ks.into()) else {
                 return;
@@ -662,15 +610,9 @@ unsafe extern "C" fn cb_gu_convert_quad(info: *const FunctionCallbackInfo) {
     if let Some(dq) = new_dom_quad(scope, global, pts) {
         rv.set(dq.into());
     }
-}
+});
 
-unsafe extern "C" fn cb_gu_convert_rect(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_gu_convert_rect(scope, global, args, mut rv) {
     let this = args.this();
     if !is_geometry_node(scope, global, this.into()) {
         illegal_invocation(scope);
@@ -688,7 +630,7 @@ unsafe extern "C" fn cb_gu_convert_rect(info: *const FunctionCallbackInfo) {
         );
         return;
     }
-    let Ok(ro) = Local::<v8::Object>::try_from(r_val) else {
+    let Some(ro) = as_obj(r_val) else {
         return;
     };
     let (x, y, w, h) = rect_nums(scope, ro);
@@ -704,7 +646,7 @@ unsafe extern "C" fn cb_gu_convert_rect(info: *const FunctionCallbackInfo) {
     if let Some(dq) = new_dom_quad(scope, global, pts) {
         rv.set(dq.into());
     }
-}
+});
 
 pub fn install_geometry_utils(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     for iface in ["Element", "Text", "Document"] {
@@ -748,17 +690,17 @@ fn hit_node_root<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     node: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    call_method(scope, node, "getRootNode", &[]).and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    call_method(scope, node, "getRootNode", &[]).and_then(as_obj)
 }
 
 fn hit_shadow_host<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     root: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    if get_prop(scope, root, "nodeType").and_then(|v| v.int32_value(scope)) != Some(11) {
+    if prop_i32(scope, root, "nodeType") != Some(11) {
         return None;
     }
-    get_prop(scope, root, "host").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    prop_obj(scope, root, "host")
 }
 
 fn is_shadow_inc_ancestor(
@@ -809,8 +751,7 @@ fn hit_el_style_check(
     el: Local<'_, v8::Object>,
     check_pe: bool,
 ) -> bool {
-    let Some(cs) = call_global(scope, global, "getComputedStyle", &[el.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let Some(cs) = call_global(scope, global, "getComputedStyle", &[el.into()]).and_then(as_obj)
     else {
         return true;
     };
@@ -837,12 +778,7 @@ fn hit_el_style_check(
 
 // mode: 0 = Document.elementFromPoint, 1 = Document.elementsFromPoint,
 //       2 = ShadowRoot.elementFromPoint, 3 = ShadowRoot.elementsFromPoint
-pub(super) unsafe extern "C" fn cb_doc_or_sr_from_point(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_doc_or_sr_from_point(scope, args, mut rv) {
     let mode = args.data().int32_value(scope).unwrap_or(0);
     let is_plural = (mode & 1) != 0;
     let is_sr = (mode & 2) != 0;
@@ -899,38 +835,33 @@ pub(super) unsafe extern "C" fn cb_doc_or_sr_from_point(info: *const FunctionCal
         }
     };
     let doc = if is_sr {
-        let Some(host) =
-            get_prop(scope, this, "host").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(host) = prop_obj(scope, this, "host") else {
             empty_ret(scope, &mut rv);
             return;
         };
-        if !get_prop(scope, host, "isConnected").is_some_and(|v| v.boolean_value(scope)) {
+        if !prop_bool(scope, host, "isConnected") {
             empty_ret(scope, &mut rv);
             return;
         }
         get_prop(scope, host, "ownerDocument")
             .filter(|v| v.is_object() && !v.is_null())
             .or_else(|| get_prop(scope, global, "document"))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
             .unwrap_or(this)
     } else {
         this
     };
-    let vw = get_prop(scope, global, "innerWidth")
-        .and_then(|v| v.number_value(scope))
+    let vw = prop_f64(scope, global, "innerWidth")
         .filter(|v| *v > 0.0 && v.is_finite())
         .unwrap_or(1280.0);
-    let vh = get_prop(scope, global, "innerHeight")
-        .and_then(|v| v.number_value(scope))
+    let vh = prop_f64(scope, global, "innerHeight")
         .filter(|v| *v > 0.0 && v.is_finite())
         .unwrap_or(720.0);
     if x < 0.0 || y < 0.0 || x >= vw || y >= vh {
         empty_ret(scope, &mut rv);
         return;
     }
-    let doc_el =
-        get_prop(scope, doc, "documentElement").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let doc_el = prop_obj(scope, doc, "documentElement");
     let Some(root_el) = doc_el else {
         empty_ret(scope, &mut rv);
         return;
@@ -939,9 +870,7 @@ pub(super) unsafe extern "C" fn cb_doc_or_sr_from_point(info: *const FunctionCal
         empty_ret(scope, &mut rv);
         return;
     }
-    let Some(hc_fn) = get_prop(scope, global, "__ditingHitCandidates")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(hc_fn) = prop_fn(scope, global, "__ditingHitCandidates") else {
         empty_ret(scope, &mut rv);
         return;
     };
@@ -953,12 +882,9 @@ pub(super) unsafe extern "C" fn cb_doc_or_sr_from_point(info: *const FunctionCal
         return;
     }
     let mut out_els: Vec<Local<v8::Object>> = Vec::new();
-    if let Ok(arr) = Local::<v8::Array>::try_from(cands_v) {
+    if let Some(arr) = as_arr(cands_v) {
         for i in 0..arr.length() {
-            if let Some(el) = arr
-                .get_index(scope, i)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(el) = idx_obj(scope, arr, i) {
                 let retargeted = retarget_hit_node(scope, el, this);
                 if !out_els.iter().any(|p| p.strict_equals(retargeted.into())) {
                     out_els.push(retargeted);
@@ -966,9 +892,8 @@ pub(super) unsafe extern "C" fn cb_doc_or_sr_from_point(info: *const FunctionCal
             }
         }
     }
-    let doc_body = get_prop(scope, doc, "body")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .filter(|b| hit_el_style_check(scope, global, *b, true));
+    let doc_body =
+        prop_obj(scope, doc, "body").filter(|b| hit_el_style_check(scope, global, *b, true));
     if !is_plural {
         if let Some(first) = out_els.first() {
             rv.set((*first).into());
@@ -991,4 +916,4 @@ pub(super) unsafe extern "C" fn cb_doc_or_sr_from_point(info: *const FunctionCal
         out.set_index(scope, i as u32, el.into());
     }
     rv.set(out.into());
-}
+});

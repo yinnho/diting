@@ -31,13 +31,17 @@ use super::css_rules_sheet_d1m::{
     sync_media_list_indices,
 };
 use super::finalize_window::RawCb;
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::Local;
 
 pub(super) use super::v8_util::alloc_slot;
 
 pub(super) use super::v8_util::get_slot;
 
 pub(super) use super::v8_util::mk_i32_fn as mk_fn;
+use super::v8_util::{
+    as_arr, as_fn, as_obj, idx_obj, prop_arr, prop_fn, prop_obj, prop_str_lossy, prop_u32,
+    set_prop_i32, set_prop_str, webidl_cb,
+};
 
 // State array inside slot:
 // 0: WeakMap D (rule -> internal record object)
@@ -87,9 +91,8 @@ pub(super) fn get_wm<'s>(
     slot: i32,
     idx: u32,
 ) -> Option<Local<'s, v8::Object>> {
-    let st = get_slot(scope, global, slot).and_then(|v| Local::<v8::Array>::try_from(v).ok())?;
-    st.get_index(scope, idx)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let st = get_slot(scope, global, slot).and_then(as_arr)?;
+    idx_obj(scope, st, idx)
 }
 
 pub(super) fn wm_get<'s>(
@@ -97,14 +100,13 @@ pub(super) fn wm_get<'s>(
     wm: Local<'_, v8::Object>,
     key: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
-    let f = get_prop(scope, wm, "get").and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let f = prop_fn(scope, wm, "get")?;
     let val = f.call(scope, wm.into(), &[key])?;
-    Local::<v8::Object>::try_from(val).ok()
+    as_obj(val)
 }
 
 fn wm_has(scope: &mut v8::PinScope<'_, '_>, wm: Local<v8::Object>, key: Local<v8::Value>) -> bool {
-    let Some(f) = get_prop(scope, wm, "has").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(f) = prop_fn(scope, wm, "has") else {
         return false;
     };
     f.call(scope, wm.into(), &[key])
@@ -118,9 +120,7 @@ fn wm_set(
     key: Local<v8::Value>,
     val: Local<v8::Value>,
 ) {
-    if let Some(f) =
-        get_prop(scope, wm, "set").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    if let Some(f) = prop_fn(scope, wm, "set") {
         let _ = f.call(scope, wm.into(), &[key, val]);
     }
 }
@@ -147,9 +147,7 @@ pub(super) fn make_decl<'s>(
 }
 
 fn decl_text(scope: &mut v8::PinScope<'_, '_>, style: Local<v8::Object>) -> String {
-    let raw = get_prop(scope, style, "cssText")
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let raw = prop_str_lossy(scope, style, "cssText").unwrap_or_default();
     quote_urls(&raw)
 }
 
@@ -173,9 +171,7 @@ fn sync_rule_list_obj(
     rules: Local<'_, v8::Array>,
 ) {
     let new_len = rules.length();
-    let old_len = get_prop(scope, rules.into(), "_rlSyncedLen")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
+    let old_len = prop_u32(scope, rules.into(), "_rlSyncedLen").unwrap_or(0);
     for i in 0..new_len {
         if let Some(el) = rules.get_index(scope, i) {
             let _ = o.set_index(scope, i, el);
@@ -219,8 +215,7 @@ pub(super) fn as_rule_list<'s>(
             return existing.into();
         }
     }
-    let Some(proto) = get_prop(scope, global, "CSSRuleList")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let Some(proto) = prop_obj(scope, global, "CSSRuleList")
         .and_then(|c| get_prop(scope, c, "prototype"))
         .filter(|v| v.is_object())
     else {
@@ -244,11 +239,7 @@ pub(super) fn mk_rule<'s>(
     cls_name: &str,
     data: Local<'s, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    let ctor = get_prop(scope, global, cls_name)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .or_else(|| {
-            get_prop(scope, global, "CSSRule").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        })?;
+    let ctor = prop_obj(scope, global, cls_name).or_else(|| prop_obj(scope, global, "CSSRule"))?;
     let proto = get_prop(scope, ctor, "prototype")?;
     let r = v8::Object::with_prototype_and_properties(scope, proto, &[], &[]);
     if let Some(wm) = get_wm(scope, global, slot, ST_RULES_WM) {
@@ -273,9 +264,7 @@ fn is_in_style_ctx(
         let Some(pd) = get_rec(scope, global, slot, cur_p) else {
             break;
         };
-        let pk = get_prop(scope, pd, "kind")
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
+        let pk = prop_str_lossy(scope, pd, "kind").unwrap_or_default();
         if pk == "style" {
             return true;
         }
@@ -357,8 +346,7 @@ fn build_rule_rec<'s>(
                 let joined = pending.join("; ");
                 pending.clear();
                 let nd_data = v8::Object::new(scope);
-                let nkv = v8_str(scope, "nested-declarations");
-                set_prop(scope, nd_data, "kind", nkv.into());
+                set_prop_str(scope, nd_data, "kind", "nested-declarations");
                 set_prop(scope, nd_data, "parent", r.into());
                 set_prop(scope, nd_data, "sheet", sheet);
                 if let Some(nr) = mk_rule(scope, global, slot, "CSSNestedDeclarations", nd_data) {
@@ -380,8 +368,7 @@ fn build_rule_rec<'s>(
         if !pending.is_empty() {
             let joined = pending.join("; ");
             let nd_data = v8::Object::new(scope);
-            let nkv = v8_str(scope, "nested-declarations");
-            set_prop(scope, nd_data, "kind", nkv.into());
+            set_prop_str(scope, nd_data, "kind", "nested-declarations");
             set_prop(scope, nd_data, "parent", r.into());
             set_prop(scope, nd_data, "sheet", sheet);
             if let Some(nr) = mk_rule(scope, global, slot, "CSSNestedDeclarations", nd_data) {
@@ -454,8 +441,7 @@ fn build_rule_rec<'s>(
                     arr.set_index(scope, i as u32, nv.into());
                 }
                 let data = v8::Object::new(scope);
-                let kv = v8_str(scope, "layerstmt");
-                set_prop(scope, data, "kind", kv.into());
+                set_prop_str(scope, data, "kind", "layerstmt");
                 set_prop(scope, data, "names", arr.into());
                 set_prop(scope, data, "parent", parent);
                 set_prop(scope, data, "sheet", sheet);
@@ -511,8 +497,7 @@ fn build_rule_rec<'s>(
                 let joined = decls.join("; ");
                 decls.clear();
                 let nd_data = v8::Object::new(sc);
-                let nkv = v8_str(sc, "nested-declarations");
-                set_prop(sc, nd_data, "kind", nkv.into());
+                set_prop_str(sc, nd_data, "kind", "nested-declarations");
                 set_prop(sc, nd_data, "parent", r.into());
                 set_prop(sc, nd_data, "sheet", sheet);
                 if let Some(nr) = mk_rule(sc, global, slot, "CSSNestedDeclarations", nd_data) {
@@ -685,9 +670,7 @@ fn ser_kids(
     if depth >= MAX_CSS_RULE_DEPTH || scope.is_execution_terminating() {
         return (0, String::new());
     }
-    let Some(arr) =
-        get_prop(scope, d_obj, "children").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(arr) = prop_arr(scope, d_obj, "children") else {
         return (0, String::new());
     };
     let len = (arr.length() as usize).min(65_536);
@@ -731,9 +714,7 @@ fn serialize_rule_depth(
     let Some(d) = get_rec(scope, global, slot, rule) else {
         return String::new();
     };
-    let kind = get_prop(scope, d, "kind")
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let kind = prop_str_lossy(scope, d, "kind").unwrap_or_default();
 
     let format_group = |head: &str, len: usize, kids: &str| -> String {
         if len > 0 {
@@ -744,16 +725,12 @@ fn serialize_rule_depth(
     };
 
     match kind.as_str() {
-        "nested-declarations" => get_prop(scope, d, "style")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        "nested-declarations" => prop_obj(scope, d, "style")
             .map(|s| decl_text(scope, s))
             .unwrap_or_default(),
         "style" => {
-            let sel = get_prop(scope, d, "selector")
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
-            let own = get_prop(scope, d, "style")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            let sel = prop_str_lossy(scope, d, "selector").unwrap_or_default();
+            let own = prop_obj(scope, d, "style")
                 .map(|s| decl_text(scope, s))
                 .unwrap_or_default();
             let (klen, kids) = ser_kids(scope, global, slot, d, depth);
@@ -770,9 +747,7 @@ fn serialize_rule_depth(
             }
         }
         "media" | "supports" | "container" | "scope" => {
-            let cond = get_prop(scope, d, "cond")
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let cond = prop_str_lossy(scope, d, "cond").unwrap_or_default();
             let (klen, kids) = ser_kids(scope, global, slot, d, depth);
             format_group(&format!("@{kind} {cond}"), klen, &kids)
         }
@@ -781,9 +756,7 @@ fn serialize_rule_depth(
             format_group("@starting-style", klen, &kids)
         }
         "layer" => {
-            let name = get_prop(scope, d, "name")
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let name = prop_str_lossy(scope, d, "name").unwrap_or_default();
             let head = if name.is_empty() {
                 "@layer".to_string()
             } else {
@@ -794,9 +767,7 @@ fn serialize_rule_depth(
         }
         "layerstmt" => {
             let mut names = Vec::new();
-            if let Some(arr) =
-                get_prop(scope, d, "names").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            {
+            if let Some(arr) = prop_arr(scope, d, "names") {
                 for i in 0..arr.length().min(65_536) {
                     if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
                         break;
@@ -809,9 +780,7 @@ fn serialize_rule_depth(
             format!("@layer {};", names.join(", "))
         }
         "import" => {
-            let href = get_prop(scope, d, "href")
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let href = prop_str_lossy(scope, d, "href").unwrap_or_default();
             let mut out = format!("@import url(\"{}\")", escape_css_string(&href));
             if let Some(ln) = get_prop(scope, d, "layerName").filter(|v| v.is_string()) {
                 let s = ln.to_rust_string_lossy(scope);
@@ -827,15 +796,12 @@ fn serialize_rule_depth(
                     out.push_str(&format!(" supports({s})"));
                 }
             }
-            let media_text = get_prop(scope, d, "mediaObj")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            let media_text = prop_obj(scope, d, "mediaObj")
                 .and_then(|mo| get_prop(scope, mo, "mediaText"))
                 .filter(|v| v.is_string())
                 .map(|v| v.to_rust_string_lossy(scope))
                 .unwrap_or_else(|| {
-                    let init = get_prop(scope, d, "mediaInit")
-                        .map(|v| v.to_rust_string_lossy(scope))
-                        .unwrap_or_default();
+                    let init = prop_str_lossy(scope, d, "mediaInit").unwrap_or_default();
                     parse_media_query_list(&init).join(", ")
                 });
             if !media_text.is_empty() {
@@ -846,18 +812,12 @@ fn serialize_rule_depth(
             out
         }
         "charset" => {
-            let rest = get_prop(scope, d, "rest")
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let rest = prop_str_lossy(scope, d, "rest").unwrap_or_default();
             format!("@charset {rest};")
         }
         "namespace" => {
-            let prefix = get_prop(scope, d, "prefix")
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
-            let uri = get_prop(scope, d, "uri")
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let prefix = prop_str_lossy(scope, d, "prefix").unwrap_or_default();
+            let uri = prop_str_lossy(scope, d, "uri").unwrap_or_default();
             if prefix.is_empty() {
                 format!("@namespace url(\"{}\");", escape_css_string(&uri))
             } else {
@@ -865,9 +825,7 @@ fn serialize_rule_depth(
             }
         }
         "keyframes" => {
-            let name = get_prop(scope, d, "name")
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let name = prop_str_lossy(scope, d, "name").unwrap_or_default();
             let ser_name = serialize_keyframes_name(&name);
             let (klen, kids) = ser_kids(scope, global, slot, d, depth);
             if klen == 0 {
@@ -877,23 +835,16 @@ fn serialize_rule_depth(
             }
         }
         "keyframe" => {
-            let kt = get_prop(scope, d, "keyText")
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
-            let st = get_prop(scope, d, "style")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            let kt = prop_str_lossy(scope, d, "keyText").unwrap_or_default();
+            let st = prop_obj(scope, d, "style")
                 .map(|s| decl_text(scope, s))
                 .unwrap_or_default();
             format!("{kt} {{ {st} }}")
         }
         "counter-style" => {
-            let prelude = get_prop(scope, d, "prelude")
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let prelude = prop_str_lossy(scope, d, "prelude").unwrap_or_default();
             let mut parts = Vec::new();
-            if let Some(st) =
-                get_prop(scope, d, "style").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(st) = prop_obj(scope, d, "style") {
                 for &k in CS_ORDER {
                     let kv = v8_str(scope, k);
                     if let Some(val) = call_method(scope, st, "getPropertyValue", &[kv.into()]) {
@@ -911,11 +862,8 @@ fn serialize_rule_depth(
             }
         }
         "margin" => {
-            let name = get_prop(scope, d, "name")
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
-            let st = get_prop(scope, d, "style")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            let name = prop_str_lossy(scope, d, "name").unwrap_or_default();
+            let st = prop_obj(scope, d, "style")
                 .map(|s| decl_text(scope, s))
                 .unwrap_or_default();
             if st.is_empty() {
@@ -925,11 +873,8 @@ fn serialize_rule_depth(
             }
         }
         "page" => {
-            let prelude = get_prop(scope, d, "prelude")
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
-            let st = get_prop(scope, d, "style")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            let prelude = prop_str_lossy(scope, d, "prelude").unwrap_or_default();
+            let st = prop_obj(scope, d, "style")
                 .map(|s| decl_text(scope, s))
                 .unwrap_or_default();
             let (klen, kids) = ser_kids(scope, global, slot, d, depth);
@@ -952,11 +897,8 @@ fn serialize_rule_depth(
         }
         "property" => super::css_decl_d1h::helpers::serialize_at_property_rule_v8(scope, d),
         _ => {
-            let prelude = get_prop(scope, d, "prelude")
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
-            let st = get_prop(scope, d, "style")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            let prelude = prop_str_lossy(scope, d, "prelude").unwrap_or_default();
+            let st = prop_obj(scope, d, "style")
                 .map(|s| decl_text(scope, s))
                 .unwrap_or_default();
             if prelude.is_empty() {
@@ -969,9 +911,7 @@ fn serialize_rule_depth(
 }
 
 pub(super) fn notify_sheet_changed(scope: &mut v8::PinScope<'_, '_>, d: Local<v8::Object>) {
-    if let Some(sh) =
-        get_prop(scope, d, "sheet").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(sh) = prop_obj(scope, d, "sheet") {
         let tr = v8::Boolean::new(scope, true);
         super::dom_shims_d1c::install_hidden_val(scope, sh, "_cssomEdited", tr.into());
         let _ = call_method(scope, sh, "_cssomChanged", &[]);
@@ -994,8 +934,7 @@ pub(super) fn make_media_list<'s>(
         let sv = v8_str(scope, s);
         arr.set_index(scope, i as u32, sv.into());
     }
-    let ml_proto = get_prop(scope, global, "MediaList")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let ml_proto = prop_obj(scope, global, "MediaList")
         .and_then(|c| get_prop(scope, c, "prototype"))
         .filter(|v| v.is_object());
     let obj = if let Some(proto) = ml_proto {
@@ -1015,21 +954,16 @@ fn get_container_conditions<'s>(
     global: Local<'s, v8::Object>,
     d: Local<'s, v8::Object>,
 ) -> Local<'s, v8::Array> {
-    if let Some(cached) =
-        get_prop(scope, d, "condList").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    if let Some(cached) = prop_arr(scope, d, "condList") {
         return cached;
     }
-    let cond = get_prop(scope, d, "cond")
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let cond = prop_str_lossy(scope, d, "cond").unwrap_or_default();
     let parsed = parse_container_conditions(&cond);
     let arr = v8::Array::new(scope, parsed.len() as i32);
-    let obj_ctor =
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let obj_ctor = prop_obj(scope, global, "Object");
     let freeze_fn = obj_ctor
         .and_then(|o| get_prop(scope, o, "freeze"))
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok());
+        .and_then(as_fn);
     for (i, (name, query)) in parsed.iter().enumerate() {
         let entry = v8::Object::new(scope);
         let nv = v8_str(scope, name);
@@ -1074,13 +1008,10 @@ pub(super) fn set_sheet_rules(
     sheet: Local<v8::Object>,
     rules: Local<v8::Array>,
 ) {
-    let Some(dst) =
-        get_prop(scope, sheet, "_rules").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(dst) = prop_arr(scope, sheet, "_rules") else {
         return;
     };
-    let z = v8::Integer::new(scope, 0);
-    set_prop(scope, dst.into(), "length", z.into());
+    set_prop_i32(scope, dst.into(), "length", 0);
     let null_v = v8::null(scope);
     for i in 0..rules.length() {
         let Some(r) = rules.get_index(scope, i) else {
@@ -1123,12 +1054,7 @@ pub(super) fn set_sheet_rules(
 // 23: syntax (CSSPropertyRule)
 // 24: inherits (CSSPropertyRule)
 // 25: initialValue (CSSPropertyRule)
-pub(super) unsafe extern "C" fn cb_rule_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_rule_get(scope, args, mut rv) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let slot = unpack_slot(packed);
     let op = unpack_op(packed);
@@ -1140,9 +1066,7 @@ pub(super) unsafe extern "C" fn cb_rule_get(info: *const FunctionCallbackInfo) {
         return;
     };
     if (22..=25).contains(&op) {
-        let kind = get_prop(scope, d, "kind")
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
+        let kind = prop_str_lossy(scope, d, "kind").unwrap_or_default();
         if kind != "property" {
             super::convert::throw_type_error(scope, "Illegal invocation");
             return;
@@ -1157,9 +1081,7 @@ pub(super) unsafe extern "C" fn cb_rule_get(info: *const FunctionCallbackInfo) {
 
     match op {
         0 => {
-            let kind = get_prop(scope, d, "kind")
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let kind = prop_str_lossy(scope, d, "kind").unwrap_or_default();
             let code = match kind.as_str() {
                 "style" => 1,
                 "charset" => 2,
@@ -1202,9 +1124,7 @@ pub(super) unsafe extern "C" fn cb_rule_get(info: *const FunctionCallbackInfo) {
             }
         }
         4 => {
-            if let Some(kids) =
-                get_prop(scope, d, "children").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            {
+            if let Some(kids) = prop_arr(scope, d, "children") {
                 let rl = as_rule_list(scope, global, slot, kids);
                 rv.set(rl);
             }
@@ -1225,9 +1145,7 @@ pub(super) unsafe extern "C" fn cb_rule_get(info: *const FunctionCallbackInfo) {
             }
         }
         22 => {
-            let raw = get_prop(scope, d, "prelude")
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let raw = prop_str_lossy(scope, d, "prelude").unwrap_or_default();
             let unesc = super::css_decl_d1h::helpers::unescape_css_token(raw.trim());
             rv.set(v8_str(scope, &unesc).into());
         }
@@ -1248,9 +1166,7 @@ pub(super) unsafe extern "C" fn cb_rule_get(info: *const FunctionCallbackInfo) {
                     return;
                 }
             }
-            let cond = get_prop(scope, d, "cond")
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let cond = prop_str_lossy(scope, d, "cond").unwrap_or_default();
             let mo = make_media_list(scope, global, slot, &cond);
             set_prop(scope, d, "mediaObj", mo.into());
             rv.set(mo.into());
@@ -1263,10 +1179,7 @@ pub(super) unsafe extern "C" fn cb_rule_get(info: *const FunctionCallbackInfo) {
         12 | 13 => {
             let list = get_container_conditions(scope, global, d);
             if list.length() == 1 {
-                if let Some(first) = list
-                    .get_index(scope, 0)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
+                if let Some(first) = idx_obj(scope, list, 0) {
                     if let Some(val) =
                         get_prop(scope, first, if op == 12 { "name" } else { "query" })
                     {
@@ -1282,9 +1195,7 @@ pub(super) unsafe extern "C" fn cb_rule_get(info: *const FunctionCallbackInfo) {
             rv.set(list.into());
         }
         15 => {
-            let Some(names) =
-                get_prop(scope, d, "names").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            else {
+            let Some(names) = prop_arr(scope, d, "names") else {
                 rv.set(v8::Array::new(scope, 0).into());
                 return;
             };
@@ -1308,9 +1219,7 @@ pub(super) unsafe extern "C" fn cb_rule_get(info: *const FunctionCallbackInfo) {
                     return;
                 }
             }
-            let mt = get_prop(scope, d, "mediaInit")
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let mt = prop_str_lossy(scope, d, "mediaInit").unwrap_or_default();
             let mo = make_media_list(scope, global, slot, &mt);
             set_prop(scope, d, "mediaObj", mo.into());
             rv.set(mo.into());
@@ -1322,9 +1231,7 @@ pub(super) unsafe extern "C" fn cb_rule_get(info: *const FunctionCallbackInfo) {
                     return;
                 }
             }
-            let rest = get_prop(scope, d, "rest")
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let rest = prop_str_lossy(scope, d, "rest").unwrap_or_default();
             match parse_import_layer_name_strict(&rest) {
                 Some(s) => rv.set(v8_str(scope, &s).into()),
                 None => rv.set(v8::null(scope).into()),
@@ -1368,8 +1275,7 @@ pub(super) unsafe extern "C" fn cb_rule_get(info: *const FunctionCallbackInfo) {
                 24 => "inherits",
                 _ => "initial-value",
             };
-            let val = get_prop(scope, d, "style")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            let val = prop_obj(scope, d, "style")
                 .and_then(|st| {
                     let pk = v8_str(scope, prop_name);
                     call_method(scope, st, "getPropertyValue", &[pk.into()])
@@ -1394,18 +1300,14 @@ pub(super) unsafe extern "C" fn cb_rule_get(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
 // Rule setters:
 // 0: cssText (no-op)
 // 1: selectorText (CSSStyleRule)
 // 2: keyText (CSSKeyframeRule)
 // 3: name (CSSKeyframesRule)
-pub(super) unsafe extern "C" fn cb_rule_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_rule_set(scope, args) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let slot = unpack_slot(packed);
     let op = unpack_op(packed);
@@ -1420,8 +1322,7 @@ pub(super) unsafe extern "C" fn cb_rule_set(info: *const FunctionCallbackInfo) {
     match op {
         1 => {
             if let Some(norm) = validate_and_norm_selector_via_op(scope, global, &raw) {
-                let sv = v8_str(scope, &norm);
-                set_prop(scope, d, "selector", sv.into());
+                set_prop_str(scope, d, "selector", &norm);
                 notify_sheet_changed(scope, d);
             }
         }
@@ -1436,30 +1337,26 @@ pub(super) unsafe extern "C" fn cb_rule_set(info: *const FunctionCallbackInfo) {
                 );
                 return;
             };
-            let kv = v8_str(scope, &norm);
-            set_prop(scope, d, "keyText", kv.into());
+            set_prop_str(scope, d, "keyText", &norm);
             notify_sheet_changed(scope, d);
         }
         3 => {
-            let nv = v8_str(scope, &raw);
-            set_prop(scope, d, "name", nv.into());
+            set_prop_str(scope, d, "name", &raw);
             notify_sheet_changed(scope, d);
         }
         4 => {
-            let pv = v8_str(scope, &raw);
-            set_prop(scope, d, "prelude", pv.into());
+            set_prop_str(scope, d, "prelude", &raw);
             notify_sheet_changed(scope, d);
         }
         5 => {
             if let Some(norm) = super::css_decl_d1h::helpers::validate_page_selector_list(&raw) {
-                let pv = v8_str(scope, &norm);
-                set_prop(scope, d, "prelude", pv.into());
+                set_prop_str(scope, d, "prelude", &norm);
                 notify_sheet_changed(scope, d);
             }
         }
         _ => {}
     }
-}
+});
 
 pub(super) fn detach_rule_tree(
     scope: &mut v8::PinScope<'_, '_>,
@@ -1477,14 +1374,10 @@ pub(super) fn detach_rule_tree(
     let nl = v8::null(scope);
     set_prop(scope, rec, "parent", nl.into());
     set_prop(scope, rec, "sheet", nl.into());
-    if let Some(imp) =
-        get_prop(scope, rec, "importSheet").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(imp) = prop_obj(scope, rec, "importSheet") {
         super::cssom_sheets_d1h::clear_sheet_import_links(scope, global, imp);
     }
-    if let Some(kids) =
-        get_prop(scope, rec, "children").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    if let Some(kids) = prop_arr(scope, rec, "children") {
         for i in 0..kids.length() {
             if let Some(child) = kids.get_index(scope, i) {
                 detach_rule_tree(scope, global, slot, child, depth + 1);

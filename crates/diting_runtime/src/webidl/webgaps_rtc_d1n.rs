@@ -7,8 +7,12 @@
 use super::audio_nodes_d1n::def_acc_on;
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::finalize_window::{make_native_fn, RawCb};
+use super::v8_util::{
+    as_arr, as_obj, idx_obj, prop_arr, prop_bool, prop_fn, prop_obj, prop_str_lossy, set_prop_bool,
+    set_prop_f64, set_prop_str, webidl_cb,
+};
 use super::webrtc_media_d1n::lift_slot;
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
+use v8::{Local, PropertyAttribute};
 
 const HDR_A: [(&str, &str); 5] = [
     ("urn:ietf:params:rtp-hdrext:ssrc-audio-level", "sendrecv"),
@@ -102,9 +106,7 @@ fn throw_dom_exc(
     msg: &str,
     name: &str,
 ) {
-    if let Some(ctor) = get_prop(scope, global, "DOMException")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    if let Some(ctor) = prop_fn(scope, global, "DOMException") {
         let mv = v8_str(scope, msg);
         let nv = v8_str(scope, name);
         if let Some(e) = ctor.new_instance(scope, &[mv.into(), nv.into()]) {
@@ -142,16 +144,10 @@ fn dc_slot<'s>(
     lift_slot(scope, global, this)
         .and_then(|s| get_prop(scope, s, "__dc"))
         .or_else(|| get_prop(scope, this, "__dc"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
 }
 
-unsafe extern "C" fn cb_dc_on_acc(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_dc_on_acc(scope, global, args, mut rv) {
     let Some(ps) = lift_slot(scope, global, args.this()) else {
         return;
     };
@@ -169,13 +165,11 @@ unsafe extern "C" fn cb_dc_on_acc(info: *const FunctionCallbackInfo) {
         return;
     };
     if is_set {
-        let on_obj = get_prop(scope, ps, "__on")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .unwrap_or_else(|| {
-                let o = v8::Object::new(scope);
-                set_prop(scope, ps, "__on", o.into());
-                o
-            });
+        let on_obj = prop_obj(scope, ps, "__on").unwrap_or_else(|| {
+            let o = v8::Object::new(scope);
+            set_prop(scope, ps, "__on", o.into());
+            o
+        });
         let v = args.get(0);
         let val: Local<v8::Value> = if v.is_function() {
             v
@@ -184,22 +178,15 @@ unsafe extern "C" fn cb_dc_on_acc(info: *const FunctionCallbackInfo) {
         };
         set_prop(scope, on_obj, name, val);
     } else {
-        let val = get_prop(scope, ps, "__on")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        let val = prop_obj(scope, ps, "__on")
             .and_then(|o| get_prop(scope, o, name))
             .filter(|v| !v.is_undefined())
             .unwrap_or_else(|| v8::null(scope).into());
         rv.set(val);
     }
-}
+});
 
-unsafe extern "C" fn cb_dc_member(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_dc_member(scope, global, args, mut rv) {
     let d_opt = dc_slot(scope, global, args.this());
     let op = args.data().int32_value(scope).unwrap_or(-1);
     let Some(d) = d_opt else {
@@ -261,8 +248,7 @@ unsafe extern "C" fn cb_dc_member(info: *const FunctionCallbackInfo) {
         }
         10 => {
             let n = args.get(0).number_value(scope).unwrap_or(f64::NAN);
-            let nv = v8::Number::new(scope, n);
-            set_prop(scope, d, "batlt", nv.into());
+            set_prop_f64(scope, d, "batlt", n);
         }
         11 => {
             let bt = get_prop(scope, d, "bt")
@@ -274,8 +260,7 @@ unsafe extern "C" fn cb_dc_member(info: *const FunctionCallbackInfo) {
             if args.get(0).is_string() {
                 let s = args.get(0).to_rust_string_lossy(scope);
                 if s == "blob" || s == "arraybuffer" {
-                    let sv = v8_str(scope, &s);
-                    set_prop(scope, d, "bt", sv.into());
+                    set_prop_str(scope, d, "bt", &s);
                 }
             }
         }
@@ -289,18 +274,13 @@ unsafe extern "C" fn cb_dc_member(info: *const FunctionCallbackInfo) {
             rv.set(v8::Boolean::new(scope, mplt_null && mr_null).into());
         }
         14 => {
-            let rs = get_prop(scope, d, "rs")
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let rs = prop_str_lossy(scope, d, "rs").unwrap_or_default();
             if rs != "closed" {
-                let cl = v8_str(scope, "closing");
-                set_prop(scope, d, "rs", cl.into());
+                set_prop_str(scope, d, "rs", "closing");
             }
         }
         15 => {
-            let rs = get_prop(scope, d, "rs")
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let rs = prop_str_lossy(scope, d, "rs").unwrap_or_default();
             if rs != "open" {
                 throw_dom_exc(
                     scope,
@@ -312,7 +292,7 @@ unsafe extern "C" fn cb_dc_member(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
 // ---- RTCRtpTransceiver ----
 
@@ -333,13 +313,7 @@ fn build_hdr_array<'s>(
     arr
 }
 
-unsafe extern "C" fn cb_tr_member(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_tr_member(scope, global, args, mut rv) {
     let Some(ps) = lift_slot(scope, global, args.this()) else {
         return;
     };
@@ -364,7 +338,7 @@ unsafe extern "C" fn cb_tr_member(info: *const FunctionCallbackInfo) {
             rv.set(v);
         }
         3 => {
-            let st = get_prop(scope, ps, "__stopped").is_some_and(|v| v.boolean_value(scope));
+            let st = prop_bool(scope, ps, "__stopped");
             rv.set(v8::Boolean::new(scope, st).into());
         }
         4 => {
@@ -374,7 +348,7 @@ unsafe extern "C" fn cb_tr_member(info: *const FunctionCallbackInfo) {
             rv.set(d);
         }
         5 => {
-            if get_prop(scope, ps, "__stopped").is_some_and(|v| v.boolean_value(scope)) {
+            if prop_bool(scope, ps, "__stopped") {
                 throw_dom_exc(
                     scope,
                     global,
@@ -389,8 +363,7 @@ unsafe extern "C" fn cb_tr_member(info: *const FunctionCallbackInfo) {
                     s.as_str(),
                     "sendrecv" | "sendonly" | "recvonly" | "inactive"
                 ) {
-                    let sv = v8_str(scope, &s);
-                    set_prop(scope, ps, "__dirOv", sv.into());
+                    set_prop_str(scope, ps, "__dirOv", &s);
                 }
             }
         }
@@ -402,15 +375,10 @@ unsafe extern "C" fn cb_tr_member(info: *const FunctionCallbackInfo) {
         }
         7 => {
             // getHeaderExtensionsToNegotiate
-            if let Some(ov) =
-                get_prop(scope, ps, "__hdrOv").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            {
+            if let Some(ov) = prop_arr(scope, ps, "__hdrOv") {
                 let out = v8::Array::new(scope, ov.length() as i32);
                 for i in 0..ov.length() {
-                    if let Some(e) = ov
-                        .get_index(scope, i)
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    {
+                    if let Some(e) = idx_obj(scope, ov, i) {
                         let c = v8::Object::new(scope);
                         if let Some(u) = get_prop(scope, e, "uri") {
                             set_prop(scope, c, "uri", u);
@@ -448,7 +416,7 @@ unsafe extern "C" fn cb_tr_member(info: *const FunctionCallbackInfo) {
         }
         10 => {
             // setHeaderExtensionsToNegotiate(extensions)
-            let Ok(ext_arr) = Local::<v8::Array>::try_from(args.get(0)) else {
+            let Some(ext_arr) = as_arr(args.get(0)) else {
                 throw_type_err(
                     scope,
                     "Failed to execute 'setHeaderExtensionsToNegotiate' on 'RTCRtpTransceiver': The provided value is not of type 'sequence'.",
@@ -474,19 +442,16 @@ unsafe extern "C" fn cb_tr_member(info: *const FunctionCallbackInfo) {
             }
             let copy = v8::Array::new(scope, 0);
             for i in 0..ext_arr.length() {
-                let ok_item = ext_arr
-                    .get_index(scope, i)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    .and_then(|e| {
-                        let u = get_prop(scope, e, "uri").filter(|v| v.is_string())?;
-                        let d = get_prop(scope, e, "direction").filter(|v| v.is_string())?;
-                        let ds = d.to_rust_string_lossy(scope);
-                        matches!(
-                            ds.as_str(),
-                            "sendrecv" | "sendonly" | "recvonly" | "inactive" | "stopped"
-                        )
-                        .then_some((u, d))
-                    });
+                let ok_item = idx_obj(scope, ext_arr, i).and_then(|e| {
+                    let u = get_prop(scope, e, "uri").filter(|v| v.is_string())?;
+                    let d = get_prop(scope, e, "direction").filter(|v| v.is_string())?;
+                    let ds = d.to_rust_string_lossy(scope);
+                    matches!(
+                        ds.as_str(),
+                        "sendrecv" | "sendonly" | "recvonly" | "inactive" | "stopped"
+                    )
+                    .then_some((u, d))
+                });
                 let Some((u, d)) = ok_item else {
                     throw_type_err(
                         scope,
@@ -503,25 +468,18 @@ unsafe extern "C" fn cb_tr_member(info: *const FunctionCallbackInfo) {
         }
         11 => {
             // stop()
-            if !get_prop(scope, ps, "__stopped").is_some_and(|v| v.boolean_value(scope)) {
-                let t = v8::Boolean::new(scope, true);
-                set_prop(scope, ps, "__stopped", t.into());
-                let st = v8_str(scope, "stopped");
-                set_prop(scope, ps, "__dirOv", st.into());
+            if !prop_bool(scope, ps, "__stopped") {
+                set_prop_bool(scope, ps, "__stopped", true);
+                set_prop_str(scope, ps, "__dirOv", "stopped");
             }
         }
         _ => {}
     }
-}
+});
 
 // ---- Constructible RTCTrackEvent & RTCPeerConnectionIceErrorEvent ----
 
-unsafe extern "C" fn cb_te_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_te_ctor(scope, args, mut rv) {
     if args.new_target().is_undefined() {
         throw_type_err(
             scope,
@@ -530,7 +488,7 @@ unsafe extern "C" fn cb_te_ctor(info: *const FunctionCallbackInfo) {
         return;
     }
     let global = scope.get_current_context().global(scope);
-    let i_opt = Local::<v8::Object>::try_from(args.get(1)).ok();
+    let i_opt = as_obj(args.get(1));
     fn check_rtc_inst<'s>(
         sc: &mut v8::PinScope<'s, '_>,
         global: Local<'_, v8::Object>,
@@ -539,9 +497,8 @@ unsafe extern "C" fn cb_te_ctor(info: *const FunctionCallbackInfo) {
         iface: &str,
     ) -> Option<Local<'s, v8::Value>> {
         let v = i_opt.and_then(|o| get_prop(sc, o, prop))?;
-        let vo = Local::<v8::Object>::try_from(v).ok()?;
-        let ctor =
-            get_prop(sc, global, iface).and_then(|x| Local::<v8::Object>::try_from(x).ok())?;
+        let vo = as_obj(v)?;
+        let ctor = prop_obj(sc, global, iface)?;
         vo.instance_of(sc, ctor).unwrap_or(false).then_some(v)
     }
     let Some(recv) = check_rtc_inst(scope, global, i_opt, "receiver", "RTCRtpReceiver") else {
@@ -568,7 +525,7 @@ unsafe extern "C" fn cb_te_ctor(info: *const FunctionCallbackInfo) {
     };
     let streams_raw = i_opt.and_then(|o| get_prop(scope, o, "streams"));
     let streams_arr = if let Some(sv) = streams_raw.filter(|v| !v.is_undefined()) {
-        let Ok(sa) = Local::<v8::Array>::try_from(sv) else {
+        let Some(sa) = as_arr(sv) else {
             throw_type_err(
                 scope,
                 "Failed to construct 'RTCTrackEvent': Failed to read the 'streams' property from 'RTCTrackEventInit': The provided value is not of type 'sequence'.",
@@ -576,18 +533,16 @@ unsafe extern "C" fn cb_te_ctor(info: *const FunctionCallbackInfo) {
             return;
         };
         call_method(scope, sa.into(), "slice", &[])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
             .unwrap_or_else(|| v8::Array::new(scope, 0).into())
     } else {
         v8::Array::new(scope, 0).into()
     };
-    if let Some(oc) =
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(oc) = prop_obj(scope, global, "Object") {
         let _ = call_method(scope, oc, "freeze", &[streams_arr.into()]);
     }
     let (Some(refl), Some(ev_ctor), Some(te_ctor)) = (
-        get_prop(scope, global, "Reflect").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        prop_obj(scope, global, "Reflect"),
         get_prop(scope, global, "Event"),
         get_prop(scope, global, "RTCTrackEvent"),
     ) else {
@@ -595,8 +550,8 @@ unsafe extern "C" fn cb_te_ctor(info: *const FunctionCallbackInfo) {
     };
     let sargs = v8::Array::new(scope, 1);
     sargs.set_index(scope, 0, args.get(0));
-    if let Some(ev) = call_method(scope, refl, "construct", &[ev_ctor, sargs.into(), te_ctor])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(ev) =
+        call_method(scope, refl, "construct", &[ev_ctor, sargs.into(), te_ctor]).and_then(as_obj)
     {
         if let Some(ps) = lift_slot(scope, global, ev) {
             set_prop(scope, ps, "__teR", recv);
@@ -606,15 +561,9 @@ unsafe extern "C" fn cb_te_ctor(info: *const FunctionCallbackInfo) {
         }
         rv.set(ev.into());
     }
-}
+});
 
-unsafe extern "C" fn cb_te_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_te_get(scope, global, args, mut rv) {
     let Some(ps) = lift_slot(scope, global, args.this()) else {
         return;
     };
@@ -628,14 +577,9 @@ unsafe extern "C" fn cb_te_get(info: *const FunctionCallbackInfo) {
     if let Some(v) = get_prop(scope, ps, key) {
         rv.set(v);
     }
-}
+});
 
-unsafe extern "C" fn cb_iee_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_iee_ctor(scope, args, mut rv) {
     if args.new_target().is_undefined() {
         throw_type_err(
             scope,
@@ -643,7 +587,7 @@ unsafe extern "C" fn cb_iee_ctor(info: *const FunctionCallbackInfo) {
         );
         return;
     }
-    let i_opt = Local::<v8::Object>::try_from(args.get(1)).ok();
+    let i_opt = as_obj(args.get(1));
     let Some(ec) = i_opt
         .and_then(|o| get_prop(scope, o, "errorCode"))
         .filter(|v| !v.is_undefined())
@@ -656,7 +600,7 @@ unsafe extern "C" fn cb_iee_ctor(info: *const FunctionCallbackInfo) {
     };
     let global = scope.get_current_context().global(scope);
     let (Some(refl), Some(ev_ctor), Some(iee_ctor)) = (
-        get_prop(scope, global, "Reflect").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        prop_obj(scope, global, "Reflect"),
         get_prop(scope, global, "Event"),
         get_prop(scope, global, "RTCPeerConnectionIceErrorEvent"),
     ) else {
@@ -664,8 +608,8 @@ unsafe extern "C" fn cb_iee_ctor(info: *const FunctionCallbackInfo) {
     };
     let sargs = v8::Array::new(scope, 1);
     sargs.set_index(scope, 0, args.get(0));
-    if let Some(ev) = call_method(scope, refl, "construct", &[ev_ctor, sargs.into(), iee_ctor])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(ev) =
+        call_method(scope, refl, "construct", &[ev_ctor, sargs.into(), iee_ctor]).and_then(as_obj)
     {
         if let Some(ps) = lift_slot(scope, global, ev) {
             let null_v: Local<v8::Value> = v8::null(scope).into();
@@ -699,15 +643,9 @@ unsafe extern "C" fn cb_iee_ctor(info: *const FunctionCallbackInfo) {
         }
         rv.set(ev.into());
     }
-}
+});
 
-unsafe extern "C" fn cb_iee_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_iee_get(scope, global, args, mut rv) {
     let Some(ps) = lift_slot(scope, global, args.this()) else {
         return;
     };
@@ -723,7 +661,7 @@ unsafe extern "C" fn cb_iee_get(info: *const FunctionCallbackInfo) {
     if let Some(v) = get_prop(scope, ps, key) {
         rv.set(v);
     }
-}
+});
 
 fn rebind_rtc_event_class(
     scope: &mut v8::PinScope<'_, '_>,
@@ -734,19 +672,15 @@ fn rebind_rtc_event_class(
     props: &[&str],
 ) {
     let (Some(old_ctor), Some(ev_proto), Some(oc)) = (
-        get_prop(scope, global, name).and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        get_prop(scope, global, "Event")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .and_then(|c| get_prop(scope, c, "prototype")),
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        prop_obj(scope, global, name),
+        prop_obj(scope, global, "Event").and_then(|c| get_prop(scope, c, "prototype")),
+        prop_obj(scope, global, "Object"),
     ) else {
         return;
     };
-    let old_proto =
-        get_prop(scope, old_ctor, "prototype").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let old_proto = prop_obj(scope, old_ctor, "prototype");
     let syms = old_proto.and_then(|op| {
-        call_method(scope, oc, "getOwnPropertySymbols", &[op.into()])
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        call_method(scope, oc, "getOwnPropertySymbols", &[op.into()]).and_then(as_arr)
     });
 
     let Some(new_ctor) = v8::Function::builder_raw(ctor_cb).length(2).build(scope) else {
@@ -760,9 +694,7 @@ fn rebind_rtc_event_class(
         nv.into(),
         PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_ENUM,
     );
-    let Some(p) = get_prop(scope, new_ctor.into(), "prototype")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(p) = prop_obj(scope, new_ctor.into(), "prototype") else {
         return;
     };
     let _ = call_method(scope, oc, "setPrototypeOf", &[p.into(), ev_proto]);
@@ -799,12 +731,8 @@ fn rebind_rtc_event_class(
 
 pub(super) fn install_webgaps_rtc(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     // 1. RTCDataChannel.prototype
-    if let Some(dc_ctor) = get_prop(scope, global, "RTCDataChannel")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        if let Some(p) = get_prop(scope, dc_ctor, "prototype")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+    if let Some(dc_ctor) = prop_obj(scope, global, "RTCDataChannel") {
+        if let Some(p) = prop_obj(scope, dc_ctor, "prototype") {
             clear_own_names(scope, p);
             for (name, gop, sop) in [
                 ("label", 0, None),
@@ -875,12 +803,8 @@ pub(super) fn install_webgaps_rtc(scope: &mut v8::PinScope<'_, '_>, global: Loca
     }
 
     // 2. RTCRtpTransceiver.prototype
-    if let Some(tr_ctor) = get_prop(scope, global, "RTCRtpTransceiver")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        if let Some(p) = get_prop(scope, tr_ctor, "prototype")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+    if let Some(tr_ctor) = prop_obj(scope, global, "RTCRtpTransceiver") {
+        if let Some(p) = prop_obj(scope, tr_ctor, "prototype") {
             clear_own_names(scope, p);
             for (name, gop, sop) in [
                 ("mid", 0, None),

@@ -7,6 +7,7 @@ use super::value_families::{call_method, object_create};
 use v8::Local;
 
 pub(crate) use super::v8_util::ctx_obj;
+use super::v8_util::{as_arr, as_fn, as_map, as_obj, idx_obj, istr};
 
 pub(crate) fn is_iter(t: i32) -> bool {
     t == 4 || t == 5
@@ -49,8 +50,8 @@ pub(crate) fn sync_version(scope: &mut v8::PinScope<'_, '_>, ctx: Local<v8::Arra
     let Some(st) = ctx_obj(scope, ctx, 0) else {
         return 0;
     };
-    let vk = v8::String::new(scope, "version").unwrap();
-    let mk = v8::String::new(scope, "mo").unwrap();
+    let vk = istr(scope, b"version");
+    let mk = istr(scope, b"mo");
     let mut ver = st
         .get(scope, vk.into())
         .and_then(|v| v.int32_value(scope))
@@ -65,7 +66,7 @@ pub(crate) fn sync_version(scope: &mut v8::PinScope<'_, '_>, ctx: Local<v8::Arra
         let mok = v8::String::new(&tc, "MutationObserver").unwrap();
         let dk = v8::String::new(&tc, "document").unwrap();
         let created = (|| {
-            let mo_ctor = Local::<v8::Function>::try_from(global.get(&tc, mok.into())?).ok()?;
+            let mo_ctor = as_fn(global.get(&tc, mok.into())?)?;
             let noop = ctx.get_index(&tc, 6)?;
             let doc = global.get(&tc, dk.into())?;
             let inst = mo_ctor.new_instance(&tc, &[noop])?;
@@ -90,15 +91,13 @@ pub(crate) fn sync_version(scope: &mut v8::PinScope<'_, '_>, ctx: Local<v8::Arra
             None
         }
     } else if mo_v.is_object() {
-        Local::<v8::Object>::try_from(mo_v).ok()
+        as_obj(mo_v)
     } else {
         None
     };
 
     if let Some(mo) = mo_obj {
-        if let Some(rs) = call_method(scope, mo, "takeRecords", &[])
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        {
+        if let Some(rs) = call_method(scope, mo, "takeRecords", &[]).and_then(as_arr) {
             if rs.length() > 0 {
                 ver = ver.wrapping_add(1);
                 st.set(scope, vk.into(), v8::Integer::new(scope, ver).into());
@@ -113,15 +112,12 @@ fn build_index_map<'s>(
     maps: Local<'_, v8::Map>,
     root: Local<'_, v8::Object>,
 ) -> Local<'s, v8::Map> {
-    if let Some(m) = maps
-        .get(scope, root.into())
-        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
-    {
+    if let Some(m) = maps.get(scope, root.into()).and_then(as_map) {
         return m;
     }
     let m = v8::Map::new(scope);
-    let fk = v8::String::new(scope, "firstChild").unwrap();
-    let nk = v8::String::new(scope, "nextSibling").unwrap();
+    let fk = istr(scope, b"firstChild");
+    let nk = istr(scope, b"nextSibling");
     const MAX_ORDER_NODES: i32 = 262_144;
     let mut stack: Vec<Local<v8::Object>> = vec![root];
     let mut idx = 0i32;
@@ -142,7 +138,7 @@ fn build_index_map<'s>(
             {
                 break;
             }
-            let Ok(co) = Local::<v8::Object>::try_from(cv) else {
+            let Some(co) = as_obj(cv) else {
                 break;
             };
             if m.has(scope, co.into()).unwrap_or(false) {
@@ -163,13 +159,10 @@ fn root_of<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     start: Local<'s, v8::Object>,
 ) -> Local<'s, v8::Object> {
-    let pk = v8::String::new(scope, "parentNode").unwrap();
+    let pk = istr(scope, b"parentNode");
     let mut r = start;
     let mut steps = 0usize;
-    while let Some(po) = r
-        .get(scope, pk.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    while let Some(po) = r.get(scope, pk.into()).and_then(as_obj) {
         if steps >= 16_384
             || po.strict_equals(r.into())
             || ((steps & 0x3ff) == 0 && scope.is_execution_terminating())
@@ -193,15 +186,12 @@ fn sort_doc_order<'s>(
     let maps = v8::Map::new(scope);
     let root_ids = v8::Map::new(scope);
     let mut next_root_id = 1i32;
-    let ntk = v8::String::new(scope, "nodeType").unwrap();
-    let oek = v8::String::new(scope, "ownerElement").unwrap();
+    let ntk = istr(scope, b"nodeType");
+    let oek = istr(scope, b"ownerElement");
 
     let mut keyed: Vec<(u32, i32, i64)> = Vec::with_capacity(len as usize);
     for i in 0..len {
-        let Some(no) = nodes
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(no) = idx_obj(scope, nodes, i) else {
             keyed.push((i, 0, -1));
             continue;
         };
@@ -210,10 +200,7 @@ fn sort_doc_order<'s>(
             .and_then(|v| v.int32_value(scope))
             .unwrap_or(0);
         let (target, offset) = if nt == 2 {
-            match no
-                .get(scope, oek.into())
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            match no.get(scope, oek.into()).and_then(as_obj) {
                 Some(el) => (el, 32i64),
                 None => {
                     keyed.push((i, 0, -1));
@@ -251,29 +238,29 @@ fn sort_doc_order<'s>(
 }
 
 fn node_string_value(scope: &mut v8::PinScope<'_, '_>, n: Local<v8::Object>) -> String {
-    let ntk = v8::String::new(scope, "nodeType").unwrap();
+    let ntk = istr(scope, b"nodeType");
     let nt = n
         .get(scope, ntk.into())
         .and_then(|v| v.int32_value(scope))
         .unwrap_or(0);
     if nt == 2 {
-        let vk = v8::String::new(scope, "value").unwrap();
+        let vk = istr(scope, b"value");
         return n
             .get(scope, vk.into())
             .map(|v| v.to_rust_string_lossy(scope))
             .unwrap_or_default();
     }
     if nt == 3 || nt == 8 {
-        let dk = v8::String::new(scope, "data").unwrap();
+        let dk = istr(scope, b"data");
         return n
             .get(scope, dk.into())
             .filter(|v| !v.is_null_or_undefined())
             .map(|v| v.to_rust_string_lossy(scope))
             .unwrap_or_default();
     }
-    let fk = v8::String::new(scope, "firstChild").unwrap();
-    let nk = v8::String::new(scope, "nextSibling").unwrap();
-    let dk = v8::String::new(scope, "data").unwrap();
+    let fk = istr(scope, b"firstChild");
+    let nk = istr(scope, b"nextSibling");
+    let dk = istr(scope, b"data");
     let mut out = String::new();
     let mut stack: Vec<Local<v8::Object>> = vec![n];
     while let Some(cur) = stack.pop() {
@@ -297,7 +284,7 @@ fn node_string_value(scope: &mut v8::PinScope<'_, '_>, n: Local<v8::Object>) -> 
         }
         let mut kids: Vec<Local<v8::Object>> = Vec::new();
         let mut c = cur.get(scope, fk.into());
-        while let Some(co) = c.and_then(|v| Local::<v8::Object>::try_from(v).ok()) {
+        while let Some(co) = c.and_then(as_obj) {
             kids.push(co);
             c = co.get(scope, nk.into());
         }
@@ -336,7 +323,7 @@ fn out_to_str(scope: &mut v8::PinScope<'_, '_>, out: &XPathOut<'_>) -> String {
         XPathOut::Nodes(arr) => arr
             .get_index(scope, 0)
             .filter(|_| arr.length() > 0)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
             .map(|o| node_string_value(scope, o))
             .unwrap_or_default(),
     }
@@ -453,9 +440,7 @@ fn global_fn<'s>(
     name: &str,
 ) -> Option<Local<'s, v8::Function>> {
     let k = v8::String::new(scope, name).unwrap();
-    global
-        .get(scope, k.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    global.get(scope, k.into()).and_then(as_fn)
 }
 
 fn wrap_nodes<'s>(
@@ -470,19 +455,16 @@ fn wrap_nodes<'s>(
     };
     let mk_attr_fn = global_fn(scope, global, "__diting_mkAttr");
     let lift_fn = global_fn(scope, global, "__diting_liftSlot");
-    let nid_k = v8::String::new(scope, "nid").unwrap();
-    let attr_k = v8::String::new(scope, "attr").unwrap();
-    let sa_k = v8::String::new(scope, "standalone_attr").unwrap();
-    let name_k = v8::String::new(scope, "name").unwrap();
-    let oek = v8::String::new(scope, "ownerElement").unwrap();
+    let nid_k = istr(scope, b"nid");
+    let attr_k = istr(scope, b"attr");
+    let sa_k = istr(scope, b"standalone_attr");
+    let name_k = istr(scope, b"name");
+    let oek = istr(scope, b"ownerElement");
     let null_v: Local<v8::Value> = v8::null(scope).into();
     let mut dst = 0u32;
 
     for i in 0..list.length() {
-        let Some(it) = list
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(it) = idx_obj(scope, list, i) else {
             continue;
         };
         if it
@@ -510,7 +492,7 @@ fn wrap_nodes<'s>(
         let Some(owner_v) = wrap_fn.call(scope, global.into(), &[attr_nid]) else {
             continue;
         };
-        let Ok(owner) = Local::<v8::Object>::try_from(owner_v) else {
+        let Some(owner) = as_obj(owner_v) else {
             continue;
         };
         let Some(name_v) = it.get(scope, name_k.into()) else {
@@ -528,10 +510,7 @@ fn wrap_nodes<'s>(
         let Some(a) = mk_a.call(scope, global.into(), &[name_v, val, null_v, null_v]) else {
             continue;
         };
-        if let Some(slot_o) = lf
-            .call(scope, global.into(), &[a])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(slot_o) = lf.call(scope, global.into(), &[a]).and_then(as_obj) {
             slot_o.set(scope, oek.into(), owner_v);
         }
         out.set_index(scope, dst, a);
@@ -547,12 +526,12 @@ pub(crate) fn resolve_map<'s>(
     pre: &str,
 ) -> Option<Local<'s, v8::Object>> {
     let global = scope.get_current_context().global(scope);
-    let ops_k = v8::String::new(scope, "_OPS").unwrap();
-    let ops = Local::<v8::Object>::try_from(global.get(scope, ops_k.into())?).ok()?;
+    let ops_k = istr(scope, b"_OPS");
+    let ops = as_obj(global.get(scope, ops_k.into())?)?;
     let src_js: Local<v8::Value> = v8::String::new(scope, src).unwrap().into();
     let raw_s = call_method(scope, ops, "op_xpath_prefixes", &[src_js])?.to_string(scope)?;
-    let scanned = Local::<v8::Object>::try_from(v8::json::parse(scope, raw_s)?).ok()?;
-    let err_k = v8::String::new(scope, "err").unwrap();
+    let scanned = as_obj(v8::json::parse(scope, raw_s)?)?;
+    let err_k = istr(scope, b"err");
     if scanned
         .get(scope, err_k.into())
         .map(|v| v.boolean_value(scope))
@@ -561,13 +540,10 @@ pub(crate) fn resolve_map<'s>(
         throw_syntax_err(scope, pre, src);
         return None;
     }
-    let ok_k = v8::String::new(scope, "ok").unwrap();
+    let ok_k = istr(scope, b"ok");
     let map = v8::Object::new(scope);
-    if let Some(pfs) = scanned
-        .get(scope, ok_k.into())
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
-        let lnu_k = v8::String::new(scope, "lookupNamespaceURI").unwrap();
+    if let Some(pfs) = scanned.get(scope, ok_k.into()).and_then(as_arr) {
+        let lnu_k = istr(scope, b"lookupNamespaceURI");
         let report_fn = global_fn(scope, global, "__diting_reportUncaughtError");
         let report_err = |sc: &mut v8::PinScope<'_, '_>, err: Local<v8::Value>| {
             if let Some(rf) = report_fn {
@@ -584,14 +560,14 @@ pub(crate) fn resolve_map<'s>(
             let uri_str: Option<String> = {
                 v8::tc_scope!(let tc, scope);
                 let call_val: Option<Local<v8::Value>> = if res.is_function() {
-                    let rf = Local::<v8::Function>::try_from(res).ok()?;
+                    let rf = as_fn(res)?;
                     let undef: Local<v8::Value> = v8::undefined(tc).into();
                     rf.call(tc, undef, &[pf])
                 } else if res.is_object() {
-                    let ro = Local::<v8::Object>::try_from(res).ok()?;
+                    let ro = as_obj(res)?;
                     match ro.get(tc, lnu_k.into()) {
                         Some(prop) => {
-                            if let Ok(lf) = Local::<v8::Function>::try_from(prop) {
+                            if let Some(lf) = as_fn(prop) {
                                 lf.call(tc, ro.into(), &[pf])
                             } else {
                                 let msg = v8::String::new(
@@ -665,9 +641,9 @@ pub(crate) fn run_native<'s>(
     let (cnid, aname): (Local<v8::Value>, String) = if !raw_nid.is_null_or_undefined() {
         (raw_nid, String::new())
     } else {
-        let ntk = v8::String::new(scope, "nodeType").unwrap();
-        let oek = v8::String::new(scope, "ownerElement").unwrap();
-        let nk = v8::String::new(scope, "name").unwrap();
+        let ntk = istr(scope, b"nodeType");
+        let oek = istr(scope, b"ownerElement");
+        let nk = istr(scope, b"name");
         let nt = node
             .get(scope, ntk.into())
             .and_then(|v| v.int32_value(scope))
@@ -677,16 +653,13 @@ pub(crate) fn run_native<'s>(
                 .get(scope, nk.into())
                 .map(|v| v.to_rust_string_lossy(scope))
                 .unwrap_or_default();
-            if let Some(oe) = node
-                .get(scope, oek.into())
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(oe) = node.get(scope, oek.into()).and_then(as_obj) {
                 let onid = crate::dom_wrapper::dom_node_nid(scope, oe)
                     .map(|n| v8::Integer::new(scope, n).into())
                     .unwrap_or_else(|| v8::Integer::new(scope, -1).into());
                 (onid, nm)
             } else {
-                let vk = v8::String::new(scope, "value").unwrap();
+                let vk = istr(scope, b"value");
                 let val = node
                     .get(scope, vk.into())
                     .map(|v| v.to_rust_string_lossy(scope))
@@ -699,8 +672,8 @@ pub(crate) fn run_native<'s>(
     };
 
     let global = scope.get_current_context().global(scope);
-    let ops_k = v8::String::new(scope, "_OPS").unwrap();
-    let ops = Local::<v8::Object>::try_from(global.get(scope, ops_k.into())?).ok()?;
+    let ops_k = istr(scope, b"_OPS");
+    let ops = as_obj(global.get(scope, ops_k.into())?)?;
     let src_js: Local<v8::Value> = v8::String::new(scope, src).unwrap().into();
     let aname_js: Local<v8::Value> = v8::String::new(scope, &aname).unwrap().into();
     let raw_s = call_method(
@@ -710,8 +683,8 @@ pub(crate) fn run_native<'s>(
         &[src_js, cnid, map_json.into(), aname_js],
     )?
     .to_string(scope)?;
-    let parsed = Local::<v8::Object>::try_from(v8::json::parse(scope, raw_s)?).ok()?;
-    let err_k = v8::String::new(scope, "err").unwrap();
+    let parsed = as_obj(v8::json::parse(scope, raw_s)?)?;
+    let err_k = istr(scope, b"err");
     if let Some(ev) = parsed
         .get(scope, err_k.into())
         .filter(|v| v.boolean_value(scope))
@@ -723,12 +696,12 @@ pub(crate) fn run_native<'s>(
         }
         return None;
     }
-    let ok_k = v8::String::new(scope, "ok").unwrap();
-    let ok = Local::<v8::Object>::try_from(parsed.get(scope, ok_k.into())?).ok()?;
-    let kind_k = v8::String::new(scope, "kind").unwrap();
+    let ok_k = istr(scope, b"ok");
+    let ok = as_obj(parsed.get(scope, ok_k.into())?)?;
+    let kind_k = istr(scope, b"kind");
     let kind = ok.get(scope, kind_k.into())?.to_rust_string_lossy(scope);
-    let vk = v8::String::new(scope, "v").unwrap();
-    let nodes_k = v8::String::new(scope, "nodes").unwrap();
+    let vk = istr(scope, b"v");
+    let nodes_k = istr(scope, b"nodes");
     let out = match kind.as_str() {
         "number" => {
             let v = ok.get(scope, vk.into())?;
@@ -754,7 +727,7 @@ pub(crate) fn run_native<'s>(
                 .unwrap_or(false),
         ),
         _ => {
-            let raw_nodes = Local::<v8::Array>::try_from(ok.get(scope, nodes_k.into())?).ok()?;
+            let raw_nodes = as_arr(ok.get(scope, nodes_k.into())?)?;
             XPathOut::Nodes(wrap_nodes(scope, raw_nodes, Some(node)))
         }
     };

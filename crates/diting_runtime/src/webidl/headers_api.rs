@@ -10,9 +10,7 @@ use super::value_families::{
     build_iface, call_method, define_method_on, object_create, reflect_construct, require_args,
     require_new, seal_iface,
 };
-use v8::{
-    FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, PropertyAttribute, ReturnValue,
-};
+use v8::{Local, Name, PropertyAttribute};
 
 pub(crate) fn headers_external_refs() -> [RawCb; 9] {
     [
@@ -255,7 +253,9 @@ fn append_guarded(
     }
 }
 
-use super::v8_util::ctx_obj;
+use super::v8_util::{
+    as_arr, as_fn, as_obj, ctx_obj, idx_arr, idx_i32, idx_str, idx_str_lossy, istr, webidl_cb,
+};
 
 fn list_push(
     scope: &mut v8::PinScope<'_, '_>,
@@ -279,25 +279,12 @@ fn read_list_full(
     let len = list.length();
     let mut out = Vec::with_capacity((len as usize).min(4_096));
     for i in 0..len {
-        let Some(p) = list
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        else {
+        let Some(p) = idx_arr(scope, list, i) else {
             continue;
         };
-        let n = p
-            .get_index(scope, 0)
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
-        let v = p
-            .get_index(scope, 1)
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
-        let orig = p
-            .get_index(scope, 2)
-            .filter(|x| x.is_string())
-            .map(|x| x.to_rust_string_lossy(scope))
-            .unwrap_or_else(|| n.clone());
+        let n = idx_str_lossy(scope, p, 0).unwrap_or_default();
+        let v = idx_str_lossy(scope, p, 1).unwrap_or_default();
+        let orig = idx_str(scope, p, 2).unwrap_or_else(|| n.clone());
         out.push((n, v, orig));
     }
     out
@@ -315,7 +302,7 @@ fn write_list_full(
     list: Local<v8::Array>,
     entries: &[(String, String, String)],
 ) {
-    let lk = v8::String::new(scope, "length").unwrap();
+    let lk = istr(scope, b"length");
     let len_v: Local<v8::Value> =
         v8::Integer::new_from_unsigned(scope, entries.len() as u32).into();
     list.set(scope, lk.into(), len_v);
@@ -346,12 +333,10 @@ pub(super) fn headers_wire_entries(
     h: Local<'_, v8::Object>,
 ) -> Option<Vec<(String, String)>> {
     let key = headers_ctx_priv_key(scope);
-    let ctx = global
-        .get_private(scope, key)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())?;
+    let ctx = global.get_private(scope, key).and_then(as_arr)?;
     let list = ctx_obj(scope, ctx, 0)
         .and_then(|wm| wm_get(scope, wm, h.into()))
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())?;
+        .and_then(as_arr)?;
     let raw = read_list_full(scope, list);
     let mut order: Vec<String> = Vec::new();
     let mut orig_by_lower: std::collections::HashMap<String, String> =
@@ -447,7 +432,7 @@ fn get_list<'s>(
     if this.is_object() {
         if let Some(arr) = ctx_obj(scope, ctx, 0)
             .and_then(|wm| wm_get(scope, wm, this))
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            .and_then(as_arr)
         {
             return Some(arr);
         }
@@ -472,7 +457,7 @@ fn fill_headers(
         fail(scope, not_msg, Some(pre));
         return false;
     }
-    let Ok(init_obj) = Local::<v8::Object>::try_from(init) else {
+    let Some(init_obj) = as_obj(init) else {
         fail(scope, not_msg, Some(pre));
         return false;
     };
@@ -481,13 +466,10 @@ fn fill_headers(
     // If `init` is a native `Headers` instance with unpatched `[Symbol.iterator]`,
     // copy directly from its backing list so original header name casing survives.
     let hctx_pk = headers_ctx_priv_key(scope);
-    if let Some(ctx) = global
-        .get_private(scope, hctx_pk)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    if let Some(ctx) = global.get_private(scope, hctx_pk).and_then(as_arr) {
         if let Some(src_list) = ctx_obj(scope, ctx, 0)
             .and_then(|wm| wm_get(scope, wm, init))
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            .and_then(as_arr)
         {
             let default_iter = ctx_obj(scope, ctx, 3).and_then(|hp| hp.get(scope, sym_iter));
             let cur_iter = init_obj.get(scope, sym_iter);
@@ -505,17 +487,17 @@ fn fill_headers(
         return false;
     };
     if iter_prop.is_function() {
-        let Ok(iter_fn) = Local::<v8::Function>::try_from(iter_prop) else {
+        let Some(iter_fn) = as_fn(iter_prop) else {
             return false;
         };
         let Some(iter_v) = iter_fn.call(scope, init_obj.into(), &[]) else {
             return false;
         };
-        let Ok(iter_o) = Local::<v8::Object>::try_from(iter_v) else {
+        let Some(iter_o) = as_obj(iter_v) else {
             return false;
         };
-        let dk = v8::String::new(scope, "done").unwrap();
-        let vk = v8::String::new(scope, "value").unwrap();
+        let dk = istr(scope, b"done");
+        let vk = istr(scope, b"value");
         const MAX_HEADER_ENTRIES: usize = 65_536;
         let mut steps = 0usize;
         loop {
@@ -533,14 +515,14 @@ fn fill_headers(
             let Some(next_fn_v) = super::blob_form_d1e::get_prop(scope, iter_o, "next") else {
                 return false;
             };
-            let Ok(next_fn) = Local::<v8::Function>::try_from(next_fn_v) else {
+            let Some(next_fn) = as_fn(next_fn_v) else {
                 fail(scope, "Iterator next is not callable.", Some(pre));
                 return false;
             };
             let Some(step_v) = next_fn.call(scope, iter_o.into(), &[]) else {
                 return false;
             };
-            let Ok(step) = Local::<v8::Object>::try_from(step_v) else {
+            let Some(step) = as_obj(step_v) else {
                 fail(scope, "Iterator result is not an object.", Some(pre));
                 return false;
             };
@@ -555,8 +537,7 @@ fn fill_headers(
                 return false;
             };
             let pair_ok = pair.is_object()
-                && Local::<v8::Object>::try_from(pair)
-                    .ok()
+                && as_obj(pair)
                     .and_then(|po| po.get(scope, sym_iter))
                     .map(|f| f.is_function())
                     .unwrap_or(false);
@@ -597,22 +578,17 @@ fn fill_headers(
 
     // Record path: Reflect.ownKeys(init) + enumerable check
     let global = scope.get_current_context().global(scope);
-    let rk = v8::String::new(scope, "Reflect").unwrap();
-    let Some(refl) = global
-        .get(scope, rk.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let rk = istr(scope, b"Reflect");
+    let Some(refl) = global.get(scope, rk.into()).and_then(as_obj) else {
         return false;
     };
     let Some(h) = obj_helpers(scope, global) else {
         return false;
     };
-    let Some(keys) = call_method(scope, refl, "ownKeys", &[init])
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(keys) = call_method(scope, refl, "ownKeys", &[init]).and_then(as_arr) else {
         return false;
     };
-    let ek = v8::String::new(scope, "enumerable").unwrap();
+    let ek = istr(scope, b"enumerable");
     for i in 0..keys.length() {
         let Some(k) = keys.get_index(scope, i) else {
             continue;
@@ -620,8 +596,7 @@ fn fill_headers(
         let Some(desc_v) = h.gopd.call(scope, h.object.into(), &[init, k]) else {
             return false;
         };
-        let is_enum = Local::<v8::Object>::try_from(desc_v)
-            .ok()
+        let is_enum = as_obj(desc_v)
             .and_then(|d| d.get(scope, ek.into()))
             .map(|v| v.boolean_value(scope))
             .unwrap_or(false);
@@ -681,7 +656,7 @@ pub(super) fn headers_has_raw(
 ) -> bool {
     let Some(list) = ctx_obj(scope, hctx, 0)
         .and_then(|wm| wm_get(scope, wm, h.into()))
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        .and_then(as_arr)
     else {
         return false;
     };
@@ -696,7 +671,7 @@ pub(super) fn headers_get_raw(
 ) -> Option<String> {
     let list = ctx_obj(scope, hctx, 0)
         .and_then(|wm| wm_get(scope, wm, h.into()))
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())?;
+        .and_then(as_arr)?;
     let vals: Vec<String> = read_list(scope, list)
         .into_iter()
         .filter(|(n, _)| n == name)
@@ -714,7 +689,7 @@ pub(super) fn headers_add_raw(
 ) {
     if let Some(list) = ctx_obj(scope, hctx, 0)
         .and_then(|wm| wm_get(scope, wm, h.into()))
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        .and_then(as_arr)
     {
         list_push(scope, list, &name.to_ascii_lowercase(), value, name);
     }
@@ -728,7 +703,7 @@ pub(super) fn headers_copy<'s>(
 ) -> Option<Local<'s, v8::Object>> {
     let src_list = ctx_obj(scope, hctx, 0)
         .and_then(|wm| wm_get(scope, wm, h.into()))
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())?;
+        .and_then(as_arr)?;
     let entries = read_list_full(scope, src_list);
     let dst_list = v8::Array::new(scope, 0);
     let g_str = match guard {
@@ -790,17 +765,11 @@ pub(super) fn headers_set_guard(
 // Callbacks
 // ---------------------------------------------------------------------------
 
-unsafe extern "C" fn cb_headers_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_headers_ctor(scope, args, mut rv) {
     if !require_new(scope, &args, ENUM_PRE) {
         return;
     }
-    let Some(ctx) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(ctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
     let list = v8::Array::new(scope, 0);
@@ -814,17 +783,11 @@ unsafe extern "C" fn cb_headers_ctor(info: *const FunctionCallbackInfo) {
     if let Some(wm) = ctx_obj(scope, ctx, 0) {
         wm_set(scope, wm, h, list.into());
     }
-    ReturnValue::from_function_callback_info(info).set(h);
-}
+    rv.set(h);
+});
 
-unsafe extern "C" fn cb_headers_append(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(ctx) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_headers_append(scope, args) {
+    let Some(ctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
     let this_v: Local<v8::Value> = args.this().into();
@@ -852,16 +815,10 @@ unsafe extern "C" fn cb_headers_append(info: *const FunctionCallbackInfo) {
     }
     let g = guard_of(scope, ctx, this_v);
     append_guarded(scope, list, &g, &n, &v, &ns);
-}
+});
 
-unsafe extern "C" fn cb_headers_delete(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(ctx) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_headers_delete(scope, args) {
+    let Some(ctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
     let this_v: Local<v8::Value> = args.this().into();
@@ -888,17 +845,10 @@ unsafe extern "C" fn cb_headers_delete(info: *const FunctionCallbackInfo) {
     let mut entries = read_list_full(scope, list);
     entries.retain(|(en, _, _)| en != &n);
     write_list_full(scope, list, &entries);
-}
+});
 
-unsafe extern "C" fn cb_headers_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let Some(ctx) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_headers_get(scope, args, mut rv) {
+    let Some(ctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
     let Some(list) = get_list(scope, ctx, args.this().into()) else {
@@ -925,16 +875,10 @@ unsafe extern "C" fn cb_headers_get(info: *const FunctionCallbackInfo) {
         let joined = vs.join(", ");
         rv.set(v8::String::new(scope, &joined).unwrap().into());
     }
-}
+});
 
-unsafe extern "C" fn cb_headers_get_set_cookie(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(ctx) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_headers_get_set_cookie(scope, args, mut rv) {
+    let Some(ctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
     let Some(list) = get_list(scope, ctx, args.this().into()) else {
@@ -948,17 +892,11 @@ unsafe extern "C" fn cb_headers_get_set_cookie(info: *const FunctionCallbackInfo
             idx += 1;
         }
     }
-    ReturnValue::from_function_callback_info(info).set(out.into());
-}
+    rv.set(out.into());
+});
 
-unsafe extern "C" fn cb_headers_has(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(ctx) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_headers_has(scope, args, mut rv) {
+    let Some(ctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
     let Some(list) = get_list(scope, ctx, args.this().into()) else {
@@ -975,17 +913,11 @@ unsafe extern "C" fn cb_headers_has(info: *const FunctionCallbackInfo) {
         return;
     };
     let found = read_list(scope, list).iter().any(|(en, _)| en == &n);
-    ReturnValue::from_function_callback_info(info).set(v8::Boolean::new(scope, found).into());
-}
+    rv.set(v8::Boolean::new(scope, found).into());
+});
 
-unsafe extern "C" fn cb_headers_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(ctx) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_headers_set(scope, args) {
+    let Some(ctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
     let this_v: Local<v8::Value> = args.this().into();
@@ -1029,193 +961,169 @@ unsafe extern "C" fn cb_headers_set(info: *const FunctionCallbackInfo) {
     } else {
         list_push(scope, list, &n, &v, &ns);
     }
-}
+});
 
-/// Tag 0: entries, 1: keys, 2: values.
-unsafe extern "C" fn cb_headers_iter_make(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(pair) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
-        return;
-    };
-    let tag = pair
-        .get_index(scope, 0)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
-    let Some(ctx) = pair
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
-        return;
-    };
-    let Some(list) = get_list(scope, ctx, args.this().into()) else {
-        return;
-    };
-    let Some(iter_proto) = ctx_obj(scope, ctx, 4) else {
-        return;
-    };
-    let Some(it) = object_create(scope, iter_proto) else {
-        return;
-    };
-    let st = v8::Object::new(scope);
-    let lk = v8::String::new(scope, "list").unwrap();
-    let ik = v8::String::new(scope, "index").unwrap();
-    let kk = v8::String::new(scope, "kind").unwrap();
-    let dk = v8::String::new(scope, "done").unwrap();
-    st.set(scope, lk.into(), list.into());
-    let zero: Local<v8::Value> = v8::Integer::new(scope, 0).into();
-    let kind_v: Local<v8::Value> = v8::Integer::new(scope, tag).into();
-    let fv: Local<v8::Value> = v8::Boolean::new(scope, false).into();
-    st.set(scope, ik.into(), zero);
-    st.set(scope, kk.into(), kind_v);
-    st.set(scope, dk.into(), fv);
-    if let Some(wm) = ctx_obj(scope, ctx, 2) {
-        wm_set(scope, wm, it.into(), st.into());
-    }
-    ReturnValue::from_function_callback_info(info).set(it.into());
-}
-
-/// Tag 0: Headers Iterator.prototype.next, Tag 1: Headers.prototype.forEach.
-unsafe extern "C" fn cb_headers_iter_next_or_foreach(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let Some(pair) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
-        return;
-    };
-    let tag = pair
-        .get_index(scope, 0)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
-    let Some(ctx) = pair
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
-        return;
-    };
-
-    if tag == 1 {
+webidl_cb!(
+    /// Tag 0: entries, 1: keys, 2: values.
+    fn cb_headers_iter_make(scope, args, mut rv) {
+        let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+            return;
+        };
+        let tag = idx_i32(scope, pair, 0).unwrap_or(0);
+        let Some(ctx) = idx_arr(scope, pair, 1) else {
+            return;
+        };
         let Some(list) = get_list(scope, ctx, args.this().into()) else {
             return;
         };
-        let pre = "Failed to execute 'forEach' on 'Headers'";
-        if !require_args(scope, args.length(), 1, pre) {
-            return;
-        }
-        let cb_v = args.get(0);
-        let Ok(cb) = Local::<v8::Function>::try_from(cb_v) else {
-            fail(scope, "parameter 1 is not of type 'Function'.", Some(pre));
+        let Some(iter_proto) = ctx_obj(scope, ctx, 4) else {
             return;
         };
-        let this_arg = args.get(1);
-        let mut i = 0usize;
-        loop {
-            let entries = read_list(scope, list);
-            let view = sorted_view(&entries);
-            if i >= view.len() {
-                break;
-            }
-            let (ref n, ref v) = view[i];
-            let v_js: Local<v8::Value> = v8::String::new(scope, v).unwrap().into();
-            let n_js: Local<v8::Value> = v8::String::new(scope, n).unwrap().into();
-            if cb
-                .call(scope, this_arg, &[v_js, n_js, args.this().into()])
-                .is_none()
-            {
+        let Some(it) = object_create(scope, iter_proto) else {
+            return;
+        };
+        let st = v8::Object::new(scope);
+        let lk = istr(scope, b"list");
+        let ik = istr(scope, b"index");
+        let kk = istr(scope, b"kind");
+        let dk = istr(scope, b"done");
+        st.set(scope, lk.into(), list.into());
+        let zero: Local<v8::Value> = v8::Integer::new(scope, 0).into();
+        let kind_v: Local<v8::Value> = v8::Integer::new(scope, tag).into();
+        let fv: Local<v8::Value> = v8::Boolean::new(scope, false).into();
+        st.set(scope, ik.into(), zero);
+        st.set(scope, kk.into(), kind_v);
+        st.set(scope, dk.into(), fv);
+        if let Some(wm) = ctx_obj(scope, ctx, 2) {
+            wm_set(scope, wm, it.into(), st.into());
+        }
+        rv.set(it.into());
+    }
+);
+
+webidl_cb!(
+    /// Tag 0: Headers Iterator.prototype.next, Tag 1: Headers.prototype.forEach.
+    fn cb_headers_iter_next_or_foreach(scope, args, mut rv) {
+        let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+            return;
+        };
+        let tag = idx_i32(scope, pair, 0).unwrap_or(0);
+        let Some(ctx) = idx_arr(scope, pair, 1) else {
+            return;
+        };
+
+        if tag == 1 {
+            let Some(list) = get_list(scope, ctx, args.this().into()) else {
+                return;
+            };
+            let pre = "Failed to execute 'forEach' on 'Headers'";
+            if !require_args(scope, args.length(), 1, pre) {
                 return;
             }
-            i += 1;
+            let cb_v = args.get(0);
+            let Some(cb) = as_fn(cb_v) else {
+                fail(scope, "parameter 1 is not of type 'Function'.", Some(pre));
+                return;
+            };
+            let this_arg = args.get(1);
+            let mut i = 0usize;
+            loop {
+                let entries = read_list(scope, list);
+                let view = sorted_view(&entries);
+                if i >= view.len() {
+                    break;
+                }
+                let (ref n, ref v) = view[i];
+                let v_js: Local<v8::Value> = v8::String::new(scope, v).unwrap().into();
+                let n_js: Local<v8::Value> = v8::String::new(scope, n).unwrap().into();
+                if cb
+                    .call(scope, this_arg, &[v_js, n_js, args.this().into()])
+                    .is_none()
+                {
+                    return;
+                }
+                i += 1;
+            }
+            return;
         }
-        return;
-    }
 
-    // Iterator next()
-    let this_v: Local<v8::Value> = args.this().into();
-    let Some(s) = this_v
-        .is_object()
-        .then(|| ctx_obj(scope, ctx, 2))
-        .flatten()
-        .and_then(|wm| wm_get(scope, wm, this_v))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
-        illegal_invocation(scope);
-        return;
-    };
-    let dk = v8::String::new(scope, "done").unwrap();
-    let vk = v8::String::new(scope, "value").unwrap();
-    fn make_res<'s>(
-        sc: &mut v8::PinScope<'s, '_>,
-        vk: Local<'_, v8::String>,
-        dk: Local<'_, v8::String>,
-        val: Local<'_, v8::Value>,
-        done: bool,
-    ) -> Local<'s, v8::Object> {
-        let o = v8::Object::new(sc);
-        let bv: Local<v8::Value> = v8::Boolean::new(sc, done).into();
-        o.set(sc, vk.into(), val);
-        o.set(sc, dk.into(), bv);
-        o
-    }
-    if s.get(scope, dk.into())
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(false)
-    {
-        let u: Local<v8::Value> = v8::undefined(scope).into();
-        let o = make_res(scope, vk, dk, u, true);
-        rv.set(o.into());
-        return;
-    }
-    let lk = v8::String::new(scope, "list").unwrap();
-    let ik = v8::String::new(scope, "index").unwrap();
-    let kk = v8::String::new(scope, "kind").unwrap();
-    let Some(list) = s
-        .get(scope, lk.into())
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
-        return;
-    };
-    let idx = s
-        .get(scope, ik.into())
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0) as usize;
-    let entries = read_list(scope, list);
-    let view = sorted_view(&entries);
-    if idx >= view.len() {
-        let tv: Local<v8::Value> = v8::Boolean::new(scope, true).into();
-        s.set(scope, dk.into(), tv);
-        let u: Local<v8::Value> = v8::undefined(scope).into();
-        let o = make_res(scope, vk, dk, u, true);
-        rv.set(o.into());
-        return;
-    }
-    let next_i: Local<v8::Value> = v8::Integer::new_from_unsigned(scope, (idx + 1) as u32).into();
-    s.set(scope, ik.into(), next_i);
-    let kind = s
-        .get(scope, kk.into())
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
-    let (ref n, ref v) = view[idx];
-    let out_val: Local<v8::Value> = match kind {
-        1 => v8::String::new(scope, n).unwrap().into(),
-        2 => v8::String::new(scope, v).unwrap().into(),
-        _ => {
-            let pair = v8::Array::new(scope, 2);
-            pair.set_index(scope, 0, v8::String::new(scope, n).unwrap().into());
-            pair.set_index(scope, 1, v8::String::new(scope, v).unwrap().into());
-            pair.into()
+        // Iterator next()
+        let this_v: Local<v8::Value> = args.this().into();
+        let Some(s) = this_v
+            .is_object()
+            .then(|| ctx_obj(scope, ctx, 2))
+            .flatten()
+            .and_then(|wm| wm_get(scope, wm, this_v))
+            .and_then(as_obj)
+        else {
+            illegal_invocation(scope);
+            return;
+        };
+        let dk = istr(scope, b"done");
+        let vk = istr(scope, b"value");
+        fn make_res<'s>(
+            sc: &mut v8::PinScope<'s, '_>,
+            vk: Local<'_, v8::String>,
+            dk: Local<'_, v8::String>,
+            val: Local<'_, v8::Value>,
+            done: bool,
+        ) -> Local<'s, v8::Object> {
+            let o = v8::Object::new(sc);
+            let bv: Local<v8::Value> = v8::Boolean::new(sc, done).into();
+            o.set(sc, vk.into(), val);
+            o.set(sc, dk.into(), bv);
+            o
         }
-    };
-    let o = make_res(scope, vk, dk, out_val, false);
-    rv.set(o.into());
-}
+        if s.get(scope, dk.into())
+            .map(|v| v.boolean_value(scope))
+            .unwrap_or(false)
+        {
+            let u: Local<v8::Value> = v8::undefined(scope).into();
+            let o = make_res(scope, vk, dk, u, true);
+            rv.set(o.into());
+            return;
+        }
+        let lk = istr(scope, b"list");
+        let ik = istr(scope, b"index");
+        let kk = istr(scope, b"kind");
+        let Some(list) = s.get(scope, lk.into()).and_then(as_arr) else {
+            return;
+        };
+        let idx = s
+            .get(scope, ik.into())
+            .and_then(|v| v.uint32_value(scope))
+            .unwrap_or(0) as usize;
+        let entries = read_list(scope, list);
+        let view = sorted_view(&entries);
+        if idx >= view.len() {
+            let tv: Local<v8::Value> = v8::Boolean::new(scope, true).into();
+            s.set(scope, dk.into(), tv);
+            let u: Local<v8::Value> = v8::undefined(scope).into();
+            let o = make_res(scope, vk, dk, u, true);
+            rv.set(o.into());
+            return;
+        }
+        let next_i: Local<v8::Value> = v8::Integer::new_from_unsigned(scope, (idx + 1) as u32).into();
+        s.set(scope, ik.into(), next_i);
+        let kind = s
+            .get(scope, kk.into())
+            .and_then(|v| v.int32_value(scope))
+            .unwrap_or(0);
+        let (ref n, ref v) = view[idx];
+        let out_val: Local<v8::Value> = match kind {
+            1 => v8::String::new(scope, n).unwrap().into(),
+            2 => v8::String::new(scope, v).unwrap().into(),
+            _ => {
+                let pair = v8::Array::new(scope, 2);
+                pair.set_index(scope, 0, v8::String::new(scope, n).unwrap().into());
+                pair.set_index(scope, 1, v8::String::new(scope, v).unwrap().into());
+                pair.into()
+            }
+        };
+        let o = make_res(scope, vk, dk, out_val, false);
+        rv.set(o.into());
+    }
+);
 
 // ---------------------------------------------------------------------------
 // Installer
@@ -1246,13 +1154,13 @@ pub(super) fn install_headers_api<'s>(
     let sym_iter: Local<v8::Value> = v8::Symbol::get_iterator(scope).into();
     let iter_proto_base = empty_arr
         .get(scope, sym_iter)
-        .and_then(|f| Local::<v8::Function>::try_from(f).ok())
+        .and_then(as_fn)
         .and_then(|f| f.call(scope, empty_arr.into(), &[]))
-        .and_then(|it| Local::<v8::Object>::try_from(it).ok())
+        .and_then(as_obj)
         .and_then(|it| it.get_prototype(scope))
-        .and_then(|p| Local::<v8::Object>::try_from(p).ok())
+        .and_then(as_obj)
         .and_then(|p| p.get_prototype(scope))
-        .and_then(|p| Local::<v8::Object>::try_from(p).ok());
+        .and_then(as_obj);
     let iter_proto = match iter_proto_base {
         Some(base) => object_create(scope, base)?,
         None => v8::Object::new(scope),
@@ -1270,7 +1178,7 @@ pub(super) fn install_headers_api<'s>(
         Some(next_slot),
     );
     let tag_sym: Local<Name> = v8::Symbol::get_to_string_tag(scope).into();
-    let tag_s: Local<v8::Value> = v8::String::new(scope, "Headers Iterator").unwrap().into();
+    let tag_s: Local<v8::Value> = istr(scope, b"Headers Iterator").into();
     let _ = iter_proto.define_own_property(
         scope,
         tag_sym,
@@ -1320,7 +1228,7 @@ pub(super) fn install_headers_api<'s>(
     seal_iface(scope, hdr_ctor, hp);
 
     // HP[Symbol.iterator] = HP.entries
-    let ek = v8::String::new(scope, "entries").unwrap();
+    let ek = istr(scope, b"entries");
     if let Some(entries_fn) = hp.get(scope, ek.into()) {
         let sym_i: Local<Name> = v8::Symbol::get_iterator(scope).into();
         let _ = hp.define_own_property(scope, sym_i, entries_fn, PropertyAttribute::DONT_ENUM);

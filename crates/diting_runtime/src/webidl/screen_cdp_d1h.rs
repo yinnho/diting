@@ -2,7 +2,7 @@
 //!
 //! Replaces `screen_viewport.js` and `cdp_emulation.js`.
 
-use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::{self, Local};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::convert::throw_type_error;
@@ -31,7 +31,10 @@ pub(crate) fn screen_cdp_d1h_external_refs() -> [RawCb; 16] {
     ]
 }
 
-use super::v8_util::read_slot_obj;
+use super::v8_util::{
+    as_arr, as_obj, idx_arr, idx_f64, prop_arr, prop_bool, prop_fn, prop_obj, read_slot_obj,
+    set_prop_bool, set_prop_i32, webidl_cb,
+};
 
 use super::v8_util::define_hidden_live_accessor;
 
@@ -55,13 +58,8 @@ const SCR_KEYS: &[&str] = &[
 const VV_KEYS: &[&str] = &["offsetLeft", "offsetTop", "scale", "width", "height"];
 const VP_METRIC_KEYS: &[&str] = &["__vpW", "__vpH", "__vpOW", "__vpOH"];
 
-unsafe extern "C" fn cb_illegal_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let nt_name = Local::<v8::Object>::try_from(args.new_target())
-        .ok()
+webidl_cb!(fn cb_illegal_ctor(scope, args) {
+    let nt_name = as_obj(args.new_target())
         .and_then(|o| get_prop(scope, o, "name"))
         .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
         .map(|v| v.to_rust_string_lossy(scope))
@@ -70,14 +68,9 @@ unsafe extern "C" fn cb_illegal_ctor(info: *const FunctionCallbackInfo) {
         scope,
         &format!("Failed to construct '{nt_name}': Illegal constructor"),
     );
-}
+});
 
-unsafe extern "C" fn cb_scr_getter(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_scr_getter(scope, global, args, mut rv) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let slot = packed >> 4;
     let idx = (packed & 0xF) as usize;
@@ -86,60 +79,42 @@ unsafe extern "C" fn cb_scr_getter(info: *const FunctionCallbackInfo) {
     };
     if let Some(store) = read_slot_obj(scope, global, slot)
         .and_then(|st| get_prop(scope, st, "store"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     {
         if let Some(val) = get_prop(scope, store, key) {
-            ReturnValue::from_function_callback_info(info).set(val);
+            rv.set(val);
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_scr_orient_type_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_scr_orient_type_get(scope, global, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let val = read_slot_obj(scope, global, slot)
         .and_then(|st| get_prop(scope, st, "store"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .and_then(|store| get_prop(scope, store, "orientType"))
         .unwrap_or_else(|| v8_str(scope, "landscape-primary").into());
-    ReturnValue::from_function_callback_info(info).set(val);
-}
+    rv.set(val);
+});
 
-unsafe extern "C" fn cb_scr_orient_angle_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_scr_orient_angle_get(scope, global, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let val = read_slot_obj(scope, global, slot)
         .and_then(|st| get_prop(scope, st, "store"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .and_then(|store| get_prop(scope, store, "orientAngle"))
         .unwrap_or_else(|| v8::Integer::new(scope, 0).into());
-    ReturnValue::from_function_callback_info(info).set(val);
-}
+    rv.set(val);
+});
 
-unsafe extern "C" fn cb_scr_onchange_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_scr_onchange_get(scope, args, mut rv) {
     let v = get_prop(scope, args.this(), "_onchange")
         .filter(|v| v.is_function())
         .unwrap_or_else(|| v8::null(scope).into());
-    ReturnValue::from_function_callback_info(info).set(v);
-}
+    rv.set(v);
+});
 
-unsafe extern "C" fn cb_scr_onchange_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_scr_onchange_set(scope, args) {
     let val = args.get(0);
     let coerced: Local<v8::Value> = if val.is_function() {
         val
@@ -151,7 +126,7 @@ unsafe extern "C" fn cb_scr_onchange_set(info: *const FunctionCallbackInfo) {
         args.this()
             .define_own_property(scope, k.into(), coerced, v8::PropertyAttribute::DONT_ENUM);
     crate::native::event_target::sync_on_handler_listener(scope, args.this(), "change", coerced);
-}
+});
 
 fn scr_set_panel(
     scope: &mut v8::PinScope<'_, '_>,
@@ -172,19 +147,12 @@ fn scr_set_panel(
     set_prop(scope, store, "availLeft", z.into());
 }
 
-unsafe extern "C" fn cb_screen_apply(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_screen_apply(scope, global, args) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(st) = read_slot_obj(scope, global, slot) else {
         return;
     };
-    let Some(store) =
-        get_prop(scope, st, "store").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(store) = prop_obj(scope, st, "store") else {
         return;
     };
     let sw = args.get(0).number_value(scope).unwrap_or(1920.0);
@@ -197,8 +165,7 @@ unsafe extern "C" fn cb_screen_apply(info: *const FunctionCallbackInfo) {
     };
     let ov = v8_str(scope, orient_s);
     set_prop(scope, store, "orientType", ov.into());
-    let z = v8::Integer::new(scope, 0);
-    set_prop(scope, store, "orientAngle", z.into());
+    set_prop_i32(scope, store, "orientAngle", 0);
     set_prop(scope, st, "ownOrient", ov.into());
     let own = v8::Array::new(scope, 2);
     let sw_v = v8::Number::new(scope, sw);
@@ -206,38 +173,23 @@ unsafe extern "C" fn cb_screen_apply(info: *const FunctionCallbackInfo) {
     own.set_index(scope, 0, sw_v.into());
     own.set_index(scope, 1, sh_v.into());
     set_prop(scope, st, "own", own.into());
-}
+});
 
-unsafe extern "C" fn cb_screen_override(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_screen_override(scope, global, args) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(st) = read_slot_obj(scope, global, slot) else {
         return;
     };
-    let Some(store) =
-        get_prop(scope, st, "store").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(store) = prop_obj(scope, st, "store") else {
         return;
     };
     if !args.get(0).is_undefined() {
         let w = args.get(0).number_value(scope).unwrap_or(0.0);
         let h = args.get(1).number_value(scope).unwrap_or(0.0);
         scr_set_panel(scope, store, w, h, h);
-    } else if let Some(own) =
-        get_prop(scope, st, "own").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
-        let ow = own
-            .get_index(scope, 0)
-            .and_then(|v| v.number_value(scope))
-            .unwrap_or(1920.0);
-        let oh = own
-            .get_index(scope, 1)
-            .and_then(|v| v.number_value(scope))
-            .unwrap_or(1080.0);
+    } else if let Some(own) = prop_arr(scope, st, "own") {
+        let ow = idx_f64(scope, own, 0).unwrap_or(1920.0);
+        let oh = idx_f64(scope, own, 1).unwrap_or(1080.0);
         scr_set_panel(scope, store, ow, oh, oh - 40.0);
     }
     let t_arg = args.get(2);
@@ -260,14 +212,9 @@ unsafe extern "C" fn cb_screen_override(info: *const FunctionCallbackInfo) {
         v8::Integer::new(scope, 0).into()
     };
     set_prop(scope, store, "orientAngle", ang);
-}
+});
 
-unsafe extern "C" fn cb_vv_slot_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_vv_slot_get(scope, global, args, mut rv) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let wm_slot = packed >> 4;
     let idx = (packed & 0xF) as usize;
@@ -277,26 +224,21 @@ unsafe extern "C" fn cb_vv_slot_get(info: *const FunctionCallbackInfo) {
     let default_num = if key == "scale" { 1.0 } else { 0.0 };
     let val = read_slot_obj(scope, global, wm_slot)
         .and_then(|wm| wm_get(scope, wm, args.this().into()))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .and_then(|st| get_prop(scope, st, key))
         .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
         .unwrap_or_else(|| v8::Number::new(scope, default_num).into());
-    ReturnValue::from_function_callback_info(info).set(val);
-}
+    rv.set(val);
+});
 
-unsafe extern "C" fn cb_vv_page_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_vv_page_get(scope, global, args, mut rv) {
     let is_top = args.data().int32_value(scope).unwrap_or(0) != 0;
     let prop = if is_top { "scrollY" } else { "scrollX" };
     let val = get_prop(scope, global, prop)
         .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
         .unwrap_or_else(|| v8::Integer::new(scope, 0).into());
-    ReturnValue::from_function_callback_info(info).set(val);
-}
+    rv.set(val);
+});
 
 fn make_vv_instance<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -305,9 +247,8 @@ fn make_vv_instance<'s>(
     w: Local<'s, v8::Value>,
     h: Local<'s, v8::Value>,
 ) -> Local<'s, v8::Object> {
-    let vv_proto = get_prop(scope, global, "VisualViewport")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|c| get_prop(scope, c, "prototype"));
+    let vv_proto =
+        prop_obj(scope, global, "VisualViewport").and_then(|c| get_prop(scope, c, "prototype"));
     let vv = v8::Object::new(scope);
     if let Some(p) = vv_proto {
         let _ = vv.set_prototype(scope, p);
@@ -326,23 +267,13 @@ fn make_vv_instance<'s>(
     vv
 }
 
-unsafe extern "C" fn cb_make_visual_viewport(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_make_visual_viewport(scope, global, args, mut rv) {
     let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
     let vv = make_vv_instance(scope, global, wm_slot, args.get(0), args.get(1));
-    ReturnValue::from_function_callback_info(info).set(vv.into());
-}
+    rv.set(vv.into());
+});
 
-unsafe extern "C" fn cb_vp_metric_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_vp_metric_get(scope, global, args, mut rv) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let slot = packed >> 4;
     let idx = (packed & 0xF) as usize;
@@ -350,16 +281,11 @@ unsafe extern "C" fn cb_vp_metric_get(info: *const FunctionCallbackInfo) {
         return;
     };
     if let Some(val) = read_slot_obj(scope, global, slot).and_then(|st| get_prop(scope, st, key)) {
-        ReturnValue::from_function_callback_info(info).set(val);
+        rv.set(val);
     }
-}
+});
 
-unsafe extern "C" fn cb_vp_metric_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_vp_metric_set(scope, global, args) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let slot = packed >> 4;
     let idx = (packed & 0xF) as usize;
@@ -369,14 +295,9 @@ unsafe extern "C" fn cb_vp_metric_set(info: *const FunctionCallbackInfo) {
     if let Some(st) = read_slot_obj(scope, global, slot) {
         set_prop(scope, st, key, args.get(0));
     }
-}
+});
 
-unsafe extern "C" fn cb_install_vp_accessors(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_install_vp_accessors(scope, global, args) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     for (idx, prop) in ["innerWidth", "innerHeight", "outerWidth", "outerHeight"]
         .iter()
@@ -394,7 +315,7 @@ unsafe extern "C" fn cb_install_vp_accessors(info: *const FunctionCallbackInfo) 
             tc.reset();
         }
     }
-}
+});
 
 pub fn install_screen_viewport(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let undef: Local<v8::Value> = v8::undefined(scope).into();
@@ -432,9 +353,7 @@ pub fn install_screen_viewport(scope: &mut v8::PinScope<'_, '_>, global: Local<v
     let scr_slot_v: Local<v8::Value> = v8::Integer::new(scope, scr_slot).into();
 
     let so_ctor = mk_ctor(scope, cb_illegal_ctor, "ScreenOrientation", 0, undef);
-    if let Some(sop) = get_prop(scope, so_ctor.into(), "prototype")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(sop) = prop_obj(scope, so_ctor.into(), "prototype") {
         def_acc_data(
             scope,
             sop,
@@ -464,8 +383,7 @@ pub fn install_screen_viewport(scope: &mut v8::PinScope<'_, '_>, global: Local<v
     set_prop(scope, global, "ScreenOrientation", so_ctor.into());
 
     let scr_ctor = mk_ctor(scope, cb_illegal_ctor, "Screen", 0, undef);
-    let scr_proto = get_prop(scope, scr_ctor.into(), "prototype")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let scr_proto = prop_obj(scope, scr_ctor.into(), "prototype");
     if let Some(sp) = scr_proto {
         for (idx, k) in SCR_KEYS.iter().enumerate() {
             let packed: Local<v8::Value> =
@@ -553,9 +471,7 @@ pub fn install_screen_viewport(scope: &mut v8::PinScope<'_, '_>, global: Local<v
     let vv_wm_v: Local<v8::Value> = v8::Integer::new(scope, vv_wm_slot).into();
 
     let vv_ctor = mk_ctor(scope, cb_illegal_ctor, "VisualViewport", 0, undef);
-    if let Some(vp) = get_prop(scope, vv_ctor.into(), "prototype")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(vp) = prop_obj(scope, vv_ctor.into(), "prototype") {
         for (idx, key) in VV_KEYS.iter().enumerate() {
             let packed: Local<v8::Value> =
                 v8::Integer::new(scope, (vv_wm_slot << 4) | (idx as i32)).into();
@@ -581,8 +497,7 @@ pub fn install_screen_viewport(scope: &mut v8::PinScope<'_, '_>, global: Local<v
     let vv_inst = make_vv_instance(scope, global, vv_wm_slot, n1920.into(), n1000.into());
     set_prop(scope, global, "visualViewport", vv_inst.into());
 
-    let one = v8::Integer::new(scope, 1);
-    set_prop(scope, global, "devicePixelRatio", one.into());
+    set_prop_i32(scope, global, "devicePixelRatio", 1);
 
     // Viewport metrics backing store + hidden live accessors + installViewportAccessors
     let vp_state = v8::Object::new(scope);
@@ -648,9 +563,7 @@ fn cdp_dispatch_resize_and_mq_flush(
 ) {
     {
         v8::tc_scope!(let tc, scope);
-        if let Some(ev_ctor) =
-            get_prop(tc, global, "Event").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        {
+        if let Some(ev_ctor) = prop_fn(tc, global, "Event") {
             let rk = v8_str(tc, "resize");
             if let Some(ev) = ev_ctor.new_instance(tc, &[rk.into()]) {
                 let _ = call_method(tc, global, "dispatchEvent", &[ev.into()]);
@@ -671,8 +584,7 @@ fn cdp_dispatch_resize_and_mq_flush(
 
 fn cdp_set_persona_impl(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     let k_scr = v8_str(scope, "screen");
-    let scr = call_global(scope, global, "_fp", &[k_scr.into()])
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok());
+    let scr = call_global(scope, global, "_fp", &[k_scr.into()]).and_then(as_arr);
     let sw = scr
         .and_then(|a| a.get_index(scope, 0))
         .and_then(|v| v.number_value(scope))
@@ -746,20 +658,12 @@ fn cdp_set_persona_impl(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::
     let _ = call_global(scope, global, "__diting_navSet", &[mem_k.into(), mem_v]);
 }
 
-unsafe extern "C" fn cb_cdp_set_persona(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_cdp_set_persona(scope, global, _) {
     cdp_set_persona_impl(scope, global);
-}
+});
 
 // Dispatch tag in args.data(): 0=setViewport, 1=clearViewport, 2=setTouch, 3=setMediaFeatures, 4=setFpSeed
-unsafe extern "C" fn cb_cdp_emulation_dispatch(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_cdp_emulation_dispatch(scope, global, args) {
     let kind = args.data().int32_value(scope).unwrap_or(-1);
     match kind {
         0 => {
@@ -778,8 +682,7 @@ unsafe extern "C" fn cb_cdp_emulation_dispatch(info: *const FunctionCallbackInfo
                     set_prop(scope, global, "devicePixelRatio", dpr);
                 } else if dv == 0.0 {
                     let k_dpr = v8_str(scope, "dpr");
-                    let sw = get_prop(scope, global, "screen")
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    let sw = prop_obj(scope, global, "screen")
                         .and_then(|s| get_prop(scope, s, "width"))
                         .and_then(|v| v.number_value(scope))
                         .unwrap_or(1920.0);
@@ -869,9 +772,7 @@ unsafe extern "C" fn cb_cdp_emulation_dispatch(info: *const FunctionCallbackInfo
             let mtp_v: Local<v8::Value> = if enabled {
                 tp_val
             } else {
-                let is_mob = get_prop(scope, global, "__diting_mq_mobile")
-                    .map(|v| v.boolean_value(scope))
-                    .unwrap_or(false);
+                let is_mob = prop_bool(scope, global, "__diting_mq_mobile");
                 v8::Integer::new(scope, if is_mob { 5 } else { 0 }).into()
             };
             let mtp_k = v8_str(scope, "maxTouchPoints");
@@ -891,7 +792,7 @@ unsafe extern "C" fn cb_cdp_emulation_dispatch(info: *const FunctionCallbackInfo
                 let parsed = fj
                     .to_string(tc)
                     .and_then(|s| v8::json::parse(tc, s))
-                    .and_then(|v| Local::<v8::Array>::try_from(v).ok());
+                    .and_then(as_arr);
                 if tc.has_caught() {
                     tc.reset();
                     None
@@ -903,10 +804,7 @@ unsafe extern "C" fn cb_cdp_emulation_dispatch(info: *const FunctionCallbackInfo
             let mut count = 0usize;
             if let Some(pairs) = pairs_arr {
                 for i in 0..pairs.length() {
-                    let Some(pair) = pairs
-                        .get_index(scope, i)
-                        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                    else {
+                    let Some(pair) = idx_arr(scope, pairs, i) else {
                         continue;
                     };
                     if pair.length() < 2 {
@@ -924,8 +822,7 @@ unsafe extern "C" fn cb_cdp_emulation_dispatch(info: *const FunctionCallbackInfo
                         continue;
                     }
                     let inner = v8::Object::new(scope);
-                    let tr = v8::Boolean::new(scope, true);
-                    set_prop(scope, inner, &val, tr.into());
+                    set_prop_bool(scope, inner, &val, true);
                     set_prop(scope, emu, &name, inner.into());
                     count += 1;
                 }
@@ -973,7 +870,7 @@ unsafe extern "C" fn cb_cdp_emulation_dispatch(info: *const FunctionCallbackInfo
         }
         _ => {}
     }
-}
+});
 
 pub fn install_cdp_emulation(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let undef: Local<v8::Value> = v8::undefined(scope).into();

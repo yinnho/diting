@@ -2,7 +2,7 @@
 //!
 //! Replaces: `ed25519.js`
 
-use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::{self, FunctionCallbackArguments, Local};
 
 use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
 use super::crypto_keys_d1p::{
@@ -15,6 +15,10 @@ use super::dom_wrap_sel_d1h::mk_fn;
 use super::fetch_helpers_d1j::{read_arr, read_bytes_from_val, vec_to_u8_array};
 use super::finalize_window::{make_native_fn, RawCb};
 use super::tail_dom_canvas::alloc_patch_slot;
+use super::v8_util::{
+    as_arr, as_fn, as_obj, idx_bool, idx_fn, prop_bool, prop_fn, prop_i32, prop_obj,
+    prop_str_lossy, webidl_cb,
+};
 
 pub(crate) fn ed25519_d1j_external_refs() -> [RawCb; 5] {
     [
@@ -123,8 +127,7 @@ fn okp_spec(name: &str) -> Option<OkpSpec> {
 }
 
 fn okp_key_alg(scope: &mut v8::PinScope<'_, '_>, key: Local<'_, v8::Object>) -> String {
-    get_prop(scope, key, "algorithm")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    prop_obj(scope, key, "algorithm")
         .and_then(|a| get_prop(scope, a, "name"))
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default()
@@ -186,12 +189,7 @@ fn okp_valid_pub_point<'s>(
 
 // State slot layout (Array len 7):
 // 0: unused/hooks, 1: subtle object, 2..7: orig [generateKey, importKey, exportKey, sign, verify]
-unsafe extern "C" fn cb_ed25519_dispatch(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_ed25519_dispatch(scope, args, mut rv) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let (slot, kind) = (packed >> 3, packed & 7);
     let global = scope.get_current_context().global(scope);
@@ -209,9 +207,7 @@ unsafe extern "C" fn cb_ed25519_dispatch(info: *const FunctionCallbackInfo) {
         idx: u32,
         n: i32,
     ) -> Option<Local<'s, v8::Value>> {
-        let f = state
-            .get_index(scope, idx)
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+        let f = idx_fn(scope, state, idx)?;
         let mut a = Vec::with_capacity(n as usize);
         for i in 0..n {
             a.push(args.get(i));
@@ -408,7 +404,7 @@ unsafe extern "C" fn cb_ed25519_dispatch(info: *const FunctionCallbackInfo) {
                         Ok(k.into())
                     }
                     "jwk" => {
-                        let Ok(jwk) = Local::<v8::Object>::try_from(kd) else {
+                        let Some(jwk) = as_obj(kd) else {
                             return Err(sc_dom_err(scope, global, "Invalid OKP JWK", "DataError"));
                         };
                         let d_prop = get_prop(scope, jwk, "d").filter(|v| !v.is_undefined());
@@ -583,8 +579,7 @@ unsafe extern "C" fn cb_ed25519_dispatch(info: *const FunctionCallbackInfo) {
                 let mat_v = key_material(scope, global, key.into())?;
                 let m = Local::<v8::Object>::try_from(mat_v)
                     .map_err(|_| sc_dom_err(scope, global, "", "InvalidAccessError"))?;
-                let ext =
-                    get_prop(scope, key, "extractable").is_some_and(|v| v.boolean_value(scope));
+                let ext = prop_bool(scope, key, "extractable");
                 if !ext {
                     return Err(sc_dom_err(
                         scope,
@@ -593,9 +588,7 @@ unsafe extern "C" fn cb_ed25519_dispatch(info: *const FunctionCallbackInfo) {
                         "InvalidAccessError",
                     ));
                 }
-                let kt = get_prop(scope, key, "type")
-                    .map(|v| v.to_rust_string_lossy(scope))
-                    .unwrap_or_default();
+                let kt = prop_str_lossy(scope, key, "type").unwrap_or_default();
                 match fmt.as_str() {
                     "raw" | "raw-public" | "spki" => {
                         if kt != "public" {
@@ -648,8 +641,7 @@ unsafe extern "C" fn cb_ed25519_dispatch(info: *const FunctionCallbackInfo) {
                             set_str(scope, jwk, "d", &bytes_to_b64url_str(&seed_b));
                         }
                         set_bool(scope, jwk, "ext", ext);
-                        let ucopy = get_prop(scope, key, "usages")
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        let ucopy = prop_obj(scope, key, "usages")
                             .and_then(|u| call_method(scope, u, "slice", &[]))
                             .unwrap_or_else(|| v8::Array::new(scope, 0).into());
                         set_prop(scope, jwk, "key_ops", ucopy);
@@ -681,7 +673,7 @@ unsafe extern "C" fn cb_ed25519_dispatch(info: *const FunctionCallbackInfo) {
                 }
                 return;
             }
-            let Ok(key) = Local::<v8::Object>::try_from(args.get(1)) else {
+            let Some(key) = as_obj(args.get(1)) else {
                 return;
             };
             let (alg_name, alg_obj) = match normalize_algo(scope, global, args.get(0)) {
@@ -793,7 +785,7 @@ unsafe extern "C" fn cb_ed25519_dispatch(info: *const FunctionCallbackInfo) {
                 }
                 return;
             }
-            let Ok(key) = Local::<v8::Object>::try_from(args.get(1)) else {
+            let Some(key) = as_obj(args.get(1)) else {
                 return;
             };
             let (alg_name, alg_obj) = match normalize_algo(scope, global, args.get(0)) {
@@ -904,21 +896,14 @@ unsafe extern "C" fn cb_ed25519_dispatch(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
 // op_sleep(0) task-boundary wrapper for all 12 subtle methods
-unsafe extern "C" fn cb_subtle_sleep_finish(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_subtle_sleep_finish(scope, args, mut rv) {
+    let Some(ctx) = as_arr(args.data()) else {
         return;
     };
-    let is_err = ctx
-        .get_index(scope, 0)
-        .is_some_and(|v| v.boolean_value(scope));
+    let is_err = idx_bool(scope, ctx, 0);
     let val = ctx
         .get_index(scope, 1)
         .unwrap_or_else(|| v8::undefined(scope).into());
@@ -927,7 +912,7 @@ unsafe extern "C" fn cb_subtle_sleep_finish(info: *const FunctionCallbackInfo) {
     } else {
         rv.set(val);
     }
-}
+});
 
 fn sleep_then_settle<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -935,11 +920,9 @@ fn sleep_then_settle<'s>(
     is_err: bool,
     val: Local<'s, v8::Value>,
 ) -> Option<Local<'s, v8::Value>> {
-    let ops =
-        get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let ops = prop_obj(scope, global, "_OPS")?;
     let zero = v8::Integer::new(scope, 0);
-    let sleep_p = call_method(scope, ops, "op_sleep", &[zero.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let sleep_p = call_method(scope, ops, "op_sleep", &[zero.into()]).and_then(as_obj)?;
     let ctx = v8::Array::new(scope, 2);
     let eb = v8::Boolean::new(scope, is_err);
     ctx.set_index(scope, 0, eb.into());
@@ -948,46 +931,29 @@ fn sleep_then_settle<'s>(
     call_method(scope, sleep_p, "then", &[fin.into()])
 }
 
-unsafe extern "C" fn cb_subtle_sleep_then(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_subtle_sleep_then(scope, global, args, mut rv) {
     if let Some(p) = sleep_then_settle(scope, global, false, args.get(0)) {
         rv.set(p);
     } else {
         rv.set(args.get(0));
     }
-}
+});
 
-unsafe extern "C" fn cb_subtle_sleep_catch(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_subtle_sleep_catch(scope, global, args, mut rv) {
     if let Some(p) = sleep_then_settle(scope, global, true, args.get(0)) {
         rv.set(p);
     } else {
         scope.throw_exception(args.get(0));
     }
-}
+});
 
-unsafe extern "C" fn cb_subtle_sleep_wrap(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_subtle_sleep_wrap(scope, args, mut rv) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let (slot, idx) = (packed >> 4, (packed & 15) as u32);
     let global = scope.get_current_context().global(scope);
     let Some(impl_fn) = read_arr(scope, global, slot)
         .and_then(|a| a.get_index(scope, idx))
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        .and_then(as_fn)
     else {
         return;
     };
@@ -1015,12 +981,8 @@ unsafe extern "C" fn cb_subtle_sleep_wrap(info: *const FunctionCallbackInfo) {
             }
         }
         Ok(val) => {
-            if let Some(pctor) = get_prop(scope, global, "Promise")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                if let Some(p) = call_method(scope, pctor, "resolve", &[val])
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
+            if let Some(pctor) = prop_obj(scope, global, "Promise") {
+                if let Some(p) = call_method(scope, pctor, "resolve", &[val]).and_then(as_obj) {
                     let on_ok = make_native_fn(scope, cb_subtle_sleep_then, "", 1, None).unwrap();
                     let on_err = make_native_fn(scope, cb_subtle_sleep_catch, "", 1, None).unwrap();
                     if let Some(chained) =
@@ -1034,18 +996,15 @@ unsafe extern "C" fn cb_subtle_sleep_wrap(info: *const FunctionCallbackInfo) {
             rv.set(val);
         }
     }
-}
+});
 
 pub fn install_ed25519(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
-    let Some(hooks) = get_prop(scope, global, "__diting_subtle_hooks")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(hooks) = prop_obj(scope, global, "__diting_subtle_hooks") else {
         return;
     };
-    let Some(subtle) = get_prop(scope, global, "crypto")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let Some(subtle) = prop_obj(scope, global, "crypto")
         .and_then(|c| get_prop(scope, c, "subtle"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     else {
         return;
     };
@@ -1090,14 +1049,10 @@ pub fn install_ed25519(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::O
     let wrap_arr = v8::Array::new(scope, all_names.len() as i32);
     let wslot = alloc_patch_slot(scope, global, wrap_arr.into());
     for (i, name) in all_names.iter().enumerate() {
-        let Some(impl_fn) =
-            get_prop(scope, subtle, name).and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        else {
+        let Some(impl_fn) = prop_fn(scope, subtle, name) else {
             continue;
         };
-        let len = get_prop(scope, impl_fn.into(), "length")
-            .and_then(|v| v.int32_value(scope))
-            .unwrap_or(0);
+        let len = prop_i32(scope, impl_fn.into(), "length").unwrap_or(0);
         wrap_arr.set_index(scope, i as u32, impl_fn.into());
         let d: Local<v8::Value> = v8::Integer::new(scope, (wslot << 4) | (i as i32)).into();
         let wf = mk_fn(scope, cb_subtle_sleep_wrap, name, len, d);

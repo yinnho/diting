@@ -1,9 +1,7 @@
 //! WICG Observable `Observable.from()`, `EventTarget.prototype.when()`,
 //! and per-iframe lazy realm constructors.
 
-use v8::{
-    self, FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue,
-};
+use v8::{self, Local, PropertyAttribute};
 
 use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
 use super::convert::throw_type_error;
@@ -20,7 +18,10 @@ use super::observable_d2::{
     KIND_FROM_SYNC_ITER,
 };
 use super::tail_chrome157::make_ctor;
-use super::v8_util::mark_native_val;
+use super::v8_util::{
+    as_arr, as_fn, as_obj, mark_native_val, prop_arr, prop_bool, prop_fn, prop_obj, set_prop_bool,
+    webidl_cb,
+};
 
 pub(super) fn observable_from_external_refs() -> Vec<RawCb> {
     vec![
@@ -57,9 +58,9 @@ pub(super) fn convert_from_value<'s>(
 ) -> Option<Local<'s, v8::Object>> {
     let val_l = Local::new(scope, val);
     if obs_state_of(scope, val_l).is_some() {
-        return Local::<v8::Object>::try_from(val_l).ok();
+        return as_obj(val_l);
     }
-    let Ok(obj) = Local::<v8::Object>::try_from(val_l) else {
+    let Some(obj) = as_obj(val_l) else {
         throw_type_error(
             scope,
             "Failed to execute 'from' on 'Observable': Cannot convert argument to an Observable.",
@@ -100,12 +101,7 @@ pub(super) fn convert_from_value<'s>(
     None
 }
 
-pub(super) unsafe extern "C" fn cb_observable_from(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+webidl_cb!(pub(super) fn cb_observable_from(scope, args, mut rv) {
     if args.length() < 1 {
         throw_type_error(
             scope,
@@ -118,14 +114,10 @@ pub(super) unsafe extern "C" fn cb_observable_from(info: *const FunctionCallback
     if let Some(obs) = convert_from_value(scope, global, args.get(0), inc) {
         rv.set(obs.into());
     }
-}
+});
 
-unsafe extern "C" fn cb_sync_iter_abort(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(data) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_sync_iter_abort(scope, args) {
+    let Some(data) = as_arr(args.data()) else {
         return;
     };
     let (Some(iter_obj), Some(state_box)) = (arr_obj(scope, data, 0), arr_arr(scope, data, 1))
@@ -159,7 +151,7 @@ unsafe extern "C" fn cb_sync_iter_abort(info: *const FunctionCallbackInfo) {
         }
         return;
     };
-    let Ok(ret_fn) = Local::<v8::Function>::try_from(rv) else {
+    let Some(ret_fn) = as_fn(rv) else {
         if let Some(sv) = saved {
             restore_incumbent_window(tc, global, sv);
         }
@@ -179,7 +171,7 @@ unsafe extern "C" fn cb_sync_iter_abort(info: *const FunctionCallbackInfo) {
         throw_type_error(tc, "Iterator result from return() is not an Object");
         tc.rethrow();
     }
-}
+});
 
 pub(super) fn subscribe_from_sync_iter(
     scope: &mut v8::PinScope<'_, '_>,
@@ -190,7 +182,7 @@ pub(super) fn subscribe_from_sync_iter(
     if !sub_is_active(scope, sub_st) {
         return;
     }
-    let Ok(iterable) = Local::<v8::Object>::try_from(raw_val) else {
+    let Some(iterable) = as_obj(raw_val) else {
         let e = mk_type_err(scope, "Value is not iterable");
         subscriber_error(scope, global, sub_st, e);
         return;
@@ -286,7 +278,7 @@ pub(super) fn subscribe_from_sync_iter(
                 None => return,
             }
         };
-        let Ok(step_obj) = Local::<v8::Object>::try_from(step_val) else {
+        let Some(step_obj) = as_obj(step_val) else {
             state_box.set_index(scope, 0, tv);
             let e = mk_type_err(scope, "Iterator result is not an object");
             subscriber_error(scope, global, sub_st, e);
@@ -325,22 +317,14 @@ pub(super) fn subscribe_from_sync_iter(
     }
 }
 
-unsafe extern "C" fn cb_async_iter_ret_check(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_async_iter_ret_check(scope, args) {
     if !args.get(0).is_object() {
         throw_type_error(scope, "Iterator result from return() is not an Object");
     }
-}
+});
 
-unsafe extern "C" fn cb_async_iter_abort(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(data) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_async_iter_abort(scope, args) {
+    let Some(data) = as_arr(args.data()) else {
         return;
     };
     let (Some(iter_obj), Some(state_box)) = (arr_obj(scope, data, 0), arr_arr(scope, data, 1))
@@ -382,7 +366,7 @@ unsafe extern "C" fn cb_async_iter_abort(info: *const FunctionCallbackInfo) {
         }
         return;
     };
-    let Ok(ret_fn) = Local::<v8::Function>::try_from(rv) else {
+    let Some(ret_fn) = as_fn(rv) else {
         if let Some(sv) = saved {
             restore_incumbent_window(tc, global, sv);
         }
@@ -401,9 +385,7 @@ unsafe extern "C" fn cb_async_iter_abort(info: *const FunctionCallbackInfo) {
         return;
     }
     if let Some(val) = call_res {
-        if let Some(p_ctor) =
-            get_prop(tc, global, "Promise").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(p_ctor) = prop_obj(tc, global, "Promise") {
             if let Some(prom) = call_method(tc, p_ctor, "resolve", &[val])
                 .and_then(|v| Local::<v8::Promise>::try_from(v).ok())
             {
@@ -413,7 +395,7 @@ unsafe extern "C" fn cb_async_iter_abort(info: *const FunctionCallbackInfo) {
             }
         }
     }
-}
+});
 
 fn async_iter_step(
     scope: &mut v8::PinScope<'_, '_>,
@@ -426,9 +408,7 @@ fn async_iter_step(
     if !sub_is_active(scope, sub_st) {
         return;
     }
-    let Some(p_ctor) =
-        get_prop(scope, global, "Promise").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(p_ctor) = prop_obj(scope, global, "Promise") else {
         return;
     };
     let next_prom: Option<Local<v8::Promise>> = {
@@ -468,20 +448,15 @@ fn async_iter_step(
     }
 }
 
-unsafe extern "C" fn cb_async_iter_fulfilled(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_async_iter_fulfilled(scope, global, args) {
+    let Some(ctx) = as_arr(args.data()) else {
         return;
     };
     let (Some(sub_st), Some(state_box)) = (arr_arr(scope, ctx, 0), arr_arr(scope, ctx, 2)) else {
         return;
     };
     let tv: Local<v8::Value> = v8::Boolean::new(scope, true).into();
-    let Ok(res_obj) = Local::<v8::Object>::try_from(args.get(0)) else {
+    let Some(res_obj) = as_obj(args.get(0)) else {
         if sub_is_active(scope, sub_st) {
             state_box.set_index(scope, 0, tv);
             let e = mk_type_err(scope, "Iterator result is not an object");
@@ -527,15 +502,10 @@ unsafe extern "C" fn cb_async_iter_fulfilled(info: *const FunctionCallbackInfo) 
     };
     subscriber_next(scope, global, sub_st, val);
     async_iter_step(scope, global, ctx);
-}
+});
 
-unsafe extern "C" fn cb_async_iter_rejected(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_async_iter_rejected(scope, global, args) {
+    let Some(ctx) = as_arr(args.data()) else {
         return;
     };
     let Some(sub_st) = arr_arr(scope, ctx, 0) else {
@@ -548,7 +518,7 @@ unsafe extern "C" fn cb_async_iter_rejected(info: *const FunctionCallbackInfo) {
         sb.set_index(scope, 0, v8::Boolean::new(scope, true).into());
     }
     subscriber_error(scope, global, sub_st, args.get(0));
-}
+});
 
 pub(super) fn subscribe_from_async_iter(
     scope: &mut v8::PinScope<'_, '_>,
@@ -559,7 +529,7 @@ pub(super) fn subscribe_from_async_iter(
     if !sub_is_active(scope, sub_st) {
         return;
     }
-    let Ok(iterable) = Local::<v8::Object>::try_from(raw_val) else {
+    let Some(iterable) = as_obj(raw_val) else {
         let e = mk_type_err(scope, "Value is not async iterable");
         subscriber_error(scope, global, sub_st, e);
         return;
@@ -587,7 +557,7 @@ pub(super) fn subscribe_from_async_iter(
                 subscriber_error(tc, global, sub_st, ex);
                 return;
             }
-            match sm_opt.and_then(|v| Local::<v8::Function>::try_from(v).ok()) {
+            match sm_opt.and_then(as_fn) {
                 Some(f) => f,
                 None => {
                     let e = mk_type_err(tc, "Object is not async iterable");
@@ -612,7 +582,7 @@ pub(super) fn subscribe_from_async_iter(
             subscriber_error(tc, global, sub_st, ex);
             return;
         }
-        match it_opt.and_then(|v| Local::<v8::Object>::try_from(v).ok()) {
+        match it_opt.and_then(as_obj) {
             Some(o) => o,
             None => {
                 let e = mk_type_err(tc, "Result of async iterator method is not an object");
@@ -648,28 +618,20 @@ pub(super) fn subscribe_from_async_iter(
     async_iter_step(scope, global, ctx);
 }
 
-unsafe extern "C" fn cb_promise_fulfilled(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    if let Ok(sub_st) = Local::<v8::Array>::try_from(args.data()) {
+webidl_cb!(fn cb_promise_fulfilled(scope, args) {
+    if let Some(sub_st) = as_arr(args.data()) {
         let global = scope.get_current_context().global(scope);
         subscriber_next(scope, global, sub_st, args.get(0));
         subscriber_complete(scope, global, sub_st);
     }
-}
+});
 
-unsafe extern "C" fn cb_promise_rejected(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    if let Ok(sub_st) = Local::<v8::Array>::try_from(args.data()) {
+webidl_cb!(fn cb_promise_rejected(scope, args) {
+    if let Some(sub_st) = as_arr(args.data()) {
         let global = scope.get_current_context().global(scope);
         subscriber_error(scope, global, sub_st, args.get(0));
     }
-}
+});
 
 pub(super) fn subscribe_from_promise(
     scope: &mut v8::PinScope<'_, '_>,
@@ -690,23 +652,15 @@ pub(super) fn subscribe_from_promise(
 // EventTarget.prototype.when(type, options)
 // ============================================================================
 
-unsafe extern "C" fn cb_et_when_listener(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    if let Ok(sub_st) = Local::<v8::Array>::try_from(args.data()) {
+webidl_cb!(fn cb_et_when_listener(scope, args) {
+    if let Some(sub_st) = as_arr(args.data()) {
         let global = scope.get_current_context().global(scope);
         subscriber_next(scope, global, sub_st, args.get(0));
     }
-}
+});
 
-unsafe extern "C" fn cb_et_when_abort(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(data) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_et_when_abort(scope, args) {
+    let Some(data) = as_arr(args.data()) else {
         return;
     };
     let (Some(target), Some(ty), Some(listener)) = (
@@ -724,7 +678,7 @@ unsafe extern "C" fn cb_et_when_abort(info: *const FunctionCallbackInfo) {
     if tc.has_caught() {
         tc.reset();
     }
-}
+});
 
 pub(super) fn subscribe_event_target(
     scope: &mut v8::PinScope<'_, '_>,
@@ -734,7 +688,7 @@ pub(super) fn subscribe_event_target(
     if !sub_is_active(scope, sub_st) {
         return;
     }
-    let Ok(arr) = Local::<v8::Array>::try_from(payload) else {
+    let Some(arr) = as_arr(payload) else {
         return;
     };
     let (Some(target), Some(ty)) = (arr_obj(scope, arr, 0), arr.get_index(scope, 1)) else {
@@ -783,43 +737,28 @@ fn receiver_window_of<'s>(
         return None;
     }
     if let Some(el) = unwrap_window_proxy_el(scope, global, this) {
-        if let Some(w) =
-            get_prop(scope, el, "_iframeWin").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(w) = prop_obj(scope, el, "_iframeWin") {
             return Some(w);
         }
     }
     if get_prop(scope, this, "frameElement").is_some_and(|v| v.is_object() && !v.is_null())
-        || get_prop(scope, this, "_isIframeWin").is_some_and(|v| v.boolean_value(scope))
+        || prop_bool(scope, this, "_isIframeWin")
     {
         return Some(Local::new(scope, this));
     }
-    if let Some(rw) = get_prop(scope, this, "_realmWin")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .filter(|w| !w.strict_equals(global.into()))
+    if let Some(rw) = prop_obj(scope, this, "_realmWin").filter(|w| !w.strict_equals(global.into()))
     {
         return Some(rw);
     }
-    let doc = get_prop(scope, this, "ownerDocument")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .unwrap_or_else(|| Local::new(scope, this));
-    get_prop(scope, doc, "defaultView")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .filter(|w| !w.strict_equals(global.into()))
+    let doc = prop_obj(scope, this, "ownerDocument").unwrap_or_else(|| Local::new(scope, this));
+    prop_obj(scope, doc, "defaultView").filter(|w| !w.strict_equals(global.into()))
 }
 
-pub(super) unsafe extern "C" fn cb_et_when(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_et_when(scope, global, args, mut rv) {
     let this = args.this();
     let is_et = this.strict_equals(global.into())
         || unwrap_window_proxy_el(scope, global, this).is_some()
-        || get_prop(scope, global, "EventTarget")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        || prop_obj(scope, global, "EventTarget")
             .and_then(|c| this.instance_of(scope, c))
             .unwrap_or(false);
     if !is_et {
@@ -845,7 +784,7 @@ pub(super) unsafe extern "C" fn cb_et_when(info: *const FunctionCallbackInfo) {
     let mut capture = false;
     let mut passive_val: Local<v8::Value> = v8::undefined(scope).into();
     if !opts_val.is_null_or_undefined() {
-        let Ok(opts_obj) = Local::<v8::Object>::try_from(opts_val) else {
+        let Some(opts_obj) = as_obj(opts_val) else {
             throw_type_error(
                 scope,
                 "Failed to execute 'when' on 'EventTarget': parameter 2 is not an object.",
@@ -878,19 +817,14 @@ pub(super) unsafe extern "C" fn cb_et_when(info: *const FunctionCallbackInfo) {
         recv_win_val,
     );
     rv.set(obs.into());
-}
+});
 
 // ============================================================================
 // Per-iframe lazy realm constructors
 // ============================================================================
 
-unsafe extern "C" fn cb_iframe_obs_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let Ok(data) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_iframe_obs_ctor(scope, args, mut rv) {
+    let Some(data) = as_arr(args.data()) else {
         return;
     };
     let ow = data.get_index(scope, 0);
@@ -898,14 +832,9 @@ unsafe extern "C" fn cb_iframe_obs_ctor(info: *const FunctionCallbackInfo) {
     if let Some(inst) = construct_observable(scope, &args, proto, ow) {
         rv.set(inst.into());
     }
-}
+});
 
-unsafe extern "C" fn cb_iframe_obs_from(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+webidl_cb!(fn cb_iframe_obs_from(scope, args, mut rv) {
     if args.length() < 1 {
         throw_type_error(
             scope,
@@ -917,13 +846,9 @@ unsafe extern "C" fn cb_iframe_obs_from(info: *const FunctionCallbackInfo) {
     if let Some(obs) = convert_from_value(scope, global, args.get(0), Some(args.data())) {
         rv.set(obs.into());
     }
-}
+});
 
-unsafe extern "C" fn cb_iframe_ctor_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_iframe_ctor_set(scope, args) {
     let name = match args.data().int32_value(scope).unwrap_or(-1) {
         0 => "Observable",
         1 => "Subscriber",
@@ -934,15 +859,9 @@ unsafe extern "C" fn cb_iframe_ctor_set(info: *const FunctionCallbackInfo) {
     let _ =
         args.this()
             .define_own_property(scope, k.into(), args.get(0), PropertyAttribute::DONT_ENUM);
-}
+});
 
-unsafe extern "C" fn cb_iframe_obs_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_iframe_obs_get(scope, global, args, mut rv) {
     let win = args.this();
     let Some(host_proto) = obs_proto_for_win(scope, global, None) else {
         return;
@@ -985,20 +904,13 @@ unsafe extern "C" fn cb_iframe_obs_get(info: *const FunctionCallbackInfo) {
     let ok = v8_str(scope, "Observable");
     let _ = win.define_own_property(scope, ok.into(), ctor.into(), PropertyAttribute::DONT_ENUM);
     rv.set(ctor.into());
-}
+});
 
-unsafe extern "C" fn cb_iframe_sub_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_iframe_sub_get(scope, global, args, mut rv) {
     let win = args.this();
-    let Some(host_proto) = get_prop(scope, global, "Subscriber")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let Some(host_proto) = prop_obj(scope, global, "Subscriber")
         .and_then(|c| get_prop(scope, c, "prototype"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     else {
         return;
     };
@@ -1026,14 +938,9 @@ unsafe extern "C" fn cb_iframe_sub_get(info: *const FunctionCallbackInfo) {
     let sk = v8_str(scope, "Subscriber");
     let _ = win.define_own_property(scope, sk.into(), ctor.into(), PropertyAttribute::DONT_ENUM);
     rv.set(ctor.into());
-}
+});
 
-unsafe extern "C" fn cb_iframe_et_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+webidl_cb!(fn cb_iframe_et_ctor(scope, args, mut rv) {
     if !args.is_construct_call() {
         throw_type_error(
             scope,
@@ -1042,9 +949,7 @@ unsafe extern "C" fn cb_iframe_et_ctor(info: *const FunctionCallbackInfo) {
         return;
     }
     let global = scope.get_current_context().global(scope);
-    let Some(host_et) = get_prop(scope, global, "EventTarget")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(host_et) = prop_fn(scope, global, "EventTarget") else {
         return;
     };
     if let Some(inst) = host_et.new_instance(scope, &[]) {
@@ -1053,20 +958,13 @@ unsafe extern "C" fn cb_iframe_et_ctor(info: *const FunctionCallbackInfo) {
             inst.define_own_property(scope, k.into(), args.data(), PropertyAttribute::DONT_ENUM);
         rv.set(inst.into());
     }
-}
+});
 
-unsafe extern "C" fn cb_iframe_et_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_iframe_et_get(scope, global, args, mut rv) {
     let win = args.this();
-    let Some(host_proto) = get_prop(scope, global, "EventTarget")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let Some(host_proto) = prop_obj(scope, global, "EventTarget")
         .and_then(|c| get_prop(scope, c, "prototype"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     else {
         return;
     };
@@ -1086,7 +984,7 @@ unsafe extern "C" fn cb_iframe_et_get(info: *const FunctionCallbackInfo) {
     let ek = v8_str(scope, "EventTarget");
     let _ = win.define_own_property(scope, ek.into(), ctor.into(), PropertyAttribute::DONT_ENUM);
     rv.set(ctor.into());
-}
+});
 
 fn upsert_frame_global_accessor(
     scope: &mut v8::PinScope<'_, '_>,
@@ -1095,9 +993,7 @@ fn upsert_frame_global_accessor(
     getter: RawCb,
     set_id: i32,
 ) {
-    let Some(fg) = get_prop(scope, global, "__diting_frame_globals")
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(fg) = prop_arr(scope, global, "__diting_frame_globals") else {
         return;
     };
     let Some(gf) = make_native_fn(scope, getter, &format!("get {name}"), 0, None) else {
@@ -1116,18 +1012,8 @@ fn upsert_frame_global_accessor(
     let desc = v8::Object::new(scope);
     set_prop(scope, desc, "get", gf.into());
     set_prop(scope, desc, "set", sf.into());
-    set_prop(
-        scope,
-        desc,
-        "enumerable",
-        v8::Boolean::new(scope, false).into(),
-    );
-    set_prop(
-        scope,
-        desc,
-        "configurable",
-        v8::Boolean::new(scope, true).into(),
-    );
+    set_prop_bool(scope, desc, "enumerable", false);
+    set_prop_bool(scope, desc, "configurable", true);
 
     let name_v = v8_str(scope, name);
     let len = fg.length();

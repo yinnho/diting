@@ -2,8 +2,9 @@
 
 use v8::{self, Local};
 
-use super::super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
+use super::super::blob_form_d1e::{call_global, call_method, get_prop, v8_str};
 use super::super::css_rules_keyframes_d1m::{contains_var_ci, is_css_wide_keyword};
+use super::super::v8_util::{as_obj, prop_obj, prop_str_lossy, set_prop_str};
 
 /// Logical property groups for CSSOM declaration ordering and shorthand merging
 /// (CSSOM §6.7.2 & CSS Logical Properties 1). Returns `(group_id, is_logical)`.
@@ -1285,16 +1286,14 @@ pub(crate) fn make_rule_decl<'s>(
 ) -> Option<Local<'s, v8::Object>> {
     let null_v = v8::null(scope);
     let raw = call_global(scope, global, "__diting_newCssDecl", &[null_v.into()])?;
-    let raw_obj = Local::<v8::Object>::try_from(raw).ok()?;
-    if let Some(cname) = get_prop(scope, parent_rule, "constructor")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let raw_obj = as_obj(raw)?;
+    if let Some(cname) = prop_obj(scope, parent_rule, "constructor")
         .and_then(|c| get_prop(scope, c, "name"))
         .map(|v| v.to_rust_string_lossy(scope))
     {
         let rk = match cname.as_str() {
             "CSSStyleRule" => {
-                let is_constructed = get_prop(scope, parent_rule, "parentStyleSheet")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                let is_constructed = prop_obj(scope, parent_rule, "parentStyleSheet")
                     .and_then(|s| get_prop(scope, s, "_constructed"))
                     .is_some_and(|v| v.boolean_value(scope));
                 if is_constructed {
@@ -1330,9 +1329,8 @@ pub(crate) fn make_rule_decl<'s>(
         }
     }
     let proxied = call_global(scope, global, "_styleProxy", &[raw])?;
-    let obj = Local::<v8::Object>::try_from(proxied).ok()?;
-    let tv = v8_str(scope, text);
-    set_prop(scope, obj, "cssText", tv.into());
+    let obj = as_obj(proxied)?;
+    set_prop_str(scope, obj, "cssText", text);
     // Install `_parentRule` AFTER populating initial `cssText` so parsing a
     // stylesheet's rules does not mark the parent sheet as `_cssomEdited`.
     super::super::dom_shims_d1c::install_hidden_val(
@@ -1348,10 +1346,8 @@ pub(crate) fn serialize_at_property_rule_v8(
     scope: &mut v8::PinScope<'_, '_>,
     d: Local<'_, v8::Object>,
 ) -> String {
-    let prelude = get_prop(scope, d, "prelude")
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    let st_o = get_prop(scope, d, "style").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let prelude = prop_str_lossy(scope, d, "prelude").unwrap_or_default();
+    let st_o = prop_obj(scope, d, "style");
     let gp = |scope: &mut v8::PinScope<'_, '_>, k: &str| -> String {
         st_o.and_then(|st| {
             let kv = v8_str(scope, k);

@@ -2,7 +2,7 @@
 //! prototype accessor, `__diting_canvasGetContext`, `__diting_canvasToDataURL`,
 //! `__diting_canvasToBlob`, and `__diting_flush_canvas_bitmaps`.
 
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
+use v8::{Local, PropertyAttribute};
 
 use super::audio_nodes_d1n::def_acc_on;
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
@@ -182,7 +182,10 @@ const NAMED_COLORS: &[(&str, [u8; 4])] = &[
     ("yellowgreen", [154, 205, 50, 255]),
 ];
 
-use super::v8_util::parse_js_float_prefix as js_parse_float;
+use super::v8_util::{
+    as_fn, as_obj, idx_obj, parse_js_float_prefix as js_parse_float, prop_bool, prop_f64, prop_fn,
+    prop_i32, prop_obj, prop_u32, set_prop_bool, set_prop_str, webidl_cb,
+};
 
 fn parse_named_color(css: &str) -> [u8; 4] {
     NAMED_COLORS
@@ -316,13 +319,12 @@ pub(super) fn get_ops_obj<'s>(
     get_prop(scope, global, "_OPS")
         .or_else(|| get_prop(scope, global, "__diting_ops"))
         .or_else(|| {
-            get_prop(scope, global, "Deno")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            prop_obj(scope, global, "Deno")
                 .and_then(|d| get_prop(scope, d, "core"))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
                 .and_then(|c| get_prop(scope, c, "ops"))
         })
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
 }
 
 fn def_hidden_own(
@@ -341,8 +343,7 @@ fn canvas_dim_or_default(
     prop: &str,
     def_val: i32,
 ) -> i32 {
-    get_prop(scope, canvas, prop)
-        .and_then(|v| v.int32_value(scope))
+    prop_i32(scope, canvas, prop)
         .filter(|&n| n != 0)
         .unwrap_or(def_val)
 }
@@ -356,18 +357,14 @@ fn mint_c2d<'s>(
     let ctx = if let Some(t) = existing_this {
         t
     } else {
-        let p = get_prop(scope, global, "CanvasRenderingContext2D")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        let p = prop_obj(scope, global, "CanvasRenderingContext2D")
             .and_then(|c| get_prop(scope, c, "prototype"))
             .or_else(|| {
-                get_prop(scope, global, "OffscreenCanvasRenderingContext2D")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                prop_obj(scope, global, "OffscreenCanvasRenderingContext2D")
                     .and_then(|c| get_prop(scope, c, "prototype"))
             })?;
-        let oc = get_prop(scope, global, "Object")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-        call_method(scope, oc, "create", &[p])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())?
+        let oc = prop_obj(scope, global, "Object")?;
+        call_method(scope, oc, "create", &[p]).and_then(as_obj)?
     };
     if let Some(ls) = lift_slot(scope, global, ctx) {
         set_prop(scope, ls, "canvas", canvas.into());
@@ -378,11 +375,7 @@ fn mint_c2d<'s>(
     Some(ctx)
 }
 
-unsafe extern "C" fn cb_c2d_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_c2d_ctor(scope, args) {
     if args.new_target().is_undefined() {
         throw_type_err(
             scope,
@@ -398,19 +391,14 @@ unsafe extern "C" fn cb_c2d_ctor(info: *const FunctionCallbackInfo) {
         );
         return;
     }
-    let Ok(canvas) = Local::<v8::Object>::try_from(c_arg) else {
+    let Some(canvas) = as_obj(c_arg) else {
         return;
     };
     let global = scope.get_current_context().global(scope);
     let _ = mint_c2d(scope, global, canvas, Some(args.this()));
-}
+});
 
-unsafe extern "C" fn cb_c2d_parse_color(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_c2d_parse_color(scope, args, mut rv) {
     let raw = if args.get(0).is_null_or_undefined() {
         String::new()
     } else {
@@ -423,24 +411,16 @@ unsafe extern "C" fn cb_c2d_parse_color(info: *const FunctionCallbackInfo) {
     arr.set_index(scope, 2, v8::Integer::new(scope, i32::from(b)).into());
     arr.set_index(scope, 3, v8::Integer::new(scope, i32::from(a)).into());
     rv.set(arr.into());
-}
+});
 
-unsafe extern "C" fn cb_c2d_font_acc(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Some(wm) =
-        get_prop(scope, global, "_dFontSlots").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_c2d_font_acc(scope, global, args, mut rv) {
+    let Some(wm) = prop_obj(scope, global, "_dFontSlots") else {
         return;
     };
     if args.data().int32_value(scope).unwrap_or(0) == 0 {
         // get font
         let s = wm_get(scope, wm, args.this().into())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
             .and_then(|sp| get_prop(scope, sp, "serial"))
             .unwrap_or_else(|| v8_str(scope, "10px sans-serif").into());
         rv.set(s);
@@ -453,40 +433,25 @@ unsafe extern "C" fn cb_c2d_font_acc(info: *const FunctionCallbackInfo) {
             wm_set(scope, wm, args.this().into(), sp);
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_gl_proxy_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_gl_proxy_get(scope, args, mut rv) {
     let target = args.get(0);
     let prop = args.get(1);
     let global = scope.get_current_context().global(scope);
-    if let Some(refl) =
-        get_prop(scope, global, "Reflect").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(refl) = prop_obj(scope, global, "Reflect") {
         if let Some(res) = call_method(scope, refl, "get", &[target, prop, target]) {
             rv.set(res);
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_canvas_get_context(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_canvas_get_context(scope, global, args, mut rv) {
     let this = args.this();
 
     // Fold pre-ctx own data `width`/`height` into HTML attribute if `setAttribute` exists
     if get_prop(scope, this, "setAttribute").is_some_and(|v| v.is_function()) {
-        if let Some(oc) =
-            get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(oc) = prop_obj(scope, global, "Object") {
             for dim in ["width", "height"] {
                 let dk = v8_str(scope, dim);
                 if let Some(desc) = call_method(
@@ -495,16 +460,13 @@ unsafe extern "C" fn cb_canvas_get_context(info: *const FunctionCallbackInfo) {
                     "getOwnPropertyDescriptor",
                     &[this.into(), dk.into()],
                 )
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
                 {
                     let vk = v8_str(scope, "value");
                     let has_val = desc.has(scope, vk.into()).unwrap_or(false);
-                    let cfg = get_prop(scope, desc, "configurable")
-                        .is_some_and(|v| v.boolean_value(scope));
+                    let cfg = prop_bool(scope, desc, "configurable");
                     if has_val && cfg {
-                        let raw_n = get_prop(scope, desc, "value")
-                            .and_then(|v| v.number_value(scope))
-                            .unwrap_or(f64::NAN);
+                        let raw_n = prop_f64(scope, desc, "value").unwrap_or(f64::NAN);
                         let mut vi = if raw_n.is_finite() && raw_n >= 0.0 {
                             raw_n.floor() as i32
                         } else {
@@ -573,10 +535,8 @@ unsafe extern "C" fn cb_canvas_get_context(info: *const FunctionCallbackInfo) {
             "WebGLRenderingContext"
         };
         let (Some(gl_proto), Some(oc)) = (
-            get_prop(scope, global, iface_name)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .and_then(|c| get_prop(scope, c, "prototype")),
-            get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+            prop_obj(scope, global, iface_name).and_then(|c| get_prop(scope, c, "prototype")),
+            prop_obj(scope, global, "Object"),
         ) else {
             rv.set_null();
             return;
@@ -588,7 +548,7 @@ unsafe extern "C" fn cb_canvas_get_context(info: *const FunctionCallbackInfo) {
         let attrs_out = v8::Object::new(scope);
         let opt_arg = args.get(1);
         if !opt_arg.is_null_or_undefined() && opt_arg.is_object() {
-            if let Ok(o) = Local::<v8::Object>::try_from(opt_arg) {
+            if let Some(o) = as_obj(opt_arg) {
                 for k in [
                     "alpha",
                     "antialias",
@@ -601,8 +561,8 @@ unsafe extern "C" fn cb_canvas_get_context(info: *const FunctionCallbackInfo) {
                     "xrCompatible",
                 ] {
                     if let Some(v) = get_prop(scope, o, k).filter(|x| !x.is_undefined()) {
-                        let bv = v8::Boolean::new(scope, v.boolean_value(scope));
-                        set_prop(scope, attrs_out, k, bv.into());
+                        let b = v.boolean_value(scope);
+                        set_prop_bool(scope, attrs_out, k, b);
                     }
                 }
                 if let Some(pp_v) =
@@ -634,25 +594,17 @@ unsafe extern "C" fn cb_canvas_get_context(info: *const FunctionCallbackInfo) {
             rv.set_null();
             return;
         };
-        if let Some(wm) =
-            get_prop(scope, global, "_glBaseOf").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(wm) = prop_obj(scope, global, "_glBaseOf") {
             wm_set(scope, wm, gl_proxy.into(), base.into());
         }
-        if let Some(wm) = get_prop(scope, global, "_glCanvasMap")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(wm) = prop_obj(scope, global, "_glCanvasMap") {
             wm_set(scope, wm, base.into(), this.into());
         }
-        if let Some(wm) =
-            get_prop(scope, global, "_glAttrs").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            let iw = get_prop(scope, this, "width")
-                .and_then(|v| v.int32_value(scope))
+        if let Some(wm) = prop_obj(scope, global, "_glAttrs") {
+            let iw = prop_i32(scope, this, "width")
                 .unwrap_or(300)
                 .clamp(0, 16384);
-            let ih = get_prop(scope, this, "height")
-                .and_then(|v| v.int32_value(scope))
+            let ih = prop_i32(scope, this, "height")
                 .unwrap_or(150)
                 .clamp(0, 16384);
             let iwv = v8::Integer::new(scope, iw);
@@ -669,7 +621,7 @@ unsafe extern "C" fn cb_canvas_get_context(info: *const FunctionCallbackInfo) {
     }
 
     rv.set_null();
-}
+});
 
 enum EncodedCanvas {
     Jpeg(Vec<u8>),
@@ -705,9 +657,7 @@ fn encode_canvas_bytes(
         0.92
     };
 
-    if let Some(ctx) =
-        get_prop(scope, canvas, "_ctx").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(ctx) = prop_obj(scope, canvas, "_ctx") {
         if let Some(st) = c2d_state(scope, global, ctx) {
             let has_op = if is_jpeg {
                 get_prop(scope, ops, "op_canvas_jpeg").is_some_and(|v| v.is_function())
@@ -715,12 +665,8 @@ fn encode_canvas_bytes(
                 get_prop(scope, ops, "op_canvas_png").is_some_and(|v| v.is_function())
             };
             if has_op {
-                let w = get_prop(scope, st, "w")
-                    .and_then(|v| v.int32_value(scope))
-                    .unwrap_or(300);
-                let h = get_prop(scope, st, "h")
-                    .and_then(|v| v.int32_value(scope))
-                    .unwrap_or(150);
+                let w = prop_i32(scope, st, "w").unwrap_or(300);
+                let h = prop_i32(scope, st, "h").unwrap_or(150);
                 if let Some(ab) = get_prop(scope, st, "ab")
                     .and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())
                 {
@@ -783,13 +729,7 @@ fn encode_canvas_bytes(
     None
 }
 
-unsafe extern "C" fn cb_canvas_to_data_url_raw(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_canvas_to_data_url_raw(scope, global, args, mut rv) {
     if let Some(enc) = encode_canvas_bytes(scope, global, args.this(), args.get(0), args.get(1)) {
         let s = match enc {
             EncodedCanvas::Jpeg(b) => {
@@ -812,20 +752,14 @@ unsafe extern "C" fn cb_canvas_to_data_url_raw(info: *const FunctionCallbackInfo
     if let Some(fp) = call_global(scope, global, "_fp", &[fp_k.into()]) {
         rv.set(fp);
     }
-}
+});
 
-unsafe extern "C" fn cb_canvas_to_blob_raw(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(cb) = Local::<v8::Function>::try_from(args.get(0)).ok() else {
+webidl_cb!(fn cb_canvas_to_blob_raw(scope, args) {
+    let Some(cb) = as_fn(args.get(0)) else {
         return;
     };
     let global = scope.get_current_context().global(scope);
-    let Some(blob_ctor) =
-        get_prop(scope, global, "Blob").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(blob_ctor) = prop_fn(scope, global, "Blob") else {
         return;
     };
     let undef: Local<v8::Value> = v8::undefined(scope).into();
@@ -837,8 +771,7 @@ unsafe extern "C" fn cb_canvas_to_blob_raw(info: *const FunctionCallbackInfo) {
         let u8a = super::fetch_helpers_d1j::vec_to_u8_array(scope, &bytes);
         let bparts = v8::Array::new_with_elements(scope, &[u8a.into()]);
         let opts = v8::Object::new(scope);
-        let mv = v8_str(scope, mime);
-        set_prop(scope, opts, "type", mv.into());
+        set_prop_str(scope, opts, "type", mime);
         if let Some(blob) = blob_ctor.new_instance(scope, &[bparts.into(), opts.into()]) {
             let _ = cb.call(scope, undef, &[blob.into()]);
         }
@@ -849,13 +782,9 @@ unsafe extern "C" fn cb_canvas_to_blob_raw(info: *const FunctionCallbackInfo) {
     if let Some(blob) = blob_ctor.new_instance(scope, &[bparts.into()]) {
         let _ = cb.call(scope, undef, &[blob.into()]);
     }
-}
+});
 
-unsafe extern "C" fn cb_flush_canvas_bitmaps(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_flush_canvas_bitmaps(scope, global, _, mut rv) {
     let Some(ops) = get_ops_obj(scope, global) else {
         rv.set(v8::Integer::new(scope, 0).into());
         return;
@@ -864,47 +793,33 @@ unsafe extern "C" fn cb_flush_canvas_bitmaps(info: *const FunctionCallbackInfo) 
         rv.set(v8::Integer::new(scope, 0).into());
         return;
     }
-    let Some(doc) =
-        get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(doc) = prop_obj(scope, global, "document") else {
         rv.set(v8::Integer::new(scope, 0).into());
         return;
     };
     let sel = v8_str(scope, "canvas");
-    let Some(els) = call_method(scope, doc, "querySelectorAll", &[sel.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let Some(els) = call_method(scope, doc, "querySelectorAll", &[sel.into()]).and_then(as_obj)
     else {
         rv.set(v8::Integer::new(scope, 0).into());
         return;
     };
-    let len = get_prop(scope, els, "length")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
+    let len = prop_u32(scope, els, "length").unwrap_or(0);
     let mut count = 0i32;
     for i in 0..len {
-        let Some(el) = els
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(el) = idx_obj(scope, els, i) else {
             continue;
         };
         let Some(nid) = get_prop(scope, el, "_nid").filter(|v| !v.is_undefined()) else {
             continue;
         };
-        let Some(ctx) =
-            get_prop(scope, el, "_ctx").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(ctx) = prop_obj(scope, el, "_ctx") else {
             continue;
         };
         let Some(st) = c2d_state(scope, global, ctx) else {
             continue;
         };
-        let w = get_prop(scope, st, "w")
-            .and_then(|v| v.int32_value(scope))
-            .unwrap_or(0);
-        let h = get_prop(scope, st, "h")
-            .and_then(|v| v.int32_value(scope))
-            .unwrap_or(0);
+        let w = prop_i32(scope, st, "w").unwrap_or(0);
+        let h = prop_i32(scope, st, "h").unwrap_or(0);
         let Some(ab) =
             get_prop(scope, st, "ab").and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())
         else {
@@ -929,15 +844,9 @@ unsafe extern "C" fn cb_flush_canvas_bitmaps(info: *const FunctionCallbackInfo) 
         }
     }
     rv.set(v8::Integer::new(scope, count).into());
-}
+});
 
-unsafe extern "C" fn cb_c2d_canvas_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_c2d_canvas_get(scope, global, args, mut rv) {
     let this = args.this();
     if !super::value_families::is_instance_of_global(
         scope,
@@ -960,13 +869,12 @@ unsafe extern "C" fn cb_c2d_canvas_get(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set_null();
-}
+});
 
 pub fn install_offscreen_canvas2d(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
-    let Some(p) = get_prop(scope, global, "OffscreenCanvasRenderingContext2D")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let Some(p) = prop_obj(scope, global, "OffscreenCanvasRenderingContext2D")
         .and_then(|c| get_prop(scope, c, "prototype"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     else {
         return;
     };
@@ -994,11 +902,10 @@ pub fn install_offscreen_canvas2d(scope: &mut v8::PinScope<'_, '_>, global: Loca
         def_acc_on(scope, global, p, "font", gf, Some(sf));
     }
     if let (Some(c2d_p), Some(oc)) = (
-        get_prop(scope, global, "CanvasRenderingContext2D")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        prop_obj(scope, global, "CanvasRenderingContext2D")
             .and_then(|c| get_prop(scope, c, "prototype"))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+            .and_then(as_obj),
+        prop_obj(scope, global, "Object"),
     ) {
         let copy_keys = [
             "textAlign",

@@ -8,8 +8,13 @@ pub(super) use super::iframe_proxy_d1n::{
     cb_frame_window_face, cb_xo_empty_keys, cb_xo_loc_replace, cb_xo_loc_trap, cb_xo_win_trap,
     frame_window_face_for, window_proxy_for_receiver,
 };
+use super::v8_util::{
+    as_arr, as_obj, idx_i32, idx_obj, idx_str_lossy, prop_arr, prop_bool, prop_fn, prop_i32,
+    prop_obj, prop_str, prop_str_lossy, prop_u32, set_prop_bool, set_prop_i32, set_prop_str,
+    webidl_cb,
+};
 use super::value_families::{call_method, object_create};
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
+use v8::{FunctionCallbackArguments, Local, PropertyAttribute, ReturnValue};
 
 pub(crate) fn iframe_nav_d1n_external_refs() -> [RawCb; 9] {
     [
@@ -32,8 +37,7 @@ fn parse_url_obj<'s>(
     base: Option<&str>,
 ) -> Option<Local<'s, v8::Object>> {
     v8::tc_scope!(let tc, scope);
-    let url_ctor =
-        get_prop(tc, global, "URL").and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let url_ctor = prop_fn(tc, global, "URL")?;
     let rs = v8_str(tc, raw);
     let res = if let Some(b) = base {
         let bs = v8_str(tc, b);
@@ -54,15 +58,10 @@ fn page_origin(
     fallback: &str,
 ) -> String {
     if get_prop(scope, global, "document").is_none_or(|v| v.is_null_or_undefined()) {
-        if let Some(orig) = get_prop(scope, global, "origin")
-            .filter(|v| v.is_string())
-            .map(|v| v.to_rust_string_lossy(scope))
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(orig) = prop_str(scope, global, "origin").filter(|s| !s.is_empty()) {
             return orig;
         }
-        if let Some(loc_orig) = get_prop(scope, global, "location")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        if let Some(loc_orig) = prop_obj(scope, global, "location")
             .and_then(|l| get_prop(scope, l, "origin"))
             .filter(|v| v.is_string())
             .map(|v| v.to_rust_string_lossy(scope))
@@ -88,13 +87,13 @@ pub(super) fn active_incumbent_window<'s>(
 ) -> Option<Local<'s, v8::Object>> {
     let cont = scope.get_continuation_preserved_embedder_data();
     if cont.is_object() && !cont.is_null() && !cont.strict_equals(global.into()) {
-        if let Ok(w) = Local::<v8::Object>::try_from(cont) {
+        if let Some(w) = as_obj(cont) {
             return Some(w);
         }
     }
     get_prop(scope, global, "__diting_incumbentWindow")
         .filter(|v| v.is_object() && !v.is_null() && !v.strict_equals(global.into()))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
 }
 
 pub(super) fn swap_incumbent_window<'s>(
@@ -125,8 +124,7 @@ pub(super) fn window_base_url(
     win_opt: Option<Local<'_, v8::Object>>,
 ) -> String {
     if let Some(w) = win_opt {
-        if let Some(bu) = get_prop(scope, w, "document")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        if let Some(bu) = prop_obj(scope, w, "document")
             .and_then(|d| get_prop(scope, d, "baseURI"))
             .filter(|v| v.is_string())
             .map(|v| v.to_rust_string_lossy(scope))
@@ -134,16 +132,11 @@ pub(super) fn window_base_url(
         {
             return bu;
         }
-        if let Some(wu) = get_prop(scope, w, "_url")
-            .filter(|v| v.is_string())
-            .map(|v| v.to_rust_string_lossy(scope))
-            .filter(|s| s.contains("://"))
-        {
+        if let Some(wu) = prop_str(scope, w, "_url").filter(|s| s.contains("://")) {
             return wu;
         }
     } else if get_prop(scope, global, "document").is_none_or(|v| v.is_null_or_undefined()) {
-        if let Some(href) = get_prop(scope, global, "location")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        if let Some(href) = prop_obj(scope, global, "location")
             .and_then(|l| get_prop(scope, l, "href"))
             .filter(|v| v.is_string())
             .map(|v| v.to_rust_string_lossy(scope))
@@ -188,7 +181,7 @@ pub(super) fn frame_el_of_win<'s>(
     get_prop(scope, win, "_frameEl")
         .filter(|v| v.is_object() && !v.is_null())
         .or_else(|| get_prop(scope, win, "frameElement").filter(|v| v.is_object() && !v.is_null()))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
 }
 
 pub(super) fn window_origin(
@@ -206,7 +199,7 @@ pub(super) fn window_origin(
         }
         let target_w = if w.is_proxy() {
             fe.and_then(|el| get_prop(scope, el, "_iframeWin"))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
         } else {
             Some(Local::new(scope, w))
         };
@@ -255,9 +248,8 @@ pub(super) fn parse_target_origin_arg(
         let s = arg.to_rust_string_lossy(scope);
         return (!s.is_empty()).then_some(s);
     }
-    if let Ok(opts) = Local::<v8::Object>::try_from(arg) {
-        let tk = v8_str(scope, "targetOrigin");
-        let tv = opts.get(scope, tk.into())?;
+    if let Some(opts) = as_obj(arg) {
+        let tv = get_prop(scope, opts, "targetOrigin")?;
         if tv.is_undefined() {
             return Some("/".to_string());
         }
@@ -292,9 +284,7 @@ fn frame_loc_field(
         };
     }
     if let Some(p) = parse_url_obj(scope, global, &u, None) {
-        return get_prop(scope, p, field)
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
+        return prop_str_lossy(scope, p, field).unwrap_or_default();
     }
     match field {
         "href" => u,
@@ -327,11 +317,8 @@ fn frame_loc_navigate(
         .unwrap_or_else(|| raw.to_string());
     // HTML §7.4.2.2: fire cancelable `beforeunload` on the iframe window before
     // navigating to a different document (e.g. `iframe.contentWindow.location.href = ...`).
-    if let Some(ev_ctor) = get_prop(scope, global, "BeforeUnloadEvent")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        .or_else(|| {
-            get_prop(scope, global, "Event").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        })
+    if let Some(ev_ctor) =
+        prop_fn(scope, global, "BeforeUnloadEvent").or_else(|| prop_fn(scope, global, "Event"))
     {
         let win_et = super::iframe_proxy_d1n::event_target_for_iframe_win(scope, global, win);
         let saved_inc = swap_incumbent_window(scope, global, win.into());
@@ -339,16 +326,14 @@ fn frame_loc_navigate(
             v8::tc_scope!(let tc, scope);
             let ty = v8_str(tc, "beforeunload");
             let init = v8::Object::new(tc);
-            let tr = v8::Boolean::new(tc, true);
-            set_prop(tc, init, "cancelable", tr.into());
+            set_prop_bool(tc, init, "cancelable", true);
             let ev_opt = ev_ctor
                 .new_instance(tc, &[ty.into(), init.into()])
                 .or_else(|| {
                     if tc.has_caught() {
                         tc.reset();
                     }
-                    get_prop(tc, global, "Event")
-                        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                    prop_fn(tc, global, "Event")
                         .and_then(|ec| ec.new_instance(tc, &[ty.into(), init.into()]))
                 });
             if let Some(ev) = ev_opt {
@@ -385,39 +370,22 @@ fn frame_loc_navigate(
             return;
         }
     }
-    let nv = v8_str(scope, &next);
-    set_prop(scope, win, "_url", nv.into());
+    set_prop_str(scope, win, "_url", &next);
 }
 
 // data: [win, iframeEl, op]
 // op: 0=href, 1=origin, 2=protocol, 3=host, 4=hostname, 5=port, 6=pathname, 7=search, 8=hash,
 //     9=set href, 10=set protocol, 11=set host, 12=set hostname, 13=set port,
 //     14=set pathname, 15=set search, 16=set hash
-unsafe extern "C" fn cb_frame_loc_acc(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Some(cfg) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_frame_loc_acc(scope, global, args, mut rv) {
+    let Some(cfg) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
-    let Some(win) = cfg
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(win) = idx_obj(scope, cfg, 0) else {
         return;
     };
-    let iframe_el = cfg
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    let op = cfg
-        .get_index(scope, 2)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
+    let iframe_el = idx_obj(scope, cfg, 1);
+    let op = idx_i32(scope, cfg, 2).unwrap_or(-1);
     if op == 9 {
         let raw = args.get(0).to_rust_string_lossy(scope);
         frame_loc_navigate(scope, global, win, iframe_el, &raw);
@@ -456,9 +424,7 @@ unsafe extern "C" fn cb_frame_loc_acc(info: *const FunctionCallbackInfo) {
                 v8_str(scope, &raw)
             };
             let _ = u.set(scope, pk.into(), vv.into());
-            get_prop(scope, u, "href")
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or(cur_href)
+            prop_str_lossy(scope, u, "href").unwrap_or(cur_href)
         } else {
             cur_href
         };
@@ -479,34 +445,18 @@ unsafe extern "C" fn cb_frame_loc_acc(info: *const FunctionCallbackInfo) {
     };
     let val = frame_loc_field(scope, global, win, field);
     rv.set(v8_str(scope, &val).into());
-}
+});
 
 // data: [win, iframeEl, op] (0=toString, 1=assign, 2=replace, 3=reload)
-unsafe extern "C" fn cb_frame_loc_method(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Some(cfg) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_frame_loc_method(scope, global, args, mut rv) {
+    let Some(cfg) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
-    let Some(win) = cfg
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(win) = idx_obj(scope, cfg, 0) else {
         return;
     };
-    let iframe_el = cfg
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    let op = cfg
-        .get_index(scope, 2)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
+    let iframe_el = idx_obj(scope, cfg, 1);
+    let op = idx_i32(scope, cfg, 2).unwrap_or(-1);
     match op {
         0 => {
             let href = frame_loc_field(scope, global, win, "href");
@@ -522,7 +472,7 @@ unsafe extern "C" fn cb_frame_loc_method(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
 fn mk_loc_cfg_slot<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -546,9 +496,7 @@ pub(super) fn make_frame_location<'s>(
     iframe_el: Local<'_, v8::Value>,
 ) -> Local<'s, v8::Object> {
     let loc = v8::Object::new(scope);
-    let Some(obj_ctor) =
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(obj_ctor) = prop_obj(scope, global, "Object") else {
         return loc;
     };
     let fields: [(&str, i32, Option<i32>); 9] = [
@@ -613,9 +561,7 @@ pub(super) fn frame_hist_state<'s>(
     receiver: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
     let pk = frame_hist_priv_key(scope);
-    receiver
-        .get_private(scope, pk)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    receiver.get_private(scope, pk).and_then(as_obj)
 }
 
 pub(super) fn exec_frame_hist_acc(
@@ -627,13 +573,11 @@ pub(super) fn exec_frame_hist_acc(
 ) {
     match op {
         0 => {
-            let own_len = get_prop(scope, hst, "stack")
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            let own_len = prop_arr(scope, hst, "stack")
                 .map(|a| a.length())
                 .unwrap_or(0);
             let global = scope.get_current_context().global(scope);
-            let top_len = get_prop(scope, global, "history")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            let top_len = prop_obj(scope, global, "history")
                 .and_then(|h| get_prop(scope, h, "length"))
                 .and_then(|v| v.uint32_value(scope))
                 .unwrap_or(1);
@@ -641,13 +585,10 @@ pub(super) fn exec_frame_hist_acc(
             rv.set(v8::Integer::new_from_unsigned(scope, joint).into());
         }
         1 => {
-            let idx = get_prop(scope, hst, "idx")
-                .and_then(|v| v.uint32_value(scope))
-                .unwrap_or(0);
-            if let Some(entry) = get_prop(scope, hst, "stack")
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            let idx = prop_u32(scope, hst, "idx").unwrap_or(0);
+            if let Some(entry) = prop_arr(scope, hst, "stack")
                 .and_then(|a| a.get_index(scope, idx))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
             {
                 if let Some(st) = get_prop(scope, entry, "state") {
                     rv.set(st);
@@ -664,30 +605,18 @@ pub(super) fn exec_frame_hist_acc(
         3 => {
             let s = args.get(0).to_rust_string_lossy(scope);
             if s == "auto" || s == "manual" {
-                let sv = v8_str(scope, &s);
-                set_prop(scope, hst, "sr", sv.into());
+                set_prop_str(scope, hst, "sr", &s);
             }
         }
         _ => {}
     }
 }
 
-unsafe extern "C" fn cb_frame_hist_acc(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Some(cfg) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_frame_hist_acc(scope, global, args, mut rv) {
+    let Some(cfg) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
-    let op = cfg
-        .get_index(scope, 1)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
+    let op = idx_i32(scope, cfg, 1).unwrap_or(-1);
     let this_obj = args.this();
     if let Some(hst) = frame_hist_state(scope, this_obj) {
         exec_frame_hist_acc(scope, hst, op, &args, &mut rv);
@@ -698,7 +627,7 @@ unsafe extern "C" fn cb_frame_hist_acc(info: *const FunctionCallbackInfo) {
         return;
     }
     super::convert::throw_type_error(scope, "Illegal invocation");
-}
+});
 
 fn hist_resolve_url(
     scope: &mut v8::PinScope<'_, '_>,
@@ -730,12 +659,8 @@ fn hist_resolve_url(
         scope.throw_exception(exc);
         return None;
     };
-    let res_origin = get_prop(scope, resolved, "origin")
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    let res_href = get_prop(scope, resolved, "href")
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let res_origin = prop_str_lossy(scope, resolved, "origin").unwrap_or_default();
+    let res_href = prop_str_lossy(scope, resolved, "href").unwrap_or_default();
     if res_origin != cur_origin {
         let msg = format!(
             "A history state object with URL '{res_href}' cannot be created in a document with origin '{cur_origin}'"
@@ -750,9 +675,7 @@ fn hist_resolve_url(
 fn hist_sync_url(scope: &mut v8::PinScope<'_, '_>, win: Local<'_, v8::Object>, url: &str) {
     let uv = v8_str(scope, url);
     set_prop(scope, win, "_url", uv.into());
-    if let Some(doc) =
-        get_prop(scope, win, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(doc) = prop_obj(scope, win, "document") {
         set_prop(scope, doc, "_url", uv.into());
     }
 }
@@ -765,13 +688,10 @@ pub(super) fn exec_frame_hist_method<'s>(
     op: i32,
     args: &FunctionCallbackArguments<'s>,
 ) {
-    let Some(win) = get_prop(scope, hst, "win").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(win) = prop_obj(scope, hst, "win") else {
         return;
     };
-    let Some(stack) =
-        get_prop(scope, hst, "stack").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(stack) = prop_arr(scope, hst, "stack") else {
         return;
     };
     match op {
@@ -801,9 +721,7 @@ pub(super) fn exec_frame_hist_method<'s>(
             let uv = v8_str(scope, &next_url);
             set_prop(scope, entry, "state", st_val);
             set_prop(scope, entry, "url", uv.into());
-            let idx = get_prop(scope, hst, "idx")
-                .and_then(|v| v.uint32_value(scope))
-                .unwrap_or(0);
+            let idx = prop_u32(scope, hst, "idx").unwrap_or(0);
             if op == 0 {
                 let new_len = v8::Integer::new_from_unsigned(scope, idx + 1);
                 set_prop(scope, stack.into(), "length", new_len.into());
@@ -811,15 +729,8 @@ pub(super) fn exec_frame_hist_method<'s>(
                 let next_idx =
                     v8::Integer::new_from_unsigned(scope, stack.length().saturating_sub(1));
                 set_prop(scope, hst, "idx", next_idx.into());
-                let cur_j = get_prop(scope, global, "__diting_jointHistDelta")
-                    .and_then(|v| v.int32_value(scope))
-                    .unwrap_or(0);
-                set_prop(
-                    scope,
-                    global,
-                    "__diting_jointHistDelta",
-                    v8::Integer::new(scope, cur_j + 1).into(),
-                );
+                let cur_j = prop_i32(scope, global, "__diting_jointHistDelta").unwrap_or(0);
+                set_prop_i32(scope, global, "__diting_jointHistDelta", cur_j + 1);
             } else {
                 stack.set_index(scope, idx, entry.into());
             }
@@ -842,30 +753,20 @@ pub(super) fn exec_frame_hist_method<'s>(
         }
         4 => {
             let delta = args.get(0).int32_value(scope).unwrap_or(0);
-            let idx = get_prop(scope, hst, "idx")
-                .and_then(|v| v.int32_value(scope))
-                .unwrap_or(0);
+            let idx = prop_i32(scope, hst, "idx").unwrap_or(0);
             let target = idx + delta;
             if target < 0 || target >= stack.length() as i32 || target == idx {
                 return;
             }
             let from_entry =
                 super::iframe_nav_api::frame_nav_prepare_history_change(scope, global, win);
-            let old_url = stack
-                .get_index(scope, idx as u32)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            let old_url = idx_obj(scope, stack, idx as u32)
                 .and_then(|e| get_prop(scope, e, "url"))
                 .map(|v| v.to_rust_string_lossy(scope))
                 .unwrap_or_default();
-            let tv = v8::Integer::new(scope, target);
-            set_prop(scope, hst, "idx", tv.into());
-            let (new_url, new_state) = if let Some(entry) = stack
-                .get_index(scope, target as u32)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                let us = get_prop(scope, entry, "url")
-                    .map(|v| v.to_rust_string_lossy(scope))
-                    .unwrap_or_default();
+            set_prop_i32(scope, hst, "idx", target);
+            let (new_url, new_state) = if let Some(entry) = idx_obj(scope, stack, target as u32) {
+                let us = prop_str_lossy(scope, entry, "url").unwrap_or_default();
                 hist_sync_url(scope, win, &us);
                 let st = get_prop(scope, entry, "state").unwrap_or_else(|| v8::null(scope).into());
                 (us, st)
@@ -899,36 +800,17 @@ pub(super) fn exec_frame_hist_method<'s>(
 }
 
 // cb_frame_hist_method data: [hst, op] (0=pushState, 1=replaceState, 2=back, 3=forward, 4=go, 5=fire popstate/hashchange)
-unsafe extern "C" fn cb_frame_hist_method(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Some(cfg) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_frame_hist_method(scope, global, args) {
+    let Some(cfg) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
-    let op = cfg
-        .get_index(scope, 1)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
+    let op = idx_i32(scope, cfg, 1).unwrap_or(-1);
     if op == 5 {
-        let Some(win) = cfg
-            .get_index(scope, 2)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(win) = idx_obj(scope, cfg, 2) else {
             return;
         };
-        let old_url = cfg
-            .get_index(scope, 3)
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
-        let new_url = cfg
-            .get_index(scope, 4)
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
+        let old_url = idx_str_lossy(scope, cfg, 3).unwrap_or_default();
+        let new_url = idx_str_lossy(scope, cfg, 4).unwrap_or_default();
         let raw_state = cfg
             .get_index(scope, 5)
             .unwrap_or_else(|| v8::null(scope).into());
@@ -943,9 +825,7 @@ unsafe extern "C" fn cb_frame_hist_method(info: *const FunctionCallbackInfo) {
             super::clone_worker_d1h::structured_clone_value(scope, global, raw_state)
                 .unwrap_or_else(|| v8::null(scope).into());
         let win_et = super::iframe_proxy_d1n::event_target_for_iframe_win(scope, global, win);
-        if let Some(ps_ctor) = get_prop(scope, global, "PopStateEvent")
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        {
+        if let Some(ps_ctor) = prop_fn(scope, global, "PopStateEvent") {
             let ty = v8_str(scope, "popstate");
             let init = v8::Object::new(scope);
             set_prop(scope, init, "state", cloned_state);
@@ -958,9 +838,7 @@ unsafe extern "C" fn cb_frame_hist_method(info: *const FunctionCallbackInfo) {
         let old_hash = old_url.split_once('#').map(|(_, h)| h).unwrap_or("");
         let new_hash = new_url.split_once('#').map(|(_, h)| h).unwrap_or("");
         if old_base == new_base && old_hash != new_hash {
-            if let Some(hc_ctor) = get_prop(scope, global, "HashChangeEvent")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            {
+            if let Some(hc_ctor) = prop_fn(scope, global, "HashChangeEvent") {
                 let ty = v8_str(scope, "hashchange");
                 let init = v8::Object::new(scope);
                 let ou = v8_str(scope, &old_url);
@@ -985,7 +863,7 @@ unsafe extern "C" fn cb_frame_hist_method(info: *const FunctionCallbackInfo) {
         return;
     }
     super::convert::throw_type_error(scope, "Illegal invocation");
-}
+});
 
 fn mk_hist_cfg_slot<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -1022,19 +900,16 @@ pub(super) fn make_frame_history<'s>(
     set_prop(scope, hst, "idx", z.into());
     set_prop(scope, hst, "sr", auto_s.into());
 
-    let proto = get_prop(scope, global, "History")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let proto = prop_obj(scope, global, "History")
         .and_then(|c| get_prop(scope, c, "prototype"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        .and_then(as_obj);
     let h = proto
         .and_then(|p| object_create(scope, p))
         .unwrap_or_else(|| v8::Object::new(scope));
     let pk = frame_hist_priv_key(scope);
     let _ = h.set_private(scope, pk, hst.into());
 
-    let Some(obj_ctor) =
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(obj_ctor) = prop_obj(scope, global, "Object") else {
         return h;
     };
     for (name, op, set_op) in [
@@ -1132,8 +1007,7 @@ pub(super) fn is_same_origin_with_host(
             return true;
         }
     }
-    let frame_url = get_prop(scope, el, "_iframeDoc")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let frame_url = prop_obj(scope, el, "_iframeDoc")
         .and_then(|d| get_prop(scope, d, "_url"))
         .filter(|v| v.boolean_value(scope))
         .or_else(|| get_prop(scope, el, "src").filter(|v| v.boolean_value(scope)))
@@ -1153,9 +1027,7 @@ pub(super) fn is_same_origin_with_host(
     let Some(fu) = parse_url_obj(scope, global, &frame_url, None) else {
         return true;
     };
-    let fo = get_prop(scope, fu, "origin")
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let fo = prop_str_lossy(scope, fu, "origin").unwrap_or_default();
     host_origin == fo
 }
 
@@ -1184,8 +1056,7 @@ pub(super) fn is_same_origin_frame(
         if has_srcdoc {
             true
         } else {
-            let frame_url = get_prop(scope, el, "_iframeDoc")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            let frame_url = prop_obj(scope, el, "_iframeDoc")
                 .and_then(|d| get_prop(scope, d, "_url"))
                 .filter(|v| v.boolean_value(scope))
                 .or_else(|| get_prop(scope, el, "src").filter(|v| v.boolean_value(scope)))
@@ -1202,8 +1073,7 @@ pub(super) fn is_same_origin_frame(
             return host_origin == "null"
                 && (caller_is_host_realm
                     || inc.is_some_and(|w| {
-                        get_prop(scope, w, "frameElement")
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        prop_obj(scope, w, "frameElement")
                             .is_some_and(|fe| !is_sandboxed_opaque(scope, fe))
                     }));
         }
@@ -1212,8 +1082,7 @@ pub(super) fn is_same_origin_frame(
     if caller_origin == "null" {
         return false;
     }
-    let frame_url = get_prop(scope, el, "_iframeDoc")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let frame_url = prop_obj(scope, el, "_iframeDoc")
         .and_then(|d| get_prop(scope, d, "_url"))
         .filter(|v| v.boolean_value(scope))
         .or_else(|| get_prop(scope, el, "src").filter(|v| v.boolean_value(scope)))
@@ -1222,9 +1091,7 @@ pub(super) fn is_same_origin_frame(
     let Some(fu) = parse_url_obj(scope, global, &frame_url, None) else {
         return true;
     };
-    let fo = get_prop(scope, fu, "origin")
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let fo = prop_str_lossy(scope, fu, "origin").unwrap_or_default();
     caller_origin == fo
 }
 
@@ -1237,14 +1104,10 @@ pub(super) fn find_named_child_frame<'s>(
     if want_name.is_empty() {
         return None;
     }
-    let frames = get_prop(scope, win, "__ditingFrames")
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())?;
+    let frames = prop_arr(scope, win, "__ditingFrames")?;
     let nk = v8_str(scope, "name");
     for i in 0..frames.length() {
-        let Some(el) = frames
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(el) = idx_obj(scope, frames, i) else {
             continue;
         };
         let nm = call_method(scope, el, "getAttribute", &[nk.into()])
@@ -1264,20 +1127,15 @@ pub(super) fn compute_iframe_coi(
     owner_el: Local<'_, v8::Value>,
     frame_origin: &str,
 ) -> bool {
-    let parent_coi =
-        get_prop(scope, global, "crossOriginIsolated").is_some_and(|v| v.boolean_value(scope));
+    let parent_coi = prop_bool(scope, global, "crossOriginIsolated");
     if !parent_coi || frame_origin == "null" {
         return false;
     }
-    let parent_origin = get_prop(scope, global, "origin")
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let parent_origin = prop_str(scope, global, "origin").unwrap_or_default();
     if parent_origin.is_empty() || frame_origin != parent_origin {
         return false;
     }
-    let allow_attr = Local::<v8::Object>::try_from(owner_el)
-        .ok()
+    let allow_attr = as_obj(owner_el)
         .and_then(|o| {
             let ak = v8_str(scope, "allow");
             call_method(scope, o, "getAttribute", &[ak.into()])

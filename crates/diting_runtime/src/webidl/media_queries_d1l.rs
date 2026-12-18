@@ -12,7 +12,10 @@ use super::dom_shims_d1c::install_hidden_val;
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_ctor, mk_fn};
 use super::finalize_window::{make_native_fn, wm_get, wm_set, RawCb};
 use super::tail_dom_canvas::{alloc_patch_slot, new_wm};
-use super::v8_util::{parse_js_float_prefix, read_slot_arr as mq_state};
+use super::v8_util::{
+    as_arr, as_fn, as_obj, idx_arr, idx_bool, idx_obj, idx_str_lossy, parse_js_float_prefix,
+    prop_bool, prop_f64, prop_fn, prop_obj, read_slot_arr as mq_state, set_prop_bool, webidl_cb,
+};
 
 pub(crate) fn media_queries_d1l_external_refs() -> [RawCb; 13] {
     [
@@ -67,8 +70,7 @@ fn build_bool_table<'s>(
     for &(feat, vals) in entries {
         let sub = v8::Object::new(scope);
         for (idx, vk) in vals.split(',').enumerate() {
-            let bv = v8::Boolean::new(scope, idx == 0);
-            set_prop(scope, sub, vk, bv.into());
+            set_prop_bool(scope, sub, vk, idx == 0);
         }
         set_prop(scope, root, feat, sub.into());
     }
@@ -456,9 +458,7 @@ fn lookup_bool_in_obj(
     if !table.has(scope, fk.into()).unwrap_or(false) {
         return None;
     }
-    let entry = table
-        .get(scope, fk.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let entry = table.get(scope, fk.into()).and_then(as_obj)?;
     Some(get_prop(scope, entry, value)?.is_true())
 }
 
@@ -485,8 +485,7 @@ fn mq_expr(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>, inne
 }
 
 fn global_num(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>, k: &str) -> f64 {
-    get_prop(scope, global, k)
-        .and_then(|v| v.number_value(scope))
+    prop_f64(scope, global, k)
         .filter(|n| n.is_finite() && *n >= 0.0)
         .unwrap_or(0.0)
 }
@@ -519,9 +518,7 @@ fn mq_expr_atom(
     let value = trimmed[colon + 1..].trim().to_ascii_lowercase();
 
     for key in ["__diting_mq_overrides", "_MQ_PERSONA_BOOL"] {
-        if let Some(tbl) =
-            get_prop(scope, global, key).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(tbl) = prop_obj(scope, global, key) {
             if let Some(b) = lookup_bool_in_obj(scope, tbl, &feature, &value) {
                 return b;
             }
@@ -680,8 +677,7 @@ fn st_obj<'s>(
     arr: Local<'_, v8::Array>,
     i: u32,
 ) -> Option<Local<'s, v8::Object>> {
-    arr.get_index(scope, i)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    idx_obj(scope, arr, i)
 }
 
 fn st_arr<'s>(
@@ -689,13 +685,11 @@ fn st_arr<'s>(
     arr: Local<'_, v8::Array>,
     i: u32,
 ) -> Option<Local<'s, v8::Array>> {
-    arr.get_index(scope, i)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    idx_arr(scope, arr, i)
 }
 
 fn st_bool(scope: &mut v8::PinScope<'_, '_>, arr: Local<'_, v8::Array>, i: u32) -> bool {
-    arr.get_index(scope, i)
-        .is_some_and(|v| v.boolean_value(scope))
+    idx_bool(scope, arr, i)
 }
 
 fn mql_has_own_matches(scope: &mut v8::PinScope<'_, '_>, mq: Local<'_, v8::Object>) -> bool {
@@ -716,7 +710,7 @@ fn sync_mql_if_needed(
     if mql_has_own_matches(scope, mq) {
         let cur = {
             v8::tc_scope!(let tc, scope);
-            get_prop(tc, mq, "matches").is_some_and(|v| v.boolean_value(tc))
+            prop_bool(tc, mq, "matches")
         };
         let cv = v8::Boolean::new(scope, cur);
         rec.set_index(scope, 1, cv.into());
@@ -743,12 +737,10 @@ fn arm_mq_observer<'s>(
         return;
     }
     let (Some(de), Some(mo_ctor)) = (
-        get_prop(scope, global, "document")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        prop_obj(scope, global, "document")
             .and_then(|doc| get_prop(scope, doc, "documentElement"))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        get_prop(scope, global, "MutationObserver")
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
+            .and_then(as_obj),
+        prop_fn(scope, global, "MutationObserver"),
     ) else {
         return;
     };
@@ -798,8 +790,7 @@ fn run_mq_flush(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>,
     let (Some(wm), Some(reg)) = (st_obj(scope, st, 0), st_arr(scope, st, 1)) else {
         return;
     };
-    let has_lsn_fn = get_prop(scope, global, "__diting_etHasListeners")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok());
+    let has_lsn_fn = prop_fn(scope, global, "__diting_etHasListeners");
     let change_s = v8_str(scope, "change");
     let keep = (reg.length() > MAX_MQL_REGISTRY).then(|| v8::Array::new(scope, 0));
     let mut keep_i = 0u32;
@@ -810,7 +801,7 @@ fn run_mq_flush(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>,
         };
         if let Some(k) = keep {
             let sub = wm_get(scope, wm, mq.into())
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                .and_then(as_arr)
                 .is_some_and(|r| mql_has_subscribers(scope, mq, r, has_lsn_fn, change_s));
             if !sub {
                 continue;
@@ -827,14 +818,12 @@ fn run_mq_flush(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>,
     // Two-pass flush: update cached `last` on ALL MQLs before dispatching any event.
     let mut to_dispatch: Vec<(Local<v8::Object>, bool, Local<v8::Value>)> = Vec::new();
     for mq in snapshot {
-        let Some(rec) =
-            wm_get(scope, wm, mq.into()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        else {
+        let Some(rec) = wm_get(scope, wm, mq.into()).and_then(as_arr) else {
             continue;
         };
         let now = {
             v8::tc_scope!(let tc, scope);
-            get_prop(tc, mq, "matches").is_some_and(|v| v.boolean_value(tc))
+            prop_bool(tc, mq, "matches")
         };
         if now == st_bool(scope, rec, 1) {
             continue;
@@ -849,9 +838,7 @@ fn run_mq_flush(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>,
         }
     }
 
-    let Some(ctor) = get_prop(scope, global, "MediaQueryListEvent")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(ctor) = prop_fn(scope, global, "MediaQueryListEvent") else {
         return;
     };
     for (mq, now, qv) in to_dispatch {
@@ -870,10 +857,7 @@ fn run_mq_flush(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>,
 // V8 Callbacks
 // ---------------------------------------------------------------------------
 
-unsafe extern "C" fn cb_mq_recompute(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_mq_recompute(scope, global, _) {
     let t = v8::Object::new(scope);
     let mut any = false;
     for k in [
@@ -883,7 +867,7 @@ unsafe extern "C" fn cb_mq_recompute(info: *const FunctionCallbackInfo) {
     ] {
         if let Some(o) = get_prop(scope, global, k)
             .filter(|v| v.boolean_value(scope))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
         {
             copy_props_into(scope, o, t);
             any = true;
@@ -895,14 +879,9 @@ unsafe extern "C" fn cb_mq_recompute(info: *const FunctionCallbackInfo) {
         v8::null(scope).into()
     };
     set_prop(scope, global, "__diting_mq_overrides", val);
-}
+});
 
-unsafe extern "C" fn cb_mql_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_mql_ctor(scope, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     let Some(q_js) = args.get(0).to_string(scope) else {
@@ -928,7 +907,7 @@ unsafe extern "C" fn cb_mql_ctor(info: *const FunctionCallbackInfo) {
         wm_set(scope, wm, this.into(), rec.into());
     }
     rv.set(this.into());
-}
+});
 
 fn lookup_mql_rec<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -937,7 +916,7 @@ fn lookup_mql_rec<'s>(
     this: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Array>> {
     let wm = mq_state(scope, global, slot).and_then(|s| st_obj(scope, s, 0))?;
-    wm_get(scope, wm, this.into()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    wm_get(scope, wm, this.into()).and_then(as_arr)
 }
 
 fn mql_get_field(info: *const FunctionCallbackInfo, kind: u8) {
@@ -954,10 +933,7 @@ fn mql_get_field(info: *const FunctionCallbackInfo, kind: u8) {
     };
     match kind {
         0 => {
-            let q = rec
-                .get_index(scope, 0)
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let q = idx_str_lossy(scope, rec, 0).unwrap_or_default();
             let ok = {
                 v8::tc_scope!(let tc, scope);
                 mq_matches(tc, global, &q)
@@ -976,11 +952,7 @@ fn mql_get_field(info: *const FunctionCallbackInfo, kind: u8) {
     }
 }
 
-unsafe extern "C" fn cb_mql_onchange_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_mql_onchange_set(scope, args) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     let this = args.this();
@@ -999,7 +971,7 @@ unsafe extern "C" fn cb_mql_onchange_set(info: *const FunctionCallbackInfo) {
     };
     rec.set_index(scope, 3, coerced);
     crate::native::event_target::sync_on_handler_listener(scope, this, "change", coerced);
-}
+});
 
 fn mql_mod_listener(info: *const FunctionCallbackInfo, is_add: bool) {
     let info = unsafe { &*info };
@@ -1043,12 +1015,11 @@ fn mql_mod_listener(info: *const FunctionCallbackInfo, is_add: bool) {
             "removeEventListener"
         },
     );
-    if let Some(f) = get_prop(scope, global, "EventTarget")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(f) = prop_obj(scope, global, "EventTarget")
         .and_then(|et| get_prop(scope, et, "prototype"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .and_then(|p| get_prop(scope, p, method))
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        .and_then(as_fn)
     {
         let _ = f.call(scope, this.into(), &[ty.into(), cb]);
     } else {
@@ -1109,9 +1080,7 @@ fn mq_async_cb(info: *const FunctionCallbackInfo, is_sync: bool) {
         for i in 0..pending.length() {
             if let Some(mq) = st_obj(scope, pending, i) {
                 saw_iframe |= mql_has_own_matches(scope, mq);
-                if let Some(rec) =
-                    wm_get(scope, wm, mq.into()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                {
+                if let Some(rec) = wm_get(scope, wm, mq.into()).and_then(as_arr) {
                     sync_mql_if_needed(scope, mq, rec);
                 }
             }
@@ -1140,20 +1109,13 @@ fn mq_async_cb(info: *const FunctionCallbackInfo, is_sync: bool) {
     }
 }
 
-unsafe extern "C" fn cb_match_media(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_match_media(scope, args, mut rv) {
     if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "Window", "matchMedia") {
         return;
     }
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
-    let Some(ctor) = get_prop(scope, global, "MediaQueryList")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(ctor) = prop_fn(scope, global, "MediaQueryList") else {
         return;
     };
     let Some(mq) = ctor.new_instance(scope, &[args.get(0)]) else {
@@ -1171,7 +1133,7 @@ unsafe extern "C" fn cb_match_media(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set(mq.into());
-}
+});
 
 pub fn install_media_queries(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     let persona_tbl = build_bool_table(scope, MQ_PERSONA_BOOL);
@@ -1204,12 +1166,9 @@ pub fn install_media_queries(scope: &mut v8::PinScope<'_, '_>, global: Local<'_,
     set_prop(scope, global, "__diting_mqRecompute", f_recomp.into());
 
     let ctor = mk_ctor(scope, cb_mql_ctor, "MediaQueryList", 1, slot_v);
-    let proto = get_prop(scope, ctor.into(), "prototype")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .unwrap();
-    if let Some(et_proto) = get_prop(scope, global, "EventTarget")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|et| get_prop(scope, et, "prototype"))
+    let proto = prop_obj(scope, ctor.into(), "prototype").unwrap();
+    if let Some(et_proto) =
+        prop_obj(scope, global, "EventTarget").and_then(|et| get_prop(scope, et, "prototype"))
     {
         let _ = proto.set_prototype(scope, et_proto);
     }

@@ -17,6 +17,10 @@ use super::convert::new_dom_exception;
 use super::finalize_window::{make_native_fn, RawCb};
 use super::storage_api::storage_origin;
 use super::tail_dom_canvas::{alloc_patch_slot, proto_of, read_patch_slot};
+use super::v8_util::{
+    as_arr, as_map, as_obj, idx_arr, idx_i32, prop_arr, prop_fn, prop_map, prop_obj, prop_set,
+    prop_str, prop_u32, webidl_cb,
+};
 
 pub(crate) fn opfs_d1q_external_refs() -> [RawCb; 8] {
     [
@@ -40,7 +44,7 @@ fn get_opfs_root_slot<'s>(
     global: Local<'_, v8::Object>,
     slot: i32,
 ) -> Option<Local<'s, v8::Map>> {
-    read_patch_slot(scope, global, slot).and_then(|v| Local::<v8::Map>::try_from(v).ok())
+    read_patch_slot(scope, global, slot).and_then(as_map)
 }
 
 fn origin_store<'s>(
@@ -52,7 +56,7 @@ fn origin_store<'s>(
     if let Some(existing) = roots
         .get(scope, ok.into())
         .filter(|v| !v.is_undefined())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     {
         return existing;
     }
@@ -217,8 +221,8 @@ fn get_dirs_files<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     st: Local<'_, v8::Object>,
 ) -> Option<(Local<'s, v8::Set>, Local<'s, v8::Map>)> {
-    let dirs = get_prop(scope, st, "dirs").and_then(|v| Local::<v8::Set>::try_from(v).ok())?;
-    let files = get_prop(scope, st, "files").and_then(|v| Local::<v8::Map>::try_from(v).ok())?;
+    let dirs = prop_set(scope, st, "dirs")?;
+    let files = prop_map(scope, st, "files")?;
     Some((dirs, files))
 }
 
@@ -232,7 +236,7 @@ fn u8_bytes_from_v8(
     if let Some(bytes) = super::v8_util::bytes_from_buffer_source(val) {
         return Some(bytes);
     }
-    if let Ok(obj) = Local::<v8::Object>::try_from(val) {
+    if let Some(obj) = as_obj(val) {
         if let Some(bv) = get_prop(scope, obj, "_bytes") {
             // Blob/File `_bytes` is a direct buffer source; never recurse on
             // arbitrary cyclic `{ _bytes: self }` objects.
@@ -254,21 +258,10 @@ fn v8_u8_from_slice<'s>(
     Some(super::v8_util::uint8_array_from_slice(scope, data))
 }
 
-unsafe extern "C" fn cb_storage_get_directory(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_storage_get_directory(scope, global, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let origin = storage_origin(scope, global)
-        .or_else(|| {
-            get_prop(scope, global, "origin")
-                .filter(|v| v.is_string())
-                .map(|v| v.to_rust_string_lossy(scope))
-                .filter(|s| !s.is_empty() && s != "null")
-        })
+        .or_else(|| prop_str(scope, global, "origin").filter(|s| !s.is_empty() && s != "null"))
         .unwrap_or_else(|| "null".to_string());
     if origin == "null" {
         if let Some(p) = p_reject_dom(
@@ -306,60 +299,34 @@ unsafe extern "C" fn cb_storage_get_directory(info: *const FunctionCallbackInfo)
             rv.set(p);
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_fs_handle_kind(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_fs_handle_kind(scope, args, mut rv) {
     if let Some(v) = get_opfs_priv(scope, args.this(), "diting:opfs_kind") {
         rv.set(v);
     }
-}
+});
 
-unsafe extern "C" fn cb_fs_handle_name(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_fs_handle_name(scope, args, mut rv) {
     if let Some(v) = get_opfs_priv(scope, args.this(), "diting:opfs_name") {
         rv.set(v);
     }
-}
+});
 
-unsafe extern "C" fn cb_fs_is_same_entry(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_fs_is_same_entry(scope, args, mut rv) {
     let same = handle_meta(scope, args.this())
-        .zip(
-            Local::<v8::Object>::try_from(args.get(0))
-                .ok()
-                .and_then(|o| handle_meta(scope, o)),
-        )
+        .zip(as_obj(args.get(0)).and_then(|o| handle_meta(scope, o)))
         .is_some_and(|(a, b)| a == b);
     let bv = v8::Boolean::new(scope, same);
     if let Some(p) = p_resolve(scope, bv.into()) {
         rv.set(p);
     }
-}
+});
 
-unsafe extern "C" fn cb_fs_iter_next(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_fs_iter_next(scope, args, mut rv) {
     let this = args.this();
-    let idx = get_prop(scope, this, "_idx")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
-    let items = get_prop(scope, this, "_items").and_then(|v| Local::<v8::Array>::try_from(v).ok());
+    let idx = prop_u32(scope, this, "_idx").unwrap_or(0);
+    let items = prop_arr(scope, this, "_items");
     let res = v8::Object::new(scope);
     if let Some(arr) = items {
         if idx < arr.length() {
@@ -384,7 +351,7 @@ unsafe extern "C" fn cb_fs_iter_next(info: *const FunctionCallbackInfo) {
     if let Some(p) = p_resolve(scope, res.into()) {
         rv.set(p);
     }
-}
+});
 
 // packed data: (slot << 4) | op
 // op: 0=getDirectoryHandle, 1=getFileHandle, 2=removeEntry, 3=resolve, 4=entries, 5=keys, 6=values
@@ -448,8 +415,7 @@ unsafe extern "C" fn cb_fs_dir_method(info: *const FunctionCallbackInfo) {
                 }
                 return;
             }
-            let create = Local::<v8::Object>::try_from(args.get(1))
-                .ok()
+            let create = as_obj(args.get(1))
                 .and_then(|o| get_prop(scope, o, "create"))
                 .is_some_and(|v| v.boolean_value(scope));
             let Some(target) = join_path(&dir_path, &name) else {
@@ -624,8 +590,7 @@ unsafe extern "C" fn cb_fs_dir_method(info: *const FunctionCallbackInfo) {
                 }
                 return;
             }
-            let recursive = Local::<v8::Object>::try_from(args.get(1))
-                .ok()
+            let recursive = as_obj(args.get(1))
                 .and_then(|o| get_prop(scope, o, "recursive"))
                 .is_some_and(|v| v.boolean_value(scope));
             let Some(target) = join_path(&dir_path, &name) else {
@@ -735,10 +700,7 @@ unsafe extern "C" fn cb_fs_dir_method(info: *const FunctionCallbackInfo) {
         }
         3 => {
             // resolve(possibleDescendant)
-            let Some((o2, p2, _)) = Local::<v8::Object>::try_from(args.get(0))
-                .ok()
-                .and_then(|o| handle_meta(scope, o))
-            else {
+            let Some((o2, p2, _)) = as_obj(args.get(0)).and_then(|o| handle_meta(scope, o)) else {
                 let nul = v8::null(scope);
                 if let Some(p) = p_resolve(scope, nul.into()) {
                     rv.set(p);
@@ -897,12 +859,7 @@ unsafe extern "C" fn cb_fs_dir_method(info: *const FunctionCallbackInfo) {
 }
 
 // packed data: (slot << 4) | op  (0 = getFile, 1 = createWritable)
-unsafe extern "C" fn cb_fs_file_method(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_fs_file_method(scope, args, mut rv) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let (slot, op) = (packed >> 4, packed & 15);
     let global = scope.get_current_context().global(scope);
@@ -953,9 +910,7 @@ unsafe extern "C" fn cb_fs_file_method(info: *const FunctionCallbackInfo) {
         let Some(u8_copy) = v8_u8_from_slice(scope, &stored) else {
             return;
         };
-        let Some(file_ctor) =
-            get_prop(scope, global, "File").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        else {
+        let Some(file_ctor) = prop_fn(scope, global, "File") else {
             return;
         };
         let parts_arr = v8::Array::new_with_elements(scope, &[u8_copy.into()]);
@@ -966,8 +921,7 @@ unsafe extern "C" fn cb_fs_file_method(info: *const FunctionCallbackInfo) {
             }
         }
     } else {
-        let keep = Local::<v8::Object>::try_from(args.get(0))
-            .ok()
+        let keep = as_obj(args.get(0))
             .and_then(|o| get_prop(scope, o, "keepExistingData"))
             .is_some_and(|v| v.boolean_value(scope));
         let init_bytes = if keep { stored } else { Vec::new() };
@@ -990,8 +944,7 @@ unsafe extern "C" fn cb_fs_file_method(info: *const FunctionCallbackInfo) {
                 set_prop(scope, sink, mname, f.into());
             }
         }
-        let w = get_prop(scope, global, "WritableStream")
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        let w = prop_fn(scope, global, "WritableStream")
             .and_then(|ctor| ctor.new_instance(scope, &[sink.into()]))
             .inspect(|ws| {
                 let _ = ws.set_prototype(scope, proto.into());
@@ -1016,25 +969,15 @@ unsafe extern "C" fn cb_fs_file_method(info: *const FunctionCallbackInfo) {
             rv.set(p);
         }
     }
-}
+});
 
 // packed data: (slot << 4) | op  (0=write, 1=seek, 2=truncate, 3=close, 4=abort)
-unsafe extern "C" fn cb_fs_writable_method(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let (packed, this) = if let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) {
-        let pk = ctx
-            .get_index(scope, 0)
-            .and_then(|v| v.int32_value(scope))
-            .unwrap_or(0);
-        let Some(w) = ctx
-            .get_index(scope, 1)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+webidl_cb!(fn cb_fs_writable_method(scope, args, mut rv) {
+    let (packed, this) = if let Some(ctx) = as_arr(args.data()) {
+        let pk = idx_i32(scope, ctx, 0).unwrap_or(0);
+        let Some(w) = idx_arr(scope, ctx, 1)
             .and_then(|b| b.get_index(scope, 0))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
         else {
             return;
         };
@@ -1075,7 +1018,7 @@ unsafe extern "C" fn cb_fs_writable_method(info: *const FunctionCallbackInfo) {
             let mut data_val = arg;
             let mut opt_pos: Option<usize> = None;
             let mut opt_size: Option<usize> = None;
-            if let Ok(o) = Local::<v8::Object>::try_from(arg) {
+            if let Some(o) = as_obj(arg) {
                 if let Some(tv) = get_prop(scope, o, "type").filter(|v| v.is_string()) {
                     let ts = tv.to_rust_string_lossy(scope);
                     if matches!(ts.as_str(), "write" | "seek" | "truncate") {
@@ -1083,14 +1026,10 @@ unsafe extern "C" fn cb_fs_writable_method(info: *const FunctionCallbackInfo) {
                         if let Some(dv) = get_prop(scope, o, "data") {
                             data_val = dv;
                         }
-                        if let Some(pv) =
-                            get_prop(scope, o, "position").and_then(|v| v.uint32_value(scope))
-                        {
+                        if let Some(pv) = prop_u32(scope, o, "position") {
                             opt_pos = Some(pv as usize);
                         }
-                        if let Some(sv) =
-                            get_prop(scope, o, "size").and_then(|v| v.uint32_value(scope))
-                        {
+                        if let Some(sv) = prop_u32(scope, o, "size") {
                             opt_size = Some(sv as usize);
                         }
                     }
@@ -1251,7 +1190,7 @@ unsafe extern "C" fn cb_fs_writable_method(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
 fn def_method(
     scope: &mut v8::PinScope<'_, '_>,
@@ -1287,9 +1226,7 @@ pub fn install_opfs(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Obje
     }
 
     if let Some(fsh_p) = proto_of(scope, global, "FileSystemHandle") {
-        if let Some(oc) =
-            get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(oc) = prop_obj(scope, global, "Object") {
             for (name, cb) in [
                 ("kind", cb_fs_handle_kind as RawCb),
                 ("name", cb_fs_handle_name as RawCb),

@@ -4,23 +4,18 @@
 //!
 //! Split partner of `domcore_elem_box_d2.rs`.
 
-use v8::{
-    FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, PropertyDescriptor, ReturnValue,
-};
+use v8::{FunctionCallbackArguments, Local, Name, PropertyDescriptor};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::crypto_keys_d1p::set_str;
 use super::domcore_node_d2::nid_val;
 use super::svg_values_d1q::{set_num, svg_dmth, svg_proto};
+use super::v8_util::{as_arr, as_obj, idx_obj, prop_bool, prop_i32, prop_obj, prop_u32, webidl_cb};
 
 // ---------- animate / getAnimations -----------------------------------------
 
-pub(super) unsafe extern "C" fn cb_anim_end_timer(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(arr) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(pub(super) fn cb_anim_end_timer(scope, args) {
+    let Some(arr) = as_arr(args.data()) else {
         return;
     };
     let (Some(el), Some(dur_s)) = (arr.get_index(scope, 0), arr.get_index(scope, 1)) else {
@@ -38,34 +33,23 @@ pub(super) unsafe extern "C" fn cb_anim_end_timer(info: *const FunctionCallbackI
             &[el, ev_n.into(), emp.into(), dur_s],
         );
     }
-}
+});
 
-pub(super) unsafe extern "C" fn cb_anim_timing(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_anim_timing(scope, args, mut rv) {
     let o = v8::Object::new(scope);
     set_prop(scope, o, "duration", args.data());
     rv.set(o.into());
-}
+});
 
-pub(super) unsafe extern "C" fn cb_anim_noop(_: *const FunctionCallbackInfo) {}
+pub(super) unsafe extern "C" fn cb_anim_noop(_: *const v8::FunctionCallbackInfo) {}
 
-pub(super) unsafe extern "C" fn cb_el_animate(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_el_animate(scope, args, mut rv) {
     let this = args.this();
     let opt = args.get(1);
     let dur_v: Local<v8::Value> = if opt.is_number() {
         opt
     } else {
-        Local::<v8::Object>::try_from(opt)
-            .ok()
+        as_obj(opt)
             .and_then(|o| get_prop(scope, o, "duration"))
             .filter(|v| v.boolean_value(scope))
             .unwrap_or_else(|| v8::Integer::new(scope, 0).into())
@@ -139,14 +123,11 @@ pub(super) unsafe extern "C" fn cb_el_animate(info: *const FunctionCallbackInfo)
     set_prop(scope, out, "onfinish", nl.into());
     set_prop(scope, out, "oncancel", nl.into());
     rv.set(out.into());
-}
+});
 
-pub(super) unsafe extern "C" fn cb_el_get_animations(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_el_get_animations(scope, mut rv) {
     rv.set(v8::Array::new(scope, 0).into());
-}
+});
 
 // ---------- ParentNode & ChildNode mutators ---------------------------------
 
@@ -156,36 +137,28 @@ fn convert_nodes<'s>(
     args: &FunctionCallbackArguments<'s>,
 ) -> Option<Vec<Local<'s, v8::Object>>> {
     let mut out = Vec::with_capacity(args.length() as usize);
-    let doc =
-        get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let doc = prop_obj(scope, global, "document")?;
     for i in 0..args.length() {
         let n = args.get(i);
-        if let Ok(no) = Local::<v8::Object>::try_from(n) {
+        if let Some(no) = as_obj(n) {
             if crate::dom_wrapper::dom_node_nid(scope, no).is_some() {
                 out.push(no);
                 continue;
             }
         }
         let s = n.to_string(scope)?;
-        let tn = call_method(scope, doc, "createTextNode", &[s.into()])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+        let tn = call_method(scope, doc, "createTextNode", &[s.into()]).and_then(as_obj)?;
         out.push(tn);
     }
     Some(out)
 }
 
-pub(super) unsafe extern "C" fn cb_el_remove(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_el_remove(scope, args) {
     let this = args.this();
-    if let Some(p) =
-        get_prop(scope, this, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(p) = prop_obj(scope, this, "parentNode") {
         let _ = call_method(scope, p, "removeChild", &[this.into()]);
     }
-}
+});
 
 fn convert_nodes_into_node<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -195,22 +168,15 @@ fn convert_nodes_into_node<'s>(
     if conv.len() == 1 {
         return Some(conv[0]);
     }
-    let doc =
-        get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    let frag = call_method(scope, doc, "createDocumentFragment", &[])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let doc = prop_obj(scope, global, "document")?;
+    let frag = call_method(scope, doc, "createDocumentFragment", &[]).and_then(as_obj)?;
     for n in conv {
         call_method(scope, frag, "appendChild", &[n.into()])?;
     }
     Some(frag)
 }
 
-pub(crate) unsafe extern "C" fn cb_el_append(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(crate) fn cb_el_append(scope, global, args) {
     let Some(conv) = convert_nodes(scope, global, &args) else {
         return;
     };
@@ -221,14 +187,9 @@ pub(crate) unsafe extern "C" fn cb_el_append(info: *const FunctionCallbackInfo) 
     if let Some(node) = convert_nodes_into_node(scope, global, conv) {
         let _ = call_method(scope, this, "appendChild", &[node.into()]);
     }
-}
+});
 
-pub(crate) unsafe extern "C" fn cb_el_prepend(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(crate) fn cb_el_prepend(scope, global, args) {
     let Some(conv) = convert_nodes(scope, global, &args) else {
         return;
     };
@@ -245,19 +206,14 @@ pub(crate) unsafe extern "C" fn cb_el_prepend(info: *const FunctionCallbackInfo)
             let _ = call_method(scope, this, "appendChild", &[node.into()]);
         }
     }
-}
+});
 
-pub(crate) unsafe extern "C" fn cb_el_replace_children(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(crate) fn cb_el_replace_children(scope, global, args) {
     let Some(conv) = convert_nodes(scope, global, &args) else {
         return;
     };
     let this = args.this();
-    if !get_prop(scope, global, "__moCount").is_some_and(|v| v.boolean_value(scope)) {
+    if !prop_bool(scope, global, "__moCount") {
         let mut prev: Option<Local<v8::Value>> = None;
         let mut steps = 0usize;
         while let Some(c) = get_prop(scope, this, "firstChild").filter(|v| v.boolean_value(scope)) {
@@ -280,22 +236,16 @@ pub(crate) unsafe extern "C" fn cb_el_replace_children(info: *const FunctionCall
         return;
     }
     let old_nids = v8::Array::new(scope, 0);
-    if let Some(cn) =
-        get_prop(scope, this, "childNodes").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(cn) = prop_obj(scope, this, "childNodes") {
         const MAX_REPLACE_CHILDREN_SNAP: u32 = 100_000;
-        let clen = get_prop(scope, cn, "length")
-            .and_then(|v| v.uint32_value(scope))
+        let clen = prop_u32(scope, cn, "length")
             .unwrap_or(0)
             .min(MAX_REPLACE_CHILDREN_SNAP);
         for i in 0..clen {
             if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
                 break;
             }
-            if let Some(no) = cn
-                .get_index(scope, i)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(no) = idx_obj(scope, cn, i) {
                 let nv = nid_val(scope, no);
                 old_nids.set_index(scope, i, nv);
             }
@@ -342,19 +292,13 @@ pub(crate) unsafe extern "C" fn cb_el_replace_children(info: *const FunctionCall
             nl,
         ],
     );
-}
+});
 
 // mode: 0 = before, 1 = after, 2 = replaceWith
-pub(super) unsafe extern "C" fn cb_el_before_after_replace(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_el_before_after_replace(scope, args) {
     let mode = args.data().int32_value(scope).unwrap_or(0);
     let this = args.this();
-    let Some(parent) =
-        get_prop(scope, this, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(parent) = prop_obj(scope, this, "parentNode") else {
         return;
     };
     let global = scope.get_current_context().global(scope);
@@ -387,18 +331,14 @@ pub(super) unsafe extern "C" fn cb_el_before_after_replace(info: *const Function
         }
         prev = Some(c);
         steps += 1;
-        cur = Local::<v8::Object>::try_from(c)
-            .ok()
-            .and_then(|co| get_prop(scope, co, "nextSibling"));
+        cur = as_obj(c).and_then(|co| get_prop(scope, co, "nextSibling"));
     }
     let ref_v = cur
         .filter(|v| !v.is_null_or_undefined())
         .unwrap_or_else(|| v8::null(scope).into());
     if mode == 2 && !in_conv(this.into()) {
         if conv.len() == 1 {
-            let nt = get_prop(scope, conv[0], "nodeType")
-                .and_then(|v| v.int32_value(scope))
-                .unwrap_or(0);
+            let nt = prop_i32(scope, conv[0], "nodeType").unwrap_or(0);
             if nt != 11 {
                 let _ = call_method(
                     scope,
@@ -409,14 +349,12 @@ pub(super) unsafe extern "C" fn cb_el_before_after_replace(info: *const Function
                 return;
             }
         }
-        if get_prop(scope, global, "__moCount").is_some_and(|v| v.boolean_value(scope)) {
+        if prop_bool(scope, global, "__moCount") {
             let nl: Local<v8::Value> = v8::null(scope).into();
-            let prev_nid = get_prop(scope, this, "previousSibling")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            let prev_nid = prop_obj(scope, this, "previousSibling")
                 .map(|o| nid_val(scope, o))
                 .unwrap_or(nl);
-            let next_nid = get_prop(scope, this, "nextSibling")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            let next_nid = prop_obj(scope, this, "nextSibling")
                 .map(|o| nid_val(scope, o))
                 .unwrap_or(nl);
             let removed = v8::Array::new(scope, 1);
@@ -427,21 +365,12 @@ pub(super) unsafe extern "C" fn cb_el_before_after_replace(info: *const Function
             let added = v8::Array::new(scope, 0);
             let mut ai = 0u32;
             for n in conv {
-                let nt = get_prop(scope, n, "nodeType")
-                    .and_then(|v| v.int32_value(scope))
-                    .unwrap_or(0);
+                let nt = prop_i32(scope, n, "nodeType").unwrap_or(0);
                 if nt == 11 {
-                    if let Some(cn) = get_prop(scope, n, "childNodes")
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    {
-                        let flen = get_prop(scope, cn, "length")
-                            .and_then(|v| v.uint32_value(scope))
-                            .unwrap_or(0);
+                    if let Some(cn) = prop_obj(scope, n, "childNodes") {
+                        let flen = prop_u32(scope, cn, "length").unwrap_or(0);
                         for j in 0..flen {
-                            if let Some(ch) = cn
-                                .get_index(scope, j)
-                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                            {
+                            if let Some(ch) = idx_obj(scope, cn, j) {
                                 let nv = nid_val(scope, ch);
                                 added.set_index(scope, ai, nv);
                                 ai += 1;
@@ -488,7 +417,7 @@ pub(super) unsafe extern "C" fn cb_el_before_after_replace(info: *const Function
             return;
         }
     }
-}
+});
 
 pub(super) fn install_element_anim_and_mutators(
     scope: &mut v8::PinScope<'_, '_>,

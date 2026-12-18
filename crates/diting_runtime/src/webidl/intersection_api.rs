@@ -14,10 +14,14 @@ use super::value_families::{
     build_iface, call_method, define_method_on, is_instance_of_global, object_create,
     parse_optional_dict, reflect_construct, require_args, require_new, seal_iface,
 };
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, ReturnValue};
+use v8::{Local, Name};
 
 #[path = "observer_cache_d2.rs"]
 pub(super) mod observer_cache;
+use super::v8_util::{
+    as_arr, as_fn, as_obj, as_set, idx_arr, idx_bool, idx_f64, idx_obj, idx_str, idx_u32, istr,
+    webidl_cb,
+};
 pub(super) use observer_cache::{
     box_reflect_rect, matched_box_reflect, svg_elem_vp_rect, IoPassCache,
 };
@@ -104,7 +108,7 @@ fn fire_observer(
 ) -> FireOutcome {
     let mut outcome = FireOutcome::default();
     let is_initial = mode == FireMode::Initial;
-    let ck = v8::String::new(scope, "connected").unwrap();
+    let ck = istr(scope, b"connected");
     if !st
         .get(scope, ck.into())
         .is_some_and(|v| v.boolean_value(scope))
@@ -112,7 +116,7 @@ fn fire_observer(
     {
         return outcome;
     }
-    let fk = v8::String::new(scope, "fires").unwrap();
+    let fk = istr(scope, b"fires");
     let fires = st
         .get(scope, fk.into())
         .and_then(|v| v.uint32_value(scope))
@@ -120,21 +124,11 @@ fn fire_observer(
     if !is_initial && fires >= MAX_FIRES {
         return outcome;
     }
-    let (Some(ep), Some(eslots)) = (
-        ctx_arr
-            .get_index(scope, 2)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        ctx_arr
-            .get_index(scope, 3)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-    ) else {
+    let (Some(ep), Some(eslots)) = (idx_obj(scope, ctx_arr, 2), idx_obj(scope, ctx_arr, 3)) else {
         return outcome;
     };
-    let sk = v8::String::new(scope, "sent").unwrap();
-    let Some(sent_wm) = st
-        .get(scope, sk.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let sk = istr(scope, b"sent");
+    let Some(sent_wm) = st.get(scope, sk.into()).and_then(as_obj) else {
         return outcome;
     };
 
@@ -149,16 +143,10 @@ fn fire_observer(
     let root_ctx = build_root_clip_context(scope, global, st, pass_cache);
 
     let mut thresholds: Vec<f64> = Vec::new();
-    let thk = v8::String::new(scope, "thresholds").unwrap();
-    if let Some(th_arr) = st
-        .get(scope, thk.into())
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    let thk = istr(scope, b"thresholds");
+    if let Some(th_arr) = st.get(scope, thk.into()).and_then(as_arr) {
         for i in 0..th_arr.length() {
-            if let Some(n) = th_arr
-                .get_index(scope, i)
-                .and_then(|v| v.number_value(scope))
-            {
+            if let Some(n) = idx_f64(scope, th_arr, i) {
                 thresholds.push(n);
             }
         }
@@ -167,10 +155,10 @@ fn fire_observer(
         thresholds.push(0.0);
     }
 
-    let pk = v8::String::new(scope, "performance").unwrap();
+    let pk = istr(scope, b"performance");
     let now_time = global
         .get(scope, pk.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .and_then(|p| call_method(scope, p, "now", &[]))
         .unwrap_or_else(|| v8::Number::new(scope, 0.0).into());
     let now_ms = now_time.number_value(scope).unwrap_or(0.0);
@@ -178,31 +166,27 @@ fn fire_observer(
     let records = v8::Array::new(scope, 0);
     let mut rec_count = 0u32;
 
-    let tvk = v8::String::new(scope, "trackVisibility").unwrap();
+    let tvk = istr(scope, b"trackVisibility");
     let is_vis = st
         .get(scope, tvk.into())
         .is_some_and(|v| v.boolean_value(scope));
-    let dk = v8::String::new(scope, "delay").unwrap();
+    let dk = istr(scope, b"delay");
     let delay_ms = st
         .get(scope, dk.into())
         .and_then(|v| v.number_value(scope))
         .filter(|n| n.is_finite() && *n > 0.0)
         .unwrap_or(0.0);
-    let ltk = v8::String::new(scope, "lastTimes").unwrap();
-    let last_times_wm = st
-        .get(scope, ltk.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    let pend_k = v8::String::new(scope, "pending").unwrap();
-    let pend_set = st
-        .get(scope, pend_k.into())
-        .and_then(|v| Local::<v8::Set>::try_from(v).ok());
+    let ltk = istr(scope, b"lastTimes");
+    let last_times_wm = st.get(scope, ltk.into()).and_then(as_obj);
+    let pend_k = istr(scope, b"pending");
+    let pend_set = st.get(scope, pend_k.into()).and_then(as_set);
     let mut min_wait_ms: Option<f64> = None;
 
     for &target in targets {
         if scope.is_execution_terminating() {
             return outcome;
         }
-        let Ok(to) = Local::<v8::Object>::try_from(target) else {
+        let Some(to) = as_obj(target) else {
             continue;
         };
         let prev_key = wm_get(scope, sent_wm, target)
@@ -220,7 +204,7 @@ fn fire_observer(
             // target is disconnected or uses the implicit root in an inactive
             // document; an explicit root observing a connected target in a
             // different document still emits a non-intersecting entry.
-            let conn_k = v8::String::new(scope, "isConnected").unwrap();
+            let conn_k = istr(scope, b"isConnected");
             let is_conn = to
                 .get(scope, conn_k.into())
                 .is_some_and(|v| v.boolean_value(scope));
@@ -327,7 +311,7 @@ fn fire_observer(
 
     if let Some(wait_ms) = min_wait_ms {
         outcome.deferred_by_delay = true;
-        let bk = v8::String::new(scope, "burstScheduled").unwrap();
+        let bk = istr(scope, b"burstScheduled");
         let already = st
             .get(scope, bk.into())
             .is_some_and(|v| v.boolean_value(scope));
@@ -342,11 +326,8 @@ fn fire_observer(
                 .constructor_behavior(v8::ConstructorBehavior::Throw)
                 .build(scope)
             {
-                let stk = v8::String::new(scope, "setTimeout").unwrap();
-                if let Some(st_fn) = global
-                    .get(scope, stk.into())
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                {
+                let stk = istr(scope, b"setTimeout");
+                if let Some(st_fn) = global.get(scope, stk.into()).and_then(as_fn) {
                     let ms_v = v8::Number::new(scope, wait_ms.ceil() + 2.0);
                     let _ = st_fn.call(scope, global.into(), &[cb.into(), ms_v.into()]);
                 }
@@ -364,11 +345,8 @@ fn fire_observer(
             v8::Integer::new_from_unsigned(scope, fires + 1).into(),
         );
     }
-    let cbk = v8::String::new(scope, "callback").unwrap();
-    if let Some(cb) = st
-        .get(scope, cbk.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    let cbk = istr(scope, b"callback");
+    if let Some(cb) = st.get(scope, cbk.into()).and_then(as_fn) {
         outcome.fired_callback = true;
         v8::tc_scope!(let tc, scope);
         if cb
@@ -376,11 +354,8 @@ fn fire_observer(
             .is_none()
         {
             if let Some(exc) = tc.exception() {
-                let rk = v8::String::new(tc, "__diting_reportUncaughtError").unwrap();
-                if let Some(rep) = global
-                    .get(tc, rk.into())
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                {
+                let rk = istr(tc, b"__diting_reportUncaughtError");
+                if let Some(rep) = global.get(tc, rk.into()).and_then(as_fn) {
                     let _ = rep.call(tc, global.into(), &[exc]);
                 }
             }
@@ -394,39 +369,27 @@ fn ensure_mo_wired(
     global: Local<v8::Object>,
     ctx_arr: Local<v8::Array>,
 ) {
-    let Some(wired_wm) = ctx_arr
-        .get_index(scope, 4)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(wired_wm) = idx_obj(scope, ctx_arr, 4) else {
         return;
     };
-    let dk = v8::String::new(scope, "document").unwrap();
-    let dek = v8::String::new(scope, "documentElement").unwrap();
-    let bk = v8::String::new(scope, "body").unwrap();
-    let Some(doc) = global
-        .get(scope, dk.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let dk = istr(scope, b"document");
+    let dek = istr(scope, b"documentElement");
+    let bk = istr(scope, b"body");
+    let Some(doc) = global.get(scope, dk.into()).and_then(as_obj) else {
         return;
     };
     let Some(root_node) = doc
         .get(scope, dek.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .or_else(|| {
-            doc.get(scope, bk.into())
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        })
+        .and_then(as_obj)
+        .or_else(|| doc.get(scope, bk.into()).and_then(as_obj))
     else {
         return;
     };
     if wm_get(scope, wired_wm, root_node.into()).is_some_and(|v| !v.is_undefined()) {
         return;
     }
-    let mok = v8::String::new(scope, "MutationObserver").unwrap();
-    let Some(mo_ctor) = global
-        .get(scope, mok.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let mok = istr(scope, b"MutationObserver");
+    let Some(mo_ctor) = global.get(scope, mok.into()).and_then(as_fn) else {
         return;
     };
     let Some(mo_cb) = v8::Function::builder_raw(cb_io_mo_cb)
@@ -442,9 +405,9 @@ fn ensure_mo_wired(
     };
     super::history_mo_d1i::mo_mark_signal_only(tc, mo);
     let opts = v8::Object::new(tc);
-    let cl = v8::String::new(tc, "childList").unwrap();
-    let at = v8::String::new(tc, "attributes").unwrap();
-    let sub = v8::String::new(tc, "subtree").unwrap();
+    let cl = istr(tc, b"childList");
+    let at = istr(tc, b"attributes");
+    let sub = istr(tc, b"subtree");
     let t: Local<v8::Value> = v8::Boolean::new(tc, true).into();
     let _ = opts.set(tc, cl.into(), t);
     let _ = opts.set(tc, at.into(), t);
@@ -457,61 +420,35 @@ fn ensure_mo_wired(
 // Callbacks
 // ---------------------------------------------------------------------------
 
-unsafe extern "C" fn cb_ioe_illegal_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_ioe_illegal_ctor(scope, args) {
     let prefix = if args.is_construct_call() {
         Some("Failed to construct 'IntersectionObserverEntry'")
     } else {
         None
     };
     fail(scope, "Illegal constructor", prefix);
-}
+});
 
-unsafe extern "C" fn cb_ioe_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(data) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_ioe_get(scope, args, mut rv) {
+    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         illegal_invocation(scope);
         return;
     };
-    let Some(wm) = data
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(wm) = idx_obj(scope, data, 0) else {
         illegal_invocation(scope);
         return;
     };
-    let idx = data
-        .get_index(scope, 1)
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
-    let Some(vals) =
-        wm_get(scope, wm, args.this().into()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let idx = idx_u32(scope, data, 1).unwrap_or(0);
+    let Some(vals) = wm_get(scope, wm, args.this().into()).and_then(as_arr) else {
         illegal_invocation(scope);
         return;
     };
     if let Some(v) = vals.get_index(scope, idx) {
         rv.set(v);
     }
-}
+});
 
-unsafe extern "C" fn cb_io_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
+webidl_cb!(fn cb_io_ctor(scope, args, mut rv) {
     const PRE: &str = "Failed to construct 'IntersectionObserver'";
     if !require_new(scope, &args, PRE) || !require_args(scope, args.length(), 1, PRE) {
         return;
@@ -524,19 +461,11 @@ unsafe extern "C" fn cb_io_ctor(info: *const FunctionCallbackInfo) {
     let Some(opt) = parse_optional_dict(scope, args.get(1), "IntersectionObserverInit", PRE) else {
         return;
     };
-    let Some(ctx_arr) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(ctx_arr) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
-    let (Some(slots_wm), Some(live_arr)) = (
-        ctx_arr
-            .get_index(scope, 0)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        ctx_arr
-            .get_index(scope, 1)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok()),
-    ) else {
+    let (Some(slots_wm), Some(live_arr)) = (idx_obj(scope, ctx_arr, 0), idx_arr(scope, ctx_arr, 1))
+    else {
         return;
     };
     let global = scope.get_current_context().global(scope);
@@ -564,9 +493,8 @@ unsafe extern "C" fn cb_io_ctor(info: *const FunctionCallbackInfo) {
     for (i, &t) in thresholds.iter().enumerate() {
         ths_arr.set_index(scope, i as u32, v8::Number::new(scope, f64::from(t)).into());
     }
-    let root_in_other_doc = Local::<v8::Object>::try_from(root)
-        .ok()
-        .is_some_and(|ro| observer_cache::is_node_in_other_doc(scope, global, ro));
+    let root_in_other_doc =
+        as_obj(root).is_some_and(|ro| observer_cache::is_node_in_other_doc(scope, global, ro));
     let st = v8::Object::new(scope);
     let pairs: [(&str, Local<v8::Value>); 17] = [
         ("callback", cb),
@@ -607,39 +535,23 @@ unsafe extern "C" fn cb_io_ctor(info: *const FunctionCallbackInfo) {
     let len = live_arr.length();
     live_arr.set_index(scope, len, self_v);
     rv.set(self_v);
-}
+});
 
-unsafe extern "C" fn cb_io_prop_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(data) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_io_prop_get(scope, args, mut rv) {
+    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         illegal_invocation(scope);
         return;
     };
-    let Some(wm) = data
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(wm) = idx_obj(scope, data, 0) else {
         illegal_invocation(scope);
         return;
     };
-    let idx = data
-        .get_index(scope, 1)
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0) as usize;
+    let idx = idx_u32(scope, data, 1).unwrap_or(0) as usize;
     let Some(&prop) = IO_PROPS.get(idx) else {
         illegal_invocation(scope);
         return;
     };
-    let Some(st) =
-        wm_get(scope, wm, args.this().into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
         illegal_invocation(scope);
         return;
     };
@@ -648,7 +560,7 @@ unsafe extern "C" fn cb_io_prop_get(info: *const FunctionCallbackInfo) {
         return;
     };
     if prop == "thresholds" {
-        if let Ok(src) = Local::<v8::Array>::try_from(val) {
+        if let Some(src) = as_arr(val) {
             let copy = v8::Array::new(scope, src.length() as i32);
             for i in 0..src.length() {
                 if let Some(el) = src.get_index(scope, i) {
@@ -656,10 +568,10 @@ unsafe extern "C" fn cb_io_prop_get(info: *const FunctionCallbackInfo) {
                 }
             }
             let global = scope.get_current_context().global(scope);
-            let ok = v8::String::new(scope, "Object").unwrap();
+            let ok = istr(scope, b"Object");
             let frozen = global
                 .get(scope, ok.into())
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
                 .and_then(|o| call_method(scope, o, "freeze", &[copy.into()]))
                 .unwrap_or_else(|| copy.into());
             rv.set(frozen);
@@ -667,55 +579,34 @@ unsafe extern "C" fn cb_io_prop_get(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set(val);
-}
+});
 
-unsafe extern "C" fn cb_io_disconnect(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(ctx_arr) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_io_disconnect(scope, args) {
+    let Some(ctx_arr) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         illegal_invocation(scope);
         return;
     };
-    let (Some(slots_wm), Some(live_arr)) = (
-        ctx_arr
-            .get_index(scope, 0)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        ctx_arr
-            .get_index(scope, 1)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok()),
-    ) else {
+    let (Some(slots_wm), Some(live_arr)) = (idx_obj(scope, ctx_arr, 0), idx_arr(scope, ctx_arr, 1))
+    else {
         illegal_invocation(scope);
         return;
     };
     let this = args.this();
-    let Some(st) =
-        wm_get(scope, slots_wm, this.into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(st) = wm_get(scope, slots_wm, this.into()).and_then(as_obj) else {
         illegal_invocation(scope);
         return;
     };
-    let ck = v8::String::new(scope, "connected").unwrap();
+    let ck = istr(scope, b"connected");
     let _ = st.set(scope, ck.into(), v8::Boolean::new(scope, false).into());
-    let tk = v8::String::new(scope, "targets").unwrap();
-    if let Some(tset) = st
-        .get(scope, tk.into())
-        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
-    {
+    let tk = istr(scope, b"targets");
+    if let Some(tset) = st.get(scope, tk.into()).and_then(as_set) {
         tset.clear();
     }
-    let pk = v8::String::new(scope, "pending").unwrap();
-    if let Some(pset) = st
-        .get(scope, pk.into())
-        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
-    {
+    let pk = istr(scope, b"pending");
+    if let Some(pset) = st.get(scope, pk.into()).and_then(as_set) {
         pset.clear();
     }
-    let qk = v8::String::new(scope, "queued").unwrap();
+    let qk = istr(scope, b"queued");
     let _ = st.set(scope, qk.into(), v8::Boolean::new(scope, false).into());
     let idx_v = call_method(scope, live_arr.into(), "indexOf", &[this.into()])
         .and_then(|v| v.int32_value(scope))
@@ -725,43 +616,33 @@ unsafe extern "C" fn cb_io_disconnect(info: *const FunctionCallbackInfo) {
         let one: Local<v8::Value> = v8::Integer::new(scope, 1).into();
         let _ = call_method(scope, live_arr.into(), "splice", &[iv, one]);
     }
-}
+});
 
-unsafe extern "C" fn cb_io_fire_microtask(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Ok(arr) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_io_fire_microtask(scope, args) {
+    let Some(arr) = as_arr(args.data()) else {
         return;
     };
     let (Some(ctx_arr), Some(obs), Some(st)) = (
-        arr.get_index(scope, 0)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok()),
-        arr.get_index(scope, 1)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        arr.get_index(scope, 2)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        idx_arr(scope, arr, 0),
+        idx_obj(scope, arr, 1),
+        idx_obj(scope, arr, 2),
     ) else {
         return;
     };
-    let qk = v8::String::new(scope, "queued").unwrap();
+    let qk = istr(scope, b"queued");
     let _ = st.set(scope, qk.into(), v8::Boolean::new(scope, false).into());
-    let ck = v8::String::new(scope, "connected").unwrap();
+    let ck = istr(scope, b"connected");
     if !st
         .get(scope, ck.into())
         .is_some_and(|v| v.boolean_value(scope))
     {
         return;
     }
-    let pk = v8::String::new(scope, "pending").unwrap();
-    let tk = v8::String::new(scope, "targets").unwrap();
+    let pk = istr(scope, b"pending");
+    let tk = istr(scope, b"targets");
     let (Some(pset), Some(tset)) = (
-        st.get(scope, pk.into())
-            .and_then(|v| Local::<v8::Set>::try_from(v).ok()),
-        st.get(scope, tk.into())
-            .and_then(|v| Local::<v8::Set>::try_from(v).ok()),
+        st.get(scope, pk.into()).and_then(as_set),
+        st.get(scope, tk.into()).and_then(as_set),
     ) else {
         return;
     };
@@ -782,7 +663,7 @@ unsafe extern "C" fn cb_io_fire_microtask(info: *const FunctionCallbackInfo) {
         return;
     }
     let global = scope.get_current_context().global(scope);
-    let hit_k = v8::String::new(scope, "hasIframeTarget").unwrap();
+    let hit_k = istr(scope, b"hasIframeTarget");
     let has_iframe = st
         .get(scope, hit_k.into())
         .is_some_and(|v| v.boolean_value(scope));
@@ -812,41 +693,30 @@ unsafe extern "C" fn cb_io_fire_microtask(info: *const FunctionCallbackInfo) {
     {
         set_st_str(scope, st, "lastStamp", &stamp_before);
     }
-}
+});
 
-unsafe extern "C" fn cb_io_fire_burst(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Ok(arr) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_io_fire_burst(scope, args) {
+    let Some(arr) = as_arr(args.data()) else {
         return;
     };
     let (Some(ctx_arr), Some(obs), Some(st)) = (
-        arr.get_index(scope, 0)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok()),
-        arr.get_index(scope, 1)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        arr.get_index(scope, 2)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        idx_arr(scope, arr, 0),
+        idx_obj(scope, arr, 1),
+        idx_obj(scope, arr, 2),
     ) else {
         return;
     };
-    let bk = v8::String::new(scope, "burstScheduled").unwrap();
+    let bk = istr(scope, b"burstScheduled");
     let _ = st.set(scope, bk.into(), v8::Boolean::new(scope, false).into());
-    let ck = v8::String::new(scope, "connected").unwrap();
-    let tk = v8::String::new(scope, "targets").unwrap();
+    let ck = istr(scope, b"connected");
+    let tk = istr(scope, b"targets");
     if !st
         .get(scope, ck.into())
         .is_some_and(|v| v.boolean_value(scope))
     {
         return;
     }
-    let Some(tset) = st
-        .get(scope, tk.into())
-        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
-    else {
+    let Some(tset) = st.get(scope, tk.into()).and_then(as_set) else {
         return;
     };
     let tarr = tset.as_array(scope);
@@ -871,29 +741,18 @@ unsafe extern "C" fn cb_io_fire_burst(info: *const FunctionCallbackInfo) {
         FireMode::ChangedOnly,
         &mut pass_cache,
     );
-}
+});
 
-unsafe extern "C" fn cb_io_refire_microtask(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Ok(ctx_arr) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_io_refire_microtask(scope, args) {
+    let Some(ctx_arr) = as_arr(args.data()) else {
         return;
     };
     ctx_arr.set_index(scope, 5, v8::Boolean::new(scope, false).into());
     if scope.is_execution_terminating() {
         return;
     }
-    let (Some(slots_wm), Some(live_arr)) = (
-        ctx_arr
-            .get_index(scope, 0)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        ctx_arr
-            .get_index(scope, 1)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok()),
-    ) else {
+    let (Some(slots_wm), Some(live_arr)) = (idx_obj(scope, ctx_arr, 0), idx_arr(scope, ctx_arr, 1))
+    else {
         return;
     };
     if live_arr.length() == 0 {
@@ -901,28 +760,21 @@ unsafe extern "C" fn cb_io_refire_microtask(info: *const FunctionCallbackInfo) {
     }
     let global = scope.get_current_context().global(scope);
     let stamp_start = observer_cache::current_io_stamp(scope, global);
-    let last_clean = ctx_arr
-        .get_index(scope, 6)
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let last_clean = idx_str(scope, ctx_arr, 6).unwrap_or_default();
     if !stamp_start.is_empty() && last_clean == stamp_start {
         return;
     }
     let mut snapshot = Vec::with_capacity(live_arr.length() as usize);
     for i in 0..live_arr.length() {
-        if let Some(obs) = live_arr
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(obs) = idx_obj(scope, live_arr, i) {
             snapshot.push(obs);
         }
     }
     let start_ms = observer_cache::perf_now_ms(scope, global);
-    let ck = v8::String::new(scope, "connected").unwrap();
-    let tk = v8::String::new(scope, "targets").unwrap();
-    let hit_k = v8::String::new(scope, "hasIframeTarget").unwrap();
-    let bk = v8::String::new(scope, "burstScheduled").unwrap();
+    let ck = istr(scope, b"connected");
+    let tk = istr(scope, b"targets");
+    let hit_k = istr(scope, b"hasIframeTarget");
+    let bk = istr(scope, b"burstScheduled");
     let mut pass_cache = IoPassCache::default();
     let mut cur_stamp = stamp_start.clone();
     let mut any_evaluated = false;
@@ -933,9 +785,7 @@ unsafe extern "C" fn cb_io_refire_microtask(info: *const FunctionCallbackInfo) {
         if scope.is_execution_terminating() {
             return;
         }
-        let Some(st) =
-            wm_get(scope, slots_wm, obs.into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(st) = wm_get(scope, slots_wm, obs.into()).and_then(as_obj) else {
             continue;
         };
         if !st
@@ -944,10 +794,7 @@ unsafe extern "C" fn cb_io_refire_microtask(info: *const FunctionCallbackInfo) {
         {
             continue;
         }
-        let Some(tset) = st
-            .get(scope, tk.into())
-            .and_then(|v| Local::<v8::Set>::try_from(v).ok())
-        else {
+        let Some(tset) = st.get(scope, tk.into()).and_then(as_set) else {
             continue;
         };
         if tset.size() == 0 {
@@ -1024,43 +871,27 @@ unsafe extern "C" fn cb_io_refire_microtask(info: *const FunctionCallbackInfo) {
     } else {
         ctx_arr.set_index(scope, 6, v8::String::empty(scope).into());
     }
-}
+});
 
-unsafe extern "C" fn cb_io_mo_cb(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Ok(ctx_arr) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_io_mo_cb(scope, args) {
+    let Some(ctx_arr) = as_arr(args.data()) else {
         return;
     };
     schedule_io_refire(scope, ctx_arr);
-}
+});
 
 fn schedule_io_refire(scope: &mut v8::PinScope<'_, '_>, ctx_arr: Local<v8::Array>) {
     if scope.is_execution_terminating() {
         return;
     }
-    if ctx_arr
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        .is_none_or(|a| a.length() == 0)
-    {
+    if idx_arr(scope, ctx_arr, 1).is_none_or(|a| a.length() == 0) {
         return;
     }
-    if ctx_arr
-        .get_index(scope, 5)
-        .is_some_and(|v| v.boolean_value(scope))
-    {
+    if idx_bool(scope, ctx_arr, 5) {
         return;
     }
     let global = scope.get_current_context().global(scope);
-    let last_clean = ctx_arr
-        .get_index(scope, 6)
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let last_clean = idx_str(scope, ctx_arr, 6).unwrap_or_default();
     if !last_clean.is_empty() {
         let cur = observer_cache::current_io_stamp(scope, global);
         if !cur.is_empty() && cur == last_clean {
@@ -1081,21 +912,15 @@ fn schedule_io_refire(scope: &mut v8::PinScope<'_, '_>, ctx_arr: Local<v8::Array
     // the same microtask checkpoint, coalesced to at most once per 16ms frame
     // during rapid load bursts while firing on the leading edge (0ms) after idle.
     let now_ms = observer_cache::perf_now_ms(scope, global);
-    let last_ms = ctx_arr
-        .get_index(scope, 7)
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0);
+    let last_ms = idx_f64(scope, ctx_arr, 7).unwrap_or(0.0);
     let elapsed = now_ms - last_ms;
     let delay_ms = if last_ms > 0.0 && (0.0..IO_FRAME_MS).contains(&elapsed) {
         (IO_FRAME_MS - elapsed).ceil().clamp(1.0, IO_FRAME_MS) as i32
     } else {
         0
     };
-    let stk = v8::String::new(scope, "setTimeout").unwrap();
-    if let Some(st_fn) = global
-        .get(scope, stk.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    let stk = istr(scope, b"setTimeout");
+    if let Some(st_fn) = global.get(scope, stk.into()).and_then(as_fn) {
         let dv = v8::Integer::new(scope, delay_ms);
         if st_fn
             .call(scope, global.into(), &[cb.into(), dv.into()])
@@ -1114,39 +939,24 @@ pub(crate) fn schedule_intersection_recheck(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) {
-    let k = v8::String::new(scope, "__diting_io_ctx").unwrap();
+    let k = istr(scope, b"__diting_io_ctx");
     let sym = v8::Private::for_api(scope, Some(k));
-    if let Some(ctx_arr) = global
-        .get_private(scope, sym)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    if let Some(ctx_arr) = global.get_private(scope, sym).and_then(as_arr) {
         schedule_io_refire(scope, ctx_arr);
     }
 }
 
-unsafe extern "C" fn cb_io_observe(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(ctx_arr) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_io_observe(scope, args) {
+    let Some(ctx_arr) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         illegal_invocation(scope);
         return;
     };
-    let Some(slots_wm) = ctx_arr
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(slots_wm) = idx_obj(scope, ctx_arr, 0) else {
         illegal_invocation(scope);
         return;
     };
     let this = args.this();
-    let Some(st) =
-        wm_get(scope, slots_wm, this.into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(st) = wm_get(scope, slots_wm, this.into()).and_then(as_obj) else {
         illegal_invocation(scope);
         return;
     };
@@ -1162,18 +972,15 @@ unsafe extern "C" fn cb_io_observe(info: *const FunctionCallbackInfo) {
     }
     ensure_mo_wired(scope, global, ctx_arr);
 
-    let ck = v8::String::new(scope, "connected").unwrap();
-    let tk = v8::String::new(scope, "targets").unwrap();
+    let ck = istr(scope, b"connected");
+    let tk = istr(scope, b"targets");
     if !st
         .get(scope, ck.into())
         .is_some_and(|v| v.boolean_value(scope))
     {
         return;
     }
-    let Some(tset) = st
-        .get(scope, tk.into())
-        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
-    else {
+    let Some(tset) = st.get(scope, tk.into()).and_then(as_set) else {
         return;
     };
     if tset.has(scope, el).unwrap_or(false) {
@@ -1182,17 +989,14 @@ unsafe extern "C" fn cb_io_observe(info: *const FunctionCallbackInfo) {
     let _ = tset.add(scope, el);
     set_st_str(scope, st, "lastStamp", "");
     ctx_arr.set_index(scope, 6, v8::String::empty(scope).into());
-    if let Ok(el_obj) = Local::<v8::Object>::try_from(el) {
+    if let Some(el_obj) = as_obj(el) {
         if observer_cache::is_node_in_other_doc(scope, global, el_obj) {
-            let hit_k = v8::String::new(scope, "hasIframeTarget").unwrap();
+            let hit_k = istr(scope, b"hasIframeTarget");
             let _ = st.set(scope, hit_k.into(), v8::Boolean::new(scope, true).into());
         }
     }
-    let pk = v8::String::new(scope, "pending").unwrap();
-    if let Some(pset) = st
-        .get(scope, pk.into())
-        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
-    {
+    let pk = istr(scope, b"pending");
+    if let Some(pset) = st.get(scope, pk.into()).and_then(as_set) {
         let _ = pset.add(scope, el);
     }
 
@@ -1201,7 +1005,7 @@ unsafe extern "C" fn cb_io_observe(info: *const FunctionCallbackInfo) {
     payload.set_index(scope, 1, this.into());
     payload.set_index(scope, 2, st.into());
 
-    let qk = v8::String::new(scope, "queued").unwrap();
+    let qk = istr(scope, b"queued");
     let already_queued = st
         .get(scope, qk.into())
         .is_some_and(|v| v.boolean_value(scope));
@@ -1218,46 +1022,29 @@ unsafe extern "C" fn cb_io_observe(info: *const FunctionCallbackInfo) {
             }
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_io_take_records(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(wm) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_io_take_records(scope, args, mut rv) {
+    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
         illegal_invocation(scope);
         return;
     };
     if wm_get(scope, wm, args.this().into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .is_none()
     {
         illegal_invocation(scope);
         return;
     }
     rv.set(v8::Array::new(scope, 0).into());
-}
+});
 
-unsafe extern "C" fn cb_io_unobserve(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(wm) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_io_unobserve(scope, args) {
+    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
         illegal_invocation(scope);
         return;
     };
-    let Some(st) =
-        wm_get(scope, wm, args.this().into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
         illegal_invocation(scope);
         return;
     };
@@ -1271,28 +1058,19 @@ unsafe extern "C" fn cb_io_unobserve(info: *const FunctionCallbackInfo) {
         fail(scope, "parameter 1 is not of type 'Element'.", Some(PRE));
         return;
     }
-    let tk = v8::String::new(scope, "targets").unwrap();
-    if let Some(tset) = st
-        .get(scope, tk.into())
-        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
-    {
+    let tk = istr(scope, b"targets");
+    if let Some(tset) = st.get(scope, tk.into()).and_then(as_set) {
         let _ = tset.delete(scope, el);
     }
-    let pk = v8::String::new(scope, "pending").unwrap();
-    if let Some(pset) = st
-        .get(scope, pk.into())
-        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
-    {
+    let pk = istr(scope, b"pending");
+    if let Some(pset) = st.get(scope, pk.into()).and_then(as_set) {
         let _ = pset.delete(scope, el);
     }
-    let sk = v8::String::new(scope, "sent").unwrap();
-    if let Some(sent_wm) = st
-        .get(scope, sk.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    let sk = istr(scope, b"sent");
+    if let Some(sent_wm) = st.get(scope, sk.into()).and_then(as_obj) {
         let _ = call_method(scope, sent_wm, "delete", &[el]);
     }
-}
+});
 
 // ---------------------------------------------------------------------------
 // Installer
@@ -1343,7 +1121,7 @@ pub fn install_intersection_api(scope: &mut v8::PinScope<'_, '_>, global: Local<
     ctx_arr.set_index(scope, 5, v8::Boolean::new(scope, false).into());
     ctx_arr.set_index(scope, 6, v8::String::empty(scope).into());
     ctx_arr.set_index(scope, 7, v8::Number::new(scope, 0.0).into());
-    let io_priv_k = v8::String::new(scope, "__diting_io_ctx").unwrap();
+    let io_priv_k = istr(scope, b"__diting_io_ctx");
     let io_priv_sym = v8::Private::for_api(scope, Some(io_priv_k));
     let _ = global.set_private(scope, io_priv_sym, ctx_arr.into());
     let ctx_slot = alloc_patch_slot(scope, global, ctx_arr.into());

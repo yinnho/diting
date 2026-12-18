@@ -19,9 +19,7 @@ use super::finalize_window::{
 };
 use super::htmlelement_api::{get_own_desc, reseat_proto};
 use super::value_families::{build_sub_iface, define_method_on, seal_iface};
-use v8::{
-    FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, PropertyAttribute, ReturnValue,
-};
+use v8::{Local, Name, PropertyAttribute};
 
 pub(crate) fn runtime_shims_external_refs() -> [RawCb; 20] {
     [
@@ -48,30 +46,29 @@ pub(crate) fn runtime_shims_external_refs() -> [RawCb; 20] {
     ]
 }
 
-use super::v8_util::new_wm;
+use super::v8_util::{
+    as_arr, as_fn, as_obj, idx_fn, idx_i32, idx_map, idx_obj, istr, new_wm, webidl_cb,
+};
 
 fn object_create_null<'s>(scope: &mut v8::PinScope<'s, '_>) -> Option<Local<'s, v8::Object>> {
     let global = scope.get_current_context().global(scope);
-    let ok = v8::String::new(scope, "Object").unwrap();
-    let ck = v8::String::new(scope, "create").unwrap();
-    let oc = Local::<v8::Object>::try_from(global.get(scope, ok.into())?).ok()?;
-    let cf = Local::<v8::Function>::try_from(oc.get(scope, ck.into())?).ok()?;
+    let ok = istr(scope, b"Object");
+    let ck = istr(scope, b"create");
+    let oc = as_obj(global.get(scope, ok.into())?)?;
+    let cf = as_fn(oc.get(scope, ck.into())?)?;
     let nv = v8::null(scope);
-    Local::<v8::Object>::try_from(cf.call(scope, oc.into(), &[nv.into()])?).ok()
+    as_obj(cf.call(scope, oc.into(), &[nv.into()])?)
 }
 
 // ---------------------------------------------------------------------------
 // 1. isSecureContext (secure_context.js)
 // ---------------------------------------------------------------------------
 
-unsafe extern "C" fn cb_is_secure_context(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let ck = v8::String::new(scope, "__currentUrl").unwrap();
+webidl_cb!(fn cb_is_secure_context(scope, global, _, mut rv) {
+    let ck = istr(scope, b"__currentUrl");
     let raw_url = global
         .get(scope, ck.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        .and_then(as_fn)
         .and_then(|f| f.call(scope, global.into(), &[]))
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
@@ -95,15 +92,15 @@ unsafe extern "C" fn cb_is_secure_context(info: *const FunctionCallbackInfo) {
         },
         Err(_) => false,
     };
-    ReturnValue::from_function_callback_info(info).set(v8::Boolean::new(scope, secure).into());
-}
+    rv.set(v8::Boolean::new(scope, secure).into());
+});
 
 pub fn install_secure_context(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let Some(h) = obj_helpers(scope, global) else {
         return;
     };
     let g = make_native_fn(scope, cb_is_secure_context, "get isSecureContext", 0, None);
-    let k: Local<Name> = v8::String::new(scope, "isSecureContext").unwrap().into();
+    let k: Local<Name> = istr(scope, b"isSecureContext").into();
     define_accessor(scope, &h, global, k, g, None, true, true);
 }
 
@@ -111,39 +108,31 @@ pub fn install_secure_context(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
 // 2. lift_slot (lift_slot.js)
 // ---------------------------------------------------------------------------
 
-unsafe extern "C" fn cb_lift_slot(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let sk = v8::String::new(scope, "__diting_liftSlots").unwrap();
-    let Some(wm) = global
-        .get(scope, sk.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_lift_slot(scope, global, args, mut rv) {
+    let sk = istr(scope, b"__diting_liftSlots");
+    let Some(wm) = global.get(scope, sk.into()).and_then(as_obj) else {
         return;
     };
     let o = args.get(0);
     if let Some(s) = wm_get(scope, wm, o) {
         if !s.is_undefined() {
-            ReturnValue::from_function_callback_info(info).set(s);
+            rv.set(s);
             return;
         }
     }
     if let Some(s) = object_create_null(scope) {
         wm_set(scope, wm, o, s.into());
-        ReturnValue::from_function_callback_info(info).set(s.into());
+        rv.set(s.into());
     }
-}
+});
 
 pub fn install_lift_slot(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     if let Some(wm) = new_wm(scope, global) {
-        let k = v8::String::new(scope, "__diting_liftSlots").unwrap();
+        let k = istr(scope, b"__diting_liftSlots");
         global.set(scope, k.into(), wm.into());
     }
     if let Some(f) = make_native_fn(scope, cb_lift_slot, "__diting_liftSlot", 1, None) {
-        let k = v8::String::new(scope, "__diting_liftSlot").unwrap();
+        let k = istr(scope, b"__diting_liftSlot");
         global.set(scope, k.into(), f.into());
     }
 }
@@ -152,33 +141,21 @@ pub fn install_lift_slot(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
 // 3. error_face (error_face.js)
 // ---------------------------------------------------------------------------
 
-unsafe extern "C" fn cb_error_stack_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(pair) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_error_stack_get(scope, args, mut rv) {
+    let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
-    let Some(orig_get) = pair
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(orig_get) = idx_fn(scope, pair, 0) else {
         return;
     };
-    let Some(cache) = pair
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(cache) = idx_obj(scope, pair, 1) else {
         return;
     };
     let this = args.this();
-    let hk = v8::String::new(scope, "has").unwrap();
+    let hk = istr(scope, b"has");
     let has = cache
         .get(scope, hk.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        .and_then(as_fn)
         .and_then(|f| f.call(scope, cache.into(), &[this.into()]))
         .map(|v| v.boolean_value(scope))
         .unwrap_or(false);
@@ -187,20 +164,20 @@ unsafe extern "C" fn cb_error_stack_get(info: *const FunctionCallbackInfo) {
             return;
         };
         wm_set(scope, cache, this.into(), val);
-        ReturnValue::from_function_callback_info(info).set(val);
+        rv.set(val);
         return;
     }
     if let Some(val) = wm_get(scope, cache, this.into()) {
-        ReturnValue::from_function_callback_info(info).set(val);
+        rv.set(val);
     }
-}
+});
 
 pub fn install_error_face(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let Some(h) = obj_helpers(scope, global) else {
         return;
     };
-    let pk = v8::String::new(scope, "prototype").unwrap();
-    let nk = v8::String::new(scope, "name").unwrap();
+    let pk = istr(scope, b"prototype");
+    let nk = istr(scope, b"name");
     for ename in [
         "Error",
         "TypeError",
@@ -211,39 +188,30 @@ pub fn install_error_face(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
         "EvalError",
     ] {
         let ek = v8::String::new(scope, ename).unwrap();
-        let Some(ctor) = global
-            .get(scope, ek.into())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(ctor) = global.get(scope, ek.into()).and_then(as_obj) else {
             continue;
         };
-        let Some(proto) = ctor
-            .get(scope, pk.into())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(proto) = ctor.get(scope, pk.into()).and_then(as_obj) else {
             continue;
         };
         let _ =
             proto.define_own_property(scope, nk.into(), ek.into(), PropertyAttribute::DONT_ENUM);
     }
 
-    let ek = v8::String::new(scope, "Error").unwrap();
+    let ek = istr(scope, b"Error");
     let Some(err_proto) = global
         .get(scope, ek.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .and_then(|c| c.get(scope, pk.into()))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     else {
         return;
     };
     let Some(d) = get_own_desc(scope, &h, err_proto, "stack") else {
         return;
     };
-    let gk = v8::String::new(scope, "get").unwrap();
-    let Some(orig_get) = d
-        .get(scope, gk.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let gk = istr(scope, b"get");
+    let Some(orig_get) = d.get(scope, gk.into()).and_then(as_fn) else {
         return;
     };
     let Some(cache) = new_wm(scope, global) else {
@@ -254,7 +222,7 @@ pub fn install_error_face(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
     pair.set_index(scope, 1, cache.into());
     let slot = alloc_patch_slot(scope, global, pair.into());
     let g = make_native_fn(scope, cb_error_stack_get, "get stack", 0, Some(slot));
-    let sk: Local<Name> = v8::String::new(scope, "stack").unwrap().into();
+    let sk: Local<Name> = istr(scope, b"stack").into();
     define_accessor(scope, &h, err_proto, sk, g, None, false, false);
 }
 
@@ -262,30 +230,26 @@ pub fn install_error_face(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
 // 4. ServiceWorkerContainer fallback (swc_urlpattern.js)
 // ---------------------------------------------------------------------------
 
-unsafe extern "C" fn cb_swc_ctor(_info: *const FunctionCallbackInfo) {}
+unsafe extern "C" fn cb_swc_ctor(_info: *const v8::FunctionCallbackInfo) {}
 
-unsafe extern "C" fn cb_swc_register(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_swc_register(scope, mut rv) {
     if let Some(r) = v8::PromiseResolver::new(scope) {
         let u = v8::undefined(scope);
         r.resolve(scope, u.into());
-        ReturnValue::from_function_callback_info(info).set(r.get_promise(scope).into());
+        rv.set(r.get_promise(scope).into());
     }
-}
+});
 
-unsafe extern "C" fn cb_swc_get_regs(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_swc_get_regs(scope, mut rv) {
     if let Some(r) = v8::PromiseResolver::new(scope) {
         let a = v8::Array::new(scope, 0);
         r.resolve(scope, a.into());
-        ReturnValue::from_function_callback_info(info).set(r.get_promise(scope).into());
+        rv.set(r.get_promise(scope).into());
     }
-}
+});
 
 pub fn install_swc_stub(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    let k = v8::String::new(scope, "ServiceWorkerContainer").unwrap();
+    let k = istr(scope, b"ServiceWorkerContainer");
     if global
         .get(scope, k.into())
         .map(|v| !v.is_undefined())
@@ -298,18 +262,15 @@ pub fn install_swc_stub(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obje
     let Some(ctor) = ft.get_function(scope) else {
         return;
     };
-    let pk = v8::String::new(scope, "prototype").unwrap();
-    if let Some(proto) = ctor
-        .get(scope, pk.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    let pk = istr(scope, b"prototype");
+    if let Some(proto) = ctor.get(scope, pk.into()).and_then(as_obj) {
         if let Some(f) = make_native_fn(scope, cb_swc_register, "register", 0, None) {
-            let rk = v8::String::new(scope, "register").unwrap();
+            let rk = istr(scope, b"register");
             let _ =
                 proto.define_own_property(scope, rk.into(), f.into(), PropertyAttribute::DONT_ENUM);
         }
         if let Some(f) = make_native_fn(scope, cb_swc_get_regs, "getRegistrations", 0, None) {
-            let gk = v8::String::new(scope, "getRegistrations").unwrap();
+            let gk = istr(scope, b"getRegistrations");
             let _ =
                 proto.define_own_property(scope, gk.into(), f.into(), PropertyAttribute::DONT_ENUM);
         }
@@ -321,59 +282,45 @@ pub fn install_swc_stub(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obje
 // 5. NetworkInformation (networkinformation.js)
 // ---------------------------------------------------------------------------
 
-unsafe extern "C" fn cb_netinfo_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_netinfo_ctor(scope) {
     fail(
         scope,
         "Illegal constructor",
         Some("Failed to construct 'NetworkInformation'"),
     );
-}
+});
 
-unsafe extern "C" fn cb_netinfo_onchange_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let k = v8::String::new(scope, "_onchange").unwrap();
+webidl_cb!(fn cb_netinfo_onchange_get(scope, args, mut rv) {
+    let k = istr(scope, b"_onchange");
     let v = args
         .this()
         .get(scope, k.into())
         .filter(|x| !x.is_null_or_undefined())
         .unwrap_or_else(|| v8::null(scope).into());
-    ReturnValue::from_function_callback_info(info).set(v);
-}
+    rv.set(v);
+});
 
-unsafe extern "C" fn cb_netinfo_onchange_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_netinfo_onchange_set(scope, args) {
     let v = args.get(0);
     let val: Local<v8::Value> = if v.is_function() {
         v
     } else {
         v8::null(scope).into()
     };
-    let k = v8::String::new(scope, "_onchange").unwrap();
+    let k = istr(scope, b"_onchange");
     args.this().set(scope, k.into(), val);
-}
+});
 
 // 0='4g', 1=50, 2=10, 3=false
-unsafe extern "C" fn cb_netinfo_const_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_netinfo_const_get(scope, args, mut rv) {
     let v: Local<v8::Value> = match args.data().int32_value(scope).unwrap_or(0) {
-        0 => v8::String::new(scope, "4g").unwrap().into(),
+        0 => istr(scope, b"4g").into(),
         1 => v8::Integer::new(scope, 50).into(),
         2 => v8::Integer::new(scope, 10).into(),
         _ => v8::Boolean::new(scope, false).into(),
     };
-    ReturnValue::from_function_callback_info(info).set(v);
-}
+    rv.set(v);
+});
 
 pub fn install_network_information(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let Some(h) = obj_helpers(scope, global) else {
@@ -392,7 +339,7 @@ pub fn install_network_information(scope: &mut v8::PinScope<'_, '_>, global: Loc
     };
     let g = make_native_fn(scope, cb_netinfo_onchange_get, "get onchange", 0, None);
     let s = make_native_fn(scope, cb_netinfo_onchange_set, "set onchange", 1, None);
-    let ok: Local<Name> = v8::String::new(scope, "onchange").unwrap().into();
+    let ok: Local<Name> = istr(scope, b"onchange").into();
     define_accessor(scope, &h, proto, ok, g, s, true, true);
     for (name, tag) in [
         ("effectiveType", 0),
@@ -431,11 +378,7 @@ pub fn install_network_information(scope: &mut v8::PinScope<'_, '_>, global: Loc
 // 6. btoa / atob (btoa_atob.js)
 // ---------------------------------------------------------------------------
 
-unsafe extern "C" fn cb_btoa(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_btoa(scope, args, mut rv) {
     if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "Window", "btoa") {
         return;
     }
@@ -460,9 +403,9 @@ unsafe extern "C" fn cb_btoa(info: *const FunctionCallbackInfo) {
     if let Some(vs) =
         v8::String::new_from_one_byte(scope, encoded.as_bytes(), v8::NewStringType::Normal)
     {
-        ReturnValue::from_function_callback_info(info).set(vs.into());
+        rv.set(vs.into());
     }
-}
+});
 
 fn b64_val(b: u8) -> Option<u8> {
     match b {
@@ -475,11 +418,7 @@ fn b64_val(b: u8) -> Option<u8> {
     }
 }
 
-unsafe extern "C" fn cb_atob(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_atob(scope, args, mut rv) {
     if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "Window", "atob") {
         return;
     }
@@ -543,9 +482,9 @@ unsafe extern "C" fn cb_atob(info: *const FunctionCallbackInfo) {
         i += 4;
     }
     if let Some(vs) = v8::String::new_from_one_byte(scope, &out, v8::NewStringType::Normal) {
-        ReturnValue::from_function_callback_info(info).set(vs.into());
+        rv.set(vs.into());
     }
-}
+});
 
 pub fn install_btoa_atob(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     for (name, cb) in [("btoa", cb_btoa as RawCb), ("atob", cb_atob as RawCb)] {
@@ -569,49 +508,38 @@ pub fn install_btoa_atob(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
 
 fn date_now(scope: &mut v8::PinScope<'_, '_>) -> f64 {
     let global = scope.get_current_context().global(scope);
-    let dk = v8::String::new(scope, "Date").unwrap();
-    let nk = v8::String::new(scope, "now").unwrap();
+    let dk = istr(scope, b"Date");
+    let nk = istr(scope, b"now");
     global
         .get(scope, dk.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .and_then(|d| {
             d.get(scope, nk.into())
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                .and_then(as_fn)
                 .and_then(|f| f.call(scope, d.into(), &[]))
         })
         .and_then(|v| v.number_value(scope))
         .unwrap_or(0.0)
 }
 
-unsafe extern "C" fn cb_ric_time_remaining(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_ric_time_remaining(scope, args, mut rv) {
     let start = args.data().number_value(scope).unwrap_or(0.0);
     let rem = (50.0 - (date_now(scope) - start)).max(0.0);
-    ReturnValue::from_function_callback_info(info).set(v8::Number::new(scope, rem).into());
-}
+    rv.set(v8::Number::new(scope, rem).into());
+});
 
-unsafe extern "C" fn cb_ric_fire(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(pair) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_ric_fire(scope, args) {
+    let Some(pair) = as_arr(args.data()) else {
         return;
     };
-    let Some(cb) = pair
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(cb) = idx_fn(scope, pair, 0) else {
         return;
     };
     let start_v = pair
         .get_index(scope, 1)
         .unwrap_or_else(|| v8::Number::new(scope, 0.0).into());
     let deadline = v8::Object::new(scope);
-    let dk = v8::String::new(scope, "didTimeout").unwrap();
+    let dk = istr(scope, b"didTimeout");
     let fv: Local<v8::Value> = v8::Boolean::new(scope, false).into();
     deadline.set(scope, dk.into(), fv);
     define_method_on(
@@ -624,13 +552,9 @@ unsafe extern "C" fn cb_ric_fire(info: *const FunctionCallbackInfo) {
     );
     let global = scope.get_current_context().global(scope);
     let _ = cb.call(scope, global.into(), &[deadline.into()]);
-}
+});
 
-unsafe extern "C" fn cb_ric(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_ric(scope, args, mut rv) {
     if !super::finalize_ladders::check_min_args(
         scope,
         args.length(),
@@ -649,23 +573,16 @@ unsafe extern "C" fn cb_ric(info: *const FunctionCallbackInfo) {
         return;
     };
     let global = scope.get_current_context().global(scope);
-    let stk = v8::String::new(scope, "setTimeout").unwrap();
-    if let Some(st) = global
-        .get(scope, stk.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    let stk = istr(scope, b"setTimeout");
+    if let Some(st) = global.get(scope, stk.into()).and_then(as_fn) {
         let one: Local<v8::Value> = v8::Integer::new(scope, 1).into();
         if let Some(id) = st.call(scope, global.into(), &[fire.into(), one]) {
-            ReturnValue::from_function_callback_info(info).set(id);
+            rv.set(id);
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_cic(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_cic(scope, args) {
     if !super::finalize_ladders::check_min_args(
         scope,
         args.length(),
@@ -676,17 +593,14 @@ unsafe extern "C" fn cb_cic(info: *const FunctionCallbackInfo) {
         return;
     }
     let global = scope.get_current_context().global(scope);
-    let ctk = v8::String::new(scope, "clearTimeout").unwrap();
-    if let Some(ct) = global
-        .get(scope, ctk.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    let ctk = istr(scope, b"clearTimeout");
+    if let Some(ct) = global.get(scope, ctk.into()).and_then(as_fn) {
         let _ = ct.call(scope, global.into(), &[args.get(0)]);
     }
-}
+});
 
 pub fn install_idle_callbacks(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    let rk = v8::String::new(scope, "requestIdleCallback").unwrap();
+    let rk = istr(scope, b"requestIdleCallback");
     if !global
         .get(scope, rk.into())
         .map(|v| v.boolean_value(scope))
@@ -704,7 +618,7 @@ pub fn install_idle_callbacks(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
             );
         }
     }
-    let ck = v8::String::new(scope, "cancelIdleCallback").unwrap();
+    let ck = istr(scope, b"cancelIdleCallback");
     if !global
         .get(scope, ck.into())
         .map(|v| v.boolean_value(scope))
@@ -753,7 +667,7 @@ pub fn install_node_filter(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
         let v: Local<v8::Value> = v8::Number::new(scope, val).into();
         nf.set(scope, k.into(), v);
     }
-    let k = v8::String::new(scope, "NodeFilter").unwrap();
+    let k = istr(scope, b"NodeFilter");
     global.set(scope, k.into(), nf.into());
 }
 
@@ -762,60 +676,45 @@ pub fn install_node_filter(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
 // ---------------------------------------------------------------------------
 // rctx layout: [0]=nextId (i32), [1]=timer (i32), [2]=pending (Map), [3]=frameFn
 
-unsafe extern "C" fn cb_raf_clear_ts(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let raf_ts_k = v8::String::new(scope, "diting:raf_ts").unwrap();
+webidl_cb!(fn cb_raf_clear_ts(scope, global, _) {
+    let raf_ts_k = istr(scope, b"diting:raf_ts");
     let raf_ts_sym = v8::Private::for_api(scope, Some(raf_ts_k));
     let undef_v: Local<v8::Value> = v8::undefined(scope).into();
     let _ = global.set_private(scope, raf_ts_sym, undef_v);
-}
+});
 
-unsafe extern "C" fn cb_raf_frame(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(rctx) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_raf_frame(scope, args) {
+    let Some(rctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
     let zv: Local<v8::Value> = v8::Integer::new(scope, 0).into();
     rctx.set_index(scope, 1, zv);
     let global = scope.get_current_context().global(scope);
-    let pk = v8::String::new(scope, "performance").unwrap();
-    let nk = v8::String::new(scope, "now").unwrap();
+    let pk = istr(scope, b"performance");
+    let nk = istr(scope, b"now");
     let ts = global
         .get(scope, pk.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .and_then(|p| {
             p.get(scope, nk.into())
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                .and_then(as_fn)
                 .and_then(|f| f.call(scope, p.into(), &[]))
         })
         .unwrap_or_else(|| v8::Number::new(scope, 0.0).into());
-    let Some(pending) = rctx
-        .get_index(scope, 2)
-        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
-    else {
+    let Some(pending) = idx_map(scope, rctx, 2) else {
         return;
     };
     let flat = pending.as_array(scope);
     let count = flat.length() / 2;
     let mut fns = Vec::with_capacity(count as usize);
     for i in 0..count {
-        if let Some(f) = flat
-            .get_index(scope, i * 2 + 1)
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        {
+        if let Some(f) = idx_fn(scope, flat, i * 2 + 1) {
             fns.push(f);
         }
     }
     pending.clear();
-    let rk = v8::String::new(scope, "__diting_reportUncaughtError").unwrap();
-    let raf_ts_k = v8::String::new(scope, "diting:raf_ts").unwrap();
+    let rk = istr(scope, b"__diting_reportUncaughtError");
+    let raf_ts_k = istr(scope, b"diting:raf_ts");
     let raf_ts_sym = v8::Private::for_api(scope, Some(raf_ts_k));
     let _ = global.set_private(scope, raf_ts_sym, ts);
     for f in fns {
@@ -826,34 +725,22 @@ unsafe extern "C" fn cb_raf_frame(info: *const FunctionCallbackInfo) {
             let exc = tc.exception();
             tc.reset();
             if let Some(e) = exc {
-                if let Some(rf) = global
-                    .get(&tc, rk.into())
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                {
+                if let Some(rf) = global.get(&tc, rk.into()).and_then(as_fn) {
                     let _ = rf.call(&tc, global.into(), &[e]);
                 }
             }
         }
     }
-    if let Some(clear_fn) = rctx
-        .get_index(scope, 4)
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    if let Some(clear_fn) = idx_fn(scope, rctx, 4) {
         scope.enqueue_microtask(clear_fn);
     } else {
         let undef_v: Local<v8::Value> = v8::undefined(scope).into();
         let _ = global.set_private(scope, raf_ts_sym, undef_v);
     }
-}
+});
 
-unsafe extern "C" fn cb_raf(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(rctx) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_raf(scope, args, mut rv) {
+    let Some(rctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
     let cb = args.get(0);
@@ -865,30 +752,18 @@ unsafe extern "C" fn cb_raf(info: *const FunctionCallbackInfo) {
         );
         return;
     }
-    let next_id = rctx
-        .get_index(scope, 0)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0)
-        + 1;
+    let next_id = idx_i32(scope, rctx, 0).unwrap_or(0) + 1;
     let id_v: Local<v8::Value> = v8::Integer::new(scope, next_id).into();
     rctx.set_index(scope, 0, id_v);
-    if let Some(pending) = rctx
-        .get_index(scope, 2)
-        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
-    {
+    if let Some(pending) = idx_map(scope, rctx, 2) {
         let _ = pending.set(scope, id_v, cb);
     }
-    let timer = rctx
-        .get_index(scope, 1)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
+    let timer = idx_i32(scope, rctx, 1).unwrap_or(0);
     if timer == 0 {
         let global = scope.get_current_context().global(scope);
-        let stk = v8::String::new(scope, "setTimeout").unwrap();
+        let stk = istr(scope, b"setTimeout");
         if let (Some(st), Some(frame_fn)) = (
-            global
-                .get(scope, stk.into())
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
+            global.get(scope, stk.into()).and_then(as_fn),
             rctx.get_index(scope, 3),
         ) {
             let ms: Local<v8::Value> = v8::Integer::new(scope, 16).into();
@@ -897,29 +772,20 @@ unsafe extern "C" fn cb_raf(info: *const FunctionCallbackInfo) {
             }
         }
     }
-    ReturnValue::from_function_callback_info(info).set(id_v);
-}
+    rv.set(id_v);
+});
 
-unsafe extern "C" fn cb_caf(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(rctx) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_caf(scope, args) {
+    let Some(rctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
-    let Some(pending) = rctx
-        .get_index(scope, 2)
-        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
-    else {
+    let Some(pending) = idx_map(scope, rctx, 2) else {
         return;
     };
     let n = args.get(0).number_value(scope).unwrap_or(f64::NAN);
     let nv: Local<v8::Value> = v8::Number::new(scope, n).into();
     let _ = pending.delete(scope, nv);
-}
+});
 
 pub fn install_raf(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let rctx = v8::Array::new(scope, 5);
@@ -936,11 +802,11 @@ pub fn install_raf(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) 
         rctx.set_index(scope, 4, clear_fn.into());
     }
     if let Some(f) = make_native_fn(scope, cb_raf, "__diting_raf", 1, Some(slot)) {
-        let k = v8::String::new(scope, "__diting_raf").unwrap();
+        let k = istr(scope, b"__diting_raf");
         global.set(scope, k.into(), f.into());
     }
     if let Some(f) = make_native_fn(scope, cb_caf, "__diting_caf", 1, Some(slot)) {
-        let k = v8::String::new(scope, "__diting_caf").unwrap();
+        let k = istr(scope, b"__diting_caf");
         global.set(scope, k.into(), f.into());
     }
 }

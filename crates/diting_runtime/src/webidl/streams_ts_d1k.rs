@@ -1,7 +1,7 @@
 //! Phase D1k (split): Native `TransformStream` constructor, backpressure,
 //! and runtime callback dispatch.
 
-use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::{self, FunctionCallbackArguments, Local};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::crypto_keys_d1p::as_resolver;
@@ -16,6 +16,10 @@ use super::streams_qs_d1k::{
 };
 use super::streams_reader_d1k::{settle_pending_read_err, settle_pending_read_ok};
 use super::streams_wt_d1k::ws_start_erroring;
+use super::v8_util::{
+    as_arr, as_fn, as_obj, idx_arr, idx_bool, idx_f64, idx_fn, idx_i32, idx_obj, prop_f64, prop_fn,
+    prop_obj, webidl_cb,
+};
 
 pub(crate) const WS_WRITABLE: i32 = 0;
 pub(crate) const WS_CLOSED: i32 = 1;
@@ -83,8 +87,7 @@ pub(crate) fn settle_any_box_err(
 }
 
 pub(crate) fn rs_has_error(scope: &mut v8::PinScope<'_, '_>, rec: Local<'_, v8::Array>) -> bool {
-    rec.get_index(scope, 18)
-        .is_some_and(|v| v.boolean_value(scope))
+    idx_bool(scope, rec, 18)
 }
 
 pub(crate) fn rs_desired_size(
@@ -94,56 +97,32 @@ pub(crate) fn rs_desired_size(
     if rs_has_error(scope, rec) {
         return None;
     }
-    if rec
-        .get_index(scope, 2)
-        .is_some_and(|v| v.boolean_value(scope))
-        || rec
-            .get_index(scope, 17)
-            .is_some_and(|v| v.boolean_value(scope))
-    {
+    if idx_bool(scope, rec, 2) || idx_bool(scope, rec, 17) {
         return Some(0.0);
     }
-    let hwm = rec
-        .get_index(scope, 12)
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(1.0);
-    let qtot = rec
-        .get_index(scope, 15)
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0);
+    let hwm = idx_f64(scope, rec, 12).unwrap_or(1.0);
+    let qtot = idx_f64(scope, rec, 15).unwrap_or(0.0);
     Some(hwm - qtot)
 }
 
 pub(crate) fn rs_finalize_close(scope: &mut v8::PinScope<'_, '_>, rec: Local<'_, v8::Array>) {
-    if rec
-        .get_index(scope, 2)
-        .is_some_and(|v| v.boolean_value(scope))
-    {
+    if idx_bool(scope, rec, 2) {
         return;
     }
     let tv = v8::Boolean::new(scope, true);
     rec.set_index(scope, 2, tv.into());
     rec.set_index(scope, 17, tv.into());
-    if let Some(pending) = rec
-        .get_index(scope, 6)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    if let Some(pending) = idx_arr(scope, rec, 6) {
         let fresh = v8::Array::new(scope, 0);
         rec.set_index(scope, 6, fresh.into());
         let undef: Local<v8::Value> = v8::undefined(scope).into();
         for i in 0..pending.length() {
-            if let Some(entry) = pending
-                .get_index(scope, i)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            {
+            if let Some(entry) = idx_arr(scope, pending, i) {
                 settle_pending_read_ok(scope, entry, undef, true);
             }
         }
     }
-    if let Some(cbox) = rec
-        .get_index(scope, 8)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    if let Some(cbox) = idx_arr(scope, rec, 8) {
         settle_any_box_ok(scope, cbox, None);
     }
 }
@@ -153,10 +132,7 @@ pub(crate) fn settle_pending_byob_on_cancel(
     rec: Local<'_, v8::Array>,
 ) {
     invalidate_byob_request(scope, rec);
-    let Some(byob_q) = rec
-        .get_index(scope, 21)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(byob_q) = idx_arr(scope, rec, 21) else {
         return;
     };
     if byob_q.length() == 0 {
@@ -166,9 +142,7 @@ pub(crate) fn settle_pending_byob_on_cancel(
     rec.set_index(scope, 21, fresh.into());
     let undef: Local<v8::Value> = v8::undefined(scope).into();
     for i in 0..byob_q.length() {
-        if let Some(res) = byob_q
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        if let Some(res) = idx_arr(scope, byob_q, i)
             .and_then(|d| d.get_index(scope, 8))
             .and_then(as_resolver)
         {
@@ -186,10 +160,7 @@ pub(crate) fn reject_pending_byob(
     err: Local<'_, v8::Value>,
 ) {
     invalidate_byob_request(scope, rec);
-    let Some(byob_q) = rec
-        .get_index(scope, 21)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(byob_q) = idx_arr(scope, rec, 21) else {
         return;
     };
     if byob_q.length() == 0 {
@@ -198,9 +169,7 @@ pub(crate) fn reject_pending_byob(
     let fresh = v8::Array::new(scope, 0);
     rec.set_index(scope, 21, fresh.into());
     for i in 0..byob_q.length() {
-        if let Some(res) = byob_q
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        if let Some(res) = idx_arr(scope, byob_q, i)
             .and_then(|d| d.get_index(scope, 8))
             .and_then(as_resolver)
         {
@@ -216,10 +185,7 @@ pub(crate) fn ctrl_error_impl(
     rec: Local<'_, v8::Array>,
     err_in: Local<'_, v8::Value>,
 ) {
-    if rec
-        .get_index(scope, 2)
-        .is_some_and(|v| v.boolean_value(scope))
-    {
+    if idx_bool(scope, rec, 2) {
         return;
     }
     let tv = v8::Boolean::new(scope, true);
@@ -233,23 +199,14 @@ pub(crate) fn ctrl_error_impl(
     rec.set_index(scope, 14, empty_qs.into());
     rec.set_index(scope, 15, zero.into());
     // WHATWG Streams §4.2.15 ReadableStreamError: reject reader.closed BEFORE pending read requests.
-    if let Some(cbox) = rec
-        .get_index(scope, 8)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    if let Some(cbox) = idx_arr(scope, rec, 8) {
         settle_any_box_err(scope, cbox, err_in, true);
     }
-    if let Some(pending) = rec
-        .get_index(scope, 6)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    if let Some(pending) = idx_arr(scope, rec, 6) {
         let fresh = v8::Array::new(scope, 0);
         rec.set_index(scope, 6, fresh.into());
         for i in 0..pending.length() {
-            if let Some(entry) = pending
-                .get_index(scope, i)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            {
+            if let Some(entry) = idx_arr(scope, pending, i) {
                 settle_pending_read_err(scope, entry, err_in);
             }
         }
@@ -258,21 +215,12 @@ pub(crate) fn ctrl_error_impl(
 }
 
 pub(crate) fn ctrl_close_impl(scope: &mut v8::PinScope<'_, '_>, rec: Local<'_, v8::Array>) {
-    if rec
-        .get_index(scope, 2)
-        .is_some_and(|v| v.boolean_value(scope))
-        || rec
-            .get_index(scope, 17)
-            .is_some_and(|v| v.boolean_value(scope))
-    {
+    if idx_bool(scope, rec, 2) || idx_bool(scope, rec, 17) {
         return;
     }
     let tv = v8::Boolean::new(scope, true);
     rec.set_index(scope, 17, tv.into());
-    let q_empty = rec
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        .is_none_or(|q| q.length() == 0);
+    let q_empty = idx_arr(scope, rec, 1).is_none_or(|q| q.length() == 0);
     if q_empty {
         rs_finalize_close(scope, rec);
     }
@@ -286,10 +234,7 @@ pub(crate) fn init_reader_closed_resolver(
     let Some(cbox) = mk_resolver_box(scope) else {
         return;
     };
-    if rec
-        .get_index(scope, 2)
-        .is_some_and(|v| v.boolean_value(scope))
-    {
+    if idx_bool(scope, rec, 2) {
         if rs_has_error(scope, rec) {
             let err = rec
                 .get_index(scope, 3)
@@ -314,10 +259,7 @@ pub(crate) fn rs_cancel_impl<'s>(
             .unwrap_or_else(|| v8::undefined(scope).into());
         return p_reject_native(scope, err).map(Into::into);
     }
-    if rec
-        .get_index(scope, 2)
-        .is_some_and(|v| v.boolean_value(scope))
-    {
+    if idx_bool(scope, rec, 2) {
         return p_to_promise(scope, None).map(Into::into);
     }
     let tv = v8::Boolean::new(scope, true);
@@ -330,16 +272,9 @@ pub(crate) fn rs_cancel_impl<'s>(
     rec.set_index(scope, 15, zero.into());
     settle_pending_byob_on_cancel(scope, rec);
     rs_finalize_close(scope, rec);
-    let cached_cancel = rec
-        .get_index(scope, 20)
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok());
-    if let Some(src) = rec
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        let cancel_fn = cached_cancel.or_else(|| {
-            get_prop(scope, src, "cancel").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        });
+    let cached_cancel = idx_fn(scope, rec, 20);
+    if let Some(src) = idx_obj(scope, rec, 0) {
+        let cancel_fn = cached_cancel.or_else(|| prop_fn(scope, src, "cancel"));
         if let Some(cfn) = cancel_fn {
             let outcome = {
                 v8::tc_scope!(let tc, scope);
@@ -370,22 +305,13 @@ pub(crate) fn rs_cancel_impl<'s>(
 }
 
 pub(crate) fn ws_state(scope: &mut v8::PinScope<'_, '_>, ws_rec: Local<'_, v8::Array>) -> i32 {
-    if let Some(st) = ws_rec
-        .get_index(scope, 16)
-        .and_then(|v| v.int32_value(scope))
-    {
+    if let Some(st) = idx_i32(scope, ws_rec, 16) {
         return st;
     }
-    if ws_rec
-        .get_index(scope, 12)
-        .is_some_and(|v| v.boolean_value(scope))
-    {
+    if idx_bool(scope, ws_rec, 12) {
         return WS_ERRORED;
     }
-    if ws_rec
-        .get_index(scope, 11)
-        .is_some_and(|v| v.boolean_value(scope))
-    {
+    if idx_bool(scope, ws_rec, 11) {
         return WS_CLOSED;
     }
     WS_WRITABLE
@@ -408,16 +334,11 @@ fn ts_get_ws_rec<'s>(
     global: Local<'_, v8::Object>,
     rc_box: Local<'_, v8::Array>,
 ) -> Option<Local<'s, v8::Array>> {
-    let slot = rc_box
-        .get_index(scope, 2)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
-    let writable = rc_box
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let slot = idx_i32(scope, rc_box, 2).unwrap_or(-1);
+    let writable = idx_obj(scope, rc_box, 1)?;
     st_wm(scope, global, slot, 2)
         .and_then(|wm| wm_get(scope, wm, writable.into()))
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        .and_then(as_arr)
 }
 
 pub(crate) fn ts_set_backpressure(
@@ -433,10 +354,7 @@ pub(crate) fn ts_set_backpressure(
                 rc_box.set_index(scope, 3, bp_box.into());
             }
         }
-    } else if let Some(bp_box) = rc_box
-        .get_index(scope, 3)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    } else if let Some(bp_box) = idx_arr(scope, rc_box, 3) {
         let nv = v8::null(scope);
         rc_box.set_index(scope, 3, nv.into());
         settle_any_box_ok(scope, bp_box, None);
@@ -448,10 +366,7 @@ fn ts_reject_backpressure(
     rc_box: Local<'_, v8::Array>,
     err: Local<'_, v8::Value>,
 ) {
-    if let Some(bp_box) = rc_box
-        .get_index(scope, 3)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    if let Some(bp_box) = idx_arr(scope, rc_box, 3) {
         let nv = v8::null(scope);
         rc_box.set_index(scope, 3, nv.into());
         settle_any_box_err(scope, bp_box, err, true);
@@ -466,14 +381,8 @@ fn ts_perform_transform<'s>(
     ctrl: Local<'s, v8::Value>,
     chunk: Local<'s, v8::Value>,
 ) -> Option<Local<'s, v8::Value>> {
-    let get_rc = |sc: &mut v8::PinScope<'s, '_>| {
-        rc_box
-            .get_index(sc, 0)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    };
-    let cached_tf = rc_box
-        .get_index(scope, 5)
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok());
+    let get_rc = |sc: &mut v8::PinScope<'s, '_>| idx_obj(sc, rc_box, 0);
+    let cached_tf = idx_fn(scope, rc_box, 5);
     let mut tf_ret = None;
     let mut used_identity = false;
     let caught = {
@@ -515,9 +424,7 @@ fn ts_perform_transform<'s>(
     }
     if used_identity {
         if let Some(rc) = get_rc(scope) {
-            let ds = get_prop(scope, rc, "desiredSize")
-                .and_then(|v| v.number_value(scope))
-                .unwrap_or(1.0);
+            let ds = prop_f64(scope, rc, "desiredSize").unwrap_or(1.0);
             if ds <= 0.0 {
                 ts_set_backpressure(scope, global, rc_box, true);
             }
@@ -546,37 +453,24 @@ pub(crate) fn handle_ts_runtime_cb<'s>(
     ctx: Local<'_, v8::Array>,
     args: &FunctionCallbackArguments<'s>,
 ) -> Option<Local<'s, v8::Value>> {
-    let sub = ctx
-        .get_index(scope, 1)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
-    let rc_box = ctx
-        .get_index(scope, 2)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())?;
+    let sub = idx_i32(scope, ctx, 1).unwrap_or(0);
+    let rc_box = idx_arr(scope, ctx, 2)?;
     fn get_rc<'s>(
         sc: &mut v8::PinScope<'s, '_>,
         rc_box: Local<'_, v8::Array>,
     ) -> Option<Local<'s, v8::Object>> {
-        rc_box
-            .get_index(sc, 0)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        idx_obj(sc, rc_box, 0)
     }
     match sub {
         // 0: readable start(c) { rc = c; return startPromise }
         0 => {
             rc_box.set_index(scope, 0, args.get(0));
-            rc_box
-                .get_index(scope, 4)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                .and_then(|b| b.get_index(scope, 0))
+            idx_arr(scope, rc_box, 4).and_then(|b| b.get_index(scope, 0))
         }
         // 1: controller.enqueue(c2)
         1 => {
             if let Some(rc) = get_rc(scope, rc_box) {
-                let slot = rc_box
-                    .get_index(scope, 2)
-                    .and_then(|v| v.int32_value(scope))
-                    .unwrap_or(-1);
+                let slot = idx_i32(scope, rc_box, 2).unwrap_or(-1);
                 let was_errored = super::streams_d1k::rs_from_aux(scope, global, slot, rc)
                     .is_some_and(|(_, rs_rec)| rs_has_error(scope, rs_rec));
                 let caught = {
@@ -609,9 +503,7 @@ pub(crate) fn handle_ts_runtime_cb<'s>(
                     scope.throw_exception(ex);
                     return None;
                 }
-                let ds = get_prop(scope, rc, "desiredSize")
-                    .and_then(|v| v.number_value(scope))
-                    .unwrap_or(1.0);
+                let ds = prop_f64(scope, rc, "desiredSize").unwrap_or(1.0);
                 if ds <= 0.0 {
                     ts_set_backpressure(scope, global, rc_box, true);
                 }
@@ -620,13 +512,8 @@ pub(crate) fn handle_ts_runtime_cb<'s>(
         }
         // 2: internal flush-done close (fin_box settler)
         2 => {
-            let fin_box = ctx
-                .get_index(scope, 3)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok());
-            let slot = rc_box
-                .get_index(scope, 2)
-                .and_then(|v| v.int32_value(scope))
-                .unwrap_or(-1);
+            let fin_box = idx_arr(scope, ctx, 3);
+            let slot = idx_i32(scope, rc_box, 2).unwrap_or(-1);
             if let Some(rc) = get_rc(scope, rc_box) {
                 if let Some((_, rs_rec)) = super::streams_d1k::rs_from_aux(scope, global, slot, rc)
                 {
@@ -664,17 +551,11 @@ pub(crate) fn handle_ts_runtime_cb<'s>(
         // 4: writable sink.write(chunk)
         4 => {
             let chunk = args.get(0);
-            let tf = ctx
-                .get_index(scope, 3)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            let tf = idx_obj(scope, ctx, 3);
             let ctrl = ctx
                 .get_index(scope, 4)
                 .unwrap_or_else(|| v8::undefined(scope).into());
-            if let Some(bp_p) = rc_box
-                .get_index(scope, 3)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                .and_then(|b| b.get_index(scope, 0))
-            {
+            if let Some(bp_p) = idx_arr(scope, rc_box, 3).and_then(|b| b.get_index(scope, 0)) {
                 let rc_c = v8::Array::new(scope, 6);
                 let k14 = v8::Integer::new(scope, 14);
                 let s11 = v8::Integer::new(scope, 11);
@@ -709,15 +590,11 @@ pub(crate) fn handle_ts_runtime_cb<'s>(
             let fin_box = mk_resolver_box(scope)?;
             let fp = fin_box.get_index(scope, 0)?;
             rc_box.set_index(scope, 8, fp);
-            let tf = ctx
-                .get_index(scope, 3)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            let tf = idx_obj(scope, ctx, 3);
             let ctrl = ctx
                 .get_index(scope, 4)
                 .unwrap_or_else(|| v8::undefined(scope).into());
-            let cached_flush = rc_box
-                .get_index(scope, 6)
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok());
+            let cached_flush = idx_fn(scope, rc_box, 6);
             ts_clear_algorithms(scope, rc_box);
             let mut fl_ret = None;
             let caught = {
@@ -771,10 +648,7 @@ pub(crate) fn handle_ts_runtime_cb<'s>(
                 ws_start_erroring(scope, ws_rec, e);
             }
             ts_reject_backpressure(scope, rc_box, e);
-            if let Some(fb) = ctx
-                .get_index(scope, 3)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            {
+            if let Some(fb) = idx_arr(scope, ctx, 3) {
                 settle_any_box_err(scope, fb, e, false);
             } else {
                 scope.throw_exception(e);
@@ -790,10 +664,7 @@ pub(crate) fn handle_ts_runtime_cb<'s>(
         8 => get_rc(scope, rc_box).and_then(|rc| get_prop(scope, rc, "desiredSize")),
         // 9: controller.terminate()
         9 => {
-            let slot = rc_box
-                .get_index(scope, 2)
-                .and_then(|v| v.int32_value(scope))
-                .unwrap_or(-1);
+            let slot = idx_i32(scope, rc_box, 2).unwrap_or(-1);
             if let Some(rc) = get_rc(scope, rc_box) {
                 if let Some((_, rs_rec)) = super::streams_d1k::rs_from_aux(scope, global, slot, rc)
                 {
@@ -820,12 +691,8 @@ pub(crate) fn handle_ts_runtime_cb<'s>(
             let fp = fin_box.get_index(scope, 0)?;
             rc_box.set_index(scope, 8, fp);
             let reason = args.get(0);
-            let tf = ctx
-                .get_index(scope, 3)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-            let cached_cancel = rc_box
-                .get_index(scope, 7)
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok());
+            let tf = idx_obj(scope, ctx, 3);
+            let cached_cancel = idx_fn(scope, rc_box, 7);
             ts_clear_algorithms(scope, rc_box);
             let mut cancel_ret = None;
             let caught = {
@@ -881,9 +748,7 @@ pub(crate) fn handle_ts_runtime_cb<'s>(
                     return None;
                 }
             }
-            let tf = ctx
-                .get_index(scope, 3)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            let tf = idx_obj(scope, ctx, 3);
             let ctrl = ctx
                 .get_index(scope, 4)
                 .unwrap_or_else(|| v8::undefined(scope).into());
@@ -909,12 +774,8 @@ pub(crate) fn handle_ts_runtime_cb<'s>(
             let fp = fin_box.get_index(scope, 0)?;
             rc_box.set_index(scope, 8, fp);
             let reason = args.get(0);
-            let tf = ctx
-                .get_index(scope, 3)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-            let cached_cancel = rc_box
-                .get_index(scope, 7)
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok());
+            let tf = idx_obj(scope, ctx, 3);
+            let cached_cancel = idx_fn(scope, rc_box, 7);
             ts_clear_algorithms(scope, rc_box);
             let mut cancel_ret = None;
             let caught = {
@@ -960,16 +821,10 @@ pub(crate) fn handle_ts_runtime_cb<'s>(
             Some(fp)
         }
         // 14: writable sink.start() -> return startPromise (gates write & close behind start())
-        14 => rc_box
-            .get_index(scope, 4)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            .and_then(|b| b.get_index(scope, 0)),
+        14 => idx_arr(scope, rc_box, 4).and_then(|b| b.get_index(scope, 0)),
         // 15: transformer.start() resolved -> resolve start_box
         15 => {
-            if let Some(sbox) = rc_box
-                .get_index(scope, 4)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            {
+            if let Some(sbox) = idx_arr(scope, rc_box, 4) {
                 settle_any_box_ok(scope, sbox, None);
             }
             None
@@ -977,10 +832,7 @@ pub(crate) fn handle_ts_runtime_cb<'s>(
         // 16: transformer.start() rejected -> reject start_box & error both sides
         16 => {
             let e = args.get(0);
-            if let Some(sbox) = rc_box
-                .get_index(scope, 4)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            {
+            if let Some(sbox) = idx_arr(scope, rc_box, 4) {
                 settle_any_box_err(scope, sbox, e, true);
             }
             if let Some(rc) = get_rc(scope, rc_box) {
@@ -997,9 +849,7 @@ pub(crate) fn handle_ts_runtime_cb<'s>(
             let reason = ctx
                 .get_index(scope, 3)
                 .unwrap_or_else(|| v8::undefined(scope).into());
-            let fin_box = ctx
-                .get_index(scope, 4)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok());
+            let fin_box = idx_arr(scope, ctx, 4);
             if let Some(ws_rec) = ts_get_ws_rec(scope, global, rc_box) {
                 if ws_state(scope, ws_rec) == WS_ERRORED {
                     let err = ws_rec
@@ -1025,13 +875,8 @@ pub(crate) fn handle_ts_runtime_cb<'s>(
             let reason = ctx
                 .get_index(scope, 3)
                 .unwrap_or_else(|| v8::undefined(scope).into());
-            let fin_box = ctx
-                .get_index(scope, 4)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok());
-            let slot = rc_box
-                .get_index(scope, 2)
-                .and_then(|v| v.int32_value(scope))
-                .unwrap_or(-1);
+            let fin_box = idx_arr(scope, ctx, 4);
+            let slot = idx_i32(scope, rc_box, 2).unwrap_or(-1);
             if let Some(rc) = get_rc(scope, rc_box) {
                 if let Some((_, rs_rec)) = super::streams_d1k::rs_from_aux(scope, global, slot, rc)
                 {
@@ -1062,12 +907,7 @@ pub(crate) fn handle_ts_runtime_cb<'s>(
     }
 }
 
-pub(crate) unsafe extern "C" fn cb_ts_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(crate) fn cb_ts_ctor(scope, args, mut rv) {
     if !args.is_construct_call() {
         super::convert::throw_type_error(
             scope,
@@ -1140,7 +980,7 @@ pub(crate) unsafe extern "C" fn cb_ts_ctor(info: *const FunctionCallbackInfo) {
                 scope.throw_exception(err);
                 return;
             }
-            let Ok(f) = Local::<v8::Function>::try_from(mv) else {
+            let Some(f) = as_fn(mv) else {
                 super::convert::throw_type_error(
                     scope,
                     &format!(
@@ -1209,8 +1049,7 @@ pub(crate) unsafe extern "C" fn cb_ts_ctor(info: *const FunctionCallbackInfo) {
     }
 
     let ctrl = v8::Object::new(scope);
-    if let Some(p) = get_prop(scope, global, "TransformStreamDefaultController")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(p) = prop_obj(scope, global, "TransformStreamDefaultController")
         .and_then(|c| get_prop(scope, c, "prototype"))
     {
         let _ = ctrl.set_prototype(scope, p);
@@ -1310,8 +1149,8 @@ pub(crate) unsafe extern "C" fn cb_ts_ctor(info: *const FunctionCallbackInfo) {
         settle_any_box_ok(scope, start_box, None);
     }
     let this = args.this();
-    if let Some(ls) = call_global(scope, global, "__diting_liftSlot", &[this.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(ls) =
+        call_global(scope, global, "__diting_liftSlot", &[this.into()]).and_then(as_obj)
     {
         if let Some(r) = readable {
             set_prop(scope, ls, "readable", r.into());
@@ -1321,4 +1160,4 @@ pub(crate) unsafe extern "C" fn cb_ts_ctor(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set(this.into());
-}
+});

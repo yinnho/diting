@@ -1,13 +1,14 @@
 //! Phase D1h: `structuredClone` helpers split out of `clone_worker_d1h.rs`.
 
-use v8::{
-    self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue,
-    ValueDeserializerHelper, ValueSerializerHelper,
-};
+use v8::{self, Local, ValueDeserializerHelper, ValueSerializerHelper};
 
 use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
 use super::convert::throw_dom_exception;
 use super::dom_wrap_sel_d1h::mk_fn;
+use super::v8_util::{
+    as_arr, as_fn, as_map, as_obj, as_set, prop_bool, prop_f64, prop_fn, prop_obj, prop_u32,
+    webidl_cb,
+};
 
 const PRIV_SC_INTRINSICS: &str = "diting:sc_intrinsics";
 const PRIV_SC_TRANSFER_RS: &str = "diting:sc_transfer_rs";
@@ -77,8 +78,8 @@ fn sc_intrinsic_val<'s>(
     global: Local<'_, v8::Object>,
     name: &str,
 ) -> Option<Local<'s, v8::Value>> {
-    if let Some(cache) = super::v8_util::get_priv_val(scope, global, PRIV_SC_INTRINSICS)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(cache) =
+        super::v8_util::get_priv_val(scope, global, PRIV_SC_INTRINSICS).and_then(as_obj)
     {
         if let Some(v) = get_prop(scope, cache, name).filter(|v| !v.is_undefined()) {
             return Some(v);
@@ -92,7 +93,7 @@ pub(crate) fn sc_intrinsic_fn<'s>(
     global: Local<'_, v8::Object>,
     name: &str,
 ) -> Option<Local<'s, v8::Function>> {
-    sc_intrinsic_val(scope, global, name).and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    sc_intrinsic_val(scope, global, name).and_then(as_fn)
 }
 
 pub(crate) fn sc_intrinsic_obj<'s>(
@@ -100,7 +101,7 @@ pub(crate) fn sc_intrinsic_obj<'s>(
     global: Local<'_, v8::Object>,
     name: &str,
 ) -> Option<Local<'s, v8::Object>> {
-    sc_intrinsic_val(scope, global, name).and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    sc_intrinsic_val(scope, global, name).and_then(as_obj)
 }
 
 struct ScSerializerDelegate;
@@ -234,7 +235,7 @@ fn is_cross_origin_isolated(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) -> bool {
-    get_prop(scope, global, "crossOriginIsolated").is_some_and(|v| v.boolean_value(scope))
+    prop_bool(scope, global, "crossOriginIsolated")
 }
 
 fn mint_cloned_image_bitmap<'s>(
@@ -243,16 +244,12 @@ fn mint_cloned_image_bitmap<'s>(
     src: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
     let bmp = super::console_img_d1g::alloc_image_bitmap_raw(scope, global)?;
-    let w = get_prop(scope, src, "width")
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0);
-    let h = get_prop(scope, src, "height")
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0);
+    let w = prop_f64(scope, src, "width").unwrap_or(0.0);
+    let h = prop_f64(scope, src, "height").unwrap_or(0.0);
     if let Some(lift) = sc_intrinsic_fn(scope, global, "__diting_liftSlot") {
         if let Some(slot) = lift
             .call(scope, global.into(), &[bmp.into()])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
         {
             let wv = v8::Number::new(scope, w);
             let hv = v8::Number::new(scope, h);
@@ -272,7 +269,7 @@ fn neuter_image_bitmap(
     if let Some(lift) = sc_intrinsic_fn(scope, global, "__diting_liftSlot") {
         if let Some(slot) = lift
             .call(scope, global.into(), &[src.into()])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
         {
             let z = v8::Integer::new(scope, 0);
             set_prop(scope, slot, "width", z.into());
@@ -298,16 +295,14 @@ fn transfer_readable_stream<'s>(
     src: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
     let rs_ctor = sc_intrinsic_fn(scope, global, "ReadableStream")?;
-    let helper = match super::v8_util::get_priv_val(scope, global, PRIV_SC_TRANSFER_RS)
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
-        Some(f) => f,
-        None => {
-            let fc = get_prop(scope, global, "Function")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
-            let body = v8_str(
-                scope,
-                "const reader = orig.getReader();\
+    let helper =
+        match super::v8_util::get_priv_val(scope, global, PRIV_SC_TRANSFER_RS).and_then(as_fn) {
+            Some(f) => f,
+            None => {
+                let fc = prop_fn(scope, global, "Function")?;
+                let body = v8_str(
+                    scope,
+                    "const reader = orig.getReader();\
                  return new RS({\
                    pull(c) {\
                      return reader.read().then(r => {\
@@ -316,20 +311,20 @@ fn transfer_readable_stream<'s>(
                    },\
                    cancel(reason) { return reader.cancel(reason); }\
                  });",
-            );
-            let p1 = v8_str(scope, "RS");
-            let p2 = v8_str(scope, "orig");
-            let f = crate::vm::with_internal_codegen_allowed(scope, |s| {
-                fc.new_instance(s, &[p1.into(), p2.into(), body.into()])
-                    .and_then(|o| Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok())
-            })?;
-            super::v8_util::set_priv_val(scope, global, PRIV_SC_TRANSFER_RS, f.into());
-            f
-        }
-    };
+                );
+                let p1 = v8_str(scope, "RS");
+                let p2 = v8_str(scope, "orig");
+                let f = crate::vm::with_internal_codegen_allowed(scope, |s| {
+                    fc.new_instance(s, &[p1.into(), p2.into(), body.into()])
+                        .and_then(|o| as_fn(Local::<v8::Value>::from(o)))
+                })?;
+                super::v8_util::set_priv_val(scope, global, PRIV_SC_TRANSFER_RS, f.into());
+                f
+            }
+        };
     helper
         .call(scope, global.into(), &[rs_ctor.into(), src.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
 }
 
 pub(crate) fn structured_clone_value<'s>(
@@ -358,7 +353,7 @@ fn collect_transfer_list<'s>(
     let Some(raw) = raw_opt.filter(|v| !v.is_null_or_undefined()) else {
         return Some(TransferSet::default());
     };
-    let Ok(obj) = Local::<v8::Object>::try_from(raw) else {
+    let Some(obj) = as_obj(raw) else {
         super::convert::throw_type_error(
             scope,
             "Failed to execute 'structuredClone': Second argument is not an object.",
@@ -373,33 +368,27 @@ fn collect_transfer_list<'s>(
     {
         obj.into()
     } else {
-        let tk = v8_str(scope, "transfer");
-        let tv = obj.get(scope, tk.into())?;
+        let tv = get_prop(scope, obj, "transfer")?;
         if tv.is_undefined() {
             return Some(TransferSet::default());
         }
         tv
     };
-    let Ok(seq_obj) = Local::<v8::Object>::try_from(seq_val) else {
+    let Some(seq_obj) = as_obj(seq_val) else {
         super::convert::throw_type_error(
             scope,
             "Failed to execute 'structuredClone': transfer list is not iterable.",
         );
         return None;
     };
-    let Some(iter_fn) = seq_obj
-        .get(scope, iter_sym.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(iter_fn) = seq_obj.get(scope, iter_sym.into()).and_then(as_fn) else {
         super::convert::throw_type_error(
             scope,
             "Failed to execute 'structuredClone': transfer list is not iterable.",
         );
         return None;
     };
-    let iter_obj = iter_fn
-        .call(scope, seq_obj.into(), &[])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let iter_obj = iter_fn.call(scope, seq_obj.into(), &[]).and_then(as_obj)?;
     let mp_ctor = sc_intrinsic_fn(scope, global, "MessagePort");
     let ib_ctor = sc_intrinsic_fn(scope, global, "ImageBitmap");
     let oc_ctor = sc_intrinsic_fn(scope, global, "OffscreenCanvas");
@@ -412,9 +401,8 @@ fn collect_transfer_list<'s>(
         if (count & 0xff) == 0 && scope.is_execution_terminating() {
             return None;
         }
-        let step = call_method(scope, iter_obj, "next", &[])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-        if get_prop(scope, step, "done").is_some_and(|v| v.boolean_value(scope)) {
+        let step = call_method(scope, iter_obj, "next", &[]).and_then(as_obj)?;
+        if prop_bool(scope, step, "done") {
             break;
         }
         count += 1;
@@ -460,7 +448,7 @@ fn collect_transfer_list<'s>(
         }
         if let Some(mpc) = mp_ctor {
             if item.instance_of(scope, mpc.into()).unwrap_or(false) {
-                if let Ok(po) = Local::<v8::Object>::try_from(item) {
+                if let Some(po) = as_obj(item) {
                     if super::message_port_d1k::is_port_neutered(scope, global, po) {
                         throw_dom_exception(
                             scope,
@@ -476,7 +464,7 @@ fn collect_transfer_list<'s>(
         }
         if let Some(ibc) = ib_ctor {
             if item.instance_of(scope, ibc.into()).unwrap_or(false) {
-                if let Ok(ibo) = Local::<v8::Object>::try_from(item) {
+                if let Some(ibo) = as_obj(item) {
                     if super::v8_util::get_priv_bool(scope, ibo, PRIV_IB_DETACHED) {
                         throw_dom_exception(
                             scope,
@@ -492,7 +480,7 @@ fn collect_transfer_list<'s>(
         }
         if let Some(occ) = oc_ctor {
             if item.instance_of(scope, occ.into()).unwrap_or(false) {
-                if let Ok(oco) = Local::<v8::Object>::try_from(item) {
+                if let Some(oco) = as_obj(item) {
                     let has_ctx =
                         get_prop(scope, oco, "_ctx").is_some_and(|v| !v.is_null_or_undefined());
                     if super::v8_util::get_priv_bool(scope, oco, PRIV_OC_DETACHED) || has_ctx {
@@ -510,9 +498,8 @@ fn collect_transfer_list<'s>(
         }
         if let Some(rsc) = rs_ctor {
             if item.instance_of(scope, rsc.into()).unwrap_or(false) {
-                if let Ok(rso) = Local::<v8::Object>::try_from(item) {
-                    let locked =
-                        get_prop(scope, rso, "locked").is_some_and(|v| v.boolean_value(scope));
+                if let Some(rso) = as_obj(item) {
+                    let locked = prop_bool(scope, rso, "locked");
                     if locked {
                         throw_dom_exception(
                             scope,
@@ -647,9 +634,7 @@ fn try_clone_builtin_leaf<'s>(
     // FileList
     if let Some(fl_ctor) = sc_intrinsic_obj(scope, global, "FileList") {
         if value.instance_of(scope, fl_ctor).unwrap_or(false) {
-            let len = get_prop(scope, obj, "length")
-                .and_then(|v| v.uint32_value(scope))
-                .unwrap_or(0);
+            let len = prop_u32(scope, obj, "length").unwrap_or(0);
             let items = v8::Array::new(scope, len as i32);
             for i in 0..len {
                 if let Some(item) = obj.get_index(scope, i) {
@@ -778,7 +763,7 @@ fn try_clone_builtin_leaf<'s>(
     // Reject DOM Nodes, Window objects, un-transferred MessagePorts / OffscreenCanvas /
     // ReadableStream, and non-serializable platform objects.
     if obj.strict_equals(global.into())
-        || get_prop(scope, obj, "_isIframeWin").is_some_and(|v| v.boolean_value(scope))
+        || prop_bool(scope, obj, "_isIframeWin")
         || sc_intrinsic_obj(scope, global, "Node")
             .is_some_and(|nc| value.instance_of(scope, nc).unwrap_or(false))
         || sc_intrinsic_obj(scope, global, "MessagePort")
@@ -813,13 +798,8 @@ fn try_clone_hook_boxed_or_error<'s>(
     let sym_tag = v8::Symbol::get_to_string_tag(scope);
     if let Some(tag_v) = obj.get(scope, sym_tag.into()) {
         if tag_v.is_string() {
-            if let Some(hooks) = get_prop(scope, global, "__diting_clone_hooks")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                if let Some(hook) = hooks
-                    .get(scope, tag_v)
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                {
+            if let Some(hooks) = prop_obj(scope, global, "__diting_clone_hooks") {
+                if let Some(hook) = hooks.get(scope, tag_v).and_then(as_fn) {
                     return Some(hook.call(scope, hooks.into(), &[value, seen.into()]));
                 }
             }
@@ -989,14 +969,14 @@ fn structured_clone_rec<'s>(
     if seen.has(scope, value).unwrap_or(false) {
         return seen.get(scope, value);
     }
-    let obj = Local::<v8::Object>::try_from(value).ok()?;
+    let obj = as_obj(value)?;
 
     if let Some(res) = try_clone_builtin_leaf(scope, global, value, obj, seen, depth) {
         return res;
     }
 
     // Map
-    if let Ok(src_map) = Local::<v8::Map>::try_from(value) {
+    if let Some(src_map) = as_map(value) {
         let m = v8::Map::new(scope);
         let _ = seen.set(scope, value, m.into());
         let pairs = src_map.as_array(scope);
@@ -1014,7 +994,7 @@ fn structured_clone_rec<'s>(
     }
 
     // Set
-    if let Ok(src_set) = Local::<v8::Set>::try_from(value) {
+    if let Some(src_set) = as_set(value) {
         let s = v8::Set::new(scope);
         let _ = seen.set(scope, value, s.into());
         let items = src_set.as_array(scope);
@@ -1032,7 +1012,7 @@ fn structured_clone_rec<'s>(
 
     // Plain object or Array (preserving sparse array `length` in O(1) per HTML
     // StructuredSerializeInternal).
-    let out: Local<v8::Object> = if let Ok(src_arr) = Local::<v8::Array>::try_from(value) {
+    let out: Local<v8::Object> = if let Some(src_arr) = as_arr(value) {
         let dst = v8::Array::new(scope, 0);
         let src_len = src_arr.length();
         if src_len > 0 {
@@ -1071,11 +1051,7 @@ fn structured_clone_rec<'s>(
     Some(out.into())
 }
 
-pub(super) unsafe extern "C" fn cb_structured_clone(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_structured_clone(scope, args, mut rv) {
     if !super::finalize_ladders::check_min_args(
         scope,
         args.length(),
@@ -1088,9 +1064,9 @@ pub(super) unsafe extern "C" fn cb_structured_clone(info: *const FunctionCallbac
     let global = scope.get_current_context().global(scope);
     let opts = (args.length() >= 2).then(|| args.get(1));
     if let Some(res) = structured_clone_with_transfer(scope, global, args.get(0), opts, false) {
-        ReturnValue::from_function_callback_info(info).set(res);
+        rv.set(res);
     }
-}
+});
 
 pub fn install_structured_clone(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     if let Some(existing) = get_prop(scope, global, "structuredClone") {

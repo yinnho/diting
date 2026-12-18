@@ -4,7 +4,7 @@
 //!
 //! Replaces: `named_access.js`
 
-use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::{self, Local};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::dom_shims_d1c::install_hidden_val;
@@ -31,7 +31,10 @@ pub(crate) fn named_access_d1l_external_refs() -> [RawCb; 8] {
 // 2: _docInstalled Set (names owned on document)
 // 3: _namedPrimed Boolean
 
-use super::v8_util::read_slot_arr as na_state;
+use super::v8_util::{
+    as_arr, as_map, as_obj, idx_arr, idx_bool, idx_f64, idx_i32, idx_map, idx_obj, idx_set,
+    prop_arr, prop_i32, prop_obj, read_slot_arr as na_state, set_prop_bool, webidl_cb,
+};
 
 fn named_query<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -42,9 +45,9 @@ fn named_query<'s>(
     let op = v8_str(scope, "named_lookup");
     let flag = v8_str(scope, if doc { "doc" } else { "" });
     v8::tc_scope!(let tc, scope);
-    let r = call_global(tc, global, "_domParse", &[op.into(), name, flag.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    let m = get_prop(tc, r, "m").and_then(|v| Local::<v8::Array>::try_from(v).ok())?;
+    let r =
+        call_global(tc, global, "_domParse", &[op.into(), name, flag.into()]).and_then(as_obj)?;
+    let m = prop_arr(tc, r, "m")?;
     if m.length() > 0 {
         Some(r)
     } else {
@@ -79,8 +82,7 @@ fn build_live_fresh<'s>(
     let els = v8::Array::new(scope, 0);
     let mut out_idx = 0u32;
     if let Some(r) = named_query(scope, global, name, doc) {
-        if let Some(m) = get_prop(scope, r, "m").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        {
+        if let Some(m) = prop_arr(scope, r, "m") {
             for i in 0..m.length() {
                 if let Some(nid_v) = m.get_index(scope, i) {
                     let nid = nid_v.number_value(scope).unwrap_or(f64::NAN);
@@ -95,8 +97,7 @@ fn build_live_fresh<'s>(
             }
         }
     }
-    call_global(scope, global, "__diting_mkCollection", &[els.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    call_global(scope, global, "__diting_mkCollection", &[els.into()]).and_then(as_obj)
 }
 
 fn named_live_collection<'s>(
@@ -125,32 +126,20 @@ fn named_live_collection<'s>(
     super::dispatch::new_platform_proxy(scope, target, handler).map(Into::into)
 }
 
-unsafe extern "C" fn cb_live_trap(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_live_trap(scope, args, mut rv) {
+    let Some(ctx) = as_arr(args.data()) else {
         return;
     };
-    let kind = ctx
-        .get_index(scope, 0)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
+    let kind = idx_i32(scope, ctx, 0).unwrap_or(0);
     let Some(name) = ctx.get_index(scope, 1) else {
         return;
     };
-    let doc = ctx
-        .get_index(scope, 2)
-        .is_some_and(|v| v.boolean_value(scope));
+    let doc = idx_bool(scope, ctx, 2);
     let global = scope.get_current_context().global(scope);
     let Some(fresh) = build_live_fresh(scope, global, name, doc) else {
         return;
     };
-    let Some(refl) =
-        get_prop(scope, global, "Reflect").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(refl) = prop_obj(scope, global, "Reflect") else {
         return;
     };
     match kind {
@@ -160,7 +149,7 @@ unsafe extern "C" fn cb_live_trap(info: *const FunctionCallbackInfo) {
             if let Some(v) = call_method(scope, refl, "get", &[fresh.into(), k]) {
                 let is_ctor = k.is_string() && k.to_rust_string_lossy(scope) == "constructor";
                 if v.is_function() && !is_ctor {
-                    if let Ok(fo) = Local::<v8::Object>::try_from(v) {
+                    if let Some(fo) = as_obj(v) {
                         if let Some(bound) = call_method(scope, fo, "bind", &[fresh.into()]) {
                             rv.set(bound);
                             return;
@@ -190,38 +179,28 @@ unsafe extern "C" fn cb_live_trap(info: *const FunctionCallbackInfo) {
                 "getOwnPropertyDescriptor",
                 &[fresh.into(), args.get(1)],
             ) {
-                if let Ok(d) = Local::<v8::Object>::try_from(v) {
-                    let tv = v8::Boolean::new(scope, true);
-                    set_prop(scope, d, "configurable", tv.into());
+                if let Some(d) = as_obj(v) {
+                    set_prop_bool(scope, d, "configurable", true);
                 }
                 rv.set(v);
             }
         }
         _ => {}
     }
-}
+});
 
-unsafe extern "C" fn cb_gate_own_keys(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_gate_own_keys(scope, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
-    let Some(refl) =
-        get_prop(scope, global, "Reflect").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(refl) = prop_obj(scope, global, "Reflect") else {
         return;
     };
-    let Some(keys) = call_method(scope, refl, "ownKeys", &[args.get(0)])
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(keys) = call_method(scope, refl, "ownKeys", &[args.get(0)]).and_then(as_arr) else {
         return;
     };
     let map = na_state(scope, global, slot)
         .and_then(|s| s.get_index(scope, 0))
-        .and_then(|v| Local::<v8::Map>::try_from(v).ok());
+        .and_then(as_map);
     let out = v8::Array::new(scope, 0);
     let mut oi = 0u32;
     for i in 0..keys.length() {
@@ -234,84 +213,61 @@ unsafe extern "C" fn cb_gate_own_keys(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set(out.into());
-}
+});
 
-unsafe extern "C" fn cb_gate_gopd(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_gate_gopd(scope, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     let k = args.get(1);
     if let Some(m) = na_state(scope, global, slot)
         .and_then(|s| s.get_index(scope, 0))
-        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+        .and_then(as_map)
     {
         if m.has(scope, k).unwrap_or(false) {
             rv.set_undefined();
             return;
         }
     }
-    if let Some(refl) =
-        get_prop(scope, global, "Reflect").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(refl) = prop_obj(scope, global, "Reflect") {
         if let Some(d) = call_method(scope, refl, "getOwnPropertyDescriptor", &[args.get(0), k]) {
             rv.set(d);
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_named_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_named_get(scope, args, mut rv) {
     let name = args.data();
     let global = scope.get_current_context().global(scope);
     let Some(r) = named_query(scope, global, name, false) else {
         rv.set_undefined();
         return;
     };
-    let Some(m) = get_prop(scope, r, "m").and_then(|v| Local::<v8::Array>::try_from(v).ok()) else {
+    let Some(m) = prop_arr(scope, r, "m") else {
         rv.set_undefined();
         return;
     };
     if m.length() == 1 {
-        let nid = m
-            .get_index(scope, 0)
-            .and_then(|v| v.number_value(scope))
-            .unwrap_or(f64::NAN);
+        let nid = idx_f64(scope, m, 0).unwrap_or(f64::NAN);
         let nv = v8::Number::new(scope, nid);
         let Some(el) = call_global(scope, global, "_wrapEl", &[nv.into()])
             .filter(|v| v.boolean_value(scope))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
         else {
             rv.set_undefined();
             return;
         };
-        let via = get_prop(scope, r, "via")
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            .and_then(|a| a.get_index(scope, 0));
+        let via = prop_arr(scope, r, "via").and_then(|a| a.get_index(scope, 0));
         let out = named_unbox(scope, el, via);
         rv.set(out);
     } else if let Some(col) = named_live_collection(scope, global, name, false) {
         rv.set(col);
     }
-}
+});
 
-unsafe extern "C" fn cb_named_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_named_set(scope, args) {
     let name = args.data();
     let global = scope.get_current_context().global(scope);
-    let Some(oc) =
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(oc) = prop_obj(scope, global, "Object") else {
         return;
     };
     let desc = v8::Object::new(scope);
@@ -327,7 +283,7 @@ unsafe extern "C" fn cb_named_set(info: *const FunctionCallbackInfo) {
         "defineProperty",
         &[global.into(), name, desc.into()],
     );
-}
+});
 
 fn named_install<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -336,11 +292,9 @@ fn named_install<'s>(
     name: Local<'s, v8::Value>,
 ) {
     let (Some(map), Some(holder), Some(oc)) = (
-        st.get_index(scope, 0)
-            .and_then(|v| Local::<v8::Map>::try_from(v).ok()),
-        st.get_index(scope, 1)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        idx_map(scope, st, 0),
+        idx_obj(scope, st, 1),
+        prop_obj(scope, global, "Object"),
     ) else {
         return;
     };
@@ -357,7 +311,7 @@ fn named_install<'s>(
             "getOwnPropertyDescriptor",
             &[holder.into(), name],
         )
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        .and_then(as_obj);
         if let (Some(c), Some(desc)) = (cur, d) {
             if get_prop(scope, desc, "get").is_some_and(|g| g.strict_equals(c)) {
                 return;
@@ -398,12 +352,7 @@ fn named_uninstall(
     st: Local<'_, v8::Array>,
     name: Local<'_, v8::Value>,
 ) {
-    let (Some(map), Some(holder)) = (
-        st.get_index(scope, 0)
-            .and_then(|v| Local::<v8::Map>::try_from(v).ok()),
-        st.get_index(scope, 1)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-    ) else {
+    let (Some(map), Some(holder)) = (idx_map(scope, st, 0), idx_obj(scope, st, 1)) else {
         return;
     };
     if !map.has(scope, name).unwrap_or(false) {
@@ -422,18 +371,13 @@ fn doc_stamp_resolved<'s>(
     m: Local<'_, v8::Array>,
     via: Option<Local<'_, v8::Array>>,
 ) {
-    let Some(doc) =
-        get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(doc) = prop_obj(scope, global, "document") else {
         return;
     };
-    if get_prop(scope, doc, "nodeType").and_then(|v| v.int32_value(scope)) != Some(9) {
+    if prop_i32(scope, doc, "nodeType") != Some(9) {
         return;
     }
-    let Some(installed) = st
-        .get_index(scope, 2)
-        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
-    else {
+    let Some(installed) = idx_set(scope, st, 2) else {
         return;
     };
     let ours = installed.has(scope, name).unwrap_or(false);
@@ -446,14 +390,11 @@ fn doc_stamp_resolved<'s>(
         return;
     }
     let value: Local<v8::Value> = if m.length() == 1 {
-        let nid = m
-            .get_index(scope, 0)
-            .and_then(|v| v.number_value(scope))
-            .unwrap_or(f64::NAN);
+        let nid = idx_f64(scope, m, 0).unwrap_or(f64::NAN);
         let nv = v8::Number::new(scope, nid);
         let Some(el) = call_global(scope, global, "_wrapEl", &[nv.into()])
             .filter(|v| v.boolean_value(scope))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
         else {
             return;
         };
@@ -478,9 +419,7 @@ fn doc_stamp_resolved<'s>(
         if !tc.has_caught() && ok == Some(true) {
             let _ = installed.add(tc, name);
         }
-    } else if let Some(oc) =
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    } else if let Some(oc) = prop_obj(scope, global, "Object") {
         let desc = v8::Object::new(scope);
         let tv = v8::Boolean::new(scope, true);
         set_prop(scope, desc, "value", value);
@@ -524,14 +463,11 @@ fn named_sync_batch(
     let Some(json_str) = v8::json::stringify(scope, clean.into()) else {
         return;
     };
-    let Some(ops) = st
-        .get_index(scope, 4)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(ops) = idx_obj(scope, st, 4) else {
         return;
     };
-    let Some(res) = call_method(scope, ops, "op_named_resolve_batch", &[json_str.into()])
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    let Some(res) =
+        call_method(scope, ops, "op_named_resolve_batch", &[json_str.into()]).and_then(as_arr)
     else {
         return;
     };
@@ -540,39 +476,23 @@ fn named_sync_batch(
         let Some(name_v) = clean.get_index(scope, i) else {
             continue;
         };
-        let Some(r) = res
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        else {
+        let Some(r) = idx_arr(scope, res, i) else {
             continue;
         };
-        let w_len = r
-            .get_index(scope, 0)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            .map(|a| a.length())
-            .unwrap_or(0);
+        let w_len = idx_arr(scope, r, 0).map(|a| a.length()).unwrap_or(0);
         if w_len > 0 {
             named_install(scope, global, st, name_v);
         } else {
             named_uninstall(scope, st, name_v);
         }
-        let d_m = r
-            .get_index(scope, 2)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            .unwrap_or(empty_arr);
-        let d_via = r
-            .get_index(scope, 3)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok());
+        let d_m = idx_arr(scope, r, 2).unwrap_or(empty_arr);
+        let d_via = idx_arr(scope, r, 3);
         doc_stamp_resolved(scope, global, st, name_v, d_m, d_via);
     }
 }
 
-unsafe extern "C" fn cb_named_delta(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(nd) = Local::<v8::Array>::try_from(args.get(0)) else {
+webidl_cb!(fn cb_named_delta(scope, args) {
+    let Some(nd) = as_arr(args.get(0)) else {
         return;
     };
     if nd.length() == 0 {
@@ -583,42 +503,31 @@ unsafe extern "C" fn cb_named_delta(info: *const FunctionCallbackInfo) {
     if let Some(st) = na_state(scope, global, slot) {
         named_sync_batch(scope, global, st, nd);
     }
-}
+});
 
-unsafe extern "C" fn cb_named_boot(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_named_boot(scope, args) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     let Some(st) = na_state(scope, global, slot) else {
         return;
     };
-    if st
-        .get_index(scope, 3)
-        .is_some_and(|v| v.boolean_value(scope))
-    {
+    if idx_bool(scope, st, 3) {
         return;
     }
-    let Some(doc) =
-        get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(doc) = prop_obj(scope, global, "document") else {
         return;
     };
-    if get_prop(scope, doc, "nodeType").and_then(|v| v.int32_value(scope)) != Some(9) {
+    if prop_i32(scope, doc, "nodeType") != Some(9) {
         return;
     }
     let tv = v8::Boolean::new(scope, true);
     st.set_index(scope, 3, tv.into());
     v8::tc_scope!(let tc, scope);
     let op = v8_str(tc, "named_prime");
-    let Some(r) = call_global(tc, global, "_domParse", &[op.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(r) = call_global(tc, global, "_domParse", &[op.into()]).and_then(as_obj) else {
         return;
     };
-    let Some(w) = get_prop(tc, r, "w").and_then(|v| Local::<v8::Array>::try_from(v).ok()) else {
+    let Some(w) = prop_arr(tc, r, "w") else {
         return;
     };
     let all = v8::Array::new(tc, 0);
@@ -629,7 +538,7 @@ unsafe extern "C" fn cb_named_boot(info: *const FunctionCallbackInfo) {
             ai += 1;
         }
     }
-    if let Some(d) = get_prop(tc, r, "d").and_then(|v| Local::<v8::Array>::try_from(v).ok()) {
+    if let Some(d) = prop_arr(tc, r, "d") {
         for i in 0..d.length() {
             if let Some(v) = d.get_index(tc, i) {
                 all.set_index(tc, ai, v);
@@ -638,9 +547,9 @@ unsafe extern "C" fn cb_named_boot(info: *const FunctionCallbackInfo) {
         }
     }
     named_sync_batch(tc, global, st, all);
-}
+});
 
-unsafe extern "C" fn cb_named_noop(_: *const FunctionCallbackInfo) {}
+unsafe extern "C" fn cb_named_noop(_: *const v8::FunctionCallbackInfo) {}
 
 pub fn install_named_access(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     let state = v8::Array::new(scope, 5);
@@ -651,10 +560,9 @@ pub fn install_named_access(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, 
     state.set_index(scope, 1, global.into());
     state.set_index(scope, 2, doc_set.into());
     state.set_index(scope, 3, fv.into());
-    if let Some(ops) = get_prop(scope, global, "Deno")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(ops) = prop_obj(scope, global, "Deno")
         .and_then(|d| get_prop(scope, d, "core"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .and_then(|c| get_prop(scope, c, "ops"))
     {
         state.set_index(scope, 4, ops);
@@ -663,16 +571,12 @@ pub fn install_named_access(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, 
     let slot_v: Local<v8::Value> = v8::Integer::new(scope, slot).into();
 
     // Park the WindowProperties gate Proxy under globalThis.
-    if let Some(oc) =
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(oc) = prop_obj(scope, global, "Object") {
         v8::tc_scope!(let tc, scope);
         if let Some(p0) =
             call_method(tc, oc, "getPrototypeOf", &[global.into()]).filter(|v| v.boolean_value(tc))
         {
-            if let Some(h) = call_method(tc, oc, "create", &[p0])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(h) = call_method(tc, oc, "create", &[p0]).and_then(as_obj) {
                 let handler = v8::Object::new(tc);
                 let f_ok = mk_fn(tc, cb_gate_own_keys, "ownKeys", 1, slot_v);
                 let f_gd = mk_fn(tc, cb_gate_gopd, "getOwnPropertyDescriptor", 2, slot_v);

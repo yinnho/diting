@@ -1,14 +1,16 @@
 //! Phase D1f: EventSource (SSE) native WebIDL implementation, split out of
 //! `abort_sse_d1f.rs`.
 
-use v8::{
-    self, FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue,
-};
+use v8::{self, Local, PropertyAttribute};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::convert::{new_dom_exception, throw_type_error};
 use super::tail_chrome157::make_ctor;
-use super::tail_dom_canvas::{alloc_patch_slot, define_method_on, read_patch_slot};
+use super::tail_dom_canvas::{alloc_patch_slot, define_method_on};
+use super::v8_util::{
+    as_fn, as_obj, as_str, prop_bool, prop_fn, prop_i32, prop_obj, prop_set, prop_str_lossy,
+    read_slot_obj, set_prop_i32, set_prop_str, webidl_cb,
+};
 
 fn call_def(
     scope: &mut v8::PinScope<'_, '_>,
@@ -44,7 +46,7 @@ fn dispatch_simple_event(
 ) {
     v8::tc_scope!(let tc, scope);
     if let Some(ev_ctor_v) = get_prop(tc, global, "Event") {
-        if let Ok(ev_ctor) = Local::<v8::Function>::try_from(ev_ctor_v) {
+        if let Some(ev_ctor) = as_fn(ev_ctor_v) {
             let t = v8_str(tc, ev_type);
             if let Some(ev) = ev_ctor.new_instance(tc, &[t.into()]) {
                 mark_event_trusted(tc, global, ev);
@@ -63,9 +65,7 @@ fn sse_track_live(
     es: Local<'_, v8::Object>,
     add: bool,
 ) {
-    let set_obj = match get_prop(scope, global, "__diting_liveES")
-        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
-    {
+    let set_obj = match prop_set(scope, global, "__diting_liveES") {
         Some(s) => s,
         None if add => {
             let s = v8::Set::new(scope);
@@ -90,8 +90,7 @@ fn try_url_href(
     base: &str,
 ) -> Option<String> {
     v8::tc_scope!(let tc, scope);
-    let out = get_prop(tc, global, "URL")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    let out = prop_fn(tc, global, "URL")
         .and_then(|ctor| {
             let rv = v8_str(tc, raw);
             let bv = v8_str(tc, base);
@@ -114,8 +113,7 @@ fn try_url_origin(
     raw: &str,
 ) -> String {
     v8::tc_scope!(let tc, scope);
-    let out = get_prop(tc, global, "URL")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    let out = prop_fn(tc, global, "URL")
         .and_then(|ctor| {
             let rv = v8_str(tc, raw);
             ctor.new_instance(tc, &[rv.into()])
@@ -132,8 +130,7 @@ fn try_url_origin(
 }
 
 fn sse_cdp_ts(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) -> f64 {
-    get_prop(scope, global, "Date")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    prop_obj(scope, global, "Date")
         .and_then(|d| call_method(scope, d, "now", &[]))
         .and_then(|v| v.number_value(scope))
         .unwrap_or(0.0)
@@ -148,18 +145,14 @@ fn sse_emit_cdp(
 ) {
     v8::tc_scope!(let tc, scope);
     let payload = v8::Object::new(tc);
-    let m_s = v8_str(tc, method);
-    set_prop(tc, payload, "method", m_s.into());
+    set_prop_str(tc, payload, "method", method);
     set_prop(tc, payload, "params", params.into());
-    let js_str = get_prop(tc, global, "JSON")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let js_str = prop_obj(tc, global, "JSON")
         .and_then(|j| call_method(tc, j, "stringify", &[payload.into()]))
-        .and_then(|v| Local::<v8::String>::try_from(v).ok())
+        .and_then(as_str)
         .map(|s| s.to_rust_string_lossy(tc));
     if let Some(js) = js_str {
-        if let Some(ops) =
-            get_prop(tc, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(ops) = prop_obj(tc, global, "_OPS") {
             let dl = v8_str(tc, "debug");
             let msg = format!("\x00__diting_cdp_ev__:{js}");
             let mv = v8_str(tc, &msg);
@@ -196,12 +189,7 @@ fn sse_emit_loading_failed(
     sse_emit_cdp(scope, global, "Network.loadingFailed", params);
 }
 
-pub(super) unsafe extern "C" fn cb_eventsource_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+webidl_cb!(pub(super) fn cb_eventsource_ctor(scope, args, mut rv) {
     if !args.is_construct_call() {
         throw_type_error(
             scope,
@@ -215,8 +203,7 @@ pub(super) unsafe extern "C" fn cb_eventsource_ctor(info: *const FunctionCallbac
         return;
     };
     let raw_url = raw_s.to_rust_string_lossy(scope);
-    let loc_href = get_prop(scope, global, "location")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let loc_href = prop_obj(scope, global, "location")
         .and_then(|o| get_prop(scope, o, "href"))
         .filter(|v| v.boolean_value(scope))
         .and_then(|v| v.to_string(scope))
@@ -231,8 +218,7 @@ pub(super) unsafe extern "C" fn cb_eventsource_ctor(info: *const FunctionCallbac
         scope.throw_exception(ex);
         return;
     };
-    let with_creds = Local::<v8::Object>::try_from(args.get(1))
-        .ok()
+    let with_creds = as_obj(args.get(1))
         .and_then(|o| get_prop(scope, o, "withCredentials"))
         .is_some_and(|v| v.boolean_value(scope));
 
@@ -249,15 +235,9 @@ pub(super) unsafe extern "C" fn cb_eventsource_ctor(info: *const FunctionCallbac
 
     // Increment per-realm sequence counter in patch slot
     let seq_slot = args.data().int32_value(scope).unwrap_or(-1);
-    let seq_num = if let Some(box_obj) =
-        read_patch_slot(scope, global, seq_slot).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        let next = get_prop(scope, box_obj, "n")
-            .and_then(|v| v.int32_value(scope))
-            .unwrap_or(0)
-            + 1;
-        let next_v = v8::Integer::new(scope, next);
-        set_prop(scope, box_obj, "n", next_v.into());
+    let seq_num = if let Some(box_obj) = read_slot_obj(scope, global, seq_slot) {
+        let next = prop_i32(scope, box_obj, "n").unwrap_or(0) + 1;
+        set_prop_i32(scope, box_obj, "n", next);
         next
     } else {
         1
@@ -292,27 +272,21 @@ pub(super) unsafe extern "C" fn cb_eventsource_ctor(info: *const FunctionCallbac
         |scope: &mut v8::PinScope<'_, '_>,
          args: v8::FunctionCallbackArguments<'_>,
          _rv: v8::ReturnValue<'_>| {
-            let Ok(ctx) = Local::<v8::Object>::try_from(args.data()) else {
+            let Some(ctx) = as_obj(args.data()) else {
                 return;
             };
-            let Some(es) =
-                get_prop(scope, ctx, "es").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
+            let Some(es) = prop_obj(scope, ctx, "es") else {
                 return;
             };
-            if get_prop(scope, es, "readyState").and_then(|v| v.int32_value(scope)) == Some(2) {
+            if prop_i32(scope, es, "readyState") == Some(2) {
                 return;
             }
-            let cid = get_prop(scope, ctx, "connId")
-                .and_then(|v| v.int32_value(scope))
-                .unwrap_or(0);
+            let cid = prop_i32(scope, ctx, "connId").unwrap_or(0);
             if cid <= 0 {
                 return;
             }
             let global = scope.get_current_context().global(scope);
-            let Some(ops) =
-                get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
+            let Some(ops) = prop_obj(scope, global, "_OPS") else {
                 return;
             };
             let id_v = v8::Number::new(scope, cid as f64);
@@ -322,9 +296,7 @@ pub(super) unsafe extern "C" fn cb_eventsource_ctor(info: *const FunctionCallbac
             let Ok(p) = Local::<v8::Promise>::try_from(p_v) else {
                 return;
             };
-            if let Some(on_msg) =
-                get_prop(scope, ctx, "onMsg").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            {
+            if let Some(on_msg) = prop_fn(scope, ctx, "onMsg") {
                 let _ = p.then(scope, on_msg);
             }
         },
@@ -338,23 +310,19 @@ pub(super) unsafe extern "C" fn cb_eventsource_ctor(info: *const FunctionCallbac
         |scope: &mut v8::PinScope<'_, '_>,
          args: v8::FunctionCallbackArguments<'_>,
          _rv: v8::ReturnValue<'_>| {
-            let Ok(ctx) = Local::<v8::Object>::try_from(args.data()) else {
+            let Some(ctx) = as_obj(args.data()) else {
                 return;
             };
-            let Some(es) =
-                get_prop(scope, ctx, "es").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
+            let Some(es) = prop_obj(scope, ctx, "es") else {
                 return;
             };
-            if get_prop(scope, es, "readyState").and_then(|v| v.int32_value(scope)) == Some(2) {
+            if prop_i32(scope, es, "readyState") == Some(2) {
                 return;
             }
             let global = scope.get_current_context().global(scope);
             let z = v8::Integer::new(scope, 0);
             call_def(scope, global, es, "_sseTimer", z.into());
-            let Some(ops) =
-                get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
+            let Some(ops) = prop_obj(scope, global, "_OPS") else {
                 return;
             };
             let url_v = get_prop(scope, ctx, "url").unwrap_or_else(|| v8_str(scope, "").into());
@@ -374,9 +342,7 @@ pub(super) unsafe extern "C" fn cb_eventsource_ctor(info: *const FunctionCallbac
                     call_def(scope, global, es, "_readyState", two.into());
                     let f_v = v8::Boolean::new(scope, false);
                     call_def(scope, global, es, "_sseActive", f_v.into());
-                    if let Some(ev_ctor) = get_prop(scope, global, "Event")
-                        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                    {
+                    if let Some(ev_ctor) = prop_fn(scope, global, "Event") {
                         let et = v8_str(scope, "error");
                         if let Some(eobj) = ev_ctor.new_instance(scope, &[et.into()]) {
                             let _ = call_method(scope, es, "dispatchEvent", &[eobj.into()]);
@@ -387,18 +353,12 @@ pub(super) unsafe extern "C" fn cb_eventsource_ctor(info: *const FunctionCallbac
             }
             let lid_v =
                 get_prop(scope, ctx, "lastEventId").unwrap_or_else(|| v8_str(scope, "").into());
-            let wc =
-                get_prop(scope, es, "_withCredentials").is_some_and(|v| v.boolean_value(scope));
+            let wc = prop_bool(scope, es, "_withCredentials");
             let wc_v = v8::Boolean::new(scope, wc);
-            let attempt = get_prop(scope, ctx, "attempt")
-                .and_then(|v| v.int32_value(scope))
-                .unwrap_or(0)
-                + 1;
-            let att_v = v8::Integer::new(scope, attempt);
-            set_prop(scope, ctx, "attempt", att_v.into());
-            let base_req = get_prop(scope, ctx, "baseReqId")
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_else(|| "sse".to_string());
+            let attempt = prop_i32(scope, ctx, "attempt").unwrap_or(0) + 1;
+            set_prop_i32(scope, ctx, "attempt", attempt);
+            let base_req =
+                prop_str_lossy(scope, ctx, "baseReqId").unwrap_or_else(|| "sse".to_string());
             let req_id = format!("{base_req}-{attempt}");
             let ri_v = v8_str(scope, &req_id);
             set_prop(scope, ctx, "reqId", ri_v.into());
@@ -431,9 +391,7 @@ pub(super) unsafe extern "C" fn cb_eventsource_ctor(info: *const FunctionCallbac
             let Ok(p) = Local::<v8::Promise>::try_from(p_v) else {
                 return;
             };
-            if let Some(on_open) =
-                get_prop(scope, ctx, "onOpen").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            {
+            if let Some(on_open) = prop_fn(scope, ctx, "onOpen") {
                 let _ = p.then(scope, on_open);
             }
         },
@@ -447,30 +405,25 @@ pub(super) unsafe extern "C" fn cb_eventsource_ctor(info: *const FunctionCallbac
         |scope: &mut v8::PinScope<'_, '_>,
          args: v8::FunctionCallbackArguments<'_>,
          _rv: v8::ReturnValue<'_>| {
-            let Ok(ctx) = Local::<v8::Object>::try_from(args.data()) else {
+            let Some(ctx) = as_obj(args.data()) else {
                 return;
             };
-            let Some(es) =
-                get_prop(scope, ctx, "es").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
+            let Some(es) = prop_obj(scope, ctx, "es") else {
                 return;
             };
-            if get_prop(scope, es, "readyState").and_then(|v| v.int32_value(scope)) == Some(2) {
+            if prop_i32(scope, es, "readyState") == Some(2) {
                 return;
             }
             let global = scope.get_current_context().global(scope);
             let zero = v8::Integer::new(scope, 0);
             call_def(scope, global, es, "_readyState", zero.into());
             dispatch_simple_event(scope, global, es, "error");
-            if get_prop(scope, es, "readyState").and_then(|v| v.int32_value(scope)) == Some(2) {
+            if prop_i32(scope, es, "readyState") == Some(2) {
                 return;
             }
-            let retry_ms = get_prop(scope, ctx, "retryMs")
-                .and_then(|v| v.int32_value(scope))
-                .unwrap_or(100);
+            let retry_ms = prop_i32(scope, ctx, "retryMs").unwrap_or(100);
             if let (Some(st), Some(cfn)) = (
-                get_prop(scope, global, "setTimeout")
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
+                prop_fn(scope, global, "setTimeout"),
                 get_prop(scope, ctx, "connect"),
             ) {
                 let dv = v8::Integer::new(scope, retry_ms);
@@ -489,12 +442,10 @@ pub(super) unsafe extern "C" fn cb_eventsource_ctor(info: *const FunctionCallbac
         |scope: &mut v8::PinScope<'_, '_>,
          args: v8::FunctionCallbackArguments<'_>,
          _rv: v8::ReturnValue<'_>| {
-            let Ok(ctx) = Local::<v8::Object>::try_from(args.data()) else {
+            let Some(ctx) = as_obj(args.data()) else {
                 return;
             };
-            let Some(es) =
-                get_prop(scope, ctx, "es").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
+            let Some(es) = prop_obj(scope, ctx, "es") else {
                 return;
             };
             let global = scope.get_current_context().global(scope);
@@ -504,7 +455,7 @@ pub(super) unsafe extern "C" fn cb_eventsource_ctor(info: *const FunctionCallbac
                     .get(0)
                     .to_string(tc)
                     .and_then(|rs| v8::json::parse(tc, rs))
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+                    .and_then(as_obj);
                 if tc.has_caught() {
                     tc.reset();
                     None
@@ -516,11 +467,9 @@ pub(super) unsafe extern "C" fn cb_eventsource_ctor(info: *const FunctionCallbac
                 .and_then(|o| get_prop(scope, o, "id"))
                 .and_then(|v| v.int32_value(scope))
                 .unwrap_or(0);
-            if get_prop(scope, es, "readyState").and_then(|v| v.int32_value(scope)) == Some(2) {
+            if prop_i32(scope, es, "readyState") == Some(2) {
                 if cid > 0 {
-                    if let Some(ops) = get_prop(scope, global, "_OPS")
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    {
+                    if let Some(ops) = prop_obj(scope, global, "_OPS") {
                         let iv = v8::Integer::new(scope, cid);
                         let _ = call_method(scope, ops, "op_sse_close", &[iv.into()]);
                     }
@@ -530,9 +479,7 @@ pub(super) unsafe extern "C" fn cb_eventsource_ctor(info: *const FunctionCallbac
             if cid <= 0 {
                 let f_v = v8::Boolean::new(scope, false);
                 call_def(scope, global, es, "_sseActive", f_v.into());
-                let req_id = get_prop(scope, ctx, "reqId")
-                    .map(|v| v.to_rust_string_lossy(scope))
-                    .unwrap_or_default();
+                let req_id = prop_str_lossy(scope, ctx, "reqId").unwrap_or_default();
                 sse_emit_loading_failed(scope, global, &req_id, false, "net::ERR_FAILED");
                 let fatal = parsed_obj
                     .and_then(|o| get_prop(scope, o, "fatal"))
@@ -542,9 +489,7 @@ pub(super) unsafe extern "C" fn cb_eventsource_ctor(info: *const FunctionCallbac
                     call_def(scope, global, es, "_readyState", two.into());
                     sse_track_live(scope, global, es, false);
                     dispatch_simple_event(scope, global, es, "error");
-                } else if let Some(rc) = get_prop(scope, ctx, "reconnect")
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                {
+                } else if let Some(rc) = prop_fn(scope, ctx, "reconnect") {
                     let u = v8::undefined(scope);
                     let _ = rc.call(scope, u.into(), &[]);
                 }
@@ -553,9 +498,7 @@ pub(super) unsafe extern "C" fn cb_eventsource_ctor(info: *const FunctionCallbac
             let iv = v8::Integer::new(scope, cid);
             set_prop(scope, ctx, "connId", iv.into());
             call_def(scope, global, es, "_sseId", iv.into());
-            if let Some(pf) =
-                get_prop(scope, ctx, "pump").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            {
+            if let Some(pf) = prop_fn(scope, ctx, "pump") {
                 let u = v8::undefined(scope);
                 let _ = pf.call(scope, u.into(), &[]);
             }
@@ -570,15 +513,13 @@ pub(super) unsafe extern "C" fn cb_eventsource_ctor(info: *const FunctionCallbac
         |scope: &mut v8::PinScope<'_, '_>,
          args: v8::FunctionCallbackArguments<'_>,
          _rv: v8::ReturnValue<'_>| {
-            let Ok(ctx) = Local::<v8::Object>::try_from(args.data()) else {
+            let Some(ctx) = as_obj(args.data()) else {
                 return;
             };
-            let Some(es) =
-                get_prop(scope, ctx, "es").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
+            let Some(es) = prop_obj(scope, ctx, "es") else {
                 return;
             };
-            if get_prop(scope, es, "readyState").and_then(|v| v.int32_value(scope)) == Some(2) {
+            if prop_i32(scope, es, "readyState") == Some(2) {
                 return;
             }
             let global = scope.get_current_context().global(scope);
@@ -588,7 +529,7 @@ pub(super) unsafe extern "C" fn cb_eventsource_ctor(info: *const FunctionCallbac
                     .get(0)
                     .to_string(tc)
                     .and_then(|rs| v8::json::parse(tc, rs))
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+                    .and_then(as_obj);
                 if tc.has_caught() {
                     tc.reset();
                     None
@@ -599,9 +540,7 @@ pub(super) unsafe extern "C" fn cb_eventsource_ctor(info: *const FunctionCallbac
             let Some(obj) = parsed_obj else {
                 return;
             };
-            let kind = get_prop(scope, obj, "kind")
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let kind = prop_str_lossy(scope, obj, "kind").unwrap_or_default();
             match kind.as_str() {
                 "open" => {
                     let one = v8::Integer::new(scope, 1);
@@ -612,9 +551,7 @@ pub(super) unsafe extern "C" fn cb_eventsource_ctor(info: *const FunctionCallbac
                             set_prop(scope, ctx, "origin", ov);
                         }
                     }
-                    let req_id = get_prop(scope, ctx, "reqId")
-                        .map(|v| v.to_rust_string_lossy(scope))
-                        .unwrap_or_default();
+                    let req_id = prop_str_lossy(scope, ctx, "reqId").unwrap_or_default();
                     if !req_id.is_empty() {
                         let ts = sse_cdp_ts(scope, global);
                         let resp_obj = v8::Object::new(scope);
@@ -640,38 +577,25 @@ pub(super) unsafe extern "C" fn cb_eventsource_ctor(info: *const FunctionCallbac
                         sse_emit_cdp(scope, global, "Network.responseReceived", params);
                     }
                     dispatch_simple_event(scope, global, es, "open");
-                    if let Some(pf) = get_prop(scope, ctx, "pump")
-                        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                    {
+                    if let Some(pf) = prop_fn(scope, ctx, "pump") {
                         let u = v8::undefined(scope);
                         let _ = pf.call(scope, u.into(), &[]);
                     }
                 }
                 "event" => {
-                    let event_name = get_prop(scope, obj, "eventName")
-                        .map(|v| v.to_rust_string_lossy(scope))
+                    let event_name = prop_str_lossy(scope, obj, "eventName")
                         .unwrap_or_else(|| "message".to_string());
-                    let data = get_prop(scope, obj, "data")
-                        .map(|v| v.to_rust_string_lossy(scope))
-                        .unwrap_or_default();
-                    let last_id = get_prop(scope, obj, "lastEventId")
-                        .map(|v| v.to_rust_string_lossy(scope))
-                        .unwrap_or_default();
-                    let lid_v = v8_str(scope, &last_id);
-                    set_prop(scope, ctx, "lastEventId", lid_v.into());
+                    let data = prop_str_lossy(scope, obj, "data").unwrap_or_default();
+                    let last_id = prop_str_lossy(scope, obj, "lastEventId").unwrap_or_default();
+                    set_prop_str(scope, ctx, "lastEventId", &last_id);
                     if let Some(rm) = get_prop(scope, obj, "retry")
                         .filter(|v| v.is_number())
                         .and_then(|v| v.int32_value(scope))
                     {
-                        let rm_v = v8::Integer::new(scope, rm);
-                        set_prop(scope, ctx, "retryMs", rm_v.into());
+                        set_prop_i32(scope, ctx, "retryMs", rm);
                     }
-                    let origin = get_prop(scope, ctx, "origin")
-                        .map(|v| v.to_rust_string_lossy(scope))
-                        .unwrap_or_default();
-                    let req_id = get_prop(scope, ctx, "reqId")
-                        .map(|v| v.to_rust_string_lossy(scope))
-                        .unwrap_or_default();
+                    let origin = prop_str_lossy(scope, ctx, "origin").unwrap_or_default();
+                    let req_id = prop_str_lossy(scope, ctx, "reqId").unwrap_or_default();
                     // CDP notification
                     {
                         let ts = sse_cdp_ts(scope, global);
@@ -691,9 +615,7 @@ pub(super) unsafe extern "C" fn cb_eventsource_ctor(info: *const FunctionCallbac
                     // Dispatch MessageEvent
                     {
                         v8::tc_scope!(let tc, scope);
-                        if let Some(me_ctor) = get_prop(tc, global, "MessageEvent")
-                            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                        {
+                        if let Some(me_ctor) = prop_fn(tc, global, "MessageEvent") {
                             let en_v = v8_str(tc, &event_name);
                             let init = v8::Object::new(tc);
                             let dv = v8_str(tc, &data);
@@ -712,9 +634,7 @@ pub(super) unsafe extern "C" fn cb_eventsource_ctor(info: *const FunctionCallbac
                             tc.reset();
                         }
                     }
-                    if let Some(pf) = get_prop(scope, ctx, "pump")
-                        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                    {
+                    if let Some(pf) = prop_fn(scope, ctx, "pump") {
                         let u = v8::undefined(scope);
                         let _ = pf.call(scope, u.into(), &[]);
                     }
@@ -724,14 +644,11 @@ pub(super) unsafe extern "C" fn cb_eventsource_ctor(info: *const FunctionCallbac
                         .filter(|v| v.is_number())
                         .and_then(|v| v.int32_value(scope))
                     {
-                        let rm_v = v8::Integer::new(scope, rm);
-                        set_prop(scope, ctx, "retryMs", rm_v.into());
+                        set_prop_i32(scope, ctx, "retryMs", rm);
                     }
                     let f_v = v8::Boolean::new(scope, false);
                     call_def(scope, global, es, "_sseActive", f_v.into());
-                    let req_id = get_prop(scope, ctx, "reqId")
-                        .map(|v| v.to_rust_string_lossy(scope))
-                        .unwrap_or_default();
+                    let req_id = prop_str_lossy(scope, ctx, "reqId").unwrap_or_default();
                     if !req_id.is_empty() {
                         let ts = sse_cdp_ts(scope, global);
                         let params = v8::Object::new(scope);
@@ -743,23 +660,17 @@ pub(super) unsafe extern "C" fn cb_eventsource_ctor(info: *const FunctionCallbac
                         set_prop(scope, params, "encodedDataLength", z0.into());
                         sse_emit_cdp(scope, global, "Network.loadingFinished", params);
                     }
-                    let cid = get_prop(scope, ctx, "connId")
-                        .and_then(|v| v.int32_value(scope))
-                        .unwrap_or(0);
+                    let cid = prop_i32(scope, ctx, "connId").unwrap_or(0);
                     let z = v8::Integer::new(scope, 0);
                     set_prop(scope, ctx, "connId", z.into());
                     call_def(scope, global, es, "_sseId", z.into());
                     if cid > 0 {
-                        if let Some(ops) = get_prop(scope, global, "_OPS")
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                        {
+                        if let Some(ops) = prop_obj(scope, global, "_OPS") {
                             let iv = v8::Integer::new(scope, cid);
                             let _ = call_method(scope, ops, "op_sse_close", &[iv.into()]);
                         }
                     }
-                    if let Some(rc) = get_prop(scope, ctx, "reconnect")
-                        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                    {
+                    if let Some(rc) = prop_fn(scope, ctx, "reconnect") {
                         let u = v8::undefined(scope);
                         let _ = rc.call(scope, u.into(), &[]);
                     }
@@ -767,22 +678,15 @@ pub(super) unsafe extern "C" fn cb_eventsource_ctor(info: *const FunctionCallbac
                 _ => {
                     let f_v = v8::Boolean::new(scope, false);
                     call_def(scope, global, es, "_sseActive", f_v.into());
-                    let req_id = get_prop(scope, ctx, "reqId")
-                        .map(|v| v.to_rust_string_lossy(scope))
-                        .unwrap_or_default();
+                    let req_id = prop_str_lossy(scope, ctx, "reqId").unwrap_or_default();
                     sse_emit_loading_failed(scope, global, &req_id, false, "net::ERR_FAILED");
-                    let fatal =
-                        get_prop(scope, obj, "fatal").is_some_and(|v| v.boolean_value(scope));
-                    let cid = get_prop(scope, ctx, "connId")
-                        .and_then(|v| v.int32_value(scope))
-                        .unwrap_or(0);
+                    let fatal = prop_bool(scope, obj, "fatal");
+                    let cid = prop_i32(scope, ctx, "connId").unwrap_or(0);
                     let z = v8::Integer::new(scope, 0);
                     set_prop(scope, ctx, "connId", z.into());
                     call_def(scope, global, es, "_sseId", z.into());
                     if cid > 0 {
-                        if let Some(ops) = get_prop(scope, global, "_OPS")
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                        {
+                        if let Some(ops) = prop_obj(scope, global, "_OPS") {
                             let iv = v8::Integer::new(scope, cid);
                             let _ = call_method(scope, ops, "op_sse_close", &[iv.into()]);
                         }
@@ -792,9 +696,7 @@ pub(super) unsafe extern "C" fn cb_eventsource_ctor(info: *const FunctionCallbac
                         call_def(scope, global, es, "_readyState", two.into());
                         sse_track_live(scope, global, es, false);
                         dispatch_simple_event(scope, global, es, "error");
-                    } else if let Some(rc) = get_prop(scope, ctx, "reconnect")
-                        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                    {
+                    } else if let Some(rc) = prop_fn(scope, ctx, "reconnect") {
                         let u = v8::undefined(scope);
                         let _ = rc.call(scope, u.into(), &[]);
                     }
@@ -818,34 +720,25 @@ pub(super) unsafe extern "C" fn cb_eventsource_ctor(info: *const FunctionCallbac
 
     let _ = call_global(scope, global, "__hideOwn", &[this.into()]);
     rv.set(this.into());
-}
+});
 
-pub(super) unsafe extern "C" fn cb_es_close(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_es_close(scope, global, args) {
     let this = args.this();
     let two = v8::Integer::new(scope, 2);
     call_def(scope, global, this, "_readyState", two.into());
     sse_track_live(scope, global, this, false);
-    let was_active = get_prop(scope, this, "_sseActive").is_some_and(|v| v.boolean_value(scope));
+    let was_active = prop_bool(scope, this, "_sseActive");
     if was_active {
         let f_v = v8::Boolean::new(scope, false);
         call_def(scope, global, this, "_sseActive", f_v.into());
-        let req_id = get_prop(scope, this, "_sseReqId")
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
+        let req_id = prop_str_lossy(scope, this, "_sseReqId").unwrap_or_default();
         sse_emit_loading_failed(scope, global, &req_id, true, "net::ERR_ABORTED");
     }
-    if let Some(cid) = get_prop(scope, this, "_sseId").and_then(|v| v.int32_value(scope)) {
+    if let Some(cid) = prop_i32(scope, this, "_sseId") {
         if cid > 0 {
             let z = v8::Integer::new(scope, 0);
             call_def(scope, global, this, "_sseId", z.into());
-            if let Some(ops) =
-                get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(ops) = prop_obj(scope, global, "_OPS") {
                 let iv = v8::Integer::new(scope, cid);
                 let _ = call_method(scope, ops, "op_sse_close", &[iv.into()]);
             }
@@ -856,15 +749,14 @@ pub(super) unsafe extern "C" fn cb_es_close(info: *const FunctionCallbackInfo) {
         call_def(scope, global, this, "_sseTimer", z.into());
         let _ = call_global(scope, global, "clearTimeout", &[tid]);
     }
-}
+});
 
 pub fn install_eventsource(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     if get_prop(scope, global, "EventSource").is_some_and(|v| !v.is_undefined()) {
         return;
     }
     let seq_box = v8::Object::new(scope);
-    let z = v8::Integer::new(scope, 0);
-    set_prop(scope, seq_box, "n", z.into());
+    set_prop_i32(scope, seq_box, "n", 0);
     let seq_slot = alloc_patch_slot(scope, global, seq_box.into());
     let seq_smi = v8::Integer::new(scope, seq_slot);
 
@@ -877,9 +769,7 @@ pub fn install_eventsource(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
     ) else {
         return;
     };
-    let proto = get_prop(scope, ctor.into(), "prototype")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .unwrap();
+    let proto = prop_obj(scope, ctor.into(), "prototype").unwrap();
     define_method_on(scope, proto, "close", cb_es_close, 0, None);
     for (name, val) in [("CONNECTING", 0i32), ("OPEN", 1), ("CLOSED", 2)] {
         let k = v8_str(scope, name);

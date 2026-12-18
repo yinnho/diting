@@ -21,6 +21,7 @@ use super::svg_lists_d1q::install_svg_lists;
 use super::svg_values_d1q::{
     install_svg_values, set_num, svg_dacc, svg_dconst, svg_dmth, svg_proto,
 };
+use super::v8_util::{as_arr, as_obj, prop_obj, set_prop_i32};
 
 fn wipe_face<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -29,13 +30,11 @@ fn wipe_face<'s>(
 ) -> Vec<(&'static str, Local<'s, v8::Value>)> {
     let mut saved = Vec::new();
     let global = scope.get_current_context().global(scope);
-    let Some(obj_ctor) =
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(obj_ctor) = prop_obj(scope, global, "Object") else {
         return saved;
     };
-    let Some(names) = call_method(scope, obj_ctor, "getOwnPropertyNames", &[proto.into()])
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    let Some(names) =
+        call_method(scope, obj_ctor, "getOwnPropertyNames", &[proto.into()]).and_then(as_arr)
     else {
         return saved;
     };
@@ -58,7 +57,7 @@ fn wipe_face<'s>(
         }
         if k_str != "constructor" {
             let can_del = desc
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
                 .and_then(|d| get_prop(scope, d, "configurable"))
                 .map(|v| v.boolean_value(scope))
                 .unwrap_or(true);
@@ -77,9 +76,7 @@ fn restore_saved(
     saved: &[(&'static str, Local<'_, v8::Value>)],
     key: &str,
 ) {
-    let Some(obj_ctor) =
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(obj_ctor) = prop_obj(scope, global, "Object") else {
         return;
     };
     for &(k, d) in saved {
@@ -128,8 +125,7 @@ fn def_anim_len(
 fn kw_map<'s>(scope: &mut v8::PinScope<'s, '_>, pairs: &[(&str, i32)]) -> Local<'s, v8::Object> {
     let o = v8::Object::new(scope);
     for &(k, v) in pairs {
-        let iv = v8::Integer::new(scope, v);
-        set_prop(scope, o, k, iv.into());
+        set_prop_i32(scope, o, k, v);
     }
     o
 }
@@ -434,7 +430,7 @@ fn install_svg_element_faces(scope: &mut v8::PinScope<'_, '_>, global: Local<'_,
             let asm_k: Local<Name> = v8_str(scope, "attributeStyleMap").into();
             if let Some(hget) = html_p
                 .get_own_property_descriptor(scope, asm_k)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
                 .and_then(|d| get_prop(scope, d, "get"))
                 .filter(|v| v.is_function())
             {

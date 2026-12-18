@@ -6,7 +6,10 @@ use super::finalize::{
     get_own_desc, get_proto, is_configurable, obj_helpers, own_prop_names, ObjHelpers,
 };
 use super::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot, RawCb};
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, ReturnValue};
+use super::v8_util::{
+    as_arr, as_fn, as_map, as_obj, as_str, idx_bool, idx_fn, idx_i32, istr, webidl_cb,
+};
+use v8::{FunctionCallbackArguments, Local, Name, ReturnValue};
 
 #[derive(Clone, Copy)]
 pub struct MethodLadderSpec {
@@ -134,10 +137,7 @@ pub(crate) fn mark_self_arity(
 ) {
     let global = scope.get_current_context().global(scope);
     let pk = self_arity_map_key(scope);
-    let map = match global
-        .get_private(scope, pk)
-        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
-    {
+    let map = match global.get_private(scope, pk).and_then(as_map) {
         Some(m) => m,
         None => {
             let m = v8::Map::new(scope);
@@ -176,10 +176,7 @@ pub(crate) fn mark_proto_self_arity(
     if !obj.has_own_property(scope, k.into()).unwrap_or(false) {
         return;
     }
-    if let Some(func) = obj
-        .get(scope, k.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    if let Some(func) = obj.get(scope, k.into()).and_then(as_fn) {
         mark_self_arity(scope, func, iface, method, min_args, is_promise);
     }
 }
@@ -202,7 +199,7 @@ fn read_slot_string(
     idx: u32,
 ) -> String {
     data.get_index(scope, idx)
-        .and_then(|v| Local::<v8::String>::try_from(v).ok())
+        .and_then(as_str)
         .map(|s| s.to_rust_string_lossy(scope))
         .unwrap_or_default()
 }
@@ -310,18 +307,12 @@ pub fn apply_ctor_ladders(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
     let Some(h) = obj_helpers(scope, global) else {
         return;
     };
-    let rk = v8::String::new(scope, "Reflect").unwrap();
-    let Some(reflect) = global
-        .get(scope, rk.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let rk = istr(scope, b"Reflect");
+    let Some(reflect) = global.get(scope, rk.into()).and_then(as_obj) else {
         return;
     };
-    let ok_fn_k = v8::String::new(scope, "ownKeys").unwrap();
-    let Some(own_keys_fn) = reflect
-        .get(scope, ok_fn_k.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let ok_fn_k = istr(scope, b"ownKeys");
+    let Some(own_keys_fn) = reflect.get(scope, ok_fn_k.into()).and_then(as_fn) else {
         return;
     };
 
@@ -350,7 +341,7 @@ fn wrap_ctor(
     let Some((orig_obj, orig_proto)) = get_proto(scope, global, name) else {
         return;
     };
-    let k_len = v8::String::new(scope, "length").unwrap();
+    let k_len = istr(scope, b"length");
     let orig_len = orig_obj
         .get(scope, k_len.into())
         .and_then(|v| v.int32_value(scope))
@@ -377,7 +368,7 @@ fn wrap_ctor(
     let w_obj: Local<v8::Object> = w_fn.into();
 
     if let Some(keys_v) = own_keys_fn.call(scope, reflect.into(), &[orig_obj.into()]) {
-        if let Ok(keys_arr) = Local::<v8::Array>::try_from(keys_v) {
+        if let Some(keys_arr) = as_arr(keys_v) {
             for i in 0..keys_arr.length() {
                 let Some(kv) = keys_arr.get_index(scope, i) else {
                     continue;
@@ -401,14 +392,14 @@ fn wrap_ctor(
         }
     }
 
-    let k_val = v8::String::new(scope, "value").unwrap();
-    let k_writ = v8::String::new(scope, "writable").unwrap();
-    let k_enum = v8::String::new(scope, "enumerable").unwrap();
-    let k_conf = v8::String::new(scope, "configurable").unwrap();
+    let k_val = istr(scope, b"value");
+    let k_writ = istr(scope, b"writable");
+    let k_enum = istr(scope, b"enumerable");
+    let k_conf = istr(scope, b"configurable");
     let v_true: Local<v8::Value> = v8::Boolean::new(scope, true).into();
     let v_false: Local<v8::Value> = v8::Boolean::new(scope, false).into();
 
-    let pk = v8::String::new(scope, "prototype").unwrap();
+    let pk = istr(scope, b"prototype");
     let pdesc = v8::Object::new(scope);
     pdesc.set(scope, k_val.into(), orig_proto.into());
     pdesc.set(scope, k_writ.into(), v_false);
@@ -428,7 +419,7 @@ fn wrap_ctor(
         let _ = w_obj.set_prototype(tc, op);
     }
 
-    let ck = v8::String::new(scope, "constructor").unwrap();
+    let ck = istr(scope, b"constructor");
     let cdesc = v8::Object::new(scope);
     cdesc.set(scope, k_val.into(), w_obj.into());
     cdesc.set(scope, k_writ.into(), v_true);
@@ -476,7 +467,7 @@ fn wrap_ctor(
             let _ = h
                 .def
                 .call(tc, h.object.into(), &[global.into(), gk.into(), nd.into()]);
-        } else if let Ok(sub_obj) = Local::<v8::Object>::try_from(v) {
+        } else if let Some(sub_obj) = as_obj(v) {
             if sub_obj
                 .get_prototype(scope)
                 .is_some_and(|p| p.strict_equals(orig_obj.into()))
@@ -510,32 +501,15 @@ fn wrap_ctor(
     );
 }
 
-unsafe extern "C" fn cb_ctor_ladder(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(data) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_ctor_ladder(scope, args, mut rv) {
+    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
-    let Some(orig) = data
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(orig) = idx_fn(scope, data, 0) else {
         return;
     };
-    let mode = data
-        .get_index(scope, 1)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
-    let min_args = data
-        .get_index(scope, 2)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
+    let mode = idx_i32(scope, data, 1).unwrap_or(0);
+    let min_args = idx_i32(scope, data, 2).unwrap_or(0);
 
     let argc = args.length();
     if !args.is_construct_call() {
@@ -602,18 +576,12 @@ unsafe extern "C" fn cb_ctor_ladder(info: *const FunctionCallbackInfo) {
     }
 
     let global = scope.get_current_context().global(scope);
-    let rk = v8::String::new(scope, "Reflect").unwrap();
-    let ck = v8::String::new(scope, "construct").unwrap();
-    let Some(reflect) = global
-        .get(scope, rk.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let rk = istr(scope, b"Reflect");
+    let ck = istr(scope, b"construct");
+    let Some(reflect) = global.get(scope, rk.into()).and_then(as_obj) else {
         return;
     };
-    let Some(construct_fn) = reflect
-        .get(scope, ck.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(construct_fn) = reflect.get(scope, ck.into()).and_then(as_fn) else {
         return;
     };
     let a = v8::Array::new(scope, argc);
@@ -623,7 +591,7 @@ unsafe extern "C" fn cb_ctor_ladder(info: *const FunctionCallbackInfo) {
     if let Some(res) = construct_fn.call(scope, reflect.into(), &[orig.into(), a.into(), nt]) {
         rv.set(res);
     }
-}
+});
 
 /// Replaces `method_ladders.js`: wraps methods with Chrome 157 required-argument ladders.
 pub fn apply_method_ladders(
@@ -634,23 +602,19 @@ pub fn apply_method_ladders(
     let Some(h) = obj_helpers(scope, global) else {
         return;
     };
-    let loc_k = v8::String::new(scope, "location").unwrap();
-    let location_obj = global
-        .get(scope, loc_k.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let loc_k = istr(scope, b"location");
+    let location_obj = global.get(scope, loc_k.into()).and_then(as_obj);
 
-    let k_val = v8::String::new(scope, "value").unwrap();
-    let k_len = v8::String::new(scope, "length").unwrap();
-    let k_proto = v8::String::new(scope, "prototype").unwrap();
-    let k_writ = v8::String::new(scope, "writable").unwrap();
-    let k_enum = v8::String::new(scope, "enumerable").unwrap();
-    let k_conf = v8::String::new(scope, "configurable").unwrap();
+    let k_val = istr(scope, b"value");
+    let k_len = istr(scope, b"length");
+    let k_proto = istr(scope, b"prototype");
+    let k_writ = istr(scope, b"writable");
+    let k_enum = istr(scope, b"enumerable");
+    let k_conf = istr(scope, b"configurable");
     let v_true: Local<v8::Value> = v8::Boolean::new(scope, true).into();
     let v_false: Local<v8::Value> = v8::Boolean::new(scope, false).into();
     let map_pk = self_arity_map_key(scope);
-    let self_arity_map = global
-        .get_private(scope, map_pk)
-        .and_then(|v| Local::<v8::Map>::try_from(v).ok());
+    let self_arity_map = global.get_private(scope, map_pk).and_then(as_map);
 
     for spec in specs {
         let obj = match spec.iface {
@@ -672,14 +636,14 @@ pub fn apply_method_ladders(
         let Some(orig_v) = d.get(scope, k_val.into()) else {
             continue;
         };
-        let Ok(orig_fn) = Local::<v8::Function>::try_from(orig_v) else {
+        let Some(orig_fn) = as_fn(orig_v) else {
             continue;
         };
         if let Some(map) = self_arity_map {
             let want_tag = self_arity_tag(spec.iface, spec.method, spec.min_args, spec.is_promise);
             let marked = map
                 .get(scope, orig_fn.into())
-                .and_then(|v| Local::<v8::String>::try_from(v).ok())
+                .and_then(as_str)
                 .is_some_and(|s| s.to_rust_string_lossy(scope) == want_tag);
             if marked
                 && !orig_fn
@@ -738,29 +702,15 @@ pub fn apply_method_ladders(
     }
 }
 
-unsafe extern "C" fn cb_method_ladder(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(data) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_method_ladder(scope, args, mut rv) {
+    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
-    let min_args = data
-        .get_index(scope, 1)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
+    let min_args = idx_i32(scope, data, 1).unwrap_or(0);
 
     let argc = args.length();
     if argc < min_args {
-        let is_promise = data
-            .get_index(scope, 2)
-            .map(|v| v.boolean_value(scope))
-            .unwrap_or(false);
+        let is_promise = idx_bool(scope, data, 2);
         let iface = read_slot_string(scope, data, 3);
         let method = read_slot_string(scope, data, 4);
         if is_promise {
@@ -771,13 +721,10 @@ unsafe extern "C" fn cb_method_ladder(info: *const FunctionCallbackInfo) {
         return;
     }
 
-    let Some(orig) = data
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(orig) = idx_fn(scope, data, 0) else {
         return;
     };
     if let Some(res) = call_forwarded(scope, orig, args.this().into(), &args) {
         rv.set(res);
     }
-}
+});

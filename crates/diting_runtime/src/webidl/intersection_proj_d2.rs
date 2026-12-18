@@ -12,6 +12,9 @@ use super::intersection_geom::{
     cs_px, cs_str, flat_tree_parent, parse_margin_px, query_local_geom_full, rect_nums,
     snap_margin_collapse, RootClipContext, TargetGeom,
 };
+use super::v8_util::{
+    as_fn, as_obj, idx_obj, istr, prop_bool, prop_f64, prop_i32, prop_obj, prop_u32,
+};
 use super::value_families::call_method;
 
 // ============================================================================
@@ -579,30 +582,27 @@ fn enclosing_frame_el<'s>(
 ) -> Option<Local<'s, v8::Object>> {
     if let Some(fe) = get_prop(scope, doc, "_iframeEl")
         .filter(|v| v.is_object() && !v.is_null())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     {
         return Some(fe);
     }
-    get_prop(scope, doc, "defaultView")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    prop_obj(scope, doc, "defaultView")
         .and_then(|w| get_prop(scope, w, "frameElement"))
         .filter(|v| v.is_object() && !v.is_null())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
 }
 
 fn doc_of_node<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     node: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    let nt = get_prop(scope, node, "nodeType")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
+    let nt = prop_i32(scope, node, "nodeType").unwrap_or(0);
     if nt == 9 {
         return Some(Local::new(scope, node));
     }
     get_prop(scope, node, "ownerDocument")
         .filter(|v| v.is_object() && !v.is_null())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
 }
 
 /// True iff `to` sits inside an iframe that must be projected up to `root_ctx`'s document.
@@ -634,28 +634,20 @@ fn iframe_viewport_wh(
     doc: Local<v8::Object>,
     el_in_doc: Local<v8::Object>,
 ) -> (f64, f64) {
-    if let Some(ivp) = call_global(scope, global, "_ditingIframeViewport", &[el_in_doc.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(ivp) =
+        call_global(scope, global, "_ditingIframeViewport", &[el_in_doc.into()]).and_then(as_obj)
     {
-        let w = get_prop(scope, ivp, "w")
-            .and_then(|v| v.number_value(scope))
-            .filter(|n| n.is_finite() && *n >= 0.0);
-        let h = get_prop(scope, ivp, "h")
-            .and_then(|v| v.number_value(scope))
-            .filter(|n| n.is_finite() && *n >= 0.0);
+        let w = prop_f64(scope, ivp, "w").filter(|n| n.is_finite() && *n >= 0.0);
+        let h = prop_f64(scope, ivp, "h").filter(|n| n.is_finite() && *n >= 0.0);
         if let (Some(w), Some(h)) = (w, h) {
             return (w, h);
         }
     }
-    if let Some(de) =
-        get_prop(scope, doc, "documentElement").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        let cw = get_prop(scope, de, "clientWidth")
-            .and_then(|v| v.number_value(scope))
+    if let Some(de) = prop_obj(scope, doc, "documentElement") {
+        let cw = prop_f64(scope, de, "clientWidth")
             .filter(|n| n.is_finite() && *n >= 0.0)
             .unwrap_or(300.0);
-        let ch = get_prop(scope, de, "clientHeight")
-            .and_then(|v| v.number_value(scope))
+        let ch = prop_f64(scope, de, "clientHeight")
             .filter(|n| n.is_finite() && *n >= 0.0)
             .unwrap_or(150.0);
         return (cw, ch);
@@ -756,8 +748,7 @@ fn untransformed_frame_vp_box(
         }
         return (x, y, lg[2], lg[3]);
     }
-    let bcr = call_method(scope, frame_el, "getBoundingClientRect", &[])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let bcr = call_method(scope, frame_el, "getBoundingClientRect", &[]).and_then(as_obj);
     bcr.map(|r| rect_nums(scope, r))
         .unwrap_or((0.0, 0.0, 300.0, 150.0))
 }
@@ -806,9 +797,7 @@ pub(super) fn evaluate_iframe_chain_projection(
     let root_doc = root_ctx
         .root_el
         .and_then(|r| doc_of_node(scope, r))
-        .or_else(|| {
-            get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        });
+        .or_else(|| prop_obj(scope, global, "document"));
 
     let mut rect = (rx, ry, rx + rw, ry + rh);
     if let Some(ref cp_raw) = tstyle.clip_path {
@@ -877,7 +866,7 @@ pub(super) fn evaluate_iframe_chain_projection(
         if rect.0 > rect.2 || rect.1 > rect.3 {
             return empty;
         }
-        let conn = get_prop(scope, frame_el, "isConnected").is_some_and(|v| v.boolean_value(scope));
+        let conn = prop_bool(scope, frame_el, "isConnected");
         if !conn || cache.has_display_none_chain(scope, global, frame_el) {
             return empty;
         }
@@ -885,7 +874,7 @@ pub(super) fn evaluate_iframe_chain_projection(
         let (fx, fy, fw, fh) = untransformed_frame_vp_box(scope, global, frame_el);
         let (cb_l, cb_t, tf_str, to_str, frame_cp) =
             call_global(scope, global, "getComputedStyle", &[frame_el.into()])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
                 .map(|cs| {
                     let bl = cs_px(scope, cs, "borderLeftWidth") + cs_px(scope, cs, "paddingLeft");
                     let bt = cs_px(scope, cs, "borderTopWidth") + cs_px(scope, cs, "paddingTop");
@@ -1006,11 +995,8 @@ fn elem_stacking_order(
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
 ) -> (i32, bool, bool) {
-    let gcs_k = v8::String::new(scope, "getComputedStyle").unwrap();
-    let Some(gcs_fn) = global
-        .get(scope, gcs_k.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let gcs_k = istr(scope, b"getComputedStyle");
+    let Some(gcs_fn) = global.get(scope, gcs_k.into()).and_then(as_fn) else {
         return (0, false, false);
     };
     let mut top_z = 0i32;
@@ -1024,7 +1010,7 @@ fn elem_stacking_order(
         }
         if let Some(cs) = gcs_fn
             .call(scope, global.into(), &[node.into()])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
         {
             let pos = cs_str(scope, cs, "position");
             let zi_raw = cs_str(scope, cs, "z-index");
@@ -1056,11 +1042,8 @@ fn has_target_visual_effects(
     global: Local<'_, v8::Object>,
     start_el: Local<'_, v8::Object>,
 ) -> bool {
-    let gcs_k = v8::String::new(scope, "getComputedStyle").unwrap();
-    let Some(gcs_fn) = global
-        .get(scope, gcs_k.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let gcs_k = istr(scope, b"getComputedStyle");
+    let Some(gcs_fn) = global.get(scope, gcs_k.into()).and_then(as_fn) else {
         return false;
     };
     let mut cur_el = Some(start_el);
@@ -1070,7 +1053,7 @@ fn has_target_visual_effects(
         };
         if let Some(cs) = gcs_fn
             .call(scope, global.into(), &[el.into()])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
         {
             let op = cs_str(scope, cs, "opacity").parse::<f64>().unwrap_or(1.0);
             if op < 1.0 - 1e-6 {
@@ -1124,30 +1107,20 @@ fn is_occluded_in_doc(
     if tx1 <= tx0 || ty1 <= ty0 {
         return false;
     }
-    let gcs_k = v8::String::new(scope, "getComputedStyle").unwrap();
-    let Some(gcs_fn) = global
-        .get(scope, gcs_k.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let gcs_k = istr(scope, b"getComputedStyle");
+    let Some(gcs_fn) = global.get(scope, gcs_k.into()).and_then(as_fn) else {
         return false;
     };
     let (subj_z, subj_stacked, subj_p3d) = elem_stacking_order(scope, global, subject);
-    let sel = v8::String::new(scope, "*").unwrap();
-    let Some(all) = call_method(scope, doc, "querySelectorAll", &[sel.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let sel = istr(scope, b"*");
+    let Some(all) = call_method(scope, doc, "querySelectorAll", &[sel.into()]).and_then(as_obj)
     else {
         return false;
     };
-    let len = get_prop(scope, all, "length")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0)
-        .min(2048);
+    let len = prop_u32(scope, all, "length").unwrap_or(0).min(2048);
     let mut seen_subject = false;
     for i in 0..len {
-        let Some(el) = all
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(el) = idx_obj(scope, all, i) else {
             continue;
         };
         if el.strict_equals(subject.into()) {
@@ -1191,7 +1164,7 @@ fn is_occluded_in_doc(
         }
         let Some(cs) = gcs_fn
             .call(scope, global.into(), &[el.into()])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
         else {
             continue;
         };
@@ -1207,8 +1180,7 @@ fn is_occluded_in_doc(
             continue;
         }
         let (el_z, el_stacked, el_p3d) = elem_stacking_order(scope, global, el);
-        let Some(rect_o) = call_method(scope, el, "getBoundingClientRect", &[])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        let Some(rect_o) = call_method(scope, el, "getBoundingClientRect", &[]).and_then(as_obj)
         else {
             continue;
         };
@@ -1295,29 +1267,20 @@ fn is_occluded_in_doc(
                 | "foreignobject"
         );
         let has_visible_text = if color_is_visible(&cs_str(scope, cs, "color")) {
-            get_prop(scope, el, "childNodes")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .is_some_and(|cn| {
-                    let cl = get_prop(scope, cn, "length")
-                        .and_then(|v| v.uint32_value(scope))
-                        .unwrap_or(0);
-                    for j in 0..cl.min(16) {
-                        if let Some(ch) = cn
-                            .get_index(scope, j)
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            prop_obj(scope, el, "childNodes").is_some_and(|cn| {
+                let cl = prop_u32(scope, cn, "length").unwrap_or(0);
+                for j in 0..cl.min(16) {
+                    if let Some(ch) = idx_obj(scope, cn, j) {
+                        if prop_i32(scope, ch, "nodeType") == Some(3)
+                            && get_prop(scope, ch, "data")
+                                .is_some_and(|d| !d.to_rust_string_lossy(scope).trim().is_empty())
                         {
-                            if get_prop(scope, ch, "nodeType").and_then(|v| v.int32_value(scope))
-                                == Some(3)
-                                && get_prop(scope, ch, "data").is_some_and(|d| {
-                                    !d.to_rust_string_lossy(scope).trim().is_empty()
-                                })
-                            {
-                                return true;
-                            }
+                            return true;
                         }
                     }
-                    false
-                })
+                }
+                false
+            })
         } else {
             false
         };
@@ -1405,8 +1368,8 @@ pub(super) fn evaluate_target_visibility(
         let Some(frame_el) = enclosing_frame_el(scope, cur_doc) else {
             break;
         };
-        if let Some(frect) = call_method(scope, frame_el, "getBoundingClientRect", &[])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        if let Some(frect) =
+            call_method(scope, frame_el, "getBoundingClientRect", &[]).and_then(as_obj)
         {
             let (fx, fy, fw, fh) = rect_nums(scope, frect);
             rx0 = (fx + rx0).max(fx);

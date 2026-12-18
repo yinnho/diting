@@ -8,8 +8,11 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use v8::Local;
 
-use super::blob_form_d1e::{get_prop, set_prop};
+use super::blob_form_d1e::get_prop;
 use super::dom_shims_d1c::install_hidden_val;
+use super::v8_util::{
+    as_arr, as_obj, idx_arr, idx_bool, idx_obj, prop_i32, prop_map, set_prop_i32,
+};
 use crate::worker_bridge::{
     with_realm_bridge, BroadcastPacket, CrossThreadPortEndpoint, CrossThreadPortPacket,
 };
@@ -43,9 +46,7 @@ fn ensure_remote_ports_map<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
 ) -> Local<'s, v8::Map> {
-    if let Some(m) = get_prop(scope, global, "__diting_remotePorts")
-        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
-    {
+    if let Some(m) = prop_map(scope, global, "__diting_remotePorts") {
         return m;
     }
     let m = v8::Map::new(scope);
@@ -76,9 +77,7 @@ fn detach_endpoint_from_port(
     let id = port_bridge_id_of(scope, port)?;
     let pk = port_bridge_priv_key(scope);
     let _ = port.delete_private(scope, pk);
-    if let Some(map) = get_prop(scope, global, "__diting_remotePorts")
-        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
-    {
+    if let Some(map) = prop_map(scope, global, "__diting_remotePorts") {
         let id_v = v8::Number::new(scope, id as f64);
         let _ = map.delete(scope, id_v.into());
     }
@@ -91,13 +90,10 @@ fn drain_local_queued_messages(
     rec: Local<'_, v8::Array>,
 ) -> Vec<WirePayload> {
     let mut out = Vec::new();
-    if let Some(old_q) = rec
-        .get_index(scope, 6)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    if let Some(old_q) = idx_arr(scope, rec, 6) {
         for i in 0..old_q.length() {
             if let Some(item) = old_q.get_index(scope, i) {
-                let (d, p_opt) = if let Ok(pair) = Local::<v8::Array>::try_from(item) {
+                let (d, p_opt) = if let Some(pair) = as_arr(item) {
                     (
                         pair.get_index(scope, 0)
                             .unwrap_or_else(|| v8::undefined(scope).into()),
@@ -112,21 +108,11 @@ fn drain_local_queued_messages(
             }
         }
     }
-    if let Some(old_pend) = rec
-        .get_index(scope, 7)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    if let Some(old_pend) = idx_arr(scope, rec, 7) {
         for i in 0..old_pend.length() {
-            if let Some(entry) = old_pend
-                .get_index(scope, i)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                let g = get_prop(scope, entry, "gen")
-                    .and_then(|v| v.int32_value(scope))
-                    .unwrap_or(0)
-                    + 1;
-                let gv = v8::Integer::new(scope, g);
-                set_prop(scope, entry, "gen", gv.into());
+            if let Some(entry) = idx_obj(scope, old_pend, i) {
+                let g = prop_i32(scope, entry, "gen").unwrap_or(0) + 1;
+                set_prop_i32(scope, entry, "gen", g);
                 let d =
                     get_prop(scope, entry, "data").unwrap_or_else(|| v8::undefined(scope).into());
                 let p_opt = get_prop(scope, entry, "ports").filter(|v| v.is_array());
@@ -135,8 +121,7 @@ fn drain_local_queued_messages(
                 }
             }
         }
-        let z = v8::Integer::new(scope, 0);
-        set_prop(scope, old_pend.into(), "length", z.into());
+        set_prop_i32(scope, old_pend.into(), "length", 0);
     }
     out
 }
@@ -223,9 +208,7 @@ pub(crate) fn bridge_ports_for_cross_thread_transfer<'s>(
                 }
             }
         }
-        let local_peer = rec
-            .get_index(scope, 3)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        let local_peer = idx_obj(scope, rec, 3);
         neuter_port_record(scope, rec);
         super::message_port_d1k::mp_unregister_port(scope, global, port);
 
@@ -233,9 +216,7 @@ pub(crate) fn bridge_ports_for_cross_thread_transfer<'s>(
             if let Some(peer_rec) = super::message_port_d1k::mp_rec_for_port(scope, global, peer) {
                 let nv = v8::null(scope);
                 peer_rec.set_index(scope, 3, nv.into());
-                let peer_is_closed = peer_rec
-                    .get_index(scope, 5)
-                    .is_some_and(|v| v.boolean_value(scope));
+                let peer_is_closed = idx_bool(scope, peer_rec, 5);
                 if peer_is_closed {
                     transferred_ep.peer_closed.store(true, Ordering::SeqCst);
                 } else {
@@ -294,9 +275,7 @@ pub(super) fn try_remote_port_post_message<'s>(
     let Some(payload) = serialize_wire_value(scope, global, data_arg, tx_opt, true, &[port]) else {
         return true;
     };
-    let is_closed = rec
-        .get_index(scope, 5)
-        .is_some_and(|v| v.boolean_value(scope));
+    let is_closed = idx_bool(scope, rec, 5);
     if !is_closed {
         if let Some(ep) = with_realm_bridge(scope, |b| b.get_remote_port(id)).flatten() {
             let _ = ep.send_message(payload);
@@ -331,9 +310,7 @@ pub fn poll_remote_ports(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
     if ready.is_empty() {
         return 0;
     }
-    let Some(map) = get_prop(scope, global, "__diting_remotePorts")
-        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
-    else {
+    let Some(map) = prop_map(scope, global, "__diting_remotePorts") else {
         return 0;
     };
     let mut processed = 0usize;
@@ -342,7 +319,7 @@ pub fn poll_remote_ports(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
         let Some(port) = map
             .get(scope, id_v.into())
             .filter(|v| v.is_object())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
         else {
             continue;
         };

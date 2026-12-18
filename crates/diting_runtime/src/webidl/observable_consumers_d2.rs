@@ -1,9 +1,7 @@
 //! WICG Observable Promise-returning consumers:
 //! `toArray`, `forEach`, `first`, `last`, `find`, `every`, `some`, `reduce`.
 
-use v8::{
-    self, FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue,
-};
+use v8::{self, Local, PropertyAttribute};
 
 use super::blob_form_d1e::{call_method, get_prop, v8_str};
 use super::finalize_window::{make_native_fn, RawCb};
@@ -12,6 +10,9 @@ use super::observable_d2::{
     abort_signal_any, add_abort_algo, arr_arr, arr_bool, arr_fn, arr_obj, is_signal_aborted,
     make_internal_observer, mk_cb, mk_range_err, mk_type_err, new_abort_controller, obs_state_of,
     parse_subscribe_options, signal_reason, subscribe_internal,
+};
+use super::v8_util::{
+    as_arr, as_fn, as_obj, idx_f64, idx_i32, promise_reject as reject_promise, prop_obj, webidl_cb,
 };
 
 pub(super) fn observable_consumers_external_refs() -> Vec<RawCb> {
@@ -41,10 +42,8 @@ fn new_deferred<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
 ) -> Option<(Local<'s, v8::Value>, Local<'s, v8::Array>)> {
-    let p_ctor =
-        get_prop(scope, global, "Promise").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    let obj = call_method(scope, p_ctor, "withResolvers", &[])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let p_ctor = prop_obj(scope, global, "Promise")?;
+    let obj = call_method(scope, p_ctor, "withResolvers", &[]).and_then(as_obj)?;
     let prom = get_prop(scope, obj, "promise")?;
     let res = get_prop(scope, obj, "resolve")?;
     let rej = get_prop(scope, obj, "reject")?;
@@ -64,16 +63,6 @@ fn settle_deferred(
         let undef: Local<v8::Value> = v8::undefined(scope).into();
         let _ = f.call(scope, undef, &[val]);
     }
-}
-
-fn reject_promise<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    err: Local<'_, v8::Value>,
-) -> Option<Local<'s, v8::Value>> {
-    let p_ctor =
-        get_prop(scope, global, "Promise").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    call_method(scope, p_ctor, "reject", &[err])
 }
 
 fn parse_consumer_opts<'s>(
@@ -108,7 +97,7 @@ fn build_combined_and_attach_reject<'s>(
     let ac_sig = get_prop(scope, ac, "signal")?;
     let combined = match sig_opt {
         Some(osig) => abort_signal_any(scope, global, &[ac_sig, osig.into()])?,
-        None => Local::<v8::Object>::try_from(ac_sig).ok()?,
+        None => as_obj(ac_sig)?,
     };
     if let Some(ab) = mk_cb(scope, cb_deferred_reject_reason, 1, Some(pair.into())) {
         let _ = add_abort_algo(scope, combined, ab);
@@ -116,68 +105,44 @@ fn build_combined_and_attach_reject<'s>(
     Some(combined)
 }
 
-unsafe extern "C" fn cb_deferred_reject(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    if let Ok(pair) = Local::<v8::Array>::try_from(args.data()) {
+webidl_cb!(fn cb_deferred_reject(scope, args) {
+    if let Some(pair) = as_arr(args.data()) {
         settle_deferred(scope, pair, 1, args.get(0));
     }
-}
+});
 
-unsafe extern "C" fn cb_deferred_reject_reason(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    if let Ok(pair) = Local::<v8::Array>::try_from(args.data()) {
+webidl_cb!(fn cb_deferred_reject_reason(scope, args) {
+    if let Some(pair) = as_arr(args.data()) {
         settle_deferred(scope, pair, 1, args.get(0));
     }
-}
+});
 
-unsafe extern "C" fn cb_toarray_next(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    if let Ok(st) = Local::<v8::Array>::try_from(args.data()) {
+webidl_cb!(fn cb_toarray_next(scope, args) {
+    if let Some(st) = as_arr(args.data()) {
         if let Some(vals) = arr_arr(scope, st, 1) {
             let len = vals.length();
             vals.set_index(scope, len, args.get(0));
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_toarray_complete(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    if let Ok(st) = Local::<v8::Array>::try_from(args.data()) {
+webidl_cb!(fn cb_toarray_complete(scope, args) {
+    if let Some(st) = as_arr(args.data()) {
         if let (Some(pair), Some(vals)) = (arr_arr(scope, st, 0), arr_arr(scope, st, 1)) {
             settle_deferred(scope, pair, 0, vals.into());
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_last_next(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    if let Ok(st) = Local::<v8::Array>::try_from(args.data()) {
+webidl_cb!(fn cb_last_next(scope, args) {
+    if let Some(st) = as_arr(args.data()) {
         st.set_index(scope, 1, v8::Boolean::new(scope, true).into());
         st.set_index(scope, 2, args.get(0));
     }
-}
+});
 
-unsafe extern "C" fn cb_last_complete(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    if let Ok(st) = Local::<v8::Array>::try_from(args.data()) {
+webidl_cb!(fn cb_last_complete(scope, args) {
+    if let Some(st) = as_arr(args.data()) {
         if let Some(pair) = arr_arr(scope, st, 0) {
             if arr_bool(scope, st, 1) {
                 let v = st
@@ -190,14 +155,10 @@ unsafe extern "C" fn cb_last_complete(info: *const FunctionCallbackInfo) {
             }
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_first_next(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    if let Ok(st) = Local::<v8::Array>::try_from(args.data()) {
+webidl_cb!(fn cb_first_next(scope, args) {
+    if let Some(st) = as_arr(args.data()) {
         if let Some(pair) = arr_arr(scope, st, 0) {
             settle_deferred(scope, pair, 0, args.get(0));
         }
@@ -205,27 +166,19 @@ unsafe extern "C" fn cb_first_next(info: *const FunctionCallbackInfo) {
             let _ = call_method(scope, ac, "abort", &[]);
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_first_complete(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    if let Ok(st) = Local::<v8::Array>::try_from(args.data()) {
+webidl_cb!(fn cb_first_complete(scope, args) {
+    if let Some(st) = as_arr(args.data()) {
         if let Some(pair) = arr_arr(scope, st, 0) {
             let e = mk_range_err(scope, "No values in Observable");
             settle_deferred(scope, pair, 1, e);
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_foreach_next(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(st) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_foreach_next(scope, args) {
+    let Some(st) = as_arr(args.data()) else {
         return;
     };
     let (Some(pair), Some(ac), Some(cb)) = (
@@ -235,10 +188,7 @@ unsafe extern "C" fn cb_foreach_next(info: *const FunctionCallbackInfo) {
     ) else {
         return;
     };
-    let idx = st
-        .get_index(scope, 3)
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0);
+    let idx = idx_f64(scope, st, 3).unwrap_or(0.0);
     st.set_index(scope, 3, v8::Number::new(scope, idx + 1.0).into());
     let undef: Local<v8::Value> = v8::undefined(scope).into();
     let idx_v: Local<v8::Value> = v8::Number::new(scope, idx).into();
@@ -250,27 +200,19 @@ unsafe extern "C" fn cb_foreach_next(info: *const FunctionCallbackInfo) {
         settle_deferred(tc, pair, 1, ex);
         let _ = call_method(tc, ac, "abort", &[ex]);
     }
-}
+});
 
-unsafe extern "C" fn cb_foreach_complete(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    if let Ok(st) = Local::<v8::Array>::try_from(args.data()) {
+webidl_cb!(fn cb_foreach_complete(scope, args) {
+    if let Some(st) = as_arr(args.data()) {
         if let Some(pair) = arr_arr(scope, st, 0) {
             let undef: Local<v8::Value> = v8::undefined(scope).into();
             settle_deferred(scope, pair, 0, undef);
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_pred_next(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(st) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_pred_next(scope, args) {
+    let Some(st) = as_arr(args.data()) else {
         return;
     };
     let (Some(pair), Some(ac), Some(pred)) = (
@@ -280,14 +222,8 @@ unsafe extern "C" fn cb_pred_next(info: *const FunctionCallbackInfo) {
     ) else {
         return;
     };
-    let mode = st
-        .get_index(scope, 3)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
-    let idx = st
-        .get_index(scope, 4)
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0);
+    let mode = idx_i32(scope, st, 3).unwrap_or(0);
+    let idx = idx_f64(scope, st, 4).unwrap_or(0.0);
     st.set_index(scope, 4, v8::Number::new(scope, idx + 1.0).into());
     let undef: Local<v8::Value> = v8::undefined(scope).into();
     let idx_v: Local<v8::Value> = v8::Number::new(scope, idx).into();
@@ -319,37 +255,26 @@ unsafe extern "C" fn cb_pred_next(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
-unsafe extern "C" fn cb_pred_complete(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(st) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_pred_complete(scope, args) {
+    let Some(st) = as_arr(args.data()) else {
         return;
     };
     let Some(pair) = arr_arr(scope, st, 0) else {
         return;
     };
-    let mode = st
-        .get_index(scope, 3)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
+    let mode = idx_i32(scope, st, 3).unwrap_or(0);
     let out: Local<v8::Value> = match mode {
         0 => v8::undefined(scope).into(),
         1 => v8::Boolean::new(scope, true).into(),
         _ => v8::Boolean::new(scope, false).into(),
     };
     settle_deferred(scope, pair, 0, out);
-}
+});
 
-unsafe extern "C" fn cb_reduce_next(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(st) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_reduce_next(scope, args) {
+    let Some(st) = as_arr(args.data()) else {
         return;
     };
     let (Some(pair), Some(ac), Some(reducer)) = (
@@ -359,10 +284,7 @@ unsafe extern "C" fn cb_reduce_next(info: *const FunctionCallbackInfo) {
     ) else {
         return;
     };
-    let idx = st
-        .get_index(scope, 5)
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0);
+    let idx = idx_f64(scope, st, 5).unwrap_or(0.0);
     st.set_index(scope, 5, v8::Number::new(scope, idx + 1.0).into());
     let val = args.get(0);
     if !arr_bool(scope, st, 3) {
@@ -385,14 +307,10 @@ unsafe extern "C" fn cb_reduce_next(info: *const FunctionCallbackInfo) {
         return;
     }
     st.set_index(tc, 4, res.unwrap_or(undef));
-}
+});
 
-unsafe extern "C" fn cb_reduce_complete(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(st) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_reduce_complete(scope, args) {
+    let Some(st) = as_arr(args.data()) else {
         return;
     };
     let Some(pair) = arr_arr(scope, st, 0) else {
@@ -407,16 +325,10 @@ unsafe extern "C" fn cb_reduce_complete(info: *const FunctionCallbackInfo) {
         let e = mk_type_err(scope, "Reduce of empty Observable with no initial value");
         settle_deferred(scope, pair, 1, e);
     }
-}
+});
 
 // data: 0 = toArray, 1 = last, 2 = first
-unsafe extern "C" fn cb_consumer_simple(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_consumer_simple(scope, global, args, mut rv) {
     let Some(src_st) = obs_state_of(scope, args.this().into()) else {
         let e = mk_type_err(scope, "Illegal invocation");
         if let Some(p) = reject_promise(scope, global, e) {
@@ -495,15 +407,9 @@ unsafe extern "C" fn cb_consumer_simple(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set(prom);
-}
+});
 
-unsafe extern "C" fn cb_consumer_foreach(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_consumer_foreach(scope, global, args, mut rv) {
     let Some(src_st) = obs_state_of(scope, args.this().into()) else {
         let e = mk_type_err(scope, "Illegal invocation");
         if let Some(p) = reject_promise(scope, global, e) {
@@ -521,7 +427,7 @@ unsafe extern "C" fn cb_consumer_foreach(info: *const FunctionCallbackInfo) {
         }
         return;
     }
-    let Ok(cb) = Local::<v8::Function>::try_from(args.get(0)) else {
+    let Some(cb) = as_fn(args.get(0)) else {
         let e = mk_type_err(
             scope,
             "Failed to execute 'forEach' on 'Observable': parameter 1 is not of type 'Function'.",
@@ -570,16 +476,10 @@ unsafe extern "C" fn cb_consumer_foreach(info: *const FunctionCallbackInfo) {
     let io = make_internal_observer(scope, nf, ef, cf, inc);
     subscribe_internal(scope, global, src_st, io, Some(combined));
     rv.set(prom);
-}
+});
 
 // data: 0 = find, 1 = every, 2 = some
-unsafe extern "C" fn cb_consumer_pred(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_consumer_pred(scope, global, args, mut rv) {
     let Some(src_st) = obs_state_of(scope, args.this().into()) else {
         let e = mk_type_err(scope, "Illegal invocation");
         if let Some(p) = reject_promise(scope, global, e) {
@@ -605,7 +505,7 @@ unsafe extern "C" fn cb_consumer_pred(info: *const FunctionCallbackInfo) {
         }
         return;
     }
-    let Ok(pred) = Local::<v8::Function>::try_from(args.get(0)) else {
+    let Some(pred) = as_fn(args.get(0)) else {
         let e = mk_type_err(
             scope,
             &format!(
@@ -657,15 +557,9 @@ unsafe extern "C" fn cb_consumer_pred(info: *const FunctionCallbackInfo) {
     let io = make_internal_observer(scope, nf, ef, cf, inc);
     subscribe_internal(scope, global, src_st, io, Some(combined));
     rv.set(prom);
-}
+});
 
-unsafe extern "C" fn cb_consumer_reduce(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_consumer_reduce(scope, global, args, mut rv) {
     let Some(src_st) = obs_state_of(scope, args.this().into()) else {
         let e = mk_type_err(scope, "Illegal invocation");
         if let Some(p) = reject_promise(scope, global, e) {
@@ -683,7 +577,7 @@ unsafe extern "C" fn cb_consumer_reduce(info: *const FunctionCallbackInfo) {
         }
         return;
     }
-    let Ok(reducer) = Local::<v8::Function>::try_from(args.get(0)) else {
+    let Some(reducer) = as_fn(args.get(0)) else {
         let e = mk_type_err(
             scope,
             "Failed to execute 'reduce' on 'Observable': parameter 1 is not of type 'Function'.",
@@ -740,7 +634,7 @@ unsafe extern "C" fn cb_consumer_reduce(info: *const FunctionCallbackInfo) {
     let io = make_internal_observer(scope, nf, ef, cf, inc);
     subscribe_internal(scope, global, src_st, io, Some(combined));
     rv.set(prom);
-}
+});
 
 fn def_c(
     scope: &mut v8::PinScope<'_, '_>,

@@ -5,6 +5,7 @@
 
 use super::blob_form_d1e::{get_prop, set_prop, v8_str};
 use super::dom_shims_d1c::install_hidden_val;
+use super::v8_util::{as_fn, as_obj, idx_obj, prop_arr, prop_fn};
 use super::worker_d1m::call_method;
 use v8::Local;
 
@@ -14,7 +15,7 @@ fn cb_tag_worker_internal(
     _rv: v8::ReturnValue<'_>,
 ) {
     let kind = args.get(0).int32_value(scope).unwrap_or(-1);
-    let Ok(target) = Local::<v8::Object>::try_from(args.get(1)) else {
+    let Some(target) = as_obj(args.get(1)) else {
         return;
     };
     let arg = args.get(2);
@@ -69,14 +70,10 @@ pub(super) fn attach_worker_network_wrappers(
     owner: Option<Local<'_, v8::Object>>,
 ) {
     const PRIV_FACTORY: &str = "diting:attach_worker_net_factory";
-    let factory = match super::v8_util::get_priv_val(scope, global, PRIV_FACTORY)
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    let factory = match super::v8_util::get_priv_val(scope, global, PRIV_FACTORY).and_then(as_fn) {
         Some(f) => f,
         None => {
-            let Some(fc) = get_prop(scope, global, "Function")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            else {
+            let Some(fc) = prop_fn(scope, global, "Function") else {
                 return;
             };
             let src = r#"
@@ -374,7 +371,7 @@ pub(super) fn attach_worker_network_wrappers(
             ];
             let Some(f) = crate::vm::with_internal_codegen_allowed(scope, |s| {
                 fc.new_instance(s, &params)
-                    .and_then(|o| Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok())
+                    .and_then(|o| as_fn(Local::<v8::Value>::from(o)))
             }) else {
                 return;
             };
@@ -401,18 +398,13 @@ pub(super) fn terminate_child_workers(
     scope: &mut v8::PinScope<'_, '_>,
     owner: Local<'_, v8::Object>,
 ) {
-    let Some(children) =
-        get_prop(scope, owner, "_childWorkers").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(children) = prop_arr(scope, owner, "_childWorkers") else {
         return;
     };
     let empty = v8::Array::new(scope, 0);
     set_prop(scope, owner, "_childWorkers", empty.into());
     for i in 0..children.length() {
-        if let Some(child) = children
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(child) = idx_obj(scope, children, i) {
             let _ = call_method(scope, child, "terminate", &[]);
         }
     }
@@ -429,14 +421,10 @@ pub(super) fn attach_worker_extra_surface(
     kind: &str,
     resolved_origin: &str,
 ) {
-    let factory = match get_prop(scope, global, "__diting_attachWorkerExtraSurface")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    let factory = match prop_fn(scope, global, "__diting_attachWorkerExtraSurface") {
         Some(f) => f,
         None => {
-            let Some(fc) = get_prop(scope, global, "Function")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            else {
+            let Some(fc) = prop_fn(scope, global, "Function") else {
                 return;
             };
             let src = r#"
@@ -563,7 +551,7 @@ pub(super) fn attach_worker_extra_surface(
             ];
             let Some(f) = crate::vm::with_internal_codegen_allowed(scope, |s| {
                 fc.new_instance(s, &params)
-                    .and_then(|o| Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok())
+                    .and_then(|o| as_fn(Local::<v8::Value>::from(o)))
             }) else {
                 return;
             };
@@ -584,13 +572,11 @@ pub(super) fn record_worker_owned_ports(
     if ports.length() == 0 {
         return;
     }
-    let list = get_prop(scope, owner, "_ownedPorts")
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        .unwrap_or_else(|| {
-            let a = v8::Array::new(scope, 0);
-            set_prop(scope, owner, "_ownedPorts", a.into());
-            a
-        });
+    let list = prop_arr(scope, owner, "_ownedPorts").unwrap_or_else(|| {
+        let a = v8::Array::new(scope, 0);
+        set_prop(scope, owner, "_ownedPorts", a.into());
+        a
+    });
     for i in 0..ports.length() {
         if let Some(p) = ports.get_index(scope, i) {
             let len = list.length();
@@ -604,18 +590,13 @@ pub(super) fn close_worker_owned_ports(
     global: Local<'_, v8::Object>,
     owner: Local<'_, v8::Object>,
 ) {
-    let Some(list) =
-        get_prop(scope, owner, "_ownedPorts").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(list) = prop_arr(scope, owner, "_ownedPorts") else {
         return;
     };
     let empty = v8::Array::new(scope, 0);
     set_prop(scope, owner, "_ownedPorts", empty.into());
     for i in 0..list.length() {
-        if let Some(p) = list
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(p) = idx_obj(scope, list, i) {
             if !super::message_port_d1k::is_port_neutered(scope, global, p) {
                 super::message_port_d1k::close_port_internal(scope, global, p);
             }

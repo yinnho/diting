@@ -16,13 +16,12 @@ use super::finalize::obj_helpers;
 use super::finalize_window::{
     alloc_patch_slot, define_accessor, make_native_fn, new_weak_map, read_patch_slot, wm_get, RawCb,
 };
+use super::v8_util::{as_arr, as_obj, idx_arr, idx_i32, idx_obj, istr, webidl_cb};
 use super::value_families::{
     build_sub_iface, call_method, define_method_on, push_hide_list, require_args, require_new,
     seal_iface,
 };
-use v8::{
-    FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, PropertyAttribute, ReturnValue,
-};
+use v8::{Local, Name, PropertyAttribute};
 
 pub(crate) fn anim_api_external_refs() -> [RawCb; 7] {
     [
@@ -44,7 +43,7 @@ fn get_anim_slot<'s>(
     if this.is_object() {
         if let Some(o) = actx_obj(scope, actx, 2)
             .and_then(|wm| wm_get(scope, wm, this))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
         {
             return Some(o);
         }
@@ -66,18 +65,12 @@ fn read_prop<'s>(
 // Callbacks
 // ---------------------------------------------------------------------------
 
-unsafe extern "C" fn cb_anim_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_anim_ctor(scope, args, mut rv) {
     let pre = "Failed to construct 'Animation'";
     if !require_new(scope, &args, pre) {
         return;
     }
-    let Some(actx) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(actx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
     let eff_arg = args.get(0);
@@ -124,29 +117,16 @@ unsafe extern "C" fn cb_anim_ctor(info: *const FunctionCallbackInfo) {
         tl_arg
     };
     if let Some(anim) = make_animation(scope, actx, args.new_target(), effect, timeline) {
-        ReturnValue::from_function_callback_info(info).set(anim);
+        rv.set(anim);
     }
-}
+});
 
-unsafe extern "C" fn cb_anim_getter(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let Some(pair) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_anim_getter(scope, args, mut rv) {
+    let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
-    let tag = pair
-        .get_index(scope, 0)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
-    let Some(actx) = pair
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let tag = idx_i32(scope, pair, 0).unwrap_or(0);
+    let Some(actx) = idx_arr(scope, pair, 1) else {
         return;
     };
     let Some(a) = get_anim_slot(scope, actx, args.this().into()) else {
@@ -214,7 +194,7 @@ unsafe extern "C" fn cb_anim_getter(info: *const FunctionCallbackInfo) {
                 _ => "remove",
             };
             let out = read_prop(scope, a, "handlers")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
                 .and_then(|h| read_prop(scope, h, htype))
                 .filter(|v| v.is_function())
                 .unwrap_or_else(|| v8::null(scope).into());
@@ -222,9 +202,7 @@ unsafe extern "C" fn cb_anim_getter(info: *const FunctionCallbackInfo) {
         }
         14 | 15 => {
             let k = if tag == 14 { "finished" } else { "ready" };
-            if let Some(d) =
-                read_prop(scope, a, k).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(d) = read_prop(scope, a, k).and_then(as_obj) {
                 if let Some(p) = read_prop(scope, d, "promise") {
                     rv.set(p);
                 }
@@ -249,26 +227,14 @@ unsafe extern "C" fn cb_anim_getter(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
-unsafe extern "C" fn cb_anim_setter(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(pair) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_anim_setter(scope, args) {
+    let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
-    let tag = pair
-        .get_index(scope, 0)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
-    let Some(actx) = pair
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let tag = idx_i32(scope, pair, 0).unwrap_or(0);
+    let Some(actx) = idx_arr(scope, pair, 1) else {
         return;
     };
     let Some(a) = get_anim_slot(scope, actx, args.this().into()) else {
@@ -297,7 +263,7 @@ unsafe extern "C" fn cb_anim_setter(info: *const FunctionCallbackInfo) {
             } else {
                 v
             };
-            let ek = v8::String::new(scope, "effect").unwrap();
+            let ek = istr(scope, b"effect");
             let prev = a
                 .get(scope, ek.into())
                 .unwrap_or_else(|| v8::null(scope).into());
@@ -310,13 +276,10 @@ unsafe extern "C" fn cb_anim_setter(info: *const FunctionCallbackInfo) {
             if !next.is_null() {
                 if let Some(ns) = actx_obj(scope, actx, 0)
                     .and_then(|wm| wm_get(scope, wm, next))
-                    .and_then(|x| Local::<v8::Object>::try_from(x).ok())
+                    .and_then(as_obj)
                 {
-                    let ak = v8::String::new(scope, "animation").unwrap();
-                    if let Some(prev_a) = ns
-                        .get(scope, ak.into())
-                        .and_then(|x| Local::<v8::Object>::try_from(x).ok())
-                    {
+                    let ak = istr(scope, b"animation");
+                    if let Some(prev_a) = ns.get(scope, ak.into()).and_then(as_obj) {
                         set_null(scope, prev_a, "effect");
                         anim_changed(scope, actx, prev_a);
                     }
@@ -342,7 +305,7 @@ unsafe extern "C" fn cb_anim_setter(info: *const FunctionCallbackInfo) {
                     return;
                 }
             }
-            let tk = v8::String::new(scope, "timeline").unwrap();
+            let tk = istr(scope, b"timeline");
             let next: Local<v8::Value> = if v.is_undefined() {
                 v8::null(scope).into()
             } else {
@@ -380,8 +343,7 @@ unsafe extern "C" fn cb_anim_setter(info: *const FunctionCallbackInfo) {
                     set_null(scope, a, "pendingRate");
                 }
                 if let (Some(rd), Some(self_v)) = (
-                    read_prop(scope, a, "ready")
-                        .and_then(|x| Local::<v8::Object>::try_from(x).ok()),
+                    read_prop(scope, a, "ready").and_then(as_obj),
                     read_prop(scope, a, "self"),
                 ) {
                     settle_deferred(scope, rd, self_v);
@@ -449,9 +411,7 @@ unsafe extern "C" fn cb_anim_setter(info: *const FunctionCallbackInfo) {
                 12 => "cancel",
                 _ => "remove",
             };
-            if let Some(h) =
-                read_prop(scope, a, "handlers").and_then(|x| Local::<v8::Object>::try_from(x).ok())
-            {
+            if let Some(h) = read_prop(scope, a, "handlers").and_then(as_obj) {
                 let tk = v8::String::new(scope, htype).unwrap();
                 let val: Local<v8::Value> = if v.is_function() {
                     v
@@ -463,26 +423,14 @@ unsafe extern "C" fn cb_anim_setter(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
-unsafe extern "C" fn cb_anim_method(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(pair) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_anim_method(scope, args) {
+    let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
-    let tag = pair
-        .get_index(scope, 0)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
-    let Some(actx) = pair
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let tag = idx_i32(scope, pair, 0).unwrap_or(0);
+    let Some(actx) = idx_arr(scope, pair, 1) else {
         return;
     };
     let Some(a) = get_anim_slot(scope, actx, args.this().into()) else {
@@ -494,9 +442,7 @@ unsafe extern "C" fn cb_anim_method(info: *const FunctionCallbackInfo) {
             let Some(es) = eff_slot_of(scope, actx, a) else {
                 return;
             };
-            let Some(tg) =
-                read_prop(scope, es, "target").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
+            let Some(tg) = read_prop(scope, es, "target").and_then(as_obj) else {
                 return;
             };
             if !read_prop(scope, tg, "isConnected")
@@ -512,7 +458,7 @@ unsafe extern "C" fn cb_anim_method(info: *const FunctionCallbackInfo) {
                 return;
             }
             let mut timing = read_prop(scope, es, "timing")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
                 .map(|o| Timing::from_js(scope, o))
                 .unwrap_or_else(Timing::default_timing);
             timing.fill = "both".to_string();
@@ -521,14 +467,10 @@ unsafe extern "C" fn cb_anim_method(info: *const FunctionCallbackInfo) {
             let Some(prog) = compute_timing_progress(&timing, cur, rate).1 else {
                 return;
             };
-            let Some(kfs) = read_prop(scope, es, "keyframes")
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            else {
+            let Some(kfs) = read_prop(scope, es, "keyframes").and_then(as_arr) else {
                 return;
             };
-            let Some(style) =
-                read_prop(scope, tg, "style").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
+            let Some(style) = read_prop(scope, tg, "style").and_then(as_obj) else {
                 return;
             };
             for p in anim_props(scope, es) {
@@ -587,8 +529,7 @@ unsafe extern "C" fn cb_anim_method(info: *const FunctionCallbackInfo) {
             if get_str_opt(scope, a, "task").is_some() {
                 cancel_task(scope, a);
                 if let (Some(rd), Some(self_v)) = (
-                    read_prop(scope, a, "ready")
-                        .and_then(|x| Local::<v8::Object>::try_from(x).ok()),
+                    read_prop(scope, a, "ready").and_then(as_obj),
                     read_prop(scope, a, "self"),
                 ) {
                     settle_deferred(scope, rd, self_v);
@@ -623,16 +564,10 @@ unsafe extern "C" fn cb_anim_method(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
-unsafe extern "C" fn cb_anim_update_rate(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(actx) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_anim_update_rate(scope, args) {
+    let Some(actx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
     let Some(a) = get_anim_slot(scope, actx, args.this().into()) else {
@@ -646,16 +581,10 @@ unsafe extern "C" fn cb_anim_update_rate(info: *const FunctionCallbackInfo) {
         return;
     };
     update_rate(scope, actx, a, n);
-}
+});
 
-unsafe extern "C" fn cb_diting_animate(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(actx) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_diting_animate(scope, args, mut rv) {
+    let Some(actx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
     let pre = "Failed to execute 'animate' on 'Element'";
@@ -672,7 +601,7 @@ unsafe extern "C" fn cb_diting_animate(info: *const FunctionCallbackInfo) {
     let mut iter_composite = "replace".to_string();
     let mut pseudo: Option<String> = None;
     let mut id = String::new();
-    if let Ok(oo) = Local::<v8::Object>::try_from(opts) {
+    if let Some(oo) = as_obj(opts) {
         if let Some(cv) = read_prop(scope, oo, "composite").filter(|v| !v.is_undefined()) {
             let c = cv.to_rust_string_lossy(scope);
             if !matches!(c.as_str(), "replace" | "add" | "accumulate") {
@@ -730,7 +659,7 @@ unsafe extern "C" fn cb_diting_animate(info: *const FunctionCallbackInfo) {
     };
     if let Some(es) = actx_obj(scope, actx, 0)
         .and_then(|wm| wm_get(scope, wm, eff))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     {
         set_str(scope, es, "iterationComposite", &iter_composite);
     }
@@ -742,24 +671,18 @@ unsafe extern "C" fn cb_diting_animate(info: *const FunctionCallbackInfo) {
     };
     if let Some(a) = actx_obj(scope, actx, 2)
         .and_then(|wm| wm_get(scope, wm, anim))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     {
         set_str(scope, a, "id", &id);
         if !do_play(scope, actx, a, true) {
             return;
         }
     }
-    ReturnValue::from_function_callback_info(info).set(anim);
-}
+    rv.set(anim);
+});
 
-unsafe extern "C" fn cb_diting_get_animations(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(actx) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_diting_get_animations(scope, args, mut rv) {
+    let Some(actx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
     let root = args.get(0);
@@ -769,21 +692,15 @@ unsafe extern "C" fn cb_diting_get_animations(info: *const FunctionCallbackInfo)
     let target_hint = if conn_only || subtree {
         None
     } else {
-        Local::<v8::Object>::try_from(root).ok()
+        as_obj(root)
     };
     super::anim_interp_d2::flush_pending_transitions(scope, global, target_hint);
-    let Some(live) = actx
-        .get_index(scope, 5)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(live) = idx_arr(scope, actx, 5) else {
         return;
     };
     let mut hits: Vec<(i32, Local<v8::Value>)> = Vec::new();
     for i in 0..live.length() {
-        let Some(a) = live
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(a) = idx_obj(scope, live, i) else {
             continue;
         };
         if !is_relevant(scope, actx, a) {
@@ -792,9 +709,7 @@ unsafe extern "C" fn cb_diting_get_animations(info: *const FunctionCallbackInfo)
         let Some(es) = eff_slot_of(scope, actx, a) else {
             continue;
         };
-        let Some(tg) =
-            read_prop(scope, es, "target").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(tg) = read_prop(scope, es, "target").and_then(as_obj) else {
             continue;
         };
         let keep = if conn_only {
@@ -804,8 +719,7 @@ unsafe extern "C" fn cb_diting_get_animations(info: *const FunctionCallbackInfo)
         } else if tg.strict_equals(root) {
             true
         } else if subtree {
-            Local::<v8::Object>::try_from(root)
-                .ok()
+            as_obj(root)
                 .and_then(|ro| call_method(scope, ro, "contains", &[tg.into()]))
                 .map(|v| v.boolean_value(scope))
                 .unwrap_or(false)
@@ -826,8 +740,8 @@ unsafe extern "C" fn cb_diting_get_animations(info: *const FunctionCallbackInfo)
     for (i, (_, v)) in hits.into_iter().enumerate() {
         out.set_index(scope, i as u32, v);
     }
-    ReturnValue::from_function_callback_info(info).set(out.into());
-}
+    rv.set(out.into());
+});
 
 // ---------------------------------------------------------------------------
 // Installer
@@ -847,8 +761,8 @@ pub fn install_animation_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
     };
 
     let state = v8::Object::new(scope);
-    let seqk = v8::String::new(scope, "seq").unwrap();
-    let dtk = v8::String::new(scope, "docTimeline").unwrap();
+    let seqk = istr(scope, b"seq");
+    let dtk = istr(scope, b"docTimeline");
     let zero: Local<v8::Value> = v8::Integer::new(scope, 0).into();
     let nv: Local<v8::Value> = v8::null(scope).into();
     state.set(scope, seqk.into(), zero);
@@ -862,7 +776,7 @@ pub fn install_animation_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
     actx.set_index(scope, 4, state.into());
     actx.set_index(scope, 5, v8::Array::new(scope, 0).into());
     let actx_slot = alloc_patch_slot(scope, global, actx.into());
-    let ac_k = v8::String::new(scope, "diting:anim_ctx").unwrap();
+    let ac_k = istr(scope, b"diting:anim_ctx");
     let ac_priv = v8::Private::for_api(scope, Some(ac_k));
     let _ = global.set_private(scope, ac_priv, actx.into());
 

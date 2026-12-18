@@ -4,7 +4,7 @@
 //! Split out of `streams_wt_d1k.rs` and `streams_d1k.rs` to stay under the
 //! 1,500-line cap.
 
-use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::{self, FunctionCallbackArguments, Local};
 
 use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
 use super::convert::throw_type_error;
@@ -22,6 +22,10 @@ use super::streams_qs_d1k::{
     def_data_prop, null_proto_obj, p_reject_native, p_then1, p_then2, p_to_promise,
 };
 use super::streams_ts_d1k::{reject_pending_byob, rs_has_error, settle_any_box_err};
+use super::v8_util::{
+    as_arr, as_fn, as_obj, idx_arr, idx_bool, idx_f64, idx_fn, idx_i32, idx_obj, prop_bool,
+    prop_obj, webidl_cb,
+};
 
 pub(crate) fn streams_reader_external_refs() -> [RawCb; 3] {
     [cb_rs_from, cb_rs_async_iter_next, cb_rs_async_iter_return]
@@ -42,11 +46,7 @@ pub(crate) fn reader_cache_closed(
     reader: Local<'_, v8::Object>,
     rec: Local<'_, v8::Array>,
 ) {
-    if let Some(p) = rec
-        .get_index(scope, 8)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        .and_then(|b| b.get_index(scope, 0))
-    {
+    if let Some(p) = idx_arr(scope, rec, 8).and_then(|b| b.get_index(scope, 0)) {
         let pk = reader_closed_priv_key(scope);
         let _ = reader.set_private(scope, pk, p);
     }
@@ -72,16 +72,14 @@ pub(crate) fn settle_pending_read_ok<'s>(
     val: Local<'s, v8::Value>,
     done: bool,
 ) {
-    let use_null_proto = entry
-        .get_index(scope, 2)
-        .is_some_and(|v| v.boolean_value(scope));
+    let use_null_proto = idx_bool(scope, entry, 2);
     let item = if use_null_proto {
         mk_null_proto_iter_res(scope, val, done)
     } else {
         mk_iter_res(scope, val, done)
     };
     if let Some(first) = entry.get_index(scope, 0) {
-        if let Ok(res_fn) = Local::<v8::Function>::try_from(first) {
+        if let Some(res_fn) = as_fn(first) {
             let undef: Local<v8::Value> = v8::undefined(scope).into();
             let _ = res_fn.call(scope, undef, &[item.into()]);
             return;
@@ -110,10 +108,7 @@ pub(crate) fn settle_pending_read_err(
             }
         }
     }
-    if let Some(rej_fn) = entry
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    if let Some(rej_fn) = idx_fn(scope, entry, 1) {
         let undef: Local<v8::Value> = v8::undefined(scope).into();
         let _ = rej_fn.call(scope, undef, &[err]);
     }
@@ -123,20 +118,11 @@ pub(crate) fn settle_pending_read_err(
 // ReadableStreamDefaultController callbacks
 // =========================================================================
 
-pub(crate) unsafe extern "C" fn cb_rs_ctrl_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(crate) fn cb_rs_ctrl_ctor(scope, args) {
     illegal_ctor_throw(scope, &args);
-}
+});
 
-pub(crate) unsafe extern "C" fn cb_rs_ctrl_desired(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(crate) fn cb_rs_ctrl_desired(scope, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     if let Some((_, rec)) = rs_from_aux(scope, global, slot, args.this()) {
@@ -147,13 +133,9 @@ pub(crate) unsafe extern "C" fn cb_rs_ctrl_desired(info: *const FunctionCallback
         return;
     }
     throw_type_error(scope, "Illegal invocation");
-}
+});
 
-pub(crate) unsafe extern "C" fn cb_rs_ctrl_method(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(crate) fn cb_rs_ctrl_method(scope, args) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let (slot, kind) = (packed >> 2, packed & 3);
     let global = scope.get_current_context().global(scope);
@@ -163,13 +145,7 @@ pub(crate) unsafe extern "C" fn cb_rs_ctrl_method(info: *const FunctionCallbackI
     };
     match kind {
         0 => {
-            if rec
-                .get_index(scope, 2)
-                .is_some_and(|v| v.boolean_value(scope))
-                || rec
-                    .get_index(scope, 17)
-                    .is_some_and(|v| v.boolean_value(scope))
-            {
+            if idx_bool(scope, rec, 2) || idx_bool(scope, rec, 17) {
                 throw_type_error(
                     scope,
                     "Failed to execute 'close' on 'ReadableStreamDefaultController': Cannot close a closed or closing readable stream",
@@ -182,18 +158,13 @@ pub(crate) unsafe extern "C" fn cb_rs_ctrl_method(info: *const FunctionCallbackI
         2 => ctrl_error_impl(scope, rec, args.get(0)),
         _ => {}
     }
-}
+});
 
 // =========================================================================
 // ReadableStreamDefaultReader callbacks & read/release helpers
 // =========================================================================
 
-pub(crate) unsafe extern "C" fn cb_rs_reader_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(crate) fn cb_rs_reader_ctor(scope, args, mut rv) {
     if !args.is_construct_call() {
         throw_type_error(
             scope,
@@ -211,8 +182,7 @@ pub(crate) unsafe extern "C" fn cb_rs_reader_ctor(info: *const FunctionCallbackI
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     let stream_val = args.get(0);
-    let is_rs = get_prop(scope, global, "ReadableStream")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let is_rs = prop_obj(scope, global, "ReadableStream")
         .is_some_and(|c| c.is_function() && is_instance_of_ctor(scope, stream_val, c));
     if !is_rs {
         throw_type_error(
@@ -221,16 +191,13 @@ pub(crate) unsafe extern "C" fn cb_rs_reader_ctor(info: *const FunctionCallbackI
         );
         return;
     }
-    let Ok(stream) = Local::<v8::Object>::try_from(stream_val) else {
+    let Some(stream) = as_obj(stream_val) else {
         return;
     };
     let Some(rec) = rs_rec(scope, global, slot, stream) else {
         return;
     };
-    if rec
-        .get_index(scope, 4)
-        .is_some_and(|v| v.boolean_value(scope))
-    {
+    if idx_bool(scope, rec, 4) {
         throw_type_error(
             scope,
             "Failed to construct 'ReadableStreamDefaultReader': ReadableStreamDefaultReader constructor can only accept readable streams that are not yet locked to a reader",
@@ -246,34 +213,21 @@ pub(crate) unsafe extern "C" fn cb_rs_reader_ctor(info: *const FunctionCallbackI
         wm_set(scope, wm_aux, this.into(), stream.into());
     }
     rv.set(this.into());
-}
+});
 
-pub(crate) unsafe extern "C" fn cb_rs_reader_closed(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(crate) fn cb_rs_reader_closed(scope, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     let this = args.this();
     if let Some((_, rec)) = rs_from_aux(scope, global, slot, this) {
-        if let Some(p) = rec
-            .get_index(scope, 8)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            .and_then(|b| b.get_index(scope, 0))
-        {
+        if let Some(p) = idx_arr(scope, rec, 8).and_then(|b| b.get_index(scope, 0)) {
             reader_cache_closed(scope, this, rec);
             rv.set(p);
             return;
         }
         init_reader_closed_resolver(scope, global, rec);
         reader_cache_closed(scope, this, rec);
-        if let Some(p) = rec
-            .get_index(scope, 8)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            .and_then(|b| b.get_index(scope, 0))
-        {
+        if let Some(p) = idx_arr(scope, rec, 8).and_then(|b| b.get_index(scope, 0)) {
             rv.set(p);
         }
         return;
@@ -288,7 +242,7 @@ pub(crate) unsafe extern "C" fn cb_rs_reader_closed(info: *const FunctionCallbac
     if let Some(p) = p_reject_native(scope, err) {
         rv.set(p.into());
     }
-}
+});
 
 fn rs_read_core<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -298,24 +252,15 @@ fn rs_read_core<'s>(
 ) -> Option<Local<'s, v8::Promise>> {
     let tv = v8::Boolean::new(scope, true);
     rec.set_index(scope, 10, tv.into());
-    if let Some(q) = rec
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    if let Some(q) = idx_arr(scope, rec, 1) {
         if q.length() > 0 {
             let v = call_method(scope, q.into(), "shift", &[])
                 .unwrap_or_else(|| v8::undefined(scope).into());
-            if let Some(qs) = rec
-                .get_index(scope, 14)
-                .and_then(|x| Local::<v8::Array>::try_from(x).ok())
-            {
+            if let Some(qs) = idx_arr(scope, rec, 14) {
                 let sz = call_method(scope, qs.into(), "shift", &[])
                     .and_then(|x| x.number_value(scope))
                     .unwrap_or(1.0);
-                let cur_tot = rec
-                    .get_index(scope, 15)
-                    .and_then(|x| x.number_value(scope))
-                    .unwrap_or(0.0);
+                let cur_tot = idx_f64(scope, rec, 15).unwrap_or(0.0);
                 let nt_v = v8::Number::new(scope, (cur_tot - sz).max(0.0));
                 rec.set_index(scope, 15, nt_v.into());
             }
@@ -325,11 +270,7 @@ fn rs_read_core<'s>(
                 mk_iter_res(scope, v, false)
             };
             let out = p_to_promise(scope, Some(obj.into()));
-            if q.length() == 0
-                && rec
-                    .get_index(scope, 17)
-                    .is_some_and(|x| x.boolean_value(scope))
-            {
+            if q.length() == 0 && idx_bool(scope, rec, 17) {
                 rs_finalize_close(scope, rec);
             } else {
                 rs_pull_if_needed(scope, global, rec);
@@ -337,10 +278,7 @@ fn rs_read_core<'s>(
             return out;
         }
     }
-    if rec
-        .get_index(scope, 2)
-        .is_some_and(|v| v.boolean_value(scope))
-    {
+    if idx_bool(scope, rec, 2) {
         if rs_has_error(scope, rec) {
             let err = rec
                 .get_index(scope, 3)
@@ -357,10 +295,7 @@ fn rs_read_core<'s>(
     }
     let resolver = v8::PromiseResolver::new(scope)?;
     let prom = resolver.get_promise(scope);
-    if let Some(pending) = rec
-        .get_index(scope, 6)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    if let Some(pending) = idx_arr(scope, rec, 6) {
         let entry = v8::Array::new(scope, 3);
         let nv = v8::null(scope);
         let np_v = v8::Boolean::new(scope, null_proto);
@@ -370,10 +305,7 @@ fn rs_read_core<'s>(
         let len = pending.length();
         pending.set_index(scope, len, entry.into());
     }
-    if rec
-        .get_index(scope, 11)
-        .is_some_and(|v| v.boolean_value(scope))
-    {
+    if idx_bool(scope, rec, 11) {
         maybe_setup_auto_allocate(scope, global, rec);
     }
     rs_pull_if_needed(scope, global, rec);
@@ -405,43 +337,27 @@ pub(crate) fn rs_try_dequeue_sync<'s>(
     global: Local<'_, v8::Object>,
     rec: Local<'_, v8::Array>,
 ) -> Option<(Local<'s, v8::Value>, bool)> {
-    let q = rec
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())?;
+    let q = idx_arr(scope, rec, 1)?;
     if q.length() == 0 {
         return None;
     }
     let v = call_method(scope, q.into(), "shift", &[])?;
-    if let Some(qs) = rec
-        .get_index(scope, 14)
-        .and_then(|x| Local::<v8::Array>::try_from(x).ok())
-    {
+    if let Some(qs) = idx_arr(scope, rec, 14) {
         let sz = call_method(scope, qs.into(), "shift", &[])
             .and_then(|x| x.number_value(scope))
             .unwrap_or(0.0);
-        let cur_tot = rec
-            .get_index(scope, 15)
-            .and_then(|x| x.number_value(scope))
-            .unwrap_or(0.0);
+        let cur_tot = idx_f64(scope, rec, 15).unwrap_or(0.0);
         let nt_v = v8::Number::new(scope, (cur_tot - sz).max(0.0));
         rec.set_index(scope, 15, nt_v.into());
     }
-    let should_close = q.length() == 0
-        && rec
-            .get_index(scope, 17)
-            .is_some_and(|x| x.boolean_value(scope));
+    let should_close = q.length() == 0 && idx_bool(scope, rec, 17);
     if !should_close {
         rs_pull_if_needed(scope, global, rec);
     }
     Some((v, should_close))
 }
 
-pub(crate) unsafe extern "C" fn cb_rs_reader_method(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(crate) fn cb_rs_reader_method(scope, args, mut rv) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let (slot, kind) = (packed >> 2, packed & 3);
     let global = scope.get_current_context().global(scope);
@@ -474,7 +390,7 @@ pub(crate) unsafe extern "C" fn cb_rs_reader_method(info: *const FunctionCallbac
     };
     match kind {
         0 => {
-            let is_byob = get_prop(scope, this, "_isByob").is_some_and(|v| v.boolean_value(scope));
+            let is_byob = prop_bool(scope, this, "_isByob");
             if is_byob {
                 if let Some(p) = byob_reader_read(scope, global, rec, &args) {
                     rv.set(p);
@@ -495,7 +411,7 @@ pub(crate) unsafe extern "C" fn cb_rs_reader_method(info: *const FunctionCallbac
         }
         _ => {}
     }
-}
+});
 
 /// WHATWG Streams §4.4.4 `ReadableStreamReaderGenericRelease` +
 /// §4.5.3 `ReadableStreamDefaultReaderErrorReadRequests` / BYOB read requests.
@@ -508,18 +424,12 @@ pub(crate) fn rs_reader_release_lock(
 ) {
     let read_msg = v8_str(scope, "Reader was released before read settled");
     let read_err = v8::Exception::type_error(scope, read_msg);
-    if let Some(pending) = rec
-        .get_index(scope, 6)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    if let Some(pending) = idx_arr(scope, rec, 6) {
         if pending.length() > 0 {
             let fresh = v8::Array::new(scope, 0);
             rec.set_index(scope, 6, fresh.into());
             for i in 0..pending.length() {
-                if let Some(entry) = pending
-                    .get_index(scope, i)
-                    .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                {
+                if let Some(entry) = idx_arr(scope, pending, i) {
                     settle_pending_read_err(scope, entry, read_err);
                 }
             }
@@ -532,14 +442,9 @@ pub(crate) fn rs_reader_release_lock(
         "Reader was released and can no longer be used to monitor the stream's closedness",
     );
     let closed_err = v8::Exception::type_error(scope, closed_msg);
-    let already_settled = rec
-        .get_index(scope, 2)
-        .is_some_and(|v| v.boolean_value(scope));
+    let already_settled = idx_bool(scope, rec, 2);
     let next_closed_p: Option<Local<v8::Value>> = if !already_settled {
-        if let Some(cbox) = rec
-            .get_index(scope, 8)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        {
+        if let Some(cbox) = idx_arr(scope, rec, 8) {
             settle_any_box_err(scope, cbox, closed_err, true);
             cbox.get_index(scope, 0)
         } else {
@@ -572,12 +477,7 @@ pub(crate) fn rs_reader_release_lock(
 // ReadableStream.from(asyncIterable)
 // =========================================================================
 
-pub(crate) unsafe extern "C" fn cb_rs_from(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(crate) fn cb_rs_from(scope, args, mut rv) {
     if args.length() < 1 {
         throw_type_error(
             scope,
@@ -603,7 +503,7 @@ pub(crate) unsafe extern "C" fn cb_rs_from(info: *const FunctionCallbackInfo) {
         return;
     };
     let (method_fn, is_async) = if !async_method.is_null_or_undefined() {
-        let Ok(f) = Local::<v8::Function>::try_from(async_method) else {
+        let Some(f) = as_fn(async_method) else {
             throw_type_error(
                 scope,
                 "Failed to execute 'from' on 'ReadableStream': @@asyncIterator is not callable.",
@@ -616,7 +516,7 @@ pub(crate) unsafe extern "C" fn cb_rs_from(info: *const FunctionCallbackInfo) {
         let Some(sync_method) = obj.get(scope, sync_sym.into()) else {
             return;
         };
-        let Ok(f) = Local::<v8::Function>::try_from(sync_method) else {
+        let Some(f) = as_fn(sync_method) else {
             throw_type_error(
                 scope,
                 "Failed to execute 'from' on 'ReadableStream': parameter 1 is not iterable.",
@@ -635,14 +535,14 @@ pub(crate) unsafe extern "C" fn cb_rs_from(info: *const FunctionCallbackInfo) {
         );
         return;
     }
-    let Ok(iter_obj) = Local::<v8::Object>::try_from(iter_val) else {
+    let Some(iter_obj) = as_obj(iter_val) else {
         return;
     };
     let next_k = v8_str(scope, "next");
     let Some(next_v) = iter_obj.get(scope, next_k.into()) else {
         return;
     };
-    let Ok(next_fn) = Local::<v8::Function>::try_from(next_v) else {
+    let Some(next_fn) = as_fn(next_v) else {
         throw_type_error(
             scope,
             "Failed to execute 'from' on 'ReadableStream': Iterator next is not callable.",
@@ -685,7 +585,7 @@ pub(crate) unsafe extern "C" fn cb_rs_from(info: *const FunctionCallbackInfo) {
     if let Some(rs) = rs_ctor.new_instance(scope, &[src.into(), strat.into()]) {
         rv.set(rs.into());
     }
-}
+});
 
 /// Runtime callback dispatcher for `ReadableStream.from` and async iterator cleanup (kind 23).
 pub(crate) fn handle_rs_from_runtime_cb<'s>(
@@ -694,22 +594,13 @@ pub(crate) fn handle_rs_from_runtime_cb<'s>(
     ctx: Local<'_, v8::Array>,
     args: &FunctionCallbackArguments<'s>,
 ) -> Option<Local<'s, v8::Value>> {
-    let sub = ctx
-        .get_index(scope, 1)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
+    let sub = idx_i32(scope, ctx, 1).unwrap_or(0);
     match sub {
         // 0: from pull(controller)
         0 => {
-            let from_st = ctx
-                .get_index(scope, 2)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())?;
-            let iter_obj = from_st
-                .get_index(scope, 0)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-            let next_fn = from_st
-                .get_index(scope, 1)
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+            let from_st = idx_arr(scope, ctx, 2)?;
+            let iter_obj = idx_obj(scope, from_st, 0)?;
+            let next_fn = idx_fn(scope, from_st, 1)?;
             let ctrl = args.get(0);
             let next_res = {
                 v8::tc_scope!(let tc, scope);
@@ -726,9 +617,7 @@ pub(crate) fn handle_rs_from_runtime_cb<'s>(
                 Ok(r) => r,
                 Err(ex) => return p_reject_native(scope, ex).map(Into::into),
             };
-            let is_async = from_st
-                .get_index(scope, 2)
-                .is_some_and(|v| v.boolean_value(scope));
+            let is_async = idx_bool(scope, from_st, 2);
             let c1 = v8::Array::new(scope, 4);
             c1.set_index(scope, 0, v8::Integer::new(scope, 23).into());
             c1.set_index(scope, 1, v8::Integer::new(scope, 1).into());
@@ -744,14 +633,10 @@ pub(crate) fn handle_rs_from_runtime_cb<'s>(
                 throw_type_error(scope, "Iterator result is not an object");
                 return None;
             }
-            let Ok(res_obj) = Local::<v8::Object>::try_from(res_v) else {
-                return None;
-            };
+            let res_obj = as_obj(res_v)?;
             let done_k = v8_str(scope, "done");
             let done = res_obj.get(scope, done_k.into())?.boolean_value(scope);
-            let ctrl = ctx
-                .get_index(scope, 2)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+            let ctrl = idx_obj(scope, ctx, 2)?;
             if done {
                 v8::tc_scope!(let tc, scope);
                 let _ = call_method(tc, ctrl, "close", &[]);
@@ -762,12 +647,9 @@ pub(crate) fn handle_rs_from_runtime_cb<'s>(
             }
             let val_k = v8_str(scope, "value");
             let val = res_obj.get(scope, val_k.into())?;
-            let is_async = ctx
-                .get_index(scope, 3)
-                .is_some_and(|v| v.boolean_value(scope));
+            let is_async = idx_bool(scope, ctx, 3);
             if !is_async
-                && Local::<v8::Object>::try_from(val)
-                    .ok()
+                && as_obj(val)
                     .and_then(|o| get_prop(scope, o, "then"))
                     .is_some_and(|t| t.is_function())
             {
@@ -789,22 +671,15 @@ pub(crate) fn handle_rs_from_runtime_cb<'s>(
         }
         // 6: sync-iterable yielded thenable resolved -> enqueue(val)
         6 => {
-            if let Some(ctrl) = ctx
-                .get_index(scope, 2)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(ctrl) = idx_obj(scope, ctx, 2) {
                 let _ = call_method(scope, ctrl, "enqueue", &[args.get(0)]);
             }
             None
         }
         // 2: from cancel(reason)
         2 => {
-            let from_st = ctx
-                .get_index(scope, 2)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())?;
-            let iter_obj = from_st
-                .get_index(scope, 0)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+            let from_st = idx_arr(scope, ctx, 2)?;
+            let iter_obj = idx_obj(scope, from_st, 0)?;
             let reason = args.get(0);
             let ret_prop = {
                 v8::tc_scope!(let tc, scope);
@@ -825,7 +700,7 @@ pub(crate) fn handle_rs_from_runtime_cb<'s>(
             let Some(ret_v) = ret_prop.filter(|v| !v.is_null_or_undefined()) else {
                 return p_to_promise(scope, None).map(Into::into);
             };
-            let Ok(ret_fn) = Local::<v8::Function>::try_from(ret_v) else {
+            let Some(ret_fn) = as_fn(ret_v) else {
                 let msg = v8_str(scope, "Iterator return is not callable");
                 let err = v8::Exception::type_error(scope, msg);
                 return p_reject_native(scope, err).map(Into::into);
@@ -863,25 +738,15 @@ pub(crate) fn handle_rs_from_runtime_cb<'s>(
         // 4: async iterator next() resolved -> releaseLock & mark finished if done
         4 => {
             let res_v = args.get(0);
-            let done = Local::<v8::Object>::try_from(res_v)
-                .ok()
+            let done = as_obj(res_v)
                 .and_then(|o| get_prop(scope, o, "done"))
                 .is_some_and(|v| v.boolean_value(scope));
             if done {
-                if let Some(st) = ctx
-                    .get_index(scope, 4)
-                    .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                {
+                if let Some(st) = idx_arr(scope, ctx, 4) {
                     st.set_index(scope, 4, v8::Boolean::new(scope, true).into());
                 }
-                let slot = ctx
-                    .get_index(scope, 2)
-                    .and_then(|v| v.int32_value(scope))
-                    .unwrap_or(-1);
-                if let Some(reader) = ctx
-                    .get_index(scope, 3)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
+                let slot = idx_i32(scope, ctx, 2).unwrap_or(-1);
+                if let Some(reader) = idx_obj(scope, ctx, 3) {
                     if let Some((_, rec)) = rs_from_aux(scope, global, slot, reader) {
                         rs_reader_release_lock(scope, global, slot, reader, rec);
                     }
@@ -892,20 +757,11 @@ pub(crate) fn handle_rs_from_runtime_cb<'s>(
         // 5: async iterator next() rejected -> releaseLock, mark finished & rethrow
         5 => {
             let err = args.get(0);
-            if let Some(st) = ctx
-                .get_index(scope, 4)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            {
+            if let Some(st) = idx_arr(scope, ctx, 4) {
                 st.set_index(scope, 4, v8::Boolean::new(scope, true).into());
             }
-            let slot = ctx
-                .get_index(scope, 2)
-                .and_then(|v| v.int32_value(scope))
-                .unwrap_or(-1);
-            if let Some(reader) = ctx
-                .get_index(scope, 3)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            let slot = idx_i32(scope, ctx, 2).unwrap_or(-1);
+            if let Some(reader) = idx_obj(scope, ctx, 3) {
                 if let Some((_, rec)) = rs_from_aux(scope, global, slot, reader) {
                     rs_reader_release_lock(scope, global, slot, reader, rec);
                 }
@@ -915,16 +771,12 @@ pub(crate) fn handle_rs_from_runtime_cb<'s>(
         }
         // 7: queued async iterator next() step after previous ongoingPromise settled
         7 => {
-            let st = ctx
-                .get_index(scope, 2)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())?;
+            let st = idx_arr(scope, ctx, 2)?;
             async_iter_run_next(scope, global, st)
         }
         // 8: queued async iterator return(val) step after previous ongoingPromise settled
         8 => {
-            let st = ctx
-                .get_index(scope, 2)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())?;
+            let st = idx_arr(scope, ctx, 2)?;
             let val = ctx
                 .get_index(scope, 3)
                 .unwrap_or_else(|| v8::undefined(scope).into());
@@ -932,11 +784,7 @@ pub(crate) fn handle_rs_from_runtime_cb<'s>(
         }
         // 9: clear st[3] ongoingPromise if still matching this step
         9 => {
-            if let (Some(st), Some(my_p)) = (
-                ctx.get_index(scope, 2)
-                    .and_then(|v| Local::<v8::Array>::try_from(v).ok()),
-                ctx.get_index(scope, 3),
-            ) {
+            if let (Some(st), Some(my_p)) = (idx_arr(scope, ctx, 2), ctx.get_index(scope, 3)) {
                 if st
                     .get_index(scope, 3)
                     .is_some_and(|c| c.strict_equals(my_p))
@@ -976,21 +824,13 @@ fn async_iter_run_next<'s>(
     global: Local<'_, v8::Object>,
     st: Local<'_, v8::Array>,
 ) -> Option<Local<'s, v8::Value>> {
-    if st
-        .get_index(scope, 4)
-        .is_some_and(|v| v.boolean_value(scope))
-    {
+    if idx_bool(scope, st, 4) {
         let undef: Local<v8::Value> = v8::undefined(scope).into();
         let done_o = mk_iter_res(scope, undef, true);
         return p_to_promise(scope, Some(done_o.into())).map(Into::into);
     }
-    let slot = st
-        .get_index(scope, 0)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
-    let reader = st
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let slot = idx_i32(scope, st, 0).unwrap_or(-1);
+    let reader = idx_obj(scope, st, 1)?;
     if let Some((_, rec)) = rs_from_aux(scope, global, slot, reader) {
         let read_p = rs_reader_read_default(scope, global, rec)?;
         let ok_c = v8::Array::new(scope, 5);
@@ -1025,25 +865,14 @@ fn async_iter_run_return<'s>(
     val: Local<'s, v8::Value>,
 ) -> Option<Local<'s, v8::Value>> {
     let o = mk_iter_res(scope, val, true);
-    if st
-        .get_index(scope, 4)
-        .is_some_and(|v| v.boolean_value(scope))
-    {
+    if idx_bool(scope, st, 4) {
         return p_to_promise(scope, Some(o.into())).map(Into::into);
     }
     st.set_index(scope, 4, v8::Boolean::new(scope, true).into());
-    let slot = st
-        .get_index(scope, 0)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
-    let prevent_cancel = st
-        .get_index(scope, 2)
-        .is_some_and(|v| v.boolean_value(scope));
+    let slot = idx_i32(scope, st, 0).unwrap_or(-1);
+    let prevent_cancel = idx_bool(scope, st, 2);
     let mut cancel_p = None;
-    if let Some(reader) = st
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(reader) = idx_obj(scope, st, 1) {
         if let Some((_, rec)) = rs_from_aux(scope, global, slot, reader) {
             if !prevent_cancel {
                 cancel_p = rs_cancel_impl(scope, global, rec, val);
@@ -1062,19 +891,9 @@ fn async_iter_run_return<'s>(
     }
 }
 
-pub(crate) unsafe extern "C" fn cb_rs_async_iter_next(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(crate) fn cb_rs_async_iter_next(scope, global, args, mut rv) {
     let pk = async_iter_priv_key(scope);
-    let Some(st) = args
-        .this()
-        .get_private(scope, pk)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(st) = args.this().get_private(scope, pk).and_then(as_arr) else {
         let msg = v8_str(scope, "Illegal invocation");
         let err = v8::Exception::type_error(scope, msg);
         if let Some(p) = p_reject_native(scope, err) {
@@ -1099,21 +918,11 @@ pub(crate) unsafe extern "C" fn cb_rs_async_iter_next(info: *const FunctionCallb
         async_iter_track_ongoing(scope, st, p);
         rv.set(p.into());
     }
-}
+});
 
-pub(crate) unsafe extern "C" fn cb_rs_async_iter_return(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(crate) fn cb_rs_async_iter_return(scope, global, args, mut rv) {
     let pk = async_iter_priv_key(scope);
-    let Some(st) = args
-        .this()
-        .get_private(scope, pk)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(st) = args.this().get_private(scope, pk).and_then(as_arr) else {
         let msg = v8_str(scope, "Illegal invocation");
         let err = v8::Exception::type_error(scope, msg);
         if let Some(p) = p_reject_native(scope, err) {
@@ -1141,7 +950,7 @@ pub(crate) unsafe extern "C" fn cb_rs_async_iter_return(info: *const FunctionCal
         async_iter_track_ongoing(scope, st, p);
         rv.set(p.into());
     }
-}
+});
 
 /// Build the `%ReadableStreamAsyncIteratorPrototype%` inheriting directly from
 /// ECMAScript `%AsyncIteratorPrototype%`.

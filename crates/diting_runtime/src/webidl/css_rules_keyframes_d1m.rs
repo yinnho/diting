@@ -1,7 +1,7 @@
 //! Split partner for `css_rules_d1m.rs` (god-file ratchet): CSS declaration
 //! value canonicalizers and `CSSKeyframesRule` / `CSSGroupingRule` methods.
 
-use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::{self, Local};
 
 use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
 use super::convert::{throw_dom_exception, throw_type_error};
@@ -11,6 +11,7 @@ use super::css_rules_d1m::{
 };
 use super::css_rules_parse_d1m::{scan_css, CssItem};
 use super::finalize_window::RawCb;
+use super::v8_util::{as_arr, prop_arr, prop_obj, prop_str_lossy, prop_u32, webidl_cb};
 
 pub(super) fn css_rules_keyframes_external_refs() -> [RawCb; 2] {
     [cb_rule_method, cb_kf_length_get]
@@ -1102,9 +1103,7 @@ pub(super) fn validate_and_norm_selector_via_op(
     global: Local<'_, v8::Object>,
     raw: &str,
 ) -> Option<String> {
-    let Some(ops) =
-        get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(ops) = prop_obj(scope, global, "_OPS") else {
         return super::css_rules_parse_d1m::is_valid_selector_text(raw)
             .then(|| super::css_rules_parse_d1m::norm_selector(raw));
     };
@@ -1128,9 +1127,7 @@ pub(super) fn sync_keyframes_indices(
     kids: Local<'_, v8::Array>,
 ) {
     let new_len = kids.length();
-    let old_len = get_prop(scope, kf_rule, "_kfSyncedLen")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
+    let old_len = prop_u32(scope, kf_rule, "_kfSyncedLen").unwrap_or(0);
     for i in 0..new_len {
         if let Some(el) = kids.get_index(scope, i) {
             let _ = kf_rule.set_index(scope, i, el);
@@ -1236,28 +1233,22 @@ fn has_single_clean_block(text: &str) -> bool {
 }
 
 fn owner_ctor_name(scope: &mut v8::PinScope<'_, '_>, owner: Local<v8::Object>) -> String {
-    get_prop(scope, owner, "constructor")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    prop_obj(scope, owner, "constructor")
         .and_then(|c| get_prop(scope, c, "name"))
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_else(|| "CSSGroupingRule".to_string())
 }
 
-pub(super) unsafe extern "C" fn cb_kf_length_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_kf_length_get(scope, args, mut rv) {
     let slot = unpack_slot(args.data().int32_value(scope).unwrap_or(0));
     let global = scope.get_current_context().global(scope);
     let len = get_rec(scope, global, slot, args.this().into())
         .and_then(|d| get_prop(scope, d, "children"))
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        .and_then(as_arr)
         .map(|a| a.length())
         .unwrap_or(0);
     rv.set(v8::Integer::new_from_unsigned(scope, len).into());
-}
+});
 
 // Rule methods:
 // 0: Grouping/Style insertRule(text, index)
@@ -1265,12 +1256,7 @@ pub(super) unsafe extern "C" fn cb_kf_length_get(info: *const FunctionCallbackIn
 // 2: Keyframes appendRule(text)
 // 3: Keyframes deleteRule(sel)
 // 4: Keyframes findRule(sel)
-pub(super) unsafe extern "C" fn cb_rule_method(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_rule_method(scope, args, mut rv) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let slot = unpack_slot(packed);
     let op = unpack_op(packed);
@@ -1279,9 +1265,7 @@ pub(super) unsafe extern "C" fn cb_rule_method(info: *const FunctionCallbackInfo
     let Some(d) = get_rec(scope, global, slot, owner.into()) else {
         return;
     };
-    let Some(kids) =
-        get_prop(scope, d, "children").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(kids) = prop_arr(scope, d, "children") else {
         return;
     };
 
@@ -1445,9 +1429,7 @@ pub(super) unsafe extern "C" fn cb_rule_method(info: *const FunctionCallbackInfo
                     continue;
                 };
                 if let Some(kd) = get_rec(scope, global, slot, k) {
-                    if get_prop(scope, kd, "keyText").map(|v| v.to_rust_string_lossy(scope))
-                        == Some(sel.clone())
-                    {
+                    if prop_str_lossy(scope, kd, "keyText") == Some(sel.clone()) {
                         found = Some((i, k));
                         break;
                     }
@@ -1471,4 +1453,4 @@ pub(super) unsafe extern "C" fn cb_rule_method(info: *const FunctionCallbackInfo
         }
         _ => {}
     }
-}
+});

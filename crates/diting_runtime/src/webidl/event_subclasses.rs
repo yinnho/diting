@@ -15,9 +15,8 @@ use super::finalize_window::{
     alloc_patch_slot, define_accessor, make_native_fn, new_weak_map, read_patch_slot, wm_get,
     wm_set, RawCb,
 };
-use v8::{
-    FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, PropertyAttribute, ReturnValue,
-};
+use super::v8_util::{as_arr, as_fn, as_obj, idx_obj, idx_u32, istr, webidl_cb};
+use v8::{Local, Name, PropertyAttribute};
 
 #[derive(Clone, Copy)]
 pub enum EventFieldType {
@@ -298,29 +297,15 @@ pub(crate) fn event_sub_external_refs() -> [RawCb; 2] {
     [cb_event_sub_ctor, cb_event_sub_getter]
 }
 
-unsafe extern "C" fn cb_event_sub_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(data) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_event_sub_ctor(scope, args, mut rv) {
+    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
-    let spec_idx = data
-        .get_index(scope, 0)
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0) as usize;
+    let spec_idx = idx_u32(scope, data, 0).unwrap_or(0) as usize;
     let Some(spec) = EVENT_SUBCLASSES.get(spec_idx) else {
         return;
     };
-    let Some(wm) = data
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(wm) = idx_obj(scope, data, 1) else {
         return;
     };
 
@@ -349,7 +334,7 @@ unsafe extern "C" fn cb_event_sub_ctor(info: *const FunctionCallbackInfo) {
     let init_obj = if init.is_undefined() || init.is_null() {
         None
     } else if init.is_object() || init.is_function() {
-        Local::<v8::Object>::try_from(init).ok()
+        as_obj(init)
     } else {
         fail(
             scope,
@@ -362,22 +347,15 @@ unsafe extern "C" fn cb_event_sub_ctor(info: *const FunctionCallbackInfo) {
     // Delegate base construction through Reflect.construct(Parent, [t, init], new.target).
     let global = scope.get_current_context().global(scope);
     let ek = v8::String::new(scope, spec.parent).unwrap();
-    let rk = v8::String::new(scope, "Reflect").unwrap();
-    let ck = v8::String::new(scope, "construct").unwrap();
+    let rk = istr(scope, b"Reflect");
+    let ck = istr(scope, b"construct");
     let (Some(event_ctor), Some(reflect)) = (
-        global
-            .get(scope, ek.into())
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
-        global
-            .get(scope, rk.into())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        global.get(scope, ek.into()).and_then(as_fn),
+        global.get(scope, rk.into()).and_then(as_obj),
     ) else {
         return;
     };
-    let Some(construct_fn) = reflect
-        .get(scope, ck.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(construct_fn) = reflect.get(scope, ck.into()).and_then(as_fn) else {
         return;
     };
     let ev_args = v8::Array::new(scope, 2);
@@ -485,7 +463,7 @@ unsafe extern "C" fn cb_event_sub_ctor(info: *const FunctionCallbackInfo) {
             }
             EventFieldType::CspDisposition => {
                 if raw.is_undefined() {
-                    v8::String::new(scope, "enforce").unwrap().into()
+                    istr(scope, b"enforce").into()
                 } else {
                     let Some(s) = dom_string(scope, raw, &fprefix) else {
                         return;
@@ -517,42 +495,26 @@ unsafe extern "C" fn cb_event_sub_ctor(info: *const FunctionCallbackInfo) {
 
     wm_set(scope, wm, self_v, vals.into());
     rv.set(self_v);
-}
+});
 
-unsafe extern "C" fn cb_event_sub_getter(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(data) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_event_sub_getter(scope, args, mut rv) {
+    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         illegal_invocation(scope);
         return;
     };
-    let Some(wm) = data
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(wm) = idx_obj(scope, data, 0) else {
         illegal_invocation(scope);
         return;
     };
-    let field_idx = data
-        .get_index(scope, 1)
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
-    let Some(vals) =
-        wm_get(scope, wm, args.this().into()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let field_idx = idx_u32(scope, data, 1).unwrap_or(0);
+    let Some(vals) = wm_get(scope, wm, args.this().into()).and_then(as_arr) else {
         illegal_invocation(scope);
         return;
     };
     if let Some(val) = vals.get_index(scope, field_idx) {
         rv.set(val);
     }
-}
+});
 
 /// Install all declarative `Event` subclasses onto `globalThis`.
 pub fn install_event_subclasses(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
@@ -587,11 +549,8 @@ pub fn install_event_subclasses(scope: &mut v8::PinScope<'_, '_>, global: Local<
         let ctor_obj: Local<v8::Object> = ctor_fn.into();
         let _ = ctor_obj.set_prototype(scope, parent_ctor.into());
 
-        let pk = v8::String::new(scope, "prototype").unwrap();
-        let Some(proto) = ctor_obj
-            .get(scope, pk.into())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let pk = istr(scope, b"prototype");
+        let Some(proto) = ctor_obj.get(scope, pk.into()).and_then(as_obj) else {
             continue;
         };
         let _ = proto.set_prototype(scope, parent_proto.into());
@@ -653,10 +612,7 @@ pub(super) fn push_active_dispatch_ev(
     ev: Local<'_, v8::Object>,
 ) {
     let pk = ev_dispatch_stack_priv(scope);
-    let arr = match global
-        .get_private(scope, pk)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    let arr = match global.get_private(scope, pk).and_then(as_arr) {
         Some(a) => a,
         None => {
             let a = v8::Array::new(scope, 0);
@@ -673,10 +629,7 @@ pub(super) fn pop_active_dispatch_ev(
     global: Local<'_, v8::Object>,
 ) {
     let pk = ev_dispatch_stack_priv(scope);
-    if let Some(arr) = global
-        .get_private(scope, pk)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    if let Some(arr) = global.get_private(scope, pk).and_then(as_arr) {
         if arr.length() > 0 {
             let _ = super::blob_form_d1e::call_method(scope, arr.into(), "pop", &[]);
         }
@@ -688,15 +641,12 @@ pub(super) fn peek_active_dispatch_ev<'s>(
     global: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
     let pk = ev_dispatch_stack_priv(scope);
-    let arr = global
-        .get_private(scope, pk)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())?;
+    let arr = global.get_private(scope, pk).and_then(as_arr)?;
     let len = arr.length();
     if len == 0 {
         return None;
     }
-    arr.get_index(scope, len - 1)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    idx_obj(scope, arr, len - 1)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -771,25 +721,19 @@ fn is_first_summary_of_details(
     scope: &mut v8::PinScope<'_, '_>,
     el: Local<'_, v8::Object>,
 ) -> bool {
-    let Some(par) = super::blob_form_d1e::get_prop(scope, el, "parentElement")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let Some(par) = super::blob_form_d1e::get_prop(scope, el, "parentElement").and_then(as_obj)
     else {
         return false;
     };
     if el_tag_upper(scope, par) != "DETAILS" {
         return false;
     }
-    if let Some(kids) = super::blob_form_d1e::get_prop(scope, par, "children")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(kids) = super::blob_form_d1e::get_prop(scope, par, "children").and_then(as_obj) {
         let len = super::blob_form_d1e::get_prop(scope, kids, "length")
             .and_then(|v| v.uint32_value(scope))
             .unwrap_or(0);
         for i in 0..len {
-            if let Some(k) = kids
-                .get_index(scope, i)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(k) = idx_obj(scope, kids, i) {
                 if el_tag_upper(scope, k) == "SUMMARY" {
                     return k.strict_equals(el.into());
                 }
@@ -800,17 +744,12 @@ fn is_first_summary_of_details(
 }
 
 fn details_has_direct_summary(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> bool {
-    if let Some(kids) = super::blob_form_d1e::get_prop(scope, el, "children")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(kids) = super::blob_form_d1e::get_prop(scope, el, "children").and_then(as_obj) {
         let len = super::blob_form_d1e::get_prop(scope, kids, "length")
             .and_then(|v| v.uint32_value(scope))
             .unwrap_or(0);
         for i in 0..len {
-            if let Some(k) = kids
-                .get_index(scope, i)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(k) = idx_obj(scope, kids, i) {
                 if el_tag_upper(scope, k) == "SUMMARY" {
                     return true;
                 }
@@ -907,7 +846,7 @@ fn find_single_activation_target<'s>(
                     None
                 }
             })
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            .and_then(as_obj);
         cur = next.filter(|p| !p.strict_equals(n.into()));
     }
     None
@@ -1006,8 +945,8 @@ fn run_single_activation_behavior(
             if !matches!(classify_activation_el(scope, act_el), Some(ActKind::Submit)) {
                 return;
             }
-            if let Some(form) = super::blob_form_d1e::get_prop(scope, act_el, "form")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            if let Some(form) =
+                super::blob_form_d1e::get_prop(scope, act_el, "form").and_then(as_obj)
             {
                 if super::blob_form_d1e::get_prop(scope, form, "isConnected")
                     .is_some_and(|v| v.boolean_value(scope))
@@ -1029,8 +968,8 @@ fn run_single_activation_behavior(
             if el_is_disabled(scope, act_el) {
                 return;
             }
-            if let Some(form) = super::blob_form_d1e::get_prop(scope, act_el, "form")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            if let Some(form) =
+                super::blob_form_d1e::get_prop(scope, act_el, "form").and_then(as_obj)
             {
                 let _ = super::blob_form_d1e::call_method(scope, form, "reset", &[]);
             }
@@ -1069,10 +1008,7 @@ fn run_single_activation_behavior(
             // `_postClickActivation` so CSP `'unsafe-hashes'`, TrustedTypes,
             // `target="_blank"`, and `rel="opener"` semantics stay intact.
             let pk = orig_post_click_priv(scope);
-            if let Some(orig_fn) = global
-                .get_private(scope, pk)
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            {
+            if let Some(orig_fn) = global.get_private(scope, pk).and_then(as_fn) {
                 let _ = orig_fn.call(scope, global.into(), &[act_el.into()]);
             }
         }
@@ -1113,12 +1049,11 @@ fn run_single_activation_behavior(
                     blocked = true;
                     break;
                 }
-                cur = super::blob_form_d1e::get_prop(scope, n, "parentNode")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+                cur = super::blob_form_d1e::get_prop(scope, n, "parentNode").and_then(as_obj);
             }
             if !blocked {
-                if let Some(ctrl) = super::blob_form_d1e::get_prop(scope, act_el, "control")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                if let Some(ctrl) =
+                    super::blob_form_d1e::get_prop(scope, act_el, "control").and_then(as_obj)
                 {
                     if !ctrl.strict_equals(orig_target.into()) && !el_is_disabled(scope, ctrl) {
                         let _ = super::blob_form_d1e::call_method(scope, ctrl, "click", &[]);
@@ -1135,25 +1070,22 @@ pub(super) fn act_post_click(
     ev: Local<'_, v8::Object>,
     tok_v: Local<'_, v8::Value>,
 ) -> Option<bool> {
-    let Ok(tok) = Local::<v8::Object>::try_from(tok_v) else {
-        return None;
-    };
+    let tok = as_obj(tok_v)?;
     let dp = super::blob_form_d1e::get_prop(scope, ev, "defaultPrevented")
         .is_some_and(|v| v.boolean_value(scope));
-    let act_el = super::blob_form_d1e::get_prop(scope, tok, "actEl")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let act_el = super::blob_form_d1e::get_prop(scope, tok, "actEl").and_then(as_obj)?;
     let kind_s = super::blob_form_d1e::get_prop(scope, tok, "kind")
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
     let kind = ActKind::from_str(&kind_s)?;
     let orig_target = super::blob_form_d1e::get_prop(scope, tok, "target")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .unwrap_or(act_el);
     if let Some(flip) =
         super::blob_form_d1e::get_prop(scope, tok, "flip").filter(|v| v.boolean_value(scope))
     {
         if dp {
-            if let Ok(fo) = Local::<v8::Object>::try_from(flip) {
+            if let Some(fo) = as_obj(flip) {
                 if super::blob_form_d1e::get_prop(scope, fo, "disabledPre")
                     .is_some_and(|v| v.boolean_value(scope))
                 {
@@ -1185,7 +1117,7 @@ pub(super) fn act_post_click(
         ) {
             let _ =
                 super::blob_form_d1e::call_global(scope, global, "_commitPreClickFlip", &[flip]);
-            if let Ok(fo) = Local::<v8::Object>::try_from(flip) {
+            if let Some(fo) = as_obj(flip) {
                 let el_checked = super::blob_form_d1e::get_prop(scope, act_el, "checked")
                     .is_some_and(|v| v.boolean_value(scope));
                 let old_checked = super::blob_form_d1e::get_prop(scope, fo, "oldChecked")
@@ -1206,13 +1138,8 @@ pub(super) fn act_post_click(
     None
 }
 
-pub(super) unsafe extern "C" fn cb_post_click_activation_v2(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Ok(target) = Local::<v8::Object>::try_from(args.get(0)) else {
+webidl_cb!(pub(super) fn cb_post_click_activation_v2(scope, global, args) {
+    let Some(target) = as_obj(args.get(0)) else {
         return;
     };
     if let Some((act_el, kind)) = find_single_activation_target(scope, target, true, true) {
@@ -1220,7 +1147,7 @@ pub(super) unsafe extern "C" fn cb_post_click_activation_v2(info: *const Functio
             run_single_activation_behavior(scope, global, act_el, kind, target);
         }
     }
-}
+});
 
 pub(super) fn install_click_activation_override(
     scope: &mut v8::PinScope<'_, '_>,
@@ -1238,7 +1165,7 @@ pub(super) fn install_click_activation_override(
             1,
             None,
         ) {
-            let pk = v8::String::new(scope, "_postClickActivation").unwrap();
+            let pk = istr(scope, b"_postClickActivation");
             let _ = global.define_own_property(
                 scope,
                 pk.into(),

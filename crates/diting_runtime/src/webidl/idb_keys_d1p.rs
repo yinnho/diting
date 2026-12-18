@@ -1,9 +1,7 @@
 //! Phase D1p: Native IndexedDB state, error faces, key validation/comparison/encoding,
 //! key paths, and live `DOMStringList` Proxy.
 
-use v8::{
-    FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, PropertyAttribute, ReturnValue,
-};
+use v8::{Local, Name, PropertyAttribute};
 
 use super::audio_nodes_d1n::def_acc_on;
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
@@ -47,7 +45,7 @@ pub(super) fn idb_st<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Array>> {
-    get_prop(scope, global, "__diting_idb_st").and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    prop_arr(scope, global, "__diting_idb_st")
 }
 
 pub(super) fn idb_wm<'s>(
@@ -57,10 +55,14 @@ pub(super) fn idb_wm<'s>(
 ) -> Option<Local<'s, v8::Object>> {
     idb_st(scope, global)?
         .get_index(scope, idx)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
 }
 
 pub(super) use super::convert::throw_type_error as throw_type_err;
+use super::v8_util::{
+    as_arr, as_fn, as_map, as_obj, idx_arr, idx_bool, idx_i32, idx_str_lossy, idx_u32, prop_arr,
+    prop_bool, prop_fn, prop_obj, prop_set, set_prop_str, webidl_cb,
+};
 
 pub(super) fn idb_err<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -69,9 +71,7 @@ pub(super) fn idb_err<'s>(
     msg: &str,
 ) -> Local<'s, v8::Value> {
     let m = if msg.is_empty() { name } else { msg };
-    if let Some(ctor) = get_prop(scope, global, "DOMException")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    if let Some(ctor) = prop_fn(scope, global, "DOMException") {
         let mv = v8_str(scope, m);
         let nv = v8_str(scope, name);
         v8::tc_scope!(let tc, scope);
@@ -81,9 +81,8 @@ pub(super) fn idb_err<'s>(
     }
     let mv = v8_str(scope, m);
     let err = v8::Exception::error(scope, mv);
-    if let Ok(eo) = Local::<v8::Object>::try_from(err) {
-        let nv = v8_str(scope, name);
-        set_prop(scope, eo, "name", nv.into());
+    if let Some(eo) = as_obj(err) {
+        set_prop_str(scope, eo, "name", name);
     }
     err
 }
@@ -156,8 +155,7 @@ pub(super) fn idb_brand<'s>(
         throw_type_err(scope, "Illegal invocation");
         return None;
     };
-    let Some(s) = wm_get(scope, wm, self_val).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(s) = wm_get(scope, wm, self_val).and_then(as_obj) else {
         throw_type_err(scope, "Illegal invocation");
         return None;
     };
@@ -209,12 +207,9 @@ pub(super) fn mint_proto_obj<'s>(
     global: Local<'_, v8::Object>,
     iface_name: &str,
 ) -> Option<Local<'s, v8::Object>> {
-    let p = get_prop(scope, global, iface_name)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|c| get_prop(scope, c, "prototype"))?;
-    let oc =
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    call_method(scope, oc, "create", &[p]).and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let p = prop_obj(scope, global, iface_name).and_then(|c| get_prop(scope, c, "prototype"))?;
+    let oc = prop_obj(scope, global, "Object")?;
+    call_method(scope, oc, "create", &[p]).and_then(as_obj)
 }
 
 pub(super) fn inherit_iface(
@@ -245,16 +240,11 @@ pub(super) fn def_pub_method<'s>(
     }
 }
 
-pub(super) unsafe extern "C" fn cb_idb_illegal_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_idb_illegal_ctor(scope, args) {
     let name = if args.data().is_string() {
         args.data().to_rust_string_lossy(scope)
     } else {
-        Local::<v8::Object>::try_from(args.new_target())
-            .ok()
+        as_obj(args.new_target())
             .and_then(|o| get_prop(scope, o, "name"))
             .filter(|v| v.is_string())
             .map(|v| v.to_rust_string_lossy(scope))
@@ -271,36 +261,19 @@ pub(super) unsafe extern "C" fn cb_idb_illegal_ctor(info: *const FunctionCallbac
         scope,
         &format!("Failed to construct '{name}': Illegal constructor"),
     );
-}
+});
 
-pub(super) unsafe extern "C" fn cb_idb_on_acc(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Some(cfg) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(pub(super) fn cb_idb_on_acc(scope, global, args, mut rv) {
+    let Some(cfg) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
-    let wm_idx = cfg
-        .get_index(scope, 0)
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
-    let ev_type = cfg
-        .get_index(scope, 1)
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    let is_set = cfg
-        .get_index(scope, 2)
-        .is_some_and(|v| v.boolean_value(scope));
+    let wm_idx = idx_u32(scope, cfg, 0).unwrap_or(0);
+    let ev_type = idx_str_lossy(scope, cfg, 1).unwrap_or_default();
+    let is_set = idx_bool(scope, cfg, 2);
     let Some(st) = idb_brand(scope, global, wm_idx, args.this().into()) else {
         return;
     };
-    let Some(h) = get_prop(scope, st, "h").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(h) = prop_obj(scope, st, "h") else {
         rv.set_null();
         return;
     };
@@ -319,7 +292,7 @@ pub(super) unsafe extern "C" fn cb_idb_on_acc(info: *const FunctionCallbackInfo)
             None => rv.set_null(),
         }
     }
-}
+});
 
 pub(super) fn install_idb_handlers(
     scope: &mut v8::PinScope<'_, '_>,
@@ -426,7 +399,7 @@ pub(super) fn idb_valid_key_checked<'s>(
     if let Ok(vw) = Local::<v8::ArrayBufferView>::try_from(k) {
         return Ok(vw.buffer(scope).is_some_and(|ab| !ab.was_detached()));
     }
-    if let Ok(arr) = Local::<v8::Array>::try_from(k) {
+    if let Some(arr) = as_arr(k) {
         if seen.len() >= MAX_IDB_KEY_DEPTH || seen.iter().any(|s| s.strict_equals(arr.into())) {
             return Ok(false);
         }
@@ -568,10 +541,10 @@ fn idb_cmp_rec(
             }
         }
         4 => {
-            let Ok(aa) = Local::<v8::Array>::try_from(a) else {
+            let Some(aa) = as_arr(a) else {
                 return 0;
             };
-            let Ok(ab) = Local::<v8::Array>::try_from(b) else {
+            let Some(ab) = as_arr(b) else {
                 return 0;
             };
             let la = aa.length();
@@ -640,7 +613,7 @@ fn idb_enc_rec(scope: &mut v8::PinScope<'_, '_>, k: Local<'_, v8::Value>, depth:
         }
         _ => {
             let mut items = Vec::new();
-            if let Ok(arr) = Local::<v8::Array>::try_from(k) {
+            if let Some(arr) = as_arr(k) {
                 for i in 0..arr.length() {
                     if let Some(el) = arr.get_index(scope, i) {
                         let es = idb_enc_rec(scope, el, depth + 1);
@@ -688,7 +661,7 @@ fn idb_clone_key_rec<'s>(
             ab.into()
         }
         4 => {
-            if let Ok(arr) = Local::<v8::Array>::try_from(k) {
+            if let Some(arr) = as_arr(k) {
                 let len = arr.length();
                 let out = v8::Array::new(scope, len as i32);
                 for i in 0..len {
@@ -716,7 +689,7 @@ fn ident_test(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>, p
     }
     let Some(rx) = idb_st(scope, global)
         .and_then(|a| a.get_index(scope, RX_IDENT))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     else {
         return false;
     };
@@ -744,7 +717,7 @@ pub(super) fn idb_valid_path(
         let s = p.to_rust_string_lossy(scope);
         return valid_single_path(scope, global, &s);
     }
-    if let Ok(arr) = Local::<v8::Array>::try_from(p) {
+    if let Some(arr) = as_arr(p) {
         let len = arr.length();
         if len == 0 {
             return false;
@@ -794,7 +767,7 @@ fn idb_extract_rec<'s>(
     if depth >= MAX_IDB_KEY_DEPTH {
         return Ok(None);
     }
-    if let Ok(arr) = Local::<v8::Array>::try_from(kp) {
+    if let Some(arr) = as_arr(kp) {
         let len = arr.length();
         let out = v8::Array::new(scope, len as i32);
         for i in 0..len {
@@ -816,12 +789,11 @@ fn idb_extract_rec<'s>(
     if kp_str.is_empty() {
         return Ok(Some(value));
     }
-    let op_has = get_prop(scope, global, "Object")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let op_has = prop_obj(scope, global, "Object")
         .and_then(|o| get_prop(scope, o, "prototype"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .and_then(|p| get_prop(scope, p, "hasOwnProperty"))
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok());
+        .and_then(as_fn);
 
     let mut cur = value;
     for part in kp_str.split('.') {
@@ -838,16 +810,14 @@ fn idb_extract_rec<'s>(
         if !cur.is_object() && !cur.is_function() {
             return Ok(None);
         }
-        let Ok(obj) = Local::<v8::Object>::try_from(cur) else {
+        let Some(obj) = as_obj(cur) else {
             return Ok(None);
         };
         let is_special = matches!(part, "size" | "type")
-            && get_prop(scope, global, "Blob")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            && prop_obj(scope, global, "Blob")
                 .is_some_and(|c| cur.instance_of(scope, c).unwrap_or(false))
             || matches!(part, "name" | "lastModified")
-                && get_prop(scope, global, "File")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                && prop_obj(scope, global, "File")
                     .is_some_and(|c| cur.instance_of(scope, c).unwrap_or(false));
         let pk = v8_str(scope, part);
         if !is_special {
@@ -897,7 +867,7 @@ pub(super) fn idb_can_inject(
     if value.is_null_or_undefined() || !value.is_object() || value.is_function() {
         return false;
     }
-    let Ok(mut o) = Local::<v8::Object>::try_from(value) else {
+    let Some(mut o) = as_obj(value) else {
         return false;
     };
     let s = kp.to_rust_string_lossy(scope);
@@ -905,12 +875,11 @@ pub(super) fn idb_can_inject(
     if parts.is_empty() {
         return false;
     }
-    let op_has = get_prop(scope, global, "Object")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let op_has = prop_obj(scope, global, "Object")
         .and_then(|ob| get_prop(scope, ob, "prototype"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .and_then(|p| get_prop(scope, p, "hasOwnProperty"))
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok());
+        .and_then(as_fn);
 
     for &part in &parts[..parts.len() - 1] {
         let pk = v8_str(scope, part);
@@ -929,7 +898,7 @@ pub(super) fn idb_can_inject(
         if next.is_null_or_undefined() || !next.is_object() || next.is_function() {
             return false;
         }
-        let Ok(no) = Local::<v8::Object>::try_from(next) else {
+        let Some(no) = as_obj(next) else {
             return false;
         };
         o = no;
@@ -946,7 +915,7 @@ pub(super) fn idb_inject(
     if value.is_null_or_undefined() || !value.is_object() || value.is_function() {
         return false;
     }
-    let Ok(mut o) = Local::<v8::Object>::try_from(value) else {
+    let Some(mut o) = as_obj(value) else {
         return false;
     };
     let s = kp.to_rust_string_lossy(scope);
@@ -970,7 +939,7 @@ pub(super) fn idb_inject(
         if next_v.is_null_or_undefined() || !next_v.is_object() || next_v.is_function() {
             return false;
         }
-        let Ok(no) = Local::<v8::Object>::try_from(next_v) else {
+        let Some(no) = as_obj(next_v) else {
             return false;
         };
         o = no;
@@ -996,10 +965,7 @@ fn eval_strlist_view<'s>(
     global: Local<'_, v8::Object>,
     desc: Local<'_, v8::Array>,
 ) -> Vec<Local<'s, v8::String>> {
-    let kind = desc
-        .get_index(scope, 0)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
+    let kind = idx_i32(scope, desc, 0).unwrap_or(-1);
     let Some(owner) = desc.get_index(scope, 1) else {
         return Vec::new();
     };
@@ -1015,11 +981,9 @@ fn eval_strlist_view<'s>(
         0 => {
             if let Some(t) = idb_wm(scope, global, WM_TX)
                 .and_then(|wm| wm_get(scope, wm, owner))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
             {
-                if let Some(fs) = get_prop(scope, t, "finalScope")
-                    .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                {
+                if let Some(fs) = prop_arr(scope, t, "finalScope") {
                     for i in 0..fs.length() {
                         if let Some(k) = fs.get_index(scope, i) {
                             push_s(scope, k, &mut names);
@@ -1029,10 +993,9 @@ fn eval_strlist_view<'s>(
                     let is_vc = get_prop(scope, t, "mode")
                         .is_some_and(|v| v.to_rust_string_lossy(scope) == "versionchange");
                     if is_vc {
-                        if let Some(stores) = get_prop(scope, t, "rec")
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        if let Some(stores) = prop_obj(scope, t, "rec")
                             .and_then(|r| get_prop(scope, r, "stores"))
-                            .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+                            .and_then(as_map)
                         {
                             let arr = stores.as_array(scope);
                             let mut i = 0;
@@ -1043,9 +1006,7 @@ fn eval_strlist_view<'s>(
                                 i += 2;
                             }
                         }
-                    } else if let Some(sc) =
-                        get_prop(scope, t, "scope").and_then(|v| Local::<v8::Set>::try_from(v).ok())
-                    {
+                    } else if let Some(sc) = prop_set(scope, t, "scope") {
                         let arr = sc.as_array(scope);
                         for i in 0..arr.length() {
                             if let Some(k) = arr.get_index(scope, i) {
@@ -1059,20 +1020,17 @@ fn eval_strlist_view<'s>(
         1 => {
             if let Some(d) = idb_wm(scope, global, WM_DB)
                 .and_then(|wm| wm_get(scope, wm, owner))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
             {
-                if let Some(fs) = get_prop(scope, d, "finalStores")
-                    .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                {
+                if let Some(fs) = prop_arr(scope, d, "finalStores") {
                     for i in 0..fs.length() {
                         if let Some(k) = fs.get_index(scope, i) {
                             push_s(scope, k, &mut names);
                         }
                     }
-                } else if let Some(stores) = get_prop(scope, d, "rec")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                } else if let Some(stores) = prop_obj(scope, d, "rec")
                     .and_then(|r| get_prop(scope, r, "stores"))
-                    .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+                    .and_then(as_map)
                 {
                     let arr = stores.as_array(scope);
                     let mut i = 0;
@@ -1088,13 +1046,12 @@ fn eval_strlist_view<'s>(
         2 => {
             if let Some(s) = idb_wm(scope, global, WM_OS)
                 .and_then(|wm| wm_get(scope, wm, owner))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
             {
-                if !get_prop(scope, s, "deleted").is_some_and(|v| v.boolean_value(scope)) {
-                    if let Some(ixs) = get_prop(scope, s, "srec")
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                if !prop_bool(scope, s, "deleted") {
+                    if let Some(ixs) = prop_obj(scope, s, "srec")
                         .and_then(|sr| get_prop(scope, sr, "indexes"))
-                        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+                        .and_then(as_map)
                     {
                         let arr = ixs.as_array(scope);
                         let mut i = 0;
@@ -1109,7 +1066,7 @@ fn eval_strlist_view<'s>(
             }
         }
         3 => {
-            if let Ok(arr) = Local::<v8::Array>::try_from(owner) {
+            if let Some(arr) = as_arr(owner) {
                 for i in 0..arr.length() {
                     if let Some(v) = arr.get_index(scope, i) {
                         push_s(scope, v, &mut names);
@@ -1139,19 +1096,14 @@ fn parse_canonical_idx(s: &str) -> Option<usize> {
     s.parse::<usize>().ok()
 }
 
-unsafe extern "C" fn cb_strlist_item(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_strlist_item(scope, args, mut rv) {
     if !idb_argc(scope, args.length(), 1, "item", "DOMStringList") {
         return;
     }
     let Some(idx_u) = args.get(0).uint32_value(scope) else {
         return;
     };
-    let Ok(desc) = Local::<v8::Array>::try_from(args.data()) else {
+    let Some(desc) = as_arr(args.data()) else {
         rv.set_null();
         return;
     };
@@ -1163,18 +1115,13 @@ unsafe extern "C" fn cb_strlist_item(info: *const FunctionCallbackInfo) {
     } else {
         rv.set_null();
     }
-}
+});
 
-unsafe extern "C" fn cb_strlist_contains(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_strlist_contains(scope, args, mut rv) {
     if !idb_argc(scope, args.length(), 1, "contains", "DOMStringList") {
         return;
     }
-    let Ok(desc) = Local::<v8::Array>::try_from(args.data()) else {
+    let Some(desc) = as_arr(args.data()) else {
         rv.set_bool(false);
         return;
     };
@@ -1184,15 +1131,10 @@ unsafe extern "C" fn cb_strlist_contains(info: *const FunctionCallbackInfo) {
     let global = scope.get_current_context().global(scope);
     let list = eval_strlist_view(scope, global, desc);
     rv.set_bool(list.iter().any(|x| x.strict_equals(s.into())));
-}
+});
 
-unsafe extern "C" fn cb_strlist_iter(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(desc) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_strlist_iter(scope, args, mut rv) {
+    let Some(desc) = as_arr(args.data()) else {
         return;
     };
     let global = scope.get_current_context().global(scope);
@@ -1202,29 +1144,18 @@ unsafe extern "C" fn cb_strlist_iter(info: *const FunctionCallbackInfo) {
         arr.set_index(scope, i as u32, s.into());
     }
     let sym = v8::Symbol::get_iterator(scope);
-    if let Some(it_fn) = arr
-        .get(scope, sym.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    if let Some(it_fn) = arr.get(scope, sym.into()).and_then(as_fn) {
         if let Some(it) = it_fn.call(scope, arr.into(), &[]) {
             rv.set(it);
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_strlist_px_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_strlist_px_get(scope, args, mut rv) {
+    let Some(ctx) = as_arr(args.data()) else {
         return;
     };
-    let Some(desc) = ctx
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(desc) = idx_arr(scope, ctx, 0) else {
         return;
     };
     let t = args.get(0);
@@ -1269,22 +1200,15 @@ unsafe extern "C" fn cb_strlist_px_get(info: *const FunctionCallbackInfo) {
         }
         return;
     }
-    if let Some(refl) =
-        get_prop(scope, global, "Reflect").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(refl) = prop_obj(scope, global, "Reflect") {
         if let Some(v) = call_method(scope, refl, "get", &[t, k, r]) {
             rv.set(v);
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_strlist_px_has(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(desc) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_strlist_px_has(scope, args, mut rv) {
+    let Some(desc) = as_arr(args.data()) else {
         return;
     };
     let t = args.get(0);
@@ -1298,22 +1222,15 @@ unsafe extern "C" fn cb_strlist_px_has(info: *const FunctionCallbackInfo) {
             return;
         }
     }
-    if let Some(refl) =
-        get_prop(scope, global, "Reflect").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(refl) = prop_obj(scope, global, "Reflect") {
         if let Some(v) = call_method(scope, refl, "has", &[t, k]) {
             rv.set(v);
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_strlist_px_own_keys(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(desc) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_strlist_px_own_keys(scope, args, mut rv) {
+    let Some(desc) = as_arr(args.data()) else {
         return;
     };
     let global = scope.get_current_context().global(scope);
@@ -1324,15 +1241,10 @@ unsafe extern "C" fn cb_strlist_px_own_keys(info: *const FunctionCallbackInfo) {
         out.set_index(scope, i as u32, sv.into());
     }
     rv.set(out.into());
-}
+});
 
-unsafe extern "C" fn cb_strlist_px_gopd(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(desc) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_strlist_px_gopd(scope, args, mut rv) {
+    let Some(desc) = as_arr(args.data()) else {
         rv.set_undefined();
         return;
     };
@@ -1356,7 +1268,7 @@ unsafe extern "C" fn cb_strlist_px_gopd(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set_undefined();
-}
+});
 
 pub(super) fn idb_str_list<'s>(
     scope: &mut v8::PinScope<'s, '_>,

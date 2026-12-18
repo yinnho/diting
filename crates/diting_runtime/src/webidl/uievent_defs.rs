@@ -2,6 +2,7 @@
 //! for the UIEvent family (Phase C3c-2).
 
 use super::convert::{dom_string, fail};
+use super::v8_util::{as_obj, istr};
 use super::value_families::is_instance_of_global;
 use v8::Local;
 
@@ -560,7 +561,7 @@ pub(crate) fn default_to_js<'s>(
         UiDefault::Bool(b) => v8::Boolean::new(scope, b).into(),
         UiDefault::Int(i) => v8::Integer::new(scope, i).into(),
         UiDefault::Float(f) => v8::Number::new(scope, f).into(),
-        UiDefault::EmptyStr => v8::String::new(scope, "").unwrap().into(),
+        UiDefault::EmptyStr => istr(scope, b"").into(),
         UiDefault::Null => v8::null(scope).into(),
         UiDefault::Undef => v8::undefined(scope).into(),
     }
@@ -578,8 +579,8 @@ pub(crate) fn conv_window<'s>(
     if v.strict_equals(global.into()) {
         return Some(v);
     }
-    if let Ok(o) = Local::<v8::Object>::try_from(v) {
-        let wk = v8::String::new(scope, "window").unwrap();
+    if let Some(o) = as_obj(v) {
+        let wk = istr(scope, b"window");
         if let Some(w) = o.get(scope, wk.into()) {
             if w.strict_equals(v) {
                 return Some(v);

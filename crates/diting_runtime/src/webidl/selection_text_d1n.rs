@@ -5,19 +5,19 @@ use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
 use super::range_d1n::{
     node_nid, rng_ancestor_nids, rng_cmp, rng_node_length, rng_root_nid, rng_same,
 };
+use super::v8_util::{
+    as_arr, as_map, as_obj, as_set, idx_fn, idx_i32, idx_map, idx_obj, istr, prop_bool, prop_fn,
+    prop_i32, prop_obj, prop_str_lossy, prop_u32,
+};
 use super::value_families::call_method;
 use v8::Local;
 
 pub(super) fn node_type(scope: &mut v8::PinScope<'_, '_>, n: Local<'_, v8::Object>) -> i32 {
-    get_prop(scope, n, "nodeType")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0)
+    prop_i32(scope, n, "nodeType").unwrap_or(0)
 }
 
 fn node_name(scope: &mut v8::PinScope<'_, '_>, n: Local<'_, v8::Object>) -> String {
-    get_prop(scope, n, "nodeName")
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default()
+    prop_str_lossy(scope, n, "nodeName").unwrap_or_default()
 }
 
 pub(super) fn is_text_node(scope: &mut v8::PinScope<'_, '_>, n: Local<'_, v8::Object>) -> bool {
@@ -91,8 +91,7 @@ fn computed_style_prop(
     el: Local<'_, v8::Object>,
     prop: &str,
 ) -> String {
-    let Some(cs) = call_global(scope, global, "getComputedStyle", &[el.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let Some(cs) = call_global(scope, global, "getComputedStyle", &[el.into()]).and_then(as_obj)
     else {
         return String::new();
     };
@@ -108,9 +107,7 @@ fn elem_inline_or_computed_us(
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
 ) -> String {
-    if let Some(st) =
-        get_prop(scope, el, "style").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(st) = prop_obj(scope, el, "style") {
         let pk = v8_str(scope, "user-select");
         if let Some(v) = call_method(scope, st, "getPropertyValue", &[pk.into()])
             .filter(|v| v.is_string())
@@ -131,7 +128,7 @@ fn is_node_user_select_none(
     let mut cur = if node_type(scope, node) == 1 {
         Some(node)
     } else {
-        get_prop(scope, node, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        prop_obj(scope, node, "parentNode")
     };
     for _ in 0..128 {
         let Some(el) = cur else {
@@ -146,7 +143,7 @@ fn is_node_user_select_none(
                 return false;
             }
         }
-        cur = get_prop(scope, el, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        cur = prop_obj(scope, el, "parentNode");
     }
     false
 }
@@ -156,7 +153,7 @@ fn elem_is_hidden_for_sel(
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
 ) -> bool {
-    if get_prop(scope, el, "hidden").is_some_and(|v| v.boolean_value(scope)) {
+    if prop_bool(scope, el, "hidden") {
         return true;
     }
     let disp = computed_style_prop(scope, global, el, "display");
@@ -204,8 +201,7 @@ fn node_preserves_ws(
     global: Local<'_, v8::Object>,
     node: Local<'_, v8::Object>,
 ) -> bool {
-    let mut cur =
-        get_prop(scope, node, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let mut cur = prop_obj(scope, node, "parentNode");
     for _ in 0..64 {
         let Some(el) = cur else { break };
         if node_type(scope, el) == 1 {
@@ -220,7 +216,7 @@ fn node_preserves_ws(
                 return false;
             }
         }
-        cur = get_prop(scope, el, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        cur = prop_obj(scope, el, "parentNode");
     }
     false
 }
@@ -318,21 +314,13 @@ fn walk_sel_segments_depth<'s>(
         }
         return;
     }
-    if let Some(kids) =
-        get_prop(scope, node, "childNodes").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        let len = get_prop(scope, kids, "length")
-            .and_then(|v| v.uint32_value(scope))
-            .unwrap_or(0)
-            .min(100_000);
+    if let Some(kids) = prop_obj(scope, node, "childNodes") {
+        let len = prop_u32(scope, kids, "length").unwrap_or(0).min(100_000);
         for i in 0..len {
             if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
                 break;
             }
-            if let Some(ch) = kids
-                .get_index(scope, i)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(ch) = idx_obj(scope, kids, i) {
                 walk_sel_segments_depth(scope, global, ch, start, end, segs, us_none, depth + 1);
             }
         }
@@ -345,32 +333,25 @@ fn sel_segments<'s>(
     r: Local<'_, v8::Object>,
 ) -> Vec<Seg<'s>> {
     let mut segs = Vec::new();
-    let Some(sc) = get_prop(scope, r, "_sc").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(sc) = prop_obj(scope, r, "_sc") else {
         return segs;
     };
-    let Some(ec) = get_prop(scope, r, "_ec").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(ec) = prop_obj(scope, r, "_ec") else {
         return segs;
     };
-    let so = get_prop(scope, r, "_so")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
-    let eo = get_prop(scope, r, "_eo")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
+    let so = prop_u32(scope, r, "_so").unwrap_or(0);
+    let eo = prop_u32(scope, r, "_eo").unwrap_or(0);
     let text_hidden = |s: &mut v8::PinScope<'_, '_>, tn: Local<'_, v8::Object>| -> bool {
         if is_node_user_select_none(s, global, tn) {
             return true;
         }
-        let mut cur =
-            get_prop(s, tn, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        let mut cur = prop_obj(s, tn, "parentNode");
         for _ in 0..128 {
             let Some(el) = cur else { break };
             if node_type(s, el) == 1 && elem_is_hidden_for_sel(s, global, el) {
                 return true;
             }
-            cur = get_prop(s, el, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            cur = prop_obj(s, el, "parentNode");
         }
         false
     };
@@ -391,9 +372,7 @@ fn sel_segments<'s>(
             to: -1,
         });
     }
-    if let Some(cac) = get_prop(scope, r, "commonAncestorContainer")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(cac) = prop_obj(scope, r, "commonAncestorContainer") {
         walk_sel_segments(scope, global, cac, (sc, so), (ec, eo), &mut segs);
     }
     if !rng_same(scope, sc.into(), ec.into()) && is_text_node(scope, ec) && !text_hidden(scope, ec)
@@ -424,7 +403,7 @@ fn sel_exit_block<'s>(
         if sel_is_block_css(scope, global, n) {
             return Some(n);
         }
-        cur = get_prop(scope, n, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        cur = prop_obj(scope, n, "parentNode");
     }
     None
 }
@@ -442,7 +421,7 @@ fn lca_nid(
         if set.contains(&nid) {
             return Some(nid);
         }
-        cur = get_prop(scope, n, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        cur = prop_obj(scope, n, "parentNode");
     }
     None
 }
@@ -551,22 +530,16 @@ pub(super) fn sel_plain_text(
         }
     }
     let last = segs[segs.len() - 1].node;
-    let sc_opt = get_prop(scope, r, "_sc").and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    let ec_opt = get_prop(scope, r, "_ec").and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    let so = get_prop(scope, r, "_so")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
-    let eo = get_prop(scope, r, "_eo")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
+    let sc_opt = prop_obj(scope, r, "_sc");
+    let ec_opt = prop_obj(scope, r, "_ec");
+    let so = prop_u32(scope, r, "_so").unwrap_or(0);
+    let eo = prop_u32(scope, r, "_eo").unwrap_or(0);
     if let (Some(sc), Some(ec)) = (sc_opt, ec_opt) {
         let collapsed = rng_same(scope, sc.into(), ec.into()) && so == eo;
         if is_text_node(scope, last) && !collapsed {
             let root_nid = rng_root_nid(scope, global, sc);
             if let Some(blk) = sel_exit_block(scope, global, last, root_nid) {
-                if let Some(par) = get_prop(scope, blk, "parentNode")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
+                if let Some(par) = prop_obj(scope, blk, "parentNode") {
                     let exit_off = super::range_d1n::rng_node_index(scope, global, blk) + 1;
                     let cmp = rng_cmp(scope, global, par, exit_off, ec, eo);
                     let has_vis_after = has_visible_sibling_after(scope, global, par, exit_off)
@@ -591,19 +564,12 @@ fn has_visible_sibling_after(
     parent: Local<'_, v8::Object>,
     from_idx: u32,
 ) -> bool {
-    let Some(kids) =
-        get_prop(scope, parent, "childNodes").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(kids) = prop_obj(scope, parent, "childNodes") else {
         return false;
     };
-    let len = get_prop(scope, kids, "length")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
+    let len = prop_u32(scope, kids, "length").unwrap_or(0);
     for i in from_idx..len {
-        let Some(k) = kids
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(k) = idx_obj(scope, kids, i) else {
             continue;
         };
         let nt = node_type(scope, k);
@@ -627,12 +593,9 @@ fn rng_max_off_map<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     map: Local<'_, v8::Map>,
 ) -> Local<'s, v8::Map> {
-    let ks = v8::String::new(scope, "diting::rngMaxOff").unwrap();
+    let ks = istr(scope, b"diting::rngMaxOff");
     let pk = v8::Private::for_api(scope, Some(ks));
-    if let Some(m) = map
-        .get_private(scope, pk)
-        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
-    {
+    if let Some(m) = map.get_private(scope, pk).and_then(as_map) {
         return m;
     }
     let m = v8::Map::new(scope);
@@ -690,10 +653,7 @@ fn bucket_remove_wr(
         return;
     }
     let key: Local<v8::Value> = v8::Integer::new(scope, nid_i).into();
-    if let Some(set) = map
-        .get(scope, key)
-        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
-    {
+    if let Some(set) = map.get(scope, key).and_then(as_set) {
         let _ = set.delete(scope, wr);
         if set.size() == 0 {
             let _ = map.delete(scope, key);
@@ -711,10 +671,7 @@ fn bucket_add_wr(
         return;
     }
     let key: Local<v8::Value> = v8::Integer::new(scope, nid_i).into();
-    if let Some(set) = map
-        .get(scope, key)
-        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
-    {
+    if let Some(set) = map.get(scope, key).and_then(as_set) {
         let _ = set.add(scope, wr);
         return;
     }
@@ -732,28 +689,17 @@ pub(crate) fn register_live_range_node(
     let Some(arr) = super::domcore_node_d2::sr_slot_arr(scope, global) else {
         return;
     };
-    let (Some(map), Some(wr_ctor)) = (
-        arr.get_index(scope, 6)
-            .and_then(|v| Local::<v8::Map>::try_from(v).ok()),
-        arr.get_index(scope, 7)
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
-    ) else {
+    let (Some(map), Some(wr_ctor)) = (idx_map(scope, arr, 6), idx_fn(scope, arr, 7)) else {
         return;
     };
-    let sc_nid = get_prop(scope, range, "_sc")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let sc_nid = prop_obj(scope, range, "_sc")
         .and_then(|o| super::domcore_node_d2::nid_i32(scope, o))
         .unwrap_or(-1);
-    let ec_nid = get_prop(scope, range, "_ec")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let ec_nid = prop_obj(scope, range, "_ec")
         .and_then(|o| super::domcore_node_d2::nid_i32(scope, o))
         .unwrap_or(-1);
-    let so = get_prop(scope, range, "_so")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
-    let eo = get_prop(scope, range, "_eo")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
+    let so = prop_u32(scope, range, "_so").unwrap_or(0);
+    let eo = prop_u32(scope, range, "_eo").unwrap_or(0);
     if sc_nid >= 0 {
         bump_nid_max_off(scope, map, sc_nid, so);
     }
@@ -761,9 +707,7 @@ pub(crate) fn register_live_range_node(
         bump_nid_max_off(scope, map, ec_nid, eo);
     }
     let npk = rng_nids_priv(scope);
-    let prev_pair = range
-        .get_private(scope, npk)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok());
+    let prev_pair = range.get_private(scope, npk).and_then(as_arr);
     let prev_sc = prev_pair
         .and_then(|a| a.get_index(scope, 0))
         .and_then(|v| v.int32_value(scope))
@@ -828,18 +772,14 @@ pub(crate) fn adjust_ranges_for_replace_data(
     }
     let end_replaced = offset.saturating_add(count);
     for r_obj in ranges {
-        let sc_match = get_prop(scope, r_obj, "_sc")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        let sc_match = prop_obj(scope, r_obj, "_sc")
             .and_then(|o| super::domcore_node_d2::nid_i32(scope, o))
             == Some(nid_i);
-        let ec_match = get_prop(scope, r_obj, "_ec")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        let ec_match = prop_obj(scope, r_obj, "_ec")
             .and_then(|o| super::domcore_node_d2::nid_i32(scope, o))
             == Some(nid_i);
         if sc_match {
-            let so = get_prop(scope, r_obj, "_so")
-                .and_then(|v| v.uint32_value(scope))
-                .unwrap_or(0);
+            let so = prop_u32(scope, r_obj, "_so").unwrap_or(0);
             let next_so = if so > offset && so <= end_replaced {
                 Some(offset)
             } else if so > end_replaced {
@@ -853,9 +793,7 @@ pub(crate) fn adjust_ranges_for_replace_data(
             }
         }
         if ec_match {
-            let eo = get_prop(scope, r_obj, "_eo")
-                .and_then(|v| v.uint32_value(scope))
-                .unwrap_or(0);
+            let eo = prop_u32(scope, r_obj, "_eo").unwrap_or(0);
             let next_eo = if eo > offset && eo <= end_replaced {
                 Some(offset)
             } else if eo > end_replaced {
@@ -880,9 +818,7 @@ fn root_obj_of<'s>(
     mut n: Local<'s, v8::Object>,
 ) -> Local<'s, v8::Object> {
     for _ in 0..4096 {
-        let Some(p) =
-            get_prop(scope, n, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(p) = prop_obj(scope, n, "parentNode") else {
             break;
         };
         n = p;
@@ -918,7 +854,7 @@ pub(crate) fn has_live_ranges(
 ) -> bool {
     if super::domcore_node_d2::sr_slot_arr(scope, global)
         .and_then(|arr| arr.get_index(scope, 6))
-        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+        .and_then(as_map)
         .is_some_and(|m| m.size() > 0)
     {
         return true;
@@ -941,19 +877,11 @@ fn live_ranges_for_nid<'s>(
     let Some(arr) = super::domcore_node_d2::sr_slot_arr(scope, global) else {
         return out;
     };
-    let (Some(map), Some(deref_fn)) = (
-        arr.get_index(scope, 6)
-            .and_then(|v| Local::<v8::Map>::try_from(v).ok()),
-        arr.get_index(scope, 8)
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
-    ) else {
+    let (Some(map), Some(deref_fn)) = (idx_map(scope, arr, 6), idx_fn(scope, arr, 8)) else {
         return out;
     };
     let key: Local<v8::Value> = v8::Integer::new(scope, nid_i).into();
-    let Some(set) = map
-        .get(scope, key)
-        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
-    else {
+    let Some(set) = map.get(scope, key).and_then(as_set) else {
         return out;
     };
     let items = set.as_array(scope);
@@ -967,16 +895,14 @@ fn live_ranges_for_nid<'s>(
             stale.push(wr);
             continue;
         };
-        let Ok(r_obj) = Local::<v8::Object>::try_from(target) else {
+        let Some(r_obj) = as_obj(target) else {
             stale.push(wr);
             continue;
         };
-        let sc_m = get_prop(scope, r_obj, "_sc")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        let sc_m = prop_obj(scope, r_obj, "_sc")
             .and_then(|o| super::domcore_node_d2::nid_i32(scope, o))
             == Some(nid_i);
-        let ec_m = get_prop(scope, r_obj, "_ec")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        let ec_m = prop_obj(scope, r_obj, "_ec")
             .and_then(|o| super::domcore_node_d2::nid_i32(scope, o))
             == Some(nid_i);
         if !sc_m && !ec_m {
@@ -1007,9 +933,7 @@ fn collect_subtree_nids(
         out.push(root_nid);
         return;
     };
-    let Some(cn_fn) = get_prop(scope, ops, "op_child_nodes")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(cn_fn) = prop_fn(scope, ops, "op_child_nodes") else {
         out.push(root_nid);
         return;
     };
@@ -1020,13 +944,10 @@ fn collect_subtree_nids(
         }
         out.push(nid);
         let nv: Local<v8::Value> = v8::Integer::new(scope, nid).into();
-        if let Some(arr) = cn_fn
-            .call(scope, ops.into(), &[nv])
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        {
+        if let Some(arr) = cn_fn.call(scope, ops.into(), &[nv]).and_then(as_arr) {
             let len = arr.length().min(16_384);
             for i in (0..len).rev() {
-                if let Some(cid) = arr.get_index(scope, i).and_then(|v| v.int32_value(scope)) {
+                if let Some(cid) = idx_i32(scope, arr, i) {
                     if cid >= 0 {
                         stack.push(cid);
                     }
@@ -1046,7 +967,7 @@ pub(crate) fn has_live_ranges_for_nid(
     }
     let Some(map) = super::domcore_node_d2::sr_slot_arr(scope, global)
         .and_then(|arr| arr.get_index(scope, 6))
-        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+        .and_then(as_map)
     else {
         return false;
     };
@@ -1070,10 +991,8 @@ pub(crate) fn adjust_ranges_for_pre_remove(
     // apply HTML focus fixup on removal (silently clear focus) and release any
     // active pointer capture inside the removed subtree. Atomic `moveBefore`
     // sets `__diting_inMoveBefore` to preserve both.
-    if !get_prop(scope, global, "__diting_inMoveBefore").is_some_and(|v| v.boolean_value(scope)) {
-        if let Some(focused) = get_prop(scope, global, "__diting_focused")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+    if !prop_bool(scope, global, "__diting_inMoveBefore") {
+        if let Some(focused) = prop_obj(scope, global, "__diting_focused") {
             if super::range_ops_d1n::is_shadow_including_descendant(scope, focused, child) {
                 let nl: Local<v8::Value> = v8::null(scope).into();
                 set_prop(scope, global, "__diting_focused", nl);
@@ -1107,7 +1026,7 @@ pub(crate) fn adjust_ranges_for_pre_remove(
     }
     let Some(map) = super::domcore_node_d2::sr_slot_arr(scope, global)
         .and_then(|arr| arr.get_index(scope, 6))
-        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+        .and_then(as_map)
     else {
         return;
     };
@@ -1144,12 +1063,10 @@ pub(crate) fn adjust_ranges_for_pre_remove(
     let mut moved_ranges: Vec<Local<v8::Object>> = Vec::new();
     for nid in hit_sub {
         for r in live_ranges_for_nid(scope, global, nid) {
-            let sc_in = get_prop(scope, r, "_sc")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            let sc_in = prop_obj(scope, r, "_sc")
                 .and_then(|o| super::domcore_node_d2::nid_i32(scope, o))
                 .is_some_and(|id| sub_set.contains(&id));
-            let ec_in = get_prop(scope, r, "_ec")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            let ec_in = prop_obj(scope, r, "_ec")
                 .and_then(|o| super::domcore_node_d2::nid_i32(scope, o))
                 .is_some_and(|id| sub_set.contains(&id));
             if sc_in {
@@ -1173,27 +1090,21 @@ pub(crate) fn adjust_ranges_for_pre_remove(
         if let Some(p_nid) = p_nid {
             if nid_max_off(scope, map, p_nid) > old_idx {
                 for r in live_ranges_for_nid(scope, global, p_nid) {
-                    let sc_p = get_prop(scope, r, "_sc")
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    let sc_p = prop_obj(scope, r, "_sc")
                         .and_then(|o| super::domcore_node_d2::nid_i32(scope, o))
                         == Some(p_nid);
                     if sc_p {
-                        let so = get_prop(scope, r, "_so")
-                            .and_then(|v| v.uint32_value(scope))
-                            .unwrap_or(0);
+                        let so = prop_u32(scope, r, "_so").unwrap_or(0);
                         if so > old_idx {
                             let nv = v8::Integer::new_from_unsigned(scope, so - 1);
                             set_prop(scope, r, "_so", nv.into());
                         }
                     }
-                    let ec_p = get_prop(scope, r, "_ec")
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    let ec_p = prop_obj(scope, r, "_ec")
                         .and_then(|o| super::domcore_node_d2::nid_i32(scope, o))
                         == Some(p_nid);
                     if ec_p {
-                        let eo = get_prop(scope, r, "_eo")
-                            .and_then(|v| v.uint32_value(scope))
-                            .unwrap_or(0);
+                        let eo = prop_u32(scope, r, "_eo").unwrap_or(0);
                         if eo > old_idx {
                             let nv = v8::Integer::new_from_unsigned(scope, eo - 1);
                             set_prop(scope, r, "_eo", nv.into());
@@ -1225,7 +1136,7 @@ pub(crate) fn adjust_ranges_for_insert(
     };
     let Some(map) = super::domcore_node_d2::sr_slot_arr(scope, global)
         .and_then(|arr| arr.get_index(scope, 6))
-        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+        .and_then(as_map)
     else {
         return;
     };
@@ -1235,14 +1146,11 @@ pub(crate) fn adjust_ranges_for_insert(
     }
     let mut new_max = prev_max;
     for r in live_ranges_for_nid(scope, global, p_nid) {
-        let sc_p = get_prop(scope, r, "_sc")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        let sc_p = prop_obj(scope, r, "_sc")
             .and_then(|o| super::domcore_node_d2::nid_i32(scope, o))
             == Some(p_nid);
         if sc_p {
-            let so = get_prop(scope, r, "_so")
-                .and_then(|v| v.uint32_value(scope))
-                .unwrap_or(0);
+            let so = prop_u32(scope, r, "_so").unwrap_or(0);
             if so > ins_idx {
                 let next_so = so.saturating_add(count);
                 new_max = new_max.max(next_so);
@@ -1250,14 +1158,11 @@ pub(crate) fn adjust_ranges_for_insert(
                 set_prop(scope, r, "_so", nv.into());
             }
         }
-        let ec_p = get_prop(scope, r, "_ec")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        let ec_p = prop_obj(scope, r, "_ec")
             .and_then(|o| super::domcore_node_d2::nid_i32(scope, o))
             == Some(p_nid);
         if ec_p {
-            let eo = get_prop(scope, r, "_eo")
-                .and_then(|v| v.uint32_value(scope))
-                .unwrap_or(0);
+            let eo = prop_u32(scope, r, "_eo").unwrap_or(0);
             if eo > ins_idx {
                 let next_eo = eo.saturating_add(count);
                 new_max = new_max.max(next_eo);
@@ -1284,19 +1189,15 @@ pub(crate) fn adjust_ranges_for_split_text(
     }
     if let Some(n_nid) = super::domcore_node_d2::nid_i32(scope, node) {
         for r in live_ranges_for_nid(scope, global, n_nid) {
-            let sc_m = get_prop(scope, r, "_sc")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            let sc_m = prop_obj(scope, r, "_sc")
                 .and_then(|o| super::domcore_node_d2::nid_i32(scope, o))
                 == Some(n_nid);
-            let ec_m = get_prop(scope, r, "_ec")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            let ec_m = prop_obj(scope, r, "_ec")
                 .and_then(|o| super::domcore_node_d2::nid_i32(scope, o))
                 == Some(n_nid);
             let mut moved = false;
             if sc_m {
-                let so = get_prop(scope, r, "_so")
-                    .and_then(|v| v.uint32_value(scope))
-                    .unwrap_or(0);
+                let so = prop_u32(scope, r, "_so").unwrap_or(0);
                 if so > offset {
                     if parent_opt.is_some() {
                         set_prop(scope, r, "_sc", new_node.into());
@@ -1310,9 +1211,7 @@ pub(crate) fn adjust_ranges_for_split_text(
                 }
             }
             if ec_m {
-                let eo = get_prop(scope, r, "_eo")
-                    .and_then(|v| v.uint32_value(scope))
-                    .unwrap_or(0);
+                let eo = prop_u32(scope, r, "_eo").unwrap_or(0);
                 if eo > offset {
                     if parent_opt.is_some() {
                         set_prop(scope, r, "_ec", new_node.into());
@@ -1335,19 +1234,16 @@ pub(crate) fn adjust_ranges_for_split_text(
         if let Some(p_nid) = super::domcore_node_d2::nid_i32(scope, parent) {
             if let Some(map) = super::domcore_node_d2::sr_slot_arr(scope, global)
                 .and_then(|arr| arr.get_index(scope, 6))
-                .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+                .and_then(as_map)
             {
                 if nid_max_off(scope, map, p_nid) >= target_off {
                     let mut bumped = false;
                     for r in live_ranges_for_nid(scope, global, p_nid) {
-                        let sc_p = get_prop(scope, r, "_sc")
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        let sc_p = prop_obj(scope, r, "_sc")
                             .and_then(|o| super::domcore_node_d2::nid_i32(scope, o))
                             == Some(p_nid);
                         if sc_p {
-                            let so = get_prop(scope, r, "_so")
-                                .and_then(|v| v.uint32_value(scope))
-                                .unwrap_or(0);
+                            let so = prop_u32(scope, r, "_so").unwrap_or(0);
                             if so == target_off {
                                 let nv =
                                     v8::Integer::new_from_unsigned(scope, so.saturating_add(1));
@@ -1355,14 +1251,11 @@ pub(crate) fn adjust_ranges_for_split_text(
                                 bumped = true;
                             }
                         }
-                        let ec_p = get_prop(scope, r, "_ec")
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        let ec_p = prop_obj(scope, r, "_ec")
                             .and_then(|o| super::domcore_node_d2::nid_i32(scope, o))
                             == Some(p_nid);
                         if ec_p {
-                            let eo = get_prop(scope, r, "_eo")
-                                .and_then(|v| v.uint32_value(scope))
-                                .unwrap_or(0);
+                            let eo = prop_u32(scope, r, "_eo").unwrap_or(0);
                             if eo == target_off {
                                 let nv =
                                     v8::Integer::new_from_unsigned(scope, eo.saturating_add(1));
@@ -1396,26 +1289,20 @@ pub(crate) fn adjust_ranges_for_normalize_merge(
     }
     if let Some(s_nid) = super::domcore_node_d2::nid_i32(scope, sib) {
         for r in live_ranges_for_nid(scope, global, s_nid) {
-            let sc_m = get_prop(scope, r, "_sc")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            let sc_m = prop_obj(scope, r, "_sc")
                 .and_then(|o| super::domcore_node_d2::nid_i32(scope, o))
                 == Some(s_nid);
-            let ec_m = get_prop(scope, r, "_ec")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            let ec_m = prop_obj(scope, r, "_ec")
                 .and_then(|o| super::domcore_node_d2::nid_i32(scope, o))
                 == Some(s_nid);
             if sc_m {
-                let so = get_prop(scope, r, "_so")
-                    .and_then(|v| v.uint32_value(scope))
-                    .unwrap_or(0);
+                let so = prop_u32(scope, r, "_so").unwrap_or(0);
                 set_prop(scope, r, "_sc", first_text.into());
                 let nv = v8::Integer::new_from_unsigned(scope, so.saturating_add(prev_len));
                 set_prop(scope, r, "_so", nv.into());
             }
             if ec_m {
-                let eo = get_prop(scope, r, "_eo")
-                    .and_then(|v| v.uint32_value(scope))
-                    .unwrap_or(0);
+                let eo = prop_u32(scope, r, "_eo").unwrap_or(0);
                 set_prop(scope, r, "_ec", first_text.into());
                 let nv = v8::Integer::new_from_unsigned(scope, eo.saturating_add(prev_len));
                 set_prop(scope, r, "_eo", nv.into());
@@ -1428,25 +1315,19 @@ pub(crate) fn adjust_ranges_for_normalize_merge(
     if let Some(p_nid) = super::domcore_node_d2::nid_i32(scope, parent) {
         let pl_v = v8::Integer::new_from_unsigned(scope, prev_len);
         for r in live_ranges_for_nid(scope, global, p_nid) {
-            let sc_p = get_prop(scope, r, "_sc")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            let sc_p = prop_obj(scope, r, "_sc")
                 .and_then(|o| super::domcore_node_d2::nid_i32(scope, o))
                 == Some(p_nid);
-            let ec_p = get_prop(scope, r, "_ec")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            let ec_p = prop_obj(scope, r, "_ec")
                 .and_then(|o| super::domcore_node_d2::nid_i32(scope, o))
                 == Some(p_nid);
             let mut moved = false;
-            if sc_p
-                && get_prop(scope, r, "_so").and_then(|v| v.uint32_value(scope)) == Some(sib_idx)
-            {
+            if sc_p && prop_u32(scope, r, "_so") == Some(sib_idx) {
                 set_prop(scope, r, "_sc", first_text.into());
                 set_prop(scope, r, "_so", pl_v.into());
                 moved = true;
             }
-            if ec_p
-                && get_prop(scope, r, "_eo").and_then(|v| v.uint32_value(scope)) == Some(sib_idx)
-            {
+            if ec_p && prop_u32(scope, r, "_eo") == Some(sib_idx) {
                 set_prop(scope, r, "_ec", first_text.into());
                 set_prop(scope, r, "_eo", pl_v.into());
                 moved = true;

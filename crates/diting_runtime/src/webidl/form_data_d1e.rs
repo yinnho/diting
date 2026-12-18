@@ -1,7 +1,7 @@
 //! Phase D1e-2: `FormData` constructor, prototype methods, and iterator helpers.
 //! Split partner of `blob_form_d1e.rs`.
 
-use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::{self, Local};
 
 use super::blob_form_d1e::{
     call_global, call_method, collect_iterable, get_prop, make_pair_iterator, set_prop, v8_str,
@@ -12,6 +12,10 @@ use super::form_validation_d1k::fieldset_disabled;
 use super::notification_api::call_event_state_trusted;
 use super::tail_chrome157::make_ctor;
 use super::tail_dom_canvas::define_method_on;
+use super::v8_util::{
+    as_arr, as_fn, as_obj, prop_arr, prop_bool, prop_fn, prop_obj, prop_u32, set_prop_str,
+    webidl_cb,
+};
 use super::value_families::is_instance_of_global;
 
 pub(super) fn form_data_push_pair(
@@ -58,7 +62,7 @@ fn form_data_coerce_val<'s>(
         let is_file = is_instance_of_global(scope, global, val, "File");
         if !filename.is_undefined() || !is_file {
             let file_ctor_v = get_prop(scope, global, "File")?;
-            let file_ctor = Local::<v8::Function>::try_from(file_ctor_v).ok()?;
+            let file_ctor = as_fn(file_ctor_v)?;
             let parts = v8::Array::new_with_elements(scope, &[val]);
             let fname_s = if !filename.is_undefined() {
                 to_usv_str(scope, filename)?.0
@@ -66,7 +70,7 @@ fn form_data_coerce_val<'s>(
                 v8_str(scope, "blob")
             };
             let opts = v8::Object::new(scope);
-            if let Ok(v_obj) = Local::<v8::Object>::try_from(val) {
+            if let Some(v_obj) = as_obj(val) {
                 if let Some(ty) = get_prop(scope, v_obj, "type") {
                     set_prop(scope, opts, "type", ty);
                 }
@@ -142,7 +146,7 @@ fn clone_fd_pairs<'s>(
     let out = v8::Array::new(scope, entries.len() as i32);
     let mut out_i = 0u32;
     for p_v in entries {
-        if let Ok(p) = Local::<v8::Object>::try_from(p_v) {
+        if let Some(p) = as_obj(p_v) {
             let k = p
                 .get_index(scope, 0)
                 .unwrap_or_else(|| v8::undefined(scope).into());
@@ -162,12 +166,7 @@ fn clone_fd_pairs<'s>(
     out
 }
 
-pub(super) unsafe extern "C" fn cb_form_data_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+webidl_cb!(pub(super) fn cb_form_data_ctor(scope, args, mut rv) {
     if !args.is_construct_call() {
         throw_type_error(
             scope,
@@ -208,7 +207,7 @@ pub(super) unsafe extern "C" fn cb_form_data_ctor(info: *const FunctionCallbackI
             );
             return;
         }
-        let Ok(sub_obj) = Local::<v8::Object>::try_from(sub_v) else {
+        let Some(sub_obj) = as_obj(sub_v) else {
             return;
         };
         let stag = get_prop(scope, sub_obj, "tagName")
@@ -243,7 +242,7 @@ pub(super) unsafe extern "C" fn cb_form_data_ctor(info: *const FunctionCallbackI
     }
     let ck_name = v8_str(scope, "__diting_form_constructing_entry_list");
     let constructing_key = v8::Private::for_api(scope, Some(ck_name));
-    if let Ok(form_obj) = Local::<v8::Object>::try_from(form_v) {
+    if let Some(form_obj) = as_obj(form_v) {
         if form_obj
             .get_private(scope, constructing_key)
             .is_some_and(|v| v.boolean_value(scope))
@@ -261,10 +260,7 @@ pub(super) unsafe extern "C" fn cb_form_data_ctor(info: *const FunctionCallbackI
                           sub: Local<'_, v8::Object>,
                           stag: &str,
                           sty: &str| {
-        if get_prop(sc, sub, "disabled").is_some_and(|v| v.boolean_value(sc))
-            || fieldset_disabled(sc, sub)
-            || is_in_datalist(sc, sub)
-        {
+        if prop_bool(sc, sub, "disabled") || fieldset_disabled(sc, sub) || is_in_datalist(sc, sub) {
             return;
         }
         let name_s = get_prop(sc, sub, "name")
@@ -297,17 +293,15 @@ pub(super) unsafe extern "C" fn cb_form_data_ctor(info: *const FunctionCallbackI
         }
     };
     let mut sub_emitted = false;
-    if let Ok(form_obj) = Local::<v8::Object>::try_from(form_v) {
+    if let Some(form_obj) = as_obj(form_v) {
         if let Some(els_v) = get_prop(scope, form_obj, "elements") {
-            if let Ok(els) = Local::<v8::Object>::try_from(els_v) {
-                let len = get_prop(scope, els, "length")
-                    .and_then(|v| v.uint32_value(scope))
-                    .unwrap_or(0);
+            if let Some(els) = as_obj(els_v) {
+                let len = prop_u32(scope, els, "length").unwrap_or(0);
                 for i in 0..len {
                     let Some(el_v) = els.get_index(scope, i) else {
                         continue;
                     };
-                    let Ok(el) = Local::<v8::Object>::try_from(el_v) else {
+                    let Some(el) = as_obj(el_v) else {
                         continue;
                     };
                     if let Some((sub, ref stag, ref sty)) = validated_sub {
@@ -343,9 +337,7 @@ pub(super) unsafe extern "C" fn cb_form_data_ctor(info: *const FunctionCallbackI
                     if !name_v.boolean_value(scope) {
                         continue;
                     }
-                    if get_prop(scope, el, "disabled").is_some_and(|v| v.boolean_value(scope))
-                        || fieldset_disabled(scope, el)
-                    {
+                    if prop_bool(scope, el, "disabled") || fieldset_disabled(scope, el) {
                         continue;
                     }
                     if is_in_datalist(scope, el) {
@@ -367,9 +359,7 @@ pub(super) unsafe extern "C" fn cb_form_data_ctor(info: *const FunctionCallbackI
                     if matches!(ty.as_str(), "submit" | "button" | "reset" | "image") {
                         continue;
                     }
-                    if (ty == "checkbox" || ty == "radio")
-                        && !get_prop(scope, el, "checked").is_some_and(|v| v.boolean_value(scope))
-                    {
+                    if (ty == "checkbox" || ty == "radio") && !prop_bool(scope, el, "checked") {
                         continue;
                     }
                     let (name_usv, name_str) = to_usv_str(scope, name_v)
@@ -378,7 +368,7 @@ pub(super) unsafe extern "C" fn cb_form_data_ctor(info: *const FunctionCallbackI
                     if ty == "file" {
                         let fl = get_prop(scope, el, "files");
                         let fl_len = fl
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                            .and_then(as_obj)
                             .and_then(|o| get_prop(scope, o, "length"))
                             .and_then(|v| v.uint32_value(scope))
                             .unwrap_or(0);
@@ -394,14 +384,11 @@ pub(super) unsafe extern "C" fn cb_form_data_ctor(info: *const FunctionCallbackI
                             }
                         }
                         if !pushed_files {
-                            if let Some(fc) = get_prop(scope, global, "File")
-                                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                            {
+                            if let Some(fc) = prop_fn(scope, global, "File") {
                                 let empty = v8::Array::new(scope, 0);
                                 let empty_name = v8_str(scope, "");
                                 let opts = v8::Object::new(scope);
-                                let oct = v8_str(scope, "application/octet-stream");
-                                set_prop(scope, opts, "type", oct.into());
+                                set_prop_str(scope, opts, "type", "application/octet-stream");
                                 if let Some(f) = fc.new_instance(
                                     scope,
                                     &[empty.into(), empty_name.into(), opts.into()],
@@ -418,8 +405,7 @@ pub(super) unsafe extern "C" fn cb_form_data_ctor(info: *const FunctionCallbackI
                                 if let Some(opts) = collect_iterable(scope, so_v) {
                                     if !opts.is_empty() {
                                         for opt in opts {
-                                            let ov = Local::<v8::Object>::try_from(opt)
-                                                .ok()
+                                            let ov = as_obj(opt)
                                                 .and_then(|o| get_prop(scope, o, "value"))
                                                 .filter(|v| !v.is_null_or_undefined())
                                                 .and_then(|v| to_usv_str(scope, v))
@@ -481,21 +467,17 @@ pub(super) unsafe extern "C" fn cb_form_data_ctor(info: *const FunctionCallbackI
         }
     }
     let _ = call_global(scope, global, "__hideOwn", &[this.into()]);
-    if let Ok(form_obj) = Local::<v8::Object>::try_from(form_v) {
+    if let Some(form_obj) = as_obj(form_v) {
         let t_val = v8::Boolean::new(scope, true);
         let f_val = v8::Boolean::new(scope, false);
         let _ = form_obj.set_private(scope, constructing_key, t_val.into());
 
         // HTML spec "construct the entry list": fire a trusted FormDataEvent
         // carrying an independent FormData instance, then copy its entries out.
-        let ev_fd_opt = get_prop(scope, global, "FormData")
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            .and_then(|fd_ctor| fd_ctor.new_instance(scope, &[]));
-        if let (Some(ev_fd), Some(fde_ctor)) = (
-            ev_fd_opt,
-            get_prop(scope, global, "FormDataEvent")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
-        ) {
+        let ev_fd_opt =
+            prop_fn(scope, global, "FormData").and_then(|fd_ctor| fd_ctor.new_instance(scope, &[]));
+        if let (Some(ev_fd), Some(fde_ctor)) = (ev_fd_opt, prop_fn(scope, global, "FormDataEvent"))
+        {
             let copied = clone_fd_pairs(scope, d);
             set_prop(scope, ev_fd, "_d", copied.into());
             let _ = call_global(scope, global, "__hideOwn", &[ev_fd.into()]);
@@ -511,9 +493,7 @@ pub(super) unsafe extern "C" fn cb_form_data_ctor(info: *const FunctionCallbackI
                 call_event_state_trusted(scope, global, ev.into());
                 let _ = call_method(scope, form_obj, "dispatchEvent", &[ev.into()]);
             }
-            if let Some(ev_d) =
-                get_prop(scope, ev_fd, "_d").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            {
+            if let Some(ev_d) = prop_arr(scope, ev_fd, "_d") {
                 let final_d = clone_fd_pairs(scope, ev_d);
                 set_prop(scope, this, "_d", final_d.into());
             }
@@ -521,7 +501,7 @@ pub(super) unsafe extern "C" fn cb_form_data_ctor(info: *const FunctionCallbackI
         let _ = form_obj.set_private(scope, constructing_key, f_val.into());
     }
     rv.set(this.into());
-}
+});
 
 fn get_fd_array<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -533,18 +513,14 @@ fn get_fd_array<'s>(
         return None;
     }
     let v = this.get(scope, dk.into())?;
-    let Ok(arr) = Local::<v8::Array>::try_from(v) else {
+    let Some(arr) = as_arr(v) else {
         throw_type_error(scope, "Illegal invocation");
         return None;
     };
     Some(arr)
 }
 
-pub(super) unsafe extern "C" fn cb_fd_append(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_fd_append(scope, args) {
     if !super::finalize_ladders::check_min_args(scope, args.length(), 2, "FormData", "append") {
         return;
     }
@@ -566,13 +542,9 @@ pub(super) unsafe extern "C" fn cb_fd_append(info: *const FunctionCallbackInfo) 
         return;
     };
     form_data_push_pair(scope, d, k.into(), v);
-}
+});
 
-pub(super) unsafe extern "C" fn cb_fd_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_fd_set(scope, args) {
     if !super::finalize_ladders::check_min_args(scope, args.length(), 2, "FormData", "set") {
         return;
     }
@@ -598,7 +570,7 @@ pub(super) unsafe extern "C" fn cb_fd_set(info: *const FunctionCallbackInfo) {
     let mut replaced = false;
     let mut kept = Vec::with_capacity(entries.len().min(4_096) + 1);
     for p_v in entries {
-        if let Ok(p) = Local::<v8::Object>::try_from(p_v) {
+        if let Some(p) = as_obj(p_v) {
             if let Some(pk) = p.get_index(scope, 0) {
                 if pk.to_rust_string_lossy(scope) == k_rs {
                     if !replaced {
@@ -623,13 +595,9 @@ pub(super) unsafe extern "C" fn cb_fd_set(info: *const FunctionCallbackInfo) {
     let lk = v8_str(scope, "length");
     let lv = v8::Integer::new_from_unsigned(scope, new_len);
     let _ = d.set(scope, lk.into(), lv.into());
-}
+});
 
-pub(super) unsafe extern "C" fn cb_fd_delete(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_fd_delete(scope, args) {
     if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "FormData", "delete") {
         return;
     }
@@ -643,7 +611,7 @@ pub(super) unsafe extern "C" fn cb_fd_delete(info: *const FunctionCallbackInfo) 
     let entries = fd_collect_entries(scope, d);
     let mut kept = Vec::with_capacity(entries.len().min(4_096));
     for p_v in entries {
-        if let Ok(p) = Local::<v8::Object>::try_from(p_v) {
+        if let Some(p) = as_obj(p_v) {
             if let Some(pk) = p.get_index(scope, 0) {
                 if pk.to_rust_string_lossy(scope) != k_rs {
                     kept.push(p_v);
@@ -658,14 +626,9 @@ pub(super) unsafe extern "C" fn cb_fd_delete(info: *const FunctionCallbackInfo) 
     let lk = v8_str(scope, "length");
     let lv = v8::Integer::new_from_unsigned(scope, new_len);
     let _ = d.set(scope, lk.into(), lv.into());
-}
+});
 
-pub(super) unsafe extern "C" fn cb_fd_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+webidl_cb!(pub(super) fn cb_fd_get(scope, args, mut rv) {
     if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "FormData", "get") {
         return;
     }
@@ -676,7 +639,7 @@ pub(super) unsafe extern "C" fn cb_fd_get(info: *const FunctionCallbackInfo) {
         return;
     };
     for p_v in fd_collect_entries(scope, d) {
-        if let Ok(p) = Local::<v8::Object>::try_from(p_v) {
+        if let Some(p) = as_obj(p_v) {
             if let Some(pk) = p.get_index(scope, 0) {
                 if pk.to_rust_string_lossy(scope) == k_rs {
                     if let Some(pv) = p.get_index(scope, 1) {
@@ -688,14 +651,9 @@ pub(super) unsafe extern "C" fn cb_fd_get(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set_null();
-}
+});
 
-pub(super) unsafe extern "C" fn cb_fd_get_all(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+webidl_cb!(pub(super) fn cb_fd_get_all(scope, args, mut rv) {
     if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "FormData", "getAll") {
         return;
     }
@@ -707,7 +665,7 @@ pub(super) unsafe extern "C" fn cb_fd_get_all(info: *const FunctionCallbackInfo)
     };
     let mut out = Vec::new();
     for p_v in fd_collect_entries(scope, d) {
-        if let Ok(p) = Local::<v8::Object>::try_from(p_v) {
+        if let Some(p) = as_obj(p_v) {
             if let Some(pk) = p.get_index(scope, 0) {
                 if pk.to_rust_string_lossy(scope) == k_rs {
                     if let Some(pv) = p.get_index(scope, 1) {
@@ -718,14 +676,9 @@ pub(super) unsafe extern "C" fn cb_fd_get_all(info: *const FunctionCallbackInfo)
         }
     }
     rv.set(v8::Array::new_with_elements(scope, &out).into());
-}
+});
 
-pub(super) unsafe extern "C" fn cb_fd_has(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+webidl_cb!(pub(super) fn cb_fd_has(scope, args, mut rv) {
     if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "FormData", "has") {
         return;
     }
@@ -736,7 +689,7 @@ pub(super) unsafe extern "C" fn cb_fd_has(info: *const FunctionCallbackInfo) {
         return;
     };
     for p_v in fd_collect_entries(scope, d) {
-        if let Ok(p) = Local::<v8::Object>::try_from(p_v) {
+        if let Some(p) = as_obj(p_v) {
             if let Some(pk) = p.get_index(scope, 0) {
                 if pk.to_rust_string_lossy(scope) == k_rs {
                     rv.set_bool(true);
@@ -746,65 +699,41 @@ pub(super) unsafe extern "C" fn cb_fd_has(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set_bool(false);
-}
+});
 
-pub(super) unsafe extern "C" fn cb_fd_entries(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+webidl_cb!(pub(super) fn cb_fd_entries(scope, args, mut rv) {
     let Some(d) = get_fd_array(scope, args.this()) else {
         return;
     };
     rv.set(make_pair_iterator(scope, d.into(), 0).into());
-}
+});
 
-pub(super) unsafe extern "C" fn cb_fd_keys(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+webidl_cb!(pub(super) fn cb_fd_keys(scope, args, mut rv) {
     let Some(d) = get_fd_array(scope, args.this()) else {
         return;
     };
     rv.set(make_pair_iterator(scope, d.into(), 1).into());
-}
+});
 
-pub(super) unsafe extern "C" fn cb_fd_values(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+webidl_cb!(pub(super) fn cb_fd_values(scope, args, mut rv) {
     let Some(d) = get_fd_array(scope, args.this()) else {
         return;
     };
     rv.set(make_pair_iterator(scope, d.into(), 2).into());
-}
+});
 
-pub(super) unsafe extern "C" fn cb_call_entries(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+webidl_cb!(pub(super) fn cb_call_entries(scope, args, mut rv) {
     if let Some(res) = call_method(scope, args.this(), "entries", &[]) {
         rv.set(res);
     }
-}
+});
 
-pub(super) unsafe extern "C" fn cb_fd_for_each(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_fd_for_each(scope, args) {
     if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "FormData", "forEach") {
         return;
     }
     let this = args.this();
-    let Ok(cb) = Local::<v8::Function>::try_from(args.get(0)) else {
+    let Some(cb) = as_fn(args.get(0)) else {
         throw_type_error(scope, "callback is not a function");
         return;
     };
@@ -813,7 +742,7 @@ pub(super) unsafe extern "C" fn cb_fd_for_each(info: *const FunctionCallbackInfo
         return;
     };
     for p_v in fd_collect_entries(scope, d) {
-        if let Ok(p) = Local::<v8::Object>::try_from(p_v) {
+        if let Some(p) = as_obj(p_v) {
             let k = p
                 .get_index(scope, 0)
                 .unwrap_or_else(|| v8::undefined(scope).into());
@@ -825,18 +754,16 @@ pub(super) unsafe extern "C" fn cb_fd_for_each(info: *const FunctionCallbackInfo
             }
         }
     }
-}
+});
 
 pub fn install_form_data(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    if get_prop(scope, global, "FormData").is_some_and(|v| v.boolean_value(scope)) {
+    if prop_bool(scope, global, "FormData") {
         return;
     }
     let Some(ctor) = make_ctor(scope, cb_form_data_ctor, "FormData", 2, None) else {
         return;
     };
-    let proto = get_prop(scope, ctor.into(), "prototype")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .unwrap();
+    let proto = prop_obj(scope, ctor.into(), "prototype").unwrap();
     define_method_on(scope, proto, "append", cb_fd_append, 3, None);
     define_method_on(scope, proto, "set", cb_fd_set, 3, None);
     define_method_on(scope, proto, "delete", cb_fd_delete, 1, None);
@@ -1115,21 +1042,17 @@ fn resolve_elem_directionality(
         if depth > 512 {
             break;
         }
-        cur = get_prop(scope, node, "parentElement")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .or_else(|| {
-                get_prop(scope, node, "parentNode")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    .and_then(|p| get_prop(scope, p, "host"))
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            });
+        cur = prop_obj(scope, node, "parentElement").or_else(|| {
+            prop_obj(scope, node, "parentNode")
+                .and_then(|p| get_prop(scope, p, "host"))
+                .and_then(as_obj)
+        });
     }
     "ltr"
 }
 
 fn is_in_datalist(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> bool {
-    let mut anc =
-        get_prop(scope, el, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let mut anc = prop_obj(scope, el, "parentNode");
     let mut steps = 0usize;
     while let Some(p) = anc {
         if steps >= 16_384 || ((steps & 0x3ff) == 0 && scope.is_execution_terminating()) {
@@ -1141,7 +1064,7 @@ fn is_in_datalist(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -
         {
             return true;
         }
-        anc = get_prop(scope, p, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        anc = prop_obj(scope, p, "parentNode");
     }
     false
 }

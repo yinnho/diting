@@ -12,10 +12,9 @@ use super::range_d1n::{
     common_ancestor, node_type, range_realm_priv, register_live_range_node, rng_kid_list,
     rng_node_index, rng_same,
 };
+use super::v8_util::{as_obj, prop_fn, prop_obj, prop_str, prop_u32, webidl_cb};
 use super::value_families::{call_method, is_instance_of_global};
-use v8::{
-    FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, PropertyAttribute, ReturnValue,
-};
+use v8::{Local, Name, PropertyAttribute};
 
 pub(crate) fn range_mut_d1n_external_refs() -> [RawCb; 5] {
     [
@@ -48,13 +47,8 @@ fn throw_dom_in_range_realm(
     name: &str,
 ) {
     let pk = range_realm_priv(scope);
-    if let Some(w) = range
-        .get_private(scope, pk)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        if let Some(ctor) =
-            get_prop(scope, w, "DOMException").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        {
+    if let Some(w) = range.get_private(scope, pk).and_then(as_obj) {
+        if let Some(ctor) = prop_fn(scope, w, "DOMException") {
             let mv = v8_str(scope, msg);
             let nv = v8_str(scope, name);
             if let Some(ex) = ctor.new_instance(scope, &[mv.into(), nv.into()]) {
@@ -92,25 +86,11 @@ fn check_pre_insert_in_range_realm(
     if tc.has_caught() {
         let ex = tc.exception();
         let pk = range_realm_priv(tc);
-        if let (Some(ex_v), Some(w)) = (
-            ex,
-            range
-                .get_private(tc, pk)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        ) {
-            if let Ok(eo) = Local::<v8::Object>::try_from(ex_v) {
-                let nm = get_prop(tc, eo, "name")
-                    .filter(|v| v.is_string())
-                    .map(|v| v.to_rust_string_lossy(tc));
-                let ms = get_prop(tc, eo, "message")
-                    .filter(|v| v.is_string())
-                    .map(|v| v.to_rust_string_lossy(tc))
-                    .unwrap_or_default();
-                if let (Some(n), Some(ctor)) = (
-                    nm,
-                    get_prop(tc, w, "DOMException")
-                        .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
-                ) {
+        if let (Some(ex_v), Some(w)) = (ex, range.get_private(tc, pk).and_then(as_obj)) {
+            if let Some(eo) = as_obj(ex_v) {
+                let nm = prop_str(tc, eo, "name");
+                let ms = prop_str(tc, eo, "message").unwrap_or_default();
+                if let (Some(n), Some(ctor)) = (nm, prop_fn(tc, w, "DOMException")) {
                     tc.reset();
                     let mv = v8_str(tc, &ms);
                     let nv = v8_str(tc, &n);
@@ -131,14 +111,10 @@ fn read_bounds<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     this: Local<'_, v8::Object>,
 ) -> Option<(Local<'s, v8::Object>, u32, Local<'s, v8::Object>, u32)> {
-    let sc = get_prop(scope, this, "_sc").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    let ec = get_prop(scope, this, "_ec").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    let so = get_prop(scope, this, "_so")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
-    let eo = get_prop(scope, this, "_eo")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
+    let sc = prop_obj(scope, this, "_sc")?;
+    let ec = prop_obj(scope, this, "_ec")?;
+    let so = prop_u32(scope, this, "_so").unwrap_or(0);
+    let eo = prop_u32(scope, this, "_eo").unwrap_or(0);
     Some((sc, so, ec, eo))
 }
 
@@ -197,8 +173,7 @@ fn clone_cd_with_slice<'s>(
 ) -> Option<Local<'s, v8::Object>> {
     let sub = slice_cd_js(scope, node, start, end);
     let fl = v8::Boolean::new(scope, false);
-    let cloned = call_method(scope, node, "cloneNode", &[fl.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let cloned = call_method(scope, node, "cloneNode", &[fl.into()]).and_then(as_obj)?;
     set_character_data_raw(scope, global, cloned, sub);
     Some(cloned)
 }
@@ -214,9 +189,7 @@ fn collect_ancestor_chain<'s>(
             break;
         }
         chain.push(cur);
-        let Some(p) =
-            get_prop(scope, cur, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(p) = prop_obj(scope, cur, "parentNode") else {
             break;
         };
         cur = p;
@@ -265,8 +238,7 @@ fn range_extract_or_clone<'s>(
         "cloneContents"
     };
     let (sc, so, ec, eo) = read_bounds(scope, range)?;
-    let doc = get_prop(scope, sc, "ownerDocument")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let doc = prop_obj(scope, sc, "ownerDocument")
         .or_else(|| {
             if node_type(scope, sc) == 9 {
                 Some(sc)
@@ -274,11 +246,8 @@ fn range_extract_or_clone<'s>(
                 None
             }
         })
-        .or_else(|| {
-            get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        })?;
-    let frag = call_method(scope, doc, "createDocumentFragment", &[])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+        .or_else(|| prop_obj(scope, global, "document"))?;
+    let frag = call_method(scope, doc, "createDocumentFragment", &[]).and_then(as_obj)?;
     if rng_same(scope, sc.into(), ec.into()) && so == eo {
         return Some(frag);
     }
@@ -413,8 +382,7 @@ fn range_extract_or_clone<'s>(
             cl
         } else {
             let fl = v8::Boolean::new(scope, false);
-            let cloned = call_method(scope, sc, "cloneNode", &[fl.into()])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            let cloned = call_method(scope, sc, "cloneNode", &[fl.into()]).and_then(as_obj);
             if let Some(cl) = cloned {
                 let kids = rng_kid_list(scope, sc);
                 let s_i = (so as usize).min(kids.len());
@@ -430,8 +398,8 @@ fn range_extract_or_clone<'s>(
             let prev = sc_chain[idx - 1];
             let anc = sc_chain[idx];
             let fl = v8::Boolean::new(scope, false);
-            if let Some(anc_cl) = call_method(scope, anc, "cloneNode", &[fl.into()])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            if let Some(anc_cl) =
+                call_method(scope, anc, "cloneNode", &[fl.into()]).and_then(as_obj)
             {
                 if let Some(c) = cur_opt {
                     let _ = call_method(scope, anc_cl, "appendChild", &[c.into()]);
@@ -474,8 +442,7 @@ fn range_extract_or_clone<'s>(
             cl
         } else {
             let fl = v8::Boolean::new(scope, false);
-            let cloned = call_method(scope, ec, "cloneNode", &[fl.into()])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            let cloned = call_method(scope, ec, "cloneNode", &[fl.into()]).and_then(as_obj);
             if let Some(cl) = cloned {
                 let kids = rng_kid_list(scope, ec);
                 let e_i = (eo as usize).min(kids.len());
@@ -491,8 +458,8 @@ fn range_extract_or_clone<'s>(
             let prev = ec_chain[idx - 1];
             let anc = ec_chain[idx];
             let fl = v8::Boolean::new(scope, false);
-            if let Some(anc_cl) = call_method(scope, anc, "cloneNode", &[fl.into()])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            if let Some(anc_cl) =
+                call_method(scope, anc, "cloneNode", &[fl.into()]).and_then(as_obj)
             {
                 let kids = rng_kid_list(scope, anc);
                 if let Some(pos) = kids
@@ -526,12 +493,7 @@ fn range_extract_or_clone<'s>(
 // Range.prototype.deleteContents (WHATWG DOM §5.5 — never clones, allows DOCTYPE)
 // ---------------------------------------------------------------------------
 
-unsafe extern "C" fn cb_range_delete_contents(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_range_delete_contents(scope, global, args) {
     let this = args.this();
     if !check_range_receiver(scope, global, this) {
         return;
@@ -660,15 +622,9 @@ unsafe extern "C" fn cb_range_delete_contents(info: *const FunctionCallbackInfo)
         replace_character_data_impl(scope, global, ec, 0, eo as usize, emp);
     }
     set_range_collapsed(scope, global, this, collapse_node, collapse_off);
-}
+});
 
-unsafe extern "C" fn cb_range_clone_contents(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_range_clone_contents(scope, global, args, mut rv) {
     let this = args.this();
     if !check_range_receiver(scope, global, this) {
         return;
@@ -676,15 +632,9 @@ unsafe extern "C" fn cb_range_clone_contents(info: *const FunctionCallbackInfo) 
     if let Some(frag) = range_extract_or_clone(scope, global, this, false) {
         rv.set(frag.into());
     }
-}
+});
 
-unsafe extern "C" fn cb_range_extract_contents(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_range_extract_contents(scope, global, args, mut rv) {
     let this = args.this();
     if !check_range_receiver(scope, global, this) {
         return;
@@ -692,17 +642,13 @@ unsafe extern "C" fn cb_range_extract_contents(info: *const FunctionCallbackInfo
     if let Some(frag) = range_extract_or_clone(scope, global, this, true) {
         rv.set(frag.into());
     }
-}
+});
 
 // ---------------------------------------------------------------------------
 // Range.prototype.insertNode (WHATWG DOM §5.5)
 // ---------------------------------------------------------------------------
 
-unsafe extern "C" fn cb_range_insert_node(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_range_insert_node(scope, args) {
     if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "Range", "insertNode") {
         return;
     }
@@ -723,8 +669,7 @@ unsafe extern "C" fn cb_range_insert_node(info: *const FunctionCallbackInfo) {
         return;
     };
     let sc_nt = node_type(scope, sc);
-    let sc_parent_opt =
-        get_prop(scope, sc, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let sc_parent_opt = prop_obj(scope, sc, "parentNode");
     // Step 1: ProcessingInstruction, Comment, detached Text/CDATASection, or node === sc.
     if sc_nt == 7
         || sc_nt == 8
@@ -745,15 +690,12 @@ unsafe extern "C" fn cb_range_insert_node(info: *const FunctionCallbackInfo) {
     let mut ref_node: Option<Local<v8::Object>> = if is_text_sc {
         Some(sc)
     } else {
-        get_prop(scope, sc, "childNodes")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        prop_obj(scope, sc, "childNodes")
             .and_then(|cn| cn.get_index(scope, so))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
     };
     let parent = if let Some(rn) = ref_node {
-        get_prop(scope, rn, "parentNode")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .unwrap_or(sc)
+        prop_obj(scope, rn, "parentNode").unwrap_or(sc)
     } else {
         sc
     };
@@ -779,17 +721,14 @@ unsafe extern "C" fn cb_range_insert_node(info: *const FunctionCallbackInfo) {
         let Some(split_v) = call_method(scope, sc, "splitText", &[so_v.into()]) else {
             return;
         };
-        ref_node = Local::<v8::Object>::try_from(split_v).ok();
+        ref_node = as_obj(split_v);
     }
     // Step 8: If node === referenceNode, advance referenceNode to nextSibling.
     if ref_node.is_some_and(|rn| rng_same(scope, node.into(), rn.into())) {
-        ref_node = get_prop(scope, node, "nextSibling")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        ref_node = prop_obj(scope, node, "nextSibling");
     }
     // Step 9: Remove node from its current parent (if any) before measuring newOffset.
-    if let Some(old_p) =
-        get_prop(scope, node, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(old_p) = prop_obj(scope, node, "parentNode") {
         if call_method(scope, old_p, "removeChild", &[node.into()]).is_none() {
             return;
         }
@@ -819,17 +758,13 @@ unsafe extern "C" fn cb_range_insert_node(info: *const FunctionCallbackInfo) {
             set_range_end_raw(scope, global, this, parent, new_offset);
         }
     }
-}
+});
 
 // ---------------------------------------------------------------------------
 // Range.prototype.surroundContents (WHATWG DOM §5.5)
 // ---------------------------------------------------------------------------
 
-unsafe extern "C" fn cb_range_surround_contents(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_range_surround_contents(scope, args) {
     if !super::finalize_ladders::check_min_args(
         scope,
         args.length(),
@@ -905,16 +840,15 @@ unsafe extern "C" fn cb_range_surround_contents(info: *const FunctionCallbackInf
     }
     // Step 7: Select newParent in range.
     let _ = call_method(scope, this, "selectNode", &[new_parent.into()]);
-}
+});
 
 pub(crate) fn install_range_mutations(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) {
-    let Some(rp) = get_prop(scope, global, "Range")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let Some(rp) = prop_obj(scope, global, "Range")
         .and_then(|c| get_prop(scope, c, "prototype"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     else {
         return;
     };
@@ -962,16 +896,10 @@ fn read_static_range_node<'s>(
         throw_type_error(scope, &msg);
         return None;
     }
-    Local::<v8::Object>::try_from(v).ok()
+    as_obj(v)
 }
 
-pub(super) unsafe extern "C" fn cb_static_range_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_static_range_ctor(scope, global, args, mut rv) {
     if args.length() < 1 {
         throw_type_error(
             scope,
@@ -979,7 +907,7 @@ pub(super) unsafe extern "C" fn cb_static_range_ctor(info: *const FunctionCallba
         );
         return;
     }
-    let init = Local::<v8::Object>::try_from(args.get(0)).ok();
+    let init = as_obj(args.get(0));
     // Chrome 145 dict ladder: endContainer BEFORE startContainer.
     let Some(ec) = read_static_range_node(scope, global, init, "endContainer") else {
         return;
@@ -1028,7 +956,7 @@ pub(super) unsafe extern "C" fn cb_static_range_ctor(info: *const FunctionCallba
     set_prop(scope, this, "_eo", eo_v.into());
     let _ = call_global(scope, global, "__hideOwn", &[this.into()]);
     rv.set(this.into());
-}
+});
 
 fn is_rtl_codeunit(u: u16) -> bool {
     matches!(u, 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF)
@@ -1079,7 +1007,7 @@ pub(super) fn paragraph_is_rtl(
                 }
             }
         }
-        cur = get_prop(scope, c, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        cur = prop_obj(scope, c, "parentNode");
     }
     false
 }

@@ -6,7 +6,7 @@
 //!
 //! Replaces lines 1016–1373 of `htmlelem.js`.
 
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
+use v8::{Local, PropertyAttribute};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, v8_str};
 use super::crypto_keys_d1p::set_bool;
@@ -57,11 +57,12 @@ pub(crate) fn htmlelem_media_img_external_refs() -> [RawCb; 27] {
     ]
 }
 
-unsafe extern "C" fn cb_media_unused_2(_: *const FunctionCallbackInfo) {}
-unsafe extern "C" fn cb_media_unused_3(_: *const FunctionCallbackInfo) {}
-unsafe extern "C" fn cb_media_unused_4(_: *const FunctionCallbackInfo) {}
+unsafe extern "C" fn cb_media_unused_2(_: *const v8::FunctionCallbackInfo) {}
+unsafe extern "C" fn cb_media_unused_3(_: *const v8::FunctionCallbackInfo) {}
+unsafe extern "C" fn cb_media_unused_4(_: *const v8::FunctionCallbackInfo) {}
 
 pub(super) use super::fetch_helpers_d1j::encode_base64 as base64_encode_u8;
+use super::v8_util::{as_arr, as_obj, idx_f64, idx_i32, idx_obj, prop_fn, prop_obj, webidl_cb};
 
 pub(super) fn dispatch_simple_ev(
     scope: &mut v8::PinScope<'_, '_>,
@@ -69,9 +70,7 @@ pub(super) fn dispatch_simple_ev(
     el: Local<'_, v8::Object>,
     name: &str,
 ) {
-    if let Some(ev_ctor) =
-        get_prop(scope, global, "Event").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    if let Some(ev_ctor) = prop_fn(scope, global, "Event") {
         let tv = v8_str(scope, name);
         if let Some(ev) = ev_ctor.new_instance(scope, &[tv.into()]) {
             let _ = call_method(scope, el, "dispatchEvent", &[ev.into()]);
@@ -111,12 +110,7 @@ fn local_media_time_range_pairs<'s>(
     }
 }
 
-unsafe extern "C" fn cb_media_prop_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_media_prop_get(scope, args, mut rv) {
     let mode = args.data().int32_value(scope).unwrap_or(0);
     let this = args.this();
     let global = scope.get_current_context().global(scope);
@@ -136,7 +130,7 @@ unsafe extern "C" fn cb_media_prop_get(info: *const FunctionCallbackInfo) {
             }
             if let Some(ms) = get_prop(scope, this, "_mediaSource")
                 .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
             {
                 if let Some(d) = get_prop(scope, ms, "duration") {
                     rv.set(d);
@@ -170,7 +164,7 @@ unsafe extern "C" fn cb_media_prop_get(info: *const FunctionCallbackInfo) {
         7 => {
             let pairs = if let Some(ms) = get_prop(scope, this, "_mediaSource")
                 .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
             {
                 call_method(scope, ms, "_unionBuffered", &[])
                     .unwrap_or_else(|| v8::Array::new(scope, 0).into())
@@ -190,7 +184,7 @@ unsafe extern "C" fn cb_media_prop_get(info: *const FunctionCallbackInfo) {
         9 => {
             if let Some(ms) = get_prop(scope, this, "_mediaSource")
                 .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
             {
                 let d = get_num(scope, ms, "duration").unwrap_or(f64::NAN);
                 if d.is_finite() && d > 0.0 {
@@ -232,24 +226,16 @@ unsafe extern "C" fn cb_media_prop_get(info: *const FunctionCallbackInfo) {
             rv.set(cs);
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_media_duration_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_media_duration_set(scope, args) {
     let Some(nv) = args.get(0).number_value(scope) else {
         return;
     };
     set_num(scope, args.this(), "_mediaDuration", nv);
-}
+});
 
-unsafe extern "C" fn cb_media_curtime_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_media_curtime_set(scope, args) {
     let Some(nv) = args.get(0).number_value(scope) else {
         return;
     };
@@ -273,7 +259,7 @@ unsafe extern "C" fn cb_media_curtime_set(info: *const FunctionCallbackInfo) {
     let dur = get_num(scope, this, "_mediaDuration").or_else(|| {
         get_prop(scope, this, "_mediaSource")
             .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
             .and_then(|ms| get_num(scope, ms, "duration"))
     });
     let clamped = match dur {
@@ -299,26 +285,16 @@ unsafe extern "C" fn cb_media_curtime_set(info: *const FunctionCallbackInfo) {
         let z = v8::Integer::new(scope, 0);
         let _ = call_global(scope, global, "setTimeout", &[cb.into(), z.into()]);
     }
-}
+});
 
-unsafe extern "C" fn cb_media_seek_timer(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_media_seek_timer(scope, args) {
+    let Some(ctx) = as_arr(args.data()) else {
         return;
     };
-    let Some(el) = ctx
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(el) = idx_obj(scope, ctx, 0) else {
         return;
     };
-    let tok = ctx
-        .get_index(scope, 1)
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(-1.0);
+    let tok = idx_f64(scope, ctx, 1).unwrap_or(-1.0);
     if get_num(scope, el, "_mediaSeekToken") != Some(tok) {
         return;
     }
@@ -332,7 +308,7 @@ unsafe extern "C" fn cb_media_seek_timer(info: *const FunctionCallbackInfo) {
     def_own_hidden(tc, el, "_mediaSeeking", fl.into());
     dispatch_simple_ev(tc, global, el, "timeupdate");
     dispatch_simple_ev(tc, global, el, "seeked");
-}
+});
 
 fn fmt_playback_rate(scope: &mut v8::PinScope<'_, '_>, n: f64) -> String {
     let nv: Local<v8::Value> = v8::Number::new(scope, n).into();
@@ -355,11 +331,7 @@ fn fmt_playback_rate(scope: &mut v8::PinScope<'_, '_>, n: f64) -> String {
     }
 }
 
-unsafe extern "C" fn cb_media_rate_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_media_rate_set(scope, args) {
     let Some(nv) = args.get(0).number_value(scope) else {
         return;
     };
@@ -382,7 +354,7 @@ unsafe extern "C" fn cb_media_rate_set(info: *const FunctionCallbackInfo) {
         return;
     }
     set_num(scope, args.this(), "_playbackRate", nv);
-}
+});
 
 const MAX_MEDIA_PROBE_BYTES: usize = 128 * 1024 * 1024;
 
@@ -390,8 +362,7 @@ fn find_media_source_child_src(
     scope: &mut v8::PinScope<'_, '_>,
     el: Local<'_, v8::Object>,
 ) -> Option<String> {
-    let mut cur = get_prop(scope, el, "firstElementChild")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let mut cur = prop_obj(scope, el, "firstElementChild");
     let mut steps = 0usize;
     while let Some(child) = cur {
         if steps >= 64 {
@@ -415,8 +386,7 @@ fn find_media_source_child_src(
                 }
             }
         }
-        cur = get_prop(scope, child, "nextElementSibling")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        cur = prop_obj(scope, child, "nextElementSibling");
     }
     None
 }
@@ -431,8 +401,7 @@ fn probe_local_media_src(
         .is_some_and(|p| p.eq_ignore_ascii_case("blob:"))
     {
         let lookup = src.split('#').next().unwrap_or(src);
-        if get_prop(scope, global, "__mediaSources")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        if prop_obj(scope, global, "__mediaSources")
             .and_then(|ms| get_prop(scope, ms, lookup))
             .is_some_and(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
         {
@@ -456,10 +425,9 @@ fn probe_local_media_src(
         if !crate::worker_bridge::blob_access_allowed(&url_orig, "", &caller_origin, "") {
             return None;
         }
-        let u8a = get_prop(scope, global, "__blobObjs")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        let u8a = prop_obj(scope, global, "__blobObjs")
             .and_then(|bo| get_prop(scope, bo, lookup))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
             .and_then(|b| get_prop(scope, b, "_bytes"))
             .and_then(|v| Local::<v8::Uint8Array>::try_from(v).ok())?;
         let byte_len = u8a.byte_length();
@@ -546,24 +514,14 @@ pub(crate) fn media_meta_load_for_el(
     }
 }
 
-unsafe extern "C" fn cb_media_meta_timer(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_media_meta_timer(scope, args) {
+    let Some(ctx) = as_arr(args.data()) else {
         return;
     };
-    let Some(el) = ctx
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(el) = idx_obj(scope, ctx, 0) else {
         return;
     };
-    let tok = ctx
-        .get_index(scope, 1)
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(-1.0);
+    let tok = idx_f64(scope, ctx, 1).unwrap_or(-1.0);
     if get_num(scope, el, "_mediaMetaToken") != Some(tok) {
         return;
     }
@@ -617,14 +575,10 @@ unsafe extern "C" fn cb_media_meta_timer(info: *const FunctionCallbackInfo) {
     for ev in ["suspend", "loadeddata", "canplay", "canplaythrough"] {
         dispatch_simple_ev(tc, global, el, ev);
     }
-}
+});
 
-unsafe extern "C" fn cb_media_meta_load_fn(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(el) = Local::<v8::Object>::try_from(args.get(0)) else {
+webidl_cb!(fn cb_media_meta_load_fn(scope, args) {
+    let Some(el) = as_obj(args.get(0)) else {
         return;
     };
     let hint = if args.length() > 1 {
@@ -634,27 +588,17 @@ unsafe extern "C" fn cb_media_meta_load_fn(info: *const FunctionCallbackInfo) {
     };
     let global = scope.get_current_context().global(scope);
     media_meta_load_for_el(scope, global, el, hint);
-}
+});
 
 // mode in arr[1]: 0 = play+playing, 1 = pause
-unsafe extern "C" fn cb_media_play_pause_timer(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(arr) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_media_play_pause_timer(scope, args) {
+    let Some(arr) = as_arr(args.data()) else {
         return;
     };
-    let Some(el) = arr
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(el) = idx_obj(scope, arr, 0) else {
         return;
     };
-    let mode = arr
-        .get_index(scope, 1)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
+    let mode = idx_i32(scope, arr, 1).unwrap_or(0);
     let global = scope.get_current_context().global(scope);
     v8::tc_scope!(let tc, scope);
     if mode == 0 {
@@ -663,14 +607,9 @@ unsafe extern "C" fn cb_media_play_pause_timer(info: *const FunctionCallbackInfo
     } else {
         dispatch_simple_ev(tc, global, el, "pause");
     }
-}
+});
 
-unsafe extern "C" fn cb_media_play(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_media_play(scope, args, mut rv) {
     let this = args.this();
     let was_paused = !get_prop(scope, this, "_playing")
         .is_some_and(|v| v.is_boolean() && v.boolean_value(scope));
@@ -696,13 +635,9 @@ unsafe extern "C" fn cb_media_play(info: *const FunctionCallbackInfo) {
         let _ = res.resolve(scope, u.into());
         rv.set(p.into());
     }
-}
+});
 
-unsafe extern "C" fn cb_media_pause(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_media_pause(scope, args) {
     let this = args.this();
     let was_playing =
         get_prop(scope, this, "_playing").is_some_and(|v| v.is_boolean() && v.boolean_value(scope));
@@ -722,16 +657,11 @@ unsafe extern "C" fn cb_media_pause(info: *const FunctionCallbackInfo) {
             let _ = call_global(scope, global, "setTimeout", &[cb.into(), z.into()]);
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_media_load(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_media_load(scope, global, args) {
     media_meta_load_for_el(scope, global, args.this(), None);
-}
+});
 
 // ---------- Top-level `install_htmlelem` ------------------------------------
 

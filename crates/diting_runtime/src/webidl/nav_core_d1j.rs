@@ -2,7 +2,7 @@
 //!
 //! Part 1 of `navigation.js` replacement.
 
-use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::{self, Local};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::convert::throw_dom_exception;
@@ -10,6 +10,10 @@ use super::dom_wrap_sel_d1h::{def_acc_data, mk_fn};
 use super::event_hooks_d1j::read_arr;
 use super::finalize_window::{wm_get, wm_set, RawCb};
 use super::nav_api_d1j::cb_nav_entries;
+use super::v8_util::{
+    as_arr, as_obj, idx_arr, idx_bool, idx_fn, idx_i32, idx_obj, idx_str_lossy, prop_arr,
+    prop_bool, prop_fn, prop_obj, prop_str_lossy, prop_u32, webidl_cb,
+};
 
 pub(crate) fn nav_core_d1j_external_refs() -> [RawCb; 3] {
     [
@@ -44,17 +48,14 @@ pub(crate) fn nav_core_d1j_external_refs() -> [RawCb; 3] {
 // 18: activation (Object | null)
 
 pub(super) fn nav_uuid(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> String {
-    if let Some(c) =
-        get_prop(scope, global, "crypto").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(c) = prop_obj(scope, global, "crypto") {
         if get_prop(scope, c, "randomUUID").is_some_and(|v| v.is_function()) {
             if let Some(u) = call_method(scope, c, "randomUUID", &[]) {
                 return u.to_rust_string_lossy(scope);
             }
         }
     }
-    let r = get_prop(scope, global, "Math")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let r = prop_obj(scope, global, "Math")
         .and_then(|m| call_method(scope, m, "random", &[]))
         .and_then(|v| v.number_value(scope))
         .unwrap_or(0.123456);
@@ -66,8 +67,7 @@ pub(super) fn nav_history<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    call_global(scope, global, "__diting_history", &[])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    call_global(scope, global, "__diting_history", &[]).and_then(as_obj)
 }
 
 pub(super) fn nav_meta_in_slot<'s>(
@@ -77,13 +77,9 @@ pub(super) fn nav_meta_in_slot<'s>(
     wm_idx: u32,
     entry: Local<'s, v8::Object>,
 ) -> Local<'s, v8::Object> {
-    let wm_opt = state
-        .get_index(scope, wm_idx)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let wm_opt = idx_obj(scope, state, wm_idx);
     if let Some(wm) = wm_opt {
-        if let Some(m) =
-            wm_get(scope, wm, entry.into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(m) = wm_get(scope, wm, entry.into()).and_then(as_obj) {
             return m;
         }
     }
@@ -115,8 +111,7 @@ pub(super) fn nav_loc_href(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) -> String {
-    get_prop(scope, global, "location")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    prop_obj(scope, global, "location")
         .and_then(|l| get_prop(scope, l, "href"))
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default()
@@ -126,8 +121,7 @@ pub(super) fn nav_cur_url<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    let url_ctor =
-        get_prop(scope, global, "URL").and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let url_ctor = prop_fn(scope, global, "URL")?;
     let href_s = nav_loc_href(scope, global);
     let href = v8_str(scope, &href_s);
     v8::tc_scope!(let tc, scope);
@@ -154,30 +148,20 @@ pub(super) fn nav_mk_entry<'s>(
     state: Local<'s, v8::Array>,
     stack_val: Local<'s, v8::Value>,
 ) -> Local<'s, v8::Value> {
-    let Ok(entry) = Local::<v8::Object>::try_from(stack_val) else {
+    let Some(entry) = as_obj(stack_val) else {
         return v8::null(scope).into();
     };
-    let Some(wrappers) = state
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(wrappers) = idx_obj(scope, state, 1) else {
         return v8::null(scope).into();
     };
     if let Some(w) = wm_get(scope, wrappers, entry.into()).filter(|v| !v.is_undefined()) {
         return w;
     }
-    let et_ctor = state
-        .get_index(scope, 15)
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        .or_else(|| {
-            get_prop(scope, global, "EventTarget")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        });
+    let et_ctor = idx_fn(scope, state, 15).or_else(|| prop_fn(scope, global, "EventTarget"));
     let w = et_ctor
         .and_then(|c| c.new_instance(scope, &[]))
         .unwrap_or_else(|| v8::Object::new(scope));
-    let proto = get_prop(scope, global, "NavigationHistoryEntry")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let proto = prop_obj(scope, global, "NavigationHistoryEntry")
         .and_then(|c| get_prop(scope, c, "prototype"))
         .or_else(|| state.get_index(scope, 16).filter(|v| v.is_object()));
     if let Some(p) = proto {
@@ -196,9 +180,7 @@ pub(super) fn nav_mk_entry<'s>(
     }
     let gs_data: Local<v8::Value> = v8::Integer::new(scope, slot).into();
     let gs_fn = mk_fn(scope, cb_nav_entry_get_state, "getState", 0, gs_data);
-    if let Some(oc) =
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(oc) = prop_obj(scope, global, "Object") {
         let desc = v8::Object::new(scope);
         set_prop(scope, desc, "value", gs_fn.into());
         let t = v8::Boolean::new(scope, true);
@@ -213,10 +195,7 @@ pub(super) fn nav_mk_entry<'s>(
         );
     }
     wm_set(scope, wrappers, entry.into(), w.into());
-    if let Some(e2s) = state
-        .get_index(scope, 2)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(e2s) = idx_obj(scope, state, 2) {
         wm_set(scope, e2s, w.into(), entry.into());
     }
     w.into()
@@ -231,12 +210,8 @@ pub(super) fn nav_current_entry<'s>(
     let Some(h) = nav_history(scope, global) else {
         return v8::null(scope).into();
     };
-    let idx = get_prop(scope, h, "index")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
-    let Some(stack) =
-        get_prop(scope, h, "stack").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let idx = prop_u32(scope, h, "index").unwrap_or(0);
+    let Some(stack) = prop_arr(scope, h, "stack") else {
         return v8::null(scope).into();
     };
     let Some(cur) = stack.get_index(scope, idx) else {
@@ -245,27 +220,17 @@ pub(super) fn nav_current_entry<'s>(
     nav_mk_entry(scope, global, slot, state, cur)
 }
 
-unsafe extern "C" fn cb_nav_entry_prop(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_nav_entry_prop(scope, args, mut rv) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let (slot, kind) = (packed >> 3, packed & 7);
     let global = scope.get_current_context().global(scope);
     let Some(state) = read_arr(scope, global, slot) else {
         return;
     };
-    let Some(e2s) = state
-        .get_index(scope, 2)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(e2s) = idx_obj(scope, state, 2) else {
         return;
     };
-    let Some(entry) =
-        wm_get(scope, e2s, args.this().into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(entry) = wm_get(scope, e2s, args.this().into()).and_then(as_obj) else {
         return;
     };
     match kind {
@@ -293,13 +258,13 @@ unsafe extern "C" fn cb_nav_entry_prop(info: *const FunctionCallbackInfo) {
             let mut idx = -1i32;
             if let Some(stack) = nav_history(scope, global)
                 .and_then(|h| get_prop(scope, h, "stack"))
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                .and_then(as_arr)
             {
                 let mut vis = 0i32;
                 let len = stack.length();
                 for i in 0..len {
                     if let Some(ev) = stack.get_index(scope, i) {
-                        let visible = Local::<v8::Object>::try_from(ev).ok().is_some_and(|o| {
+                        let visible = as_obj(ev).is_some_and(|o| {
                             super::nav_activation_d1j::nav_entry_visible(scope, global, o)
                         });
                         if !visible {
@@ -316,33 +281,23 @@ unsafe extern "C" fn cb_nav_entry_prop(info: *const FunctionCallbackInfo) {
             rv.set(v8::Integer::new(scope, idx).into());
         }
         4 => {
-            let cross = get_prop(scope, entry, "cross").is_some_and(|v| v.boolean_value(scope));
+            let cross = prop_bool(scope, entry, "cross");
             rv.set(v8::Boolean::new(scope, !cross).into());
         }
         _ => {}
     }
-}
+});
 
-unsafe extern "C" fn cb_nav_entry_get_state(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_nav_entry_get_state(scope, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     let Some(state) = read_arr(scope, global, slot) else {
         return;
     };
-    let Some(e2s) = state
-        .get_index(scope, 2)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(e2s) = idx_obj(scope, state, 2) else {
         return;
     };
-    let Some(entry) =
-        wm_get(scope, e2s, args.this().into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(entry) = wm_get(scope, e2s, args.this().into()).and_then(as_obj) else {
         return;
     };
     let m = nav_meta_of(scope, global, state, entry);
@@ -352,7 +307,7 @@ unsafe extern "C" fn cb_nav_entry_get_state(info: *const FunctionCallbackInfo) {
     } else if let Some(cl) = call_global(scope, global, "structuredClone", &[s]) {
         rv.set(cl);
     }
-}
+});
 
 pub(crate) fn read_nav_entry_state<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -370,15 +325,10 @@ pub(crate) fn read_nav_entry_state<'s>(
     let Some(state) = read_arr(scope, global, slot) else {
         return v8::undefined(scope).into();
     };
-    let Some(e2s) = state
-        .get_index(scope, 2)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(e2s) = idx_obj(scope, state, 2) else {
         return v8::undefined(scope).into();
     };
-    let Some(entry) =
-        wm_get(scope, e2s, entry_obj).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(entry) = wm_get(scope, e2s, entry_obj).and_then(as_obj) else {
         return v8::undefined(scope).into();
     };
     let m = nav_meta_of(scope, global, state, entry);
@@ -403,9 +353,7 @@ pub(crate) fn dispatch_history_navigate_event(
 ) -> bool {
     let loc_href = nav_loc_href(scope, global);
     let target_url_obj = {
-        let Some(url_ctor) =
-            get_prop(scope, global, "URL").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        else {
+        let Some(url_ctor) = prop_fn(scope, global, "URL") else {
             return true;
         };
         let bs = v8_str(scope, &loc_href);
@@ -425,24 +373,17 @@ pub(crate) fn dispatch_history_navigate_event(
     let Some(u_obj) = target_url_obj else {
         return true;
     };
-    let loc_origin = get_prop(scope, global, "location")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let loc_origin = prop_obj(scope, global, "location")
         .and_then(|l| get_prop(scope, l, "origin"))
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
-    let target_origin = get_prop(scope, u_obj, "origin")
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let target_origin = prop_str_lossy(scope, u_obj, "origin").unwrap_or_default();
     if !loc_origin.is_empty() && !target_origin.is_empty() && loc_origin != target_origin {
         // Cross-origin: let History.pushState/replaceState throw SecurityError directly.
         return true;
     }
-    let url_href = get_prop(scope, u_obj, "href")
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_else(|| loc_href.clone());
-    let Some(ac_ctor) = get_prop(scope, global, "AbortController")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let url_href = prop_str_lossy(scope, u_obj, "href").unwrap_or_else(|| loc_href.clone());
+    let Some(ac_ctor) = prop_fn(scope, global, "AbortController") else {
         return true;
     };
     let Some(ac) = ac_ctor.new_instance(scope, &[]) else {
@@ -450,8 +391,7 @@ pub(crate) fn dispatch_history_navigate_event(
     };
     let ac_signal = get_prop(scope, ac, "signal").unwrap_or_else(|| v8::null(scope).into());
     let dest = v8::Object::new(scope);
-    if let Some(p) = get_prop(scope, global, "NavigationDestination")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(p) = prop_obj(scope, global, "NavigationDestination")
         .and_then(|c| get_prop(scope, c, "prototype"))
     {
         dest.set_prototype(scope, p);
@@ -477,9 +417,7 @@ pub(crate) fn dispatch_history_navigate_event(
     let dest_gs = mk_fn(scope, cb_nav_runtime_helper, "getState", 0, gs_ctx.into());
     set_prop(scope, dest, "getState", dest_gs.into());
 
-    let Some(ne_ctor) = get_prop(scope, global, "NavigateEvent")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(ne_ctor) = prop_fn(scope, global, "NavigateEvent") else {
         return true;
     };
     let init = v8::Object::new(scope);
@@ -524,10 +462,7 @@ fn nav_dispatch_trusted(
     ev: Local<'_, v8::Value>,
 ) -> bool {
     if let Some((_, state)) = nav_state_for_global(scope, global) {
-        if let Some(orig_disp) = state
-            .get_index(scope, 17)
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        {
+        if let Some(orig_disp) = idx_fn(scope, state, 17) {
             return orig_disp
                 .call(scope, nav.into(), &[ev])
                 .is_none_or(|v| v.boolean_value(scope));
@@ -544,9 +479,7 @@ fn nav_fire(
     init: &[(&str, Local<'_, v8::Value>)],
     proto_ctor_name: Option<&str>,
 ) {
-    let Some(ev_ctor) =
-        get_prop(scope, global, "Event").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(ev_ctor) = prop_fn(scope, global, "Event") else {
         return;
     };
     let ts = v8_str(scope, ev_type);
@@ -554,17 +487,14 @@ fn nav_fire(
         return;
     };
     if let Some(pname) = proto_ctor_name {
-        if let Some(p) = get_prop(scope, global, pname)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .and_then(|c| get_prop(scope, c, "prototype"))
+        if let Some(p) =
+            prop_obj(scope, global, pname).and_then(|c| get_prop(scope, c, "prototype"))
         {
             ev.set_prototype(scope, p);
         }
     }
     if !init.is_empty() {
-        if let Some(oc) =
-            get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(oc) = prop_obj(scope, global, "Object") {
             let t = v8::Boolean::new(scope, true);
             for (k, val) in init {
                 let desc = v8::Object::new(scope);
@@ -627,25 +557,17 @@ pub(super) fn nav_push_or_replace<'s>(
     let _ = super::nav_activation_d1j::nav_ensure_activation(scope, global, slot, state);
     let hist = get_prop(scope, global, "history");
     let fn_idx = if nav_type == "replace" { 8 } else { 7 };
-    if let (Some(h), Some(f)) = (
-        hist,
-        state
-            .get_index(scope, fn_idx)
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
-    ) {
+    if let (Some(h), Some(f)) = (hist, idx_fn(scope, state, fn_idx)) {
         let nv = v8::null(scope);
         let emp = v8_str(scope, "");
         let uv = v8_str(scope, url);
         let _ = f.call(scope, h, &[nv.into(), emp.into(), uv.into()]);
     }
     if let Some(h) = nav_history(scope, global) {
-        let idx = get_prop(scope, h, "index")
-            .and_then(|v| v.uint32_value(scope))
-            .unwrap_or(0);
-        if let Some(cur) = get_prop(scope, h, "stack")
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        let idx = prop_u32(scope, h, "index").unwrap_or(0);
+        if let Some(cur) = prop_arr(scope, h, "stack")
             .and_then(|s| s.get_index(scope, idx))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
         {
             let m = nav_meta_of(scope, global, state, cur);
             set_prop(scope, m, "state", cloned_state);
@@ -662,18 +584,10 @@ fn nav_same_origin(
     let Some(c) = nav_cur_url(scope, global) else {
         return false;
     };
-    let co = get_prop(scope, c, "origin")
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    let uo = get_prop(scope, url_obj, "origin")
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    let cp = get_prop(scope, c, "protocol")
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    let up = get_prop(scope, url_obj, "protocol")
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let co = prop_str_lossy(scope, c, "origin").unwrap_or_default();
+    let uo = prop_str_lossy(scope, url_obj, "origin").unwrap_or_default();
+    let cp = prop_str_lossy(scope, c, "protocol").unwrap_or_default();
+    let up = prop_str_lossy(scope, url_obj, "protocol").unwrap_or_default();
     co != "null" && uo == co && up == cp
 }
 
@@ -685,18 +599,10 @@ fn nav_is_hash_change(
     let Some(c) = nav_cur_url(scope, global) else {
         return false;
     };
-    let ch = get_prop(scope, c, "hash")
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    let uh = get_prop(scope, url_obj, "hash")
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    let chref = get_prop(scope, c, "href")
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    let uhref = get_prop(scope, url_obj, "href")
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let ch = prop_str_lossy(scope, c, "hash").unwrap_or_default();
+    let uh = prop_str_lossy(scope, url_obj, "hash").unwrap_or_default();
+    let chref = prop_str_lossy(scope, c, "href").unwrap_or_default();
+    let uhref = prop_str_lossy(scope, url_obj, "href").unwrap_or_default();
     uh != ch && uhref.split('#').next() == chref.split('#').next()
 }
 
@@ -706,9 +612,7 @@ fn mk_dom_exc<'s>(
     name: &str,
     msg: &str,
 ) -> Local<'s, v8::Value> {
-    if let Some(ctor) = get_prop(scope, global, "DOMException")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    if let Some(ctor) = prop_fn(scope, global, "DOMException") {
         let mv = v8_str(scope, msg);
         let nv = v8_str(scope, name);
         if let Some(ex) = ctor.new_instance(scope, &[mv.into(), nv.into()]) {
@@ -727,20 +631,11 @@ fn mk_dom_exc<'s>(
 // kind 4: sameDoc non-intercepted microtask -> data = [slot, resolveF]
 // kind 5: intercepted Promise.all ok -> data = [slot, resolveF]
 // kind 6: intercepted Promise.all err -> data = [slot, rejectF]
-pub(super) unsafe extern "C" fn cb_nav_runtime_helper(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(pub(super) fn cb_nav_runtime_helper(scope, global, args, mut rv) {
+    let Some(ctx) = as_arr(args.data()) else {
         return;
     };
-    let kind = ctx
-        .get_index(scope, 0)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
+    let kind = idx_i32(scope, ctx, 0).unwrap_or(-1);
     match kind {
         0 => {
             let s = ctx
@@ -753,13 +648,8 @@ pub(super) unsafe extern "C" fn cb_nav_runtime_helper(info: *const FunctionCallb
             }
         }
         1 => {
-            let can = ctx
-                .get_index(scope, 1)
-                .is_some_and(|v| v.boolean_value(scope));
-            let href = ctx
-                .get_index(scope, 2)
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let can = idx_bool(scope, ctx, 1);
+            let href = idx_str_lossy(scope, ctx, 2).unwrap_or_default();
             if !can {
                 let loc = nav_loc_href(scope, global);
                 let msg = format!(
@@ -768,28 +658,20 @@ pub(super) unsafe extern "C" fn cb_nav_runtime_helper(info: *const FunctionCallb
                 throw_dom_exception(scope, &msg, "SecurityError");
                 return;
             }
-            let dp = ctx
-                .get_index(scope, 3)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            let dp = idx_obj(scope, ctx, 3)
                 .and_then(|ev| get_prop(scope, ev, "defaultPrevented"))
                 .is_some_and(|v| v.boolean_value(scope));
             if dp {
                 throw_dom_exception(scope, "Failed to execute 'intercept' on 'NavigateEvent': The event has already been canceled.", "InvalidStateError");
                 return;
             }
-            if let Some(flag) = ctx
-                .get_index(scope, 5)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            {
+            if let Some(flag) = idx_arr(scope, ctx, 5) {
                 let tv = v8::Boolean::new(scope, true);
                 flag.set_index(scope, 0, tv.into());
             }
-            if let Ok(o) = Local::<v8::Object>::try_from(args.get(0)) {
+            if let Some(o) = as_obj(args.get(0)) {
                 if let Some(h) = get_prop(scope, o, "handler").filter(|v| v.is_function()) {
-                    if let Some(arr) = ctx
-                        .get_index(scope, 4)
-                        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                    {
+                    if let Some(arr) = idx_arr(scope, ctx, 4) {
                         let len = arr.length();
                         arr.set_index(scope, len, h);
                     }
@@ -798,93 +680,60 @@ pub(super) unsafe extern "C" fn cb_nav_runtime_helper(info: *const FunctionCallb
         }
         2 => {}
         3 => {
-            let slot = ctx
-                .get_index(scope, 1)
-                .and_then(|v| v.int32_value(scope))
-                .unwrap_or(-1);
+            let slot = idx_i32(scope, ctx, 1).unwrap_or(-1);
             let err = ctx
                 .get_index(scope, 2)
                 .unwrap_or_else(|| v8::undefined(scope).into());
             if let Some(nav) = read_arr(scope, global, slot)
                 .and_then(|s| s.get_index(scope, 3))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
             {
                 nav_fire(scope, global, nav, "navigateerror", &[("error", err)], None);
             }
             let undef: Local<v8::Value> = v8::undefined(scope).into();
-            if let Some(rc) = ctx
-                .get_index(scope, 3)
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            {
+            if let Some(rc) = idx_fn(scope, ctx, 3) {
                 let _ = rc.call(scope, undef, &[err]);
             }
-            if let Some(rf) = ctx
-                .get_index(scope, 4)
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            {
+            if let Some(rf) = idx_fn(scope, ctx, 4) {
                 let _ = rf.call(scope, undef, &[err]);
             }
         }
         4 | 5 => {
-            let slot = ctx
-                .get_index(scope, 1)
-                .and_then(|v| v.int32_value(scope))
-                .unwrap_or(-1);
+            let slot = idx_i32(scope, ctx, 1).unwrap_or(-1);
             if let Some(state) = read_arr(scope, global, slot) {
                 if kind == 5 {
                     let nv = v8::null(scope);
                     state.set_index(scope, 6, nv.into());
                 }
-                if let Some(nav) = state
-                    .get_index(scope, 3)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
+                if let Some(nav) = idx_obj(scope, state, 3) {
                     nav_fire(scope, global, nav, "navigatesuccess", &[], None);
                 }
                 let entry = nav_current_entry(scope, global, slot, state);
                 let undef: Local<v8::Value> = v8::undefined(scope).into();
-                if let Some(rf) = ctx
-                    .get_index(scope, 2)
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                {
+                if let Some(rf) = idx_fn(scope, ctx, 2) {
                     let _ = rf.call(scope, undef, &[entry]);
                 }
             }
         }
         6 => {
-            let slot = ctx
-                .get_index(scope, 1)
-                .and_then(|v| v.int32_value(scope))
-                .unwrap_or(-1);
+            let slot = idx_i32(scope, ctx, 1).unwrap_or(-1);
             let err = args.get(0);
             if let Some(state) = read_arr(scope, global, slot) {
                 let nv = v8::null(scope);
                 state.set_index(scope, 6, nv.into());
-                if let Some(nav) = state
-                    .get_index(scope, 3)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
+                if let Some(nav) = idx_obj(scope, state, 3) {
                     nav_fire(scope, global, nav, "navigateerror", &[("error", err)], None);
                 }
             }
             let undef: Local<v8::Value> = v8::undefined(scope).into();
-            if let Some(rf) = ctx
-                .get_index(scope, 2)
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            {
+            if let Some(rf) = idx_fn(scope, ctx, 2) {
                 let _ = rf.call(scope, undef, &[err]);
             }
         }
         // kind 7: async traverse commit -> data = [7, slot, destIdx, resC, resF]
         7 => {
-            let slot = ctx
-                .get_index(scope, 1)
-                .and_then(|v| v.int32_value(scope))
-                .unwrap_or(-1);
-            let target_idx = ctx
-                .get_index(scope, 2)
-                .and_then(|v| v.int32_value(scope))
-                .unwrap_or(0);
+            let slot = idx_i32(scope, ctx, 1).unwrap_or(-1);
+            let target_idx = idx_i32(scope, ctx, 2).unwrap_or(0);
             let Some(state) = read_arr(scope, global, slot) else {
                 return;
             };
@@ -894,38 +743,25 @@ pub(super) unsafe extern "C" fn cb_nav_runtime_helper(info: *const FunctionCallb
                 .and_then(|h| get_prop(scope, h, "index"))
                 .and_then(|v| v.int32_value(scope))
                 .unwrap_or(0);
-            if let (Some(hist), Some(go)) = (
-                get_prop(scope, global, "history"),
-                state
-                    .get_index(scope, 9)
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
-            ) {
+            if let (Some(hist), Some(go)) =
+                (get_prop(scope, global, "history"), idx_fn(scope, state, 9))
+            {
                 let delta = v8::Integer::new(scope, target_idx - cur_idx);
                 let no_ev = v8_str(scope, "__no_events");
                 let _ = go.call(scope, hist, &[delta.into(), no_ev.into()]);
             }
             let entry = nav_current_entry(scope, global, slot, state);
             let new_href = nav_loc_href(scope, global);
-            let new_state = get_prop(scope, global, "history")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            let new_state = prop_obj(scope, global, "history")
                 .and_then(|h| get_prop(scope, h, "state"))
                 .unwrap_or_else(|| v8::null(scope).into());
             let undef: Local<v8::Value> = v8::undefined(scope).into();
-            if let Some(rc) = ctx
-                .get_index(scope, 3)
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            {
+            if let Some(rc) = idx_fn(scope, ctx, 3) {
                 let _ = rc.call(scope, undef, &[entry]);
             }
-            if let Some(nav) = state
-                .get_index(scope, 3)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(nav) = idx_obj(scope, state, 3) {
                 nav_entry_change(scope, global, nav, Some("traverse"), from);
-                if let Some(rf) = ctx
-                    .get_index(scope, 4)
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                {
+                if let Some(rf) = idx_fn(scope, ctx, 4) {
                     let _ = rf.call(scope, undef, &[entry]);
                 }
                 nav_fire(scope, global, nav, "navigatesuccess", &[], None);
@@ -936,7 +772,7 @@ pub(super) unsafe extern "C" fn cb_nav_runtime_helper(info: *const FunctionCallb
         }
         _ => {}
     }
-}
+});
 
 pub(super) fn nav_schedule_async_traverse<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -995,8 +831,7 @@ fn new_deferred<'s>(
     Local<'s, v8::Function>,
     Local<'s, v8::Function>,
 )> {
-    let pctor =
-        get_prop(scope, global, "Promise").and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let pctor = prop_fn(scope, global, "Promise")?;
     let cap = v8::Array::new(scope, 3);
     let k7 = v8::Integer::new(scope, 7);
     cap.set_index(scope, 0, k7.into());
@@ -1004,12 +839,8 @@ fn new_deferred<'s>(
     let prom = pctor
         .new_instance(scope, &[exec.into()])
         .and_then(|o| Local::<v8::Promise>::try_from(o).ok())?;
-    let res = cap
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
-    let rej = cap
-        .get_index(scope, 2)
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let res = idx_fn(scope, cap, 1)?;
+    let rej = idx_fn(scope, cap, 2)?;
     Some((prom, res, rej))
 }
 
@@ -1028,9 +859,7 @@ pub(super) fn nav_run_clean<'s, F>(
 where
     F: FnOnce(&mut v8::PinScope<'s, '_>, bool),
 {
-    let nav = state
-        .get_index(scope, 3)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let nav = idx_obj(scope, state, 3)?;
     let (committed, res_c, rej_c) = new_deferred(scope, global)?;
     let (finished, res_f, rej_f) = new_deferred(scope, global)?;
 
@@ -1046,32 +875,25 @@ where
     let fv = v8::Boolean::new(scope, false);
     intercepted_flag.set_index(scope, 0, fv.into());
 
-    let url_href = get_prop(scope, url_obj, "href")
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let url_href = prop_str_lossy(scope, url_obj, "href").unwrap_or_default();
     let loc_href = nav_loc_href(scope, global);
     let same_doc = dest_info.same_document
         && nav_type != "reload"
         && url_href.split('#').next() == loc_href.split('#').next();
-    let url_proto = get_prop(scope, url_obj, "protocol")
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    let loc_proto = get_prop(scope, global, "location")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let url_proto = prop_str_lossy(scope, url_obj, "protocol").unwrap_or_default();
+    let loc_proto = prop_obj(scope, global, "location")
         .and_then(|l| get_prop(scope, l, "protocol"))
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
     let can_intercept =
         nav_same_origin(scope, global, url_obj) || (url_proto == loc_proto && same_doc);
 
-    let ac_ctor = get_prop(scope, global, "AbortController")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let ac_ctor = prop_fn(scope, global, "AbortController")?;
     let ac = ac_ctor.new_instance(scope, &[])?;
     let ac_signal = get_prop(scope, ac, "signal").unwrap_or_else(|| v8::undefined(scope).into());
 
     let dest = v8::Object::new(scope);
-    if let Some(p) = get_prop(scope, global, "NavigationDestination")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(p) = prop_obj(scope, global, "NavigationDestination")
         .and_then(|c| get_prop(scope, c, "prototype"))
     {
         dest.set_prototype(scope, p);
@@ -1082,8 +904,7 @@ where
     gs_ctx.set_index(scope, 1, dest_info.state);
     let dest_gs = mk_fn(scope, cb_nav_runtime_helper, "getState", 0, gs_ctx.into());
 
-    let oc =
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let oc = prop_obj(scope, global, "Object")?;
     let tv = v8::Boolean::new(scope, true);
     let def_ro = |scope: &mut v8::PinScope<'s, '_>,
                   obj: Local<'s, v8::Object>,
@@ -1117,15 +938,13 @@ where
     def_ro(scope, dest, "sameDocument", dsd.into(), true, false);
     def_ro(scope, dest, "getState", dest_gs.into(), false, false);
 
-    let ev_ctor =
-        get_prop(scope, global, "Event").and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let ev_ctor = prop_fn(scope, global, "Event")?;
     let ev_init = v8::Object::new(scope);
     set_prop(scope, ev_init, "cancelable", tv.into());
     let nav_ev_name = v8_str(scope, "navigate");
     let ev = ev_ctor.new_instance(scope, &[nav_ev_name.into(), ev_init.into()])?;
-    if let Some(p) = get_prop(scope, global, "NavigateEvent")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|c| get_prop(scope, c, "prototype"))
+    if let Some(p) =
+        prop_obj(scope, global, "NavigateEvent").and_then(|c| get_prop(scope, c, "prototype"))
     {
         ev.set_prototype(scope, p);
     }
@@ -1187,20 +1006,15 @@ where
     let _ = call_global(scope, global, "__diting_markTrusted", &[ev.into()]);
     let not_prev = nav_dispatch_trusted(scope, global, nav, ev.into());
     let prevented = !not_prev;
-    let intercepted = intercepted_flag
-        .get_index(scope, 0)
-        .is_some_and(|v| v.boolean_value(scope));
+    let intercepted = idx_bool(scope, intercepted_flag, 0);
 
-    let pctor =
-        get_prop(scope, global, "Promise").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let pctor = prop_obj(scope, global, "Promise")?;
     let undef: Local<v8::Value> = v8::undefined(scope).into();
 
     if prevented {
         let _ = call_method(scope, ac, "abort", &[]);
         let err = mk_dom_exc(scope, global, "AbortError", "Navigation was aborted");
-        if let Some(pr_ok) = call_method(scope, pctor, "resolve", &[])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(pr_ok) = call_method(scope, pctor, "resolve", &[]).and_then(as_obj) {
             let ctx = v8::Array::new(scope, 5);
             let k3 = v8::Integer::new(scope, 3);
             let sv = v8::Integer::new(scope, slot);
@@ -1226,9 +1040,7 @@ where
         if same_doc {
             let entry = nav_current_entry(scope, global, slot, state);
             let _ = res_c.call(scope, undef, &[entry]);
-            if let Some(pr_ok) = call_method(scope, pctor, "resolve", &[])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(pr_ok) = call_method(scope, pctor, "resolve", &[]).and_then(as_obj) {
                 let ctx = v8::Array::new(scope, 3);
                 let k4 = v8::Integer::new(scope, 4);
                 let sv = v8::Integer::new(scope, slot);
@@ -1268,10 +1080,7 @@ where
     let hlen = handlers.length();
     let proms = v8::Array::new(scope, hlen as i32);
     for i in 0..hlen {
-        if let Some(h) = handlers
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        {
+        if let Some(h) = idx_fn(scope, handlers, i) {
             let p = {
                 v8::tc_scope!(let tc, scope);
                 match h.call(tc, undef, &[]) {
@@ -1288,9 +1097,7 @@ where
             }
         }
     }
-    if let Some(all_p) = call_method(scope, pctor, "all", &[proms.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(all_p) = call_method(scope, pctor, "all", &[proms.into()]).and_then(as_obj) {
         let sv = v8::Integer::new(scope, slot);
         let ok_ctx = v8::Array::new(scope, 3);
         let k5 = v8::Integer::new(scope, 5);

@@ -20,7 +20,10 @@ use super::intl_date_helpers_d1m::{
 };
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
 
-use super::v8_util::alloc_slot;
+use super::v8_util::{
+    alloc_slot, as_arr, as_obj, idx_bool, idx_fn, idx_obj, idx_str_lossy, prop_f64, prop_fn,
+    prop_obj, prop_str_lossy, set_prop_str, webidl_cb,
+};
 
 use super::v8_util::get_slot;
 
@@ -208,10 +211,7 @@ fn local_wall_to_utc(
     if w.is_nan() {
         return f64::NAN;
     }
-    let Some(wall) = st
-        .get_index(scope, ST_WALL)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(wall) = idx_obj(scope, st, ST_WALL) else {
         return w;
     };
     let wv = v8::Number::new(scope, w);
@@ -244,16 +244,10 @@ fn parse_date_in_tz(
     st: Local<v8::Array>,
     raw_str: Local<v8::Value>,
 ) -> f64 {
-    let Some(orig_parse) = st
-        .get_index(scope, ST_ORIG_PARSE)
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(orig_parse) = idx_fn(scope, st, ST_ORIG_PARSE) else {
         return f64::NAN;
     };
-    let Some(orig_date) = st
-        .get_index(scope, ST_ORIG_DATE)
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(orig_date) = idx_fn(scope, st, ST_ORIG_DATE) else {
         return f64::NAN;
     };
     let host_ms = orig_parse
@@ -267,10 +261,7 @@ fn parse_date_in_tz(
     if is_explicit_tz_date_str(&s) {
         return host_ms;
     }
-    let Some(host_off_fn) = st
-        .get_index(scope, ST_HOST_OFF)
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(host_off_fn) = idx_fn(scope, st, ST_HOST_OFF) else {
         return host_ms;
     };
     let hv = v8::Number::new(scope, host_ms);
@@ -293,7 +284,7 @@ fn get_state_arr<'s>(
     global: Local<'s, v8::Object>,
     slot: i32,
 ) -> Option<Local<'s, v8::Array>> {
-    get_slot(scope, global, slot).and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    get_slot(scope, global, slot).and_then(as_arr)
 }
 
 fn date_get_time(scope: &mut v8::PinScope<'_, '_>, date: Local<v8::Object>) -> f64 {
@@ -307,9 +298,7 @@ fn date_utc(
     global: Local<v8::Object>,
     args: &[Local<v8::Value>],
 ) -> f64 {
-    let Some(date_ctor) =
-        get_prop(scope, global, "Date").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(date_ctor) = prop_obj(scope, global, "Date") else {
         return f64::NAN;
     };
     call_method(scope, date_ctor, "UTC", args)
@@ -324,21 +313,14 @@ fn offset_minutes(
     date: Local<v8::Object>,
 ) -> Option<f64> {
     let tz = resolve_tz(scope, global);
-    let cached_tz = st
-        .get_index(scope, ST_OFF_TZ)
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let cached_tz = idx_str_lossy(scope, st, ST_OFF_TZ).unwrap_or_default();
     let dtf_obj = if cached_tz != tz {
-        let orig_dtf = st
-            .get_index(scope, ST_ORIG_DTF)
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+        let orig_dtf = idx_fn(scope, st, ST_ORIG_DTF)?;
         let opts = v8::Object::new(scope);
         let tz_v = v8_str(scope, &tz);
         set_prop(scope, opts, "timeZone", tz_v.into());
-        let h23 = v8_str(scope, "h23");
-        set_prop(scope, opts, "hourCycle", h23.into());
-        let num = v8_str(scope, "numeric");
-        set_prop(scope, opts, "year", num.into());
+        set_prop_str(scope, opts, "hourCycle", "h23");
+        set_prop_str(scope, opts, "year", "numeric");
         let d2 = v8_str(scope, "2-digit");
         set_prop(scope, opts, "month", d2.into());
         set_prop(scope, opts, "day", d2.into());
@@ -351,26 +333,18 @@ fn offset_minutes(
         st.set_index(scope, ST_OFF_TZ, tz_v.into());
         inst
     } else {
-        st.get_index(scope, ST_OFF_DTF)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())?
+        idx_obj(scope, st, ST_OFF_DTF)?
     };
 
     let parts_v = call_method(scope, dtf_obj, "formatToParts", &[date.into()])?;
-    let parts = Local::<v8::Array>::try_from(parts_v).ok()?;
+    let parts = as_arr(parts_v)?;
     let (mut yr, mut mo, mut dy, mut hr, mut mi, mut se) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
     for i in 0..parts.length() {
-        let Some(p) = parts
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(p) = idx_obj(scope, parts, i) else {
             continue;
         };
-        let ty = get_prop(scope, p, "type")
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
-        let val = get_prop(scope, p, "value")
-            .and_then(|v| v.number_value(scope))
-            .unwrap_or(f64::NAN);
+        let ty = prop_str_lossy(scope, p, "type").unwrap_or_default();
+        let val = prop_f64(scope, p, "value").unwrap_or(f64::NAN);
         match ty.as_str() {
             "year" => yr = val,
             "month" => mo = val,
@@ -403,9 +377,7 @@ fn format_zoned(
     kind: &str,
 ) -> Option<String> {
     let tz = resolve_tz(scope, global);
-    let orig_dtf = st
-        .get_index(scope, ST_ORIG_DTF)
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let orig_dtf = idx_fn(scope, st, ST_ORIG_DTF)?;
     let ui_lang = lang_list_vec(scope, global)
         .into_iter()
         .next()
@@ -419,9 +391,7 @@ fn wall_ms<'s>(
     st: Local<'s, v8::Array>,
     date: Local<'s, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    let wall = st
-        .get_index(scope, ST_WALL)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let wall = idx_obj(scope, st, ST_WALL)?;
     let t = date_get_time(scope, date);
     let shifted = if t.is_nan() {
         f64::NAN
@@ -440,17 +410,12 @@ fn host_matches_tz(
     st: Local<v8::Array>,
 ) -> bool {
     let tz = resolve_tz(scope, global);
-    let cached_tz = st
-        .get_index(scope, ST_HOST_OK_TZ)
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let cached_tz = idx_str_lossy(scope, st, ST_HOST_OK_TZ).unwrap_or_default();
     if cached_tz != tz {
         let mut ok = true;
         if let (Some(orig_date), Some(host_off)) = (
-            st.get_index(scope, ST_ORIG_DATE)
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
-            st.get_index(scope, ST_HOST_OFF)
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
+            idx_fn(scope, st, ST_ORIG_DATE),
+            idx_fn(scope, st, ST_HOST_OFF),
         ) {
             let y = v8::Number::new(scope, 2026.0).into();
             let m = v8::Number::new(scope, 0.0).into();
@@ -479,9 +444,7 @@ fn host_matches_tz(
         st.set_index(scope, ST_HOST_OK_TZ, tz_v.into());
         return ok;
     }
-    st.get_index(scope, ST_HOST_OK)
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(false)
+    idx_bool(scope, st, ST_HOST_OK)
 }
 
 fn zoned_set<'s>(
@@ -585,12 +548,11 @@ fn bind_dtf_args<'s>(
     let tz = resolve_tz(scope, global);
     if a1.is_undefined() || !a1.is_object() {
         let o = v8::Object::new(scope);
-        let tz_v = v8_str(scope, &tz);
-        set_prop(scope, o, "timeZone", tz_v.into());
+        set_prop_str(scope, o, "timeZone", &tz);
         args_arr.set_index(scope, 1, o.into());
         return Some((None, Some(o), loc_snoop));
     }
-    let Ok(orig_opts) = Local::<v8::Object>::try_from(a1) else {
+    let Some(orig_opts) = as_obj(a1) else {
         return Some((None, None, loc_snoop));
     };
     let (px, exp_box, recorded) = wrap_tz_options_proxy(scope, orig_opts, &tz)?;
@@ -631,10 +593,9 @@ fn build_locale_date_args<'s>(
     let (options, recorded): (Local<v8::Object>, Option<Local<v8::Object>>) =
         if a1.is_undefined() || !a1.is_object() {
             let o = v8::Object::new(scope);
-            let tz_v = v8_str(scope, &tz);
-            set_prop(scope, o, "timeZone", tz_v.into());
+            set_prop_str(scope, o, "timeZone", &tz);
             (o, Some(o))
-        } else if let Ok(orig_opts) = Local::<v8::Object>::try_from(a1) {
+        } else if let Some(orig_opts) = as_obj(a1) {
             let (px, _, rec) = wrap_tz_options_proxy(scope, orig_opts, &tz)?;
             (px, Some(rec))
         } else {
@@ -647,11 +608,7 @@ fn build_locale_date_args<'s>(
     Some((out, recorded, loc_snoop))
 }
 
-unsafe extern "C" fn cb_lang_list(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_lang_list(scope, global, _, mut rv) {
     let list = lang_list_vec(scope, global);
     let arr = v8::Array::new(scope, list.len() as i32);
     for (i, s) in list.iter().enumerate() {
@@ -659,20 +616,14 @@ unsafe extern "C" fn cb_lang_list(info: *const FunctionCallbackInfo) {
         arr.set_index(scope, i as u32, sv.into());
     }
     rv.set(arr.into());
-}
+});
 
-unsafe extern "C" fn cb_locale_arg(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_locale_arg(scope, global, args, mut rv) {
     let out = resolve_locale_arg(scope, global, args.get(0));
     rv.set(out);
-}
+});
 
-unsafe extern "C" fn cb_carrier_noop(_info: *const FunctionCallbackInfo) {}
+unsafe extern "C" fn cb_carrier_noop(_info: *const v8::FunctionCallbackInfo) {}
 
 // Proxy trap dispatcher ops:
 //  0: DTF construct(target, args, newTarget)
@@ -715,7 +666,7 @@ unsafe extern "C" fn cb_proxy_trap(info: *const FunctionCallbackInfo) {
             let mut exp_box = None;
             let mut rec_opts = None;
             let mut loc_snoop = None;
-            if let Ok(arr) = Local::<v8::Array>::try_from(a) {
+            if let Some(arr) = as_arr(a) {
                 let Some((eb, rec, ls)) = bind_dtf_args(scope, global, arr) else {
                     return;
                 };
@@ -755,7 +706,7 @@ unsafe extern "C" fn cb_proxy_trap(info: *const FunctionCallbackInfo) {
                     .and_then(|b| b.get_index(scope, 0))
                     .is_some_and(|v| v.boolean_value(scope));
                 if explicit_tz {
-                    if let Ok(ro) = Local::<v8::Object>::try_from(res) {
+                    if let Some(ro) = as_obj(res) {
                         let pk = dtf_explicit_tz_priv(scope);
                         let tv = v8::Boolean::new(scope, true);
                         let _ = ro.set_private(scope, pk, tv.into());
@@ -770,7 +721,7 @@ unsafe extern "C" fn cb_proxy_trap(info: *const FunctionCallbackInfo) {
             let mut exp_box = None;
             let mut rec_opts = None;
             let mut loc_snoop = None;
-            if let Ok(arr) = Local::<v8::Array>::try_from(a) {
+            if let Some(arr) = as_arr(a) {
                 let Some((eb, rec, ls)) = bind_dtf_args(scope, global, arr) else {
                     return;
                 };
@@ -802,7 +753,7 @@ unsafe extern "C" fn cb_proxy_trap(info: *const FunctionCallbackInfo) {
                     .and_then(|b| b.get_index(scope, 0))
                     .is_some_and(|v| v.boolean_value(scope));
                 if explicit_tz {
-                    if let Ok(ro) = Local::<v8::Object>::try_from(res) {
+                    if let Some(ro) = as_obj(res) {
                         let pk = dtf_explicit_tz_priv(scope);
                         let tv = v8::Boolean::new(scope, true);
                         let _ = ro.set_private(scope, pk, tv.into());
@@ -816,21 +767,17 @@ unsafe extern "C" fn cb_proxy_trap(info: *const FunctionCallbackInfo) {
             let this_arg = args.get(1);
             let a = args.get(2);
             if let Some(res) = reflect_apply(scope, global, target, this_arg, a) {
-                let is_explicit = Local::<v8::Object>::try_from(this_arg)
-                    .ok()
+                let is_explicit = as_obj(this_arg)
                     .and_then(|to| {
                         let pk = dtf_explicit_tz_priv(scope);
                         to.get_private(scope, pk)
                     })
                     .is_some_and(|v| v.is_true());
                 if !is_explicit {
-                    if let Ok(obj) = Local::<v8::Object>::try_from(res) {
-                        if get_prop(scope, obj, "timeZone").map(|v| v.to_rust_string_lossy(scope))
-                            == Some("UTC".to_string())
-                        {
+                    if let Some(obj) = as_obj(res) {
+                        if prop_str_lossy(scope, obj, "timeZone") == Some("UTC".to_string()) {
                             let tz = resolve_tz(scope, global);
-                            let tz_v = v8_str(scope, &tz);
-                            set_prop(scope, obj, "timeZone", tz_v.into());
+                            set_prop_str(scope, obj, "timeZone", &tz);
                         }
                     }
                 }
@@ -847,7 +794,7 @@ unsafe extern "C" fn cb_proxy_trap(info: *const FunctionCallbackInfo) {
                 }
                 return;
             }
-            let Ok(date) = Local::<v8::Object>::try_from(this_arg) else {
+            let Some(date) = as_obj(this_arg) else {
                 return;
             };
             match op {
@@ -878,10 +825,7 @@ unsafe extern "C" fn cb_proxy_trap(info: *const FunctionCallbackInfo) {
                         reflect_apply(scope, global, target, this_arg, new_args.into())
                     {
                         if let Some((tags, non_str)) = loc_snoop {
-                            if let Some(dtf_ctor) = st
-                                .get_index(scope, ST_ORIG_DTF)
-                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                            {
+                            if let Some(dtf_ctor) = idx_obj(scope, st, ST_ORIG_DTF) {
                                 if locales_fell_back_to_default(scope, dtf_ctor, tags, non_str) {
                                     let dtag = default_locale_tag(scope, global);
                                     let retry_a = v8::Array::new(scope, 2);
@@ -982,7 +926,7 @@ unsafe extern "C" fn cb_proxy_trap(info: *const FunctionCallbackInfo) {
             let target = args.get(0);
             let a = args.get(1);
             let nt = args.get(2);
-            if let Ok(arr) = Local::<v8::Array>::try_from(a) {
+            if let Some(arr) = as_arr(a) {
                 if arr.length() == 1 && !host_matches_tz(scope, global, st) {
                     let v0 = arr
                         .get_index(scope, 0)
@@ -1047,10 +991,7 @@ unsafe extern "C" fn cb_proxy_trap(info: *const FunctionCallbackInfo) {
             }
         }
         26 => {
-            if let Some(orig_date) = st
-                .get_index(scope, ST_ORIG_DATE)
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            {
+            if let Some(orig_date) = idx_fn(scope, st, ST_ORIG_DATE) {
                 if let Some(now) = orig_date.new_instance(scope, &[]) {
                     if let Some(s) = format_zoned(scope, global, st, now, "all") {
                         rv.set(v8_str(scope, &s).into());
@@ -1065,7 +1006,7 @@ unsafe extern "C" fn cb_proxy_trap(info: *const FunctionCallbackInfo) {
             let mut loc_snoop = None;
             let mut orig_opts_val: Option<Local<v8::Value>> = None;
             let mut used_default = false;
-            if let Ok(arr) = Local::<v8::Array>::try_from(a) {
+            if let Some(arr) = as_arr(a) {
                 let a0 = arr
                     .get_index(scope, 0)
                     .unwrap_or_else(|| v8::undefined(scope).into());
@@ -1122,7 +1063,7 @@ unsafe extern "C" fn cb_proxy_trap(info: *const FunctionCallbackInfo) {
             let mut loc_snoop = None;
             let mut orig_opts_val: Option<Local<v8::Value>> = None;
             let mut used_default = false;
-            if let Ok(arr) = Local::<v8::Array>::try_from(a) {
+            if let Some(arr) = as_arr(a) {
                 let a0 = arr
                     .get_index(scope, 0)
                     .unwrap_or_else(|| v8::undefined(scope).into());
@@ -1263,8 +1204,7 @@ fn wrap_method<'s>(
     slot: i32,
     op: i32,
 ) -> Option<Local<'s, v8::Object>> {
-    let orig =
-        get_prop(scope, proto, name).and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let orig = prop_fn(scope, proto, name)?;
     let handler = v8::Object::new(scope);
     let apply_fn = mk_fn(scope, cb_proxy_trap, "apply", 3, pack_data(slot, op));
     set_prop(scope, handler, "apply", apply_fn.into());
@@ -1285,24 +1225,16 @@ pub fn install_intl_date_persona(scope: &mut v8::PinScope<'_, '_>, global: Local
     def_hidden_prop(scope, global, "__ditingLangList", ll_fn.into());
     def_hidden_prop(scope, global, "__ditingLocaleArg", la_fn.into());
 
-    let Some(intl) =
-        get_prop(scope, global, "Intl").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(intl) = prop_obj(scope, global, "Intl") else {
         return;
     };
-    let Some(orig_dtf) = get_prop(scope, intl, "DateTimeFormat")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(orig_dtf) = prop_fn(scope, intl, "DateTimeFormat") else {
         return;
     };
-    let Some(orig_date) =
-        get_prop(scope, global, "Date").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(orig_date) = prop_fn(scope, global, "Date") else {
         return;
     };
-    let Some(date_proto) = get_prop(scope, orig_date.into(), "prototype")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(date_proto) = prop_obj(scope, orig_date.into(), "prototype") else {
         return;
     };
 
@@ -1342,9 +1274,7 @@ pub fn install_intl_date_persona(scope: &mut v8::PinScope<'_, '_>, global: Local
             );
         }
     }
-    if let Some(dtf_proto) = get_prop(scope, orig_dtf.into(), "prototype")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(dtf_proto) = prop_obj(scope, orig_dtf.into(), "prototype") {
         let _ = wrap_method(scope, global, dtf_proto, "resolvedOptions", slot, 2);
     }
 
@@ -1382,9 +1312,7 @@ pub fn install_intl_date_persona(scope: &mut v8::PinScope<'_, '_>, global: Local
 
     // 4. Other 7 Intl.* constructors
     for &cname in INTL_CTORS {
-        let Some(orig) =
-            get_prop(scope, intl, cname).and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        else {
+        let Some(orig) = prop_fn(scope, intl, cname) else {
             continue;
         };
         if get_prop(scope, orig.into(), "prototype")
@@ -1397,9 +1325,7 @@ pub fn install_intl_date_persona(scope: &mut v8::PinScope<'_, '_>, global: Local
             if let Some(wrapped) = v8::Proxy::new(scope, orig.into(), h) {
                 set_prop(scope, intl, cname, wrapped.into());
                 set_proto_ctor(scope, orig.into(), wrapped.into());
-                if let Some(proto) = get_prop(scope, orig.into(), "prototype")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
+                if let Some(proto) = prop_obj(scope, orig.into(), "prototype") {
                     let _ = wrap_method(scope, global, proto, "resolvedOptions", slot, 32);
                 }
                 let _ = call_global(
@@ -1414,22 +1340,14 @@ pub fn install_intl_date_persona(scope: &mut v8::PinScope<'_, '_>, global: Local
 
     // 5. Number / BigInt / String locale methods
     for ctor_name in ["Number", "BigInt"] {
-        if let Some(ctor) =
-            get_prop(scope, global, ctor_name).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            if let Some(proto) = get_prop(scope, ctor, "prototype")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+        if let Some(ctor) = prop_obj(scope, global, ctor_name) {
+            if let Some(proto) = prop_obj(scope, ctor, "prototype") {
                 let _ = wrap_method(scope, global, proto, "toLocaleString", slot, 29);
             }
         }
     }
-    if let Some(ctor) =
-        get_prop(scope, global, "String").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        if let Some(proto) =
-            get_prop(scope, ctor, "prototype").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+    if let Some(ctor) = prop_obj(scope, global, "String") {
+        if let Some(proto) = prop_obj(scope, ctor, "prototype") {
             let _ = wrap_method(scope, global, proto, "localeCompare", slot, 30);
         }
     }

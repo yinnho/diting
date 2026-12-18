@@ -17,6 +17,7 @@ use crate::modules::RequestedModuleType;
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
 use super::finalize_window::make_native_fn;
 use super::script_prep_d1l::decode_data_text_url_rust;
+use super::v8_util::{as_obj, prop_obj, prop_str, set_prop_str};
 use super::worker_classic_d1m::{define_readonly_self, extract_data_url_mime, stamp_err_loc};
 use super::worker_d1m::{
     call_method, log_console_error, mk_step_fn, promise_reject, promise_resolve,
@@ -588,7 +589,7 @@ pub(crate) fn try_worker_dynamic_import<'s>(
             true,
             snap,
         );
-        if let Some(po) = graph_p.and_then(|v| Local::<v8::Object>::try_from(v).ok()) {
+        if let Some(po) = graph_p.and_then(as_obj) {
             let dctx = v8::Array::new(mscope, 4);
             let r_num = v8::Number::new(mscope, realm_id as f64);
             let rid_num = v8::Number::new(mscope, resolver_id as f64);
@@ -779,13 +780,10 @@ fn snapshot_blob_url_sync(
     ) {
         return Some((e.bytes.to_vec(), Some(e.mime)));
     }
-    let bo = get_prop(scope, global, "__blobObjs")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let bo = prop_obj(scope, global, "__blobObjs")
         .and_then(|m| get_prop(scope, m, blob_url))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    let mime = get_prop(scope, bo, "type")
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope));
+        .and_then(as_obj)?;
+    let mime = prop_str(scope, bo, "type");
     let bv = get_prop(scope, bo, "_bytes")?;
     let view = Local::<v8::ArrayBufferView>::try_from(bv).ok()?;
     let mut raw = vec![0u8; view.byte_length()];
@@ -799,9 +797,7 @@ fn check_doc_worker_mod_csp(
     csp_kind: &str,
     url: &str,
 ) -> bool {
-    let Some(ops) =
-        get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(ops) = prop_obj(scope, global, "_OPS") else {
         return true;
     };
     let kv = v8_str(scope, csp_kind);
@@ -847,8 +843,7 @@ pub(super) fn load_children_promise_opts<'s>(
         )?;
         arr.set_index(scope, i as u32, dp);
     }
-    let pc =
-        get_prop(scope, global, "Promise").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let pc = prop_obj(scope, global, "Promise")?;
     call_method(scope, pc, "all", &[arr.into()])
 }
 
@@ -1007,15 +1002,12 @@ fn ensure_module_graph_opts<'s>(
     // creator document's CSP (`worker-src` / `connect-src` for JSON) before the
     // initial request and before every redirect hop via `op_csp_fetch_url`.
     if !is_dynamic {
-        if let Some(ops) =
-            get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(ops) = prop_obj(scope, global, "_OPS") {
             if get_prop(scope, ops, "op_csp_fetch_url").is_some_and(|v| v.is_function()) {
                 // HTML §10.2.5: initial static module graph fetches use the outside
                 // settings object's origin (even when the root script is a `data:` URL;
                 // opaque `"null"` applies to dynamic `import()` inside the worker).
-                let page_origin = get_prop(scope, global, "location")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                let page_origin = prop_obj(scope, global, "location")
                     .and_then(|l| get_prop(scope, l, "href"))
                     .filter(|v| v.is_string())
                     .and_then(|v| url::Url::parse(&v.to_rust_string_lossy(scope)).ok())
@@ -1050,7 +1042,7 @@ fn ensure_module_graph_opts<'s>(
                         rp.into(),
                     ],
                 )
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
                 {
                     let f_ok = mk_step_fn(scope, cb_worker_mod_step, "", 1, 4, fbox.into());
                     let f_clean = mk_step_fn(scope, cb_worker_mod_step, "", 1, 3, fbox.into());
@@ -1094,18 +1086,15 @@ fn ensure_module_graph_opts<'s>(
     };
     if let Some(av) = accept_val {
         let hdrs = v8::Object::new(scope);
-        let av_s = v8_str(scope, av);
-        set_prop(scope, hdrs, "Accept", av_s.into());
+        set_prop_str(scope, hdrs, "Accept", av);
         set_prop(scope, init, "headers", hdrs.into());
     }
-    let fp = call_global(scope, global, "fetch", &[uv.into(), init.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let fp = call_global(scope, global, "fetch", &[uv.into(), init.into()]).and_then(as_obj)?;
 
     let f_chk = mk_step_fn(scope, cb_worker_mod_step, "", 1, 1, fbox.into());
     let f_comp = mk_step_fn(scope, cb_worker_mod_step, "", 1, 2, fbox.into());
     let f_clean = mk_step_fn(scope, cb_worker_mod_step, "", 1, 3, fbox.into());
-    let p1 = call_method(scope, fp, "then", &[f_chk.into(), f_clean.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let p1 = call_method(scope, fp, "then", &[f_chk.into(), f_clean.into()]).and_then(as_obj)?;
     let p2 = call_method(scope, p1, "then", &[f_comp.into()])?;
     if let Ok(p2_prom) = Local::<v8::Promise>::try_from(p2) {
         let mut borrow = reg.borrow_mut();
@@ -1225,10 +1214,7 @@ pub(super) fn start_worker_module<'s>(
         .or_else(|| get_prop(scope, owner, "credentials").filter(|v| v.is_string()))
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_else(|| "same-origin".to_string());
-    let ref_pol = get_prop(scope, owner, "_respReferrerPolicy")
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let ref_pol = prop_str(scope, owner, "_respReferrerPolicy").unwrap_or_default();
 
     let realm_id = {
         let mut borrow = reg.borrow_mut();
@@ -1291,8 +1277,8 @@ pub(super) fn start_worker_module<'s>(
         }
     };
 
-    let Some(deps_p) = load_children_promise(scope, global, &reg, realm_id, &root_reqs)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let Some(deps_p) =
+        load_children_promise(scope, global, &reg, realm_id, &root_reqs).and_then(as_obj)
     else {
         fire_bootstrap_fail(scope, global, kind, owner);
         return;

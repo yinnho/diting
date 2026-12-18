@@ -2,7 +2,7 @@
 //! ECMA-262 `ToPrimitive`, explicit-vs-local date string classification, and
 //! timezone-adjusted `Date.parse` / single-arg `new Date(value)`.
 
-use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::{self, Local};
 
 use super::blob_form_d1e::{get_prop, set_prop, v8_str};
 use super::finalize_window::make_native_fn;
@@ -106,7 +106,10 @@ fn strip_date_comments(s: &str) -> String {
     out
 }
 
-use super::v8_util::is_ascii_digits;
+use super::v8_util::{
+    as_arr, as_fn, as_obj, idx_arr, idx_bool, idx_obj, is_ascii_digits, prop_fn, prop_obj,
+    prop_str, prop_str_lossy, set_prop_str, webidl_cb,
+};
 
 /// True iff `s` is an exact ISO-8601 date-only form (`YYYY`, `YYYY-MM`,
 /// `YYYY-MM-DD`, or `±YYYYYY`, `±YYYYYY-MM`, `±YYYYYY-MM-DD`) with NO
@@ -241,11 +244,11 @@ pub(crate) fn to_primitive_default<'s>(
     if !val.is_object() {
         return Some(val);
     }
-    let obj = Local::<v8::Object>::try_from(val).ok()?;
+    let obj = as_obj(val)?;
     let sym = v8::Symbol::get_to_primitive(scope);
     let exotic = obj.get(scope, sym.into())?;
     if !exotic.is_null_or_undefined() {
-        let Ok(f) = Local::<v8::Function>::try_from(exotic) else {
+        let Some(f) = as_fn(exotic) else {
             let msg = v8_str(scope, "Cannot convert object to primitive value");
             let err = v8::Exception::type_error(scope, msg);
             scope.throw_exception(err);
@@ -263,7 +266,7 @@ pub(crate) fn to_primitive_default<'s>(
     }
     for name in ["valueOf", "toString"] {
         let m = get_prop(scope, obj, name)?;
-        if let Ok(f) = Local::<v8::Function>::try_from(m) {
+        if let Some(f) = as_fn(m) {
             let res = f.call(scope, val, &[])?;
             if !res.is_object() {
                 return Some(res);
@@ -282,77 +285,95 @@ fn is_canonical_arr_idx(s: &str) -> bool {
     !s.is_empty() && (s == "0" || (!s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit())))
 }
 
-/// Transparent Proxy around an options object: forwards every `get` to
-/// `Reflect.get(orig_opts, key, orig_opts)` so property read order and
-/// `this === options` match native V8 verbatim, while substituting `tz`
-/// when `timeZone` resolves to `undefined` and recording read options.
-/// `data` = `[orig_opts, tz_str, explicit_box, recorded_opts]`.
-pub(crate) unsafe extern "C" fn cb_tz_opts_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
-        return;
-    };
-    let Some(orig_opts) = ctx.get_index(scope, 0) else {
-        return;
-    };
-    let key = args.get(1);
-    let global = scope.get_current_context().global(scope);
-    let Some(refl) =
-        get_prop(scope, global, "Reflect").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
-        return;
-    };
-    let Some(rget) =
-        get_prop(scope, refl, "get").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
-        return;
-    };
-    let Some(val) = rget.call(scope, refl.into(), &[orig_opts, key, orig_opts]) else {
-        return;
-    };
-    let is_tz = key.is_string() && key.to_rust_string_lossy(scope) == "timeZone";
-    let out_val = if is_tz {
-        if val.is_undefined() {
-            ctx.get_index(scope, 1).unwrap_or(val)
+webidl_cb!(
+    /// Transparent Proxy around an options object: forwards every `get` to
+    /// `Reflect.get(orig_opts, key, orig_opts)` so property read order and
+    /// `this === options` match native V8 verbatim, while substituting `tz`
+    /// when `timeZone` resolves to `undefined` and recording read options.
+    /// `data` = `[orig_opts, tz_str, explicit_box, recorded_opts]`.
+    pub(crate) fn cb_tz_opts_get(scope, args, mut rv) {
+        let Some(ctx) = as_arr(args.data()) else {
+            return;
+        };
+        let Some(orig_opts) = ctx.get_index(scope, 0) else {
+            return;
+        };
+        let key = args.get(1);
+        let global = scope.get_current_context().global(scope);
+        let Some(refl) = prop_obj(scope, global, "Reflect") else {
+            return;
+        };
+        let Some(rget) = prop_fn(scope, refl, "get") else {
+            return;
+        };
+        let Some(val) = rget.call(scope, refl.into(), &[orig_opts, key, orig_opts]) else {
+            return;
+        };
+        let is_tz = key.is_string() && key.to_rust_string_lossy(scope) == "timeZone";
+        let out_val = if is_tz {
+            if val.is_undefined() {
+                ctx.get_index(scope, 1).unwrap_or(val)
+            } else {
+                if let Some(eb) = idx_arr(scope, ctx, 2) {
+                    let tv = v8::Boolean::new(scope, true);
+                    eb.set_index(scope, 0, tv.into());
+                }
+                val
+            }
         } else {
-            if let Some(eb) = ctx
-                .get_index(scope, 2)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            {
-                let tv = v8::Boolean::new(scope, true);
-                eb.set_index(scope, 0, tv.into());
-            }
             val
+        };
+        if !key.is_symbol() {
+            if let Some(rec) = idx_obj(scope, ctx, 3) {
+                let _ = rec.set(scope, key, out_val);
+            }
         }
-    } else {
-        val
-    };
-    if !key.is_symbol() {
-        if let Some(rec) = ctx
-            .get_index(scope, 3)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            let _ = rec.set(scope, key, out_val);
-        }
+        rv.set(out_val);
     }
-    rv.set(out_val);
-}
+);
 
-/// Transparent Proxy `get` trap around an arbitrary `locales` object so V8
-/// observes exact property-access traces while we record whether any
-/// requested tags were present (for empty `{}` / unsupported `['zz-ZZ']` fallback).
-/// `data` = `[orig_locales, tags_arr, had_non_string_box]`.
-pub(crate) unsafe extern "C" fn cb_loc_snoop_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(
+    /// Transparent Proxy `get` trap around an arbitrary `locales` object so V8
+    /// observes exact property-access traces while we record whether any
+    /// requested tags were present (for empty `{}` / unsupported `['zz-ZZ']` fallback).
+    /// `data` = `[orig_locales, tags_arr, had_non_string_box]`.
+    pub(crate) fn cb_loc_snoop_get(scope, args, mut rv) {
+        let Some(ctx) = as_arr(args.data()) else {
+            return;
+        };
+        let Some(orig) = ctx.get_index(scope, 0) else {
+            return;
+        };
+        let key = args.get(1);
+        let global = scope.get_current_context().global(scope);
+        let Some(refl) = prop_obj(scope, global, "Reflect") else {
+            return;
+        };
+        let Some(rget) = prop_fn(scope, refl, "get") else {
+            return;
+        };
+        let Some(val) = rget.call(scope, refl.into(), &[orig, key, orig]) else {
+            return;
+        };
+        if key.is_string() && is_canonical_arr_idx(&key.to_rust_string_lossy(scope)) {
+            if val.is_string() {
+                if let Some(tags) = idx_arr(scope, ctx, 1) {
+                    let n = tags.length();
+                    tags.set_index(scope, n, val);
+                }
+            } else if !val.is_undefined() {
+                if let Some(hb) = idx_arr(scope, ctx, 2) {
+                    let tv = v8::Boolean::new(scope, true);
+                    hb.set_index(scope, 0, tv.into());
+                }
+            }
+        }
+        rv.set(val);
+    }
+);
+
+webidl_cb!(pub(crate) fn cb_loc_snoop_has(scope, args, mut rv) {
+    let Some(ctx) = as_arr(args.data()) else {
         return;
     };
     let Some(orig) = ctx.get_index(scope, 0) else {
@@ -360,69 +381,16 @@ pub(crate) unsafe extern "C" fn cb_loc_snoop_get(info: *const FunctionCallbackIn
     };
     let key = args.get(1);
     let global = scope.get_current_context().global(scope);
-    let Some(refl) =
-        get_prop(scope, global, "Reflect").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(refl) = prop_obj(scope, global, "Reflect") else {
         return;
     };
-    let Some(rget) =
-        get_prop(scope, refl, "get").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
-        return;
-    };
-    let Some(val) = rget.call(scope, refl.into(), &[orig, key, orig]) else {
-        return;
-    };
-    if key.is_string() && is_canonical_arr_idx(&key.to_rust_string_lossy(scope)) {
-        if val.is_string() {
-            if let Some(tags) = ctx
-                .get_index(scope, 1)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            {
-                let n = tags.length();
-                tags.set_index(scope, n, val);
-            }
-        } else if !val.is_undefined() {
-            if let Some(hb) = ctx
-                .get_index(scope, 2)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            {
-                let tv = v8::Boolean::new(scope, true);
-                hb.set_index(scope, 0, tv.into());
-            }
-        }
-    }
-    rv.set(val);
-}
-
-pub(crate) unsafe extern "C" fn cb_loc_snoop_has(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
-        return;
-    };
-    let Some(orig) = ctx.get_index(scope, 0) else {
-        return;
-    };
-    let key = args.get(1);
-    let global = scope.get_current_context().global(scope);
-    let Some(refl) =
-        get_prop(scope, global, "Reflect").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
-        return;
-    };
-    let Some(rhas) =
-        get_prop(scope, refl, "has").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(rhas) = prop_fn(scope, refl, "has") else {
         return;
     };
     if let Some(val) = rhas.call(scope, refl.into(), &[orig, key]) {
         rv.set(val);
     }
-}
+});
 
 pub(crate) fn wrap_locale_snooper<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -462,18 +430,15 @@ pub(crate) fn locales_fell_back_to_default(
     tags: Local<'_, v8::Array>,
     non_str: Local<'_, v8::Array>,
 ) -> bool {
-    if non_str
-        .get_index(scope, 0)
-        .is_some_and(|v| v.boolean_value(scope))
-    {
+    if idx_bool(scope, non_str, 0) {
         return false;
     }
     if tags.length() == 0 {
         return true;
     }
     v8::tc_scope!(let tc, scope);
-    let supported = call_method(tc, ctor_obj, "supportedLocalesOf", &[tags.into()])
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok());
+    let supported =
+        call_method(tc, ctor_obj, "supportedLocalesOf", &[tags.into()]).and_then(as_arr);
     if tc.has_caught() {
         tc.reset();
         return false;
@@ -552,8 +517,7 @@ pub(crate) fn format_zoned_with(
     let opts = v8::Object::new(scope);
     let tz_v = v8_str(scope, tz);
     set_prop(scope, opts, "timeZone", tz_v.into());
-    let h23 = v8_str(scope, "h23");
-    set_prop(scope, opts, "hourCycle", h23.into());
+    set_prop_str(scope, opts, "hourCycle", "h23");
     let short_s = v8_str(scope, "short");
     set_prop(scope, opts, "weekday", short_s.into());
     let num_s = v8_str(scope, "numeric");
@@ -564,12 +528,11 @@ pub(crate) fn format_zoned_with(
     set_prop(scope, opts, "hour", d2.into());
     set_prop(scope, opts, "minute", d2.into());
     set_prop(scope, opts, "second", d2.into());
-    let lo_s = v8_str(scope, "longOffset");
-    set_prop(scope, opts, "timeZoneName", lo_s.into());
+    set_prop_str(scope, opts, "timeZoneName", "longOffset");
     let en_us = v8_str(scope, "en-US");
     let dtf = orig_dtf.new_instance(scope, &[en_us.into(), opts.into()])?;
     let parts_v = call_method(scope, dtf, "formatToParts", &[date.into()])?;
-    let parts = Local::<v8::Array>::try_from(parts_v).ok()?;
+    let parts = as_arr(parts_v)?;
 
     let mut weekday = String::new();
     let mut year = String::new();
@@ -580,21 +543,14 @@ pub(crate) fn format_zoned_with(
     let mut second = String::new();
     let mut tz_off = String::new();
     for i in 0..parts.length() {
-        let Some(p) = parts
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(p) = idx_obj(scope, parts, i) else {
             continue;
         };
-        let ty = get_prop(scope, p, "type")
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
+        let ty = prop_str_lossy(scope, p, "type").unwrap_or_default();
         if ty == "literal" {
             continue;
         }
-        let val = get_prop(scope, p, "value")
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
+        let val = prop_str_lossy(scope, p, "value").unwrap_or_default();
         match ty.as_str() {
             "weekday" => weekday = val,
             "year" => year = val,
@@ -610,21 +566,15 @@ pub(crate) fn format_zoned_with(
 
     let opts2 = v8::Object::new(scope);
     set_prop(scope, opts2, "timeZone", tz_v.into());
-    let long_s = v8_str(scope, "long");
-    set_prop(scope, opts2, "timeZoneName", long_s.into());
+    set_prop_str(scope, opts2, "timeZoneName", "long");
     let ui_v = v8_str(scope, ui_lang);
     let mut tz_name = tz.to_string();
     if let Some(dtf2) = orig_dtf.new_instance(scope, &[ui_v.into(), opts2.into()]) {
         if let Some(p2v) = call_method(scope, dtf2, "formatToParts", &[date.into()]) {
-            if let Ok(p2) = Local::<v8::Array>::try_from(p2v) {
+            if let Some(p2) = as_arr(p2v) {
                 for i in 0..p2.length() {
-                    if let Some(p) = p2
-                        .get_index(scope, i)
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    {
-                        if get_prop(scope, p, "type").map(|v| v.to_rust_string_lossy(scope))
-                            == Some("timeZoneName".to_string())
-                        {
+                    if let Some(p) = idx_obj(scope, p2, i) {
+                        if prop_str_lossy(scope, p, "type") == Some("timeZoneName".to_string()) {
                             if let Some(val) = get_prop(scope, p, "value") {
                                 tz_name = val.to_rust_string_lossy(scope);
                                 break;
@@ -665,7 +615,7 @@ pub(crate) fn stamp_intl_default_locale(
     inst: Local<'_, v8::Value>,
     tag: &str,
 ) {
-    let Ok(obj) = Local::<v8::Object>::try_from(inst) else {
+    let Some(obj) = as_obj(inst) else {
         return;
     };
     let base = tag.split("-u-").next().unwrap_or(tag);
@@ -698,10 +648,7 @@ pub(crate) fn fix_intl_resolved_locale(
     else {
         return;
     };
-    let Some(cur_s) = get_prop(scope, ro, "locale")
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope))
-    else {
+    let Some(cur_s) = prop_str(scope, ro, "locale") else {
         return;
     };
     let (cur_base, cur_ext) = match cur_s.split_once("-u-") {
@@ -716,8 +663,7 @@ pub(crate) fn fix_intl_resolved_locale(
             Some(e) => format!("{def_s}-u-{e}"),
             None => def_s,
         };
-        let mv = v8_str(scope, &merged);
-        set_prop(scope, ro, "locale", mv.into());
+        set_prop_str(scope, ro, "locale", &merged);
     }
 }
 
@@ -728,10 +674,8 @@ pub(crate) fn reflect_construct<'s>(
     args_arr: Local<'s, v8::Value>,
     new_target: Local<'s, v8::Value>,
 ) -> Option<Local<'s, v8::Value>> {
-    let refl =
-        get_prop(scope, global, "Reflect").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    let f =
-        get_prop(scope, refl, "construct").and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let refl = prop_obj(scope, global, "Reflect")?;
+    let f = prop_fn(scope, refl, "construct")?;
     f.call(scope, refl.into(), &[target, args_arr, new_target])
 }
 
@@ -742,9 +686,8 @@ pub(crate) fn reflect_apply<'s>(
     this_arg: Local<'s, v8::Value>,
     args_arr: Local<'s, v8::Value>,
 ) -> Option<Local<'s, v8::Value>> {
-    let refl =
-        get_prop(scope, global, "Reflect").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    let f = get_prop(scope, refl, "apply").and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let refl = prop_obj(scope, global, "Reflect")?;
+    let f = prop_fn(scope, refl, "apply")?;
     f.call(scope, refl.into(), &[target, this_arg, args_arr])
 }
 
@@ -753,9 +696,7 @@ pub(crate) fn set_proto_ctor(
     orig: Local<v8::Object>,
     wrapped: Local<v8::Value>,
 ) {
-    if let Some(proto) =
-        get_prop(scope, orig, "prototype").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(proto) = prop_obj(scope, orig, "prototype") {
         let k = v8_str(scope, "constructor");
         let mut desc = v8::PropertyDescriptor::new_from_value_writable(wrapped, true);
         desc.set_enumerable(false);

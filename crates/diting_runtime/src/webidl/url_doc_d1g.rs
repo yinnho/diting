@@ -4,10 +4,7 @@
 //! - `url_face.js`
 //! - `domdocurl.js`
 
-use v8::{
-    self, FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, PropertyAttribute,
-    ReturnValue,
-};
+use v8::{self, Local, Name, PropertyAttribute};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::convert::throw_type_error;
@@ -50,10 +47,13 @@ pub(crate) fn url_doc_d1g_external_refs() -> [RawCb; 27] {
     ]
 }
 
-unsafe extern "C" fn cb_ud_d1g_u1(_info: *const FunctionCallbackInfo) {}
-unsafe extern "C" fn cb_ud_d1g_u2(_info: *const FunctionCallbackInfo) {}
+unsafe extern "C" fn cb_ud_d1g_u1(_info: *const v8::FunctionCallbackInfo) {}
+unsafe extern "C" fn cb_ud_d1g_u2(_info: *const v8::FunctionCallbackInfo) {}
 
-use super::v8_util::mark_native_val as mark_native;
+use super::v8_util::{
+    as_obj, mark_native_val as mark_native, prop_bool, prop_fn, prop_obj, prop_to_str,
+    read_slot_obj, webidl_cb,
+};
 
 // ============================================================================
 // 1. url_face.js
@@ -66,7 +66,7 @@ fn url_parse_from_strs<'s>(
     base_s: Local<'_, v8::String>,
 ) -> Option<Local<'s, v8::Object>> {
     v8::tc_scope!(let tc, scope);
-    let ops = get_prop(tc, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let ops = prop_obj(tc, global, "_OPS")?;
     let raw = call_method(tc, ops, "op_url_parse", &[url_s.into(), base_s.into()]);
     if tc.has_caught() {
         tc.reset();
@@ -78,8 +78,8 @@ fn url_parse_from_strs<'s>(
         tc.reset();
         return None;
     }
-    let obj = Local::<v8::Object>::try_from(parsed?).ok()?;
-    if get_prop(tc, obj, "ok").is_some_and(|v| v.boolean_value(tc)) {
+    let obj = as_obj(parsed?)?;
+    if prop_bool(tc, obj, "ok") {
         Some(obj)
     } else {
         None
@@ -115,7 +115,7 @@ fn url_set_op<'s>(
     let val_s = value.to_string(scope)?;
     let val_usv = v8_str(scope, &val_s.to_rust_string_lossy(scope));
     v8::tc_scope!(let tc, scope);
-    let ops = get_prop(tc, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let ops = prop_obj(tc, global, "_OPS")?;
     let raw = call_method(
         tc,
         ops,
@@ -132,8 +132,8 @@ fn url_set_op<'s>(
         tc.reset();
         return None;
     }
-    let obj = Local::<v8::Object>::try_from(parsed?).ok()?;
-    if get_prop(tc, obj, "ok").is_some_and(|v| v.boolean_value(tc)) {
+    let obj = as_obj(parsed?)?;
+    if prop_bool(tc, obj, "ok") {
         Some(obj)
     } else {
         None
@@ -153,7 +153,7 @@ fn url_resolve_op<'s>(
         base.to_string(scope)?
     };
     v8::tc_scope!(let tc, scope);
-    let ops = get_prop(tc, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let ops = prop_obj(tc, global, "_OPS")?;
     let res = call_method(tc, ops, "op_url_resolve", &[href_s.into(), base_s.into()]);
     if tc.has_caught() {
         tc.reset();
@@ -167,26 +167,14 @@ fn url_resolve_op<'s>(
     }
 }
 
-unsafe extern "C" fn cb_url_parse_op(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_url_parse_op(scope, global, args, mut rv) {
     match url_parse_op(scope, global, args.get(0), args.get(1)) {
         Some(obj) => rv.set(obj.into()),
         None => rv.set_null(),
     }
-}
+});
 
-unsafe extern "C" fn cb_url_set_op(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_url_set_op(scope, global, args, mut rv) {
     let part = args
         .get(1)
         .to_string(scope)
@@ -196,20 +184,14 @@ unsafe extern "C" fn cb_url_set_op(info: *const FunctionCallbackInfo) {
         Some(obj) => rv.set(obj.into()),
         None => rv.set_null(),
     }
-}
+});
 
-unsafe extern "C" fn cb_url_resolve_op(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_url_resolve_op(scope, global, args, mut rv) {
     match url_resolve_op(scope, global, args.get(0), args.get(1)) {
         Some(v) => rv.set(v),
         None => rv.set_null(),
     }
-}
+});
 
 fn url_state<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -217,10 +199,9 @@ fn url_state<'s>(
     wm_slot: i32,
     this: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    let wm = read_patch_slot(scope, global, wm_slot)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let wm = read_slot_obj(scope, global, wm_slot)?;
     let v = wm_get(scope, wm, this.into())?;
-    Local::<v8::Object>::try_from(v).ok()
+    as_obj(v)
 }
 
 fn url_set_state(
@@ -230,9 +211,7 @@ fn url_set_state(
     this: Local<'_, v8::Object>,
     c: Local<'_, v8::Object>,
 ) {
-    if let Some(wm) =
-        read_patch_slot(scope, global, wm_slot).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(wm) = read_slot_obj(scope, global, wm_slot) {
         let st = v8::Object::new(scope);
         let nv = v8::null(scope);
         set_prop(scope, st, "c", c.into());
@@ -243,11 +222,10 @@ fn url_set_state(
 
 fn url_refresh_sp(scope: &mut v8::PinScope<'_, '_>, st: Local<'_, v8::Object>) {
     if let Some(sp_v) = get_prop(scope, st, "sp") {
-        if let Ok(sp) = Local::<v8::Object>::try_from(sp_v) {
+        if let Some(sp) = as_obj(sp_v) {
             if get_prop(scope, sp, "_setFromString").is_some_and(|v| v.is_function()) {
-                if let Some(search) = get_prop(scope, st, "c")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    .and_then(|c| get_prop(scope, c, "search"))
+                if let Some(search) =
+                    prop_obj(scope, st, "c").and_then(|c| get_prop(scope, c, "search"))
                 {
                     let _ = call_method(scope, sp, "_setFromString", &[search]);
                 }
@@ -263,22 +241,14 @@ fn url_apply_part(
     part: &str,
     val: Local<'_, v8::Value>,
 ) {
-    if let Some(href) = get_prop(scope, st, "c")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|c| get_prop(scope, c, "href"))
-    {
+    if let Some(href) = prop_obj(scope, st, "c").and_then(|c| get_prop(scope, c, "href")) {
         if let Some(new_c) = url_set_op(scope, global, href, part, val) {
             set_prop(scope, st, "c", new_c.into());
         }
     }
 }
 
-unsafe extern "C" fn cb_url_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+webidl_cb!(fn cb_url_ctor(scope, args, mut rv) {
     if !args.is_construct_call() {
         throw_type_error(
             scope,
@@ -324,34 +294,20 @@ unsafe extern "C" fn cb_url_ctor(info: *const FunctionCallbackInfo) {
     let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
     url_set_state(scope, global, wm_slot, this, c);
     rv.set(this.into());
-}
+});
 
-unsafe extern "C" fn cb_url_href_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_url_href_get(scope, global, args, mut rv) {
     let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(st) = url_state(scope, global, wm_slot, args.this()) else {
         throw_type_error(scope, "Illegal invocation");
         return;
     };
-    if let Some(href) = get_prop(scope, st, "c")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|c| get_prop(scope, c, "href"))
-    {
+    if let Some(href) = prop_obj(scope, st, "c").and_then(|c| get_prop(scope, c, "href")) {
         rv.set(href);
     }
-}
+});
 
-unsafe extern "C" fn cb_url_href_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_url_href_set(scope, global, args) {
     let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(st) = url_state(scope, global, wm_slot, args.this()) else {
         throw_type_error(scope, "Illegal invocation");
@@ -375,20 +331,14 @@ unsafe extern "C" fn cb_url_href_set(info: *const FunctionCallbackInfo) {
     };
     set_prop(scope, st, "c", new_c.into());
     url_refresh_sp(scope, st);
-}
+});
 
 const URL_RW_PARTS: [&str; 9] = [
     "protocol", "username", "password", "host", "hostname", "port", "pathname", "search", "hash",
 ];
 
 // data = (wm_slot << 4) | idx
-unsafe extern "C" fn cb_url_part_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_url_part_get(scope, global, args, mut rv) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let idx = (packed & 0xF) as usize;
     let wm_slot = packed >> 4;
@@ -399,20 +349,12 @@ unsafe extern "C" fn cb_url_part_get(info: *const FunctionCallbackInfo) {
         throw_type_error(scope, "Illegal invocation");
         return;
     };
-    if let Some(v) = get_prop(scope, st, "c")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|c| get_prop(scope, c, prop))
-    {
+    if let Some(v) = prop_obj(scope, st, "c").and_then(|c| get_prop(scope, c, prop)) {
         rv.set(v);
     }
-}
+});
 
-unsafe extern "C" fn cb_url_part_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_url_part_set(scope, global, args) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let idx = (packed & 0xF) as usize;
     let wm_slot = packed >> 4;
@@ -424,14 +366,9 @@ unsafe extern "C" fn cb_url_part_set(info: *const FunctionCallbackInfo) {
         return;
     };
     url_apply_part(scope, global, st, prop, args.get(0));
-}
+});
 
-unsafe extern "C" fn cb_url_search_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_url_search_set(scope, global, args) {
     let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(st) = url_state(scope, global, wm_slot, args.this()) else {
         throw_type_error(scope, "Illegal invocation");
@@ -439,35 +376,20 @@ unsafe extern "C" fn cb_url_search_set(info: *const FunctionCallbackInfo) {
     };
     url_apply_part(scope, global, st, "search", args.get(0));
     url_refresh_sp(scope, st);
-}
+});
 
-unsafe extern "C" fn cb_url_origin_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_url_origin_get(scope, global, args, mut rv) {
     let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(st) = url_state(scope, global, wm_slot, args.this()) else {
         throw_type_error(scope, "Illegal invocation");
         return;
     };
-    if let Some(v) = get_prop(scope, st, "c")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|c| get_prop(scope, c, "origin"))
-    {
+    if let Some(v) = prop_obj(scope, st, "c").and_then(|c| get_prop(scope, c, "origin")) {
         rv.set(v);
     }
-}
+});
 
-unsafe extern "C" fn cb_url_search_params_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_url_search_params_get(scope, global, args, mut rv) {
     let this = args.this();
     let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(st) = url_state(scope, global, wm_slot, this) else {
@@ -480,27 +402,19 @@ unsafe extern "C" fn cb_url_search_params_get(info: *const FunctionCallbackInfo)
             return;
         }
     }
-    let search = get_prop(scope, st, "c")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let search = prop_obj(scope, st, "c")
         .and_then(|c| get_prop(scope, c, "search"))
         .unwrap_or_else(|| v8_str(scope, "").into());
-    if let Some(usp_ctor) = get_prop(scope, global, "URLSearchParams")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    if let Some(usp_ctor) = prop_fn(scope, global, "URLSearchParams") {
         if let Some(sp) = usp_ctor.new_instance(scope, &[search]) {
             set_prop(scope, sp, "_url", this.into());
             set_prop(scope, st, "sp", sp.into());
             rv.set(sp.into());
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_url_internal_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_url_internal_set(scope, global, args) {
     let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(st) = url_state(scope, global, wm_slot, args.this()) else {
         return;
@@ -511,26 +425,16 @@ unsafe extern "C" fn cb_url_internal_set(info: *const FunctionCallbackInfo) {
         .map(|s| s.to_rust_string_lossy(scope))
         .unwrap_or_default();
     url_apply_part(scope, global, st, &part, args.get(1));
-}
+});
 
-unsafe extern "C" fn cb_url_refresh_sp(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_url_refresh_sp(scope, global, args) {
     let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
     if let Some(st) = url_state(scope, global, wm_slot, args.this()) {
         url_refresh_sp(scope, st);
     }
-}
+});
 
-unsafe extern "C" fn cb_url_update_search(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_url_update_search(scope, global, args) {
     let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(st) = url_state(scope, global, wm_slot, args.this()) else {
         return;
@@ -546,31 +450,21 @@ unsafe extern "C" fn cb_url_update_search(info: *const FunctionCallbackInfo) {
         v8_str(scope, "")
     };
     url_apply_part(scope, global, st, "search", qs.into());
-}
+});
 
-unsafe extern "C" fn cb_url_static_create_obj_url(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
-    let r = get_prop(scope, global, "Math")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+webidl_cb!(fn cb_url_static_create_obj_url(scope, global, _, mut rv) {
+    let r = prop_obj(scope, global, "Math")
         .and_then(|m| call_method(scope, m, "random", &[]))
         .and_then(|v| v.number_value(scope))
         .unwrap_or(0.0);
     let tag = format!("blob:null/fake-{:x}", r.to_bits());
     rv.set(v8_str(scope, &tag).into());
-}
+});
 
-unsafe extern "C" fn cb_url_static_revoke_obj_url(_info: *const FunctionCallbackInfo) {}
+unsafe extern "C" fn cb_url_static_revoke_obj_url(_info: *const v8::FunctionCallbackInfo) {}
 
 // data = (wm_slot << 12) | proto_slot
-unsafe extern "C" fn cb_url_static_parse(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+webidl_cb!(fn cb_url_static_parse(scope, args, mut rv) {
     if args.length() < 1 {
         throw_type_error(
             scope,
@@ -592,14 +486,9 @@ unsafe extern "C" fn cb_url_static_parse(info: *const FunctionCallbackInfo) {
     }
     url_set_state(scope, global, wm_slot, u, c);
     rv.set(u.into());
-}
+});
 
-unsafe extern "C" fn cb_url_static_can_parse(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+webidl_cb!(fn cb_url_static_can_parse(scope, args, mut rv) {
     if args.length() < 1 {
         throw_type_error(
             scope,
@@ -610,7 +499,7 @@ unsafe extern "C" fn cb_url_static_can_parse(info: *const FunctionCallbackInfo) 
     let global = scope.get_current_context().global(scope);
     let ok = url_parse_op(scope, global, args.get(0), args.get(1)).is_some();
     rv.set_bool(ok);
-}
+});
 
 pub fn install_url_face(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     if let Some(f) = make_native_fn(scope, cb_url_parse_op, "_urlParseOp", 2, None) {
@@ -623,12 +512,8 @@ pub fn install_url_face(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obje
         install_hidden_val(scope, global, "_urlSetOp", f.into());
     }
 
-    let already_diting = get_prop(scope, global, "URL")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .is_some_and(|u| {
-            get_prop(scope, u, "prototype").is_some_and(|p| p.boolean_value(scope))
-                && get_prop(scope, u, "__diting").is_some_and(|d| d.boolean_value(scope))
-        });
+    let already_diting = prop_obj(scope, global, "URL")
+        .is_some_and(|u| prop_bool(scope, u, "prototype") && prop_bool(scope, u, "__diting"));
     if already_diting {
         return;
     }
@@ -642,9 +527,7 @@ pub fn install_url_face(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obje
     let Some(ctor) = make_ctor(scope, cb_url_ctor, "URL", 1, Some(wm_smi.into())) else {
         return;
     };
-    let proto = get_prop(scope, ctor.into(), "prototype")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .unwrap();
+    let proto = prop_obj(scope, ctor.into(), "prototype").unwrap();
     {
         let pk = v8_str(scope, "prototype");
         let _ = ctor.define_own_property(
@@ -795,17 +678,14 @@ fn ensure_doc_encoding(
     global: Local<'_, v8::Object>,
     cache_slot: i32,
 ) -> (String, bool) {
-    if let Some(cache) = read_patch_slot(scope, global, cache_slot)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(cache) = read_slot_obj(scope, global, cache_slot) {
         if let Some(enc_v) = get_prop(scope, cache, "enc") {
             if !enc_v.is_undefined() {
                 let enc = enc_v
                     .to_string(scope)
                     .map(|s| s.to_rust_string_lossy(scope))
                     .unwrap_or_else(|| "UTF-8".to_string());
-                let is_utf8 =
-                    get_prop(scope, cache, "utf8").is_some_and(|v| v.boolean_value(scope));
+                let is_utf8 = prop_bool(scope, cache, "utf8");
                 return (enc, is_utf8);
             }
         }
@@ -884,15 +764,11 @@ fn apply_doc_query_encoding<'s>(
     let Some(decoded) = decoded else {
         return u;
     };
-    let proto = get_prop(scope, u, "protocol")
-        .and_then(|v| v.to_string(scope))
-        .map(|s| s.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let proto = prop_to_str(scope, u, "protocol").unwrap_or_default();
     let special = is_special_scheme(&proto);
     let reencoded = {
         v8::tc_scope!(let tc, scope);
-        let r = get_prop(tc, global, "_OPS")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        let r = prop_obj(tc, global, "_OPS")
             .and_then(|ops| {
                 let dv = v8_str(tc, &decoded);
                 let ev = v8_str(tc, enc);
@@ -920,10 +796,7 @@ fn apply_doc_query_encoding<'s>(
     if new_search == search {
         return u;
     }
-    let href = get_prop(scope, u, "href")
-        .and_then(|v| v.to_string(scope))
-        .map(|s| s.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let href = prop_to_str(scope, u, "href").unwrap_or_default();
     let (before_hash, frag) = match href.find('#') {
         Some(i) => (&href[..i], &href[i..]),
         None => (href.as_str(), ""),
@@ -951,11 +824,9 @@ fn elem_href_url<'s>(
     if raw.is_null_or_undefined() {
         return None;
     }
-    let owner_doc = get_prop(scope, el, "ownerDocument")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .filter(|od| {
-            get_prop(scope, global, "document").is_none_or(|md| !md.strict_equals((*od).into()))
-        });
+    let owner_doc = prop_obj(scope, el, "ownerDocument").filter(|od| {
+        get_prop(scope, global, "document").is_none_or(|md| !md.strict_equals((*od).into()))
+    });
     let base = owner_doc
         .and_then(|od| {
             get_prop(scope, od, "_url")
@@ -983,41 +854,21 @@ fn elem_href_url<'s>(
     }
 }
 
-unsafe extern "C" fn cb_doc_encoding(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_doc_encoding(scope, global, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let (enc, _) = ensure_doc_encoding(scope, global, slot);
     rv.set(v8_str(scope, &enc).into());
-}
+});
 
-unsafe extern "C" fn cb_doc_is_utf8(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_doc_is_utf8(scope, global, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let (_, is_utf8) = ensure_doc_encoding(scope, global, slot);
     rv.set_bool(is_utf8);
-}
+});
 
-unsafe extern "C" fn cb_doc_content_type(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_doc_content_type(scope, global, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
-    if let Some(cache) =
-        read_patch_slot(scope, global, slot).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(cache) = read_slot_obj(scope, global, slot) {
         if let Some(ct_v) = get_prop(scope, cache, "ct") {
             if !ct_v.is_undefined() {
                 rv.set(ct_v);
@@ -1033,26 +884,16 @@ unsafe extern "C" fn cb_doc_content_type(info: *const FunctionCallbackInfo) {
         return;
     }
     rv.set(v8_str(scope, "").into());
-}
+});
 
-unsafe extern "C" fn cb_doc_base(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_doc_base(scope, global, _, mut rv) {
     let b = doc_base_str(scope, global);
     rv.set(v8_str(scope, &b).into());
-}
+});
 
-unsafe extern "C" fn cb_elem_href_url(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_elem_href_url(scope, global, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
-    let Ok(el) = Local::<v8::Object>::try_from(args.get(0)) else {
+    let Some(el) = as_obj(args.get(0)) else {
         rv.set_null();
         return;
     };
@@ -1060,16 +901,11 @@ unsafe extern "C" fn cb_elem_href_url(info: *const FunctionCallbackInfo) {
         Some(u) => rv.set(u.into()),
         None => rv.set_null(),
     }
-}
+});
 
-unsafe extern "C" fn cb_set_elem_href_part(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_set_elem_href_part(scope, global, args) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
-    let Ok(el) = Local::<v8::Object>::try_from(args.get(0)) else {
+    let Some(el) = as_obj(args.get(0)) else {
         return;
     };
     let Some(u) = elem_href_url(scope, global, slot, el) else {
@@ -1089,20 +925,15 @@ unsafe extern "C" fn cb_set_elem_href_part(info: *const FunctionCallbackInfo) {
             let _ = call_method(scope, el, "setAttribute", &[hk.into(), new_href]);
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_html_attr_name(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+webidl_cb!(fn cb_html_attr_name(scope, args, mut rv) {
     let Some(ns) = args.get(1).to_string(scope) else {
         return;
     };
     let s = ns.to_rust_string_lossy(scope);
     if s.bytes().any(|b| b.is_ascii_uppercase()) {
-        if let Ok(el) = Local::<v8::Object>::try_from(args.get(0)) {
+        if let Some(el) = as_obj(args.get(0)) {
             let is_html = get_prop(scope, el, "namespaceURI")
                 .and_then(|v| v.to_string(scope))
                 .is_some_and(|u| u.to_rust_string_lossy(scope) == "http://www.w3.org/1999/xhtml");
@@ -1113,7 +944,7 @@ unsafe extern "C" fn cb_html_attr_name(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set(ns.into());
-}
+});
 
 pub fn install_domdocurl(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let cache = v8::Object::new(scope);

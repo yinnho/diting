@@ -2,7 +2,7 @@
 //!
 //! Replaces: `text_codec.js`
 
-use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::{self, Local};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::convert::throw_type_error;
@@ -137,7 +137,10 @@ fn u16_to_v8_str<'s>(scope: &mut v8::PinScope<'s, '_>, units: &[u16]) -> Local<'
         .unwrap_or_else(|| v8_str(scope, ""))
 }
 
-use super::v8_util::read_slot_obj as read_wm;
+use super::v8_util::{
+    as_arr, as_obj, idx_arr, idx_bool, idx_obj, idx_u32, prop_bool, prop_fn, prop_obj, prop_str,
+    prop_str_lossy, prop_u32, read_slot_obj as read_wm, set_prop_bool, set_prop_str, webidl_cb,
+};
 
 // =========================================================================
 // TextEncoder
@@ -151,9 +154,8 @@ fn read_lift_slot<'s>(
     if !this.is_object() {
         return None;
     }
-    let wm = get_prop(scope, global, "__diting_liftSlots")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    wm_get(scope, wm, this).and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let wm = prop_obj(scope, global, "__diting_liftSlots")?;
+    wm_get(scope, wm, this).and_then(as_obj)
 }
 
 fn check_codec_brand<'s>(
@@ -163,18 +165,11 @@ fn check_codec_brand<'s>(
     expected: &str,
 ) -> Option<Local<'s, v8::Object>> {
     let slot = read_lift_slot(scope, global, this)?;
-    let brand = get_prop(scope, slot, "_codecBrand")
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope))?;
+    let brand = prop_str(scope, slot, "_codecBrand")?;
     (brand == expected).then_some(slot)
 }
 
-unsafe extern "C" fn cb_te_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_te_ctor(scope, args, mut rv) {
     if !args.is_construct_call() {
         throw_type_error(
             scope,
@@ -184,8 +179,8 @@ unsafe extern "C" fn cb_te_ctor(info: *const FunctionCallbackInfo) {
     }
     let global = scope.get_current_context().global(scope);
     let this = args.this();
-    if let Some(ds) = call_global(scope, global, "__diting_liftSlot", &[this.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(ds) =
+        call_global(scope, global, "__diting_liftSlot", &[this.into()]).and_then(as_obj)
     {
         let bv = v8_str(scope, "TextEncoder");
         let ev = v8_str(scope, "utf-8");
@@ -193,15 +188,9 @@ unsafe extern "C" fn cb_te_ctor(info: *const FunctionCallbackInfo) {
         set_prop(scope, ds, "encoding", ev.into());
     }
     rv.set(this.into());
-}
+});
 
-unsafe extern "C" fn cb_te_encoding(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_te_encoding(scope, global, args, mut rv) {
     let spec = args.data().to_rust_string_lossy(scope);
     let (iface, prop) = spec.split_once(':').unwrap_or(("TextEncoder", "encoding"));
     let Some(slot) = check_codec_brand(scope, global, args.this().into(), iface) else {
@@ -213,15 +202,9 @@ unsafe extern "C" fn cb_te_encoding(info: *const FunctionCallbackInfo) {
     } else {
         rv.set(v8_str(scope, "utf-8").into());
     }
-}
+});
 
-unsafe extern "C" fn cb_te_encode(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_te_encode(scope, global, args, mut rv) {
     if check_codec_brand(scope, global, args.this().into(), "TextEncoder").is_none() {
         throw_type_error(scope, "Illegal invocation");
         return;
@@ -236,14 +219,9 @@ unsafe extern "C" fn cb_te_encode(info: *const FunctionCallbackInfo) {
     };
     let bytes = encode_utf8_from_utf16(&units);
     rv.set(vec_to_u8_array(scope, &bytes).into());
-}
+});
 
-unsafe extern "C" fn cb_te_encode_into(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_te_encode_into(scope, args, mut rv) {
     if !super::finalize_ladders::check_min_args(
         scope,
         args.length(),
@@ -344,18 +322,13 @@ unsafe extern "C" fn cb_te_encode_into(info: *const FunctionCallbackInfo) {
     set_prop(scope, out, "read", rv_n.into());
     set_prop(scope, out, "written", wv_n.into());
     rv.set(out.into());
-}
+});
 
 // =========================================================================
 // TextDecoder (WeakMap slot -> Array [pending Uint8Array, bomChecked bool])
 // =========================================================================
 
-unsafe extern "C" fn cb_td_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_td_ctor(scope, args, mut rv) {
     const PRE: &str = "Failed to construct 'TextDecoder'";
     if !args.is_construct_call() {
         throw_type_error(
@@ -374,8 +347,7 @@ unsafe extern "C" fn cb_td_ctor(info: *const FunctionCallbackInfo) {
             return;
         };
         let lv = v8_str(scope, &ls);
-        let resolved = get_prop(scope, global, "_OPS")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        let resolved = prop_obj(scope, global, "_OPS")
             .and_then(|ops| call_method(scope, ops, "op_encoding_for_label", &[lv.into()]))
             .filter(|v| v.boolean_value(scope))
             .map(|v| v.to_rust_string_lossy(scope));
@@ -403,7 +375,7 @@ unsafe extern "C" fn cb_td_ctor(info: *const FunctionCallbackInfo) {
             );
             return;
         }
-        if let Ok(o) = Local::<v8::Object>::try_from(opt_arg) {
+        if let Some(o) = as_obj(opt_arg) {
             let fk = v8_str(scope, "fatal");
             let Some(fv_raw) = o.get(scope, fk.into()) else {
                 return;
@@ -421,8 +393,8 @@ unsafe extern "C" fn cb_td_ctor(info: *const FunctionCallbackInfo) {
         }
     }
     let this = args.this();
-    if let Some(ds) = call_global(scope, global, "__diting_liftSlot", &[this.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(ds) =
+        call_global(scope, global, "__diting_liftSlot", &[this.into()]).and_then(as_obj)
     {
         let bv = v8_str(scope, "TextDecoder");
         let nv = v8_str(scope, &name);
@@ -435,14 +407,9 @@ unsafe extern "C" fn cb_td_ctor(info: *const FunctionCallbackInfo) {
     }
     let _ = slot;
     rv.set(this.into());
-}
+});
 
-unsafe extern "C" fn cb_td_decode(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_td_decode(scope, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     let this = args.this();
@@ -453,7 +420,7 @@ unsafe extern "C" fn cb_td_decode(info: *const FunctionCallbackInfo) {
     let opt_v = args.get(1);
     let stream = if opt_v.is_null_or_undefined() {
         false
-    } else if let Ok(o) = Local::<v8::Object>::try_from(opt_v) {
+    } else if let Some(o) = as_obj(opt_v) {
         let sk = v8_str(scope, "stream");
         let Some(sv) = o.get(scope, sk.into()) else {
             return;
@@ -485,17 +452,15 @@ unsafe extern "C" fn cb_td_decode(info: *const FunctionCallbackInfo) {
     let wm_opt = read_wm(scope, global, slot);
     let st = wm_opt
         .and_then(|wm| wm_get(scope, wm, this.into()))
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok());
+        .and_then(as_arr);
     let has_active_stream = st
         .and_then(|s| s.get_index(scope, 1))
         .is_some_and(|v| v.boolean_value(scope));
 
-    let encoding = get_prop(scope, lift_slot, "encoding")
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_else(|| "utf-8".to_string());
-    let fatal = get_prop(scope, lift_slot, "fatal").is_some_and(|v| v.boolean_value(scope));
-    let ignore_bom =
-        get_prop(scope, lift_slot, "ignoreBOM").is_some_and(|v| v.boolean_value(scope));
+    let encoding =
+        prop_str_lossy(scope, lift_slot, "encoding").unwrap_or_else(|| "utf-8".to_string());
+    let fatal = prop_bool(scope, lift_slot, "fatal");
+    let ignore_bom = prop_bool(scope, lift_slot, "ignoreBOM");
 
     // Zero-allocation fast path for non-streaming, non-fatal UTF-8 when no
     // prior streaming state is active.
@@ -515,9 +480,7 @@ unsafe extern "C" fn cb_td_decode(info: *const FunctionCallbackInfo) {
         return;
     }
 
-    let Some(ops) =
-        get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(ops) = prop_obj(scope, global, "_OPS") else {
         return;
     };
     let ev = v8_str(scope, &encoding);
@@ -537,14 +500,10 @@ unsafe extern "C" fn cb_td_decode(info: *const FunctionCallbackInfo) {
         )
     } else {
         let (st_arr, dec_id) = if let Some(s) = st {
-            let id = s
-                .get_index(scope, 0)
-                .and_then(|v| v.uint32_value(scope))
-                .unwrap_or(1);
+            let id = idx_u32(scope, s, 0).unwrap_or(1);
             (Some(s), id)
         } else if let Some(wm) = wm_opt {
-            let next_id = get_prop(scope, global, "__diting_tdSeq")
-                .and_then(|v| v.uint32_value(scope))
+            let next_id = prop_u32(scope, global, "__diting_tdSeq")
                 .unwrap_or(0)
                 .wrapping_add(1)
                 .max(1);
@@ -583,12 +542,10 @@ unsafe extern "C" fn cb_td_decode(info: *const FunctionCallbackInfo) {
     };
     let rs = raw.to_rust_string_lossy(scope);
     let rsv = v8_str(scope, &rs);
-    let Some(parsed) =
-        v8::json::parse(scope, rsv).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(parsed) = v8::json::parse(scope, rsv).and_then(as_obj) else {
         return;
     };
-    let ok = get_prop(scope, parsed, "ok").is_some_and(|v| v.boolean_value(scope));
+    let ok = prop_bool(scope, parsed, "ok");
     if let Some(s) = st_for_update {
         let act_v = v8::Boolean::new(scope, stream && ok);
         s.set_index(scope, 1, act_v.into());
@@ -603,37 +560,25 @@ unsafe extern "C" fn cb_td_decode(info: *const FunctionCallbackInfo) {
     if let Some(val) = get_prop(scope, parsed, "v") {
         rv.set(val);
     }
-}
+});
 
 // =========================================================================
 // TextEncoderStream / TextDecoderStream / DecompressionStream
 // =========================================================================
 
-unsafe extern "C" fn cb_tes_transformer(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_tes_transformer(scope, args) {
+    let Some(ctx) = as_arr(args.data()) else {
         return;
     };
-    let is_flush = ctx
-        .get_index(scope, 0)
-        .is_some_and(|v| v.boolean_value(scope));
-    let Some(enc) = ctx
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let is_flush = idx_bool(scope, ctx, 0);
+    let Some(enc) = idx_obj(scope, ctx, 1) else {
         return;
     };
-    let Some(pend_box) = ctx
-        .get_index(scope, 2)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(pend_box) = idx_arr(scope, ctx, 2) else {
         return;
     };
     if is_flush {
-        let Ok(ctrl) = Local::<v8::Object>::try_from(args.get(0)) else {
+        let Some(ctrl) = as_obj(args.get(0)) else {
             return;
         };
         if let Some(pv) = pend_box.get_index(scope, 0) {
@@ -645,7 +590,7 @@ unsafe extern "C" fn cb_tes_transformer(info: *const FunctionCallbackInfo) {
         }
         return;
     }
-    let Ok(ctrl) = Local::<v8::Object>::try_from(args.get(1)) else {
+    let Some(ctrl) = as_obj(args.get(1)) else {
         return;
     };
     let mut units = pend_box
@@ -672,14 +617,9 @@ unsafe extern "C" fn cb_tes_transformer(info: *const FunctionCallbackInfo) {
             let _ = call_method(scope, ctrl, "enqueue", &[encoded]);
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_tes_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_tes_ctor(scope, args, mut rv) {
     if !args.is_construct_call() {
         throw_type_error(
             scope,
@@ -689,10 +629,8 @@ unsafe extern "C" fn cb_tes_ctor(info: *const FunctionCallbackInfo) {
     }
     let global = scope.get_current_context().global(scope);
     let (Some(te_ctor), Some(ts_ctor)) = (
-        get_prop(scope, global, "TextEncoder")
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
-        get_prop(scope, global, "TransformStream")
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
+        prop_fn(scope, global, "TextEncoder"),
+        prop_fn(scope, global, "TransformStream"),
     ) else {
         return;
     };
@@ -725,8 +663,8 @@ unsafe extern "C" fn cb_tes_ctor(info: *const FunctionCallbackInfo) {
         return;
     };
     let this = args.this();
-    if let Some(es) = call_global(scope, global, "__diting_liftSlot", &[this.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(es) =
+        call_global(scope, global, "__diting_liftSlot", &[this.into()]).and_then(as_obj)
     {
         let bv = v8_str(scope, "TextEncoderStream");
         let ev = v8_str(scope, "utf-8");
@@ -740,27 +678,18 @@ unsafe extern "C" fn cb_tes_ctor(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set(this.into());
-}
+});
 
-unsafe extern "C" fn cb_tds_transformer(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_tds_transformer(scope, args) {
+    let Some(ctx) = as_arr(args.data()) else {
         return;
     };
-    let is_flush = ctx
-        .get_index(scope, 0)
-        .is_some_and(|v| v.boolean_value(scope));
-    let Some(dec) = ctx
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let is_flush = idx_bool(scope, ctx, 0);
+    let Some(dec) = idx_obj(scope, ctx, 1) else {
         return;
     };
     if is_flush {
-        let Ok(ctrl) = Local::<v8::Object>::try_from(args.get(0)) else {
+        let Some(ctrl) = as_obj(args.get(0)) else {
             return;
         };
         if let Some(out) = call_method(scope, dec, "decode", &[]) {
@@ -769,26 +698,20 @@ unsafe extern "C" fn cb_tds_transformer(info: *const FunctionCallbackInfo) {
             }
         }
     } else {
-        let Ok(ctrl) = Local::<v8::Object>::try_from(args.get(1)) else {
+        let Some(ctrl) = as_obj(args.get(1)) else {
             return;
         };
         let opts = v8::Object::new(scope);
-        let tv = v8::Boolean::new(scope, true);
-        set_prop(scope, opts, "stream", tv.into());
+        set_prop_bool(scope, opts, "stream", true);
         if let Some(out) = call_method(scope, dec, "decode", &[args.get(0), opts.into()]) {
             if out.boolean_value(scope) {
                 let _ = call_method(scope, ctrl, "enqueue", &[out]);
             }
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_tds_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_tds_ctor(scope, args, mut rv) {
     if !args.is_construct_call() {
         throw_type_error(
             scope,
@@ -798,10 +721,8 @@ unsafe extern "C" fn cb_tds_ctor(info: *const FunctionCallbackInfo) {
     }
     let global = scope.get_current_context().global(scope);
     let (Some(td_ctor), Some(ts_ctor)) = (
-        get_prop(scope, global, "TextDecoder")
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
-        get_prop(scope, global, "TransformStream")
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
+        prop_fn(scope, global, "TextDecoder"),
+        prop_fn(scope, global, "TransformStream"),
     ) else {
         return;
     };
@@ -828,11 +749,10 @@ unsafe extern "C" fn cb_tds_ctor(info: *const FunctionCallbackInfo) {
         return;
     };
     let this = args.this();
-    if let Some(ds2) = call_global(scope, global, "__diting_liftSlot", &[this.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(ds2) =
+        call_global(scope, global, "__diting_liftSlot", &[this.into()]).and_then(as_obj)
     {
-        let bv = v8_str(scope, "TextDecoderStream");
-        set_prop(scope, ds2, "_codecBrand", bv.into());
+        set_prop_str(scope, ds2, "_codecBrand", "TextDecoderStream");
         for (src, k) in [
             (ts, "readable"),
             (ts, "writable"),
@@ -846,29 +766,18 @@ unsafe extern "C" fn cb_tds_ctor(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set(this.into());
-}
+});
 
-unsafe extern "C" fn cb_ds_transformer(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_ds_transformer(scope, global, args) {
+    let Some(ctx) = as_arr(args.data()) else {
         return;
     };
-    let is_flush = ctx
-        .get_index(scope, 0)
-        .is_some_and(|v| v.boolean_value(scope));
+    let is_flush = idx_bool(scope, ctx, 0);
     let Some(codec_id) = ctx.get_index(scope, 1) else {
         return;
     };
-    let is_compress = ctx
-        .get_index(scope, 2)
-        .is_some_and(|v| v.boolean_value(scope));
-    let Some(ops) =
-        get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let is_compress = idx_bool(scope, ctx, 2);
+    let Some(ops) = prop_obj(scope, global, "_OPS") else {
         return;
     };
 
@@ -885,7 +794,7 @@ unsafe extern "C" fn cb_ds_transformer(info: *const FunctionCallbackInfo) {
             );
             return;
         }
-        let Ok(ctrl) = Local::<v8::Object>::try_from(args.get(1)) else {
+        let Some(ctrl) = as_obj(args.get(1)) else {
             return;
         };
         let bytes = read_bytes_from_val(scope, chunk);
@@ -900,7 +809,7 @@ unsafe extern "C" fn cb_ds_transformer(info: *const FunctionCallbackInfo) {
         };
         (ctrl, b64)
     } else {
-        let Ok(ctrl) = Local::<v8::Object>::try_from(args.get(0)) else {
+        let Some(ctrl) = as_obj(args.get(0)) else {
             return;
         };
         (ctrl, v8_str(scope, "").into())
@@ -936,14 +845,9 @@ unsafe extern "C" fn cb_ds_transformer(info: *const FunctionCallbackInfo) {
     } else {
         throw_type_error(scope, "The input cannot be fully decompressed.");
     }
-}
+});
 
-unsafe extern "C" fn cb_ds_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_ds_ctor(scope, args, mut rv) {
     let is_compress = args.data().boolean_value(scope);
     let iface = if is_compress {
         "CompressionStream"
@@ -975,9 +879,7 @@ unsafe extern "C" fn cb_ds_ctor(info: *const FunctionCallbackInfo) {
         return;
     }
     let global = scope.get_current_context().global(scope);
-    let Some(ops) =
-        get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(ops) = prop_obj(scope, global, "_OPS") else {
         return;
     };
     let is_c_v = v8::Boolean::new(scope, is_compress);
@@ -993,9 +895,7 @@ unsafe extern "C" fn cb_ds_ctor(info: *const FunctionCallbackInfo) {
         throw_type_error(scope, "Failed to allocate compression codec.");
         return;
     }
-    let Some(ts_ctor) = get_prop(scope, global, "TransformStream")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(ts_ctor) = prop_fn(scope, global, "TransformStream") else {
         return;
     };
     let id_v = v8::Integer::new_from_unsigned(scope, codec_id);
@@ -1022,8 +922,8 @@ unsafe extern "C" fn cb_ds_ctor(info: *const FunctionCallbackInfo) {
         return;
     };
     let this = args.this();
-    if let Some(ds) = call_global(scope, global, "__diting_liftSlot", &[this.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(ds) =
+        call_global(scope, global, "__diting_liftSlot", &[this.into()]).and_then(as_obj)
     {
         if let Some(r) = get_prop(scope, ts, "readable") {
             set_prop(scope, ds, "readable", r);
@@ -1033,7 +933,7 @@ unsafe extern "C" fn cb_ds_ctor(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set(this.into());
-}
+});
 
 pub fn install_text_codec(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     let undef: Local<v8::Value> = v8::undefined(scope).into();
@@ -1053,9 +953,7 @@ pub fn install_text_codec(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8
 
     if get_prop(scope, global, "TextEncoder").is_none_or(|v| v.is_undefined()) {
         let ctor = mk_ctor(scope, cb_te_ctor, "TextEncoder", 0, undef);
-        let proto = get_prop(scope, ctor.into(), "prototype")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .unwrap();
+        let proto = prop_obj(scope, ctor.into(), "prototype").unwrap();
         let te_enc_tag = v8_str(scope, "TextEncoder:encoding");
         def_acc_data(
             scope,
@@ -1086,9 +984,7 @@ pub fn install_text_codec(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8
         let slot = alloc_patch_slot(scope, global, wm.into());
         let sv: Local<v8::Value> = v8::Integer::new(scope, slot).into();
         let ctor = mk_ctor(scope, cb_td_ctor, "TextDecoder", 2, sv);
-        let proto = get_prop(scope, ctor.into(), "prototype")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .unwrap();
+        let proto = prop_obj(scope, ctor.into(), "prototype").unwrap();
         for prop in ["encoding", "fatal", "ignoreBOM"] {
             let tag = v8_str(scope, &format!("TextDecoder:{prop}"));
             def_acc_data(scope, proto, prop, cb_te_encoding, None, Some(tag.into()));
@@ -1101,9 +997,7 @@ pub fn install_text_codec(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8
 
     if get_prop(scope, global, "TextEncoderStream").is_none_or(|v| v.is_undefined()) {
         let tes = mk_ctor(scope, cb_tes_ctor, "TextEncoderStream", 0, undef);
-        let tes_p = get_prop(scope, tes.into(), "prototype")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .unwrap();
+        let tes_p = prop_obj(scope, tes.into(), "prototype").unwrap();
         let tes_enc_tag = v8_str(scope, "TextEncoderStream:encoding");
         def_acc_data(
             scope,
@@ -1117,9 +1011,7 @@ pub fn install_text_codec(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8
         set_prop(scope, global, "TextEncoderStream", tes.into());
 
         let tds = mk_ctor(scope, cb_tds_ctor, "TextDecoderStream", 2, undef);
-        let tds_p = get_prop(scope, tds.into(), "prototype")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .unwrap();
+        let tds_p = prop_obj(scope, tds.into(), "prototype").unwrap();
         for prop in ["encoding", "fatal", "ignoreBOM"] {
             let tag = v8_str(scope, &format!("TextDecoderStream:{prop}"));
             def_acc_data(scope, tds_p, prop, cb_te_encoding, None, Some(tag.into()));
@@ -1132,9 +1024,7 @@ pub fn install_text_codec(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8
         let tv = v8::Boolean::new(scope, true);
         let cs = mk_ctor(scope, cb_ds_ctor, "CompressionStream", 1, tv.into());
         for (ctor, name) in [(ds, "DecompressionStream"), (cs, "CompressionStream")] {
-            if let Some(proto) = get_prop(scope, ctor.into(), "prototype")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(proto) = prop_obj(scope, ctor.into(), "prototype") {
                 let pk = v8_str(scope, "prototype");
                 let _ = ctor.define_own_property(
                     scope,

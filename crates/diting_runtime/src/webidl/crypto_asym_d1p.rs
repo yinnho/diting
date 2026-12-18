@@ -1,7 +1,7 @@
 //! Phase D1p: Native EC / RSA / ML-KEM key material, import & keygen, `CryptoKey` constructor,
 //! `__diting_subtle_hooks` (for `ed25519_d1j`), and structuredClone `CryptoKey` hook.
 
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
+use v8::{Local, PropertyAttribute};
 
 use super::blob_form_d1e::call_method;
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
@@ -16,6 +16,10 @@ use super::crypto_keys_d1p::{
 use super::dom_shims_d1c::install_hidden_val;
 use super::fetch_helpers_d1j::{read_bytes_from_val, vec_to_u8_array};
 use super::finalize_window::{make_native_fn, new_weak_map, RawCb};
+use super::v8_util::{
+    as_arr, as_fn, as_map, as_obj, idx_arr, idx_bool, idx_str_lossy, idx_u32, prop_bool, prop_obj,
+    prop_str_lossy, webidl_cb,
+};
 use super::value_families::{build_iface, seal_iface};
 
 pub(crate) fn crypto_asym_external_refs() -> [RawCb; 10] {
@@ -115,7 +119,7 @@ pub(super) fn ec_material<'s>(
     key: Local<'_, v8::Value>,
 ) -> Result<Local<'s, v8::Object>, Local<'s, v8::Value>> {
     let mat = key_material(scope, global, key)?;
-    let Ok(mo) = Local::<v8::Object>::try_from(mat) else {
+    let Some(mo) = as_obj(mat) else {
         return Err(sc_dom_err(
             scope,
             global,
@@ -123,7 +127,7 @@ pub(super) fn ec_material<'s>(
             "InvalidAccessError",
         ));
     };
-    if !get_prop(scope, mo, "curve").is_some_and(|v| v.boolean_value(scope)) {
+    if !prop_bool(scope, mo, "curve") {
         return Err(sc_dom_err(
             scope,
             global,
@@ -252,7 +256,7 @@ pub(super) fn rsa_material<'s>(
     key: Local<'_, v8::Value>,
 ) -> Result<Local<'s, v8::Object>, Local<'s, v8::Value>> {
     let mat = key_material(scope, global, key)?;
-    let Ok(mo) = Local::<v8::Object>::try_from(mat) else {
+    let Some(mo) = as_obj(mat) else {
         return Err(sc_dom_err(
             scope,
             global,
@@ -394,8 +398,7 @@ pub(super) fn rsa_import_key<'s>(
             (rsa_unflat_obj(scope, &flat), "private")
         }
         "jwk" => {
-            let Ok(jwk) = Local::<v8::Object>::try_from(key_data)
-                .ok()
+            let Ok(jwk) = as_obj(key_data)
                 .filter(|_| !key_data.is_null_or_undefined())
                 .ok_or(())
             else {
@@ -513,35 +516,16 @@ pub(super) fn rsa_import_key<'s>(
     .ok_or_else(|| sc_dom_err(scope, global, "", "OperationError"))
 }
 
-unsafe extern "C" fn cb_rsa_gen_done(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_rsa_gen_done(scope, args, mut rv) {
+    let Some(ctx) = as_arr(args.data()) else {
         return;
     };
-    let alg_name = ctx
-        .get_index(scope, 0)
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    let made = ctx
-        .get_index(scope, 1)
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(2048);
-    let hash = ctx
-        .get_index(scope, 2)
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    let extractable = ctx
-        .get_index(scope, 3)
-        .is_some_and(|v| v.boolean_value(scope));
+    let alg_name = idx_str_lossy(scope, ctx, 0).unwrap_or_default();
+    let made = idx_u32(scope, ctx, 1).unwrap_or(2048);
+    let hash = idx_str_lossy(scope, ctx, 2).unwrap_or_default();
+    let extractable = idx_bool(scope, ctx, 3);
     let mut usages = Vec::new();
-    if let Some(ua) = ctx
-        .get_index(scope, 4)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    if let Some(ua) = idx_arr(scope, ctx, 4) {
         for i in 0..ua.length() {
             if let Some(u) = ua.get_index(scope, i) {
                 usages.push(u.to_rust_string_lossy(scope));
@@ -601,7 +585,7 @@ unsafe extern "C" fn cb_rsa_gen_done(info: *const FunctionCallbackInfo) {
         set_prop(scope, pair, "privateKey", priv_k.into());
         rv.set(pair.into());
     }
-}
+});
 
 pub(super) fn rsa_generate_key<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -891,8 +875,7 @@ pub(super) fn kem_import<'s>(
             (read_bytes_from_val(scope, pv), Some(seed), "private")
         }
         "jwk" => {
-            let Ok(jwk) = Local::<v8::Object>::try_from(key_data)
-                .ok()
+            let Ok(jwk) = as_obj(key_data)
                 .filter(|_| !key_data.is_null_or_undefined())
                 .ok_or(())
             else {
@@ -991,11 +974,7 @@ pub(super) fn kem_import<'s>(
 // `CryptoKey` ctor, `__diting_subtle_hooks` (for `ed25519_d1j`), & clone hook
 // ============================================================================
 
-unsafe extern "C" fn cb_ck_illegal_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_ck_illegal_ctor(scope, args) {
     if !args.is_construct_call() {
         let s = v8_str(
             scope,
@@ -1005,8 +984,7 @@ unsafe extern "C" fn cb_ck_illegal_ctor(info: *const FunctionCallbackInfo) {
         scope.throw_exception(e);
         return;
     }
-    let nm = Local::<v8::Object>::try_from(args.new_target())
-        .ok()
+    let nm = as_obj(args.new_target())
         .and_then(|o| get_prop(scope, o, "name"))
         .filter(|v| v.boolean_value(scope))
         .map(|v| v.to_rust_string_lossy(scope))
@@ -1016,15 +994,9 @@ unsafe extern "C" fn cb_ck_illegal_ctor(info: *const FunctionCallbackInfo) {
         &format!("Failed to construct '{nm}': Illegal constructor"),
     );
     scope.throw_exception(e);
-}
+});
 
-unsafe extern "C" fn cb_hook_make_key(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_hook_make_key(scope, global, args, mut rv) {
     let ktype = args.get(0).to_rust_string_lossy(scope);
     let ext = args.get(1).boolean_value(scope);
     let alg = args.get(2);
@@ -1038,50 +1010,28 @@ unsafe extern "C" fn cb_hook_make_key(info: *const FunctionCallbackInfo) {
     if let Some(k) = make_key(scope, global, &ktype, ext, alg, &usages, args.get(4)) {
         rv.set(k.into());
     }
-}
+});
 
-unsafe extern "C" fn cb_hook_key_bytes(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_hook_key_bytes(scope, global, args, mut rv) {
     match key_material(scope, global, args.get(0)) {
         Ok(m) => rv.set(m),
         Err(e) => {
             scope.throw_exception(e);
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_hook_to_bytes(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_hook_to_bytes(scope, args, mut rv) {
     let bs = to_bytes_vec(scope, args.get(0));
     rv.set(vec_to_u8_array(scope, &bs).into());
-}
+});
 
-unsafe extern "C" fn cb_hook_buffer_of(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_hook_buffer_of(scope, args, mut rv) {
     let bs = to_bytes_vec(scope, args.get(0));
     rv.set(bytes_to_ab(scope, &bs).into());
-}
+});
 
-unsafe extern "C" fn cb_hook_b64url_to_bytes(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_hook_b64url_to_bytes(scope, global, args, mut rv) {
     let Ok(s) = val_to_str(scope, args.get(0)) else {
         return;
     };
@@ -1103,25 +1053,15 @@ unsafe extern "C" fn cb_hook_b64url_to_bytes(info: *const FunctionCallbackInfo) 
     let bin = bin_v.to_rust_string_lossy(scope);
     let out: Vec<u8> = bin.chars().map(|c| (c as u32 & 0xFF) as u8).collect();
     rv.set(vec_to_u8_array(scope, &out).into());
-}
+});
 
-unsafe extern "C" fn cb_hook_bytes_to_b64url(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_hook_bytes_to_b64url(scope, args, mut rv) {
     let bs = to_bytes_vec(scope, args.get(0));
     rv.set(v8_str(scope, &bytes_to_b64url_str(&bs)).into());
-}
+});
 
-unsafe extern "C" fn cb_hook_run_op(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(fn_arg) = Local::<v8::Function>::try_from(args.get(0)) else {
+webidl_cb!(fn cb_hook_run_op(scope, args, mut rv) {
+    let Some(fn_arg) = as_fn(args.get(0)) else {
         return;
     };
     let global = scope.get_current_context().global(scope);
@@ -1149,17 +1089,11 @@ unsafe extern "C" fn cb_hook_run_op(info: *const FunctionCallbackInfo) {
             }
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_ck_clone_hook(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_ck_clone_hook(scope, global, args, mut rv) {
     let src = args.get(0);
-    let seen = Local::<v8::Map>::try_from(args.get(1)).ok();
+    let seen = as_map(args.get(1));
     if let Some(sm) = seen {
         if sm.has(scope, src).unwrap_or(false) {
             if let Some(hit) = sm.get(scope, src) {
@@ -1168,7 +1102,7 @@ unsafe extern "C" fn cb_ck_clone_hook(info: *const FunctionCallbackInfo) {
             }
         }
     }
-    let Ok(so) = Local::<v8::Object>::try_from(src) else {
+    let Some(so) = as_obj(src) else {
         return;
     };
     let mat = match key_material(scope, global, src) {
@@ -1178,10 +1112,8 @@ unsafe extern "C" fn cb_ck_clone_hook(info: *const FunctionCallbackInfo) {
             return;
         }
     };
-    let ktype = get_prop(scope, so, "type")
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    let ext = get_prop(scope, so, "extractable").is_some_and(|v| v.boolean_value(scope));
+    let ktype = prop_str_lossy(scope, so, "type").unwrap_or_default();
+    let ext = prop_bool(scope, so, "extractable");
     let alg = get_prop(scope, so, "algorithm").unwrap_or_else(|| v8::undefined(scope).into());
     let usages = key_usages_vec(scope, so);
     if let Some(copy) = make_key(scope, global, &ktype, ext, alg, &usages, mat) {
@@ -1190,7 +1122,7 @@ unsafe extern "C" fn cb_ck_clone_hook(info: *const FunctionCallbackInfo) {
         }
         rv.set(copy.into());
     }
-}
+});
 
 pub(super) fn install_crypto_key_and_hooks(
     scope: &mut v8::PinScope<'_, '_>,
@@ -1230,9 +1162,7 @@ pub(super) fn install_crypto_key_and_hooks(
     }
     set_prop(scope, global, "__diting_subtle_hooks", hooks.into());
 
-    let clone_hooks = match get_prop(scope, global, "__diting_clone_hooks")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    let clone_hooks = match prop_obj(scope, global, "__diting_clone_hooks") {
         Some(o) => o,
         None => {
             let o = v8::Object::new(scope);

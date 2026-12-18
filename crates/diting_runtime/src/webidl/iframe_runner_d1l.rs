@@ -2,12 +2,17 @@
 //! (`_runSrcdocScripts`, `eval_in_frame`, `finish_srcdoc`), split out of
 //! `iframe_registry_d1l.rs`.
 
-use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::{self, Local};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::dom_wrap_sel_d1h::mk_fn;
 use super::iframe_registry_d1l::{attach_frame_to, ir_state};
 use super::iframe_scripts_d1l as isc;
+use super::v8_util::{
+    as_arr, as_fn, as_obj, idx_arr, idx_bool, idx_i32, idx_obj, idx_str, idx_str_lossy, idx_u32,
+    prop_bool, prop_fn, prop_i32, prop_map, prop_obj, prop_str, prop_u32, set_prop_bool,
+    set_prop_i32, set_prop_str, webidl_cb,
+};
 
 fn is_seq_live(
     scope: &mut v8::PinScope<'_, '_>,
@@ -25,12 +30,9 @@ fn adj_inflight_iframes(
     global: Local<'_, v8::Object>,
     delta: i32,
 ) {
-    let cur = get_prop(scope, global, "__diting_inflightIframes")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
+    let cur = prop_i32(scope, global, "__diting_inflightIframes").unwrap_or(0);
     let next = (cur + delta).max(0);
-    let nv = v8::Integer::new(scope, next);
-    set_prop(scope, global, "__diting_inflightIframes", nv.into());
+    set_prop_i32(scope, global, "__diting_inflightIframes", next);
 }
 
 fn begin_srcdoc_inflight<'s>(
@@ -52,10 +54,7 @@ fn end_srcdoc_inflight(
     let Some(guard) = guard else {
         return;
     };
-    if guard
-        .get_index(scope, 0)
-        .is_some_and(|v| v.boolean_value(scope))
-    {
+    if idx_bool(scope, guard, 0) {
         let f = v8::Boolean::new(scope, false);
         guard.set_index(scope, 0, f.into());
         adj_inflight_iframes(scope, global, -1);
@@ -68,9 +67,7 @@ pub(super) fn dispatch_script_event(
     script_el: Local<'_, v8::Object>,
     ev_type: &str,
 ) {
-    if let Some(ev_ctor) =
-        get_prop(scope, global, "Event").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    if let Some(ev_ctor) = prop_fn(scope, global, "Event") {
         let ty = v8_str(scope, ev_type);
         v8::tc_scope!(let tc, scope);
         if let Some(ev) = ev_ctor.new_instance(tc, &[ty.into()]) {
@@ -107,26 +104,22 @@ fn finish_srcdoc(
     if !is_seq_live(scope, el, seq) {
         return;
     }
-    let ev_ctor =
-        get_prop(scope, global, "Event").and_then(|v| Local::<v8::Function>::try_from(v).ok());
-    let doc = get_prop(scope, el, "_iframeDoc").and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    let win = get_prop(scope, el, "_iframeWin").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let ev_ctor = prop_fn(scope, global, "Event");
+    let doc = prop_obj(scope, el, "_iframeDoc");
+    let win = prop_obj(scope, el, "_iframeWin");
     if let (Some(doc), Some(win), Some(ev_ctor)) = (doc, win, ev_ctor) {
         let saved_inc = super::iframe_nav_d1n::swap_incumbent_window(scope, global, win.into());
-        let inter = v8_str(scope, "interactive");
-        set_prop(scope, doc, "_readyState", inter.into());
+        set_prop_str(scope, doc, "_readyState", "interactive");
         dispatch_frame_event(scope, ev_ctor, doc, "readystatechange", false);
         if is_seq_live(scope, el, seq) {
             dispatch_frame_event(scope, ev_ctor, doc, "DOMContentLoaded", true);
         }
         if is_seq_live(scope, el, seq) {
-            let comp = v8_str(scope, "complete");
-            set_prop(scope, doc, "_readyState", comp.into());
+            set_prop_str(scope, doc, "_readyState", "complete");
             dispatch_frame_event(scope, ev_ctor, doc, "readystatechange", false);
             if get_prop(scope, win, "onload").is_none_or(|v| v.is_null_or_undefined()) {
                 let onload_k = v8_str(scope, "onload");
-                if let Some(code) = get_prop(scope, doc, "body")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                if let Some(code) = prop_obj(scope, doc, "body")
                     .and_then(|b| call_method(scope, b, "getAttribute", &[onload_k.into()]))
                     .filter(|v| v.is_string())
                     .map(|v| v.to_rust_string_lossy(scope))
@@ -256,15 +249,7 @@ pub(super) fn resolve_iframe_module_url(spec: &str, base_url: &str) -> String {
         .unwrap_or_else(|| spec.to_string())
 }
 
-pub(super) fn iframe_promise_reject<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    err: Local<'_, v8::Value>,
-) -> Option<Local<'s, v8::Value>> {
-    let pctor =
-        get_prop(scope, global, "Promise").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    call_method(scope, pctor, "reject", &[err])
-}
+pub(super) use super::v8_util::promise_reject as iframe_promise_reject;
 
 /// Evaluate an ES module (`<script type="module">` inline/external or static/dynamic
 /// `import` inside an iframe) inside the iframe's window/document scope with strict
@@ -287,9 +272,7 @@ pub(super) fn eval_module_in_frame<'s>(
     if !is_seq_live(scope, el, seq) {
         return None;
     }
-    let mod_cache = match get_prop(scope, win, "_iframeModCache")
-        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
-    {
+    let mod_cache = match prop_map(scope, win, "_iframeModCache") {
         Some(m) => m,
         None => {
             let m = v8::Map::new(scope);
@@ -312,7 +295,7 @@ pub(super) fn eval_module_in_frame<'s>(
         let expr = v8_str(tc, "(async function(){}).constructor");
         v8::Script::compile(tc, expr, None)
             .and_then(|s| s.run(tc))
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            .and_then(as_fn)
     }?;
 
     // Collect standard iframe realm bindings plus any user-defined own enumerable
@@ -381,8 +364,7 @@ pub(super) fn eval_module_in_frame<'s>(
             tc.reset();
             Err(ex)
         } else {
-            Ok(fn_obj
-                .and_then(|o| Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok()))
+            Ok(fn_obj.and_then(|o| as_fn(Local::<v8::Value>::from(o))))
         }
     };
     let async_fn = match compiled {
@@ -426,13 +408,12 @@ pub(super) fn eval_module_in_frame<'s>(
     let iframe_import_fn = mk_fn(scope, cb_run_srcdoc_cb, "", 2, imp_ctx.into());
 
     // Prototype-less Module namespace object
-    let exports_obj = get_prop(scope, global, "Object")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let exports_obj = prop_obj(scope, global, "Object")
         .and_then(|oc| {
             let nv: Local<v8::Value> = v8::null(scope).into();
             call_method(scope, oc, "create", &[nv])
         })
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .unwrap_or_else(|| v8::Object::new(scope));
     let sym_tag = v8::Symbol::get_to_string_tag(scope);
     let mod_tag = v8_str(scope, "Module");
@@ -447,7 +428,7 @@ pub(super) fn eval_module_in_frame<'s>(
         let Some(v) = get_prop(sc, win, name) else {
             return undef;
         };
-        if let Ok(f) = Local::<v8::Function>::try_from(v) {
+        if let Some(f) = as_fn(v) {
             let recv: Local<v8::Value> = if matches!(
                 name,
                 "addEventListener" | "removeEventListener" | "dispatchEvent"
@@ -528,7 +509,7 @@ pub(super) fn attach_iframe_module_error_handler<'s>(
     s_el: Option<Local<'_, v8::Object>>,
     fire_load: bool,
 ) -> Option<Local<'s, v8::Value>> {
-    let p_obj = Local::<v8::Object>::try_from(promise_val).ok()?;
+    let p_obj = as_obj(promise_val)?;
     let flv = v8::Boolean::new(scope, fire_load);
     let ok_ctx = v8::Array::new(scope, 4);
     let k8 = v8::Integer::new(scope, 8);
@@ -600,19 +581,13 @@ fn run_srcdoc_step(
     rctx: Local<'_, v8::Array>,
 ) {
     // rctx: [0: kind, 1: slot, 2: el, 3: seq, 4: doc, 5: win, 6: base_str, 7: scripts_arr, 8: idx, 9: guard]
-    let guard = rctx
-        .get_index(scope, 9)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok());
+    let guard = idx_arr(scope, rctx, 9);
     let (Some(el), Some(seq), Some(doc), Some(win), Some(scripts)) = (
-        rctx.get_index(scope, 2)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        idx_obj(scope, rctx, 2),
         rctx.get_index(scope, 3),
-        rctx.get_index(scope, 4)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        rctx.get_index(scope, 5)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        rctx.get_index(scope, 7)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        idx_obj(scope, rctx, 4),
+        idx_obj(scope, rctx, 5),
+        idx_obj(scope, rctx, 7),
     ) else {
         end_srcdoc_inflight(scope, global, guard);
         return;
@@ -621,21 +596,10 @@ fn run_srcdoc_step(
         end_srcdoc_inflight(scope, global, guard);
         return;
     }
-    let slot = rctx
-        .get_index(scope, 1)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
-    let base = rctx
-        .get_index(scope, 6)
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    let mut slen = get_prop(scope, scripts, "length")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
-    let mut idx = rctx
-        .get_index(scope, 8)
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
+    let slot = idx_i32(scope, rctx, 1).unwrap_or(-1);
+    let base = idx_str_lossy(scope, rctx, 6).unwrap_or_default();
+    let mut slen = prop_u32(scope, scripts, "length").unwrap_or(0);
+    let mut idx = idx_u32(scope, rctx, 8).unwrap_or(0);
 
     let k_type = v8_str(scope, "type");
     let k_nomod = v8_str(scope, "nomodule");
@@ -646,13 +610,10 @@ fn run_srcdoc_step(
         idx += 1;
         let iv = v8::Integer::new_from_unsigned(scope, idx);
         rctx.set_index(scope, 8, iv.into());
-        let Some(s) = scripts
-            .get_index(scope, cur_idx)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(s) = idx_obj(scope, scripts, cur_idx) else {
             continue;
         };
-        if get_prop(scope, s, "_ditingIframeScriptStarted").is_some_and(|v| v.boolean_value(scope))
+        if prop_bool(scope, s, "_ditingIframeScriptStarted")
             || isc::is_script_moved_from_prep_doc(scope, global, s, Some(doc))
         {
             continue;
@@ -663,8 +624,7 @@ fn run_srcdoc_step(
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "text/javascript".to_string());
         if ty == "importmap" {
-            let tr = v8::Boolean::new(scope, true);
-            set_prop(scope, s, "_ditingIframeScriptStarted", tr.into());
+            set_prop_bool(scope, s, "_ditingIframeScriptStarted", true);
             let tc_str = get_prop(scope, s, "textContent")
                 .filter(|v| v.boolean_value(scope))
                 .map(|v| v.to_rust_string_lossy(scope))
@@ -684,8 +644,7 @@ fn run_srcdoc_step(
         {
             continue;
         }
-        let tr = v8::Boolean::new(scope, true);
-        set_prop(scope, s, "_ditingIframeScriptStarted", tr.into());
+        set_prop_bool(scope, s, "_ditingIframeScriptStarted", true);
         isc::stamp_script_prep_doc(scope, global, s, Some(doc));
         let is_mod = ty == "module";
         let src_attr = call_method(scope, s, "getAttribute", &[k_src.into()])
@@ -710,7 +669,7 @@ fn run_srcdoc_step(
                 ) {
                     if let Some(settled) =
                         attach_iframe_module_error_handler(scope, mod_p, win, doc, Some(s), false)
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                            .and_then(as_obj)
                     {
                         let sctx = v8::Array::new(scope, 2);
                         let k1 = v8::Integer::new(scope, 1);
@@ -726,16 +685,13 @@ fn run_srcdoc_step(
             }
             eval_in_frame(scope, global, el, doc, win, seq, s.into(), &tc_str);
             if super::iframe_scripts_d1l::splice_pending_written_scripts(scope, doc, scripts, idx) {
-                slen = get_prop(scope, scripts, "length")
-                    .and_then(|v| v.uint32_value(scope))
-                    .unwrap_or(slen);
+                slen = prop_u32(scope, scripts, "length").unwrap_or(slen);
             }
             continue;
         };
         let abs = {
             v8::tc_scope!(let tc, scope);
-            get_prop(tc, global, "URL")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            prop_fn(tc, global, "URL")
                 .and_then(|u| {
                     let bv = v8_str(tc, &base);
                     u.new_instance(tc, &[src_v.into(), bv.into()])
@@ -749,8 +705,7 @@ fn run_srcdoc_step(
         };
         let p_origin = {
             v8::tc_scope!(let tc, scope);
-            get_prop(tc, global, "URL")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            prop_fn(tc, global, "URL")
                 .and_then(|u| {
                     let bv = v8_str(tc, &base);
                     u.new_instance(tc, &[bv.into()])
@@ -759,12 +714,8 @@ fn run_srcdoc_step(
                 .map(|v| v.to_rust_string_lossy(tc))
                 .unwrap_or_default()
         };
-        if let Some(pctor) =
-            get_prop(scope, global, "Promise").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            if let Some(p0) = call_method(scope, pctor, "resolve", &[])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+        if let Some(pctor) = prop_obj(scope, global, "Promise") {
+            if let Some(p0) = call_method(scope, pctor, "resolve", &[]).and_then(as_obj) {
                 let co_k = v8_str(scope, "crossorigin");
                 let cred_inc = call_method(scope, s, "getAttribute", &[co_k.into()])
                     .filter(|v| v.is_string())
@@ -818,12 +769,12 @@ fn run_srcdoc_step(
                 sctx.set_index(scope, 1, rctx.into());
                 let step_fn = mk_fn(scope, cb_run_srcdoc_cb, "", 0, sctx.into());
 
-                if let Some(p1) = call_method(scope, p0, "then", &[fetch_fn.into()])
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                if let Some(p1) =
+                    call_method(scope, p0, "then", &[fetch_fn.into()]).and_then(as_obj)
                 {
                     if let Some(p2) =
                         call_method(scope, p1, "then", &[eval_fn.into(), noop_fn.into()])
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                            .and_then(as_obj)
                     {
                         let _ = call_method(scope, p2, "then", &[step_fn.into()]);
                     }
@@ -836,34 +787,21 @@ fn run_srcdoc_step(
     finish_srcdoc(scope, global, el, seq);
 }
 
-pub(super) unsafe extern "C" fn cb_run_srcdoc_cb(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-
+webidl_cb!(pub(super) fn cb_run_srcdoc_cb(scope, global, args, mut rv) {
     // Entry point: _runSrcdocScripts(el, seq) carries Smi slot in data
     if args.data().is_int32() {
         let slot = args.data().int32_value(scope).unwrap_or(-1);
-        let Ok(el) = Local::<v8::Object>::try_from(args.get(0)) else {
+        let Some(el) = as_obj(args.get(0)) else {
             return;
         };
         let seq = args.get(1);
         let guard = begin_srcdoc_inflight(scope, global);
-        let doc =
-            get_prop(scope, el, "_iframeDoc").and_then(|v| Local::<v8::Object>::try_from(v).ok());
-        let win =
-            get_prop(scope, el, "_iframeWin").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        let doc = prop_obj(scope, el, "_iframeDoc");
+        let win = prop_obj(scope, el, "_iframeWin");
         let (Some(doc), Some(win)) = (doc, win) else {
             let mut scheduled = false;
-            if let Some(pctor) = get_prop(scope, global, "Promise")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                if let Some(p) = call_method(scope, pctor, "resolve", &[])
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
+            if let Some(pctor) = prop_obj(scope, global, "Promise") {
+                if let Some(p) = call_method(scope, pctor, "resolve", &[]).and_then(as_obj) {
                     let fctx = v8::Array::new(scope, 4);
                     let k0 = v8::Integer::new(scope, 0);
                     fctx.set_index(scope, 0, k0.into());
@@ -879,11 +817,8 @@ pub(super) unsafe extern "C" fn cb_run_srcdoc_cb(info: *const FunctionCallbackIn
             }
             return;
         };
-        let loading_s = v8_str(scope, "loading");
-        set_prop(scope, doc, "_readyState", loading_s.into());
-        let base = get_prop(scope, doc, "baseURI")
-            .filter(|v| v.is_string())
-            .map(|v| v.to_rust_string_lossy(scope))
+        set_prop_str(scope, doc, "_readyState", "loading");
+        let base = prop_str(scope, doc, "baseURI")
             .filter(|s| !s.is_empty() && s.contains("://"))
             .unwrap_or_else(|| {
                 let doc_url = get_prop(scope, doc, "_url")
@@ -899,9 +834,7 @@ pub(super) unsafe extern "C" fn cb_run_srcdoc_cb(info: *const FunctionCallbackIn
                     doc_url
                 }
             });
-        if let Some(root) =
-            get_prop(scope, doc, "_root").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(root) = prop_obj(scope, doc, "_root") {
             v8::tc_scope!(let tc, scope);
             let mut roots_to_scan = vec![root];
             let mut r_idx = 0usize;
@@ -912,31 +845,22 @@ pub(super) unsafe extern "C" fn cb_run_srcdoc_cb(info: *const FunctionCallbackIn
                 r_idx += 1;
                 if let Some(nested) =
                     call_method(tc, cur_root, "querySelectorAll", &[frame_sel.into()])
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        .and_then(as_obj)
                 {
-                    let nlen = get_prop(tc, nested, "length")
-                        .and_then(|v| v.uint32_value(tc))
-                        .unwrap_or(0);
+                    let nlen = prop_u32(tc, nested, "length").unwrap_or(0);
                     for i in 0..nlen {
-                        if let Some(nf) = nested
-                            .get_index(tc, i)
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                        {
+                        if let Some(nf) = idx_obj(tc, nested, i) {
                             attach_frame_to(tc, global, slot, nf, win);
                         }
                     }
                 }
                 if let Some(all_els) =
                     call_method(tc, cur_root, "querySelectorAll", &[all_sel.into()])
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        .and_then(as_obj)
                 {
-                    let alen = get_prop(tc, all_els, "length")
-                        .and_then(|v| v.uint32_value(tc))
-                        .unwrap_or(0);
+                    let alen = prop_u32(tc, all_els, "length").unwrap_or(0);
                     for i in 0..alen {
-                        if let Some(sr) = all_els
-                            .get_index(tc, i)
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        if let Some(sr) = idx_obj(tc, all_els, i)
                             .and_then(|e| {
                                 get_prop(tc, e, "_shadowRoot")
                                     .filter(|v| v.is_object() && !v.is_null())
@@ -945,7 +869,7 @@ pub(super) unsafe extern "C" fn cb_run_srcdoc_cb(info: *const FunctionCallbackIn
                                             .filter(|v| v.is_object() && !v.is_null())
                                     })
                             })
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                            .and_then(as_obj)
                         {
                             roots_to_scan.push(sr);
                         }
@@ -953,8 +877,7 @@ pub(super) unsafe extern "C" fn cb_run_srcdoc_cb(info: *const FunctionCallbackIn
                 }
             }
         }
-        let raw_scripts: Local<v8::Value> = get_prop(scope, doc, "_root")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        let raw_scripts: Local<v8::Value> = prop_obj(scope, doc, "_root")
             .and_then(|r| {
                 let sel = v8_str(scope, "script");
                 call_method(scope, r, "querySelectorAll", &[sel.into()])
@@ -962,10 +885,7 @@ pub(super) unsafe extern "C" fn cb_run_srcdoc_cb(info: *const FunctionCallbackIn
             .unwrap_or_else(|| v8::Array::new(scope, 0).into());
         let ordered = isc::order_iframe_scripts(scope, raw_scripts);
         for si in 0..ordered.length() {
-            if let Some(so) = ordered
-                .get_index(scope, si)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(so) = idx_obj(scope, ordered, si) {
                 isc::stamp_script_prep_doc(scope, global, so, Some(doc));
             }
         }
@@ -992,12 +912,8 @@ pub(super) unsafe extern "C" fn cb_run_srcdoc_cb(info: *const FunctionCallbackIn
         sctx.set_index(scope, 1, rctx.into());
         let step_fn = mk_fn(scope, cb_run_srcdoc_cb, "", 0, sctx.into());
         let mut scheduled = false;
-        if let Some(pctor) =
-            get_prop(scope, global, "Promise").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            if let Some(p) = call_method(scope, pctor, "resolve", &[])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+        if let Some(pctor) = prop_obj(scope, global, "Promise") {
+            if let Some(p) = call_method(scope, pctor, "resolve", &[]).and_then(as_obj) {
                 scheduled = call_method(scope, p, "then", &[step_fn.into()]).is_some();
             }
         }
@@ -1007,49 +923,34 @@ pub(super) unsafe extern "C" fn cb_run_srcdoc_cb(info: *const FunctionCallbackIn
         return;
     }
 
-    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+    let Some(ctx) = as_arr(args.data()) else {
         return;
     };
-    let kind = ctx
-        .get_index(scope, 0)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
+    let kind = idx_i32(scope, ctx, 0).unwrap_or(-1);
     match kind {
         // 0: finish()
         0 => {
-            let guard = ctx
-                .get_index(scope, 3)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok());
+            let guard = idx_arr(scope, ctx, 3);
             end_srcdoc_inflight(scope, global, guard);
-            if let (Some(el), Some(seq)) = (
-                ctx.get_index(scope, 1)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-                ctx.get_index(scope, 2),
-            ) {
+            if let (Some(el), Some(seq)) = (idx_obj(scope, ctx, 1), ctx.get_index(scope, 2)) {
                 finish_srcdoc(scope, global, el, seq);
             }
         }
         // 1: step()
         1 => {
-            if let Some(rctx) = ctx
-                .get_index(scope, 1)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            {
+            if let Some(rctx) = idx_arr(scope, ctx, 1) {
                 run_srcdoc_step(scope, global, rctx);
             }
         }
         // 2: op_fetch_url(...)
         2 => {
-            let slot = ctx
-                .get_index(scope, 1)
-                .and_then(|v| v.int32_value(scope))
-                .unwrap_or(-1);
+            let slot = idx_i32(scope, ctx, 1).unwrap_or(-1);
             let (Some(abs), Some(orig)) = (ctx.get_index(scope, 2), ctx.get_index(scope, 3)) else {
                 return;
             };
             if let Some(ops) = ir_state(scope, global, slot)
                 .and_then(|s| s.get_index(scope, 3))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
             {
                 let m = v8_str(scope, "GET");
                 let h = v8_str(scope, "{}");
@@ -1084,26 +985,16 @@ pub(super) unsafe extern "C" fn cb_run_srcdoc_cb(info: *const FunctionCallbackIn
         }
         // 3: parse fetched script body and evalInFrame
         3 => {
-            let Some(rctx) = ctx
-                .get_index(scope, 1)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            else {
+            let Some(rctx) = idx_arr(scope, ctx, 1) else {
                 return;
             };
-            let s_el = ctx
-                .get_index(scope, 2)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-            let is_mod = ctx
-                .get_index(scope, 3)
-                .is_some_and(|v| v.boolean_value(scope));
+            let s_el = idx_obj(scope, ctx, 2);
+            let is_mod = idx_bool(scope, ctx, 3);
             let (Some(el), Some(seq), Some(doc), Some(win)) = (
-                rctx.get_index(scope, 2)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+                idx_obj(scope, rctx, 2),
                 rctx.get_index(scope, 3),
-                rctx.get_index(scope, 4)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-                rctx.get_index(scope, 5)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+                idx_obj(scope, rctx, 4),
+                idx_obj(scope, rctx, 5),
             ) else {
                 return;
             };
@@ -1114,32 +1005,19 @@ pub(super) unsafe extern "C" fn cb_run_srcdoc_cb(info: *const FunctionCallbackIn
             {
                 return;
             }
-            let abs_url = ctx
-                .get_index(scope, 4)
-                .filter(|v| v.is_string())
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
-            let slot = rctx
-                .get_index(scope, 1)
-                .and_then(|v| v.int32_value(scope))
-                .unwrap_or(-1);
+            let abs_url = idx_str(scope, ctx, 4).unwrap_or_default();
+            let slot = idx_i32(scope, rctx, 1).unwrap_or(-1);
             let fetched_pair = {
                 v8::tc_scope!(let tc, scope);
                 args.get(0)
                     .to_string(tc)
                     .and_then(|s| v8::json::parse(tc, s))
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .and_then(as_obj)
                     .and_then(|p| {
-                        let st = get_prop(tc, p, "status")
-                            .and_then(|v| v.int32_value(tc))
-                            .unwrap_or(0);
+                        let st = prop_i32(tc, p, "status").unwrap_or(0);
                         if (200..=299).contains(&st) {
-                            let body = get_prop(tc, p, "body")
-                                .filter(|v| v.is_string())
-                                .map(|v| v.to_rust_string_lossy(tc))?;
-                            let final_u = get_prop(tc, p, "url")
-                                .filter(|v| v.is_string())
-                                .map(|v| v.to_rust_string_lossy(tc))
+                            let body = prop_str(tc, p, "body")?;
+                            let final_u = prop_str(tc, p, "url")
                                 .filter(|u| !u.is_empty())
                                 .unwrap_or_else(|| abs_url.clone());
                             let ct =
@@ -1157,9 +1035,7 @@ pub(super) unsafe extern "C" fn cb_run_srcdoc_cb(info: *const FunctionCallbackIn
             if let Some((body, final_u)) = fetched_pair {
                 if is_mod {
                     let mod_url = if final_u.is_empty() {
-                        rctx.get_index(scope, 6)
-                            .map(|v| v.to_rust_string_lossy(scope))
-                            .unwrap_or_default()
+                        idx_str_lossy(scope, rctx, 6).unwrap_or_default()
                     } else {
                         final_u
                     };
@@ -1209,23 +1085,13 @@ pub(super) unsafe extern "C" fn cb_run_srcdoc_cb(info: *const FunctionCallbackIn
         }
         // 4: fetch rejection -> dispatch 'error' on script element
         4 => {
-            let Some(rctx) = ctx
-                .get_index(scope, 1)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            else {
+            let Some(rctx) = idx_arr(scope, ctx, 1) else {
                 return;
             };
-            let Some(s_el) = ctx
-                .get_index(scope, 2)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
+            let Some(s_el) = idx_obj(scope, ctx, 2) else {
                 return;
             };
-            if let (Some(el), Some(seq)) = (
-                rctx.get_index(scope, 2)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-                rctx.get_index(scope, 3),
-            ) {
+            if let (Some(el), Some(seq)) = (idx_obj(scope, rctx, 2), rctx.get_index(scope, 3)) {
                 if is_seq_live(scope, el, seq)
                     && !isc::is_script_moved_from_prep_doc(scope, global, s_el, None)
                 {
@@ -1246,10 +1112,7 @@ pub(super) unsafe extern "C" fn cb_run_srcdoc_cb(info: *const FunctionCallbackIn
         }
         // 6: `import.meta.resolve(specifier)` inside iframe module
         6 => {
-            let base_u = ctx
-                .get_index(scope, 1)
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let base_u = idx_str_lossy(scope, ctx, 1).unwrap_or_default();
             let raw_spec = args
                 .get(0)
                 .to_string(scope)
@@ -1270,17 +1133,10 @@ pub(super) unsafe extern "C" fn cb_run_srcdoc_cb(info: *const FunctionCallbackIn
         }
         // 8: iframe `<script type="module">` settled successfully -> fire 'load'
         8 => {
-            let fire_load = ctx
-                .get_index(scope, 3)
-                .is_some_and(|v| v.boolean_value(scope));
-            let doc = ctx
-                .get_index(scope, 2)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            let fire_load = idx_bool(scope, ctx, 3);
+            let doc = idx_obj(scope, ctx, 2);
             if fire_load {
-                if let Some(s) = ctx
-                    .get_index(scope, 1)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
+                if let Some(s) = idx_obj(scope, ctx, 1) {
                     if !isc::is_script_moved_from_prep_doc(scope, global, s, doc) {
                         dispatch_script_event(scope, global, s, "load");
                     }
@@ -1290,23 +1146,14 @@ pub(super) unsafe extern "C" fn cb_run_srcdoc_cb(info: *const FunctionCallbackIn
         // 9: iframe `<script type="module">` rejected -> report uncaught error on iframe window
         9 => {
             let err = args.get(0);
-            let s_el = ctx
-                .get_index(scope, 1)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-            let win = ctx
-                .get_index(scope, 2)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-            let doc = ctx
-                .get_index(scope, 3)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-            let fire_load = ctx
-                .get_index(scope, 4)
-                .is_some_and(|v| v.boolean_value(scope));
+            let s_el = idx_obj(scope, ctx, 1);
+            let win = idx_obj(scope, ctx, 2);
+            let doc = idx_obj(scope, ctx, 3);
+            let fire_load = idx_bool(scope, ctx, 4);
             if s_el.is_some_and(|s| isc::is_script_moved_from_prep_doc(scope, global, s, doc)) {
                 return;
             }
-            let is_fetch_err = Local::<v8::Object>::try_from(err)
-                .ok()
+            let is_fetch_err = as_obj(err)
                 .and_then(|o| get_prop(scope, o, "_ditingModuleFetchError"))
                 .is_some_and(|v| v.boolean_value(scope));
             if is_fetch_err {
@@ -1336,4 +1183,4 @@ pub(super) unsafe extern "C" fn cb_run_srcdoc_cb(info: *const FunctionCallbackIn
         }
         _ => {}
     }
-}
+});

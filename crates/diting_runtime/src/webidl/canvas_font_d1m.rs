@@ -5,10 +5,11 @@
 
 use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
 
-use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
+use super::blob_form_d1e::{call_method, set_prop, v8_str};
 use super::dom_shims_d1c::install_hidden_val;
 use super::finalize_window::{make_native_fn, RawCb};
 use super::tail_dom_canvas::new_wm;
+use super::v8_util::prop_f64;
 
 pub(crate) fn canvas_font_d1m_external_refs() -> [RawCb; 1] {
     [cb_diting_parse_font]
@@ -835,12 +836,10 @@ unsafe extern "C" fn cb_diting_parse_font(info: *const FunctionCallbackInfo) {
     }
 
     let mono_unit = fams.len() == 1 && !fams[0].1 && fams[0].0.eq_ignore_ascii_case("monospace");
-    let vw = get_prop(scope, global, "innerWidth")
-        .and_then(|v| v.number_value(scope))
+    let vw = prop_f64(scope, global, "innerWidth")
         .filter(|x| x.is_finite() && *x != 0.0)
         .unwrap_or(1920.0);
-    let vh = get_prop(scope, global, "innerHeight")
-        .and_then(|v| v.number_value(scope))
+    let vh = prop_f64(scope, global, "innerHeight")
         .filter(|x| x.is_finite() && *x != 0.0)
         .unwrap_or(1000.0);
 

@@ -2,13 +2,17 @@
 //! and shared Chrome 157 parameter / usage / JWK validation.
 
 use std::collections::HashSet;
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local};
+use v8::Local;
 
 use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
 use super::canvas2d_elem_d1o::get_ops_obj;
 use super::event_hooks_d1j::is_instance_of_ctor;
 use super::fetch_helpers_d1j::{read_bytes_from_val, vec_to_u8_array};
 use super::finalize_window::{wm_get, wm_set, RawCb};
+use super::v8_util::{
+    as_arr, as_obj, idx_bool, idx_fn, prop_arr, prop_fn, prop_obj, set_prop_bool, set_prop_str,
+    webidl_cb,
+};
 use super::webrtc_media_d1n::lift_slot;
 
 pub(crate) fn crypto_keys_external_refs() -> [RawCb; 2] {
@@ -101,8 +105,7 @@ pub(super) fn set_str(
     key: &str,
     val: &str,
 ) {
-    let sv = v8_str(scope, val);
-    set_prop(scope, obj, key, sv.into());
+    set_prop_str(scope, obj, key, val);
 }
 
 pub(super) fn set_bool(
@@ -111,8 +114,7 @@ pub(super) fn set_bool(
     key: &str,
     val: bool,
 ) {
-    let bv = v8::Boolean::new(scope, val);
-    set_prop(scope, obj, key, bv.into());
+    set_prop_bool(scope, obj, key, val);
 }
 
 pub(super) fn set_u8a(
@@ -131,9 +133,7 @@ pub(super) fn sc_dom_err<'s>(
     msg: &str,
     name: &str,
 ) -> Local<'s, v8::Value> {
-    if let Some(ctor) = get_prop(scope, global, "DOMException")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    if let Some(ctor) = prop_fn(scope, global, "DOMException") {
         let mv = v8_str(scope, msg);
         let nv = v8_str(scope, name);
         v8::tc_scope!(let tc, scope);
@@ -179,13 +179,12 @@ pub(super) fn is_dom_exception(
     global: Local<'_, v8::Object>,
     val: Local<'_, v8::Value>,
 ) -> bool {
-    get_prop(scope, global, "DOMException")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    prop_obj(scope, global, "DOMException")
         .is_some_and(|ctor| is_instance_of_ctor(scope, val, ctor))
 }
 
 pub(super) fn err_msg_string(scope: &mut v8::PinScope<'_, '_>, ex: Local<'_, v8::Value>) -> String {
-    if let Ok(eo) = Local::<v8::Object>::try_from(ex) {
+    if let Some(eo) = as_obj(ex) {
         if let Some(mv) = get_prop(scope, eo, "message").filter(|v| !v.is_undefined()) {
             return mv
                 .to_string(scope)
@@ -379,7 +378,7 @@ pub(super) fn is_shared_buf(scope: &mut v8::PinScope<'_, '_>, v: Local<'_, v8::V
         return true;
     }
     if v.is_array_buffer_view() {
-        if let Ok(obj) = Local::<v8::Object>::try_from(v) {
+        if let Some(obj) = as_obj(v) {
             if get_prop(scope, obj, "buffer").is_some_and(|b| b.is_shared_array_buffer()) {
                 return true;
             }
@@ -435,8 +434,7 @@ pub(super) fn km_wm<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    get_prop(scope, global, "__diting_subtle_km")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    prop_obj(scope, global, "__diting_subtle_km")
 }
 
 pub(super) fn is_crypto_key(
@@ -444,9 +442,7 @@ pub(super) fn is_crypto_key(
     global: Local<'_, v8::Object>,
     val: Local<'_, v8::Value>,
 ) -> bool {
-    get_prop(scope, global, "CryptoKey")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .is_some_and(|ctor| is_instance_of_ctor(scope, val, ctor))
+    prop_obj(scope, global, "CryptoKey").is_some_and(|ctor| is_instance_of_ctor(scope, val, ctor))
 }
 
 pub(super) fn make_key<'s>(
@@ -458,13 +454,9 @@ pub(super) fn make_key<'s>(
     usages: &[String],
     material: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
-    let p = get_prop(scope, global, "CryptoKey")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|c| get_prop(scope, c, "prototype"))?;
-    let oc =
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    let k = call_method(scope, oc, "create", &[p])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let p = prop_obj(scope, global, "CryptoKey").and_then(|c| get_prop(scope, c, "prototype"))?;
+    let oc = prop_obj(scope, global, "Object")?;
+    let k = call_method(scope, oc, "create", &[p]).and_then(as_obj)?;
     let ks = lift_slot(scope, global, k)?;
 
     set_str(scope, ks, "type", key_type);
@@ -538,9 +530,7 @@ pub(super) fn key_usages_vec(
     key: Local<'_, v8::Object>,
 ) -> Vec<String> {
     let mut out = Vec::new();
-    if let Some(arr) =
-        get_prop(scope, key, "usages").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    if let Some(arr) = prop_arr(scope, key, "usages") {
         for i in 0..arr.length().min(256) {
             if let Some(u) = arr.get_index(scope, i) {
                 out.push(u.to_rust_string_lossy(scope));
@@ -592,12 +582,8 @@ pub(super) fn read_usages_arg<'s>(
 // Off-thread async op helper (`op_subtle_async`)
 // ============================================================================
 
-unsafe extern "C" fn cb_offthread_ok(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_offthread_ok(scope, args) {
+    let Some(ctx) = as_arr(args.data()) else {
         return;
     };
     let Some(resolver) = ctx.get_index(scope, 0).and_then(as_resolver) else {
@@ -610,10 +596,7 @@ unsafe extern "C" fn cb_offthread_ok(info: *const FunctionCallbackInfo) {
         resolver.reject(scope, err);
         return;
     };
-    if let Some(post_fn) = ctx
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    if let Some(post_fn) = idx_fn(scope, ctx, 1) {
         let u8a = vec_to_u8_array(scope, &bytes);
         let undef = v8::undefined(scope);
         v8::tc_scope!(let tc, scope);
@@ -631,22 +614,16 @@ unsafe extern "C" fn cb_offthread_ok(info: *const FunctionCallbackInfo) {
         let ab = bytes_to_ab(scope, &bytes);
         resolver.resolve(scope, ab.into());
     }
-}
+});
 
-unsafe extern "C" fn cb_offthread_err(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_offthread_err(scope, args) {
+    let Some(ctx) = as_arr(args.data()) else {
         return;
     };
     let Some(resolver) = ctx.get_index(scope, 0).and_then(as_resolver) else {
         return;
     };
-    let force_empty = ctx
-        .get_index(scope, 2)
-        .is_some_and(|v| v.boolean_value(scope));
+    let force_empty = idx_bool(scope, ctx, 2);
     let global = scope.get_current_context().global(scope);
     let msg = if force_empty {
         String::new()
@@ -655,7 +632,7 @@ unsafe extern "C" fn cb_offthread_err(info: *const FunctionCallbackInfo) {
     };
     let err = sc_dom_err(scope, global, &msg, "OperationError");
     resolver.reject(scope, err);
-}
+});
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn off_thread_promise<'s>(
@@ -822,7 +799,7 @@ pub(super) fn normalize_algo<'s>(
     if algorithm.is_null_or_undefined() || (!algorithm.is_object() && !algorithm.is_function()) {
         return Err(sc_type_err(scope, "Algorithm: Not an object"));
     }
-    let Ok(ao) = Local::<v8::Object>::try_from(algorithm) else {
+    let Some(ao) = as_obj(algorithm) else {
         return Err(sc_type_err(scope, "Algorithm: Not an object"));
     };
     let k_name = v8_str(scope, "name");
@@ -899,8 +876,7 @@ pub(super) fn normalize_hash<'s>(
     let raw = if h.is_string() {
         h.to_rust_string_lossy(scope)
     } else if !h.is_null_or_undefined() {
-        Local::<v8::Object>::try_from(h)
-            .ok()
+        as_obj(h)
             .and_then(|o| get_prop(scope, o, "name"))
             .filter(|v| v.boolean_value(scope))
             .map(|v| v.to_rust_string_lossy(scope))
@@ -917,7 +893,7 @@ pub(super) fn normalize_hash<'s>(
         _ => {
             let disp = if h.is_null_or_undefined() || !h.boolean_value(scope) {
                 val_to_str(scope, h).unwrap_or_default()
-            } else if let Ok(o) = Local::<v8::Object>::try_from(h) {
+            } else if let Some(o) = as_obj(h) {
                 if let Some(nv) = get_prop(scope, o, "name").filter(|v| v.boolean_value(scope)) {
                     val_to_str(scope, nv).unwrap_or_default()
                 } else {
@@ -1007,7 +983,7 @@ pub(super) fn require_hash_param<'s>(
         ));
     };
     let raw = if !h.is_null() && h.is_object() && !h.is_function() {
-        let Ok(ho) = Local::<v8::Object>::try_from(h) else {
+        let Some(ho) = as_obj(h) else {
             return Err(sc_type_err(
                 scope,
                 &format!("{pre}Algorithm: name: Missing or not a string"),
@@ -1177,8 +1153,7 @@ pub(super) fn require_base_key<'s>(
     usage: &str,
 ) -> Result<(), Local<'s, v8::Value>> {
     let _ = key_material(scope, global, base_key.into())?;
-    let k_alg_name = get_prop(scope, base_key, "algorithm")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let k_alg_name = prop_obj(scope, base_key, "algorithm")
         .and_then(|a| get_prop(scope, a, "name"))
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
@@ -1290,9 +1265,7 @@ pub(super) fn jwk_validate_common<'s>(
             }
         }
     }
-    if let Some(kops) =
-        get_prop(scope, jwk, "key_ops").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    if let Some(kops) = prop_arr(scope, jwk, "key_ops") {
         let mut seen = HashSet::new();
         for i in 0..kops.length() {
             if let Some(op_v) = kops.get_index(scope, i) {

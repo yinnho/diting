@@ -6,10 +6,11 @@ use super::super::finalize_window::{
     alloc_patch_slot, define_accessor, make_native_fn, new_weak_map, read_patch_slot, wm_get,
     wm_set,
 };
-use super::super::value_families::define_method_on;
-use v8::{
-    FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, PropertyAttribute, ReturnValue,
+use super::super::v8_util::{
+    as_arr, as_fn, as_map, as_obj, idx_arr, idx_obj, istr as dp_istr, webidl_cb,
 };
+use super::super::value_families::define_method_on;
+use v8::{Local, Name, PropertyAttribute};
 
 const NL_GETTERS: &[&str] = &[
     "nodeType",
@@ -39,26 +40,13 @@ const NL_SUBCLASSES: &[&str] = &[
 ];
 
 #[inline]
-fn dp_istr<'s>(scope: &mut v8::PinScope<'s, '_>, bytes: &[u8]) -> Local<'s, v8::String> {
-    v8::String::new_from_one_byte(scope, bytes, v8::NewStringType::Internalized).unwrap()
-}
-
-#[inline]
 fn dp_has_own(scope: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>, name: &[u8]) -> bool {
     let k = dp_istr(scope, name);
     obj.has_own_property(scope, k.into()) == Some(true)
 }
 
-pub(super) unsafe extern "C" fn cb_owner_docs_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(orig_set) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+webidl_cb!(pub(super) fn cb_owner_docs_set(scope, args, mut rv) {
+    let Some(orig_set) = read_patch_slot(scope, args.data()).and_then(as_fn) else {
         return;
     };
     let key = args.get(0);
@@ -67,7 +55,7 @@ pub(super) unsafe extern "C" fn cb_owner_docs_set(info: *const FunctionCallbackI
         return;
     };
     rv.set(ret);
-    if let Ok(doc_obj) = Local::<v8::Object>::try_from(val) {
+    if let Some(doc_obj) = as_obj(val) {
         let global = scope.get_current_context().global(scope);
         let k_doc = dp_istr(scope, b"document");
         let is_main = global
@@ -88,7 +76,7 @@ pub(super) unsafe extern "C" fn cb_owner_docs_set(info: *const FunctionCallbackI
             super::super::domcore_node_d2::raise_foreign_doc_state(scope, global, level);
         }
     }
-}
+});
 
 /// Slot data layout for each lifted Node member:
 /// `[base_entry, fn_table, fast_cache, node_proto, overflow_wm]`
@@ -106,10 +94,7 @@ fn nl_resolve_entry_slow<'s>(
     const NL_FAST_CACHE_CAP: usize = 256;
     let use_overflow = fast_cache.size() >= NL_FAST_CACHE_CAP;
     if use_overflow {
-        if let Some(wm) = data
-            .get_index(scope, 4)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(wm) = idx_obj(scope, data, 4) {
             if let Some(hit) = wm_get(scope, wm, proto) {
                 if !hit.is_undefined() {
                     return Some(hit);
@@ -118,7 +103,7 @@ fn nl_resolve_entry_slow<'s>(
         }
     }
     let base_entry = data.get_index(scope, 0)?;
-    let table = Local::<v8::Map>::try_from(data.get_index(scope, 1)?).ok()?;
+    let table = as_map(data.get_index(scope, 1)?)?;
     let np = data.get_index(scope, 3)?;
     let mut found: Option<Local<v8::Value>> = None;
     let mut cur = Some(proto);
@@ -132,17 +117,14 @@ fn nl_resolve_entry_slow<'s>(
                 break;
             }
         }
-        let Ok(po) = Local::<v8::Object>::try_from(p) else {
+        let Some(po) = as_obj(p) else {
             break;
         };
         cur = po.get_prototype(scope);
     }
     let resolved = found.unwrap_or(base_entry);
     if use_overflow {
-        if let Some(wm) = data
-            .get_index(scope, 4)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(wm) = idx_obj(scope, data, 4) {
             wm_set(scope, wm, proto, resolved);
         }
     } else {
@@ -158,13 +140,12 @@ fn read_nl_slot<'s>(
     idx_val: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Array>> {
     if !idx_val.is_int32() {
-        return Local::<v8::Array>::try_from(Local::new(scope, idx_val)).ok();
+        return as_arr(Local::new(scope, idx_val));
     }
     let idx = idx_val.uint32_value(scope)?;
     let k = dp_istr(scope, b"__diting_patch_slots");
-    let arr = Local::<v8::Array>::try_from(global.get(scope, k.into())?).ok()?;
-    arr.get_index(scope, idx)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    let arr = as_arr(global.get(scope, k.into())?)?;
+    idx_arr(scope, arr, idx)
 }
 
 #[inline]
@@ -187,7 +168,7 @@ fn nl_resolve_entry<'s>(
     if !proto.is_object() {
         return data.get_index(scope, 0);
     }
-    let fast_cache = Local::<v8::Map>::try_from(data.get_index(scope, 2)?).ok()?;
+    let fast_cache = as_map(data.get_index(scope, 2)?)?;
     if let Some(hit) = fast_cache.get(scope, proto) {
         if !hit.is_undefined() {
             return Some(hit);
@@ -196,14 +177,7 @@ fn nl_resolve_entry<'s>(
     nl_resolve_entry_slow(scope, data, fast_cache, proto)
 }
 
-pub(super) unsafe extern "C" fn cb_nodelevel_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_nodelevel_get(scope, global, args, mut rv) {
     let Some(data) = read_nl_slot(scope, global, args.data()) else {
         return;
     };
@@ -217,20 +191,14 @@ pub(super) unsafe extern "C" fn cb_nodelevel_get(info: *const FunctionCallbackIn
         }
         return;
     }
-    if let Ok(gf) = Local::<v8::Function>::try_from(entry) {
+    if let Some(gf) = as_fn(entry) {
         if let Some(res) = gf.call(scope, this.into(), &[]) {
             rv.set(res);
         }
     }
-}
+});
 
-pub(super) unsafe extern "C" fn cb_nodelevel_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_nodelevel_set(scope, global, args) {
     let Some(data) = read_nl_slot(scope, global, args.data()) else {
         return;
     };
@@ -238,19 +206,12 @@ pub(super) unsafe extern "C" fn cb_nodelevel_set(info: *const FunctionCallbackIn
     let Some(entry) = nl_resolve_entry(scope, data, this) else {
         return;
     };
-    if let Ok(sf) = Local::<v8::Function>::try_from(entry) {
+    if let Some(sf) = as_fn(entry) {
         let _ = sf.call(scope, this.into(), &[args.get(0)]);
     }
-}
+});
 
-pub(super) unsafe extern "C" fn cb_nodelevel_method(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_nodelevel_method(scope, global, args, mut rv) {
     let Some(data) = read_nl_slot(scope, global, args.data()) else {
         return;
     };
@@ -264,7 +225,7 @@ pub(super) unsafe extern "C" fn cb_nodelevel_method(info: *const FunctionCallbac
         }
         return;
     }
-    if let Ok(mf) = Local::<v8::Function>::try_from(entry) {
+    if let Some(mf) = as_fn(entry) {
         let len = args.length();
         let res = match len {
             0 => mf.call(scope, this.into(), &[]),
@@ -282,7 +243,7 @@ pub(super) unsafe extern "C" fn cb_nodelevel_method(info: *const FunctionCallbac
             rv.set(res);
         }
     }
-}
+});
 
 fn nl_extract_entry<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -295,7 +256,7 @@ fn nl_extract_entry<'s>(
         return v8::Boolean::new(scope, false).into();
     };
     if allow_tag {
-        if let Ok(fo) = Local::<v8::Object>::try_from(fv) {
+        if let Some(fo) = as_obj(fv) {
             let pk = super::super::domcore_node_d2::nl_tag_priv_key(scope);
             if let Some(tv) = fo.get_private(scope, pk).filter(|v| v.is_int32()) {
                 return tv;
@@ -329,15 +290,9 @@ pub(super) fn install_owner_docs_hook_and_nodelevel(
     h: &ObjHelpers<'_>,
 ) {
     let od_k = dp_istr(scope, b"__diting_ownerDocs");
-    if let Some(od) = global
-        .get(scope, od_k.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(od) = global.get(scope, od_k.into()).and_then(as_obj) {
         let set_k = dp_istr(scope, b"set");
-        if let Some(orig_set) = od
-            .get(scope, set_k.into())
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        {
+        if let Some(orig_set) = od.get(scope, set_k.into()).and_then(as_fn) {
             let set_slot = alloc_patch_slot(scope, global, orig_set.into());
             if let Some(wrap_set) =
                 make_native_fn(scope, cb_owner_docs_set, "set", 2, Some(set_slot))

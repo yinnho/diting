@@ -2,7 +2,7 @@
 //!
 //! Replaces `sanitizer.js`.
 
-use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::{self, Local};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::convert::throw_type_error;
@@ -14,7 +14,10 @@ pub(crate) fn sanitizer_d1h_external_refs() -> [RawCb; 3] {
     [cb_sanitizer_ctor, cb_sanitizer_method, cb_sanitizer_get]
 }
 
-use super::v8_util::read_slot_obj;
+use super::v8_util::{
+    as_obj, as_str, idx_obj, prop_arr, prop_bool, prop_fn, prop_obj, read_slot_obj, set_prop_bool,
+    set_prop_str, webidl_cb,
+};
 
 // ============================================================================
 // 3. sanitizer.js
@@ -291,8 +294,7 @@ fn san_default_state<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Obje
         let a_arr = v8::Array::new(scope, attrs.len() as i32);
         for (ai, &aname) in attrs.iter().enumerate() {
             let ao = v8::Object::new(scope);
-            let an = v8_str(scope, aname);
-            set_prop(scope, ao, "name", an.into());
+            set_prop_str(scope, ao, "name", aname);
             set_prop(scope, ao, "namespace", null_v.into());
             a_arr.set_index(scope, ai as u32, ao.into());
         }
@@ -304,8 +306,7 @@ fn san_default_state<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Obje
     let attrs = v8::Array::new(scope, DEFAULT_ATTRIBUTES.len() as i32);
     for (i, &aname) in DEFAULT_ATTRIBUTES.iter().enumerate() {
         let ao = v8::Object::new(scope);
-        let an = v8_str(scope, aname);
-        set_prop(scope, ao, "name", an.into());
+        set_prop_str(scope, ao, "name", aname);
         set_prop(scope, ao, "namespace", null_v.into());
         attrs.set_index(scope, i as u32, ao.into());
     }
@@ -329,7 +330,7 @@ fn san_item_name_ns(
     if item.is_string() {
         return (item.to_rust_string_lossy(scope), NS_XHTML.to_string());
     }
-    if let Ok(obj) = Local::<v8::Object>::try_from(item) {
+    if let Some(obj) = as_obj(item) {
         let name = get_prop(scope, obj, "name")
             .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
             .map(|v| v.to_rust_string_lossy(scope))
@@ -348,13 +349,11 @@ fn san_from_config<'s>(
     config_v: Local<'_, v8::Value>,
 ) -> Local<'s, v8::Object> {
     let st = san_default_state(scope);
-    let Ok(cfg) = Local::<v8::Object>::try_from(config_v) else {
+    let Some(cfg) = as_obj(config_v) else {
         return st;
     };
     const MAX_SANITIZER_ITEMS: u32 = 16_384;
-    if let Some(elems_in) =
-        get_prop(scope, cfg, "elements").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    if let Some(elems_in) = prop_arr(scope, cfg, "elements") {
         let n = elems_in.length().min(MAX_SANITIZER_ITEMS);
         let out = v8::Array::new(scope, 0);
         let mut out_len = 0u32;
@@ -374,9 +373,7 @@ fn san_from_config<'s>(
         }
         set_prop(scope, st, "elements", out.into());
     }
-    if let Some(rep_in) = get_prop(scope, cfg, "replaceWithChildrenElements")
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    if let Some(rep_in) = prop_arr(scope, cfg, "replaceWithChildrenElements") {
         let n = rep_in.length().min(MAX_SANITIZER_ITEMS);
         let out = v8::Array::new(scope, 0);
         let mut out_len = 0u32;
@@ -396,17 +393,13 @@ fn san_from_config<'s>(
     }
     let ck = v8_str(scope, "comments");
     let comments = if cfg.has(scope, ck.into()).unwrap_or(false) {
-        get_prop(scope, cfg, "comments")
-            .map(|v| v.boolean_value(scope))
-            .unwrap_or(false)
+        prop_bool(scope, cfg, "comments")
     } else {
         false
     };
     let dk = v8_str(scope, "dataAttributes");
     let data_attrs = if cfg.has(scope, dk.into()).unwrap_or(false) {
-        get_prop(scope, cfg, "dataAttributes")
-            .map(|v| v.boolean_value(scope))
-            .unwrap_or(false)
+        prop_bool(scope, cfg, "dataAttributes")
     } else {
         false
     };
@@ -424,9 +417,7 @@ fn san_use<'s>(
     this: Local<'s, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
     let wm = read_slot_obj(scope, global, wm_slot)?;
-    let Some(st) =
-        wm_get(scope, wm, this.into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(st) = wm_get(scope, wm, this.into()).and_then(as_obj) else {
         throw_type_error(scope, "Illegal invocation");
         return None;
     };
@@ -443,8 +434,7 @@ fn san_filter_out_name<'s>(
         let Some(v) = arr.get_index(scope, i) else {
             continue;
         };
-        let matches = Local::<v8::Object>::try_from(v)
-            .ok()
+        let matches = as_obj(v)
             .and_then(|o| get_prop(scope, o, "name"))
             .map(|nv| nv.to_rust_string_lossy(scope) == name)
             .unwrap_or(false);
@@ -461,10 +451,7 @@ fn san_filter_out_name<'s>(
 
 fn san_has_name(scope: &mut v8::PinScope<'_, '_>, arr: Local<'_, v8::Array>, name: &str) -> bool {
     for i in 0..arr.length() {
-        if let Some(o) = arr
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(o) = idx_obj(scope, arr, i) {
             if get_prop(scope, o, "name")
                 .map(|nv| nv.to_rust_string_lossy(scope) == name)
                 .unwrap_or(false)
@@ -481,12 +468,8 @@ fn san_json_clone<'s>(
     global: Local<'_, v8::Object>,
     val: Local<'s, v8::Value>,
 ) -> Local<'s, v8::Value> {
-    if let Some(json_obj) =
-        get_prop(scope, global, "JSON").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        if let Some(s) = call_method(scope, json_obj, "stringify", &[val])
-            .and_then(|v| Local::<v8::String>::try_from(v).ok())
-        {
+    if let Some(json_obj) = prop_obj(scope, global, "JSON") {
+        if let Some(s) = call_method(scope, json_obj, "stringify", &[val]).and_then(as_str) {
             if let Some(parsed) = v8::json::parse(scope, s) {
                 return parsed;
             }
@@ -495,11 +478,7 @@ fn san_json_clone<'s>(
     val
 }
 
-unsafe extern "C" fn cb_sanitizer_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_sanitizer_ctor(scope, args) {
     if args.new_target().is_undefined() {
         throw_type_error(
             scope,
@@ -518,7 +497,7 @@ unsafe extern "C" fn cb_sanitizer_ctor(info: *const FunctionCallbackInfo) {
         san_default_state(scope)
     };
     wm_set(scope, wm, args.this().into(), st.into());
-}
+});
 
 const SAN_METHODS: &[(&str, i32)] = &[
     ("allowElement", 1),
@@ -533,12 +512,7 @@ const SAN_METHODS: &[(&str, i32)] = &[
     ("removeUnsafe", 0),
 ];
 
-unsafe extern "C" fn cb_sanitizer_method(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_sanitizer_method(scope, global, args) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let wm_slot = packed >> 4;
     let kind = (packed & 0xF) as usize;
@@ -563,15 +537,11 @@ unsafe extern "C" fn cb_sanitizer_method(info: *const FunctionCallbackInfo) {
         0 => {
             // allowElement
             let (name, _) = san_item_name_ns(scope, args.get(0));
-            if let Some(rep) =
-                get_prop(scope, st, "replaced").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            {
+            if let Some(rep) = prop_arr(scope, st, "replaced") {
                 let filtered = san_filter_out_name(scope, rep, &name);
                 set_prop(scope, st, "replaced", filtered.into());
             }
-            if let Some(elems) =
-                get_prop(scope, st, "elements").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            {
+            if let Some(elems) = prop_arr(scope, st, "elements") {
                 if !san_has_name(scope, elems, &name) {
                     let o = v8::Object::new(scope);
                     let nv = v8_str(scope, &name);
@@ -589,9 +559,7 @@ unsafe extern "C" fn cb_sanitizer_method(info: *const FunctionCallbackInfo) {
             // removeElement
             let (name, _) = san_item_name_ns(scope, args.get(0));
             for field in ["replaced", "elements"] {
-                if let Some(arr) =
-                    get_prop(scope, st, field).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                {
+                if let Some(arr) = prop_arr(scope, st, field) {
                     let filtered = san_filter_out_name(scope, arr, &name);
                     set_prop(scope, st, field, filtered.into());
                 }
@@ -600,15 +568,11 @@ unsafe extern "C" fn cb_sanitizer_method(info: *const FunctionCallbackInfo) {
         2 => {
             // replaceElementWithChildren
             let (name, ns) = san_item_name_ns(scope, args.get(0));
-            if let Some(elems) =
-                get_prop(scope, st, "elements").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            {
+            if let Some(elems) = prop_arr(scope, st, "elements") {
                 let filtered = san_filter_out_name(scope, elems, &name);
                 set_prop(scope, st, "elements", filtered.into());
             }
-            if let Some(rep) =
-                get_prop(scope, st, "replaced").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            {
+            if let Some(rep) = prop_arr(scope, st, "replaced") {
                 if !san_has_name(scope, rep, &name) {
                     let o = v8::Object::new(scope);
                     let nv = v8_str(scope, &name);
@@ -623,9 +587,7 @@ unsafe extern "C" fn cb_sanitizer_method(info: *const FunctionCallbackInfo) {
         3 => {
             // allowAttribute
             let (name, _) = san_item_name_ns(scope, args.get(0));
-            if let Some(attrs) =
-                get_prop(scope, st, "attributes").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            {
+            if let Some(attrs) = prop_arr(scope, st, "attributes") {
                 if !san_has_name(scope, attrs, &name) {
                     let o = v8::Object::new(scope);
                     let nv = v8_str(scope, &name);
@@ -640,9 +602,7 @@ unsafe extern "C" fn cb_sanitizer_method(info: *const FunctionCallbackInfo) {
         4 => {
             // removeAttribute
             let (name, _) = san_item_name_ns(scope, args.get(0));
-            if let Some(attrs) =
-                get_prop(scope, st, "attributes").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            {
+            if let Some(attrs) = prop_arr(scope, st, "attributes") {
                 let filtered = san_filter_out_name(scope, attrs, &name);
                 set_prop(scope, st, "attributes", filtered.into());
             }
@@ -650,9 +610,7 @@ unsafe extern "C" fn cb_sanitizer_method(info: *const FunctionCallbackInfo) {
         5 => {
             // allowProcessingInstruction
             let n = args.get(0).to_rust_string_lossy(scope);
-            if let Some(pis) = get_prop(scope, st, "processingInstructions")
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            {
+            if let Some(pis) = prop_arr(scope, st, "processingInstructions") {
                 let mut found = false;
                 for i in 0..pis.length() {
                     if pis
@@ -674,9 +632,7 @@ unsafe extern "C" fn cb_sanitizer_method(info: *const FunctionCallbackInfo) {
         6 => {
             // removeProcessingInstruction
             let n = args.get(0).to_rust_string_lossy(scope);
-            if let Some(pis) = get_prop(scope, st, "processingInstructions")
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            {
+            if let Some(pis) = prop_arr(scope, st, "processingInstructions") {
                 let mut kept: Vec<Local<v8::Value>> = Vec::new();
                 for i in 0..pis.length() {
                     if let Some(v) = pis.get_index(scope, i) {
@@ -694,27 +650,22 @@ unsafe extern "C" fn cb_sanitizer_method(info: *const FunctionCallbackInfo) {
         }
         7 => {
             // setComments
-            let b = v8::Boolean::new(scope, args.get(0).boolean_value(scope));
-            set_prop(scope, st, "comments", b.into());
+            let b = args.get(0).boolean_value(scope);
+            set_prop_bool(scope, st, "comments", b);
         }
         8 => {
             // setDataAttributes
-            let b = v8::Boolean::new(scope, args.get(0).boolean_value(scope));
-            set_prop(scope, st, "dataAttributes", b.into());
+            let b = args.get(0).boolean_value(scope);
+            set_prop_bool(scope, st, "dataAttributes", b);
         }
         9 => {
             // removeUnsafe (no-op after brand check)
         }
         _ => {}
     }
-}
+});
 
-unsafe extern "C" fn cb_sanitizer_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_sanitizer_get(scope, global, args, mut rv) {
     let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(st) = san_use(scope, global, wm_slot, args.this()) else {
         return;
@@ -734,9 +685,7 @@ unsafe extern "C" fn cb_sanitizer_get(info: *const FunctionCallbackInfo) {
     if let Some(da) = get_prop(scope, st, "dataAttributes") {
         set_prop(scope, out, "dataAttributes", da);
     }
-    if let Some(pi) = get_prop(scope, st, "processingInstructions")
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    if let Some(pi) = prop_arr(scope, st, "processingInstructions") {
         let copy = v8::Array::new(scope, pi.length() as i32);
         for i in 0..pi.length() {
             if let Some(v) = pi.get_index(scope, i) {
@@ -745,26 +694,20 @@ unsafe extern "C" fn cb_sanitizer_get(info: *const FunctionCallbackInfo) {
         }
         set_prop(scope, out, "processingInstructions", copy.into());
     }
-    if let Some(rep) =
-        get_prop(scope, st, "replaced").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    if let Some(rep) = prop_arr(scope, st, "replaced") {
         if rep.length() > 0 {
             let c = san_json_clone(scope, global, rep.into());
             set_prop(scope, out, "replaceWithChildrenElements", c);
         }
     }
-    ReturnValue::from_function_callback_info(info).set(out.into());
-}
+    rv.set(out.into());
+});
 
 pub fn install_sanitizer(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    let Some(prev) =
-        get_prop(scope, global, "Sanitizer").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(prev) = prop_fn(scope, global, "Sanitizer") else {
         return;
     };
-    let Some(proto) = get_prop(scope, prev.into(), "prototype")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(proto) = prop_obj(scope, prev.into(), "prototype") else {
         return;
     };
     let Some(wm) = new_wm(scope, global) else {

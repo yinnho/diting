@@ -5,6 +5,10 @@ use super::blob_form_d1e::{call_global, get_prop, v8_str};
 use super::custom_elements_core_d1n::{ce_get, ce_set};
 use super::form_data_d1e::form_data_push_pair;
 use super::htmlelem_core_d2::def_own_hidden;
+use super::v8_util::{
+    as_obj, idx_arr, idx_obj, prop_arr, prop_bool, prop_f64, prop_i32, prop_obj, prop_str_lossy,
+    prop_u32,
+};
 use super::value_families::call_method;
 use v8::Local;
 
@@ -55,7 +59,7 @@ pub(crate) fn face_mark_if_needed(
     el: Local<'_, v8::Object>,
     cls: Local<'_, v8::Object>,
 ) {
-    let fa = get_prop(scope, cls, "formAssociated").is_some_and(|v| v.boolean_value(scope));
+    let fa = prop_bool(scope, cls, "formAssociated");
     if !fa {
         return;
     }
@@ -113,7 +117,7 @@ pub(crate) fn sync_face_disabled_one(scope: &mut v8::PinScope<'_, '_>, el: Local
         return;
     }
     let cur = face_disabled(scope, el);
-    let prev = get_prop(scope, el, "_lastFaceDisabled").is_some_and(|v| v.boolean_value(scope));
+    let prev = prop_bool(scope, el, "_lastFaceDisabled");
     if cur == prev {
         return;
     }
@@ -135,26 +139,19 @@ fn walk_elements<'s>(
 ) -> Vec<Local<'s, v8::Object>> {
     let mut out = Vec::new();
     if include_root {
-        let nt = get_prop(scope, root, "nodeType")
-            .and_then(|v| v.int32_value(scope))
-            .unwrap_or(0);
+        let nt = prop_i32(scope, root, "nodeType").unwrap_or(0);
         if nt == 1 {
             out.push(Local::new(scope, root));
         }
     }
     if get_prop(scope, root, "querySelectorAll").is_some_and(|v| v.is_function()) {
         let star = v8_str(scope, "*");
-        if let Some(list) = call_method(scope, root, "querySelectorAll", &[star.into()])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        if let Some(list) =
+            call_method(scope, root, "querySelectorAll", &[star.into()]).and_then(as_obj)
         {
-            let len = get_prop(scope, list, "length")
-                .and_then(|v| v.uint32_value(scope))
-                .unwrap_or(0);
+            let len = prop_u32(scope, list, "length").unwrap_or(0);
             for i in 0..len {
-                if let Some(el) = list
-                    .get_index(scope, i)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
+                if let Some(el) = idx_obj(scope, list, i) {
                     out.push(el);
                 }
             }
@@ -169,17 +166,12 @@ fn sync_attr_form_faces(
     scope_node: Local<'_, v8::Object>,
 ) {
     let sel = v8_str(scope, "[form]");
-    if let Some(list) = call_method(scope, scope_node, "querySelectorAll", &[sel.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(list) =
+        call_method(scope, scope_node, "querySelectorAll", &[sel.into()]).and_then(as_obj)
     {
-        let len = get_prop(scope, list, "length")
-            .and_then(|v| v.uint32_value(scope))
-            .unwrap_or(0);
+        let len = prop_u32(scope, list, "length").unwrap_or(0);
         for i in 0..len {
-            if let Some(el) = list
-                .get_index(scope, i)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(el) = idx_obj(scope, list, i) {
                 if is_face(scope, el) {
                     sync_face_form_one(scope, global, el);
                 }
@@ -196,15 +188,13 @@ pub(crate) fn sync_face_after_dom_mutation(
     if !face_ever(scope, global) {
         return;
     }
-    let Ok(node) = Local::<v8::Object>::try_from(node_v) else {
+    let Some(node) = as_obj(node_v) else {
         return;
     };
     let mut saw_form = false;
     let mut saw_legend = false;
     for el in walk_elements(scope, node, true) {
-        let ln = get_prop(scope, el, "localName")
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
+        let ln = prop_str_lossy(scope, el, "localName").unwrap_or_default();
         if ln == "form" {
             saw_form = true;
         } else if ln == "legend" {
@@ -216,14 +206,10 @@ pub(crate) fn sync_face_after_dom_mutation(
         }
     }
     if saw_form {
-        if let Some(doc) =
-            get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(doc) = prop_obj(scope, global, "document") {
             sync_attr_form_faces(scope, global, doc);
         }
-        if let Some(root) = call_method(scope, node, "getRootNode", &[])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(root) = call_method(scope, node, "getRootNode", &[]).and_then(as_obj) {
             if get_prop(scope, root, "querySelectorAll").is_some_and(|v| v.is_function()) {
                 sync_attr_form_faces(scope, global, root);
             }
@@ -231,9 +217,7 @@ pub(crate) fn sync_face_after_dom_mutation(
     }
     if saw_legend {
         let fs_sel = v8_str(scope, "fieldset");
-        if let Some(fs) = call_method(scope, node, "closest", &[fs_sel.into()])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(fs) = call_method(scope, node, "closest", &[fs_sel.into()]).and_then(as_obj) {
             for el in walk_elements(scope, fs, false) {
                 if is_face(scope, el) {
                     sync_face_disabled_one(scope, el);
@@ -257,9 +241,7 @@ pub(crate) fn sync_face_after_attr(
             sync_face_disabled_one(scope, el);
             return;
         }
-        let ln = get_prop(scope, el, "localName")
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
+        let ln = prop_str_lossy(scope, el, "localName").unwrap_or_default();
         if ln == "fieldset" {
             for desc in walk_elements(scope, el, false) {
                 if is_face(scope, desc) {
@@ -272,13 +254,9 @@ pub(crate) fn sync_face_after_attr(
             sync_face_form_one(scope, global, el);
         }
     } else if attr_name.eq_ignore_ascii_case("id") {
-        let ln = get_prop(scope, el, "localName")
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
+        let ln = prop_str_lossy(scope, el, "localName").unwrap_or_default();
         if ln == "form" {
-            if let Some(root) = call_method(scope, el, "getRootNode", &[])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(root) = call_method(scope, el, "getRootNode", &[]).and_then(as_obj) {
                 if get_prop(scope, root, "querySelectorAll").is_some_and(|v| v.is_function()) {
                     sync_attr_form_faces(scope, global, root);
                 }
@@ -299,14 +277,9 @@ pub(crate) fn face_append_form_data(
     if call_method(scope, el, "closest", &[dlk.into()]).is_some_and(|v| !v.is_null_or_undefined()) {
         return;
     }
-    if let Some(fd_arr) =
-        get_prop(scope, el, "_faceFdEntries").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    if let Some(fd_arr) = prop_arr(scope, el, "_faceFdEntries") {
         for i in 0..fd_arr.length() {
-            if let Some(pair) = fd_arr
-                .get_index(scope, i)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            {
+            if let Some(pair) = idx_arr(scope, fd_arr, i) {
                 if let (Some(k), Some(v)) = (pair.get_index(scope, 0), pair.get_index(scope, 1)) {
                     form_data_push_pair(scope, d, k, v);
                 }
@@ -338,8 +311,7 @@ pub(crate) fn face_will_validate(
 }
 
 pub(crate) fn face_is_invalid(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> bool {
-    face_will_validate(scope, el)
-        && get_prop(scope, el, "_faceInvalid").is_some_and(|v| v.boolean_value(scope))
+    face_will_validate(scope, el) && prop_bool(scope, el, "_faceInvalid")
 }
 
 pub(crate) fn face_labels<'s>(
@@ -350,20 +322,15 @@ pub(crate) fn face_labels<'s>(
     let out = v8::Array::new(scope, 0);
     if is_face(scope, el) {
         let root = call_method(scope, el, "getRootNode", &[])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
             .filter(|r| get_prop(scope, *r, "querySelectorAll").is_some_and(|v| v.is_function()))
-            .or_else(|| {
-                get_prop(scope, global, "document")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            });
+            .or_else(|| prop_obj(scope, global, "document"));
         if let Some(root) = root {
             let sel = v8_str(scope, "label");
-            if let Some(lbls) = call_method(scope, root, "querySelectorAll", &[sel.into()])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            if let Some(lbls) =
+                call_method(scope, root, "querySelectorAll", &[sel.into()]).and_then(as_obj)
             {
-                let len = get_prop(scope, lbls, "length")
-                    .and_then(|v| v.uint32_value(scope))
-                    .unwrap_or(0);
+                let len = prop_u32(scope, lbls, "length").unwrap_or(0);
                 let mut idx = 0u32;
                 for i in 0..len {
                     if let Some(lbl) = lbls.get_index(scope, i) {
@@ -390,7 +357,7 @@ pub(crate) fn is_foreign_doc_connected(
     for _ in 0..256 {
         let next = get_prop(scope, top, "parentNode")
             .filter(|v| v.is_object() && !v.is_null())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            .and_then(as_obj);
         match next {
             Some(p) => top = p,
             None => break,
@@ -398,13 +365,12 @@ pub(crate) fn is_foreign_doc_connected(
     }
     let od = get_prop(scope, top, "_ownerDoc")
         .filter(|v| v.is_object() && !v.is_null())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .or_else(|| {
-            let m = get_prop(scope, global, "__diting_ownerDocs")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+            let m = prop_obj(scope, global, "__diting_ownerDocs")?;
             call_method(scope, m, "get", &[top.into()])
                 .filter(|v| v.is_object() && !v.is_null())
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
         });
     let Some(doc) = od else {
         return false;
@@ -424,12 +390,10 @@ pub(crate) fn adopt_node_impl<'s>(
     if !n_v.boolean_value(scope) {
         return v8::null(scope).into();
     }
-    let Ok(no) = Local::<v8::Object>::try_from(n_v) else {
+    let Some(no) = as_obj(n_v) else {
         return n_v;
     };
-    let ntype = get_prop(scope, no, "nodeType")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
+    let ntype = prop_i32(scope, no, "nodeType").unwrap_or(0);
     if ntype == 9 {
         super::convert::throw_dom_exception(
             scope,
@@ -442,35 +406,24 @@ pub(crate) fn adopt_node_impl<'s>(
         .filter(|v| v.is_object() && !v.is_null())
         .or_else(|| get_prop(scope, global, "document"));
     let nodes = walk_elements(scope, no, true);
-    if let Some(od) = get_prop(scope, global, "__diting_ownerDocs")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(od) = prop_obj(scope, global, "__diting_ownerDocs") {
         // Update ownerDocument for the node and all its descendants (including Text/Comment/PI).
         let mut stack = vec![no];
         while let Some(cur) = stack.pop() {
             let _ = call_method(scope, od, "set", &[cur.into(), new_doc.into()]);
-            if let Some(cn) = get_prop(scope, cur, "childNodes")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                let len = get_prop(scope, cn, "length")
-                    .and_then(|v| v.uint32_value(scope))
-                    .unwrap_or(0);
+            if let Some(cn) = prop_obj(scope, cur, "childNodes") {
+                let len = prop_u32(scope, cn, "length").unwrap_or(0);
                 for i in 0..len {
-                    if let Some(ch) = cn
-                        .get_index(scope, i)
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    {
+                    if let Some(ch) = idx_obj(scope, cn, i) {
                         stack.push(ch);
                     }
                 }
             }
         }
     }
-    if let Some(p) =
-        get_prop(scope, no, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(p) = prop_obj(scope, no, "parentNode") {
         let _ = call_method(scope, p, "removeChild", &[n_v]);
-    } else if let Some(od_obj) = old_doc.and_then(|v| Local::<v8::Object>::try_from(v).ok()) {
+    } else if let Some(od_obj) = old_doc.and_then(as_obj) {
         if get_prop(scope, od_obj, "documentElement").is_some_and(|de| de.strict_equals(n_v)) {
             let _ = call_method(scope, od_obj, "removeChild", &[n_v]);
         }
@@ -478,9 +431,7 @@ pub(crate) fn adopt_node_impl<'s>(
     if let Some(old_d) = old_doc {
         if !old_d.strict_equals(new_doc.into()) {
             for el in nodes {
-                let nid = get_prop(scope, el, "_nid")
-                    .and_then(|v| v.number_value(scope))
-                    .unwrap_or(-1.0) as i64;
+                let nid = prop_f64(scope, el, "_nid").unwrap_or(-1.0) as i64;
                 if nid >= 0
                     && ce_get(scope, global, nid).0
                     && get_prop(scope, el, "adoptedCallback").is_some_and(|v| v.is_function())
@@ -507,9 +458,7 @@ pub(crate) fn connect_upgraded_ces_in_foreign_doc(
 ) {
     let nodes = walk_elements(scope, root, true);
     for el in nodes {
-        let nid = get_prop(scope, el, "_nid")
-            .and_then(|v| v.number_value(scope))
-            .unwrap_or(-1.0) as i64;
+        let nid = prop_f64(scope, el, "_nid").unwrap_or(-1.0) as i64;
         if nid < 0 {
             continue;
         }

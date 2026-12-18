@@ -4,12 +4,15 @@
 //!
 //! Replaces: `html_table.js`
 
-use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::{self, FunctionCallbackArguments, Local, ReturnValue};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::convert::{throw_dom_exception, throw_type_error};
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_fn};
 use super::finalize_window::RawCb;
+use super::v8_util::{
+    as_arr, as_fn, as_obj, idx_i32, idx_obj, prop_obj, prop_str_lossy, prop_u32, webidl_cb,
+};
 
 pub(crate) fn html_table_d1l_external_refs() -> [RawCb; 5] {
     [
@@ -26,19 +29,12 @@ fn collect_children<'s>(
     el: Local<'_, v8::Object>,
 ) -> Vec<Local<'s, v8::Object>> {
     let mut out = Vec::new();
-    let Some(ch) =
-        get_prop(scope, el, "children").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(ch) = prop_obj(scope, el, "children") else {
         return out;
     };
-    let len = get_prop(scope, ch, "length")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
+    let len = prop_u32(scope, ch, "length").unwrap_or(0);
     for i in 0..len {
-        if let Some(c) = ch
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(c) = idx_obj(scope, ch, i) {
             out.push(c);
         }
     }
@@ -46,9 +42,7 @@ fn collect_children<'s>(
 }
 
 fn local_name(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> String {
-    get_prop(scope, el, "localName")
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default()
+    prop_str_lossy(scope, el, "localName").unwrap_or_default()
 }
 
 fn owner_doc_of<'s>(
@@ -59,7 +53,7 @@ fn owner_doc_of<'s>(
     get_prop(scope, el, "ownerDocument")
         .filter(|v| v.is_object() && !v.is_null())
         .or_else(|| get_prop(scope, global, "document"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
 }
 
 fn parse_table_index(scope: &mut v8::PinScope<'_, '_>, val: Local<'_, v8::Value>) -> Option<i64> {
@@ -264,14 +258,11 @@ fn get_or_create_live_table_collection<'s>(
             return Some(cached);
         }
     }
-    let hc_proto = get_prop(scope, global, "HTMLCollection")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let hc_proto = prop_obj(scope, global, "HTMLCollection")
         .and_then(|c| get_prop(scope, c, "prototype"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    let oc =
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    let target = call_method(scope, oc, "create", &[hc_proto.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+        .and_then(as_obj)?;
+    let oc = prop_obj(scope, global, "Object")?;
+    let target = call_method(scope, oc, "create", &[hc_proto.into()]).and_then(as_obj)?;
     let handler = v8::Object::new(scope);
     let mk_data = |sc: &mut v8::PinScope<'s, '_>, op: i32| -> Local<'s, v8::Value> {
         let a = v8::Array::new(sc, 3);
@@ -305,28 +296,18 @@ fn handle_live_table_col_op(
     rv: &mut ReturnValue<v8::Value>,
     cfg: Local<'_, v8::Array>,
 ) {
-    let op = cfg
-        .get_index(scope, 0)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
-    let Some(owner) = cfg
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let op = idx_i32(scope, cfg, 0).unwrap_or(0);
+    let Some(owner) = idx_obj(scope, cfg, 1) else {
         return;
     };
-    let col_kind = cfg
-        .get_index(scope, 2)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
+    let col_kind = idx_i32(scope, cfg, 2).unwrap_or(0);
     let items = eval_live_table_items(scope, owner, col_kind);
-    let reflect =
-        get_prop(scope, global, "Reflect").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let reflect = prop_obj(scope, global, "Reflect");
 
     match op {
         // 100: Proxy get(target, key, receiver)
         100 => {
-            let Ok(target) = Local::<v8::Object>::try_from(args.get(0)) else {
+            let Some(target) = as_obj(args.get(0)) else {
                 return;
             };
             let k = args.get(1);
@@ -400,7 +381,7 @@ fn handle_live_table_col_op(
         }
         // 101: Proxy has(target, key)
         101 => {
-            let Ok(target) = Local::<v8::Object>::try_from(args.get(0)) else {
+            let Some(target) = as_obj(args.get(0)) else {
                 return;
             };
             let k = args.get(1);
@@ -426,7 +407,7 @@ fn handle_live_table_col_op(
         }
         // 102: Proxy ownKeys(target)
         102 => {
-            let Ok(target) = Local::<v8::Object>::try_from(args.get(0)) else {
+            let Some(target) = as_obj(args.get(0)) else {
                 return;
             };
             let out = v8::Array::new(scope, 0);
@@ -442,8 +423,8 @@ fn handle_live_table_col_op(
                 n += 1;
             }
             if let Some(rf) = reflect {
-                if let Some(own) = call_method(scope, rf, "ownKeys", &[target.into()])
-                    .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                if let Some(own) =
+                    call_method(scope, rf, "ownKeys", &[target.into()]).and_then(as_arr)
                 {
                     for i in 0..own.length() {
                         if let Some(k) = own.get_index(scope, i) {
@@ -457,7 +438,7 @@ fn handle_live_table_col_op(
         }
         // 103: Proxy getOwnPropertyDescriptor(target, key)
         103 => {
-            let Ok(target) = Local::<v8::Object>::try_from(args.get(0)) else {
+            let Some(target) = as_obj(args.get(0)) else {
                 return;
             };
             let k = args.get(1);
@@ -557,10 +538,7 @@ fn handle_live_table_col_op(
                 arr.set_index(scope, i as u32, el.into());
             }
             let sym = v8::Symbol::get_iterator(scope);
-            if let Some(iter_fn) = arr
-                .get(scope, sym.into())
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            {
+            if let Some(iter_fn) = arr.get(scope, sym.into()).and_then(as_fn) {
                 if let Some(it) = iter_fn.call(scope, arr.into(), &[]) {
                     rv.set(it);
                 }
@@ -603,8 +581,7 @@ fn insert_table_row<'s>(
             let target_body = match last_tbody {
                 Some(b) => b,
                 None => {
-                    let b = create_html_el(scope, doc, "tbody")
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+                    let b = create_html_el(scope, doc, "tbody").and_then(as_obj)?;
                     let _ = call_method(scope, el, "appendChild", &[b.into()]);
                     b
                 }
@@ -612,16 +589,12 @@ fn insert_table_row<'s>(
             let _ = call_method(scope, target_body, "appendChild", &[tr]);
         } else if index == -1 || index == rows.len() as i64 {
             let last = *rows.last().unwrap();
-            if let Some(p) = get_prop(scope, last, "parentNode")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(p) = prop_obj(scope, last, "parentNode") {
                 let _ = call_method(scope, p, "appendChild", &[tr]);
             }
         } else {
             let r = rows[index as usize];
-            if let Some(p) =
-                get_prop(scope, r, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(p) = prop_obj(scope, r, "parentNode") {
                 let _ = call_method(scope, p, "insertBefore", &[tr, r.into()]);
             }
         }
@@ -676,12 +649,7 @@ fn delete_table_row(
     let _ = call_method(scope, r, "remove", &[]);
 }
 
-unsafe extern "C" fn cb_table_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_table_get(scope, args, mut rv) {
     let kind = args.data().int32_value(scope).unwrap_or(0);
     let global = scope.get_current_context().global(scope);
     let this = args.this();
@@ -721,17 +689,13 @@ unsafe extern "C" fn cb_table_get(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
-unsafe extern "C" fn cb_table_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_table_set(scope, args) {
     let kind = args.data().int32_value(scope).unwrap_or(0);
     let this = args.this();
     let v = args.get(0);
-    let vo = Local::<v8::Object>::try_from(v).ok();
+    let vo = as_obj(v);
     match kind {
         // 0: caption
         0 => {
@@ -742,9 +706,7 @@ unsafe extern "C" fn cb_table_set(info: *const FunctionCallbackInfo) {
                 );
                 return;
             }
-            if let Some(old) =
-                get_prop(scope, this, "caption").and_then(|o| Local::<v8::Object>::try_from(o).ok())
-            {
+            if let Some(old) = prop_obj(scope, this, "caption") {
                 let _ = call_method(scope, old, "remove", &[]);
             }
             if vo.is_some() {
@@ -772,9 +734,7 @@ unsafe extern "C" fn cb_table_set(info: *const FunctionCallbackInfo) {
                     return;
                 }
             }
-            if let Some(old) =
-                get_prop(scope, this, "tHead").and_then(|o| Local::<v8::Object>::try_from(o).ok())
-            {
+            if let Some(old) = prop_obj(scope, this, "tHead") {
                 let _ = call_method(scope, old, "remove", &[]);
             }
             if vo.is_some() {
@@ -807,9 +767,7 @@ unsafe extern "C" fn cb_table_set(info: *const FunctionCallbackInfo) {
                     return;
                 }
             }
-            if let Some(old) =
-                get_prop(scope, this, "tFoot").and_then(|o| Local::<v8::Object>::try_from(o).ok())
-            {
+            if let Some(old) = prop_obj(scope, this, "tFoot") {
                 let _ = call_method(scope, old, "remove", &[]);
             }
             if vo.is_some() {
@@ -818,16 +776,10 @@ unsafe extern "C" fn cb_table_set(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
-unsafe extern "C" fn cb_table_method(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    if let Ok(cfg) = Local::<v8::Array>::try_from(args.data()) {
+webidl_cb!(fn cb_table_method(scope, global, args, mut rv) {
+    if let Some(cfg) = as_arr(args.data()) {
         handle_live_table_col_op(scope, global, &args, &mut rv, cfg);
         return;
     }
@@ -856,9 +808,7 @@ unsafe extern "C" fn cb_table_method(info: *const FunctionCallbackInfo) {
         }
         // 1: deleteTHead
         1 => {
-            if let Some(h) =
-                get_prop(scope, this, "tHead").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(h) = prop_obj(scope, this, "tHead") {
                 let _ = call_method(scope, h, "remove", &[]);
             }
         }
@@ -877,9 +827,7 @@ unsafe extern "C" fn cb_table_method(info: *const FunctionCallbackInfo) {
         }
         // 3: deleteTFoot
         3 => {
-            if let Some(f) =
-                get_prop(scope, this, "tFoot").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(f) = prop_obj(scope, this, "tFoot") {
                 let _ = call_method(scope, f, "remove", &[]);
             }
         }
@@ -915,9 +863,7 @@ unsafe extern "C" fn cb_table_method(info: *const FunctionCallbackInfo) {
         }
         // 6: deleteCaption
         6 => {
-            if let Some(c) =
-                get_prop(scope, this, "caption").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(c) = prop_obj(scope, this, "caption") {
                 let _ = call_method(scope, c, "remove", &[]);
             }
         }
@@ -939,14 +885,9 @@ unsafe extern "C" fn cb_table_method(info: *const FunctionCallbackInfo) {
         10 => delete_table_row(scope, this, false, args.length(), args.get(0)),
         _ => {}
     }
-}
+});
 
-unsafe extern "C" fn cb_row_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_row_get(scope, args, mut rv) {
     let kind = args.data().int32_value(scope).unwrap_or(0);
     let global = scope.get_current_context().global(scope);
     let this = args.this();
@@ -959,18 +900,14 @@ unsafe extern "C" fn cb_row_get(info: *const FunctionCallbackInfo) {
         }
         // 1: HTMLTableRowElement.rowIndex
         1 => {
-            let Some(p) = get_prop(scope, this, "parentNode")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
+            let Some(p) = prop_obj(scope, this, "parentNode") else {
                 rv.set(v8::Integer::new(scope, -1).into());
                 return;
             };
             let tbl = if is_html_tag(scope, p, "table") {
                 Some(p)
             } else if is_html_table_section(scope, p) {
-                get_prop(scope, p, "parentNode")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    .filter(|&gp| is_html_tag(scope, gp, "table"))
+                prop_obj(scope, p, "parentNode").filter(|&gp| is_html_tag(scope, gp, "table"))
             } else {
                 None
             };
@@ -988,9 +925,7 @@ unsafe extern "C" fn cb_row_get(info: *const FunctionCallbackInfo) {
         }
         // 2: HTMLTableRowElement.sectionRowIndex
         2 => {
-            let Some(p) = get_prop(scope, this, "parentNode")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
+            let Some(p) = prop_obj(scope, this, "parentNode") else {
                 rv.set(v8::Integer::new(scope, -1).into());
                 return;
             };
@@ -1011,9 +946,7 @@ unsafe extern "C" fn cb_row_get(info: *const FunctionCallbackInfo) {
         }
         // 3: HTMLTableCellElement.cellIndex
         3 => {
-            let Some(p) = get_prop(scope, this, "parentNode")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
+            let Some(p) = prop_obj(scope, this, "parentNode") else {
                 rv.set(v8::Integer::new(scope, -1).into());
                 return;
             };
@@ -1031,14 +964,9 @@ unsafe extern "C" fn cb_row_get(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
-unsafe extern "C" fn cb_row_method(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_row_method(scope, args, mut rv) {
     let kind = args.data().int32_value(scope).unwrap_or(0);
     let global = scope.get_current_context().global(scope);
     let this = args.this();
@@ -1112,7 +1040,7 @@ unsafe extern "C" fn cb_row_method(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
 enum AttrSpec {
     Str(&'static str),
@@ -1209,10 +1137,9 @@ fn mint_table_iface<'s>(
         )?
     };
     set_prop(scope, global, name, ctor_val);
-    Local::<v8::Object>::try_from(ctor_val)
-        .ok()
+    as_obj(ctor_val)
         .and_then(|c| get_prop(scope, c, "prototype"))
-        .and_then(|p| Local::<v8::Object>::try_from(p).ok())
+        .and_then(as_obj)
 }
 
 fn def_ecw_val(
@@ -1318,9 +1245,7 @@ pub fn install_html_table(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8
     );
     let _ = mint_table_iface(scope, global, "HTMLTableCaptionElement", &["caption"], &[]);
 
-    let Some(oc) =
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(oc) = prop_obj(scope, global, "Object") else {
         return;
     };
 

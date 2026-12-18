@@ -5,13 +5,17 @@
 //!
 //! Replaces: `html_insert.js`
 
-use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::{self, Local};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::convert::throw_type_error;
 use super::dom_wrap_sel_d1h::mk_fn;
 use super::event_hooks_d1j::is_instance_of_ctor;
 use super::finalize_window::RawCb;
+use super::v8_util::{
+    as_arr, as_fn, as_obj, as_str, idx_arr, idx_bool, idx_obj, idx_str_lossy, prop_arr, prop_bool,
+    prop_fn, prop_i32, prop_obj, prop_str_lossy, prop_u32, webidl_cb,
+};
 
 pub(crate) fn html_insert_d1l_external_refs() -> [RawCb; 6] {
     [
@@ -89,8 +93,7 @@ fn extract_san_cfg<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     san: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    let g =
-        call_method(scope, san, "get", &[]).and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let g = call_method(scope, san, "get", &[]).and_then(as_obj)?;
     let out = v8::Object::new(scope);
     for k in ["elements", "attributes", "comments", "dataAttributes"] {
         if let Some(v) = get_prop(scope, g, k) {
@@ -113,8 +116,7 @@ fn default_cfg<'s>(
     global: Local<'_, v8::Object>,
     dict: Option<Local<'_, v8::Value>>,
 ) -> Option<Local<'s, v8::Object>> {
-    let ctor = get_prop(scope, global, "Sanitizer")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let ctor = prop_fn(scope, global, "Sanitizer")?;
     let san = match dict {
         Some(d) => ctor.new_instance(scope, &[d])?,
         None => ctor.new_instance(scope, &[])?,
@@ -133,7 +135,7 @@ fn read_cfg<'s>(
         return default_cfg(scope, global, None);
     }
     let pre = format!("Failed to execute '{method}' on '{iface}': ");
-    let Ok(opts) = Local::<v8::Object>::try_from(options) else {
+    let Some(opts) = as_obj(options) else {
         throw_type_error(
             scope,
             &format!("{pre}The provided value is not of type 'SetHTMLOptions'."),
@@ -160,11 +162,10 @@ fn read_cfg<'s>(
     if san.is_string() && san.to_rust_string_lossy(scope) == "default" {
         return default_cfg(scope, global, None);
     }
-    let is_san = get_prop(scope, global, "Sanitizer")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let is_san = prop_obj(scope, global, "Sanitizer")
         .is_some_and(|c| c.is_function() && is_instance_of_ctor(scope, san, c));
     if is_san {
-        if let Ok(so) = Local::<v8::Object>::try_from(san) {
+        if let Some(so) = as_obj(san) {
             return extract_san_cfg(scope, so);
         }
     }
@@ -186,14 +187,11 @@ fn list_has_name(
     list_v: Option<Local<'_, v8::Value>>,
     want: &str,
 ) -> bool {
-    let Some(arr) = list_v.and_then(|v| Local::<v8::Array>::try_from(v).ok()) else {
+    let Some(arr) = list_v.and_then(as_arr) else {
         return false;
     };
     for i in 0..arr.length() {
-        if let Some(item) = arr
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(item) = idx_obj(scope, arr, i) {
             if get_prop(scope, item, "name").is_some_and(|v| v.to_rust_string_lossy(scope) == want)
             {
                 return true;
@@ -222,18 +220,13 @@ fn attr_ok(
     if aname.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("on")) {
         return false;
     }
-    let data_attrs = get_prop(scope, cfg, "dataAttributes").is_some_and(|v| v.boolean_value(scope));
+    let data_attrs = prop_bool(scope, cfg, "dataAttributes");
     if data_attrs && aname.len() > 5 && aname.starts_with("data-") {
         return true;
     }
-    if let Some(elems) =
-        get_prop(scope, cfg, "elements").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    if let Some(elems) = prop_arr(scope, cfg, "elements") {
         for i in 0..elems.length() {
-            if let Some(rec) = elems
-                .get_index(scope, i)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(rec) = idx_obj(scope, elems, i) {
                 if get_prop(scope, rec, "name")
                     .is_some_and(|v| v.to_rust_string_lossy(scope) == el_local)
                 {
@@ -255,19 +248,12 @@ fn snapshot_child_nodes<'s>(
     parent: Local<'_, v8::Object>,
 ) -> Vec<Local<'s, v8::Object>> {
     let mut out = Vec::new();
-    let Some(cn) =
-        get_prop(scope, parent, "childNodes").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(cn) = prop_obj(scope, parent, "childNodes") else {
         return out;
     };
-    let len = get_prop(scope, cn, "length")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
+    let len = prop_u32(scope, cn, "length").unwrap_or(0);
     for i in 0..len {
-        if let Some(n) = cn
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(n) = idx_obj(scope, cn, i) {
             out.push(n);
         }
     }
@@ -289,11 +275,9 @@ fn sanitize_node(
         let _ = call_method(scope, node, "remove", &[]);
         return;
     }
-    let nt = get_prop(scope, node, "nodeType")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
+    let nt = prop_i32(scope, node, "nodeType").unwrap_or(0);
     if nt == 8 {
-        let allow_c = get_prop(scope, cfg, "comments").is_some_and(|v| v.boolean_value(scope));
+        let allow_c = prop_bool(scope, cfg, "comments");
         if !keep_comments && !allow_c {
             let _ = call_method(scope, node, "remove", &[]);
         }
@@ -302,9 +286,7 @@ fn sanitize_node(
     if nt != 1 {
         return;
     }
-    let ln = get_prop(scope, node, "localName")
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let ln = prop_str_lossy(scope, node, "localName").unwrap_or_default();
     let blocked = BLOCKED_TAGS.contains(&ln.as_str());
     let rep_list = get_prop(scope, cfg, "replaced");
     if !blocked && list_has_name(scope, rep_list, &ln) {
@@ -321,25 +303,13 @@ fn sanitize_node(
         let _ = call_method(scope, node, "remove", &[]);
         return;
     }
-    if let Some(attrs) =
-        get_prop(scope, node, "attributes").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        let alen = get_prop(scope, attrs, "length")
-            .and_then(|v| v.uint32_value(scope))
-            .unwrap_or(0)
-            .min(65_536);
+    if let Some(attrs) = prop_obj(scope, node, "attributes") {
+        let alen = prop_u32(scope, attrs, "length").unwrap_or(0).min(65_536);
         let mut to_remove = Vec::new();
         for i in 0..alen {
-            if let Some(attr) = attrs
-                .get_index(scope, i)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                let aname = get_prop(scope, attr, "name")
-                    .map(|v| v.to_rust_string_lossy(scope))
-                    .unwrap_or_default();
-                let aval = get_prop(scope, attr, "value")
-                    .map(|v| v.to_rust_string_lossy(scope))
-                    .unwrap_or_default();
+            if let Some(attr) = idx_obj(scope, attrs, i) {
+                let aname = prop_str_lossy(scope, attr, "name").unwrap_or_default();
+                let aval = prop_str_lossy(scope, attr, "value").unwrap_or_default();
                 if !attr_ok(scope, cfg, &ln, &aname, &aval) {
                     to_remove.push(aname);
                 }
@@ -352,9 +322,7 @@ fn sanitize_node(
     }
     sanitize_children_depth(scope, node, cfg, false, depth + 1);
     if ln == "template" {
-        if let Some(content) =
-            get_prop(scope, node, "content").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(content) = prop_obj(scope, node, "content") {
             sanitize_children_depth(scope, content, cfg, false, depth + 1);
         }
     }
@@ -391,20 +359,15 @@ fn parse_html_nodes<'s>(
     safe: bool,
     cfg: Option<Local<'_, v8::Object>>,
 ) -> Vec<Local<'s, v8::Object>> {
-    let Some(doc) =
-        get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(doc) = prop_obj(scope, global, "document") else {
         return Vec::new();
     };
     let t_tag = v8_str(scope, "template");
-    let Some(tpl) = call_method(scope, doc, "createElement", &[t_tag.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let Some(tpl) = call_method(scope, doc, "createElement", &[t_tag.into()]).and_then(as_obj)
     else {
         return Vec::new();
     };
-    let Some(content) =
-        get_prop(scope, tpl, "content").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(content) = prop_obj(scope, tpl, "content") else {
         return Vec::new();
     };
     if let Some(cnid) = get_prop(scope, content, "_nid") {
@@ -433,13 +396,12 @@ fn iface_of(
     global: Local<'_, v8::Object>,
     this: Local<'_, v8::Object>,
 ) -> &'static str {
-    let is_sr = get_prop(scope, global, "ShadowRoot")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let is_sr = prop_obj(scope, global, "ShadowRoot")
         .is_some_and(|c| c.is_function() && is_instance_of_ctor(scope, this.into(), c));
     if is_sr {
         return "ShadowRoot";
     }
-    if get_prop(scope, this, "nodeType").and_then(|v| v.int32_value(scope)) == Some(1) {
+    if prop_i32(scope, this, "nodeType") == Some(1) {
         "Element"
     } else {
         "CharacterData"
@@ -454,11 +416,7 @@ fn check_node_this(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8::Object>
     true
 }
 
-unsafe extern "C" fn cb_html_sync_insert(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_html_sync_insert(scope, args) {
     let idx = args.data().int32_value(scope).unwrap_or(0) as usize;
     let Some(&(name, how, safe)) = SYNC_ENTRIES.get(idx) else {
         return;
@@ -508,22 +466,15 @@ unsafe extern "C" fn cb_html_sync_insert(info: *const FunctionCallbackInfo) {
         how
     };
     let _ = call_method(scope, this, mname, &vals);
-}
+});
 
-unsafe extern "C" fn cb_html_stream_write(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(st) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_html_stream_write(scope, args) {
+    let Some(st) = as_arr(args.data()) else {
         return;
     };
     // st: [buf, nodes_arr, mode_str, parent, marker, safe_bool]
     let global = scope.get_current_context().global(scope);
-    let prev_buf = st
-        .get_index(scope, 0)
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let prev_buf = idx_str_lossy(scope, st, 0).unwrap_or_default();
     let chunk = args
         .get(0)
         .to_string(scope)
@@ -533,22 +484,14 @@ unsafe extern "C" fn cb_html_stream_write(info: *const FunctionCallbackInfo) {
     let bv = v8_str(scope, &new_buf);
     st.set_index(scope, 0, bv.into());
 
-    if let Some(old_nodes) = st
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    if let Some(old_nodes) = idx_arr(scope, st, 1) {
         for i in 0..old_nodes.length() {
-            if let Some(n) = old_nodes
-                .get_index(scope, i)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(n) = idx_obj(scope, old_nodes, i) {
                 let _ = call_method(scope, n, "remove", &[]);
             }
         }
     }
-    let safe = st
-        .get_index(scope, 5)
-        .is_some_and(|v| v.boolean_value(scope));
+    let safe = idx_bool(scope, st, 5);
     let nodes = parse_html_nodes(scope, global, &new_buf, safe, None);
     let new_arr = v8::Array::new(scope, nodes.len() as i32);
     for (i, &n) in nodes.iter().enumerate() {
@@ -556,16 +499,10 @@ unsafe extern "C" fn cb_html_stream_write(info: *const FunctionCallbackInfo) {
     }
     st.set_index(scope, 1, new_arr.into());
 
-    let Some(parent) = st
-        .get_index(scope, 3)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(parent) = idx_obj(scope, st, 3) else {
         return;
     };
-    let mode = st
-        .get_index(scope, 2)
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let mode = idx_str_lossy(scope, st, 2).unwrap_or_default();
     if mode == "replace" || mode == "append" {
         let vals: Vec<Local<v8::Value>> = nodes.into_iter().map(Into::into).collect();
         let _ = call_method(scope, parent, "append", &vals);
@@ -577,14 +514,9 @@ unsafe extern "C" fn cb_html_stream_write(info: *const FunctionCallbackInfo) {
             let _ = call_method(scope, parent, "insertBefore", &[n.into(), marker]);
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_html_stream_open(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_html_stream_open(scope, args, mut rv) {
     let idx = args.data().int32_value(scope).unwrap_or(0) as usize;
     let Some(&(_, mode, safe)) = STREAM_ENTRIES.get(idx) else {
         return;
@@ -640,21 +572,14 @@ unsafe extern "C" fn cb_html_stream_open(info: *const FunctionCallbackInfo) {
     let sink = v8::Object::new(scope);
     let wf = mk_fn(scope, cb_html_stream_write, "write", 1, st.into());
     set_prop(scope, sink, "write", wf.into());
-    if let Some(ws_ctor) = get_prop(scope, global, "WritableStream")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    if let Some(ws_ctor) = prop_fn(scope, global, "WritableStream") {
         if let Some(ws) = ws_ctor.new_instance(scope, &[sink.into()]) {
             rv.set(ws.into());
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_doc_parse_html(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_doc_parse_html(scope, args, mut rv) {
     if args.length() < 1 {
         throw_type_error(
             scope,
@@ -677,28 +602,24 @@ unsafe extern "C" fn cb_doc_parse_html(info: *const FunctionCallbackInfo) {
     let Some(html_s) = args.get(0).to_string(scope) else {
         return;
     };
-    let Some(dp_ctor) =
-        get_prop(scope, global, "DOMParser").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(dp_ctor) = prop_fn(scope, global, "DOMParser") else {
         return;
     };
     let Some(dp) = dp_ctor.new_instance(scope, &[]) else {
         return;
     };
     let mime = v8_str(scope, "text/html");
-    let Some(doc) = call_method(scope, dp, "parseFromString", &[html_s.into(), mime.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let Some(doc) =
+        call_method(scope, dp, "parseFromString", &[html_s.into(), mime.into()]).and_then(as_obj)
     else {
         return;
     };
-    if let Some(dt) =
-        get_prop(scope, doc, "doctype").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(dt) = prop_obj(scope, doc, "doctype") {
         let _ = call_method(scope, dt, "remove", &[]);
     }
     sanitize_children(scope, doc, cfg, true);
     rv.set(doc.into());
-}
+});
 
 fn tt_val_priv<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
     let k = v8_str(scope, "diting.tt.val");
@@ -728,7 +649,7 @@ pub(crate) fn read_tt_val_v8_str<'s>(
 ) -> Local<'s, v8::String> {
     let vpriv = tt_val_priv(scope);
     obj.get_private(scope, vpriv)
-        .and_then(|v| Local::<v8::String>::try_from(v).ok())
+        .and_then(as_str)
         .unwrap_or_else(|| v8::String::empty(scope))
 }
 
@@ -750,13 +671,10 @@ pub(crate) fn make_trusted_value<'s>(
         1 => "TrustedScript",
         _ => "TrustedScriptURL",
     };
-    let oc =
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    let c_proto = get_prop(scope, global, ctor_name)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|c| get_prop(scope, c, "prototype"))?;
-    let trusted = call_method(scope, oc, "create", &[c_proto])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let oc = prop_obj(scope, global, "Object")?;
+    let c_proto =
+        prop_obj(scope, global, ctor_name).and_then(|c| get_prop(scope, c, "prototype"))?;
+    let trusted = call_method(scope, oc, "create", &[c_proto]).and_then(as_obj)?;
     let vpriv = tt_val_priv(scope);
     let kpriv = tt_kind_priv(scope);
     let kv = v8::Integer::new(scope, kind);
@@ -765,12 +683,7 @@ pub(crate) fn make_trusted_value<'s>(
     Some(trusted)
 }
 
-unsafe extern "C" fn cb_tt_to_string(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_tt_to_string(scope, args, mut rv) {
     let d = args.data();
     if d.is_string() {
         rv.set(d);
@@ -788,15 +701,14 @@ unsafe extern "C" fn cb_tt_to_string(info: *const FunctionCallbackInfo) {
         .filter(|v| !v.is_undefined())
         .unwrap_or_else(|| v8_str(scope, "").into());
     rv.set(out);
-}
+});
 
 fn check_tt_factory(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     this: Local<'_, v8::Object>,
 ) -> bool {
-    let ok = get_prop(scope, global, "TrustedTypePolicyFactory")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let ok = prop_obj(scope, global, "TrustedTypePolicyFactory")
         .is_some_and(|c| c.is_function() && is_instance_of_ctor(scope, this.into(), c));
     if !ok {
         throw_type_error(scope, "Illegal invocation");
@@ -812,12 +724,7 @@ fn is_html_or_default_ns(scope: &mut v8::PinScope<'_, '_>, v: Local<'_, v8::Valu
     s.is_empty() || s == "http://www.w3.org/1999/xhtml"
 }
 
-unsafe extern "C" fn cb_tt_create(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_tt_create(scope, args, mut rv) {
     let kind = args.data().int32_value(scope).unwrap_or(0);
     let global = scope.get_current_context().global(scope);
     let this = args.this();
@@ -878,8 +785,7 @@ unsafe extern "C" fn cb_tt_create(info: *const FunctionCallbackInfo) {
                     return;
                 }
                 let want = kind - 13;
-                let ok = Local::<v8::Object>::try_from(args.get(0))
-                    .ok()
+                let ok = as_obj(args.get(0))
                     .and_then(|o| read_tt_kind(scope, o))
                     .is_some_and(|k| k == want);
                 rv.set_bool(ok);
@@ -971,8 +877,7 @@ unsafe extern "C" fn cb_tt_create(info: *const FunctionCallbackInfo) {
         1 => ("createScript", "script"),
         _ => ("createScriptURL", "url"),
     };
-    let is_pol = get_prop(scope, global, "TrustedTypePolicy")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let is_pol = prop_obj(scope, global, "TrustedTypePolicy")
         .is_some_and(|c| c.is_function() && is_instance_of_ctor(scope, this.into(), c));
     if !is_pol {
         throw_type_error(scope, "Illegal invocation");
@@ -989,12 +894,8 @@ unsafe extern "C" fn cb_tt_create(info: *const FunctionCallbackInfo) {
     }
     let key_s = v8_str(scope, "diting.tt.policy");
     let sym = v8::Symbol::for_key(scope, key_s);
-    let rec = this
-        .get(scope, sym.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    let cb = rec
-        .and_then(|r| get_prop(scope, r, slot_k))
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok());
+    let rec = this.get(scope, sym.into()).and_then(as_obj);
+    let cb = rec.and_then(|r| get_prop(scope, r, slot_k)).and_then(as_fn);
     let Some(cb_fn) = cb else {
         let who = rec
             .and_then(|r| get_prop(scope, r, "name"))
@@ -1042,7 +943,7 @@ unsafe extern "C" fn cb_tt_create(info: *const FunctionCallbackInfo) {
     if let Some(trusted) = make_trusted_value(scope, global, kind, out) {
         rv.set(trusted.into());
     }
-}
+});
 
 #[allow(clippy::too_many_arguments)]
 fn def_method_if_missing(
@@ -1077,9 +978,7 @@ fn def_method_if_missing(
 }
 
 pub fn install_html_insert(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
-    let Some(oc) =
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(oc) = prop_obj(scope, global, "Object") else {
         return;
     };
 
@@ -1090,9 +989,9 @@ pub fn install_html_insert(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v
     ) -> Option<Local<'s, v8::Object>> {
         get_prop(sc, global, ctor)
             .filter(|v| v.is_function())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
             .and_then(|c| get_prop(sc, c, "prototype"))
-            .and_then(|p| Local::<v8::Object>::try_from(p).ok())
+            .and_then(as_obj)
     }
 
     let el_p = proto_of(scope, global, "Element");
@@ -1202,9 +1101,9 @@ pub fn install_html_insert(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v
                     "getOwnPropertyDescriptor",
                     &[p.into(), ks.into()],
                 )
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
                 {
-                    if get_prop(scope, d, "configurable").is_some_and(|v| v.boolean_value(scope)) {
+                    if prop_bool(scope, d, "configurable") {
                         let _ = p.delete(scope, ks.into());
                         let _ = call_method(
                             scope,
@@ -1220,7 +1119,7 @@ pub fn install_html_insert(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v
 
     if let Some(doc_c) = get_prop(scope, global, "Document")
         .filter(|v| v.is_function())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     {
         if !get_prop(scope, doc_c, "parseHTML").is_some_and(|v| v.is_function()) {
             let undef: Local<v8::Value> = v8::undefined(scope).into();
@@ -1258,10 +1157,10 @@ pub fn install_html_insert(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v
                 "getOwnPropertyDescriptor",
                 &[pp.into(), ks.into()],
             )
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()) else {
+            .and_then(as_obj) else {
                 continue;
             };
-            if !get_prop(scope, prev, "configurable").is_some_and(|v| v.boolean_value(scope)) {
+            if !prop_bool(scope, prev, "configurable") {
                 continue;
             }
             let dv: Local<v8::Value> = v8::Integer::new(scope, kind).into();
@@ -1300,10 +1199,10 @@ pub fn install_html_insert(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v
                 "getOwnPropertyDescriptor",
                 &[tp.into(), ks.into()],
             )
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()) else {
+            .and_then(as_obj) else {
                 continue;
             };
-            if !get_prop(scope, prev, "configurable").is_some_and(|v| v.boolean_value(scope)) {
+            if !prop_bool(scope, prev, "configurable") {
                 continue;
             }
             let dv: Local<v8::Value> = v8::Integer::new(scope, kind).into();
@@ -1341,10 +1240,10 @@ pub fn install_html_insert(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v
                 "getOwnPropertyDescriptor",
                 &[fp.into(), ks.into()],
             )
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()) else {
+            .and_then(as_obj) else {
                 continue;
             };
-            if !get_prop(scope, prev, "configurable").is_some_and(|v| v.boolean_value(scope)) {
+            if !prop_bool(scope, prev, "configurable") {
                 continue;
             }
             let dv: Local<v8::Value> = v8::Integer::new(scope, kind).into();
@@ -1380,10 +1279,10 @@ pub fn install_html_insert(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v
                 "getOwnPropertyDescriptor",
                 &[fp.into(), ks.into()],
             )
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()) else {
+            .and_then(as_obj) else {
                 continue;
             };
-            if !get_prop(scope, prev, "configurable").is_some_and(|v| v.boolean_value(scope)) {
+            if !prop_bool(scope, prev, "configurable") {
                 continue;
             }
             let dv: Local<v8::Value> = v8::Integer::new(scope, kind).into();

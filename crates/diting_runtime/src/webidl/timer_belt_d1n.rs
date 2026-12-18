@@ -11,8 +11,13 @@ use super::timer_wheel_d1n::{
     timer_arm_next, timer_pop, SC_TIMER_NESTING, ST_CLEARED, ST_FETCH_REPORTED, ST_FETCH_RING,
     ST_HEAP, ST_INTERVALS, ST_MT_QUEUE, ST_NOOP, ST_SCALARS, ST_SLOW_RING,
 };
+use super::v8_util::{
+    as_arr, as_fn, as_obj, idx_arr, idx_bool, idx_f64, idx_fn, idx_i32, idx_obj, idx_set,
+    idx_str_lossy, prop_arr, prop_bool, prop_f64, prop_fn, prop_obj, set_prop_bool, set_prop_f64,
+    webidl_cb,
+};
 use super::value_families::call_method;
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::Local;
 
 pub(crate) fn timer_belt_d1n_external_refs() -> [RawCb; 7] {
     [
@@ -26,25 +31,14 @@ pub(crate) fn timer_belt_d1n_external_refs() -> [RawCb; 7] {
     ]
 }
 
-unsafe extern "C" fn cb_tb_global_fn(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Some(cfg) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_tb_global_fn(scope, global, args, mut rv) {
+    let Some(cfg) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
     let Some(slot_v) = cfg.get_index(scope, 0) else {
         return;
     };
-    let op = cfg
-        .get_index(scope, 1)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
+    let op = idx_i32(scope, cfg, 1).unwrap_or(-1);
     let Some(st) = st_arr(scope, slot_v) else {
         return;
     };
@@ -90,27 +84,15 @@ unsafe extern "C" fn cb_tb_global_fn(info: *const FunctionCallbackInfo) {
             }
             let mut entries = Vec::with_capacity(hlen as usize);
             for i in 0..hlen {
-                if let Some(e) = heap
-                    .get_index(scope, i)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
+                if let Some(e) = idx_obj(scope, heap, i) {
                     if let Some(ov) = e.get_index(scope, 0).filter(|v| !v.is_undefined()) {
                         let o = ov.number_value(scope).unwrap_or(0.0);
-                        let l = e
-                            .get_index(scope, 1)
-                            .and_then(|v| v.int32_value(scope))
-                            .unwrap_or(0);
+                        let l = idx_i32(scope, e, 1).unwrap_or(0);
                         let aligned = timer_align(level, o, l);
-                        let av = v8::Number::new(scope, aligned);
-                        set_prop(scope, e, "d", av.into());
+                        set_prop_f64(scope, e, "d", aligned);
                     }
-                    let d = get_prop(scope, e, "d")
-                        .and_then(|v| v.number_value(scope))
-                        .unwrap_or(0.0);
-                    let s = e
-                        .get_index(scope, 2)
-                        .and_then(|v| v.number_value(scope))
-                        .unwrap_or(0.0);
+                    let d = prop_f64(scope, e, "d").unwrap_or(0.0);
+                    let s = idx_f64(scope, e, 2).unwrap_or(0.0);
                     entries.push((d, s, e));
                 }
             }
@@ -134,7 +116,7 @@ unsafe extern "C" fn cb_tb_global_fn(info: *const FunctionCallbackInfo) {
         6 => {
             let d = sc_f64(scope, sc, "mtDepth") + 1.0;
             sc_set_f64(scope, sc, "mtDepth", d);
-            let call_res = if let Ok(body) = Local::<v8::Function>::try_from(args.get(0)) {
+            let call_res = if let Some(body) = as_fn(args.get(0)) {
                 v8::tc_scope!(let tc, scope);
                 match body.call(tc, global.into(), &[]) {
                     Some(v) => Ok(Some(v)),
@@ -176,16 +158,11 @@ unsafe extern "C" fn cb_tb_global_fn(info: *const FunctionCallbackInfo) {
                 if heap.length() > 0 {
                     sc_set_f64(scope, sc, "timerArmed", f64::INFINITY);
                     let now = now_ms(scope, global);
-                    while let Some(top) = heap
-                        .get_index(scope, 0)
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    {
+                    while let Some(top) = idx_obj(scope, heap, 0) {
                         if scope.is_execution_terminating() {
                             return;
                         }
-                        let ed = get_prop(scope, top, "d")
-                            .and_then(|v| v.number_value(scope))
-                            .unwrap_or(f64::INFINITY);
+                        let ed = prop_f64(scope, top, "d").unwrap_or(f64::INFINITY);
                         if ed > now {
                             break;
                         }
@@ -197,9 +174,9 @@ unsafe extern "C" fn cb_tb_global_fn(info: *const FunctionCallbackInfo) {
                         let (caught, can_cont) = {
                             v8::tc_scope!(let tc, scope);
                             if let Some(fv) = e.get_index(tc, 3) {
-                                if let Ok(f) = Local::<v8::Function>::try_from(fv) {
+                                if let Some(f) = as_fn(fv) {
                                     let _ = f.call(tc, global.into(), &[]);
-                                } else if let Ok(fcfg) = Local::<v8::Array>::try_from(fv) {
+                                } else if let Some(fcfg) = as_arr(fv) {
                                     fire_tb_timer(tc, global, fcfg);
                                 }
                             }
@@ -237,7 +214,7 @@ unsafe extern "C" fn cb_tb_global_fn(info: *const FunctionCallbackInfo) {
             let now = now_ms(scope, global);
             let top_d = st_vec(scope, st, ST_HEAP)
                 .and_then(|h| h.get_index(scope, 0))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
                 .and_then(|e| get_prop(scope, e, "d"))
                 .and_then(|v| v.number_value(scope));
             if top_d.map(|d| d > now - 600.0).unwrap_or(true) {
@@ -265,16 +242,10 @@ unsafe extern "C" fn cb_tb_global_fn(info: *const FunctionCallbackInfo) {
                 st_obj(scope, st, ST_FETCH_REPORTED),
             ) {
                 for i in (0..ring.length()).rev() {
-                    let Some(row) = ring
-                        .get_index(scope, i)
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    else {
+                    let Some(row) = idx_obj(scope, ring, i) else {
                         continue;
                     };
-                    let tag = row
-                        .get_index(scope, 0)
-                        .map(|v| v.to_rust_string_lossy(scope))
-                        .unwrap_or_default();
+                    let tag = idx_str_lossy(scope, row, 0).unwrap_or_default();
                     let Some(fk_v) = row.get_index(scope, 1) else {
                         continue;
                     };
@@ -304,8 +275,7 @@ unsafe extern "C" fn cb_tb_global_fn(info: *const FunctionCallbackInfo) {
             let o = v8::Object::new(scope);
             let mt_v = call_global(scope, global, "__MT_STATE", &[])
                 .unwrap_or_else(|| v8::null(scope).into());
-            let infl = get_prop(scope, global, "__inflightFetches")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            let infl = prop_obj(scope, global, "__inflightFetches")
                 .and_then(|s| get_prop(scope, s, "size"))
                 .unwrap_or_else(|| v8::null(scope).into());
             let tail = st_vec(scope, st, ST_FETCH_RING)
@@ -317,9 +287,7 @@ unsafe extern "C" fn cb_tb_global_fn(info: *const FunctionCallbackInfo) {
             set_prop(scope, o, "mt", mt_v);
             set_prop(scope, o, "inflight", infl);
             set_prop(scope, o, "fetchTail", tail);
-            if let Some(json) =
-                get_prop(scope, global, "JSON").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(json) = prop_obj(scope, global, "JSON") {
                 if let Some(s) = call_method(scope, json, "stringify", &[o.into()]) {
                     rv.set(s);
                 }
@@ -377,9 +345,7 @@ unsafe extern "C" fn cb_tb_global_fn(info: *const FunctionCallbackInfo) {
 
             let w = v8::Object::new(scope);
             let hlen = st_vec(scope, st, ST_HEAP).map(|h| h.length()).unwrap_or(0);
-            let iv_len = st
-                .get_index(scope, ST_INTERVALS)
-                .and_then(|v| Local::<v8::Set>::try_from(v).ok())
+            let iv_len = idx_set(scope, st, ST_INTERVALS)
                 .map(|s| s.size() as u32)
                 .unwrap_or(0);
             let wh_ivs = v8::Integer::new_from_unsigned(scope, iv_len);
@@ -416,23 +382,16 @@ unsafe extern "C" fn cb_tb_global_fn(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
-unsafe extern "C" fn cb_tb_str_eval(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    if let Some(ev) =
-        get_prop(scope, global, "eval").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+webidl_cb!(fn cb_tb_str_eval(scope, global, args) {
+    if let Some(ev) = prop_fn(scope, global, "eval") {
         let code = args.data();
         crate::vm::with_internal_codegen_allowed(scope, |s| {
             let _ = ev.call(s, global.into(), &[code]);
         });
     }
-}
+});
 
 // Payload tuple: [st, is_interval, id, level_or_fires, handler, extra_args_or_undef, ...]
 pub(super) fn run_tb_payload(
@@ -442,36 +401,22 @@ pub(super) fn run_tb_payload(
     sc: Local<'_, v8::Object>,
     cfg: Local<'_, v8::Array>,
 ) {
-    let is_iv = cfg
-        .get_index(scope, 1)
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(false);
+    let is_iv = idx_bool(scope, cfg, 1);
     let Some(id_v) = cfg.get_index(scope, 2) else {
         return;
     };
-    let level = cfg
-        .get_index(scope, 3)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(1);
-    let Some(handler) = cfg
-        .get_index(scope, 4)
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let level = idx_i32(scope, cfg, 3).unwrap_or(1);
+    let Some(handler) = idx_fn(scope, cfg, 4) else {
         return;
     };
     if is_iv {
-        let active = st
-            .get_index(scope, ST_INTERVALS)
-            .and_then(|v| Local::<v8::Set>::try_from(v).ok())
+        let active = idx_set(scope, st, ST_INTERVALS)
             .and_then(|s| s.has(scope, id_v))
             .unwrap_or(false);
         if !active {
             return;
         }
-    } else if let Some(cl) = st
-        .get_index(scope, ST_CLEARED)
-        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
-    {
+    } else if let Some(cl) = idx_set(scope, st, ST_CLEARED) {
         if cl.size() > 0 && cl.delete(scope, id_v).unwrap_or(false) {
             return;
         }
@@ -479,7 +424,7 @@ pub(super) fn run_tb_payload(
     let extra_opt = cfg
         .get_index(scope, 5)
         .filter(|v| !v.is_undefined())
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok());
+        .and_then(as_arr);
     let prev = sc_idx_i32(scope, sc, SC_TIMER_NESTING);
     sc_set_idx_i32(scope, sc, SC_TIMER_NESTING, level);
     if let Some(ea) = extra_opt {
@@ -504,16 +449,10 @@ pub(super) fn fire_tb_timer(
     global: Local<'_, v8::Object>,
     cfg: Local<'_, v8::Array>,
 ) {
-    let Some(st) = cfg
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(st) = idx_arr(scope, cfg, 0) else {
         return;
     };
-    let is_iv = cfg
-        .get_index(scope, 1)
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(false);
+    let is_iv = idx_bool(scope, cfg, 1);
     let Some(id_v) = cfg.get_index(scope, 2) else {
         return;
     };
@@ -533,25 +472,16 @@ pub(super) fn fire_tb_timer(
         let Some(slot_v) = cfg.get_index(scope, 7) else {
             return;
         };
-        let active = st
-            .get_index(scope, ST_INTERVALS)
-            .and_then(|v| Local::<v8::Set>::try_from(v).ok())
+        let active = idx_set(scope, st, ST_INTERVALS)
             .and_then(|s| s.has(scope, id_v))
             .unwrap_or(false);
         if !active {
             return;
         }
-        let Some(fbox) = cfg
-            .get_index(scope, 6)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        else {
+        let Some(fbox) = idx_arr(scope, cfg, 6) else {
             return;
         };
-        let fires = fbox
-            .get_index(scope, 0)
-            .and_then(|v| v.int32_value(scope))
-            .unwrap_or(0)
-            + 1;
+        let fires = idx_i32(scope, fbox, 0).unwrap_or(0) + 1;
         let fv = v8::Integer::new(scope, fires);
         fbox.set_index(scope, 0, fv.into());
 
@@ -564,31 +494,20 @@ pub(super) fn fire_tb_timer(
         pcfg.set_index(scope, 4, handler);
         pcfg.set_index(scope, 5, extra);
         run_as_macrotask(scope, global, slot_v, st, pcfg.into());
-        let still = st
-            .get_index(scope, ST_INTERVALS)
-            .and_then(|v| Local::<v8::Set>::try_from(v).ok())
+        let still = idx_set(scope, st, ST_INTERVALS)
             .and_then(|s| s.has(scope, id_v))
             .unwrap_or(false);
         if !still {
             return;
         }
-        let base = cfg
-            .get_index(scope, 3)
-            .and_then(|v| v.number_value(scope))
-            .unwrap_or(0.0);
+        let base = idx_f64(scope, cfg, 3).unwrap_or(0.0);
         schedule_after(scope, global, slot_v, st, base, fires + 1, cfg.into());
     }
 }
 
 // Public timer APIs: packed Smi `(slot_idx << 3) | op`
 // (0=setTimeout, 1=clearTimeout, 2=setInterval, 3=clearInterval)
-unsafe extern "C" fn cb_tb_timer_api(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_tb_timer_api(scope, global, args, mut rv) {
     let packed = args.data().int32_value(scope).unwrap_or(-1);
     if packed < 0 {
         return;
@@ -616,9 +535,7 @@ unsafe extern "C" fn cb_tb_timer_api(info: *const FunctionCallbackInfo) {
     match op {
         0 | 2 => {
             let fn_arg = args.get(0);
-            let handler: Option<Local<v8::Function>> = if let Ok(f) =
-                Local::<v8::Function>::try_from(fn_arg)
-            {
+            let handler: Option<Local<v8::Function>> = if let Some(f) = as_fn(fn_arg) {
                 Some(f)
             } else {
                 let is_window = get_prop(scope, global, "document").is_some_and(|v| v.is_object());
@@ -642,8 +559,7 @@ unsafe extern "C" fn cb_tb_timer_api(info: *const FunctionCallbackInfo) {
                     return;
                 }
                 make_native_fn(scope, cb_tb_str_eval, "", 0, Some(s.into())).inspect(|f| {
-                    let tr = v8::Boolean::new(scope, true);
-                    set_prop(scope, (*f).into(), "_isTimerStrEval", tr.into());
+                    set_prop_bool(scope, (*f).into(), "_isTimerStrEval", true);
                 })
             };
             let delay = if args.get(1).is_undefined() {
@@ -689,10 +605,7 @@ unsafe extern "C" fn cb_tb_timer_api(info: *const FunctionCallbackInfo) {
                 fcfg.set_index(scope, 6, slot_v);
                 schedule_after(scope, global, slot_v, st, delay, level, fcfg.into());
             } else {
-                if let Some(ivs) = st
-                    .get_index(scope, ST_INTERVALS)
-                    .and_then(|v| Local::<v8::Set>::try_from(v).ok())
-                {
+                if let Some(ivs) = idx_set(scope, st, ST_INTERVALS) {
                     let _ = ivs.add(scope, id_v.into());
                 }
                 let fbox = v8::Array::new(scope, 1);
@@ -736,15 +649,10 @@ unsafe extern "C" fn cb_tb_timer_api(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
 // 0=rAF, 1=cAF, 2=webkitRequestAnimationFrame
-unsafe extern "C" fn cb_tb_raf_caf(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_tb_raf_caf(scope, args, mut rv) {
     let op = args.data().int32_value(scope).unwrap_or(0);
     let mth = match op {
         0 => "requestAnimationFrame",
@@ -763,15 +671,10 @@ unsafe extern "C" fn cb_tb_raf_caf(info: *const FunctionCallbackInfo) {
     if let Some(r) = call_global(scope, global, name, &[args.get(0)]) {
         rv.set(r);
     }
-}
+});
 
-unsafe extern "C" fn cb_tb_run_mt(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Ok(cb) = Local::<v8::Function>::try_from(args.data()) else {
+webidl_cb!(fn cb_tb_run_mt(scope, global, args) {
+    let Some(cb) = as_fn(args.data()) else {
         return;
     };
     let caught = {
@@ -789,18 +692,14 @@ unsafe extern "C" fn cb_tb_run_mt(info: *const FunctionCallbackInfo) {
     if let Some(err) = caught {
         let _ = call_global(scope, global, "__diting_reportUncaughtError", &[err]);
     }
-}
+});
 
-unsafe extern "C" fn cb_tb_queue_mt(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_tb_queue_mt(scope, args) {
     if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "Window", "queueMicrotask")
     {
         return;
     }
-    let Ok(cb) = Local::<v8::Function>::try_from(args.get(0)) else {
+    let Some(cb) = as_fn(args.get(0)) else {
         throw_type_error(
             scope,
             "Failed to execute 'queueMicrotask' on 'Window': parameter 1 is not of type 'Function'.",
@@ -810,29 +709,19 @@ unsafe extern "C" fn cb_tb_queue_mt(info: *const FunctionCallbackInfo) {
     if let Some(runner) = make_native_fn(scope, cb_tb_run_mt, "", 0, Some(cb.into())) {
         scope.enqueue_microtask(runner);
     }
-}
+});
 
 // Live hidden accessors: [slot_v, op]
 // 0=get _fetchRing, 1=set _fetchRing, 2=get _mtDepth, 3=set _mtDepth,
 // 4=get _timerArmed, 5=set _timerArmed, 6=get _timerPatrol, 7=set _timerPatrol
-unsafe extern "C" fn cb_tb_live_acc(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(cfg) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_tb_live_acc(scope, args, mut rv) {
+    let Some(cfg) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
     let Some(slot_v) = cfg.get_index(scope, 0) else {
         return;
     };
-    let op = cfg
-        .get_index(scope, 1)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
+    let op = idx_i32(scope, cfg, 1).unwrap_or(-1);
     let Some(st) = st_arr(scope, slot_v) else {
         return;
     };
@@ -874,7 +763,7 @@ unsafe extern "C" fn cb_tb_live_acc(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
 fn mk_slot_op<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -911,9 +800,7 @@ fn install_hidden_live_acc(
         desc.set_enumerable(false);
         desc.set_configurable(true);
         let _ = global.define_property(scope, ks.into(), &desc);
-        if let Some(hide) = get_prop(scope, global, "__diting_hide_list")
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        {
+        if let Some(hide) = prop_arr(scope, global, "__diting_hide_list") {
             let idx = hide.length();
             hide.set_index(scope, idx, ks.into());
         }
@@ -921,9 +808,7 @@ fn install_hidden_live_acc(
 }
 
 pub fn install_timer_belt(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    let Some(set_ctor) =
-        get_prop(scope, global, "Set").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(set_ctor) = prop_fn(scope, global, "Set") else {
         return;
     };
     let st = v8::Array::new(scope, 12);
@@ -1084,9 +969,7 @@ pub fn install_timer_belt(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
             false,
         );
     }
-    let has_qm = get_prop(scope, global, "queueMicrotask")
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(false);
+    let has_qm = prop_bool(scope, global, "queueMicrotask");
     if !has_qm {
         if let Some(qm) = make_native_fn(scope, cb_tb_queue_mt, "queueMicrotask", 1, None) {
             set_prop(scope, global, "queueMicrotask", qm.into());

@@ -18,12 +18,15 @@ use super::fontfaceset_api::{
     cb_ffs_keys, cb_ffs_load, cb_ffs_load_return_hit, cb_ffs_ready_get, cb_ffs_size_get,
     cb_ffs_status_get, cb_ffs_values, install_fontfaceset,
 };
+use super::v8_util::{
+    as_arr, as_fn, as_obj, idx_arr, idx_obj, idx_str_lossy, idx_u32, istr, webidl_cb,
+};
 use super::value_families::{
     build_iface, call_method, define_method_on, object_create, require_args, require_new,
     seal_iface,
 };
 use match_css::{encode_base64, parse_css_src_list, validate_ff_desc};
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, ReturnValue};
+use v8::{Local, Name};
 
 pub(crate) fn fontface_external_refs() -> [RawCb; 22] {
     [
@@ -247,14 +250,9 @@ pub(super) fn read_cfg<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     slot_val: Local<'_, v8::Value>,
 ) -> Option<(Local<'s, v8::Object>, Local<'s, v8::Object>)> {
-    let cfg =
-        read_patch_slot(scope, slot_val).and_then(|v| Local::<v8::Array>::try_from(v).ok())?;
-    let wm = cfg
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    let helpers = cfg
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let cfg = read_patch_slot(scope, slot_val).and_then(as_arr)?;
+    let wm = idx_obj(scope, cfg, 0)?;
+    let helpers = idx_obj(scope, cfg, 1)?;
     Some((wm, helpers))
 }
 
@@ -298,7 +296,7 @@ pub(super) fn call_font_validate(
     payload: &str,
 ) -> bool {
     v8::tc_scope!(let tc, scope);
-    let cmd = v8::String::new(tc, "font_validate").unwrap();
+    let cmd = istr(tc, b"font_validate");
     let a1 = v8::String::new(tc, &id.to_string()).unwrap();
     let a2 = v8::String::new(tc, payload).unwrap();
     let res = call_global(tc, global, "_domRaw", &[cmd.into(), a1.into(), a2.into()])
@@ -312,12 +310,9 @@ pub(super) fn call_font_validate(
 
 fn current_base_url(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> String {
     v8::tc_scope!(let tc, scope);
-    let dk = v8::String::new(tc, "document").unwrap();
-    if let Some(doc) = global
-        .get(tc, dk.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        let bk = v8::String::new(tc, "baseURI").unwrap();
+    let dk = istr(tc, b"document");
+    if let Some(doc) = global.get(tc, dk.into()).and_then(as_obj) {
+        let bk = istr(tc, b"baseURI");
         if let Some(v) = doc.get(tc, bk.into()) {
             let s = v.to_rust_string_lossy(tc);
             if !s.is_empty() && s != "undefined" {
@@ -339,15 +334,13 @@ pub(super) fn create_promise_resolvers<'s>(
     Local<'s, v8::Value>,
     Local<'s, v8::Value>,
 )> {
-    let pk = v8::String::new(scope, "Promise").unwrap();
-    let p_ctor = global
-        .get(scope, pk.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let pk = istr(scope, b"Promise");
+    let p_ctor = global.get(scope, pk.into()).and_then(as_obj)?;
     let wr_v = call_method(scope, p_ctor, "withResolvers", &[])?;
-    let wr = Local::<v8::Object>::try_from(wr_v).ok()?;
-    let prk = v8::String::new(scope, "promise").unwrap();
-    let rsk = v8::String::new(scope, "resolve").unwrap();
-    let rjk = v8::String::new(scope, "reject").unwrap();
+    let wr = as_obj(wr_v)?;
+    let prk = istr(scope, b"promise");
+    let rsk = istr(scope, b"resolve");
+    let rjk = istr(scope, b"reject");
     let loaded_v = wr.get(scope, prk.into())?;
     let resolve_v = wr.get(scope, rsk.into())?;
     let reject_v = wr.get(scope, rjk.into())?;
@@ -375,13 +368,7 @@ pub(super) fn make_sources_js_array<'s>(
 // FontFace callbacks
 // ---------------------------------------------------------------------------
 
-unsafe extern "C" fn cb_ff_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
+webidl_cb!(fn cb_ff_ctor(scope, args, mut rv) {
     const PRE: &str = "Failed to construct 'FontFace'";
     if !require_new(scope, &args, PRE) || !require_args(scope, args.length(), 2, PRE) {
         return;
@@ -440,7 +427,7 @@ unsafe extern "C" fn cb_ff_ctor(info: *const FunctionCallbackInfo) {
         );
         return;
     }
-    let desc_in = Local::<v8::Object>::try_from(desc_arg).ok();
+    let desc_in = as_obj(desc_arg);
 
     let desc_obj = v8::Object::new(scope);
     for &(k, def_v) in FF_DEFAULTS {
@@ -475,7 +462,7 @@ unsafe extern "C" fn cb_ff_ctor(info: *const FunctionCallbackInfo) {
             }
         }
         // `width` (CSS Fonts 4) lands after `stretch` in lexicographic order and wins.
-        let wk = v8::String::new(scope, "width").unwrap();
+        let wk = istr(scope, b"width");
         let Some(wv) = d.get(scope, wk.into()) else {
             return;
         };
@@ -485,7 +472,7 @@ unsafe extern "C" fn cb_ff_ctor(info: *const FunctionCallbackInfo) {
             };
             match validate_ff_desc("stretch", &s.to_rust_string_lossy(scope)) {
                 Some(canon) => {
-                    let sk = v8::String::new(scope, "stretch").unwrap();
+                    let sk = istr(scope, b"stretch");
                     let _ = desc_obj.set(
                         scope,
                         sk.into(),
@@ -502,13 +489,12 @@ unsafe extern "C" fn cb_ff_ctor(info: *const FunctionCallbackInfo) {
         return;
     };
 
-    let proto = Local::<v8::Object>::try_from(args.new_target())
-        .ok()
+    let proto = as_obj(args.new_target())
         .and_then(|nt| {
-            let pk = v8::String::new(scope, "prototype").unwrap();
+            let pk = istr(scope, b"prototype");
             nt.get(scope, pk.into())
         })
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        .and_then(as_obj);
     let obj = match proto.and_then(|p| object_create(scope, p)) {
         Some(o) => o,
         None => args.this(),
@@ -521,7 +507,7 @@ unsafe extern "C" fn cb_ff_ctor(info: *const FunctionCallbackInfo) {
             "The source provided could not be parsed.",
             "SyntaxError",
         );
-        if let Ok(rej_fn) = Local::<v8::Function>::try_from(reject_v) {
+        if let Some(rej_fn) = as_fn(reject_v) {
             let undef: Local<v8::Value> = v8::undefined(scope).into();
             let _ = rej_fn.call(scope, undef, &[err]);
         }
@@ -529,7 +515,7 @@ unsafe extern "C" fn cb_ff_ctor(info: *const FunctionCallbackInfo) {
     } else if is_buffer {
         let b64 = encode_base64(buffer_bytes.as_deref().unwrap_or(&[]));
         if call_font_validate(scope, global, face_id, &b64) {
-            if let Ok(res_fn) = Local::<v8::Function>::try_from(resolve_v) {
+            if let Some(res_fn) = as_fn(resolve_v) {
                 let undef: Local<v8::Value> = v8::undefined(scope).into();
                 let _ = res_fn.call(scope, undef, &[obj.into()]);
             }
@@ -540,7 +526,7 @@ unsafe extern "C" fn cb_ff_ctor(info: *const FunctionCallbackInfo) {
                 "The font buffer could not be decoded.",
                 "SyntaxError",
             );
-            if let Ok(rej_fn) = Local::<v8::Function>::try_from(reject_v) {
+            if let Some(rej_fn) = as_fn(reject_v) {
                 let undef: Local<v8::Value> = v8::undefined(scope).into();
                 let _ = rej_fn.call(scope, undef, &[err]);
             }
@@ -578,44 +564,29 @@ unsafe extern "C" fn cb_ff_ctor(info: *const FunctionCallbackInfo) {
 
     wm_set(scope, wm, obj.into(), st.into());
     rv.set(obj.into());
-}
+});
 
-unsafe extern "C" fn cb_ff_family_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
+webidl_cb!(fn cb_ff_family_get(scope, args, mut rv) {
     let Some((wm, _)) = read_cfg(scope, args.data()) else {
         illegal_invocation(scope);
         return;
     };
-    let Some(st) =
-        wm_get(scope, wm, args.this().into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
         illegal_invocation(scope);
         return;
     };
-    let k = v8::String::new(scope, "family").unwrap();
+    let k = istr(scope, b"family");
     if let Some(v) = st.get(scope, k.into()) {
         rv.set(v);
     }
-}
+});
 
-unsafe extern "C" fn cb_ff_family_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-
+webidl_cb!(fn cb_ff_family_set(scope, args) {
     let Some((wm, helpers)) = read_cfg(scope, args.data()) else {
         illegal_invocation(scope);
         return;
     };
-    let Some(st) =
-        wm_get(scope, wm, args.this().into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
         illegal_invocation(scope);
         return;
     };
@@ -626,89 +597,56 @@ unsafe extern "C" fn cb_ff_family_set(info: *const FunctionCallbackInfo) {
     ) else {
         return;
     };
-    let k = v8::String::new(scope, "family").unwrap();
+    let k = istr(scope, b"family");
     let _ = st.set(scope, k.into(), v8::String::new(scope, &s).unwrap().into());
     call_sync_owners(scope, helpers, st);
-}
+});
 
-unsafe extern "C" fn cb_ff_desc_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(data) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_ff_desc_get(scope, args, mut rv) {
+    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         illegal_invocation(scope);
         return;
     };
-    let Some(wm) = data
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(wm) = idx_obj(scope, data, 0) else {
         illegal_invocation(scope);
         return;
     };
-    let idx = data
-        .get_index(scope, 1)
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0) as usize;
+    let idx = idx_u32(scope, data, 1).unwrap_or(0) as usize;
     let Some(&(_, slot)) = FF_DESC_PROPS.get(idx) else {
         illegal_invocation(scope);
         return;
     };
-    let Some(st) =
-        wm_get(scope, wm, args.this().into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
         illegal_invocation(scope);
         return;
     };
-    let dk = v8::String::new(scope, "desc").unwrap();
+    let dk = istr(scope, b"desc");
     let sk = v8::String::new(scope, slot).unwrap();
     if let Some(v) = st
         .get(scope, dk.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .and_then(|d| d.get(scope, sk.into()))
     {
         rv.set(v);
     }
-}
+});
 
-unsafe extern "C" fn cb_ff_desc_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(data) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_ff_desc_set(scope, args) {
+    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         illegal_invocation(scope);
         return;
     };
-    let Some(wm) = data
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(wm) = idx_obj(scope, data, 0) else {
         illegal_invocation(scope);
         return;
     };
-    let idx = data
-        .get_index(scope, 1)
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0) as usize;
-    let helpers_opt = data
-        .get_index(scope, 2)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let idx = idx_u32(scope, data, 1).unwrap_or(0) as usize;
+    let helpers_opt = idx_obj(scope, data, 2);
     let Some(&(prop, slot)) = FF_DESC_PROPS.get(idx) else {
         illegal_invocation(scope);
         return;
     };
-    let Some(st) =
-        wm_get(scope, wm, args.this().into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
         illegal_invocation(scope);
         return;
     };
@@ -724,12 +662,9 @@ unsafe extern "C" fn cb_ff_desc_set(info: *const FunctionCallbackInfo) {
         );
         return;
     };
-    let dk = v8::String::new(scope, "desc").unwrap();
+    let dk = istr(scope, b"desc");
     let sk = v8::String::new(scope, slot).unwrap();
-    if let Some(d) = st
-        .get(scope, dk.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(d) = st.get(scope, dk.into()).and_then(as_obj) {
         let _ = d.set(
             scope,
             sk.into(),
@@ -739,75 +674,53 @@ unsafe extern "C" fn cb_ff_desc_set(info: *const FunctionCallbackInfo) {
     if let Some(helpers) = helpers_opt {
         call_sync_owners(scope, helpers, st);
     }
-}
+});
 
-unsafe extern "C" fn cb_ff_status_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
+webidl_cb!(fn cb_ff_status_get(scope, args, mut rv) {
     let Some((wm, _)) = read_cfg(scope, args.data()) else {
         illegal_invocation(scope);
         return;
     };
-    let Some(st) =
-        wm_get(scope, wm, args.this().into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
         illegal_invocation(scope);
         return;
     };
-    let k = v8::String::new(scope, "status").unwrap();
+    let k = istr(scope, b"status");
     if let Some(v) = st.get(scope, k.into()) {
         rv.set(v);
     }
-}
+});
 
 pub(super) use super::v8_util::rejected_promise;
 
 pub(super) fn rejected_illegal<'s>(
     scope: &mut v8::PinScope<'s, '_>,
 ) -> Option<Local<'s, v8::Value>> {
-    let m = v8::String::new(scope, "Illegal invocation").unwrap();
+    let m = istr(scope, b"Illegal invocation");
     let e = v8::Exception::type_error(scope, m);
     rejected_promise(scope, e)
 }
 
-unsafe extern "C" fn cb_ff_loaded_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
+webidl_cb!(fn cb_ff_loaded_get(scope, args, mut rv) {
     let Some((wm, _)) = read_cfg(scope, args.data()) else {
         if let Some(p) = rejected_illegal(scope) {
             rv.set(p);
         }
         return;
     };
-    let Some(st) =
-        wm_get(scope, wm, args.this().into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
         if let Some(p) = rejected_illegal(scope) {
             rv.set(p);
         }
         return;
     };
-    let k = v8::String::new(scope, "loaded").unwrap();
+    let k = istr(scope, b"loaded");
     if let Some(v) = st.get(scope, k.into()) {
         rv.set(v);
     }
-}
+});
 
-unsafe extern "C" fn cb_ff_load(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
+webidl_cb!(fn cb_ff_load(scope, args, mut rv) {
     let Some((wm, helpers)) = read_cfg(scope, args.data()) else {
         if let Some(p) = rejected_illegal(scope) {
             rv.set(p);
@@ -815,64 +728,44 @@ unsafe extern "C" fn cb_ff_load(info: *const FunctionCallbackInfo) {
         return;
     };
     let this = args.this();
-    let Some(st) =
-        wm_get(scope, wm, this.into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(st) = wm_get(scope, wm, this.into()).and_then(as_obj) else {
         if let Some(p) = rejected_illegal(scope) {
             rv.set(p);
         }
         return;
     };
 
-    let sk = v8::String::new(scope, "status").unwrap();
+    let sk = istr(scope, b"status");
     let status = st
         .get(scope, sk.into())
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
 
     if status == "unloaded" {
-        let id_k = v8::String::new(scope, "id").unwrap();
+        let id_k = istr(scope, b"id");
         let face_id = st
             .get(scope, id_k.into())
             .and_then(|v| v.integer_value(scope))
             .unwrap_or(0) as u64;
-        let src_k = v8::String::new(scope, "sources").unwrap();
-        let sources_arr = st
-            .get(scope, src_k.into())
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok());
+        let src_k = istr(scope, b"sources");
+        let sources_arr = st.get(scope, src_k.into()).and_then(as_arr);
         let global = scope.get_current_context().global(scope);
         let mut settled = false;
         let mut started_async = false;
 
         if let Some(srcs) = sources_arr {
             for i in 0..srcs.length() {
-                let Some(pair) = srcs
-                    .get_index(scope, i)
-                    .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                else {
+                let Some(pair) = idx_arr(scope, srcs, i) else {
                     continue;
                 };
-                let kind = pair
-                    .get_index(scope, 0)
-                    .map(|v| v.to_rust_string_lossy(scope))
-                    .unwrap_or_default();
-                let raw = pair
-                    .get_index(scope, 1)
-                    .map(|v| v.to_rust_string_lossy(scope))
-                    .unwrap_or_default();
+                let kind = idx_str_lossy(scope, pair, 0).unwrap_or_default();
+                let raw = idx_str_lossy(scope, pair, 1).unwrap_or_default();
                 if kind == "local" {
                     if call_font_validate(scope, global, face_id, &format!("local:{raw}")) {
-                        let _ = st.set(
-                            scope,
-                            sk.into(),
-                            v8::String::new(scope, "loaded").unwrap().into(),
-                        );
+                        let _ = st.set(scope, sk.into(), istr(scope, b"loaded").into());
                         call_sync_owners(scope, helpers, st);
-                        let rk = v8::String::new(scope, "resolve").unwrap();
-                        if let Some(res_fn) = st
-                            .get(scope, rk.into())
-                            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                        {
+                        let rk = istr(scope, b"resolve");
+                        if let Some(res_fn) = st.get(scope, rk.into()).and_then(as_fn) {
                             let undef: Local<v8::Value> = v8::undefined(scope).into();
                             let _ = res_fn.call(scope, undef, &[this.into()]);
                         }
@@ -882,17 +775,10 @@ unsafe extern "C" fn cb_ff_load(info: *const FunctionCallbackInfo) {
                 } else if kind == "url" {
                     if raw.starts_with("data:") {
                         if call_font_validate(scope, global, face_id, &raw) {
-                            let _ = st.set(
-                                scope,
-                                sk.into(),
-                                v8::String::new(scope, "loaded").unwrap().into(),
-                            );
+                            let _ = st.set(scope, sk.into(), istr(scope, b"loaded").into());
                             call_sync_owners(scope, helpers, st);
-                            let rk = v8::String::new(scope, "resolve").unwrap();
-                            if let Some(res_fn) = st
-                                .get(scope, rk.into())
-                                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                            {
+                            let rk = istr(scope, b"resolve");
+                            if let Some(res_fn) = st.get(scope, rk.into()).and_then(as_fn) {
                                 let undef: Local<v8::Value> = v8::undefined(scope).into();
                                 let _ = res_fn.call(scope, undef, &[this.into()]);
                             }
@@ -900,11 +786,7 @@ unsafe extern "C" fn cb_ff_load(info: *const FunctionCallbackInfo) {
                             break;
                         }
                     } else {
-                        let _ = st.set(
-                            scope,
-                            sk.into(),
-                            v8::String::new(scope, "loading").unwrap().into(),
-                        );
+                        let _ = st.set(scope, sk.into(), istr(scope, b"loading").into());
                         let start_idx = v8::Integer::new_from_unsigned(scope, i);
                         let _ = call_method(
                             scope,
@@ -920,28 +802,21 @@ unsafe extern "C" fn cb_ff_load(info: *const FunctionCallbackInfo) {
         }
 
         if !settled && !started_async {
-            let _ = st.set(
-                scope,
-                sk.into(),
-                v8::String::new(scope, "error").unwrap().into(),
-            );
+            let _ = st.set(scope, sk.into(), istr(scope, b"error").into());
             let err = new_dom_exception(scope, "A network error occurred.", "NetworkError");
-            let rjk = v8::String::new(scope, "reject").unwrap();
-            if let Some(rej_fn) = st
-                .get(scope, rjk.into())
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            {
+            let rjk = istr(scope, b"reject");
+            if let Some(rej_fn) = st.get(scope, rjk.into()).and_then(as_fn) {
                 let undef: Local<v8::Value> = v8::undefined(scope).into();
                 let _ = rej_fn.call(scope, undef, &[err]);
             }
         }
     }
 
-    let lk = v8::String::new(scope, "loaded").unwrap();
+    let lk = istr(scope, b"loaded");
     if let Some(loaded) = st.get(scope, lk.into()) {
         rv.set(loaded);
     }
-}
+});
 
 fn build_font_helpers<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -950,10 +825,10 @@ fn build_font_helpers<'s>(
     let src = v8::String::new(scope, FONT_HELPERS_JS)?;
     let script = v8::Script::compile(scope, src, None)?;
     let factory_v = script.run(scope)?;
-    let factory = Local::<v8::Function>::try_from(factory_v).ok()?;
+    let factory = as_fn(factory_v)?;
     let undef: Local<v8::Value> = v8::undefined(scope).into();
     let res = factory.call(scope, undef, &[face_wm.into()])?;
-    Local::<v8::Object>::try_from(res).ok()
+    as_obj(res)
 }
 
 pub fn install_fontface_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
@@ -985,7 +860,7 @@ pub fn install_fontface_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
 
         let fg = make_native_fn(scope, cb_ff_family_get, "get family", 0, Some(cfg_slot));
         let fs = make_native_fn(scope, cb_ff_family_set, "set family", 1, Some(cfg_slot));
-        let fk: Local<Name> = v8::String::new(scope, "family").unwrap().into();
+        let fk: Local<Name> = istr(scope, b"family").into();
         define_accessor(scope, &h, ffp, fk, fg, fs, true, true);
 
         for (i, &(prop, _)) in FF_DESC_PROPS[..12].iter().enumerate() {
@@ -1000,11 +875,11 @@ pub fn install_fontface_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
             define_accessor(scope, &h, ffp, pk, g, s, true, true);
         }
         if let Some(sg) = make_native_fn(scope, cb_ff_status_get, "get status", 0, Some(cfg_slot)) {
-            let sk: Local<Name> = v8::String::new(scope, "status").unwrap().into();
+            let sk: Local<Name> = istr(scope, b"status").into();
             define_accessor(scope, &h, ffp, sk, Some(sg), None, true, true);
         }
         if let Some(lg) = make_native_fn(scope, cb_ff_loaded_get, "get loaded", 0, Some(cfg_slot)) {
-            let lk: Local<Name> = v8::String::new(scope, "loaded").unwrap().into();
+            let lk: Local<Name> = istr(scope, b"loaded").into();
             define_accessor(scope, &h, ffp, lk, Some(lg), None, true, true);
         }
         define_method_on(scope, ffp, "load", 0, cb_ff_load, Some(cfg_slot));
@@ -1029,7 +904,7 @@ pub fn install_fontface_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
             1,
             Some(vslot),
         );
-        let vk: Local<Name> = v8::String::new(scope, "variationSettings").unwrap().into();
+        let vk: Local<Name> = istr(scope, b"variationSettings").into();
         define_accessor(scope, &h, ffp, vk, vg, vs, true, true);
 
         seal_iface(scope, ctor_obj, ffp);

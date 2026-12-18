@@ -4,7 +4,7 @@
 //! - `history_api.js`
 //! - `mutation_observer.js`
 
-use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::{self, FunctionCallbackArguments, Local, ReturnValue};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::convert::{throw_dom_exception, throw_type_error};
@@ -54,9 +54,7 @@ pub(super) fn hist_fire_popstate(
     state_val: Local<'_, v8::Value>,
 ) {
     v8::tc_scope!(let tc, scope);
-    if let Some(ps_ctor) =
-        get_prop(tc, global, "PopStateEvent").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    if let Some(ps_ctor) = prop_fn(tc, global, "PopStateEvent") {
         let pk = v8_str(tc, "popstate");
         let init = v8::Object::new(tc);
         set_prop(tc, init, "state", state_val);
@@ -113,64 +111,42 @@ pub(super) fn hist_queue_popstate_and_hashchange(
     hist_schedule_macrotask(scope, global, cb);
 }
 
-unsafe extern "C" fn cb_hist_async_event(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_hist_async_event(scope, global, args) {
+    let Some(ctx) = as_arr(args.data()) else {
         return;
     };
-    let kind = ctx
-        .get_index(scope, 0)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
+    let kind = idx_i32(scope, ctx, 0).unwrap_or(-1);
     match kind {
         0 => {
-            let prev = ctx
-                .get_index(scope, 1)
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
-            let next = ctx
-                .get_index(scope, 2)
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let prev = idx_str_lossy(scope, ctx, 1).unwrap_or_default();
+            let next = idx_str_lossy(scope, ctx, 2).unwrap_or_default();
             hist_dispatch_hashchange_raw(scope, global, &prev, &next);
         }
         1 => {
             let st_v = ctx
                 .get_index(scope, 1)
                 .unwrap_or_else(|| v8::null(scope).into());
-            let prev = ctx
-                .get_index(scope, 2)
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
-            let next = ctx
-                .get_index(scope, 3)
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let prev = idx_str_lossy(scope, ctx, 2).unwrap_or_default();
+            let next = idx_str_lossy(scope, ctx, 3).unwrap_or_default();
             hist_fire_popstate(scope, global, st_v);
             hist_queue_hashchange(scope, global, &prev, &next);
         }
         2 => {
-            let slot = ctx
-                .get_index(scope, 1)
-                .and_then(|v| v.int32_value(scope))
-                .unwrap_or(-1);
-            let target = ctx
-                .get_index(scope, 2)
-                .and_then(|v| v.int32_value(scope))
-                .unwrap_or(0);
+            let slot = idx_i32(scope, ctx, 1).unwrap_or(-1);
+            let target = idx_i32(scope, ctx, 2).unwrap_or(0);
             if let Some(hst) = read_slot_obj(scope, global, slot) {
                 super::nav_activation_d1j::nav_async_hist_traverse(scope, global, hst, target);
             }
         }
         _ => {}
     }
-}
+});
 
-use super::v8_util::read_slot_obj;
+use super::v8_util::{
+    as_arr, as_fn, as_obj, as_str, idx_i32, idx_obj, idx_str_lossy, prop_arr, prop_bool, prop_fn,
+    prop_i32, prop_map, prop_obj, prop_u32, read_slot_obj, set_prop_bool, set_prop_i32,
+    set_prop_str, webidl_cb,
+};
 
 // ============================================================================
 // 1. history_api.js
@@ -186,8 +162,7 @@ fn hist_make_entry<'s>(
     set_prop(scope, e, "state", state);
     set_prop(scope, e, "url", url);
     if cross {
-        let tr = v8::Boolean::new(scope, true);
-        set_prop(scope, e, "cross", tr.into());
+        set_prop_bool(scope, e, "cross", true);
     }
     e
 }
@@ -197,14 +172,10 @@ fn hist_ensure_seed(
     global: Local<'_, v8::Object>,
     hst: Local<'_, v8::Object>,
 ) {
-    if get_prop(scope, hst, "seeded")
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(false)
-    {
+    if prop_bool(scope, hst, "seeded") {
         return;
     }
-    let tr = v8::Boolean::new(scope, true);
-    set_prop(scope, hst, "seeded", tr.into());
+    set_prop_bool(scope, hst, "seeded", true);
     let (p, t) = {
         v8::tc_scope!(let tc, scope);
         let kp = v8_str(tc, "history_pos");
@@ -230,9 +201,7 @@ fn hist_ensure_seed(
             (p_val, t_val)
         }
     };
-    let Some(stack) =
-        get_prop(scope, hst, "stack").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(stack) = prop_arr(scope, hst, "stack") else {
         return;
     };
     let mut pre: Vec<Local<v8::Value>> = Vec::with_capacity(stack.length() as usize);
@@ -241,8 +210,7 @@ fn hist_ensure_seed(
             pre.push(el);
         }
     }
-    let zero = v8::Integer::new(scope, 0);
-    set_prop(scope, stack.into(), "length", zero.into());
+    set_prop_i32(scope, stack.into(), "length", 0);
     let mut out_idx = 0u32;
     let null_v: Local<v8::Value> = v8::null(scope).into();
     let undef_v: Local<v8::Value> = v8::undefined(scope).into();
@@ -256,7 +224,7 @@ fn hist_ensure_seed(
     for i in 0..t {
         let entry: Local<v8::Value> = if i == p {
             if let Some(first) = pre.first().copied() {
-                if let Ok(eo) = Local::<v8::Object>::try_from(first) {
+                if let Some(eo) = as_obj(first) {
                     let has_url =
                         get_prop(scope, eo, "url").is_some_and(|v| !v.is_null_or_undefined());
                     if !has_url && !seed_cur.is_empty() {
@@ -283,8 +251,7 @@ fn hist_ensure_seed(
         out_idx += 1;
     }
     let new_idx = (p + pre.len().saturating_sub(1)) as i32;
-    let iv = v8::Integer::new(scope, new_idx);
-    set_prop(scope, hst, "idx", iv.into());
+    set_prop_i32(scope, hst, "idx", new_idx);
 }
 
 fn hist_current_url(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> String {
@@ -306,8 +273,7 @@ fn hist_resolve_state_url(
     let cur_origin = {
         v8::tc_scope!(let tc, scope);
         let cv = v8_str(tc, &cur);
-        let res = get_prop(tc, global, "URL")
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        let res = prop_fn(tc, global, "URL")
             .and_then(|c| c.new_instance(tc, &[cv.into()]))
             .and_then(|u| get_prop(tc, u, "origin"))
             .map(|v| v.to_rust_string_lossy(tc));
@@ -323,8 +289,7 @@ fn hist_resolve_state_url(
         v8::tc_scope!(let tc, scope);
         let uv = v8_str(tc, &url_s);
         let cv = v8_str(tc, &cur);
-        let out = get_prop(tc, global, "URL")
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        let out = prop_fn(tc, global, "URL")
             .and_then(|c| c.new_instance(tc, &[uv.into(), cv.into()]))
             .and_then(|u| {
                 let o = get_prop(tc, u, "origin")?.to_rust_string_lossy(tc);
@@ -366,13 +331,10 @@ fn hist_apply_virtual(
     global: Local<'_, v8::Object>,
     hst: Local<'_, v8::Object>,
 ) {
-    let idx = get_prop(scope, hst, "idx")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
-    let url_v = get_prop(scope, hst, "stack")
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    let idx = prop_u32(scope, hst, "idx").unwrap_or(0);
+    let url_v = prop_arr(scope, hst, "stack")
         .and_then(|st| st.get_index(scope, idx))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .and_then(|e| get_prop(scope, e, "url"))
         .filter(|v| !v.is_null_or_undefined())
         .unwrap_or_else(|| v8::null(scope).into());
@@ -386,8 +348,7 @@ fn hist_sync_css_target(
 ) {
     v8::tc_scope!(let tc, scope);
     let hv = v8_str(tc, href);
-    if let Some(hash) = get_prop(tc, global, "URL")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    if let Some(hash) = prop_fn(tc, global, "URL")
         .and_then(|c| c.new_instance(tc, &[hv.into()]))
         .and_then(|u| get_prop(tc, u, "hash"))
         .map(|v| v.to_rust_string_lossy(tc))
@@ -403,13 +364,10 @@ fn hist_sync_css_target(
     }
 }
 
-unsafe extern "C" fn cb_hist_sync_css_target(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_hist_sync_css_target(scope, global, _) {
     let cur = hist_current_url(scope, global);
     hist_sync_css_target(scope, global, &cur);
-}
+});
 
 fn main_hist_priv_key<'s>(scope: &mut v8::PinScope<'s, '_>, name: &str) -> Local<'s, v8::Private> {
     let k = v8_str(scope, name);
@@ -421,10 +379,7 @@ pub(super) fn is_main_history(
     receiver: Local<'_, v8::Object>,
 ) -> bool {
     let pk = main_hist_priv_key(scope, "diting.mainHist.state");
-    receiver
-        .get_private(scope, pk)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .is_some()
+    receiver.get_private(scope, pk).and_then(as_obj).is_some()
 }
 
 pub(super) fn update_main_hist_nav_hooks(
@@ -448,33 +403,24 @@ pub(super) fn exec_main_hist_acc(
     rv: &mut ReturnValue<'_, v8::Value>,
 ) {
     let pk = main_hist_priv_key(scope, "diting.mainHist.state");
-    let Some(hst) = this_obj
-        .get_private(scope, pk)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(hst) = this_obj.get_private(scope, pk).and_then(as_obj) else {
         return;
     };
     match op {
         0 => {
             hist_ensure_seed(scope, global, hst);
-            let len = get_prop(scope, hst, "stack")
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            let len = prop_arr(scope, hst, "stack")
                 .map(|a| a.length())
                 .unwrap_or(0)
-                + get_prop(scope, global, "__diting_jointHistDelta")
-                    .and_then(|v| v.uint32_value(scope))
-                    .unwrap_or(0);
+                + prop_u32(scope, global, "__diting_jointHistDelta").unwrap_or(0);
             rv.set(v8::Integer::new_from_unsigned(scope, len).into());
         }
         1 => {
             hist_ensure_seed(scope, global, hst);
-            let idx = get_prop(scope, hst, "idx")
-                .and_then(|v| v.uint32_value(scope))
-                .unwrap_or(0);
-            let st = get_prop(scope, hst, "stack")
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            let idx = prop_u32(scope, hst, "idx").unwrap_or(0);
+            let st = prop_arr(scope, hst, "stack")
                 .and_then(|a| a.get_index(scope, idx))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
                 .and_then(|e| get_prop(scope, e, "state"))
                 .unwrap_or_else(|| v8::null(scope).into());
             rv.set(st);
@@ -487,8 +433,7 @@ pub(super) fn exec_main_hist_acc(
         3 => {
             let s = args.get(0).to_rust_string_lossy(scope);
             if s == "auto" || s == "manual" {
-                let sv = v8_str(scope, &s);
-                set_prop(scope, this_obj, "scrollRestoration", sv.into());
+                set_prop_str(scope, this_obj, "scrollRestoration", &s);
             }
         }
         _ => {}
@@ -509,10 +454,7 @@ pub(super) fn exec_main_hist_method(
         _ => return,
     };
     let pk = main_hist_priv_key(scope, key_name);
-    let Some(func) = this_obj
-        .get_private(scope, pk)
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(func) = this_obj.get_private(scope, pk).and_then(as_fn) else {
         return;
     };
     match op {
@@ -534,12 +476,7 @@ pub(super) fn exec_main_hist_method(
     }
 }
 
-unsafe extern "C" fn cb_hist_length_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_hist_length_get(scope, args, mut rv) {
     if let Some(fh) = super::iframe_nav_d1n::frame_hist_state(scope, args.this()) {
         super::iframe_nav_d1n::exec_frame_hist_acc(scope, fh, 0, &args, &mut rv);
         return;
@@ -550,22 +487,14 @@ unsafe extern "C" fn cb_hist_length_get(info: *const FunctionCallbackInfo) {
         return;
     };
     hist_ensure_seed(scope, global, hst);
-    let len = get_prop(scope, hst, "stack")
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    let len = prop_arr(scope, hst, "stack")
         .map(|a| a.length())
         .unwrap_or(0)
-        + get_prop(scope, global, "__diting_jointHistDelta")
-            .and_then(|v| v.uint32_value(scope))
-            .unwrap_or(0);
+        + prop_u32(scope, global, "__diting_jointHistDelta").unwrap_or(0);
     rv.set(v8::Integer::new_from_unsigned(scope, len).into());
-}
+});
 
-unsafe extern "C" fn cb_hist_state_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_hist_state_get(scope, args, mut rv) {
     if let Some(fh) = super::iframe_nav_d1n::frame_hist_state(scope, args.this()) {
         super::iframe_nav_d1n::exec_frame_hist_acc(scope, fh, 1, &args, &mut rv);
         return;
@@ -576,23 +505,16 @@ unsafe extern "C" fn cb_hist_state_get(info: *const FunctionCallbackInfo) {
         return;
     };
     hist_ensure_seed(scope, global, hst);
-    let idx = get_prop(scope, hst, "idx")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
-    let st = get_prop(scope, hst, "stack")
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    let idx = prop_u32(scope, hst, "idx").unwrap_or(0);
+    let st = prop_arr(scope, hst, "stack")
         .and_then(|a| a.get_index(scope, idx))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .and_then(|e| get_prop(scope, e, "state"))
         .unwrap_or_else(|| v8::null(scope).into());
     rv.set(st);
-}
+});
 
-unsafe extern "C" fn cb_hist_push_state(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_hist_push_state(scope, args) {
     if !super::finalize_ladders::check_min_args(scope, args.length(), 2, "History", "pushState") {
         return;
     }
@@ -613,14 +535,10 @@ unsafe extern "C" fn cb_hist_push_state(info: *const FunctionCallbackInfo) {
     let Some(resolved) = hist_resolve_state_url(scope, global, args.get(2)) else {
         return;
     };
-    let Some(stack) =
-        get_prop(scope, hst, "stack").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(stack) = prop_arr(scope, hst, "stack") else {
         return;
     };
-    let idx = get_prop(scope, hst, "idx")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
+    let idx = prop_u32(scope, hst, "idx").unwrap_or(0);
     let trunc_len = v8::Integer::new_from_unsigned(scope, idx + 1);
     set_prop(scope, stack.into(), "length", trunc_len.into());
     let rv = v8_str(scope, &resolved);
@@ -632,13 +550,9 @@ unsafe extern "C" fn cb_hist_push_state(info: *const FunctionCallbackInfo) {
     if !resolved.is_empty() {
         hist_sync_css_target(scope, global, &resolved);
     }
-}
+});
 
-unsafe extern "C" fn cb_hist_replace_state(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_hist_replace_state(scope, args) {
     if !super::finalize_ladders::check_min_args(scope, args.length(), 2, "History", "replaceState")
     {
         return;
@@ -660,14 +574,10 @@ unsafe extern "C" fn cb_hist_replace_state(info: *const FunctionCallbackInfo) {
     let Some(resolved) = hist_resolve_state_url(scope, global, args.get(2)) else {
         return;
     };
-    let Some(stack) =
-        get_prop(scope, hst, "stack").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(stack) = prop_arr(scope, hst, "stack") else {
         return;
     };
-    let idx = get_prop(scope, hst, "idx")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
+    let idx = prop_u32(scope, hst, "idx").unwrap_or(0);
     let rv = v8_str(scope, &resolved);
     let entry = hist_make_entry(scope, state_v, rv.into(), false);
     stack.set_index(scope, idx, entry.into());
@@ -675,14 +585,9 @@ unsafe extern "C" fn cb_hist_replace_state(info: *const FunctionCallbackInfo) {
     if !resolved.is_empty() {
         hist_sync_css_target(scope, global, &resolved);
     }
-}
+});
 
-unsafe extern "C" fn cb_hist_go(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_hist_go(scope, global, args) {
     if let Some(fh) = super::iframe_nav_d1n::frame_hist_state(scope, args.this()) {
         super::iframe_nav_d1n::exec_frame_hist_method(scope, global, args.this(), fh, 4, &args);
         return;
@@ -694,36 +599,26 @@ unsafe extern "C" fn cb_hist_go(info: *const FunctionCallbackInfo) {
     hist_ensure_seed(scope, global, hst);
     let n = args.get(0).int32_value(scope).unwrap_or(0);
     if n == 0 {
-        if let Some(loc) =
-            get_prop(scope, global, "location").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(loc) = prop_obj(scope, global, "location") {
             let _ = call_method(scope, loc, "reload", &[]);
         }
         return;
     }
-    let Some(stack) =
-        get_prop(scope, hst, "stack").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(stack) = prop_arr(scope, hst, "stack") else {
         return;
     };
     let len = stack.length() as i32;
-    let idx = get_prop(scope, hst, "idx")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
+    let idx = prop_i32(scope, hst, "idx").unwrap_or(0);
     let next = (idx + n).clamp(0, (len - 1).max(0));
     if next == idx {
         return;
     }
-    let is_cross = stack
-        .get_index(scope, next as u32)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let is_cross = idx_obj(scope, stack, next as u32)
         .and_then(|e| get_prop(scope, e, "cross"))
         .map(|v| v.boolean_value(scope))
         .unwrap_or(false);
     if is_cross {
-        if let Some(ops) =
-            get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(ops) = prop_obj(scope, global, "_OPS") {
             let nv = v8::Integer::new(scope, next);
             let _ = call_method(scope, ops, "op_history_jump_to", &[nv.into()]);
         }
@@ -741,8 +636,7 @@ unsafe extern "C" fn cb_hist_go(info: *const FunctionCallbackInfo) {
         return;
     }
     let prev_url = hist_current_url(scope, global);
-    let nv = v8::Integer::new(scope, next);
-    set_prop(scope, hst, "idx", nv.into());
+    set_prop_i32(scope, hst, "idx", next);
     hist_apply_virtual(scope, global, hst);
     let next_url = hist_current_url(scope, global);
     if !next_url.is_empty() {
@@ -751,39 +645,24 @@ unsafe extern "C" fn cb_hist_go(info: *const FunctionCallbackInfo) {
     if mode.as_deref() == Some("__no_events") {
         return;
     }
-    let st_v = stack
-        .get_index(scope, next as u32)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let st_v = idx_obj(scope, stack, next as u32)
         .and_then(|e| get_prop(scope, e, "state"))
         .unwrap_or_else(|| v8::null(scope).into());
     hist_fire_popstate(scope, global, st_v);
     hist_queue_hashchange(scope, global, &prev_url, &next_url);
-}
+});
 
-unsafe extern "C" fn cb_hist_back(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_hist_back(scope, args) {
     let m1 = v8::Integer::new(scope, -1);
     let _ = call_method(scope, args.this(), "go", &[m1.into()]);
-}
+});
 
-unsafe extern "C" fn cb_hist_forward(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_hist_forward(scope, args) {
     let p1 = v8::Integer::new(scope, 1);
     let _ = call_method(scope, args.this(), "go", &[p1.into()]);
-}
+});
 
-unsafe extern "C" fn cb_hist_debug_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_hist_debug_get(scope, global, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(hst) = read_slot_obj(scope, global, slot) else {
         return;
@@ -796,8 +675,8 @@ unsafe extern "C" fn cb_hist_debug_get(info: *const FunctionCallbackInfo) {
     if let Some(ix) = get_prop(scope, hst, "idx") {
         set_prop(scope, out, "index", ix);
     }
-    ReturnValue::from_function_callback_info(info).set(out.into());
-}
+    rv.set(out.into());
+});
 
 pub fn install_history_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let stack = v8::Array::new(scope, 1);
@@ -846,8 +725,7 @@ pub fn install_history_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
         None,
         Some(slot_v),
     );
-    let auto_v = v8_str(scope, "auto");
-    set_prop(scope, history, "scrollRestoration", auto_v.into());
+    set_prop_str(scope, history, "scrollRestoration", "auto");
     define_method_on(
         scope,
         history,
@@ -913,19 +791,12 @@ fn mo_build_records_impl<'s>(
     super::intersection_api::observer_cache::mo_build_records_impl(scope, global, payloads, cache)
 }
 
-unsafe extern "C" fn cb_mo_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_mo_ctor(scope, global, args) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(wm) = read_slot_obj(scope, global, slot) else {
         return;
     };
-    let Some(ops) =
-        get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(ops) = prop_obj(scope, global, "_OPS") else {
         return;
     };
     let Some(moid) = call_method(scope, ops, "op_mo_new", &[]) else {
@@ -936,13 +807,9 @@ unsafe extern "C" fn cb_mo_ctor(info: *const FunctionCallbackInfo) {
     set_prop(scope, st, "callback", args.get(0));
     set_prop(scope, st, "moid", moid);
     wm_set(scope, wm, this.into(), st.into());
-}
+});
 
-unsafe extern "C" fn cb_mo_observe(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_mo_observe(scope, args) {
     if !super::finalize_ladders::check_min_args(
         scope,
         args.length(),
@@ -955,14 +822,12 @@ unsafe extern "C" fn cb_mo_observe(info: *const FunctionCallbackInfo) {
     let global = scope.get_current_context().global(scope);
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let target_v = args.get(0);
-    let target_nid = Local::<v8::Object>::try_from(target_v).ok().and_then(|o| {
+    let target_nid = as_obj(target_v).and_then(|o| {
         get_prop(scope, o, "_nid")
             .filter(|v| v.is_number())
             .or_else(|| {
-                let root = get_prop(scope, o, "_root")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-                if get_prop(scope, root, "_isIframeDocRoot").is_some_and(|v| v.boolean_value(scope))
-                {
+                let root = prop_obj(scope, o, "_root")?;
+                if prop_bool(scope, root, "_isIframeDocRoot") {
                     get_prop(scope, root, "_nid").filter(|v| v.is_number())
                 } else {
                     None
@@ -976,7 +841,7 @@ unsafe extern "C" fn cb_mo_observe(info: *const FunctionCallbackInfo) {
         );
         return;
     };
-    let opts = Local::<v8::Object>::try_from(args.get(1)).ok();
+    let opts = as_obj(args.get(1));
     fn opt_prop<'s>(
         scope: &mut v8::PinScope<'s, '_>,
         opts: Option<Local<'s, v8::Object>>,
@@ -990,7 +855,7 @@ unsafe extern "C" fn cb_mo_observe(info: *const FunctionCallbackInfo) {
     let raw_af = opt_prop(scope, opts, "attributeFilter");
     let has_af = !raw_af.is_undefined();
     let af_arr = if has_af {
-        let Ok(arr) = Local::<v8::Array>::try_from(raw_af) else {
+        let Some(arr) = as_arr(raw_af) else {
             throw_type_error(
                 scope,
                 "Failed to execute 'observe' on 'MutationObserver': 'attributeFilter' must be a sequence.",
@@ -1071,7 +936,7 @@ unsafe extern "C" fn cb_mo_observe(info: *const FunctionCallbackInfo) {
     };
     let Some(moid) = read_slot_obj(scope, global, slot)
         .and_then(|wm| wm_get(scope, wm, args.this().into()))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .and_then(|st| get_prop(scope, st, "moid"))
     else {
         return;
@@ -1083,9 +948,7 @@ unsafe extern "C" fn cb_mo_observe(info: *const FunctionCallbackInfo) {
     } else {
         filter_str
     };
-    if let Some(ops) =
-        get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(ops) = prop_obj(scope, global, "_OPS") {
         let b_cl = v8::Boolean::new(scope, child_list);
         let b_at = v8::Boolean::new(scope, eff_attrs);
         let b_cd = v8::Boolean::new(scope, eff_cd);
@@ -1109,9 +972,7 @@ unsafe extern "C" fn cb_mo_observe(info: *const FunctionCallbackInfo) {
                 fs_v.into(),
             ],
         ) {
-            if let Some(by_id) =
-                get_prop(scope, global, "__moById").and_then(|v| Local::<v8::Map>::try_from(v).ok())
-            {
+            if let Some(by_id) = prop_map(scope, global, "__moById") {
                 let _ = by_id.set(scope, moid, args.this().into());
             }
             super::intersection_api::observer_cache::mo_full_set_update(
@@ -1123,87 +984,61 @@ unsafe extern "C" fn cb_mo_observe(info: *const FunctionCallbackInfo) {
             set_prop(scope, global, "__moCount", cnt);
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_mo_disconnect(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_mo_disconnect(scope, global, args) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(moid) = read_slot_obj(scope, global, slot)
         .and_then(|wm| wm_get(scope, wm, args.this().into()))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .and_then(|st| get_prop(scope, st, "moid"))
     else {
         return;
     };
-    if let Some(by_id) =
-        get_prop(scope, global, "__moById").and_then(|v| Local::<v8::Map>::try_from(v).ok())
-    {
+    if let Some(by_id) = prop_map(scope, global, "__moById") {
         let _ = by_id.delete(scope, moid);
     }
     super::intersection_api::observer_cache::mo_full_set_update(scope, global, moid, false);
-    if let Some(ops) =
-        get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(ops) = prop_obj(scope, global, "_OPS") {
         if let Some(cnt) = call_method(scope, ops, "op_mo_disconnect", &[moid]) {
             set_prop(scope, global, "__moCount", cnt);
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_mo_take_records(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_mo_take_records(scope, global, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(moid) = read_slot_obj(scope, global, slot)
         .and_then(|wm| wm_get(scope, wm, args.this().into()))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .and_then(|st| get_prop(scope, st, "moid"))
     else {
-        ReturnValue::from_function_callback_info(info).set(v8::Array::new(scope, 0).into());
+        rv.set(v8::Array::new(scope, 0).into());
         return;
     };
-    let raw = get_prop(scope, global, "_OPS")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let raw = prop_obj(scope, global, "_OPS")
         .and_then(|ops| call_method(scope, ops, "op_mo_take_records", &[moid]))
-        .and_then(|v| Local::<v8::String>::try_from(v).ok())
+        .and_then(as_str)
         .unwrap_or_else(|| v8_str(scope, "[]"));
     let payloads = v8::json::parse(scope, raw)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        .and_then(as_arr)
         .unwrap_or_else(|| v8::Array::new(scope, 0));
     let cache = v8::Map::new(scope);
     let recs = mo_build_records_impl(scope, global, payloads, cache);
-    ReturnValue::from_function_callback_info(info).set(recs.into());
-}
+    rv.set(recs.into());
+});
 
-unsafe extern "C" fn cb_mo_flush(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_mo_flush(scope, global, args) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
-    let fl = v8::Boolean::new(scope, false);
-    set_prop(scope, global, "__moFlushArmed", fl.into());
-    let raw = get_prop(scope, global, "_OPS")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    set_prop_bool(scope, global, "__moFlushArmed", false);
+    let raw = prop_obj(scope, global, "_OPS")
         .and_then(|ops| call_method(scope, ops, "op_mo_flush_drain", &[]))
-        .and_then(|v| Local::<v8::String>::try_from(v).ok())
+        .and_then(as_str)
         .unwrap_or_else(|| v8_str(scope, "[]"));
-    let Some(batches) =
-        v8::json::parse(scope, raw).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(batches) = v8::json::parse(scope, raw).and_then(as_arr) else {
         return;
     };
-    let Some(by_id) =
-        get_prop(scope, global, "__moById").and_then(|v| Local::<v8::Map>::try_from(v).ok())
-    else {
+    let Some(by_id) = prop_map(scope, global, "__moById") else {
         return;
     };
     let Some(wm) = read_slot_obj(scope, global, slot) else {
@@ -1211,27 +1046,19 @@ unsafe extern "C" fn cb_mo_flush(info: *const FunctionCallbackInfo) {
     };
     let mut shared_cache: Option<Local<v8::Map>> = None;
     for i in 0..batches.length() {
-        let Some(batch) = batches
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(batch) = idx_obj(scope, batches, i) else {
             continue;
         };
         let Some(m_id) = get_prop(scope, batch, "m") else {
             continue;
         };
-        let Some(obs) = by_id
-            .get(scope, m_id)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(obs) = by_id.get(scope, m_id).and_then(as_obj) else {
             continue;
         };
-        let records = if get_prop(scope, batch, "s").is_some_and(|v| v.boolean_value(scope)) {
+        let records = if prop_bool(scope, batch, "s") {
             v8::Array::new(scope, 0)
         } else {
-            let Some(r_arr) =
-                get_prop(scope, batch, "r").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            else {
+            let Some(r_arr) = prop_arr(scope, batch, "r") else {
                 continue;
             };
             if r_arr.length() == 0 {
@@ -1241,9 +1068,9 @@ unsafe extern "C" fn cb_mo_flush(info: *const FunctionCallbackInfo) {
             mo_build_records_impl(scope, global, r_arr, cache)
         };
         let cb_opt = wm_get(scope, wm, obs.into())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
             .and_then(|st| get_prop(scope, st, "callback"))
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok());
+            .and_then(as_fn);
         let Some(cb) = cb_opt else {
             continue;
         };
@@ -1262,60 +1089,38 @@ unsafe extern "C" fn cb_mo_flush(info: *const FunctionCallbackInfo) {
             let _ = call_global(scope, global, "__diting_reportUncaughtError", &[ex]);
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_mo_arm(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let armed = get_prop(scope, global, "__moFlushArmed")
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(false);
+webidl_cb!(fn cb_mo_arm(scope, global, _) {
+    let armed = prop_bool(scope, global, "__moFlushArmed");
     if !armed {
-        let tr = v8::Boolean::new(scope, true);
-        set_prop(scope, global, "__moFlushArmed", tr.into());
-        if let Some(flush_fn) = get_prop(scope, global, "__moFlush")
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        {
+        set_prop_bool(scope, global, "__moFlushArmed", true);
+        if let Some(flush_fn) = prop_fn(scope, global, "__moFlush") {
             scope.enqueue_microtask(flush_fn);
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_mo_build_records(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_mo_build_records(scope, global, args, mut rv) {
     let payloads =
         Local::<v8::Array>::try_from(args.get(0)).unwrap_or_else(|_| v8::Array::new(scope, 0));
     let cache = Local::<v8::Map>::try_from(args.get(1)).unwrap_or_else(|_| v8::Map::new(scope));
     let out = mo_build_records_impl(scope, global, payloads, cache);
-    ReturnValue::from_function_callback_info(info).set(out.into());
-}
+    rv.set(out.into());
+});
 
-unsafe extern "C" fn cb_notify_mutation(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let count = get_prop(scope, global, "__moCount")
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(false);
+webidl_cb!(fn cb_notify_mutation(scope, global, args) {
+    let count = prop_bool(scope, global, "__moCount");
     if !count {
         return;
     }
-    let Some(ops) =
-        get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(ops) = prop_obj(scope, global, "_OPS") else {
         return;
     };
     let has_full = super::intersection_api::observer_cache::mo_has_full_observers(scope, global);
     let (added_s, removed_s, has_old, old_s, prev_nid, next_nid) = if has_full {
         let join_arr = |scope: &mut v8::PinScope<'_, '_>, v: Local<'_, v8::Value>| -> String {
-            let Ok(arr) = Local::<v8::Array>::try_from(v) else {
+            let Some(arr) = as_arr(v) else {
                 return String::new();
             };
             let len = arr.length().min(65_536);
@@ -1383,7 +1188,7 @@ unsafe extern "C" fn cb_notify_mutation(info: *const FunctionCallbackInfo) {
     if matched {
         let _ = call_global(scope, global, "__moArm", &[]);
     }
-}
+});
 
 pub fn install_mutation_observer(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let Some(wm) = new_wm(scope, global) else {
@@ -1401,9 +1206,7 @@ pub fn install_mutation_observer(scope: &mut v8::PinScope<'_, '_>, global: Local
     set_prop(scope, global, "__moFlushArmed", fl.into());
 
     let ctor = mk_ctor(scope, cb_mo_ctor, "MutationObserver", 1, slot_v);
-    if let Some(proto) = get_prop(scope, ctor.into(), "prototype")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(proto) = prop_obj(scope, ctor.into(), "prototype") {
         define_method_on(scope, proto, "observe", cb_mo_observe, 2, Some(slot_v));
         super::finalize_ladders::mark_proto_self_arity(
             scope,

@@ -10,8 +10,12 @@ use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str}
 use super::finalize_window::{
     alloc_patch_slot, make_native_fn, new_weak_map, read_patch_slot, wm_get, wm_set, RawCb,
 };
+use super::v8_util::{
+    as_arr, as_obj, idx_obj, prop_arr, prop_bool, prop_f64, prop_i32, prop_obj, prop_str, prop_u32,
+    set_prop_f64, set_prop_str, webidl_cb,
+};
 use super::value_families::{build_iface, build_sub_iface, seal_iface};
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
+use v8::{FunctionCallbackArguments, Local, PropertyAttribute};
 
 pub(super) const ST_ENTRY_WM: u32 = 0;
 pub(super) const ST_POEL_WM: u32 = 1;
@@ -69,15 +73,10 @@ pub(super) fn bump_dropped_count(
     if delta == 0 {
         return;
     }
-    let Some(map) = st
-        .get_index(scope, ST_DROPPED_MAP)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(map) = idx_obj(scope, st, ST_DROPPED_MAP) else {
         return;
     };
-    let cur = get_prop(scope, map, etype)
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
+    let cur = prop_u32(scope, map, etype).unwrap_or(0);
     let next = v8::Integer::new_from_unsigned(scope, cur.saturating_add(delta));
     set_prop(scope, map, etype, next.into());
 }
@@ -87,8 +86,7 @@ pub(super) fn get_dropped_count(
     st: Local<'_, v8::Array>,
     etype: &str,
 ) -> u32 {
-    st.get_index(scope, ST_DROPPED_MAP)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    idx_obj(scope, st, ST_DROPPED_MAP)
         .and_then(|map| get_prop(scope, map, etype))
         .and_then(|v| v.uint32_value(scope))
         .unwrap_or(0)
@@ -120,11 +118,8 @@ pub(super) fn parse_mark_options<'s>(
             );
             return None;
         }
-        let opts = Local::<v8::Object>::try_from(opts_val).ok()?;
-        let st_v = {
-            let k = v8_str(scope, "startTime");
-            opts.get(scope, k.into())?
-        };
+        let opts = as_obj(opts_val)?;
+        let st_v = { get_prop(scope, opts, "startTime")? };
         if !st_v.is_undefined() {
             let n = super::convert::double(scope, st_v, ctx_msg)?;
             if n < 0.0 {
@@ -136,10 +131,7 @@ pub(super) fn parse_mark_options<'s>(
             }
             start_t = n;
         }
-        let det_v = {
-            let k = v8_str(scope, "detail");
-            opts.get(scope, k.into())?
-        };
+        let det_v = { get_prop(scope, opts, "detail")? };
         if !det_v.is_undefined() {
             let cloned = super::clone_worker_d1h::structured_clone_value(scope, global, det_v)?;
             detail = Some(cloned);
@@ -189,7 +181,7 @@ pub(super) fn read_st<'s>(
     slot_val: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Array>> {
     let v = read_patch_slot(scope, slot_val)?;
-    Local::<v8::Array>::try_from(v).ok()
+    as_arr(v)
 }
 
 pub(super) fn read_op_st<'s>(
@@ -197,7 +189,7 @@ pub(super) fn read_op_st<'s>(
     global: Local<'_, v8::Object>,
     data: Local<'_, v8::Value>,
 ) -> Option<(Local<'s, v8::Array>, i32)> {
-    let pair = read_patch_slot(scope, data).and_then(|v| Local::<v8::Array>::try_from(v).ok())?;
+    let pair = read_patch_slot(scope, data).and_then(as_arr)?;
     let st_slot = pair.get_index(scope, 0)?;
     let op = pair.get_index(scope, 1)?.int32_value(scope)?;
     let st = read_st(scope, global, st_slot)?;
@@ -214,10 +206,8 @@ pub(super) fn throw_illegal_ctor(
     fallback: &str,
 ) {
     let nt = args.new_target();
-    let name = if let Ok(obj) = Local::<v8::Object>::try_from(nt) {
-        get_prop(scope, obj, "name")
-            .filter(|v| v.is_string())
-            .map(|v| v.to_rust_string_lossy(scope))
+    let name = if let Some(obj) = as_obj(nt) {
+        prop_str(scope, obj, "name")
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| fallback.to_string())
     } else {
@@ -233,8 +223,7 @@ fn entry_wm<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     st: Local<'_, v8::Array>,
 ) -> Option<Local<'s, v8::Object>> {
-    st.get_index(scope, ST_ENTRY_WM)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    idx_obj(scope, st, ST_ENTRY_WM)
 }
 
 fn entry_bag<'s>(
@@ -243,7 +232,7 @@ fn entry_bag<'s>(
     this: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
     let wm = entry_wm(scope, st)?;
-    wm_get(scope, wm, this).and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    wm_get(scope, wm, this).and_then(as_obj)
 }
 
 #[allow(clippy::too_many_arguments)] // internal PerformanceEntry bag initializer across 5 subclasses
@@ -263,12 +252,9 @@ fn store_entry_bag(
     };
     let bag = v8::Object::new(scope);
     set_prop(scope, bag, "name", name);
-    let tv = v8_str(scope, entry_type);
-    set_prop(scope, bag, "entryType", tv.into());
-    let sv = v8::Number::new(scope, start_time);
-    set_prop(scope, bag, "startTime", sv.into());
-    let dv = v8::Number::new(scope, duration);
-    set_prop(scope, bag, "duration", dv.into());
+    set_prop_str(scope, bag, "entryType", entry_type);
+    set_prop_f64(scope, bag, "startTime", start_time);
+    set_prop_f64(scope, bag, "duration", duration);
     let det = detail.unwrap_or_else(|| v8::null(scope).into());
     set_prop(scope, bag, "detail", det);
     if let Some(rec) = prt {
@@ -282,12 +268,9 @@ pub(super) fn object_create_proto<'s>(
     global: Local<'_, v8::Object>,
     iface: &str,
 ) -> Option<Local<'s, v8::Object>> {
-    let proto = get_prop(scope, global, iface)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|c| get_prop(scope, c, "prototype"))?;
-    let oc =
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    call_method(scope, oc, "create", &[proto]).and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let proto = prop_obj(scope, global, iface).and_then(|c| get_prop(scope, c, "prototype"))?;
+    let oc = prop_obj(scope, global, "Object")?;
+    call_method(scope, oc, "create", &[proto]).and_then(as_obj)
 }
 
 pub(super) fn mint_mark<'s>(
@@ -370,12 +353,8 @@ pub(super) fn mint_resource<'s>(
 ) -> Option<Local<'s, v8::Object>> {
     let obj = object_create_proto(scope, global, "PerformanceResourceTiming")?;
     let name = get_prop(scope, rec, "name").unwrap_or_else(|| v8_str(scope, "").into());
-    let start = get_prop(scope, rec, "startTime")
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0);
-    let dur = get_prop(scope, rec, "duration")
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0);
+    let start = prop_f64(scope, rec, "startTime").unwrap_or(0.0);
+    let dur = prop_f64(scope, rec, "duration").unwrap_or(0.0);
     store_entry_bag(
         scope,
         st,
@@ -401,12 +380,9 @@ pub(super) fn mint_nav<'s>(
     let obj = object_create_proto(scope, global, "PerformanceNavigationTiming")?;
     let nv = v8_str(scope, name);
     set_prop(scope, rec, "name", nv.into());
-    let z = v8::Number::new(scope, 0.0);
-    set_prop(scope, rec, "startTime", z.into());
-    let dv = v8::Number::new(scope, duration);
-    set_prop(scope, rec, "duration", dv.into());
-    let it = v8_str(scope, "navigation");
-    set_prop(scope, rec, "initiatorType", it.into());
+    set_prop_f64(scope, rec, "startTime", 0.0);
+    set_prop_f64(scope, rec, "duration", duration);
+    set_prop_str(scope, rec, "initiatorType", "navigation");
     store_entry_bag(
         scope,
         st,
@@ -421,11 +397,7 @@ pub(super) fn mint_nav<'s>(
     Some(obj)
 }
 
-unsafe extern "C" fn cb_pe_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_pe_ctor(scope, args) {
     if !args.is_construct_call() {
         throw_type_err(
             scope,
@@ -434,15 +406,9 @@ unsafe extern "C" fn cb_pe_ctor(info: *const FunctionCallbackInfo) {
         return;
     }
     throw_illegal_ctor(scope, &args, "PerformanceEntry");
-}
+});
 
-unsafe extern "C" fn cb_pe_acc(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_pe_acc(scope, global, args, mut rv) {
     let Some((st, op)) = read_op_st(scope, global, args.data()) else {
         return;
     };
@@ -470,7 +436,7 @@ unsafe extern "C" fn cb_pe_acc(info: *const FunctionCallbackInfo) {
     if let Some(v) = get_prop(scope, bag, key) {
         rv.set(v);
     }
-}
+});
 
 fn pe_to_json_obj<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -497,13 +463,7 @@ fn pe_to_json_obj<'s>(
     o
 }
 
-unsafe extern "C" fn cb_pe_to_json(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_pe_to_json(scope, global, args, mut rv) {
     let Some(st) = read_st(scope, global, args.data()) else {
         return;
     };
@@ -512,7 +472,7 @@ unsafe extern "C" fn cb_pe_to_json(info: *const FunctionCallbackInfo) {
         return;
     }
     rv.set(pe_to_json_obj(scope, st, args.this()).into());
-}
+});
 
 fn prt_num(
     scope: &mut v8::PinScope<'_, '_>,
@@ -527,24 +487,15 @@ fn prt_num(
 }
 
 fn prt_fetch_start(scope: &mut v8::PinScope<'_, '_>, bag: Local<'_, v8::Object>) -> f64 {
-    let pe_start = get_prop(scope, bag, "startTime")
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0);
-    if let Some(prt) =
-        get_prop(scope, bag, "prt").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    let pe_start = prop_f64(scope, bag, "startTime").unwrap_or(0.0);
+    if let Some(prt) = prop_obj(scope, bag, "prt") {
         prt_num(scope, prt, "fetchStart", pe_start)
     } else {
         pe_start
     }
 }
 
-unsafe extern "C" fn cb_prt_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_prt_ctor(scope, global, args) {
     let Some(st) = read_st(scope, global, args.data()) else {
         return;
     };
@@ -553,16 +504,12 @@ unsafe extern "C" fn cb_prt_ctor(info: *const FunctionCallbackInfo) {
         throw_illegal_ctor(scope, &args, "PerformanceResourceTiming");
         return;
     }
-    let Ok(rec) = Local::<v8::Object>::try_from(args.get(0)) else {
+    let Some(rec) = as_obj(args.get(0)) else {
         return;
     };
     let name = get_prop(scope, rec, "name").unwrap_or_else(|| v8_str(scope, "").into());
-    let start = get_prop(scope, rec, "startTime")
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0);
-    let dur = get_prop(scope, rec, "duration")
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0);
+    let start = prop_f64(scope, rec, "startTime").unwrap_or(0.0);
+    let dur = prop_f64(scope, rec, "duration").unwrap_or(0.0);
     store_entry_bag(
         scope,
         st,
@@ -574,15 +521,9 @@ unsafe extern "C" fn cb_prt_ctor(info: *const FunctionCallbackInfo) {
         None,
         Some(rec),
     );
-}
+});
 
-unsafe extern "C" fn cb_prt_acc(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_prt_acc(scope, global, args, mut rv) {
     let Some((st, op)) = read_op_st(scope, global, args.data()) else {
         return;
     };
@@ -590,55 +531,37 @@ unsafe extern "C" fn cb_prt_acc(info: *const FunctionCallbackInfo) {
         throw_type_err(scope, "Illegal invocation");
         return;
     };
-    let Some(prt) = get_prop(scope, bag, "prt").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(prt) = prop_obj(scope, bag, "prt") else {
         throw_type_err(scope, "Illegal invocation");
         return;
     };
     match op {
         3 => {
-            let s = get_prop(scope, prt, "deliveryType")
-                .filter(|v| v.is_string())
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_else(|| {
-                    if get_prop(scope, prt, "fromCache").is_some_and(|v| v.boolean_value(scope)) {
-                        "cache".to_string()
-                    } else {
-                        String::new()
-                    }
-                });
+            let s = prop_str(scope, prt, "deliveryType").unwrap_or_else(|| {
+                if prop_bool(scope, prt, "fromCache") {
+                    "cache".to_string()
+                } else {
+                    String::new()
+                }
+            });
             rv.set(v8_str(scope, &s).into());
             return;
         }
         17 => {
-            if let Some(cached) =
-                get_prop(scope, prt, "_stFrozen").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            {
+            if let Some(cached) = prop_arr(scope, prt, "_stFrozen") {
                 rv.set(cached.into());
                 return;
             }
             let out = v8::Array::new(scope, 0);
             let mut oi = 0u32;
-            if let Some(raw_arr) = get_prop(scope, prt, "serverTiming")
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            {
+            if let Some(raw_arr) = prop_arr(scope, prt, "serverTiming") {
                 for i in 0..raw_arr.length() {
-                    if let Some(item) = raw_arr
-                        .get_index(scope, i)
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    {
-                        let n = get_prop(scope, item, "name")
-                            .filter(|v| v.is_string())
-                            .map(|v| v.to_rust_string_lossy(scope))
-                            .unwrap_or_default();
-                        let d = get_prop(scope, item, "duration")
-                            .and_then(|v| v.number_value(scope))
+                    if let Some(item) = idx_obj(scope, raw_arr, i) {
+                        let n = prop_str(scope, item, "name").unwrap_or_default();
+                        let d = prop_f64(scope, item, "duration")
                             .filter(|x| x.is_finite())
                             .unwrap_or(0.0);
-                        let desc = get_prop(scope, item, "description")
-                            .filter(|v| v.is_string())
-                            .map(|v| v.to_rust_string_lossy(scope))
-                            .unwrap_or_default();
+                        let desc = prop_str(scope, item, "description").unwrap_or_default();
                         if let Some(pst) = super::perf_observer_d1n::mint_server_timing(
                             scope, global, st, &n, d, &desc,
                         ) {
@@ -648,9 +571,7 @@ unsafe extern "C" fn cb_prt_acc(info: *const FunctionCallbackInfo) {
                     }
                 }
             }
-            if let Some(oc) = get_prop(scope, global, "Object")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(oc) = prop_obj(scope, global, "Object") {
                 let _ = call_method(scope, oc, "freeze", &[out.into()]);
             }
             set_prop(scope, prt, "_stFrozen", out.into());
@@ -684,13 +605,8 @@ unsafe extern "C" fn cb_prt_acc(info: *const FunctionCallbackInfo) {
                     String::new()
                 }
             } else {
-                let name_s = get_prop(scope, bag, "name")
-                    .filter(|v| v.is_string())
-                    .map(|v| v.to_rust_string_lossy(scope))
-                    .unwrap_or_default();
-                let st_code = get_prop(scope, prt, "responseStatus")
-                    .and_then(|v| v.int32_value(scope))
-                    .unwrap_or(0);
+                let name_s = prop_str(scope, bag, "name").unwrap_or_default();
+                let st_code = prop_i32(scope, prt, "responseStatus").unwrap_or(0);
                 if (name_s.starts_with("http://") || name_s.starts_with("https://")) && st_code > 0
                 {
                     "http/1.1".to_string()
@@ -701,7 +617,7 @@ unsafe extern "C" fn cb_prt_acc(info: *const FunctionCallbackInfo) {
             rv.set(v8_str(scope, &s).into());
         }
         2 => {
-            let rb = get_prop(scope, prt, "renderBlocking").is_some_and(|v| v.boolean_value(scope));
+            let rb = prop_bool(scope, prt, "renderBlocking");
             let s = if rb { "blocking" } else { "non-blocking" };
             rv.set(v8_str(scope, s).into());
         }
@@ -756,12 +672,8 @@ unsafe extern "C" fn cb_prt_acc(info: *const FunctionCallbackInfo) {
             rv.set(v8::Number::new(scope, v).into());
         }
         15 => {
-            let st0 = get_prop(scope, bag, "startTime")
-                .and_then(|v| v.number_value(scope))
-                .unwrap_or(0.0);
-            let dur = get_prop(scope, bag, "duration")
-                .and_then(|v| v.number_value(scope))
-                .unwrap_or(0.0);
+            let st0 = prop_f64(scope, bag, "startTime").unwrap_or(0.0);
+            let dur = prop_f64(scope, bag, "duration").unwrap_or(0.0);
             let v = prt_num(scope, prt, "responseEnd", st0 + dur);
             rv.set(v8::Number::new(scope, v).into());
         }
@@ -809,22 +721,16 @@ unsafe extern "C" fn cb_prt_acc(info: *const FunctionCallbackInfo) {
             rv.set(v8_str(scope, &s).into());
         }
         28 => {
-            let s = get_prop(scope, prt, "contentType")
-                .filter(|v| v.is_string())
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let s = prop_str(scope, prt, "contentType").unwrap_or_default();
             rv.set(v8_str(scope, &s).into());
         }
         29 => {
-            let s = get_prop(scope, prt, "initiatorUrl")
-                .filter(|v| v.is_string())
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let s = prop_str(scope, prt, "initiatorUrl").unwrap_or_default();
             rv.set(v8_str(scope, &s).into());
         }
         _ => {}
     }
-}
+});
 
 fn prt_to_json_obj<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -873,13 +779,7 @@ fn prt_to_json_obj<'s>(
     o
 }
 
-unsafe extern "C" fn cb_prt_to_json(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_prt_to_json(scope, global, args, mut rv) {
     let Some(st) = read_st(scope, global, args.data()) else {
         return;
     };
@@ -887,21 +787,14 @@ unsafe extern "C" fn cb_prt_to_json(info: *const FunctionCallbackInfo) {
         throw_type_err(scope, "Illegal invocation");
         return;
     };
-    if get_prop(scope, bag, "prt")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .is_none()
-    {
+    if prop_obj(scope, bag, "prt").is_none() {
         throw_type_err(scope, "Illegal invocation");
         return;
     }
     rv.set(prt_to_json_obj(scope, st, args.this()).into());
-}
+});
 
-unsafe extern "C" fn cb_pmark_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_pmark_ctor(scope, args) {
     const PRE: &str = "Failed to construct 'PerformanceMark'";
     if !args.is_construct_call() {
         throw_type_err(
@@ -924,8 +817,7 @@ unsafe extern "C" fn cb_pmark_ctor(info: *const FunctionCallbackInfo) {
     let Some(name_s) = super::convert::dom_string(scope, args.get(0), PRE) else {
         return;
     };
-    let default_start = get_prop(scope, global, "performance")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let default_start = prop_obj(scope, global, "performance")
         .and_then(|p| call_method(scope, p, "now", &[]))
         .and_then(|v| v.number_value(scope))
         .filter(|n| n.is_finite())
@@ -947,14 +839,9 @@ unsafe extern "C" fn cb_pmark_ctor(info: *const FunctionCallbackInfo) {
         detail,
         None,
     );
-}
+});
 
-unsafe extern "C" fn cb_pmeas_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_pmeas_ctor(scope, global, args) {
     let Some(st) = read_st(scope, global, args.data()) else {
         return;
     };
@@ -978,14 +865,9 @@ unsafe extern "C" fn cb_pmeas_ctor(info: *const FunctionCallbackInfo) {
         None,
         None,
     );
-}
+});
 
-unsafe extern "C" fn cb_ppaint_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_ppaint_ctor(scope, global, args) {
     let Some(st) = read_st(scope, global, args.data()) else {
         return;
     };
@@ -1008,14 +890,9 @@ unsafe extern "C" fn cb_ppaint_ctor(info: *const FunctionCallbackInfo) {
         None,
         None,
     );
-}
+});
 
-unsafe extern "C" fn cb_pnav_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_pnav_ctor(scope, global, args) {
     let Some(st) = read_st(scope, global, args.data()) else {
         return;
     };
@@ -1029,12 +906,9 @@ unsafe extern "C" fn cb_pnav_ctor(info: *const FunctionCallbackInfo) {
     let dur = args.get(1).number_value(scope).unwrap_or(0.0);
     let rec = Local::<v8::Object>::try_from(args.get(2)).unwrap_or_else(|_| v8::Object::new(scope));
     set_prop(scope, rec, "name", nv.into());
-    let z = v8::Number::new(scope, 0.0);
-    set_prop(scope, rec, "startTime", z.into());
-    let dv = v8::Number::new(scope, dur);
-    set_prop(scope, rec, "duration", dv.into());
-    let it = v8_str(scope, "navigation");
-    set_prop(scope, rec, "initiatorType", it.into());
+    set_prop_f64(scope, rec, "startTime", 0.0);
+    set_prop_f64(scope, rec, "duration", dur);
+    set_prop_str(scope, rec, "initiatorType", "navigation");
     store_entry_bag(
         scope,
         st,
@@ -1046,15 +920,9 @@ unsafe extern "C" fn cb_pnav_ctor(info: *const FunctionCallbackInfo) {
         None,
         Some(rec),
     );
-}
+});
 
-unsafe extern "C" fn cb_pnav_acc(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_pnav_acc(scope, global, args, mut rv) {
     let Some((st, op)) = read_op_st(scope, global, args.data()) else {
         return;
     };
@@ -1067,7 +935,7 @@ unsafe extern "C" fn cb_pnav_acc(info: *const FunctionCallbackInfo) {
         .unwrap_or(false);
     let Some(prt) = get_prop(scope, bag, "prt")
         .filter(|_| is_nav)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     else {
         throw_type_err(scope, "Illegal invocation");
         return;
@@ -1104,35 +972,25 @@ unsafe extern "C" fn cb_pnav_acc(info: *const FunctionCallbackInfo) {
         _ => return,
     };
     let live_v = if (2..=7).contains(&op) {
-        get_prop(scope, prt, "_liveTiming")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .and_then(|t| {
-                let nav0 = get_prop(scope, prt, "_liveNav0")
-                    .and_then(|v| v.number_value(scope))
-                    .unwrap_or(0.0);
-                let raw = get_prop(scope, t, key)
-                    .filter(|v| v.is_number())
-                    .and_then(|v| v.number_value(scope))?;
-                Some(if raw > 0.0 {
-                    (raw - nav0).max(0.0)
-                } else {
-                    0.0
-                })
+        prop_obj(scope, prt, "_liveTiming").and_then(|t| {
+            let nav0 = prop_f64(scope, prt, "_liveNav0").unwrap_or(0.0);
+            let raw = get_prop(scope, t, key)
+                .filter(|v| v.is_number())
+                .and_then(|v| v.number_value(scope))?;
+            Some(if raw > 0.0 {
+                (raw - nav0).max(0.0)
+            } else {
+                0.0
             })
+        })
     } else {
         None
     };
     let v = live_v.unwrap_or_else(|| prt_num(scope, prt, key, 0.0));
     rv.set(v8::Number::new(scope, v).into());
-}
+});
 
-unsafe extern "C" fn cb_pnav_to_json(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_pnav_to_json(scope, global, args, mut rv) {
     let Some(st) = read_st(scope, global, args.data()) else {
         return;
     };
@@ -1169,7 +1027,7 @@ unsafe extern "C" fn cb_pnav_to_json(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set(o.into());
-}
+});
 
 pub(super) fn install_perf_entries<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -1188,8 +1046,7 @@ pub(super) fn install_perf_entries<'s>(
     st.set_index(scope, ST_RT_TOKEN, tok.into());
     let neg_inf = v8::Number::new(scope, f64::NEG_INFINITY);
     st.set_index(scope, ST_PERF_LAST, neg_inf.into());
-    let noise_n = get_prop(scope, global, "Math")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let noise_n = prop_obj(scope, global, "Math")
         .and_then(|m| call_method(scope, m, "random", &[]))
         .and_then(|v| v.number_value(scope))
         .unwrap_or(0.0)

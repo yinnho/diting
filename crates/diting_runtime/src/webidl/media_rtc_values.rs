@@ -13,9 +13,7 @@ use super::value_families::{
     build_iface, define_method_on, define_wm_getter, parse_optional_dict, push_hide_list,
     require_args, require_new, seal_iface,
 };
-use v8::{
-    FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, PropertyAttribute, ReturnValue,
-};
+use v8::{Local, Name, PropertyAttribute};
 
 pub(crate) fn media_rtc_external_refs() -> [RawCb; 6] {
     [
@@ -45,7 +43,7 @@ struct ParsedIceCandidate {
     related_port: Option<u32>,
 }
 
-use super::v8_util::is_ascii_digits;
+use super::v8_util::{as_arr, as_obj, idx_obj, idx_u32, is_ascii_digits, istr, webidl_cb};
 
 fn parse_u64_digits(s: &str) -> Option<u64> {
     let trimmed = s.trim_start_matches('0');
@@ -191,19 +189,12 @@ fn opt_str_val<'s>(scope: &mut v8::PinScope<'s, '_>, s: Option<&str>) -> Local<'
     }
 }
 
-unsafe extern "C" fn cb_rtcice_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-
+webidl_cb!(fn cb_rtcice_ctor(scope, args) {
     const CTX: &str = "Failed to construct 'RTCIceCandidate'";
     if !require_new(scope, &args, CTX) {
         return;
     }
-    let Some(wm) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
         return;
     };
     let Some(init_opt) = parse_optional_dict(scope, args.get(0), "RTCIceCandidateInit", CTX) else {
@@ -216,7 +207,7 @@ unsafe extern "C" fn cb_rtcice_ctor(info: *const FunctionCallbackInfo) {
     let mut username_fragment: Option<String> = None;
 
     if let Some(o) = init_opt {
-        let kc = v8::String::new(scope, "candidate").unwrap();
+        let kc = istr(scope, b"candidate");
         let Some(vc) = o.get(scope, kc.into()) else {
             return;
         };
@@ -229,7 +220,7 @@ unsafe extern "C" fn cb_rtcice_ctor(info: *const FunctionCallbackInfo) {
             };
             candidate = s;
         }
-        let km = v8::String::new(scope, "sdpMLineIndex").unwrap();
+        let km = istr(scope, b"sdpMLineIndex");
         let Some(vm) = o.get(scope, km.into()) else {
             return;
         };
@@ -242,7 +233,7 @@ unsafe extern "C" fn cb_rtcice_ctor(info: *const FunctionCallbackInfo) {
             };
             sdp_mline_index = Some(n);
         }
-        let kd = v8::String::new(scope, "sdpMid").unwrap();
+        let kd = istr(scope, b"sdpMid");
         let Some(vd) = o.get(scope, kd.into()) else {
             return;
         };
@@ -254,7 +245,7 @@ unsafe extern "C" fn cb_rtcice_ctor(info: *const FunctionCallbackInfo) {
             };
             sdp_mid = Some(s);
         }
-        let ku = v8::String::new(scope, "usernameFragment").unwrap();
+        let ku = istr(scope, b"usernameFragment");
         let Some(vu) = o.get(scope, ku.into()) else {
             return;
         };
@@ -329,24 +320,14 @@ unsafe extern "C" fn cb_rtcice_ctor(info: *const FunctionCallbackInfo) {
     vals.set_index(scope, 14, null_v); // relayProtocol
     vals.set_index(scope, 15, null_v); // url
     wm_set(scope, wm, args.this().into(), vals.into());
-}
+});
 
-unsafe extern "C" fn cb_rtcice_tojson(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(wm) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_rtcice_tojson(scope, args, mut rv) {
+    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
         illegal_invocation(scope);
         return;
     };
-    let Some(vals) =
-        wm_get(scope, wm, args.this().into()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(vals) = wm_get(scope, wm, args.this().into()).and_then(as_arr) else {
         illegal_invocation(scope);
         return;
     };
@@ -357,10 +338,10 @@ unsafe extern "C" fn cb_rtcice_tojson(info: *const FunctionCallbackInfo) {
     let ufrag = vals.get_index(scope, 13).unwrap_or(empty);
 
     let out = v8::Object::new(scope);
-    let kc = v8::String::new(scope, "candidate").unwrap();
-    let kd = v8::String::new(scope, "sdpMid").unwrap();
-    let km = v8::String::new(scope, "sdpMLineIndex").unwrap();
-    let ku = v8::String::new(scope, "usernameFragment").unwrap();
+    let kc = istr(scope, b"candidate");
+    let kd = istr(scope, b"sdpMid");
+    let km = istr(scope, b"sdpMLineIndex");
+    let ku = istr(scope, b"usernameFragment");
     let _ = out.set(scope, kc.into(), cand);
     let _ = out.set(scope, kd.into(), if mid.is_null() { empty } else { mid });
     if let Some(m) = mline {
@@ -374,7 +355,7 @@ unsafe extern "C" fn cb_rtcice_tojson(info: *const FunctionCallbackInfo) {
         if ufrag.is_null() { empty } else { ufrag },
     );
     rv.set(out.into());
-}
+});
 
 // ---------------------------------------------------------------------------
 // Group C3: VTTCue
@@ -397,7 +378,7 @@ fn vtt_state<'s>(
     wm: Local<'_, v8::Object>,
     this: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    wm_get(scope, wm, this.into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    wm_get(scope, wm, this.into()).and_then(as_obj)
 }
 
 enum AutoOrDouble {
@@ -444,19 +425,12 @@ fn vtt_check_range(scope: &mut v8::PinScope<'_, '_>, n: f64, prop: &str) -> Opti
     Some(n)
 }
 
-unsafe extern "C" fn cb_vttcue_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-
+webidl_cb!(fn cb_vttcue_ctor(scope, args) {
     const CTX: &str = "Failed to construct 'VTTCue'";
     if !require_new(scope, &args, CTX) || !require_args(scope, args.length(), 3, CTX) {
         return;
     }
-    let Some(wm) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
         return;
     };
     let Some(start) = double(scope, args.get(0), CTX) else {
@@ -477,8 +451,8 @@ unsafe extern "C" fn cb_vttcue_ctor(info: *const FunctionCallbackInfo) {
     // (`TextTrackCue` prototype) reads/writes `id`/`startTime`/`endTime`/`pauseOnExit`.
     let st = v8::Object::new(scope);
     let empty: Local<v8::Value> = v8::String::empty(scope).into();
-    let auto_s: Local<v8::Value> = v8::String::new(scope, "auto").unwrap().into();
-    let center_s: Local<v8::Value> = v8::String::new(scope, "center").unwrap().into();
+    let auto_s: Local<v8::Value> = istr(scope, b"auto").into();
+    let center_s: Local<v8::Value> = istr(scope, b"center").into();
     let fields: [(&str, Local<v8::Value>); 11] = [
         ("id", empty),
         ("startTime", v8::Number::new(scope, start).into()),
@@ -497,32 +471,18 @@ unsafe extern "C" fn cb_vttcue_ctor(info: *const FunctionCallbackInfo) {
         let _ = st.set(scope, ks.into(), v);
     }
     wm_set(scope, wm, args.this().into(), st.into());
-}
+});
 
-unsafe extern "C" fn cb_vttcue_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(data) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_vttcue_get(scope, args, mut rv) {
+    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         illegal_invocation(scope);
         return;
     };
-    let Some(wm) = data
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(wm) = idx_obj(scope, data, 0) else {
         illegal_invocation(scope);
         return;
     };
-    let idx = data
-        .get_index(scope, 1)
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0) as usize;
+    let idx = idx_u32(scope, data, 1).unwrap_or(0) as usize;
     let Some(prop) = VTTCUE_PROPS.get(idx) else {
         illegal_invocation(scope);
         return;
@@ -535,31 +495,18 @@ unsafe extern "C" fn cb_vttcue_get(info: *const FunctionCallbackInfo) {
     if let Some(val) = st.get(scope, k.into()) {
         rv.set(val);
     }
-}
+});
 
-unsafe extern "C" fn cb_vttcue_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(data) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_vttcue_set(scope, args) {
+    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         illegal_invocation(scope);
         return;
     };
-    let Some(wm) = data
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(wm) = idx_obj(scope, data, 0) else {
         illegal_invocation(scope);
         return;
     };
-    let idx = data
-        .get_index(scope, 1)
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0) as usize;
+    let idx = idx_u32(scope, data, 1).unwrap_or(0) as usize;
     let Some(&prop) = VTTCUE_PROPS.get(idx) else {
         illegal_invocation(scope);
         return;
@@ -594,7 +541,7 @@ unsafe extern "C" fn cb_vttcue_set(info: *const FunctionCallbackInfo) {
                 return;
             };
             let jv: Local<v8::Value> = match val {
-                AutoOrDouble::Auto => v8::String::new(scope, "auto").unwrap().into(),
+                AutoOrDouble::Auto => istr(scope, b"auto").into(),
                 AutoOrDouble::Num(n) => v8::Number::new(scope, n).into(),
             };
             let _ = st.set(scope, k.into(), jv);
@@ -604,7 +551,7 @@ unsafe extern "C" fn cb_vttcue_set(info: *const FunctionCallbackInfo) {
                 return;
             };
             let jv: Local<v8::Value> = match val {
-                AutoOrDouble::Auto => v8::String::new(scope, "auto").unwrap().into(),
+                AutoOrDouble::Auto => istr(scope, b"auto").into(),
                 AutoOrDouble::Num(n) => {
                     let Some(ok) = vtt_check_range(scope, n, "position") else {
                         return;
@@ -632,7 +579,7 @@ unsafe extern "C" fn cb_vttcue_set(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
 fn decode_vtt_entities(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -691,16 +638,8 @@ fn decode_vtt_entities(s: &str) -> String {
 
 use super::blob_form_d1e::call_method;
 
-unsafe extern "C" fn cb_vttcue_html(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(wm) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_vttcue_html(scope, args, mut rv) {
+    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
         illegal_invocation(scope);
         return;
     };
@@ -708,24 +647,21 @@ unsafe extern "C" fn cb_vttcue_html(info: *const FunctionCallbackInfo) {
         illegal_invocation(scope);
         return;
     };
-    let tk = v8::String::new(scope, "text").unwrap();
+    let tk = istr(scope, b"text");
     let text = st
         .get(scope, tk.into())
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
 
     let global = scope.get_current_context().global(scope);
-    let dk = v8::String::new(scope, "document").unwrap();
-    let Some(doc) = global
-        .get(scope, dk.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let dk = istr(scope, b"document");
+    let Some(doc) = global.get(scope, dk.into()).and_then(as_obj) else {
         return;
     };
     let Some(frag_v) = call_method(scope, doc, "createDocumentFragment", &[]) else {
         return;
     };
-    let Ok(frag) = Local::<v8::Object>::try_from(frag_v) else {
+    let Some(frag) = as_obj(frag_v) else {
         return;
     };
 
@@ -770,24 +706,24 @@ unsafe extern "C" fn cb_vttcue_html(info: *const FunctionCallbackInfo) {
                 let Some(el_v) = call_method(scope, doc, "createElement", &[tag_v]) else {
                     return;
                 };
-                let Ok(el) = Local::<v8::Object>::try_from(el_v) else {
+                let Some(el) = as_obj(el_v) else {
                     return;
                 };
                 let classes: Vec<&str> = parts_iter.filter(|c| !c.is_empty()).collect();
                 if !classes.is_empty() {
-                    let ck = v8::String::new(scope, "className").unwrap();
+                    let ck = istr(scope, b"className");
                     let cv = v8::String::new(scope, &classes.join(" ")).unwrap();
                     let _ = el.set(scope, ck.into(), cv.into());
                 }
                 let ann = raw[head.len()..].trim();
                 if name == "v" {
-                    let ak: Local<v8::Value> = v8::String::new(scope, "title").unwrap().into();
+                    let ak: Local<v8::Value> = istr(scope, b"title").into();
                     let av: Local<v8::Value> = v8::String::new(scope, &decode_vtt_entities(ann))
                         .unwrap()
                         .into();
                     let _ = call_method(scope, el, "setAttribute", &[ak, av]);
                 } else if name == "lang" {
-                    let ak: Local<v8::Value> = v8::String::new(scope, "lang").unwrap().into();
+                    let ak: Local<v8::Value> = istr(scope, b"lang").into();
                     let av: Local<v8::Value> = v8::String::new(scope, ann).unwrap().into();
                     let _ = call_method(scope, el, "setAttribute", &[ak, av]);
                 }
@@ -811,7 +747,7 @@ unsafe extern "C" fn cb_vttcue_html(info: *const FunctionCallbackInfo) {
     }
 
     rv.set(frag.into());
-}
+});
 
 pub(super) fn install_media_rtc_values(
     scope: &mut v8::PinScope<'_, '_>,
@@ -840,7 +776,7 @@ pub(super) fn install_media_rtc_values(
 
     // Group C3: VTTCue + __diting_cueState
     if let Some(wm) = new_weak_map(scope, global) {
-        let ck = v8::String::new(scope, "__diting_cueState").unwrap();
+        let ck = istr(scope, b"__diting_cueState");
         let _ =
             global.define_own_property(scope, ck.into(), wm.into(), PropertyAttribute::DONT_ENUM);
         push_hide_list(scope, global, "__diting_cueState");

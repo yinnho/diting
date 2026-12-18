@@ -26,6 +26,7 @@ use super::crypto_sign_gen_d1p::{
     cb_sc_decrypt, cb_sc_encrypt, cb_sc_generate_key, cb_sc_sign, cb_sc_verify,
 };
 use super::finalize_window::{make_native_fn, RawCb};
+use super::v8_util::{as_arr, as_obj, idx_obj, idx_str_lossy, prop_bool, prop_obj, webidl_cb};
 use super::value_families::{build_iface, seal_iface};
 
 pub(crate) fn crypto_subtle_external_refs() -> [RawCb; 18] {
@@ -55,25 +56,17 @@ pub(crate) fn crypto_subtle_external_refs() -> [RawCb; 18] {
 // Monkeypatch-safe Promise continuation helpers (`Promise::then2`)
 // ============================================================================
 
-pub(super) unsafe extern "C" fn cb_fwd_resolve(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_fwd_resolve(scope, args) {
     if let Some(res) = as_resolver(args.data()) {
         res.resolve(scope, args.get(0));
     }
-}
+});
 
-unsafe extern "C" fn cb_fwd_reject(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_fwd_reject(scope, args) {
     if let Some(res) = as_resolver(args.data()) {
         res.reject(scope, args.get(0));
     }
-}
+});
 
 fn pipe_into_resolver(
     scope: &mut v8::PinScope<'_, '_>,
@@ -145,13 +138,7 @@ pub(super) fn call_self_method<'s>(
 // deriveBits, deriveKey, wrapKey, unwrapKey
 // ============================================================================
 
-pub(super) unsafe extern "C" fn cb_sc_derive_bits(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_sc_derive_bits(scope, global, args, mut rv) {
     let res = (|| -> Result<SyncOrAsync, Local<v8::Value>> {
         let base_key = require_crypto_key(scope, global, args.get(1), "deriveBits", 2)?;
         let (alg_name, alg) = normalize_algo(scope, global, args.get(0))?;
@@ -200,23 +187,16 @@ pub(super) unsafe extern "C" fn cb_sc_derive_bits(info: *const FunctionCallbackI
         Ok(sa) => rv.set(sa.into_promise(scope)),
         Err(e) => rv.set(sc_reject(scope, e)),
     }
-}
+});
 
-unsafe extern "C" fn cb_derive_key_cont(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_derive_key_cont(scope, args) {
+    let Some(ctx) = as_arr(args.data()) else {
         return;
     };
     let Some(resolver) = ctx.get_index(scope, 0).and_then(as_resolver) else {
         return;
     };
-    let Some(self_obj) = ctx
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(self_obj) = idx_obj(scope, ctx, 1) else {
         return;
     };
     let raw = v8_str(scope, "raw-secret");
@@ -240,15 +220,9 @@ unsafe extern "C" fn cb_derive_key_cont(info: *const FunctionCallbackInfo) {
             resolver.reject(scope, e);
         }
     }
-}
+});
 
-pub(super) unsafe extern "C" fn cb_sc_derive_key(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_sc_derive_key(scope, global, args, mut rv) {
     let res = (|| -> Result<Local<v8::Value>, Local<v8::Value>> {
         let base_key = require_crypto_key(scope, global, args.get(1), "deriveKey", 2)?;
         let (p_name, p_alg) = normalize_algo(scope, global, args.get(0))?;
@@ -401,30 +375,20 @@ pub(super) unsafe extern "C" fn cb_sc_derive_key(info: *const FunctionCallbackIn
         Ok(v) => rv.set(v),
         Err(e) => rv.set(sc_reject(scope, e)),
     }
-}
+});
 
-unsafe extern "C" fn cb_wrap_key_cont(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_wrap_key_cont(scope, args) {
+    let Some(ctx) = as_arr(args.data()) else {
         return;
     };
     let Some(resolver) = ctx.get_index(scope, 0).and_then(as_resolver) else {
         return;
     };
-    let fmt = ctx
-        .get_index(scope, 1)
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let fmt = idx_str_lossy(scope, ctx, 1).unwrap_or_default();
     let alg = ctx
         .get_index(scope, 2)
         .unwrap_or_else(|| v8::undefined(scope).into());
-    let Some(wkey) = ctx
-        .get_index(scope, 3)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(wkey) = idx_obj(scope, ctx, 3) else {
         return;
     };
     let global = scope.get_current_context().global(scope);
@@ -456,15 +420,9 @@ unsafe extern "C" fn cb_wrap_key_cont(info: *const FunctionCallbackInfo) {
             resolver.reject(scope, e);
         }
     }
-}
+});
 
-pub(super) unsafe extern "C" fn cb_sc_wrap_key(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_sc_wrap_key(scope, global, args, mut rv) {
     let res = (|| -> Result<Local<v8::Value>, Local<v8::Value>> {
         let key = require_crypto_key(scope, global, args.get(1), "wrapKey", 2)?;
         let wrapping_key = require_crypto_key(scope, global, args.get(2), "wrapKey", 3)?;
@@ -472,8 +430,7 @@ pub(super) unsafe extern "C" fn cb_sc_wrap_key(info: *const FunctionCallbackInfo
         let (alg_name, alg) = normalize_for(scope, global, args.get(3), "wrapKey", &WRAP_ALGS)?;
         require_base_key(scope, global, wrapping_key, &alg_name, "wrapKey")?;
         let _ = key_material(scope, global, key.into())?;
-        let k_alg_name = get_prop(scope, key, "algorithm")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        let k_alg_name = prop_obj(scope, key, "algorithm")
             .and_then(|a| get_prop(scope, a, "name"))
             .map(|v| v.to_rust_string_lossy(scope))
             .unwrap_or_default();
@@ -485,7 +442,7 @@ pub(super) unsafe extern "C" fn cb_sc_wrap_key(info: *const FunctionCallbackInfo
                 "NotSupportedError",
             ));
         }
-        if !get_prop(scope, key, "extractable").is_some_and(|v| v.boolean_value(scope)) {
+        if !prop_bool(scope, key, "extractable") {
             return Err(sc_dom_err(
                 scope,
                 global,
@@ -508,7 +465,7 @@ pub(super) unsafe extern "C" fn cb_sc_wrap_key(info: *const FunctionCallbackInfo
         Ok(v) => rv.set(v),
         Err(e) => rv.set(sc_reject(scope, e)),
     }
-}
+});
 
 #[allow(clippy::too_many_arguments)] // WebIDL unwrapKey continuation marshals V8 scope + 5 spec args
 fn finish_unwrap<'s>(
@@ -564,27 +521,17 @@ fn finish_unwrap<'s>(
     )
 }
 
-unsafe extern "C" fn cb_unwrap_key_cont(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_unwrap_key_cont(scope, args) {
+    let Some(ctx) = as_arr(args.data()) else {
         return;
     };
     let Some(resolver) = ctx.get_index(scope, 0).and_then(as_resolver) else {
         return;
     };
-    let Some(self_obj) = ctx
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(self_obj) = idx_obj(scope, ctx, 1) else {
         return;
     };
-    let fmt = ctx
-        .get_index(scope, 2)
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let fmt = idx_str_lossy(scope, ctx, 2).unwrap_or_default();
     let u_alg = ctx
         .get_index(scope, 3)
         .unwrap_or_else(|| v8::undefined(scope).into());
@@ -610,15 +557,9 @@ unsafe extern "C" fn cb_unwrap_key_cont(info: *const FunctionCallbackInfo) {
             resolver.reject(scope, e);
         }
     }
-}
+});
 
-pub(super) unsafe extern "C" fn cb_sc_unwrap_key(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_sc_unwrap_key(scope, global, args, mut rv) {
     let res = (|| -> Result<Local<v8::Value>, Local<v8::Value>> {
         let unwrapping_key = require_crypto_key(scope, global, args.get(2), "unwrapKey", 3)?;
         let format = require_format(scope, args.get(0), "unwrapKey")?;
@@ -669,19 +610,14 @@ pub(super) unsafe extern "C" fn cb_sc_unwrap_key(info: *const FunctionCallbackIn
         Ok(v) => rv.set(v),
         Err(e) => rv.set(sc_reject(scope, e)),
     }
-}
+});
 
 // ============================================================================
 // SubtleCrypto constructor, `SubtleCrypto.supports`, & `crypto.subtle`
 // ============================================================================
 
-unsafe extern "C" fn cb_sc_illegal_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let nm = Local::<v8::Object>::try_from(args.new_target())
-        .ok()
+webidl_cb!(fn cb_sc_illegal_ctor(scope, args) {
+    let nm = as_obj(args.new_target())
         .and_then(|o| get_prop(scope, o, "name"))
         .filter(|v| v.boolean_value(scope))
         .map(|v| v.to_rust_string_lossy(scope))
@@ -691,7 +627,7 @@ unsafe extern "C" fn cb_sc_illegal_ctor(info: *const FunctionCallbackInfo) {
         &format!("Failed to construct '{nm}': Illegal constructor"),
     );
     scope.throw_exception(e);
-}
+});
 
 fn supports_list(op: &str) -> Option<&'static [&'static str]> {
     match op {
@@ -833,8 +769,7 @@ fn sup_hash_bits(scope: &mut v8::PinScope<'_, '_>, d: Local<'_, v8::Object>) -> 
     let raw = if hv.is_string() {
         hv.to_rust_string_lossy(scope)
     } else if hv.is_object() && !hv.is_function() {
-        Local::<v8::Object>::try_from(hv)
-            .ok()
+        as_obj(hv)
             .and_then(|o| get_prop(scope, o, "name"))
             .filter(|v| !v.is_undefined() && !v.is_symbol())
             .and_then(|v| v.to_string(scope))
@@ -914,13 +849,12 @@ fn sup_ecdh_pub_max_bits(
     if !is_crypto_key(scope, global, pv) {
         return None;
     }
-    let po = Local::<v8::Object>::try_from(pv).ok()?;
+    let po = as_obj(pv)?;
     let ktype = get_prop(scope, po, "type")?.to_rust_string_lossy(scope);
     if ktype != "public" {
         return None;
     }
-    let ka =
-        get_prop(scope, po, "algorithm").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let ka = prop_obj(scope, po, "algorithm")?;
     let kan = get_prop(scope, ka, "name")?.to_rust_string_lossy(scope);
     if kan != alg_name {
         return None;
@@ -1038,7 +972,7 @@ fn sup_parse_alg<'a>(
     alg: Local<'a, v8::Value>,
 ) -> Option<(String, Option<Local<'a, v8::Object>>)> {
     let dict_opt = if !alg.is_null_or_undefined() && (alg.is_object() || alg.is_function()) {
-        Local::<v8::Object>::try_from(alg).ok()
+        as_obj(alg)
     } else {
         None
     };
@@ -1357,9 +1291,7 @@ unsafe extern "C" fn cb_sc_supports(info: *const FunctionCallbackInfo) {
 }
 
 pub fn install_crypto_subtle(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
-    let crypto_obj = match get_prop(scope, global, "crypto")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    let crypto_obj = match prop_obj(scope, global, "crypto") {
         Some(c) => c,
         None => {
             let c = v8::Object::new(scope);
@@ -1367,7 +1299,7 @@ pub fn install_crypto_subtle(scope: &mut v8::PinScope<'_, '_>, global: Local<'_,
             c
         }
     };
-    if get_prop(scope, crypto_obj, "subtle").is_some_and(|v| v.boolean_value(scope)) {
+    if prop_bool(scope, crypto_obj, "subtle") {
         return;
     }
 

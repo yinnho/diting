@@ -6,7 +6,7 @@
 //! and `poll_realm_worker_bridges(scope)`.
 
 use std::sync::atomic::Ordering;
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local};
+use v8::Local;
 
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
 use super::dom_shims_d1c::install_hidden_val;
@@ -29,6 +29,10 @@ pub use super::worker_isolate_d1r::{
 };
 
 pub(super) use super::v8_util::priv_key;
+use super::v8_util::{
+    as_arr, as_obj, idx_obj, prop_arr, prop_bool, prop_f64, prop_fn, prop_map, prop_obj, prop_str,
+    prop_u32, set_prop_bool, webidl_cb,
+};
 
 fn threaded_wid_of(
     scope: &mut v8::PinScope<'_, '_>,
@@ -48,9 +52,7 @@ fn ensure_threaded_workers_map<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
 ) -> Local<'s, v8::Map> {
-    if let Some(m) = get_prop(scope, global, "__diting_threadedWorkers")
-        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
-    {
+    if let Some(m) = prop_map(scope, global, "__diting_threadedWorkers") {
         return m;
     }
     let m = v8::Map::new(scope);
@@ -85,29 +87,23 @@ fn schedule_async_bootstrap_error(
     }
 }
 
-unsafe extern "C" fn cb_async_bootstrap_err(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(worker) = Local::<v8::Object>::try_from(args.data()) else {
+webidl_cb!(fn cb_async_bootstrap_err(scope, args) {
+    let Some(worker) = as_obj(args.data()) else {
         return;
     };
-    if get_prop(scope, worker, "_terminated").is_some_and(|v| v.boolean_value(scope)) {
+    if prop_bool(scope, worker, "_terminated") {
         return;
     }
     let global = scope.get_current_context().global(scope);
     fire_worker_bootstrap_error(scope, global, worker);
-}
+});
 
 fn snapshot_navigator_init(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) -> WorkerNavigatorInit {
     let mut out = WorkerNavigatorInit::default();
-    let Some(nav) =
-        get_prop(scope, global, "navigator").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(nav) = prop_obj(scope, global, "navigator") else {
         return out;
     };
     if let Some(s) = get_prop(scope, nav, "userAgent").filter(|v| v.is_string()) {
@@ -119,13 +115,12 @@ fn snapshot_navigator_init(
     if let Some(s) = get_prop(scope, nav, "platform").filter(|v| v.is_string()) {
         out.platform = s.to_rust_string_lossy(scope);
     }
-    if let Some(n) = get_prop(scope, nav, "hardwareConcurrency").and_then(|v| v.uint32_value(scope))
-    {
+    if let Some(n) = prop_u32(scope, nav, "hardwareConcurrency") {
         if n > 0 {
             out.hardware_concurrency = n;
         }
     }
-    if let Some(n) = get_prop(scope, nav, "deviceMemory").and_then(|v| v.number_value(scope)) {
+    if let Some(n) = prop_f64(scope, nav, "deviceMemory") {
         if n.is_finite() && n > 0.0 {
             out.device_memory = n;
         }
@@ -133,9 +128,7 @@ fn snapshot_navigator_init(
     if let Some(s) = get_prop(scope, nav, "language").filter(|v| v.is_string()) {
         out.language = s.to_rust_string_lossy(scope);
     }
-    if let Some(arr) =
-        get_prop(scope, nav, "languages").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    if let Some(arr) = prop_arr(scope, nav, "languages") {
         let len = arr.length().min(256);
         let mut langs = Vec::with_capacity((len as usize).min(32));
         for i in 0..len {
@@ -165,14 +158,10 @@ pub(super) fn snapshot_local_blob_fallback(
         Some(idx) => &url[..idx],
         None => url,
     };
-    let bo = get_prop(scope, global, "__blobObjs")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let bo = prop_obj(scope, global, "__blobObjs")
         .and_then(|m| get_prop(scope, m, key))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    let mime = get_prop(scope, bo, "type")
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+        .and_then(as_obj)?;
+    let mime = prop_str(scope, bo, "type").unwrap_or_default();
     let bv = get_prop(scope, bo, "_bytes")?;
     let mut raw = Vec::new();
     if let Ok(view) = Local::<v8::ArrayBufferView>::try_from(bv) {
@@ -296,14 +285,12 @@ pub(super) fn try_construct_threaded_worker(
         return true;
     };
 
-    let parent_href = get_prop(scope, global, "location")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let parent_href = prop_obj(scope, global, "location")
         .and_then(|l| get_prop(scope, l, "href"))
         .filter(|v| v.is_string())
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_else(|| "https://example.com/".to_string());
-    let parent_time_origin = get_prop(scope, global, "performance")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let parent_time_origin = prop_obj(scope, global, "performance")
         .and_then(|p| get_prop(scope, p, "timeOrigin"))
         .and_then(|v| v.number_value(scope))
         .filter(|n| n.is_finite() && *n > 0.0)
@@ -369,8 +356,8 @@ pub(super) fn try_threaded_worker_post_message<'s>(
     let Some(payload) = serialize_wire_value(scope, global, data_arg, tx_opt, true, &[]) else {
         return true;
     };
-    let terminated = get_prop(scope, worker, "_terminated").is_some_and(|v| v.boolean_value(scope))
-        || get_prop(scope, worker, "_closing").is_some_and(|v| v.boolean_value(scope));
+    let terminated =
+        prop_bool(scope, worker, "_terminated") || prop_bool(scope, worker, "_closing");
     if terminated {
         return true;
     }
@@ -394,9 +381,7 @@ pub(super) fn try_threaded_worker_terminate(
     if let Some(ctrl) = with_realm_bridge(scope, |b| b.take_child_worker(&wid)).flatten() {
         ctrl.terminate_now();
     }
-    if let Some(map) = get_prop(scope, global, "__diting_threadedWorkers")
-        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
-    {
+    if let Some(map) = prop_map(scope, global, "__diting_threadedWorkers") {
         let wv = v8_str(scope, &wid);
         let _ = map.delete(scope, wv.into());
     }
@@ -405,22 +390,17 @@ pub(super) fn try_threaded_worker_terminate(
     true
 }
 
-unsafe extern "C" fn cb_deliver_threaded_worker_event(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(pair) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_deliver_threaded_worker_event(scope, args) {
+    let Some(pair) = as_arr(args.data()) else {
         return;
     };
     let (Some(wid_v), Some(worker)) = (
         pair.get_index(scope, 0).filter(|v| v.is_string()),
-        pair.get_index(scope, 1)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        idx_obj(scope, pair, 1),
     ) else {
         return;
     };
-    if get_prop(scope, worker, "_terminated").is_some_and(|v| v.boolean_value(scope)) {
+    if prop_bool(scope, worker, "_terminated") {
         return;
     }
     let wid = wid_v.to_rust_string_lossy(scope);
@@ -446,20 +426,15 @@ unsafe extern "C" fn cb_deliver_threaded_worker_event(info: *const FunctionCallb
             let Some((data, ports_arr)) = deserialize_wire_value(scope, global, payload) else {
                 return;
             };
-            if get_prop(scope, worker, "_terminated").is_some_and(|v| v.boolean_value(scope))
-                || ctrl.terminated.load(Ordering::SeqCst)
-            {
+            if prop_bool(scope, worker, "_terminated") || ctrl.terminated.load(Ordering::SeqCst) {
                 return;
             }
-            let Some(me_ctor) = get_prop(scope, global, "MessageEvent")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            else {
+            let Some(me_ctor) = prop_fn(scope, global, "MessageEvent") else {
                 return;
             };
             let init = v8::Object::new(scope);
             if data.is_undefined() {
-                let raw_t = v8::Boolean::new(scope, true);
-                set_prop(scope, init, "__rawUndefinedData", raw_t.into());
+                set_prop_bool(scope, init, "__rawUndefinedData", true);
             }
             set_prop(scope, init, "data", data);
             set_prop(scope, init, "ports", ports_arr.into());
@@ -492,7 +467,7 @@ unsafe extern "C" fn cb_deliver_threaded_worker_event(info: *const FunctionCallb
             fire_worker_bootstrap_error(scope, global, worker);
         }
     }
-}
+});
 
 /// Poll cross-thread `MessagePort`s, `BroadcastChannel`s, and outbound child
 /// `Worker` events for the current Isolate's default context.
@@ -505,9 +480,7 @@ pub fn poll_realm_worker_bridges(scope: &mut v8::PinScope<'_, '_>) -> usize {
     if children.is_empty() {
         return total;
     }
-    let Some(map) = get_prop(scope, global, "__diting_threadedWorkers")
-        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
-    else {
+    let Some(map) = prop_map(scope, global, "__diting_threadedWorkers") else {
         return total;
     };
     for (wid, ctrl) in children {
@@ -538,10 +511,8 @@ pub fn poll_realm_worker_bridges(scope: &mut v8::PinScope<'_, '_>) -> usize {
         let Some(worker) = map
             .get(scope, wid_v.into())
             .filter(|v| v.is_object())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .filter(|w| {
-                !get_prop(scope, *w, "_terminated").is_some_and(|v| v.boolean_value(scope))
-            })
+            .and_then(as_obj)
+            .filter(|w| !prop_bool(scope, *w, "_terminated"))
         else {
             if let Ok(mut staging) = ctrl.parent_staging.lock() {
                 for dropped in staging.drain(..) {

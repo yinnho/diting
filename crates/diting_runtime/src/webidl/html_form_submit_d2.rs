@@ -4,7 +4,7 @@
 //!
 //! Split out of `htmlelem_form_iframe_d2.rs` to stay under the 1,500-line cap.
 
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local};
+use v8::Local;
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::crypto_keys_d1p::set_bool;
@@ -15,6 +15,10 @@ use super::htmlelem_form_iframe_d2::{
     collect_form_associated_controls, find_named_iframe_element, resolve_url_against,
 };
 use super::svg_values_d1q::{el_get_attr, el_has_attr, svg_throw_dom, svg_throw_type};
+use super::v8_util::{
+    as_arr, as_obj, idx_arr, idx_obj, idx_str_lossy, idx_u32, prop_arr, prop_bool, prop_fn,
+    prop_i32, prop_obj, prop_to_str, prop_u32, webidl_cb,
+};
 
 // External refs (`cb_form_submit`, `cb_form_request_submit`, `cb_form_planned_nav`)
 // are registered in `htmlelem_form_iframe_external_refs()`.
@@ -30,9 +34,7 @@ fn collect_submit_entries<'s>(
     el: Local<'_, v8::Object>,
     sub_obj: Option<Local<'_, v8::Object>>,
 ) -> Vec<SubmitEntry<'s>> {
-    if let Some(fd_ctor) =
-        get_prop(scope, global, "FormData").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    if let Some(fd_ctor) = prop_fn(scope, global, "FormData") {
         if super::value_families::is_instance_of_global(scope, global, el.into(), "HTMLFormElement")
         {
             let mut argv: Vec<Local<v8::Value>> = vec![el.into()];
@@ -49,15 +51,10 @@ fn collect_submit_entries<'s>(
             let _ = el.set_private(tc, sub_key, bf.into());
             if let Some(fd_obj) = fd_res {
                 let mut entries = Vec::new();
-                if let Some(pairs) =
-                    get_prop(tc, fd_obj, "_d").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                {
+                if let Some(pairs) = prop_arr(tc, fd_obj, "_d") {
                     let len = pairs.length();
                     for i in 0..len {
-                        let Some(pair) = pairs
-                            .get_index(tc, i)
-                            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                        else {
+                        let Some(pair) = idx_arr(tc, pairs, i) else {
                             continue;
                         };
                         let Some(k_s) = pair
@@ -71,7 +68,7 @@ fn collect_submit_entries<'s>(
                             .get_index(tc, 1)
                             .unwrap_or_else(|| v8_str(tc, "").into());
                         if super::value_families::is_instance_of_global(tc, global, val_v, "File") {
-                            if let Ok(fo) = Local::<v8::Object>::try_from(val_v) {
+                            if let Some(fo) = as_obj(val_v) {
                                 entries.push(SubmitEntry::File(k_s, fo));
                                 continue;
                             }
@@ -92,15 +89,10 @@ fn collect_submit_entries<'s>(
     let fields: Local<v8::Object> =
         collect_form_associated_controls(scope, global, el, "input, select, textarea, button")
             .into();
-    let flen = get_prop(scope, fields, "length")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
+    let flen = prop_u32(scope, fields, "length").unwrap_or(0);
     let mut entries = Vec::new();
     for i in 0..flen {
-        let Some(f) = fields
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(f) = idx_obj(scope, fields, i) else {
             continue;
         };
         let Some(name) = el_get_attr(scope, f, "name").filter(|s| !s.is_empty()) else {
@@ -109,16 +101,11 @@ fn collect_submit_entries<'s>(
         if el_get_attr(scope, f, "disabled").is_some() {
             continue;
         }
-        let tag = get_prop(scope, f, "localName")
-            .and_then(|v| v.to_string(scope))
-            .map(|s| s.to_rust_string_lossy(scope))
-            .unwrap_or_default();
+        let tag = prop_to_str(scope, f, "localName").unwrap_or_default();
         let ftype = el_get_attr(scope, f, "type")
             .unwrap_or_default()
             .to_ascii_lowercase();
-        if (ftype == "checkbox" || ftype == "radio")
-            && !get_prop(scope, f, "checked").is_some_and(|v| v.boolean_value(scope))
-        {
+        if (ftype == "checkbox" || ftype == "radio") && !prop_bool(scope, f, "checked") {
             continue;
         }
         if matches!(ftype.as_str(), "reset" | "button") {
@@ -130,17 +117,10 @@ fn collect_submit_entries<'s>(
             continue;
         }
         if ftype == "file" {
-            if let Some(fo) =
-                get_prop(scope, f, "files").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                let file_n = get_prop(scope, fo, "length")
-                    .and_then(|v| v.uint32_value(scope))
-                    .unwrap_or(0);
+            if let Some(fo) = prop_obj(scope, f, "files") {
+                let file_n = prop_u32(scope, fo, "length").unwrap_or(0);
                 for j in 0..file_n {
-                    if let Some(file) = fo
-                        .get_index(scope, j)
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    {
+                    if let Some(file) = idx_obj(scope, fo, j) {
                         entries.push(SubmitEntry::File(name.clone(), file));
                     }
                 }
@@ -197,9 +177,7 @@ pub(super) fn hard_wrap_textarea_value(val: &str, cols: usize) -> String {
 }
 
 fn next_planned_nav_seq(scope: &mut v8::PinScope<'_, '_>, form: Local<'_, v8::Object>) -> u32 {
-    let prev = get_prop(scope, form, "__diting_planned_nav_seq")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
+    let prev = prop_u32(scope, form, "__diting_planned_nav_seq").unwrap_or(0);
     let next = prev.wrapping_add(1);
     let seq = if next == 0 { 1 } else { next };
     let sv = v8::Integer::new_from_unsigned(scope, seq);
@@ -245,52 +223,25 @@ fn schedule_planned_form_nav(
     }
 }
 
-pub(crate) unsafe extern "C" fn cb_form_planned_nav(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(payload) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(pub(crate) fn cb_form_planned_nav(scope, args) {
+    let Some(payload) = as_arr(args.data()) else {
         return;
     };
-    let Some(form) = payload
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(form) = idx_obj(scope, payload, 0) else {
         return;
     };
-    let Some(fe) = payload
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(fe) = idx_obj(scope, payload, 1) else {
         return;
     };
-    let expected_seq = payload
-        .get_index(scope, 2)
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
-    let current_seq = get_prop(scope, form, "__diting_planned_nav_seq")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
+    let expected_seq = idx_u32(scope, payload, 2).unwrap_or(0);
+    let current_seq = prop_u32(scope, form, "__diting_planned_nav_seq").unwrap_or(0);
     if expected_seq == 0 || current_seq != expected_seq {
         return;
     }
-    let url = payload
-        .get_index(scope, 3)
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    let method = payload
-        .get_index(scope, 4)
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_else(|| "GET".to_string());
-    let headers_json = payload
-        .get_index(scope, 5)
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_else(|| "{}".to_string());
-    let body = payload
-        .get_index(scope, 6)
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let url = idx_str_lossy(scope, payload, 3).unwrap_or_default();
+    let method = idx_str_lossy(scope, payload, 4).unwrap_or_else(|| "GET".to_string());
+    let headers_json = idx_str_lossy(scope, payload, 5).unwrap_or_else(|| "{}".to_string());
+    let body = idx_str_lossy(scope, payload, 6).unwrap_or_default();
     let global = scope.get_current_context().global(scope);
     super::htmlelem_iframe_d2::load_iframe_request_impl(
         scope,
@@ -302,16 +253,14 @@ pub(crate) unsafe extern "C" fn cb_form_planned_nav(info: *const FunctionCallbac
         &body,
         true,
     );
-}
+});
 
 fn check_form_action_csp(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     target_url: &str,
 ) -> bool {
-    let Some(hook) = get_prop(scope, global, "__diting_checkElementCsp")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(hook) = prop_fn(scope, global, "__diting_checkElementCsp") else {
         return true;
     };
     let dir_v = v8_str(scope, "form-action");
@@ -322,16 +271,16 @@ fn check_form_action_csp(
 }
 
 fn form_can_navigate(scope: &mut v8::PinScope<'_, '_>, form: Local<'_, v8::Object>) -> bool {
-    if !get_prop(scope, form, "isConnected").is_some_and(|v| v.boolean_value(scope)) {
+    if !prop_bool(scope, form, "isConnected") {
         return false;
     }
     let Some(doc) = get_prop(scope, form, "ownerDocument")
         .filter(|v| v.is_object() && !v.is_null())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     else {
         return false;
     };
-    if get_prop(scope, doc, "_detachedDoc").is_some_and(|v| v.boolean_value(scope)) {
+    if prop_bool(scope, doc, "_detachedDoc") {
         return false;
     }
     get_prop(scope, doc, "defaultView").is_some_and(|v| v.is_object() && !v.is_null())
@@ -343,8 +292,7 @@ fn find_ancestor_dialog<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     start: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    let mut cur =
-        get_prop(scope, start, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let mut cur = prop_obj(scope, start, "parentNode");
     for _ in 0..256 {
         let Some(node) = cur else {
             break;
@@ -355,8 +303,7 @@ fn find_ancestor_dialog<'s>(
         {
             return Some(node);
         }
-        cur =
-            get_prop(scope, node, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        cur = prop_obj(scope, node, "parentNode");
     }
     None
 }
@@ -378,9 +325,7 @@ pub(crate) fn navigate_form_submit(
     {
         return;
     }
-    let sub_obj = Local::<v8::Object>::try_from(submitter_val)
-        .ok()
-        .filter(|_| !submitter_val.is_null_or_undefined());
+    let sub_obj = as_obj(submitter_val).filter(|_| !submitter_val.is_null_or_undefined());
     let raw_method = if let Some(so) = sub_obj.filter(|so| el_has_attr(scope, *so, "formmethod")) {
         el_get_attr(scope, so, "formmethod").unwrap_or_default()
     } else {
@@ -442,12 +387,11 @@ pub(crate) fn navigate_form_submit(
     if iframe_target.is_none()
         && (target_trim.is_empty() || target_trim.eq_ignore_ascii_case("_self"))
     {
-        if let Some(fe) = get_prop(scope, el, "ownerDocument")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        if let Some(fe) = prop_obj(scope, el, "ownerDocument")
             .and_then(|d| get_prop(scope, d, "defaultView"))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
             .and_then(|w| get_prop(scope, w, "frameElement"))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
         {
             iframe_target = Some(fe);
         }
@@ -472,18 +416,14 @@ pub(crate) fn navigate_form_submit(
         "multipart/form-data" | "text/plain" => raw_enctype.as_str(),
         _ => "application/x-www-form-urlencoded",
     };
-    let doc_obj = get_prop(scope, el, "ownerDocument")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .or_else(|| {
-            get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        });
+    let doc_obj =
+        prop_obj(scope, el, "ownerDocument").or_else(|| prop_obj(scope, global, "document"));
     let doc_url = doc_obj
         .and_then(|d| get_prop(scope, d, "URL"))
         .filter(|v| v.is_string() && v.boolean_value(scope))
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_else(|| {
-            get_prop(scope, global, "location")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            prop_obj(scope, global, "location")
                 .and_then(|l| get_prop(scope, l, "href"))
                 .filter(|v| v.boolean_value(scope))
                 .map(|v| v.to_rust_string_lossy(scope))
@@ -500,9 +440,7 @@ pub(crate) fn navigate_form_submit(
         resolve_url_against(scope, global, &action, &base_url).unwrap_or_else(|| action.clone())
     };
 
-    let Some(ops) =
-        get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(ops) = prop_obj(scope, global, "_OPS") else {
         return;
     };
     let entries = collect_submit_entries(scope, global, el, sub_obj);
@@ -523,10 +461,7 @@ pub(crate) fn navigate_form_submit(
         for entry in entries {
             match entry {
                 SubmitEntry::File(name, file) => {
-                    let fname_raw = get_prop(scope, file, "name")
-                        .and_then(|v| v.to_string(scope))
-                        .map(|s| s.to_rust_string_lossy(scope))
-                        .unwrap_or_default();
+                    let fname_raw = prop_to_str(scope, file, "name").unwrap_or_default();
                     let name_norm = super::form_data_d1e::normalize_form_crlf(&name);
                     let name_enc = super::form_data_d1e::esc_mp_bytes(
                         &super::form_data_d1e::encode_form_bytes(&name_norm, charset),
@@ -638,10 +573,7 @@ pub(crate) fn navigate_form_submit(
                 }
             }
             SubmitEntry::File(k, f) => {
-                let fname = get_prop(scope, f, "name")
-                    .and_then(|v| v.to_string(scope))
-                    .map(|s| s.to_rust_string_lossy(scope))
-                    .unwrap_or_default();
+                let fname = prop_to_str(scope, f, "name").unwrap_or_default();
                 (k, fname)
             }
         })
@@ -784,21 +716,12 @@ pub(crate) fn navigate_form_submit(
     }
 }
 
-pub(crate) unsafe extern "C" fn cb_form_submit(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(crate) fn cb_form_submit(scope, global, args) {
     let no_submitter = v8::undefined(scope);
     navigate_form_submit(scope, global, args.this(), no_submitter.into());
-}
+});
 
-pub(crate) unsafe extern "C" fn cb_form_request_submit(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(crate) fn cb_form_request_submit(scope, args) {
     let this = args.this();
     let sub = args.get(0);
     let global = scope.get_current_context().global(scope);
@@ -813,15 +736,13 @@ pub(crate) unsafe extern "C" fn cb_form_request_submit(info: *const FunctionCall
             );
             return;
         }
-        let this_nid = get_prop(scope, this, "_nid").and_then(|v| v.int32_value(scope));
-        let owner_same = Local::<v8::Object>::try_from(sub)
-            .ok()
+        let this_nid = prop_i32(scope, this, "_nid");
+        let owner_same = as_obj(sub)
             .and_then(|so| get_prop(scope, so, "form"))
             .is_some_and(|f| {
                 f.strict_equals(this.into())
                     || (this_nid.is_some()
-                        && Local::<v8::Object>::try_from(f)
-                            .ok()
+                        && as_obj(f)
                             .and_then(|fo| get_prop(scope, fo, "_nid"))
                             .and_then(|v| v.int32_value(scope))
                             == this_nid)
@@ -856,9 +777,7 @@ pub(crate) unsafe extern "C" fn cb_form_request_submit(info: *const FunctionCall
             .map(|v| v.boolean_value(tc))
             .unwrap_or(true);
         if !tc.has_caught() && valid {
-            if let Some(se_ctor) = get_prop(tc, global, "SubmitEvent")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            {
+            if let Some(se_ctor) = prop_fn(tc, global, "SubmitEvent") {
                 let init = v8::Object::new(tc);
                 set_bool(tc, init, "bubbles", true);
                 set_bool(tc, init, "cancelable", true);
@@ -898,4 +817,4 @@ pub(crate) unsafe extern "C" fn cb_form_request_submit(info: *const FunctionCall
     if should_nav {
         navigate_form_submit(scope, global, this, sub);
     }
-}
+});

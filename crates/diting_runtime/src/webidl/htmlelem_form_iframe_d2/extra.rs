@@ -5,12 +5,13 @@
 //! - `formAction` live post-`pushState` document address
 //! - Root-scoped `labels` lookup (disconnected subtrees + ShadowRoot)
 
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::Local;
 
 use super::super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::super::domcore_node_d2::ops_obj;
 use super::super::finalize_window::{alloc_patch_slot, read_patch_slot, RawCb};
 use super::super::svg_values_d1q::{el_get_attr, svg_proto};
+use super::super::v8_util::{as_fn, as_obj, idx_obj, prop_obj, prop_u32, webidl_cb};
 
 pub(super) fn extra_external_refs() -> [RawCb; 6] {
     [
@@ -37,17 +38,11 @@ fn input_type_lower(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>)
 
 // ---------- HTMLInputElement.type wrapper -----------------------------------
 
-unsafe extern "C" fn cb_input_type_set_wrap(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_input_type_set_wrap(scope, args) {
     let this = args.this();
     let global = scope.get_current_context().global(scope);
     let old_ty = input_type_lower(scope, this);
-    if let Some(orig) =
-        read_patch_slot(scope, args.data()).and_then(|f| Local::<v8::Function>::try_from(f).ok())
-    {
+    if let Some(orig) = read_patch_slot(scope, args.data()).and_then(as_fn) {
         let _ = orig.call(scope, this.into(), &[args.get(0)]);
     }
     let new_ty = input_type_lower(scope, this);
@@ -63,14 +58,12 @@ unsafe extern "C" fn cb_input_type_set_wrap(info: *const FunctionCallbackInfo) {
     if new_ty == "color" && old_ty != "color" {
         let z = v8::Integer::new(scope, 0);
         for wm_name in ["_ns_selectionStart", "_ns_selectionEnd"] {
-            if let Some(wm) =
-                get_prop(scope, global, wm_name).and_then(|o| Local::<v8::Object>::try_from(o).ok())
-            {
+            if let Some(wm) = prop_obj(scope, global, wm_name) {
                 let _ = call_method(scope, wm, "set", &[this.into(), z.into()]);
             }
         }
     }
-}
+});
 
 // ---------- HTML §4.10.18.7.1 autocomplete parser ---------------------------
 
@@ -193,17 +186,10 @@ fn parse_autofill_tokens(raw: &str, is_hidden_input: bool) -> String {
     out_rev.join(" ")
 }
 
-unsafe extern "C" fn cb_ctrl_autocomplete_get_wrap(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_ctrl_autocomplete_get_wrap(scope, args, mut rv) {
     let this = args.this();
     // Run original getter first so Chrome brand check ("Illegal invocation") is preserved.
-    if let Some(orig) =
-        read_patch_slot(scope, args.data()).and_then(|f| Local::<v8::Function>::try_from(f).ok())
-    {
+    if let Some(orig) = read_patch_slot(scope, args.data()).and_then(as_fn) {
         if orig.call(scope, this.into(), &[]).is_none() {
             return;
         }
@@ -214,55 +200,41 @@ unsafe extern "C" fn cb_ctrl_autocomplete_get_wrap(info: *const FunctionCallback
         && input_type_lower(scope, this) == "hidden";
     let parsed = parse_autofill_tokens(&raw, is_hidden);
     rv.set(v8_str(scope, &parsed).into());
-}
+});
 
-unsafe extern "C" fn cb_ctrl_autocomplete_set_pass(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    if let Some(orig) =
-        read_patch_slot(scope, args.data()).and_then(|f| Local::<v8::Function>::try_from(f).ok())
-    {
+webidl_cb!(fn cb_ctrl_autocomplete_set_pass(scope, args) {
+    if let Some(orig) = read_patch_slot(scope, args.data()).and_then(as_fn) {
         let _ = orig.call(scope, args.this().into(), &[args.get(0)]);
     }
-}
+});
 
 // ---------- formAction live document address --------------------------------
 
-unsafe extern "C" fn cb_ctrl_formaction_get_wrap(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_ctrl_formaction_get_wrap(scope, args, mut rv) {
     let this = args.this();
     let global = scope.get_current_context().global(scope);
     let orig_res = read_patch_slot(scope, args.data())
-        .and_then(|f| Local::<v8::Function>::try_from(f).ok())
+        .and_then(as_fn)
         .and_then(|orig| orig.call(scope, this.into(), &[]));
     let Some(orig_val) = orig_res else {
         return;
     };
     let raw = el_get_attr(scope, this, "formaction").unwrap_or_default();
     if raw.is_empty() {
-        let owner_doc = get_prop(scope, this, "ownerDocument")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-        let main_doc =
-            get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        let owner_doc = prop_obj(scope, this, "ownerDocument");
+        let main_doc = prop_obj(scope, global, "document");
         let live_href = if owner_doc.is_none()
             || (owner_doc.is_some()
                 && main_doc.is_some()
                 && owner_doc.unwrap().strict_equals(main_doc.unwrap().into()))
         {
-            get_prop(scope, global, "location")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            prop_obj(scope, global, "location")
                 .and_then(|l| get_prop(scope, l, "href"))
                 .filter(|v| v.is_string() && v.boolean_value(scope))
         } else {
             owner_doc
                 .and_then(|d| get_prop(scope, d, "location"))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
                 .and_then(|l| get_prop(scope, l, "href"))
                 .filter(|v| v.is_string() && v.boolean_value(scope))
         };
@@ -272,34 +244,21 @@ unsafe extern "C" fn cb_ctrl_formaction_get_wrap(info: *const FunctionCallbackIn
         }
     }
     rv.set(orig_val);
-}
+});
 
-unsafe extern "C" fn cb_ctrl_formaction_set_pass(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    if let Some(orig) =
-        read_patch_slot(scope, args.data()).and_then(|f| Local::<v8::Function>::try_from(f).ok())
-    {
+webidl_cb!(fn cb_ctrl_formaction_set_pass(scope, args) {
+    if let Some(orig) = read_patch_slot(scope, args.data()).and_then(as_fn) {
         let _ = orig.call(scope, args.this().into(), &[args.get(0)]);
     }
-}
+});
 
 // ---------- Root-scoped .labels getter --------------------------------------
 
-unsafe extern "C" fn cb_ctrl_labels_get_wrap(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_ctrl_labels_get_wrap(scope, args, mut rv) {
     let this = args.this();
     let global = scope.get_current_context().global(scope);
     let mut orig_val_opt = None;
-    if let Some(orig) =
-        read_patch_slot(scope, args.data()).and_then(|f| Local::<v8::Function>::try_from(f).ok())
-    {
+    if let Some(orig) = read_patch_slot(scope, args.data()).and_then(as_fn) {
         let Some(orig_val) = orig.call(scope, this.into(), &[]) else {
             return;
         };
@@ -309,13 +268,9 @@ unsafe extern "C" fn cb_ctrl_labels_get_wrap(info: *const FunctionCallbackInfo) 
         }
         orig_val_opt = Some(orig_val);
     }
-    let owner_doc = get_prop(scope, this, "ownerDocument")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .or_else(|| {
-            get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        });
-    let root_opt = call_method(scope, this, "getRootNode", &[])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let owner_doc =
+        prop_obj(scope, this, "ownerDocument").or_else(|| prop_obj(scope, global, "document"));
+    let root_opt = call_method(scope, this, "getRootNode", &[]).and_then(as_obj);
     if let (Some(od), Some(rt), Some(ov)) = (owner_doc, root_opt, orig_val_opt) {
         if rt.strict_equals(od.into()) {
             rv.set(ov);
@@ -338,17 +293,12 @@ unsafe extern "C" fn cb_ctrl_labels_get_wrap(info: *const FunctionCallbackInfo) 
         }
         if get_prop(scope, root, "querySelectorAll").is_some_and(|v| v.is_function()) {
             let q = v8_str(scope, "label");
-            if let Some(all) = call_method(scope, root, "querySelectorAll", &[q.into()])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            if let Some(all) =
+                call_method(scope, root, "querySelectorAll", &[q.into()]).and_then(as_obj)
             {
-                let len = get_prop(scope, all, "length")
-                    .and_then(|v| v.uint32_value(scope))
-                    .unwrap_or(0);
+                let len = prop_u32(scope, all, "length").unwrap_or(0);
                 for i in 0..len {
-                    if let Some(lbl) = all
-                        .get_index(scope, i)
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    {
+                    if let Some(lbl) = idx_obj(scope, all, i) {
                         if check_label(scope, lbl) {
                             out.set_index(scope, count, lbl.into());
                             count += 1;
@@ -363,7 +313,7 @@ unsafe extern "C" fn cb_ctrl_labels_get_wrap(info: *const FunctionCallbackInfo) 
     } else {
         rv.set(out.into());
     }
-}
+});
 
 // ---------- Late installer (called after html_controls + htmlreflect) -------
 
@@ -375,9 +325,7 @@ fn wrap_accessor(
     get_cb: Option<RawCb>,
     set_cb: Option<RawCb>,
 ) {
-    let Some(obj_ctor) =
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(obj_ctor) = prop_obj(scope, global, "Object") else {
         return;
     };
     let nk = v8_str(scope, name);
@@ -387,7 +335,7 @@ fn wrap_accessor(
         "getOwnPropertyDescriptor",
         &[proto.into(), nk.into()],
     )
-    .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    .and_then(as_obj);
     let orig_get = desc
         .and_then(|d| get_prop(scope, d, "get"))
         .filter(|v| v.is_function());

@@ -5,11 +5,15 @@
 //! - `HTMLLinkElement.disabled` HTML spec "explicitly enabled" flag &
 //!   `cloneNode` isolation (wired alongside `cssom_sheets_d1h.rs`).
 
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::{FunctionCallbackInfo, Local};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::cssom_sheets_d1h::call_dom_state_op;
 use super::tail_dom_canvas::{alloc_patch_slot, read_patch_slot};
+use super::v8_util::{
+    as_arr, as_fn, as_obj, idx_bool, idx_fn, idx_obj, idx_str, idx_u32, prop_bool, prop_f64,
+    prop_fn, prop_i32, prop_obj, prop_str_lossy, prop_u32, read_slot_arr, set_prop_bool, webidl_cb,
+};
 
 type RawCb = unsafe extern "C" fn(*const FunctionCallbackInfo);
 
@@ -31,7 +35,7 @@ fn is_form_control_el(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object
         return true;
     }
     // Form-associated custom element
-    get_prop(scope, el, "_internalsAttached").is_some_and(|v| v.boolean_value(scope))
+    prop_bool(scope, el, "_internalsAttached")
 }
 
 fn set_user_interacted_el(
@@ -40,7 +44,7 @@ fn set_user_interacted_el(
     el: Local<'_, v8::Object>,
     interacted: bool,
 ) {
-    let Some(nid) = get_prop(scope, el, "_nid").and_then(|v| v.int32_value(scope)) else {
+    let Some(nid) = prop_i32(scope, el, "_nid") else {
         return;
     };
     let nv = v8::Integer::new(scope, nid);
@@ -59,20 +63,13 @@ fn set_form_controls_interacted(
     form: Local<'_, v8::Object>,
     interacted: bool,
 ) {
-    let Some(els) =
-        get_prop(scope, form, "elements").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(els) = prop_obj(scope, form, "elements") else {
         return;
     };
-    let len = get_prop(scope, els, "length")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
+    let len = prop_u32(scope, els, "length").unwrap_or(0);
     let fl = v8::Boolean::new(scope, false);
     for i in 0..len {
-        let Some(ctrl) = els
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(ctrl) = idx_obj(scope, els, i) else {
             continue;
         };
         if is_form_control_el(scope, ctrl) {
@@ -119,23 +116,18 @@ pub(super) fn on_dispatch_event_pre(
             if immediate {
                 set_user_interacted_el(scope, global, target, true);
             } else {
-                let tr = v8::Boolean::new(scope, true);
-                set_prop(scope, target, "_ditingPendingUserInteract", tr.into());
+                set_prop_bool(scope, target, "_ditingPendingUserInteract", true);
             }
         }
         "change" => {
             if is_form_control_el(scope, target) {
-                let fl = v8::Boolean::new(scope, false);
-                set_prop(scope, target, "_ditingPendingUserInteract", fl.into());
+                set_prop_bool(scope, target, "_ditingPendingUserInteract", false);
                 set_user_interacted_el(scope, global, target, true);
             }
         }
         "blur" | "focusout" => {
-            if get_prop(scope, target, "_ditingPendingUserInteract")
-                .is_some_and(|v| v.boolean_value(scope))
-            {
-                let fl = v8::Boolean::new(scope, false);
-                set_prop(scope, target, "_ditingPendingUserInteract", fl.into());
+            if prop_bool(scope, target, "_ditingPendingUserInteract") {
+                set_prop_bool(scope, target, "_ditingPendingUserInteract", false);
                 set_user_interacted_el(scope, global, target, true);
             }
         }
@@ -172,18 +164,10 @@ pub(super) fn on_dispatch_event_post(
     }
 }
 
-unsafe extern "C" fn cb_form_request_submit_hook(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_form_request_submit_hook(scope, global, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let this = args.this();
-    let Some(orig) =
-        read_patch_slot(scope, global, slot).and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(orig) = read_patch_slot(scope, global, slot).and_then(as_fn) else {
         return;
     };
     let tag = get_prop(scope, this, "tagName")
@@ -200,20 +184,12 @@ unsafe extern "C" fn cb_form_request_submit_hook(info: *const FunctionCallbackIn
     if let Some(res) = orig.call(scope, this.into(), &argv) {
         rv.set(res);
     }
-}
+});
 
-unsafe extern "C" fn cb_form_reset_hook(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_form_reset_hook(scope, global, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let this = args.this();
-    let Some(orig) =
-        read_patch_slot(scope, global, slot).and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(orig) = read_patch_slot(scope, global, slot).and_then(as_fn) else {
         return;
     };
     let mut argv = Vec::with_capacity(args.length() as usize);
@@ -230,7 +206,7 @@ unsafe extern "C" fn cb_form_reset_hook(info: *const FunctionCallbackInfo) {
     if tag == "form" {
         set_form_controls_interacted(scope, global, this, false);
     }
-}
+});
 
 pub(super) fn clear_modal_if_dialog(
     scope: &mut v8::PinScope<'_, '_>,
@@ -245,7 +221,7 @@ pub(super) fn clear_modal_if_dialog(
         let fl = v8::Boolean::new(scope, false);
         set_prop(scope, node, "_dialogModal", fl.into());
         set_prop(scope, node, "_isModal", fl.into());
-        if let Some(nid) = get_prop(scope, node, "_nid").and_then(|v| v.int32_value(scope)) {
+        if let Some(nid) = prop_i32(scope, node, "_nid") {
             let nv = v8::Integer::new(scope, nid);
             let _ = call_dom_state_op(
                 scope,
@@ -257,23 +233,16 @@ pub(super) fn clear_modal_if_dialog(
     }
     if get_prop(scope, node, "querySelectorAll").is_some_and(|v| v.is_function()) {
         let q = v8_str(scope, "dialog");
-        if let Some(list) = call_method(scope, node, "querySelectorAll", &[q.into()])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        if let Some(list) =
+            call_method(scope, node, "querySelectorAll", &[q.into()]).and_then(as_obj)
         {
-            let len = get_prop(scope, list, "length")
-                .and_then(|v| v.uint32_value(scope))
-                .unwrap_or(0);
+            let len = prop_u32(scope, list, "length").unwrap_or(0);
             let fl = v8::Boolean::new(scope, false);
             for i in 0..len {
-                if let Some(dlg) = list
-                    .get_index(scope, i)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
+                if let Some(dlg) = idx_obj(scope, list, i) {
                     set_prop(scope, dlg, "_dialogModal", fl.into());
                     set_prop(scope, dlg, "_isModal", fl.into());
-                    if let Some(nid) =
-                        get_prop(scope, dlg, "_nid").and_then(|v| v.int32_value(scope))
-                    {
+                    if let Some(nid) = prop_i32(scope, dlg, "_nid") {
                         let nv = v8::Integer::new(scope, nid);
                         let _ = call_dom_state_op(
                             scope,
@@ -296,13 +265,10 @@ fn ensure_link_enabled_ws<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    if let Some(ws) = get_prop(scope, global, "__diting_linkExplicitlyEnabledWs")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(ws) = prop_obj(scope, global, "__diting_linkExplicitlyEnabledWs") {
         return Some(ws);
     }
-    let ctor =
-        get_prop(scope, global, "WeakSet").and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let ctor = prop_fn(scope, global, "WeakSet")?;
     let ws = ctor.new_instance(scope, &[])?;
     super::dom_shims_d1c::install_hidden_val(
         scope,
@@ -321,7 +287,7 @@ pub(super) fn mark_link_explicitly_enabled(
     if let Some(ws) = ensure_link_enabled_ws(scope, global) {
         let _ = call_method(scope, ws, "add", &[el.into()]);
     }
-    if let Some(nid) = get_prop(scope, el, "_nid").and_then(|v| v.int32_value(scope)) {
+    if let Some(nid) = prop_i32(scope, el, "_nid") {
         v8::tc_scope!(let tc, scope);
         let cmd = v8_str(tc, "ext_sheet_put");
         let k = v8_str(tc, &format!("\u{0}link_en:{nid}"));
@@ -335,8 +301,7 @@ pub(super) fn is_link_explicitly_enabled(
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
 ) -> bool {
-    get_prop(scope, global, "__diting_linkExplicitlyEnabledWs")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    prop_obj(scope, global, "__diting_linkExplicitlyEnabledWs")
         .and_then(|ws| call_method(scope, ws, "has", &[el.into()]))
         .is_some_and(|v| v.boolean_value(scope))
 }
@@ -346,7 +311,7 @@ pub(super) fn unclaim_link_nid(
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
 ) {
-    if let Some(nid) = get_prop(scope, el, "_nid").and_then(|v| v.int32_value(scope)) {
+    if let Some(nid) = prop_i32(scope, el, "_nid") {
         v8::tc_scope!(let tc, scope);
         let cmd = v8_str(tc, "ext_sheet_put");
         let k = v8_str(tc, &format!("\u{0}link_unclaim:{nid}"));
@@ -370,17 +335,12 @@ pub(super) fn on_link_removed(
     }
     if get_prop(scope, node, "querySelectorAll").is_some_and(|v| v.is_function()) {
         let q = v8_str(scope, "link");
-        if let Some(list) = call_method(scope, node, "querySelectorAll", &[q.into()])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        if let Some(list) =
+            call_method(scope, node, "querySelectorAll", &[q.into()]).and_then(as_obj)
         {
-            let len = get_prop(scope, list, "length")
-                .and_then(|v| v.uint32_value(scope))
-                .unwrap_or(0);
+            let len = prop_u32(scope, list, "length").unwrap_or(0);
             for i in 0..len {
-                if let Some(lk) = list
-                    .get_index(scope, i)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
+                if let Some(lk) = idx_obj(scope, list, i) {
                     unclaim_link_nid(scope, global, lk);
                     super::cssom_sheets_d1h::detach_link_sheet_obj(scope, global, lk);
                 }
@@ -389,13 +349,7 @@ pub(super) fn on_link_removed(
     }
 }
 
-unsafe extern "C" fn cb_ffv_map_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_ffv_map_set(scope, global, args, mut rv) {
     let this = args.this();
     let Some(key_js) = args.get(0).to_string(scope) else {
         return;
@@ -407,28 +361,20 @@ unsafe extern "C" fn cb_ffv_map_set(info: *const FunctionCallbackInfo) {
         let nv = v8::Integer::new_from_unsigned(scope, n);
         a.set_index(scope, 0, nv.into());
         a
-    } else if let Ok(src) = Local::<v8::Array>::try_from(val) {
+    } else if let Some(src) = as_arr(val) {
         let len = src.length();
         let a = v8::Array::new(scope, len as i32);
         for i in 0..len {
-            let n = src
-                .get_index(scope, i)
-                .and_then(|v| v.uint32_value(scope))
-                .unwrap_or(0);
+            let n = idx_u32(scope, src, i).unwrap_or(0);
             let nv = v8::Integer::new_from_unsigned(scope, n);
             a.set_index(scope, i, nv.into());
         }
         a
-    } else if let Ok(obj) = Local::<v8::Object>::try_from(val) {
-        let len = get_prop(scope, obj, "length")
-            .and_then(|v| v.uint32_value(scope))
-            .unwrap_or(0);
+    } else if let Some(obj) = as_obj(val) {
+        let len = prop_u32(scope, obj, "length").unwrap_or(0);
         let a = v8::Array::new(scope, len as i32);
         for i in 0..len {
-            let n = obj
-                .get_index(scope, i)
-                .and_then(|v| v.uint32_value(scope))
-                .unwrap_or(0);
+            let n = idx_u32(scope, obj, i).unwrap_or(0);
             let nv = v8::Integer::new_from_unsigned(scope, n);
             a.set_index(scope, i, nv.into());
         }
@@ -440,24 +386,22 @@ unsafe extern "C" fn cb_ffv_map_set(info: *const FunctionCallbackInfo) {
         a.set_index(scope, 0, nv.into());
         a
     };
-    if let Some(map_set) = get_prop(scope, global, "Map")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(map_set) = prop_obj(scope, global, "Map")
         .and_then(|c| get_prop(scope, c, "prototype"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .and_then(|p| get_prop(scope, p, "set"))
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        .and_then(as_fn)
     {
         let _ = map_set.call(scope, this.into(), &[key_js.into(), arr.into()]);
     }
     rv.set(this.into());
-}
+});
 
 fn new_ffv_map<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    let map_ctor =
-        get_prop(scope, global, "Map").and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let map_ctor = prop_fn(scope, global, "Map")?;
     let m = map_ctor.new_instance(scope, &[])?;
     let set_fn = super::v8_util::mk_i32_fn(scope, cb_ffv_map_set, "set", 2, 0);
     let k = v8_str(scope, "set");
@@ -541,26 +485,22 @@ fn resolve_import_abs_url(
         return String::new();
     }
     v8::tc_scope!(let tc, scope);
-    let base = Local::<v8::Object>::try_from(parent_sheet)
-        .ok()
+    let base = as_obj(parent_sheet)
         .and_then(|ps| get_prop(tc, ps, "href"))
         .filter(|v| v.is_string() && v.boolean_value(tc))
         .or_else(|| {
-            get_prop(tc, global, "document")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            prop_obj(tc, global, "document")
                 .and_then(|d| get_prop(tc, d, "baseURI"))
                 .filter(|v| v.is_string() && v.boolean_value(tc))
         })
         .or_else(|| {
-            get_prop(tc, global, "location")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            prop_obj(tc, global, "location")
                 .and_then(|l| get_prop(tc, l, "href"))
                 .filter(|v| v.is_string() && v.boolean_value(tc))
         })
         .unwrap_or_else(|| v8_str(tc, "about:blank").into());
     let rv = v8_str(tc, raw_href);
-    let res = get_prop(tc, global, "URL")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    let res = prop_fn(tc, global, "URL")
         .and_then(|c| c.new_instance(tc, &[rv.into(), base]))
         .and_then(|u| get_prop(tc, u, "href"))
         .map(|v| v.to_rust_string_lossy(tc));
@@ -584,8 +524,7 @@ fn lookup_import_css_body(
     {
         return super::script_prep_d1l::decode_data_text_url_rust(abs_href).ok();
     }
-    let bodies = call_global(scope, global, "_extSheetBodies", &[])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let bodies = call_global(scope, global, "_extSheetBodies", &[]).and_then(as_obj)?;
     let ak = v8_str(scope, abs_href);
     bodies
         .get(scope, ak.into())
@@ -622,8 +561,7 @@ pub(super) fn get_or_build_import_sheet<'s>(
             } else {
                 format!("({cond_t})")
             };
-            let supported = get_prop(scope, global, "CSS")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            let supported = prop_obj(scope, global, "CSS")
                 .and_then(|css_obj| {
                     let qv = v8_str(scope, &query);
                     call_method(scope, css_obj, "supports", &[qv.into()])
@@ -639,26 +577,19 @@ pub(super) fn get_or_build_import_sheet<'s>(
             return cached;
         }
     }
-    let shared_media =
-        match get_prop(scope, d, "mediaObj").and_then(|v| Local::<v8::Object>::try_from(v).ok()) {
-            Some(mo) => mo,
-            None => {
-                let mt = get_prop(scope, d, "mediaInit")
-                    .map(|v| v.to_rust_string_lossy(scope))
-                    .unwrap_or_default();
-                let mo = super::css_rules_d1m::make_media_list(scope, global, slot, &mt);
-                set_prop(scope, d, "mediaObj", mo.into());
-                mo
-            }
-        };
+    let shared_media = match prop_obj(scope, d, "mediaObj") {
+        Some(mo) => mo,
+        None => {
+            let mt = prop_str_lossy(scope, d, "mediaInit").unwrap_or_default();
+            let mo = super::css_rules_d1m::make_media_list(scope, global, slot, &mt);
+            set_prop(scope, d, "mediaObj", mo.into());
+            mo
+        }
+    };
     let parent_sheet = get_prop(scope, d, "sheet").unwrap_or_else(|| v8::null(scope).into());
-    let raw_href = get_prop(scope, d, "href")
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let raw_href = prop_str_lossy(scope, d, "href").unwrap_or_default();
     let abs_href = resolve_import_abs_url(scope, global, parent_sheet, &raw_href);
-    if let Some(ctor) = get_prop(scope, global, "CSSStyleSheet")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    if let Some(ctor) = prop_fn(scope, global, "CSSStyleSheet") {
         if let Some(imp_sheet) = ctor.new_instance(scope, &[]) {
             let fl = v8::Boolean::new(scope, false);
             let ck = v8_str(scope, "_constructed");
@@ -678,7 +609,7 @@ pub(super) fn get_or_build_import_sheet<'s>(
                 shared_media.into(),
             );
             if let Some(cs) = call_global(scope, global, "__diting_liftSlot", &[imp_sheet.into()])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
             {
                 set_prop(scope, cs, "ownerRule", rule_this.into());
             }
@@ -707,16 +638,13 @@ fn wrap_proto_method_local(
     arity: i32,
     cb: RawCb,
 ) {
-    let Some(proto) = get_prop(scope, global, ctor_name)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let Some(proto) = prop_obj(scope, global, ctor_name)
         .and_then(|c| get_prop(scope, c, "prototype"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     else {
         return;
     };
-    let Some(orig) =
-        get_prop(scope, proto, method_name).and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(orig) = prop_fn(scope, proto, method_name) else {
         return;
     };
     let slot = alloc_patch_slot(scope, global, orig.into());
@@ -763,16 +691,12 @@ fn wrap_window_scroll_smooth(scope: &mut v8::PinScope<'_, '_>, global: Local<'_,
                 owner = Some(obj);
                 break;
             }
-            cur = obj
-                .get_prototype(scope)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            cur = obj.get_prototype(scope).and_then(as_obj);
         }
         let Some(target_obj) = owner else {
             continue;
         };
-        let Some(orig) =
-            get_prop(scope, target_obj, name).and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        else {
+        let Some(orig) = prop_fn(scope, target_obj, name) else {
             continue;
         };
         let pack = v8::Array::new(scope, 3);
@@ -791,32 +715,16 @@ fn wrap_window_scroll_smooth(scope: &mut v8::PinScope<'_, '_>, global: Local<'_,
     }
 }
 
-unsafe extern "C" fn cb_win_scroll_hook(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_win_scroll_hook(scope, global, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
-    let Some(pack) =
-        read_patch_slot(scope, global, slot).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(pack) = read_slot_arr(scope, global, slot) else {
         return;
     };
-    let Some(orig) = pack
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(orig) = idx_fn(scope, pack, 0) else {
         return;
     };
-    let is_by = pack
-        .get_index(scope, 1)
-        .is_some_and(|v| v.boolean_value(scope));
-    let mname = pack
-        .get_index(scope, 2)
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope))
+    let is_by = idx_bool(scope, pack, 1);
+    let mname = idx_str(scope, pack, 2)
         .unwrap_or_else(|| if is_by { "scrollBy" } else { "scrollTo" }.to_string());
     let this = args.this();
     let (left_num, top_num, behavior) =
@@ -839,27 +747,19 @@ unsafe extern "C" fn cb_win_scroll_hook(info: *const FunctionCallbackInfo) {
         }
         return;
     }
-    let doc = get_prop(scope, this, "document")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .or_else(|| {
-            get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        });
+    let doc = prop_obj(scope, this, "document").or_else(|| prop_obj(scope, global, "document"));
     if let Some(root) = doc
         .and_then(|d| {
             get_prop(scope, d, "scrollingElement")
                 .filter(|v| v.is_object() && !v.is_null())
                 .or_else(|| get_prop(scope, d, "documentElement"))
         })
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     {
         if super::domcore_elem_scroll_d2::should_smooth_scroll(scope, global, root, &behavior) {
             let (l_tgt, t_tgt) = if is_by {
-                let bl = get_prop(scope, root, "scrollLeft")
-                    .and_then(|v| v.number_value(scope))
-                    .unwrap_or(0.0);
-                let bt = get_prop(scope, root, "scrollTop")
-                    .and_then(|v| v.number_value(scope))
-                    .unwrap_or(0.0);
+                let bl = prop_f64(scope, root, "scrollLeft").unwrap_or(0.0);
+                let bt = prop_f64(scope, root, "scrollTop").unwrap_or(0.0);
                 (left_num.map(|d| bl + d), top_num.map(|d| bt + d))
             } else {
                 (left_num, top_num)
@@ -883,4 +783,4 @@ unsafe extern "C" fn cb_win_scroll_hook(info: *const FunctionCallbackInfo) {
     {
         rv.set(p.into());
     }
-}
+});

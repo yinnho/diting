@@ -5,6 +5,7 @@
 use v8::{self, Local};
 
 use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
+use super::v8_util::{as_obj, prop_fn, prop_obj, prop_str_lossy};
 
 pub(super) struct CacheQueryOpts {
     pub ignore_search: bool,
@@ -16,7 +17,7 @@ pub(super) fn parse_cache_opts(
     scope: &mut v8::PinScope<'_, '_>,
     val: Local<'_, v8::Value>,
 ) -> CacheQueryOpts {
-    let obj = Local::<v8::Object>::try_from(val).ok();
+    let obj = as_obj(val);
     let mut flag = |name: &str| {
         obj.and_then(|o| get_prop(scope, o, name))
             .is_some_and(|v| v.boolean_value(scope))
@@ -35,14 +36,13 @@ pub(super) fn normalize_req<'s>(
 ) -> Option<Local<'s, v8::Object>> {
     if let (Ok(io), Some(rc)) = (
         Local::<v8::Object>::try_from(input),
-        get_prop(scope, global, "Request").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        prop_obj(scope, global, "Request"),
     ) {
         if io.instance_of(scope, rc).unwrap_or(false) {
             return Some(io);
         }
     }
-    let rc =
-        get_prop(scope, global, "Request").and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let rc = prop_fn(scope, global, "Request")?;
     v8::tc_scope!(let tc, scope);
     let r = rc.new_instance(tc, &[input]);
     if tc.has_caught() {
@@ -67,9 +67,7 @@ fn strip_query(url: &str) -> &str {
 }
 
 fn req_url(scope: &mut v8::PinScope<'_, '_>, req: Local<'_, v8::Object>) -> String {
-    get_prop(scope, req, "url")
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default()
+    prop_str_lossy(scope, req, "url").unwrap_or_default()
 }
 
 fn req_method(scope: &mut v8::PinScope<'_, '_>, req: Local<'_, v8::Object>) -> String {
@@ -83,8 +81,7 @@ fn header_get(
     obj: Local<'_, v8::Object>,
     name: &str,
 ) -> Option<String> {
-    let hdrs =
-        get_prop(scope, obj, "headers").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let hdrs = prop_obj(scope, obj, "headers")?;
     let nk = v8_str(scope, name);
     let val = call_method(scope, hdrs, "get", &[nk.into()])?;
     if val.is_null_or_undefined() {
@@ -159,8 +156,8 @@ pub(super) fn entry_parts<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     entry_val: Local<'_, v8::Value>,
 ) -> Option<(Local<'s, v8::Object>, Local<'s, v8::Value>)> {
-    let obj = Local::<v8::Object>::try_from(entry_val).ok()?;
-    let req = get_prop(scope, obj, "req").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let obj = as_obj(entry_val)?;
+    let req = prop_obj(scope, obj, "req")?;
     let res = get_prop(scope, obj, "res")?;
     Some((req, res))
 }

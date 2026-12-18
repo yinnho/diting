@@ -1,7 +1,7 @@
 //! Phase D1p (split): Chrome 157 ML-KEM (`encapsulateBits` / `encapsulateKey` /
 //! `decapsulateBits` / `decapsulateKey`) and `SubtleCrypto.prototype.getPublicKey`.
 
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::Local;
 
 use super::blob_form_d1e::{get_prop, set_prop, v8_str};
 use super::crypto_asym_d1p::{
@@ -15,6 +15,7 @@ use super::crypto_keys_d1p::{
 use super::crypto_subtle_d1p::{attach_then, call_self_method, cb_fwd_resolve};
 use super::event_hooks_d1j::is_instance_of_ctor;
 use super::fetch_helpers_d1j::{read_bytes_from_val, vec_to_u8_array};
+use super::v8_util::{as_arr, as_obj, idx_str_lossy, prop_bool, prop_obj, webidl_cb};
 
 fn check_sc_brand_and_argc<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -24,8 +25,7 @@ fn check_sc_brand_and_argc<'s>(
     need: i32,
     method: &str,
 ) -> Result<(), Local<'s, v8::Value>> {
-    let is_sc = get_prop(scope, global, "SubtleCrypto")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let is_sc = prop_obj(scope, global, "SubtleCrypto")
         .is_some_and(|ctor| is_instance_of_ctor(scope, this_val, ctor));
     if !is_sc {
         return Err(sc_type_err(
@@ -110,8 +110,7 @@ fn kem_use<'s>(
     key: Local<'_, v8::Object>,
     usage: &str,
 ) -> Result<Local<'s, v8::Object>, Local<'s, v8::Value>> {
-    let k_alg = get_prop(scope, key, "algorithm")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let k_alg = prop_obj(scope, key, "algorithm")
         .and_then(|a| get_prop(scope, a, "name"))
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
@@ -132,7 +131,7 @@ fn kem_use<'s>(
         ));
     }
     let mat = key_material(scope, global, key.into())?;
-    let Ok(mo) = Local::<v8::Object>::try_from(mat) else {
+    let Some(mo) = as_obj(mat) else {
         return Err(sc_dom_err(
             scope,
             global,
@@ -140,7 +139,7 @@ fn kem_use<'s>(
             "InvalidAccessError",
         ));
     };
-    if !get_prop(scope, mo, "pub").is_some_and(|v| v.boolean_value(scope)) {
+    if !prop_bool(scope, mo, "pub") {
         return Err(sc_dom_err(
             scope,
             global,
@@ -167,32 +166,23 @@ fn kem_bytes<'s>(
     Ok(to_bytes_vec(scope, data))
 }
 
-pub(super) unsafe extern "C" fn cb_secret_shared_err(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(pub(super) fn cb_secret_shared_err(scope, args) {
+    let Some(ctx) = as_arr(args.data()) else {
         return;
     };
     let Some(resolver) = ctx.get_index(scope, 0).and_then(as_resolver) else {
         return;
     };
-    let method = ctx
-        .get_index(scope, 1)
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let method = idx_str_lossy(scope, ctx, 1).unwrap_or_default();
     let global = scope.get_current_context().global(scope);
     let e = args.get(0);
     let msg = err_msg_string(scope, e).replace("importKey", &method);
-    let is_te = get_prop(scope, global, "TypeError")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let is_te = prop_obj(scope, global, "TypeError")
         .is_some_and(|ctor| is_instance_of_ctor(scope, e, ctor));
     let out_err = if is_te {
         sc_type_err(scope, &msg)
     } else {
-        let ename = Local::<v8::Object>::try_from(e)
-            .ok()
+        let ename = as_obj(e)
             .and_then(|o| get_prop(scope, o, "name"))
             .filter(|v| v.boolean_value(scope))
             .map(|v| v.to_rust_string_lossy(scope))
@@ -200,7 +190,7 @@ pub(super) unsafe extern "C" fn cb_secret_shared_err(info: *const FunctionCallba
         sc_dom_err(scope, global, &msg, &ename)
     };
     resolver.reject(scope, out_err);
-}
+});
 
 fn secret_from_shared<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -215,10 +205,9 @@ fn secret_from_shared<'s>(
         return v8::undefined(scope).into();
     };
     let out_p = resolver.get_promise(scope);
-    let Some(subtle) = get_prop(scope, global, "crypto")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let Some(subtle) = prop_obj(scope, global, "crypto")
         .and_then(|c| get_prop(scope, c, "subtle"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     else {
         return out_p.into();
     };
@@ -267,13 +256,7 @@ fn secret_from_shared<'s>(
     out_p.into()
 }
 
-pub(super) unsafe extern "C" fn cb_sc_encapsulate_bits(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_sc_encapsulate_bits(scope, global, args, mut rv) {
     let res = (|| -> Result<Local<v8::Value>, Local<v8::Value>> {
         check_sc_brand_and_argc(
             scope,
@@ -302,14 +285,10 @@ pub(super) unsafe extern "C" fn cb_sc_encapsulate_bits(info: *const FunctionCall
         Ok(v) => rv.set(sc_resolve(scope, v)),
         Err(e) => rv.set(sc_reject(scope, e)),
     }
-}
+});
 
-pub(super) unsafe extern "C" fn cb_encap_key_cont(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(pub(super) fn cb_encap_key_cont(scope, args) {
+    let Some(ctx) = as_arr(args.data()) else {
         return;
     };
     let Some(resolver) = ctx.get_index(scope, 0).and_then(as_resolver) else {
@@ -322,15 +301,9 @@ pub(super) unsafe extern "C" fn cb_encap_key_cont(info: *const FunctionCallbackI
     set_prop(scope, out, "sharedKey", args.get(0));
     set_prop(scope, out, "ciphertext", ct_ab);
     resolver.resolve(scope, out.into());
-}
+});
 
-pub(super) unsafe extern "C" fn cb_sc_encapsulate_key(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_sc_encapsulate_key(scope, global, args, mut rv) {
     let res = (|| -> Result<Local<v8::Value>, Local<v8::Value>> {
         check_sc_brand_and_argc(
             scope,
@@ -370,15 +343,9 @@ pub(super) unsafe extern "C" fn cb_sc_encapsulate_key(info: *const FunctionCallb
         Ok(v) => rv.set(v),
         Err(e) => rv.set(sc_reject(scope, e)),
     }
-}
+});
 
-pub(super) unsafe extern "C" fn cb_sc_decapsulate_bits(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_sc_decapsulate_bits(scope, global, args, mut rv) {
     let res = (|| -> Result<Local<v8::Value>, Local<v8::Value>> {
         check_sc_brand_and_argc(
             scope,
@@ -411,15 +378,9 @@ pub(super) unsafe extern "C" fn cb_sc_decapsulate_bits(info: *const FunctionCall
         Ok(v) => rv.set(sc_resolve(scope, v)),
         Err(e) => rv.set(sc_reject(scope, e)),
     }
-}
+});
 
-pub(super) unsafe extern "C" fn cb_sc_decapsulate_key(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_sc_decapsulate_key(scope, global, args, mut rv) {
     let res = (|| -> Result<Local<v8::Value>, Local<v8::Value>> {
         check_sc_brand_and_argc(
             scope,
@@ -461,7 +422,7 @@ pub(super) unsafe extern "C" fn cb_sc_decapsulate_key(info: *const FunctionCallb
         Ok(v) => rv.set(v),
         Err(e) => rv.set(sc_reject(scope, e)),
     }
-}
+});
 
 fn read_usage_sequence<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -504,7 +465,7 @@ fn read_usage_sequence<'s>(
             _ => {
                 let ex = tc.exception();
                 let is_range = ex
-                    .and_then(|e| Local::<v8::Object>::try_from(e).ok())
+                    .and_then(as_obj)
                     .and_then(|o| get_prop(tc, o, "name"))
                     .is_some_and(|n| n.to_rust_string_lossy(tc) == "RangeError");
                 let g = ex.filter(|_| is_range).map(|e| v8::Global::new(tc, e));
@@ -526,13 +487,7 @@ fn read_usage_sequence<'s>(
     }
 }
 
-pub(super) unsafe extern "C" fn cb_sc_get_public_key(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_sc_get_public_key(scope, global, args, mut rv) {
     let res = (|| -> Result<Local<v8::Value>, Local<v8::Value>> {
         check_sc_brand_and_argc(
             scope,
@@ -544,8 +499,7 @@ pub(super) unsafe extern "C" fn cb_sc_get_public_key(info: *const FunctionCallba
         )?;
         let key = require_crypto_key(scope, global, args.get(0), "getPublicKey", 1)?;
         let seq = read_usage_sequence(scope, global, "getPublicKey", args.get(1))?;
-        let k_alg_o =
-            get_prop(scope, key, "algorithm").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        let k_alg_o = prop_obj(scope, key, "algorithm");
         let name = k_alg_o
             .and_then(|a| get_prop(scope, a, "name"))
             .map(|v| v.to_rust_string_lossy(scope))
@@ -648,4 +602,4 @@ pub(super) unsafe extern "C" fn cb_sc_get_public_key(info: *const FunctionCallba
         Ok(v) => rv.set(sc_resolve(scope, v)),
         Err(e) => rv.set(sc_reject(scope, e)),
     }
-}
+});

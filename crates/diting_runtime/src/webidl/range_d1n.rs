@@ -6,9 +6,13 @@ use super::convert::throw_dom_exception;
 use super::dom_shims_d1c::install_hidden_val;
 use super::finalize_window::{make_native_fn, new_weak_map, RawCb};
 use super::range_ops_d1n::cb_range_method;
+use super::v8_util::{
+    as_arr, as_obj, idx_obj, prop_bool, prop_fn, prop_i32, prop_obj, prop_str, prop_str_lossy,
+    prop_u32, webidl_cb,
+};
 use super::value_families::{build_iface, call_method, seal_iface};
 use std::collections::HashSet;
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
+use v8::{Local, PropertyAttribute};
 
 pub(crate) fn range_d1n_external_refs() -> [RawCb; 6] {
     [
@@ -22,9 +26,7 @@ pub(crate) fn range_d1n_external_refs() -> [RawCb; 6] {
 }
 
 pub(super) fn node_type(scope: &mut v8::PinScope<'_, '_>, n: Local<'_, v8::Object>) -> i32 {
-    get_prop(scope, n, "nodeType")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0)
+    prop_i32(scope, n, "nodeType").unwrap_or(0)
 }
 
 pub(super) fn node_nid(scope: &mut v8::PinScope<'_, '_>, n: Local<'_, v8::Object>) -> i64 {
@@ -44,8 +46,7 @@ pub(super) fn rng_node_length(scope: &mut v8::PinScope<'_, '_>, n: Local<'_, v8:
             .map(|v| v.to_rust_string_lossy(scope).encode_utf16().count() as u32)
             .unwrap_or(0);
     }
-    get_prop(scope, n, "childNodes")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    prop_obj(scope, n, "childNodes")
         .and_then(|cn| get_prop(scope, cn, "length"))
         .and_then(|v| v.uint32_value(scope))
         .unwrap_or(0)
@@ -59,8 +60,7 @@ fn call_op_dom_i32(
     b: &str,
 ) -> Option<i64> {
     let ops = super::domcore_node_d2::ops_obj(scope, global)?;
-    let op_fn =
-        get_prop(scope, ops, "op_dom").and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let op_fn = prop_fn(scope, ops, "op_dom")?;
     let c = v8_str(scope, cmd);
     let av = v8_str(scope, &a.to_string());
     let bv = v8_str(scope, b);
@@ -83,17 +83,11 @@ pub(super) fn rng_node_index(
             }
         }
     }
-    let Some(par) =
-        get_prop(scope, n, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(par) = prop_obj(scope, n, "parentNode") else {
         return 0;
     };
-    if let Some(kids) =
-        get_prop(scope, par, "childNodes").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        let len = get_prop(scope, kids, "length")
-            .and_then(|v| v.uint32_value(scope))
-            .unwrap_or(0);
+    if let Some(kids) = prop_obj(scope, par, "childNodes") {
+        let len = prop_u32(scope, kids, "length").unwrap_or(0);
         for i in 0..len {
             if let Some(ch) = kids.get_index(scope, i) {
                 if rng_same(scope, ch, n.into()) {
@@ -156,7 +150,7 @@ pub(super) fn rng_ancestor_nids(
             break;
         };
         set.insert(node_nid(scope, c));
-        cur = get_prop(scope, c, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        cur = prop_obj(scope, c, "parentNode");
     }
     set
 }
@@ -193,9 +187,7 @@ fn child_index_in_ops(
     child_nid: i32,
 ) -> Option<u32> {
     let pv: Local<v8::Value> = v8::Integer::new(scope, parent_nid).into();
-    let arr = cn_fn
-        .call(scope, ops.into(), &[pv])
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())?;
+    let arr = cn_fn.call(scope, ops.into(), &[pv]).and_then(as_arr)?;
     let len = arr.length();
     (0..len).find(|&i| {
         arr.get_index(scope, i)
@@ -229,10 +221,8 @@ pub(super) fn rng_cmp_same_tree(
     if nid_a >= 0 && nid_b >= 0 && nid_a != nid_b {
         if let Some(ops) = super::domcore_node_d2::ops_obj(scope, global) {
             if let (Some(pn_fn), Some(cn_fn)) = (
-                get_prop(scope, ops, "op_parent_node")
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
-                get_prop(scope, ops, "op_child_nodes")
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
+                prop_fn(scope, ops, "op_parent_node"),
+                prop_fn(scope, ops, "op_child_nodes"),
             ) {
                 let ca = nid_chain(scope, ops, pn_fn, nid_a);
                 let cb = nid_chain(scope, ops, pn_fn, nid_b);
@@ -268,10 +258,7 @@ pub(super) fn rng_cmp_same_tree(
                 let child_a = ca[ia - 1];
                 let child_b = cb[ib - 1];
                 let pv: Local<v8::Value> = v8::Integer::new(scope, lca).into();
-                if let Some(arr) = cn_fn
-                    .call(scope, ops.into(), &[pv])
-                    .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                {
+                if let Some(arr) = cn_fn.call(scope, ops.into(), &[pv]).and_then(as_arr) {
                     let len = arr.length();
                     for i in 0..len {
                         if let Some(cid) = arr
@@ -336,14 +323,14 @@ fn rng_cmp_slow(
     for _ in 0..4096 {
         let Some(c) = cur else { break };
         ca.push(c);
-        cur = get_prop(scope, c, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        cur = prop_obj(scope, c, "parentNode");
     }
     let mut cb: Vec<Local<v8::Object>> = Vec::new();
     let mut cur = Some(nb);
     for _ in 0..4096 {
         let Some(c) = cur else { break };
         cb.push(c);
-        cur = get_prop(scope, c, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        cur = prop_obj(scope, c, "parentNode");
     }
     let mut ia = ca.len();
     let mut ib = cb.len();
@@ -396,15 +383,11 @@ fn shadow_chain<'s>(
     let mut out = Vec::new();
     let mut cur = v8::Local::new(sc, start);
     for _ in 0..4096 {
-        if let Some(p) =
-            get_prop(sc, cur, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(p) = prop_obj(sc, cur, "parentNode") {
             out.push((cur, false));
             cur = p;
         } else if node_type(sc, cur) == 11 {
-            if let Some(h) =
-                get_prop(sc, cur, "host").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(h) = prop_obj(sc, cur, "host") {
                 out.push((cur, true));
                 cur = h;
             } else {
@@ -498,12 +481,10 @@ pub(super) fn latch_range_realm_from_doc(
     {
         return;
     }
-    if let Ok(d) = Local::<v8::Object>::try_from(doc_val) {
+    if let Some(d) = as_obj(doc_val) {
         let win = get_prop(scope, d, "_win")
             .or_else(|| {
-                get_prop(scope, d, "_iframeEl")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    .and_then(|el| get_prop(scope, el, "_iframeWin"))
+                prop_obj(scope, d, "_iframeEl").and_then(|el| get_prop(scope, el, "_iframeWin"))
             })
             .or_else(|| get_prop(scope, d, "defaultView"))
             .filter(|v| v.is_object() && !v.is_null() && !v.strict_equals(global.into()));
@@ -539,19 +520,12 @@ pub(super) fn rng_kid_list<'s>(
     n: Local<'_, v8::Object>,
 ) -> Vec<Local<'s, v8::Object>> {
     let mut out = Vec::new();
-    let Some(kids) =
-        get_prop(scope, n, "childNodes").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(kids) = prop_obj(scope, n, "childNodes") else {
         return out;
     };
-    let len = get_prop(scope, kids, "length")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
+    let len = prop_u32(scope, kids, "length").unwrap_or(0);
     for i in 0..len {
-        if let Some(k) = kids
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(k) = idx_obj(scope, kids, i) {
             out.push(k);
         }
     }
@@ -576,7 +550,7 @@ pub(super) fn common_ancestor<'s>(
         if set_a.contains(&node_nid(scope, c)) {
             return Some(c);
         }
-        cur = get_prop(scope, c, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        cur = prop_obj(scope, c, "parentNode");
     }
     None
 }
@@ -619,21 +593,13 @@ fn walk_range_text_depth(
             }
         }
     }
-    if let Some(kids) =
-        get_prop(scope, node, "childNodes").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        let len = get_prop(scope, kids, "length")
-            .and_then(|v| v.uint32_value(scope))
-            .unwrap_or(0)
-            .min(100_000);
+    if let Some(kids) = prop_obj(scope, node, "childNodes") {
+        let len = prop_u32(scope, kids, "length").unwrap_or(0).min(100_000);
         for i in 0..len {
             if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
                 break;
             }
-            if let Some(ch) = kids
-                .get_index(scope, i)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(ch) = idx_obj(scope, kids, i) {
                 walk_range_text_depth(scope, global, ch, start, end, out, depth + 1);
             }
         }
@@ -644,13 +610,7 @@ pub(crate) use super::selection_text_d1n::{
     adjust_ranges_for_replace_data, register_live_range_node,
 };
 
-unsafe extern "C" fn cb_range_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_range_ctor(scope, global, args, mut rv) {
     let this = args.this();
     let d = get_prop(scope, global, "document")
         .filter(|v| !v.is_undefined())
@@ -671,15 +631,10 @@ unsafe extern "C" fn cb_range_ctor(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set(this.into());
-}
+});
 
 // 0: startContainer, 1: startOffset, 2: endContainer, 3: endOffset, 4: collapsed, 5: commonAncestorContainer
-unsafe extern "C" fn cb_range_getter(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_range_getter(scope, args, mut rv) {
     let this = args.this();
     let op = args.data().int32_value(scope).unwrap_or(-1);
     match op {
@@ -712,10 +667,8 @@ unsafe extern "C" fn cb_range_getter(info: *const FunctionCallbackInfo) {
             rv.set(v8::Boolean::new(scope, c).into());
         }
         5 => {
-            let sc =
-                get_prop(scope, this, "_sc").and_then(|v| Local::<v8::Object>::try_from(v).ok());
-            let ec =
-                get_prop(scope, this, "_ec").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            let sc = prop_obj(scope, this, "_sc");
+            let ec = prop_obj(scope, this, "_ec");
             if let (Some(sc), Some(ec)) = (sc, ec) {
                 if let Some(cac) = common_ancestor(scope, sc, ec) {
                     rv.set(cac.into());
@@ -726,15 +679,9 @@ unsafe extern "C" fn cb_range_getter(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
-unsafe extern "C" fn cb_rng_cmp(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_rng_cmp(scope, global, args, mut rv) {
     let (Ok(na), Ok(nb)) = (
         Local::<v8::Object>::try_from(args.get(0)),
         Local::<v8::Object>::try_from(args.get(2)),
@@ -746,22 +693,16 @@ unsafe extern "C" fn cb_rng_cmp(info: *const FunctionCallbackInfo) {
     let ob = args.get(3).uint32_value(scope).unwrap_or(0);
     let c = rng_cmp(scope, global, na, oa, nb, ob);
     rv.set(v8::Integer::new(scope, c).into());
-}
+});
 
-unsafe extern "C" fn cb_rng_node_index(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Ok(n) = Local::<v8::Object>::try_from(args.get(0)) else {
+webidl_cb!(fn cb_rng_node_index(scope, global, args, mut rv) {
+    let Some(n) = as_obj(args.get(0)) else {
         rv.set(v8::Integer::new(scope, 0).into());
         return;
     };
     let idx = rng_node_index(scope, global, n);
     rv.set(v8::Integer::new_from_unsigned(scope, idx).into());
-}
+});
 
 fn def_getter(
     scope: &mut v8::PinScope<'_, '_>,
@@ -771,9 +712,7 @@ fn def_getter(
     cb: RawCb,
     op: i32,
 ) {
-    let Some(obj_ctor) =
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(obj_ctor) = prop_obj(scope, global, "Object") else {
         return;
     };
     let dv = v8::Integer::new(scope, op);
@@ -798,9 +737,7 @@ pub(super) fn install_range_and_static_range(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<v8::Object>,
 ) {
-    let has_od = get_prop(scope, global, "__diting_ownerDocs")
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(false);
+    let has_od = prop_bool(scope, global, "__diting_ownerDocs");
     if !has_od {
         if let Some(wm) = new_weak_map(scope, global) {
             let k = v8_str(scope, "__diting_ownerDocs");
@@ -915,9 +852,7 @@ pub(super) fn install_range_and_static_range(
 // ============================================================================
 
 fn node_name_str(scope: &mut v8::PinScope<'_, '_>, n: Local<'_, v8::Object>) -> String {
-    get_prop(scope, n, "nodeName")
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default()
+    prop_str_lossy(scope, n, "nodeName").unwrap_or_default()
 }
 
 fn editing_host_of<'s>(
@@ -930,8 +865,7 @@ fn editing_host_of<'s>(
     for _ in 0..128 {
         let c = cur?;
         if node_type(scope, c) == 1 {
-            let is_ce =
-                get_prop(scope, c, "isContentEditable").is_some_and(|v| v.boolean_value(scope));
+            let is_ce = prop_bool(scope, c, "isContentEditable");
             if is_ce {
                 started = true;
                 top = Some(c);
@@ -941,7 +875,7 @@ fn editing_host_of<'s>(
                 return None;
             }
         }
-        cur = get_prop(scope, c, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        cur = prop_obj(scope, c, "parentNode");
     }
     top
 }
@@ -976,9 +910,7 @@ fn collect_flow_texts<'s>(
             *line_seq += 1;
             return;
         }
-        if editable_only
-            && !get_prop(scope, node, "isContentEditable").is_some_and(|v| v.boolean_value(scope))
-        {
+        if editable_only && !prop_bool(scope, node, "isContentEditable") {
             return;
         }
         if super::selection_text_d1n::sel_is_block(scope, node)
@@ -988,27 +920,16 @@ fn collect_flow_texts<'s>(
             *line_seq += 1;
         }
     } else if nt == 3 || nt == 4 {
-        let data = get_prop(scope, node, "data")
-            .filter(|v| v.is_string())
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
+        let data = prop_str(scope, node, "data").unwrap_or_default();
         if editable_only || !data.trim().is_empty() {
             out.push(FlowEntry::Text(node, cur_blk, *line_seq));
         }
         return;
     }
-    if let Some(kids) =
-        get_prop(scope, node, "childNodes").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        let len = get_prop(scope, kids, "length")
-            .and_then(|v| v.uint32_value(scope))
-            .unwrap_or(0)
-            .min(4096);
+    if let Some(kids) = prop_obj(scope, node, "childNodes") {
+        let len = prop_u32(scope, kids, "length").unwrap_or(0).min(4096);
         for i in 0..len {
-            if let Some(ch) = kids
-                .get_index(scope, i)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(ch) = idx_obj(scope, kids, i) {
                 collect_flow_texts(scope, ch, editable_only, next_blk, line_seq, out, depth + 1);
             }
         }
@@ -1060,14 +981,10 @@ pub(super) fn sel_modify_impl<'s>(
 
     let edit_host = editing_host_of(scope, fn_obj);
     let editable_only = edit_host.is_some();
-    let doc = get_prop(scope, sel, "_doc")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .or_else(|| {
-            get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        });
+    let doc = prop_obj(scope, sel, "_doc").or_else(|| prop_obj(scope, global, "document"));
     let root = edit_host.unwrap_or_else(|| {
         doc.and_then(|d| get_prop(scope, d, "body"))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
             .or(doc)
             .unwrap_or(fn_obj)
     });
@@ -1104,10 +1021,7 @@ pub(super) fn sel_modify_impl<'s>(
         return;
     };
 
-    let data = get_prop(scope, cur_node, "data")
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let data = prop_str(scope, cur_node, "data").unwrap_or_default();
     let units: Vec<u16> = data.encode_utf16().collect();
     let len = units.len() as u32;
 
@@ -1117,15 +1031,12 @@ pub(super) fn sel_modify_impl<'s>(
                 let base_rtl = super::selection_d1n::paragraph_is_rtl(scope, cur_node, &units);
                 let cur_nid = node_nid(scope, cur_node) as i32;
                 let vpk = super::selection_d1n::sel_vis_k_priv(scope);
-                let prev_k = sel
-                    .get_private(scope, vpk)
-                    .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                    .and_then(|a| {
-                        let n = a.get_index(scope, 0)?.int32_value(scope)?;
-                        let o = a.get_index(scope, 1)?.uint32_value(scope)?;
-                        let k = a.get_index(scope, 2)?.uint32_value(scope)? as usize;
-                        (n == cur_nid && o == cur_u32).then_some(k)
-                    });
+                let prev_k = sel.get_private(scope, vpk).and_then(as_arr).and_then(|a| {
+                    let n = a.get_index(scope, 0)?.int32_value(scope)?;
+                    let o = a.get_index(scope, 1)?.uint32_value(scope)?;
+                    let k = a.get_index(scope, 2)?.uint32_value(scope)? as usize;
+                    (n == cur_nid && o == cur_u32).then_some(k)
+                });
                 if let Some((next_off, next_k)) = super::selection_d1n::bidi_visual_char_step(
                     &units, cur_u32, forward, base_rtl, prev_k,
                 ) {

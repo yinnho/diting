@@ -11,6 +11,10 @@ use super::domcore_node_d2::{has_proto_fast, is_native_shadow_root, nid_val, ops
 use super::domcore_node_tree_d2::collect_array_like;
 use super::finalize_window::{make_native_fn, RawCb};
 use super::svg_values_d1q::{svg_throw_dom, svg_throw_type};
+use super::v8_util::{
+    as_arr, as_map, as_obj, prop_bool, prop_fn, prop_i32, prop_obj, prop_str_lossy, set_prop_bool,
+    webidl_cb,
+};
 
 pub(crate) fn domcore_move_before_external_refs() -> [RawCb; 3] {
     [
@@ -27,27 +31,23 @@ pub(crate) fn is_dom_node(
     global: Local<'_, v8::Object>,
     val: Local<'_, v8::Value>,
 ) -> bool {
-    let Ok(obj) = Local::<v8::Object>::try_from(val) else {
+    let Some(obj) = as_obj(val) else {
         return false;
     };
     if super::value_families::is_instance_of_global(scope, global, val, "Node") {
         return true;
     }
     if get_prop(scope, obj, "_iframeEl").is_some_and(|v| !v.is_undefined())
-        && get_prop(scope, obj, "nodeType").and_then(|v| v.int32_value(scope)) == Some(9)
+        && prop_i32(scope, obj, "nodeType") == Some(9)
     {
         return true;
     }
-    if let Some(od) =
-        get_prop(scope, obj, "ownerDocument").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(od) = prop_obj(scope, obj, "ownerDocument") {
         if let Some(win) = get_prop(scope, od, "_win")
             .or_else(|| get_prop(scope, od, "defaultView"))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
         {
-            if let Some(node_ctor) =
-                get_prop(scope, win, "Node").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(node_ctor) = prop_obj(scope, win, "Node") {
                 if obj.instance_of(scope, node_ctor).unwrap_or(false) {
                     return true;
                 }
@@ -90,7 +90,7 @@ pub(crate) fn req_dom_node_arg<'s>(
         );
         return None;
     }
-    Local::<v8::Object>::try_from(val).ok()
+    as_obj(val)
 }
 
 /// Fast variant of [`req_dom_node_arg`] when the caller already holds the
@@ -104,7 +104,7 @@ pub(crate) fn req_dom_node_arg_fast<'s>(
     mth: &str,
 ) -> Option<(Local<'s, v8::Object>, bool)> {
     if args.length() >= 1 {
-        if let Ok(obj) = Local::<v8::Object>::try_from(args.get(0)) {
+        if let Some(obj) = as_obj(args.get(0)) {
             if ep.is_some_and(|p| has_proto_fast(scope, obj, p)) {
                 return Some((obj, true));
             }
@@ -151,7 +151,7 @@ pub(crate) fn opt_dom_node_arg<'s>(
         );
         return Err(());
     }
-    Ok(Local::<v8::Object>::try_from(val).ok())
+    Ok(as_obj(val))
 }
 
 /// Validates `(newChild, oldChild)` for `Node.prototype.replaceChild` (min 2 args).
@@ -247,7 +247,7 @@ pub(crate) fn is_host_including_inclusive_ancestor(
         let next = get_prop(scope, c, "parentNode")
             .filter(|v| v.is_object() && !v.is_null())
             .or_else(|| get_prop(scope, c, "host").filter(|v| v.is_object() && !v.is_null()))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            .and_then(as_obj);
         cur = next.filter(|n| !n.strict_equals(c.into()));
     }
     false
@@ -259,9 +259,7 @@ pub(crate) fn notify_frag_insert(
     parent: Local<'_, v8::Object>,
     kids: &[Local<'_, v8::Object>],
 ) {
-    if kids.is_empty()
-        || !get_prop(scope, global, "__moCount").is_some_and(|v| v.boolean_value(scope))
-    {
+    if kids.is_empty() || !prop_bool(scope, global, "__moCount") {
         return;
     }
     let added = v8::Array::new(scope, kids.len() as i32);
@@ -271,12 +269,10 @@ pub(crate) fn notify_frag_insert(
     }
     let empty = v8::Array::new(scope, 0);
     let nl: Local<v8::Value> = v8::null(scope).into();
-    let prev_nid = get_prop(scope, kids[0], "previousSibling")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let prev_nid = prop_obj(scope, kids[0], "previousSibling")
         .map(|o| nid_val(scope, o))
         .unwrap_or(nl);
-    let next_nid = get_prop(scope, kids[kids.len() - 1], "nextSibling")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let next_nid = prop_obj(scope, kids[kids.len() - 1], "nextSibling")
         .map(|o| nid_val(scope, o))
         .unwrap_or(nl);
     let cl = v8_str(scope, "childList");
@@ -308,16 +304,14 @@ pub(crate) fn validate_fragment_for_doc(
     is_replace: bool,
     mth: &str,
 ) -> bool {
-    if get_prop(scope, parent, "nodeType").and_then(|v| v.int32_value(scope)) != Some(9) {
+    if prop_i32(scope, parent, "nodeType") != Some(9) {
         return true;
     }
     let mut frag_elems = 0usize;
     let mut frag_dts = 0usize;
     let mut saw_elem = false;
     for &k in kids {
-        let kt = get_prop(scope, k, "nodeType")
-            .and_then(|v| v.int32_value(scope))
-            .unwrap_or(0);
+        let kt = prop_i32(scope, k, "nodeType").unwrap_or(0);
         if matches!(kt, 3 | 4) {
             svg_throw_dom(
                 scope,
@@ -356,8 +350,7 @@ pub(crate) fn validate_fragment_for_doc(
         return false;
     }
     if frag_elems == 1 || frag_dts == 1 {
-        let doc_kids = get_prop(scope, parent, "childNodes")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        let doc_kids = prop_obj(scope, parent, "childNodes")
             .map(|cn| collect_array_like(scope, cn))
             .unwrap_or_default();
         let ref_pos =
@@ -366,9 +359,7 @@ pub(crate) fn validate_fragment_for_doc(
             if is_replace && ref_pos == Some(idx) {
                 continue;
             }
-            let dkt = get_prop(scope, *dk, "nodeType")
-                .and_then(|v| v.int32_value(scope))
-                .unwrap_or(0);
+            let dkt = prop_i32(scope, *dk, "nodeType").unwrap_or(0);
             if frag_elems == 1 {
                 if dkt == 1 {
                     svg_throw_dom(
@@ -440,10 +431,10 @@ pub(crate) fn pre_remove_for_move_or_insert(
             .filter(|&pid| pid >= 0)
             .and_then(|pid| {
                 let pv = v8::Integer::new(scope, pid);
-                Local::<v8::Object>::try_from(wrap_node(scope, global, pv.into())).ok()
+                as_obj(wrap_node(scope, global, pv.into()))
             })
     } else {
-        get_prop(scope, c, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        prop_obj(scope, c, "parentNode")
     };
     let this_has_ranges = ref_o.is_some()
         && super::domcore_node_d2::nid_i32(scope, this).is_some_and(|pid| {
@@ -480,10 +471,9 @@ fn invoke_custom_element_move_reactions(
     global: Local<'_, v8::Object>,
     root: Local<'_, v8::Object>,
 ) {
-    let has_ce = get_prop(scope, global, "customElements")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let has_ce = prop_obj(scope, global, "customElements")
         .and_then(|ce| get_prop(scope, ce, "_registry"))
-        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+        .and_then(as_map)
         .is_some_and(|m| m.size() > 0);
     if !has_ce {
         return;
@@ -495,36 +485,28 @@ fn invoke_custom_element_move_reactions(
         if visited > 16_384 {
             break;
         }
-        if get_prop(scope, el, "nodeType").and_then(|v| v.int32_value(scope)) == Some(1) {
+        if prop_i32(scope, el, "nodeType") == Some(1) {
             let is_custom = get_prop(scope, el, "localName")
                 .filter(|v| v.is_string())
                 .is_some_and(|v| v.to_rust_string_lossy(scope).contains('-'))
                 || get_prop(scope, el, "connectedMoveCallback").is_some_and(|v| v.is_function());
             if is_custom {
-                if let Some(f) = get_prop(scope, el, "connectedMoveCallback")
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                {
+                if let Some(f) = prop_fn(scope, el, "connectedMoveCallback") {
                     v8::tc_scope!(let tc, scope);
                     let _ = f.call(tc, el.into(), &[]);
                 } else {
-                    if let Some(f) = get_prop(scope, el, "disconnectedCallback")
-                        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                    {
+                    if let Some(f) = prop_fn(scope, el, "disconnectedCallback") {
                         v8::tc_scope!(let tc, scope);
                         let _ = f.call(tc, el.into(), &[]);
                     }
-                    if let Some(f) = get_prop(scope, el, "connectedCallback")
-                        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                    {
+                    if let Some(f) = prop_fn(scope, el, "connectedCallback") {
                         v8::tc_scope!(let tc, scope);
                         let _ = f.call(tc, el.into(), &[]);
                     }
                 }
             }
         }
-        if let Some(ch) =
-            get_prop(scope, el, "childNodes").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(ch) = prop_obj(scope, el, "childNodes") {
             let kids = collect_array_like(scope, ch);
             for k in kids.into_iter().rev() {
                 stack.push(k);
@@ -532,7 +514,7 @@ fn invoke_custom_element_move_reactions(
         }
         if let Some(sr) = get_prop(scope, el, "_shadowRoot")
             .or_else(|| get_prop(scope, el, "shadowRoot"))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
         {
             stack.push(sr);
         }
@@ -552,7 +534,7 @@ fn collect_subtree_nonces<'s>(
         if visited > 4096 {
             break;
         }
-        if get_prop(scope, el, "nodeType").and_then(|v| v.int32_value(scope)) == Some(1) {
+        if prop_i32(scope, el, "nodeType") == Some(1) {
             if let Some(val) = call_method(scope, el, "getAttribute", &[nk.into()])
                 .filter(|v| v.is_string())
                 .map(|v| v.to_rust_string_lossy(scope))
@@ -562,9 +544,7 @@ fn collect_subtree_nonces<'s>(
                 }
             }
         }
-        if let Some(ch) =
-            get_prop(scope, el, "childNodes").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(ch) = prop_obj(scope, el, "childNodes") {
             for k in collect_array_like(scope, ch) {
                 stack.push(k);
             }
@@ -585,19 +565,13 @@ fn collect_selected_options<'s>(
         if visited > 4096 {
             break;
         }
-        if get_prop(scope, el, "nodeType").and_then(|v| v.int32_value(scope)) == Some(1) {
-            let tag = get_prop(scope, el, "tagName")
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
-            if tag.eq_ignore_ascii_case("OPTION")
-                && get_prop(scope, el, "selected").is_some_and(|v| v.boolean_value(scope))
-            {
+        if prop_i32(scope, el, "nodeType") == Some(1) {
+            let tag = prop_str_lossy(scope, el, "tagName").unwrap_or_default();
+            if tag.eq_ignore_ascii_case("OPTION") && prop_bool(scope, el, "selected") {
                 out.push(el);
             }
         }
-        if let Some(ch) =
-            get_prop(scope, el, "childNodes").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(ch) = prop_obj(scope, el, "childNodes") {
             for k in collect_array_like(scope, ch) {
                 stack.push(k);
             }
@@ -611,17 +585,15 @@ fn queue_slotchange_if_fallback_slot(
     global: Local<'_, v8::Object>,
     slot_el: Local<'_, v8::Object>,
 ) {
-    if get_prop(scope, slot_el, "nodeType").and_then(|v| v.int32_value(scope)) != Some(1) {
+    if prop_i32(scope, slot_el, "nodeType") != Some(1) {
         return;
     }
-    let tag = get_prop(scope, slot_el, "tagName")
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let tag = prop_str_lossy(scope, slot_el, "tagName").unwrap_or_default();
     if !tag.eq_ignore_ascii_case("SLOT") {
         return;
     }
     let assigned_len = call_method(scope, slot_el, "assignedNodes", &[])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .and_then(|a| get_prop(scope, a, "length"))
         .and_then(|v| v.uint32_value(scope))
         .unwrap_or(0);
@@ -633,16 +605,13 @@ fn queue_slotchange_if_fallback_slot(
          args: FunctionCallbackArguments<'_>,
          _rv: ReturnValue<'_>| {
             let g = sc.get_current_context().global(sc);
-            let Ok(sl) = Local::<v8::Object>::try_from(args.data()) else {
+            let Some(sl) = as_obj(args.data()) else {
                 return;
             };
-            if let Some(ev_ctor) =
-                get_prop(sc, g, "Event").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            {
+            if let Some(ev_ctor) = prop_fn(sc, g, "Event") {
                 let nm = v8_str(sc, "slotchange");
                 let init = v8::Object::new(sc);
-                let tr = v8::Boolean::new(sc, true);
-                set_prop(sc, init, "bubbles", tr.into());
+                set_prop_bool(sc, init, "bubbles", true);
                 if let Some(ev) = ev_ctor.new_instance(sc, &[nm.into(), init.into()]) {
                     let _ = call_method(sc, sl, "dispatchEvent", &[ev.into()]);
                 }
@@ -666,14 +635,13 @@ fn schedule_move_before_focus_fixup(
          args: FunctionCallbackArguments<'_>,
          _rv: ReturnValue<'_>| {
             let g = sc.get_current_context().global(sc);
-            let Ok(f_el) = Local::<v8::Object>::try_from(args.data()) else {
+            let Some(f_el) = as_obj(args.data()) else {
                 return;
             };
             if !get_prop(sc, g, "__diting_focused").is_some_and(|v| v.strict_equals(f_el.into())) {
                 return;
             }
-            let mut unfocusable =
-                !get_prop(sc, f_el, "isConnected").is_some_and(|v| v.boolean_value(sc));
+            let mut unfocusable = !prop_bool(sc, f_el, "isConnected");
             if !unfocusable {
                 let inert_k = v8_str(sc, "inert");
                 let hidden_k = v8_str(sc, "hidden");
@@ -682,7 +650,7 @@ fn schedule_move_before_focus_fixup(
                     let Some(c) = cur else {
                         break;
                     };
-                    if get_prop(sc, c, "nodeType").and_then(|v| v.int32_value(sc)) == Some(1) {
+                    if prop_i32(sc, c, "nodeType") == Some(1) {
                         let has_inert = call_method(sc, c, "hasAttribute", &[inert_k.into()])
                             .is_some_and(|v| v.boolean_value(sc));
                         let has_hidden = call_method(sc, c, "hasAttribute", &[hidden_k.into()])
@@ -691,15 +659,11 @@ fn schedule_move_before_focus_fixup(
                             unfocusable = true;
                             break;
                         }
-                        if let Some(cs) = call_global(sc, g, "getComputedStyle", &[c.into()])
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        if let Some(cs) =
+                            call_global(sc, g, "getComputedStyle", &[c.into()]).and_then(as_obj)
                         {
-                            let disp = get_prop(sc, cs, "display")
-                                .map(|v| v.to_rust_string_lossy(sc))
-                                .unwrap_or_default();
-                            let vis = get_prop(sc, cs, "visibility")
-                                .map(|v| v.to_rust_string_lossy(sc))
-                                .unwrap_or_default();
+                            let disp = prop_str_lossy(sc, cs, "display").unwrap_or_default();
+                            let vis = prop_str_lossy(sc, cs, "visibility").unwrap_or_default();
                             if disp == "none" || vis == "hidden" {
                                 unfocusable = true;
                                 break;
@@ -711,7 +675,7 @@ fn schedule_move_before_focus_fixup(
                         .or_else(|| {
                             get_prop(sc, c, "host").filter(|v| v.is_object() && !v.is_null())
                         })
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+                        .and_then(as_obj);
                     cur = next;
                 }
             }
@@ -735,25 +699,19 @@ pub(crate) fn perform_atomic_move_before<'s>(
     mut ref_opt: Option<Local<'s, v8::Object>>,
 ) -> bool {
     if ref_opt.is_some_and(|r| r.strict_equals(node.into())) {
-        ref_opt = get_prop(scope, node, "nextSibling")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        ref_opt = prop_obj(scope, node, "nextSibling");
     }
-    let was_connected =
-        get_prop(scope, node, "isConnected").is_some_and(|v| v.boolean_value(scope));
-    let old_parent =
-        get_prop(scope, node, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let was_connected = prop_bool(scope, node, "isConnected");
+    let old_parent = prop_obj(scope, node, "parentNode");
     let saved_nonces = collect_subtree_nonces(scope, node);
     let saved_selected_opts = collect_selected_options(scope, node);
-    let moved_focused = get_prop(scope, global, "__diting_focused")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let moved_focused = prop_obj(scope, global, "__diting_focused")
         .filter(|f| super::range_ops_d1n::is_shadow_including_descendant(scope, *f, node));
     let nl: Local<v8::Value> = v8::null(scope).into();
-    let old_prev = get_prop(scope, node, "previousSibling")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let old_prev = prop_obj(scope, node, "previousSibling")
         .map(|o| nid_val(scope, o))
         .unwrap_or(nl);
-    let old_next = get_prop(scope, node, "nextSibling")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let old_next = prop_obj(scope, node, "nextSibling")
         .map(|o| nid_val(scope, o))
         .unwrap_or(nl);
     super::treewalker_api::pre_remove_node_iterators(scope, global, node);
@@ -797,12 +755,12 @@ pub(crate) fn perform_atomic_move_before<'s>(
             }
         }
     }
-    if let Ok(sc) = Local::<v8::Object>::try_from(sv) {
+    if let Some(sc) = as_obj(sv) {
         if let Some(nd) = get_prop(scope, sc, "nd") {
             let _ = call_global(scope, global, "_namedDelta", &[nd]);
         }
     }
-    if get_prop(scope, global, "__moCount").is_some_and(|v| v.boolean_value(scope)) {
+    if prop_bool(scope, global, "__moCount") {
         let cl = v8_str(scope, "childList");
         let empty = v8::Array::new(scope, 0);
         let one = v8::Array::new(scope, 1);
@@ -825,12 +783,10 @@ pub(crate) fn perform_atomic_move_before<'s>(
                 ],
             );
         }
-        let new_prev = get_prop(scope, node, "previousSibling")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        let new_prev = prop_obj(scope, node, "previousSibling")
             .map(|o| nid_val(scope, o))
             .unwrap_or(nl);
-        let new_next = get_prop(scope, node, "nextSibling")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        let new_next = prop_obj(scope, node, "nextSibling")
             .map(|o| nid_val(scope, o))
             .unwrap_or(nl);
         let pnid = nid_val(scope, parent);
@@ -860,137 +816,119 @@ pub(crate) fn perform_atomic_move_before<'s>(
     if let Some(f_el) = moved_focused {
         schedule_move_before_focus_fixup(scope, global, f_el);
     }
-    if was_connected && get_prop(scope, node, "isConnected").is_some_and(|v| v.boolean_value(scope))
-    {
+    if was_connected && prop_bool(scope, node, "isConnected") {
         invoke_custom_element_move_reactions(scope, global, node);
     }
     true
 }
 
-/// Spec-compliant `Document.prototype.adoptNode(node)` enforcing WebIDL `Node`
-/// checking, `NotSupportedError` for `Document`, `HierarchyRequestError` for
-/// `ShadowRoot`, and proper `Attr` detachment from `ownerElement`.
-unsafe extern "C" fn cb_doc_adopt_node_v2(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "Document", "adoptNode") {
-        return;
-    }
-    let this = args.this();
-    let global = scope.get_current_context().global(scope);
-    if get_prop(scope, this, "nodeType").and_then(|v| v.int32_value(scope)) != Some(9) {
-        svg_throw_type(scope, "Illegal invocation");
-        return;
-    }
-    let Some(node) = req_dom_node_arg(scope, global, &args, 0, "Document", "adoptNode") else {
-        return;
-    };
-    let nt = get_prop(scope, node, "nodeType")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
-    if nt == 9 {
-        svg_throw_dom(
-            scope,
-            "Failed to execute 'adoptNode' on 'Document': The node provided is of type 'DOCUMENT_NODE', which may not be adopted.",
-            "NotSupportedError",
-        );
-        return;
-    }
-    if nt == 11 && is_native_shadow_root(scope, global, node.into()) {
-        svg_throw_dom(
-            scope,
-            "Failed to execute 'adoptNode' on 'Document': The node provided is a shadow root, which may not be adopted.",
-            "HierarchyRequestError",
-        );
-        return;
-    }
-    if nt == 2 {
-        // Attr node: preserve value, detach from ownerElement if attached, update ownerDocument.
-        let val_snap = get_prop(scope, node, "value").filter(|v| v.is_string());
-        if let Some(owner_el) = get_prop(scope, node, "ownerElement")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            v8::tc_scope!(let tc, scope);
-            let _ = call_method(tc, owner_el, "removeAttributeNode", &[node.into()]);
-            if tc.has_caught() {
-                tc.reset();
+webidl_cb!(
+    /// Spec-compliant `Document.prototype.adoptNode(node)` enforcing WebIDL `Node`
+    /// checking, `NotSupportedError` for `Document`, `HierarchyRequestError` for
+    /// `ShadowRoot`, and proper `Attr` detachment from `ownerElement`.
+    fn cb_doc_adopt_node_v2(scope, args, mut rv) {
+        if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "Document", "adoptNode") {
+            return;
+        }
+        let this = args.this();
+        let global = scope.get_current_context().global(scope);
+        if prop_i32(scope, this, "nodeType") != Some(9) {
+            svg_throw_type(scope, "Illegal invocation");
+            return;
+        }
+        let Some(node) = req_dom_node_arg(scope, global, &args, 0, "Document", "adoptNode") else {
+            return;
+        };
+        let nt = prop_i32(scope, node, "nodeType").unwrap_or(0);
+        if nt == 9 {
+            svg_throw_dom(
+                scope,
+                "Failed to execute 'adoptNode' on 'Document': The node provided is of type 'DOCUMENT_NODE', which may not be adopted.",
+                "NotSupportedError",
+            );
+            return;
+        }
+        if nt == 11 && is_native_shadow_root(scope, global, node.into()) {
+            svg_throw_dom(
+                scope,
+                "Failed to execute 'adoptNode' on 'Document': The node provided is a shadow root, which may not be adopted.",
+                "HierarchyRequestError",
+            );
+            return;
+        }
+        if nt == 2 {
+            // Attr node: preserve value, detach from ownerElement if attached, update ownerDocument.
+            let val_snap = get_prop(scope, node, "value").filter(|v| v.is_string());
+            if let Some(owner_el) = prop_obj(scope, node, "ownerElement") {
+                v8::tc_scope!(let tc, scope);
+                let _ = call_method(tc, owner_el, "removeAttributeNode", &[node.into()]);
+                if tc.has_caught() {
+                    tc.reset();
+                }
             }
-        }
-        if let Some(slot_o) = call_global(scope, global, "__diting_liftSlot", &[node.into()])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            let nl: Local<v8::Value> = v8::null(scope).into();
-            set_prop(scope, slot_o, "ownerElement", nl);
-        }
-        if let Some(vs) = val_snap {
-            set_prop(scope, node, "_v", vs);
-        }
-        if let Some(od) = get_prop(scope, global, "__diting_ownerDocs")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            let _ = call_method(scope, od, "set", &[node.into(), this.into()]);
-        }
-        rv.set(node.into());
-        return;
-    }
-    let old_doc_opt =
-        get_prop(scope, node, "ownerDocument").filter(|v| v.is_object() && !v.is_null());
-    let doc_changed = old_doc_opt.is_none_or(|od| !od.strict_equals(this.into()));
-    let out = super::face_d1q::adopt_node_impl(scope, global, this, node.into());
-    // HTML §4.12.3 template adopting steps & CSSOM constructable stylesheet
-    // adoption steps: adopt every `<template>`'s content into the target
-    // document's template owner doc, and clear `adoptedStyleSheets` on any
-    // shadow roots when moving across documents.
-    let tpl_doc = super::htmlelem_sub_d2::appropriate_template_owner_doc(scope, global, this);
-    let mut stack = vec![node];
-    let mut visited = 0usize;
-    while let Some(cur) = stack.pop() {
-        visited += 1;
-        if visited > 16_384 || ((visited & 0x3ff) == 0 && scope.is_execution_terminating()) {
-            break;
-        }
-        if doc_changed {
-            if let Some(sr) = get_prop(scope, cur, "_shadowRoot")
-                .filter(|v| v.is_object() && !v.is_null())
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            if let Some(slot_o) =
+                call_global(scope, global, "__diting_liftSlot", &[node.into()]).and_then(as_obj)
             {
-                let empty = v8::Array::new(scope, 0);
-                let _ = call_global(scope, global, "__adoptedSet", &[sr.into(), empty.into()]);
-                stack.push(sr);
+                let nl: Local<v8::Value> = v8::null(scope).into();
+                set_prop(scope, slot_o, "ownerElement", nl);
+            }
+            if let Some(vs) = val_snap {
+                set_prop(scope, node, "_v", vs);
+            }
+            if let Some(od) = prop_obj(scope, global, "__diting_ownerDocs") {
+                let _ = call_method(scope, od, "set", &[node.into(), this.into()]);
+            }
+            rv.set(node.into());
+            return;
+        }
+        let old_doc_opt =
+            get_prop(scope, node, "ownerDocument").filter(|v| v.is_object() && !v.is_null());
+        let doc_changed = old_doc_opt.is_none_or(|od| !od.strict_equals(this.into()));
+        let out = super::face_d1q::adopt_node_impl(scope, global, this, node.into());
+        // HTML §4.12.3 template adopting steps & CSSOM constructable stylesheet
+        // adoption steps: adopt every `<template>`'s content into the target
+        // document's template owner doc, and clear `adoptedStyleSheets` on any
+        // shadow roots when moving across documents.
+        let tpl_doc = super::htmlelem_sub_d2::appropriate_template_owner_doc(scope, global, this);
+        let mut stack = vec![node];
+        let mut visited = 0usize;
+        while let Some(cur) = stack.pop() {
+            visited += 1;
+            if visited > 16_384 || ((visited & 0x3ff) == 0 && scope.is_execution_terminating()) {
+                break;
+            }
+            if doc_changed {
+                if let Some(sr) = get_prop(scope, cur, "_shadowRoot")
+                    .filter(|v| v.is_object() && !v.is_null())
+                    .and_then(as_obj)
+                {
+                    let empty = v8::Array::new(scope, 0);
+                    let _ = call_global(scope, global, "__adoptedSet", &[sr.into(), empty.into()]);
+                    stack.push(sr);
+                }
+            }
+            let is_html_tpl = prop_i32(scope, cur, "nodeType") == Some(1)
+                && prop_str_lossy(scope, cur, "localName").as_deref() == Some("template")
+                && prop_str_lossy(scope, cur, "namespaceURI").as_deref()
+                    == Some("http://www.w3.org/1999/xhtml");
+            if is_html_tpl {
+                if let Some(content) = get_prop(scope, cur, "content")
+                    .filter(|v| v.is_object() && !v.is_null())
+                    .and_then(as_obj)
+                {
+                    let _ = super::face_d1q::adopt_node_impl(scope, global, tpl_doc, content.into());
+                    stack.push(content);
+                }
+            }
+            if let Some(cn) = prop_obj(scope, cur, "childNodes") {
+                for ch in collect_array_like(scope, cn) {
+                    stack.push(ch);
+                }
             }
         }
-        let is_html_tpl = get_prop(scope, cur, "nodeType").and_then(|v| v.int32_value(scope))
-            == Some(1)
-            && get_prop(scope, cur, "localName")
-                .map(|v| v.to_rust_string_lossy(scope))
-                .as_deref()
-                == Some("template")
-            && get_prop(scope, cur, "namespaceURI")
-                .map(|v| v.to_rust_string_lossy(scope))
-                .as_deref()
-                == Some("http://www.w3.org/1999/xhtml");
-        if is_html_tpl {
-            if let Some(content) = get_prop(scope, cur, "content")
-                .filter(|v| v.is_object() && !v.is_null())
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                let _ = super::face_d1q::adopt_node_impl(scope, global, tpl_doc, content.into());
-                stack.push(content);
-            }
-        }
-        if let Some(cn) =
-            get_prop(scope, cur, "childNodes").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            for ch in collect_array_like(scope, cn) {
-                stack.push(ch);
-            }
-        }
+        rv.set(out);
     }
-    rv.set(out);
-}
+);
 
 fn throw_dom_in_receiver_realm(
     scope: &mut v8::PinScope<'_, '_>,
@@ -999,24 +937,21 @@ fn throw_dom_in_receiver_realm(
     msg: &str,
     name: &str,
 ) {
-    let doc = if get_prop(scope, recv, "nodeType").and_then(|v| v.int32_value(scope)) == Some(9) {
+    let doc = if prop_i32(scope, recv, "nodeType") == Some(9) {
         Some(recv)
     } else {
-        get_prop(scope, recv, "ownerDocument").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        prop_obj(scope, recv, "ownerDocument")
     };
     let realm_win = doc.and_then(|d| {
-        get_prop(scope, d, "_iframeEl")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        prop_obj(scope, d, "_iframeEl")
             .and_then(|el| get_prop(scope, el, "_iframeWin"))
             .or_else(|| get_prop(scope, d, "_win"))
             .or_else(|| get_prop(scope, d, "defaultView"))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
             .filter(|w| !w.strict_equals(global.into()))
     });
     if let Some(win) = realm_win {
-        if let Some(de_ctor) = get_prop(scope, win, "DOMException")
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        {
+        if let Some(de_ctor) = prop_fn(scope, win, "DOMException") {
             let m = v8_str(scope, msg);
             let n = v8_str(scope, name);
             if let Some(ex) = de_ctor.new_instance(scope, &[m.into(), n.into()]) {
@@ -1034,28 +969,24 @@ fn composed_root_obj<'s>(
 ) -> Local<'s, v8::Object> {
     let mut cur = start;
     for _ in 0..4096 {
-        if let Some(p) =
-            get_prop(scope, cur, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(p) = prop_obj(scope, cur, "parentNode") {
             if !p.strict_equals(cur.into()) {
                 cur = p;
                 continue;
             }
         }
-        if get_prop(scope, cur, "nodeType").and_then(|v| v.int32_value(scope)) == Some(11) {
-            if let Some(h) =
-                get_prop(scope, cur, "host").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+        if prop_i32(scope, cur, "nodeType") == Some(11) {
+            if let Some(h) = prop_obj(scope, cur, "host") {
                 if !h.strict_equals(cur.into()) {
                     cur = h;
                     continue;
                 }
             }
         }
-        if get_prop(scope, cur, "_isIframeDocRoot").is_some_and(|v| v.boolean_value(scope)) {
+        if prop_bool(scope, cur, "_isIframeDocRoot") {
             if let Some(od) = get_prop(scope, cur, "_ownerDoc")
                 .or_else(|| get_prop(scope, cur, "ownerDocument"))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
             {
                 return od;
             }
@@ -1065,12 +996,7 @@ fn composed_root_obj<'s>(
     cur
 }
 
-unsafe extern "C" fn cb_move_before_v2(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_move_before_v2(scope, global, args) {
     let this = args.this();
     let kind = args.data().int32_value(scope).unwrap_or(0);
     let host = match kind {
@@ -1083,9 +1009,7 @@ unsafe extern "C" fn cb_move_before_v2(info: *const FunctionCallbackInfo) {
         2 => 11,
         _ => 1,
     };
-    let this_nt = get_prop(scope, this, "nodeType")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
+    let this_nt = prop_i32(scope, this, "nodeType").unwrap_or(0);
     if this_nt != expected_nt {
         svg_throw_type(scope, "Illegal invocation");
         return;
@@ -1100,9 +1024,7 @@ unsafe extern "C" fn cb_move_before_v2(info: *const FunctionCallbackInfo) {
     let invalid_msg = format!(
         "{ctx}: State-preserving atomic move cannot be performed on nodes participating in an invalid hierarchy."
     );
-    let nt = get_prop(scope, node, "nodeType")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
+    let nt = prop_i32(scope, node, "nodeType").unwrap_or(0);
     // WHATWG DOM §4.2.4 ensure pre-move validity:
     // 1. node must be Element (1) or CharacterData (3, 4, 7, 8).
     if !matches!(nt, 1 | 3 | 4 | 7 | 8) {
@@ -1161,8 +1083,7 @@ unsafe extern "C" fn cb_move_before_v2(info: *const FunctionCallbackInfo) {
             return;
         }
         if nt == 1 {
-            let doc_kids = get_prop(scope, this, "childNodes")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            let doc_kids = prop_obj(scope, this, "childNodes")
                 .map(|cn| collect_array_like(scope, cn))
                 .unwrap_or_default();
             let ref_pos = ref_opt.and_then(|ch| {
@@ -1171,9 +1092,7 @@ unsafe extern "C" fn cb_move_before_v2(info: *const FunctionCallbackInfo) {
                     .position(|k| super::range_d1n::rng_same(scope, (*k).into(), ch.into()))
             });
             for (idx, dk) in doc_kids.iter().enumerate() {
-                let dkt = get_prop(scope, *dk, "nodeType")
-                    .and_then(|v| v.int32_value(scope))
-                    .unwrap_or(0);
+                let dkt = prop_i32(scope, *dk, "nodeType").unwrap_or(0);
                 if dkt == 1 && !super::range_d1n::rng_same(scope, (*dk).into(), node.into()) {
                     throw_dom_in_receiver_realm(
                         scope,
@@ -1202,9 +1121,7 @@ unsafe extern "C" fn cb_move_before_v2(info: *const FunctionCallbackInfo) {
     {
         // `_IframeDocument` has no native `_nid`; detach from old parent and link
         // directly under the iframe document via `_isIframeDocRoot` + `_ownerDoc`.
-        if let Some(old_p) =
-            get_prop(scope, node, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(old_p) = prop_obj(scope, node, "parentNode") {
             if !old_p.strict_equals(this.into()) {
                 let tr_v = v8::Boolean::new(scope, true);
                 let fl_v = v8::Boolean::new(scope, false);
@@ -1213,8 +1130,7 @@ unsafe extern "C" fn cb_move_before_v2(info: *const FunctionCallbackInfo) {
                 set_prop(scope, global, "__diting_inMoveBefore", fl_v.into());
             }
         }
-        let tr = v8::Boolean::new(scope, true);
-        set_prop(scope, node, "_isIframeDocRoot", tr.into());
+        set_prop_bool(scope, node, "_isIframeDocRoot", true);
         set_prop(scope, node, "_ownerDoc", this.into());
         super::domcore_node_d2::raise_foreign_doc_state(
             scope,
@@ -1224,7 +1140,7 @@ unsafe extern "C" fn cb_move_before_v2(info: *const FunctionCallbackInfo) {
         return;
     }
     let _ = perform_atomic_move_before(scope, global, this, node, ref_opt);
-}
+});
 
 unsafe extern "C" fn cb_el_webkit_matches(info: *const FunctionCallbackInfo) {
     super::domcore_elem_query_d2::el_matches_entry(info, "webkitMatchesSelector");
@@ -1237,10 +1153,9 @@ pub(crate) fn install_domcore_overrides(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) {
-    if let Some(dp) = get_prop(scope, global, "Document")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(dp) = prop_obj(scope, global, "Document")
         .and_then(|c| get_prop(scope, c, "prototype"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     {
         if let Some(f) = make_native_fn(scope, cb_doc_adopt_node_v2, "adoptNode", 1, None) {
             let k: Local<Name> = v8_str(scope, "adoptNode").into();
@@ -1264,10 +1179,9 @@ pub(crate) fn install_domcore_overrides(
             let _ = dp.define_own_property(scope, k, f.into(), PropertyAttribute::NONE);
         }
     }
-    if let Some(ep) = get_prop(scope, global, "Element")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(ep) = prop_obj(scope, global, "Element")
         .and_then(|c| get_prop(scope, c, "prototype"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     {
         if let Some(f) = make_native_fn(
             scope,
@@ -1286,10 +1200,9 @@ pub(crate) fn install_domcore_overrides(
             let _ = ep.define_own_property(scope, k, f.into(), PropertyAttribute::NONE);
         }
     }
-    if let Some(dfp) = get_prop(scope, global, "DocumentFragment")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(dfp) = prop_obj(scope, global, "DocumentFragment")
         .and_then(|c| get_prop(scope, c, "prototype"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     {
         let d2 = v8::Integer::new(scope, 2);
         if let Some(f) = make_native_fn(scope, cb_move_before_v2, "moveBefore", 2, Some(d2.into()))
@@ -1298,10 +1211,9 @@ pub(crate) fn install_domcore_overrides(
             let _ = dfp.define_own_property(scope, k, f.into(), PropertyAttribute::NONE);
         }
     }
-    if let Some(fp) = get_prop(scope, global, "HTMLFormElement")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(fp) = prop_obj(scope, global, "HTMLFormElement")
         .and_then(|c| get_prop(scope, c, "prototype"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     {
         if let Some(f) = make_native_fn(
             scope,
@@ -1334,20 +1246,17 @@ pub(super) fn set_scan_els_flag(
     prop: &str,
     val: bool,
 ) {
-    let Ok(so) = Local::<v8::Object>::try_from(scan_v) else {
+    let Some(so) = as_obj(scan_v) else {
         return;
     };
     let k = v8::String::new_from_one_byte(scope, key, v8::NewStringType::Internalized).unwrap();
-    let Some(arr) = so
-        .get(scope, k.into())
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(arr) = so.get(scope, k.into()).and_then(as_arr) else {
         return;
     };
     let bv = v8::Boolean::new(scope, val);
     for i in 0..arr.length() {
         if let Some(nv) = arr.get_index(scope, i) {
-            if let Ok(el) = Local::<v8::Object>::try_from(wrap_node(scope, global, nv)) {
+            if let Some(el) = as_obj(wrap_node(scope, global, nv)) {
                 set_prop(scope, el, prop, bv.into());
             }
         }
@@ -1385,14 +1294,14 @@ pub(super) fn finish_fragment_insert_reactions<'s>(
         }
         need_sel_reset |= scan_has_bit(scope, scan_v, 0x800);
         need_base_sync |= scan_has_bit(scope, scan_v, 0x1000);
-        if let Ok(k_o) = Local::<v8::Object>::try_from(k_v) {
+        if let Some(k_o) = as_obj(k_v) {
             run_pre_script_exec_hooks(scope, global, this, k_o, scan_v);
         }
         super::domcore_scan_d2::post_insert_scan_reactions_ex(
             scope, global, sr_arr, k_v, scan_v, k_is_elem,
         );
         if k_is_elem {
-            if let Ok(k_o) = Local::<v8::Object>::try_from(k_v) {
+            if let Some(k_o) = as_obj(k_v) {
                 if super::domcore_node_d2::is_input_elem_fast(scope, global, k_o) {
                     super::forms_act_d1i::enforce_radio_group_exclusivity(scope, k_o);
                 }

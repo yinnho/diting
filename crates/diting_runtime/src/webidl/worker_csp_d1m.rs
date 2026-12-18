@@ -3,6 +3,7 @@
 //! (`Reporting-Endpoints` / `Report-To`) delivery.
 
 use super::blob_form_d1e::{get_prop, set_prop, v8_str};
+use super::v8_util::{as_arr, as_fn, as_obj, idx_obj, prop_fn, prop_obj, prop_str, prop_u32};
 use super::worker_d1m::call_method;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -40,9 +41,7 @@ fn snapshot_doc_csp_for_local_url(
     if !low.starts_with("blob:") && !low.starts_with("data:") {
         return;
     }
-    let Some(ops) =
-        get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(ops) = prop_obj(scope, global, "_OPS") else {
         return;
     };
     let Some(raw_s) = call_method(scope, ops, "op_csp_get_serialized", &[])
@@ -55,20 +54,13 @@ fn snapshot_doc_csp_for_local_url(
         return;
     }
     v8::tc_scope!(let tc, scope);
-    let Some(parsed) =
-        v8::json::parse(tc, raw_s).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(parsed) = v8::json::parse(tc, raw_s).and_then(as_obj) else {
         if tc.has_caught() {
             tc.reset();
         }
         return;
     };
-    let read_s = |s: &mut v8::PinScope<'_, '_>, k: &str| {
-        get_prop(s, parsed, k)
-            .filter(|v| v.is_string())
-            .map(|v| v.to_rust_string_lossy(s))
-            .unwrap_or_default()
-    };
+    let read_s = |s: &mut v8::PinScope<'_, '_>, k: &str| prop_str(s, parsed, k).unwrap_or_default();
     let csp = read_s(tc, "csp");
     let csp_ro = read_s(tc, "cspRo");
     let ep = read_s(tc, "ep");
@@ -110,7 +102,7 @@ fn cb_mark_skip_doc_csp(
     args: v8::FunctionCallbackArguments<'_>,
     _rv: v8::ReturnValue<'_>,
 ) {
-    if let Ok(obj) = Local::<v8::Object>::try_from(args.get(0)) {
+    if let Some(obj) = as_obj(args.get(0)) {
         super::v8_util::set_priv_bool(scope, obj, super::v8_util::PRIV_FETCH_SKIP_DOC_CSP, true);
     }
 }
@@ -120,11 +112,11 @@ fn cb_construct_skip_tt(
     args: v8::FunctionCallbackArguments<'_>,
     mut rv: v8::ReturnValue<'_>,
 ) {
-    let Ok(ctor) = Local::<v8::Function>::try_from(args.get(0)) else {
+    let Some(ctor) = as_fn(args.get(0)) else {
         return;
     };
     let mut fwd = Vec::new();
-    if let Ok(arr) = Local::<v8::Array>::try_from(args.get(1)) {
+    if let Some(arr) = as_arr(args.get(1)) {
         for i in 0..arr.length() {
             if let Some(v) = arr.get_index(scope, i) {
                 fwd.push(v);
@@ -156,9 +148,7 @@ fn inherit_doc_csp_if_local_worker(
         return;
     }
     let global = scope.get_current_context().global(scope);
-    let Some(ops) =
-        get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(ops) = prop_obj(scope, global, "_OPS") else {
         return;
     };
     let Some(raw_s) = call_method(scope, ops, "op_csp_get_serialized", &[])
@@ -171,9 +161,7 @@ fn inherit_doc_csp_if_local_worker(
         return;
     }
     v8::tc_scope!(let tc, scope);
-    let Some(parsed) =
-        v8::json::parse(tc, raw_s).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(parsed) = v8::json::parse(tc, raw_s).and_then(as_obj) else {
         if tc.has_caught() {
             tc.reset();
         }
@@ -200,9 +188,7 @@ pub(super) fn check_doc_worker_csp(
     global: Local<'_, v8::Object>,
     url: &str,
 ) -> bool {
-    let Some(ops) =
-        get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(ops) = prop_obj(scope, global, "_OPS") else {
         return true;
     };
     let kind_v = v8_str(scope, "worker");
@@ -222,30 +208,22 @@ pub(super) fn check_doc_worker_csp(
     snapshot_doc_csp_for_local_url(scope, global, url);
     // Also honor dynamically inserted `<meta http-equiv="Content-Security-Policy">`
     // inside `document.head` (HTML §4.2.5.3).
-    let Some(doc) =
-        get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(doc) = prop_obj(scope, global, "document") else {
         return true;
     };
-    let Some(head) =
-        get_prop(scope, doc, "head").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(head) = prop_obj(scope, doc, "head") else {
         return true;
     };
     let sel = v8_str(scope, "meta[http-equiv]");
-    let Some(metas) = call_method(scope, head, "querySelectorAll", &[sel.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let Some(metas) = call_method(scope, head, "querySelectorAll", &[sel.into()]).and_then(as_obj)
     else {
         return true;
     };
-    let len = get_prop(scope, metas, "length")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
+    let len = prop_u32(scope, metas, "length").unwrap_or(0);
     if len == 0 {
         return true;
     }
-    let doc_href = get_prop(scope, global, "location")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let doc_href = prop_obj(scope, global, "location")
         .and_then(|l| get_prop(scope, l, "href"))
         .filter(|v| v.is_string())
         .map(|v| v.to_rust_string_lossy(scope))
@@ -254,10 +232,7 @@ pub(super) fn check_doc_worker_csp(
     let ct_k = v8_str(scope, "content");
     let base_v = v8_str(scope, &doc_href);
     for i in 0..len {
-        let Some(m) = metas
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(m) = idx_obj(scope, metas, i) else {
             continue;
         };
         let he = call_method(scope, m, "getAttribute", &[he_k.into()])
@@ -310,11 +285,7 @@ pub(super) fn copy_response_policy_meta(
     }
     let url_hint = get_prop(scope, res_obj, "fetchUrl")
         .or_else(|| get_prop(scope, owner, "_url"))
-        .or_else(|| {
-            get_prop(scope, owner, "shim")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .and_then(|s| get_prop(scope, s, "_url"))
-        })
+        .or_else(|| prop_obj(scope, owner, "shim").and_then(|s| get_prop(scope, s, "_url")))
         .filter(|v| v.is_string())
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
@@ -333,8 +304,7 @@ pub(super) fn install_worker_csp_checker(
     owner: Local<'_, v8::Object>,
     et_opt: Option<Local<'_, v8::Object>>,
 ) {
-    let loc_href = get_prop(scope, surf, "location")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let loc_href = prop_obj(scope, surf, "location")
         .and_then(|l| get_prop(scope, l, "href"))
         .filter(|v| v.is_string())
         .map(|v| v.to_rust_string_lossy(scope))
@@ -343,14 +313,10 @@ pub(super) fn install_worker_csp_checker(
         inherit_doc_csp_if_local_worker(scope, owner, &loc_href);
     }
     const PRIV_FACTORY: &str = "diting:make_worker_csp_checker";
-    let factory = match super::v8_util::get_priv_val(scope, global, PRIV_FACTORY)
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    let factory = match super::v8_util::get_priv_val(scope, global, PRIV_FACTORY).and_then(as_fn) {
         Some(f) => f,
         None => {
-            let Some(fc) = get_prop(scope, global, "Function")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            else {
+            let Some(fc) = prop_fn(scope, global, "Function") else {
                 return;
             };
             let src = r#"
@@ -835,7 +801,7 @@ pub(super) fn install_worker_csp_checker(
             ];
             let Some(f) = crate::vm::with_internal_codegen_allowed(scope, |s| {
                 fc.new_instance(s, &params)
-                    .and_then(|o| Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok())
+                    .and_then(|o| as_fn(Local::<v8::Value>::from(o)))
             }) else {
                 return;
             };
@@ -883,9 +849,7 @@ pub(crate) fn check_worker_csp_rust(
     kind: &str,
     target_url: &str,
 ) -> bool {
-    let Some(checker) = get_prop(scope, owner_or_surf, "__diting_checkWorkerCsp")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(checker) = prop_fn(scope, owner_or_surf, "__diting_checkWorkerCsp") else {
         return true;
     };
     let kv = v8_str(scope, kind);
@@ -932,8 +896,7 @@ pub(super) fn install_worker_csp_and_timers(
     let mut eff_ep = resp_ep.to_string();
     let mut eff_rt = resp_rt.to_string();
     if eff_csp.is_empty() && eff_ro.is_empty() {
-        let loc_href = get_prop(scope, global, "location")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        let loc_href = prop_obj(scope, global, "location")
             .and_then(|l| get_prop(scope, l, "href"))
             .filter(|v| v.is_string())
             .map(|v| v.to_rust_string_lossy(scope))
@@ -968,9 +931,7 @@ pub(super) fn install_worker_csp_and_timers(
         }
     }
     if !eff_csp.is_empty() || !eff_ro.is_empty() || !eff_ep.is_empty() || !eff_rt.is_empty() {
-        if let Some(ops) =
-            get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(ops) = prop_obj(scope, global, "_OPS") {
             let a0 = v8_str(scope, &eff_csp);
             let a1 = v8_str(scope, &eff_ro);
             let a2 = v8_str(scope, &eff_ep);
@@ -983,9 +944,7 @@ pub(super) fn install_worker_csp_and_timers(
             );
         }
     }
-    let Some(fc) =
-        get_prop(scope, global, "Function").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(fc) = prop_fn(scope, global, "Function") else {
         return;
     };
     let src = r#"
@@ -1063,7 +1022,7 @@ pub(super) fn install_worker_csp_and_timers(
     let body = v8_str(scope, src);
     let f_opt = crate::vm::with_internal_codegen_allowed(scope, |s| {
         fc.new_instance(s, &[body.into()])
-            .and_then(|o| Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok())
+            .and_then(|o| as_fn(Local::<v8::Value>::from(o)))
     });
     if let Some(f) = f_opt {
         let _ = f.call(scope, global.into(), &[]);

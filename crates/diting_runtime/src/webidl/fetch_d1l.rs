@@ -5,7 +5,7 @@
 //!
 //! Replaces: `fetch.js`
 
-use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::{self, Local, ReturnValue};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::dom_shims_d1c::install_hidden_val;
@@ -15,7 +15,11 @@ use super::fetch_abort_d1l::{cb_fetch_promise_exec, cb_fetch_step};
 use super::fetch_helpers_d1j::{encode_base64, read_bytes_from_val};
 use super::fetch_stream_d1l::{fetch_input_url, has_header_ci, make_boundary};
 use super::finalize_window::RawCb;
-use super::tail_dom_canvas::{alloc_patch_slot, read_patch_slot};
+use super::tail_dom_canvas::alloc_patch_slot;
+use super::v8_util::{
+    as_obj, idx_obj, prop_arr, prop_bool, prop_f64, prop_fn, prop_i32, prop_map, prop_obj,
+    read_slot_arr, set_prop_i32, set_prop_str, webidl_cb,
+};
 
 pub(crate) fn fetch_d1l_external_refs() -> [RawCb; 3] {
     [cb_fetch_entry, cb_fetch_step, cb_fetch_promise_exec]
@@ -45,10 +49,9 @@ fn fetch_ops<'s>(
     global: Local<'_, v8::Object>,
     slot: i32,
 ) -> Option<Local<'s, v8::Object>> {
-    read_patch_slot(scope, global, slot)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    read_slot_arr(scope, global, slot)
         .and_then(|a| a.get_index(scope, 0))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
 }
 
 fn lookup_shared_worker_url(
@@ -56,21 +59,16 @@ fn lookup_shared_worker_url(
     global: Local<'_, v8::Object>,
     wid: &str,
 ) -> Option<String> {
-    let map = get_prop(scope, global, "__sharedWorkerInstances")
-        .and_then(|v| Local::<v8::Map>::try_from(v).ok())?;
+    let map = prop_map(scope, global, "__sharedWorkerInstances")?;
     let arr = map.as_array(scope);
     let mut i = 1u32;
     while i < arr.length() {
-        if let Some(inst) = arr
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(inst) = idx_obj(scope, arr, i) {
             let matches_wid = get_prop(scope, inst, "wid")
                 .filter(|v| v.is_string())
                 .is_some_and(|v| v.to_rust_string_lossy(scope) == wid);
             if matches_wid {
-                if let Some(url_s) = get_prop(scope, inst, "shim")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                if let Some(url_s) = prop_obj(scope, inst, "shim")
                     .and_then(|sh| get_prop(scope, sh, "_url"))
                     .filter(|v| v.is_string())
                     .map(|v| v.to_rust_string_lossy(scope))
@@ -90,8 +88,7 @@ fn p_reject<'s>(
     global: Local<'_, v8::Object>,
     err: Local<'s, v8::Value>,
 ) -> Option<Local<'s, v8::Value>> {
-    let pctor =
-        get_prop(scope, global, "Promise").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let pctor = prop_obj(scope, global, "Promise")?;
     call_method(scope, pctor, "reject", &[err])
 }
 
@@ -119,14 +116,9 @@ pub(super) fn continue_network_fetch<'s>(
     rt_init: &str,
     body_override: Option<Local<'s, v8::Value>>,
 ) -> Option<Local<'s, v8::Value>> {
-    let is_req = get_prop(scope, global, "Request")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let is_req = prop_obj(scope, global, "Request")
         .is_some_and(|c| c.is_function() && is_instance_of_ctor(scope, input, c));
-    let req_obj = if is_req {
-        Local::<v8::Object>::try_from(input).ok()
-    } else {
-        None
-    };
+    let req_obj = if is_req { as_obj(input) } else { None };
 
     // Build hdrObj
     let hsrc = get_prop(scope, init, "headers")
@@ -134,11 +126,10 @@ pub(super) fn continue_network_fetch<'s>(
         .or_else(|| req_obj.and_then(|r| get_prop(scope, r, "headers")));
     let hdr_obj = v8::Object::new(scope);
     if let Some(hs) = hsrc.filter(|v| !v.is_undefined()) {
-        let hdrs_ctor = get_prop(scope, global, "Headers")
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok());
+        let hdrs_ctor = prop_fn(scope, global, "Headers");
         let is_hdrs = hdrs_ctor.is_some_and(|c| is_instance_of_ctor(scope, hs, c.into()));
         let norm_res = if is_hdrs {
-            Ok(Local::<v8::Object>::try_from(hs).ok())
+            Ok(as_obj(hs))
         } else {
             v8::tc_scope!(let tc, scope);
             let inst = hdrs_ctor.and_then(|c| c.new_instance(tc, &[hs]));
@@ -165,26 +156,20 @@ pub(super) fn continue_network_fetch<'s>(
                     let vv = v8_str(scope, &vs);
                     let _ = hdr_obj.set(scope, kv.into(), vv.into());
                 }
-            } else if let Some(it) = call_method(scope, nh, "entries", &[])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            } else if let Some(it) = call_method(scope, nh, "entries", &[]).and_then(as_obj) {
                 const MAX_FETCH_HEADERS: usize = 16_384;
                 let mut hcount = 0usize;
-                while let Some(step) = call_method(scope, it, "next", &[])
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
+                while let Some(step) = call_method(scope, it, "next", &[]).and_then(as_obj) {
                     if hcount >= MAX_FETCH_HEADERS
                         || ((hcount & 0x3ff) == 0 && scope.is_execution_terminating())
                     {
                         break;
                     }
                     hcount += 1;
-                    if get_prop(scope, step, "done").is_some_and(|v| v.boolean_value(scope)) {
+                    if prop_bool(scope, step, "done") {
                         break;
                     }
-                    if let Some(pair) = get_prop(scope, step, "value")
-                        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                    {
+                    if let Some(pair) = prop_arr(scope, step, "value") {
                         if let (Some(k), Some(v)) =
                             (pair.get_index(scope, 0), pair.get_index(scope, 1))
                         {
@@ -208,17 +193,14 @@ pub(super) fn continue_network_fetch<'s>(
     let mut body_byte_len: usize = 0;
 
     if let Some(bv) = raw_body {
-        let is_fd = get_prop(scope, global, "FormData")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        let is_fd = prop_obj(scope, global, "FormData")
             .is_some_and(|c| c.is_function() && is_instance_of_ctor(scope, bv, c));
         let is_usp = !is_fd
-            && get_prop(scope, global, "URLSearchParams")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            && prop_obj(scope, global, "URLSearchParams")
                 .is_some_and(|c| c.is_function() && is_instance_of_ctor(scope, bv, c));
         let is_blob = !is_fd
             && !is_usp
-            && get_prop(scope, global, "Blob")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            && prop_obj(scope, global, "Blob")
                 .is_some_and(|c| c.is_function() && is_instance_of_ctor(scope, bv, c));
 
         if is_fd {
@@ -233,7 +215,7 @@ pub(super) fn continue_network_fetch<'s>(
                 set_prop(scope, hdr_obj, "content-type", ct.into());
             }
         } else if is_usp {
-            if let Ok(uo) = Local::<v8::Object>::try_from(bv) {
+            if let Some(uo) = as_obj(bv) {
                 body_str = call_method(scope, uo, "toString", &[])
                     .map(|v| v.to_rust_string_lossy(scope))
                     .unwrap_or_default();
@@ -244,14 +226,13 @@ pub(super) fn continue_network_fetch<'s>(
                 set_prop(scope, hdr_obj, "content-type", ct.into());
             }
         } else if is_blob {
-            if let Ok(bo) = Local::<v8::Object>::try_from(bv) {
+            if let Some(bo) = as_obj(bv) {
                 if let Some(bt) = get_prop(scope, bo, "type")
                     .filter(|v| v.boolean_value(scope))
                     .map(|v| v.to_rust_string_lossy(scope))
                 {
                     if !has_header_ci(scope, hdr_obj, "content-type") {
-                        let btv = v8_str(scope, &bt);
-                        set_prop(scope, hdr_obj, "content-type", btv.into());
+                        set_prop_str(scope, hdr_obj, "content-type", &bt);
                     }
                 }
                 if let Some(bb) =
@@ -278,15 +259,14 @@ pub(super) fn continue_network_fetch<'s>(
     }
 
     // Fetch §4.3 step 6: rolling 64 KiB in-flight keepalive body quota.
-    let is_keepalive = get_prop(scope, init, "keepalive").is_some_and(|v| v.boolean_value(scope))
+    let is_keepalive = prop_bool(scope, init, "keepalive")
         || req_obj
             .and_then(|r| get_prop(scope, r, "keepalive"))
             .is_some_and(|v| v.boolean_value(scope));
     let mut keepalive_charge: usize = 0;
     if is_keepalive {
         const KEEPALIVE_QUOTA_BYTES: usize = 65_536;
-        let cur = get_prop(scope, global, "__diting_keepaliveBytes")
-            .and_then(|v| v.number_value(scope))
+        let cur = prop_f64(scope, global, "__diting_keepaliveBytes")
             .unwrap_or(0.0)
             .max(0.0) as usize;
         if cur.saturating_add(body_byte_len) > KEEPALIVE_QUOTA_BYTES {
@@ -303,8 +283,7 @@ pub(super) fn continue_network_fetch<'s>(
     }
 
     if body_is_b64 && !body_str.is_empty() {
-        let one = v8_str(scope, "1");
-        set_prop(scope, hdr_obj, "__diting_body_b64", one.into());
+        set_prop_str(scope, hdr_obj, "__diting_body_b64", "1");
     }
     if let Some(sh) = super::v8_util::get_priv_val(scope, init, super::v8_util::PRIV_FETCH_SW_HOP)
         .filter(|v| v.is_string())
@@ -324,16 +303,13 @@ pub(super) fn continue_network_fetch<'s>(
         set_prop(scope, hdr_obj, "__diting_worker_wid", wid);
     }
     if super::v8_util::get_priv_bool(scope, init, super::v8_util::PRIV_FETCH_WORKER_OPAQUE) {
-        let null_s = v8_str(scope, "null");
-        set_prop(scope, hdr_obj, "__diting_worker_origin", null_s.into());
+        set_prop_str(scope, hdr_obj, "__diting_worker_origin", "null");
     }
     if super::v8_util::get_priv_bool(scope, init, super::v8_util::PRIV_FETCH_FORCE_PREFLIGHT) {
-        let one = v8_str(scope, "1");
-        set_prop(scope, hdr_obj, "__diting_force_preflight", one.into());
+        set_prop_str(scope, hdr_obj, "__diting_force_preflight", "1");
     }
     if super::v8_util::get_priv_bool(scope, init, "diting:fetch_stream_upload") {
-        let one = v8_str(scope, "1");
-        set_prop(scope, hdr_obj, "__diting_stream_upload", one.into());
+        set_prop_str(scope, hdr_obj, "__diting_stream_upload", "1");
     }
     let hdrs_json =
         v8::json::stringify(scope, hdr_obj.into()).unwrap_or_else(|| v8_str(scope, "{}"));
@@ -489,12 +465,8 @@ pub(super) fn continue_network_fetch<'s>(
         .map(Into::into)
         .unwrap_or_else(|| v8::undefined(scope).into());
 
-    let seq = get_prop(scope, global, "__fetchKeySeq")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0)
-        + 1;
-    let sv = v8::Integer::new(scope, seq);
-    set_prop(scope, global, "__fetchKeySeq", sv.into());
+    let seq = prop_i32(scope, global, "__fetchKeySeq").unwrap_or(0) + 1;
+    set_prop_i32(scope, global, "__fetchKeySeq", seq);
     let fk_s = format!("fk{seq}");
     let fk_v = v8_str(scope, &fk_s);
 
@@ -546,19 +518,16 @@ pub(super) fn continue_network_fetch<'s>(
             ref_pack.into(),
         ],
     )
-    .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    .and_then(as_obj)?;
 
     let box_res = v8::Array::new(scope, 2);
-    let pctor =
-        get_prop(scope, global, "Promise").and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let pctor = prop_fn(scope, global, "Promise")?;
     let exec = mk_fn(scope, cb_fetch_promise_exec, "", 2, box_res.into());
     let outer = pctor.new_instance(scope, &[exec.into()])?;
     let res_outer = box_res.get_index(scope, 0)?;
     let rej_outer = box_res.get_index(scope, 1)?;
 
-    if let Some(inflight) = get_prop(scope, global, "__inflightFetches")
-        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
-    {
+    if let Some(inflight) = prop_map(scope, global, "__inflightFetches") {
         let entry = v8::Object::new(scope);
         set_prop(scope, entry, "resolveOuter", res_outer);
         set_prop(scope, entry, "rejectOuter", rej_outer);
@@ -603,7 +572,7 @@ pub(super) fn continue_network_fetch<'s>(
 
     let raced: Local<v8::Object> = if let Some(sig) = signal.filter(|v| v.boolean_value(scope)) {
         call_global(scope, global, "_raceAbortSignal", &[sig, outer.into()])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
             .unwrap_or(outer)
     } else {
         outer
@@ -678,12 +647,7 @@ fn reject_type_err(
     }
 }
 
-unsafe extern "C" fn cb_fetch_entry(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_fetch_entry(scope, args, mut rv) {
     if !super::finalize_ladders::check_min_args_promise(
         scope,
         &mut rv,
@@ -731,7 +695,7 @@ unsafe extern "C" fn cb_fetch_entry(info: *const FunctionCallbackInfo) {
         );
         return;
     }
-    let orig_init = Local::<v8::Object>::try_from(args.get(1)).ok();
+    let orig_init = as_obj(args.get(1));
     let sw_init_url = orig_init
         .and_then(|io| {
             super::v8_util::get_priv_val(scope, io, super::v8_util::PRIV_FETCH_WORKER_WID)
@@ -751,8 +715,7 @@ unsafe extern "C" fn cb_fetch_entry(info: *const FunctionCallbackInfo) {
     let nv_hint = v8::null(scope);
     set_prop(scope, global, "_initiatorHint", nv_hint.into());
 
-    let orig_is_req = get_prop(scope, global, "Request")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let orig_is_req = prop_obj(scope, global, "Request")
         .is_some_and(|c| c.is_function() && is_instance_of_ctor(scope, input, c));
     let orig_has_body = orig_init
         .and_then(|o| get_prop(scope, o, "body"))
@@ -777,11 +740,7 @@ unsafe extern "C" fn cb_fetch_entry(info: *const FunctionCallbackInfo) {
         }
     } else {
         let io = orig_init.unwrap_or_else(|| v8::Object::new(scope));
-        let ro = if orig_is_req {
-            Local::<v8::Object>::try_from(input).ok()
-        } else {
-            None
-        };
+        let ro = if orig_is_req { as_obj(input) } else { None };
         (input, io, orig_is_req, ro, orig_is_req && !orig_has_body)
     };
     super::v8_util::set_priv_val(
@@ -820,8 +779,7 @@ unsafe extern "C" fn cb_fetch_entry(info: *const FunctionCallbackInfo) {
         let valid = {
             v8::tc_scope!(let tc, scope);
             let uv = v8_str(tc, &url);
-            get_prop(tc, global, "URL")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            prop_fn(tc, global, "URL")
                 .and_then(|u| u.new_instance(tc, &[uv.into()]))
                 .is_some()
                 && !tc.has_caught()
@@ -841,8 +799,8 @@ unsafe extern "C" fn cb_fetch_entry(info: *const FunctionCallbackInfo) {
     let signal = get_prop(scope, init, "signal")
         .filter(|v| !v.is_undefined())
         .or_else(|| req_obj.and_then(|r| get_prop(scope, r, "signal")));
-    if let Some(so) = signal.and_then(|v| Local::<v8::Object>::try_from(v).ok()) {
-        if get_prop(scope, so, "aborted").is_some_and(|v| v.boolean_value(scope)) {
+    if let Some(so) = signal.and_then(as_obj) {
+        if prop_bool(scope, so, "aborted") {
             let reason =
                 get_prop(scope, so, "reason").unwrap_or_else(|| v8::undefined(scope).into());
             if let Some(p) = p_reject(scope, global, reason) {
@@ -876,8 +834,7 @@ unsafe extern "C" fn cb_fetch_entry(info: *const FunctionCallbackInfo) {
         return;
     }
 
-    let rt_t0 = get_prop(scope, global, "performance")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let rt_t0 = prop_obj(scope, global, "performance")
         .and_then(|p| call_method(scope, p, "now", &[]))
         .and_then(|v| v.number_value(scope))
         .unwrap_or(0.0);
@@ -899,9 +856,7 @@ unsafe extern "C" fn cb_fetch_entry(info: *const FunctionCallbackInfo) {
                 &[kind_v.into(), url_v.into(), emp_v.into()],
             )
             .is_some_and(|v| !v.boolean_value(scope));
-            if let Some(flush) = get_prop(scope, global, "__diting_flushCspViolations")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            {
+            if let Some(flush) = prop_fn(scope, global, "__diting_flushCspViolations") {
                 let _ = flush.call(scope, global.into(), &[]);
             }
             if csp_denied {
@@ -933,9 +888,7 @@ unsafe extern "C" fn cb_fetch_entry(info: *const FunctionCallbackInfo) {
         .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
     {
         let box_res = v8::Array::new(scope, 2);
-        let Some(pctor) = get_prop(scope, global, "Promise")
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        else {
+        let Some(pctor) = prop_fn(scope, global, "Promise") else {
             return;
         };
         let exec = mk_fn(scope, cb_fetch_promise_exec, "", 2, box_res.into());
@@ -1014,21 +967,17 @@ unsafe extern "C" fn cb_fetch_entry(info: *const FunctionCallbackInfo) {
             if let Some(u8a) = v8::Uint8Array::new(scope, ab, 0, entry.bytes.len()) {
                 set_prop(scope, b_obj, "_bytes", u8a.into());
             }
-            let mv = v8_str(scope, &entry.mime);
-            set_prop(scope, b_obj, "type", mv.into());
+            set_prop_str(scope, b_obj, "type", &entry.mime);
             b_obj.into()
         } else if !crate::worker_bridge::has_realm_bridge(scope) {
-            get_prop(scope, global, "__blobObjs")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            prop_obj(scope, global, "__blobObjs")
                 .and_then(|m| get_prop(scope, m, &url))
                 .unwrap_or_else(|| v8::undefined(scope).into())
         } else {
             v8::undefined(scope).into()
         };
         let box_res = v8::Array::new(scope, 2);
-        let Some(pctor) = get_prop(scope, global, "Promise")
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        else {
+        let Some(pctor) = prop_fn(scope, global, "Promise") else {
             return;
         };
         let exec = mk_fn(scope, cb_fetch_promise_exec, "", 2, box_res.into());
@@ -1081,9 +1030,9 @@ unsafe extern "C" fn cb_fetch_entry(info: *const FunctionCallbackInfo) {
         // If this is a ReadableStream upload with an AbortSignal, cancel the
         // stream immediately if the signal aborts while draining.
         if let (Some(sig_obj), Some(up_stream)) = (
-            signal.and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+            signal.and_then(as_obj),
             super::v8_util::get_priv_val(scope, init, "diting:fetch_upload_stream")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+                .and_then(as_obj),
         ) {
             let c_ab = v8::Array::new(scope, 3);
             c_ab.set_index(scope, 0, v8::Integer::new(scope, 8).into());
@@ -1107,11 +1056,9 @@ unsafe extern "C" fn cb_fetch_entry(info: *const FunctionCallbackInfo) {
             } else {
                 take_p
             };
-            if let Some(pctor) = get_prop(scope, global, "Promise")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                if let Some(pr) = call_method(scope, pctor, "resolve", &[take_raced])
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            if let Some(pctor) = prop_obj(scope, global, "Promise") {
+                if let Some(pr) =
+                    call_method(scope, pctor, "resolve", &[take_raced]).and_then(as_obj)
                 {
                     let c = v8::Array::new(scope, 9);
                     let k6 = v8::Integer::new(scope, 6);
@@ -1145,14 +1092,13 @@ unsafe extern "C" fn cb_fetch_entry(info: *const FunctionCallbackInfo) {
     ) {
         rv.set(p);
     }
-}
+});
 
 pub fn install_fetch(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     let state = v8::Array::new(scope, 1);
-    if let Some(ops) = get_prop(scope, global, "Deno")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(ops) = prop_obj(scope, global, "Deno")
         .and_then(|d| get_prop(scope, d, "core"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .and_then(|c| get_prop(scope, c, "ops"))
     {
         state.set_index(scope, 0, ops);

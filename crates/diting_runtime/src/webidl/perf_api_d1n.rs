@@ -16,7 +16,7 @@ use super::perf_entries_d1n::{
 };
 use super::perf_observer_d1n::{parse_measure_args, po_emit, sort_entries_by_start};
 use super::value_families::{build_sub_iface, is_instance_of_global, seal_iface};
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
+use v8::{Local, PropertyAttribute};
 
 pub(crate) fn perf_api_external_refs() -> [RawCb; 9] {
     [
@@ -39,8 +39,7 @@ fn perf_slot<'s>(
     global: Local<'_, v8::Object>,
     this: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    call_global(scope, global, "__diting_liftSlot", &[this.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    call_global(scope, global, "__diting_liftSlot", &[this.into()]).and_then(as_obj)
 }
 
 fn perf_now(
@@ -49,13 +48,11 @@ fn perf_now(
     st: Local<'_, v8::Array>,
     this: Local<'_, v8::Object>,
 ) -> f64 {
-    let clock_ms = get_prop(scope, global, "_OPS")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let clock_ms = prop_obj(scope, global, "_OPS")
         .and_then(|ops| call_method(scope, ops, "op_clock_ms", &[]))
         .and_then(|v| v.number_value(scope))
         .unwrap_or(0.0);
-    let to = get_prop(scope, this, "timeOrigin")
-        .and_then(|v| v.number_value(scope))
+    let to = prop_f64(scope, this, "timeOrigin")
         .filter(|n| !n.is_nan())
         .unwrap_or(0.0);
     let mut ms = clock_ms - to;
@@ -63,11 +60,7 @@ fn perf_now(
     let last = slot_obj
         .and_then(|s| get_prop(scope, s, "_lastNow"))
         .and_then(|v| v.number_value(scope))
-        .unwrap_or_else(|| {
-            st.get_index(scope, ST_PERF_LAST)
-                .and_then(|v| v.number_value(scope))
-                .unwrap_or(f64::NEG_INFINITY)
-        });
+        .unwrap_or_else(|| idx_f64(scope, st, ST_PERF_LAST).unwrap_or(f64::NEG_INFINITY));
     if ms < last {
         ms = last;
     }
@@ -84,11 +77,9 @@ fn perf_now(
     let own_noise = get_prop(scope, this, "_noise")
         .filter(|v| !v.is_undefined())
         .and_then(|v| v.number_value(scope));
-    let noise = slot_noise.or(own_noise).unwrap_or_else(|| {
-        st.get_index(scope, ST_PERF_NOISE)
-            .and_then(|v| v.number_value(scope))
-            .unwrap_or(0.0)
-    });
+    let noise = slot_noise
+        .or(own_noise)
+        .unwrap_or_else(|| idx_f64(scope, st, ST_PERF_NOISE).unwrap_or(0.0));
     ((ms - noise) * 10.0).floor() / 10.0 + noise
 }
 
@@ -109,19 +100,15 @@ fn nav_timing<'s>(
     if get_prop(scope, global, "Window").is_none_or(|v| v.is_undefined()) {
         return None;
     }
-    if let Some(cached) =
-        get_prop(scope, ps, "_navEntry").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(cached) = prop_obj(scope, ps, "_navEntry") {
         return Some(cached);
     }
-    let t = get_prop(scope, this, "timing").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let t = prop_obj(scope, this, "timing");
     let nav_start = t
         .and_then(|o| get_prop(scope, o, "navigationStart"))
         .and_then(|v| v.number_value(scope))
         .filter(|&n| n != 0.0 && !n.is_nan());
-    let time_origin = get_prop(scope, this, "timeOrigin")
-        .and_then(|v| v.number_value(scope))
-        .filter(|&n| n != 0.0 && !n.is_nan());
+    let time_origin = prop_f64(scope, this, "timeOrigin").filter(|&n| n != 0.0 && !n.is_nan());
     let nav0 = nav_start.or(time_origin)?;
     let read_rel = |sc: &mut v8::PinScope<'_, '_>, k: &str| -> f64 {
         t.and_then(|o| get_prop(sc, o, k))
@@ -138,12 +125,9 @@ fn nav_timing<'s>(
         .or(nav_start)
         .unwrap_or(nav0);
     let extra = v8::Object::new(scope);
-    let s_nav = v8_str(scope, "navigation");
-    set_prop(scope, extra, "initiatorType", s_nav.into());
-    let s_empty = v8_str(scope, "");
-    set_prop(scope, extra, "nextHopProtocol", s_empty.into());
-    let s_type = v8_str(scope, "navigate");
-    set_prop(scope, extra, "type", s_type.into());
+    set_prop_str(scope, extra, "initiatorType", "navigation");
+    set_prop_str(scope, extra, "nextHopProtocol", "");
+    set_prop_str(scope, extra, "type", "navigate");
     let z = v8::Integer::new(scope, 0);
     for k in [
         "redirectCount",
@@ -157,8 +141,7 @@ fn nav_timing<'s>(
     }
     let fs_raw = read_rel(scope, "fetchStart");
     let fs = if fs_raw == 0.0 { 1.0 } else { fs_raw };
-    let fsv = v8::Number::new(scope, fs);
-    set_prop(scope, extra, "fetchStart", fsv.into());
+    set_prop_f64(scope, extra, "fetchStart", fs);
     for k in [
         "domainLookupStart",
         "domainLookupEnd",
@@ -176,18 +159,14 @@ fn nav_timing<'s>(
         "loadEventEnd",
     ] {
         let v = read_rel(scope, k);
-        let nv = v8::Number::new(scope, v);
-        set_prop(scope, extra, k, nv.into());
+        set_prop_f64(scope, extra, k, v);
     }
     if let Some(t_obj) = t {
         set_prop(scope, extra, "_liveTiming", t_obj.into());
-        let nav0_v = v8::Number::new(scope, nav0);
-        set_prop(scope, extra, "_liveNav0", nav0_v.into());
+        set_prop_f64(scope, extra, "_liveNav0", nav0);
     }
-    let ct = v8_str(scope, "text/html");
-    set_prop(scope, extra, "contentType", ct.into());
-    let href = get_prop(scope, global, "location")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    set_prop_str(scope, extra, "contentType", "text/html");
+    let href = prop_obj(scope, global, "location")
         .and_then(|l| get_prop(scope, l, "href"))
         .filter(|v| v.boolean_value(scope))
         .map(|v| v.to_rust_string_lossy(scope))
@@ -207,12 +186,10 @@ fn paint_timings<'s>(
     if get_prop(scope, global, "Window").is_none_or(|v| v.is_undefined()) {
         return v8::Array::new(scope, 0);
     }
-    if let Some(cached) =
-        get_prop(scope, ps, "_paintEntries").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    if let Some(cached) = prop_arr(scope, ps, "_paintEntries") {
         return cached;
     }
-    let t = get_prop(scope, this, "timing").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let t = prop_obj(scope, this, "timing");
     let nav0 = t
         .and_then(|o| get_prop(scope, o, "navigationStart"))
         .and_then(|v| v.number_value(scope))
@@ -249,8 +226,7 @@ fn rust_resources<'s>(
     let mut out = Vec::new();
     let raw_s = {
         v8::tc_scope!(let tc, scope);
-        let from_op = get_prop(tc, global, "_OPS")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        let from_op = prop_obj(tc, global, "_OPS")
             .and_then(|ops| {
                 get_prop(tc, ops, "op_resource_timings_json")
                     .filter(|v| v.is_function())
@@ -272,20 +248,16 @@ fn rust_resources<'s>(
     let parsed = {
         v8::tc_scope!(let tc, scope);
         let sv = v8_str(tc, &raw_s);
-        v8::json::parse(tc, sv).and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        v8::json::parse(tc, sv).and_then(as_arr)
     };
     let Some(arr) = parsed else {
         return out;
     };
-    let to = get_prop(scope, this, "timeOrigin")
-        .and_then(|v| v.number_value(scope))
+    let to = prop_f64(scope, this, "timeOrigin")
         .filter(|n| !n.is_nan())
         .unwrap_or(0.0);
     for i in 0..arr.length() {
-        let Some(r) = arr
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(r) = idx_obj(scope, arr, i) else {
             continue;
         };
         let rec = super::perf_rt_d2::build_rust_resource_rec(scope, r, to);
@@ -304,25 +276,16 @@ fn resources_all<'s>(
     ps: Local<'_, v8::Object>,
 ) -> Vec<(f64, Local<'s, v8::Object>)> {
     let mut items: Vec<(f64, Local<'s, v8::Object>)> = Vec::new();
-    if let Some(res) =
-        get_prop(scope, ps, "_resources").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    if let Some(res) = prop_arr(scope, ps, "_resources") {
         for i in 0..res.length() {
-            if let Some(e) = res
-                .get_index(scope, i)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                let t = get_prop(scope, e, "startTime")
-                    .and_then(|v| v.number_value(scope))
-                    .unwrap_or(0.0);
+            if let Some(e) = idx_obj(scope, res, i) {
+                let t = prop_f64(scope, e, "startTime").unwrap_or(0.0);
                 items.push((t, e));
             }
         }
     }
     for e in rust_resources(scope, global, st, this) {
-        let t = get_prop(scope, e, "startTime")
-            .and_then(|v| v.number_value(scope))
-            .unwrap_or(0.0);
+        let t = prop_f64(scope, e, "startTime").unwrap_or(0.0);
         items.push((t, e));
     }
     items.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -338,36 +301,22 @@ fn all_entries<'s>(
 ) -> Vec<Local<'s, v8::Object>> {
     let mut items: Vec<(f64, Local<'s, v8::Object>)> = Vec::new();
     if let Some(n) = nav_timing(scope, global, st, this, ps) {
-        let t = get_prop(scope, n, "startTime")
-            .and_then(|v| v.number_value(scope))
-            .unwrap_or(0.0);
+        let t = prop_f64(scope, n, "startTime").unwrap_or(0.0);
         items.push((t, n));
     }
     let paints = paint_timings(scope, global, st, this, ps);
     for i in 0..paints.length() {
-        if let Some(e) = paints
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            let t = get_prop(scope, e, "startTime")
-                .and_then(|v| v.number_value(scope))
-                .unwrap_or(0.0);
+        if let Some(e) = idx_obj(scope, paints, i) {
+            let t = prop_f64(scope, e, "startTime").unwrap_or(0.0);
             items.push((t, e));
         }
     }
     items.extend(resources_all(scope, global, st, this, ps));
     for key in ["_marks", "_measures"] {
-        if let Some(arr) =
-            get_prop(scope, ps, key).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        {
+        if let Some(arr) = prop_arr(scope, ps, key) {
             for i in 0..arr.length() {
-                if let Some(e) = arr
-                    .get_index(scope, i)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
-                    let t = get_prop(scope, e, "startTime")
-                        .and_then(|v| v.number_value(scope))
-                        .unwrap_or(0.0);
+                if let Some(e) = idx_obj(scope, arr, i) {
+                    let t = prop_f64(scope, e, "startTime").unwrap_or(0.0);
                     items.push((t, e));
                 }
             }
@@ -377,51 +326,35 @@ fn all_entries<'s>(
     items.into_iter().map(|(_, e)| e).collect()
 }
 
-unsafe extern "C" fn cb_perf_buf_full_timer(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(this) = Local::<v8::Object>::try_from(args.data()) else {
+webidl_cb!(fn cb_perf_buf_full_timer(scope, args) {
+    let Some(this) = as_obj(args.data()) else {
         return;
     };
     let global = scope.get_current_context().global(scope);
     let Some(ps) = perf_slot(scope, global, this) else {
         return;
     };
-    let Some(sec) =
-        get_prop(scope, ps, "_rtSecondary").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(sec) = prop_arr(scope, ps, "_rtSecondary") else {
         return;
     };
     while sec.length() > 0 {
-        let cap = get_prop(scope, ps, "_resourceCap")
-            .and_then(|v| v.uint32_value(scope))
-            .unwrap_or(250);
-        let res_len = get_prop(scope, ps, "_resources")
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        let cap = prop_u32(scope, ps, "_resourceCap").unwrap_or(250);
+        let res_len = prop_arr(scope, ps, "_resources")
             .map(|a| a.length())
             .unwrap_or(0);
         if res_len >= cap {
             v8::tc_scope!(let tc, scope);
-            if let Some(ev_ctor) =
-                get_prop(tc, global, "Event").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            {
+            if let Some(ev_ctor) = prop_fn(tc, global, "Event") {
                 let ev_name = v8_str(tc, "resourcetimingbufferfull");
                 let init = v8::Object::new(tc);
-                let f = v8::Boolean::new(tc, false);
-                set_prop(tc, init, "bubbles", f.into());
+                set_prop_bool(tc, init, "bubbles", false);
                 if let Some(ev) = ev_ctor.new_instance(tc, &[ev_name.into(), init.into()]) {
                     let _ = call_method(tc, this, "dispatchEvent", &[ev.into()]);
                 }
             }
         }
-        let cap2 = get_prop(scope, ps, "_resourceCap")
-            .and_then(|v| v.uint32_value(scope))
-            .unwrap_or(250);
-        let Some(res) =
-            get_prop(scope, ps, "_resources").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        else {
+        let cap2 = prop_u32(scope, ps, "_resourceCap").unwrap_or(250);
+        let Some(res) = prop_arr(scope, ps, "_resources") else {
             break;
         };
         let res_len2 = res.length();
@@ -431,8 +364,8 @@ unsafe extern "C" fn cb_perf_buf_full_timer(info: *const FunctionCallbackInfo) {
         let room = cap2 - res_len2;
         let z = v8::Integer::new(scope, 0);
         let rv = v8::Integer::new(scope, room as i32);
-        if let Some(moved) = call_method(scope, sec.into(), "splice", &[z.into(), rv.into()])
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        if let Some(moved) =
+            call_method(scope, sec.into(), "splice", &[z.into(), rv.into()]).and_then(as_arr)
         {
             let mut rl = res.length();
             for i in 0..moved.length() {
@@ -446,9 +379,7 @@ unsafe extern "C" fn cb_perf_buf_full_timer(info: *const FunctionCallbackInfo) {
         }
     }
     let rem = sec.length();
-    let cap_end = get_prop(scope, ps, "_resourceCap")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(250);
+    let cap_end = prop_u32(scope, ps, "_resourceCap").unwrap_or(250);
     if rem > 0 && cap_end > 0 {
         let pk = priv_sym(scope, "diting:perf_slot");
         if let Some(st) = global
@@ -460,23 +391,14 @@ unsafe extern "C" fn cb_perf_buf_full_timer(info: *const FunctionCallbackInfo) {
     }
     let empty = v8::Array::new(scope, 0);
     set_prop(scope, ps, "_rtSecondary", empty.into());
-    let f = v8::Boolean::new(scope, false);
-    set_prop(scope, ps, "_rtFullPending", f.into());
-}
+    set_prop_bool(scope, ps, "_rtFullPending", false);
+});
 
-unsafe extern "C" fn cb_perf_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_perf_ctor(scope, global, args) {
     let Some(st) = read_st(scope, global, args.data()) else {
         return;
     };
-    if !st
-        .get_index(scope, ST_PERF_INIT)
-        .is_some_and(|v| v.boolean_value(scope))
-    {
+    if !idx_bool(scope, st, ST_PERF_INIT) {
         throw_type_err(
             scope,
             "Failed to construct 'Performance': Illegal constructor",
@@ -521,15 +443,9 @@ unsafe extern "C" fn cb_perf_ctor(info: *const FunctionCallbackInfo) {
     set_prop(scope, mem, "totalJSHeapSize", tot.into());
     set_prop(scope, mem, "usedJSHeapSize", used.into());
     set_prop(scope, ps, "_memory", mem.into());
-}
+});
 
-unsafe extern "C" fn cb_perf_acc(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_perf_acc(scope, global, args, mut rv) {
     if !is_instance_of_global(scope, global, args.this().into(), "Performance") {
         throw_type_err(scope, "Illegal invocation");
         return;
@@ -585,11 +501,9 @@ unsafe extern "C" fn cb_perf_acc(info: *const FunctionCallbackInfo) {
                 return;
             }
             if let (Some(ec_proto), Some(oc)) = (
-                get_prop(scope, global, "EventCounts")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                prop_obj(scope, global, "EventCounts")
                     .and_then(|c| get_prop(scope, c, "prototype")),
-                get_prop(scope, global, "Object")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+                prop_obj(scope, global, "Object"),
             ) {
                 if let Some(ec) = call_method(scope, oc, "create", &[ec_proto]) {
                     set_prop(scope, ps, "_evtCounts", ec);
@@ -599,15 +513,9 @@ unsafe extern "C" fn cb_perf_acc(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
-unsafe extern "C" fn cb_perf_method(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_perf_method(scope, global, args, mut rv) {
     let Some((st, op)) = read_op_st(scope, global, args.data()) else {
         return;
     };
@@ -656,9 +564,7 @@ unsafe extern "C" fn cb_perf_method(info: *const FunctionCallbackInfo) {
                 return;
             };
             if let Some(e) = mint_mark(scope, global, st, &name, t, detail) {
-                if let Some(marks) =
-                    get_prop(scope, ps, "_marks").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                {
+                if let Some(marks) = prop_arr(scope, ps, "_marks") {
                     let len = marks.length();
                     marks.set_index(scope, len, e.into());
                     if marks.length() > 500 {
@@ -696,9 +602,7 @@ unsafe extern "C" fn cb_perf_method(info: *const FunctionCallbackInfo) {
                 return;
             };
             if let Some(e) = mint_measure(scope, global, st, &name, start_t, dur_t, detail_v) {
-                if let Some(measures) = get_prop(scope, ps, "_measures")
-                    .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                {
+                if let Some(measures) = prop_arr(scope, ps, "_measures") {
                     let len = measures.length();
                     measures.set_index(scope, len, e.into());
                     if measures.length() > 500 {
@@ -743,12 +647,8 @@ unsafe extern "C" fn cb_perf_method(info: *const FunctionCallbackInfo) {
             let out = v8::Array::new(scope, 0);
             let mut oi = 0u32;
             for e in list {
-                let en = get_prop(scope, e, "name")
-                    .map(|v| v.to_rust_string_lossy(scope))
-                    .unwrap_or_default();
-                let et = get_prop(scope, e, "entryType")
-                    .map(|v| v.to_rust_string_lossy(scope))
-                    .unwrap_or_default();
+                let en = prop_str_lossy(scope, e, "name").unwrap_or_default();
+                let et = prop_str_lossy(scope, e, "entryType").unwrap_or_default();
                 if en == want_name && want_type.as_deref().is_none_or(|t| t == et) {
                     out.set_index(scope, oi, e.into());
                     oi += 1;
@@ -785,18 +685,14 @@ unsafe extern "C" fn cb_perf_method(info: *const FunctionCallbackInfo) {
                     }
                 }
                 "mark" => {
-                    if let Some(arr) = get_prop(scope, ps, "_marks")
-                        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                    {
+                    if let Some(arr) = prop_arr(scope, ps, "_marks") {
                         let sorted = sort_entries_by_start(scope, arr);
                         rv.set(sorted.into());
                         return;
                     }
                 }
                 "measure" => {
-                    if let Some(arr) = get_prop(scope, ps, "_measures")
-                        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                    {
+                    if let Some(arr) = prop_arr(scope, ps, "_measures") {
                         let sorted = sort_entries_by_start(scope, arr);
                         rv.set(sorted.into());
                         return;
@@ -832,17 +728,10 @@ unsafe extern "C" fn cb_perf_method(info: *const FunctionCallbackInfo) {
             };
             let next = v8::Array::new(scope, 0);
             let mut ni = 0u32;
-            if let Some(arr) =
-                get_prop(scope, ps, key).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            {
+            if let Some(arr) = prop_arr(scope, ps, key) {
                 for i in 0..arr.length() {
-                    if let Some(e) = arr
-                        .get_index(scope, i)
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    {
-                        let en = get_prop(scope, e, "name")
-                            .map(|v| v.to_rust_string_lossy(scope))
-                            .unwrap_or_default();
+                    if let Some(e) = idx_obj(scope, arr, i) {
+                        let en = prop_str_lossy(scope, e, "name").unwrap_or_default();
                         if en != drop_name {
                             next.set_index(scope, ni, e.into());
                             ni += 1;
@@ -859,8 +748,7 @@ unsafe extern "C" fn cb_perf_method(info: *const FunctionCallbackInfo) {
                 .number_value(scope)
                 .filter(|n| n.is_finite() && *n >= 0.0)
             {
-                let cap = v8::Number::new(scope, n.floor());
-                set_prop(scope, ps, "_resourceCap", cap.into());
+                set_prop_f64(scope, ps, "_resourceCap", n.floor());
             }
         }
         9 => {
@@ -874,7 +762,7 @@ unsafe extern "C" fn cb_perf_method(info: *const FunctionCallbackInfo) {
         }
         10 => {
             // _recordResource(o)
-            let Ok(o) = Local::<v8::Object>::try_from(args.get(0)) else {
+            let Some(o) = as_obj(args.get(0)) else {
                 return;
             };
             if !get_prop(scope, o, "name").is_some_and(|v| v.is_string()) {
@@ -882,21 +770,16 @@ unsafe extern "C" fn cb_perf_method(info: *const FunctionCallbackInfo) {
             }
             if get_prop(scope, o, "initiatorUrl").is_none_or(|v| v.is_undefined()) {
                 let iu = super::perf_rt_d2::capture_initiator_url(scope, global);
-                let iuv = v8_str(scope, &iu);
-                set_prop(scope, o, "initiatorUrl", iuv.into());
+                set_prop_str(scope, o, "initiatorUrl", &iu);
             }
             let Some(re) = mint_resource(scope, global, st, o) else {
                 return;
             };
             po_emit(scope, global, st, re);
-            let cap = get_prop(scope, ps, "_resourceCap")
-                .and_then(|v| v.uint32_value(scope))
-                .unwrap_or(250);
+            let cap = prop_u32(scope, ps, "_resourceCap").unwrap_or(250);
             let (Some(res), Some(sec)) = (
-                get_prop(scope, ps, "_resources")
-                    .and_then(|v| Local::<v8::Array>::try_from(v).ok()),
-                get_prop(scope, ps, "_rtSecondary")
-                    .and_then(|v| Local::<v8::Array>::try_from(v).ok()),
+                prop_arr(scope, ps, "_resources"),
+                prop_arr(scope, ps, "_rtSecondary"),
             ) else {
                 return;
             };
@@ -912,9 +795,8 @@ unsafe extern "C" fn cb_perf_method(info: *const FunctionCallbackInfo) {
                 let sl = sec.length();
                 sec.set_index(scope, sl, re.into());
             }
-            if !get_prop(scope, ps, "_rtFullPending").is_some_and(|v| v.boolean_value(scope)) {
-                let t = v8::Boolean::new(scope, true);
-                set_prop(scope, ps, "_rtFullPending", t.into());
+            if !prop_bool(scope, ps, "_rtFullPending") {
+                set_prop_bool(scope, ps, "_rtFullPending", true);
                 if let Some(cb) =
                     make_native_fn(scope, cb_perf_buf_full_timer, "", 0, Some(this.into()))
                 {
@@ -931,7 +813,7 @@ unsafe extern "C" fn cb_perf_method(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
 pub fn install_performance(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     let Some(slot) = install_perf_entries(scope, global) else {
@@ -1025,12 +907,10 @@ pub fn install_performance(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v
         seal_iface(scope, ctor, proto);
         let _ = call_global(scope, global, "_markNativeProto", &[proto.into()]);
 
-        if !get_prop(scope, global, "performance").is_some_and(|v| v.boolean_value(scope)) {
+        if !prop_bool(scope, global, "performance") {
             let t = v8::Boolean::new(scope, true);
             st.set_index(scope, ST_PERF_INIT, t.into());
-            let inst = Local::<v8::Function>::try_from(ctor)
-                .ok()
-                .and_then(|f| f.new_instance(scope, &[]));
+            let inst = as_fn(ctor).and_then(|f| f.new_instance(scope, &[]));
             let f = v8::Boolean::new(scope, false);
             st.set_index(scope, ST_PERF_INIT, f.into());
             if let Some(p) = inst {
@@ -1102,16 +982,14 @@ pub(super) fn create_iframe_performance<'s>(
     let pk = priv_sym(scope, "diting:perf_slot");
     let slot = global.get_private(scope, pk)?;
     let st = read_st(scope, global, slot)?;
-    let ctor = get_prop(scope, global, "Performance")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let ctor = prop_fn(scope, global, "Performance")?;
     let tv = v8::Boolean::new(scope, true);
     st.set_index(scope, ST_PERF_INIT, tv.into());
     let inst = ctor.new_instance(scope, &[]);
     let fv = v8::Boolean::new(scope, false);
     st.set_index(scope, ST_PERF_INIT, fv.into());
     let perf = inst?;
-    let clock_ms = get_prop(scope, global, "_OPS")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let clock_ms = prop_obj(scope, global, "_OPS")
         .and_then(|ops| call_method(scope, ops, "op_clock_ms", &[]))
         .and_then(|v| v.number_value(scope))
         .filter(|n| n.is_finite() && *n > 0.0)
@@ -1121,9 +999,7 @@ pub(super) fn create_iframe_performance<'s>(
         let zero = v8::Number::new(scope, 0.0);
         set_prop(scope, ps, "_timeOrigin", to_v.into());
         set_prop(scope, ps, "_noise", zero.into());
-        if let Some(timing) =
-            get_prop(scope, ps, "_timing").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(timing) = prop_obj(scope, ps, "_timing") {
             set_prop(scope, timing, "navigationStart", to_v.into());
             set_prop(scope, timing, "loadEventStart", to_v.into());
             set_prop(scope, timing, "loadEventEnd", to_v.into());
@@ -1144,45 +1020,39 @@ pub(crate) fn take_lifecycle_flag(
     had
 }
 
-use super::v8_util::date_now as now_epoch_ms;
+use super::v8_util::{
+    as_arr, as_fn, as_obj, date_now as now_epoch_ms, idx_bool, idx_f64, idx_obj, prop_arr,
+    prop_bool, prop_f64, prop_fn, prop_obj, prop_str_lossy, prop_u32, set_prop_bool, set_prop_f64,
+    set_prop_str, webidl_cb,
+};
 
 pub(crate) fn stamp_page_lifecycle_timing(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     phase: &str,
 ) {
-    let Some(perf) =
-        get_prop(scope, global, "performance").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(perf) = prop_obj(scope, global, "performance") else {
         return;
     };
     let Some(ps) = perf_slot(scope, global, perf) else {
         return;
     };
-    let Some(timing) =
-        get_prop(scope, ps, "_timing").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(timing) = prop_obj(scope, ps, "_timing") else {
         return;
     };
     let timing_store = call_global(scope, global, "__diting_liftSlot", &[timing.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .unwrap_or(timing);
-    let nav0 = get_prop(scope, timing_store, "navigationStart")
-        .and_then(|v| v.number_value(scope))
+    let nav0 = prop_f64(scope, timing_store, "navigationStart")
         .filter(|&n| n > 0.0 && n.is_finite())
-        .or_else(|| {
-            get_prop(scope, ps, "_timeOrigin")
-                .and_then(|v| v.number_value(scope))
-                .filter(|&n| n > 0.0 && n.is_finite())
-        })
+        .or_else(|| prop_f64(scope, ps, "_timeOrigin").filter(|&n| n > 0.0 && n.is_finite()))
         .unwrap_or_else(|| now_epoch_ms(scope, global));
     let now = now_epoch_ms(scope, global).max(nav0 + 1.0);
     let z: Local<v8::Value> = v8::Integer::new(scope, 0).into();
     let nv: Local<v8::Value> = v8::Number::new(scope, now).into();
     match phase {
         "loading" => {
-            let is_https = get_prop(scope, global, "location")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            let is_https = prop_obj(scope, global, "location")
                 .and_then(|l| get_prop(scope, l, "protocol"))
                 .is_some_and(|v| v.to_rust_string_lossy(scope) == "https:");
             if !is_https {
@@ -1208,16 +1078,14 @@ pub(crate) fn stamp_page_lifecycle_timing(
             set_prop(scope, timing_store, "loadEventEnd", z);
         }
         "dcl-end" => {
-            let dcl_start = get_prop(scope, timing_store, "domContentLoadedEventStart")
-                .and_then(|v| v.number_value(scope))
-                .unwrap_or(nav0 + 1.0);
+            let dcl_start =
+                prop_f64(scope, timing_store, "domContentLoadedEventStart").unwrap_or(nav0 + 1.0);
             let end = now.max(dcl_start);
             let ev: Local<v8::Value> = v8::Number::new(scope, end).into();
             set_prop(scope, timing_store, "domContentLoadedEventEnd", ev);
         }
         "complete" => {
-            let dcl_end = get_prop(scope, timing_store, "domContentLoadedEventEnd")
-                .and_then(|v| v.number_value(scope))
+            let dcl_end = prop_f64(scope, timing_store, "domContentLoadedEventEnd")
                 .filter(|&n| n > 0.0)
                 .unwrap_or(now);
             let cur = now.max(dcl_end);
@@ -1227,8 +1095,7 @@ pub(crate) fn stamp_page_lifecycle_timing(
             set_prop(scope, timing_store, "loadEventEnd", z);
         }
         "load-end" => {
-            let load_start = get_prop(scope, timing_store, "loadEventStart")
-                .and_then(|v| v.number_value(scope))
+            let load_start = prop_f64(scope, timing_store, "loadEventStart")
                 .filter(|&n| n > 0.0)
                 .unwrap_or(now);
             let end = now.max(load_start);
@@ -1248,25 +1115,16 @@ pub(crate) fn stamp_page_lifecycle_timing(
     }
 }
 
-unsafe extern "C" fn cb_ready_state_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_ready_state_get(scope, global, _, mut rv) {
     let sym = priv_sym(scope, "__diting_readyState_val");
     if let Some(v) = global.get_private(scope, sym) {
         rv.set(v);
     } else {
         rv.set_undefined();
     }
-}
+});
 
-unsafe extern "C" fn cb_ready_state_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_ready_state_set(scope, global, args) {
     let val = args.get(0);
     let sym = priv_sym(scope, "__diting_readyState_val");
     let _ = global.set_private(scope, sym, val);
@@ -1289,27 +1147,18 @@ unsafe extern "C" fn cb_ready_state_set(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
-unsafe extern "C" fn cb_popups_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_popups_get(scope, global, _, mut rv) {
     let sym = priv_sym(scope, "__diting_popups_val");
     if let Some(v) = global.get_private(scope, sym) {
         rv.set(v);
     } else {
         rv.set_undefined();
     }
-}
+});
 
-unsafe extern "C" fn cb_popups_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_popups_set(scope, global, args) {
     let val = args.get(0);
     let sym = priv_sym(scope, "__diting_popups_val");
     let _ = global.set_private(scope, sym, val);
@@ -1321,11 +1170,9 @@ unsafe extern "C" fn cb_popups_set(info: *const FunctionCallbackInfo) {
             }
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_popups_wrap_open(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_popups_wrap_open(scope) {
     v8::tc_scope!(let tc, scope);
     let src = v8_str(
         tc,
@@ -1421,4 +1268,4 @@ unsafe extern "C" fn cb_popups_wrap_open(info: *const FunctionCallbackInfo) {
     if tc.has_caught() {
         tc.reset();
     }
-}
+});

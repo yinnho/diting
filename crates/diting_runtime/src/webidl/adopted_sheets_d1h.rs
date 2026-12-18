@@ -16,15 +16,18 @@ use super::dom_shims_d1c::install_hidden_val;
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_fn};
 use super::finalize_window::{wm_get, wm_set};
 use super::tail_dom_canvas::{alloc_patch_slot, new_wm};
+use super::v8_util::{
+    as_arr, as_fn, as_obj, as_set, idx_arr, idx_i32, idx_obj, idx_u32, prop_arr, prop_bool,
+    prop_fn, prop_i32, prop_map, prop_obj, prop_set, prop_str, prop_u32, set_prop_i32,
+    set_prop_str, webidl_cb,
+};
 
 fn adopted_token_for_host_rules(
     scope: &mut v8::PinScope<'_, '_>,
     state: Local<'_, v8::Object>,
     host_key: &str,
 ) -> String {
-    let Some(map) =
-        get_prop(scope, state, "hostGroupTokens").and_then(|v| Local::<v8::Map>::try_from(v).ok())
-    else {
+    let Some(map) = prop_map(scope, state, "hostGroupTokens") else {
         return String::new();
     };
     let hk = v8_str(scope, host_key);
@@ -34,12 +37,8 @@ fn adopted_token_for_host_rules(
     {
         return existing.to_rust_string_lossy(scope);
     }
-    let next_seq = get_prop(scope, state, "hostSeq")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0)
-        + 1;
-    let sv = v8::Integer::new(scope, next_seq);
-    set_prop(scope, state, "hostSeq", sv.into());
+    let next_seq = prop_i32(scope, state, "hostSeq").unwrap_or(0) + 1;
+    set_prop_i32(scope, state, "hostSeq", next_seq);
     let tok = format!("s{next_seq}");
     let tv = v8_str(scope, &tok);
     let _ = map.set(scope, hk.into(), tv.into());
@@ -51,35 +50,21 @@ fn adopted_analyze_sheet<'s>(
     state: Local<'_, v8::Object>,
     sheet: Local<'s, v8::Object>,
 ) -> Local<'s, v8::Object> {
-    let cache =
-        get_prop(scope, state, "sheetCache").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let cache = prop_obj(scope, state, "sheetCache");
     if let Some(c) = cache {
-        if let Some(hit) =
-            wm_get(scope, c, sheet.into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(hit) = wm_get(scope, c, sheet.into()).and_then(as_obj) {
             return hit;
         }
     }
-    let base_url_opt = get_prop(scope, sheet, "_constructed")
-        .is_some_and(|v| v.boolean_value(scope))
-        .then(|| {
-            get_prop(scope, sheet, "_baseURL")
-                .filter(|v| v.is_string())
-                .map(|v| v.to_rust_string_lossy(scope))
-                .filter(|s| !s.is_empty())
-        })
+    let base_url_opt = prop_bool(scope, sheet, "_constructed")
+        .then(|| prop_str(scope, sheet, "_baseURL").filter(|s| !s.is_empty()))
         .flatten();
     let global = scope.get_current_context().global(scope);
     let mut rule_texts: Vec<String> = Vec::new();
     let mut host_parts: Vec<String> = Vec::new();
-    if let Some(rules) =
-        get_prop(scope, sheet, "_rules").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    if let Some(rules) = prop_arr(scope, sheet, "_rules") {
         for i in 0..rules.length() {
-            let Some(r) = rules
-                .get_index(scope, i)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
+            let Some(r) = idx_obj(scope, rules, i) else {
                 continue;
             };
             let mut t = get_prop(scope, r, "cssText")
@@ -165,17 +150,13 @@ fn adopted_set_host_attr(
     tokens: &[String],
 ) {
     let next = tokens.join(" ");
-    let cur = get_prop(scope, host, "_ditingCssHost")
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let cur = prop_str(scope, host, "_ditingCssHost").unwrap_or_default();
     if cur == next {
         return;
     }
     {
         v8::tc_scope!(let tc, scope);
-        let nv = v8_str(tc, &next);
-        set_prop(tc, host, "_ditingCssHost", nv.into());
+        set_prop_str(tc, host, "_ditingCssHost", &next);
         if tc.has_caught() {
             tc.reset();
         }
@@ -199,11 +180,8 @@ fn adopted_is_shadow<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     owner: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    let host =
-        get_prop(scope, owner, "host").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    let nt = get_prop(scope, host, "nodeType")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
+    let host = prop_obj(scope, owner, "host")?;
+    let nt = prop_i32(scope, host, "nodeType").unwrap_or(0);
     if nt == 1 {
         Some(host)
     } else {
@@ -223,20 +201,14 @@ fn adopted_update_owner_host_attr<'s>(
     let mut tokens: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for s in sheets {
-        let Ok(sheet) = Local::<v8::Object>::try_from(*s) else {
+        let Some(sheet) = as_obj(*s) else {
             continue;
         };
-        if get_prop(scope, sheet, "disabled")
-            .map(|v| v.boolean_value(scope))
-            .unwrap_or(false)
-        {
+        if prop_bool(scope, sheet, "disabled") {
             continue;
         }
         let info = adopted_analyze_sheet(scope, state, sheet);
-        let tok = get_prop(scope, info, "token")
-            .filter(|v| v.is_string())
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
+        let tok = prop_str(scope, info, "token").unwrap_or_default();
         if !tok.is_empty() && seen.insert(tok.clone()) {
             tokens.push(tok);
         }
@@ -303,9 +275,7 @@ fn adopted_owner_sheets<'s>(
     owner: Local<'_, v8::Object>,
 ) -> Vec<Local<'s, v8::Value>> {
     let mut sheets = Vec::new();
-    if let Some(arr) = get_prop(scope, owner, "_adoptedStyleSheets")
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    if let Some(arr) = prop_arr(scope, owner, "_adoptedStyleSheets") {
         let capped = arr.length().min(65_536);
         sheets.reserve(capped.min(1_024) as usize);
         for i in 0..capped {
@@ -329,20 +299,17 @@ fn adopted_sync_owner_shadow<'s>(
 ) {
     adopted_update_owner_host_attr(scope, state, owner, items);
     let (Some(hnid), Some(last_shadow_map)) = (
-        get_prop(scope, host, "_nid").and_then(|v| v.uint32_value(scope)),
-        get_prop(scope, state, "lastShadowByHost").and_then(|v| Local::<v8::Map>::try_from(v).ok()),
+        prop_u32(scope, host, "_nid"),
+        prop_map(scope, state, "lastShadowByHost"),
     ) else {
         return;
     };
     let mut non_empty_infos: Vec<Local<'s, v8::Object>> = Vec::new();
     for item in items {
-        let Ok(sh) = Local::<v8::Object>::try_from(*item) else {
+        let Some(sh) = as_obj(*item) else {
             continue;
         };
-        if get_prop(scope, sh, "disabled")
-            .map(|v| v.boolean_value(scope))
-            .unwrap_or(false)
-        {
+        if prop_bool(scope, sh, "disabled") {
             continue;
         }
         let info = adopted_analyze_sheet(scope, state, sh);
@@ -356,17 +323,12 @@ fn adopted_sync_owner_shadow<'s>(
     if non_empty_infos.is_empty() {
         adopted_put_shadow_host_text(scope, global, last_shadow_map, hnid, "");
     } else if non_empty_infos.len() == 1 {
-        let txt = get_prop(scope, non_empty_infos[0], "shadowScopedText")
-            .filter(|v| v.is_string())
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
+        let txt = prop_str(scope, non_empty_infos[0], "shadowScopedText").unwrap_or_default();
         adopted_put_shadow_host_text(scope, global, last_shadow_map, hnid, &txt);
     } else {
         let mut scoped_lines = Vec::new();
         for info in non_empty_infos {
-            if let Some(lines) = get_prop(scope, info, "shadowScopedLines")
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            {
+            if let Some(lines) = prop_arr(scope, info, "shadowScopedLines") {
                 for li in 0..lines.length() {
                     if let Some(lv) = lines.get_index(scope, li) {
                         scoped_lines.push(lv.to_rust_string_lossy(scope));
@@ -385,19 +347,14 @@ fn adopted_update_sheet_owners<'s>(
     prev_items: &[Local<'s, v8::Value>],
     items: &[Local<'s, v8::Value>],
 ) {
-    let Some(map) =
-        get_prop(scope, state, "sheetOwners").and_then(|v| Local::<v8::Map>::try_from(v).ok())
-    else {
+    let Some(map) = prop_map(scope, state, "sheetOwners") else {
         return;
     };
     for prev in prev_items {
         if items.iter().any(|cur| cur.strict_equals(*prev)) {
             continue;
         }
-        if let Some(set) = map
-            .get(scope, *prev)
-            .and_then(|v| Local::<v8::Set>::try_from(v).ok())
-        {
+        if let Some(set) = map.get(scope, *prev).and_then(as_set) {
             let _ = set.delete(scope, owner.into());
             if set.size() == 0 {
                 let _ = map.delete(scope, *prev);
@@ -408,14 +365,11 @@ fn adopted_update_sheet_owners<'s>(
         if prev_items.iter().any(|prev| prev.strict_equals(*cur)) {
             continue;
         }
-        let set = map
-            .get(scope, *cur)
-            .and_then(|v| Local::<v8::Set>::try_from(v).ok())
-            .unwrap_or_else(|| {
-                let s = v8::Set::new(scope);
-                let _ = map.set(scope, *cur, s.into());
-                s
-            });
+        let set = map.get(scope, *cur).and_then(as_set).unwrap_or_else(|| {
+            let s = v8::Set::new(scope);
+            let _ = map.set(scope, *cur, s.into());
+            s
+        });
         let _ = set.add(scope, owner.into());
     }
 }
@@ -430,9 +384,7 @@ fn adopted_sync_global(
     global: Local<'_, v8::Object>,
     state: Local<'_, v8::Object>,
 ) {
-    let Some(owners_set) =
-        get_prop(scope, state, "owners").and_then(|v| Local::<v8::Set>::try_from(v).ok())
-    else {
+    let Some(owners_set) = prop_set(scope, state, "owners") else {
         return;
     };
     let owners_arr = owners_set.as_array(scope);
@@ -444,23 +396,17 @@ fn adopted_sync_global(
     let mut dedup_rev: Vec<String> = Vec::new();
 
     for oi in (0..owners_arr.length()).rev() {
-        let Some(owner) = owners_arr
-            .get_index(scope, oi)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(owner) = idx_obj(scope, owners_arr, oi) else {
             continue;
         };
         let is_shadow = adopted_is_shadow(scope, owner).is_some();
         let sheets = adopted_owner_sheets(scope, owner);
         let active_set = if is_shadow { next_shadow } else { next_doc };
         for sv in sheets.into_iter().rev() {
-            let Ok(sheet) = Local::<v8::Object>::try_from(sv) else {
+            let Some(sheet) = as_obj(sv) else {
                 continue;
             };
-            if get_prop(scope, sheet, "disabled")
-                .map(|v| v.boolean_value(scope))
-                .unwrap_or(false)
-            {
+            if prop_bool(scope, sheet, "disabled") {
                 continue;
             }
             let _ = active_set.add(scope, sheet.into());
@@ -474,9 +420,7 @@ fn adopted_sync_global(
                     continue;
                 }
                 let _ = next_host_tokens.add(scope, tok_v);
-                if let Some(lines) = get_prop(scope, info, "shadowHostLines")
-                    .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                {
+                if let Some(lines) = prop_arr(scope, info, "shadowHostLines") {
                     for li in (0..lines.length()).rev() {
                         if let Some(lv) = lines.get_index(scope, li) {
                             let s = lv.to_rust_string_lossy(scope);
@@ -486,9 +430,7 @@ fn adopted_sync_global(
                         }
                     }
                 }
-            } else if let Some(lines) =
-                get_prop(scope, info, "docLines").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            {
+            } else if let Some(lines) = prop_arr(scope, info, "docLines") {
                 for li in (0..lines.length()).rev() {
                     if let Some(lv) = lines.get_index(scope, li) {
                         let s = lv.to_rust_string_lossy(scope);
@@ -510,10 +452,7 @@ fn adopted_sync_global(
     } else {
         format!("{}\n", dedup_rev.join("\n"))
     };
-    let last_text = get_prop(scope, state, "lastText")
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let last_text = prop_str(scope, state, "lastText").unwrap_or_default();
     if text == last_text {
         return;
     }
@@ -533,39 +472,29 @@ fn adopted_sync<'s>(
     global: Local<'s, v8::Object>,
     state: Local<'s, v8::Object>,
 ) {
-    let Some(owners_set) =
-        get_prop(scope, state, "owners").and_then(|v| Local::<v8::Set>::try_from(v).ok())
-    else {
+    let Some(owners_set) = prop_set(scope, state, "owners") else {
         return;
     };
     let owners_arr = owners_set.as_array(scope);
     let mut active_hosts: HashSet<u32> = HashSet::new();
     for oi in 0..owners_arr.length() {
-        let Some(owner) = owners_arr
-            .get_index(scope, oi)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(owner) = idx_obj(scope, owners_arr, oi) else {
             continue;
         };
         if let Some(host) = adopted_is_shadow(scope, owner) {
             let sheets = adopted_owner_sheets(scope, owner);
             adopted_sync_owner_shadow(scope, global, state, owner, host, &sheets);
-            if let Some(hnid) = get_prop(scope, host, "_nid").and_then(|v| v.uint32_value(scope)) {
+            if let Some(hnid) = prop_u32(scope, host, "_nid") {
                 active_hosts.insert(hnid);
             }
         }
     }
-    if let Some(last_shadow_map) =
-        get_prop(scope, state, "lastShadowByHost").and_then(|v| Local::<v8::Map>::try_from(v).ok())
-    {
+    if let Some(last_shadow_map) = prop_map(scope, state, "lastShadowByHost") {
         let entries = last_shadow_map.as_array(scope);
         let mut stale_hosts: Vec<u32> = Vec::new();
         let mut idx = 0u32;
         while idx + 1 < entries.length() {
-            if let Some(hnid) = entries
-                .get_index(scope, idx)
-                .and_then(|k| k.uint32_value(scope))
-            {
+            if let Some(hnid) = idx_u32(scope, entries, idx) {
                 if !active_hosts.contains(&hnid) {
                     stale_hosts.push(hnid);
                 }
@@ -585,11 +514,9 @@ fn adopted_resync_single_sheet<'s>(
     state: Local<'s, v8::Object>,
     sh: Local<'s, v8::Object>,
 ) {
-    let prev_had_host = get_prop(scope, state, "sheetCache")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let prev_had_host = prop_obj(scope, state, "sheetCache")
         .and_then(|c| {
-            let old =
-                wm_get(scope, c, sh.into()).and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            let old = wm_get(scope, c, sh.into()).and_then(as_obj);
             let _ = call_method(scope, c, "delete", &[sh.into()]);
             old
         })
@@ -597,10 +524,9 @@ fn adopted_resync_single_sheet<'s>(
         .filter(|v| v.is_string())
         .is_some_and(|v| !v.to_rust_string_lossy(scope).is_empty());
 
-    let Some(owners_set) = get_prop(scope, state, "sheetOwners")
-        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+    let Some(owners_set) = prop_map(scope, state, "sheetOwners")
         .and_then(|m| m.get(scope, sh.into()))
-        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
+        .and_then(as_set)
     else {
         // Sheet is not adopted by any Document or ShadowRoot — O(1) no-op.
         return;
@@ -608,9 +534,7 @@ fn adopted_resync_single_sheet<'s>(
     if owners_set.size() == 0 {
         return;
     }
-    let disabled = get_prop(scope, sh, "disabled")
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(false);
+    let disabled = prop_bool(scope, sh, "disabled");
     if disabled && !adopted_sheet_is_active(scope, state, sh) {
         return;
     }
@@ -623,10 +547,7 @@ fn adopted_resync_single_sheet<'s>(
     let owners_arr = owners_set.as_array(scope);
     let mut has_doc_owner = false;
     for i in 0..owners_arr.length() {
-        let Some(owner) = owners_arr
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(owner) = idx_obj(scope, owners_arr, i) else {
             continue;
         };
         if let Some(host) = adopted_is_shadow(scope, owner) {
@@ -641,38 +562,30 @@ fn adopted_resync_single_sheet<'s>(
     }
 }
 
-pub(super) unsafe extern "C" fn cb_adopted_resync(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_adopted_resync(scope, global, args) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(state) = read_slot_obj(scope, global, slot) else {
         return;
     };
-    let next_gen = get_prop(scope, state, "resyncGen")
-        .and_then(|v| v.int32_value(scope))
+    let next_gen = prop_i32(scope, state, "resyncGen")
         .unwrap_or(0)
         .wrapping_add(1);
-    let gv = v8::Integer::new(scope, next_gen);
-    set_prop(scope, state, "resyncGen", gv.into());
+    set_prop_i32(scope, state, "resyncGen", next_gen);
     if args.length() >= 1 {
-        if let Ok(sh) = Local::<v8::Object>::try_from(args.get(0)) {
+        if let Some(sh) = as_obj(args.get(0)) {
             adopted_resync_single_sheet(scope, global, state, sh);
             return;
         }
     } else if let Some(fresh) = new_wm(scope, global) {
         set_prop(scope, state, "sheetCache", fresh.into());
     }
-    let has_owners = get_prop(scope, state, "owners")
-        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
+    let has_owners = prop_set(scope, state, "owners")
         .map(|s| s.size() > 0)
         .unwrap_or(false);
     if has_owners {
         adopted_sync(scope, global, state);
     }
-}
+});
 
 fn validate_adopted_sheet(
     scope: &mut v8::PinScope<'_, '_>,
@@ -680,14 +593,12 @@ fn validate_adopted_sheet(
     owner: Local<'_, v8::Object>,
     item: Local<'_, v8::Value>,
 ) -> bool {
-    let css_ctor = get_prop(scope, global, "CSSStyleSheet")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let css_ctor = prop_obj(scope, global, "CSSStyleSheet");
     let ok = css_ctor
         .and_then(|c| item.instance_of(scope, c))
         .unwrap_or(false);
     if !ok {
-        let cname = get_prop(scope, owner, "constructor")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        let cname = prop_obj(scope, owner, "constructor")
             .and_then(|c| get_prop(scope, c, "name"))
             .map(|v| v.to_rust_string_lossy(scope))
             .unwrap_or_else(|| "undefined".to_string());
@@ -699,10 +610,10 @@ fn validate_adopted_sheet(
         );
         return false;
     }
-    let Ok(sh_obj) = Local::<v8::Object>::try_from(item) else {
+    let Some(sh_obj) = as_obj(item) else {
         return false;
     };
-    if !get_prop(scope, sh_obj, "_constructed").is_some_and(|v| v.boolean_value(scope)) {
+    if !prop_bool(scope, sh_obj, "_constructed") {
         throw_dom_exception(
             scope,
             "Failed to set the 'adoptedStyleSheets' property: Can't adopt non-constructed stylesheets.",
@@ -710,12 +621,11 @@ fn validate_adopted_sheet(
         );
         return false;
     }
-    let owner_doc =
-        if get_prop(scope, owner, "nodeType").and_then(|v| v.int32_value(scope)) == Some(9) {
-            Some(owner.into())
-        } else {
-            get_prop(scope, owner, "ownerDocument").filter(|v| v.is_object() && !v.is_null())
-        };
+    let owner_doc = if prop_i32(scope, owner, "nodeType") == Some(9) {
+        Some(owner.into())
+    } else {
+        get_prop(scope, owner, "ownerDocument").filter(|v| v.is_object() && !v.is_null())
+    };
     if let (Some(od), Some(cd)) = (
         owner_doc,
         get_prop(scope, sh_obj, "_ctorDoc").filter(|v| v.is_object() && !v.is_null()),
@@ -736,9 +646,7 @@ fn ensure_backing_arr<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     owner: Local<'_, v8::Object>,
 ) -> Local<'s, v8::Array> {
-    if let Some(a) = get_prop(scope, owner, "_adoptedStyleSheets")
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    if let Some(a) = prop_arr(scope, owner, "_adoptedStyleSheets") {
         return a;
     }
     let a = v8::Array::new(scope, 0);
@@ -770,9 +678,7 @@ pub(super) fn get_or_create_adopted_proxy<'s>(
         return p;
     }
     let backing = ensure_backing_arr(scope, owner);
-    let Some(state) = get_prop(scope, global, "__diting_adoptedState")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(state) = prop_obj(scope, global, "__diting_adoptedState") else {
         return backing.into();
     };
     let handler = v8::Object::new(scope);
@@ -801,9 +707,7 @@ fn adopted_resync_proxy_owner<'s>(
     prev_items: &[Local<'s, v8::Value>],
 ) {
     let items = adopted_owner_sheets(scope, owner);
-    if let Some(owners_set) =
-        get_prop(scope, state, "owners").and_then(|v| Local::<v8::Set>::try_from(v).ok())
-    {
+    if let Some(owners_set) = prop_set(scope, state, "owners") {
         if !items.is_empty() {
             let _ = owners_set.add(scope, owner.into());
         } else {
@@ -820,29 +724,18 @@ fn adopted_resync_proxy_owner<'s>(
     adopted_sync_global(scope, global, state);
 }
 
-pub(super) unsafe extern "C" fn cb_adopted_proxy_trap(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(pub(super) fn cb_adopted_proxy_trap(scope, args, mut rv) {
+    let Some(ctx) = as_arr(args.data()) else {
         return;
     };
     let (Some(state), Some(owner), Some(backing)) = (
-        ctx.get_index(scope, 0)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        ctx.get_index(scope, 1)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        ctx.get_index(scope, 2)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok()),
+        idx_obj(scope, ctx, 0),
+        idx_obj(scope, ctx, 1),
+        idx_arr(scope, ctx, 2),
     ) else {
         return;
     };
-    let tag = ctx
-        .get_index(scope, 3)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
+    let tag = idx_i32(scope, ctx, 3).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     let prop = args.get(1);
     let prop_s = if prop.is_symbol() {
@@ -888,9 +781,7 @@ pub(super) unsafe extern "C" fn cb_adopted_proxy_trap(info: *const FunctionCallb
                 rv.set_bool(true);
                 return;
             }
-            if let Some(refl) = get_prop(scope, global, "Reflect")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(refl) = prop_obj(scope, global, "Reflect") {
                 if let Some(r) = call_method(scope, refl, "set", &[backing.into(), prop, val]) {
                     rv.set(r);
                     return;
@@ -914,9 +805,7 @@ pub(super) unsafe extern "C" fn cb_adopted_proxy_trap(info: *const FunctionCallb
                 }
                 return;
             }
-            if let Some(refl) = get_prop(scope, global, "Reflect")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(refl) = prop_obj(scope, global, "Reflect") {
                 if let Some(r) = call_method(scope, refl, "deleteProperty", &[backing.into(), prop])
                 {
                     rv.set(r);
@@ -928,7 +817,7 @@ pub(super) unsafe extern "C" fn cb_adopted_proxy_trap(info: *const FunctionCallb
         _ => {
             let desc = args.get(2);
             if prop_s == "length" || parse_array_index(&prop_s).is_some() {
-                if let Ok(do_obj) = Local::<v8::Object>::try_from(desc) {
+                if let Some(do_obj) = as_obj(desc) {
                     let gk = v8_str(scope, "get");
                     let sk = v8_str(scope, "set");
                     if do_obj.has(scope, gk.into()).unwrap_or(false)
@@ -956,9 +845,7 @@ pub(super) unsafe extern "C" fn cb_adopted_proxy_trap(info: *const FunctionCallb
                     }
                 }
             }
-            if let Some(refl) = get_prop(scope, global, "Reflect")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(refl) = prop_obj(scope, global, "Reflect") {
                 if let Some(r) =
                     call_method(scope, refl, "defineProperty", &[backing.into(), prop, desc])
                 {
@@ -969,7 +856,7 @@ pub(super) unsafe extern "C" fn cb_adopted_proxy_trap(info: *const FunctionCallb
             rv.set_bool(false);
         }
     }
-}
+});
 
 pub(super) unsafe extern "C" fn cb_adopted_set(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
@@ -981,7 +868,7 @@ pub(super) unsafe extern "C" fn cb_adopted_set(info: *const FunctionCallbackInfo
     let Some(state) = read_slot_obj(scope, global, slot) else {
         return;
     };
-    let Ok(owner) = Local::<v8::Object>::try_from(args.get(0)) else {
+    let Some(owner) = as_obj(args.get(0)) else {
         return;
     };
     let sheets_arg = args.get(1);
@@ -1011,9 +898,7 @@ pub(super) unsafe extern "C" fn cb_adopted_set(info: *const FunctionCallbackInfo
     let list = get_or_create_adopted_proxy(scope, global, owner);
     let host_opt = adopted_is_shadow(scope, owner);
 
-    if let Some(owners_set) =
-        get_prop(scope, state, "owners").and_then(|v| Local::<v8::Set>::try_from(v).ok())
-    {
+    if let Some(owners_set) = prop_set(scope, state, "owners") {
         if !items.is_empty() {
             let _ = owners_set.add(scope, owner.into());
         } else {
@@ -1032,19 +917,14 @@ pub(super) unsafe extern "C" fn cb_adopted_set(info: *const FunctionCallbackInfo
         adopted_sync_owner_shadow(scope, global, state, owner, host, &items);
         if is_prefix && !items.is_empty() {
             if let (Some(active_set), Some(emitted_tokens)) = (
-                get_prop(scope, state, "activeShadowSheets")
-                    .and_then(|v| Local::<v8::Set>::try_from(v).ok()),
-                get_prop(scope, state, "emittedHostTokens")
-                    .and_then(|v| Local::<v8::Set>::try_from(v).ok()),
+                prop_set(scope, state, "activeShadowSheets"),
+                prop_set(scope, state, "emittedHostTokens"),
             ) {
                 let prev_has_host = prev_items.iter().any(|item| {
-                    let Ok(sh) = Local::<v8::Object>::try_from(*item) else {
+                    let Some(sh) = as_obj(*item) else {
                         return false;
                     };
-                    if get_prop(scope, sh, "disabled")
-                        .map(|v| v.boolean_value(scope))
-                        .unwrap_or(false)
-                    {
+                    if prop_bool(scope, sh, "disabled") {
                         return false;
                     }
                     let info = adopted_analyze_sheet(scope, state, sh);
@@ -1057,18 +937,14 @@ pub(super) unsafe extern "C" fn cb_adopted_set(info: *const FunctionCallbackInfo
                 let mut new_host_tokens: Vec<Local<v8::Value>> = Vec::new();
                 let mut seen_new_tokens: HashSet<String> = HashSet::new();
                 for item in &items[prev_items.len()..] {
-                    let Ok(sh) = Local::<v8::Object>::try_from(*item) else {
+                    let Some(sh) = as_obj(*item) else {
                         continue;
                     };
-                    if get_prop(scope, sh, "disabled")
-                        .map(|v| v.boolean_value(scope))
-                        .unwrap_or(false)
-                    {
+                    if prop_bool(scope, sh, "disabled") {
                         continue;
                     }
                     let sheet_info = adopted_analyze_sheet(scope, state, sh);
-                    let host_lines_len = get_prop(scope, sheet_info, "shadowHostLines")
-                        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                    let host_lines_len = prop_arr(scope, sheet_info, "shadowHostLines")
                         .map(|a| a.length())
                         .unwrap_or(0);
                     if host_lines_len == 0 {
@@ -1088,9 +964,7 @@ pub(super) unsafe extern "C" fn cb_adopted_set(info: *const FunctionCallbackInfo
                     } else {
                         seen_new_tokens.insert(tok_s);
                         new_host_tokens.push(tok_v);
-                        if let Some(lines) = get_prop(scope, sheet_info, "shadowHostLines")
-                            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                        {
+                        if let Some(lines) = prop_arr(scope, sheet_info, "shadowHostLines") {
                             for li in 0..lines.length() {
                                 if let Some(lv) = lines.get_index(scope, li) {
                                     new_host_lines.push(lv.to_rust_string_lossy(scope));
@@ -1101,11 +975,8 @@ pub(super) unsafe extern "C" fn cb_adopted_set(info: *const FunctionCallbackInfo
                 }
                 if can_fast {
                     for item in &items[prev_items.len()..] {
-                        if let Ok(sh) = Local::<v8::Object>::try_from(*item) {
-                            if !get_prop(scope, sh, "disabled")
-                                .map(|v| v.boolean_value(scope))
-                                .unwrap_or(false)
-                            {
+                        if let Some(sh) = as_obj(*item) {
+                            if !prop_bool(scope, sh, "disabled") {
                                 let _ = active_set.add(scope, sh.into());
                             }
                         }
@@ -1114,10 +985,7 @@ pub(super) unsafe extern "C" fn cb_adopted_set(info: *const FunctionCallbackInfo
                         for tok_v in new_host_tokens {
                             let _ = emitted_tokens.add(scope, tok_v);
                         }
-                        let mut next_text = get_prop(scope, state, "lastText")
-                            .filter(|v| v.is_string())
-                            .map(|v| v.to_rust_string_lossy(scope))
-                            .unwrap_or_default();
+                        let mut next_text = prop_str(scope, state, "lastText").unwrap_or_default();
                         let mut seen_append: HashSet<String> = HashSet::new();
                         let mut dedup_append: Vec<String> = Vec::new();
                         for line in new_host_lines.into_iter().rev() {
@@ -1147,7 +1015,7 @@ pub(super) unsafe extern "C" fn cb_adopted_set(info: *const FunctionCallbackInfo
             }
         } else {
             let touches_host_rules = prev_items.iter().chain(items.iter()).any(|item| {
-                let Ok(sh) = Local::<v8::Object>::try_from(*item) else {
+                let Some(sh) = as_obj(*item) else {
                     return false;
                 };
                 let info = adopted_analyze_sheet(scope, state, sh);
@@ -1156,15 +1024,10 @@ pub(super) unsafe extern "C" fn cb_adopted_set(info: *const FunctionCallbackInfo
                     .is_some_and(|v| !v.to_rust_string_lossy(scope).is_empty())
             });
             if !touches_host_rules {
-                if let Some(active_set) = get_prop(scope, state, "activeShadowSheets")
-                    .and_then(|v| Local::<v8::Set>::try_from(v).ok())
-                {
+                if let Some(active_set) = prop_set(scope, state, "activeShadowSheets") {
                     for item in &items {
-                        if let Ok(sh) = Local::<v8::Object>::try_from(*item) {
-                            if !get_prop(scope, sh, "disabled")
-                                .map(|v| v.boolean_value(scope))
-                                .unwrap_or(false)
-                            {
+                        if let Some(sh) = as_obj(*item) {
+                            if !prop_bool(scope, sh, "disabled") {
                                 let _ = active_set.add(scope, sh.into());
                             }
                         }
@@ -1180,15 +1043,11 @@ pub(super) unsafe extern "C" fn cb_adopted_set(info: *const FunctionCallbackInfo
     }
 
     if is_prefix && !items.is_empty() && prev_len == 0 {
-        if let Some(active_set) = get_prop(scope, state, "activeDocSheets")
-            .and_then(|v| Local::<v8::Set>::try_from(v).ok())
-        {
+        if let Some(active_set) = prop_set(scope, state, "activeDocSheets") {
             let mut all_known = true;
             for item in &items {
-                if let Ok(sh) = Local::<v8::Object>::try_from(*item) {
-                    let dis = get_prop(scope, sh, "disabled")
-                        .map(|v| v.boolean_value(scope))
-                        .unwrap_or(false);
+                if let Some(sh) = as_obj(*item) {
+                    let dis = prop_bool(scope, sh, "disabled");
                     if !dis && !active_set.has(scope, sh.into()).unwrap_or(false) {
                         all_known = false;
                         break;
@@ -1210,96 +1069,73 @@ fn adopted_sheet_is_active(
     state: Local<'_, v8::Object>,
     sheet: Local<'_, v8::Object>,
 ) -> bool {
-    get_prop(scope, state, "activeDocSheets")
-        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
+    prop_set(scope, state, "activeDocSheets")
         .and_then(|s| s.has(scope, sheet.into()))
         .unwrap_or(false)
-        || get_prop(scope, state, "activeShadowSheets")
-            .and_then(|v| Local::<v8::Set>::try_from(v).ok())
+        || prop_set(scope, state, "activeShadowSheets")
             .and_then(|s| s.has(scope, sheet.into()))
             .unwrap_or(false)
 }
 
-pub(super) unsafe extern "C" fn cb_adopted_wrap_method(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+webidl_cb!(pub(super) fn cb_adopted_wrap_method(scope, global, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(entry) = read_slot_obj(scope, global, slot) else {
         return;
     };
-    let op = get_prop(scope, entry, "op")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
+    let op = prop_i32(scope, entry, "op").unwrap_or(-1);
     if !super::css_rules_sheet_d1m::check_css_sheet_arity(scope, &mut rv, args.length(), op) {
         return;
     }
-    let Some(orig) =
-        get_prop(scope, entry, "orig").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(orig) = prop_fn(scope, entry, "orig") else {
         return;
     };
-    let Some(state) =
-        get_prop(scope, entry, "state").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(state) = prop_obj(scope, entry, "state") else {
         return;
     };
-    let gen_before = get_prop(scope, state, "resyncGen")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
+    let gen_before = prop_i32(scope, state, "resyncGen").unwrap_or(0);
     let this = args.this();
     let Some(res) = super::finalize_ladders::call_forwarded(scope, orig, this.into(), &args) else {
         return;
     };
-    let gen_after = get_prop(scope, state, "resyncGen")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
+    let gen_after = prop_i32(scope, state, "resyncGen").unwrap_or(0);
     // If `orig` already invoked `_cssomChanged -> __adoptedResync(this)`, skip
     // duplicating the sheet resync pass.
     if gen_after == gen_before {
         adopted_resync_single_sheet(scope, global, state, this);
     }
     rv.set(res);
-}
+});
 
-/// `ShadowRoot.prototype.styleSheets`: returns a `StyleSheetList` containing
-/// only `<style>` / `<link rel="stylesheet">` sheets inside the shadow tree,
-/// strictly EXCLUDING `adoptedStyleSheets`.
-pub(super) unsafe extern "C" fn cb_shadow_stylesheets_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let this = args.this();
-    let sheets = v8::Array::new(scope, 0);
-    let mut idx = 0u32;
-    let qsel = v8_str(scope, "style, link");
-    if let Some(list) = call_method(scope, this, "querySelectorAll", &[qsel.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        let len = get_prop(scope, list, "length")
-            .and_then(|v| v.uint32_value(scope))
-            .unwrap_or(0);
-        for i in 0..len {
-            let Some(el) = list.get_index(scope, i) else {
-                continue;
-            };
-            if let Some(sh) = call_global(scope, global, "_elementSheet", &[el])
-                .filter(|v| v.is_object() && !v.is_null())
-            {
-                let _ = sheets.set_index(scope, idx, sh);
-                idx += 1;
+webidl_cb!(
+    /// `ShadowRoot.prototype.styleSheets`: returns a `StyleSheetList` containing
+    /// only `<style>` / `<link rel="stylesheet">` sheets inside the shadow tree,
+    /// strictly EXCLUDING `adoptedStyleSheets`.
+    pub(super) fn cb_shadow_stylesheets_get(scope, global, args, mut rv) {
+        let this = args.this();
+        let sheets = v8::Array::new(scope, 0);
+        let mut idx = 0u32;
+        let qsel = v8_str(scope, "style, link");
+        if let Some(list) =
+            call_method(scope, this, "querySelectorAll", &[qsel.into()]).and_then(as_obj)
+        {
+            let len = prop_u32(scope, list, "length").unwrap_or(0);
+            for i in 0..len {
+                let Some(el) = list.get_index(scope, i) else {
+                    continue;
+                };
+                if let Some(sh) = call_global(scope, global, "_elementSheet", &[el])
+                    .filter(|v| v.is_object() && !v.is_null())
+                {
+                    let _ = sheets.set_index(scope, idx, sh);
+                    idx += 1;
+                }
             }
         }
+        let out =
+            call_global(scope, global, "_sheetList", &[sheets.into()]).unwrap_or_else(|| sheets.into());
+        rv.set(out);
     }
-    let out =
-        call_global(scope, global, "_sheetList", &[sheets.into()]).unwrap_or_else(|| sheets.into());
-    ReturnValue::from_function_callback_info(info).set(out);
-}
+);
 
 pub fn install_adopted_sheets(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let Some(sheet_cache) = new_wm(scope, global) else {
@@ -1341,10 +1177,9 @@ pub fn install_adopted_sheets(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
     set_prop(scope, global, "__adoptedSet", f_set.into());
     install_hidden_val(scope, global, "__diting_adoptedState", state.into());
 
-    if let Some(cs_proto) = get_prop(scope, global, "CSSStyleSheet")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(cs_proto) = prop_obj(scope, global, "CSSStyleSheet")
         .and_then(|c| get_prop(scope, c, "prototype"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     {
         for (name, op) in [
             ("insertRule", 0),
@@ -1354,15 +1189,13 @@ pub fn install_adopted_sheets(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
             ("addRule", -1),
             ("removeRule", -1),
         ] {
-            let Some(orig) = get_prop(scope, cs_proto, name)
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            else {
+            let Some(orig) = prop_fn(scope, cs_proto, name) else {
                 continue;
             };
             let entry = v8::Object::new(scope);
             set_prop(scope, entry, "orig", orig.into());
             set_prop(scope, entry, "state", state.into());
-            set_prop(scope, entry, "op", v8::Integer::new(scope, op).into());
+            set_prop_i32(scope, entry, "op", op);
             let eslot = alloc_patch_slot(scope, global, entry.into());
             let ev: Local<v8::Value> = v8::Integer::new(scope, eslot).into();
             let wrapped = mk_fn(scope, cb_adopted_wrap_method, name, 0, ev);
@@ -1384,10 +1217,9 @@ pub fn install_adopted_sheets(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
         }
     }
 
-    if let Some(sr_proto) = get_prop(scope, global, "ShadowRoot")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(sr_proto) = prop_obj(scope, global, "ShadowRoot")
         .and_then(|c| get_prop(scope, c, "prototype"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     {
         def_acc_data(
             scope,
@@ -1446,16 +1278,10 @@ pub(super) fn is_text_entry_element(
         })
 }
 
-pub(super) unsafe extern "C" fn cb_elem_focus_hook(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_elem_focus_hook(scope, global, args) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let this = args.this();
-    let Some(orig) = super::tail_dom_canvas::read_patch_slot(scope, global, slot)
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    let Some(orig) = super::tail_dom_canvas::read_patch_slot(scope, global, slot).and_then(as_fn)
     else {
         return;
     };
@@ -1464,26 +1290,19 @@ pub(super) unsafe extern "C" fn cb_elem_focus_hook(info: *const FunctionCallback
         argv.push(args.get(i));
     }
     let _ = orig.call(scope, this.into(), &argv);
-}
+});
 
-pub(super) unsafe extern "C" fn cb_elem_blur_hook(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_elem_blur_hook(scope, global, args) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let this = args.this();
-    let Some(orig) = super::tail_dom_canvas::read_patch_slot(scope, global, slot)
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    let Some(orig) = super::tail_dom_canvas::read_patch_slot(scope, global, slot).and_then(as_fn)
     else {
         return;
     };
     if orig.call(scope, this.into(), &[]).is_none() {
         return;
     }
-    let still_active = get_prop(scope, global, "document")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let still_active = prop_obj(scope, global, "document")
         .and_then(|d| get_prop(scope, d, "activeElement"))
         .is_some_and(|ae| ae.strict_equals(this.into()));
     if !still_active {
@@ -1496,4 +1315,4 @@ pub(super) unsafe extern "C" fn cb_elem_blur_hook(info: *const FunctionCallbackI
             &[neg1.into(), fl.into(), fl.into(), neg1.into()],
         );
     }
-}
+});

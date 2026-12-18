@@ -1,6 +1,6 @@
 //! Phase D1p (split): Native `SubtleCrypto` `digest`, `importKey`, and `exportKey`.
 
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::Local;
 
 use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
 use super::crypto_asym_d1p::{
@@ -21,6 +21,7 @@ use super::crypto_subtle_d1p::crypto_modern_d1p::{
     xof_digest,
 };
 use super::fetch_helpers_d1j::{read_bytes_from_val, vec_to_u8_array};
+use super::v8_util::{as_obj, prop_bool, prop_obj, prop_str_lossy, set_prop_f64, webidl_cb};
 
 fn key_algorithm_for<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -41,8 +42,7 @@ fn key_algorithm_for<'s>(
             let len = explicit_len.unwrap_or((bytes.len() * 8) as u64);
             set_str(scope, out, "name", "HMAC");
             set_prop(scope, out, "hash", ho.into());
-            let lv = v8::Number::new(scope, len as f64);
-            set_prop(scope, out, "length", lv.into());
+            set_prop_f64(scope, out, "length", len as f64);
             Ok(out)
         }
         "AES-CTR" | "AES-CBC" | "AES-GCM" | "AES-KW" | "AES-OCB" => {
@@ -77,8 +77,7 @@ fn key_algorithm_for<'s>(
             let out = v8::Object::new(scope);
             set_str(scope, out, "name", alg_name);
             let len = explicit_len.unwrap_or((bytes.len() * 8) as u64);
-            let lv = v8::Number::new(scope, len as f64);
-            set_prop(scope, out, "length", lv.into());
+            set_prop_f64(scope, out, "length", len as f64);
             Ok(out)
         }
         _ => Err(sc_dom_err(
@@ -187,19 +186,12 @@ fn clone_key_usages<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     key: Local<'_, v8::Object>,
 ) -> Local<'s, v8::Value> {
-    get_prop(scope, key, "usages")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    prop_obj(scope, key, "usages")
         .and_then(|o| call_method(scope, o, "slice", &[]))
         .unwrap_or_else(|| v8::Array::new(scope, 0).into())
 }
 
-pub(super) unsafe extern "C" fn cb_sc_digest(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_sc_digest(scope, global, args, mut rv) {
     let res = (|| -> Result<Local<v8::Value>, Local<v8::Value>> {
         check_buf_arg_type(scope, args.get(1), "digest", 2)?;
         let (name, alg) = normalize_algo(scope, global, args.get(0))?;
@@ -239,15 +231,9 @@ pub(super) unsafe extern "C" fn cb_sc_digest(info: *const FunctionCallbackInfo) 
         Ok(v) => rv.set(sc_resolve(scope, v)),
         Err(e) => rv.set(sc_reject(scope, e)),
     }
-}
+});
 
-pub(super) unsafe extern "C" fn cb_sc_import_key(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_sc_import_key(scope, global, args, mut rv) {
     let res = (|| -> Result<Local<v8::Value>, Local<v8::Value>> {
         let format = require_format(scope, args.get(0), "importKey")?;
         let key_data = args.get(1);
@@ -340,7 +326,7 @@ pub(super) unsafe extern "C" fn cb_sc_import_key(info: *const FunctionCallbackIn
                     ("private", mat)
                 }
                 "jwk" => {
-                    let Ok(jwk) = Local::<v8::Object>::try_from(key_data) else {
+                    let Some(jwk) = as_obj(key_data) else {
                         return Err(sc_dom_err(
                             scope,
                             global,
@@ -517,7 +503,7 @@ pub(super) unsafe extern "C" fn cb_sc_import_key(info: *const FunctionCallbackIn
             }
             "raw" | "raw-secret" => (require_buf_arg(scope, key_data, "importKey", 2)?, None),
             "jwk" => {
-                let Ok(jwk) = Local::<v8::Object>::try_from(key_data) else {
+                let Some(jwk) = as_obj(key_data) else {
                     return Err(sc_dom_err(
                         scope,
                         global,
@@ -708,21 +694,14 @@ pub(super) unsafe extern "C" fn cb_sc_import_key(info: *const FunctionCallbackIn
         Ok(v) => rv.set(sc_resolve(scope, v)),
         Err(e) => rv.set(sc_reject(scope, e)),
     }
-}
+});
 
-pub(super) unsafe extern "C" fn cb_sc_export_key(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_sc_export_key(scope, global, args, mut rv) {
     let res = (|| -> Result<Local<v8::Value>, Local<v8::Value>> {
         let key = require_crypto_key(scope, global, args.get(1), "exportKey", 2)?;
         let format = require_format(scope, args.get(0), "exportKey")?;
         let mat_val = key_material(scope, global, key.into())?;
-        let k_alg_o =
-            get_prop(scope, key, "algorithm").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        let k_alg_o = prop_obj(scope, key, "algorithm");
         let k_alg_name = k_alg_o
             .and_then(|a| get_prop(scope, a, "name"))
             .map(|v| v.to_rust_string_lossy(scope))
@@ -737,7 +716,7 @@ pub(super) unsafe extern "C" fn cb_sc_export_key(info: *const FunctionCallbackIn
                 "NotSupportedError",
             ));
         }
-        let ext = get_prop(scope, key, "extractable").is_some_and(|v| v.boolean_value(scope));
+        let ext = prop_bool(scope, key, "extractable");
         if !ext {
             return Err(sc_dom_err(
                 scope,
@@ -746,9 +725,7 @@ pub(super) unsafe extern "C" fn cb_sc_export_key(info: *const FunctionCallbackIn
                 "InvalidAccessError",
             ));
         }
-        let ktype = get_prop(scope, key, "type")
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
+        let ktype = prop_str_lossy(scope, key, "type").unwrap_or_default();
 
         if mldsa_pub_len(&k_alg_name).is_some() {
             return mldsa_export_key(
@@ -888,9 +865,7 @@ pub(super) unsafe extern "C" fn cb_sc_export_key(info: *const FunctionCallbackIn
                     Ok(bytes_to_ab(scope, &b).into())
                 }
                 "jwk" => {
-                    let crv = get_prop(scope, m, "curve")
-                        .map(|v| v.to_rust_string_lossy(scope))
-                        .unwrap_or_default();
+                    let crv = prop_str_lossy(scope, m, "curve").unwrap_or_default();
                     let cl = ecdsa_coord_len(&crv).unwrap_or(32);
                     let sec1 = get_prop(scope, m, "sec1")
                         .map(|v| read_bytes_from_val(scope, v))
@@ -960,7 +935,7 @@ pub(super) unsafe extern "C" fn cb_sc_export_key(info: *const FunctionCallbackIn
                     let jwk = v8::Object::new(scope);
                     let hname = k_alg_o
                         .and_then(|a| get_prop(scope, a, "hash"))
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        .and_then(as_obj)
                         .and_then(|h| get_prop(scope, h, "name"))
                         .map(|v| v.to_rust_string_lossy(scope))
                         .unwrap_or_default();
@@ -1029,7 +1004,7 @@ pub(super) unsafe extern "C" fn cb_sc_export_key(info: *const FunctionCallbackIn
             } else if k_alg_name == "HMAC" {
                 let hname = k_alg_o
                     .and_then(|a| get_prop(scope, a, "hash"))
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .and_then(as_obj)
                     .and_then(|h| get_prop(scope, h, "name"))
                     .map(|v| v.to_rust_string_lossy(scope))
                     .unwrap_or_default();
@@ -1056,4 +1031,4 @@ pub(super) unsafe extern "C" fn cb_sc_export_key(info: *const FunctionCallbackIn
         Ok(v) => rv.set(sc_resolve(scope, v)),
         Err(e) => rv.set(sc_reject(scope, e)),
     }
-}
+});

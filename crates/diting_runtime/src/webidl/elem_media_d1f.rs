@@ -4,7 +4,7 @@
 //! - `element_internals.js`
 //! - `media_late.js`
 
-use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, ReturnValue};
+use v8::{self, Local, Name};
 
 use super::blob_form_d1e::{
     call_global, call_method, def_named_accessor, get_prop, has_symbol_iterator, set_prop, v8_str,
@@ -48,11 +48,14 @@ pub(crate) fn elem_media_d1f_external_refs() -> [RawCb; 25] {
     ]
 }
 
-unsafe extern "C" fn cb_em_d1f_u1(_info: *const FunctionCallbackInfo) {}
-unsafe extern "C" fn cb_em_d1f_u2(_info: *const FunctionCallbackInfo) {}
-unsafe extern "C" fn cb_em_d1f_u3(_info: *const FunctionCallbackInfo) {}
+unsafe extern "C" fn cb_em_d1f_u1(_info: *const v8::FunctionCallbackInfo) {}
+unsafe extern "C" fn cb_em_d1f_u2(_info: *const v8::FunctionCallbackInfo) {}
+unsafe extern "C" fn cb_em_d1f_u3(_info: *const v8::FunctionCallbackInfo) {}
 
-use super::v8_util::mark_native_val as mark_native;
+use super::v8_util::{
+    as_fn, as_obj, idx_arr, mark_native_val as mark_native, prop_arr, prop_bool, prop_fn, prop_obj,
+    prop_to_str, prop_u32, read_slot_obj, set_prop_bool, webidl_cb,
+};
 
 // ============================================================================
 // 1. element_internals.js
@@ -122,18 +125,12 @@ fn ei_state<'s>(
     wm_slot: i32,
     this: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    let wm = read_patch_slot(scope, global, wm_slot)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let wm = read_slot_obj(scope, global, wm_slot)?;
     let v = wm_get(scope, wm, this.into())?;
-    Local::<v8::Object>::try_from(v).ok()
+    as_obj(v)
 }
 
-unsafe extern "C" fn cb_ei_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+webidl_cb!(fn cb_ei_ctor(scope, args, mut rv) {
     if !args.is_construct_call() {
         throw_type_error(
             scope,
@@ -150,10 +147,9 @@ unsafe extern "C" fn cb_ei_ctor(info: *const FunctionCallbackInfo) {
     let empty = v8_str(scope, "");
     let nv = v8::null(scope);
     let states_set = v8::Set::new(scope);
-    let states: Local<v8::Value> = get_prop(scope, global, "CustomStateSet")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let states: Local<v8::Value> = prop_obj(scope, global, "CustomStateSet")
         .and_then(|c| get_prop(scope, c, "prototype"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .map(|proto| {
             let o = v8::Object::with_prototype_and_properties(scope, proto.into(), &[], &[]);
             super::htmlelem_core_d2::def_own_hidden(scope, o, "_set", states_set.into());
@@ -167,35 +163,26 @@ unsafe extern "C" fn cb_ei_ctor(info: *const FunctionCallbackInfo) {
     set_prop(scope, st, "_message", empty.into());
     set_prop(scope, st, "_value", nv.into());
     set_prop(scope, st, "_states", states);
-    if let Ok(el) = Local::<v8::Object>::try_from(args.get(0)) {
+    if let Some(el) = as_obj(args.get(0)) {
         super::htmlelem_core_d2::def_own_hidden(scope, el, "_internals", this.into());
     }
-    if let Some(wm) =
-        read_patch_slot(scope, global, wm_slot).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(wm) = read_slot_obj(scope, global, wm_slot) {
         wm_set(scope, wm, this.into(), st.into());
     }
     rv.set(this.into());
-}
+});
 
-unsafe extern "C" fn cb_ei_set_form_value(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_ei_set_form_value(scope, global, args) {
     let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
     if let Some(st) = ei_state(scope, global, wm_slot, args.this()) {
         let val = args.get(0);
         set_prop(scope, st, "_value", val);
-        if let Some(el) =
-            get_prop(scope, st, "_el").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(el) = prop_obj(scope, st, "_el") {
             let nul = v8::null(scope);
-            let is_fd = Local::<v8::Object>::try_from(val).ok().and_then(|o| {
+            let is_fd = as_obj(val).and_then(|o| {
                 let dk = v8_str(scope, "_d");
                 if o.has_own_property(scope, dk.into()) == Some(true) {
-                    get_prop(scope, o, "_d").and_then(|d| Local::<v8::Array>::try_from(d).ok())
+                    prop_arr(scope, o, "_d")
                 } else {
                     None
                 }
@@ -203,10 +190,7 @@ unsafe extern "C" fn cb_ei_set_form_value(info: *const FunctionCallbackInfo) {
             if let Some(d_arr) = is_fd {
                 let snap = v8::Array::new(scope, d_arr.length() as i32);
                 for i in 0..d_arr.length() {
-                    if let Some(p) = d_arr
-                        .get_index(scope, i)
-                        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                    {
+                    if let Some(p) = idx_arr(scope, d_arr, i) {
                         let pair = v8::Array::new(scope, 2);
                         if let Some(k) = p.get_index(scope, 0) {
                             pair.set_index(scope, 0, k);
@@ -230,14 +214,9 @@ unsafe extern "C" fn cb_ei_set_form_value(info: *const FunctionCallbackInfo) {
             }
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_ei_set_validity(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_ei_set_validity(scope, global, args) {
     let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(st) = ei_state(scope, global, wm_slot, args.this()) else {
         return;
@@ -280,8 +259,7 @@ unsafe extern "C" fn cb_ei_set_validity(info: *const FunctionCallbackInfo) {
         return;
     }
     set_prop(scope, st, "_flags", flags.into());
-    let valid = v8::Boolean::new(scope, !bad);
-    set_prop(scope, st, "_valid", valid.into());
+    set_prop_bool(scope, st, "_valid", !bad);
     let msg_v: Local<'_, v8::Value> = if bad {
         match msg_arg.to_string(scope) {
             Some(s) => s.into(),
@@ -291,8 +269,7 @@ unsafe extern "C" fn cb_ei_set_validity(info: *const FunctionCallbackInfo) {
         v8_str(scope, "").into()
     };
     set_prop(scope, st, "_message", msg_v);
-    if let Some(el) = get_prop(scope, st, "_el").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(el) = prop_obj(scope, st, "_el") {
         let inv = v8::Boolean::new(scope, bad);
         super::htmlelem_core_d2::def_own_hidden(scope, el, "_faceInvalid", inv.into());
         super::face_d1q::dom_cmd_nid(
@@ -303,30 +280,21 @@ unsafe extern "C" fn cb_ei_set_validity(info: *const FunctionCallbackInfo) {
             if bad { "1" } else { "0" },
         );
     }
-}
+});
 
-unsafe extern "C" fn cb_ei_check_validity(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_ei_check_validity(scope, global, args, mut rv) {
     let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(st) = ei_state(scope, global, wm_slot, args.this()) else {
         rv.set_bool(true);
         return;
     };
     let valid = get_prop(scope, st, "_valid").is_none_or(|v| v.boolean_value(scope));
-    if let Some(el) = get_prop(scope, st, "_el").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(el) = prop_obj(scope, st, "_el") {
         if !super::face_d1q::face_will_validate(scope, el) || valid {
             rv.set_bool(true);
             return;
         }
-        if let Some(ev_ctor) =
-            get_prop(scope, global, "Event").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        {
+        if let Some(ev_ctor) = prop_fn(scope, global, "Event") {
             let ty = v8_str(scope, "invalid");
             let init = v8::Object::new(scope);
             let fl = v8::Boolean::new(scope, false);
@@ -341,20 +309,14 @@ unsafe extern "C" fn cb_ei_check_validity(info: *const FunctionCallbackInfo) {
         return;
     }
     rv.set_bool(valid);
-}
+});
 
-unsafe extern "C" fn cb_ei_validity_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_ei_validity_get(scope, global, args, mut rv) {
     let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
     let st = ei_state(scope, global, wm_slot, args.this());
     let f_obj = st
         .and_then(|s| get_prop(scope, s, "_flags"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        .and_then(as_obj);
     let out = v8::Object::new(scope);
     let valid = st
         .and_then(|s| get_prop(scope, s, "_valid"))
@@ -375,70 +337,46 @@ unsafe extern "C" fn cb_ei_validity_get(info: *const FunctionCallbackInfo) {
         let b = f_obj
             .and_then(|f| get_prop(scope, f, key))
             .is_some_and(|v| v.boolean_value(scope));
-        let bv = v8::Boolean::new(scope, b);
-        set_prop(scope, out, key, bv.into());
+        set_prop_bool(scope, out, key, b);
     }
     rv.set(out.into());
-}
+});
 
-unsafe extern "C" fn cb_ei_validation_message_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_ei_validation_message_get(scope, global, args, mut rv) {
     let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
     let v = ei_state(scope, global, wm_slot, args.this())
         .and_then(|st| get_prop(scope, st, "_message"))
         .filter(|x| x.boolean_value(scope))
         .unwrap_or_else(|| v8_str(scope, "").into());
     rv.set(v);
-}
+});
 
-unsafe extern "C" fn cb_ei_will_validate_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_ei_will_validate_get(scope, global, args, mut rv) {
     let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
     let ok = ei_state(scope, global, wm_slot, args.this())
         .and_then(|st| get_prop(scope, st, "_el"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .is_some_and(|el| super::face_d1q::face_will_validate(scope, el));
-    ReturnValue::from_function_callback_info(info).set_bool(ok);
-}
+    rv.set_bool(ok);
+});
 
-unsafe extern "C" fn cb_ei_form_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_ei_form_get(scope, global, args, mut rv) {
     let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
     if let Some(el) = ei_state(scope, global, wm_slot, args.this())
         .and_then(|st| get_prop(scope, st, "_el"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     {
         rv.set(super::face_d1q::face_form_owner(scope, global, el));
         return;
     }
     rv.set_null();
-}
+});
 
-unsafe extern "C" fn cb_ei_labels_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_ei_labels_get(scope, global, args, mut rv) {
     let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
     if let Some(el) = ei_state(scope, global, wm_slot, args.this())
         .and_then(|st| get_prop(scope, st, "_el"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     {
         if let Some(nl) = super::face_d1q::face_labels(scope, global, el) {
             rv.set(nl);
@@ -449,46 +387,29 @@ unsafe extern "C" fn cb_ei_labels_get(info: *const FunctionCallbackInfo) {
     if let Some(nl) = call_global(scope, global, "_nodeList", &[empty.into()]) {
         rv.set(nl);
     }
-}
+});
 
-unsafe extern "C" fn cb_ei_shadow_root_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_ei_shadow_root_get(scope, global, args, mut rv) {
     let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
     let val = ei_state(scope, global, wm_slot, args.this())
         .and_then(|st| get_prop(scope, st, "_el"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .and_then(|el| get_prop(scope, el, "_shadowRoot"))
         .filter(|v| v.boolean_value(scope))
         .unwrap_or_else(|| v8::null(scope).into());
     rv.set(val);
-}
+});
 
-unsafe extern "C" fn cb_ei_states_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_ei_states_get(scope, global, args, mut rv) {
     let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
     if let Some(v) =
         ei_state(scope, global, wm_slot, args.this()).and_then(|st| get_prop(scope, st, "_states"))
     {
         rv.set(v);
     }
-}
+});
 
-unsafe extern "C" fn cb_ei_aria_str_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+webidl_cb!(fn cb_ei_aria_str_get(scope, args, mut rv) {
     let packed = args.data().int32_value(scope).unwrap_or(-1);
     let idx = (packed & 0xFF) as usize;
     let wm_slot = packed >> 8;
@@ -499,7 +420,7 @@ unsafe extern "C" fn cb_ei_aria_str_get(info: *const FunctionCallbackInfo) {
     let global = scope.get_current_context().global(scope);
     if let Some(s) = ei_state(scope, global, wm_slot, args.this())
         .and_then(|st| get_prop(scope, st, "_aria"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     {
         if let Some(val) = get_prop(scope, s, name) {
             if !val.is_undefined() {
@@ -509,13 +430,9 @@ unsafe extern "C" fn cb_ei_aria_str_get(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set_null();
-}
+});
 
-unsafe extern "C" fn cb_ei_aria_str_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_ei_aria_str_set(scope, args) {
     let packed = args.data().int32_value(scope).unwrap_or(-1);
     let idx = (packed & 0xFF) as usize;
     let wm_slot = packed >> 8;
@@ -526,15 +443,14 @@ unsafe extern "C" fn cb_ei_aria_str_set(info: *const FunctionCallbackInfo) {
     let Some(st) = ei_state(scope, global, wm_slot, args.this()) else {
         return;
     };
-    let store =
-        match get_prop(scope, st, "_aria").and_then(|v| Local::<v8::Object>::try_from(v).ok()) {
-            Some(s) => s,
-            None => {
-                let s = v8::Object::new(scope);
-                set_prop(scope, st, "_aria", s.into());
-                s
-            }
-        };
+    let store = match prop_obj(scope, st, "_aria") {
+        Some(s) => s,
+        None => {
+            let s = v8::Object::new(scope);
+            set_prop(scope, st, "_aria", s.into());
+            s
+        }
+    };
     let v = args.get(0);
     let stored: Local<'_, v8::Value> = if v.is_null_or_undefined() {
         v8::undefined(scope).into()
@@ -545,14 +461,9 @@ unsafe extern "C" fn cb_ei_aria_str_set(info: *const FunctionCallbackInfo) {
         }
     };
     set_prop(scope, store, name, stored);
-}
+});
 
-unsafe extern "C" fn cb_ei_aria_ref_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+webidl_cb!(fn cb_ei_aria_ref_get(scope, args, mut rv) {
     let packed = args.data().int32_value(scope).unwrap_or(-1);
     let idx = (packed & 0xFF) as usize;
     let wm_slot = packed >> 8;
@@ -563,7 +474,7 @@ unsafe extern "C" fn cb_ei_aria_ref_get(info: *const FunctionCallbackInfo) {
     let global = scope.get_current_context().global(scope);
     let val = ei_state(scope, global, wm_slot, args.this())
         .and_then(|st| get_prop(scope, st, "_refs"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .and_then(|s| get_prop(scope, s, name))
         .filter(|v| !v.is_undefined())
         .unwrap_or_else(|| v8::null(scope).into());
@@ -572,11 +483,9 @@ unsafe extern "C" fn cb_ei_aria_ref_get(info: *const FunctionCallbackInfo) {
             rv.set_null();
             return;
         }
-        if let Ok(obj) = Local::<v8::Object>::try_from(val) {
+        if let Some(obj) = as_obj(val) {
             if let Some(sliced) = call_method(scope, obj, "slice", &[]) {
-                if let Some(oc) = get_prop(scope, global, "Object")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
+                if let Some(oc) = prop_obj(scope, global, "Object") {
                     if let Some(frozen) = call_method(scope, oc, "freeze", &[sliced]) {
                         rv.set(frozen);
                         return;
@@ -590,13 +499,9 @@ unsafe extern "C" fn cb_ei_aria_ref_get(info: *const FunctionCallbackInfo) {
         return;
     }
     rv.set(val);
-}
+});
 
-unsafe extern "C" fn cb_ei_aria_ref_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_ei_aria_ref_set(scope, args) {
     let packed = args.data().int32_value(scope).unwrap_or(-1);
     let idx = (packed & 0xFF) as usize;
     let wm_slot = packed >> 8;
@@ -617,15 +522,14 @@ unsafe extern "C" fn cb_ei_aria_ref_set(info: *const FunctionCallbackInfo) {
     let Some(st) = ei_state(scope, global, wm_slot, args.this()) else {
         return;
     };
-    let store =
-        match get_prop(scope, st, "_refs").and_then(|x| Local::<v8::Object>::try_from(x).ok()) {
-            Some(s) => s,
-            None => {
-                let s = v8::Object::new(scope);
-                set_prop(scope, st, "_refs", s.into());
-                s
-            }
-        };
+    let store = match prop_obj(scope, st, "_refs") {
+        Some(s) => s,
+        None => {
+            let s = v8::Object::new(scope);
+            set_prop(scope, st, "_refs", s.into());
+            s
+        }
+    };
     let should_copy = v.is_array()
         || (is_actions
             && !v.is_null_or_undefined()
@@ -644,7 +548,7 @@ unsafe extern "C" fn cb_ei_aria_ref_set(info: *const FunctionCallbackInfo) {
         v8::null(scope).into()
     };
     set_prop(scope, store, name, stored);
-}
+});
 
 pub fn install_element_internals(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let Some(wm) = new_wm(scope, global) else {
@@ -662,9 +566,7 @@ pub fn install_element_internals(scope: &mut v8::PinScope<'_, '_>, global: Local
     ) else {
         return;
     };
-    let proto = get_prop(scope, ctor.into(), "prototype")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .unwrap();
+    let proto = prop_obj(scope, ctor.into(), "prototype").unwrap();
     define_method_on(
         scope,
         proto,
@@ -751,12 +653,7 @@ fn mr_supported_codecs(mime: &str) -> Option<&'static [&'static str]> {
     }
 }
 
-unsafe extern "C" fn cb_mr_is_type_supported(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+webidl_cb!(fn cb_mr_is_type_supported(scope, args, mut rv) {
     if args.length() == 0 {
         throw_type_error(
             scope,
@@ -776,26 +673,21 @@ unsafe extern "C" fn cb_mr_is_type_supported(info: *const FunctionCallbackInfo) 
         rv.set_bool(true);
         return;
     }
-    let Ok(parsed) = Local::<v8::Object>::try_from(parsed_v) else {
+    let Some(parsed) = as_obj(parsed_v) else {
         rv.set_bool(false);
         return;
     };
-    let mime = get_prop(scope, parsed, "mime")
-        .and_then(|v| v.to_string(scope))
-        .map(|s| s.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let mime = prop_to_str(scope, parsed, "mime").unwrap_or_default();
     let Some(list) = mr_supported_codecs(&mime) else {
         rv.set_bool(false);
         return;
     };
     let codecs_v = get_prop(scope, parsed, "codecs");
-    let Some(codecs_obj) = codecs_v.and_then(|v| Local::<v8::Object>::try_from(v).ok()) else {
+    let Some(codecs_obj) = codecs_v.and_then(as_obj) else {
         rv.set_bool(true);
         return;
     };
-    let len = get_prop(scope, codecs_obj, "length")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
+    let len = prop_u32(scope, codecs_obj, "length").unwrap_or(0);
     if len == 0 {
         rv.set_bool(true);
         return;
@@ -815,24 +707,17 @@ unsafe extern "C" fn cb_mr_is_type_supported(info: *const FunctionCallbackInfo) 
         }
     }
     rv.set_bool(true);
-}
+});
 
-unsafe extern "C" fn cb_doc_pip_enabled_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    v8::callback_scope!(unsafe scope, info);
-    ReturnValue::from_function_callback_info(info).set_bool(true);
-}
+webidl_cb!(fn cb_doc_pip_enabled_get(scope, mut rv) {
+    rv.set_bool(true);
+});
 
-unsafe extern "C" fn cb_doc_pip_elem_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    v8::callback_scope!(unsafe scope, info);
-    ReturnValue::from_function_callback_info(info).set_null();
-}
+webidl_cb!(fn cb_doc_pip_elem_get(scope, mut rv) {
+    rv.set_null();
+});
 
-unsafe extern "C" fn cb_doc_exit_pip(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+webidl_cb!(fn cb_doc_exit_pip(scope, mut rv) {
     if let Some(resolver) = v8::PromiseResolver::new(scope) {
         let exc = new_dom_exception(
             scope,
@@ -842,30 +727,18 @@ unsafe extern "C" fn cb_doc_exit_pip(info: *const FunctionCallbackInfo) {
         let _ = resolver.reject(scope, exc);
         rv.set(resolver.get_promise(scope).into());
     }
-}
+});
 
-unsafe extern "C" fn cb_media_src_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_media_src_set(scope, global, args) {
     let this = args.this();
     let v = args.get(0);
     let orig_slot = args.data().int32_value(scope).unwrap_or(-1);
-    if let Some(orig_set) = read_patch_slot(scope, global, orig_slot)
-        .and_then(|f| Local::<v8::Function>::try_from(f).ok())
-    {
+    if let Some(orig_set) = read_patch_slot(scope, global, orig_slot).and_then(as_fn) {
         let _ = orig_set.call(scope, this.into(), &[v]);
     }
-}
+});
 
-unsafe extern "C" fn cb_media_loading_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+webidl_cb!(fn cb_media_loading_get(scope, args, mut rv) {
     let lk = v8_str(scope, "loading");
     let raw = call_method(scope, args.this(), "getAttribute", &[lk.into()]);
     let is_lazy = raw
@@ -873,13 +746,9 @@ unsafe extern "C" fn cb_media_loading_get(info: *const FunctionCallbackInfo) {
         .and_then(|v| v.to_string(scope))
         .is_some_and(|s| s.to_rust_string_lossy(scope).eq_ignore_ascii_case("lazy"));
     rv.set(v8_str(scope, if is_lazy { "lazy" } else { "eager" }).into());
-}
+});
 
-unsafe extern "C" fn cb_media_loading_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_media_loading_set(scope, args) {
     let v = args.get(0);
     let vs = if v.is_null() {
         v8_str(scope, "null")
@@ -891,13 +760,13 @@ unsafe extern "C" fn cb_media_loading_set(info: *const FunctionCallbackInfo) {
     };
     let lk = v8_str(scope, "loading");
     let _ = call_method(scope, args.this(), "setAttribute", &[lk.into(), vs.into()]);
-}
+});
 
 pub fn install_media_late(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     // 1. MediaRecorder.isTypeSupported
     if let Some(mr_v) = get_prop(scope, global, "MediaRecorder") {
         if mr_v.is_function() {
-            if let Ok(mr_obj) = Local::<v8::Object>::try_from(mr_v) {
+            if let Some(mr_obj) = as_obj(mr_v) {
                 let k = v8_str(scope, "isTypeSupported");
                 if mr_obj.has_own_property(scope, k.into()) != Some(true) {
                     if let Some(f) =
@@ -950,13 +819,10 @@ pub fn install_media_late(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
             proto_of(scope, global, "Element").and_then(|ep| get_own_desc(scope, &h, ep, "src"))
         });
         if let Some(d_obj) = d {
-            let orig_get =
-                get_prop(scope, d_obj, "get").and_then(|v| Local::<v8::Function>::try_from(v).ok());
-            let orig_set =
-                get_prop(scope, d_obj, "set").and_then(|v| Local::<v8::Function>::try_from(v).ok());
+            let orig_get = prop_fn(scope, d_obj, "get");
+            let orig_set = prop_fn(scope, d_obj, "set");
             if let (Some(og), Some(os)) = (orig_get, orig_set) {
-                let enum_b =
-                    get_prop(scope, d_obj, "enumerable").is_some_and(|v| v.boolean_value(scope));
+                let enum_b = prop_bool(scope, d_obj, "enumerable");
                 let slot = alloc_patch_slot(scope, global, os.into());
                 let smi = v8::Integer::new(scope, slot);
                 if let Some(wrapped_set) =
@@ -1005,15 +871,11 @@ pub fn install_media_late(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
                             .filter(|n| n.as_str() != "loading")
                             .cloned()
                             .collect();
-                        if let Some(obj_ctor) = get_prop(scope, global, "Object")
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                        {
+                        if let Some(obj_ctor) = prop_obj(scope, global, "Object") {
                             let mut saved: Vec<(String, Local<'_, v8::Object>)> = Vec::new();
                             for n in &tail {
                                 if let Some(desc_obj) = get_own_desc(scope, &h, med_proto, n) {
-                                    if get_prop(scope, desc_obj, "configurable")
-                                        .is_some_and(|v| v.boolean_value(scope))
-                                    {
+                                    if prop_bool(scope, desc_obj, "configurable") {
                                         saved.push((n.clone(), desc_obj));
                                     }
                                 }

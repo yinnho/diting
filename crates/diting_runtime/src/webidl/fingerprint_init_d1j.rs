@@ -4,7 +4,7 @@
 //! - `fingerprint.js`
 //! - `diting_init.js`
 
-use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::{self, Local};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::dom_shims_d1c::install_hidden_val;
@@ -289,7 +289,11 @@ fn fp_platform_str(
     }
 }
 
-use super::v8_util::read_slot_arr as fp_state_arr;
+use super::v8_util::{
+    as_arr, as_obj, idx_fn, idx_obj, idx_set, prop_arr, prop_bool, prop_fn, prop_obj, prop_set,
+    prop_str_lossy, read_slot_arr as fp_state_arr, set_prop_bool, set_prop_f64, set_prop_i32,
+    set_prop_str, webidl_cb,
+};
 
 fn read_seed(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>, slot: i32) -> i32 {
     fp_state_arr(scope, global, slot)
@@ -305,13 +309,8 @@ fn get_or_build_fp<'s>(
 ) -> Local<'s, v8::Object> {
     let plat = fp_platform_str(scope, global);
     if let Some(arr) = fp_state_arr(scope, global, slot) {
-        if let Some(cached) = arr
-            .get_index(scope, 1)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            let cp = get_prop(scope, cached, "platform")
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+        if let Some(cached) = idx_obj(scope, arr, 1) {
+            let cp = prop_str_lossy(scope, cached, "platform").unwrap_or_default();
             if cp == plat {
                 return cached;
             }
@@ -339,51 +338,59 @@ fn get_or_build_fp<'s>(
         .min(mem_opts.len() - 1);
 
     let obj = v8::Object::new(scope);
-    let v_plat = v8_str(scope, plat);
-    set_prop(scope, obj, "platform", v_plat.into());
-    let v_gpu = v8_str(scope, pool.gpu[idx]);
-    set_prop(scope, obj, "gpu", v_gpu.into());
-    let v_vendor = v8_str(scope, pool.vendor[idx]);
-    set_prop(scope, obj, "gpuVendor", v_vendor.into());
-    let v_arch = v8_str(scope, pool.hw[idx].0);
-    set_prop(scope, obj, "arch", v_arch.into());
-    let v_hw = v8::Integer::new(scope, pool.hw[idx].1);
-    set_prop(scope, obj, "hw", v_hw.into());
-    let v_bit = v8_str(scope, "64");
-    set_prop(scope, obj, "bitness", v_bit.into());
-    let v_mem = v8::Integer::new(scope, mem_opts[mem_idx]);
-    set_prop(scope, obj, "mem", v_mem.into());
-    let v_pv = v8_str(scope, pool.platform_version);
-    set_prop(scope, obj, "platformVersion", v_pv.into());
+    set_prop_str(scope, obj, "platform", plat);
+    set_prop_str(scope, obj, "gpu", pool.gpu[idx]);
+    set_prop_str(scope, obj, "gpuVendor", pool.vendor[idx]);
+    set_prop_str(scope, obj, "arch", pool.hw[idx].0);
+    set_prop_i32(scope, obj, "hw", pool.hw[idx].1);
+    set_prop_str(scope, obj, "bitness", "64");
+    set_prop_i32(scope, obj, "mem", mem_opts[mem_idx]);
+    set_prop_str(scope, obj, "platformVersion", pool.platform_version);
     let scr = v8::Array::new(scope, 2);
     let sw = v8::Integer::new(scope, pool.screens[s_idx].0);
     let sh = v8::Integer::new(scope, pool.screens[s_idx].1);
     scr.set_index(scope, 0, sw.into());
     scr.set_index(scope, 1, sh.into());
     set_prop(scope, obj, "screen", scr.into());
-    let v_dpr = v8::Number::new(scope, pool.dprs[s_idx]);
-    set_prop(scope, obj, "dpr", v_dpr.into());
-    let v_lat = v8::Number::new(scope, 0.002 + fp_rand_pure(seed, 100) * 0.008);
-    set_prop(scope, obj, "audioBaseLatency", v_lat.into());
+    set_prop_f64(scope, obj, "dpr", pool.dprs[s_idx]);
+    set_prop_f64(
+        scope,
+        obj,
+        "audioBaseLatency",
+        0.002 + fp_rand_pure(seed, 100) * 0.008,
+    );
     let sr = if (fp_rand_pure(seed, 101) * 2.0).floor() as i32 == 0 {
         44100
     } else {
         48000
     };
-    let v_sr = v8::Integer::new(scope, sr);
-    set_prop(scope, obj, "audioSampleRate", v_sr.into());
-    let v_ct = v8::Number::new(scope, -24.0 + (fp_rand_pure(seed, 102) - 0.5) * 4.0);
-    set_prop(scope, obj, "compThreshold", v_ct.into());
-    let v_ck = v8::Number::new(scope, 30.0 + (fp_rand_pure(seed, 103) - 0.5) * 4.0);
-    set_prop(scope, obj, "compKnee", v_ck.into());
-    let v_cr = v8::Number::new(scope, 12.0 + (fp_rand_pure(seed, 104) - 0.5) * 4.0);
-    set_prop(scope, obj, "compRatio", v_cr.into());
-    let v_bl = v8::Number::new(scope, 0.5 + fp_rand_pure(seed, 200) * 0.5);
-    set_prop(scope, obj, "batteryLevel", v_bl.into());
-    let v_bc = v8::Boolean::new(scope, fp_rand_pure(seed, 201) > 0.3);
-    set_prop(scope, obj, "batteryCharging", v_bc.into());
-    let v_cfp = v8_str(scope, &cfp);
-    set_prop(scope, obj, "canvasFingerprint", v_cfp.into());
+    set_prop_i32(scope, obj, "audioSampleRate", sr);
+    set_prop_f64(
+        scope,
+        obj,
+        "compThreshold",
+        -24.0 + (fp_rand_pure(seed, 102) - 0.5) * 4.0,
+    );
+    set_prop_f64(
+        scope,
+        obj,
+        "compKnee",
+        30.0 + (fp_rand_pure(seed, 103) - 0.5) * 4.0,
+    );
+    set_prop_f64(
+        scope,
+        obj,
+        "compRatio",
+        12.0 + (fp_rand_pure(seed, 104) - 0.5) * 4.0,
+    );
+    set_prop_f64(
+        scope,
+        obj,
+        "batteryLevel",
+        0.5 + fp_rand_pure(seed, 200) * 0.5,
+    );
+    set_prop_bool(scope, obj, "batteryCharging", fp_rand_pure(seed, 201) > 0.3);
+    set_prop_str(scope, obj, "canvasFingerprint", &cfp);
 
     if let Some(arr) = fp_state_arr(scope, global, slot) {
         arr.set_index(scope, 1, obj.into());
@@ -395,12 +402,7 @@ fn get_or_build_fp<'s>(
 // Fingerprint callbacks
 // =========================================================================
 
-unsafe extern "C" fn cb_fp_seed_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_fp_seed_get(scope, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     if let Some(val) = fp_state_arr(scope, global, slot).and_then(|a| a.get_index(scope, 0)) {
@@ -408,26 +410,17 @@ unsafe extern "C" fn cb_fp_seed_get(info: *const FunctionCallbackInfo) {
     } else {
         rv.set(v8::Integer::new(scope, 0).into());
     }
-}
+});
 
-unsafe extern "C" fn cb_fp_seed_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_fp_seed_set(scope, args) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     if let Some(arr) = fp_state_arr(scope, global, slot) {
         arr.set_index(scope, 0, args.get(0));
     }
-}
+});
 
-unsafe extern "C" fn cb_fp_cache_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_fp_cache_get(scope, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     if let Some(val) = fp_state_arr(scope, global, slot).and_then(|a| a.get_index(scope, 1)) {
@@ -435,26 +428,17 @@ unsafe extern "C" fn cb_fp_cache_get(info: *const FunctionCallbackInfo) {
     } else {
         rv.set(v8::null(scope).into());
     }
-}
+});
 
-unsafe extern "C" fn cb_fp_cache_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_fp_cache_set(scope, args) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     if let Some(arr) = fp_state_arr(scope, global, slot) {
         arr.set_index(scope, 1, args.get(0));
     }
-}
+});
 
-unsafe extern "C" fn cb_fp_rand(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_fp_rand(scope, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     let seed = read_seed(scope, global, slot);
@@ -465,35 +449,21 @@ unsafe extern "C" fn cb_fp_rand(info: *const FunctionCallbackInfo) {
         0
     };
     rv.set(v8::Number::new(scope, fp_rand_pure(seed, salt)).into());
-}
+});
 
-unsafe extern "C" fn cb_fp_platform(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_fp_platform(scope, global, _, mut rv) {
     let p = fp_platform_str(scope, global);
     rv.set(v8_str(scope, p).into());
-}
+});
 
-unsafe extern "C" fn cb_get_fp(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_get_fp(scope, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     let obj = get_or_build_fp(scope, global, slot);
     rv.set(obj.into());
-}
+});
 
-unsafe extern "C" fn cb_fp(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_fp(scope, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     let obj = get_or_build_fp(scope, global, slot);
@@ -503,7 +473,7 @@ unsafe extern "C" fn cb_fp(info: *const FunctionCallbackInfo) {
     } else {
         rv.set(v8::undefined(scope).into());
     }
-}
+});
 
 fn def_hidden_live_acc(
     scope: &mut v8::PinScope<'_, '_>,
@@ -527,9 +497,7 @@ fn def_hidden_live_acc(
     let t = v8::Boolean::new(scope, true);
     set_prop(scope, desc, "enumerable", f.into());
     set_prop(scope, desc, "configurable", t.into());
-    if let Some(oc) =
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(oc) = prop_obj(scope, global, "Object") {
         let _ = call_method(
             scope,
             oc,
@@ -537,9 +505,7 @@ fn def_hidden_live_acc(
             &[global.into(), k.into(), desc.into()],
         );
     }
-    if let Some(hl) = get_prop(scope, global, "__diting_hide_list")
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    if let Some(hl) = prop_arr(scope, global, "__diting_hide_list") {
         let len = hl.length();
         hl.set_index(scope, len, k.into());
     }
@@ -601,16 +567,11 @@ fn is_internal_name_str(
     if s.starts_with("__") {
         return true;
     }
-    let hide_set = match state
-        .get_index(scope, 5)
-        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
-    {
+    let hide_set = match idx_set(scope, state, 5) {
         Some(hs) => hs,
         None => {
             let hs = v8::Set::new(scope);
-            if let Some(list) = get_prop(scope, global, "__diting_hide_list")
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            {
+            if let Some(list) = prop_arr(scope, global, "__diting_hide_list") {
                 let len = list.length();
                 for i in 0..len {
                     if let Some(item) = list.get_index(scope, i) {
@@ -763,13 +724,11 @@ fn hide_internal_on_instance<'s>(
     global: Local<'_, v8::Object>,
     arr: Local<'s, v8::Array>,
 ) -> Local<'s, v8::Array> {
-    let int_set = get_prop(scope, global, "__diting_internal_names")
-        .and_then(|v| Local::<v8::Set>::try_from(v).ok());
+    let int_set = prop_set(scope, global, "__diting_internal_names");
     if int_set.is_none() {
         return arr;
     }
-    let acc_privs = get_prop(scope, global, "__diting_accPrivs")
-        .and_then(|v| Local::<v8::Set>::try_from(v).ok());
+    let acc_privs = prop_set(scope, global, "__diting_accPrivs");
     let len = arr.length();
     let out = v8::Array::new(scope, 0);
     let mut oi = 0u32;
@@ -809,19 +768,14 @@ fn hide_on<'s>(
     if target.is_null() || (!target.is_object() && !target.is_function()) {
         return names;
     }
-    let Some(ws) = state
-        .get_index(scope, 4)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(ws) = idx_obj(scope, state, 4) else {
         return names;
     };
     if weakset_has(scope, ws, target) {
         return hide_underscore(scope, names);
     }
     if target.is_object() && !target.is_function() {
-        if let Some(oc) =
-            get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(oc) = prop_obj(scope, global, "Object") {
             let pr = {
                 v8::tc_scope!(let tc, scope);
                 call_method(tc, oc, "getPrototypeOf", &[target])
@@ -840,21 +794,13 @@ fn unpack_wrap_slot(data: i32) -> (i32, u32) {
     (data >> 3, (data & 7) as u32)
 }
 
-unsafe extern "C" fn cb_gopn_wrap(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_gopn_wrap(scope, args, mut rv) {
     let (slot, orig_idx) = unpack_wrap_slot(args.data().int32_value(scope).unwrap_or(0));
     let global = scope.get_current_context().global(scope);
     let Some(state) = fp_state_arr(scope, global, slot) else {
         return;
     };
-    let Some(orig) = state
-        .get_index(scope, orig_idx)
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(orig) = idx_fn(scope, state, orig_idx) else {
         return;
     };
     let target = args.get(0);
@@ -862,28 +808,20 @@ unsafe extern "C" fn cb_gopn_wrap(info: *const FunctionCallbackInfo) {
     let Some(res) = orig.call(scope, undef, &[target]) else {
         return;
     };
-    if let Ok(arr) = Local::<v8::Array>::try_from(res) {
+    if let Some(arr) = as_arr(res) {
         rv.set(hide_on(scope, global, state, target, arr).into());
     } else {
         rv.set(res);
     }
-}
+});
 
-unsafe extern "C" fn cb_keys_wrap(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_keys_wrap(scope, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     let Some(state) = fp_state_arr(scope, global, slot) else {
         return;
     };
-    let Some(orig) = state
-        .get_index(scope, 2)
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(orig) = idx_fn(scope, state, 2) else {
         return;
     };
     let target = args.get(0);
@@ -891,34 +829,23 @@ unsafe extern "C" fn cb_keys_wrap(info: *const FunctionCallbackInfo) {
     let Some(res) = orig.call(scope, undef, &[target]) else {
         return;
     };
-    if let Ok(arr) = Local::<v8::Array>::try_from(res) {
+    if let Some(arr) = as_arr(res) {
         rv.set(hide_on(scope, global, state, target, arr).into());
     } else {
         rv.set(res);
     }
-}
+});
 
-unsafe extern "C" fn cb_gopds_wrap(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_gopds_wrap(scope, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     let Some(state) = fp_state_arr(scope, global, slot) else {
         return;
     };
-    let Some(orig_gopds) = state
-        .get_index(scope, 3)
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(orig_gopds) = idx_fn(scope, state, 3) else {
         return;
     };
-    let Some(orig_gopn) = state
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(orig_gopn) = idx_fn(scope, state, 0) else {
         return;
     };
     let target = args.get(0);
@@ -926,24 +853,22 @@ unsafe extern "C" fn cb_gopds_wrap(info: *const FunctionCallbackInfo) {
     let Some(all_val) = orig_gopds.call(scope, undef, &[target]) else {
         return;
     };
-    let Ok(all_obj) = Local::<v8::Object>::try_from(all_val) else {
+    let Some(all_obj) = as_obj(all_val) else {
         rv.set(all_val);
         return;
     };
     let Some(all_names) = orig_gopn
         .call(scope, undef, &[all_obj.into()])
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        .and_then(as_arr)
     else {
         rv.set(all_val);
         return;
     };
     let nlen = all_names.length();
     if target.strict_equals(global.into()) {
-        let all_keys = state
-            .get_index(scope, 1)
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        let all_keys = idx_fn(scope, state, 1)
             .and_then(|ok| ok.call(scope, undef, &[all_obj.into()]))
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            .and_then(as_arr)
             .unwrap_or(all_names);
         let ordered = filter_and_order_global_keys(scope, global, state, all_keys);
         let out = v8::Object::new(scope);
@@ -955,16 +880,11 @@ unsafe extern "C" fn cb_gopds_wrap(info: *const FunctionCallbackInfo) {
         rv.set(out.into());
         return;
     } else if (!target.is_null() && target.is_object()) || target.is_function() {
-        if let Some(ws) = state
-            .get_index(scope, 4)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(ws) = idx_obj(scope, state, 4) {
             let is_iface = weakset_has(scope, ws, target);
             let mut is_inst = false;
             if !is_iface && target.is_object() && !target.is_function() {
-                if let Some(oc) = get_prop(scope, global, "Object")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
+                if let Some(oc) = prop_obj(scope, global, "Object") {
                     let pr = {
                         v8::tc_scope!(let tc, scope);
                         call_method(tc, oc, "getPrototypeOf", &[target])
@@ -985,10 +905,8 @@ unsafe extern "C" fn cb_gopds_wrap(info: *const FunctionCallbackInfo) {
                     }
                 }
             } else if is_inst {
-                let int_set = get_prop(scope, global, "__diting_internal_names")
-                    .and_then(|v| Local::<v8::Set>::try_from(v).ok());
-                let acc_privs = get_prop(scope, global, "__diting_accPrivs")
-                    .and_then(|v| Local::<v8::Set>::try_from(v).ok());
+                let int_set = prop_set(scope, global, "__diting_internal_names");
+                let acc_privs = prop_set(scope, global, "__diting_accPrivs");
                 for i in 0..nlen {
                     if let Some(k) = all_names.get_index(scope, i) {
                         if should_hide_instance_name(scope, int_set, acc_privs, k) {
@@ -1000,7 +918,7 @@ unsafe extern "C" fn cb_gopds_wrap(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set(all_val);
-}
+});
 
 fn patch_enum_fn(
     scope: &mut v8::PinScope<'_, '_>,
@@ -1020,9 +938,7 @@ fn patch_enum_fn(
     set_prop(scope, desc, "writable", t.into());
     set_prop(scope, desc, "enumerable", fl.into());
     set_prop(scope, desc, "configurable", t.into());
-    if let Some(oc) =
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(oc) = prop_obj(scope, global, "Object") {
         let k = v8_str(scope, key);
         v8::tc_scope!(let tc, scope);
         let _ = call_method(
@@ -1035,8 +951,7 @@ fn patch_enum_fn(
 }
 
 fn js_math_random(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> f64 {
-    get_prop(scope, global, "Math")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    prop_obj(scope, global, "Math")
         .and_then(|m| call_method(scope, m, "random", &[]))
         .and_then(|v| v.number_value(scope))
         .unwrap_or(0.5)
@@ -1088,8 +1003,7 @@ fn ensure_hidden_runtime_obj_store(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) {
-    let null_obj: Local<v8::Value> = get_prop(scope, global, "Object")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let null_obj: Local<v8::Value> = prop_obj(scope, global, "Object")
         .and_then(|oc| {
             let nv: Local<v8::Value> = v8::null(scope).into();
             call_method(scope, oc, "create", &[nv])
@@ -1104,13 +1018,11 @@ fn ensure_hidden_runtime_obj_store(
 
 fn hide_global_hide_list(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     if let (Some(list), Some(oc)) = (
-        get_prop(scope, global, "__diting_hide_list")
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok()),
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        prop_arr(scope, global, "__diting_hide_list"),
+        prop_obj(scope, global, "Object"),
     ) {
         let desc = v8::Object::new(scope);
-        let fl = v8::Boolean::new(scope, false);
-        set_prop(scope, desc, "enumerable", fl.into());
+        set_prop_bool(scope, desc, "enumerable", false);
         for i in 0..list.length() {
             if let Some(k) = list.get_index(scope, i) {
                 v8::tc_scope!(let tc, scope);
@@ -1133,37 +1045,30 @@ fn delete_global_props(
 }
 
 fn install_enum_boundary_patch(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
-    if get_prop(scope, global, "__diting_gopn_patched").is_some_and(|v| v.boolean_value(scope)) {
+    if prop_bool(scope, global, "__diting_gopn_patched") {
         return;
     }
     let (Some(oc), Some(refl)) = (
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        get_prop(scope, global, "Reflect").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        prop_obj(scope, global, "Object"),
+        prop_obj(scope, global, "Reflect"),
     ) else {
         return;
     };
     let (Some(g), Some(ok), Some(k), Some(gd)) = (
-        get_prop(scope, oc, "getOwnPropertyNames")
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
-        get_prop(scope, refl, "ownKeys").and_then(|v| Local::<v8::Function>::try_from(v).ok()),
-        get_prop(scope, oc, "keys").and_then(|v| Local::<v8::Function>::try_from(v).ok()),
-        get_prop(scope, oc, "getOwnPropertyDescriptors")
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
+        prop_fn(scope, oc, "getOwnPropertyNames"),
+        prop_fn(scope, refl, "ownKeys"),
+        prop_fn(scope, oc, "keys"),
+        prop_fn(scope, oc, "getOwnPropertyDescriptors"),
     ) else {
         return;
     };
-    let Some(ws) = get_prop(scope, global, "WeakSet")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        .and_then(|c| c.new_instance(scope, &[]))
+    let Some(ws) = prop_fn(scope, global, "WeakSet").and_then(|c| c.new_instance(scope, &[]))
     else {
         return;
     };
 
     let undef: Local<v8::Value> = v8::undefined(scope).into();
-    if let Some(gnames) = g
-        .call(scope, undef, &[global.into()])
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    if let Some(gnames) = g.call(scope, undef, &[global.into()]).and_then(as_arr) {
         for i in 0..gnames.length() {
             let Some(nv) = gnames.get_index(scope, i) else {
                 continue;
@@ -1182,9 +1087,9 @@ fn install_enum_boundary_patch(scope: &mut v8::PinScope<'_, '_>, global: Local<'
                 call_method(tc, oc, "getOwnPropertyDescriptor", &[global.into(), nv])
             };
             let Some(ctor) = desc
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
                 .and_then(|d| get_prop(scope, d, "value"))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
             else {
                 continue;
             };
@@ -1201,9 +1106,7 @@ fn install_enum_boundary_patch(scope: &mut v8::PinScope<'_, '_>, global: Local<'
     }
 
     let hide_set = v8::Set::new(scope);
-    if let Some(list) = get_prop(scope, global, "__diting_hide_list")
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    if let Some(list) = prop_arr(scope, global, "__diting_hide_list") {
         for i in 0..list.length() {
             if let Some(item) = list.get_index(scope, i) {
                 let _ = hide_set.add(scope, item);
@@ -1250,9 +1153,7 @@ fn install_enum_boundary_patch(scope: &mut v8::PinScope<'_, '_>, global: Local<'
 }
 
 fn freeze_window_unforgeables(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
-    let Some(oc) =
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(oc) = prop_obj(scope, global, "Object") else {
         return;
     };
     let k_conf = v8_str(scope, "configurable");
@@ -1268,7 +1169,7 @@ fn freeze_window_unforgeables(scope: &mut v8::PinScope<'_, '_>, global: Local<'_
                 &[global.into(), k.into()],
             )
         };
-        let Some(d) = desc.and_then(|v| Local::<v8::Object>::try_from(v).ok()) else {
+        let Some(d) = desc.and_then(as_obj) else {
             continue;
         };
         if d.get(scope, k_conf.into())
@@ -1295,11 +1196,9 @@ pub fn bake_diting_init_static(scope: &mut v8::PinScope<'_, '_>, global: Local<'
 
     // Seed all 16 timing fields so `__diting_demote_own` bakes all 16 live
     // readonly getters onto `PerformanceTiming.prototype` backed by `liftSlot`.
-    if let Some(perf) =
-        get_prop(scope, global, "performance").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(perf) = prop_obj(scope, global, "performance") {
         let target = call_global(scope, global, "__diting_liftSlot", &[perf.into()])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
             .unwrap_or(perf);
         let timing = v8::Object::new(scope);
         let zero: Local<v8::Value> = v8::Number::new(scope, 0.0).into();
@@ -1333,8 +1232,7 @@ pub fn run_diting_init(
     global: Local<'_, v8::Object>,
     freeze_unforgeables: bool,
 ) {
-    let already_baked =
-        get_prop(scope, global, "__diting_gopn_patched").is_some_and(|v| v.boolean_value(scope));
+    let already_baked = prop_bool(scope, global, "__diting_gopn_patched");
 
     // 1. Re-seed fingerprint and clear cache
     let now = js_date_now(scope, global);
@@ -1362,18 +1260,14 @@ pub fn run_diting_init(
     let t0 = js_date_now(scope, global) - (5.0 + (call_fp_rand(scope, global, 641) * 95.0).floor());
     let dcl = 60.0 + (call_fp_rand(scope, global, 642) * 540.0).floor();
     let load = dcl + 40.0 + (call_fp_rand(scope, global, 643) * 760.0).floor();
-    if let Some(perf) =
-        get_prop(scope, global, "performance").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(perf) = prop_obj(scope, global, "performance") {
         let target = call_global(scope, global, "__diting_liftSlot", &[perf.into()])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
             .unwrap_or(perf);
         let noise_n = js_math_random(scope, global) * 0.1;
-        let noise = v8::Number::new(scope, noise_n);
-        set_prop(scope, target, "_noise", noise.into());
+        set_prop_f64(scope, target, "_noise", noise_n);
         let to_n = t0 + call_fp_rand(scope, global, 644) * 0.9;
-        let to_v = v8::Number::new(scope, to_n);
-        set_prop(scope, target, "_timeOrigin", to_v.into());
+        set_prop_f64(scope, target, "_timeOrigin", to_n);
 
         let vals = [
             t0,
@@ -1394,12 +1288,9 @@ pub fn run_diting_init(
             t0 + load,
         ];
         let baked_timing_slot = if already_baked {
-            get_prop(scope, target, "_timing")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .and_then(|t_obj| {
-                    call_global(scope, global, "__diting_liftSlot", &[t_obj.into()])
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                })
+            prop_obj(scope, target, "_timing").and_then(|t_obj| {
+                call_global(scope, global, "__diting_liftSlot", &[t_obj.into()]).and_then(as_obj)
+            })
         } else {
             None
         };
@@ -1409,8 +1300,7 @@ pub fn run_diting_init(
             t
         });
         for (&k, v) in TIMING_KEYS.iter().zip(vals) {
-            let nv = v8::Number::new(scope, v);
-            set_prop(scope, timing_dst, k, nv.into());
+            set_prop_f64(scope, timing_dst, k, v);
         }
 
         if get_prop(scope, perf, "_resetDerived").is_some_and(|v| v.is_function()) {
@@ -1422,13 +1312,11 @@ pub fn run_diting_init(
         let tot = v8::Number::new(scope, tot_n);
         let used_n = 8000000.0 + (call_fp_rand(scope, global, 621) * 42000000.0).floor();
         let used = v8::Number::new(scope, used_n);
-        let mem = get_prop(scope, target, "_memory")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .unwrap_or_else(|| {
-                let m = v8::Object::new(scope);
-                set_prop(scope, target, "_memory", m.into());
-                m
-            });
+        let mem = prop_obj(scope, target, "_memory").unwrap_or_else(|| {
+            let m = v8::Object::new(scope);
+            set_prop(scope, target, "_memory", m.into());
+            m
+        });
         set_prop(scope, mem, "jsHeapSizeLimit", lim.into());
         set_prop(scope, mem, "totalJSHeapSize", tot.into());
         set_prop(scope, mem, "usedJSHeapSize", used.into());
@@ -1468,15 +1356,10 @@ pub fn run_diting_init(
     global.delete(scope, init_k.into());
 }
 
-unsafe extern "C" fn cb_diting_init(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_diting_init(scope, global, args) {
     let freeze = args.length() == 0 || !args.get(0).is_false();
     run_diting_init(scope, global, freeze);
-}
+});
 
 pub fn install_diting_init(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     let f = make_native_fn(scope, cb_diting_init, "", 0, None).unwrap();

@@ -17,7 +17,8 @@ use super::anim_transition_d1n::{
 };
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop};
 use super::finalize_window::{new_weak_map, wm_set};
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local};
+use super::v8_util::{as_arr, as_obj, idx_obj, prop_i32, prop_obj, set_prop_i32, webidl_cb};
+use v8::Local;
 
 fn maybe_arm_sweep_cont(
     scope: &mut v8::PinScope<'_, '_>,
@@ -49,10 +50,9 @@ fn reset_anim_work_when_impossible(
 ) {
     if let Some(tracked) = st_map(scope, state, ST_ANIM_TRACKED) {
         if tracked.size() > 0 {
-            if let Some(de) = get_prop(scope, global, "document")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            if let Some(de) = prop_obj(scope, global, "document")
                 .and_then(|d| get_prop(scope, d, "documentElement"))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
             {
                 cancel_animations_in_subtree(scope, global, state, de, None);
             }
@@ -65,8 +65,7 @@ fn reset_anim_work_when_impossible(
             }
         }
     }
-    let zero = v8::Integer::new(scope, 0);
-    set_prop(scope, work.into(), "length", zero.into());
+    set_prop_i32(scope, work.into(), "length", 0);
     st_set_i32(scope, state, ST_ANIM_SWEEP_IDX, 0);
 }
 
@@ -82,8 +81,7 @@ fn drain_sweep_slice(
     let start_idx = st_i32(scope, state, ST_ANIM_SWEEP_IDX).max(0) as u32;
     if start_idx >= work.length() {
         if work.length() > 0 {
-            let zero = v8::Integer::new(scope, 0);
-            set_prop(scope, work.into(), "length", zero.into());
+            set_prop_i32(scope, work.into(), "length", 0);
             st_set_i32(scope, state, ST_ANIM_SWEEP_IDX, 0);
         }
         return;
@@ -106,13 +104,8 @@ fn drain_sweep_slice(
             break;
         }
         st_set_i32(scope, state, ST_ANIM_SWEEP_IDX, (idx + 1) as i32);
-        if let Some(w) = work
-            .get_index(scope, idx)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            if let Some(solo) =
-                get_prop(scope, w, "_animSolo").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+        if let Some(w) = idx_obj(scope, work, idx) {
+            if let Some(solo) = prop_obj(scope, w, "_animSolo") {
                 animation_check_in(scope, global, state, solo, true);
             } else {
                 animation_check_in(scope, global, state, w, false);
@@ -129,31 +122,21 @@ fn drain_sweep_slice(
     }
     let cur_idx = st_i32(scope, state, ST_ANIM_SWEEP_IDX).max(0) as u32;
     if cur_idx >= work.length() {
-        let zero = v8::Integer::new(scope, 0);
-        set_prop(scope, work.into(), "length", zero.into());
+        set_prop_i32(scope, work.into(), "length", 0);
         st_set_i32(scope, state, ST_ANIM_SWEEP_IDX, 0);
     }
 }
 
-pub(super) unsafe extern "C" fn cb_cssom_bump(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_cssom_bump(scope, global, args) {
     let Some(state) = read_state(scope, global, args.data()) else {
         return;
     };
     let g = st_i32(scope, state, ST_ANIM_CSSOM_GEN);
     st_set_i32(scope, state, ST_ANIM_CSSOM_GEN, g + 1);
-}
+});
 
-pub(super) unsafe extern "C" fn cb_dispatch_anim_event(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(el) = Local::<v8::Object>::try_from(args.get(0)) else {
+webidl_cb!(pub(super) fn cb_dispatch_anim_event(scope, args) {
+    let Some(el) = as_obj(args.get(0)) else {
         return;
     };
     let ev_type = args.get(1).to_rust_string_lossy(scope);
@@ -161,14 +144,9 @@ pub(super) unsafe extern "C" fn cb_dispatch_anim_event(info: *const FunctionCall
     let elapsed = args.get(3).number_value(scope).unwrap_or(0.0);
     let global = scope.get_current_context().global(scope);
     dispatch_animation_event(scope, global, el, &ev_type, &name, elapsed);
-}
+});
 
-pub(super) unsafe extern "C" fn cb_anim_heal(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_anim_heal(scope, global, args) {
     let Some(state) = read_state(scope, global, args.data()) else {
         return;
     };
@@ -204,26 +182,16 @@ pub(super) unsafe extern "C" fn cb_anim_heal(info: *const FunctionCallbackInfo) 
     }
     st_set_bool(scope, state, ST_ANIM_SWEEP_CONT_ARMED, false);
     maybe_arm_sweep_cont(scope, global, state);
-}
+});
 
-pub(super) unsafe extern "C" fn cb_drain_sweep_slice(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_drain_sweep_slice(scope, global, args) {
     let Some(state) = read_state(scope, global, args.data()) else {
         return;
     };
     drain_sweep_slice(scope, global, state);
-}
+});
 
-pub(super) unsafe extern "C" fn cb_anim_overflow(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_anim_overflow(scope, global, args) {
     let Some(state) = read_state(scope, global, args.data()) else {
         return;
     };
@@ -244,14 +212,9 @@ pub(super) unsafe extern "C" fn cb_anim_overflow(info: *const FunctionCallbackIn
         tail.clear();
     }
     drain_sweep_slice(scope, global, state);
-}
+});
 
-pub(super) unsafe extern "C" fn cb_anim_microtask_drain(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_anim_microtask_drain(scope, global, args) {
     let Some(state) = read_state(scope, global, args.data()) else {
         return;
     };
@@ -287,10 +250,7 @@ pub(super) unsafe extern "C" fn cb_anim_microtask_drain(info: *const FunctionCal
                 let tb = tp.as_array(scope);
                 tp.clear();
                 for i in 0..tb.length() {
-                    if let Some(el) = tb
-                        .get_index(scope, i)
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    {
+                    if let Some(el) = idx_obj(scope, tb, i) {
                         v8::tc_scope!(let tc, scope);
                         transition_check_one(tc, global, state, el);
                     }
@@ -298,7 +258,7 @@ pub(super) unsafe extern "C" fn cb_anim_microtask_drain(info: *const FunctionCal
             }
         }
     }
-}
+});
 
 fn schedule_anim_with_state(
     scope: &mut v8::PinScope<'_, '_>,
@@ -310,7 +270,7 @@ fn schedule_anim_with_state(
 ) {
     if !is_elem_known
         && !super::domcore_node_d2::is_element_proto_fast(scope, global, root)
-        && get_prop(scope, root, "nodeType").and_then(|v| v.int32_value(scope)) != Some(1)
+        && prop_i32(scope, root, "nodeType") != Some(1)
     {
         return;
     }
@@ -339,12 +299,10 @@ fn schedule_anim_with_state(
     }
     st_set_bool(scope, state, ST_ANIM_CHECK_QUEUED, true);
     if let (Some(p_ctor), Some(mfn)) = (
-        get_prop(scope, global, "Promise").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        prop_obj(scope, global, "Promise"),
         state.get_index(scope, ST_MICROTASK_DRAIN_FN),
     ) {
-        if let Some(p) = call_method(scope, p_ctor, "resolve", &[])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(p) = call_method(scope, p_ctor, "resolve", &[]).and_then(as_obj) {
             let _ = call_method(scope, p, "then", &[mfn]);
         }
     }
@@ -357,7 +315,7 @@ pub(crate) fn schedule_anim_insert_direct(
     root_v: Local<'_, v8::Value>,
     is_elem_known: bool,
 ) {
-    let Ok(root) = Local::<v8::Object>::try_from(root_v) else {
+    let Some(root) = as_obj(root_v) else {
         return;
     };
     if let Some(state) = state_opt {
@@ -393,16 +351,14 @@ pub(crate) fn cancel_anims_and_transitions_direct(
     if !anim_active && !trans_active {
         return;
     }
-    let Ok(root) = Local::<v8::Object>::try_from(root_v) else {
+    let Some(root) = as_obj(root_v) else {
         return;
     };
     let scan_set = if (bits & 0x400) != 0 {
         scan.and_then(|sc| {
             let ek = v8::String::new_from_one_byte(scope, b"e", v8::NewStringType::Internalized)
                 .unwrap();
-            let e_arr = sc
-                .get(scope, ek.into())
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())?;
+            let e_arr = sc.get(scope, ek.into()).and_then(as_arr)?;
             if e_arr.length() <= 1 {
                 return None;
             }
@@ -412,7 +368,7 @@ pub(crate) fn cancel_anims_and_transitions_direct(
                     let _ = set.add(scope, ev);
                 }
             }
-            Local::<v8::Object>::try_from(Local::<v8::Value>::from(set)).ok()
+            as_obj(Local::<v8::Value>::from(set))
         })
     } else {
         None
@@ -425,12 +381,8 @@ pub(crate) fn cancel_anims_and_transitions_direct(
     }
 }
 
-pub(super) unsafe extern "C" fn cb_schedule_anim(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(root) = Local::<v8::Object>::try_from(args.get(0)) else {
+webidl_cb!(pub(super) fn cb_schedule_anim(scope, args) {
+    let Some(root) = as_obj(args.get(0)) else {
         return;
     };
     let global = scope.get_current_context().global(scope);
@@ -439,20 +391,16 @@ pub(super) unsafe extern "C" fn cb_schedule_anim(info: *const FunctionCallbackIn
     };
     let inserted = args.get(1).boolean_value(scope);
     schedule_anim_with_state(scope, global, state, root, inserted, false);
-}
+});
 
-pub(super) unsafe extern "C" fn cb_cancel_anims(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(root) = Local::<v8::Object>::try_from(args.get(0)) else {
+webidl_cb!(pub(super) fn cb_cancel_anims(scope, args) {
+    let Some(root) = as_obj(args.get(0)) else {
         return;
     };
-    let scan_set = Local::<v8::Object>::try_from(args.get(1)).ok();
+    let scan_set = as_obj(args.get(1));
     let global = scope.get_current_context().global(scope);
     let Some(state) = read_state(scope, global, args.data()) else {
         return;
     };
     cancel_animations_in_subtree(scope, global, state, root, scan_set);
-}
+});

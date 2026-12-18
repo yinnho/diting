@@ -10,9 +10,8 @@ use super::finalize_window::{make_native_fn, RawCb};
 use super::htmlelement_api::get_own_desc;
 use super::tail_chrome157::make_ctor;
 use super::tail_dom_canvas::{define_accessor, seat_proto_order};
-use v8::{
-    FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, PropertyAttribute, ReturnValue,
-};
+use super::v8_util::{as_arr, as_fn, as_obj, as_set, idx_fn, idx_obj, istr, webidl_cb};
+use v8::{Local, Name, PropertyAttribute};
 
 pub(crate) fn window_shims_d1d_external_refs() -> [RawCb; 25] {
     [
@@ -44,53 +43,35 @@ pub(crate) fn window_shims_d1d_external_refs() -> [RawCb; 25] {
     ]
 }
 
-unsafe extern "C" fn cb_win_stop(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_win_stop(scope, global, _) {
     // Cancel active EventSource instances and dispatch a trusted `error` event (HTML §9.2.2).
-    let es_key = v8::String::new(scope, "__diting_liveES").unwrap();
-    if let Some(live_es) = global
-        .get(scope, es_key.into())
-        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
-    {
+    let es_key = istr(scope, b"__diting_liveES");
+    if let Some(live_es) = global.get(scope, es_key.into()).and_then(as_set) {
         let arr = live_es.as_array(scope);
         for i in 0..arr.length() {
-            let Some(es) = arr
-                .get_index(scope, i)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
+            let Some(es) = idx_obj(scope, arr, i) else {
                 continue;
             };
-            let close_k = v8::String::new(scope, "close").unwrap();
-            if let Some(close_fn) = es
-                .get(scope, close_k.into())
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            {
+            let close_k = istr(scope, b"close");
+            if let Some(close_fn) = es.get(scope, close_k.into()).and_then(as_fn) {
                 v8::tc_scope!(let tc, scope);
                 let _ = close_fn.call(tc, es.into(), &[]);
                 if tc.has_caught() {
                     tc.reset();
                 }
             }
-            let ev_k = v8::String::new(scope, "Event").unwrap();
-            let de_k = v8::String::new(scope, "dispatchEvent").unwrap();
+            let ev_k = istr(scope, b"Event");
+            let de_k = istr(scope, b"dispatchEvent");
             if let (Some(ev_ctor), Some(de_fn)) = (
-                global
-                    .get(scope, ev_k.into())
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
-                es.get(scope, de_k.into())
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
+                global.get(scope, ev_k.into()).and_then(as_fn),
+                es.get(scope, de_k.into()).and_then(as_fn),
             ) {
                 v8::tc_scope!(let tc, scope);
-                let err_s = v8::String::new(tc, "error").unwrap();
+                let err_s = istr(tc, b"error");
                 if let Some(ev) = ev_ctor.new_instance(tc, &[err_s.into()]) {
-                    let es_fn_k = v8::String::new(tc, "_eventState").unwrap();
-                    if let Some(es_fn) = global
-                        .get(tc, es_fn_k.into())
-                        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                    {
-                        let kt = v8::String::new(tc, "isTrusted").unwrap();
+                    let es_fn_k = istr(tc, b"_eventState");
+                    if let Some(es_fn) = global.get(tc, es_fn_k.into()).and_then(as_fn) {
+                        let kt = istr(tc, b"isTrusted");
                         let bt = v8::Boolean::new(tc, true);
                         let _ = es_fn.call(tc, global.into(), &[ev.into(), kt.into(), bt.into()]);
                     }
@@ -103,17 +84,11 @@ unsafe extern "C" fn cb_win_stop(info: *const FunctionCallbackInfo) {
         }
     }
     // Invoke any registered stop hooks (e.g. XHR abort-on-stop).
-    let hk_key = v8::String::new(scope, "__diting_onStop").unwrap();
-    if let Some(hooks) = global
-        .get(scope, hk_key.into())
-        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
-    {
+    let hk_key = istr(scope, b"__diting_onStop");
+    if let Some(hooks) = global.get(scope, hk_key.into()).and_then(as_set) {
         let arr = hooks.as_array(scope);
         for i in 0..arr.length() {
-            if let Some(f) = arr
-                .get_index(scope, i)
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            {
+            if let Some(f) = idx_fn(scope, arr, i) {
                 v8::tc_scope!(let tc, scope);
                 let _ = f.call(tc, global.into(), &[]);
                 if tc.has_caught() {
@@ -122,8 +97,8 @@ unsafe extern "C" fn cb_win_stop(info: *const FunctionCallbackInfo) {
             }
         }
     }
-}
-unsafe extern "C" fn cb_w1d_unused_1(_info: *const FunctionCallbackInfo) {}
+});
+unsafe extern "C" fn cb_w1d_unused_1(_info: *const v8::FunctionCallbackInfo) {}
 
 // ---------------------------------------------------------------------------
 // 1. css_static_face.js
@@ -138,17 +113,11 @@ const CSS_UNIT_FACTORIES: [&str; 64] = [
     "svi", "svmax", "svmin", "svw", "turn", "vb", "vh", "vi", "vmax", "vmin", "vw", "x",
 ];
 
-unsafe extern "C" fn cb_css_supports(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+webidl_cb!(fn cb_css_supports(scope, global, args, mut rv) {
     let res = {
         v8::tc_scope!(let tc, scope);
-        let ok = v8::String::new(tc, "_OPS").unwrap();
-        let fk = v8::String::new(tc, "op_css_supports").unwrap();
+        let ok = istr(tc, b"_OPS");
+        let fk = istr(tc, b"op_css_supports");
         let a = args.get(0);
         let b = args.get(1);
         let query = if b.is_string() {
@@ -167,9 +136,9 @@ unsafe extern "C" fn cb_css_supports(info: *const FunctionCallbackInfo) {
         };
         let val = global
             .get(tc, ok.into())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
             .and_then(|ops| {
-                let f = Local::<v8::Function>::try_from(ops.get(tc, fk.into())?).ok()?;
+                let f = as_fn(ops.get(tc, fk.into())?)?;
                 f.call(tc, ops.into(), &[qs.into()])
             })
             .map(|v| v.boolean_value(tc))
@@ -182,13 +151,9 @@ unsafe extern "C" fn cb_css_supports(info: *const FunctionCallbackInfo) {
         }
     };
     rv.set(v8::Boolean::new(scope, res).into());
-}
+});
 
-unsafe extern "C" fn cb_css_escape(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_css_escape(scope, args, mut rv) {
     if args.length() < 1 {
         fail(
             scope,
@@ -235,19 +200,15 @@ unsafe extern "C" fn cb_css_escape(info: *const FunctionCallbackInfo) {
         }
     }
     let Some(res) = v8::String::new(scope, &out) else {
-        let msg = v8::String::new(scope, "Invalid string length").unwrap();
+        let msg = istr(scope, b"Invalid string length");
         let err = v8::Exception::range_error(scope, msg);
         scope.throw_exception(err);
         return;
     };
-    ReturnValue::from_function_callback_info(info).set(res.into());
-}
+    rv.set(res.into());
+});
 
-unsafe extern "C" fn cb_css_unit_factory(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_css_unit_factory(scope, args, mut rv) {
     let idx = args.data().int32_value(scope).unwrap_or(0) as usize;
     let name = CSS_UNIT_FACTORIES.get(idx).copied().unwrap_or("px");
     if args.length() < 1 {
@@ -272,27 +233,24 @@ unsafe extern "C" fn cb_css_unit_factory(info: *const FunctionCallbackInfo) {
         return;
     }
     let global = scope.get_current_context().global(scope);
-    let ck = v8::String::new(scope, "CSSUnitValue").unwrap();
-    if let Some(ctor) = global
-        .get(scope, ck.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    let ck = istr(scope, b"CSSUnitValue");
+    if let Some(ctor) = global.get(scope, ck.into()).and_then(as_fn) {
         let nv = v8::Number::new(scope, n);
         let unit = v8::String::new(scope, &name.to_ascii_lowercase()).unwrap();
         if let Some(inst) = ctor.new_instance(scope, &[nv.into(), unit.into()]) {
-            ReturnValue::from_function_callback_info(info).set(inst.into());
+            rv.set(inst.into());
         }
     }
-}
+});
 
 pub fn install_css_static_face(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let css = v8::Object::new(scope);
     if let Some(sf) = make_native_fn(scope, cb_css_supports, "supports", 2, None) {
-        let k = v8::String::new(scope, "supports").unwrap();
+        let k = istr(scope, b"supports");
         css.set(scope, k.into(), sf.into());
     }
     if let Some(ef) = make_native_fn(scope, cb_css_escape, "escape", 1, None) {
-        let k = v8::String::new(scope, "escape").unwrap();
+        let k = istr(scope, b"escape");
         css.set(scope, k.into(), ef.into());
     }
     for (i, &name) in CSS_UNIT_FACTORIES.iter().enumerate() {
@@ -302,7 +260,7 @@ pub fn install_css_static_face(scope: &mut v8::PinScope<'_, '_>, global: Local<v
             let _ = css.define_own_property(scope, k.into(), f.into(), PropertyAttribute::NONE);
         }
     }
-    let ck = v8::String::new(scope, "CSS").unwrap();
+    let ck = istr(scope, b"CSS");
     global.set(scope, ck.into(), css.into());
 }
 
@@ -310,14 +268,12 @@ pub fn install_css_static_face(scope: &mut v8::PinScope<'_, '_>, global: Local<v
 // 2. uadata.js (NavigatorUAData)
 // ---------------------------------------------------------------------------
 
-unsafe extern "C" fn cb_uadata_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_uadata_ctor(scope) {
     fail(
         scope,
         "Failed to construct 'NavigatorUAData': Illegal constructor",
     );
-}
+});
 
 fn call_global_0<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -325,7 +281,7 @@ fn call_global_0<'s>(
     name: &str,
 ) -> Option<Local<'s, v8::Value>> {
     let k = v8::String::new(scope, name).unwrap();
-    let f = Local::<v8::Function>::try_from(global.get(scope, k.into())?).ok()?;
+    let f = as_fn(global.get(scope, k.into())?)?;
     f.call(scope, global.into(), &[])
 }
 
@@ -336,76 +292,61 @@ fn call_global_1<'s>(
     a0: Local<'s, v8::Value>,
 ) -> Option<Local<'s, v8::Value>> {
     let k = v8::String::new(scope, name).unwrap();
-    let f = Local::<v8::Function>::try_from(global.get(scope, k.into())?).ok()?;
+    let f = as_fn(global.get(scope, k.into())?)?;
     f.call(scope, global.into(), &[a0])
 }
 
-unsafe extern "C" fn cb_uadata_brands(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_uadata_brands(scope, global, _, mut rv) {
     let maj = call_global_0(scope, global, "__ditingChromeMajorFromUA")
         .and_then(|v| v.number_value(scope))
         .unwrap_or(0.0);
     let mv = v8::Number::new(scope, maj);
     if let Some(res) = call_global_1(scope, global, "__ditingBrandList", mv.into()) {
-        ReturnValue::from_function_callback_info(info).set(res);
+        rv.set(res);
     }
-}
+});
 
-unsafe extern "C" fn cb_uadata_mobile(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    v8::callback_scope!(unsafe scope, info);
-    ReturnValue::from_function_callback_info(info).set(v8::Boolean::new(scope, false).into());
-}
+webidl_cb!(fn cb_uadata_mobile(scope, mut rv) {
+    rv.set(v8::Boolean::new(scope, false).into());
+});
 
-unsafe extern "C" fn cb_uadata_platform(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_uadata_platform(scope, global, _, mut rv) {
     if let Some(v) = call_global_0(scope, global, "__ditingUADataPlatformFromUA") {
-        ReturnValue::from_function_callback_info(info).set(v);
+        rv.set(v);
     }
-}
+});
 
-unsafe extern "C" fn cb_uadata_high_entropy(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_uadata_high_entropy(scope, global, _, mut rv) {
     let Some(resolver) = v8::PromiseResolver::new(scope) else {
         return;
     };
     let promise = resolver.get_promise(scope);
     let plat = call_global_0(scope, global, "__ditingUADataPlatformFromUA")
         .unwrap_or_else(|| v8::String::empty(scope).into());
-    let dev =
-        call_global_0(scope, global, "_getFp").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let dev = call_global_0(scope, global, "_getFp").and_then(as_obj);
     let maj_v = call_global_0(scope, global, "__ditingChromeMajorFromUA")
         .unwrap_or_else(|| v8::String::empty(scope).into());
     let maj_str = maj_v.to_rust_string_lossy(scope);
     let maj_num = maj_v.number_value(scope).unwrap_or(0.0);
     let maj_num_v = v8::Number::new(scope, maj_num);
-    let fbk = v8::String::new(scope, "__DITING_FULL_BUILD").unwrap();
+    let fbk = istr(scope, b"__DITING_FULL_BUILD");
     let maj_key = v8::String::new(scope, &maj_str).unwrap();
     let build_v = global
         .get(scope, fbk.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .and_then(|o| o.get(scope, maj_key.into()))
         .filter(|v| v.boolean_value(scope))
         .or_else(|| call_global_1(scope, global, "__ditingNearestBuild", maj_num_v.into()))
         .unwrap_or_else(|| v8::String::empty(scope).into());
     let build_str = build_v.to_rust_string_lossy(scope);
-    let brands_for_full = call_global_1(scope, global, "__ditingBrandList", maj_num_v.into())
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok());
+    let brands_for_full =
+        call_global_1(scope, global, "__ditingBrandList", maj_num_v.into()).and_then(as_arr);
     let full_arr = if let Some(arr) = brands_for_full {
         let out = v8::Array::new(scope, arr.length() as i32);
-        let bk = v8::String::new(scope, "brand").unwrap();
-        let vk = v8::String::new(scope, "version").unwrap();
+        let bk = istr(scope, b"brand");
+        let vk = istr(scope, b"version");
         for i in 0..arr.length() {
-            if let Some(b) = arr
-                .get_index(scope, i)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(b) = idx_obj(scope, arr, i) {
                 let bname = b
                     .get(scope, bk.into())
                     .map(|v| v.to_rust_string_lossy(scope))
@@ -451,7 +392,7 @@ unsafe extern "C" fn cb_uadata_high_entropy(info: *const FunctionCallbackInfo) {
     let ufv = v8::String::new(scope, &format!("{maj_str}.0.{build_str}")).unwrap();
     let empty = v8::String::empty(scope);
     let fv = v8::Boolean::new(scope, false);
-    let ff_desk = v8::String::new(scope, "Desktop").unwrap();
+    let ff_desk = istr(scope, b"Desktop");
     let ff_arr = v8::Array::new_with_elements(scope, &[ff_desk.into()]);
     for (k, v) in [
         ("architecture", arch),
@@ -470,14 +411,10 @@ unsafe extern "C" fn cb_uadata_high_entropy(info: *const FunctionCallbackInfo) {
         res.set(scope, ks.into(), v);
     }
     resolver.resolve(scope, res.into());
-    ReturnValue::from_function_callback_info(info).set(promise.into());
-}
+    rv.set(promise.into());
+});
 
-unsafe extern "C" fn cb_uadata_to_json(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_uadata_to_json(scope, args, mut rv) {
     let this = args.this();
     let out = v8::Object::new(scope);
     for k in ["brands", "mobile", "platform"] {
@@ -487,18 +424,15 @@ unsafe extern "C" fn cb_uadata_to_json(info: *const FunctionCallbackInfo) {
             .unwrap_or_else(|| v8::undefined(scope).into());
         out.set(scope, ks.into(), v);
     }
-    ReturnValue::from_function_callback_info(info).set(out.into());
-}
+    rv.set(out.into());
+});
 
 pub fn install_uadata(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let Some(ctor) = make_ctor(scope, cb_uadata_ctor, "NavigatorUAData", 0, None) else {
         return;
     };
-    let pk = v8::String::new(scope, "prototype").unwrap();
-    if let Some(proto) = ctor
-        .get(scope, pk.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    let pk = istr(scope, b"prototype");
+    if let Some(proto) = ctor.get(scope, pk.into()).and_then(as_obj) {
         for (name, cb) in [
             ("brands", cb_uadata_brands as RawCb),
             ("mobile", cb_uadata_mobile as RawCb),
@@ -516,12 +450,12 @@ pub fn install_uadata(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object
             1,
             None,
         ) {
-            let k = v8::String::new(scope, "getHighEntropyValues").unwrap();
+            let k = istr(scope, b"getHighEntropyValues");
             let _ =
                 proto.define_own_property(scope, k.into(), f.into(), PropertyAttribute::DONT_ENUM);
         }
         if let Some(f) = make_native_fn(scope, cb_uadata_to_json, "toJSON", 0, None) {
-            let k = v8::String::new(scope, "toJSON").unwrap();
+            let k = istr(scope, b"toJSON");
             let _ =
                 proto.define_own_property(scope, k.into(), f.into(), PropertyAttribute::DONT_ENUM);
         }
@@ -538,7 +472,7 @@ pub fn install_uadata(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object
             ],
         );
     }
-    let gk = v8::String::new(scope, "NavigatorUAData").unwrap();
+    let gk = istr(scope, b"NavigatorUAData");
     global.set(scope, gk.into(), ctor.into());
 }
 
@@ -555,11 +489,11 @@ fn loc_scroll_to_fragment(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
     }
     v8::tc_scope!(let tc, scope);
     let frag = {
-        let dck = v8::String::new(tc, "decodeURIComponent").unwrap();
+        let dck = istr(tc, b"decodeURIComponent");
         let rs = v8::String::new(tc, raw_frag).unwrap();
         let dec = global
             .get(tc, dck.into())
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            .and_then(as_fn)
             .and_then(|f| f.call(tc, global.into(), &[rs.into()]));
         if tc.has_caught() {
             tc.reset();
@@ -568,32 +502,26 @@ fn loc_scroll_to_fragment(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
             dec.and_then(|v| v.to_string(tc)).unwrap_or(rs)
         }
     };
-    let dk = v8::String::new(tc, "document").unwrap();
-    if let Some(doc) = global
-        .get(tc, dk.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        let gebi = v8::String::new(tc, "getElementById").unwrap();
-        let gebn = v8::String::new(tc, "getElementsByName").unwrap();
+    let dk = istr(tc, b"document");
+    if let Some(doc) = global.get(tc, dk.into()).and_then(as_obj) {
+        let gebi = istr(tc, b"getElementById");
+        let gebn = istr(tc, b"getElementsByName");
         let el = doc
             .get(tc, gebi.into())
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            .and_then(as_fn)
             .and_then(|f| f.call(tc, doc.into(), &[frag.into()]))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
             .or_else(|| {
                 doc.get(tc, gebn.into())
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                    .and_then(as_fn)
                     .and_then(|f| f.call(tc, doc.into(), &[frag.into()]))
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .and_then(as_obj)
                     .and_then(|list| list.get_index(tc, 0))
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .and_then(as_obj)
             });
         if let Some(e) = el {
-            let siv = v8::String::new(tc, "scrollIntoView").unwrap();
-            if let Some(sf) = e
-                .get(tc, siv.into())
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            {
+            let siv = istr(tc, b"scrollIntoView");
+            if let Some(sf) = e.get(tc, siv.into()).and_then(as_fn) {
                 let _ = sf.call(tc, e.into(), &[]);
             }
         }
@@ -626,43 +554,34 @@ fn loc_go_raw(
             .unwrap_or_else(|_| r.clone());
         if normalized != cur {
             let ready_complete = {
-                let dk = v8::String::new(scope, "document").unwrap();
-                let rk = v8::String::new(scope, "readyState").unwrap();
+                let dk = istr(scope, b"document");
+                let rk = istr(scope, b"readyState");
                 global
                     .get(scope, dk.into())
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .and_then(as_obj)
                     .and_then(|d| d.get(scope, rk.into()))
                     .map(|v| v.to_rust_string_lossy(scope) == "complete")
                     .unwrap_or(true)
             };
             let effective_replace = replace || !ready_complete;
-            let hk = v8::String::new(scope, "history").unwrap();
+            let hk = istr(scope, b"history");
             let mut pop_state: Local<v8::Value> = v8::null(scope).into();
-            if let Some(hist) = global
-                .get(scope, hk.into())
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(hist) = global.get(scope, hk.into()).and_then(as_obj) {
                 let empty = v8::String::empty(scope);
                 let ns = v8::String::new(scope, &normalized).unwrap();
                 if effective_replace {
-                    let sk = v8::String::new(scope, "state").unwrap();
+                    let sk = istr(scope, b"state");
                     let st = hist
                         .get(scope, sk.into())
                         .unwrap_or_else(|| v8::null(scope).into());
                     pop_state = st;
-                    let rk = v8::String::new(scope, "replaceState").unwrap();
-                    if let Some(rf) = hist
-                        .get(scope, rk.into())
-                        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                    {
+                    let rk = istr(scope, b"replaceState");
+                    if let Some(rf) = hist.get(scope, rk.into()).and_then(as_fn) {
                         let _ = rf.call(scope, hist.into(), &[st, empty.into(), ns.into()]);
                     }
                 } else {
-                    let pk = v8::String::new(scope, "pushState").unwrap();
-                    if let Some(pf) = hist
-                        .get(scope, pk.into())
-                        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                    {
+                    let pk = istr(scope, b"pushState");
+                    if let Some(pf) = hist.get(scope, pk.into()).and_then(as_fn) {
                         let nv = v8::null(scope);
                         let _ = pf.call(scope, hist.into(), &[nv.into(), empty.into(), ns.into()]);
                     }
@@ -674,31 +593,26 @@ fn loc_go_raw(
         loc_scroll_to_fragment(scope, global, &normalized);
         return;
     }
-    let vk = v8::String::new(scope, "__virtualUrl").unwrap();
+    let vk = istr(scope, b"__virtualUrl");
     let rs = v8::String::new(scope, &r).unwrap();
     global.set(scope, vk.into(), rs.into());
-    let ok = v8::String::new(scope, "_OPS").unwrap();
-    let ops = global
-        .get(scope, ok.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let ok = istr(scope, b"_OPS");
+    let ops = global.get(scope, ok.into()).and_then(as_obj);
     if !from_click {
         if let Some(ops) = ops {
             v8::tc_scope!(let tc, scope);
-            let ck = v8::String::new(tc, "op_console_msg").unwrap();
-            if let Some(cf) = ops
-                .get(tc, ck.into())
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            {
+            let ck = istr(tc, b"op_console_msg");
+            if let Some(cf) = ops.get(tc, ck.into()).and_then(as_fn) {
                 let payload = v8::Object::new(tc);
-                let mk = v8::String::new(tc, "method").unwrap();
-                let pk = v8::String::new(tc, "params").unwrap();
-                let mv = v8::String::new(tc, "Page.frameRequestedNavigation").unwrap();
+                let mk = istr(tc, b"method");
+                let pk = istr(tc, b"params");
+                let mv = istr(tc, b"Page.frameRequestedNavigation");
                 let params = v8::Object::new(tc);
-                let rsk = v8::String::new(tc, "reason").unwrap();
-                let uk = v8::String::new(tc, "url").unwrap();
-                let dk = v8::String::new(tc, "disposition").unwrap();
-                let rsv = v8::String::new(tc, "scriptInitiated").unwrap();
-                let dv = v8::String::new(tc, "currentTab").unwrap();
+                let rsk = istr(tc, b"reason");
+                let uk = istr(tc, b"url");
+                let dk = istr(tc, b"disposition");
+                let rsv = istr(tc, b"scriptInitiated");
+                let dv = istr(tc, b"currentTab");
                 if let Some(r_js) = v8::String::new(tc, &r) {
                     params.set(tc, rsk.into(), rsv.into());
                     params.set(tc, uk.into(), r_js.into());
@@ -708,7 +622,7 @@ fn loc_go_raw(
                     if let Some(j) = v8::json::stringify(tc, payload.into()) {
                         let msg = format!("\0__diting_cdp_ev__:{}", j.to_rust_string_lossy(tc));
                         if let Some(ms) = v8::String::new(tc, &msg) {
-                            let dbg = v8::String::new(tc, "debug").unwrap();
+                            let dbg = istr(tc, b"debug");
                             let _ = cf.call(tc, ops.into(), &[dbg.into(), ms.into()]);
                         }
                     }
@@ -719,16 +633,13 @@ fn loc_go_raw(
             }
         }
     }
-    let nrk = v8::String::new(scope, "__diting_nav_replace").unwrap();
+    let nrk = istr(scope, b"__diting_nav_replace");
     let nrv = v8::Boolean::new(scope, replace);
     global.set(scope, nrk.into(), nrv.into());
     if let Some(ops) = ops {
-        let nk = v8::String::new(scope, "op_navigate").unwrap();
-        if let Some(nf) = ops
-            .get(scope, nk.into())
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        {
-            let get_s = v8::String::new(scope, "GET").unwrap();
+        let nk = istr(scope, b"op_navigate");
+        if let Some(nf) = ops.get(scope, nk.into()).and_then(as_fn) {
+            let get_s = istr(scope, b"GET");
             let empty = v8::String::empty(scope);
             let _ = nf.call(scope, ops.into(), &[rs.into(), get_s.into(), empty.into()]);
         }
@@ -742,11 +653,8 @@ fn loc_go(
     replace: bool,
     from_click: bool,
 ) {
-    let ik = v8::String::new(scope, "__navigationIntercept").unwrap();
-    if let Some(inf) = global
-        .get(scope, ik.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    let ik = istr(scope, b"__navigationIntercept");
+    if let Some(inf) = global.get(scope, ik.into()).and_then(as_fn) {
         let Some(us) = url_val.to_string(scope) else {
             return;
         };
@@ -763,60 +671,37 @@ fn loc_go(
     loc_go_raw(scope, global, url_val, replace, from_click);
 }
 
-unsafe extern "C" fn cb_loc_nav_raw(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_loc_nav_raw(scope, global, args) {
     let rep = args.get(1).boolean_value(scope);
     let fc = args.get(2).boolean_value(scope);
     loc_go_raw(scope, global, args.get(0), rep, fc);
-}
+});
 
-unsafe extern "C" fn cb_loc_nav(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_loc_nav(scope, global, args) {
     let rep = args.get(1).boolean_value(scope);
     let fc = args.get(2).boolean_value(scope);
     loc_go(scope, global, args.get(0), rep, fc);
-}
+});
 
-unsafe extern "C" fn cb_loc_href_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_loc_href_set(scope, global, args) {
     loc_go(scope, global, args.get(0), false, false);
-}
+});
 
-unsafe extern "C" fn cb_loc_assign(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_loc_assign(scope, args) {
     if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "Location", "assign") {
         return;
     }
     let global = scope.get_current_context().global(scope);
     loc_go(scope, global, args.get(0), false, false);
-}
+});
 
-unsafe extern "C" fn cb_loc_replace(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_loc_replace(scope, args) {
     if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "Location", "replace") {
         return;
     }
     let global = scope.get_current_context().global(scope);
     loc_go(scope, global, args.get(0), true, false);
-}
+});
 
 const LOC_PARTS: [&str; 6] = ["protocol", "host", "hostname", "port", "pathname", "search"];
 
@@ -832,11 +717,7 @@ pub(super) fn is_valid_url_scheme_input(raw: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
 }
 
-unsafe extern "C" fn cb_loc_part_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_loc_part_set(scope, args) {
     let idx = args.data().int32_value(scope).unwrap_or(0) as usize;
     let Some(&part) = LOC_PARTS.get(idx) else {
         return;
@@ -858,15 +739,15 @@ unsafe extern "C" fn cb_loc_part_set(info: *const FunctionCallbackInfo) {
     let global = scope.get_current_context().global(scope);
     let href_opt = {
         v8::tc_scope!(let tc, scope);
-        let uk = v8::String::new(tc, "URL").unwrap();
+        let uk = istr(tc, b"URL");
         let cur = call_global_0(tc, global, "__currentUrl");
         let sv = args.get(0).to_string(tc);
         let res = (|| {
-            let uc = Local::<v8::Function>::try_from(global.get(tc, uk.into())?).ok()?;
+            let uc = as_fn(global.get(tc, uk.into())?)?;
             let u = uc.new_instance(tc, &[cur?])?;
             let pk = v8::String::new(tc, part).unwrap();
             u.set(tc, pk.into(), sv?.into());
-            let hk = v8::String::new(tc, "href").unwrap();
+            let hk = istr(tc, b"href");
             u.get(tc, hk.into()).map(|v| v.to_rust_string_lossy(tc))
         })();
         if tc.has_caught() {
@@ -880,13 +761,9 @@ unsafe extern "C" fn cb_loc_part_set(info: *const FunctionCallbackInfo) {
         let hs = v8::String::new(scope, &href).unwrap();
         loc_go(scope, global, hs.into(), false, false);
     }
-}
+});
 
-unsafe extern "C" fn cb_loc_hash_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_loc_hash_set(scope, args) {
     let Some(vs) = args.get(0).to_string(scope) else {
         return;
     };
@@ -895,13 +772,13 @@ unsafe extern "C" fn cb_loc_hash_set(info: *const FunctionCallbackInfo) {
     let global = scope.get_current_context().global(scope);
     let href_opt = {
         v8::tc_scope!(let tc, scope);
-        let uk = v8::String::new(tc, "URL").unwrap();
+        let uk = istr(tc, b"URL");
         let cur = call_global_0(tc, global, "__currentUrl");
         let hash_arg = v8::String::new(tc, &format!("#{stripped}")).unwrap();
         let res = (|| {
-            let uc = Local::<v8::Function>::try_from(global.get(tc, uk.into())?).ok()?;
+            let uc = as_fn(global.get(tc, uk.into())?)?;
             let u = uc.new_instance(tc, &[hash_arg.into(), cur?])?;
-            let hk = v8::String::new(tc, "href").unwrap();
+            let hk = istr(tc, b"href");
             u.get(tc, hk.into()).map(|v| v.to_rust_string_lossy(tc))
         })();
         if tc.has_caught() {
@@ -915,22 +792,19 @@ unsafe extern "C" fn cb_loc_hash_set(info: *const FunctionCallbackInfo) {
         let hs = v8::String::new(scope, &href).unwrap();
         loc_go(scope, global, hs.into(), false, false);
     }
-}
+});
 
 pub fn install_location_nav(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     if let Some(f) = make_native_fn(scope, cb_loc_nav_raw, "__diting_locNavRaw", 3, None) {
-        let k = v8::String::new(scope, "__diting_locNavRaw").unwrap();
+        let k = istr(scope, b"__diting_locNavRaw");
         let _ = global.define_own_property(scope, k.into(), f.into(), PropertyAttribute::DONT_ENUM);
     }
     if let Some(f) = make_native_fn(scope, cb_loc_nav, "__diting_locNav", 3, None) {
-        let k = v8::String::new(scope, "__diting_locNav").unwrap();
+        let k = istr(scope, b"__diting_locNav");
         let _ = global.define_own_property(scope, k.into(), f.into(), PropertyAttribute::DONT_ENUM);
     }
-    let lk = v8::String::new(scope, "_locationObj").unwrap();
-    let Some(loc) = global
-        .get(scope, lk.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let lk = istr(scope, b"_locationObj");
+    let Some(loc) = global.get(scope, lk.into()).and_then(as_obj) else {
         return;
     };
     let Some(helpers) = obj_helpers(scope, global) else {
@@ -942,23 +816,23 @@ pub fn install_location_nav(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
         loc: Local<'_, v8::Object>,
         name: &str,
     ) -> Option<Local<'s, v8::Function>> {
-        let gk = v8::String::new(sc, "get").unwrap();
+        let gk = istr(sc, b"get");
         get_own_desc(sc, helpers, loc, name)
             .and_then(|d| d.get(sc, gk.into()))
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            .and_then(as_fn)
     }
     let href_get = existing_get(scope, &helpers, loc, "href");
     if let Some(hs) = make_native_fn(scope, cb_loc_href_set, "set href", 1, None) {
-        let k: Local<Name> = v8::String::new(scope, "href").unwrap().into();
+        let k: Local<Name> = istr(scope, b"href").into();
         define_accessor(scope, loc, k, href_get, Some(hs));
     }
     if let Some(af) = make_native_fn(scope, cb_loc_assign, "assign", 1, None) {
-        let k = v8::String::new(scope, "assign").unwrap();
+        let k = istr(scope, b"assign");
         loc.set(scope, k.into(), af.into());
         super::finalize_ladders::mark_self_arity(scope, af, "Location", "assign", 1, false);
     }
     if let Some(rf) = make_native_fn(scope, cb_loc_replace, "replace", 1, None) {
-        let k = v8::String::new(scope, "replace").unwrap();
+        let k = istr(scope, b"replace");
         loc.set(scope, k.into(), rf.into());
         super::finalize_ladders::mark_self_arity(scope, rf, "Location", "replace", 1, false);
     }
@@ -978,7 +852,7 @@ pub fn install_location_nav(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
     }
     let hash_get = existing_get(scope, &helpers, loc, "hash");
     if let Some(hs) = make_native_fn(scope, cb_loc_hash_set, "set hash", 1, None) {
-        let k: Local<Name> = v8::String::new(scope, "hash").unwrap().into();
+        let k: Local<Name> = istr(scope, b"hash").into();
         define_accessor(scope, loc, k, hash_get, Some(hs));
     }
 }
@@ -987,7 +861,7 @@ pub fn install_location_nav(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
 // 4. window_misc.js
 // ---------------------------------------------------------------------------
 
-unsafe extern "C" fn cb_win_noop(_info: *const FunctionCallbackInfo) {}
+unsafe extern "C" fn cb_win_noop(_info: *const v8::FunctionCallbackInfo) {}
 
 fn call_dialog<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -1013,27 +887,27 @@ fn call_dialog<'s>(
             .map(|s| s.to_rust_string_lossy(scope))
             .unwrap_or_default()
     };
-    let ok = v8::String::new(scope, "_OPS").unwrap();
-    let fk = v8::String::new(scope, "op_dialog").unwrap();
+    let ok = istr(scope, b"_OPS");
+    let fk = istr(scope, b"op_dialog");
     v8::tc_scope!(let tc, scope);
     let parsed = (|| {
-        let ops = Local::<v8::Object>::try_from(global.get(tc, ok.into())?).ok()?;
-        let f = Local::<v8::Function>::try_from(ops.get(tc, fk.into())?).ok()?;
+        let ops = as_obj(global.get(tc, ok.into())?)?;
+        let f = as_fn(ops.get(tc, fk.into())?)?;
         let ks = v8::String::new(tc, kind).unwrap();
         let ms = v8::String::new(tc, &arg_str).unwrap();
         let ds = v8::String::new(tc, &default_str).unwrap();
         let raw = f.call(tc, ops.into(), &[ks.into(), ms.into(), ds.into()])?;
         let s = raw.to_string(tc)?;
         let v = v8::json::parse(tc, s)?;
-        Local::<v8::Object>::try_from(v).ok()
+        as_obj(v)
     })();
     if tc.has_caught() {
         tc.reset();
         return (false, None);
     }
     if let Some(o) = parsed {
-        let ak = v8::String::new(tc, "accept").unwrap();
-        let vk = v8::String::new(tc, "value").unwrap();
+        let ak = istr(tc, b"accept");
+        let vk = istr(tc, b"value");
         let accept = o
             .get(tc, ak.into())
             .map(|v| v.boolean_value(tc))
@@ -1045,34 +919,18 @@ fn call_dialog<'s>(
     }
 }
 
-unsafe extern "C" fn cb_win_alert(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_win_alert(scope, global, args) {
     let _ = call_dialog(scope, global, "alert", args.get(0), args.get(1));
-}
+});
 
-unsafe extern "C" fn cb_win_confirm(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_win_confirm(scope, global, args, mut rv) {
     let (accept, _) = call_dialog(scope, global, "confirm", args.get(0), args.get(1));
-    ReturnValue::from_function_callback_info(info).set(v8::Boolean::new(scope, accept).into());
-}
+    rv.set(v8::Boolean::new(scope, accept).into());
+});
 
-unsafe extern "C" fn cb_win_prompt(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_win_prompt(scope, global, args, mut rv) {
     let (accept, val) = call_dialog(scope, global, "prompt", args.get(0), args.get(1));
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    if !accept {
+if !accept {
         rv.set(v8::null(scope).into());
         return;
     }
@@ -1086,14 +944,9 @@ unsafe extern "C" fn cb_win_prompt(info: *const FunctionCallbackInfo) {
     } else if let Some(s) = def.to_string(scope) {
         rv.set(s.into());
     }
-}
+});
 
-unsafe extern "C" fn cb_win_open(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_win_open(scope, global, args, mut rv) {
     let raw_url = if args.get(0).is_null_or_undefined() {
         String::new()
     } else {
@@ -1103,11 +956,11 @@ unsafe extern "C" fn cb_win_open(info: *const FunctionCallbackInfo) {
             .unwrap_or_default()
     };
     let resolved = if !raw_url.is_empty() {
-        let lk = v8::String::new(scope, "location").unwrap();
-        let hk = v8::String::new(scope, "href").unwrap();
+        let lk = istr(scope, b"location");
+        let hk = istr(scope, b"href");
         let base = global
             .get(scope, lk.into())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
             .and_then(|l| l.get(scope, hk.into()))
             .filter(|v| v.boolean_value(scope))
             .map(|v| v.to_rust_string_lossy(scope))
@@ -1139,25 +992,19 @@ unsafe extern "C" fn cb_win_open(info: *const FunctionCallbackInfo) {
     };
     {
         v8::tc_scope!(let tc, scope);
-        let ok = v8::String::new(tc, "_OPS").unwrap();
-        let ck = v8::String::new(tc, "op_console_msg").unwrap();
-        if let Some(ops) = global
-            .get(tc, ok.into())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            if let Some(cf) = ops
-                .get(tc, ck.into())
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            {
+        let ok = istr(tc, b"_OPS");
+        let ck = istr(tc, b"op_console_msg");
+        if let Some(ops) = global.get(tc, ok.into()).and_then(as_obj) {
+            if let Some(cf) = ops.get(tc, ck.into()).and_then(as_fn) {
                 let payload = v8::Object::new(tc);
                 let params = v8::Object::new(tc);
-                let mk = v8::String::new(tc, "method").unwrap();
-                let pk = v8::String::new(tc, "params").unwrap();
-                let mv = v8::String::new(tc, "Page.windowOpen").unwrap();
-                let k0 = v8::String::new(tc, "url").unwrap();
-                let k1 = v8::String::new(tc, "windowName").unwrap();
-                let k2 = v8::String::new(tc, "windowFeatures").unwrap();
-                let k3 = v8::String::new(tc, "userGesture").unwrap();
+                let mk = istr(tc, b"method");
+                let pk = istr(tc, b"params");
+                let mv = istr(tc, b"Page.windowOpen");
+                let k0 = istr(tc, b"url");
+                let k1 = istr(tc, b"windowName");
+                let k2 = istr(tc, b"windowFeatures");
+                let k3 = istr(tc, b"userGesture");
                 if let (Some(v0), Some(v1), Some(v2)) = (
                     v8::String::new(tc, &resolved),
                     v8::String::new(tc, &target),
@@ -1173,7 +1020,7 @@ unsafe extern "C" fn cb_win_open(info: *const FunctionCallbackInfo) {
                     if let Some(j) = v8::json::stringify(tc, payload.into()) {
                         let msg = format!("\0__diting_cdp_ev__:{}", j.to_rust_string_lossy(tc));
                         if let Some(ms) = v8::String::new(tc, &msg) {
-                            let dbg = v8::String::new(tc, "debug").unwrap();
+                            let dbg = istr(tc, b"debug");
                             let _ = cf.call(tc, ops.into(), &[dbg.into(), ms.into()]);
                         }
                     }
@@ -1184,26 +1031,18 @@ unsafe extern "C" fn cb_win_open(info: *const FunctionCallbackInfo) {
             tc.reset();
         }
     }
-    ReturnValue::from_function_callback_info(info).set(v8::null(scope).into());
-}
+    rv.set(v8::null(scope).into());
+});
 
-unsafe extern "C" fn cb_win_post_message_fire(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_win_post_message_fire(scope, global, args) {
     let undef = v8::undefined(scope);
     let saved = super::iframe_nav_d1n::swap_incumbent_window(scope, global, undef.into());
-    let dk = v8::String::new(scope, "dispatchEvent").unwrap();
-    if let Some(df) = global
-        .get(scope, dk.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    let dk = istr(scope, b"dispatchEvent");
+    if let Some(df) = global.get(scope, dk.into()).and_then(as_fn) {
         let _ = df.call(scope, global.into(), &[args.data()]);
     }
     super::iframe_nav_d1n::restore_incumbent_window(scope, global, saved);
-}
+});
 
 fn origin_of(url_str: &str) -> String {
     match url::Url::parse(url_str) {
@@ -1219,11 +1058,7 @@ fn origin_of(url_str: &str) -> String {
     }
 }
 
-unsafe extern "C" fn cb_win_post_message(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_win_post_message(scope, args) {
     if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "Window", "postMessage") {
         return;
     }
@@ -1235,11 +1070,8 @@ unsafe extern "C" fn cb_win_post_message(info: *const FunctionCallbackInfo) {
     let transfer_arg = if args.length() >= 3 && !args.get(2).is_undefined() {
         args.get(2)
     } else if opt_or_origin.is_object() && !opt_or_origin.is_null() {
-        let tk = v8::String::new(scope, "transfer").unwrap();
-        match Local::<v8::Object>::try_from(opt_or_origin)
-            .ok()
-            .and_then(|o| o.get(scope, tk.into()))
-        {
+        let tk = istr(scope, b"transfer");
+        match as_obj(opt_or_origin).and_then(|o| o.get(scope, tk.into())) {
             Some(v) => v,
             None => return,
         }
@@ -1248,8 +1080,7 @@ unsafe extern "C" fn cb_win_post_message(info: *const FunctionCallbackInfo) {
     };
     if !transfer_arg.is_undefined() {
         let iter_sym = v8::Symbol::get_iterator(scope);
-        let is_iterable = Local::<v8::Object>::try_from(transfer_arg)
-            .ok()
+        let is_iterable = as_obj(transfer_arg)
             .and_then(|o| o.get(scope, iter_sym.into()))
             .is_some_and(|m| m.is_function());
         if !is_iterable {
@@ -1289,11 +1120,11 @@ unsafe extern "C" fn cb_win_post_message(info: *const FunctionCallbackInfo) {
     };
     let sender_win = super::iframe_nav_d1n::active_incumbent_window(scope, global);
     let sender_origin = super::iframe_nav_d1n::window_origin(scope, global, sender_win, "null");
-    let lk = v8::String::new(scope, "location").unwrap();
-    let hk = v8::String::new(scope, "href").unwrap();
+    let lk = istr(scope, b"location");
+    let hk = istr(scope, b"href");
     let self_href = global
         .get(scope, lk.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .and_then(|l| l.get(scope, hk.into()))
         .filter(|v| v.boolean_value(scope))
         .map(|v| v.to_rust_string_lossy(scope))
@@ -1311,23 +1142,20 @@ unsafe extern "C" fn cb_win_post_message(info: *const FunctionCallbackInfo) {
             }
         }
     }
-    let mk = v8::String::new(scope, "MessageEvent").unwrap();
-    let Some(mc) = global
-        .get(scope, mk.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let mk = istr(scope, b"MessageEvent");
+    let Some(mc) = global.get(scope, mk.into()).and_then(as_fn) else {
         return;
     };
     let init = v8::Object::new(scope);
-    let dk = v8::String::new(scope, "data").unwrap();
-    let ok = v8::String::new(scope, "origin").unwrap();
-    let sk = v8::String::new(scope, "source").unwrap();
-    let pk = v8::String::new(scope, "ports").unwrap();
+    let dk = istr(scope, b"data");
+    let ok = istr(scope, b"origin");
+    let sk = istr(scope, b"source");
+    let pk = istr(scope, b"ports");
     let os = v8::String::new(scope, &sender_origin).unwrap();
     let src_proxy =
         super::iframe_nav_d1n::window_proxy_for_receiver(scope, global, sender_win, None);
     if cloned_data.is_undefined() {
-        let rk = v8::String::new(scope, "__rawUndefinedData").unwrap();
+        let rk = istr(scope, b"__rawUndefinedData");
         let tv = v8::Boolean::new(scope, true);
         init.set(scope, rk.into(), tv.into());
     }
@@ -1335,7 +1163,7 @@ unsafe extern "C" fn cb_win_post_message(info: *const FunctionCallbackInfo) {
     init.set(scope, ok.into(), os.into());
     init.set(scope, sk.into(), src_proxy);
     init.set(scope, pk.into(), ports_arr.into());
-    let mt = v8::String::new(scope, "message").unwrap();
+    let mt = istr(scope, b"message");
     let Some(ev) = mc.new_instance(scope, &[mt.into(), init.into()]) else {
         return;
     };
@@ -1355,7 +1183,7 @@ unsafe extern "C" fn cb_win_post_message(info: *const FunctionCallbackInfo) {
             let _ = p.then(scope, cb);
         }
     }
-}
+});
 
 pub fn install_window_misc(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let entries: &[(&str, RawCb, i32)] = &[

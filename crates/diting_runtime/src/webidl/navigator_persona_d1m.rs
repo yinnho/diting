@@ -16,13 +16,17 @@ use super::navigator_subs_d1m::{
     cb_locks_then, cb_sub_method, cb_sw_reg_catch, cb_sw_reg_then, fp_rand, new_dom_exception,
     promise_reject, promise_resolve,
 };
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::Local;
 
 pub(super) use super::v8_util::alloc_slot;
 
 pub(super) use super::v8_util::get_slot;
 
 pub(super) use super::v8_util::mk_i32_fn as mk_fn;
+use super::v8_util::{
+    as_arr, as_fn, as_obj, idx_obj, idx_str, idx_str_lossy, prop_fn, prop_obj, prop_str_lossy,
+    set_prop_str, webidl_cb,
+};
 
 // Anchor updated deterministically by `tools/apply_chrome_target.py` from `chrome-target.toml`.
 const DEFAULT_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36";
@@ -203,17 +207,13 @@ fn is_instance_of(
     val: Local<v8::Value>,
     ctor_name: &str,
 ) -> bool {
-    let Ok(obj) = Local::<v8::Object>::try_from(val) else {
+    let Some(obj) = as_obj(val) else {
         return false;
     };
-    let Some(ctor) =
-        get_prop(scope, global, ctor_name).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(ctor) = prop_obj(scope, global, ctor_name) else {
         return false;
     };
-    let Some(proto) =
-        get_prop(scope, ctor, "prototype").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(proto) = prop_obj(scope, ctor, "prototype") else {
         return false;
     };
     let mut cur = obj.get_prototype(scope);
@@ -224,18 +224,12 @@ fn is_instance_of(
         if p.same_value(proto.into()) {
             return true;
         }
-        cur = Local::<v8::Object>::try_from(p)
-            .ok()
-            .and_then(|o| o.get_prototype(scope));
+        cur = as_obj(p).and_then(|o| o.get_prototype(scope));
     }
     false
 }
 
-unsafe extern "C" fn cb_navigator_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_navigator_ctor(scope, args) {
     if !args.is_construct_call() {
         throw_type_error(
             scope,
@@ -244,8 +238,7 @@ unsafe extern "C" fn cb_navigator_ctor(info: *const FunctionCallbackInfo) {
         return;
     }
     let nt = args.new_target();
-    let name = Local::<v8::Object>::try_from(nt)
-        .ok()
+    let name = as_obj(nt)
         .and_then(|o| get_prop(scope, o, "name"))
         .map(|v| v.to_rust_string_lossy(scope))
         .filter(|s| !s.is_empty())
@@ -254,15 +247,9 @@ unsafe extern "C" fn cb_navigator_ctor(info: *const FunctionCallbackInfo) {
         scope,
         &format!("Failed to construct '{name}': Illegal constructor"),
     );
-}
+});
 
-unsafe extern "C" fn cb_nav_proto_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_nav_proto_get(scope, global, args, mut rv) {
     let nav = get_prop(scope, global, "navigator").unwrap_or_else(|| v8::undefined(scope).into());
     if !args.this().same_value(nav) {
         throw_type_error(scope, "Illegal invocation");
@@ -274,14 +261,10 @@ unsafe extern "C" fn cb_nav_proto_get(info: *const FunctionCallbackInfo) {
     let Some(name) = NAV_ATTR_NAMES.get(idx) else {
         return;
     };
-    let Some(st) = get_slot(scope, global, slot).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(st) = get_slot(scope, global, slot).and_then(as_arr) else {
         return;
     };
-    let Some(store) = st
-        .get_index(scope, ST_STORE)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(store) = idx_obj(scope, st, ST_STORE) else {
         return;
     };
     if *name == "serviceWorker" {
@@ -290,7 +273,7 @@ unsafe extern "C" fn cb_nav_proto_get(info: *const FunctionCallbackInfo) {
     if let Some(val) = get_prop(scope, store, name) {
         rv.set(val);
     }
-}
+});
 
 // Dynamic getters installed on __navStore:
 // 0: userActivation
@@ -305,12 +288,7 @@ unsafe extern "C" fn cb_nav_proto_get(info: *const FunctionCallbackInfo) {
 // 9: mimeTypes
 // 10: keyboard
 // 11: serviceWorker.ready
-unsafe extern "C" fn cb_store_dynamic_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_store_dynamic_get(scope, args, mut rv) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let slot = unpack_slot(packed);
     let kind = unpack_idx(packed);
@@ -324,9 +302,9 @@ unsafe extern "C" fn cb_store_dynamic_get(info: *const FunctionCallbackInfo) {
         }
         1 => {
             let n = get_slot(scope, global, slot)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                .and_then(as_arr)
                 .and_then(|st| st.get_index(scope, ST_STORE))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
                 .and_then(|store| get_prop(scope, store, "hardwareConcurrency"))
                 .and_then(|v| v.number_value(scope))
                 .unwrap_or(f64::NAN);
@@ -344,8 +322,7 @@ unsafe extern "C" fn cb_store_dynamic_get(info: *const FunctionCallbackInfo) {
             rv.set(v8::Integer::new(scope, tier).into());
         }
         2 => {
-            let ua = get_prop(scope, args.this(), "userAgent")
-                .map(|v| v.to_rust_string_lossy(scope))
+            let ua = prop_str_lossy(scope, args.this(), "userAgent")
                 .unwrap_or_else(|| DEFAULT_UA.to_string());
             let av = ua.replacen("Mozilla/", "", 1);
             rv.set(v8_str(scope, &av).into());
@@ -372,7 +349,7 @@ unsafe extern "C" fn cb_store_dynamic_get(info: *const FunctionCallbackInfo) {
         }
         5 => {
             if let Some(list_v) = call_global(scope, global, "__ditingLangList", &[]) {
-                if let Ok(arr) = Local::<v8::Array>::try_from(list_v) {
+                if let Some(arr) = as_arr(list_v) {
                     if let Some(first) = arr.get_index(scope, 0) {
                         rv.set(first);
                     }
@@ -380,15 +357,13 @@ unsafe extern "C" fn cb_store_dynamic_get(info: *const FunctionCallbackInfo) {
             }
         }
         6 => {
-            let Some(st) =
-                get_slot(scope, global, slot).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            else {
+            let Some(st) = get_slot(scope, global, slot).and_then(as_arr) else {
                 return;
             };
             let Some(list_v) = call_global(scope, global, "__ditingLangList", &[]) else {
                 return;
             };
-            let Ok(arr) = Local::<v8::Array>::try_from(list_v) else {
+            let Some(arr) = as_arr(list_v) else {
                 return;
             };
             let len = arr.length().min(256);
@@ -397,29 +372,19 @@ unsafe extern "C" fn cb_store_dynamic_get(info: *const FunctionCallbackInfo) {
                 if scope.is_execution_terminating() {
                     break;
                 }
-                let s = arr
-                    .get_index(scope, i)
-                    .map(|v| v.to_rust_string_lossy(scope))
-                    .unwrap_or_default();
+                let s = idx_str_lossy(scope, arr, i).unwrap_or_default();
                 key_parts.push(s);
             }
             let key = key_parts.join(",");
-            let prev_key = st
-                .get_index(scope, ST_LANGS_KEY)
-                .filter(|v| v.is_string())
-                .map(|v| v.to_rust_string_lossy(scope));
+            let prev_key = idx_str(scope, st, ST_LANGS_KEY);
             if prev_key.as_deref() != Some(key.as_str()) {
                 let copy = v8::Array::new(scope, key_parts.len() as i32);
                 for (i, s) in key_parts.iter().enumerate() {
                     let sv = v8_str(scope, s);
                     copy.set_index(scope, i as u32, sv.into());
                 }
-                if let Some(obj_ctor) = get_prop(scope, global, "Object")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
-                    if let Some(freeze) = get_prop(scope, obj_ctor, "freeze")
-                        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                    {
+                if let Some(obj_ctor) = prop_obj(scope, global, "Object") {
+                    if let Some(freeze) = prop_fn(scope, obj_ctor, "freeze") {
                         let _ = freeze.call(scope, obj_ctor.into(), &[copy.into()]);
                     }
                 }
@@ -456,23 +421,15 @@ unsafe extern "C" fn cb_store_dynamic_get(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
-unsafe extern "C" fn cb_nav_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_nav_set(scope, args) {
     let slot = args.data().int32_value(scope).unwrap_or(0);
     let global = scope.get_current_context().global(scope);
-    let Some(st) = get_slot(scope, global, slot).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(st) = get_slot(scope, global, slot).and_then(as_arr) else {
         return;
     };
-    let Some(store) = st
-        .get_index(scope, ST_STORE)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(store) = idx_obj(scope, st, ST_STORE) else {
         return;
     };
     let k = args.get(0);
@@ -485,7 +442,7 @@ unsafe extern "C" fn cb_nav_set(info: *const FunctionCallbackInfo) {
         desc.set_enumerable(true);
         let _ = store.define_property(scope, kn, &desc);
     }
-}
+});
 
 // Top-level Navigator.prototype methods:
 // 0: getGamepads() -> []
@@ -498,12 +455,7 @@ unsafe extern "C" fn cb_nav_set(info: *const FunctionCallbackInfo) {
 // 7: webkitGetUserMedia(cb, err)
 // 8: getInstalledRelatedApps() -> resolve []
 // 9: registerProtocolHandler() / unregisterProtocolHandler() -> undefined
-unsafe extern "C" fn cb_nav_method(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_nav_method(scope, args, mut rv) {
     let kind = args.data().int32_value(scope).unwrap_or(0);
     let arity_spec: Option<(&str, i32, bool)> = match kind {
         2 => Some(("sendBeacon", 1, false)),
@@ -549,8 +501,7 @@ unsafe extern "C" fn cb_nav_method(info: *const FunctionCallbackInfo) {
                 let base = call_global(tc, global, "_docBase", &[])
                     .unwrap_or_else(|| v8::undefined(tc).into());
                 let uv = v8_str(tc, &url_raw);
-                get_prop(tc, global, "URL")
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                prop_fn(tc, global, "URL")
                     .and_then(|u| u.new_instance(tc, &[uv.into(), base]))
                     .and_then(|u| get_prop(tc, u, "href"))
                     .map(|v| v.to_rust_string_lossy(tc))
@@ -595,23 +546,19 @@ unsafe extern "C" fn cb_nav_method(info: *const FunctionCallbackInfo) {
             set_prop(scope, init, "keepalive", true_v.into());
             if let Some(ct) = ct_hdr {
                 let hdrs = v8::Object::new(scope);
-                let ctv = v8_str(scope, ct);
-                set_prop(scope, hdrs, "content-type", ctv.into());
+                set_prop_str(scope, hdrs, "content-type", ct);
                 set_prop(scope, init, "headers", hdrs.into());
             }
             let av = v8_str(scope, &abs_href);
-            let b_hint = v8_str(scope, "beacon");
-            set_prop(scope, global, "_initiatorHint", b_hint.into());
+            set_prop_str(scope, global, "_initiatorHint", "beacon");
             let fp_opt = call_global(scope, global, "fetch", &[av.into(), init.into()]);
             super::csp_report_d2::flush_csp_violations(scope, global);
             let nv: Local<v8::Value> = v8::null(scope).into();
             set_prop(scope, global, "_initiatorHint", nv);
             if let Some(fp) = fp_opt {
                 if let Some(p) = promise_resolve(scope, global, fp) {
-                    if let Ok(po) = Local::<v8::Object>::try_from(p) {
-                        if let Some(cf) = get_prop(scope, po, "catch")
-                            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                        {
+                    if let Some(po) = as_obj(p) {
+                        if let Some(cf) = prop_fn(scope, po, "catch") {
                             let noop = mk_fn(scope, cb_noop_catch, "", 0, 0);
                             let _ = cf.call(scope, po.into(), &[noop.into()]);
                         }
@@ -634,8 +581,7 @@ unsafe extern "C" fn cb_nav_method(info: *const FunctionCallbackInfo) {
             }
         }
         5 => {
-            let proto = get_prop(scope, global, "BatteryManager")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            let proto = prop_obj(scope, global, "BatteryManager")
                 .and_then(|c| get_prop(scope, c, "prototype"))
                 .unwrap_or_else(|| v8::null(scope).into());
             let bm = v8::Object::with_prototype_and_properties(scope, proto, &[], &[]);
@@ -674,7 +620,7 @@ unsafe extern "C" fn cb_nav_method(info: *const FunctionCallbackInfo) {
             }
         }
         7 => {
-            if let Ok(err_cb) = Local::<v8::Function>::try_from(args.get(1)) {
+            if let Some(err_cb) = as_fn(args.get(1)) {
                 let err =
                     new_dom_exception(scope, global, "Permission denied.", Some("NotAllowedError"));
                 let _ = err_cb.call(scope, global.into(), &[err]);
@@ -688,9 +634,9 @@ unsafe extern "C" fn cb_nav_method(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
-unsafe extern "C" fn cb_noop_catch(_info: *const FunctionCallbackInfo) {}
+unsafe extern "C" fn cb_noop_catch(_info: *const v8::FunctionCallbackInfo) {}
 
 fn def_store_getter(
     scope: &mut v8::PinScope<'_, '_>,
@@ -806,8 +752,7 @@ pub fn install_navigator_persona(scope: &mut v8::PinScope<'_, '_>, global: Local
     def_store_getter(scope, store, "mimeTypes", slot, 9);
     set_prop(scope, store, "pdfViewerEnabled", true_v.into());
 
-    let ni_proto = get_prop(scope, global, "NetworkInformation")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let ni_proto = prop_obj(scope, global, "NetworkInformation")
         .and_then(|c| get_prop(scope, c, "prototype"))
         .unwrap_or_else(|| v8::null(scope).into());
     let conn = v8::Object::with_prototype_and_properties(scope, ni_proto, &[], &[]);
@@ -876,8 +821,7 @@ pub fn install_navigator_persona(scope: &mut v8::PinScope<'_, '_>, global: Local
     set_prop(scope, store, "wakeLock", wl.into());
     set_prop(scope, store, "deviceMemory", eight_v.into());
 
-    let ua_proto = get_prop(scope, global, "NavigatorUAData")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let ua_proto = prop_obj(scope, global, "NavigatorUAData")
         .and_then(|c| get_prop(scope, c, "prototype"))
         .unwrap_or_else(|| v8::null(scope).into());
     let uad = v8::Object::with_prototype_and_properties(scope, ua_proto, &[], &[]);
@@ -904,8 +848,7 @@ pub fn install_navigator_persona(scope: &mut v8::PinScope<'_, '_>, global: Local
     set_prop(scope, store, "gpu", gpu.into());
 
     let login = build_sub_obj(scope, &[("setStatus", 0, 1)]);
-    let lo_s = v8_str(scope, "logged-out");
-    set_prop(scope, login, "status", lo_s.into());
+    set_prop_str(scope, login, "status", "logged-out");
     set_prop(scope, store, "login", login.into());
 
     let ink = build_sub_obj(
@@ -921,8 +864,7 @@ pub fn install_navigator_persona(scope: &mut v8::PinScope<'_, '_>, global: Local
     set_prop(scope, store, "permissions", perms.into());
 
     let dp = v8::Object::new(scope);
-    let cont_s = v8_str(scope, "continuous");
-    set_prop(scope, dp, "type", cont_s.into());
+    set_prop_str(scope, dp, "type", "continuous");
     set_prop(scope, store, "devicePosture", dp.into());
 
     let hid = build_sub_obj(scope, &[("getDevices", 0, 8), ("requestDevice", 0, 9)]);
@@ -984,9 +926,7 @@ pub fn install_navigator_persona(scope: &mut v8::PinScope<'_, '_>, global: Local
     let nname = v8_str(scope, "Navigator");
     nav_ctor.set_name(nname);
     set_prop(scope, global, "Navigator", nav_ctor.into());
-    let Some(nav_proto) = get_prop(scope, nav_ctor.into(), "prototype")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(nav_proto) = prop_obj(scope, nav_ctor.into(), "prototype") else {
         return;
     };
 
@@ -1103,7 +1043,7 @@ pub fn install_navigator_persona(scope: &mut v8::PinScope<'_, '_>, global: Local
     for path in mark_paths {
         let mut cur: Local<v8::Value> = nav_inst.into();
         for &seg in *path {
-            let Ok(obj) = Local::<v8::Object>::try_from(cur) else {
+            let Some(obj) = as_obj(cur) else {
                 cur = v8::undefined(scope).into();
                 break;
             };

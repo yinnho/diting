@@ -58,12 +58,15 @@ pub(super) fn get_slot<'s>(
 pub(super) use super::v8_util::mk_i32_fn as mk_fn;
 
 pub(super) use super::blob_form_d1e::call_method;
+use super::v8_util::{
+    as_arr, as_obj, idx_arr, idx_bool, idx_obj, prop_bool, prop_f64, prop_i32, prop_obj,
+};
 
 pub(super) fn get_state<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     slot: i32,
 ) -> Option<Local<'s, v8::Array>> {
-    get_slot(scope, slot).and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    get_slot(scope, slot).and_then(as_arr)
 }
 
 pub(crate) fn is_valid_ce_name(name: &str) -> bool {
@@ -98,9 +101,7 @@ pub(super) fn is_constructor_ce(
         return false;
     }
     v8::tc_scope!(let tc, scope);
-    let Some(refl) =
-        get_prop(tc, global, "Reflect").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(refl) = prop_obj(tc, global, "Reflect") else {
         return false;
     };
     let Some(obj_ctor) = get_prop(tc, global, "Object") else {
@@ -121,16 +122,15 @@ pub(super) fn is_instance_of(
     val: Local<v8::Value>,
     ctor_name: &str,
 ) -> bool {
-    let Ok(raw_obj) = Local::<v8::Object>::try_from(val) else {
+    let Some(raw_obj) = as_obj(val) else {
         return false;
     };
     let Some(obj) = super::dispatch::unwrap_platform_proxy(scope, raw_obj) else {
         return false;
     };
-    let Some(proto) = get_prop(scope, global, ctor_name)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let Some(proto) = prop_obj(scope, global, ctor_name)
         .and_then(|c| get_prop(scope, c, "prototype"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     else {
         return false;
     };
@@ -142,9 +142,7 @@ pub(super) fn is_instance_of(
         if p.same_value(proto.into()) {
             return true;
         }
-        cur = Local::<v8::Object>::try_from(p)
-            .ok()
-            .and_then(|o| o.get_prototype(scope));
+        cur = as_obj(p).and_then(|o| o.get_prototype(scope));
     }
     false
 }
@@ -157,17 +155,11 @@ pub(crate) fn ce_get(
     let cmd = v8_str(scope, "ce_query");
     let ns = v8_str(scope, &nid.to_string());
     if let Some(r) = call_global(scope, global, "_domParse", &[cmd.into(), ns.into()]) {
-        if let Ok(outer) = Local::<v8::Array>::try_from(r) {
+        if let Some(outer) = as_arr(r) {
             if let Some(inner_v) = outer.get_index(scope, 0) {
-                if let Ok(inner) = Local::<v8::Array>::try_from(inner_v) {
-                    let up = inner
-                        .get_index(scope, 0)
-                        .map(|v| v.boolean_value(scope))
-                        .unwrap_or(false);
-                    let conn = inner
-                        .get_index(scope, 1)
-                        .map(|v| v.boolean_value(scope))
-                        .unwrap_or(false);
+                if let Some(inner) = as_arr(inner_v) {
+                    let up = idx_bool(scope, inner, 0);
+                    let conn = idx_bool(scope, inner, 1);
                     return (up, conn);
                 }
             }
@@ -220,10 +212,7 @@ pub(super) fn ce_registry_id(
     let key = v8_str(scope, "_ceRid");
     let _ = call_global(scope, global, "__def", &[reg.into(), key.into(), rv.into()]);
     if let Some(st) = get_state(scope, slot) {
-        if let Some(map) = st
-            .get_index(scope, ST_REG_OBJECTS)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(map) = idx_obj(scope, st, ST_REG_OBJECTS) {
             let _ = call_method(scope, map, "set", &[rv.into(), reg.into()]);
         }
     }
@@ -237,9 +226,7 @@ pub(super) fn ce_set_upgraded(
     el: Local<v8::Object>,
     reg: Option<Local<v8::Object>>,
 ) {
-    let nid = get_prop(scope, el, "_nid")
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0) as i64;
+    let nid = prop_f64(scope, el, "_nid").unwrap_or(0.0) as i64;
     let (_, conn) = ce_get(scope, global, nid);
     let rid = reg.map(|r| ce_registry_id(scope, global, slot, r));
     ce_set(scope, global, nid, true, conn, rid);
@@ -249,13 +236,9 @@ pub(super) fn custom_registry_map<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    let ce = get_prop(scope, global, "customElements")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    let reg =
-        get_prop(scope, ce, "_registry").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    let size = get_prop(scope, reg, "size")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
+    let ce = prop_obj(scope, global, "customElements")?;
+    let reg = prop_obj(scope, ce, "_registry")?;
+    let size = prop_i32(scope, reg, "size").unwrap_or(0);
     if size > 0 {
         Some(reg)
     } else {
@@ -287,7 +270,7 @@ pub(super) fn ce_get_binding<'s>(
 ) -> Local<'s, v8::Value> {
     let win_ce =
         get_prop(scope, global, "customElements").unwrap_or_else(|| v8::undefined(scope).into());
-    let Ok(nobj) = Local::<v8::Object>::try_from(node) else {
+    let Some(nobj) = as_obj(node) else {
         return win_ce;
     };
     if let Some(doc_cer) =
@@ -295,8 +278,7 @@ pub(super) fn ce_get_binding<'s>(
     {
         return doc_cer;
     }
-    let fallback_ce = get_prop(scope, nobj, "ownerDocument")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let fallback_ce = prop_obj(scope, nobj, "ownerDocument")
         .and_then(|od| get_prop(scope, od, "_customElementRegistry"))
         .filter(|v| v.is_object() && !v.is_null())
         .unwrap_or(win_ce);
@@ -321,10 +303,7 @@ pub(super) fn ce_get_binding<'s>(
         return v8::null(scope).into();
     }
     if let Some(st) = get_state(scope, slot) {
-        if let Some(map) = st
-            .get_index(scope, ST_REG_OBJECTS)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(map) = idx_obj(scope, st, ST_REG_OBJECTS) {
             let rv = v8::Number::new(scope, r as f64);
             if let Some(found) = call_method(scope, map, "get", &[rv.into()]) {
                 if !found.is_undefined() {
@@ -343,7 +322,7 @@ pub(super) fn ce_bind(
     node: Local<v8::Value>,
     reg: Local<v8::Value>,
 ) {
-    let Ok(nobj) = Local::<v8::Object>::try_from(node) else {
+    let Some(nobj) = as_obj(node) else {
         return;
     };
     let Some(nid_v) = get_prop(scope, nobj, "_nid").filter(|v| !v.is_null_or_undefined()) else {
@@ -355,7 +334,7 @@ pub(super) fn ce_bind(
     }
     let rid_str = if reg.is_null_or_undefined() {
         "0".to_string()
-    } else if let Ok(robj) = Local::<v8::Object>::try_from(reg) {
+    } else if let Some(robj) = as_obj(reg) {
         ce_registry_id(scope, global, slot, robj).to_string()
     } else {
         "0".to_string()
@@ -373,18 +352,14 @@ pub(super) fn upgrade_element(
     el: Local<v8::Object>,
     cls: Local<v8::Value>,
 ) {
-    let nid = get_prop(scope, el, "_nid")
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0) as i64;
-    if ce_get(scope, global, nid).0
-        || get_prop(scope, el, "_ceFailed").is_some_and(|v| v.boolean_value(scope))
-    {
+    let nid = prop_f64(scope, el, "_nid").unwrap_or(0.0) as i64;
+    if ce_get(scope, global, nid).0 || prop_bool(scope, el, "_ceFailed") {
         return;
     }
     ce_set_upgraded(scope, global, slot, el, Some(reg));
     v8::tc_scope!(let tc, scope);
     let orig_proto = el.get_prototype(tc);
-    if let Ok(cls_obj) = Local::<v8::Object>::try_from(cls) {
+    if let Some(cls_obj) = as_obj(cls) {
         if let Some(proto) = get_prop(tc, cls_obj, "prototype") {
             let _ = el.set_prototype(tc, proto);
         }
@@ -399,9 +374,7 @@ pub(super) fn upgrade_element(
     let mut ctor_err: Option<Local<v8::Value>> = None;
     {
         v8::tc_scope!(let inner_tc, tc);
-        if let Some(refl) = get_prop(inner_tc, global, "Reflect")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(refl) = prop_obj(inner_tc, global, "Reflect") {
             let empty = v8::Array::new(inner_tc, 0);
             let _ = call_method(inner_tc, refl, "construct", &[cls, empty.into()]);
         }
@@ -430,12 +403,9 @@ pub(super) fn upgrade_element(
     let cmd = v8_str(tc, "ce_upgrade_attrs");
     let ns = v8_str(tc, &nid.to_string());
     if let Some(ua_v) = call_global(tc, global, "_domParse", &[cmd.into(), ns.into()]) {
-        if let Ok(ua_arr) = Local::<v8::Array>::try_from(ua_v) {
+        if let Some(ua_arr) = as_arr(ua_v) {
             for i in 0..ua_arr.length() {
-                if let Some(row) = ua_arr
-                    .get_index(tc, i)
-                    .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                {
+                if let Some(row) = idx_arr(tc, ua_arr, i) {
                     let a0 = row
                         .get_index(tc, 0)
                         .unwrap_or_else(|| v8::undefined(tc).into());
@@ -463,9 +433,7 @@ pub(super) fn upgrade_element(
             }
         }
     }
-    let connected = get_prop(tc, el, "isConnected")
-        .map(|v| v.boolean_value(tc))
-        .unwrap_or(false);
+    let connected = prop_bool(tc, el, "isConnected");
     if connected {
         ce_set(tc, global, nid, true, true, None);
         if get_prop(tc, el, "connectedCallback")
@@ -495,12 +463,10 @@ pub(super) fn ce_upgrade_from(
     reg_v: Local<v8::Value>,
     name: &str,
 ) {
-    let Ok(reg) = Local::<v8::Object>::try_from(reg_v) else {
+    let Some(reg) = as_obj(reg_v) else {
         return;
     };
-    let Some(map) =
-        get_prop(scope, reg, "_registry").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(map) = prop_obj(scope, reg, "_registry") else {
         return;
     };
     let low = v8_str(scope, &name.to_ascii_lowercase());
@@ -508,9 +474,7 @@ pub(super) fn ce_upgrade_from(
         return;
     };
     if cls.boolean_value(scope) {
-        let nid = get_prop(scope, el, "_nid")
-            .and_then(|v| v.number_value(scope))
-            .unwrap_or(0.0) as i64;
+        let nid = prop_f64(scope, el, "_nid").unwrap_or(0.0) as i64;
         if !ce_get(scope, global, nid).0 {
             let _ = call_method(scope, reg, "_upgradeElement", &[el.into(), cls]);
         }
@@ -528,7 +492,7 @@ pub(super) fn ce_option<'s>(
     if options.is_null_or_undefined() {
         return Some(None);
     }
-    let Ok(opt_obj) = Local::<v8::Object>::try_from(options) else {
+    let Some(opt_obj) = as_obj(options) else {
         throw_type_error(
             scope,
             &format!(
@@ -560,9 +524,7 @@ pub(super) fn fire_disconnected(
     global: Local<v8::Object>,
     el: Local<v8::Object>,
 ) {
-    let nid = get_prop(scope, el, "_nid")
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0) as i64;
+    let nid = prop_f64(scope, el, "_nid").unwrap_or(0.0) as i64;
     let (up, conn) = ce_get(scope, global, nid);
     if !conn {
         return;

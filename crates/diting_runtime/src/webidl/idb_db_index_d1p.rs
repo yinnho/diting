@@ -1,6 +1,6 @@
 //! Phase D1p: Native `IDBDatabase` and `IDBIndex`.
 
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
+use v8::{Local, PropertyAttribute};
 
 use super::audio_nodes_d1n::def_acc_on;
 use super::blob_form_d1e::{get_prop, set_prop, v8_str};
@@ -18,6 +18,10 @@ use super::idb_range_d1p::{
 };
 use super::idb_tx_d1p::{
     idb_new_req, idb_new_tx, idb_queue, idb_store_inst, mark_os_indexes_deleted, push_meta_undo,
+};
+use super::v8_util::{
+    as_arr, as_map, as_obj, idx_f64, idx_i32, idx_obj, idx_str_lossy, prop_bool, prop_map,
+    prop_obj, prop_set, set_prop_bool, webidl_cb,
 };
 use super::value_families::{build_iface, seal_iface};
 
@@ -42,76 +46,42 @@ pub(crate) fn idb_db_index_external_refs() -> [RawCb; 12] {
 // IDBDatabase
 // ============================================================================
 
-unsafe extern "C" fn cb_db_name(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_db_name(scope, global, args, mut rv) {
     let Some(d) = idb_brand(scope, global, WM_DB, args.this().into()) else {
         return;
     };
-    if let Some(nm) = get_prop(scope, d, "rec")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|r| get_prop(scope, r, "name"))
-    {
+    if let Some(nm) = prop_obj(scope, d, "rec").and_then(|r| get_prop(scope, r, "name")) {
         rv.set(nm);
     }
-}
+});
 
-unsafe extern "C" fn cb_db_version(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_db_version(scope, global, args, mut rv) {
     let Some(d) = idb_brand(scope, global, WM_DB, args.this().into()) else {
         return;
     };
-    if let Some(v) = get_prop(scope, d, "rec")
-        .and_then(|x| Local::<v8::Object>::try_from(x).ok())
-        .and_then(|r| get_prop(scope, r, "version"))
-    {
+    if let Some(v) = prop_obj(scope, d, "rec").and_then(|r| get_prop(scope, r, "version")) {
         rv.set(v);
     }
-}
+});
 
-unsafe extern "C" fn cb_db_store_names(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_db_store_names(scope, global, args, mut rv) {
     if idb_brand(scope, global, WM_DB, args.this().into()).is_none() {
         return;
     }
     if let Some(sl) = idb_str_list(scope, global, 1, args.this().into()) {
         rv.set(sl);
     }
-}
+});
 
-unsafe extern "C" fn cb_db_close(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_db_close(scope, global, args) {
     let Some(d) = idb_brand(scope, global, WM_DB, args.this().into()) else {
         return;
     };
-    if !get_prop(scope, d, "closed").is_some_and(|v| v.boolean_value(scope)) {
-        let tru = v8::Boolean::new(scope, true);
-        set_prop(scope, d, "closed", tru.into());
-        if let Some(rec) =
-            get_prop(scope, d, "rec").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+    if !prop_bool(scope, d, "closed") {
+        set_prop_bool(scope, d, "closed", true);
+        if let Some(rec) = prop_obj(scope, d, "rec") {
             let snap = v8::Array::new(scope, 0);
-            if let Some(stores) =
-                get_prop(scope, rec, "stores").and_then(|v| Local::<v8::Map>::try_from(v).ok())
-            {
+            if let Some(stores) = prop_map(scope, rec, "stores") {
                 let arr = stores.as_array(scope);
                 let mut i = 0u32;
                 let mut idx = 0u32;
@@ -127,7 +97,7 @@ unsafe extern "C" fn cb_db_close(info: *const FunctionCallbackInfo) {
             idb_drain(scope, rec);
         }
     }
-}
+});
 
 fn idb_need_vtx<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -137,18 +107,15 @@ fn idb_need_vtx<'s>(
 ) -> Option<(Local<'s, v8::Object>, Local<'s, v8::Object>)> {
     let vtx = get_prop(scope, d, "vtx")
         .filter(|v| !v.is_null_or_undefined())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        .and_then(as_obj);
     let vt = vtx.and_then(|tx| {
         idb_wm(scope, global, WM_TX)
             .and_then(|wm| wm_get(scope, wm, tx.into()))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
     });
     match (vtx, vt) {
-        (Some(tx), Some(t))
-            if !get_prop(scope, t, "done").is_some_and(|v| v.boolean_value(scope))
-                && !get_prop(scope, t, "aborted").is_some_and(|v| v.boolean_value(scope)) =>
-        {
-            if get_prop(scope, t, "committing").is_some_and(|v| v.boolean_value(scope)) {
+        (Some(tx), Some(t)) if !prop_bool(scope, t, "done") && !prop_bool(scope, t, "aborted") => {
+            if prop_bool(scope, t, "committing") {
                 throw_idb_ex(
                     scope,
                     global,
@@ -175,13 +142,7 @@ fn idb_need_vtx<'s>(
     }
 }
 
-unsafe extern "C" fn cb_db_create_store(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_db_create_store(scope, global, args, mut rv) {
     let Some(d) = idb_brand(scope, global, WM_DB, args.this().into()) else {
         return;
     };
@@ -198,7 +159,7 @@ unsafe extern "C" fn cb_db_create_store(info: *const FunctionCallbackInfo) {
     let mut ai = false;
     let opts = args.get(1);
     if !opts.is_null_or_undefined() {
-        let Ok(oo) = Local::<v8::Object>::try_from(opts) else {
+        let Some(oo) = as_obj(opts) else {
             super::convert::fail(
                 scope,
                 "parameter 2 ('options') is not an object.",
@@ -215,8 +176,7 @@ unsafe extern "C" fn cb_db_create_store(info: *const FunctionCallbackInfo) {
         };
         if !raw_kp.is_null_or_undefined() {
             let sym_it = v8::Symbol::get_iterator(scope);
-            let is_iter = Local::<v8::Object>::try_from(raw_kp)
-                .ok()
+            let is_iter = as_obj(raw_kp)
                 .and_then(|o| o.get(scope, sym_it.into()))
                 .is_some_and(|v| v.is_function());
             kp = if raw_kp.is_string() {
@@ -264,10 +224,9 @@ unsafe extern "C" fn cb_db_create_store(info: *const FunctionCallbackInfo) {
             }
         }
     }
-    let Some(stores) = get_prop(scope, d, "rec")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let Some(stores) = prop_obj(scope, d, "rec")
         .and_then(|r| get_prop(scope, r, "stores"))
-        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+        .and_then(as_map)
     else {
         return;
     };
@@ -295,17 +254,15 @@ unsafe extern "C" fn cb_db_create_store(info: *const FunctionCallbackInfo) {
     }
     let srec = idb_new_store_rec(scope, nv, kp, ai);
     let _ = stores.set(scope, nv.into(), srec.into());
-    if let Some(sc) = get_prop(scope, vt, "scope").and_then(|v| Local::<v8::Set>::try_from(v).ok())
-    {
+    if let Some(sc) = prop_set(scope, vt, "scope") {
         let _ = sc.add(scope, nv.into());
     }
     if let Some(inst) = idb_store_inst(scope, global, vtx, srec) {
         if let Some(os_bag) = idb_wm(scope, global, WM_OS)
             .and_then(|wm| wm_get(scope, wm, inst.into()))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
         {
-            let tru = v8::Boolean::new(scope, true);
-            set_prop(scope, os_bag, "createdInTx", tru.into());
+            set_prop_bool(scope, os_bag, "createdInTx", true);
             let uctx = v8::Array::new(scope, 2);
             uctx.set_index(scope, 0, v8::Integer::new(scope, 1).into());
             uctx.set_index(scope, 1, os_bag.into());
@@ -313,14 +270,9 @@ unsafe extern "C" fn cb_db_create_store(info: *const FunctionCallbackInfo) {
         }
         rv.set(inst.into());
     }
-}
+});
 
-unsafe extern "C" fn cb_db_delete_store(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_db_delete_store(scope, global, args) {
     let Some(d) = idb_brand(scope, global, WM_DB, args.this().into()) else {
         return;
     };
@@ -333,10 +285,9 @@ unsafe extern "C" fn cb_db_delete_store(info: *const FunctionCallbackInfo) {
     let Some(nv) = js_to_v8_string(scope, args.get(0)) else {
         return;
     };
-    let Some(stores) = get_prop(scope, d, "rec")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let Some(stores) = prop_obj(scope, d, "rec")
         .and_then(|r| get_prop(scope, r, "stores"))
-        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+        .and_then(as_map)
     else {
         return;
     };
@@ -352,34 +303,25 @@ unsafe extern "C" fn cb_db_delete_store(info: *const FunctionCallbackInfo) {
         return;
     };
     let _ = stores.delete(scope, nv.into());
-    if let Some(sc) = get_prop(scope, vt, "scope").and_then(|v| Local::<v8::Set>::try_from(v).ok())
-    {
+    if let Some(sc) = prop_set(scope, vt, "scope") {
         let _ = sc.delete(scope, nv.into());
     }
-    if let Some(os_bag) = get_prop(scope, vt, "stores")
-        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+    if let Some(os_bag) = prop_map(scope, vt, "stores")
         .and_then(|m| m.get(scope, srec))
         .filter(|v| !v.is_undefined())
         .and_then(|inst| idb_wm(scope, global, WM_OS).and_then(|wm| wm_get(scope, wm, inst)))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     {
-        let tru = v8::Boolean::new(scope, true);
-        set_prop(scope, os_bag, "deleted", tru.into());
+        set_prop_bool(scope, os_bag, "deleted", true);
         mark_os_indexes_deleted(scope, global, os_bag, true, false);
         let uctx = v8::Array::new(scope, 2);
         uctx.set_index(scope, 0, v8::Integer::new(scope, 2).into());
         uctx.set_index(scope, 1, os_bag.into());
         push_meta_undo(scope, vt, uctx);
     }
-}
+});
 
-unsafe extern "C" fn cb_db_transaction(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_db_transaction(scope, global, args, mut rv) {
     let Some(d) = idb_brand(scope, global, WM_DB, args.this().into()) else {
         return;
     };
@@ -389,8 +331,8 @@ unsafe extern "C" fn cb_db_transaction(info: *const FunctionCallbackInfo) {
     if let Some(vtx) = get_prop(scope, d, "vtx").filter(|v| !v.is_null_or_undefined()) {
         let vtx_open = idb_wm(scope, global, WM_TX)
             .and_then(|wm| wm_get(scope, wm, vtx))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .is_some_and(|t| !get_prop(scope, t, "done").is_some_and(|v| v.boolean_value(scope)));
+            .and_then(as_obj)
+            .is_some_and(|t| !prop_bool(scope, t, "done"));
         if vtx_open {
             throw_idb_ex(
                 scope,
@@ -403,7 +345,7 @@ unsafe extern "C" fn cb_db_transaction(info: *const FunctionCallbackInfo) {
             return;
         }
     }
-    if get_prop(scope, d, "closed").is_some_and(|v| v.boolean_value(scope)) {
+    if prop_bool(scope, d, "closed") {
         throw_idb_ex(
             scope,
             global,
@@ -419,7 +361,7 @@ unsafe extern "C" fn cb_db_transaction(info: *const FunctionCallbackInfo) {
     let mut names: Vec<Local<v8::String>> = Vec::new();
     if let Ok(s) = Local::<v8::String>::try_from(sn_arg) {
         names.push(s);
-    } else if let Ok(so) = Local::<v8::Object>::try_from(sn_arg) {
+    } else if let Some(so) = as_obj(sn_arg) {
         let sym_it = v8::Symbol::get_iterator(scope);
         let has_it = so
             .get(scope, sym_it.into())
@@ -458,13 +400,10 @@ unsafe extern "C" fn cb_db_transaction(info: *const FunctionCallbackInfo) {
         );
         return;
     }
-    let Some(rec) = get_prop(scope, d, "rec").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(rec) = prop_obj(scope, d, "rec") else {
         return;
     };
-    let Some(stores) =
-        get_prop(scope, rec, "stores").and_then(|v| Local::<v8::Map>::try_from(v).ok())
-    else {
+    let Some(stores) = prop_map(scope, rec, "stores") else {
         return;
     };
     for &nv in &names {
@@ -508,7 +447,7 @@ unsafe extern "C" fn cb_db_transaction(info: *const FunctionCallbackInfo) {
     let mut dur = "default".to_string();
     let opts = args.get(2);
     if !opts.is_null_or_undefined() {
-        if let Ok(oo) = Local::<v8::Object>::try_from(opts) {
+        if let Some(oo) = as_obj(opts) {
             if let Some(dv) = get_prop(scope, oo, "durability").filter(|v| !v.is_undefined()) {
                 let Some(d_s) = idb_enum(
                     scope,
@@ -526,7 +465,7 @@ unsafe extern "C" fn cb_db_transaction(info: *const FunctionCallbackInfo) {
     if let Some(tx) = idb_new_tx(scope, global, rec, args.this(), &names, &mode, &dur) {
         rv.set(tx.into());
     }
-}
+});
 
 // ============================================================================
 // IDBIndex
@@ -547,17 +486,15 @@ fn idb_ix<'s>(
     meth: &str,
 ) -> Option<IdbIndexCtx<'s>> {
     let x = idb_brand(scope, global, WM_IX, self_val)?;
-    let store = get_prop(scope, x, "store").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let store = prop_obj(scope, x, "store")?;
     let os = idb_wm(scope, global, WM_OS)
         .and_then(|wm| wm_get(scope, wm, store.into()))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    let tx = get_prop(scope, os, "tx").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+        .and_then(as_obj)?;
+    let tx = prop_obj(scope, os, "tx")?;
     let t = idb_wm(scope, global, WM_TX)
         .and_then(|wm| wm_get(scope, wm, tx.into()))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    if get_prop(scope, x, "deleted").is_some_and(|v| v.boolean_value(scope))
-        || get_prop(scope, os, "deleted").is_some_and(|v| v.boolean_value(scope))
-    {
+        .and_then(as_obj)?;
+    if prop_bool(scope, x, "deleted") || prop_bool(scope, os, "deleted") {
         throw_idb_ex(
             scope,
             global,
@@ -568,9 +505,9 @@ fn idb_ix<'s>(
         );
         return None;
     }
-    if get_prop(scope, t, "done").is_some_and(|v| v.boolean_value(scope))
-        || get_prop(scope, t, "aborted").is_some_and(|v| v.boolean_value(scope))
-        || get_prop(scope, t, "committing").is_some_and(|v| v.boolean_value(scope))
+    if prop_bool(scope, t, "done")
+        || prop_bool(scope, t, "aborted")
+        || prop_bool(scope, t, "committing")
     {
         throw_idb_ex(
             scope,
@@ -582,54 +519,39 @@ fn idb_ix<'s>(
         );
         return None;
     }
-    let srec = get_prop(scope, os, "srec").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    let irec = get_prop(scope, x, "irec").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let srec = prop_obj(scope, os, "srec")?;
+    let irec = prop_obj(scope, x, "irec")?;
     Some((tx, srec, irec, os, x))
 }
 
-unsafe extern "C" fn cb_ix_name_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_ix_name_get(scope, global, args, mut rv) {
     let Some(x) = idb_brand(scope, global, WM_IX, args.this().into()) else {
         return;
     };
-    if let Some(nm) = get_prop(scope, x, "name").or_else(|| {
-        get_prop(scope, x, "irec")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .and_then(|ir| get_prop(scope, ir, "name"))
-    }) {
+    if let Some(nm) = get_prop(scope, x, "name")
+        .or_else(|| prop_obj(scope, x, "irec").and_then(|ir| get_prop(scope, ir, "name")))
+    {
         rv.set(nm);
     }
-}
+});
 
-unsafe extern "C" fn cb_ix_name_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_ix_name_set(scope, global, args) {
     let Some(x) = idb_brand(scope, global, WM_IX, args.this().into()) else {
         return;
     };
-    let (Some(store), Some(irec)) = (
-        get_prop(scope, x, "store"),
-        get_prop(scope, x, "irec").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-    ) else {
+    let (Some(store), Some(irec)) = (get_prop(scope, x, "store"), prop_obj(scope, x, "irec"))
+    else {
         return;
     };
     let Some(os) = idb_wm(scope, global, WM_OS)
         .and_then(|wm| wm_get(scope, wm, store))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     else {
         return;
     };
     let Some(t) = get_prop(scope, os, "tx")
         .and_then(|tx| idb_wm(scope, global, WM_TX).and_then(|wm| wm_get(scope, wm, tx)))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     else {
         return;
     };
@@ -643,9 +565,7 @@ unsafe extern "C" fn cb_ix_name_set(info: *const FunctionCallbackInfo) {
         );
         return;
     }
-    if get_prop(scope, x, "deleted").is_some_and(|v| v.boolean_value(scope))
-        || get_prop(scope, os, "deleted").is_some_and(|v| v.boolean_value(scope))
-    {
+    if prop_bool(scope, x, "deleted") || prop_bool(scope, os, "deleted") {
         throw_idb_err(
             scope,
             global,
@@ -654,9 +574,9 @@ unsafe extern "C" fn cb_ix_name_set(info: *const FunctionCallbackInfo) {
         );
         return;
     }
-    if get_prop(scope, t, "done").is_some_and(|v| v.boolean_value(scope))
-        || get_prop(scope, t, "aborted").is_some_and(|v| v.boolean_value(scope))
-        || get_prop(scope, t, "committing").is_some_and(|v| v.boolean_value(scope))
+    if prop_bool(scope, t, "done")
+        || prop_bool(scope, t, "aborted")
+        || prop_bool(scope, t, "committing")
     {
         throw_idb_err(
             scope,
@@ -673,10 +593,9 @@ unsafe extern "C" fn cb_ix_name_set(info: *const FunctionCallbackInfo) {
     if cur_k.strict_equals(nv.into()) {
         return;
     }
-    let Some(ixs) = get_prop(scope, os, "srec")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let Some(ixs) = prop_obj(scope, os, "srec")
         .and_then(|sr| get_prop(scope, sr, "indexes"))
-        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+        .and_then(as_map)
     else {
         return;
     };
@@ -699,15 +618,9 @@ unsafe extern "C" fn cb_ix_name_set(info: *const FunctionCallbackInfo) {
     set_prop(scope, irec, "name", nv.into());
     set_prop(scope, x, "name", nv.into());
     let _ = ixs.set(scope, nv.into(), irec.into());
-}
+});
 
-unsafe extern "C" fn cb_ix_get_prop(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_ix_get_prop(scope, global, args, mut rv) {
     let Some(x) = idb_brand(scope, global, WM_IX, args.this().into()) else {
         return;
     };
@@ -719,11 +632,9 @@ unsafe extern "C" fn cb_ix_get_prop(info: *const FunctionCallbackInfo) {
         return;
     }
     if k == 1 {
-        if let Some(kp) = get_prop(scope, x, "keyPath").or_else(|| {
-            get_prop(scope, x, "irec")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .and_then(|ir| get_prop(scope, ir, "keyPath"))
-        }) {
+        if let Some(kp) = get_prop(scope, x, "keyPath")
+            .or_else(|| prop_obj(scope, x, "irec").and_then(|ir| get_prop(scope, ir, "keyPath")))
+        {
             rv.set(kp);
         }
         return;
@@ -732,40 +643,24 @@ unsafe extern "C" fn cb_ix_get_prop(info: *const FunctionCallbackInfo) {
         2 => "multiEntry",
         _ => "unique",
     };
-    if let Some(v) = get_prop(scope, x, "irec")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|ir| get_prop(scope, ir, field))
-    {
+    if let Some(v) = prop_obj(scope, x, "irec").and_then(|ir| get_prop(scope, ir, field)) {
         rv.set(v);
     }
-}
+});
 
-unsafe extern "C" fn cb_ix_prod_dispatch(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_ix_prod_dispatch(scope, args, mut rv) {
+    let Some(ctx) = as_arr(args.data()) else {
         return;
     };
-    let op = ctx
-        .get_index(scope, 0)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
-    let (Some(srec), Some(irec)) = (
-        ctx.get_index(scope, 1)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        ctx.get_index(scope, 2)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-    ) else {
+    let op = idx_i32(scope, ctx, 0).unwrap_or(-1);
+    let (Some(srec), Some(irec)) = (idx_obj(scope, ctx, 1), idx_obj(scope, ctx, 2)) else {
         return;
     };
     let global = scope.get_current_context().global(scope);
     let range = ctx
         .get_index(scope, 3)
         .filter(|v| !v.is_null_or_undefined())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        .and_then(as_obj);
 
     match op {
         0 | 1 => {
@@ -789,9 +684,7 @@ unsafe extern "C" fn cb_ix_prod_dispatch(info: *const FunctionCallbackInfo) {
             rv.set_undefined();
         }
         2..=4 => {
-            let n = ctx
-                .get_index(scope, 4)
-                .and_then(|v| v.number_value(scope))
+            let n = idx_f64(scope, ctx, 4)
                 .map(|x| {
                     if x.is_infinite() {
                         usize::MAX
@@ -800,10 +693,7 @@ unsafe extern "C" fn cb_ix_prod_dispatch(info: *const FunctionCallbackInfo) {
                     }
                 })
                 .unwrap_or(usize::MAX);
-            let dir = ctx
-                .get_index(scope, 5)
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_else(|| "next".to_string());
+            let dir = idx_str_lossy(scope, ctx, 5).unwrap_or_else(|| "next".to_string());
             let raw_rows = idb_idx_rows(scope, global, srec, irec);
             let rows = idb_list(scope, global, raw_rows, range, &dir);
             let take_n = rows.len().min(n);
@@ -849,16 +739,11 @@ unsafe extern "C" fn cb_ix_prod_dispatch(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
 // `data` Smi encodes: 0=get, 1=getKey, 2=getAll, 3=getAllKeys, 4=getAllRecords,
 // 5=count, 6=openCursor, 7=openKeyCursor
-unsafe extern "C" fn cb_ix_op_dispatch(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_ix_op_dispatch(scope, args, mut rv) {
     let op = args.data().int32_value(scope).unwrap_or(0);
     let meth = match op {
         0 => "get",
@@ -965,14 +850,13 @@ unsafe extern "C" fn cb_ix_op_dispatch(info: *const FunctionCallbackInfo) {
         idb_queue(scope, global, req, pf);
     }
     rv.set(req.into());
-}
+});
 
 pub(super) fn install_idb_db_and_index(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) {
-    let et_ctor =
-        get_prop(scope, global, "EventTarget").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let et_ctor = prop_obj(scope, global, "EventTarget");
     let sym = v8::Symbol::get_to_string_tag(scope);
 
     // IDBDatabase

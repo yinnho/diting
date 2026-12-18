@@ -4,7 +4,7 @@
 //! Split out of `svg_animated_d1q.rs` to keep both modules well below the
 //! 1,500-line module cap.
 
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, ReturnValue};
+use v8::{FunctionCallbackInfo, Local, Name, ReturnValue};
 
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
 use super::svg_animated_d1q::{ctor_last, mk_svg_anim_length, mk_svg_anim_par};
@@ -13,13 +13,11 @@ use super::svg_values_d1q::{
     mk_svg_rect, mk_svg_transform, set_num, svg_bag_ensure, svg_bag_get, svg_dacc, svg_dconst,
     svg_dmth, svg_proto, xf_apply_matrix_val,
 };
+use super::v8_util::{
+    as_obj, idx_obj, istr, prop_bool, prop_f64, prop_obj, prop_to_str, prop_u32, webidl_cb,
+};
 
-pub(super) unsafe extern "C" fn cb_svg_root_len_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_svg_root_len_get(scope, args, mut rv) {
     let attr = args
         .data()
         .to_string(scope)
@@ -35,26 +33,16 @@ pub(super) unsafe extern "C" fn cb_svg_root_len_get(info: *const FunctionCallbac
     let al = mk_svg_anim_length(scope, global, Some(args.this()), &attr, None, false);
     set_prop(scope, bag, &key, al.into());
     rv.set(al.into());
-}
+});
 
-pub(super) unsafe extern "C" fn cb_svg_root_scale_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_svg_root_scale_get(scope, global, args, mut rv) {
     let cs = svg_bag_get(scope, global, args.this().into())
         .and_then(|b| get_num(scope, b, "cs"))
         .unwrap_or(1.0);
     rv.set(v8::Number::new(scope, cs).into());
-}
+});
 
-pub(super) unsafe extern "C" fn cb_svg_root_scale_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_svg_root_scale_set(scope, args) {
     let Some(nv) = args.get(0).number_value(scope) else {
         return;
     };
@@ -62,19 +50,13 @@ pub(super) unsafe extern "C" fn cb_svg_root_scale_set(info: *const FunctionCallb
     let global = scope.get_current_context().global(scope);
     let bag = svg_bag_ensure(scope, global, args.this().into());
     set_num(scope, bag, "cs", cs);
-}
+});
 
-pub(super) unsafe extern "C" fn cb_svg_root_translate_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_svg_root_translate_get(scope, global, args, mut rv) {
     let bag = svg_bag_ensure(scope, global, args.this().into());
     let pan = get_prop(scope, bag, "pan")
         .filter(|v| !v.is_null_or_undefined())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .unwrap_or_else(|| {
             let p = v8::Object::new(scope);
             set_num(scope, p, "x", 0.0);
@@ -83,15 +65,9 @@ pub(super) unsafe extern "C" fn cb_svg_root_translate_get(info: *const FunctionC
             p
         });
     rv.set(mk_svg_point(scope, global, Some(pan), false).into());
-}
+});
 
-pub(super) unsafe extern "C" fn cb_svg_root_par_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_svg_root_par_get(scope, global, args, mut rv) {
     let bag = svg_bag_ensure(scope, global, args.this().into());
     if let Some(hit) = get_prop(scope, bag, "spar").filter(|v| !v.is_null_or_undefined()) {
         rv.set(hit);
@@ -100,27 +76,17 @@ pub(super) unsafe extern "C" fn cb_svg_root_par_get(info: *const FunctionCallbac
     let spar = mk_svg_anim_par(scope, global, Some(args.this()));
     set_prop(scope, bag, "spar", spar.into());
     rv.set(spar.into());
-}
+});
 
-pub(super) unsafe extern "C" fn cb_svg_root_zap_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_svg_root_zap_get(scope, global, args, mut rv) {
     let zap = svg_bag_get(scope, global, args.this().into())
         .and_then(|b| get_num(scope, b, "zap"))
         .map(|n| n as i32)
         .unwrap_or(2);
     rv.set(v8::Integer::new(scope, zap).into());
-}
+});
 
-pub(super) unsafe extern "C" fn cb_svg_root_zap_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_svg_root_zap_set(scope, args) {
     let Some(nv) = args.get(0).number_value(scope) else {
         return;
     };
@@ -134,50 +100,35 @@ pub(super) unsafe extern "C" fn cb_svg_root_zap_set(info: *const FunctionCallbac
     let global = scope.get_current_context().global(scope);
     let bag = svg_bag_ensure(scope, global, args.this().into());
     set_num(scope, bag, "zap", f64::from(zap));
-}
+});
 
 pub(super) unsafe extern "C" fn cb_svg_root_false(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     ReturnValue::<v8::Value>::from_function_callback_info(info).set_bool(false);
 }
 
-pub(super) unsafe extern "C" fn cb_svg_root_zero(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_svg_root_zero(scope, mut rv) {
     rv.set(v8::Integer::new(scope, 0).into());
-}
+});
 
-pub(super) unsafe extern "C" fn cb_svg_root_one(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_svg_root_one(scope, mut rv) {
     rv.set(v8::Integer::new(scope, 1).into());
-}
+});
 
-pub(super) unsafe extern "C" fn cb_svg_root_noop(_: *const FunctionCallbackInfo) {}
+pub(super) unsafe extern "C" fn cb_svg_root_noop(_: *const v8::FunctionCallbackInfo) {}
 
 fn is_real_svg_svg_element(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8::Object>) -> bool {
     if crate::dom_wrapper::dom_node_nid(scope, this).is_none() {
         return false;
     }
-    let ln = get_prop(scope, this, "localName")
-        .and_then(|v| v.to_string(scope))
-        .map(|s| s.to_rust_string_lossy(scope));
-    let ns = get_prop(scope, this, "namespaceURI")
-        .and_then(|v| v.to_string(scope))
-        .map(|s| s.to_rust_string_lossy(scope));
+    let ln = prop_to_str(scope, this, "localName");
+    let ns = prop_to_str(scope, this, "namespaceURI");
     ln.as_deref() == Some("svg") && ns.as_deref() == Some("http://www.w3.org/2000/svg")
 }
 
-pub(super) unsafe extern "C" fn cb_svg_root_factory(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_svg_root_factory(scope, args, mut rv) {
     if !is_real_svg_svg_element(scope, args.this()) {
-        let msg = v8::String::new(scope, "Illegal invocation").unwrap();
+        let msg = istr(scope, b"Illegal invocation");
         let exc = v8::Exception::type_error(scope, msg);
         scope.throw_exception(exc);
         return;
@@ -194,19 +145,13 @@ pub(super) unsafe extern "C" fn cb_svg_root_factory(info: *const FunctionCallbac
         _ => mk_svg_transform(scope, global),
     };
     rv.set(obj.into());
-}
+});
 
-pub(super) unsafe extern "C" fn cb_svg_root_xf_from_matrix(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_svg_root_xf_from_matrix(scope, global, args, mut rv) {
     let t = mk_svg_transform(scope, global);
     xf_apply_matrix_val(scope, global, t.into(), args.get(0));
     rv.set(t.into());
-}
+});
 
 const MAX_SVG_WALK_DEPTH: usize = 256;
 
@@ -227,20 +172,15 @@ fn walk_get_by_id_depth<'s>(
     if depth >= MAX_SVG_WALK_DEPTH || scope.is_execution_terminating() {
         return None;
     }
-    let children =
-        get_prop(scope, node, "children").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    let len = get_prop(scope, children, "length")
-        .and_then(|v| v.uint32_value(scope))
+    let children = prop_obj(scope, node, "children")?;
+    let len = prop_u32(scope, children, "length")
         .unwrap_or(0)
         .min(100_000);
     for i in 0..len {
         if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
             break;
         }
-        let Some(c_obj) = children
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(c_obj) = idx_obj(scope, children, i) else {
             continue;
         };
         if el_get_attr(scope, c_obj, "id").as_deref() == Some(id) {
@@ -253,12 +193,7 @@ fn walk_get_by_id_depth<'s>(
     None
 }
 
-pub(super) unsafe extern "C" fn cb_svg_root_get_by_id(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_svg_root_get_by_id(scope, args, mut rv) {
     let Some(id_js) = args.get(0).to_string(scope) else {
         return;
     };
@@ -267,7 +202,7 @@ pub(super) unsafe extern "C" fn cb_svg_root_get_by_id(info: *const FunctionCallb
         Some(el) => rv.set(el.into()),
         None => rv.set_null(),
     }
-}
+});
 
 // ---------- SVG hit-test geometry (`gbox` / `rbox` / `listBy`) --------------
 
@@ -368,10 +303,8 @@ fn el_num_attr(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>, k: &
 }
 
 fn gbox(scope: &mut v8::PinScope<'_, '_>, el_val: Local<'_, v8::Value>) -> Option<[f64; 4]> {
-    let el = Local::<v8::Object>::try_from(el_val).ok()?;
-    let ln = get_prop(scope, el, "localName")
-        .and_then(|v| v.to_string(scope))
-        .map(|s| s.to_rust_string_lossy(scope))?;
+    let el = as_obj(el_val)?;
+    let ln = prop_to_str(scope, el, "localName")?;
     match ln.as_str() {
         "circle" => {
             let r = el_num_attr(scope, el, "r").max(0.0);
@@ -460,14 +393,12 @@ fn gbox(scope: &mut v8::PinScope<'_, '_>, el_val: Local<'_, v8::Value>) -> Optio
 }
 
 fn rbox(scope: &mut v8::PinScope<'_, '_>, rect_val: Local<'_, v8::Value>) -> [f64; 4] {
-    let Ok(ro) = Local::<v8::Object>::try_from(rect_val) else {
+    let Some(ro) = as_obj(rect_val) else {
         return [0.0; 4];
     };
     let mut out = [0.0; 4];
     for (i, k) in ["x", "y", "width", "height"].iter().enumerate() {
-        let v = get_prop(scope, ro, k)
-            .and_then(|x| x.number_value(scope))
-            .unwrap_or(0.0);
+        let v = prop_f64(scope, ro, k).unwrap_or(0.0);
         out[i] = if v.is_nan() || v == 0.0 { 0.0 } else { v };
     }
     out
@@ -481,12 +412,7 @@ fn box_matches(b: [f64; 4], r: [f64; 4], enclosure: bool) -> bool {
     }
 }
 
-pub(super) unsafe extern "C" fn cb_svg_root_check_geom(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_svg_root_check_geom(scope, args, mut rv) {
     let enclosure = args.data().int32_value(scope).unwrap_or(0) == 1;
     let Some(b) = gbox(scope, args.get(0)) else {
         rv.set_bool(false);
@@ -494,7 +420,7 @@ pub(super) unsafe extern "C" fn cb_svg_root_check_geom(info: *const FunctionCall
     };
     let r = rbox(scope, args.get(1));
     rv.set_bool(box_matches(b, r, enclosure));
-}
+});
 
 fn walk_list_by<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -517,23 +443,17 @@ fn walk_list_by_depth<'s>(
     if depth >= MAX_SVG_WALK_DEPTH || scope.is_execution_terminating() {
         return;
     }
-    let Some(children) =
-        get_prop(scope, node, "children").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(children) = prop_obj(scope, node, "children") else {
         return;
     };
-    let len = get_prop(scope, children, "length")
-        .and_then(|v| v.uint32_value(scope))
+    let len = prop_u32(scope, children, "length")
         .unwrap_or(0)
         .min(100_000);
     for i in 0..len {
         if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
             break;
         }
-        let Some(c_obj) = children
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(c_obj) = idx_obj(scope, children, i) else {
             continue;
         };
         if let Some(b) = gbox(scope, c_obj.into()) {
@@ -545,17 +465,11 @@ fn walk_list_by_depth<'s>(
     }
 }
 
-pub(super) unsafe extern "C" fn cb_svg_root_list_geom(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_svg_root_list_geom(scope, args, mut rv) {
     let enclosure = args.data().int32_value(scope).unwrap_or(0) == 1;
     let r = rbox(scope, args.get(0));
-    let root = Local::<v8::Object>::try_from(args.get(1))
-        .ok()
-        .filter(|ro| get_prop(scope, *ro, "children").is_some_and(|v| v.boolean_value(scope)))
+    let root = as_obj(args.get(1))
+        .filter(|ro| prop_bool(scope, *ro, "children"))
         .unwrap_or_else(|| args.this());
     let mut matched = Vec::new();
     walk_list_by(scope, root, r, enclosure, &mut matched);
@@ -567,7 +481,7 @@ pub(super) unsafe extern "C" fn cb_svg_root_list_geom(info: *const FunctionCallb
     if let Some(nl) = call_global(scope, global, "__diting_mkNodeList", &[arr.into()]) {
         rv.set(nl);
     }
-}
+});
 
 pub(super) fn install_svg_root_proto(
     scope: &mut v8::PinScope<'_, '_>,
@@ -601,9 +515,7 @@ pub(super) fn install_svg_root_proto(
             None,
         );
         if let Some(vbd) = vb_desc.filter(|v| !v.is_undefined()) {
-            if let Some(obj_ctor) = get_prop(scope, global, "Object")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(obj_ctor) = prop_obj(scope, global, "Object") {
                 let _ = super::blob_form_d1e::call_method(
                     scope,
                     obj_ctor,

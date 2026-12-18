@@ -1,6 +1,6 @@
 //! Child browsing context (`iframe.contentWindow.navigation`) implementation.
 
-use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::{self, Local};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::convert::{throw_dom_exception, throw_type_error};
@@ -32,14 +32,15 @@ pub(crate) fn iframe_nav_api_external_refs() -> [RawCb; 7] {
 // 7: iframe_el (Object | null)
 
 fn bump_joint_history(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
-    let cur = get_prop(scope, global, "__diting_jointHistDelta")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
-    let nv = v8::Integer::new(scope, cur + 1);
-    set_prop(scope, global, "__diting_jointHistDelta", nv.into());
+    let cur = prop_i32(scope, global, "__diting_jointHistDelta").unwrap_or(0);
+    set_prop_i32(scope, global, "__diting_jointHistDelta", cur + 1);
 }
 
 use super::history_mo_d1i::hist_schedule_macrotask as fnav_schedule_macrotask;
+use super::v8_util::{
+    as_arr, as_fn, as_obj, idx_arr, idx_fn, idx_i32, idx_obj, idx_str_lossy, prop_arr, prop_fn,
+    prop_i32, prop_obj, prop_str_lossy, prop_u32, set_prop_i32, webidl_cb,
+};
 
 fn fnav_meta_of<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -56,24 +57,19 @@ fn fnav_mk_entry<'s>(
     st: Local<'s, v8::Array>,
     stack_val: Local<'s, v8::Value>,
 ) -> Local<'s, v8::Value> {
-    let Ok(entry) = Local::<v8::Object>::try_from(stack_val) else {
+    let Some(entry) = as_obj(stack_val) else {
         return v8::null(scope).into();
     };
-    let Some(wrappers) = st
-        .get_index(scope, 4)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(wrappers) = idx_obj(scope, st, 4) else {
         return v8::null(scope).into();
     };
     if let Some(w) = wm_get(scope, wrappers, entry.into()).filter(|v| !v.is_undefined()) {
         return w;
     }
-    let w = get_prop(scope, global, "EventTarget")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    let w = prop_fn(scope, global, "EventTarget")
         .and_then(|c| c.new_instance(scope, &[]))
         .unwrap_or_else(|| v8::Object::new(scope));
-    if let Some(p) = get_prop(scope, global, "NavigationHistoryEntry")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(p) = prop_obj(scope, global, "NavigationHistoryEntry")
         .and_then(|c| get_prop(scope, c, "prototype"))
     {
         w.set_prototype(scope, p);
@@ -105,19 +101,11 @@ fn fnav_current_entry<'s>(
     global: Local<'_, v8::Object>,
     st: Local<'s, v8::Array>,
 ) -> Local<'s, v8::Value> {
-    let Some(hst) = st
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(hst) = idx_obj(scope, st, 1) else {
         return v8::null(scope).into();
     };
-    let idx = get_prop(scope, hst, "idx")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
-    let Some(cur) = get_prop(scope, hst, "stack")
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        .and_then(|a| a.get_index(scope, idx))
-    else {
+    let idx = prop_u32(scope, hst, "idx").unwrap_or(0);
+    let Some(cur) = prop_arr(scope, hst, "stack").and_then(|a| a.get_index(scope, idx)) else {
         return v8::null(scope).into();
     };
     fnav_mk_entry(scope, global, st, cur)
@@ -135,8 +123,7 @@ fn fnav_ensure_activation<'s>(
     }
     let entry_v = fnav_current_entry(scope, global, st);
     let act = v8::Object::new(scope);
-    if let Some(p) = get_prop(scope, global, "NavigationActivation")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(p) = prop_obj(scope, global, "NavigationActivation")
         .and_then(|c| get_prop(scope, c, "prototype"))
     {
         act.set_prototype(scope, p);
@@ -162,23 +149,17 @@ fn fnav_fire_currententrychange(
     nav_type: Option<&str>,
     from: Local<'_, v8::Value>,
 ) {
-    let Some(nav) = st
-        .get_index(scope, 2)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(nav) = idx_obj(scope, st, 2) else {
         return;
     };
-    let Some(ev_ctor) =
-        get_prop(scope, global, "Event").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(ev_ctor) = prop_fn(scope, global, "Event") else {
         return;
     };
     let ts = v8_str(scope, "currententrychange");
     let Some(ev) = ev_ctor.new_instance(scope, &[ts.into()]) else {
         return;
     };
-    if let Some(p) = get_prop(scope, global, "NavigationCurrentEntryChangeEvent")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(p) = prop_obj(scope, global, "NavigationCurrentEntryChangeEvent")
         .and_then(|c| get_prop(scope, c, "prototype"))
     {
         ev.set_prototype(scope, p);
@@ -192,12 +173,11 @@ fn fnav_fire_currententrychange(
         let _ = ev.define_own_property(scope, ks.into(), v, v8::PropertyAttribute::READ_ONLY);
     }
     let _ = call_global(scope, global, "__diting_markTrusted", &[ev.into()]);
-    let orig_disp = get_prop(scope, global, "EventTarget")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let orig_disp = prop_obj(scope, global, "EventTarget")
         .and_then(|c| get_prop(scope, c, "prototype"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .and_then(|p| get_prop(scope, p, "dispatchEvent"))
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok());
+        .and_then(as_fn);
     if let Some(df) = orig_disp {
         let _ = df.call(scope, nav.into(), &[ev.into()]);
     } else {
@@ -212,9 +192,7 @@ fn fnav_fire_win_popstate(
     state_v: Local<'_, v8::Value>,
 ) {
     let win_et = super::iframe_proxy_d1n::event_target_for_iframe_win(scope, global, win);
-    if let Some(ps_ctor) = get_prop(scope, global, "PopStateEvent")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    if let Some(ps_ctor) = prop_fn(scope, global, "PopStateEvent") {
         let ty = v8_str(scope, "popstate");
         let init = v8::Object::new(scope);
         set_prop(scope, init, "state", state_v);
@@ -237,7 +215,7 @@ fn fnav_fire_win_hashchange(
     let win_et = super::iframe_proxy_d1n::event_target_for_iframe_win(scope, global, win);
     if let Some(hc_ctor) = get_prop(scope, global, "HashChangeEvent")
         .or_else(|| get_prop(scope, global, "Event"))
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        .and_then(as_fn)
     {
         let ty = v8_str(scope, "hashchange");
         let init = v8::Object::new(scope);
@@ -261,8 +239,7 @@ fn fnav_new_result<'s>(
     Local<'s, v8::Function>,
     Local<'s, v8::Function>,
 )> {
-    let pctor =
-        get_prop(scope, global, "Promise").and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let pctor = prop_fn(scope, global, "Promise")?;
     let mk_p = |sc: &mut v8::PinScope<'s, '_>| -> Option<(Local<'s, v8::Promise>, Local<'s, v8::Function>)> {
         let cap = v8::Array::new(sc, 3);
         cap.set_index(sc, 0, v8::Integer::new(sc, 7).into());
@@ -270,9 +247,7 @@ fn fnav_new_result<'s>(
         let prom = pctor
             .new_instance(sc, &[exec.into()])
             .and_then(|o| Local::<v8::Promise>::try_from(o).ok())?;
-        let res = cap
-            .get_index(sc, 1)
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+        let res = idx_fn(sc, cap, 1)?;
         Some((prom, res))
     };
     let (committed, res_c) = mk_p(scope)?;
@@ -283,33 +258,17 @@ fn fnav_new_result<'s>(
     Some((out, res_c, res_f))
 }
 
-unsafe extern "C" fn cb_fnav_entry_prop(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Ok(d) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_fnav_entry_prop(scope, global, args, mut rv) {
+    let Some(d) = as_arr(args.data()) else {
         return;
     };
-    let (Some(st), Some(entry)) = (
-        d.get_index(scope, 0)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok()),
-        d.get_index(scope, 1)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-    ) else {
+    let (Some(st), Some(entry)) = (idx_arr(scope, d, 0), idx_obj(scope, d, 1)) else {
         return;
     };
-    let kind = d
-        .get_index(scope, 2)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
+    let kind = idx_i32(scope, d, 2).unwrap_or(-1);
     match kind {
         0 => {
-            let u = get_prop(scope, entry, "url")
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let u = prop_str_lossy(scope, entry, "url").unwrap_or_default();
             rv.set(v8_str(scope, &u).into());
         }
         1 => {
@@ -326,11 +285,9 @@ unsafe extern "C" fn cb_fnav_entry_prop(info: *const FunctionCallbackInfo) {
         }
         3 => {
             let mut idx = -1i32;
-            if let Some(stack) = st
-                .get_index(scope, 1)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            if let Some(stack) = idx_obj(scope, st, 1)
                 .and_then(|h| get_prop(scope, h, "stack"))
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                .and_then(as_arr)
             {
                 for i in 0..stack.length() {
                     if stack
@@ -347,24 +304,13 @@ unsafe extern "C" fn cb_fnav_entry_prop(info: *const FunctionCallbackInfo) {
         4 => rv.set(v8::Boolean::new(scope, true).into()),
         _ => {}
     }
-}
+});
 
-unsafe extern "C" fn cb_fnav_entry_get_state(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Ok(d) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_fnav_entry_get_state(scope, global, args, mut rv) {
+    let Some(d) = as_arr(args.data()) else {
         return;
     };
-    let (Some(st), Some(entry)) = (
-        d.get_index(scope, 0)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok()),
-        d.get_index(scope, 1)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-    ) else {
+    let (Some(st), Some(entry)) = (idx_arr(scope, d, 0), idx_obj(scope, d, 1)) else {
         return;
     };
     let m = fnav_meta_of(scope, global, st, entry);
@@ -374,82 +320,53 @@ unsafe extern "C" fn cb_fnav_entry_get_state(info: *const FunctionCallbackInfo) 
     } else if let Some(cl) = super::clone_worker_d1h::structured_clone_value(scope, global, s) {
         rv.set(cl);
     }
-}
+});
 
-unsafe extern "C" fn cb_fnav_prop(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Ok(d) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_fnav_prop(scope, global, args, mut rv) {
+    let Some(d) = as_arr(args.data()) else {
         return;
     };
-    let Some(st) = d
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(st) = idx_arr(scope, d, 0) else {
         return;
     };
-    let kind = d
-        .get_index(scope, 1)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
+    let kind = idx_i32(scope, d, 1).unwrap_or(-1);
     match kind {
         0 => rv.set(fnav_current_entry(scope, global, st)),
         1 => {
-            let can = st
-                .get_index(scope, 1)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            let can = idx_obj(scope, st, 1)
                 .and_then(|h| get_prop(scope, h, "idx"))
                 .and_then(|v| v.int32_value(scope))
                 .is_some_and(|i| i > 0);
             rv.set(v8::Boolean::new(scope, can).into());
         }
         2 => {
-            let can = st
-                .get_index(scope, 1)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .is_some_and(|h| {
-                    let idx = get_prop(scope, h, "idx")
-                        .and_then(|v| v.int32_value(scope))
-                        .unwrap_or(0);
-                    let len = get_prop(scope, h, "stack")
-                        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                        .map(|a| a.length() as i32)
-                        .unwrap_or(0);
-                    idx + 1 < len
-                });
+            let can = idx_obj(scope, st, 1).is_some_and(|h| {
+                let idx = prop_i32(scope, h, "idx").unwrap_or(0);
+                let len = prop_arr(scope, h, "stack")
+                    .map(|a| a.length() as i32)
+                    .unwrap_or(0);
+                idx + 1 < len
+            });
             rv.set(v8::Boolean::new(scope, can).into());
         }
         3 => rv.set(v8::null(scope).into()),
         4 => rv.set(fnav_ensure_activation(scope, global, st)),
         _ => {}
     }
-}
+});
 
-unsafe extern "C" fn cb_fnav_on_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    if let Ok(st) = Local::<v8::Array>::try_from(args.data()) {
+webidl_cb!(fn cb_fnav_on_get(scope, args, mut rv) {
+    if let Some(st) = as_arr(args.data()) {
         if let Some(v) = st.get_index(scope, 5) {
             rv.set(v);
             return;
         }
     }
     rv.set(v8::null(scope).into());
-}
+});
 
-unsafe extern "C" fn cb_fnav_on_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    if let Ok(st) = Local::<v8::Array>::try_from(args.data()) {
+webidl_cb!(fn cb_fnav_on_set(scope, args) {
+    if let Some(st) = as_arr(args.data()) {
         let val = args.get(0);
         if val.is_function() {
             st.set_index(scope, 5, val);
@@ -458,66 +375,36 @@ unsafe extern "C" fn cb_fnav_on_set(info: *const FunctionCallbackInfo) {
             st.set_index(scope, 5, nv.into());
         }
     }
-}
+});
 
 // cb_fnav_async kinds:
 // 0: hashchange macrotask -> [0, win, old_url, new_url]
 // 1: traverse macrotask -> [1, st, target_idx, res_c, res_f]
 // 2: popstate + hashchange macrotask -> [2, win, state_v, old_url, new_url]
 // 3: resolve finished microtask -> [3, st, res_f]
-unsafe extern "C" fn cb_fnav_async(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_fnav_async(scope, global, args) {
+    let Some(ctx) = as_arr(args.data()) else {
         return;
     };
-    let kind = ctx
-        .get_index(scope, 0)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
+    let kind = idx_i32(scope, ctx, 0).unwrap_or(-1);
     match kind {
         0 => {
-            let Some(win) = ctx
-                .get_index(scope, 1)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
+            let Some(win) = idx_obj(scope, ctx, 1) else {
                 return;
             };
-            let ou = ctx
-                .get_index(scope, 2)
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
-            let nu = ctx
-                .get_index(scope, 3)
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let ou = idx_str_lossy(scope, ctx, 2).unwrap_or_default();
+            let nu = idx_str_lossy(scope, ctx, 3).unwrap_or_default();
             fnav_fire_win_hashchange(scope, global, win, &ou, &nu);
         }
         1 => {
-            let Some(st) = ctx
-                .get_index(scope, 1)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            else {
+            let Some(st) = idx_arr(scope, ctx, 1) else {
                 return;
             };
-            let target_idx = ctx
-                .get_index(scope, 2)
-                .and_then(|v| v.int32_value(scope))
-                .unwrap_or(0);
-            let (Some(win), Some(hst)) = (
-                st.get_index(scope, 0)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-                st.get_index(scope, 1)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-            ) else {
+            let target_idx = idx_i32(scope, ctx, 2).unwrap_or(0);
+            let (Some(win), Some(hst)) = (idx_obj(scope, st, 0), idx_obj(scope, st, 1)) else {
                 return;
             };
-            let Some(stack) =
-                get_prop(scope, hst, "stack").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            else {
+            let Some(stack) = prop_arr(scope, hst, "stack") else {
                 return;
             };
             if target_idx < 0 || target_idx >= stack.length() as i32 {
@@ -525,42 +412,27 @@ unsafe extern "C" fn cb_fnav_async(info: *const FunctionCallbackInfo) {
             }
             let _ = fnav_ensure_activation(scope, global, st);
             let from = fnav_current_entry(scope, global, st);
-            let old_url = get_prop(scope, win, "_url")
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
-            let tv = v8::Integer::new(scope, target_idx);
-            set_prop(scope, hst, "idx", tv.into());
-            let (new_url, hist_state) = stack
-                .get_index(scope, target_idx as u32)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            let old_url = prop_str_lossy(scope, win, "_url").unwrap_or_default();
+            set_prop_i32(scope, hst, "idx", target_idx);
+            let (new_url, hist_state) = idx_obj(scope, stack, target_idx as u32)
                 .map(|e| {
-                    let u = get_prop(scope, e, "url")
-                        .map(|v| v.to_rust_string_lossy(scope))
-                        .unwrap_or_default();
+                    let u = prop_str_lossy(scope, e, "url").unwrap_or_default();
                     let hs = get_prop(scope, e, "state").unwrap_or_else(|| v8::null(scope).into());
                     (u, hs)
                 })
                 .unwrap_or_else(|| (String::new(), v8::null(scope).into()));
             let uv = v8_str(scope, &new_url);
             set_prop(scope, win, "_url", uv.into());
-            if let Some(doc) =
-                get_prop(scope, win, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(doc) = prop_obj(scope, win, "document") {
                 set_prop(scope, doc, "_url", uv.into());
             }
             let entry = fnav_current_entry(scope, global, st);
             let undef: Local<v8::Value> = v8::undefined(scope).into();
-            if let Some(rc) = ctx
-                .get_index(scope, 3)
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            {
+            if let Some(rc) = idx_fn(scope, ctx, 3) {
                 let _ = rc.call(scope, undef, &[entry]);
             }
             fnav_fire_currententrychange(scope, global, st, Some("traverse"), from);
-            if let Some(rf) = ctx
-                .get_index(scope, 4)
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            {
+            if let Some(rf) = idx_fn(scope, ctx, 4) {
                 let _ = rf.call(scope, undef, &[entry]);
             }
             let pop_ctx = v8::Array::new(scope, 5);
@@ -575,23 +447,14 @@ unsafe extern "C" fn cb_fnav_async(info: *const FunctionCallbackInfo) {
             fnav_schedule_macrotask(scope, global, pop_cb);
         }
         2 => {
-            let Some(win) = ctx
-                .get_index(scope, 1)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
+            let Some(win) = idx_obj(scope, ctx, 1) else {
                 return;
             };
             let st_v = ctx
                 .get_index(scope, 2)
                 .unwrap_or_else(|| v8::null(scope).into());
-            let ou = ctx
-                .get_index(scope, 3)
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
-            let nu = ctx
-                .get_index(scope, 4)
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let ou = idx_str_lossy(scope, ctx, 3).unwrap_or_default();
+            let nu = idx_str_lossy(scope, ctx, 4).unwrap_or_default();
             fnav_fire_win_popstate(scope, global, win, st_v);
             let hc_ctx = v8::Array::new(scope, 4);
             hc_ctx.set_index(scope, 0, v8::Integer::new(scope, 0).into());
@@ -604,58 +467,33 @@ unsafe extern "C" fn cb_fnav_async(info: *const FunctionCallbackInfo) {
             fnav_schedule_macrotask(scope, global, hc_cb);
         }
         3 => {
-            let Some(st) = ctx
-                .get_index(scope, 1)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            else {
+            let Some(st) = idx_arr(scope, ctx, 1) else {
                 return;
             };
             let entry = fnav_current_entry(scope, global, st);
             let undef: Local<v8::Value> = v8::undefined(scope).into();
-            if let Some(rf) = ctx
-                .get_index(scope, 2)
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            {
+            if let Some(rf) = idx_fn(scope, ctx, 2) {
                 let _ = rf.call(scope, undef, &[entry]);
             }
         }
         _ => {}
     }
-}
+});
 
 // cb_fnav_method data: [st, op]
 // op: 0=entries, 1=navigate, 2=back, 3=forward, 4=traverseTo, 5=updateCurrentEntry, 6=reload
-unsafe extern "C" fn cb_fnav_method(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Ok(d) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_fnav_method(scope, global, args, mut rv) {
+    let Some(d) = as_arr(args.data()) else {
         return;
     };
-    let Some(st) = d
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(st) = idx_arr(scope, d, 0) else {
         return;
     };
-    let op = d
-        .get_index(scope, 1)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
-    let (Some(win), Some(hst)) = (
-        st.get_index(scope, 0)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        st.get_index(scope, 1)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-    ) else {
+    let op = idx_i32(scope, d, 1).unwrap_or(-1);
+    let (Some(win), Some(hst)) = (idx_obj(scope, st, 0), idx_obj(scope, st, 1)) else {
         return;
     };
-    let Some(stack) =
-        get_prop(scope, hst, "stack").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(stack) = prop_arr(scope, hst, "stack") else {
         return;
     };
     match op {
@@ -678,10 +516,9 @@ unsafe extern "C" fn cb_fnav_method(info: *const FunctionCallbackInfo) {
                 return;
             }
             let raw_url = args.get(0).to_rust_string_lossy(scope);
-            let opts = Local::<v8::Object>::try_from(args.get(1)).ok();
-            let cur_url = get_prop(scope, win, "_url")
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_else(|| "about:blank".to_string());
+            let opts = as_obj(args.get(1));
+            let cur_url =
+                prop_str_lossy(scope, win, "_url").unwrap_or_else(|| "about:blank".to_string());
             let resolved = url::Url::parse(&cur_url)
                 .ok()
                 .and_then(|b| b.join(&raw_url).ok())
@@ -729,9 +566,7 @@ unsafe extern "C" fn cb_fnav_method(info: *const FunctionCallbackInfo) {
             if same_doc {
                 let _ = fnav_ensure_activation(scope, global, st);
                 let from = fnav_current_entry(scope, global, st);
-                let idx = get_prop(scope, hst, "idx")
-                    .and_then(|v| v.uint32_value(scope))
-                    .unwrap_or(0);
+                let idx = prop_u32(scope, hst, "idx").unwrap_or(0);
                 let new_entry = v8::Object::new(scope);
                 let nl = v8::null(scope);
                 let uv = v8_str(scope, &u_href);
@@ -750,9 +585,7 @@ unsafe extern "C" fn cb_fnav_method(info: *const FunctionCallbackInfo) {
                 let m = fnav_meta_of(scope, global, st, new_entry);
                 set_prop(scope, m, "state", cloned_state);
                 set_prop(scope, win, "_url", uv.into());
-                if let Some(doc) = get_prop(scope, win, "document")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
+                if let Some(doc) = prop_obj(scope, win, "document") {
                     set_prop(scope, doc, "_url", uv.into());
                 }
                 fnav_fire_currententrychange(scope, global, st, Some(nav_type), from);
@@ -760,11 +593,8 @@ unsafe extern "C" fn cb_fnav_method(info: *const FunctionCallbackInfo) {
                 let cur_e = fnav_current_entry(scope, global, st);
                 let undef: Local<v8::Value> = v8::undefined(scope).into();
                 let _ = res_c.call(scope, undef, &[cur_e]);
-                if let Some(pctor) = get_prop(scope, global, "Promise")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
-                    if let Some(pr_ok) = call_method(scope, pctor, "resolve", &[])
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                if let Some(pctor) = prop_obj(scope, global, "Promise") {
+                    if let Some(pr_ok) = call_method(scope, pctor, "resolve", &[]).and_then(as_obj)
                     {
                         let fin_ctx = v8::Array::new(scope, 3);
                         fin_ctx.set_index(scope, 0, v8::Integer::new(scope, 3).into());
@@ -783,10 +613,7 @@ unsafe extern "C" fn cb_fnav_method(info: *const FunctionCallbackInfo) {
                 hc_ctx.set_index(scope, 3, uh_v.into());
                 let hc_cb = mk_fn(scope, cb_fnav_async, "", 0, hc_ctx.into());
                 fnav_schedule_macrotask(scope, global, hc_cb);
-            } else if let Some(iframe_el) = st
-                .get_index(scope, 7)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            } else if let Some(iframe_el) = idx_obj(scope, st, 7) {
                 let uv = v8_str(scope, &u_href);
                 let tr = v8::Boolean::new(scope, true);
                 let _ = call_global(
@@ -799,9 +626,7 @@ unsafe extern "C" fn cb_fnav_method(info: *const FunctionCallbackInfo) {
             rv.set(res_obj.into());
         }
         2..=4 => {
-            let idx = get_prop(scope, hst, "idx")
-                .and_then(|v| v.int32_value(scope))
-                .unwrap_or(0);
+            let idx = prop_i32(scope, hst, "idx").unwrap_or(0);
             let target_idx = match op {
                 2 => {
                     if idx <= 0 {
@@ -829,10 +654,7 @@ unsafe extern "C" fn cb_fnav_method(info: *const FunctionCallbackInfo) {
                     let want_key = args.get(0).to_rust_string_lossy(scope);
                     let mut found = -1i32;
                     for i in 0..stack.length() {
-                        if let Some(e) = stack
-                            .get_index(scope, i)
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                        {
+                        if let Some(e) = idx_obj(scope, stack, i) {
                             let m = fnav_meta_of(scope, global, st, e);
                             if get_prop(scope, m, "key")
                                 .is_some_and(|v| v.to_rust_string_lossy(scope) == want_key)
@@ -875,7 +697,7 @@ unsafe extern "C" fn cb_fnav_method(info: *const FunctionCallbackInfo) {
                 );
                 return;
             }
-            let Ok(opts) = Local::<v8::Object>::try_from(args.get(0)) else {
+            let Some(opts) = as_obj(args.get(0)) else {
                 throw_type_error(
                     scope,
                     "Failed to execute 'updateCurrentEntry' on 'Navigation': The provided value is not of type 'NavigationUpdateCurrentEntryOptions'.",
@@ -898,13 +720,8 @@ unsafe extern "C" fn cb_fnav_method(info: *const FunctionCallbackInfo) {
                 return;
             };
             let _ = fnav_ensure_activation(scope, global, st);
-            let idx = get_prop(scope, hst, "idx")
-                .and_then(|v| v.uint32_value(scope))
-                .unwrap_or(0);
-            if let Some(cur) = stack
-                .get_index(scope, idx)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            let idx = prop_u32(scope, hst, "idx").unwrap_or(0);
+            if let Some(cur) = idx_obj(scope, stack, idx) {
                 let m = fnav_meta_of(scope, global, st, cur);
                 set_prop(scope, m, "state", cl);
             }
@@ -915,13 +732,8 @@ unsafe extern "C" fn cb_fnav_method(info: *const FunctionCallbackInfo) {
             let Some((res_obj, _, _)) = fnav_new_result(scope, global) else {
                 return;
             };
-            if let Some(iframe_el) = st
-                .get_index(scope, 7)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                let cur_url = get_prop(scope, win, "_url")
-                    .map(|v| v.to_rust_string_lossy(scope))
-                    .unwrap_or_default();
+            if let Some(iframe_el) = idx_obj(scope, st, 7) {
+                let cur_url = prop_str_lossy(scope, win, "_url").unwrap_or_default();
                 let uv = v8_str(scope, &cur_url);
                 let tr = v8::Boolean::new(scope, true);
                 let _ = call_global(
@@ -935,7 +747,7 @@ unsafe extern "C" fn cb_fnav_method(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
 pub(super) fn frame_nav_notify_history_change(
     scope: &mut v8::PinScope<'_, '_>,
@@ -946,10 +758,7 @@ pub(super) fn frame_nav_notify_history_change(
 ) {
     let pk_s = v8_str(scope, "diting.frameNavState");
     let pk = v8::Private::for_api(scope, Some(pk_s));
-    let Some(st) = win
-        .get_private(scope, pk)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(st) = win.get_private(scope, pk).and_then(as_arr) else {
         return;
     };
     fnav_fire_currententrychange(scope, global, st, Some(nav_type), from);
@@ -962,10 +771,7 @@ pub(super) fn frame_nav_prepare_history_change<'s>(
 ) -> Local<'s, v8::Value> {
     let pk_s = v8_str(scope, "diting.frameNavState");
     let pk = v8::Private::for_api(scope, Some(pk_s));
-    let Some(st) = win
-        .get_private(scope, pk)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(st) = win.get_private(scope, pk).and_then(as_arr) else {
         return v8::null(scope).into();
     };
     let _ = fnav_ensure_activation(scope, global, st);
@@ -979,13 +785,11 @@ pub(super) fn make_frame_navigation<'s>(
     hist: Local<'_, v8::Object>,
     owner_el: Local<'_, v8::Value>,
 ) -> Local<'s, v8::Object> {
-    let nav = get_prop(scope, global, "EventTarget")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    let nav = prop_fn(scope, global, "EventTarget")
         .and_then(|c| c.new_instance(scope, &[]))
         .unwrap_or_else(|| v8::Object::new(scope));
-    if let Some(p) = get_prop(scope, global, "Navigation")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|c| get_prop(scope, c, "prototype"))
+    if let Some(p) =
+        prop_obj(scope, global, "Navigation").and_then(|c| get_prop(scope, c, "prototype"))
     {
         nav.set_prototype(scope, p);
     }

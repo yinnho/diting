@@ -6,7 +6,7 @@
 //! - `console_face.js`
 //! - `scroll_family.js`
 
-use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, ReturnValue};
+use v8::{self, Local, Name};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::dom_shims_d1c::install_hidden_val;
@@ -52,9 +52,13 @@ pub(crate) fn window_console_d1f_external_refs() -> [RawCb; 27] {
     ]
 }
 
-unsafe extern "C" fn cb_wc_d1f_unused(_info: *const FunctionCallbackInfo) {}
+unsafe extern "C" fn cb_wc_d1f_unused(_info: *const v8::FunctionCallbackInfo) {}
 
 pub(super) use super::v8_util::mark_native_val as mark_native;
+use super::v8_util::{
+    as_arr, as_fn, as_obj, prop_bool, prop_fn, prop_obj, read_slot_obj, set_prop_bool,
+    set_prop_f64, set_prop_str, webidl_cb,
+};
 
 pub(super) fn def_own_acc(
     scope: &mut v8::PinScope<'_, '_>,
@@ -73,15 +77,14 @@ pub(super) fn json_stringify<'s>(
     val: Local<'_, v8::Value>,
 ) -> Option<String> {
     let json_v = get_prop(scope, global, "JSON")?;
-    let json_obj = Local::<v8::Object>::try_from(json_v).ok()?;
+    let json_obj = as_obj(json_v)?;
     let res = call_method(scope, json_obj, "stringify", &[val])?;
     let s = Local::<v8::String>::try_from(res).ok()?;
     Some(s.to_rust_string_lossy(scope))
 }
 
 fn date_now_secs(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> f64 {
-    let ms = get_prop(scope, global, "Date")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let ms = prop_obj(scope, global, "Date")
         .and_then(|d| call_method(scope, d, "now", &[]))
         .and_then(|v| v.number_value(scope))
         .unwrap_or(0.0);
@@ -110,7 +113,7 @@ fn resolve_url_str(
         let res = (|| -> Option<String> {
             let base = call_global(tc, global, "_docBase", &[])?;
             let url_ctor_v = get_prop(tc, global, "URL")?;
-            let url_ctor = Local::<v8::Function>::try_from(url_ctor_v).ok()?;
+            let url_ctor = as_fn(url_ctor_v)?;
             let s_v = v8_str(tc, &s);
             let inst = url_ctor.new_instance(tc, &[s_v.into(), base])?;
             let href = get_prop(tc, inst, "href")?;
@@ -151,8 +154,7 @@ fn loc_parts_url<'s>(
     memo_slot: i32,
 ) -> Local<'s, v8::Value> {
     let href = current_url_str(scope, global);
-    let memo = read_patch_slot(scope, global, memo_slot)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let memo = read_slot_obj(scope, global, memo_slot);
     if let Some(m) = memo {
         let prev_k = get_prop(scope, m, "k")
             .filter(|v| v.is_string())
@@ -165,12 +167,10 @@ fn loc_parts_url<'s>(
         }
         let parsed: Local<'s, v8::Value> = {
             v8::tc_scope!(let tc, scope);
-            let u = get_prop(tc, global, "URL")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                .and_then(|ctor| {
-                    let hv = v8_str(tc, &href);
-                    ctor.new_instance(tc, &[hv.into()])
-                });
+            let u = prop_fn(tc, global, "URL").and_then(|ctor| {
+                let hv = v8_str(tc, &href);
+                ctor.new_instance(tc, &[hv.into()])
+            });
             if tc.has_caught() {
                 tc.reset();
                 v8::null(tc).into()
@@ -181,8 +181,7 @@ fn loc_parts_url<'s>(
                 }
             }
         };
-        let hk = v8_str(scope, &href);
-        set_prop(scope, m, "k", hk.into());
+        set_prop_str(scope, m, "k", &href);
         set_prop(scope, m, "u", parsed);
         return parsed;
     }
@@ -200,7 +199,7 @@ fn loc_navigate_op(
     let r_v = v8_str(scope, &resolved);
     set_prop(scope, global, "__virtualUrl", r_v.into());
     if let Some(ops_v) = get_prop(scope, global, "_OPS") {
-        if let Ok(ops) = Local::<v8::Object>::try_from(ops_v) {
+        if let Some(ops) = as_obj(ops_v) {
             let get_s = v8_str(scope, "GET");
             let empty_s = v8_str(scope, "");
             let _ = call_method(
@@ -213,56 +212,31 @@ fn loc_navigate_op(
     }
 }
 
-unsafe extern "C" fn cb_resolve_url(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_resolve_url(scope, global, args, mut rv) {
     if let Some(s) = resolve_url_str(scope, global, args.get(0)) {
         rv.set(v8_str(scope, &s).into());
     }
-}
+});
 
-unsafe extern "C" fn cb_current_url(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_current_url(scope, global, _, mut rv) {
     let s = current_url_str(scope, global);
     rv.set(v8_str(scope, &s).into());
-}
+});
 
-unsafe extern "C" fn cb_loc_parts(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_loc_parts(scope, global, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let u = loc_parts_url(scope, global, slot);
     rv.set(u);
-}
+});
 
-unsafe extern "C" fn cb_loc_href_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_loc_href_get(scope, global, _, mut rv) {
     let s = current_url_str(scope, global);
     rv.set(v8_str(scope, &s).into());
-}
+});
 
-unsafe extern "C" fn cb_loc_href_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_loc_href_set(scope, global, args) {
     loc_navigate_op(scope, global, args.get(0));
-}
+});
 
 const LOC_PARTS: [(&str, &str); 8] = [
     ("origin", ""),
@@ -276,13 +250,7 @@ const LOC_PARTS: [(&str, &str); 8] = [
 ];
 
 // data = (memo_slot << 4) | part_idx
-unsafe extern "C" fn cb_loc_part_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_loc_part_get(scope, global, args, mut rv) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let part_idx = (packed & 0xF) as usize;
     let memo_slot = packed >> 4;
@@ -291,73 +259,42 @@ unsafe extern "C" fn cb_loc_part_get(info: *const FunctionCallbackInfo) {
         return;
     };
     let u = loc_parts_url(scope, global, memo_slot);
-    if let Ok(u_obj) = Local::<v8::Object>::try_from(u) {
+    if let Some(u_obj) = as_obj(u) {
         if let Some(v) = get_prop(scope, u_obj, prop) {
             rv.set(v);
             return;
         }
     }
     rv.set(v8_str(scope, fallback).into());
-}
+});
 
-unsafe extern "C" fn cb_loc_frag_dir_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_loc_frag_dir_get(scope, global, _, mut rv) {
     if let Some(v) = get_prop(scope, global, "__diting_fragmentDirective") {
         rv.set(v);
     }
-}
+});
 
-unsafe extern "C" fn cb_loc_to_string(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+webidl_cb!(fn cb_loc_to_string(scope, args, mut rv) {
     if let Some(v) = get_prop(scope, args.this(), "href") {
         rv.set(v);
     }
-}
+});
 
-unsafe extern "C" fn cb_loc_assign(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_loc_assign(scope, global, args) {
     loc_navigate_op(scope, global, args.get(0));
-}
+});
 
-unsafe extern "C" fn cb_loc_reload(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let tv = v8::Boolean::new(scope, true);
-    set_prop(scope, global, "__diting_nav_reload", tv.into());
+webidl_cb!(fn cb_loc_reload(scope, global, args) {
+    set_prop_bool(scope, global, "__diting_nav_reload", true);
     let href = get_prop(scope, args.this(), "href").unwrap_or_else(|| v8::undefined(scope).into());
     loc_navigate_op(scope, global, href);
-}
+});
 
-unsafe extern "C" fn cb_loc_replace(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_loc_replace(scope, global, args) {
     loc_navigate_op(scope, global, args.get(0));
-}
+});
 
-unsafe extern "C" fn cb_global_loc_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_global_loc_get(scope, global, args, mut rv) {
     if let Some(fl) = get_prop(scope, global, "__diting_frame_location") {
         if fl.boolean_value(scope) {
             rv.set(fl);
@@ -368,14 +305,9 @@ unsafe extern "C" fn cb_global_loc_get(info: *const FunctionCallbackInfo) {
     if let Some(loc) = read_patch_slot(scope, global, slot) {
         rv.set(loc);
     }
-}
+});
 
-unsafe extern "C" fn cb_global_loc_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_global_loc_set(scope, global, args) {
     let f_val = v8::Boolean::new(scope, false);
     let _ = call_global(
         scope,
@@ -383,7 +315,7 @@ unsafe extern "C" fn cb_global_loc_set(info: *const FunctionCallbackInfo) {
         "__diting_locNav",
         &[args.get(0), f_val.into()],
     );
-}
+});
 
 pub fn install_location_face(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let null_v = v8::null(scope);
@@ -451,16 +383,11 @@ pub fn install_location_face(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
 // 2. error_report.js
 // ============================================================================
 
-unsafe extern "C" fn cb_default_onerror(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_default_onerror(scope, global, args) {
     let Some(errs_v) = get_prop(scope, global, "__diting_errors") else {
         return;
     };
-    let Ok(errs) = Local::<v8::Array>::try_from(errs_v) else {
+    let Some(errs) = as_arr(errs_v) else {
         return;
     };
     let entry = v8::Object::new(scope);
@@ -486,7 +413,7 @@ unsafe extern "C" fn cb_default_onerror(info: *const FunctionCallbackInfo) {
     set_prop(scope, entry, "error", err_s.into());
     let idx = errs.length();
     let _ = errs.set_index(scope, idx, entry.into());
-}
+});
 
 fn call_console_error(
     scope: &mut v8::PinScope<'_, '_>,
@@ -495,7 +422,7 @@ fn call_console_error(
 ) {
     v8::tc_scope!(let tc, scope);
     if let Some(c_v) = get_prop(tc, global, "console") {
-        if let Ok(c_obj) = Local::<v8::Object>::try_from(c_v) {
+        if let Some(c_obj) = as_obj(c_v) {
             let _ = call_method(tc, c_obj, "error", &[arg]);
         }
     }
@@ -504,13 +431,7 @@ fn call_console_error(
     }
 }
 
-unsafe extern "C" fn cb_report_uncaught(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-
+webidl_cb!(fn cb_report_uncaught(scope, global, args) {
     v8::tc_scope!(let tc, scope);
     let msg_arg = args.get(0);
     let message = if msg_arg.is_null_or_undefined() {
@@ -538,12 +459,11 @@ unsafe extern "C" fn cb_report_uncaught(info: *const FunctionCallbackInfo) {
         format!("Uncaught {message}")
     };
 
-    let err_has_stack = Local::<v8::Object>::try_from(err_arg)
-        .ok()
+    let err_has_stack = as_obj(err_arg)
         .and_then(|o| get_prop(tc, o, "stack"))
         .is_some_and(|v| v.boolean_value(tc));
 
-    if get_prop(tc, global, "__diting_reporting").is_some_and(|v| v.boolean_value(tc)) {
+    if prop_bool(tc, global, "__diting_reporting") {
         let log_v: Local<'_, v8::Value> = if err_has_stack {
             err_arg
         } else {
@@ -555,13 +475,11 @@ unsafe extern "C" fn cb_report_uncaught(info: *const FunctionCallbackInfo) {
         }
         return;
     }
-    let tv = v8::Boolean::new(tc, true);
-    set_prop(tc, global, "__diting_reporting", tv.into());
+    set_prop_bool(tc, global, "__diting_reporting", true);
 
     // 1. onerror handler
     let onerr_v = {
-        let hs = get_prop(tc, global, "__windowOnHandlers")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        let hs = prop_obj(tc, global, "__windowOnHandlers");
         let onerror_k = v8_str(tc, "onerror");
         match hs {
             Some(h) if h.has_own_property(tc, onerror_k.into()) == Some(true) => {
@@ -571,7 +489,7 @@ unsafe extern "C" fn cb_report_uncaught(info: *const FunctionCallbackInfo) {
         }
     };
     if let Some(oe) = onerr_v {
-        if let Ok(oe_fn) = Local::<v8::Function>::try_from(oe) {
+        if let Some(oe_fn) = as_fn(oe) {
             v8::tc_scope!(let tc2, tc);
             let m_v = v8_str(tc2, &message);
             let s_v = v8_str(tc2, &source);
@@ -598,7 +516,7 @@ unsafe extern "C" fn cb_report_uncaught(info: *const FunctionCallbackInfo) {
     {
         v8::tc_scope!(let tc2, tc);
         if let Some(ee_ctor_v) = get_prop(tc2, global, "ErrorEvent") {
-            if let Ok(ee_ctor) = Local::<v8::Function>::try_from(ee_ctor_v) {
+            if let Some(ee_ctor) = as_fn(ee_ctor_v) {
                 let ev_name = v8_str(tc2, "error");
                 let init = v8::Object::new(tc2);
                 let m_v = v8_str(tc2, &message);
@@ -626,7 +544,7 @@ unsafe extern "C" fn cb_report_uncaught(info: *const FunctionCallbackInfo) {
     // 3. CDP Runtime.exceptionThrown
     {
         v8::tc_scope!(let tc2, tc);
-        let err_obj = Local::<v8::Object>::try_from(err_arg).ok();
+        let err_obj = as_obj(err_arg);
         let class_name = err_obj
             .and_then(|o| get_prop(tc2, o, "name"))
             .filter(|v| v.boolean_value(tc2))
@@ -664,18 +582,16 @@ unsafe extern "C" fn cb_report_uncaught(info: *const FunctionCallbackInfo) {
 
         let params = v8::Object::new(tc2);
         let ts = date_now_secs(tc2, global);
-        let ts_v = v8::Number::new(tc2, ts);
-        set_prop(tc2, params, "timestamp", ts_v.into());
+        set_prop_f64(tc2, params, "timestamp", ts);
         set_prop(tc2, params, "exceptionDetails", details.into());
 
         let payload = v8::Object::new(tc2);
-        let m_str = v8_str(tc2, "Runtime.exceptionThrown");
-        set_prop(tc2, payload, "method", m_str.into());
+        set_prop_str(tc2, payload, "method", "Runtime.exceptionThrown");
         set_prop(tc2, payload, "params", params.into());
 
         if let Some(js) = json_stringify(tc2, global, payload.into()) {
             if let Some(ops_v) = get_prop(tc2, global, "_OPS") {
-                if let Ok(ops) = Local::<v8::Object>::try_from(ops_v) {
+                if let Some(ops) = as_obj(ops_v) {
                     let lvl = v8_str(tc2, "debug");
                     let body = format!("\x00__diting_cdp_ev__:{js}");
                     let body_v = v8_str(tc2, &body);
@@ -696,12 +612,11 @@ unsafe extern "C" fn cb_report_uncaught(info: *const FunctionCallbackInfo) {
     };
     call_console_error(tc, global, log_v);
 
-    let fv = v8::Boolean::new(tc, false);
-    set_prop(tc, global, "__diting_reporting", fv.into());
+    set_prop_bool(tc, global, "__diting_reporting", false);
     if tc.has_caught() {
         tc.reset();
     }
-}
+});
 
 fn parse_first_stack_frame(stack: &str) -> Option<(String, i32)> {
     for frame in stack.split('\n').skip(1) {
@@ -743,16 +658,11 @@ fn parse_first_stack_frame(stack: &str) -> Option<(String, i32)> {
     None
 }
 
-unsafe extern "C" fn cb_report_uncaught_error(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_report_uncaught_error(scope, global, args) {
     let err = args.get(0);
     let src_arg = args.get(1);
 
-    let err_obj = Local::<v8::Object>::try_from(err).ok();
+    let err_obj = as_obj(err);
     let err_msg = err_obj
         .and_then(|o| get_prop(scope, o, "message"))
         .filter(|v| v.boolean_value(scope))
@@ -805,7 +715,7 @@ unsafe extern "C" fn cb_report_uncaught_error(info: *const FunctionCallbackInfo)
         "__diting_reportUncaught",
         &[m_v.into(), s_v.into(), l_v.into(), err],
     );
-}
+});
 
 pub fn install_error_report(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let errs = v8::Array::new(scope, 0);

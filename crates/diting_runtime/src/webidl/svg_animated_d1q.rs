@@ -20,6 +20,9 @@ use super::svg_values_d1q::{
     mk_svg_par, mk_svg_rect, new_with_proto, parse_svg_num, set_num, svg_bag_ensure, svg_bag_get,
     svg_dacc, svg_proto, svg_throw_type,
 };
+use super::v8_util::{
+    as_arr, as_fn, as_obj, idx_f64, prop_arr, prop_bool, prop_obj, prop_to_str, webidl_cb,
+};
 
 pub(crate) fn svg_animated_external_refs() -> [RawCb; 34] {
     [
@@ -60,26 +63,22 @@ pub(crate) fn svg_animated_external_refs() -> [RawCb; 34] {
     ]
 }
 
-unsafe extern "C" fn cb_ctor_last_helper_unused(_: *const FunctionCallbackInfo) {}
+unsafe extern "C" fn cb_ctor_last_helper_unused(_: *const v8::FunctionCallbackInfo) {}
 
 pub(crate) fn ctor_last(scope: &mut v8::PinScope<'_, '_>, proto: Local<'_, v8::Object>) {
     let ck: Local<Name> = v8_str(scope, "constructor").into();
     let Some(dv) = proto.get_own_property_descriptor(scope, ck) else {
         return;
     };
-    let Ok(d_obj) = Local::<v8::Object>::try_from(dv) else {
+    let Some(d_obj) = as_obj(dv) else {
         return;
     };
-    let conf = get_prop(scope, d_obj, "configurable")
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(false);
+    let conf = prop_bool(scope, d_obj, "configurable");
     if !conf {
         return;
     }
     let _ = proto.delete(scope, ck.into());
-    if let Some(obj_ctor) = get_prop(scope, scope.get_current_context().global(scope), "Object")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(obj_ctor) = prop_obj(scope, scope.get_current_context().global(scope), "Object") {
         let _ = super::blob_form_d1e::call_method(
             scope,
             obj_ctor,
@@ -99,12 +98,7 @@ pub(crate) fn ctor_last(scope: &mut v8::PinScope<'_, '_>, proto: Local<'_, v8::O
 // 10/11: SVGAnimatedNumberList (base/anim)
 // 12/13: SVGAnimatedRect (base/anim)
 
-unsafe extern "C" fn cb_anim_dual_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_anim_dual_get(scope, args, mut rv) {
     let mode = args.data().int32_value(scope).unwrap_or(0);
     let is_anim = (mode & 1) == 1;
     let kind = mode >> 1;
@@ -117,20 +111,15 @@ unsafe extern "C" fn cb_anim_dual_get(info: *const FunctionCallbackInfo) {
     }
     let el = get_prop(scope, bag, "el")
         .filter(|v| !v.is_null_or_undefined())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    let attr = get_prop(scope, bag, "attr")
-        .and_then(|v| v.to_string(scope))
-        .map(|s| s.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+        .and_then(as_obj);
+    let attr = prop_to_str(scope, bag, "attr").unwrap_or_default();
     let val: Local<v8::Object> = match kind {
         0 => {
             let def = match (get_num(scope, bag, "dv"), get_num(scope, bag, "du")) {
                 (Some(dv), Some(du)) => Some((dv, du as i32)),
                 _ => None,
             };
-            let no_pct = get_prop(scope, bag, "noPct")
-                .map(|v| v.boolean_value(scope))
-                .unwrap_or(false);
+            let no_pct = prop_bool(scope, bag, "noPct");
             mk_svg_length(scope, global, el, &attr, is_anim, def, no_pct)
         }
         1 => mk_svg_par(scope, global, el, is_anim),
@@ -142,7 +131,7 @@ unsafe extern "C" fn cb_anim_dual_get(info: *const FunctionCallbackInfo) {
     };
     set_prop(scope, bag, slot, val.into());
     rv.set(val.into());
-}
+});
 
 pub(crate) fn mk_svg_anim_length<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -195,40 +184,26 @@ pub(crate) fn mk_svg_anim_simple<'s>(
     o
 }
 
-unsafe extern "C" fn cb_mk_anim_length(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let el = Local::<v8::Object>::try_from(args.get(0)).ok();
+webidl_cb!(fn cb_mk_anim_length(scope, global, args, mut rv) {
+    let el = as_obj(args.get(0));
     let attr = args
         .get(1)
         .to_string(scope)
         .map(|s| s.to_rust_string_lossy(scope))
         .unwrap_or_default();
-    let def = Local::<v8::Array>::try_from(args.get(2))
-        .ok()
-        .and_then(|arr| {
-            let v0 = arr.get_index(scope, 0)?.number_value(scope)?;
-            let v1 = arr.get_index(scope, 1)?.int32_value(scope)?;
-            Some((v0, v1))
-        });
+    let def = as_arr(args.get(2)).and_then(|arr| {
+        let v0 = arr.get_index(scope, 0)?.number_value(scope)?;
+        let v1 = arr.get_index(scope, 1)?.int32_value(scope)?;
+        Some((v0, v1))
+    });
     let no_pct = args.get(3).boolean_value(scope);
     rv.set(mk_svg_anim_length(scope, global, el, &attr, def, no_pct).into());
-}
+});
 
-unsafe extern "C" fn cb_mk_anim_par(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let el = Local::<v8::Object>::try_from(args.get(0)).ok();
+webidl_cb!(fn cb_mk_anim_par(scope, global, args, mut rv) {
+    let el = as_obj(args.get(0));
     rv.set(mk_svg_anim_par(scope, global, el).into());
-}
+});
 
 fn mk_anim_simple_cb(info: *const FunctionCallbackInfo, iface: &str) {
     let info = unsafe { &*info };
@@ -237,7 +212,7 @@ fn mk_anim_simple_cb(info: *const FunctionCallbackInfo, iface: &str) {
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
-    let el = Local::<v8::Object>::try_from(args.get(0)).ok();
+    let el = as_obj(args.get(0));
     let attr = args
         .get(1)
         .to_string(scope)
@@ -299,35 +274,25 @@ fn anim_num_read(
     };
     let Some(el) = get_prop(scope, bag, "el")
         .filter(|v| !v.is_null_or_undefined())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     else {
         return get_num(scope, bag, "v").unwrap_or(0.0);
     };
     let pair = get_num(scope, bag, "pair").map(|n| n as i32);
     if let Some(el_bag) = svg_bag_get(scope, global, el.into()) {
-        if let Some(ov_arr) =
-            get_prop(scope, el_bag, "sdOv").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        {
+        if let Some(ov_arr) = prop_arr(scope, el_bag, "sdOv") {
             let idx = if pair == Some(1) { 1 } else { 0 };
-            if let Some(ov_v) = ov_arr
-                .get_index(scope, idx)
-                .and_then(|v| v.number_value(scope))
-            {
+            if let Some(ov_v) = idx_f64(scope, ov_arr, idx) {
                 return ov_v;
             }
         }
     }
     let def = get_num(scope, bag, "def").unwrap_or(0.0);
-    let attr = get_prop(scope, bag, "attr")
-        .and_then(|v| v.to_string(scope))
-        .map(|s| s.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let attr = prop_to_str(scope, bag, "attr").unwrap_or_default();
     let Some(a) = el_get_attr(scope, el, &attr) else {
         return def;
     };
-    let pct_div = get_prop(scope, bag, "pctDiv")
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(false);
+    let pct_div = prop_bool(scope, bag, "pctDiv");
     let trimmed = a.trim();
     if pct_div {
         if let Some(num_p) = trimmed.strip_suffix('%') {
@@ -352,34 +317,21 @@ fn anim_num_read(
     parse_svg_num(trimmed).unwrap_or(def)
 }
 
-unsafe extern "C" fn cb_anim_num_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_anim_num_get(scope, global, args, mut rv) {
     let n = anim_num_read(scope, global, args.this().into());
     rv.set(v8::Number::new(scope, n).into());
-}
+});
 
-unsafe extern "C" fn cb_anim_num_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_anim_num_set(scope, args) {
     let Some(nv) = args.get(0).number_value(scope) else {
         return;
     };
     let global = scope.get_current_context().global(scope);
     let bag = svg_bag_ensure(scope, global, args.this().into());
-    let attr = get_prop(scope, bag, "attr")
-        .and_then(|v| v.to_string(scope))
-        .map(|s| s.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let attr = prop_to_str(scope, bag, "attr").unwrap_or_default();
     if let Some(el) = get_prop(scope, bag, "el")
         .filter(|v| !v.is_null_or_undefined())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     {
         if !attr.is_empty() {
             let s = fmt_num(scope, nv);
@@ -388,16 +340,10 @@ unsafe extern "C" fn cb_anim_num_set(info: *const FunctionCallbackInfo) {
         }
     }
     set_num(scope, bag, "v", nv);
-}
+});
 
-unsafe extern "C" fn cb_mk_anim_number(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let el = Local::<v8::Object>::try_from(args.get(0)).ok();
+webidl_cb!(fn cb_mk_anim_number(scope, global, args, mut rv) {
+    let el = as_obj(args.get(0));
     let attr = args
         .get(1)
         .to_string(scope)
@@ -419,7 +365,7 @@ unsafe extern "C" fn cb_mk_anim_number(info: *const FunctionCallbackInfo) {
     };
     let pct_div = args.get(4).boolean_value(scope);
     rv.set(mk_svg_anim_number(scope, global, el, &attr, def, pair, pct_div).into());
-}
+});
 
 // ---------- SVGAnimatedEnumeration ------------------------------------------
 
@@ -463,7 +409,7 @@ fn anim_enum_read<'s>(
     let def = get_num(scope, bag, "def").map(|n| n as i32).unwrap_or(0);
     let Some(el) = get_prop(scope, bag, "el")
         .filter(|v| !v.is_null_or_undefined())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     else {
         let ov = get_num(scope, bag, "ov").unwrap_or(f64::from(def));
         return v8::Number::new(scope, ov).into();
@@ -477,22 +423,19 @@ fn anim_enum_read<'s>(
             };
             return v8::Integer::new(scope, code).into();
         }
-        if let Ok(custom_fn) = Local::<v8::Function>::try_from(custom_v) {
+        if let Some(custom_fn) = as_fn(custom_v) {
             if let Some(res) = custom_fn.call(scope, global.into(), &[el.into()]) {
                 return res;
             }
         }
     }
-    let attr = get_prop(scope, bag, "attr")
-        .and_then(|v| v.to_string(scope))
-        .map(|s| s.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let attr = prop_to_str(scope, bag, "attr").unwrap_or_default();
     let Some(a) = el_get_attr(scope, el, &attr) else {
         return v8::Integer::new(scope, def).into();
     };
     if let Some(kw) = get_prop(scope, bag, "kw")
         .filter(|v| !v.is_null_or_undefined())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     {
         let ak = v8_str(scope, &a);
         if kw.has_own_property(scope, ak.into()).unwrap_or(false) {
@@ -507,22 +450,12 @@ fn anim_enum_read<'s>(
     v8::Integer::new(scope, def).into()
 }
 
-unsafe extern "C" fn cb_anim_enum_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_anim_enum_get(scope, global, args, mut rv) {
     let v = anim_enum_read(scope, global, args.this().into());
     rv.set(v);
-}
+});
 
-unsafe extern "C" fn cb_anim_enum_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_anim_enum_set(scope, args) {
     let Some(nv) = args.get(0).number_value(scope) else {
         return;
     };
@@ -555,20 +488,17 @@ unsafe extern "C" fn cb_anim_enum_set(info: *const FunctionCallbackInfo) {
         if let (Some(el), Some(kw)) = (
             get_prop(scope, bag, "el")
                 .filter(|v| !v.is_null_or_undefined())
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+                .and_then(as_obj),
             get_prop(scope, bag, "kw")
                 .filter(|v| !v.is_null_or_undefined())
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+                .and_then(as_obj),
         ) {
             if let Some(names) = kw.get_own_property_names(scope, Default::default()) {
                 for i in 0..names.length() {
                     if let Some(k) = names.get_index(scope, i) {
                         if let Some(kv) = kw.get(scope, k).and_then(|x| x.number_value(scope)) {
                             if kv == nv {
-                                let attr = get_prop(scope, bag, "attr")
-                                    .and_then(|x| x.to_string(scope))
-                                    .map(|s| s.to_rust_string_lossy(scope))
-                                    .unwrap_or_default();
+                                let attr = prop_to_str(scope, bag, "attr").unwrap_or_default();
                                 if let Some(ks) = k.to_string(scope) {
                                     let k_str = ks.to_rust_string_lossy(scope);
                                     el_set_attr(scope, el, &attr, &k_str);
@@ -582,29 +512,21 @@ unsafe extern "C" fn cb_anim_enum_set(info: *const FunctionCallbackInfo) {
         }
     }
     set_num(scope, bag, "ov", nv);
-}
+});
 
-unsafe extern "C" fn cb_mk_anim_enum(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let el = Local::<v8::Object>::try_from(args.get(0)).ok();
+webidl_cb!(fn cb_mk_anim_enum(scope, global, args, mut rv) {
+    let el = as_obj(args.get(0));
     let attr = args
         .get(1)
         .to_string(scope)
         .map(|s| s.to_rust_string_lossy(scope))
         .unwrap_or_default();
-    let kw = Local::<v8::Object>::try_from(args.get(2))
-        .ok()
-        .filter(|v| !v.is_function());
+    let kw = as_obj(args.get(2)).filter(|v| !v.is_function());
     let def = args.get(3).int32_value(scope).unwrap_or(0);
     let custom = Some(args.get(4)).filter(|v| !v.is_null_or_undefined());
     let max = args.get(5).int32_value(scope).unwrap_or(0);
     rv.set(mk_svg_anim_enum(scope, global, el, &attr, kw, def, custom, max).into());
-}
+});
 
 // ---------- SVGAnimatedString -----------------------------------------------
 
@@ -627,7 +549,7 @@ fn anim_str_read(
     };
     let Some(el) = get_prop(scope, bag, "el")
         .filter(|v| !v.is_null_or_undefined())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     else {
         return get_prop(scope, bag, "v")
             .filter(|v| !v.is_null_or_undefined())
@@ -635,10 +557,7 @@ fn anim_str_read(
             .map(|s| s.to_rust_string_lossy(scope))
             .unwrap_or_default();
     };
-    let attr = get_prop(scope, bag, "attr")
-        .and_then(|v| v.to_string(scope))
-        .map(|s| s.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let attr = prop_to_str(scope, bag, "attr").unwrap_or_default();
     if let Some(a) = el_get_attr(scope, el, &attr) {
         return a;
     }
@@ -650,35 +569,22 @@ fn anim_str_read(
     String::new()
 }
 
-unsafe extern "C" fn cb_anim_str_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_anim_str_get(scope, global, args, mut rv) {
     let s = anim_str_read(scope, global, args.this().into());
     rv.set(v8_str(scope, &s).into());
-}
+});
 
-unsafe extern "C" fn cb_anim_str_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_anim_str_set(scope, args) {
     let Some(s_js) = args.get(0).to_string(scope) else {
         return;
     };
     let s = s_js.to_rust_string_lossy(scope);
     let global = scope.get_current_context().global(scope);
     let bag = svg_bag_ensure(scope, global, args.this().into());
-    let attr = get_prop(scope, bag, "attr")
-        .and_then(|v| v.to_string(scope))
-        .map(|x| x.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let attr = prop_to_str(scope, bag, "attr").unwrap_or_default();
     if let Some(el) = get_prop(scope, bag, "el")
         .filter(|v| !v.is_null_or_undefined())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     {
         if !attr.is_empty() {
             el_set_attr(scope, el, &attr, &s);
@@ -686,7 +592,7 @@ unsafe extern "C" fn cb_anim_str_set(info: *const FunctionCallbackInfo) {
         }
     }
     set_str(scope, bag, "v", &s);
-}
+});
 
 unsafe extern "C" fn cb_mk_anim_string(info: *const FunctionCallbackInfo) {
     mk_anim_simple_cb(info, "SVGAnimatedString");

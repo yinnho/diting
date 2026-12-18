@@ -18,7 +18,7 @@ use super::value_families::{
     build_iface, build_sub_iface, call_method, define_method_on, object_create,
     parse_optional_dict, reflect_construct, require_args, require_new, seal_iface,
 };
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, ReturnValue};
+use v8::{Local, Name};
 
 const STORAGE_QUOTA_BYTES: usize = 5 * 1024 * 1024;
 
@@ -53,9 +53,9 @@ pub(super) fn storage_origin(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<v8::Object>,
 ) -> Option<String> {
-    let lk = v8::String::new(scope, "location").unwrap();
-    let loc = Local::<v8::Object>::try_from(global.get(scope, lk.into())?).ok()?;
-    let ok = v8::String::new(scope, "origin").unwrap();
+    let lk = istr(scope, b"location");
+    let loc = as_obj(global.get(scope, lk.into())?)?;
+    let ok = istr(scope, b"origin");
     let orig = loc.get(scope, ok.into())?.to_rust_string_lossy(scope);
     if orig.is_empty() || orig == "null" {
         None
@@ -69,7 +69,7 @@ fn storage_backing_parts<'s>(
     backing: Local<'_, v8::Array>,
 ) -> Option<(bool, Local<'s, v8::Object>)> {
     let persistent = backing.get_index(scope, 0)?.boolean_value(scope);
-    let fallback_data = Local::<v8::Object>::try_from(backing.get_index(scope, 1)?).ok()?;
+    let fallback_data = as_obj(backing.get_index(scope, 1)?)?;
     let global = scope.get_current_context().global(scope);
     let owner_win = storage_backing_owner(scope, backing);
     if let (Some((_, skey)), Some(ctx)) = (
@@ -77,15 +77,12 @@ fn storage_backing_parts<'s>(
         storage_ctx_array(scope, global),
     ) {
         let map_idx = if persistent { 2 } else { 3 };
-        if let Some(areas_map) = ctx
-            .get_index(scope, map_idx)
-            .and_then(|v| Local::<v8::Map>::try_from(v).ok())
-        {
+        if let Some(areas_map) = idx_map(scope, ctx, map_idx) {
             let sk_v = v8::String::new(scope, &skey).unwrap();
             if let Some(existing) = areas_map
                 .get(scope, sk_v.into())
                 .filter(|v| !v.is_undefined())
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
             {
                 return Some((persistent, existing));
             }
@@ -111,11 +108,8 @@ fn storage_ensure_loaded(scope: &mut v8::PinScope<'_, '_>, backing: Local<v8::Ar
     let Some((_, skey)) = win_storage_identity(tc, global, owner_win) else {
         return;
     };
-    let ops_k = v8::String::new(tc, "_OPS").unwrap();
-    let Some(ops) = global
-        .get(tc, ops_k.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let ops_k = istr(tc, b"_OPS");
+    let Some(ops) = global.get(tc, ops_k.into()).and_then(as_obj) else {
         return;
     };
     let orig_v: Local<v8::Value> = v8::String::new(tc, &skey).unwrap().into();
@@ -124,7 +118,7 @@ fn storage_ensure_loaded(scope: &mut v8::PinScope<'_, '_>, backing: Local<v8::Ar
         .unwrap_or(0.0);
     let epochs_map = storage_ctx_array(tc, global)
         .and_then(|ctx| ctx.get_index(tc, 5))
-        .and_then(|v| Local::<v8::Map>::try_from(v).ok());
+        .and_then(as_map);
     if cur_epoch > 0.0 {
         if let Some(em) = epochs_map {
             if em
@@ -145,7 +139,7 @@ fn storage_ensure_loaded(scope: &mut v8::PinScope<'_, '_>, backing: Local<v8::Ar
     let Some(parsed) = v8::json::parse(tc, raw_s) else {
         return;
     };
-    let Ok(entries) = Local::<v8::Object>::try_from(parsed) else {
+    let Some(entries) = as_obj(parsed) else {
         return;
     };
     if let Some(old_keys) = data.get_own_property_names(tc, v8::GetPropertyNamesArgs::default()) {
@@ -192,22 +186,19 @@ fn storage_flush(
     let Some((_, skey)) = win_storage_identity(tc, global, owner_win) else {
         return;
     };
-    let ops_k = v8::String::new(tc, "_OPS").unwrap();
-    let Some(ops) = global
-        .get(tc, ops_k.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let ops_k = istr(tc, b"_OPS");
+    let Some(ops) = global.get(tc, ops_k.into()).and_then(as_obj) else {
         return;
     };
     let payload = v8::Object::new(tc);
-    let ok = v8::String::new(tc, "__diting_op").unwrap();
+    let ok = istr(tc, b"__diting_op");
     let _ = payload.set(tc, ok.into(), v8::String::new(tc, op).unwrap().into());
     if let Some(k) = key {
-        let kk = v8::String::new(tc, "key").unwrap();
+        let kk = istr(tc, b"key");
         let _ = payload.set(tc, kk.into(), v8::String::new(tc, k).unwrap().into());
     }
     if let Some(v) = val {
-        let vk = v8::String::new(tc, "value").unwrap();
+        let vk = istr(tc, b"value");
         let _ = payload.set(tc, vk.into(), v8::String::new(tc, v).unwrap().into());
     }
     let Some(json) = v8::json::stringify(tc, payload.into()) else {
@@ -220,7 +211,7 @@ fn storage_flush(
     {
         if let Some(em) = storage_ctx_array(tc, global)
             .and_then(|ctx| ctx.get_index(tc, 5))
-            .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+            .and_then(as_map)
         {
             let ev = v8::Number::new(tc, next_ep);
             let _ = em.set(tc, orig_v, ev.into());
@@ -348,30 +339,20 @@ fn lookup_storage_backing<'s>(
     data_slot: Local<'_, v8::Value>,
     this: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Array>> {
-    let wm = Local::<v8::Object>::try_from(read_patch_slot(scope, data_slot)?).ok()?;
-    Local::<v8::Array>::try_from(wm_get(scope, wm, this.into())?).ok()
+    let wm = as_obj(read_patch_slot(scope, data_slot)?)?;
+    as_arr(wm_get(scope, wm, this.into())?)
 }
 
-unsafe extern "C" fn cb_storage_illegal_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_storage_illegal_ctor(scope, args) {
     let prefix = if args.is_construct_call() {
         "Failed to construct 'Storage'"
     } else {
         ""
     };
     fail(scope, "Illegal constructor", Some(prefix));
-}
+});
 
-unsafe extern "C" fn cb_storage_len_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
+webidl_cb!(fn cb_storage_len_get(scope, args, mut rv) {
     let Some(backing) = lookup_storage_backing(scope, args.data(), args.this()) else {
         illegal_invocation(scope);
         return;
@@ -382,28 +363,17 @@ unsafe extern "C" fn cb_storage_len_get(info: *const FunctionCallbackInfo) {
         .map(|a| a.length())
         .unwrap_or(0);
     rv.set(v8::Integer::new_from_unsigned(scope, len).into());
-}
+});
 
-unsafe extern "C" fn cb_storage_clear(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-
+webidl_cb!(fn cb_storage_clear(scope, args) {
     let Some(backing) = lookup_storage_backing(scope, args.data(), args.this()) else {
         illegal_invocation(scope);
         return;
     };
     storage_clear_inner(scope, backing);
-}
+});
 
-unsafe extern "C" fn cb_storage_get_item(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
+webidl_cb!(fn cb_storage_get_item(scope, args, mut rv) {
     let Some(backing) = lookup_storage_backing(scope, args.data(), args.this()) else {
         illegal_invocation(scope);
         return;
@@ -416,15 +386,9 @@ unsafe extern "C" fn cb_storage_get_item(info: *const FunctionCallbackInfo) {
         return;
     };
     rv.set(storage_get_item_inner(scope, backing, k));
-}
+});
 
-unsafe extern "C" fn cb_storage_key(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
+webidl_cb!(fn cb_storage_key(scope, args, mut rv) {
     let Some(backing) = lookup_storage_backing(scope, args.data(), args.this()) else {
         illegal_invocation(scope);
         return;
@@ -450,14 +414,9 @@ unsafe extern "C" fn cb_storage_key(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set(v8::null(scope).into());
-}
+});
 
-unsafe extern "C" fn cb_storage_remove_item(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-
+webidl_cb!(fn cb_storage_remove_item(scope, args) {
     let Some(backing) = lookup_storage_backing(scope, args.data(), args.this()) else {
         illegal_invocation(scope);
         return;
@@ -470,14 +429,9 @@ unsafe extern "C" fn cb_storage_remove_item(info: *const FunctionCallbackInfo) {
         return;
     };
     storage_remove_item_inner(scope, backing, k);
-}
+});
 
-unsafe extern "C" fn cb_storage_set_item(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-
+webidl_cb!(fn cb_storage_set_item(scope, args) {
     let Some(backing) = lookup_storage_backing(scope, args.data(), args.this()) else {
         illegal_invocation(scope);
         return;
@@ -493,11 +447,13 @@ unsafe extern "C" fn cb_storage_set_item(info: *const FunctionCallbackInfo) {
         return;
     };
     let _ = storage_set_item_inner(scope, backing, k, v);
-}
+});
 
 // --- Storage Proxy traps ---
 
-use super::v8_util::reflect_call;
+use super::v8_util::{
+    as_arr, as_map, as_obj, idx_map, idx_obj, idx_str, idx_u32, istr, reflect_call, webidl_cb,
+};
 
 fn is_named_storage_prop(
     scope: &mut v8::PinScope<'_, '_>,
@@ -522,20 +478,14 @@ fn proxy_backing_from_data<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     data: Local<'s, v8::Value>,
 ) -> Option<Local<'s, v8::Array>> {
-    if let Ok(arr) = Local::<v8::Array>::try_from(data) {
+    if let Some(arr) = as_arr(data) {
         return Some(arr);
     }
-    read_patch_slot(scope, data).and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    read_patch_slot(scope, data).and_then(as_arr)
 }
 
-unsafe extern "C" fn cb_storage_proxy_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Ok(target) = Local::<v8::Object>::try_from(args.get(0)) else {
+webidl_cb!(fn cb_storage_proxy_get(scope, args, mut rv) {
+    let Some(target) = as_obj(args.get(0)) else {
         return;
     };
     let prop = args.get(1);
@@ -555,16 +505,10 @@ unsafe extern "C" fn cb_storage_proxy_get(info: *const FunctionCallbackInfo) {
     if let Some(res) = reflect_call(scope, "get", &[target.into(), prop, receiver]) {
         rv.set(res);
     }
-}
+});
 
-unsafe extern "C" fn cb_storage_proxy_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Ok(target) = Local::<v8::Object>::try_from(args.get(0)) else {
+webidl_cb!(fn cb_storage_proxy_set(scope, args, mut rv) {
+    let Some(target) = as_obj(args.get(0)) else {
         return;
     };
     let prop = args.get(1);
@@ -589,24 +533,18 @@ unsafe extern "C" fn cb_storage_proxy_set(info: *const FunctionCallbackInfo) {
     if let Some(res) = reflect_call(scope, "set", &[target.into(), prop, val, receiver]) {
         rv.set(res);
     }
-}
+});
 
-unsafe extern "C" fn cb_storage_proxy_defprop(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Ok(target) = Local::<v8::Object>::try_from(args.get(0)) else {
+webidl_cb!(fn cb_storage_proxy_defprop(scope, args, mut rv) {
+    let Some(target) = as_obj(args.get(0)) else {
         return;
     };
     let prop = args.get(1);
     let desc = args.get(2);
     if prop.is_string() && !is_own_storage_prop(scope, target, prop) {
-        if let Ok(d) = Local::<v8::Object>::try_from(desc) {
-            let gk = v8::String::new(scope, "get").unwrap();
-            let sk = v8::String::new(scope, "set").unwrap();
+        if let Some(d) = as_obj(desc) {
+            let gk = istr(scope, b"get");
+            let sk = istr(scope, b"set");
             if !d.has(scope, gk.into()).unwrap_or(false)
                 && !d.has(scope, sk.into()).unwrap_or(false)
             {
@@ -614,7 +552,7 @@ unsafe extern "C" fn cb_storage_proxy_defprop(info: *const FunctionCallbackInfo)
                     proxy_backing_from_data(scope, args.data()),
                     Local::<v8::String>::try_from(prop),
                 ) {
-                    let vk = v8::String::new(scope, "value").unwrap();
+                    let vk = istr(scope, b"value");
                     let val = d
                         .get(scope, vk.into())
                         .unwrap_or_else(|| v8::undefined(scope).into());
@@ -634,16 +572,10 @@ unsafe extern "C" fn cb_storage_proxy_defprop(info: *const FunctionCallbackInfo)
     if let Some(res) = reflect_call(scope, "defineProperty", &[target.into(), prop, desc]) {
         rv.set(res);
     }
-}
+});
 
-unsafe extern "C" fn cb_storage_proxy_delprop(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Ok(target) = Local::<v8::Object>::try_from(args.get(0)) else {
+webidl_cb!(fn cb_storage_proxy_delprop(scope, args, mut rv) {
+    let Some(target) = as_obj(args.get(0)) else {
         return;
     };
     let prop = args.get(1);
@@ -660,15 +592,9 @@ unsafe extern "C" fn cb_storage_proxy_delprop(info: *const FunctionCallbackInfo)
     if let Some(res) = reflect_call(scope, "deleteProperty", &[target.into(), prop]) {
         rv.set(res);
     }
-}
+});
 
-unsafe extern "C" fn cb_storage_proxy_has(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
+webidl_cb!(fn cb_storage_proxy_has(scope, args, mut rv) {
     let target = args.get(0);
     let prop = args.get(1);
     if reflect_call(scope, "has", &[target, prop])
@@ -690,16 +616,10 @@ unsafe extern "C" fn cb_storage_proxy_has(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set(v8::Boolean::new(scope, false).into());
-}
+});
 
-unsafe extern "C" fn cb_storage_proxy_gopd(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Ok(target) = Local::<v8::Object>::try_from(args.get(0)) else {
+webidl_cb!(fn cb_storage_proxy_gopd(scope, args, mut rv) {
+    let Some(target) = as_obj(args.get(0)) else {
         return;
     };
     let prop = args.get(1);
@@ -733,16 +653,10 @@ unsafe extern "C" fn cb_storage_proxy_gopd(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set(v8::undefined(scope).into());
-}
+});
 
-unsafe extern "C" fn cb_storage_proxy_ownkeys(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Ok(target) = Local::<v8::Object>::try_from(args.get(0)) else {
+webidl_cb!(fn cb_storage_proxy_ownkeys(scope, args, mut rv) {
+    let Some(target) = as_obj(args.get(0)) else {
         return;
     };
     let set = v8::Set::new(scope);
@@ -762,9 +676,7 @@ unsafe extern "C" fn cb_storage_proxy_ownkeys(info: *const FunctionCallbackInfo)
             }
         }
     }
-    if let Some(own) = reflect_call(scope, "ownKeys", &[target.into()])
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    if let Some(own) = reflect_call(scope, "ownKeys", &[target.into()]).and_then(as_arr) {
         for i in 0..own.length() {
             if let Some(k) = own.get_index(scope, i) {
                 let _ = set.add(scope, k);
@@ -772,7 +684,7 @@ unsafe extern "C" fn cb_storage_proxy_ownkeys(info: *const FunctionCallbackInfo)
         }
     }
     rv.set(set.as_array(scope).into());
-}
+});
 
 // --- StorageEvent ---
 
@@ -786,28 +698,15 @@ fn is_storage_obj(
         && wm_get(scope, storage_wm, v).is_some_and(|x| !x.is_undefined())
 }
 
-unsafe extern "C" fn cb_storage_ev_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
+webidl_cb!(fn cb_storage_ev_ctor(scope, args, mut rv) {
     const CTX: &str = "Failed to construct 'StorageEvent'";
     if !require_new(scope, &args, CTX) || !require_args(scope, args.length(), 1, CTX) {
         return;
     }
-    let Some(data) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
-    let (Some(ev_wm), Some(storage_wm)) = (
-        data.get_index(scope, 0)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        data.get_index(scope, 1)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-    ) else {
+    let (Some(ev_wm), Some(storage_wm)) = (idx_obj(scope, data, 0), idx_obj(scope, data, 1)) else {
         return;
     };
     let Some(type_s) = dom_string(scope, args.get(0), CTX) else {
@@ -854,7 +753,7 @@ unsafe extern "C" fn cb_storage_ev_ctor(info: *const FunctionCallbackInfo) {
                 *slot = v8::String::new(scope, &s).unwrap().into();
             }
         }
-        let ka = v8::String::new(scope, "storageArea").unwrap();
+        let ka = istr(scope, b"storageArea");
         let Some(raw_a) = o.get(scope, ka.into()) else {
             return;
         };
@@ -869,7 +768,7 @@ unsafe extern "C" fn cb_storage_ev_ctor(info: *const FunctionCallbackInfo) {
             }
             area_v = raw_a;
         }
-        let ku = v8::String::new(scope, "url").unwrap();
+        let ku = istr(scope, b"url");
         let Some(raw_u) = o.get(scope, ku.into()) else {
             return;
         };
@@ -890,68 +789,38 @@ unsafe extern "C" fn cb_storage_ev_ctor(info: *const FunctionCallbackInfo) {
     vals.set_index(scope, 4, area_v);
     wm_set(scope, ev_wm, self_v, vals.into());
     rv.set(self_v);
-}
+});
 
-unsafe extern "C" fn cb_storage_ev_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(data) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_storage_ev_get(scope, args, mut rv) {
+    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         illegal_invocation(scope);
         return;
     };
-    let Some(ev_wm) = data
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(ev_wm) = idx_obj(scope, data, 0) else {
         illegal_invocation(scope);
         return;
     };
-    let idx = data
-        .get_index(scope, 1)
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
-    let Some(vals) =
-        wm_get(scope, ev_wm, args.this().into()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let idx = idx_u32(scope, data, 1).unwrap_or(0);
+    let Some(vals) = wm_get(scope, ev_wm, args.this().into()).and_then(as_arr) else {
         illegal_invocation(scope);
         return;
     };
     if let Some(v) = vals.get_index(scope, idx) {
         rv.set(v);
     }
-}
+});
 
-unsafe extern "C" fn cb_storage_ev_init(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(data) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_storage_ev_init(scope, args) {
+    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         illegal_invocation(scope);
         return;
     };
-    let (Some(ev_wm), Some(storage_wm)) = (
-        data.get_index(scope, 0)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        data.get_index(scope, 1)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-    ) else {
+    let (Some(ev_wm), Some(storage_wm)) = (idx_obj(scope, data, 0), idx_obj(scope, data, 1)) else {
         illegal_invocation(scope);
         return;
     };
     let this = args.this();
-    let Some(vals) =
-        wm_get(scope, ev_wm, this.into()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(vals) = wm_get(scope, ev_wm, this.into()).and_then(as_arr) else {
         illegal_invocation(scope);
         return;
     };
@@ -1003,7 +872,7 @@ unsafe extern "C" fn cb_storage_ev_init(info: *const FunctionCallbackInfo) {
     vals.set_index(scope, 2, a5);
     vals.set_index(scope, 3, a6);
     vals.set_index(scope, 4, a7);
-}
+});
 
 fn create_storage_proxy<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -1019,7 +888,7 @@ fn create_storage_proxy<'s>(
     backing.set_index(scope, 0, v8::Boolean::new(scope, persistent).into());
     backing.set_index(scope, 1, data.into());
     backing.set_index(scope, 2, owner_win.into());
-    let hide_k = v8::String::new(scope, "__ditingWinSlotHide").unwrap();
+    let hide_k = istr(scope, b"__ditingWinSlotHide");
     let post_snapshot = global
         .has_own_property(scope, hide_k.into())
         .unwrap_or(false);
@@ -1051,14 +920,7 @@ fn create_storage_proxy<'s>(
     Some(proxy_obj)
 }
 
-unsafe extern "C" fn cb_win_storage_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_win_storage_get(scope, global, args, mut rv) {
     let persistent = args.data().boolean_value(scope);
     let prop_name = if persistent {
         "localStorage"
@@ -1067,8 +929,8 @@ unsafe extern "C" fn cb_win_storage_get(info: *const FunctionCallbackInfo) {
     };
 
     let this_obj = args.this();
-    let fe_k = v8::String::new(scope, "frameElement").unwrap();
-    let win_k = v8::String::new(scope, "window").unwrap();
+    let fe_k = istr(scope, b"frameElement");
+    let win_k = istr(scope, b"window");
     let target_win = if this_obj.strict_equals(global.into())
         || this_obj
             .has_own_property(scope, fe_k.into())
@@ -1101,12 +963,9 @@ unsafe extern "C" fn cb_win_storage_get(info: *const FunctionCallbackInfo) {
         return;
     };
     let (Some(sp), Some(storage_wm), Some(win_cache_wm)) = (
-        ctx.get_index(scope, 0)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        ctx.get_index(scope, 1)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        ctx.get_index(scope, 4)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        idx_obj(scope, ctx, 0),
+        idx_obj(scope, ctx, 1),
+        idx_obj(scope, ctx, 4),
     ) else {
         return;
     };
@@ -1114,9 +973,7 @@ unsafe extern "C" fn cb_win_storage_get(info: *const FunctionCallbackInfo) {
     let cache_tag = win_storage_identity(scope, global, target_win)
         .map(|(_, sk)| sk)
         .unwrap_or_else(|| "about:blank".to_string());
-    let cache_entry = match wm_get(scope, win_cache_wm, target_win.into())
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    let cache_entry = match wm_get(scope, win_cache_wm, target_win.into()).and_then(as_arr) {
         Some(arr) => arr,
         None => {
             let arr = v8::Array::new(scope, 4);
@@ -1130,10 +987,7 @@ unsafe extern "C" fn cb_win_storage_get(info: *const FunctionCallbackInfo) {
         (2u32, 3u32)
     };
     if let (Some(prev_tag), Some(prev_proxy)) = (
-        cache_entry
-            .get_index(scope, tag_idx)
-            .filter(|v| v.is_string())
-            .map(|v| v.to_rust_string_lossy(scope)),
+        idx_str(scope, cache_entry, tag_idx),
         cache_entry
             .get_index(scope, proxy_idx)
             .filter(|v| v.is_object() && !v.is_null()),
@@ -1151,7 +1005,7 @@ unsafe extern "C" fn cb_win_storage_get(info: *const FunctionCallbackInfo) {
         cache_entry.set_index(scope, proxy_idx, proxy.into());
         rv.set(proxy.into());
     }
-}
+});
 
 pub(super) fn install_window_storage_accessors(
     scope: &mut v8::PinScope<'_, '_>,
@@ -1188,7 +1042,7 @@ pub fn install_storage_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
             if let Some(gf) =
                 make_native_fn(scope, cb_storage_len_get, "get length", 0, Some(swm_slot))
             {
-                let lk: Local<Name> = v8::String::new(scope, "length").unwrap().into();
+                let lk: Local<Name> = istr(scope, b"length").into();
                 define_accessor(scope, &h, sp, lk, Some(gf), None, true, true);
             }
             define_method_on(scope, sp, "clear", 0, cb_storage_clear, Some(swm_slot));

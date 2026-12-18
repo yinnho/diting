@@ -1,6 +1,7 @@
 //! Web Animations easing, EffectTiming math, and Keyframe normalization (Phase C3c-3).
 
 use super::convert::{dom_string, fail};
+use super::v8_util::{as_arr, as_fn, as_obj, idx_obj, idx_str_lossy, istr};
 use super::value_families::call_method;
 use v8::Local;
 
@@ -232,7 +233,7 @@ impl Timing {
                 .map(|v| v.to_rust_string_lossy(sc))
                 .unwrap_or_else(|| def.to_string())
         };
-        let dk = v8::String::new(scope, "duration").unwrap();
+        let dk = istr(scope, b"duration");
         let (duration_auto, duration) = match o.get(scope, dk.into()) {
             Some(v) if v.is_string() => (true, 0.0),
             Some(v) => (false, v.number_value(scope).unwrap_or(0.0)),
@@ -296,7 +297,7 @@ pub(super) fn parse_timing(
         }
         return Some(t);
     }
-    let Ok(o) = Local::<v8::Object>::try_from(src) else {
+    let Some(o) = as_obj(src) else {
         return Some(t);
     };
     fn get<'s>(
@@ -603,11 +604,11 @@ fn kf_entries_to_js<'s>(
             let vs: Local<v8::Value> = v8::String::new(scope, pv).unwrap().into();
             props.set(scope, ks.into(), vs);
         }
-        let pk = v8::String::new(scope, "props").unwrap();
-        let ok = v8::String::new(scope, "offset").unwrap();
-        let ek = v8::String::new(scope, "easing").unwrap();
-        let ck = v8::String::new(scope, "composite").unwrap();
-        let cpk = v8::String::new(scope, "computed").unwrap();
+        let pk = istr(scope, b"props");
+        let ok = istr(scope, b"offset");
+        let ek = istr(scope, b"easing");
+        let ck = istr(scope, b"composite");
+        let cpk = istr(scope, b"computed");
         o.set(scope, pk.into(), props.into());
         let ov: Local<v8::Value> = match e.offset {
             Some(n) => v8::Number::new(scope, n).into(),
@@ -636,10 +637,7 @@ fn own_enum_keys(scope: &mut v8::PinScope<'_, '_>, obj: Local<v8::Object>) -> Ve
         return Vec::new();
     };
     (0..arr.length())
-        .filter_map(|i| {
-            arr.get_index(scope, i)
-                .map(|v| v.to_rust_string_lossy(scope))
-        })
+        .filter_map(|i| idx_str_lossy(scope, arr, i))
         .collect()
 }
 
@@ -655,15 +653,15 @@ pub(super) fn parse_keyframes<'s>(
     if !obj_check(scope, v, pre, param) {
         return None;
     }
-    let vo = Local::<v8::Object>::try_from(v).ok()?;
+    let vo = as_obj(v)?;
     let sym_iter: Local<v8::Value> = v8::Symbol::get_iterator(scope).into();
     let iter_prop = vo.get(scope, sym_iter)?;
 
     if iter_prop.is_function() {
-        let iter_fn = Local::<v8::Function>::try_from(iter_prop).ok()?;
-        let iter_o = Local::<v8::Object>::try_from(iter_fn.call(scope, vo.into(), &[])?).ok()?;
-        let dk = v8::String::new(scope, "done").unwrap();
-        let vk = v8::String::new(scope, "value").unwrap();
+        let iter_fn = as_fn(iter_prop)?;
+        let iter_o = as_obj(iter_fn.call(scope, vo.into(), &[])?)?;
+        let dk = istr(scope, b"done");
+        let vk = istr(scope, b"value");
         const MAX_KEYFRAMES: usize = 16_384;
         let mut out: Vec<KfEntry> = Vec::new();
         loop {
@@ -677,8 +675,7 @@ pub(super) fn parse_keyframes<'s>(
                 );
                 return None;
             }
-            let step =
-                Local::<v8::Object>::try_from(call_method(scope, iter_o, "next", &[])?).ok()?;
+            let step = as_obj(call_method(scope, iter_o, "next", &[])?)?;
             if step
                 .get(scope, dk.into())
                 .map(|x| x.boolean_value(scope))
@@ -690,7 +687,7 @@ pub(super) fn parse_keyframes<'s>(
             if !obj_check(scope, item, pre, param) {
                 return None;
             }
-            let io = Local::<v8::Object>::try_from(item).ok()?;
+            let io = as_obj(item)?;
             let mut e = KfEntry {
                 props: Vec::new(),
                 offset: None,
@@ -698,17 +695,17 @@ pub(super) fn parse_keyframes<'s>(
                 composite: "auto".to_string(),
                 computed: 0.0,
             };
-            let ck = v8::String::new(scope, "composite").unwrap();
+            let ck = istr(scope, b"composite");
             let cv = io.get(scope, ck.into())?;
             if !cv.is_undefined() {
                 e.composite = kf_composite_enum(scope, cv, pre, "BaseKeyframe")?;
             }
-            let ek = v8::String::new(scope, "easing").unwrap();
+            let ek = istr(scope, b"easing");
             let ev = io.get(scope, ek.into())?;
             if !ev.is_undefined() {
                 e.easing = kf_easing(scope, ev, pre)?;
             }
-            let ok = v8::String::new(scope, "offset").unwrap();
+            let ok = istr(scope, b"offset");
             let ov = io.get(scope, ok.into())?;
             if !ov.is_null_or_undefined() {
                 e.offset = Some(ov.number_value(scope)?);
@@ -784,11 +781,11 @@ pub(super) fn parse_keyframes<'s>(
     }
 
     // Property-indexed keyframes
-    let ck = v8::String::new(scope, "composite").unwrap();
+    let ck = istr(scope, b"composite");
     let cv = vo.get(scope, ck.into())?;
     let composites: Vec<String> = if cv.is_undefined() {
         Vec::new()
-    } else if let Ok(arr) = Local::<v8::Array>::try_from(cv) {
+    } else if let Some(arr) = as_arr(cv) {
         let mut res = Vec::with_capacity((arr.length() as usize).min(4_096));
         for i in 0..arr.length() {
             if (i & 1023) == 1023 && scope.is_execution_terminating() {
@@ -813,11 +810,11 @@ pub(super) fn parse_keyframes<'s>(
             "BasePropertyIndexedKeyframe",
         )?]
     };
-    let ek = v8::String::new(scope, "easing").unwrap();
+    let ek = istr(scope, b"easing");
     let ev = vo.get(scope, ek.into())?;
     let easings: Vec<String> = if ev.is_undefined() {
         Vec::new()
-    } else if let Ok(arr) = Local::<v8::Array>::try_from(ev) {
+    } else if let Some(arr) = as_arr(ev) {
         let mut res = Vec::with_capacity((arr.length() as usize).min(4_096));
         for i in 0..arr.length() {
             if (i & 1023) == 1023 && scope.is_execution_terminating() {
@@ -830,11 +827,11 @@ pub(super) fn parse_keyframes<'s>(
     } else {
         vec![kf_easing(scope, ev, pre)?]
     };
-    let ok = v8::String::new(scope, "offset").unwrap();
+    let ok = istr(scope, b"offset");
     let ov = vo.get(scope, ok.into())?;
     let offsets: Option<Vec<Option<f64>>> = if ov.is_null_or_undefined() {
         None
-    } else if let Ok(arr) = Local::<v8::Array>::try_from(ov) {
+    } else if let Some(arr) = as_arr(ov) {
         let mut res = Vec::with_capacity((arr.length() as usize).min(4_096));
         for i in 0..arr.length() {
             if (i & 1023) == 1023 && scope.is_execution_terminating() {
@@ -883,7 +880,7 @@ pub(super) fn parse_keyframes<'s>(
         }
         let ks = v8::String::new(scope, &k).unwrap();
         let raw = vo.get(scope, ks.into())?;
-        let vals: Vec<Local<v8::Value>> = if let Ok(arr) = Local::<v8::Array>::try_from(raw) {
+        let vals: Vec<Local<v8::Value>> = if let Some(arr) = as_arr(raw) {
             (0..arr.length())
                 .filter_map(|i| arr.get_index(scope, i))
                 .collect()
@@ -954,24 +951,18 @@ pub(super) fn kf_out<'s>(
     list: Local<'_, v8::Array>,
 ) -> Local<'s, v8::Array> {
     let out = v8::Array::new(scope, list.length() as i32);
-    let pk = v8::String::new(scope, "props").unwrap();
-    let ok = v8::String::new(scope, "offset").unwrap();
-    let cpk = v8::String::new(scope, "computed").unwrap();
-    let cok = v8::String::new(scope, "computedOffset").unwrap();
-    let ek = v8::String::new(scope, "easing").unwrap();
-    let ck = v8::String::new(scope, "composite").unwrap();
+    let pk = istr(scope, b"props");
+    let ok = istr(scope, b"offset");
+    let cpk = istr(scope, b"computed");
+    let cok = istr(scope, b"computedOffset");
+    let ek = istr(scope, b"easing");
+    let ck = istr(scope, b"composite");
     for i in 0..list.length() {
-        let Some(item) = list
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(item) = idx_obj(scope, list, i) else {
             continue;
         };
         let dst = v8::Object::new(scope);
-        if let Some(props) = item
-            .get(scope, pk.into())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(props) = item.get(scope, pk.into()).and_then(as_obj) {
             for k in own_enum_keys(scope, props) {
                 let ks = v8::String::new(scope, &k).unwrap();
                 if let Some(v) = props.get(scope, ks.into()) {
@@ -1030,22 +1021,16 @@ pub(super) fn interpolate_prop(
     prop: &str,
     x: f64,
 ) -> Option<String> {
-    let pk = v8::String::new(scope, "props").unwrap();
-    let cpk = v8::String::new(scope, "computed").unwrap();
-    let ek = v8::String::new(scope, "easing").unwrap();
+    let pk = istr(scope, b"props");
+    let cpk = istr(scope, b"computed");
+    let ek = istr(scope, b"easing");
     let prop_k = v8::String::new(scope, prop).unwrap();
     let mut ks: Vec<(f64, String, String)> = Vec::new();
     for i in 0..kfs.length() {
-        let Some(item) = kfs
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(item) = idx_obj(scope, kfs, i) else {
             continue;
         };
-        let Some(props) = item
-            .get(scope, pk.into())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(props) = item.get(scope, pk.into()).and_then(as_obj) else {
             continue;
         };
         if props

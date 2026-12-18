@@ -15,14 +15,12 @@ use super::finalize_window::{
     alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, RawCb,
 };
 use super::notification_api::call_event_state_trusted;
+use super::v8_util::{as_arr, as_fn, as_obj, istr, prop_obj, webidl_cb};
 use super::value_families::{build_iface, build_sub_iface, define_method_on, seal_iface};
 use super::webmcp_form_js::WEBMCP_FORMS_JS;
 use super::webmcp_js::WEBMCP_HELPERS_JS;
 use crate::webmcp::{normalize_secure_origin, validate_tool_name};
-use v8::{
-    FunctionCallbackArguments, FunctionCallbackInfo, IntegrityLevel, Local, Name,
-    PropertyAttribute, ReturnValue,
-};
+use v8::{IntegrityLevel, Local, Name, PropertyAttribute};
 
 const MAX_WEBMCP_EMIT_BYTES: usize = 2 * 1024 * 1024;
 
@@ -39,7 +37,7 @@ pub(crate) fn stamp_document_brand(scope: &mut v8::PinScope<'_, '_>, doc: Local<
 }
 
 fn is_branded_document(scope: &mut v8::PinScope<'_, '_>, val: Local<'_, v8::Value>) -> bool {
-    let Ok(obj) = Local::<v8::Object>::try_from(val) else {
+    let Some(obj) = as_obj(val) else {
         return false;
     };
     let k = v8::String::new_from_one_byte(
@@ -65,7 +63,7 @@ fn install_frozen_hidden(
     name: &str,
     val: Local<'_, v8::Value>,
 ) {
-    if let Ok(obj) = Local::<v8::Object>::try_from(val) {
+    if let Some(obj) = as_obj(val) {
         let _ = obj.set_integrity_level(scope, IntegrityLevel::Frozen);
     }
     let k = v8_str(scope, name);
@@ -88,138 +86,107 @@ pub(crate) fn webmcp_external_refs() -> [RawCb; 8] {
     ]
 }
 
-unsafe extern "C" fn cb_mc_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_mc_ctor(scope) {
     illegal_constructor(scope);
-}
+});
 
-/// Calls the script function stored in the data slot with the receiver and
-/// arguments of this native call; a pending exception simply propagates.
-unsafe extern "C" fn cb_mc_call(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(f) = read_patch_slot(scope, args.data())
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        .and_then(|a| a.get_index(scope, 0))
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
-        return;
-    };
-    let argv: Vec<Local<v8::Value>> = (0..args.length()).map(|i| args.get(i)).collect();
-    if let Some(out) = f.call(scope, args.this().into(), &argv) {
-        rv.set(out);
+webidl_cb!(
+    /// Calls the script function stored in the data slot with the receiver and
+    /// arguments of this native call; a pending exception simply propagates.
+    fn cb_mc_call(scope, args, mut rv) {
+        let Some(f) = read_patch_slot(scope, args.data())
+            .and_then(as_arr)
+            .and_then(|a| a.get_index(scope, 0))
+            .and_then(as_fn)
+        else {
+            return;
+        };
+        let argv: Vec<Local<v8::Value>> = (0..args.length()).map(|i| args.get(i)).collect();
+        if let Some(out) = f.call(scope, args.this().into(), &argv) {
+            rv.set(out);
+        }
     }
-}
+);
 
-unsafe extern "C" fn cb_doc_mc_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_doc_mc_get(scope, args, mut rv) {
     let this = args.this();
     if !is_branded_document(scope, this.into()) {
         throw_type_error(scope, "Illegal invocation");
         return;
     }
     let Some(f) = read_patch_slot(scope, args.data())
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        .and_then(as_arr)
         .and_then(|a| a.get_index(scope, 0))
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        .and_then(as_fn)
     else {
         return;
     };
     if let Some(out) = f.call(scope, this.into(), &[]) {
         rv.set(out);
     }
-}
+});
 
-unsafe extern "C" fn cb_name_ok(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_name_ok(scope, args, mut rv) {
     let name = args.get(0).to_rust_string_lossy(scope);
     rv.set(v8::Boolean::new(scope, validate_tool_name(&name).is_ok()).into());
-}
+});
 
-unsafe extern "C" fn cb_norm_origin(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_norm_origin(scope, args, mut rv) {
     let raw = args.get(0).to_rust_string_lossy(scope);
     match normalize_secure_origin(&raw) {
         Some(o) => rv.set(v8::String::new(scope, &o).unwrap().into()),
         None => rv.set(v8::null(scope).into()),
     }
-}
+});
 
-unsafe extern "C" fn cb_trust(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_trust(scope, global, args) {
     call_event_state_trusted(scope, global, args.get(0));
-}
+});
 
-/// Ships one DevTools event (a JSON `{method, params}` string) to the bridge
-/// through the console drain, the channel every page-raised CDP event rides.
-unsafe extern "C" fn cb_emit(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let payload = args.get(0).to_rust_string_lossy(scope);
-    if payload.len() > MAX_WEBMCP_EMIT_BYTES {
-        return;
+webidl_cb!(
+    /// Ships one DevTools event (a JSON `{method, params}` string) to the bridge
+    /// through the console drain, the channel every page-raised CDP event rides.
+    fn cb_emit(scope, args) {
+        let payload = args.get(0).to_rust_string_lossy(scope);
+        if payload.len() > MAX_WEBMCP_EMIT_BYTES {
+            return;
+        }
+        let body = format!("\0__diting_cdp_ev__:{payload}");
+        let global = scope.get_current_context().global(scope);
+        let Some(ops) = prop_obj(scope, global, "_OPS") else {
+            return;
+        };
+        let level = v8_str(scope, "debug");
+        let text = v8_str(scope, &body);
+        let _ = call_method(scope, ops, "op_console_msg", &[level.into(), text.into()]);
     }
-    let body = format!("\0__diting_cdp_ev__:{payload}");
-    let global = scope.get_current_context().global(scope);
-    let Some(ops) =
-        get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
-        return;
-    };
-    let level = v8_str(scope, "debug");
-    let text = v8_str(scope, &body);
-    let _ = call_method(scope, ops, "op_console_msg", &[level.into(), text.into()]);
-}
+);
 
-/// `setActive(element, submit, on)`: flips the `:tool-form-active` (form) or
-/// `:tool-submit-active` (submit button) state the selector engine reads.
-unsafe extern "C" fn cb_set_tool_active(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(el) = Local::<v8::Object>::try_from(args.get(0)).ok() else {
-        return;
-    };
-    let nid = nid_val(scope, el);
-    if !nid.is_number() {
-        return;
+webidl_cb!(
+    /// `setActive(element, submit, on)`: flips the `:tool-form-active` (form) or
+    /// `:tool-submit-active` (submit button) state the selector engine reads.
+    fn cb_set_tool_active(scope, args) {
+        let Some(el) = as_obj(args.get(0)) else {
+            return;
+        };
+        let nid = nid_val(scope, el);
+        if !nid.is_number() {
+            return;
+        }
+        let global = scope.get_current_context().global(scope);
+        if let Some(ops) = ops_obj(scope, global) {
+            let submit = v8::Boolean::new(scope, args.get(1).boolean_value(scope));
+            let on = v8::Boolean::new(scope, args.get(2).boolean_value(scope));
+            let _ = call_method(
+                scope,
+                ops,
+                "op_set_tool_active",
+                &[nid, submit.into(), on.into()],
+            );
+        }
+        super::bootstrap_d2::bump_mutation_epoch(scope, global);
     }
-    let global = scope.get_current_context().global(scope);
-    if let Some(ops) = ops_obj(scope, global) {
-        let submit = v8::Boolean::new(scope, args.get(1).boolean_value(scope));
-        let on = v8::Boolean::new(scope, args.get(2).boolean_value(scope));
-        let _ = call_method(
-            scope,
-            ops,
-            "op_set_tool_active",
-            &[nid, submit.into(), on.into()],
-        );
-    }
-    super::bootstrap_d2::bump_mutation_epoch(scope, global);
-}
+);
 
 fn helper_slot<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -237,7 +204,7 @@ fn get_obj<'s>(
     key: &str,
 ) -> Option<Local<'s, v8::Object>> {
     let k = v8::String::new(scope, key)?;
-    Local::<v8::Object>::try_from(obj.get(scope, k.into())?).ok()
+    as_obj(obj.get(scope, k.into())?)
 }
 
 fn build_helpers<'s>(
@@ -246,7 +213,7 @@ fn build_helpers<'s>(
 ) -> Option<Local<'s, v8::Object>> {
     let src = v8::String::new(scope, WEBMCP_HELPERS_JS)?;
     let script = v8::Script::compile(scope, src, None)?;
-    let factory = Local::<v8::Function>::try_from(script.run(scope)?).ok()?;
+    let factory = as_fn(script.run(scope)?)?;
     let name_ok = make_native_fn(scope, cb_name_ok, "nameOk", 1, None)?;
     let norm = make_native_fn(scope, cb_norm_origin, "normOrigin", 1, None)?;
     let trust = make_native_fn(scope, cb_trust, "trust", 1, None)?;
@@ -269,7 +236,7 @@ fn build_helpers<'s>(
             forms_factory,
         ],
     )?;
-    Local::<v8::Object>::try_from(out).ok()
+    as_obj(out)
 }
 
 /// Installs `ModelContext` and `document.modelContext`.
@@ -292,10 +259,10 @@ pub fn install_webmcp(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object
         return;
     };
     // DevTools face of the registry, frozen and non-writable/non-configurable so page JS cannot hijack it.
-    if let Some(cdp) = api.get(scope, v8::String::new(scope, "cdp").unwrap().into()) {
+    if let Some(cdp) = api.get(scope, istr(scope, b"cdp").into()) {
         install_frozen_hidden(scope, global, "__diting_webmcp", cdp);
     }
-    let ck = v8::String::new(scope, "ctor").unwrap();
+    let ck = istr(scope, b"ctor");
     api.set(scope, ck.into(), ctor_obj.into());
 
     for (name, len) in [
@@ -337,7 +304,7 @@ pub fn install_webmcp(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object
 
     // `[Exposed=Window, SecureContext] interface Tool`.
     if let Some((tool_ctor, tool_proto)) = build_iface(scope, global, "Tool", 0, cb_mc_ctor, None) {
-        let tk = v8::String::new(scope, "toolCtor").unwrap();
+        let tk = istr(scope, b"toolCtor");
         api.set(scope, tk.into(), tool_ctor.into());
         if let Some(tgetters) = get_obj(scope, api, "toolGetters") {
             for attr in [
@@ -374,11 +341,11 @@ pub fn install_webmcp(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object
     let Some((_, doc_proto)) = get_proto(scope, global, "Document") else {
         return;
     };
-    let dk = v8::String::new(scope, "docGetter").unwrap();
+    let dk = istr(scope, b"docGetter");
     if let Some(f) = api.get(scope, dk.into()) {
         let slot = helper_slot(scope, global, f);
         let getter = make_native_fn(scope, cb_doc_mc_get, "get modelContext", 0, Some(slot));
-        let key: Local<Name> = v8::String::new(scope, "modelContext").unwrap().into();
+        let key: Local<Name> = istr(scope, b"modelContext").into();
         define_accessor(scope, &h, doc_proto, key, getter, None, true, true);
     }
 }
@@ -395,14 +362,14 @@ pub fn install_webmcp_submit_event(scope: &mut v8::PinScope<'_, '_>, global: Loc
     let Some((_, se_proto)) = get_proto(scope, global, "SubmitEvent") else {
         return;
     };
-    let get_k = v8::String::new(scope, "agentInvoked").unwrap();
+    let get_k = istr(scope, b"agentInvoked");
     if let Some(f) = se.get(scope, get_k.into()) {
         let slot = helper_slot(scope, global, f);
         let getter = make_native_fn(scope, cb_mc_call, "get agentInvoked", 0, Some(slot));
-        let key: Local<Name> = v8::String::new(scope, "agentInvoked").unwrap().into();
+        let key: Local<Name> = istr(scope, b"agentInvoked").into();
         define_accessor(scope, &h, se_proto, key, getter, None, true, true);
     }
-    let rk = v8::String::new(scope, "respondWith").unwrap();
+    let rk = istr(scope, b"respondWith");
     if let Some(f) = se.get(scope, rk.into()) {
         let slot = helper_slot(scope, global, f);
         define_method_on(scope, se_proto, "respondWith", 1, cb_mc_call, Some(slot));
@@ -419,9 +386,7 @@ pub(super) fn on_iframe_doc_unload(
     is_detach: bool,
 ) {
     v8::tc_scope!(let tc, scope);
-    let Some(wm) =
-        get_prop(tc, global, "__diting_webmcp").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(wm) = prop_obj(tc, global, "__diting_webmcp") else {
         return;
     };
     let det = v8::Boolean::new(tc, is_detach);

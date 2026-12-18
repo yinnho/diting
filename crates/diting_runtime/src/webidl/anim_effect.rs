@@ -8,11 +8,12 @@ use super::finalize::obj_helpers;
 use super::finalize_window::{
     alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, wm_get, wm_set, RawCb,
 };
+use super::v8_util::{as_arr, as_obj, idx_arr, idx_i32, idx_obj, istr, webidl_cb};
 use super::value_families::{
     build_iface, build_sub_iface, call_method, define_method_on, is_instance_of_global,
     reflect_construct, require_args, require_new, seal_iface,
 };
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, ReturnValue};
+use v8::{Local, Name};
 
 pub(crate) fn anim_effect_external_refs() -> [RawCb; 12] {
     [
@@ -49,16 +50,13 @@ pub(super) fn actx_obj<'s>(
     actx: Local<'_, v8::Array>,
     idx: u32,
 ) -> Option<Local<'s, v8::Object>> {
-    Local::<v8::Object>::try_from(actx.get_index(scope, idx)?).ok()
+    as_obj(actx.get_index(scope, idx)?)
 }
 
 pub(super) fn pnow(scope: &mut v8::PinScope<'_, '_>) -> f64 {
     let global = scope.get_current_context().global(scope);
-    let pk = v8::String::new(scope, "performance").unwrap();
-    let Some(perf) = global
-        .get(scope, pk.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let pk = istr(scope, b"performance");
+    let Some(perf) = global.get(scope, pk.into()).and_then(as_obj) else {
         return 0.0;
     };
     let n = call_method(scope, perf, "now", &[])
@@ -76,7 +74,7 @@ pub(super) fn document_timeline<'s>(
     actx: Local<'_, v8::Array>,
 ) -> Option<Local<'s, v8::Value>> {
     let st = actx_obj(scope, actx, 4)?;
-    let dk = v8::String::new(scope, "docTimeline").unwrap();
+    let dk = istr(scope, b"docTimeline");
     if let Some(existing) = st
         .get(scope, dk.into())
         .filter(|v| !v.is_null_or_undefined())
@@ -131,12 +129,9 @@ fn clone_keyframes_js<'s>(
     src: Local<'_, v8::Array>,
 ) -> Local<'s, v8::Array> {
     let out = v8::Array::new(scope, src.length() as i32);
-    let pk = v8::String::new(scope, "props").unwrap();
+    let pk = istr(scope, b"props");
     for i in 0..src.length() {
-        let Some(item) = src
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(item) = idx_obj(scope, src, i) else {
             continue;
         };
         let copy = v8::Object::new(scope);
@@ -147,10 +142,7 @@ fn clone_keyframes_js<'s>(
             }
         }
         let pcopy = v8::Object::new(scope);
-        if let Some(props) = item
-            .get(scope, pk.into())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(props) = item.get(scope, pk.into()).and_then(as_obj) {
             if let Some(keys) =
                 props.get_own_property_names(scope, v8::GetPropertyNamesArgs::default())
             {
@@ -194,7 +186,7 @@ fn get_eff_slot<'s>(
     if this.is_object() {
         if let Some(o) = actx_obj(scope, actx, 0)
             .and_then(|wm| wm_get(scope, wm, this))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
         {
             return Some(o);
         }
@@ -207,93 +199,74 @@ fn get_eff_slot<'s>(
 // Callbacks
 // ---------------------------------------------------------------------------
 
-unsafe extern "C" fn cb_anim_noop(_info: *const FunctionCallbackInfo) {}
+unsafe extern "C" fn cb_anim_noop(_info: *const v8::FunctionCallbackInfo) {}
 
-/// Tag 0 = AnimationTimeline, 1 = AnimationEffect.
-unsafe extern "C" fn cb_anim_illegal_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let cls = if args.data().int32_value(scope).unwrap_or(0) == 0 {
-        "AnimationTimeline"
-    } else {
-        "AnimationEffect"
-    };
-    fail(
-        scope,
-        "Illegal constructor",
-        Some(&format!("Failed to construct '{cls}'")),
-    );
-}
-
-/// AnimationTimeline getters: tag 0=currentTime, 1=duration.
-unsafe extern "C" fn cb_tl_getter(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let Some(pair) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
-        return;
-    };
-    let tag = pair
-        .get_index(scope, 0)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
-    let Some(actx) = pair
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
-        return;
-    };
-    let this_v: Local<v8::Value> = args.this().into();
-    let Some(s) = this_v
-        .is_object()
-        .then(|| actx_obj(scope, actx, 1))
-        .flatten()
-        .and_then(|wm| wm_get(scope, wm, this_v))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
-        illegal_invocation(scope);
-        return;
-    };
-    if tag == 0 {
-        let ok = v8::String::new(scope, "origin").unwrap();
-        let origin = s
-            .get(scope, ok.into())
-            .and_then(|v| v.number_value(scope))
-            .unwrap_or(0.0);
-        let global = scope.get_current_context().global(scope);
-        let raf_k = v8::String::new(scope, "diting:raf_ts").unwrap();
-        let raf_sym = v8::Private::for_api(scope, Some(raf_k));
-        let now_ms = global
-            .get_private(scope, raf_sym)
-            .filter(|v| v.is_number())
-            .and_then(|v| v.number_value(scope))
-            .filter(|n| n.is_finite())
-            .unwrap_or_else(|| pnow(scope));
-        let cur = now_ms - origin;
-        rv.set(v8::Number::new(scope, cur).into());
-    } else {
-        rv.set(v8::null(scope).into());
+webidl_cb!(
+    /// Tag 0 = AnimationTimeline, 1 = AnimationEffect.
+    fn cb_anim_illegal_ctor(scope, args) {
+        let cls = if args.data().int32_value(scope).unwrap_or(0) == 0 {
+            "AnimationTimeline"
+        } else {
+            "AnimationEffect"
+        };
+        fail(
+            scope,
+            "Illegal constructor",
+            Some(&format!("Failed to construct '{cls}'")),
+        );
     }
-}
+);
 
-unsafe extern "C" fn cb_doc_tl_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(
+    /// AnimationTimeline getters: tag 0=currentTime, 1=duration.
+    fn cb_tl_getter(scope, args, mut rv) {
+        let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+            return;
+        };
+        let tag = idx_i32(scope, pair, 0).unwrap_or(0);
+        let Some(actx) = idx_arr(scope, pair, 1) else {
+            return;
+        };
+        let this_v: Local<v8::Value> = args.this().into();
+        let Some(s) = this_v
+            .is_object()
+            .then(|| actx_obj(scope, actx, 1))
+            .flatten()
+            .and_then(|wm| wm_get(scope, wm, this_v))
+            .and_then(as_obj)
+        else {
+            illegal_invocation(scope);
+            return;
+        };
+        if tag == 0 {
+            let ok = istr(scope, b"origin");
+            let origin = s
+                .get(scope, ok.into())
+                .and_then(|v| v.number_value(scope))
+                .unwrap_or(0.0);
+            let global = scope.get_current_context().global(scope);
+            let raf_k = istr(scope, b"diting:raf_ts");
+            let raf_sym = v8::Private::for_api(scope, Some(raf_k));
+            let now_ms = global
+                .get_private(scope, raf_sym)
+                .filter(|v| v.is_number())
+                .and_then(|v| v.number_value(scope))
+                .filter(|n| n.is_finite())
+                .unwrap_or_else(|| pnow(scope));
+            let cur = now_ms - origin;
+            rv.set(v8::Number::new(scope, cur).into());
+        } else {
+            rv.set(v8::null(scope).into());
+        }
+    }
+);
+
+webidl_cb!(fn cb_doc_tl_ctor(scope, args, mut rv) {
     let dpre = "Failed to construct 'DocumentTimeline'";
     if !require_new(scope, &args, dpre) {
         return;
     }
-    let Some(actx) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(actx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
     let opt = args.get(0);
@@ -307,8 +280,8 @@ unsafe extern "C" fn cb_doc_tl_ctor(info: *const FunctionCallbackInfo) {
             );
             return;
         }
-        if let Ok(o) = Local::<v8::Object>::try_from(opt) {
-            let ok = v8::String::new(scope, "originTime").unwrap();
+        if let Some(o) = as_obj(opt) {
+            let ok = istr(scope, b"originTime");
             let Some(ov) = o.get(scope, ok.into()) else {
                 return;
             };
@@ -329,91 +302,74 @@ unsafe extern "C" fn cb_doc_tl_ctor(info: *const FunctionCallbackInfo) {
         return;
     };
     let slot = v8::Object::new(scope);
-    let ok = v8::String::new(scope, "origin").unwrap();
+    let ok = istr(scope, b"origin");
     let ov: Local<v8::Value> = v8::Number::new(scope, origin).into();
     slot.set(scope, ok.into(), ov);
     if let Some(wm) = actx_obj(scope, actx, 1) {
         wm_set(scope, wm, self_v, slot.into());
     }
-    ReturnValue::from_function_callback_info(info).set(self_v);
-}
+    rv.set(self_v);
+});
 
-/// AnimationEffect methods: tag 0=getComputedTiming, 1=getTiming, 2=updateTiming.
-unsafe extern "C" fn cb_eff_method(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let Some(pair) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
-        return;
-    };
-    let tag = pair
-        .get_index(scope, 0)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
-    let Some(actx) = pair
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
-        return;
-    };
-    let Some(s) = get_eff_slot(scope, actx, args.this().into()) else {
-        return;
-    };
-    let tk = v8::String::new(scope, "timing").unwrap();
-    let timing = s
-        .get(scope, tk.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .map(|o| Timing::from_js(scope, o))
-        .unwrap_or_else(Timing::default_timing);
-    let ak = v8::String::new(scope, "animation").unwrap();
-    let anim = s
-        .get(scope, ak.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    match tag {
-        0 => {
-            let cur = anim.and_then(|a| anim_current_time(scope, actx, a));
-            let rate = anim
-                .and_then(|a| {
-                    let rk = v8::String::new(scope, "rate").unwrap();
-                    a.get(scope, rk.into())?.number_value(scope)
-                })
-                .unwrap_or(1.0);
-            let out = compute_timing_js(scope, &timing, cur, rate);
-            rv.set(out.into());
-        }
-        1 => {
-            let out = timing.to_js(scope);
-            rv.set(out.into());
-        }
-        2 => {
-            let Some(next) = parse_timing(
-                scope,
-                args.get(0),
-                &timing,
-                "Failed to execute 'updateTiming' on 'AnimationEffect'",
-                "OptionalEffectTiming",
-            ) else {
-                return;
-            };
-            let nv: Local<v8::Value> = next.to_js(scope).into();
-            s.set(scope, tk.into(), nv);
-            if let Some(a) = anim {
-                anim_changed(scope, actx, a);
+webidl_cb!(
+    /// AnimationEffect methods: tag 0=getComputedTiming, 1=getTiming, 2=updateTiming.
+    fn cb_eff_method(scope, args, mut rv) {
+        let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+            return;
+        };
+        let tag = idx_i32(scope, pair, 0).unwrap_or(0);
+        let Some(actx) = idx_arr(scope, pair, 1) else {
+            return;
+        };
+        let Some(s) = get_eff_slot(scope, actx, args.this().into()) else {
+            return;
+        };
+        let tk = istr(scope, b"timing");
+        let timing = s
+            .get(scope, tk.into())
+            .and_then(as_obj)
+            .map(|o| Timing::from_js(scope, o))
+            .unwrap_or_else(Timing::default_timing);
+        let ak = istr(scope, b"animation");
+        let anim = s.get(scope, ak.into()).and_then(as_obj);
+        match tag {
+            0 => {
+                let cur = anim.and_then(|a| anim_current_time(scope, actx, a));
+                let rate = anim
+                    .and_then(|a| {
+                        let rk = istr(scope, b"rate");
+                        a.get(scope, rk.into())?.number_value(scope)
+                    })
+                    .unwrap_or(1.0);
+                let out = compute_timing_js(scope, &timing, cur, rate);
+                rv.set(out.into());
             }
+            1 => {
+                let out = timing.to_js(scope);
+                rv.set(out.into());
+            }
+            2 => {
+                let Some(next) = parse_timing(
+                    scope,
+                    args.get(0),
+                    &timing,
+                    "Failed to execute 'updateTiming' on 'AnimationEffect'",
+                    "OptionalEffectTiming",
+                ) else {
+                    return;
+                };
+                let nv: Local<v8::Value> = next.to_js(scope).into();
+                s.set(scope, tk.into(), nv);
+                if let Some(a) = anim {
+                    anim_changed(scope, actx, a);
+                }
+            }
+            _ => {}
         }
-        _ => {}
     }
-}
+);
 
-unsafe extern "C" fn cb_ke_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_ke_ctor(scope, args, mut rv) {
     let kpre = "Failed to construct 'KeyframeEffect'";
     if !require_new(scope, &args, kpre) {
         return;
@@ -421,9 +377,7 @@ unsafe extern "C" fn cb_ke_ctor(info: *const FunctionCallbackInfo) {
     if !require_args(scope, args.length(), 1, kpre) {
         return;
     }
-    let Some(actx) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(actx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
     let target = args.get(0);
@@ -431,24 +385,24 @@ unsafe extern "C" fn cb_ke_ctor(info: *const FunctionCallbackInfo) {
     if args.length() == 1 && target.is_object() {
         if let Some(src) = actx_obj(scope, actx, 0)
             .and_then(|wm| wm_get(scope, wm, target))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
         {
-            let tgk = v8::String::new(scope, "target").unwrap();
-            let kfk = v8::String::new(scope, "keyframes").unwrap();
-            let tmk = v8::String::new(scope, "timing").unwrap();
-            let cmk = v8::String::new(scope, "composite").unwrap();
-            let psk = v8::String::new(scope, "pseudo").unwrap();
+            let tgk = istr(scope, b"target");
+            let kfk = istr(scope, b"keyframes");
+            let tmk = istr(scope, b"timing");
+            let cmk = istr(scope, b"composite");
+            let psk = istr(scope, b"pseudo");
             let src_tg = src
                 .get(scope, tgk.into())
                 .unwrap_or_else(|| v8::null(scope).into());
             let src_kf = src
                 .get(scope, kfk.into())
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                .and_then(as_arr)
                 .map(|a| clone_keyframes_js(scope, a))
                 .unwrap_or_else(|| v8::Array::new(scope, 0));
             let src_tm = src
                 .get(scope, tmk.into())
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
                 .map(|o| Timing::from_js(scope, o))
                 .unwrap_or_else(Timing::default_timing);
             let src_cm = src
@@ -459,7 +413,7 @@ unsafe extern "C" fn cb_ke_ctor(info: *const FunctionCallbackInfo) {
                 .get(scope, psk.into())
                 .filter(|v| v.is_string())
                 .map(|v| v.to_rust_string_lossy(scope));
-            let ick = v8::String::new(scope, "iterationComposite").unwrap();
+            let ick = istr(scope, b"iterationComposite");
             let src_ic = src
                 .get(scope, ick.into())
                 .filter(|v| v.is_string())
@@ -477,12 +431,12 @@ unsafe extern "C" fn cb_ke_ctor(info: *const FunctionCallbackInfo) {
             ) {
                 if let Some(es) = actx_obj(scope, actx, 0)
                     .and_then(|wm| wm_get(scope, wm, eff))
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .and_then(as_obj)
                 {
                     let sv: Local<v8::Value> = v8::String::new(scope, &src_ic).unwrap().into();
                     es.set(scope, ick.into(), sv);
                 }
-                ReturnValue::from_function_callback_info(info).set(eff);
+                rv.set(eff);
             }
             return;
         }
@@ -504,8 +458,8 @@ unsafe extern "C" fn cb_ke_ctor(info: *const FunctionCallbackInfo) {
     let mut composite = "replace".to_string();
     let mut iter_composite = "replace".to_string();
     let mut pseudo: Option<String> = None;
-    if let Ok(oo) = Local::<v8::Object>::try_from(opts) {
-        let ck = v8::String::new(scope, "composite").unwrap();
+    if let Some(oo) = as_obj(opts) {
+        let ck = istr(scope, b"composite");
         let Some(cv) = oo.get(scope, ck.into()) else {
             return;
         };
@@ -523,7 +477,7 @@ unsafe extern "C" fn cb_ke_ctor(info: *const FunctionCallbackInfo) {
             }
             composite = c;
         }
-        let ick = v8::String::new(scope, "iterationComposite").unwrap();
+        let ick = istr(scope, b"iterationComposite");
         let Some(icv) = oo.get(scope, ick.into()) else {
             return;
         };
@@ -541,7 +495,7 @@ unsafe extern "C" fn cb_ke_ctor(info: *const FunctionCallbackInfo) {
             }
             iter_composite = ic;
         }
-        let pk = v8::String::new(scope, "pseudoElement").unwrap();
+        let pk = istr(scope, b"pseudoElement");
         let Some(pv) = oo.get(scope, pk.into()) else {
             return;
         };
@@ -564,206 +518,160 @@ unsafe extern "C" fn cb_ke_ctor(info: *const FunctionCallbackInfo) {
     ) {
         if let Some(es) = actx_obj(scope, actx, 0)
             .and_then(|wm| wm_get(scope, wm, eff))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
         {
-            let ick = v8::String::new(scope, "iterationComposite").unwrap();
+            let ick = istr(scope, b"iterationComposite");
             let sv: Local<v8::Value> = v8::String::new(scope, &iter_composite).unwrap().into();
             es.set(scope, ick.into(), sv);
         }
-        ReturnValue::from_function_callback_info(info).set(eff);
+        rv.set(eff);
     }
-}
+});
 
-/// KeyframeEffect getters: tag 0=target, 1=pseudo, 2=composite.
-unsafe extern "C" fn cb_ke_accessor_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(pair) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
-        return;
-    };
-    let tag = pair
-        .get_index(scope, 0)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
-    let Some(actx) = pair
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
-        return;
-    };
-    let Some(s) = get_eff_slot(scope, actx, args.this().into()) else {
-        return;
-    };
-    let key = match tag {
-        0 => "target",
-        1 => "pseudo",
-        _ => "composite",
-    };
-    let k = v8::String::new(scope, key).unwrap();
-    if let Some(v) = s.get(scope, k.into()) {
-        ReturnValue::from_function_callback_info(info).set(v);
-    }
-}
-
-/// KeyframeEffect setters: tag 0=target, 1=pseudoElement, 2=composite.
-unsafe extern "C" fn cb_ke_accessor_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(pair) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
-        return;
-    };
-    let tag = pair
-        .get_index(scope, 0)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
-    let Some(actx) = pair
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
-        return;
-    };
-    let Some(s) = get_eff_slot(scope, actx, args.this().into()) else {
-        return;
-    };
-    let v = args.get(0);
-    match tag {
-        0 => {
-            let global = scope.get_current_context().global(scope);
-            if !v.is_null() && !is_instance_of_global(scope, global, v, "Element") {
-                fail(
-                    scope,
-                    "Failed to convert value to 'Element'.",
-                    Some("Failed to set the 'target' property on 'KeyframeEffect'"),
-                );
-                return;
-            }
-            let k = v8::String::new(scope, "target").unwrap();
-            s.set(scope, k.into(), v);
-            let ak = v8::String::new(scope, "animation").unwrap();
-            if let Some(anim) = s
-                .get(scope, ak.into())
-                .and_then(|x| Local::<v8::Object>::try_from(x).ok())
-            {
-                anim_changed(scope, actx, anim);
-            }
-        }
-        1 => {
-            let k = v8::String::new(scope, "pseudo").unwrap();
-            if v.is_null_or_undefined() {
-                let nv: Local<v8::Value> = v8::null(scope).into();
-                s.set(scope, k.into(), nv);
-                return;
-            }
-            let pre = "Failed to set the 'pseudoElement' property on 'KeyframeEffect'";
-            let Some(str_v) = dom_string(scope, v, pre) else {
-                return;
-            };
-            if !valid_pseudo_el(&str_v) {
-                let exc = new_dom_exception(
-                    scope,
-                    &format!("{pre}: {str_v} is a syntactically invalid pseudo-element"),
-                    "SyntaxError",
-                );
-                scope.throw_exception(exc);
-                return;
-            }
-            let sv: Local<v8::Value> = v8::String::new(scope, &str_v).unwrap().into();
-            s.set(scope, k.into(), sv);
-        }
-        _ => {
-            let pre = "Failed to set the 'composite' property on 'KeyframeEffect'";
-            let Some(c) = dom_string(scope, v, pre) else {
-                return;
-            };
-            if !matches!(c.as_str(), "replace" | "add" | "accumulate") {
-                fail(
-                    scope,
-                    &format!(
-                        "The provided value '{c}' is not a valid enum value of type CompositeOperation."
-                    ),
-                    Some(pre),
-                );
-                return;
-            }
-            let k = v8::String::new(scope, "composite").unwrap();
-            let sv: Local<v8::Value> = v8::String::new(scope, &c).unwrap().into();
-            s.set(scope, k.into(), sv);
-            let ak = v8::String::new(scope, "animation").unwrap();
-            if let Some(anim) = s
-                .get(scope, ak.into())
-                .and_then(|x| Local::<v8::Object>::try_from(x).ok())
-            {
-                anim_changed(scope, actx, anim);
-            }
-        }
-    }
-}
-
-/// Tag 0=getKeyframes, 1=setKeyframes.
-unsafe extern "C" fn cb_ke_keyframes_method(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(pair) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
-        return;
-    };
-    let tag = pair
-        .get_index(scope, 0)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
-    let Some(actx) = pair
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
-        return;
-    };
-    let Some(s) = get_eff_slot(scope, actx, args.this().into()) else {
-        return;
-    };
-    let kfk = v8::String::new(scope, "keyframes").unwrap();
-    if tag == 0 {
-        if let Some(arr) = s
-            .get(scope, kfk.into())
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        {
-            let out = kf_out(scope, arr);
-            ReturnValue::from_function_callback_info(info).set(out.into());
-        }
-    } else {
-        let pre = "Failed to execute 'setKeyframes' on 'KeyframeEffect'";
-        if !require_args(scope, args.length(), 1, pre) {
-            return;
-        }
-        let Some(kfs) = parse_keyframes(scope, args.get(0), pre, 1) else {
+webidl_cb!(
+    /// KeyframeEffect getters: tag 0=target, 1=pseudo, 2=composite.
+    fn cb_ke_accessor_get(scope, args, mut rv) {
+        let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
             return;
         };
-        s.set(scope, kfk.into(), kfs.into());
-        let ak = v8::String::new(scope, "animation").unwrap();
-        if let Some(anim) = s
-            .get(scope, ak.into())
-            .and_then(|x| Local::<v8::Object>::try_from(x).ok())
-        {
-            anim_changed(scope, actx, anim);
+        let tag = idx_i32(scope, pair, 0).unwrap_or(0);
+        let Some(actx) = idx_arr(scope, pair, 1) else {
+            return;
+        };
+        let Some(s) = get_eff_slot(scope, actx, args.this().into()) else {
+            return;
+        };
+        let key = match tag {
+            0 => "target",
+            1 => "pseudo",
+            _ => "composite",
+        };
+        let k = v8::String::new(scope, key).unwrap();
+        if let Some(v) = s.get(scope, k.into()) {
+            rv.set(v);
         }
     }
-}
+);
 
-unsafe extern "C" fn cb_ape_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(
+    /// KeyframeEffect setters: tag 0=target, 1=pseudoElement, 2=composite.
+    fn cb_ke_accessor_set(scope, args) {
+        let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+            return;
+        };
+        let tag = idx_i32(scope, pair, 0).unwrap_or(0);
+        let Some(actx) = idx_arr(scope, pair, 1) else {
+            return;
+        };
+        let Some(s) = get_eff_slot(scope, actx, args.this().into()) else {
+            return;
+        };
+        let v = args.get(0);
+        match tag {
+            0 => {
+                let global = scope.get_current_context().global(scope);
+                if !v.is_null() && !is_instance_of_global(scope, global, v, "Element") {
+                    fail(
+                        scope,
+                        "Failed to convert value to 'Element'.",
+                        Some("Failed to set the 'target' property on 'KeyframeEffect'"),
+                    );
+                    return;
+                }
+                let k = istr(scope, b"target");
+                s.set(scope, k.into(), v);
+                let ak = istr(scope, b"animation");
+                if let Some(anim) = s.get(scope, ak.into()).and_then(as_obj) {
+                    anim_changed(scope, actx, anim);
+                }
+            }
+            1 => {
+                let k = istr(scope, b"pseudo");
+                if v.is_null_or_undefined() {
+                    let nv: Local<v8::Value> = v8::null(scope).into();
+                    s.set(scope, k.into(), nv);
+                    return;
+                }
+                let pre = "Failed to set the 'pseudoElement' property on 'KeyframeEffect'";
+                let Some(str_v) = dom_string(scope, v, pre) else {
+                    return;
+                };
+                if !valid_pseudo_el(&str_v) {
+                    let exc = new_dom_exception(
+                        scope,
+                        &format!("{pre}: {str_v} is a syntactically invalid pseudo-element"),
+                        "SyntaxError",
+                    );
+                    scope.throw_exception(exc);
+                    return;
+                }
+                let sv: Local<v8::Value> = v8::String::new(scope, &str_v).unwrap().into();
+                s.set(scope, k.into(), sv);
+            }
+            _ => {
+                let pre = "Failed to set the 'composite' property on 'KeyframeEffect'";
+                let Some(c) = dom_string(scope, v, pre) else {
+                    return;
+                };
+                if !matches!(c.as_str(), "replace" | "add" | "accumulate") {
+                    fail(
+                        scope,
+                        &format!(
+                            "The provided value '{c}' is not a valid enum value of type CompositeOperation."
+                        ),
+                        Some(pre),
+                    );
+                    return;
+                }
+                let k = istr(scope, b"composite");
+                let sv: Local<v8::Value> = v8::String::new(scope, &c).unwrap().into();
+                s.set(scope, k.into(), sv);
+                let ak = istr(scope, b"animation");
+                if let Some(anim) = s.get(scope, ak.into()).and_then(as_obj) {
+                    anim_changed(scope, actx, anim);
+                }
+            }
+        }
+    }
+);
+
+webidl_cb!(
+    /// Tag 0=getKeyframes, 1=setKeyframes.
+    fn cb_ke_keyframes_method(scope, args, mut rv) {
+        let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+            return;
+        };
+        let tag = idx_i32(scope, pair, 0).unwrap_or(0);
+        let Some(actx) = idx_arr(scope, pair, 1) else {
+            return;
+        };
+        let Some(s) = get_eff_slot(scope, actx, args.this().into()) else {
+            return;
+        };
+        let kfk = istr(scope, b"keyframes");
+        if tag == 0 {
+            if let Some(arr) = s.get(scope, kfk.into()).and_then(as_arr) {
+                let out = kf_out(scope, arr);
+                rv.set(out.into());
+            }
+        } else {
+            let pre = "Failed to execute 'setKeyframes' on 'KeyframeEffect'";
+            if !require_args(scope, args.length(), 1, pre) {
+                return;
+            }
+            let Some(kfs) = parse_keyframes(scope, args.get(0), pre, 1) else {
+                return;
+            };
+            s.set(scope, kfk.into(), kfs.into());
+            let ak = istr(scope, b"animation");
+            if let Some(anim) = s.get(scope, ak.into()).and_then(as_obj) {
+                anim_changed(scope, actx, anim);
+            }
+        }
+    }
+);
+
+webidl_cb!(fn cb_ape_ctor(scope, args, mut rv) {
     let epre = "Failed to construct 'AnimationPlaybackEvent'";
     if !require_new(scope, &args, epre) {
         return;
@@ -771,9 +679,7 @@ unsafe extern "C" fn cb_ape_ctor(info: *const FunctionCallbackInfo) {
     if !require_args(scope, args.length(), 1, epre) {
         return;
     }
-    let Some(actx) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(actx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
     let init = args.get(1);
@@ -791,7 +697,7 @@ unsafe extern "C" fn cb_ape_ctor(info: *const FunctionCallbackInfo) {
         if init.is_null_or_undefined() {
             return Ok(None);
         }
-        let Ok(io) = Local::<v8::Object>::try_from(init) else {
+        let Some(io) = as_obj(init) else {
             return Ok(None);
         };
         let ks = v8::String::new(sc, k).unwrap();
@@ -815,8 +721,8 @@ unsafe extern "C" fn cb_ape_ctor(info: *const FunctionCallbackInfo) {
         return;
     };
     let slot = v8::Object::new(scope);
-    let ck = v8::String::new(scope, "currentTime").unwrap();
-    let tk = v8::String::new(scope, "timelineTime").unwrap();
+    let ck = istr(scope, b"currentTime");
+    let tk = istr(scope, b"timelineTime");
     let cv: Local<v8::Value> = ct
         .map(|n| v8::Number::new(scope, n).into())
         .unwrap_or_else(|| v8::null(scope).into());
@@ -828,27 +734,15 @@ unsafe extern "C" fn cb_ape_ctor(info: *const FunctionCallbackInfo) {
     if let Some(wm) = actx_obj(scope, actx, 3) {
         wm_set(scope, wm, ev, slot.into());
     }
-    ReturnValue::from_function_callback_info(info).set(ev);
-}
+    rv.set(ev);
+});
 
-unsafe extern "C" fn cb_ape_getter(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(pair) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_ape_getter(scope, args, mut rv) {
+    let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
-    let tag = pair
-        .get_index(scope, 0)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
-    let Some(actx) = pair
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let tag = idx_i32(scope, pair, 0).unwrap_or(0);
+    let Some(actx) = idx_arr(scope, pair, 1) else {
         return;
     };
     let this_v: Local<v8::Value> = args.this().into();
@@ -857,7 +751,7 @@ unsafe extern "C" fn cb_ape_getter(info: *const FunctionCallbackInfo) {
         .then(|| actx_obj(scope, actx, 3))
         .flatten()
         .and_then(|wm| wm_get(scope, wm, this_v))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     else {
         illegal_invocation(scope);
         return;
@@ -872,15 +766,11 @@ unsafe extern "C" fn cb_ape_getter(info: *const FunctionCallbackInfo) {
     )
     .unwrap();
     if let Some(v) = s.get(scope, k.into()) {
-        ReturnValue::from_function_callback_info(info).set(v);
+        rv.set(v);
     }
-}
+});
 
-unsafe extern "C" fn cb_doc_timeline_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_doc_timeline_get(scope, args, mut rv) {
     let this = args.this();
     let global = scope.get_current_context().global(scope);
     let is_doc =
@@ -891,15 +781,13 @@ unsafe extern "C" fn cb_doc_timeline_get(info: *const FunctionCallbackInfo) {
         super::convert::throw_type_error(scope, "Illegal invocation");
         return;
     }
-    let Some(actx) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(actx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
     if let Some(dt) = document_timeline(scope, actx) {
-        ReturnValue::from_function_callback_info(info).set(dt);
+        rv.set(dt);
     }
-}
+});
 
 // ---------------------------------------------------------------------------
 // Installer (called by anim_api::install_animation_api)
@@ -1054,13 +942,13 @@ pub(super) fn install_anim_support<'s>(
     actx.set_index(scope, 9, ape_ctor.into());
 
     // Document.prototype.timeline
-    let dk = v8::String::new(scope, "Document").unwrap();
-    let pk = v8::String::new(scope, "prototype").unwrap();
+    let dk = istr(scope, b"Document");
+    let pk = istr(scope, b"prototype");
     if let Some(dp) = global
         .get(scope, dk.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .and_then(|c| c.get(scope, pk.into()))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     {
         if let Some(g) = make_native_fn(
             scope,
@@ -1069,7 +957,7 @@ pub(super) fn install_anim_support<'s>(
             0,
             Some(actx_slot),
         ) {
-            let tk: Local<Name> = v8::String::new(scope, "timeline").unwrap().into();
+            let tk: Local<Name> = istr(scope, b"timeline").into();
             define_accessor(scope, &h, dp, tk, Some(g), None, true, true);
         }
     }

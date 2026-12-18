@@ -20,7 +20,7 @@ use super::xhr_resp_d1n::{
     cb_xhr_body_then, cb_xhr_hdr_foreach, cb_xhr_resp_catch, cb_xhr_resp_then,
     cb_xhr_timeout_timer, schedule_xhr_timeout_timer,
 };
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
+use v8::{Local, PropertyAttribute};
 
 const XHR_CONSTS: [(&str, i32); 5] = [
     ("UNSENT", 0),
@@ -49,16 +49,8 @@ fn xhr_upload_brand_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::P
     v8::Private::for_api(scope, Some(k))
 }
 
-unsafe extern "C" fn cb_xhr_event_handler(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Some(cfg) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_xhr_event_handler(scope, global, args, mut rv) {
+    let Some(cfg) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
     let Some(wm_slot) = cfg.get_index(scope, 0) else {
@@ -67,16 +59,9 @@ unsafe extern "C" fn cb_xhr_event_handler(info: *const FunctionCallbackInfo) {
     let Some(wm) = read_wm(scope, global, wm_slot) else {
         return;
     };
-    let prop_name = cfg
-        .get_index(scope, 1)
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    let is_setter = cfg
-        .get_index(scope, 2)
-        .is_some_and(|v| v.boolean_value(scope));
-    let xhr_only = cfg
-        .get_index(scope, 3)
-        .is_some_and(|v| v.boolean_value(scope));
+    let prop_name = idx_str_lossy(scope, cfg, 1).unwrap_or_default();
+    let is_setter = idx_bool(scope, cfg, 2);
+    let xhr_only = idx_bool(scope, cfg, 3);
     let this = args.this();
     let is_xhr = xhr_bag(scope, wm, this).is_some();
     let is_valid = if xhr_only {
@@ -106,7 +91,7 @@ unsafe extern "C" fn cb_xhr_event_handler(info: *const FunctionCallbackInfo) {
             .unwrap_or_else(|| v8::null(scope).into());
         rv.set(val);
     }
-}
+});
 
 pub(super) fn read_wm<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -114,7 +99,7 @@ pub(super) fn read_wm<'s>(
     slot_val: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
     let v = read_patch_slot(scope, slot_val)?;
-    Local::<v8::Object>::try_from(v).ok()
+    as_obj(v)
 }
 
 fn read_op_wm<'s>(
@@ -122,14 +107,18 @@ fn read_op_wm<'s>(
     global: Local<'_, v8::Object>,
     data: Local<'_, v8::Value>,
 ) -> Option<(Local<'s, v8::Object>, i32)> {
-    let pair = read_patch_slot(scope, data).and_then(|v| Local::<v8::Array>::try_from(v).ok())?;
+    let pair = read_patch_slot(scope, data).and_then(as_arr)?;
     let wm_slot = pair.get_index(scope, 0)?;
     let op = pair.get_index(scope, 1)?.int32_value(scope)?;
     let wm = read_wm(scope, global, wm_slot)?;
     Some((wm, op))
 }
 
-use super::v8_util::mk_op;
+use super::v8_util::{
+    as_arr, as_obj, idx_bool, idx_str_lossy, mk_op, prop_bool, prop_f64, prop_fn, prop_i32,
+    prop_obj, prop_str, prop_str_lossy, set_prop_bool, set_prop_f64, set_prop_i32, set_prop_str,
+    webidl_cb,
+};
 
 pub(super) use super::v8_util::lift_slot;
 
@@ -138,7 +127,7 @@ pub(super) fn xhr_bag<'s>(
     wm: Local<'_, v8::Object>,
     xhr: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    wm_get(scope, wm, xhr.into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    wm_get(scope, wm, xhr.into()).and_then(as_obj)
 }
 
 pub(super) fn throw_dom_exception(
@@ -147,9 +136,7 @@ pub(super) fn throw_dom_exception(
     msg: &str,
     name: &str,
 ) {
-    if let Some(ctor) = get_prop(scope, global, "DOMException")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    if let Some(ctor) = prop_fn(scope, global, "DOMException") {
         let mv = v8_str(scope, msg);
         let nv = v8_str(scope, name);
         if let Some(err) = ctor.new_instance(scope, &[mv.into(), nv.into()]) {
@@ -165,8 +152,7 @@ pub(super) fn throw_dom_exception(
 pub(super) use super::v8_util::date_now;
 
 pub(super) fn perf_now(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> f64 {
-    get_prop(scope, global, "performance")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    prop_obj(scope, global, "performance")
         .and_then(|p| call_method(scope, p, "now", &[]))
         .and_then(|v| v.number_value(scope))
         .unwrap_or(0.0)
@@ -183,9 +169,7 @@ pub(super) fn fire_xhr_event(
     } else {
         "ProgressEvent"
     };
-    if let Some(ctor) =
-        get_prop(scope, global, ctor_name).and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    if let Some(ctor) = prop_fn(scope, global, ctor_name) {
         let tv = v8_str(scope, ev_type);
         if let Some(ev) = ctor.new_instance(scope, &[tv.into()]) {
             let _ = call_method(scope, xhr, "dispatchEvent", &[ev.into()]);
@@ -202,9 +186,7 @@ pub(super) fn fire_xhr_progress_event(
     total: f64,
     length_computable: bool,
 ) {
-    if let Some(ctor) = get_prop(scope, global, "ProgressEvent")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    if let Some(ctor) = prop_fn(scope, global, "ProgressEvent") {
         let tv = v8_str(scope, ev_type);
         let init = v8::Object::new(scope);
         let lv = v8::Number::new(scope, loaded);
@@ -226,8 +208,7 @@ pub(super) fn set_ready_state(
     state: i32,
 ) {
     if let Some(xs) = lift_slot(scope, global, xhr) {
-        let sv = v8::Integer::new(scope, state);
-        set_prop(scope, xs, "readyState", sv.into());
+        set_prop_i32(scope, xs, "readyState", state);
     }
     fire_xhr_event(scope, global, xhr, "readystatechange");
 }
@@ -268,17 +249,11 @@ pub(super) fn header_ci(
 
 pub(super) use super::xhr_helpers_d1n::xhr_query_in_doc_charset;
 
-unsafe extern "C" fn cb_xhret_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_xhret_ctor(scope) {
     super::convert::throw_type_error(scope, "Illegal constructor");
-}
+});
 
-unsafe extern "C" fn cb_xhr_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_xhr_ctor(scope, args) {
     if !args.is_construct_call() {
         super::convert::throw_type_error(
             scope,
@@ -313,13 +288,12 @@ unsafe extern "C" fn cb_xhr_ctor(info: *const FunctionCallbackInfo) {
     set_prop(scope, xs, "withCredentials", f.into());
 
     if let (Some(u_proto), Some(oc)) = (
-        get_prop(scope, global, "XMLHttpRequestUpload")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        prop_obj(scope, global, "XMLHttpRequestUpload")
             .and_then(|c| get_prop(scope, c, "prototype")),
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        prop_obj(scope, global, "Object"),
     ) {
         if let Some(u) = call_method(scope, oc, "create", &[u_proto]) {
-            if let Ok(uo) = Local::<v8::Object>::try_from(u) {
+            if let Some(uo) = as_obj(u) {
                 let up_key = xhr_upload_brand_key(scope);
                 let _ = uo.set_private(scope, up_key, t.into());
             }
@@ -328,8 +302,7 @@ unsafe extern "C" fn cb_xhr_ctor(info: *const FunctionCallbackInfo) {
     }
 
     let bag = v8::Object::new(scope);
-    let gm = v8_str(scope, "GET");
-    set_prop(scope, bag, "method", gm.into());
+    set_prop_str(scope, bag, "method", "GET");
     set_prop(scope, bag, "url", emp.into());
     set_prop(scope, bag, "async", t.into());
     let h1 = v8::Object::new(scope);
@@ -345,15 +318,9 @@ unsafe extern "C" fn cb_xhr_ctor(info: *const FunctionCallbackInfo) {
         .unwrap_or(null_v);
     set_prop(scope, bag, "incumbentWin", inc_v);
     wm_set(scope, wm, this.into(), bag.into());
-}
+});
 
-unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_xhr_method(scope, global, args, mut rv) {
     let Some((wm, op)) = read_op_wm(scope, global, args.data()) else {
         return;
     };
@@ -402,9 +369,7 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
                 return;
             };
             let want = name_s.to_rust_string_lossy(scope).to_ascii_lowercase();
-            if let Some(rh) = get_prop(scope, bag, "responseHeaders")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(rh) = prop_obj(scope, bag, "responseHeaders") {
                 if let Some(val) = header_ci(scope, rh, &want) {
                     rv.set(v8_str(scope, &val).into());
                     return;
@@ -419,9 +384,7 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
         }
         4 => {
             // overrideMimeType(mime)
-            let rs = get_prop(scope, this, "readyState")
-                .and_then(|v| v.int32_value(scope))
-                .unwrap_or(0);
+            let rs = prop_i32(scope, this, "readyState").unwrap_or(0);
             if rs == 3 || rs == 4 {
                 throw_dom_exception(
                     scope,
@@ -449,10 +412,8 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
         }
         5 => {
             // send(body)
-            let rs = get_prop(scope, this, "readyState")
-                .and_then(|v| v.int32_value(scope))
-                .unwrap_or(0);
-            let sent = get_prop(scope, bag, "sent").is_some_and(|v| v.boolean_value(scope));
+            let rs = prop_i32(scope, this, "readyState").unwrap_or(0);
+            let sent = prop_bool(scope, bag, "sent");
             if rs != 1 || sent {
                 throw_dom_exception(
                     scope,
@@ -462,7 +423,7 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
                 );
                 return;
             }
-            if get_prop(scope, bag, "aborted").is_some_and(|v| v.boolean_value(scope)) {
+            if prop_bool(scope, bag, "aborted") {
                 return;
             }
             let raw_body = args.get(0);
@@ -470,11 +431,9 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
             if !super::xhr_helpers_d1n::xhr_validate_send_body(scope, global, raw_body) {
                 return;
             }
-            let t_sent = v8::Boolean::new(scope, true);
-            set_prop(scope, bag, "sent", t_sent.into());
+            set_prop_bool(scope, bag, "sent", true);
             let iurl = super::perf_rt_d2::capture_initiator_url(scope, global);
-            let iurl_v = v8_str(scope, &iurl);
-            set_prop(scope, bag, "_initiatorUrl", iurl_v.into());
+            set_prop_str(scope, bag, "_initiatorUrl", &iurl);
             let Some(xs) = lift_slot(scope, global, this) else {
                 return;
             };
@@ -489,16 +448,14 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
             };
             let bag_inc = get_prop(scope, bag, "incumbentWin")
                 .filter(|v| v.is_object() && !v.is_null())
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
                 .or_else(|| super::iframe_nav_d1n::active_incumbent_window(scope, global));
             let raw_url_s = url_v.to_rust_string_lossy(scope);
             let mut url = if get_prop(scope, bag, "rawUrl")
                 .filter(|v| v.is_string())
                 .is_some_and(|v| v.to_rust_string_lossy(scope) == raw_url_s)
             {
-                get_prop(scope, bag, "resolvedUrl")
-                    .filter(|v| v.is_string())
-                    .map(|v| v.to_rust_string_lossy(scope))
+                prop_str(scope, bag, "resolvedUrl")
                     .filter(|s| !s.is_empty())
                     .unwrap_or(raw_url_s)
             } else {
@@ -507,9 +464,7 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
             if !url.starts_with("data:") && !url.starts_with("blob:") {
                 let base_s = super::iframe_nav_d1n::window_base_url(scope, global, bag_inc);
                 v8::tc_scope!(let tc, scope);
-                if let Some(uc) = get_prop(tc, global, "URL")
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                {
+                if let Some(uc) = prop_fn(tc, global, "URL") {
                     let uv = v8_str(tc, &url);
                     let bv = v8_str(tc, &base_s);
                     if let Some(u) = uc.new_instance(tc, &[uv.into(), bv.into()]) {
@@ -520,9 +475,8 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
                 }
             }
 
-            let method_cur = get_prop(scope, bag, "method")
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_else(|| "GET".to_string());
+            let method_cur =
+                prop_str_lossy(scope, bag, "method").unwrap_or_else(|| "GET".to_string());
             let body: Local<v8::Value> = if method_cur.eq_ignore_ascii_case("GET")
                 || method_cur.eq_ignore_ascii_case("HEAD")
             {
@@ -530,18 +484,15 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
             } else {
                 raw_body
             };
-            let rtype_s = get_prop(scope, xs, "responseType")
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let rtype_s = prop_str_lossy(scope, xs, "responseType").unwrap_or_default();
             let empty_resp = super::xhr_helpers_d1n::xhr_empty_response_for_type(scope, &rtype_s);
             set_prop(scope, xs, "response", empty_resp);
-            let is_async = get_prop(scope, bag, "async").is_some_and(|v| v.boolean_value(scope));
+            let is_async = prop_bool(scope, bag, "async");
             // CSP3 `connect-src` gate for local `data:`/`blob:` and synchronous XHR
             // (worker XHRs enforce the worker's own response CSP instead).
             let is_worker_xhr_csp =
                 super::v8_util::get_priv_bool(scope, this, super::v8_util::PRIV_XHR_IS_WORKER);
-            let ops_opt =
-                get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            let ops_opt = prop_obj(scope, global, "_OPS");
             let csp_blocked = !is_worker_xhr_csp
                 && ops_opt
                     .and_then(|ops| {
@@ -556,9 +507,7 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
                         )
                     })
                     .is_some_and(|v| !v.boolean_value(scope));
-            if let Some(flush_fn) = get_prop(scope, global, "__diting_flushCspViolations")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            {
+            if let Some(flush_fn) = prop_fn(scope, global, "__diting_flushCspViolations") {
                 let _ = flush_fn.call(scope, global.into(), &[]);
             }
             if !is_worker_xhr_csp
@@ -573,9 +522,7 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
                     );
                 }
             }
-            let cur_seq = get_prop(scope, bag, "seq")
-                .and_then(|v| v.int32_value(scope))
-                .unwrap_or(0);
+            let cur_seq = prop_i32(scope, bag, "seq").unwrap_or(0);
             let seq_v = v8::Integer::new(scope, cur_seq);
             if csp_blocked {
                 if is_async {
@@ -592,8 +539,7 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
                             call_global(scope, global, "setTimeout", &[on_catch.into(), z.into()]);
                     }
                 } else {
-                    let z = v8::Integer::new(scope, 0);
-                    set_prop(scope, xs, "status", z.into());
+                    set_prop_i32(scope, xs, "status", 0);
                     set_ready_state(scope, global, this, 4);
                     fire_xhr_event(scope, global, this, "error");
                     fire_xhr_event(scope, global, this, "loadend");
@@ -610,9 +556,8 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
                 let rt_t0 = perf_now(scope, global);
                 if is_async {
                     fire_xhr_event(scope, global, this, "loadstart");
-                    if get_prop(scope, bag, "aborted").is_some_and(|v| v.boolean_value(scope))
-                        || get_prop(scope, bag, "seq").and_then(|v| v.int32_value(scope))
-                            != Some(cur_seq)
+                    if prop_bool(scope, bag, "aborted")
+                        || prop_i32(scope, bag, "seq") != Some(cur_seq)
                     {
                         return;
                     }
@@ -646,50 +591,38 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
             let upload_has_listeners =
                 super::xhr_helpers_d1n::xhr_upload_has_listeners(scope, global, this);
             let upload_active = upload_total.is_some() && upload_has_listeners;
-            let ua_v = v8::Boolean::new(scope, upload_active);
-            set_prop(scope, bag, "uploadActive", ua_v.into());
+            set_prop_bool(scope, bag, "uploadActive", upload_active);
             if let Some(total) = upload_total {
-                let tv = v8::Number::new(scope, total as f64);
-                set_prop(scope, bag, "uploadTotal", tv.into());
+                set_prop_f64(scope, bag, "uploadTotal", total as f64);
             }
             fire_xhr_event(scope, global, this, "loadstart");
-            if get_prop(scope, bag, "aborted").is_some_and(|v| v.boolean_value(scope))
-                || get_prop(scope, bag, "seq").and_then(|v| v.int32_value(scope)) != Some(cur_seq)
-            {
+            if prop_bool(scope, bag, "aborted") || prop_i32(scope, bag, "seq") != Some(cur_seq) {
                 return;
             }
             if upload_active {
                 if let Some(total) = upload_total {
                     if !dispatch_xhr_upload_events(scope, global, this, bag, total)
-                        || get_prop(scope, bag, "seq").and_then(|v| v.int32_value(scope))
-                            != Some(cur_seq)
+                        || prop_i32(scope, bag, "seq") != Some(cur_seq)
                     {
                         return;
                     }
                 }
             }
 
-            let timeout = get_prop(scope, this, "timeout")
-                .and_then(|v| v.number_value(scope))
-                .unwrap_or(0.0);
+            let timeout = prop_f64(scope, this, "timeout").unwrap_or(0.0);
             let send_t0 = perf_now(scope, global);
-            let t0_v = v8::Number::new(scope, send_t0);
-            set_prop(scope, bag, "sendStartMs", t0_v.into());
+            set_prop_f64(scope, bag, "sendStartMs", send_t0);
             super::xhr_helpers_d1n::xhr_register_stop_hook(scope, global, this, bag);
             if timeout > 0.0 {
                 schedule_xhr_timeout_timer(scope, global, this, bag, cur_seq, timeout);
             }
 
-            let hint = v8_str(scope, "xmlhttprequest");
-            set_prop(scope, global, "_initiatorHint", hint.into());
+            set_prop_str(scope, global, "_initiatorHint", "xmlhttprequest");
             let uv = v8_str(scope, &url);
-            let sg = get_prop(scope, global, "__ditingSignerGate")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            let sg = prop_obj(scope, global, "__ditingSignerGate");
             let mut gated = false;
             if let Some(sg_obj) = sg {
-                if let Some(re) = get_prop(scope, sg_obj, "re")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
+                if let Some(re) = prop_obj(scope, sg_obj, "re") {
                     gated = {
                         v8::tc_scope!(let tc, scope);
                         call_method(tc, re, "test", &[uv.into()])
@@ -697,15 +630,10 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
                             .unwrap_or(false)
                     };
                     if !gated {
-                        if let Some(hdrs) = get_prop(scope, bag, "headers")
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                        {
+                        if let Some(hdrs) = prop_obj(scope, bag, "headers") {
                             if has_xs_header(scope, hdrs) {
-                                let prev = get_prop(scope, sg_obj, "signed")
-                                    .and_then(|v| v.number_value(scope))
-                                    .unwrap_or(0.0);
-                                let nv = v8::Number::new(scope, prev + 1.0);
-                                set_prop(scope, sg_obj, "signed", nv.into());
+                                let prev = prop_f64(scope, sg_obj, "signed").unwrap_or(0.0);
+                                set_prop_f64(scope, sg_obj, "signed", prev + 1.0);
                             }
                         }
                     }
@@ -721,25 +649,19 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
                 if let Some(m) = get_prop(scope, bag, "method") {
                     set_prop(scope, opts, "method", m);
                 }
-                if let Some(h) = get_prop(scope, bag, "headers")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
+                if let Some(h) = prop_obj(scope, bag, "headers") {
                     let hdrs_for_fetch =
                         clone_headers_with_ct(scope, h, default_ct.as_deref(), is_utf8_body);
                     set_prop(scope, opts, "headers", hdrs_for_fetch.into());
                 }
                 set_prop(scope, opts, "body", eff_body);
-                let cors = v8_str(scope, "cors");
-                set_prop(scope, opts, "mode", cors.into());
-                let creds = if get_prop(scope, this, "withCredentials")
-                    .is_some_and(|v| v.boolean_value(scope))
-                {
+                set_prop_str(scope, opts, "mode", "cors");
+                let creds = if prop_bool(scope, this, "withCredentials") {
                     "include"
                 } else {
                     "same-origin"
                 };
-                let cv = v8_str(scope, creds);
-                set_prop(scope, opts, "credentials", cv.into());
+                set_prop_str(scope, opts, "credentials", creds);
                 attach_xhr_worker_opts(scope, global, this, bag, opts);
                 if upload_active {
                     super::v8_util::set_priv_bool(
@@ -766,7 +688,7 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
             let null_v: Local<v8::Value> = v8::null(scope).into();
             set_prop(scope, global, "_initiatorHint", null_v);
 
-            if let Some(del_obj) = delegated.and_then(|v| Local::<v8::Object>::try_from(v).ok()) {
+            if let Some(del_obj) = delegated.and_then(as_obj) {
                 let rcfg = v8::Array::new(scope, 4);
                 rcfg.set_index(scope, 0, this.into());
                 rcfg.set_index(scope, 1, bag.into());
@@ -780,8 +702,8 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
                     make_native_fn(scope, cb_xhr_resp_then, "", 1, Some(rcfg.into())),
                     make_native_fn(scope, cb_xhr_resp_catch, "", 1, Some(ccfg.into())),
                 ) {
-                    if let Some(p2) = call_method(scope, del_obj, "then", &[on_then.into()])
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    if let Some(p2) =
+                        call_method(scope, del_obj, "then", &[on_then.into()]).and_then(as_obj)
                     {
                         let _ = call_method(scope, p2, "catch", &[on_catch.into()]);
                     }
@@ -823,9 +745,7 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
             ) {
                 return;
             }
-            let rs = get_prop(scope, this, "readyState")
-                .and_then(|v| v.int32_value(scope))
-                .unwrap_or(0);
+            let rs = prop_i32(scope, this, "readyState").unwrap_or(0);
             if rs >= 3 {
                 throw_dom_exception(
                     scope,
@@ -835,7 +755,7 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
                 );
                 return;
             }
-            let is_async = get_prop(scope, bag, "async").is_some_and(|v| v.boolean_value(scope));
+            let is_async = prop_bool(scope, bag, "async");
             let is_worker_xhr =
                 super::v8_util::get_priv_bool(scope, this, super::v8_util::PRIV_XHR_IS_WORKER);
             if !is_async
@@ -851,8 +771,7 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
                 return;
             }
             if let Some(xs) = lift_slot(scope, global, this) {
-                let sv = v8_str(scope, &val);
-                set_prop(scope, xs, "responseType", sv.into());
+                set_prop_str(scope, xs, "responseType", &val);
                 let empty_v = super::xhr_helpers_d1n::xhr_empty_response_for_type(scope, &val);
                 set_prop(scope, xs, "response", empty_v);
             }
@@ -867,7 +786,7 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
         }
         12 => {
             // set timeout
-            let is_async = get_prop(scope, bag, "async").is_some_and(|v| v.boolean_value(scope));
+            let is_async = prop_bool(scope, bag, "async");
             let is_worker_xhr =
                 super::v8_util::get_priv_bool(scope, this, super::v8_util::PRIV_XHR_IS_WORKER);
             if !is_async
@@ -887,22 +806,17 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
                 let nv = v8::Integer::new_from_unsigned(scope, n);
                 set_prop(scope, xs, "timeout", nv.into());
             }
-            let sent = get_prop(scope, bag, "sent").is_some_and(|v| v.boolean_value(scope));
-            let aborted = get_prop(scope, bag, "aborted").is_some_and(|v| v.boolean_value(scope));
-            let rs = get_prop(scope, this, "readyState")
-                .and_then(|v| v.int32_value(scope))
-                .unwrap_or(0);
+            let sent = prop_bool(scope, bag, "sent");
+            let aborted = prop_bool(scope, bag, "aborted");
+            let rs = prop_i32(scope, this, "readyState").unwrap_or(0);
             if sent && !aborted && is_async && rs < 4 {
                 clear_timeout_timer(scope, global, bag);
                 if n > 0 {
-                    let start_ms = get_prop(scope, bag, "sendStartMs")
-                        .and_then(|v| v.number_value(scope))
+                    let start_ms = prop_f64(scope, bag, "sendStartMs")
                         .unwrap_or_else(|| perf_now(scope, global));
                     let elapsed = (perf_now(scope, global) - start_ms).max(0.0);
                     let rem = (f64::from(n) - elapsed).max(0.0);
-                    let cur_seq = get_prop(scope, bag, "seq")
-                        .and_then(|v| v.int32_value(scope))
-                        .unwrap_or(0);
+                    let cur_seq = prop_i32(scope, bag, "seq").unwrap_or(0);
                     schedule_xhr_timeout_timer(scope, global, this, bag, cur_seq, rem);
                 }
             }
@@ -923,9 +837,7 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
             let Some(xs) = lift_slot(scope, global, this) else {
                 return;
             };
-            let rtype = get_prop(scope, xs, "responseType")
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let rtype = prop_str_lossy(scope, xs, "responseType").unwrap_or_default();
             if !rtype.is_empty() && rtype != "text" {
                 throw_dom_exception(
                     scope,
@@ -943,9 +855,7 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
             let Some(xs) = lift_slot(scope, global, this) else {
                 return;
             };
-            let rtype = get_prop(scope, xs, "responseType")
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let rtype = prop_str_lossy(scope, xs, "responseType").unwrap_or_default();
             if !rtype.is_empty() && rtype != "document" {
                 throw_dom_exception(
                     scope,
@@ -976,7 +886,7 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
 pub fn install_xhr(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     let Some(wm) = new_weak_map(scope, global) else {
@@ -1030,7 +940,7 @@ pub fn install_xhr(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Objec
                 1,
                 Some(ssl),
             ),
-            get_prop(sc, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+            prop_obj(sc, global, "Object"),
         ) {
             let desc = v8::Object::new(sc);
             set_prop(sc, desc, "get", gf.into());
@@ -1131,9 +1041,7 @@ pub fn install_xhr(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Objec
                 make_native_fn(scope, cb_xhr_method, &gn, 0, Some(ug)),
                 make_native_fn(scope, cb_xhr_method, &sn, 1, Some(us)),
             ) {
-                if let Some(oc) = get_prop(scope, global, "Object")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
+                if let Some(oc) = prop_obj(scope, global, "Object") {
                     let desc = v8::Object::new(scope);
                     let ev = v8::Boolean::new(scope, enumerable);
                     let t = v8::Boolean::new(scope, true);
@@ -1165,8 +1073,7 @@ pub fn install_xhr(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Objec
             let gn = format!("get {prop_name}");
             if let (Some(gf), Some(oc)) = (
                 make_native_fn(scope, cb_xhr_method, &gn, 0, Some(ug)),
-                get_prop(scope, global, "Object")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+                prop_obj(scope, global, "Object"),
             ) {
                 let desc = v8::Object::new(scope);
                 let t = v8::Boolean::new(scope, true);

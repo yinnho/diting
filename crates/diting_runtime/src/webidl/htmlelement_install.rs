@@ -16,7 +16,7 @@ use super::stylemap_api::install_stylemap_api;
 use super::value_families::define_method_on;
 use v8::{Local, Name, PropertyAttribute};
 
-use super::v8_util::new_wm;
+use super::v8_util::{as_fn, istr, new_wm};
 
 use super::v8_util::get_proto;
 
@@ -169,7 +169,7 @@ pub fn install_htmlelement_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v
     htctx.set_index(scope, 2, wm_fg.into());
     htctx.set_index(scope, 3, wm_aa.into());
     htctx.set_index(scope, 4, sctx.into());
-    let mk = v8::String::new(scope, "matches").unwrap();
+    let mk = istr(scope, b"matches");
     let nat_m = el
         .get(scope, mk.into())
         .unwrap_or_else(|| v8::undefined(scope).into());
@@ -229,7 +229,7 @@ pub fn install_htmlelement_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v
         HtSeat::On("onpointerrawupdate"),
     ]);
 
-    let ht_ctor_k = v8::String::new(scope, "HTMLElement").unwrap();
+    let ht_ctor_k = istr(scope, b"HTMLElement");
     let ht_ctor_v = global.get(scope, ht_ctor_k.into());
     for item in seq {
         match item {
@@ -261,7 +261,7 @@ pub fn install_htmlelement_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v
             }
             HtSeat::Ctor => {
                 if let Some(cv) = ht_ctor_v {
-                    let ck = v8::String::new(scope, "constructor").unwrap();
+                    let ck = istr(scope, b"constructor");
                     let _ = ht.delete(scope, ck.into());
                     let _ =
                         ht.define_own_property(scope, ck.into(), cv, PropertyAttribute::DONT_ENUM);
@@ -271,8 +271,8 @@ pub fn install_htmlelement_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v
     }
 
     // ---- arity alignment for relocated natives
-    let lk = v8::String::new(scope, "length").unwrap();
-    let vk = v8::String::new(scope, "value").unwrap();
+    let lk = istr(scope, b"length");
+    let vk = istr(scope, b"value");
     for name in [
         "attachInternals",
         "blur",
@@ -282,10 +282,7 @@ pub fn install_htmlelement_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v
         "togglePopover",
     ] {
         if let Some(d) = get_own_desc(scope, &h, ht, name) {
-            if let Some(f) = d
-                .get(scope, vk.into())
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            {
+            if let Some(f) = d.get(scope, vk.into()).and_then(as_fn) {
                 let cur = f.get(scope, lk.into()).and_then(|v| v.int32_value(scope));
                 if cur != Some(0) {
                     let zv: Local<v8::Value> = v8::Integer::new(scope, 0).into();
@@ -314,7 +311,7 @@ pub fn install_htmlelement_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v
         let slot = tag_slot(scope, global, 10, htctx);
         let g = make_native_fn(scope, cb_ht_get, "get part", 0, Some(slot));
         let s = make_native_fn(scope, cb_ht_set, "set part", 1, Some(slot));
-        let k: Local<Name> = v8::String::new(scope, "part").unwrap().into();
+        let k: Local<Name> = istr(scope, b"part").into();
         define_accessor(scope, &h, el, k, g, s, true, true);
     }
     add_const(scope, "assignedSlot", 3);
@@ -394,14 +391,12 @@ pub fn install_htmlelement_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v
     }
 
     // ---- uprw: classList & outerHTML
-    let gk = v8::String::new(scope, "get").unwrap();
-    let sk = v8::String::new(scope, "set").unwrap();
+    let gk = istr(scope, b"get");
+    let sk = istr(scope, b"set");
     for (name, tag) in [("classList", 12), ("outerHTML", 13)] {
         if let Some(d) = get_own_desc(scope, &h, el, name) {
             let has_val = d.has_own_property(scope, vk.into()) == Some(true);
-            let get_f = d
-                .get(scope, gk.into())
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok());
+            let get_f = d.get(scope, gk.into()).and_then(as_fn);
             let has_set = d
                 .get(scope, sk.into())
                 .map(|v| !v.is_undefined())
@@ -458,7 +453,7 @@ pub fn install_htmlelement_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v
             let slot = tag_slot(scope, global, 5, htctx);
             let g = make_native_fn(scope, cb_ht_get, "get nonce", 0, Some(slot));
             let s = make_native_fn(scope, cb_ht_set, "set nonce", 1, Some(slot));
-            let k: Local<Name> = v8::String::new(scope, "nonce").unwrap().into();
+            let k: Local<Name> = istr(scope, b"nonce").into();
             define_accessor(scope, &h, svg_p, k, g, s, true, true);
         }
     }

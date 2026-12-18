@@ -4,7 +4,7 @@
 //!
 //! Replaces: `script_prep.js`
 
-use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::{self, Local};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::convert::throw_type_error;
@@ -28,16 +28,15 @@ pub(crate) fn script_prep_d1l_external_refs() -> [RawCb; 4] {
 // 1: _OPS Object (Deno.core.ops captured at install time)
 // 2: dynImport Function (`new Function('u', 'return import(u)')`)
 
-use super::v8_util::read_slot_arr as sp_state;
+use super::v8_util::{
+    as_arr, as_map, as_obj, idx_arr, idx_bool, idx_fn, idx_i32, idx_map, idx_obj, idx_str,
+    idx_str_lossy, prop_bool, prop_fn, prop_i32, prop_map, prop_obj, prop_str,
+    read_slot_arr as sp_state, set_prop_bool, set_prop_i32, webidl_cb,
+};
 
 pub use super::iframe_scripts_d1l::{decode_data_text_url_rust, decode_data_url_bytes_rust};
 
-unsafe extern "C" fn cb_decode_data_script_url(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_decode_data_script_url(scope, args, mut rv) {
     let url = args
         .get(0)
         .to_string(scope)
@@ -47,7 +46,7 @@ unsafe extern "C" fn cb_decode_data_script_url(info: *const FunctionCallbackInfo
         Ok(text) => rv.set(v8_str(scope, &text).into()),
         Err(msg) => throw_type_error(scope, msg),
     }
-}
+});
 
 fn push_script_ctx(
     scope: &mut v8::PinScope<'_, '_>,
@@ -91,16 +90,14 @@ fn doc_base_url_for_script(
         .map(|v| v.to_rust_string_lossy(scope))
         .filter(|s| !s.is_empty())
         .or_else(|| {
-            get_prop(scope, global, "document")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            prop_obj(scope, global, "document")
                 .and_then(|d| get_prop(scope, d, "baseURI"))
                 .filter(|v| v.is_string())
                 .map(|v| v.to_rust_string_lossy(scope))
                 .filter(|s| !s.is_empty())
         })
         .or_else(|| {
-            get_prop(scope, global, "location")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            prop_obj(scope, global, "location")
                 .and_then(|l| get_prop(scope, l, "href"))
                 .filter(|v| v.is_string())
                 .map(|v| v.to_rust_string_lossy(scope))
@@ -179,9 +176,7 @@ fn dispatch_simple_event(
     ev_type: &str,
 ) {
     v8::tc_scope!(let tc, scope);
-    if let Some(ec) =
-        get_prop(tc, global, "Event").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    if let Some(ec) = prop_fn(tc, global, "Event") {
         let ty = v8_str(tc, ev_type);
         if let Some(ev) = ec.new_instance(tc, &[ty.into()]) {
             let _ = call_global(tc, global, "__diting_markTrusted", &[ev.into()]);
@@ -199,12 +194,7 @@ fn drain_iorder(
     let Some(st) = sp_state(scope, global, slot) else {
         return;
     };
-    let (Some(map), Some(ops)) = (
-        st.get_index(scope, 0)
-            .and_then(|v| Local::<v8::Map>::try_from(v).ok()),
-        st.get_index(scope, 1)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-    ) else {
+    let (Some(map), Some(ops)) = (idx_map(scope, st, 0), idx_obj(scope, st, 1)) else {
         return;
     };
     let runlist = call_method(scope, ops, "op_script_iorder_complete", &[nid])
@@ -219,16 +209,13 @@ fn drain_iorder(
             continue;
         };
         let enid_v: Local<v8::Value> = v8::Number::new(scope, enid_n).into();
-        let entry = map
-            .get(scope, enid_v)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        let entry = map.get(scope, enid_v).and_then(as_obj);
         let _ = map.delete(scope, enid_v);
         let Some(entry) = entry else {
             continue;
         };
         let el = if get_prop(scope, global, "_wrapEl").is_some_and(|v| v.is_function()) {
-            call_global(scope, global, "_wrapEl", &[enid_v])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            call_global(scope, global, "_wrapEl", &[enid_v]).and_then(as_obj)
         } else {
             None
         };
@@ -238,12 +225,9 @@ fn drain_iorder(
             continue;
         }
         let body = get_prop(scope, entry, "body").filter(|v| !v.is_null_or_undefined());
-        let failed = get_prop(scope, entry, "failed").is_some_and(|v| v.boolean_value(scope));
-        let is_mod = get_prop(scope, entry, "module").is_some_and(|v| v.boolean_value(scope));
-        let nonce_s = get_prop(scope, entry, "nonce")
-            .filter(|v| v.is_string())
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
+        let failed = prop_bool(scope, entry, "failed");
+        let is_mod = prop_bool(scope, entry, "module");
+        let nonce_s = prop_str(scope, entry, "nonce").unwrap_or_default();
         if !failed && (body.is_some() || is_mod) {
             if let (Some(b), false) = (body, is_mod) {
                 let url = get_prop(scope, entry, "url");
@@ -258,12 +242,8 @@ fn drain_iorder(
     }
 }
 
-unsafe extern "C" fn cb_sp_microtask_err(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(script) = Local::<v8::Object>::try_from(args.data()) else {
+webidl_cb!(fn cb_sp_microtask_err(scope, args) {
+    let Some(script) = as_obj(args.data()) else {
         return;
     };
     let global = scope.get_current_context().global(scope);
@@ -271,7 +251,7 @@ unsafe extern "C" fn cb_sp_microtask_err(info: *const FunctionCallbackInfo) {
         return;
     }
     dispatch_simple_event(scope, global, script, "error");
-}
+});
 
 fn handle_script_error(
     scope: &mut v8::PinScope<'_, '_>,
@@ -282,20 +262,17 @@ fn handle_script_error(
     inorder: bool,
     err: Local<'_, v8::Value>,
 ) {
-    let msg = Local::<v8::Object>::try_from(err)
-        .ok()
+    let msg = as_obj(err)
         .and_then(|o| get_prop(scope, o, "message"))
         .unwrap_or_else(|| v8::undefined(scope).into());
-    if let Some(cons) =
-        get_prop(scope, global, "console").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(cons) = prop_obj(scope, global, "console") {
         let label = v8_str(scope, &format!("Dynamic script fetch error ({full_url}):"));
         let _ = call_method(scope, cons, "error", &[label.into(), msg]);
     }
     if inorder {
         if let Some(map) = sp_state(scope, global, slot)
             .and_then(|s| s.get_index(scope, 0))
-            .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+            .and_then(as_map)
         {
             if let Some(nid) = get_prop(scope, script, "_nid") {
                 let entry = v8::Object::new(scope);
@@ -327,12 +304,7 @@ fn handle_script_body(
     let Some(st) = sp_state(scope, global, slot) else {
         return;
     };
-    let (Some(map), Some(ops)) = (
-        st.get_index(scope, 0)
-            .and_then(|v| Local::<v8::Map>::try_from(v).ok()),
-        st.get_index(scope, 1)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-    ) else {
+    let (Some(map), Some(ops)) = (idx_map(scope, st, 0), idx_obj(scope, st, 1)) else {
         return;
     };
     let nid = get_prop(scope, script, "_nid").unwrap_or_else(|| v8::undefined(scope).into());
@@ -369,7 +341,7 @@ fn verify_script_sri(
     }
     let Some(ops) = sp_state(scope, global, slot)
         .and_then(|s| s.get_index(scope, 1))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     else {
         return true;
     };
@@ -391,35 +363,25 @@ fn start_fetch_attempt(
     attempt: i32,
 ) {
     // fctx: [0: slot, 1: script, 2: fullUrl, 3: pageOrigin, 4: inorder, 5: integrity, 6: crossoriginMode]
-    let slot = fctx
-        .get_index(scope, 0)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
+    let slot = idx_i32(scope, fctx, 0).unwrap_or(-1);
     let (Some(script), Some(url_v), Some(orig_v)) = (
-        fctx.get_index(scope, 1)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        idx_obj(scope, fctx, 1),
         fctx.get_index(scope, 2),
         fctx.get_index(scope, 3),
     ) else {
         return;
     };
     let full_url = url_v.to_rust_string_lossy(scope);
-    let inorder = fctx
-        .get_index(scope, 4)
-        .is_some_and(|v| v.boolean_value(scope));
-    let co_attr = fctx
-        .get_index(scope, 6)
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let inorder = idx_bool(scope, fctx, 4);
+    let co_attr = idx_str_lossy(scope, fctx, 6).unwrap_or_default();
     let Some(ops) = sp_state(scope, global, slot)
         .and_then(|s| s.get_index(scope, 1))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     else {
         return;
     };
     let _ = call_method(scope, ops, "op_dyn_script_fetch_begin", &[]);
-    let t0 = get_prop(scope, global, "performance")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let t0 = prop_obj(scope, global, "performance")
         .and_then(|p| call_method(scope, p, "now", &[]))
         .and_then(|v| v.number_value(scope))
         .unwrap_or(0.0);
@@ -435,17 +397,15 @@ fn start_fetch_attempt(
     // in-flight or resolved Promise on the initial attempt instead of opening
     // a duplicate wire fetch for the same URL + CORS/credentials pair.
     let preloaded_p = if attempt == 0 {
-        get_prop(scope, global, "__diting_scriptPreloads")
-            .and_then(|v| Local::<v8::Map>::try_from(v).ok())
-            .and_then(|map| {
-                let key = format!("{full_url}\0{mode_s}\0{cred_s}");
-                let kv = v8_str(scope, &key);
-                let hit = map.get(scope, kv.into()).filter(|v| v.is_object());
-                if hit.is_some() {
-                    let _ = map.delete(scope, kv.into());
-                }
-                hit
-            })
+        prop_map(scope, global, "__diting_scriptPreloads").and_then(|map| {
+            let key = format!("{full_url}\0{mode_s}\0{cred_s}");
+            let kv = v8_str(scope, &key);
+            let hit = map.get(scope, kv.into()).filter(|v| v.is_object());
+            if hit.is_some() {
+                let _ = map.delete(scope, kv.into());
+            }
+            hit
+        })
     } else {
         None
     };
@@ -486,7 +446,7 @@ fn start_fetch_attempt(
     };
     match op_p {
         Ok(Some(p_val)) if p_val.is_object() => {
-            if let Ok(p_obj) = Local::<v8::Object>::try_from(p_val) {
+            if let Some(p_obj) = as_obj(p_val) {
                 let ok_ctx = v8::Array::new(scope, 4);
                 let k1 = v8::Integer::new(scope, 1);
                 let av = v8::Integer::new(scope, attempt);
@@ -527,12 +487,8 @@ fn schedule_retry(
     global: Local<'_, v8::Object>,
     fctx: Local<'_, v8::Array>,
 ) {
-    let cur = get_prop(scope, global, "__dynScriptRetries")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0)
-        + 1;
-    let cv = v8::Integer::new(scope, cur);
-    set_prop(scope, global, "__dynScriptRetries", cv.into());
+    let cur = prop_i32(scope, global, "__dynScriptRetries").unwrap_or(0) + 1;
+    set_prop_i32(scope, global, "__dynScriptRetries", cur);
     let rctx = v8::Array::new(scope, 2);
     let k3 = v8::Integer::new(scope, 3);
     rctx.set_index(scope, 0, k3.into());
@@ -542,51 +498,27 @@ fn schedule_retry(
     let _ = call_global(scope, global, "setTimeout", &[cb.into(), delay.into()]);
 }
 
-unsafe extern "C" fn cb_sp_async_step(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_sp_async_step(scope, args) {
+    let Some(ctx) = as_arr(args.data()) else {
         return;
     };
-    let kind = ctx
-        .get_index(scope, 0)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
+    let kind = idx_i32(scope, ctx, 0).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     match kind {
         // 0: initial microtask start for external script (data:, blob:, http(s):, module)
         0 => {
-            let Some(fctx) = ctx
-                .get_index(scope, 1)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            let Some(fctx) = idx_arr(scope, ctx, 1) else {
+                return;
+            };
+            let is_mod = idx_bool(scope, ctx, 2);
+            let slot = idx_i32(scope, fctx, 0).unwrap_or(-1);
+            let (Some(script), Some(url_v)) = (idx_obj(scope, fctx, 1), fctx.get_index(scope, 2))
             else {
                 return;
             };
-            let is_mod = ctx
-                .get_index(scope, 2)
-                .is_some_and(|v| v.boolean_value(scope));
-            let slot = fctx
-                .get_index(scope, 0)
-                .and_then(|v| v.int32_value(scope))
-                .unwrap_or(-1);
-            let (Some(script), Some(url_v)) = (
-                fctx.get_index(scope, 1)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-                fctx.get_index(scope, 2),
-            ) else {
-                return;
-            };
             let full_url = url_v.to_rust_string_lossy(scope);
-            let inorder = fctx
-                .get_index(scope, 4)
-                .is_some_and(|v| v.boolean_value(scope));
-            let nonce_s = fctx
-                .get_index(scope, 7)
-                .filter(|v| v.is_string())
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let inorder = idx_bool(scope, fctx, 4);
+            let nonce_s = idx_str(scope, fctx, 7).unwrap_or_default();
             if is_mod {
                 if super::iframe_scripts_d1l::is_script_moved_from_prep_doc(
                     scope, global, script, None,
@@ -599,20 +531,13 @@ unsafe extern "C" fn cb_sp_async_step(info: *const FunctionCallbackInfo) {
                     return;
                 }
                 if let Some(st) = sp_state(scope, global, slot) {
-                    let ops = st
-                        .get_index(scope, 1)
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-                    if let Some(imp) = st
-                        .get_index(scope, 2)
-                        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                    {
+                    let ops = idx_obj(scope, st, 1);
+                    if let Some(imp) = idx_fn(scope, st, 2) {
                         if let Some(ops_o) = ops {
                             push_script_ctx(scope, ops_o, &full_url, &nonce_s, Some(&full_url));
                         }
                         let undef: Local<v8::Value> = v8::undefined(scope).into();
-                        let imp_res = imp
-                            .call(scope, undef, &[url_v])
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+                        let imp_res = imp.call(scope, undef, &[url_v]).and_then(as_obj);
                         if let Some(ops_o) = ops {
                             pop_script_ctx(scope, ops_o);
                         }
@@ -637,7 +562,7 @@ unsafe extern "C" fn cb_sp_async_step(info: *const FunctionCallbackInfo) {
             if full_url.starts_with("data:") || full_url.starts_with("blob:") {
                 if let Some(ops) = sp_state(scope, global, slot)
                     .and_then(|s| s.get_index(scope, 1))
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .and_then(as_obj)
                 {
                     let _ = call_method(scope, ops, "op_dyn_script_fetch_begin", &[]);
                 }
@@ -653,42 +578,24 @@ unsafe extern "C" fn cb_sp_async_step(info: *const FunctionCallbackInfo) {
         }
         // 7: deferred task for data:/blob: classic external script
         7 => {
-            let Some(fctx) = ctx
-                .get_index(scope, 1)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            else {
+            let Some(fctx) = idx_arr(scope, ctx, 1) else {
                 return;
             };
-            let slot = fctx
-                .get_index(scope, 0)
-                .and_then(|v| v.int32_value(scope))
-                .unwrap_or(-1);
+            let slot = idx_i32(scope, fctx, 0).unwrap_or(-1);
             if let Some(ops) = sp_state(scope, global, slot)
                 .and_then(|s| s.get_index(scope, 1))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
             {
                 let _ = call_method(scope, ops, "op_dyn_script_fetch_end", &[]);
             }
-            let (Some(script), Some(url_v)) = (
-                fctx.get_index(scope, 1)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-                fctx.get_index(scope, 2),
-            ) else {
+            let (Some(script), Some(url_v)) = (idx_obj(scope, fctx, 1), fctx.get_index(scope, 2))
+            else {
                 return;
             };
             let full_url = url_v.to_rust_string_lossy(scope);
-            let inorder = fctx
-                .get_index(scope, 4)
-                .is_some_and(|v| v.boolean_value(scope));
-            let integrity = fctx
-                .get_index(scope, 5)
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
-            let nonce_s = fctx
-                .get_index(scope, 7)
-                .filter(|v| v.is_string())
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let inorder = idx_bool(scope, fctx, 4);
+            let integrity = idx_str_lossy(scope, fctx, 5).unwrap_or_default();
+            let nonce_s = idx_str(scope, fctx, 7).unwrap_or_default();
             if full_url.starts_with("data:") {
                 match decode_data_text_url_rust(&full_url) {
                     Ok(body_s) => {
@@ -721,10 +628,9 @@ unsafe extern "C" fn cb_sp_async_step(info: *const FunctionCallbackInfo) {
                 return;
             }
             if full_url.starts_with("blob:") {
-                let bytes_val = get_prop(scope, global, "__blobObjs")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                let bytes_val = prop_obj(scope, global, "__blobObjs")
                     .and_then(|m| get_prop(scope, m, &full_url))
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .and_then(as_obj)
                     .and_then(|b| get_prop(scope, b, "_bytes"))
                     .filter(|v| v.is_uint8_array());
                 let Some(bv) = bytes_val else {
@@ -733,8 +639,7 @@ unsafe extern "C" fn cb_sp_async_step(info: *const FunctionCallbackInfo) {
                     handle_script_error(scope, global, slot, script, &full_url, inorder, err);
                     return;
                 };
-                let body_v = get_prop(scope, global, "TextDecoder")
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                let body_v = prop_fn(scope, global, "TextDecoder")
                     .and_then(|td| td.new_instance(scope, &[]))
                     .and_then(|td| call_method(scope, td, "decode", &[bv]))
                     .unwrap_or_else(|| v8_str(scope, "").into());
@@ -751,37 +656,23 @@ unsafe extern "C" fn cb_sp_async_step(info: *const FunctionCallbackInfo) {
         }
         // 1: fetch resolved(raw)
         1 => {
-            let Some(fctx) = ctx
-                .get_index(scope, 1)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            else {
+            let Some(fctx) = idx_arr(scope, ctx, 1) else {
                 return;
             };
-            let attempt = ctx
-                .get_index(scope, 2)
-                .and_then(|v| v.int32_value(scope))
-                .unwrap_or(0);
+            let attempt = idx_i32(scope, ctx, 2).unwrap_or(0);
             let t0 = ctx
                 .get_index(scope, 3)
                 .unwrap_or_else(|| v8::Number::new(scope, 0.0).into());
-            let slot = fctx
-                .get_index(scope, 0)
-                .and_then(|v| v.int32_value(scope))
-                .unwrap_or(-1);
-            let (Some(script), Some(url_v)) = (
-                fctx.get_index(scope, 1)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-                fctx.get_index(scope, 2),
-            ) else {
+            let slot = idx_i32(scope, fctx, 0).unwrap_or(-1);
+            let (Some(script), Some(url_v)) = (idx_obj(scope, fctx, 1), fctx.get_index(scope, 2))
+            else {
                 return;
             };
             let full_url = url_v.to_rust_string_lossy(scope);
-            let inorder = fctx
-                .get_index(scope, 4)
-                .is_some_and(|v| v.boolean_value(scope));
+            let inorder = idx_bool(scope, fctx, 4);
             if let Some(ops) = sp_state(scope, global, slot)
                 .and_then(|s| s.get_index(scope, 1))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
             {
                 let _ = call_method(scope, ops, "op_dyn_script_fetch_end", &[]);
             }
@@ -791,7 +682,7 @@ unsafe extern "C" fn cb_sp_async_step(info: *const FunctionCallbackInfo) {
                     .get(0)
                     .to_string(tc)
                     .and_then(|s| v8::json::parse(tc, s))
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+                    .and_then(as_obj);
                 if tc.has_caught() {
                     let ex = tc.exception();
                     tc.reset();
@@ -816,9 +707,7 @@ unsafe extern "C" fn cb_sp_async_step(info: *const FunctionCallbackInfo) {
                 "__recordFetchTiming",
                 &[t0, url_v, init_s.into(), parsed.into()],
             );
-            let status = get_prop(scope, parsed, "status")
-                .and_then(|v| v.int32_value(scope))
-                .unwrap_or(0);
+            let status = prop_i32(scope, parsed, "status").unwrap_or(0);
             if !(200..=299).contains(&status) {
                 let why = get_prop(scope, parsed, "error")
                     .filter(|v| v.boolean_value(scope))
@@ -858,10 +747,7 @@ unsafe extern "C" fn cb_sp_async_step(info: *const FunctionCallbackInfo) {
                 .filter(|f| !f.is_empty());
             if let Some(ref fin) = final_url {
                 if *fin != full_url {
-                    let nonce_s = get_prop(scope, script, "nonce")
-                        .filter(|v| v.is_string())
-                        .map(|v| v.to_rust_string_lossy(scope))
-                        .unwrap_or_default();
+                    let nonce_s = prop_str(scope, script, "nonce").unwrap_or_default();
                     let ok = super::csp_report_d2::check_element_csp(
                         scope,
                         global,
@@ -880,17 +766,10 @@ unsafe extern "C" fn cb_sp_async_step(info: *const FunctionCallbackInfo) {
                     }
                 }
             }
-            let integrity = fctx
-                .get_index(scope, 5)
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let integrity = idx_str_lossy(scope, fctx, 5).unwrap_or_default();
             if !integrity.trim().is_empty() {
-                let co_attr = fctx
-                    .get_index(scope, 6)
-                    .map(|v| v.to_rust_string_lossy(scope))
-                    .unwrap_or_default();
-                let cors_tainted =
-                    get_prop(scope, parsed, "corsTainted").is_some_and(|v| v.boolean_value(scope));
+                let co_attr = idx_str_lossy(scope, fctx, 6).unwrap_or_default();
+                let cors_tainted = prop_bool(scope, parsed, "corsTainted");
                 if cors_tainted && co_attr.is_empty() {
                     let mv = v8_str(
                         scope,
@@ -917,11 +796,7 @@ unsafe extern "C" fn cb_sp_async_step(info: *const FunctionCallbackInfo) {
                     return;
                 }
             }
-            let fallback_cs = fctx
-                .get_index(scope, 8)
-                .filter(|v| v.is_string())
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let fallback_cs = idx_str(scope, fctx, 8).unwrap_or_default();
             let body = super::iframe_scripts_d1l::decode_script_body_with_fallback_charset(
                 scope,
                 global,
@@ -929,34 +804,21 @@ unsafe extern "C" fn cb_sp_async_step(info: *const FunctionCallbackInfo) {
                 &fallback_cs,
             );
             let eff_url = final_url.as_deref().unwrap_or(&full_url);
-            let nonce_s = fctx
-                .get_index(scope, 7)
-                .filter(|v| v.is_string())
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let nonce_s = idx_str(scope, fctx, 7).unwrap_or_default();
             handle_script_body(
                 scope, global, slot, script, eff_url, inorder, body, &nonce_s,
             );
         }
         // 2: fetch rejected(transport)
         2 => {
-            let Some(fctx) = ctx
-                .get_index(scope, 1)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            else {
+            let Some(fctx) = idx_arr(scope, ctx, 1) else {
                 return;
             };
-            let attempt = ctx
-                .get_index(scope, 2)
-                .and_then(|v| v.int32_value(scope))
-                .unwrap_or(0);
-            let slot = fctx
-                .get_index(scope, 0)
-                .and_then(|v| v.int32_value(scope))
-                .unwrap_or(-1);
+            let attempt = idx_i32(scope, ctx, 2).unwrap_or(0);
+            let slot = idx_i32(scope, fctx, 0).unwrap_or(-1);
             if let Some(ops) = sp_state(scope, global, slot)
                 .and_then(|s| s.get_index(scope, 1))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
             {
                 let _ = call_method(scope, ops, "op_dyn_script_fetch_end", &[]);
             }
@@ -964,20 +826,14 @@ unsafe extern "C" fn cb_sp_async_step(info: *const FunctionCallbackInfo) {
                 schedule_retry(scope, global, fctx);
                 return;
             }
-            let (Some(script), Some(url_v)) = (
-                fctx.get_index(scope, 1)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-                fctx.get_index(scope, 2),
-            ) else {
+            let (Some(script), Some(url_v)) = (idx_obj(scope, fctx, 1), fctx.get_index(scope, 2))
+            else {
                 return;
             };
             let full_url = url_v.to_rust_string_lossy(scope);
-            let inorder = fctx
-                .get_index(scope, 4)
-                .is_some_and(|v| v.boolean_value(scope));
+            let inorder = idx_bool(scope, fctx, 4);
             let tr = args.get(0);
-            let msg = Local::<v8::Object>::try_from(tr)
-                .ok()
+            let msg = as_obj(tr)
                 .and_then(|o| get_prop(scope, o, "message"))
                 .filter(|v| v.boolean_value(scope))
                 .map(|v| v.to_rust_string_lossy(scope))
@@ -988,39 +844,24 @@ unsafe extern "C" fn cb_sp_async_step(info: *const FunctionCallbackInfo) {
         }
         // 3: retry timer fired
         3 => {
-            if let Some(fctx) = ctx
-                .get_index(scope, 1)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            {
+            if let Some(fctx) = idx_arr(scope, ctx, 1) {
                 start_fetch_attempt(scope, global, fctx, 1);
             }
         }
         // 4: external module import resolved
         4 => {
-            if let Some(fctx) = ctx
-                .get_index(scope, 1)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            {
-                let inorder = fctx
-                    .get_index(scope, 4)
-                    .is_some_and(|v| v.boolean_value(scope));
-                if let Some(script) = fctx
-                    .get_index(scope, 1)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
+            if let Some(fctx) = idx_arr(scope, ctx, 1) {
+                let inorder = idx_bool(scope, fctx, 4);
+                if let Some(script) = idx_obj(scope, fctx, 1) {
                     if inorder {
-                        let slot = fctx
-                            .get_index(scope, 0)
-                            .and_then(|v| v.int32_value(scope))
-                            .unwrap_or(-1);
+                        let slot = idx_i32(scope, fctx, 0).unwrap_or(-1);
                         if let Some(map) = sp_state(scope, global, slot)
                             .and_then(|s| s.get_index(scope, 0))
-                            .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+                            .and_then(as_map)
                         {
                             if let Some(nid) = get_prop(scope, script, "_nid") {
                                 let entry = v8::Object::new(scope);
-                                let tv = v8::Boolean::new(scope, true);
-                                set_prop(scope, entry, "module", tv.into());
+                                set_prop_bool(scope, entry, "module", true);
                                 let _ = map.set(scope, nid, entry.into());
                                 drain_iorder(scope, global, slot, nid);
                             }
@@ -1035,25 +876,15 @@ unsafe extern "C" fn cb_sp_async_step(info: *const FunctionCallbackInfo) {
         }
         // 5: external module import rejected
         5 => {
-            if let Some(fctx) = ctx
-                .get_index(scope, 1)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            {
-                let slot = fctx
-                    .get_index(scope, 0)
-                    .and_then(|v| v.int32_value(scope))
-                    .unwrap_or(-1);
-                let (Some(script), Some(url_v)) = (
-                    fctx.get_index(scope, 1)
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-                    fctx.get_index(scope, 2),
-                ) else {
+            if let Some(fctx) = idx_arr(scope, ctx, 1) {
+                let slot = idx_i32(scope, fctx, 0).unwrap_or(-1);
+                let (Some(script), Some(url_v)) =
+                    (idx_obj(scope, fctx, 1), fctx.get_index(scope, 2))
+                else {
                     return;
                 };
                 let full_url = url_v.to_rust_string_lossy(scope);
-                let inorder = fctx
-                    .get_index(scope, 4)
-                    .is_some_and(|v| v.boolean_value(scope));
+                let inorder = idx_bool(scope, fctx, 4);
                 let err = args.get(0);
                 if !super::iframe_scripts_d1l::is_dynamic_module_fetch_error(scope, err) {
                     let _ =
@@ -1070,9 +901,7 @@ unsafe extern "C" fn cb_sp_async_step(info: *const FunctionCallbackInfo) {
         }
         // 6: inline module import rejected
         6 => {
-            let script_opt = ctx
-                .get_index(scope, 1)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            let script_opt = idx_obj(scope, ctx, 1);
             if script_opt.is_some_and(|s| {
                 super::iframe_scripts_d1l::is_script_moved_from_prep_doc(scope, global, s, None)
             }) {
@@ -1089,21 +918,17 @@ unsafe extern "C" fn cb_sp_async_step(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
-unsafe extern "C" fn cb_prepare_inserted_script(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_prepare_inserted_script(scope, args) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
-    let Ok(script) = Local::<v8::Object>::try_from(args.get(0)) else {
+    let Some(script) = as_obj(args.get(0)) else {
         return;
     };
     let no_csp_fast = args.length() >= 2 && args.get(1).is_true();
-    if get_prop(scope, script, "_ditingIframeScriptStarted").is_some_and(|v| v.boolean_value(scope))
-        || get_prop(scope, script, "_ditingMovedDoc").is_some_and(|v| v.boolean_value(scope))
-        || !get_prop(scope, script, "isConnected").is_some_and(|v| v.boolean_value(scope))
+    if prop_bool(scope, script, "_ditingIframeScriptStarted")
+        || prop_bool(scope, script, "_ditingMovedDoc")
+        || !prop_bool(scope, script, "isConnected")
     {
         return;
     }
@@ -1114,14 +939,11 @@ unsafe extern "C" fn cb_prepare_inserted_script(info: *const FunctionCallbackInf
     let Some(st) = sp_state(scope, global, slot) else {
         return;
     };
-    let Some(ops) = st
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(ops) = idx_obj(scope, st, 1) else {
         return;
     };
     let nid = get_prop(scope, script, "_nid").unwrap_or_else(|| v8::undefined(scope).into());
-    if get_prop(scope, script, "_ditingScriptStarted").is_some_and(|v| v.boolean_value(scope)) {
+    if prop_bool(scope, script, "_ditingScriptStarted") {
         return;
     }
     let (is_svg_script, attr_src_opt) =
@@ -1137,12 +959,10 @@ unsafe extern "C" fn cb_prepare_inserted_script(info: *const FunctionCallbackInf
     };
     if let Some(ref raw_s) = attr_src_opt {
         if raw_s.is_empty() {
-            if !get_prop(scope, script, "_ditingScriptStarted")
-                .is_some_and(|v| v.boolean_value(scope))
+            if !prop_bool(scope, script, "_ditingScriptStarted")
                 && super::iframe_scripts_d1l::is_script_type_executable(scope, script)
             {
-                let tr = v8::Boolean::new(scope, true);
-                set_prop(scope, script, "_ditingScriptStarted", tr.into());
+                set_prop_bool(scope, script, "_ditingScriptStarted", true);
                 let _ = call_method(scope, ops, "op_script_mark_started", &[nid]);
                 let cb = mk_fn(scope, cb_sp_microtask_err, "", 0, script.into());
                 let z = v8::Integer::new(scope, 0);
@@ -1156,9 +976,7 @@ unsafe extern "C" fn cb_prepare_inserted_script(info: *const FunctionCallbackInf
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_else(|| "{}".to_string());
     let prep_s = v8_str(scope, &raw_prep);
-    let Some(prep) =
-        v8::json::parse(scope, prep_s).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(prep) = v8::json::parse(scope, prep_s).and_then(as_obj) else {
         return;
     };
     let kind = get_prop(scope, prep, "kind")
@@ -1167,8 +985,7 @@ unsafe extern "C" fn cb_prepare_inserted_script(info: *const FunctionCallbackInf
         .unwrap_or_else(|| "inert".to_string());
     let svg_ext_href = if is_svg_script && attr_src_opt.is_some() {
         if kind == "claimed"
-            || get_prop(scope, script, "_ditingScriptStarted")
-                .is_some_and(|v| v.boolean_value(scope))
+            || prop_bool(scope, script, "_ditingScriptStarted")
             || !super::iframe_scripts_d1l::is_script_type_executable(scope, script)
         {
             return;
@@ -1181,27 +998,24 @@ unsafe extern "C" fn cb_prepare_inserted_script(info: *const FunctionCallbackInf
                 && super::iframe_scripts_d1l::is_script_type_executable(scope, script)
                 && !super::iframe_scripts_d1l::script_child_text_content(scope, script).is_empty()
             {
-                let tr = v8::Boolean::new(scope, true);
-                set_prop(scope, script, "_ditingScriptStarted", tr.into());
+                set_prop_bool(scope, script, "_ditingScriptStarted", true);
                 let _ = call_method(scope, ops, "op_script_mark_started", &[nid]);
             }
             return;
         }
         None
     };
-    let tr = v8::Boolean::new(scope, true);
-    set_prop(scope, script, "_ditingScriptStarted", tr.into());
+    set_prop_bool(scope, script, "_ditingScriptStarted", true);
     super::iframe_scripts_d1l::stamp_script_prep_doc(scope, global, script, None);
     if kind == "importmap" {
-        let has_src = get_prop(scope, prep, "src").is_some_and(|v| v.boolean_value(scope));
+        let has_src = prop_bool(scope, prep, "src");
         let err_s = if has_src {
             "External import maps are not supported".to_string()
         } else {
             let base = get_prop(scope, script, "baseURI")
                 .filter(|v| v.boolean_value(scope))
                 .or_else(|| {
-                    get_prop(scope, global, "location")
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    prop_obj(scope, global, "location")
                         .and_then(|l| get_prop(scope, l, "href"))
                         .filter(|v| v.boolean_value(scope))
                 })
@@ -1217,8 +1031,7 @@ unsafe extern "C" fn cb_prepare_inserted_script(info: *const FunctionCallbackInf
                 let ex = tc.exception();
                 tc.reset();
                 ex.and_then(|e| {
-                    Local::<v8::Object>::try_from(e)
-                        .ok()
+                    as_obj(e)
                         .and_then(|o| get_prop(tc, o, "message"))
                         .filter(|v| v.boolean_value(tc))
                         .map(|v| v.to_rust_string_lossy(tc))
@@ -1232,9 +1045,7 @@ unsafe extern "C" fn cb_prepare_inserted_script(info: *const FunctionCallbackInf
             }
         };
         if !err_s.is_empty() {
-            if let Some(cons) = get_prop(scope, global, "console")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(cons) = prop_obj(scope, global, "console") {
                 let lbl = v8_str(scope, "Import map error:");
                 let em = v8_str(scope, &err_s);
                 let _ = call_method(scope, cons, "error", &[lbl.into(), em.into()]);
@@ -1251,27 +1062,18 @@ unsafe extern "C" fn cb_prepare_inserted_script(info: *const FunctionCallbackInf
     // (`prep.nonce`). Without this, scripts setting `a.nonce = "..."` (e.g.
     // Cloudflare Turnstile, Webpack `__webpack_nonce__`, Next.js) pass an empty
     // nonce to CSP and get silently blocked.
-    let nonce_s = get_prop(scope, script, "nonce")
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope))
+    let nonce_s = prop_str(scope, script, "nonce")
         .filter(|s| !s.is_empty())
-        .or_else(|| {
-            get_prop(scope, prep, "nonce")
-                .filter(|v| v.is_string())
-                .map(|v| v.to_rust_string_lossy(scope))
-        })
+        .or_else(|| prop_str(scope, prep, "nonce"))
         .unwrap_or_default();
-    let integrity_s = get_prop(scope, prep, "integrity")
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let integrity_s = prop_str(scope, prep, "integrity").unwrap_or_default();
     let src = svg_ext_href.or_else(|| {
         get_prop(scope, prep, "src")
             .filter(|v| v.boolean_value(scope))
             .map(|v| v.to_rust_string_lossy(scope))
     });
     if let Some(src_s) = src {
-        let inorder = get_prop(scope, prep, "inorder").is_some_and(|v| v.boolean_value(scope));
+        let inorder = prop_bool(scope, prep, "inorder");
         let base_href = doc_base_url_for_script(scope, global, Some(script));
         let Some(full_url) =
             super::iframe_scripts_d1l::script_resolve_url_safe(scope, global, &base_href, &src_s)
@@ -1313,14 +1115,12 @@ unsafe extern "C" fn cb_prepare_inserted_script(info: *const FunctionCallbackInf
         }
         let page_origin = {
             v8::tc_scope!(let tc, scope);
-            let loc_href = get_prop(tc, global, "location")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            let loc_href = prop_obj(tc, global, "location")
                 .and_then(|l| get_prop(tc, l, "href"))
                 .filter(|v| v.boolean_value(tc))
                 .map(|v| v.to_rust_string_lossy(tc))
                 .unwrap_or_else(|| "about:blank".to_string());
-            get_prop(tc, global, "URL")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            prop_fn(tc, global, "URL")
                 .and_then(|u| {
                     let bv = v8_str(tc, &loc_href);
                     u.new_instance(tc, &[bv.into()])
@@ -1412,15 +1212,9 @@ unsafe extern "C" fn cb_prepare_inserted_script(info: *const FunctionCallbackInf
             let du = v8_str(scope, &data_url);
             let doc_base = doc_base_url_for_script(scope, global, Some(script));
             push_script_ctx(scope, ops, &doc_base, &nonce_s, Some(&data_url));
-            if let Some(imp) = st
-                .get_index(scope, 2)
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            {
+            if let Some(imp) = idx_fn(scope, st, 2) {
                 let undef: Local<v8::Value> = v8::undefined(scope).into();
-                if let Some(p) = imp
-                    .call(scope, undef, &[du.into()])
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
+                if let Some(p) = imp.call(scope, undef, &[du.into()]).and_then(as_obj) {
                     let ec = v8::Array::new(scope, 2);
                     let k6 = v8::Integer::new(scope, 6);
                     ec.set_index(scope, 0, k6.into());
@@ -1434,23 +1228,20 @@ unsafe extern "C" fn cb_prepare_inserted_script(info: *const FunctionCallbackInf
             global_eval_code(scope, global, ops, nid, code_v, None, &nonce_s);
         }
     }
-}
+});
 
 pub fn install_script_prep(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     let state = v8::Array::new(scope, 3);
     let iorder = v8::Map::new(scope);
     state.set_index(scope, 0, iorder.into());
-    if let Some(ops) = get_prop(scope, global, "Deno")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(ops) = prop_obj(scope, global, "Deno")
         .and_then(|d| get_prop(scope, d, "core"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .and_then(|c| get_prop(scope, c, "ops"))
     {
         state.set_index(scope, 1, ops);
     }
-    if let Some(fn_ctor) =
-        get_prop(scope, global, "Function").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    if let Some(fn_ctor) = prop_fn(scope, global, "Function") {
         let p = v8_str(scope, "u");
         let b = v8_str(scope, "return import(u);");
         if let Some(imp) = crate::vm::with_internal_codegen_allowed(scope, |s| {

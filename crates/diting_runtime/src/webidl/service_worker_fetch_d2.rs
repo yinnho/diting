@@ -2,7 +2,7 @@
 //! interception (`respondWith`, network fallthrough, and `op_sw_state_flags`
 //! bypass) paired with [`super::service_worker_d2`].
 
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::Local;
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::convert::throw_type_error;
@@ -15,6 +15,10 @@ use super::service_worker_d2::{
     ensure_sw_state, make_extendable_event, peek_sw_state, set_sw_state_prop,
     settle_ready_waiters_if_possible, sync_sw_from_host, RE_REG_OBJ, RE_SW_OBJ, RE_UNREGISTERED,
     RE_WSELF, ST_CONTROLLER, ST_INFLIGHT, ST_INTERNAL_DEPTH, ST_REGS,
+};
+use super::v8_util::{
+    as_arr, as_obj, as_set, idx_arr, idx_bool, idx_i32, idx_map, idx_obj, idx_set, idx_str,
+    idx_str_lossy, prop_bool, prop_fn, prop_i32, prop_obj, set_prop_bool, set_prop_str, webidl_cb,
 };
 
 pub(crate) fn service_worker_fetch_d2_external_refs() -> [RawCb; 10] {
@@ -43,25 +47,17 @@ fn finish_sw_register<'s>(
     code: &str,
 ) -> Option<Local<'s, v8::Value>> {
     let st = ensure_sw_state(scope, global);
-    if let Some(inf) = st
-        .get_index(scope, ST_INFLIGHT)
-        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
-    {
+    if let Some(inf) = idx_set(scope, st, ST_INFLIGHT) {
         let sv = v8_str(scope, scope_str);
         let _ = inf.delete(scope, sv.into());
     }
-    let existing_entry = st
-        .get_index(scope, ST_REGS)
-        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+    let existing_entry = idx_map(scope, st, ST_REGS)
         .and_then(|regs| {
             let sv = v8_str(scope, scope_str);
             regs.get(scope, sv.into())
         })
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        .filter(|e| {
-            !e.get_index(scope, RE_UNREGISTERED)
-                .is_some_and(|v| v.boolean_value(scope))
-        });
+        .and_then(as_arr)
+        .filter(|e| !idx_bool(scope, *e, RE_UNREGISTERED));
     if code.len() > MAX_SW_SCRIPT_BYTES {
         settle_ready_waiters_if_possible(scope, global, st);
         throw_type_error(
@@ -71,11 +67,7 @@ fn finish_sw_register<'s>(
         return None;
     }
     if existing_entry.is_none() {
-        let reg_count = st
-            .get_index(scope, ST_REGS)
-            .and_then(|v| Local::<v8::Map>::try_from(v).ok())
-            .map(|m| m.size())
-            .unwrap_or(0);
+        let reg_count = idx_map(scope, st, ST_REGS).map(|m| m.size()).unwrap_or(0);
         if reg_count >= MAX_SW_REGISTRATIONS {
             settle_ready_waiters_if_possible(scope, global, st);
             throw_type_error(
@@ -85,10 +77,7 @@ fn finish_sw_register<'s>(
             return None;
         }
     }
-    let reuse_reg = existing_entry.and_then(|e| {
-        e.get_index(scope, RE_REG_OBJ)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    });
+    let reuse_reg = existing_entry.and_then(|e| idx_obj(scope, e, RE_REG_OBJ));
     let old_sw = existing_entry.and_then(|e| e.get_index(scope, RE_SW_OBJ));
     let entry = match create_reg_and_sw_objects(
         scope, global, scope_str, script_url, code, false, reuse_reg,
@@ -109,10 +98,7 @@ fn finish_sw_register<'s>(
     if let Some(osw) = old_sw {
         entry.set_index(scope, 9, osw);
     }
-    if let Some(regs) = st
-        .get_index(scope, ST_REGS)
-        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
-    {
+    if let Some(regs) = idx_map(scope, st, ST_REGS) {
         let sv = v8_str(scope, scope_str);
         let _ = regs.set(scope, sv.into(), entry.into());
     }
@@ -129,20 +115,13 @@ fn finish_sw_register<'s>(
             );
         }
     }
-    if let Some(reg_obj) = entry
-        .get_index(scope, RE_REG_OBJ)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(reg_obj) = idx_obj(scope, entry, RE_REG_OBJ) {
         if reuse_reg.is_some() {
-            if let Some(ev_ctor) = get_prop(scope, global, "Event")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            {
+            if let Some(ev_ctor) = prop_fn(scope, global, "Event") {
                 let ty = v8_str(scope, "updatefound");
                 if let Some(ev) = ev_ctor.new_instance(scope, &[ty.into()]) {
                     v8::tc_scope!(let tc, scope);
-                    if let Some(on_uf) = get_prop(tc, reg_obj, "onupdatefound")
-                        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                    {
+                    if let Some(on_uf) = prop_fn(tc, reg_obj, "onupdatefound") {
                         let _ = on_uf.call(tc, reg_obj.into(), &[ev.into()]);
                     }
                     let _ = call_method(tc, reg_obj, "dispatchEvent", &[ev.into()]);
@@ -162,44 +141,26 @@ fn finish_sw_register<'s>(
     entry.get_index(scope, RE_REG_OBJ)
 }
 
-unsafe extern "C" fn cb_sw_install_task(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Ok(entry) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_sw_install_task(scope, global, args) {
+    let Some(entry) = as_arr(args.data()) else {
         return;
     };
-    if entry
-        .get_index(scope, RE_UNREGISTERED)
-        .is_some_and(|v| v.boolean_value(scope))
-    {
-        if let Some(sw_obj) = entry
-            .get_index(scope, RE_SW_OBJ)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+    if idx_bool(scope, entry, RE_UNREGISTERED) {
+        if let Some(sw_obj) = idx_obj(scope, entry, RE_SW_OBJ) {
             set_sw_state_prop(scope, global, sw_obj, "redundant");
         }
         return;
     }
-    let Some(wself) = entry
-        .get_index(scope, RE_WSELF)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(wself) = idx_obj(scope, entry, RE_WSELF) else {
         return;
     };
     let (ev, wait_arr) = make_extendable_event(scope, global, "install");
     dispatch_wself_event(scope, global, wself, "install", ev);
 
-    let Some(pctor) =
-        get_prop(scope, global, "Promise").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(pctor) = prop_obj(scope, global, "Promise") else {
         return;
     };
-    let Some(all_p) = call_method(scope, pctor, "all", &[wait_arr.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(all_p) = call_method(scope, pctor, "all", &[wait_arr.into()]).and_then(as_obj) else {
         return;
     };
     if let (Some(on_ok), Some(on_err)) = (
@@ -208,57 +169,32 @@ unsafe extern "C" fn cb_sw_install_task(info: *const FunctionCallbackInfo) {
     ) {
         let _ = call_method(scope, all_p, "then", &[on_ok.into(), on_err.into()]);
     }
-}
+});
 
-unsafe extern "C" fn cb_sw_installed_err(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Ok(entry) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_sw_installed_err(scope, global, args) {
+    let Some(entry) = as_arr(args.data()) else {
         return;
     };
     let nv = v8::null(scope);
-    if let Some(reg_obj) = entry
-        .get_index(scope, RE_REG_OBJ)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(reg_obj) = idx_obj(scope, entry, RE_REG_OBJ) {
         def_own_val(scope, reg_obj, "installing", nv.into(), true);
     }
-    if let Some(sw_obj) = entry
-        .get_index(scope, RE_SW_OBJ)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(sw_obj) = idx_obj(scope, entry, RE_SW_OBJ) {
         set_sw_state_prop(scope, global, sw_obj, "redundant");
     }
-}
+});
 
-unsafe extern "C" fn cb_sw_installed_ok(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Ok(entry) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_sw_installed_ok(scope, global, args) {
+    let Some(entry) = as_arr(args.data()) else {
         return;
     };
-    if entry
-        .get_index(scope, RE_UNREGISTERED)
-        .is_some_and(|v| v.boolean_value(scope))
-    {
+    if idx_bool(scope, entry, RE_UNREGISTERED) {
         return;
     }
     let (Some(reg_obj), Some(sw_obj), Some(wself)) = (
-        entry
-            .get_index(scope, RE_REG_OBJ)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        entry
-            .get_index(scope, RE_SW_OBJ)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        entry
-            .get_index(scope, RE_WSELF)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        idx_obj(scope, entry, RE_REG_OBJ),
+        idx_obj(scope, entry, RE_SW_OBJ),
+        idx_obj(scope, entry, RE_WSELF),
     ) else {
         return;
     };
@@ -266,10 +202,7 @@ unsafe extern "C" fn cb_sw_installed_ok(info: *const FunctionCallbackInfo) {
     def_own_val(scope, reg_obj, "installing", nv.into(), true);
     set_sw_state_prop(scope, global, sw_obj, "installed");
 
-    if let Some(old_sw) = entry
-        .get_index(scope, 9)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(old_sw) = idx_obj(scope, entry, 9) {
         set_sw_state_prop(scope, global, old_sw, "redundant");
         entry.set_index(scope, 9, nv.into());
     }
@@ -279,88 +212,50 @@ unsafe extern "C" fn cb_sw_installed_ok(info: *const FunctionCallbackInfo) {
     let (ev, wait_arr) = make_extendable_event(scope, global, "activate");
     dispatch_wself_event(scope, global, wself, "activate", ev);
 
-    let Some(pctor) =
-        get_prop(scope, global, "Promise").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(pctor) = prop_obj(scope, global, "Promise") else {
         return;
     };
-    let Some(all_p) = call_method(scope, pctor, "all", &[wait_arr.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(all_p) = call_method(scope, pctor, "all", &[wait_arr.into()]).and_then(as_obj) else {
         return;
     };
     if let Some(on_done) = make_native_fn(scope, cb_sw_activated_ok, "", 1, Some(entry.into())) {
         let _ = call_method(scope, all_p, "then", &[on_done.into(), on_done.into()]);
     }
-}
+});
 
-unsafe extern "C" fn cb_sw_activated_ok(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Ok(entry) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_sw_activated_ok(scope, global, args) {
+    let Some(entry) = as_arr(args.data()) else {
         return;
     };
-    if entry
-        .get_index(scope, RE_UNREGISTERED)
-        .is_some_and(|v| v.boolean_value(scope))
-    {
+    if idx_bool(scope, entry, RE_UNREGISTERED) {
         return;
     }
-    if let Some(sw_obj) = entry
-        .get_index(scope, RE_SW_OBJ)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(sw_obj) = idx_obj(scope, entry, RE_SW_OBJ) {
         set_sw_state_prop(scope, global, sw_obj, "activated");
     }
     if let Some(st) = peek_sw_state(scope, global) {
         settle_ready_waiters_if_possible(scope, global, st);
     }
-}
+});
 
-unsafe extern "C" fn cb_sw_body_ok(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_sw_body_ok(scope, global, args, mut rv) {
+    let Some(ctx) = as_arr(args.data()) else {
         return;
     };
-    let scope_str = ctx
-        .get_index(scope, 0)
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    let su_href = ctx
-        .get_index(scope, 1)
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let scope_str = idx_str_lossy(scope, ctx, 0).unwrap_or_default();
+    let su_href = idx_str_lossy(scope, ctx, 1).unwrap_or_default();
     let code = args.get(0).to_rust_string_lossy(scope);
     if let Some(reg_v) = finish_sw_register(scope, global, &scope_str, &su_href, &code) {
         rv.set(reg_v);
     }
-}
+});
 
-unsafe extern "C" fn cb_sw_body_err(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_sw_body_err(scope, global, args) {
+    let Some(ctx) = as_arr(args.data()) else {
         return;
     };
-    let scope_str = ctx
-        .get_index(scope, 0)
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    let su_href = ctx
-        .get_index(scope, 1)
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let scope_str = idx_str_lossy(scope, ctx, 0).unwrap_or_default();
+    let su_href = idx_str_lossy(scope, ctx, 1).unwrap_or_default();
     clear_inflight_register(scope, global, &scope_str);
     throw_type_error(
         scope,
@@ -368,7 +263,7 @@ unsafe extern "C" fn cb_sw_body_err(info: *const FunctionCallbackInfo) {
             "Failed to register a ServiceWorker for scope ('{scope_str}') with script ('{su_href}'): Registration failed - the worker script fetch failed."
         ),
     );
-}
+});
 
 pub(crate) fn complete_sw_register_from_response<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -378,13 +273,8 @@ pub(crate) fn complete_sw_register_from_response<'s>(
     su_href: &str,
     resp: Local<'s, v8::Object>,
 ) -> Option<Local<'s, v8::Value>> {
-    if let Some(text_fn) =
-        get_prop(scope, resp, "text").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
-        if let Some(tp) = text_fn
-            .call(scope, resp.into(), &[])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+    if let Some(text_fn) = prop_fn(scope, resp, "text") {
+        if let Some(tp) = text_fn.call(scope, resp.into(), &[]).and_then(as_obj) {
             if let (Some(on_ok), Some(on_err)) = (
                 make_native_fn(scope, cb_sw_body_ok, "", 1, Some(ctx.into())),
                 make_native_fn(scope, cb_sw_body_err, "", 1, Some(ctx.into())),
@@ -396,19 +286,11 @@ pub(crate) fn complete_sw_register_from_response<'s>(
     finish_sw_register(scope, global, scope_str, su_href, "")
 }
 
-unsafe extern "C" fn cb_sw_respond_with(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Ok(rbox) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_sw_respond_with(scope, global, args) {
+    let Some(rbox) = as_arr(args.data()) else {
         return;
     };
-    if rbox
-        .get_index(scope, 0)
-        .is_some_and(|v| v.boolean_value(scope))
-    {
+    if idx_bool(scope, rbox, 0) {
         let err = new_dom_exception(
             scope,
             global,
@@ -421,18 +303,11 @@ unsafe extern "C" fn cb_sw_respond_with(info: *const FunctionCallbackInfo) {
     let tv = v8::Boolean::new(scope, true);
     rbox.set_index(scope, 0, tv.into());
     rbox.set_index(scope, 1, args.get(0));
-}
+});
 
-unsafe extern "C" fn cb_sw_fetch_ok(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_sw_fetch_ok(scope, global, args, mut rv) {
     let val = args.get(0);
-    let is_resp = get_prop(scope, global, "Response")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let is_resp = prop_obj(scope, global, "Response")
         .is_some_and(|c| c.is_function() && is_instance_of_ctor(scope, val, c));
     if !is_resp {
         throw_type_error(scope, "Failed to fetch");
@@ -442,9 +317,7 @@ unsafe extern "C" fn cb_sw_fetch_ok(info: *const FunctionCallbackInfo) {
         Local::<v8::Array>::try_from(args.data()),
         Local::<v8::Object>::try_from(val),
     ) {
-        let mark_redirected = fctx
-            .get_index(scope, 4)
-            .is_some_and(|v| v.boolean_value(scope));
+        let mark_redirected = idx_bool(scope, fctx, 4);
         if mark_redirected {
             let tv = v8::Boolean::new(scope, true);
             def_own_val(scope, ro, "redirected", tv.into(), true);
@@ -457,17 +330,10 @@ unsafe extern "C" fn cb_sw_fetch_ok(info: *const FunctionCallbackInfo) {
             rv.set(ro.into());
             return;
         }
-        let status_num = get_prop(scope, ro, "status")
-            .and_then(|v| v.int32_value(scope))
-            .unwrap_or(200);
-        let redir_mode = fctx
-            .get_index(scope, 3)
-            .filter(|v| v.is_string())
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_else(|| "follow".to_string());
+        let status_num = prop_i32(scope, ro, "status").unwrap_or(200);
+        let redir_mode = idx_str(scope, fctx, 3).unwrap_or_else(|| "follow".to_string());
         if matches!(status_num, 301 | 302 | 303 | 307 | 308) && redir_mode == "follow" {
-            let loc = get_prop(scope, ro, "headers")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            let loc = prop_obj(scope, ro, "headers")
                 .and_then(|h| {
                     let lk = v8_str(scope, "location");
                     call_method(scope, h, "get", &[lk.into()])
@@ -478,9 +344,7 @@ unsafe extern "C" fn cb_sw_fetch_ok(info: *const FunctionCallbackInfo) {
             if let Some(loc_s) = loc {
                 const MAX_SW_REDIRECTS: i32 = 20;
                 let redir_pk = super::v8_util::priv_key(scope, "diting:sw_redir_count");
-                let cur_hops = fctx
-                    .get_index(scope, 6)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                let cur_hops = idx_obj(scope, fctx, 6)
                     .filter(|o| o.has_private(scope, redir_pk) == Some(true))
                     .and_then(|o| o.get_private(scope, redir_pk))
                     .and_then(|v| v.int32_value(scope))
@@ -489,10 +353,7 @@ unsafe extern "C" fn cb_sw_fetch_ok(info: *const FunctionCallbackInfo) {
                     throw_type_error(scope, "Failed to fetch");
                     return;
                 }
-                let req_url = fctx
-                    .get_index(scope, 1)
-                    .map(|v| v.to_rust_string_lossy(scope))
-                    .unwrap_or_default();
+                let req_url = idx_str_lossy(scope, fctx, 1).unwrap_or_default();
                 let parsed_req = url::Url::parse(&req_url).ok();
                 let parsed_next = parsed_req
                     .as_ref()
@@ -509,11 +370,7 @@ unsafe extern "C" fn cb_sw_fetch_ok(info: *const FunctionCallbackInfo) {
                     .is_some_and(|r| r.origin() != next_parsed.origin());
                 let next_url = next_parsed.to_string();
                 let nuv = v8_str(scope, &next_url);
-                let orig_method = fctx
-                    .get_index(scope, 5)
-                    .filter(|v| v.is_string())
-                    .map(|v| v.to_rust_string_lossy(scope))
-                    .unwrap_or_else(|| "GET".to_string());
+                let orig_method = idx_str(scope, fctx, 5).unwrap_or_else(|| "GET".to_string());
                 let downgrade = status_num == 303
                     || (matches!(status_num, 301 | 302)
                         && orig_method.eq_ignore_ascii_case("POST"));
@@ -527,10 +384,7 @@ unsafe extern "C" fn cb_sw_fetch_ok(info: *const FunctionCallbackInfo) {
                 };
                 let nm_v = v8_str(scope, next_method);
                 set_prop(scope, follow_init, "method", nm_v.into());
-                if let Some(orig_init) = fctx
-                    .get_index(scope, 6)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
+                if let Some(orig_init) = idx_obj(scope, fctx, 6) {
                     for k in [
                         "mode",
                         "credentials",
@@ -554,9 +408,7 @@ unsafe extern "C" fn cb_sw_fetch_ok(info: *const FunctionCallbackInfo) {
                             get_prop(scope, orig_init, "headers").filter(|x| !x.is_undefined())
                         {
                             if cross_origin_redir {
-                                if let Some(hctor) = get_prop(scope, global, "Headers")
-                                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                                {
+                                if let Some(hctor) = prop_fn(scope, global, "Headers") {
                                     v8::tc_scope!(let tc, scope);
                                     if let Some(cloned_h) = hctor.new_instance(tc, &[hv]) {
                                         for sens in
@@ -598,7 +450,7 @@ unsafe extern "C" fn cb_sw_fetch_ok(info: *const FunctionCallbackInfo) {
                 }
                 if let Some(follow_p) =
                     call_global(scope, global, "fetch", &[nuv.into(), follow_init.into()])
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        .and_then(as_obj)
                 {
                     let mctx = v8::Array::new(scope, 7);
                     if let Some(v) = fctx.get_index(scope, 0) {
@@ -653,13 +505,11 @@ unsafe extern "C" fn cb_sw_fetch_ok(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set(val);
-}
+});
 
-unsafe extern "C" fn cb_sw_fetch_err(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_sw_fetch_err(scope) {
     throw_type_error(scope, "Failed to fetch");
-}
+});
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_dispatch_sw_fetch<'s>(
@@ -674,7 +524,7 @@ pub(crate) fn try_dispatch_sw_fetch<'s>(
     rt_t0: f64,
     rt_init: &str,
 ) -> Option<Local<'s, v8::Value>> {
-    let sw_only = get_prop(scope, init, "__diting_sw_only").is_some_and(|v| v.boolean_value(scope));
+    let sw_only = prop_bool(scope, init, "__diting_sw_only");
     let sw_miss = |scope: &mut v8::PinScope<'s, '_>| -> Option<Local<'s, v8::Value>> {
         if sw_only {
             let nv: Local<v8::Value> = v8::null(scope).into();
@@ -693,12 +543,7 @@ pub(crate) fn try_dispatch_sw_fetch<'s>(
         return sw_miss(scope);
     }
     if let Some(st) = peek_sw_state(scope, global) {
-        if st
-            .get_index(scope, ST_INTERNAL_DEPTH)
-            .and_then(|v| v.int32_value(scope))
-            .unwrap_or(0)
-            > 0
-        {
+        if idx_i32(scope, st, ST_INTERNAL_DEPTH).unwrap_or(0) > 0 {
             return sw_miss(scope);
         }
     }
@@ -715,22 +560,14 @@ pub(crate) fn try_dispatch_sw_fetch<'s>(
     let Some(st) = peek_sw_state(scope, global) else {
         return sw_miss(scope);
     };
-    let Some(ctrl) = st
-        .get_index(scope, ST_CONTROLLER)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(ctrl) = idx_arr(scope, st, ST_CONTROLLER) else {
         return sw_miss(scope);
     };
-    let Some(wself) = ctrl
-        .get_index(scope, RE_WSELF)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(wself) = idx_obj(scope, ctrl, RE_WSELF) else {
         return sw_miss(scope);
     };
 
-    let Some(req_ctor) =
-        get_prop(scope, global, "Request").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(req_ctor) = prop_fn(scope, global, "Request") else {
         return sw_miss(scope);
     };
     let uv = v8_str(scope, url);
@@ -741,15 +578,13 @@ pub(crate) fn try_dispatch_sw_fetch<'s>(
             // which consumes `input`'s body and breaks network fallback
             // (`__diting_reqTake(input)`) whenever a ServiceWorker fetch
             // listener lets a POST/FormData request pass through unhandled.
-            Local::<v8::Object>::try_from(input)
-                .ok()
+            as_obj(input)
                 .and_then(|ro| call_method(tc, ro, "clone", &[]))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
                 .or_else(|| req_ctor.new_instance(tc, &[input, init.into()]))
         } else {
             let rinit = v8::Object::new(tc);
-            let mv = v8_str(tc, method);
-            set_prop(tc, rinit, "method", mv.into());
+            set_prop_str(tc, rinit, "method", method);
             for k in [
                 "headers",
                 "body",
@@ -801,18 +636,13 @@ pub(crate) fn try_dispatch_sw_fetch<'s>(
 
     dispatch_wself_event(scope, global, wself, "fetch", fev);
 
-    if !rbox
-        .get_index(scope, 0)
-        .is_some_and(|v| v.boolean_value(scope))
-    {
+    if !idx_bool(scope, rbox, 0) {
         return sw_miss(scope);
     }
 
     let resp_arg = rbox.get_index(scope, 1).unwrap_or(u.into());
-    let pctor =
-        get_prop(scope, global, "Promise").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    let resolved = call_method(scope, pctor, "resolve", &[resp_arg])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let pctor = prop_obj(scope, global, "Promise")?;
+    let resolved = call_method(scope, pctor, "resolve", &[resp_arg]).and_then(as_obj)?;
 
     let fctx = v8::Array::new(scope, 7);
     let t0_v = v8::Number::new(scope, rt_t0);
@@ -820,8 +650,7 @@ pub(crate) fn try_dispatch_sw_fetch<'s>(
     let redir_v = get_prop(scope, init, "redirect")
         .filter(|v| v.is_string())
         .or_else(|| {
-            Local::<v8::Object>::try_from(sw_req)
-                .ok()
+            as_obj(sw_req)
                 .and_then(|r| get_prop(scope, r, "redirect"))
                 .filter(|v| v.is_string())
         })
@@ -853,15 +682,10 @@ fn iface_proto_or_obj<'s>(
     global: Local<'_, v8::Object>,
     iface: &str,
 ) -> Local<'s, v8::Value> {
-    get_prop(scope, global, iface)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    prop_obj(scope, global, iface)
         .and_then(|c| get_prop(scope, c, "prototype"))
         .filter(|v| v.is_object())
-        .or_else(|| {
-            get_prop(scope, global, "Object")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .and_then(|c| get_prop(scope, c, "prototype"))
-        })
+        .or_else(|| prop_obj(scope, global, "Object").and_then(|c| get_prop(scope, c, "prototype")))
         .unwrap_or_else(|| v8::null(scope).into())
 }
 
@@ -885,8 +709,7 @@ fn reject_type_err<'s>(
     msg: &str,
 ) -> Option<Local<'s, v8::Value>> {
     let mv = v8_str(scope, msg);
-    let err: Local<v8::Value> = get_prop(scope, global, "TypeError")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    let err: Local<v8::Value> = prop_fn(scope, global, "TypeError")
         .and_then(|c| c.new_instance(scope, &[mv.into()]))
         .map(Into::into)
         .unwrap_or_else(|| v8::Exception::type_error(scope, mv));
@@ -894,28 +717,18 @@ fn reject_type_err<'s>(
 }
 
 fn read_notif_perm<'s>(scope: &mut v8::PinScope<'s, '_>, global: Local<'s, v8::Object>) -> String {
-    get_prop(scope, global, "Notification")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    prop_obj(scope, global, "Notification")
         .and_then(|n| get_prop(scope, n, "permission"))
         .filter(|v| v.is_string())
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_else(|| "default".to_string())
 }
 
-unsafe extern "C" fn cb_sw_mgr_method(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_sw_mgr_method(scope, global, args, mut rv) {
+    let Some(ctx) = as_arr(args.data()) else {
         return;
     };
-    let kind = ctx
-        .get_index(scope, 0)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
+    let kind = idx_i32(scope, ctx, 0).unwrap_or(-1);
     let state = ctx
         .get_index(scope, 1)
         .unwrap_or_else(|| v8::undefined(scope).into());
@@ -948,7 +761,7 @@ unsafe extern "C" fn cb_sw_mgr_method(info: *const FunctionCallbackInfo) {
         }
         // NavigationPreloadManager.prototype.enable() / disable()
         3 | 4 => {
-            if let Ok(arr) = Local::<v8::Array>::try_from(state) {
+            if let Some(arr) = as_arr(state) {
                 let bv = v8::Boolean::new(scope, kind == 3);
                 arr.set_index(scope, 0, bv.into());
             }
@@ -976,7 +789,7 @@ unsafe extern "C" fn cb_sw_mgr_method(info: *const FunctionCallbackInfo) {
                         "Failed to execute 'setHeaderValue' on 'NavigationPreloadManager': Invalid header value.",
                     )
                 } else {
-                    if let Ok(arr) = Local::<v8::Array>::try_from(state) {
+                    if let Some(arr) = as_arr(state) {
                         let sv = v8_str(scope, &val);
                         arr.set_index(scope, 1, sv.into());
                     }
@@ -990,10 +803,7 @@ unsafe extern "C" fn cb_sw_mgr_method(info: *const FunctionCallbackInfo) {
             let res = v8::Object::new(scope);
             let (en, hv) = match Local::<v8::Array>::try_from(state) {
                 Ok(arr) => {
-                    let en = arr
-                        .get_index(scope, 0)
-                        .map(|v| v.boolean_value(scope))
-                        .unwrap_or(false);
+                    let en = idx_bool(scope, arr, 0);
                     let hv = arr
                         .get_index(scope, 1)
                         .filter(|v| v.is_string())
@@ -1002,8 +812,7 @@ unsafe extern "C" fn cb_sw_mgr_method(info: *const FunctionCallbackInfo) {
                 }
                 Err(_) => (false, v8_str(scope, "true").into()),
             };
-            let bv = v8::Boolean::new(scope, en);
-            set_prop(scope, res, "enabled", bv.into());
+            set_prop_bool(scope, res, "enabled", en);
             set_prop(scope, res, "headerValue", hv);
             promise_resolve(scope, global, res.into())
         }
@@ -1024,7 +833,7 @@ unsafe extern "C" fn cb_sw_mgr_method(info: *const FunctionCallbackInfo) {
                         "Failed to execute 'register': Sync tag exceeds maximum length.",
                     )
                 } else {
-                    if let Ok(set) = Local::<v8::Set>::try_from(state) {
+                    if let Some(set) = as_set(state) {
                         let tv = v8_str(scope, &tag);
                         if set.has(scope, tv.into()).unwrap_or(false) || set.size() < 256 {
                             let _ = set.add(scope, tv.into());
@@ -1053,7 +862,7 @@ unsafe extern "C" fn cb_sw_mgr_method(info: *const FunctionCallbackInfo) {
                 )
             } else {
                 let tag = args.get(0).to_rust_string_lossy(scope);
-                if let Ok(set) = Local::<v8::Set>::try_from(state) {
+                if let Some(set) = as_set(state) {
                     let tv = v8_str(scope, &tag);
                     let _ = set.delete(scope, tv.into());
                 }
@@ -1090,7 +899,7 @@ unsafe extern "C" fn cb_sw_mgr_method(info: *const FunctionCallbackInfo) {
     if let Some(p) = out {
         rv.set(p);
     }
-}
+});
 
 /// Wire standard W3C sub-managers (`pushManager`, `navigationPreload`, `sync`,
 /// `periodicSync`) and notification methods (`getNotifications`,

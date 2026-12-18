@@ -2,14 +2,18 @@
 //! `__ditingHitCandidates`), split out of `domhit_prep_d1j.rs`.
 
 use std::collections::HashMap;
-use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::{self, Local};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::convert::throw_type_error;
 use super::dom_shims_d1c::install_hidden_val;
 use super::dom_wrap_sel_d1h::mk_fn;
 use super::finalize_window::make_native_fn;
-use super::tail_dom_canvas::{alloc_patch_slot, read_patch_slot};
+use super::tail_dom_canvas::alloc_patch_slot;
+use super::v8_util::{
+    as_arr, as_obj, idx_arr, idx_f64, idx_i32, idx_obj, idx_str_lossy, prop_arr, prop_bool,
+    prop_f64, prop_fn, prop_i32, prop_obj, prop_u32, read_slot_arr, webidl_cb,
+};
 
 fn dom_raw_str(
     scope: &mut v8::PinScope<'_, '_>,
@@ -38,7 +42,7 @@ fn paint_ranks(
     let rs = v8_str(scope, &raw);
     let arr = {
         v8::tc_scope!(let tc, scope);
-        v8::json::parse(tc, rs).and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        v8::json::parse(tc, rs).and_then(as_arr)
     }?;
     let len = arr.length();
     if len == 0 {
@@ -46,7 +50,7 @@ fn paint_ranks(
     }
     let mut map = HashMap::with_capacity(len as usize);
     for i in 0..len {
-        if let Some(id) = arr.get_index(scope, i).and_then(|v| v.int32_value(scope)) {
+        if let Some(id) = idx_i32(scope, arr, i) {
             map.insert(id, i as i32);
         }
     }
@@ -58,28 +62,22 @@ fn paint_rank_of(
     el: Local<'_, v8::Object>,
     rank: &HashMap<i32, i32>,
 ) -> i32 {
-    let nid = get_prop(scope, el, "_nid")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
+    let nid = prop_i32(scope, el, "_nid").unwrap_or(0);
     if let Some(&v) = rank.get(&nid) {
         return v;
     }
-    let mut cur =
-        get_prop(scope, el, "parentElement").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let mut cur = prop_obj(scope, el, "parentElement");
     let mut steps = 0usize;
     while let Some(p) = cur {
         if steps >= 16_384 || ((steps & 0x3ff) == 0 && scope.is_execution_terminating()) {
             break;
         }
         steps += 1;
-        let pnid = get_prop(scope, p, "_nid")
-            .and_then(|v| v.int32_value(scope))
-            .unwrap_or(0);
+        let pnid = prop_i32(scope, p, "_nid").unwrap_or(0);
         if let Some(&pv) = rank.get(&pnid) {
             return pv;
         }
-        cur =
-            get_prop(scope, p, "parentElement").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        cur = prop_obj(scope, p, "parentElement");
     }
     -1
 }
@@ -90,15 +88,10 @@ fn hit_universe<'s>(
     all: Local<'s, v8::Object>,
 ) -> Vec<Local<'s, v8::Object>> {
     let mut out: Vec<Local<'s, v8::Object>> = Vec::new();
-    let len = get_prop(scope, all, "length")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
+    let len = prop_u32(scope, all, "length").unwrap_or(0);
     out.reserve(len as usize);
     for i in 0..len {
-        if let Some(el) = all
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(el) = idx_obj(scope, all, i) {
             out.push(el);
         }
     }
@@ -111,7 +104,7 @@ fn hit_universe<'s>(
     let rs = v8_str(scope, &raw);
     let table = {
         v8::tc_scope!(let tc, scope);
-        v8::json::parse(tc, rs).and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        v8::json::parse(tc, rs).and_then(as_arr)
     };
     let Some(table) = table else {
         return out;
@@ -122,16 +115,10 @@ fn hit_universe<'s>(
     }
     let mut by_host: HashMap<i32, (i32, String)> = HashMap::with_capacity(tlen as usize);
     for i in 0..tlen {
-        if let Some(row) = table
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        {
-            let host = row.get_index(scope, 0).and_then(|v| v.int32_value(scope));
-            let root = row.get_index(scope, 1).and_then(|v| v.int32_value(scope));
-            let mode = row
-                .get_index(scope, 2)
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_else(|| "open".to_string());
+        if let Some(row) = idx_arr(scope, table, i) {
+            let host = idx_i32(scope, row, 0);
+            let root = idx_i32(scope, row, 1);
+            let mode = idx_str_lossy(scope, row, 2).unwrap_or_else(|| "open".to_string());
             if let (Some(h), Some(r)) = (host, root) {
                 by_host.insert(h, (r, mode));
             }
@@ -168,18 +155,12 @@ fn hit_universe<'s>(
         if let Some(r) = root {
             let sub = {
                 v8::tc_scope!(let tc, scope);
-                call_method(tc, r, "querySelectorAll", &[star.into()])
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                call_method(tc, r, "querySelectorAll", &[star.into()]).and_then(as_obj)
             };
             if let Some(sub) = sub {
-                let slen = get_prop(scope, sub, "length")
-                    .and_then(|v| v.uint32_value(scope))
-                    .unwrap_or(0);
+                let slen = prop_u32(scope, sub, "length").unwrap_or(0);
                 for k in 0..slen {
-                    if let Some(el) = sub
-                        .get_index(scope, k)
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    {
+                    if let Some(el) = idx_obj(scope, sub, k) {
                         out.push(el);
                     }
                 }
@@ -189,11 +170,7 @@ fn hit_universe<'s>(
     out
 }
 
-pub(super) unsafe extern "C" fn cb_point_args(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_point_args(scope, args) {
     let name = args.get(0).to_rust_string_lossy(scope);
     let n = args.get(1).number_value(scope).unwrap_or(0.0);
     if n < 2.0 {
@@ -218,7 +195,7 @@ pub(super) unsafe extern "C" fn cb_point_args(info: *const FunctionCallbackInfo)
         );
         throw_type_error(scope, &msg);
     }
-}
+});
 
 fn has_inert_attr_ancestor(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> bool {
     let ik = v8_str(scope, "inert");
@@ -232,8 +209,7 @@ fn has_inert_attr_ancestor(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::O
         {
             return true;
         }
-        cur =
-            get_prop(scope, o, "parentElement").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        cur = prop_obj(scope, o, "parentElement");
     }
     false
 }
@@ -259,18 +235,13 @@ fn active_modal_dialogs<'s>(
     global: Local<'_, v8::Object>,
 ) -> Vec<Local<'s, v8::Object>> {
     let mut out = Vec::new();
-    let Some(arr) = get_prop(scope, global, "__diting_modalDialogs")
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(arr) = prop_arr(scope, global, "__diting_modalDialogs") else {
         return out;
     };
     let ok = v8_str(scope, "open");
     for i in 0..arr.length() {
-        if let Some(dlg) = arr
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            if get_prop(scope, dlg, "isConnected").is_some_and(|v| v.boolean_value(scope))
+        if let Some(dlg) = idx_obj(scope, arr, i) {
+            if prop_bool(scope, dlg, "isConnected")
                 && call_method(scope, dlg, "hasAttribute", &[ok.into()])
                     .is_some_and(|v| v.boolean_value(scope))
             {
@@ -309,13 +280,7 @@ fn filter_inert_and_order_modals<'s>(
     out
 }
 
-pub(super) unsafe extern "C" fn cb_hit_candidates(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
+webidl_cb!(pub(super) fn cb_hit_candidates(scope, args, mut rv) {
     let xv = args.get(0);
     let yv = args.get(1);
     if !xv.is_number() || !yv.is_number() {
@@ -333,12 +298,10 @@ pub(super) unsafe extern "C" fn cb_hit_candidates(info: *const FunctionCallbackI
     let main_doc =
         get_prop(scope, global, "document").is_some_and(|d| d.strict_equals(this.into()));
     let (w, h) = if main_doc {
-        let mw = get_prop(scope, global, "innerWidth")
-            .and_then(|v| v.number_value(scope))
+        let mw = prop_f64(scope, global, "innerWidth")
             .filter(|v| *v != 0.0 && !v.is_nan())
             .unwrap_or(1280.0);
-        let mh = get_prop(scope, global, "innerHeight")
-            .and_then(|v| v.number_value(scope))
+        let mh = prop_f64(scope, global, "innerHeight")
             .filter(|v| *v != 0.0 && !v.is_nan())
             .unwrap_or(720.0);
         (mw, mh)
@@ -346,14 +309,13 @@ pub(super) unsafe extern "C" fn cb_hit_candidates(info: *const FunctionCallbackI
         let ivp = get_prop(scope, this, "documentElement")
             .filter(|v| v.is_object())
             .and_then(|de| call_global(scope, global, "_ditingIframeViewport", &[de]))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            .and_then(as_obj);
         let iw = ivp
             .and_then(|o| get_prop(scope, o, "w"))
             .and_then(|v| v.number_value(scope))
             .filter(|v| v.is_finite() && *v > 0.0)
             .or_else(|| {
-                get_prop(scope, this, "_iframeEl")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                prop_obj(scope, this, "_iframeEl")
                     .and_then(|ie| get_prop(scope, ie, "clientWidth"))
                     .and_then(|v| v.number_value(scope))
                     .filter(|v| v.is_finite() && *v > 0.0)
@@ -364,8 +326,7 @@ pub(super) unsafe extern "C" fn cb_hit_candidates(info: *const FunctionCallbackI
             .and_then(|v| v.number_value(scope))
             .filter(|v| v.is_finite() && *v > 0.0)
             .or_else(|| {
-                get_prop(scope, this, "_iframeEl")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                prop_obj(scope, this, "_iframeEl")
                     .and_then(|ie| get_prop(scope, ie, "clientHeight"))
                     .and_then(|v| v.number_value(scope))
                     .filter(|v| v.is_finite() && *v > 0.0)
@@ -380,21 +341,19 @@ pub(super) unsafe extern "C" fn cb_hit_candidates(info: *const FunctionCallbackI
 
     // Fast path: native Rust hit-test op
     if main_doc {
-        if let Some(ops) =
-            get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(ops) = prop_obj(scope, global, "_OPS") {
             let nx = v8::Number::new(scope, x);
             let ny = v8::Number::new(scope, y);
             if let Some(res) = call_method(scope, ops, "op_hit_test_point", &[nx.into(), ny.into()])
             {
                 if !res.is_null() {
-                    if let Ok(ids) = Local::<v8::Array>::try_from(res) {
+                    if let Some(ids) = as_arr(res) {
                         let len = ids.length();
                         let mut wrapped = Vec::with_capacity(len as usize);
                         for i in 0..len {
                             if let Some(idv) = ids.get_index(scope, i) {
-                                if let Some(el) = call_global(scope, global, "_wrapEl", &[idv])
-                                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                                if let Some(el) =
+                                    call_global(scope, global, "_wrapEl", &[idv]).and_then(as_obj)
                                 {
                                     wrapped.push(el);
                                 }
@@ -410,19 +369,17 @@ pub(super) unsafe extern "C" fn cb_hit_candidates(info: *const FunctionCallbackI
     }
 
     let (sx, sy) = if main_doc {
-        let sx = get_prop(scope, global, "scrollX")
-            .and_then(|v| v.number_value(scope))
+        let sx = prop_f64(scope, global, "scrollX")
             .filter(|v| !v.is_nan())
             .unwrap_or(0.0);
-        let sy = get_prop(scope, global, "scrollY")
-            .and_then(|v| v.number_value(scope))
+        let sy = prop_f64(scope, global, "scrollY")
             .filter(|v| !v.is_nan())
             .unwrap_or(0.0);
         (sx, sy)
     } else {
         let win = get_prop(scope, this, "defaultView")
             .or_else(|| get_prop(scope, this, "_win"))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            .and_then(as_obj);
         let sx = win
             .and_then(|w| get_prop(scope, w, "scrollX"))
             .and_then(|v| v.number_value(scope))
@@ -442,25 +399,19 @@ pub(super) unsafe extern "C" fn cb_hit_candidates(info: *const FunctionCallbackI
         .unwrap_or(0.0);
 
     let slot = args.data().int32_value(scope).unwrap_or(-1);
-    let cache_arr =
-        read_patch_slot(scope, global, slot).and_then(|v| Local::<v8::Array>::try_from(v).ok());
+    let cache_arr = read_slot_arr(scope, global, slot);
 
     let mut reuse_entries: Option<Local<v8::Array>> = None;
     if let Some(ca) = cache_arr {
-        if let Some(cobj) = ca
-            .get_index(scope, 0)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(cobj) = idx_obj(scope, ca, 0) {
             let same = get_prop(scope, cobj, "doc").is_some_and(|v| v.strict_equals(this.into()))
-                && get_prop(scope, cobj, "epoch").and_then(|v| v.number_value(scope))
-                    == Some(epoch)
-                && get_prop(scope, cobj, "sx").and_then(|v| v.number_value(scope)) == Some(sx)
-                && get_prop(scope, cobj, "sy").and_then(|v| v.number_value(scope)) == Some(sy)
-                && get_prop(scope, cobj, "w").and_then(|v| v.number_value(scope)) == Some(w)
-                && get_prop(scope, cobj, "h").and_then(|v| v.number_value(scope)) == Some(h);
+                && prop_f64(scope, cobj, "epoch") == Some(epoch)
+                && prop_f64(scope, cobj, "sx") == Some(sx)
+                && prop_f64(scope, cobj, "sy") == Some(sy)
+                && prop_f64(scope, cobj, "w") == Some(w)
+                && prop_f64(scope, cobj, "h") == Some(h);
             if same {
-                reuse_entries = get_prop(scope, cobj, "entries")
-                    .and_then(|v| Local::<v8::Array>::try_from(v).ok());
+                reuse_entries = prop_arr(scope, cobj, "entries");
             }
         }
     }
@@ -469,8 +420,7 @@ pub(super) unsafe extern "C" fn cb_hit_candidates(info: *const FunctionCallbackI
         e
     } else {
         let star = v8_str(scope, "*");
-        let all_raw = call_method(scope, this, "querySelectorAll", &[star.into()])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        let all_raw = call_method(scope, this, "querySelectorAll", &[star.into()]).and_then(as_obj);
         let all = match all_raw {
             Some(a) => hit_universe(scope, global, a),
             None => Vec::new(),
@@ -488,32 +438,19 @@ pub(super) unsafe extern "C" fn cb_hit_candidates(info: *const FunctionCallbackI
             {
                 continue;
             }
-            let Some(r) = call_method(scope, el, "getBoundingClientRect", &[])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            let Some(r) = call_method(scope, el, "getBoundingClientRect", &[]).and_then(as_obj)
             else {
                 continue;
             };
-            let rw = get_prop(scope, r, "width")
-                .and_then(|v| v.number_value(scope))
-                .unwrap_or(0.0);
-            let rh = get_prop(scope, r, "height")
-                .and_then(|v| v.number_value(scope))
-                .unwrap_or(0.0);
+            let rw = prop_f64(scope, r, "width").unwrap_or(0.0);
+            let rh = prop_f64(scope, r, "height").unwrap_or(0.0);
             if rw == 0.0 || rh == 0.0 {
                 continue;
             }
-            let rl = get_prop(scope, r, "left")
-                .and_then(|v| v.number_value(scope))
-                .unwrap_or(0.0);
-            let rt = get_prop(scope, r, "top")
-                .and_then(|v| v.number_value(scope))
-                .unwrap_or(0.0);
-            let rr = get_prop(scope, r, "right")
-                .and_then(|v| v.number_value(scope))
-                .unwrap_or(0.0);
-            let rb = get_prop(scope, r, "bottom")
-                .and_then(|v| v.number_value(scope))
-                .unwrap_or(0.0);
+            let rl = prop_f64(scope, r, "left").unwrap_or(0.0);
+            let rt = prop_f64(scope, r, "top").unwrap_or(0.0);
+            let rr = prop_f64(scope, r, "right").unwrap_or(0.0);
+            let rb = prop_f64(scope, r, "bottom").unwrap_or(0.0);
             let vl = v8::Number::new(scope, rl);
             let vt = v8::Number::new(scope, rt);
             let vr = v8::Number::new(scope, rr);
@@ -548,27 +485,12 @@ pub(super) unsafe extern "C" fn cb_hit_candidates(info: *const FunctionCallbackI
     let elen = entries.length();
     let mut ei = 0u32;
     while ei + 4 < elen {
-        let rl = entries
-            .get_index(scope, ei)
-            .and_then(|v| v.number_value(scope))
-            .unwrap_or(0.0);
-        let rt = entries
-            .get_index(scope, ei + 1)
-            .and_then(|v| v.number_value(scope))
-            .unwrap_or(0.0);
-        let rr = entries
-            .get_index(scope, ei + 2)
-            .and_then(|v| v.number_value(scope))
-            .unwrap_or(0.0);
-        let rb = entries
-            .get_index(scope, ei + 3)
-            .and_then(|v| v.number_value(scope))
-            .unwrap_or(0.0);
+        let rl = idx_f64(scope, entries, ei).unwrap_or(0.0);
+        let rt = idx_f64(scope, entries, ei + 1).unwrap_or(0.0);
+        let rr = idx_f64(scope, entries, ei + 2).unwrap_or(0.0);
+        let rb = idx_f64(scope, entries, ei + 3).unwrap_or(0.0);
         if x >= rl && x < rr && y >= rt && y < rb {
-            if let Some(el) = entries
-                .get_index(scope, ei + 4)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(el) = idx_obj(scope, entries, ei + 4) {
                 let mut outside = false;
                 let nid_val = get_prop(scope, el, "_nid");
                 if nid_val.is_some_and(|v| !v.is_undefined()) {
@@ -580,17 +502,13 @@ pub(super) unsafe extern "C" fn cb_hit_candidates(info: *const FunctionCallbackI
                             let ls = v8_str(scope, &lgraw);
                             let garr = {
                                 v8::tc_scope!(let tc, scope);
-                                v8::json::parse(tc, ls)
-                                    .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                                v8::json::parse(tc, ls).and_then(as_arr)
                             };
                             if let Some(ga) = garr {
                                 if ga.length() == 10 {
                                     let mut g = [0.0f64; 10];
                                     for (gi, slot) in g.iter_mut().enumerate() {
-                                        *slot = ga
-                                            .get_index(scope, gi as u32)
-                                            .and_then(|v| v.number_value(scope))
-                                            .unwrap_or(0.0);
+                                        *slot = idx_f64(scope, ga, gi as u32).unwrap_or(0.0);
                                     }
                                     if g[5] != 0.0 || g[6] != 0.0 {
                                         let det = g[4] * g[7] - g[5] * g[6];
@@ -637,14 +555,9 @@ pub(super) unsafe extern "C" fn cb_hit_candidates(info: *const FunctionCallbackI
     let ordered: Vec<Local<v8::Object>> = cands.into_iter().map(|(el, _, _)| el).collect();
     let out = filter_inert_and_order_modals(scope, global, ordered);
     rv.set(out.into());
-}
+});
 
-pub(super) unsafe extern "C" fn cb_hit_target(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_hit_target(scope, args, mut rv) {
     let Some(x) = args.get(0).number_value(scope).filter(|n| n.is_finite()) else {
         rv.set_null();
         return;
@@ -654,9 +567,7 @@ pub(super) unsafe extern "C" fn cb_hit_target(info: *const FunctionCallbackInfo)
         return;
     };
     let global = scope.get_current_context().global(scope);
-    let Some(mut doc) =
-        get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(mut doc) = prop_obj(scope, global, "document") else {
         rv.set_null();
         return;
     };
@@ -667,19 +578,18 @@ pub(super) unsafe extern "C" fn cb_hit_target(info: *const FunctionCallbackInfo)
         let px = v8::Number::new(scope, x - ox);
         let py = v8::Number::new(scope, y - oy);
         v8::tc_scope!(let tc, scope);
-        let cand_el = get_prop(tc, global, "__ditingHitCandidates")
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        let cand_el = prop_fn(tc, global, "__ditingHitCandidates")
             .and_then(|f| f.call(tc, doc.into(), &[px.into(), py.into()]))
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            .and_then(as_arr)
             .filter(|a| a.length() > 0)
             .and_then(|a| a.get_index(tc, 0))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            .and_then(as_obj);
         if tc.has_caught() {
             tc.reset();
         }
         let el_opt = cand_el.or_else(|| {
-            let e = call_method(tc, doc, "elementFromPoint", &[px.into(), py.into()])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            let e =
+                call_method(tc, doc, "elementFromPoint", &[px.into(), py.into()]).and_then(as_obj);
             if tc.has_caught() {
                 tc.reset();
             }
@@ -696,20 +606,12 @@ pub(super) unsafe extern "C" fn cb_hit_target(info: *const FunctionCallbackInfo)
         if !is_iframe {
             break;
         }
-        let Some(idoc) =
-            get_prop(tc, el, "_iframeDoc").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(idoc) = prop_obj(tc, el, "_iframeDoc") else {
             break;
         };
-        if let Some(r) = call_method(tc, el, "getBoundingClientRect", &[])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            ox += get_prop(tc, r, "left")
-                .and_then(|v| v.number_value(tc))
-                .unwrap_or(0.0);
-            oy += get_prop(tc, r, "top")
-                .and_then(|v| v.number_value(tc))
-                .unwrap_or(0.0);
+        if let Some(r) = call_method(tc, el, "getBoundingClientRect", &[]).and_then(as_obj) {
+            ox += prop_f64(tc, r, "left").unwrap_or(0.0);
+            oy += prop_f64(tc, r, "top").unwrap_or(0.0);
         }
         doc = idoc;
     }
@@ -724,7 +626,7 @@ pub(super) unsafe extern "C" fn cb_hit_target(info: *const FunctionCallbackInfo)
     set_prop(scope, out, "x", rx.into());
     set_prop(scope, out, "y", ry.into());
     rv.set(out.into());
-}
+});
 
 pub fn install_domhit(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     let cache_box = v8::Array::new(scope, 1);

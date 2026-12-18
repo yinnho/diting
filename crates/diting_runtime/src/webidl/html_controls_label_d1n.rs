@@ -9,47 +9,42 @@ use super::html_controls_d1n::input_type;
 use super::html_input_sanitize_d1n::{
     normalize_datetime_local_frac, parse_html_float, step_input_calc,
 };
+use super::v8_util::{
+    as_obj, idx_obj, prop_f64, prop_obj, prop_str, prop_str_lossy, prop_u32, webidl_cb,
+};
 use super::value_families::call_method;
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::Local;
 
 pub(crate) fn html_controls_label_d1n_external_refs() -> [RawCb; 1] {
     [cb_label_form]
 }
 
-/// HTML §4.10.4 `HTMLLabelElement.prototype.form`:
-/// Returns `this.control.form` if `this.control` is a form-associated element
-/// (excluding `<meter>` and `<progress>`), otherwise `null`.
-pub(super) unsafe extern "C" fn cb_label_form(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let this = args.this();
-    let Some(ctrl) = call_global(scope, global, "_labeledControl", &[this.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
-        rv.set_null();
-        return;
-    };
-    let ln = get_prop(scope, ctrl, "localName")
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    let is_form_assoc = matches!(
-        ln.as_str(),
-        "button" | "fieldset" | "input" | "object" | "output" | "select" | "textarea" | "img"
-    ) || super::face_d1q::is_face(scope, ctrl);
-    if !is_form_assoc {
-        rv.set_null();
-        return;
+webidl_cb!(
+    /// HTML §4.10.4 `HTMLLabelElement.prototype.form`:
+    /// Returns `this.control.form` if `this.control` is a form-associated element
+    /// (excluding `<meter>` and `<progress>`), otherwise `null`.
+    pub(super) fn cb_label_form(scope, global, args, mut rv) {
+        let this = args.this();
+        let Some(ctrl) = call_global(scope, global, "_labeledControl", &[this.into()]).and_then(as_obj)
+        else {
+            rv.set_null();
+            return;
+        };
+        let ln = prop_str(scope, ctrl, "localName").unwrap_or_default();
+        let is_form_assoc = matches!(
+            ln.as_str(),
+            "button" | "fieldset" | "input" | "object" | "output" | "select" | "textarea" | "img"
+        ) || super::face_d1q::is_face(scope, ctrl);
+        if !is_form_assoc {
+            rv.set_null();
+            return;
+        }
+        let form = get_prop(scope, ctrl, "form")
+            .filter(|v| v.is_object() && !v.is_null())
+            .unwrap_or_else(|| v8::null(scope).into());
+        rv.set(form);
     }
-    let form = get_prop(scope, ctrl, "form")
-        .filter(|v| v.is_object() && !v.is_null())
-        .unwrap_or_else(|| v8::null(scope).into());
-    rv.set(form);
-}
+);
 
 pub(super) fn parse_leading_signed_int(s: &str) -> Option<i64> {
     let trimmed = s.trim_start_matches(['\t', '\n', '\x0c', '\r', ' ']);
@@ -143,8 +138,7 @@ pub(super) fn step_by(
     let step_attr = call_method(scope, el, "getAttribute", &[sk.into()])
         .filter(|v| !v.is_null() && !v.is_undefined())
         .map(|v| v.to_rust_string_lossy(scope));
-    let scale = get_prop(scope, global, "_INPUT_STEP_SCALE")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let scale = prop_obj(scope, global, "_INPUT_STEP_SCALE")
         .and_then(|m| get_prop(scope, m, &t))
         .and_then(|v| v.number_value(scope))
         .filter(|x| !x.is_nan() && *x != 0.0);
@@ -166,8 +160,7 @@ pub(super) fn step_by(
         return;
     }
     let scale = scale.unwrap();
-    let mut step_n = get_prop(scope, global, "_INPUT_STEP_DEFAULT")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let mut step_n = prop_obj(scope, global, "_INPUT_STEP_DEFAULT")
         .and_then(|m| get_prop(scope, m, &t))
         .and_then(|v| v.number_value(scope))
         .unwrap_or(1.0);
@@ -217,9 +210,7 @@ pub(super) fn step_by(
         default_base
     };
 
-    let val_before = get_prop(scope, el, "valueAsNumber")
-        .and_then(|v| v.number_value(scope))
-        .filter(|x| x.is_finite());
+    let val_before = prop_f64(scope, el, "valueAsNumber").filter(|x| x.is_finite());
 
     let (type_min, type_max) = match t.as_str() {
         "range" => (0.0, 100.0),
@@ -299,28 +290,20 @@ pub(crate) fn compute_ctrl_labels<'s>(
         return Vec::new();
     }
     let mut out: Vec<Local<v8::Value>> = Vec::new();
-    let doc = get_prop(scope, this, "ownerDocument")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .or_else(|| {
-            get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        });
+    let doc =
+        prop_obj(scope, this, "ownerDocument").or_else(|| prop_obj(scope, global, "document"));
     if let Some(d) = doc {
         if get_prop(scope, d, "querySelectorAll")
             .map(|v| v.is_function())
             .unwrap_or(false)
         {
             let lk = v8_str(scope, "label");
-            if let Some(all) = call_method(scope, d, "querySelectorAll", &[lk.into()])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            if let Some(all) =
+                call_method(scope, d, "querySelectorAll", &[lk.into()]).and_then(as_obj)
             {
-                let len = get_prop(scope, all, "length")
-                    .and_then(|v| v.uint32_value(scope))
-                    .unwrap_or(0);
+                let len = prop_u32(scope, all, "length").unwrap_or(0);
                 for i in 0..len {
-                    if let Some(lbl) = all
-                        .get_index(scope, i)
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    {
+                    if let Some(lbl) = idx_obj(scope, all, i) {
                         if let Some(ctrl) =
                             call_global(scope, global, "_labeledControl", &[lbl.into()])
                         {
@@ -333,15 +316,12 @@ pub(crate) fn compute_ctrl_labels<'s>(
             }
         }
     }
-    let mut cur =
-        get_prop(scope, this, "parentElement").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let mut cur = prop_obj(scope, this, "parentElement");
     for _ in 0..4096 {
         let Some(p) = cur else {
             break;
         };
-        let tag = get_prop(scope, p, "tagName")
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
+        let tag = prop_str_lossy(scope, p, "tagName").unwrap_or_default();
         if tag == "LABEL" {
             if let Some(ctrl) = call_global(scope, global, "_labeledControl", &[p.into()]) {
                 if ctrl.strict_equals(this.into()) && !out.iter().any(|x| x.strict_equals(p.into()))
@@ -350,19 +330,12 @@ pub(crate) fn compute_ctrl_labels<'s>(
                 }
             }
         }
-        cur =
-            get_prop(scope, p, "parentElement").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        cur = prop_obj(scope, p, "parentElement");
     }
     out
 }
 
-pub(super) unsafe extern "C" fn cb_ctrl_labels(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_ctrl_labels(scope, global, args, mut rv) {
     let this = args.this();
     let labelable = get_prop(scope, global, "_LABELABLE");
     let is_lab = get_prop(scope, this, "matches")
@@ -379,15 +352,10 @@ pub(super) unsafe extern "C" fn cb_ctrl_labels(info: *const FunctionCallbackInfo
     if let Some(nl) = super::live_collections::get_or_create_ctrl_labels(scope, global, this) {
         rv.set(nl);
     }
-}
+});
 
 // 0=get maxLength, 1=set maxLength, 2=get minLength, 3=set minLength
-pub(super) unsafe extern "C" fn cb_ctrl_len_acc(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_ctrl_len_acc(scope, args, mut rv) {
     let this = args.this();
     let op = args.data().int32_value(scope).unwrap_or(-1);
     let (attr, prop) = if op <= 1 {
@@ -410,8 +378,7 @@ pub(super) unsafe extern "C" fn cb_ctrl_len_acc(info: *const FunctionCallbackInf
         }
         rv.set(v8::Integer::new(scope, -1).into());
     } else {
-        let cname = get_prop(scope, this, "constructor")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        let cname = prop_obj(scope, this, "constructor")
             .and_then(|c| get_prop(scope, c, "name"))
             .map(|v| v.to_rust_string_lossy(scope))
             .unwrap_or_default();
@@ -428,4 +395,4 @@ pub(super) unsafe extern "C" fn cb_ctrl_len_acc(info: *const FunctionCallbackInf
         let ns = v8_str(scope, &n.to_string());
         let _ = call_method(scope, this, "setAttribute", &[ak.into(), ns.into()]);
     }
-}
+});

@@ -10,9 +10,10 @@
 //! `tools/webplatform/gen/gen_webidl_rust.py`.
 
 use super::desc::WellKnownSymbol;
+use super::v8_util::{as_arr, as_fn, as_obj, istr, webidl_cb};
 use std::collections::HashSet;
 use std::sync::OnceLock;
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, PropertyAttribute};
+use v8::{Local, Name, PropertyAttribute};
 
 static WINDOW_ORDER: OnceLock<&'static [&'static str]> = OnceLock::new();
 
@@ -96,12 +97,12 @@ pub(super) fn obj_helpers<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
 ) -> Option<ObjHelpers<'s>> {
-    let ok = v8::String::new(scope, "Object").unwrap();
-    let object = Local::<v8::Object>::try_from(global.get(scope, ok.into())?).ok()?;
+    let ok = istr(scope, b"Object");
+    let object = as_obj(global.get(scope, ok.into())?)?;
     let get_fn =
         |scope: &mut v8::PinScope<'s, '_>, name: &str| -> Option<Local<'s, v8::Function>> {
             let k = v8::String::new(scope, name).unwrap();
-            Local::<v8::Function>::try_from(object.get(scope, k.into())?).ok()
+            as_fn(object.get(scope, k.into())?)
         };
     Some(ObjHelpers {
         object,
@@ -131,11 +132,11 @@ pub(super) fn get_proto<'s>(
 ) -> Option<(Local<'s, v8::Object>, Local<'s, v8::Object>)> {
     let k = v8::String::new(scope, name).unwrap();
     let ctor_v = global.get(scope, k.into())?;
-    let ctor_fn = Local::<v8::Function>::try_from(ctor_v).ok()?;
+    let ctor_fn = as_fn(ctor_v)?;
     let ctor_obj: Local<v8::Object> = ctor_fn.into();
-    let pk = v8::String::new(scope, "prototype").unwrap();
+    let pk = istr(scope, b"prototype");
     let proto_v = ctor_obj.get(scope, pk.into())?;
-    let proto_obj = Local::<v8::Object>::try_from(proto_v).ok()?;
+    let proto_obj = as_obj(proto_v)?;
     Some((ctor_obj, proto_obj))
 }
 
@@ -147,7 +148,7 @@ pub(super) fn own_prop_names(
     let Some(arr_v) = h.gopn.call(scope, h.object.into(), &[obj.into()]) else {
         return Vec::new();
     };
-    let Ok(arr) = Local::<v8::Array>::try_from(arr_v) else {
+    let Some(arr) = as_arr(arr_v) else {
         return Vec::new();
     };
     let len = arr.length();
@@ -171,11 +172,11 @@ pub(super) fn get_own_desc<'s>(
     let v = h
         .gopd
         .call(scope, h.object.into(), &[obj.into(), key.into()])?;
-    Local::<v8::Object>::try_from(v).ok()
+    as_obj(v)
 }
 
 pub(super) fn is_configurable(scope: &mut v8::PinScope<'_, '_>, desc: Local<v8::Object>) -> bool {
-    let ck = v8::String::new(scope, "configurable").unwrap();
+    let ck = istr(scope, b"configurable");
     desc.get(scope, ck.into())
         .map(|v| v.boolean_value(scope))
         .unwrap_or(false)
@@ -351,13 +352,13 @@ pub fn apply_sym_fix(
         return;
     };
     let array_values = get_proto(scope, global, "Array").and_then(|(_, ap)| {
-        let vk = v8::String::new(scope, "values").unwrap();
+        let vk = istr(scope, b"values");
         ap.get(scope, vk.into())
     });
-    let k_val = v8::String::new(scope, "value").unwrap();
-    let k_enum = v8::String::new(scope, "enumerable").unwrap();
-    let k_conf = v8::String::new(scope, "configurable").unwrap();
-    let k_writ = v8::String::new(scope, "writable").unwrap();
+    let k_val = istr(scope, b"value");
+    let k_enum = istr(scope, b"enumerable");
+    let k_conf = istr(scope, b"configurable");
+    let k_writ = istr(scope, b"writable");
     let v_true: Local<v8::Value> = v8::Boolean::new(scope, true).into();
     let v_false: Local<v8::Value> = v8::Boolean::new(scope, false).into();
     let tag_sym = v8::Symbol::get_to_string_tag(scope);
@@ -424,7 +425,7 @@ pub fn apply_sym_fix(
                 let cur_syms = h
                     .gops
                     .call(scope, h.object.into(), &[proto.into()])
-                    .and_then(|v| Local::<v8::Array>::try_from(v).ok());
+                    .and_then(as_arr);
                 let needs_reorder = if let Some(arr) = cur_syms {
                     let mut filtered = Vec::new();
                     for i in 0..arr.length() {
@@ -511,13 +512,13 @@ fn apply_member_flags(
     obj: Local<v8::Object>,
     members: &[ShapeMemberSpec],
 ) {
-    let k_val = v8::String::new(scope, "value").unwrap();
-    let k_get = v8::String::new(scope, "get").unwrap();
-    let k_set = v8::String::new(scope, "set").unwrap();
-    let k_len = v8::String::new(scope, "length").unwrap();
-    let k_enum = v8::String::new(scope, "enumerable").unwrap();
-    let k_conf = v8::String::new(scope, "configurable").unwrap();
-    let k_writ = v8::String::new(scope, "writable").unwrap();
+    let k_val = istr(scope, b"value");
+    let k_get = istr(scope, b"get");
+    let k_set = istr(scope, b"set");
+    let k_len = istr(scope, b"length");
+    let k_enum = istr(scope, b"enumerable");
+    let k_conf = istr(scope, b"configurable");
+    let k_writ = istr(scope, b"writable");
     let v_true: Local<v8::Value> = v8::Boolean::new(scope, true).into();
     let v_false: Local<v8::Value> = v8::Boolean::new(scope, false).into();
 
@@ -547,7 +548,7 @@ fn apply_member_flags(
 
         if m.kind == ShapeKind::Fn && m.arity >= 0 {
             if let Some(fn_v) = cur_val {
-                if let Ok(fn_obj) = Local::<v8::Object>::try_from(fn_v) {
+                if let Some(fn_obj) = as_obj(fn_v) {
                     let cur_len = fn_obj
                         .get(scope, k_len.into())
                         .and_then(|v| v.int32_value(scope))
@@ -628,9 +629,9 @@ pub fn apply_shape_fix(
     let Some(h) = obj_helpers(scope, global) else {
         return;
     };
-    let k_val = v8::String::new(scope, "value").unwrap();
-    let k_len = v8::String::new(scope, "length").unwrap();
-    let k_conf = v8::String::new(scope, "configurable").unwrap();
+    let k_val = istr(scope, b"value");
+    let k_len = istr(scope, b"length");
+    let k_conf = istr(scope, b"configurable");
     let v_true: Local<v8::Value> = v8::Boolean::new(scope, true).into();
 
     // Pass 1: own-key order BEFORE sealing non-configurable flags.
@@ -702,10 +703,10 @@ pub fn apply_window_order(
     let Some(h) = obj_helpers(scope, global) else {
         return;
     };
-    let k_val = v8::String::new(scope, "value").unwrap();
-    let k_enum = v8::String::new(scope, "enumerable").unwrap();
-    let k_conf = v8::String::new(scope, "configurable").unwrap();
-    let k_writ = v8::String::new(scope, "writable").unwrap();
+    let k_val = istr(scope, b"value");
+    let k_enum = istr(scope, b"enumerable");
+    let k_conf = istr(scope, b"configurable");
+    let k_writ = istr(scope, b"writable");
     let v_true: Local<v8::Value> = v8::Boolean::new(scope, true).into();
     let v_false: Local<v8::Value> = v8::Boolean::new(scope, false).into();
     let v_undef: Local<v8::Value> = v8::undefined(scope).into();
@@ -793,25 +794,23 @@ pub fn apply_window_order(
     }
 }
 
-/// Fixed raw V8 callback exposed as `globalThis.__diting_reorder_window` so
-/// per-page init (`diting_init.js`) invokes the Rust window-order pass directly.
-pub(crate) unsafe extern "C" fn cb_reorder_window(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let freeze = args.get(0).boolean_value(scope);
-    if let Some(order) = WINDOW_ORDER.get().copied() {
-        let global = scope.get_current_context().global(scope);
-        apply_window_order(scope, global, order, freeze);
+webidl_cb!(
+    /// Fixed raw V8 callback exposed as `globalThis.__diting_reorder_window` so
+    /// per-page init (`diting_init.js`) invokes the Rust window-order pass directly.
+    pub(crate) fn cb_reorder_window(scope, args) {
+        let freeze = args.get(0).boolean_value(scope);
+        if let Some(order) = WINDOW_ORDER.get().copied() {
+            let global = scope.get_current_context().global(scope);
+            apply_window_order(scope, global, order, freeze);
+        }
     }
-}
+);
 
 /// Install `globalThis.__diting_reorder_window` (non-enumerable, native callback).
 pub fn install_reorder_window_fn(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let f = v8::Function::new_raw(scope, cb_reorder_window)
         .expect("__diting_reorder_window instantiates");
-    let k = v8::String::new(scope, "__diting_reorder_window").unwrap();
+    let k = istr(scope, b"__diting_reorder_window");
     f.set_name(k);
     global.define_own_property(scope, k.into(), f.into(), PropertyAttribute::DONT_ENUM);
 }

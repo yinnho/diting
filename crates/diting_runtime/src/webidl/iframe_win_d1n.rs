@@ -8,8 +8,12 @@ use super::finalize_window::{
 };
 use super::iframe_doc_d1n::install_iframe_doc_and_xo;
 use super::iframe_nav_d1n::{make_frame_history, make_frame_location};
+use super::v8_util::{
+    as_arr, as_fn, as_obj, idx_arr, idx_fn, idx_i32, idx_obj, idx_str_lossy, prop_arr, prop_fn,
+    prop_obj, set_prop_bool, set_prop_i32, set_prop_str, webidl_cb,
+};
 use super::value_families::{build_iface, call_method, seal_iface};
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
+use v8::{Local, PropertyAttribute};
 
 pub(crate) fn iframe_win_d1n_external_refs() -> [RawCb; 12] {
     [
@@ -28,22 +32,11 @@ pub(crate) fn iframe_win_d1n_external_refs() -> [RawCb; 12] {
     ]
 }
 
-unsafe extern "C" fn cb_iframe_win_vp(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Some(cfg) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_iframe_win_vp(scope, global, args, mut rv) {
+    let Some(cfg) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
-    let Some(doc) = cfg
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(doc) = idx_obj(scope, cfg, 0) else {
         return;
     };
     let is_w = cfg
@@ -51,27 +44,24 @@ unsafe extern "C" fn cb_iframe_win_vp(info: *const FunctionCallbackInfo) {
         .map(|v| v.boolean_value(scope))
         .unwrap_or(true);
     if let Some(de) = get_prop(scope, doc, "documentElement") {
-        if let Some(ivp) = call_global(scope, global, "_ditingIframeViewport", &[de])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        if let Some(ivp) =
+            call_global(scope, global, "_ditingIframeViewport", &[de]).and_then(as_obj)
         {
             if let Some(val) = get_prop(scope, ivp, if is_w { "w" } else { "h" }) {
                 rv.set(val);
             }
         }
     }
-}
+});
 
 fn get_or_create_iframe_fn_wrapper<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Function>> {
-    if let Some(f) = get_prop(scope, global, "__diting_wrapIframeFn")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    if let Some(f) = prop_fn(scope, global, "__diting_wrapIframeFn") {
         return Some(f);
     }
-    let fc = get_prop(scope, global, "Function")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let fc = prop_fn(scope, global, "Function")?;
     let src = r#"
         const hasOwn = Object.prototype.hasOwnProperty;
         const getDesc = Object.getOwnPropertyDescriptor;
@@ -152,7 +142,7 @@ fn get_or_create_iframe_fn_wrapper<'s>(
     ];
     let f = crate::vm::with_internal_codegen_allowed(scope, |s| {
         fc.new_instance(s, &params)
-            .and_then(|o| Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok())
+            .and_then(|o| as_fn(Local::<v8::Value>::from(o)))
     })?;
     install_hidden_val(scope, global, "__diting_wrapIframeFn", f.into());
     Some(f)
@@ -162,13 +152,10 @@ fn get_or_create_iframe_globals_installer<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Function>> {
-    if let Some(f) = get_prop(scope, global, "__diting_installIframeGlobals")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    if let Some(f) = prop_fn(scope, global, "__diting_installIframeGlobals") {
         return Some(f);
     }
-    let fc = get_prop(scope, global, "Function")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let fc = prop_fn(scope, global, "Function")?;
     let src = r#"
         const defProp = Object.defineProperty;
         const hostTpl = hostGlobal.HTMLTemplateElement;
@@ -265,7 +252,7 @@ fn get_or_create_iframe_globals_installer<'s>(
     ];
     let f = crate::vm::with_internal_codegen_allowed(scope, |s| {
         fc.new_instance(s, &params)
-            .and_then(|o| Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok())
+            .and_then(|o| as_fn(Local::<v8::Value>::from(o)))
     })?;
     install_hidden_val(scope, global, "__diting_installIframeGlobals", f.into());
     Some(f)
@@ -276,41 +263,25 @@ pub(super) use super::iframe_proxy_d1n::{
 };
 
 // data: win
-unsafe extern "C" fn cb_iframe_win_eval(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_iframe_win_eval(scope, global, args, mut rv) {
     let code = args.get(0);
     if !code.is_string() {
         rv.set(code);
         return;
     }
-    let Some(w) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(w) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
         return;
     };
     if let Some(res) = eval_code_in_iframe_window(scope, global, w, code) {
         rv.set(res);
     }
-}
+});
 
 // data: win — `new iframeWindow.Function(p1, ..., body)` evaluated in the
 // iframe window scope so `window`, `document`, `frameElement`, etc. resolve to
 // the iframe realm rather than the host realm.
-unsafe extern "C" fn cb_iframe_win_function(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Some(w) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_iframe_win_function(scope, global, args, mut rv) {
+    let Some(w) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
         return;
     };
     let n = args.length();
@@ -345,7 +316,7 @@ unsafe extern "C" fn cb_iframe_win_function(info: *const FunctionCallbackInfo) {
     };
     let code = v8_str(scope, &src);
     if let Some(res) = eval_code_in_iframe_window(scope, global, w, code.into()) {
-        if let Ok(fn_obj) = Local::<v8::Object>::try_from(res) {
+        if let Some(fn_obj) = as_obj(res) {
             super::htmlelem_core_d2::def_own_hidden(
                 scope,
                 fn_obj,
@@ -355,31 +326,17 @@ unsafe extern "C" fn cb_iframe_win_function(info: *const FunctionCallbackInfo) {
         }
         rv.set(res);
     }
-}
+});
 
 // data: [orig_getter_fn_or_null, kind_i32] (0=isSecureContext, 1=scrollX/pageXOffset, 2=scrollY/pageYOffset)
-unsafe extern "C" fn cb_iframe_win_forced_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Some(cfg) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_iframe_win_forced_get(scope, global, args, mut rv) {
+    let Some(cfg) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
-    let kind = cfg
-        .get_index(scope, 1)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
+    let kind = idx_i32(scope, cfg, 1).unwrap_or(-1);
     match kind {
         0 => {
-            if let Some(gf) = cfg
-                .get_index(scope, 0)
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            {
+            if let Some(gf) = idx_fn(scope, cfg, 0) {
                 if let Some(r) = gf.call(scope, global.into(), &[]) {
                     rv.set(r);
                     return;
@@ -390,12 +347,12 @@ unsafe extern "C" fn cb_iframe_win_forced_get(info: *const FunctionCallbackInfo)
             let this = args.this();
             if let Some(doc) = get_prop(scope, this, "document")
                 .filter(|v| v.is_object() && !v.is_null())
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
             {
                 let root = get_prop(scope, doc, "scrollingElement")
                     .filter(|v| v.is_object() && !v.is_null())
                     .or_else(|| get_prop(scope, doc, "documentElement"))
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+                    .and_then(as_obj);
                 if let Some(r) = root {
                     let prop = if kind == 1 { "scrollLeft" } else { "scrollTop" };
                     if let Some(val) = get_prop(scope, r, prop) {
@@ -414,34 +371,19 @@ unsafe extern "C" fn cb_iframe_win_forced_get(info: *const FunctionCallbackInfo)
         _ => {}
     }
     rv.set(v8::Integer::new(scope, 0).into());
-}
+});
 
 // data: [frame_on_wm, prop_name]
-unsafe extern "C" fn cb_iframe_win_on_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(cfg) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_iframe_win_on_get(scope, args, mut rv) {
+    let Some(cfg) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
-    let Some(wm) = cfg
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(wm) = idx_obj(scope, cfg, 0) else {
         rv.set(v8::null(scope).into());
         return;
     };
-    let k = cfg
-        .get_index(scope, 1)
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    if let Some(m) =
-        wm_get(scope, wm, args.this().into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    let k = idx_str_lossy(scope, cfg, 1).unwrap_or_default();
+    if let Some(m) = wm_get(scope, wm, args.this().into()).and_then(as_obj) {
         if let Some(v) = get_prop(scope, m, &k) {
             if !v.is_undefined() {
                 rv.set(v);
@@ -450,31 +392,17 @@ unsafe extern "C" fn cb_iframe_win_on_get(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set(v8::null(scope).into());
-}
+});
 
-unsafe extern "C" fn cb_iframe_win_on_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(cfg) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_iframe_win_on_set(scope, args) {
+    let Some(cfg) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
-    let Some(wm) = cfg
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(wm) = idx_obj(scope, cfg, 0) else {
         return;
     };
-    let k = cfg
-        .get_index(scope, 1)
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    let m = match wm_get(scope, wm, args.this().into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    let k = idx_str_lossy(scope, cfg, 1).unwrap_or_default();
+    let m = match wm_get(scope, wm, args.this().into()).and_then(as_obj) {
         Some(obj) => obj,
         None => {
             let obj = v8::Object::new(scope);
@@ -492,32 +420,22 @@ unsafe extern "C" fn cb_iframe_win_on_set(info: *const FunctionCallbackInfo) {
         v8::null(scope).into()
     };
     set_prop(scope, m, &k, stored);
-}
+});
 
 // cb_iframe_win_ctor data: [frame_on_wm, eval_helper_fn]
-unsafe extern "C" fn cb_iframe_win_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
     let this = args.this();
-    let Some(state) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(state) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
-    let frame_on_wm = state
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let frame_on_wm = idx_obj(scope, state, 0);
 
     let doc = args.get(0);
     let url = args.get(1);
     let iframe_el_arg = args.get(2);
     let owner_el: Local<v8::Value> = if iframe_el_arg.boolean_value(scope) {
         iframe_el_arg
-    } else if let Ok(dobj) = Local::<v8::Object>::try_from(doc) {
+    } else if let Some(dobj) = as_obj(doc) {
         get_prop(scope, dobj, "_iframeEl")
             .filter(|v| v.boolean_value(scope))
             .unwrap_or_else(|| v8::null(scope).into())
@@ -526,14 +444,13 @@ unsafe extern "C" fn cb_iframe_win_ctor(info: *const FunctionCallbackInfo) {
     };
 
     set_prop(scope, this, "document", doc);
-    if let Ok(dobj) = Local::<v8::Object>::try_from(doc) {
+    if let Some(dobj) = as_obj(doc) {
         set_prop(scope, dobj, "_win", this.into());
     }
     set_prop(scope, this, "_url", url);
     set_prop(scope, this, "self", this.into());
     set_prop(scope, this, "top", global.into());
-    let parent_win: Local<v8::Value> = Local::<v8::Object>::try_from(owner_el)
-        .ok()
+    let parent_win: Local<v8::Value> = as_obj(owner_el)
         .and_then(|o| get_prop(scope, o, "_parentWin"))
         .filter(|v| v.boolean_value(scope))
         .unwrap_or_else(|| global.into());
@@ -541,19 +458,16 @@ unsafe extern "C" fn cb_iframe_win_ctor(info: *const FunctionCallbackInfo) {
     set_prop(scope, this, "window", this.into());
     set_prop(scope, this, "frames", this.into());
     set_prop(scope, this, "_frameEl", owner_el);
-    let is_sb_opaque = Local::<v8::Object>::try_from(owner_el)
-        .ok()
-        .is_some_and(|o| super::iframe_nav_d1n::is_sandboxed_opaque(scope, o));
+    let is_sb_opaque =
+        as_obj(owner_el).is_some_and(|o| super::iframe_nav_d1n::is_sandboxed_opaque(scope, o));
     if is_sb_opaque {
         let nl = v8::null(scope);
         set_prop(scope, this, "frameElement", nl.into());
     } else {
         set_prop(scope, this, "frameElement", owner_el);
     }
-    let z = v8::Integer::new(scope, 0);
-    set_prop(scope, this, "length", z.into());
-    let name_val: Local<v8::Value> = Local::<v8::Object>::try_from(owner_el)
-        .ok()
+    set_prop_i32(scope, this, "length", 0);
+    let name_val: Local<v8::Value> = as_obj(owner_el)
         .filter(|o| {
             get_prop(scope, *o, "getAttribute")
                 .map(|v| v.is_function())
@@ -566,8 +480,7 @@ unsafe extern "C" fn cb_iframe_win_ctor(info: *const FunctionCallbackInfo) {
         .filter(|v| v.boolean_value(scope))
         .unwrap_or_else(|| v8_str(scope, "").into());
     set_prop(scope, this, "name", name_val);
-    let fls = v8::Boolean::new(scope, false);
-    set_prop(scope, this, "closed", fls.into());
+    set_prop_bool(scope, this, "closed", false);
 
     for k in [
         "navigator",
@@ -588,8 +501,7 @@ unsafe extern "C" fn cb_iframe_win_ctor(info: *const FunctionCallbackInfo) {
         set_prop(scope, this, "performance", perf);
     }
 
-    let obj_ctor =
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let obj_ctor = prop_obj(scope, global, "Object");
     if let Some(oc) = obj_ctor {
         for (prop, is_w) in [
             ("innerWidth", true),
@@ -620,8 +532,7 @@ unsafe extern "C" fn cb_iframe_win_ctor(info: *const FunctionCallbackInfo) {
     let loc = make_frame_location(scope, global, this, owner_el);
     set_prop(scope, this, "location", loc.into());
     let origin_s = super::iframe_nav_d1n::window_origin(scope, global, Some(this), "null");
-    let origin_v = v8_str(scope, &origin_s);
-    set_prop(scope, this, "origin", origin_v.into());
+    set_prop_str(scope, this, "origin", &origin_s);
     if let Some(oc) = obj_ctor {
         let coi = super::iframe_nav_d1n::compute_iframe_coi(scope, global, owner_el, &origin_s);
         let cfg = v8::Array::new(scope, 2);
@@ -651,9 +562,7 @@ unsafe extern "C" fn cb_iframe_win_ctor(info: *const FunctionCallbackInfo) {
             );
         }
     }
-    if let Some(cer_ctor) = get_prop(scope, global, "CustomElementRegistry")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    if let Some(cer_ctor) = prop_fn(scope, global, "CustomElementRegistry") {
         if let Some(fresh_cer) = cer_ctor.new_instance(scope, &[]) {
             set_prop(scope, fresh_cer, "_ownerDoc", doc);
             super::domcore_node_d2::raise_foreign_doc_state(
@@ -662,7 +571,7 @@ unsafe extern "C" fn cb_iframe_win_ctor(info: *const FunctionCallbackInfo) {
                 super::domcore_node_d2::FOREIGN_DOC_DETACHED,
             );
             set_prop(scope, this, "customElements", fresh_cer.into());
-            if let Ok(dobj) = Local::<v8::Object>::try_from(doc) {
+            if let Some(dobj) = as_obj(doc) {
                 set_prop(scope, dobj, "_customElementRegistry", fresh_cer.into());
             }
         }
@@ -684,9 +593,8 @@ unsafe extern "C" fn cb_iframe_win_ctor(info: *const FunctionCallbackInfo) {
     {
         let fname = v8_str(scope, "Function");
         ff.set_name(fname);
-        if let Some(fp) = get_prop(scope, global, "Function")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .and_then(|f| get_prop(scope, f, "prototype"))
+        if let Some(fp) =
+            prop_obj(scope, global, "Function").and_then(|f| get_prop(scope, f, "prototype"))
         {
             set_prop(scope, ff.into(), "prototype", fp);
         }
@@ -698,9 +606,7 @@ unsafe extern "C" fn cb_iframe_win_ctor(info: *const FunctionCallbackInfo) {
         // Copy snapshot frame globals with per-iframe function/constructor
         // isolation so iframe realm patches (e.g. Symbol.hasInstance on
         // HTMLIFrameElement / Array) never mutate or recurse into host globals.
-        if let Some(fg) = get_prop(scope, global, "__diting_frame_globals")
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        {
+        if let Some(fg) = prop_arr(scope, global, "__diting_frame_globals") {
             if let (Some(installer), Some(wf)) = (
                 get_or_create_iframe_globals_installer(scope, global),
                 wrap_fn,
@@ -712,10 +618,7 @@ unsafe extern "C" fn cb_iframe_win_ctor(info: *const FunctionCallbackInfo) {
                 );
             } else {
                 for i in 0..fg.length() {
-                    if let Some(entry) = fg
-                        .get_index(scope, i)
-                        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                    {
+                    if let Some(entry) = idx_arr(scope, fg, i) {
                         if let (Some(k), Some(d)) =
                             (entry.get_index(scope, 0), entry.get_index(scope, 1))
                         {
@@ -748,7 +651,7 @@ unsafe extern "C" fn cb_iframe_win_ctor(info: *const FunctionCallbackInfo) {
                 "getOwnPropertyDescriptor",
                 &[global.into(), ks.into()],
             )
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()) else {
+            .and_then(as_obj) else {
                 continue;
             };
             let vk = v8_str(scope, "value");
@@ -806,12 +709,9 @@ unsafe extern "C" fn cb_iframe_win_ctor(info: *const FunctionCallbackInfo) {
         }
 
         // Census parity with main window's bootstrap own names
-        let main_names = get_prop(scope, global, "__diting_frame_own_names")
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            .or_else(|| {
-                call_method(scope, oc, "getOwnPropertyNames", &[global.into()])
-                    .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            });
+        let main_names = prop_arr(scope, global, "__diting_frame_own_names").or_else(|| {
+            call_method(scope, oc, "getOwnPropertyNames", &[global.into()]).and_then(as_arr)
+        });
         if let Some(names) = main_names {
             for i in 0..names.length() {
                 let Some(kv) = names.get_index(scope, i) else {
@@ -835,12 +735,12 @@ unsafe extern "C" fn cb_iframe_win_ctor(info: *const FunctionCallbackInfo) {
                     let Some(pv) = cur else {
                         break;
                     };
-                    let Ok(po) = Local::<v8::Object>::try_from(pv) else {
+                    let Some(po) = as_obj(pv) else {
                         break;
                     };
                     if let Some(d) =
                         call_method(scope, oc, "getOwnPropertyDescriptor", &[po.into(), kv])
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                            .and_then(as_obj)
                     {
                         desc_opt = Some(d);
                         break;
@@ -850,7 +750,7 @@ unsafe extern "C" fn cb_iframe_win_ctor(info: *const FunctionCallbackInfo) {
                 if desc_opt.is_none() {
                     let Some(md) =
                         call_method(scope, oc, "getOwnPropertyDescriptor", &[global.into(), kv])
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                            .and_then(as_obj)
                     else {
                         continue;
                     };
@@ -926,11 +826,10 @@ unsafe extern "C" fn cb_iframe_win_ctor(info: *const FunctionCallbackInfo) {
     }
 
     if let (Some(fc), Some(od)) = (
-        get_prop(scope, global, "Function").and_then(|v| Local::<v8::Function>::try_from(v).ok()),
+        prop_fn(scope, global, "Function"),
         get_prop(scope, global, "__diting_ownerDocs"),
     ) {
-        let wrap_doc_ctor = get_prop(scope, global, "__diting_mkIframeDocCtor")
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        let wrap_doc_ctor = prop_fn(scope, global, "__diting_mkIframeDocCtor")
             .or_else(|| {
                 let p_c = v8_str(scope, "C");
                 let p_w = v8_str(scope, "w");
@@ -942,7 +841,7 @@ unsafe extern "C" fn cb_iframe_win_ctor(info: *const FunctionCallbackInfo) {
                 let f = crate::vm::with_internal_codegen_allowed(scope, |s| {
                     fc.new_instance(s, &[p_c.into(), p_w.into(), p_od.into(), body.into()])
                         .and_then(|o| {
-                            Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok()
+                            as_fn(Local::<v8::Value>::from(o))
                         })
                 })?;
                 install_hidden_val(scope, global, "__diting_mkIframeDocCtor", f.into());
@@ -964,28 +863,14 @@ unsafe extern "C" fn cb_iframe_win_ctor(info: *const FunctionCallbackInfo) {
 
     let _ = call_global(scope, global, "__hideOwn", &[this.into()]);
     rv.set(this.into());
-}
+});
 
-unsafe extern "C" fn cb_post_msg_microtask(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Some(cfg) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_post_msg_microtask(scope, global, args, mut rv) {
+    let Some(cfg) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
-    let tag = cfg
-        .get_index(scope, 0)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
-    let Some(target_win) = cfg
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let tag = idx_i32(scope, cfg, 0).unwrap_or(-1);
+    let Some(target_win) = idx_obj(scope, cfg, 1) else {
         return;
     };
     if !is_iframe_win_live(scope, target_win) {
@@ -1001,10 +886,7 @@ unsafe extern "C" fn cb_post_msg_microtask(info: *const FunctionCallbackInfo) {
             }
         }
         1 => {
-            if let Some(cb) = cfg
-                .get_index(scope, 2)
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            {
+            if let Some(cb) = idx_fn(scope, cfg, 2) {
                 let argc = args.length().max(0) as usize;
                 let mut call_args = Vec::with_capacity(argc);
                 for i in 0..argc {
@@ -1018,7 +900,7 @@ unsafe extern "C" fn cb_post_msg_microtask(info: *const FunctionCallbackInfo) {
         _ => {}
     }
     super::iframe_nav_d1n::restore_incumbent_window(scope, global, saved);
-}
+});
 
 fn wrap_iframe_timer_cb<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -1035,7 +917,7 @@ fn wrap_iframe_timer_cb<'s>(
     cfg.set_index(scope, 2, cb);
     make_native_fn(scope, cb_post_msg_microtask, "", 0, Some(cfg.into()))
         .map(|f| {
-            if let Ok(cbo) = Local::<v8::Object>::try_from(cb) {
+            if let Some(cbo) = as_obj(cb) {
                 if let Some(rg) =
                     get_prop(scope, cbo, "__diting_realmGlobal").filter(|v| v.is_object())
                 {
@@ -1056,13 +938,7 @@ fn wrap_iframe_timer_cb<'s>(
 // 0: postMessage, 1: setTimeout, 2: clearTimeout, 3: setInterval, 4: clearInterval,
 // 5: requestAnimationFrame, 6: getComputedStyle, 7: matchMedia, 8: getSelection,
 // 9: fetch, 10: close, 11: focus/blur
-unsafe extern "C" fn cb_iframe_win_method(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_iframe_win_method(scope, global, args, mut rv) {
     let this = args.this();
     let op = args.data().int32_value(scope).unwrap_or(-1);
 
@@ -1070,14 +946,11 @@ unsafe extern "C" fn cb_iframe_win_method(info: *const FunctionCallbackInfo) {
         0 => {
             // postMessage(data, targetOriginOrOptions, transfer)
             let rethrow_realm_exc = |scope: &mut v8::PinScope<'_, '_>, err: Local<v8::Value>| {
-                if let Ok(eo) = Local::<v8::Object>::try_from(err) {
-                    let is_dom_ex = get_prop(scope, global, "DOMException")
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                if let Some(eo) = as_obj(err) {
+                    let is_dom_ex = prop_obj(scope, global, "DOMException")
                         .is_some_and(|c| err.instance_of(scope, c).unwrap_or(false));
                     if is_dom_ex {
-                        if let Some(child_ctor) = get_prop(scope, this, "DOMException")
-                            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                        {
+                        if let Some(child_ctor) = prop_fn(scope, this, "DOMException") {
                             let msg = get_prop(scope, eo, "message")
                                 .unwrap_or_else(|| v8_str(scope, "").into());
                             let nm = get_prop(scope, eo, "name")
@@ -1100,10 +973,7 @@ unsafe extern "C" fn cb_iframe_win_method(info: *const FunctionCallbackInfo) {
             let transfer_arg = if args.length() >= 3 && !args.get(2).is_undefined() {
                 args.get(2)
             } else if opt_or_origin.is_object() && !opt_or_origin.is_null() {
-                match Local::<v8::Object>::try_from(opt_or_origin)
-                    .ok()
-                    .and_then(|o| get_prop(scope, o, "transfer"))
-                {
+                match as_obj(opt_or_origin).and_then(|o| get_prop(scope, o, "transfer")) {
                     Some(v) => v,
                     None => return,
                 }
@@ -1112,8 +982,7 @@ unsafe extern "C" fn cb_iframe_win_method(info: *const FunctionCallbackInfo) {
             };
             if !transfer_arg.is_undefined() {
                 let iter_sym = v8::Symbol::get_iterator(scope);
-                let is_iterable = Local::<v8::Object>::try_from(transfer_arg)
-                    .ok()
+                let is_iterable = as_obj(transfer_arg)
                     .and_then(|o| o.get(scope, iter_sym.into()))
                     .is_some_and(|m| m.is_function());
                 if !is_iterable {
@@ -1186,9 +1055,7 @@ unsafe extern "C" fn cb_iframe_win_method(info: *const FunctionCallbackInfo) {
                     }
                 }
             }
-            if let Some(me_ctor) = get_prop(scope, global, "MessageEvent")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            {
+            if let Some(me_ctor) = prop_fn(scope, global, "MessageEvent") {
                 let init = v8::Object::new(scope);
                 let os = v8_str(scope, &sender_origin);
                 let src_proxy = super::iframe_nav_d1n::window_proxy_for_receiver(
@@ -1198,8 +1065,7 @@ unsafe extern "C" fn cb_iframe_win_method(info: *const FunctionCallbackInfo) {
                     Some(this),
                 );
                 if cloned_data.is_undefined() {
-                    let tv = v8::Boolean::new(scope, true);
-                    set_prop(scope, init, "__rawUndefinedData", tv.into());
+                    set_prop_bool(scope, init, "__rawUndefinedData", true);
                 }
                 set_prop(scope, init, "data", cloned_data);
                 set_prop(scope, init, "origin", os.into());
@@ -1286,8 +1152,7 @@ unsafe extern "C" fn cb_iframe_win_method(info: *const FunctionCallbackInfo) {
             }
         }
         10 => {
-            let tr = v8::Boolean::new(scope, true);
-            set_prop(scope, this, "closed", tr.into());
+            set_prop_bool(scope, this, "closed", true);
         }
         11 => {}
         12 | 13 => {
@@ -1302,35 +1167,21 @@ unsafe extern "C" fn cb_iframe_win_method(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
-unsafe extern "C" fn cb_aria_qs(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_aria_qs(scope, mut rv) {
     rv.set(v8::null(scope).into());
-}
+});
 
-unsafe extern "C" fn cb_iframe_blank_reset(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    if let Some(f) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+webidl_cb!(fn cb_iframe_blank_reset(scope, args) {
+    if let Some(f) = read_patch_slot(scope, args.data()).and_then(as_obj) {
         let nl = v8::null(scope);
         super::htmlelem_core_d2::def_own_hidden(scope, f, "_blankLoadedIn", nl.into());
     }
-}
+});
 
-unsafe extern "C" fn cb_iframe_blank_load(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Ok(f) = Local::<v8::Object>::try_from(args.get(0)) else {
+webidl_cb!(fn cb_iframe_blank_load(scope, global, args) {
+    let Some(f) = as_obj(args.get(0)) else {
         return;
     };
     let parent = get_prop(scope, f, "parentNode").unwrap_or_else(|| v8::undefined(scope).into());
@@ -1346,9 +1197,7 @@ unsafe extern "C" fn cb_iframe_blank_load(info: *const FunctionCallbackInfo) {
     }
     let caught = {
         v8::tc_scope!(let tc, scope);
-        if let Some(ev_ctor) =
-            get_prop(tc, global, "Event").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        {
+        if let Some(ev_ctor) = prop_fn(tc, global, "Event") {
             let ls = v8_str(tc, "load");
             if let Some(ev) = ev_ctor.new_instance(tc, &[ls.into()]) {
                 let _ = call_method(tc, f, "dispatchEvent", &[ev.into()]);
@@ -1370,7 +1219,7 @@ unsafe extern "C" fn cb_iframe_blank_load(info: *const FunctionCallbackInfo) {
             let _ = call_global(scope, global, "__diting_reportUncaughtError", &[ex]);
         }
     }
-}
+});
 
 pub fn install_iframe_realm(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let Some((doc_ctor, doc_proto)) = install_iframe_doc_and_xo(scope, global) else {
@@ -1429,20 +1278,17 @@ pub fn install_iframe_realm(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
         seal_iface(scope, win_ctor, win_proto);
 
         // Prototype chains: _IframeDocument -> Document, Window -> EventTarget, _IframeWindow -> Window
-        if let Some(dp) = get_prop(scope, global, "Document")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .and_then(|c| get_prop(scope, c, "prototype"))
+        if let Some(dp) =
+            prop_obj(scope, global, "Document").and_then(|c| get_prop(scope, c, "prototype"))
         {
             let _ = doc_proto.set_prototype(scope, dp);
         }
-        if let Some(wp) = get_prop(scope, global, "Window")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        if let Some(wp) = prop_obj(scope, global, "Window")
             .and_then(|c| get_prop(scope, c, "prototype"))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
         {
-            if let Some(etp) = get_prop(scope, global, "EventTarget")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .and_then(|c| get_prop(scope, c, "prototype"))
+            if let Some(etp) =
+                prop_obj(scope, global, "EventTarget").and_then(|c| get_prop(scope, c, "prototype"))
             {
                 let _ = wp.set_prototype(scope, etp);
             }
@@ -1456,13 +1302,10 @@ pub fn install_iframe_realm(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
     if let Some(aqs) = make_native_fn(scope, cb_aria_qs, "", 2, None) {
         set_prop(scope, global, "__ariaQuerySelector", aqs.into());
     }
-    if let Some(fc) =
-        get_prop(scope, global, "Function").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    if let Some(fc) = prop_fn(scope, global, "Function") {
         let body = v8_str(scope, "return async function*(root, selector) {};");
         if let Some(maker) = crate::vm::with_internal_codegen_allowed(scope, |s| {
-            fc.new_instance(s, &[body.into()])
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            fc.new_instance(s, &[body.into()]).and_then(as_fn)
         }) {
             if let Some(gen_fn) = maker.call(scope, global.into(), &[]) {
                 set_prop(scope, global, "__ariaQuerySelectorAll", gen_fn);

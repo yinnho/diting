@@ -5,27 +5,19 @@ use super::convert::{illegal_invocation as illegal, throw_type_error as fail};
 use super::dom_shims_d1c::install_hidden_val;
 use super::finalize_window::{make_native_fn, wm_get, wm_set};
 use super::tail_chrome157::make_ctor;
-use super::tail_dom_canvas::{
-    alloc_patch_slot, define_accessor, new_wm, obj_create_proto, read_patch_slot,
-};
-use v8::{
-    FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, PropertyAttribute, ReturnValue,
-};
+use super::tail_dom_canvas::{alloc_patch_slot, define_accessor, new_wm, obj_create_proto};
+use super::v8_util::{as_fn, as_obj, idx_obj, istr, read_slot_arr, read_slot_obj, webidl_cb};
+use v8::{Local, Name, PropertyAttribute};
 
 // ---------------------------------------------------------------------------
 // 9. form_state.js (_fileInputs, FileList, _makeFileList)
 // ---------------------------------------------------------------------------
 
-pub(super) unsafe extern "C" fn cb_filelist_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_filelist_ctor(scope, args) {
     let nt = args.new_target();
-    let name = Local::<v8::Object>::try_from(nt)
-        .ok()
+    let name = as_obj(nt)
         .and_then(|o| {
-            let nk = v8::String::new(scope, "name").unwrap();
+            let nk = istr(scope, b"name");
             o.get(scope, nk.into())
         })
         .filter(|v| v.boolean_value(scope))
@@ -35,7 +27,7 @@ pub(super) unsafe extern "C" fn cb_filelist_ctor(info: *const FunctionCallbackIn
         scope,
         &format!("Failed to construct '{name}': Illegal constructor"),
     );
-}
+});
 
 fn fl_state<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -47,10 +39,9 @@ fn fl_state<'s>(
         illegal(scope);
         return None;
     }
-    let wm = read_patch_slot(scope, global, wm_slot)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let wm = read_slot_obj(scope, global, wm_slot)?;
     if let Some(v) = wm_get(scope, wm, this) {
-        if let Ok(o) = Local::<v8::Object>::try_from(v) {
+        if let Some(o) = as_obj(v) {
             return Some(o);
         }
     }
@@ -58,28 +49,15 @@ fn fl_state<'s>(
     None
 }
 
-pub(super) unsafe extern "C" fn cb_make_filelist(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_make_filelist(scope, global, args, mut rv) {
     let idx = args.data().int32_value(scope).unwrap_or(-1);
-    let Some(pair) =
-        read_patch_slot(scope, global, idx).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(pair) = read_slot_arr(scope, global, idx) else {
         return;
     };
-    let Some(proto) = pair
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(proto) = idx_obj(scope, pair, 0) else {
         return;
     };
-    let Some(wm) = pair
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(wm) = idx_obj(scope, pair, 1) else {
         return;
     };
     let Some(list) = obj_create_proto(scope, proto) else {
@@ -87,8 +65,8 @@ pub(super) unsafe extern "C" fn cb_make_filelist(info: *const FunctionCallbackIn
     };
     let fs = args.get(0);
     wm_set(scope, wm, list.into(), fs);
-    if let Ok(fs_obj) = Local::<v8::Object>::try_from(fs) {
-        let lk = v8::String::new(scope, "length").unwrap();
+    if let Some(fs_obj) = as_obj(fs) {
+        let lk = istr(scope, b"length");
         let len = fs_obj
             .get(scope, lk.into())
             .and_then(|v| v.uint32_value(scope))
@@ -99,31 +77,21 @@ pub(super) unsafe extern "C" fn cb_make_filelist(info: *const FunctionCallbackIn
             }
         }
     }
-    ReturnValue::from_function_callback_info(info).set(list.into());
-}
+    rv.set(list.into());
+});
 
-pub(super) unsafe extern "C" fn cb_filelist_len(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_filelist_len(scope, global, args, mut rv) {
     let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(s) = fl_state(scope, global, wm_slot, args.this().into()) else {
         return;
     };
-    let lk = v8::String::new(scope, "length").unwrap();
+    let lk = istr(scope, b"length");
     if let Some(v) = s.get(scope, lk.into()) {
-        ReturnValue::from_function_callback_info(info).set(v);
+        rv.set(v);
     }
-}
+});
 
-pub(super) unsafe extern "C" fn cb_filelist_item(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_filelist_item(scope, global, args, mut rv) {
     let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(s) = fl_state(scope, global, wm_slot, args.this().into()) else {
         return;
@@ -143,50 +111,44 @@ pub(super) unsafe extern "C" fn cb_filelist_item(info: *const FunctionCallbackIn
     } else {
         0
     };
-    let lk = v8::String::new(scope, "length").unwrap();
+    let lk = istr(scope, b"length");
     let len = s
         .get(scope, lk.into())
         .and_then(|v| v.uint32_value(scope))
         .unwrap_or(0);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    if i < len {
+if i < len {
         if let Some(v) = s.get_index(scope, i) {
             rv.set(v);
             return;
         }
     }
     rv.set(v8::null(scope).into());
-}
+});
 
-pub(super) unsafe extern "C" fn cb_filelist_iter(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_filelist_iter(scope, global, args, mut rv) {
     let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(s) = fl_state(scope, global, wm_slot, args.this().into()) else {
         return;
     };
-    let ak = v8::String::new(scope, "Array").unwrap();
-    let pk = v8::String::new(scope, "prototype").unwrap();
-    let vk = v8::String::new(scope, "values").unwrap();
+    let ak = istr(scope, b"Array");
+    let pk = istr(scope, b"prototype");
+    let vk = istr(scope, b"values");
     if let Some(vf) = global
         .get(scope, ak.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .and_then(|a| a.get(scope, pk.into()))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .and_then(|p| p.get(scope, vk.into()))
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        .and_then(as_fn)
     {
         if let Some(it) = vf.call(scope, s.into(), &[]) {
-            ReturnValue::from_function_callback_info(info).set(it);
+            rv.set(it);
         }
     }
-}
+});
 
 pub fn install_form_state(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    let fik = v8::String::new(scope, "_fileInputs").unwrap();
+    let fik = istr(scope, b"_fileInputs");
     let file_inputs = global
         .get(scope, fik.into())
         .filter(|v| v.boolean_value(scope))
@@ -199,7 +161,7 @@ pub fn install_form_state(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
     let Some(fl_ctor) = make_ctor(scope, cb_filelist_ctor, "FileList", 0, None) else {
         return;
     };
-    let flk = v8::String::new(scope, "FileList").unwrap();
+    let flk = istr(scope, b"FileList");
     if global
         .get(scope, flk.into())
         .map(|v| v.is_undefined())
@@ -207,11 +169,8 @@ pub fn install_form_state(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
     {
         global.set(scope, flk.into(), fl_ctor.into());
     }
-    let pk = v8::String::new(scope, "prototype").unwrap();
-    let Some(proto) = fl_ctor
-        .get(scope, pk.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let pk = istr(scope, b"prototype");
+    let Some(proto) = fl_ctor.get(scope, pk.into()).and_then(as_obj) else {
         return;
     };
     let Some(wm) = new_wm(scope, global) else {
@@ -221,11 +180,11 @@ pub fn install_form_state(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
     let wsmi = v8::Integer::new(scope, wm_slot);
     if let Some(len_g) = make_native_fn(scope, cb_filelist_len, "get length", 0, Some(wsmi.into()))
     {
-        let lk: Local<Name> = v8::String::new(scope, "length").unwrap().into();
+        let lk: Local<Name> = istr(scope, b"length").into();
         define_accessor(scope, proto, lk, Some(len_g), None);
     }
     if let Some(item_f) = make_native_fn(scope, cb_filelist_item, "item", 1, Some(wsmi.into())) {
-        let ik = v8::String::new(scope, "item").unwrap();
+        let ik = istr(scope, b"item");
         let _ = proto.define_own_property(scope, ik.into(), item_f.into(), PropertyAttribute::NONE);
     }
     if let Some(iter_f) = make_native_fn(scope, cb_filelist_iter, "values", 0, Some(wsmi.into())) {
@@ -238,7 +197,7 @@ pub fn install_form_state(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
         );
     }
     let tag_sym = v8::Symbol::get_to_string_tag(scope);
-    let tv = v8::String::new(scope, "FileList").unwrap();
+    let tv = istr(scope, b"FileList");
     let _ = proto.define_own_property(
         scope,
         tag_sym.into(),
@@ -395,11 +354,7 @@ fn parse_date_part(s: &str) -> Option<(i64, u32, u32)> {
     }
 }
 
-pub(super) unsafe extern "C" fn cb_input_parse_number(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_input_parse_number(scope, args, mut rv) {
     let ty = args.get(0).to_rust_string_lossy(scope);
     let raw_v = args.get(1);
     let v = if raw_v.is_null_or_undefined() {
@@ -474,18 +429,13 @@ pub(super) unsafe extern "C" fn cb_input_parse_number(info: *const FunctionCallb
         },
         _ => f64::NAN,
     };
-    ReturnValue::from_function_callback_info(info).set(v8::Number::new(scope, out).into());
-}
+    rv.set(v8::Number::new(scope, out).into());
+});
 
-pub(super) unsafe extern "C" fn cb_input_format_number(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_input_format_number(scope, args, mut rv) {
     let ty = args.get(0).to_rust_string_lossy(scope);
     let n_val = args.get(1);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    if !matches!(
+if !matches!(
         ty.as_str(),
         "date" | "month" | "week" | "time" | "datetime-local"
     ) {
@@ -558,7 +508,7 @@ pub(super) unsafe extern "C" fn cb_input_format_number(info: *const FunctionCall
     };
     let s = v8::String::new(scope, &formatted).unwrap();
     rv.set(s.into());
-}
+});
 
 fn make_num_table<'s>(
     scope: &mut v8::PinScope<'s, '_>,

@@ -1,6 +1,6 @@
 //! Phase D1q: Native `SVGStringList`, `SVGLengthList`, and `SVGNumberList`.
 
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, ReturnValue};
+use v8::{Local, Name};
 
 use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
 use super::crypto_keys_d1p::{set_bool, set_str};
@@ -13,6 +13,9 @@ use super::svg_values_d1q::{
 };
 
 pub(crate) use super::svg_point_list_d1q::{mk_svg_transform_list, pl_item_flush};
+use super::v8_util::{
+    as_arr, as_obj, idx_arr, idx_f64, idx_i32, prop_arr, prop_obj, prop_to_str, webidl_cb,
+};
 
 pub(crate) fn svg_lists_external_refs() -> [RawCb; 24] {
     [
@@ -61,8 +64,7 @@ pub(crate) fn reflect_get<'s>(
     prop: Local<'_, v8::Value>,
     receiver: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Value>> {
-    let refl =
-        get_prop(scope, global, "Reflect").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let refl = prop_obj(scope, global, "Reflect")?;
     call_method(scope, refl, "get", &[target.into(), prop, receiver])
 }
 
@@ -77,13 +79,10 @@ pub(crate) fn oor_list(scope: &mut v8::PinScope<'_, '_>, iface: &str, method: &s
 // ---------- SVGStringList (刀77 Proxy) --------------------------------------
 
 fn sl_read_toks(scope: &mut v8::PinScope<'_, '_>, bag: Local<'_, v8::Object>) -> Vec<String> {
-    let attr = get_prop(scope, bag, "attr")
-        .and_then(|v| v.to_string(scope))
-        .map(|s| s.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let attr = prop_to_str(scope, bag, "attr").unwrap_or_default();
     let cur = get_prop(scope, bag, "el")
         .filter(|v| !v.is_null_or_undefined())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .and_then(|el| el_get_attr(scope, el, &attr))
         .unwrap_or_default();
     let cur_v8 = v8_str(scope, &cur);
@@ -91,9 +90,7 @@ fn sl_read_toks(scope: &mut v8::PinScope<'_, '_>, bag: Local<'_, v8::Object>) ->
         .map(|v| v.strict_equals(cur_v8.into()))
         .unwrap_or(false);
     if same {
-        if let Some(arr) =
-            get_prop(scope, bag, "arr").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        {
+        if let Some(arr) = prop_arr(scope, bag, "arr") {
             let mut out = Vec::with_capacity(arr.length() as usize);
             for i in 0..arr.length() {
                 if let Some(s) = arr.get_index(scope, i).and_then(|v| v.to_string(scope)) {
@@ -134,13 +131,10 @@ fn sl_write_toks(scope: &mut v8::PinScope<'_, '_>, bag: Local<'_, v8::Object>, t
         arr.set_index(scope, i as u32, sv.into());
     }
     set_prop(scope, bag, "arr", arr.into());
-    let attr = get_prop(scope, bag, "attr")
-        .and_then(|v| v.to_string(scope))
-        .map(|s| s.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let attr = prop_to_str(scope, bag, "attr").unwrap_or_default();
     if let Some(el) = get_prop(scope, bag, "el")
         .filter(|v| !v.is_null_or_undefined())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     {
         if !attr.is_empty() {
             let sep = if attr == "systemLanguage" { ", " } else { " " };
@@ -187,24 +181,13 @@ pub(crate) fn mk_svg_string_list<'s>(
     target.into()
 }
 
-unsafe extern "C" fn cb_sl_len_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_sl_len_get(scope, global, args, mut rv) {
     let bag = svg_bag_ensure(scope, global, args.this().into());
     let toks = sl_read_toks(scope, bag);
     rv.set(v8::Integer::new_from_unsigned(scope, toks.len() as u32).into());
-}
+});
 
-unsafe extern "C" fn cb_sl_append(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_sl_append(scope, args, mut rv) {
     if args.length() < 1 {
         svg_throw_type(
             scope,
@@ -222,24 +205,14 @@ unsafe extern "C" fn cb_sl_append(info: *const FunctionCallbackInfo) {
     toks.push(sv.clone());
     sl_write_toks(scope, bag, &toks);
     rv.set(v8_str(scope, &sv).into());
-}
+});
 
-unsafe extern "C" fn cb_sl_clear(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_sl_clear(scope, global, args) {
     let bag = svg_bag_ensure(scope, global, args.this().into());
     sl_write_toks(scope, bag, &[]);
-}
+});
 
-unsafe extern "C" fn cb_sl_get_item(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_sl_get_item(scope, args, mut rv) {
     use super::svg_values_d1q::svg_throw_type;
     if args.length() < 1 {
         svg_throw_type(
@@ -263,14 +236,9 @@ unsafe extern "C" fn cb_sl_get_item(info: *const FunctionCallbackInfo) {
         return;
     }
     rv.set(v8_str(scope, &toks[idx_u32 as usize]).into());
-}
+});
 
-unsafe extern "C" fn cb_sl_initialize(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_sl_initialize(scope, args, mut rv) {
     if args.length() < 1 {
         svg_throw_type(
             scope,
@@ -286,14 +254,9 @@ unsafe extern "C" fn cb_sl_initialize(info: *const FunctionCallbackInfo) {
     let bag = svg_bag_ensure(scope, global, args.this().into());
     sl_write_toks(scope, bag, std::slice::from_ref(&sv));
     rv.set(v8_str(scope, &sv).into());
-}
+});
 
-unsafe extern "C" fn cb_sl_insert_before(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_sl_insert_before(scope, args, mut rv) {
     use super::svg_values_d1q::svg_throw_type;
     if args.length() < 2 {
         svg_throw_type(
@@ -316,14 +279,9 @@ unsafe extern "C" fn cb_sl_insert_before(info: *const FunctionCallbackInfo) {
     toks.insert(at, sv.clone());
     sl_write_toks(scope, bag, &toks);
     rv.set(v8_str(scope, &sv).into());
-}
+});
 
-unsafe extern "C" fn cb_sl_remove_item(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_sl_remove_item(scope, args, mut rv) {
     use super::svg_values_d1q::svg_throw_type;
     if args.length() < 1 {
         svg_throw_type(
@@ -349,14 +307,9 @@ unsafe extern "C" fn cb_sl_remove_item(info: *const FunctionCallbackInfo) {
     let gone = toks.remove(idx_u32 as usize);
     sl_write_toks(scope, bag, &toks);
     rv.set(v8_str(scope, &gone).into());
-}
+});
 
-unsafe extern "C" fn cb_sl_replace_item(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_sl_replace_item(scope, args, mut rv) {
     use super::svg_values_d1q::svg_throw_type;
     if args.length() < 2 {
         svg_throw_type(
@@ -386,18 +339,13 @@ unsafe extern "C" fn cb_sl_replace_item(info: *const FunctionCallbackInfo) {
     toks[idx_u32 as usize] = sv.clone();
     sl_write_toks(scope, bag, &toks);
     rv.set(v8_str(scope, &sv).into());
-}
+});
 
-unsafe extern "C" fn cb_sl_px_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(bag) = Local::<v8::Object>::try_from(args.data()) else {
+webidl_cb!(fn cb_sl_px_get(scope, args, mut rv) {
+    let Some(bag) = as_obj(args.data()) else {
         return;
     };
-    let Ok(target) = Local::<v8::Object>::try_from(args.get(0)) else {
+    let Some(target) = as_obj(args.get(0)) else {
         return;
     };
     let prop = args.get(1);
@@ -418,18 +366,13 @@ unsafe extern "C" fn cb_sl_px_get(info: *const FunctionCallbackInfo) {
     if let Some(v) = reflect_get(scope, global, target, prop, receiver) {
         rv.set(v);
     }
-}
+});
 
-unsafe extern "C" fn cb_sl_px_has(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(bag) = Local::<v8::Object>::try_from(args.data()) else {
+webidl_cb!(fn cb_sl_px_has(scope, args, mut rv) {
+    let Some(bag) = as_obj(args.data()) else {
         return;
     };
-    let Ok(target) = Local::<v8::Object>::try_from(args.get(0)) else {
+    let Some(target) = as_obj(args.get(0)) else {
         return;
     };
     let prop = args.get(1);
@@ -442,15 +385,10 @@ unsafe extern "C" fn cb_sl_px_has(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set_bool(target.has(scope, prop).unwrap_or(false));
-}
+});
 
-unsafe extern "C" fn cb_sl_px_own_keys(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(bag) = Local::<v8::Object>::try_from(args.data()) else {
+webidl_cb!(fn cb_sl_px_own_keys(scope, args, mut rv) {
+    let Some(bag) = as_obj(args.data()) else {
         return;
     };
     let toks = sl_read_toks(scope, bag);
@@ -460,18 +398,13 @@ unsafe extern "C" fn cb_sl_px_own_keys(info: *const FunctionCallbackInfo) {
         out.set_index(scope, i as u32, k.into());
     }
     rv.set(out.into());
-}
+});
 
-unsafe extern "C" fn cb_sl_px_gopd(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(bag) = Local::<v8::Object>::try_from(args.data()) else {
+webidl_cb!(fn cb_sl_px_gopd(scope, args, mut rv) {
+    let Some(bag) = as_obj(args.data()) else {
         return;
     };
-    let Ok(target) = Local::<v8::Object>::try_from(args.get(0)) else {
+    let Some(target) = as_obj(args.get(0)) else {
         return;
     };
     let prop = args.get(1);
@@ -497,23 +430,17 @@ unsafe extern "C" fn cb_sl_px_gopd(info: *const FunctionCallbackInfo) {
             rv.set(d);
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_mk_svg_string_list(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let el = Local::<v8::Object>::try_from(args.get(0)).ok();
+webidl_cb!(fn cb_mk_svg_string_list(scope, global, args, mut rv) {
+    let el = as_obj(args.get(0));
     let attr = args
         .get(1)
         .to_string(scope)
         .map(|s| s.to_rust_string_lossy(scope))
         .unwrap_or_default();
     rv.set(mk_svg_string_list(scope, global, el, &attr));
-}
+});
 
 // ---------- SVGLengthList (刀64) --------------------------------------------
 
@@ -534,13 +461,10 @@ pub(crate) fn len_list_toks(
     list_obj: Local<'_, v8::Object>,
 ) -> Vec<(f64, i32)> {
     let bag = svg_bag_ensure(scope, global, list_obj.into());
-    let attr = get_prop(scope, bag, "attr")
-        .and_then(|v| v.to_string(scope))
-        .map(|s| s.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let attr = prop_to_str(scope, bag, "attr").unwrap_or_default();
     let cur = get_prop(scope, bag, "el")
         .filter(|v| !v.is_null_or_undefined())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .and_then(|el| el_get_attr(scope, el, &attr))
         .unwrap_or_default();
     let cur_v8 = v8_str(scope, &cur);
@@ -548,23 +472,12 @@ pub(crate) fn len_list_toks(
         .map(|v| v.strict_equals(cur_v8.into()))
         .unwrap_or(false);
     if same {
-        if let Some(ta) =
-            get_prop(scope, bag, "tA").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        {
+        if let Some(ta) = prop_arr(scope, bag, "tA") {
             let mut out = Vec::with_capacity(ta.length() as usize);
             for i in 0..ta.length() {
-                if let Some(pair) = ta
-                    .get_index(scope, i)
-                    .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                {
-                    let v0 = pair
-                        .get_index(scope, 0)
-                        .and_then(|v| v.number_value(scope))
-                        .unwrap_or(0.0);
-                    let u0 = pair
-                        .get_index(scope, 1)
-                        .and_then(|v| v.int32_value(scope))
-                        .unwrap_or(1);
+                if let Some(pair) = idx_arr(scope, ta, i) {
+                    let v0 = idx_f64(scope, pair, 0).unwrap_or(0.0);
+                    let u0 = idx_i32(scope, pair, 1).unwrap_or(1);
                     out.push((v0, u0));
                 }
             }
@@ -596,13 +509,10 @@ fn ll_ser(scope: &mut v8::PinScope<'_, '_>, bag: Local<'_, v8::Object>, toks: &[
     ll_store_ta(scope, bag, toks);
     let nl = v8::null(scope);
     set_prop(scope, bag, "itA", nl.into());
-    let attr = get_prop(scope, bag, "attr")
-        .and_then(|v| v.to_string(scope))
-        .map(|s| s.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let attr = prop_to_str(scope, bag, "attr").unwrap_or_default();
     if let Some(el) = get_prop(scope, bag, "el")
         .filter(|v| !v.is_null_or_undefined())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     {
         if !attr.is_empty() {
             let parts: Vec<String> = toks
@@ -640,7 +550,7 @@ fn ll_items<'s>(
     let bag = svg_bag_ensure(scope, global, list_obj.into());
     if let Some(ita) = get_prop(scope, bag, "itA")
         .filter(|v| !v.is_null_or_undefined())
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        .and_then(as_arr)
     {
         if ita.length() as usize == toks.len() {
             return ita;
@@ -659,7 +569,7 @@ fn ll_items<'s>(
 }
 
 fn ll_tok_of(scope: &mut v8::PinScope<'_, '_>, val: Local<'_, v8::Value>) -> Option<(f64, i32)> {
-    let s = if let Ok(o) = Local::<v8::Object>::try_from(val) {
+    let s = if let Some(o) = as_obj(val) {
         if let Some(vas) = get_prop(scope, o, "valueAsString").filter(|v| v.is_string()) {
             vas.to_rust_string_lossy(scope)
         } else if let Some(vn) = get_prop(scope, o, "value").filter(|v| v.is_number()) {
@@ -688,23 +598,12 @@ pub(crate) fn mk_svg_length_list<'s>(
     o
 }
 
-unsafe extern "C" fn cb_ll_len_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_ll_len_get(scope, global, args, mut rv) {
     let toks = len_list_toks(scope, global, args.this());
     rv.set(v8::Integer::new_from_unsigned(scope, toks.len() as u32).into());
-}
+});
 
-unsafe extern "C" fn cb_ll_append(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_ll_append(scope, args, mut rv) {
     if args.length() < 1 {
         svg_throw_type(
             scope,
@@ -724,24 +623,14 @@ unsafe extern "C" fn cb_ll_append(info: *const FunctionCallbackInfo) {
     if let Some(last) = items.get_index(scope, items.length() - 1) {
         rv.set(last);
     }
-}
+});
 
-unsafe extern "C" fn cb_ll_clear(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_ll_clear(scope, global, args) {
     let bag = svg_bag_ensure(scope, global, args.this().into());
     ll_ser(scope, bag, &[]);
-}
+});
 
-unsafe extern "C" fn cb_ll_get_item(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_ll_get_item(scope, args, mut rv) {
     if args.length() < 1 {
         svg_throw_type(
             scope,
@@ -761,14 +650,9 @@ unsafe extern "C" fn cb_ll_get_item(info: *const FunctionCallbackInfo) {
     if let Some(it) = items.get_index(scope, idx_u32) {
         rv.set(it);
     }
-}
+});
 
-unsafe extern "C" fn cb_ll_initialize(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_ll_initialize(scope, args, mut rv) {
     if args.length() < 1 {
         svg_throw_type(
             scope,
@@ -786,14 +670,9 @@ unsafe extern "C" fn cb_ll_initialize(info: *const FunctionCallbackInfo) {
     if let Some(first) = items.get_index(scope, 0) {
         rv.set(first);
     }
-}
+});
 
-unsafe extern "C" fn cb_ll_insert_before(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_ll_insert_before(scope, args, mut rv) {
     if args.length() < 2 {
         svg_throw_type(
             scope,
@@ -820,14 +699,9 @@ unsafe extern "C" fn cb_ll_insert_before(info: *const FunctionCallbackInfo) {
     if let Some(it) = items.get_index(scope, at as u32) {
         rv.set(it);
     }
-}
+});
 
-unsafe extern "C" fn cb_ll_remove_item(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_ll_remove_item(scope, args, mut rv) {
     if args.length() < 1 {
         svg_throw_type(
             scope,
@@ -852,14 +726,9 @@ unsafe extern "C" fn cb_ll_remove_item(info: *const FunctionCallbackInfo) {
     if let Some(g) = gone {
         rv.set(g);
     }
-}
+});
 
-unsafe extern "C" fn cb_ll_replace_item(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_ll_replace_item(scope, args, mut rv) {
     if args.length() < 2 {
         svg_throw_type(
             scope,
@@ -890,23 +759,17 @@ unsafe extern "C" fn cb_ll_replace_item(info: *const FunctionCallbackInfo) {
     if let Some(it) = items.get_index(scope, at as u32) {
         rv.set(it);
     }
-}
+});
 
-unsafe extern "C" fn cb_mk_svg_length_list(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let el = Local::<v8::Object>::try_from(args.get(0)).ok();
+webidl_cb!(fn cb_mk_svg_length_list(scope, global, args, mut rv) {
+    let el = as_obj(args.get(0));
     let attr = args
         .get(1)
         .to_string(scope)
         .map(|s| s.to_rust_string_lossy(scope))
         .unwrap_or_default();
     rv.set(mk_svg_length_list(scope, global, el, &attr).into());
-}
+});
 
 // ---------- SVGNumberList (刀64) --------------------------------------------
 
@@ -927,13 +790,10 @@ pub(crate) fn num_list_toks(
     list_obj: Local<'_, v8::Object>,
 ) -> Vec<f64> {
     let bag = svg_bag_ensure(scope, global, list_obj.into());
-    let attr = get_prop(scope, bag, "attr")
-        .and_then(|v| v.to_string(scope))
-        .map(|s| s.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let attr = prop_to_str(scope, bag, "attr").unwrap_or_default();
     let cur = get_prop(scope, bag, "el")
         .filter(|v| !v.is_null_or_undefined())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .and_then(|el| el_get_attr(scope, el, &attr))
         .unwrap_or_default();
     let cur_v8 = v8_str(scope, &cur);
@@ -941,16 +801,10 @@ pub(crate) fn num_list_toks(
         .map(|v| v.strict_equals(cur_v8.into()))
         .unwrap_or(false);
     if same {
-        if let Some(ta) =
-            get_prop(scope, bag, "tA").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        {
+        if let Some(ta) = prop_arr(scope, bag, "tA") {
             let mut out = Vec::with_capacity(ta.length() as usize);
             for i in 0..ta.length() {
-                out.push(
-                    ta.get_index(scope, i)
-                        .and_then(|v| v.number_value(scope))
-                        .unwrap_or(0.0),
-                );
+                out.push(idx_f64(scope, ta, i).unwrap_or(0.0));
             }
             return out;
         }
@@ -977,13 +831,10 @@ fn nl_ser(scope: &mut v8::PinScope<'_, '_>, bag: Local<'_, v8::Object>, toks: &[
     set_prop(scope, bag, "tA", ta.into());
     let nl = v8::null(scope);
     set_prop(scope, bag, "itA", nl.into());
-    let attr = get_prop(scope, bag, "attr")
-        .and_then(|v| v.to_string(scope))
-        .map(|s| s.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let attr = prop_to_str(scope, bag, "attr").unwrap_or_default();
     if let Some(el) = get_prop(scope, bag, "el")
         .filter(|v| !v.is_null_or_undefined())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     {
         if !attr.is_empty() {
             let parts: Vec<String> = toks.iter().map(|&n| fmt_num(scope, n)).collect();
@@ -1018,7 +869,7 @@ fn nl_items<'s>(
     let bag = svg_bag_ensure(scope, global, list_obj.into());
     if let Some(ita) = get_prop(scope, bag, "itA")
         .filter(|v| !v.is_null_or_undefined())
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        .and_then(as_arr)
     {
         if ita.length() as usize == toks.len() {
             return ita;
@@ -1037,7 +888,7 @@ fn nl_items<'s>(
 }
 
 fn nl_val_of(scope: &mut v8::PinScope<'_, '_>, val: Local<'_, v8::Value>) -> Option<f64> {
-    let n = if let Ok(o) = Local::<v8::Object>::try_from(val) {
+    let n = if let Some(o) = as_obj(val) {
         if let Some(vn) = get_prop(scope, o, "value").filter(|v| v.is_number()) {
             vn.number_value(scope)?
         } else {
@@ -1065,12 +916,7 @@ pub(crate) fn mk_svg_number_list<'s>(
 }
 
 // Mode in data: 0=len, 1=append, 2=clear, 3=getItem, 4=init, 5=insert, 6=remove, 7=replace
-unsafe extern "C" fn cb_nl_dispatch(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_nl_dispatch(scope, args, mut rv) {
     let mode = args.data().int32_value(scope).unwrap_or(0);
     let global = scope.get_current_context().global(scope);
     let this = args.this();
@@ -1225,23 +1071,17 @@ unsafe extern "C" fn cb_nl_dispatch(info: *const FunctionCallbackInfo) {
             }
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_mk_svg_number_list(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let el = Local::<v8::Object>::try_from(args.get(0)).ok();
+webidl_cb!(fn cb_mk_svg_number_list(scope, global, args, mut rv) {
+    let el = as_obj(args.get(0));
     let attr = args
         .get(1)
         .to_string(scope)
         .map(|s| s.to_rust_string_lossy(scope))
         .unwrap_or_default();
     rv.set(mk_svg_number_list(scope, global, el, &attr).into());
-}
+});
 
 pub(crate) fn install_svg_lists(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     super::svg_point_list_d1q::install_svg_point_and_xf_lists(scope, global);

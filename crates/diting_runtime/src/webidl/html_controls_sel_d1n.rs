@@ -5,8 +5,12 @@ use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
 use super::convert::{throw_dom_exception, throw_type_error};
 use super::finalize_window::RawCb;
 use super::html_controls_d1n::ops_obj;
+use super::v8_util::{
+    as_fn, as_obj, idx_obj, prop_bool, prop_i32, prop_obj, prop_str, prop_str_lossy, prop_u32,
+    set_prop_bool, set_prop_i32, set_prop_str, webidl_cb,
+};
 use super::value_families::call_method;
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::Local;
 
 pub(crate) fn html_controls_sel_d1n_external_refs() -> [RawCb; 3] {
     [cb_select_opt_acc, cb_text_sel_acc, cb_option_factory]
@@ -49,28 +53,18 @@ fn collect_option_text_depth(
     if depth >= 256 || scope.is_execution_terminating() {
         return;
     }
-    let Some(cn) =
-        get_prop(scope, node, "childNodes").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(cn) = prop_obj(scope, node, "childNodes") else {
         return;
     };
-    let len = get_prop(scope, cn, "length")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0)
-        .min(100_000);
+    let len = prop_u32(scope, cn, "length").unwrap_or(0).min(100_000);
     for i in 0..len {
         if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
             break;
         }
-        let Some(child) = cn
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(child) = idx_obj(scope, cn, i) else {
             continue;
         };
-        let nt = get_prop(scope, child, "nodeType")
-            .and_then(|v| v.int32_value(scope))
-            .unwrap_or(0);
+        let nt = prop_i32(scope, child, "nodeType").unwrap_or(0);
         if nt == 3 {
             if let Some(dv) =
                 get_prop(scope, child, "data").or_else(|| get_prop(scope, child, "nodeValue"))
@@ -80,14 +74,9 @@ fn collect_option_text_depth(
                 }
             }
         } else if nt == 1 {
-            let ln = get_prop(scope, child, "localName")
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let ln = prop_str_lossy(scope, child, "localName").unwrap_or_default();
             if ln == "script" || ln == "img" {
-                let ns = get_prop(scope, child, "namespaceURI")
-                    .filter(|v| v.is_string())
-                    .map(|v| v.to_rust_string_lossy(scope))
-                    .unwrap_or_default();
+                let ns = prop_str(scope, child, "namespaceURI").unwrap_or_default();
                 if ns == "http://www.w3.org/1999/xhtml"
                     || (ln == "script" && ns == "http://www.w3.org/2000/svg")
                 {
@@ -114,12 +103,8 @@ fn is_option_disabled(scope: &mut v8::PinScope<'_, '_>, opt: Local<'_, v8::Objec
     {
         return true;
     }
-    if let Some(p) =
-        get_prop(scope, opt, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        let ln = get_prop(scope, p, "localName")
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
+    if let Some(p) = prop_obj(scope, opt, "parentNode") {
+        let ln = prop_str_lossy(scope, p, "localName").unwrap_or_default();
         if ln == "optgroup"
             && call_method(scope, p, "hasAttribute", &[dk.into()])
                 .is_some_and(|v| v.boolean_value(scope))
@@ -136,25 +121,19 @@ pub(crate) fn eval_select_options<'s>(
 ) -> Vec<Local<'s, v8::Object>> {
     let mut out = Vec::new();
     let ok = v8_str(scope, "option");
-    let Some(list) = call_method(scope, select_el, "querySelectorAll", &[ok.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let Some(list) =
+        call_method(scope, select_el, "querySelectorAll", &[ok.into()]).and_then(as_obj)
     else {
         return out;
     };
-    let len = get_prop(scope, list, "length")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
+    let len = prop_u32(scope, list, "length").unwrap_or(0);
     for i in 0..len {
-        let Some(opt) = list
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(opt) = idx_obj(scope, list, i) else {
             continue;
         };
         // Skip options inside nested <select> elements.
         let mut nested = false;
-        let mut cur =
-            get_prop(scope, opt, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        let mut cur = prop_obj(scope, opt, "parentNode");
         let mut steps = 0usize;
         while let Some(p) = cur {
             if steps >= 16_384 || ((steps & 0x3ff) == 0 && scope.is_execution_terminating()) {
@@ -164,16 +143,11 @@ pub(crate) fn eval_select_options<'s>(
             if p.strict_equals(select_el.into()) {
                 break;
             }
-            if get_prop(scope, p, "localName")
-                .map(|v| v.to_rust_string_lossy(scope))
-                .as_deref()
-                == Some("select")
-            {
+            if prop_str_lossy(scope, p, "localName").as_deref() == Some("select") {
                 nested = true;
                 break;
             }
-            cur = get_prop(scope, p, "parentNode")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            cur = prop_obj(scope, p, "parentNode");
         }
         if !nested {
             out.push(opt);
@@ -217,9 +191,7 @@ pub(crate) fn eval_select_selected_options<'s>(
             sel.push(last);
         } else if sel.is_empty() && !opts.is_empty() {
             let sel_empty = get_prop(scope, select_el, "_selEmpty").is_some_and(|v| v.is_true());
-            let sz = get_prop(scope, select_el, "size")
-                .and_then(|v| v.int32_value(scope))
-                .unwrap_or(0);
+            let sz = prop_i32(scope, select_el, "size").unwrap_or(0);
             if !sel_empty && sz <= 1 {
                 if let Some(&first_en) = opts.iter().find(|&&o| !is_option_disabled(scope, o)) {
                     sel.push(first_en);
@@ -231,11 +203,8 @@ pub(crate) fn eval_select_selected_options<'s>(
 }
 
 fn bump_select_epoch(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
-    let cur = get_prop(scope, global, "_ditingMutationEpoch")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
-    let nxt = v8::Integer::new(scope, cur.wrapping_add(1));
-    set_prop(scope, global, "_ditingMutationEpoch", nxt.into());
+    let cur = prop_i32(scope, global, "_ditingMutationEpoch").unwrap_or(0);
+    set_prop_i32(scope, global, "_ditingMutationEpoch", cur.wrapping_add(1));
 }
 
 pub(crate) fn sync_option_selected_attr(
@@ -244,9 +213,7 @@ pub(crate) fn sync_option_selected_attr(
     el: Local<'_, v8::Object>,
     is_set: bool,
 ) {
-    let ln = get_prop(scope, el, "localName")
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let ln = prop_str_lossy(scope, el, "localName").unwrap_or_default();
     if ln != "option" {
         return;
     }
@@ -268,7 +235,7 @@ pub(crate) fn sync_option_selected_attr(
             let av = v8::Integer::new(scope, a);
             call_global(scope, global, "_wrap", &[av.into()])
         })
-        .and_then(|p| Local::<v8::Object>::try_from(p).ok());
+        .and_then(as_obj);
     if let Some(p) = sel_parent {
         if is_set {
             let mk = v8_str(scope, "multiple");
@@ -285,8 +252,7 @@ pub(crate) fn sync_option_selected_attr(
                     }
                 }
             }
-            let fl = v8::Boolean::new(scope, false);
-            set_prop(scope, p, "_selEmpty", fl.into());
+            set_prop_bool(scope, p, "_selEmpty", false);
         }
         let _ = call_global(scope, global, "_mirrorSelectLabel", &[p.into()]);
         bump_select_epoch(scope, global);
@@ -364,9 +330,7 @@ pub(crate) fn sync_select_multiple_removed(
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
 ) {
-    let ln = get_prop(scope, el, "localName")
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let ln = prop_str_lossy(scope, el, "localName").unwrap_or_default();
     if ln != "select" {
         return;
     }
@@ -412,7 +376,7 @@ pub(crate) fn maybe_ask_select_reset(
     let sel_proto =
         v8::String::new_from_one_byte(scope, b"HTMLSelectElement", v8::NewStringType::Internalized)
             .and_then(|k| global.get(scope, k.into()))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
             .and_then(|c| c.get(scope, pk.into()))
             .filter(|v| v.is_object());
     let og_proto = v8::String::new_from_one_byte(
@@ -421,7 +385,7 @@ pub(crate) fn maybe_ask_select_reset(
         v8::NewStringType::Internalized,
     )
     .and_then(|k| global.get(scope, k.into()))
-    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    .and_then(as_obj)
     .and_then(|c| c.get(scope, pk.into()))
     .filter(|v| v.is_object());
     let is_select =
@@ -434,9 +398,7 @@ pub(crate) fn maybe_ask_select_reset(
     let select_el = if is_select {
         parent
     } else {
-        let Some(p) = get_prop(scope, parent, "parentNode")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(p) = prop_obj(scope, parent, "parentNode") else {
             return;
         };
         if sel_proto.is_some_and(|sp| super::domcore_node_d2::has_proto_fast(scope, p, sp)) {
@@ -446,10 +408,7 @@ pub(crate) fn maybe_ask_select_reset(
         }
     };
     if let Some(ins) = inserted_node {
-        let iln = get_prop(scope, ins, "localName")
-            .filter(|v| v.is_string())
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
+        let iln = prop_str(scope, ins, "localName").unwrap_or_default();
         if iln == "option" && option_raw_selected(scope, ins) {
             let mk = v8_str(scope, "multiple");
             let mult = call_method(scope, select_el, "hasAttribute", &[mk.into()])
@@ -484,33 +443,25 @@ fn sync_select_after_add(
     select_el: Local<'_, v8::Object>,
     added_item: Local<'_, v8::Value>,
 ) {
-    let Ok(item_obj) = Local::<v8::Object>::try_from(added_item) else {
+    let Some(item_obj) = as_obj(added_item) else {
         return;
     };
-    let ln = get_prop(scope, item_obj, "localName")
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    let item_sel = ln == "option"
-        && get_prop(scope, item_obj, "selected").is_some_and(|v| v.boolean_value(scope));
+    let ln = prop_str_lossy(scope, item_obj, "localName").unwrap_or_default();
+    let item_sel = ln == "option" && prop_bool(scope, item_obj, "selected");
     if item_sel {
         let mk = v8_str(scope, "multiple");
         let mult = call_method(scope, select_el, "hasAttribute", &[mk.into()])
             .is_some_and(|v| v.boolean_value(scope));
         if !mult {
             let ok = v8_str(scope, "option");
-            if let Some(sibs) = call_method(scope, select_el, "querySelectorAll", &[ok.into()])
-                .and_then(|x| Local::<v8::Object>::try_from(x).ok())
+            if let Some(sibs) =
+                call_method(scope, select_el, "querySelectorAll", &[ok.into()]).and_then(as_obj)
             {
-                let len = get_prop(scope, sibs, "length")
-                    .and_then(|x| x.uint32_value(scope))
-                    .unwrap_or(0);
+                let len = prop_u32(scope, sibs, "length").unwrap_or(0);
                 let fl = v8::Boolean::new(scope, false);
                 let ops = ops_obj(scope, global);
                 for i in 0..len {
-                    if let Some(s) = sibs
-                        .get_index(scope, i)
-                        .and_then(|x| Local::<v8::Object>::try_from(x).ok())
-                    {
+                    if let Some(s) = idx_obj(scope, sibs, i) {
                         if !s.strict_equals(item_obj.into()) {
                             set_prop(scope, s, "_selected", fl.into());
                             if let (Some(o), Some(snid)) = (ops, get_prop(scope, s, "_nid")) {
@@ -526,21 +477,14 @@ fn sync_select_after_add(
                 }
             }
         }
-        let fl = v8::Boolean::new(scope, false);
-        set_prop(scope, select_el, "_selEmpty", fl.into());
+        set_prop_bool(scope, select_el, "_selEmpty", false);
         let _ = call_global(scope, global, "_mirrorSelectLabel", &[select_el.into()]);
     } else {
         select_ask_for_reset(scope, global, select_el);
     }
 }
 
-pub(super) unsafe extern "C" fn cb_select_opt_acc(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_select_opt_acc(scope, global, args, mut rv) {
     let this = args.this();
     let op = args.data().int32_value(scope).unwrap_or(-1);
 
@@ -553,8 +497,7 @@ pub(super) unsafe extern "C" fn cb_select_opt_acc(info: *const FunctionCallbackI
             let empty = v8::Array::new(scope, 0);
             let kind = v8_str(scope, "options");
             let spec = v8::Object::new(scope);
-            let sk = v8_str(scope, "selectOptions");
-            set_prop(scope, spec, "kind", sk.into());
+            set_prop_str(scope, spec, "kind", "selectOptions");
             if let Some(col) = call_global(
                 scope,
                 global,
@@ -582,15 +525,10 @@ pub(super) unsafe extern "C" fn cb_select_opt_acc(info: *const FunctionCallbackI
             } else {
                 v8::null(scope).into()
             };
-            let ok_item = Local::<v8::Object>::try_from(item)
-                .ok()
+            let ok_item = as_obj(item)
                 .map(|o| {
-                    let nt = get_prop(scope, o, "nodeType")
-                        .and_then(|v| v.int32_value(scope))
-                        .unwrap_or(0);
-                    let ln = get_prop(scope, o, "localName")
-                        .map(|v| v.to_rust_string_lossy(scope))
-                        .unwrap_or_default();
+                    let nt = prop_i32(scope, o, "nodeType").unwrap_or(0);
+                    let ln = prop_str_lossy(scope, o, "localName").unwrap_or_default();
                     nt == 1 && (ln == "option" || ln == "optgroup")
                 })
                 .unwrap_or(false);
@@ -601,7 +539,7 @@ pub(super) unsafe extern "C" fn cb_select_opt_acc(info: *const FunctionCallbackI
                 );
                 return;
             }
-            if let Ok(item_obj) = Local::<v8::Object>::try_from(item) {
+            if let Some(item_obj) = as_obj(item) {
                 if item_obj.strict_equals(this.into())
                     || call_method(scope, item_obj, "contains", &[this.into()])
                         .is_some_and(|v| v.boolean_value(scope))
@@ -619,11 +557,8 @@ pub(super) unsafe extern "C" fn cb_select_opt_acc(info: *const FunctionCallbackI
                 sync_select_after_add(scope, global, this, item);
                 return;
             }
-            if let Ok(before_obj) = Local::<v8::Object>::try_from(before) {
-                let is_elem = get_prop(scope, before_obj, "nodeType")
-                    .and_then(|v| v.int32_value(scope))
-                    .unwrap_or(0)
-                    == 1;
+            if let Some(before_obj) = as_obj(before) {
+                let is_elem = prop_i32(scope, before_obj, "nodeType").unwrap_or(0) == 1;
                 if is_elem {
                     let is_desc = !before.strict_equals(this.into())
                         && call_method(scope, this, "contains", &[before])
@@ -639,9 +574,7 @@ pub(super) unsafe extern "C" fn cb_select_opt_acc(info: *const FunctionCallbackI
                     if before.strict_equals(item) {
                         return;
                     }
-                    let parent = get_prop(scope, before_obj, "parentNode")
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                        .unwrap_or(this);
+                    let parent = prop_obj(scope, before_obj, "parentNode").unwrap_or(this);
                     let _ = call_method(scope, parent, "insertBefore", &[item, before]);
                     sync_select_after_add(scope, global, this, item);
                     return;
@@ -655,18 +588,16 @@ pub(super) unsafe extern "C" fn cb_select_opt_acc(info: *const FunctionCallbackI
                 sync_select_after_add(scope, global, this, item);
                 return;
             }
-            let ref_el = get_prop(scope, this, "options")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            let ref_el = prop_obj(scope, this, "options")
                 .and_then(|opts| opts.get_index(scope, idx as u32))
                 .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope));
             if let Some(ref_v) = ref_el {
                 if ref_v.strict_equals(item) {
                     return;
                 }
-                let parent = Local::<v8::Object>::try_from(ref_v)
-                    .ok()
+                let parent = as_obj(ref_v)
                     .and_then(|o| get_prop(scope, o, "parentNode"))
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .and_then(as_obj)
                     .unwrap_or(this);
                 let _ = call_method(scope, parent, "insertBefore", &[item, ref_v]);
             } else {
@@ -692,18 +623,11 @@ pub(super) unsafe extern "C" fn cb_select_opt_acc(info: *const FunctionCallbackI
                 return;
             };
             let mut matched = false;
-            if let Some(opts) =
-                get_prop(scope, this, "options").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                let len = get_prop(scope, opts, "length")
-                    .and_then(|v| v.uint32_value(scope))
-                    .unwrap_or(0);
+            if let Some(opts) = prop_obj(scope, this, "options") {
+                let len = prop_u32(scope, opts, "length").unwrap_or(0);
                 let ops = ops_obj(scope, global);
                 for i in 0..len {
-                    if let Some(opt) = opts
-                        .get_index(scope, i)
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    {
+                    if let Some(opt) = idx_obj(scope, opts, i) {
                         let sel = target_idx >= 0 && (target_idx as u32) == i;
                         if sel {
                             matched = true;
@@ -716,8 +640,7 @@ pub(super) unsafe extern "C" fn cb_select_opt_acc(info: *const FunctionCallbackI
                     }
                 }
             }
-            let emp_v = v8::Boolean::new(scope, !matched);
-            set_prop(scope, this, "_selEmpty", emp_v.into());
+            set_prop_bool(scope, this, "_selEmpty", !matched);
             let _ = call_global(scope, global, "_mirrorSelectLabel", &[this.into()]);
             bump_select_epoch(scope, global);
         }
@@ -731,8 +654,7 @@ pub(super) unsafe extern "C" fn cb_select_opt_acc(info: *const FunctionCallbackI
             let empty = v8::Array::new(scope, 0);
             let kind = v8_str(scope, "collection");
             let spec = v8::Object::new(scope);
-            let sk = v8_str(scope, "selectedOptions");
-            set_prop(scope, spec, "kind", sk.into());
+            set_prop_str(scope, spec, "kind", "selectedOptions");
             if let Some(col) = call_global(
                 scope,
                 global,
@@ -764,9 +686,7 @@ pub(super) unsafe extern "C" fn cb_select_opt_acc(info: *const FunctionCallbackI
             let sk = v8_str(scope, "_selected");
             let mut matched = false;
             for opt in opts {
-                let opt_val = get_prop(scope, opt, "value")
-                    .map(|v| v.to_rust_string_lossy(scope))
-                    .unwrap_or_default();
+                let opt_val = prop_str_lossy(scope, opt, "value").unwrap_or_default();
                 let sel = !matched && opt_val == wanted;
                 if sel {
                     matched = true;
@@ -777,8 +697,7 @@ pub(super) unsafe extern "C" fn cb_select_opt_acc(info: *const FunctionCallbackI
                     let _ = call_method(scope, o, "op_set_live_checked", &[nid, bv.into()]);
                 }
             }
-            let emp_v = v8::Boolean::new(scope, !matched);
-            set_prop(scope, this, "_selEmpty", emp_v.into());
+            set_prop_bool(scope, this, "_selEmpty", !matched);
             let _ = call_global(scope, global, "_mirrorSelectLabel", &[this.into()]);
             bump_select_epoch(scope, global);
         }
@@ -824,7 +743,7 @@ pub(super) unsafe extern "C" fn cb_select_opt_acc(info: *const FunctionCallbackI
                     let av = v8::Integer::new(scope, a);
                     call_global(scope, global, "_wrap", &[av.into()])
                 })
-                .and_then(|p| Local::<v8::Object>::try_from(p).ok());
+                .and_then(as_obj);
             if let Some(p) = sel_parent {
                 let sel = eval_select_selected_options(scope, p);
                 rv.set_bool(sel.iter().any(|&o| o.strict_equals(this.into())));
@@ -847,7 +766,7 @@ pub(super) unsafe extern "C" fn cb_select_opt_acc(info: *const FunctionCallbackI
                     let av = v8::Integer::new(scope, a);
                     call_global(scope, global, "_wrap", &[av.into()])
                 })
-                .and_then(|p| Local::<v8::Object>::try_from(p).ok());
+                .and_then(as_obj);
             if v {
                 if let Some(p) = sel_parent {
                     let mk = v8_str(scope, "multiple");
@@ -856,18 +775,13 @@ pub(super) unsafe extern "C" fn cb_select_opt_acc(info: *const FunctionCallbackI
                         .unwrap_or(false);
                     if !mult {
                         let ok = v8_str(scope, "option");
-                        if let Some(sibs) = call_method(scope, p, "querySelectorAll", &[ok.into()])
-                            .and_then(|x| Local::<v8::Object>::try_from(x).ok())
+                        if let Some(sibs) =
+                            call_method(scope, p, "querySelectorAll", &[ok.into()]).and_then(as_obj)
                         {
-                            let len = get_prop(scope, sibs, "length")
-                                .and_then(|x| x.uint32_value(scope))
-                                .unwrap_or(0);
+                            let len = prop_u32(scope, sibs, "length").unwrap_or(0);
                             let fl = v8::Boolean::new(scope, false);
                             for i in 0..len {
-                                if let Some(s) = sibs
-                                    .get_index(scope, i)
-                                    .and_then(|x| Local::<v8::Object>::try_from(x).ok())
-                                {
+                                if let Some(s) = idx_obj(scope, sibs, i) {
                                     if !s.strict_equals(this.into()) {
                                         set_prop(scope, s, "_selected", fl.into());
                                         if let (Some(o), Some(snid)) =
@@ -895,8 +809,7 @@ pub(super) unsafe extern "C" fn cb_select_opt_acc(info: *const FunctionCallbackI
             }
             if let Some(p) = sel_parent {
                 if v {
-                    let fl = v8::Boolean::new(scope, false);
-                    set_prop(scope, p, "_selEmpty", fl.into());
+                    set_prop_bool(scope, p, "_selEmpty", false);
                     let _ = call_global(scope, global, "_mirrorSelectLabel", &[p.into()]);
                     bump_select_epoch(scope, global);
                 } else {
@@ -955,25 +868,22 @@ pub(super) unsafe extern "C" fn cb_select_opt_acc(info: *const FunctionCallbackI
         }
         19 => {
             if args.length() == 0 {
-                if let Some(el_rm) = get_prop(scope, global, "Element")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                if let Some(el_rm) = prop_obj(scope, global, "Element")
                     .and_then(|c| get_prop(scope, c, "prototype"))
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .and_then(as_obj)
                     .and_then(|p| get_prop(scope, p, "remove"))
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                    .and_then(as_fn)
                 {
                     let _ = el_rm.call(scope, this.into(), &[]);
                 }
-            } else if let Some(opts) =
-                get_prop(scope, this, "options").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            } else if let Some(opts) = prop_obj(scope, this, "options") {
                 let _ = call_method(scope, opts, "remove", &[args.get(0)]);
                 select_ask_for_reset(scope, global, this);
             }
         }
         _ => {}
     }
-}
+});
 
 fn throw_sel_type_err(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>, method: &str) {
     let tk = v8_str(scope, "type");
@@ -1000,7 +910,7 @@ fn wm_get_u32(
     name: &str,
     el: Local<'_, v8::Object>,
 ) -> Option<u32> {
-    let wm = get_prop(scope, global, name).and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let wm = prop_obj(scope, global, name)?;
     let v = call_method(scope, wm, "get", &[el.into()])?;
     if v.is_undefined() || v.is_null() {
         None
@@ -1016,9 +926,7 @@ fn wm_set_u32(
     el: Local<'_, v8::Object>,
     val: u32,
 ) {
-    if let Some(wm) =
-        get_prop(scope, global, name).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(wm) = prop_obj(scope, global, name) {
         let vv = v8::Integer::new_from_unsigned(scope, val);
         let _ = call_method(scope, wm, "set", &[el.into(), vv.into()]);
     }
@@ -1049,13 +957,7 @@ fn is_text_entry(
 // 0=get selectionStart, 1=set selectionStart, 2=get selectionEnd, 3=set selectionEnd,
 // 4=get selectionDirection, 5=set selectionDirection, 6=setSelectionRange,
 // 7=setRangeText, 8=select
-pub(super) unsafe extern "C" fn cb_text_sel_acc(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_text_sel_acc(scope, global, args, mut rv) {
     let this = args.this();
     let raw_op = args.data().int32_value(scope).unwrap_or(-1);
     let iface = if (raw_op & 16) != 0 {
@@ -1146,9 +1048,7 @@ pub(super) unsafe extern "C" fn cb_text_sel_acc(info: *const FunctionCallbackInf
                 rv.set(v8::null(scope).into());
                 return;
             }
-            if let Some(wm) = get_prop(scope, global, "_ns_selectionDir")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(wm) = prop_obj(scope, global, "_ns_selectionDir") {
                 if let Some(v) = call_method(scope, wm, "get", &[this.into()]) {
                     if !v.is_undefined() && !v.is_null() {
                         rv.set(v);
@@ -1169,9 +1069,7 @@ pub(super) unsafe extern "C" fn cb_text_sel_acc(info: *const FunctionCallbackInf
             } else {
                 "none"
             };
-            if let Some(wm) = get_prop(scope, global, "_ns_selectionDir")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(wm) = prop_obj(scope, global, "_ns_selectionDir") {
                 let ds = v8_str(scope, dir);
                 let _ = call_method(scope, wm, "set", &[this.into(), ds.into()]);
             }
@@ -1228,9 +1126,7 @@ pub(super) unsafe extern "C" fn cb_text_sel_acc(info: *const FunctionCallbackInf
             };
             wm_set_u32(scope, global, "_ns_selectionStart", this, s);
             wm_set_u32(scope, global, "_ns_selectionEnd", this, e);
-            if let Some(wm) = get_prop(scope, global, "_ns_selectionDir")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(wm) = prop_obj(scope, global, "_ns_selectionDir") {
                 let ds = v8_str(scope, dir);
                 let _ = call_method(scope, wm, "set", &[this.into(), ds.into()]);
             }
@@ -1261,9 +1157,7 @@ pub(super) unsafe extern "C" fn cb_text_sel_acc(info: *const FunctionCallbackInf
                 .unwrap_or_default();
             let val_len = str_val.encode_utf16().count() as u32;
             let raw_start = if args.get(1).is_undefined() {
-                get_prop(scope, this, "selectionStart")
-                    .and_then(|v| v.uint32_value(scope))
-                    .unwrap_or(0)
+                prop_u32(scope, this, "selectionStart").unwrap_or(0)
             } else {
                 let Some(u) = args.get(1).uint32_value(scope) else {
                     return;
@@ -1271,9 +1165,7 @@ pub(super) unsafe extern "C" fn cb_text_sel_acc(info: *const FunctionCallbackInf
                 u
             };
             let raw_end = if args.get(2).is_undefined() {
-                get_prop(scope, this, "selectionEnd")
-                    .and_then(|v| v.uint32_value(scope))
-                    .unwrap_or(0)
+                prop_u32(scope, this, "selectionEnd").unwrap_or(0)
             } else {
                 let Some(u) = args.get(2).uint32_value(scope) else {
                     return;
@@ -1318,12 +1210,9 @@ pub(super) unsafe extern "C" fn cb_text_sel_acc(info: *const FunctionCallbackInf
                 slice_utf16(&str_val, end as usize, None)
             );
             let new_len = new_val.encode_utf16().count() as u32;
-            let nv_js = v8_str(scope, &new_val);
-            set_prop(scope, this, "value", nv_js.into());
+            set_prop_str(scope, this, "value", &new_val);
             let set_dir_none = |sc: &mut v8::PinScope<'_, '_>| {
-                if let Some(wm) = get_prop(sc, global, "_ns_selectionDir")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
+                if let Some(wm) = prop_obj(sc, global, "_ns_selectionDir") {
                     let ns = v8_str(sc, "none");
                     let _ = call_method(sc, wm, "set", &[this.into(), ns.into()]);
                 }
@@ -1387,9 +1276,7 @@ pub(super) unsafe extern "C" fn cb_text_sel_acc(info: *const FunctionCallbackInf
             let len = val.to_rust_string_lossy(scope).encode_utf16().count() as u32;
             wm_set_u32(scope, global, "_ns_selectionStart", this, 0);
             wm_set_u32(scope, global, "_ns_selectionEnd", this, len);
-            if let Some(wm) = get_prop(scope, global, "_ns_selectionDir")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(wm) = prop_obj(scope, global, "_ns_selectionDir") {
                 let ns = v8_str(scope, "none");
                 let _ = call_method(scope, wm, "set", &[this.into(), ns.into()]);
             }
@@ -1397,14 +1284,9 @@ pub(super) unsafe extern "C" fn cb_text_sel_acc(info: *const FunctionCallbackInf
         }
         _ => {}
     }
-}
+});
 
-pub(super) unsafe extern "C" fn cb_option_factory(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_option_factory(scope, args, mut rv) {
     if !args.is_construct_call() {
         super::convert::throw_type_error(
             scope,
@@ -1413,15 +1295,11 @@ pub(super) unsafe extern "C" fn cb_option_factory(info: *const FunctionCallbackI
         return;
     }
     let global = scope.get_current_context().global(scope);
-    let Some(doc) =
-        get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(doc) = prop_obj(scope, global, "document") else {
         return;
     };
     let ok = v8_str(scope, "option");
-    let Some(opt) = call_method(scope, doc, "createElement", &[ok.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(opt) = call_method(scope, doc, "createElement", &[ok.into()]).and_then(as_obj) else {
         return;
     };
     let text = args.get(0);
@@ -1467,4 +1345,4 @@ pub(super) unsafe extern "C" fn cb_option_factory(info: *const FunctionCallbackI
         }
     }
     rv.set(opt.into());
-}
+});

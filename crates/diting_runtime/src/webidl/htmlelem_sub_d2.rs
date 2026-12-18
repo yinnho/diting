@@ -2,7 +2,7 @@
 //! properties, and `install_htmlelem_core` subclass wiring, split out of
 //! `htmlelem_core_d2.rs`.
 
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::Local;
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::crypto_keys_d1p::{set_bool, set_str};
@@ -15,6 +15,10 @@ use super::htmlelem_core_d2::{
     def_own_hidden, html_interface_impl, push_hide_list, ANCHOR_PARTS,
 };
 use super::svg_values_d1q::{svg_dacc, svg_dmth, svg_proto, svg_throw_type};
+use super::v8_util::{
+    as_arr, as_obj, idx_i32, idx_obj, prop_bool, prop_fn, prop_i32, prop_obj, prop_str, prop_u32,
+    webidl_cb,
+};
 
 /// HTML §4.12.3: appropriate template contents owner document.
 /// Every document that is not itself an associated inert template document
@@ -25,23 +29,19 @@ pub(crate) fn appropriate_template_owner_doc<'s>(
     global: Local<'_, v8::Object>,
     doc: Local<'s, v8::Object>,
 ) -> Local<'s, v8::Object> {
-    if get_prop(scope, doc, "_isInertTemplateDoc").is_some_and(|v| v.boolean_value(scope)) {
+    if prop_bool(scope, doc, "_isInertTemplateDoc") {
         return doc;
     }
     if let Some(inert) = get_prop(scope, doc, "_inertTemplateDoc")
         .filter(|v| v.is_object() && !v.is_null())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     {
         return inert;
     }
-    if let Some(doc_ctor) =
-        get_prop(scope, global, "Document").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    if let Some(doc_ctor) = prop_fn(scope, global, "Document") {
         if let Some(inert) = doc_ctor.new_instance(scope, &[]) {
-            let src_ct = get_prop(scope, doc, "contentType")
-                .filter(|v| v.is_string())
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_else(|| "text/html".to_string());
+            let src_ct =
+                prop_str(scope, doc, "contentType").unwrap_or_else(|| "text/html".to_string());
             let ct_s = if src_ct.is_empty() {
                 "text/html"
             } else {
@@ -68,25 +68,18 @@ fn assign_template_content_owner(
     let owner = get_prop(scope, tpl, "ownerDocument")
         .filter(|v| v.is_object() && !v.is_null())
         .or_else(|| get_prop(scope, global, "document"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        .and_then(as_obj);
     let Some(owner_doc) = owner else {
         return;
     };
     let tpl_doc = appropriate_template_owner_doc(scope, global, owner_doc);
     def_own_hidden(scope, content, "_templateHost", tpl.into());
-    if let Some(od) = get_prop(scope, global, "__diting_ownerDocs")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(od) = prop_obj(scope, global, "__diting_ownerDocs") {
         let _ = call_method(scope, od, "set", &[content.into(), tpl_doc.into()]);
     }
 }
 
-pub(super) unsafe extern "C" fn cb_template_content_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_template_content_get(scope, args, mut rv) {
     let this = args.this();
     let global = scope.get_current_context().global(scope);
     let cmd = v8_str(scope, "template_contents");
@@ -119,18 +112,16 @@ pub(super) unsafe extern "C" fn cb_template_content_get(info: *const FunctionCal
         rv.set(tc);
         return;
     }
-    if let Some(doc) =
-        get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(doc) = prop_obj(scope, global, "document") {
         if let Some(frag) = call_method(scope, doc, "createDocumentFragment", &[]) {
-            if let Ok(fo) = Local::<v8::Object>::try_from(frag) {
+            if let Some(fo) = as_obj(frag) {
                 assign_template_content_owner(scope, global, this, fo);
             }
             def_own_hidden(scope, this, "_templateContent", frag);
             rv.set(frag);
         }
     }
-}
+});
 
 fn slot_walk<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -167,7 +158,7 @@ fn slot_walk_depth<'s>(
         None => {}
         Some(v) if v.is_null_or_undefined() => {}
         Some(v) => {
-            if let Ok(arr) = Local::<v8::Array>::try_from(v) {
+            if let Some(arr) = as_arr(v) {
                 if arr.length() > 0 {
                     for i in 0..arr.length().min(100_000) {
                         if let Some(kv) = arr.get_index(scope, i) {
@@ -175,22 +166,16 @@ fn slot_walk_depth<'s>(
                         }
                     }
                 } else if flatten {
-                    if let Some(cn) = get_prop(scope, el, "childNodes")
-                        .and_then(|x| Local::<v8::Object>::try_from(x).ok())
-                    {
+                    if let Some(cn) = prop_obj(scope, el, "childNodes") {
                         const MAX_SLOT_FALLBACK_KIDS: u32 = 100_000;
-                        let len = get_prop(scope, cn, "length")
-                            .and_then(|x| x.uint32_value(scope))
+                        let len = prop_u32(scope, cn, "length")
                             .unwrap_or(0)
                             .min(MAX_SLOT_FALLBACK_KIDS);
                         for i in 0..len {
                             if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
                                 break;
                             }
-                            if let Some(co) = cn
-                                .get_index(scope, i)
-                                .and_then(|x| Local::<v8::Object>::try_from(x).ok())
-                            {
+                            if let Some(co) = idx_obj(scope, cn, i) {
                                 if let Some(kn) = crate::dom_wrapper::dom_node_nid(scope, co) {
                                     kid_nids.push(v8::Integer::new(scope, kn).into());
                                 }
@@ -204,12 +189,12 @@ fn slot_walk_depth<'s>(
     for kn in kid_nids {
         let Some(w) = call_global(scope, global, "_wrap", &[kn])
             .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
         else {
             continue;
         };
         let is_slot = flatten
-            && get_prop(scope, w, "nodeType").and_then(|v| v.int32_value(scope)) == Some(1)
+            && prop_i32(scope, w, "nodeType") == Some(1)
             && get_prop(scope, w, "localName")
                 .and_then(|v| v.to_string(scope))
                 .is_some_and(|s| s.to_rust_string_lossy(scope) == "slot");
@@ -221,14 +206,8 @@ fn slot_walk_depth<'s>(
     }
 }
 
-pub(super) unsafe extern "C" fn cb_slot_assigned_nodes(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let flatten = Local::<v8::Object>::try_from(args.get(0))
-        .ok()
+webidl_cb!(pub(super) fn cb_slot_assigned_nodes(scope, args, mut rv) {
+    let flatten = as_obj(args.get(0))
         .and_then(|o| get_prop(scope, o, "flatten"))
         .map(|v| v.boolean_value(scope))
         .unwrap_or(false);
@@ -241,14 +220,9 @@ pub(super) unsafe extern "C" fn cb_slot_assigned_nodes(info: *const FunctionCall
         arr.set_index(scope, i as u32, n.into());
     }
     rv.set(arr.into());
-}
+});
 
-pub(super) unsafe extern "C" fn cb_slot_assigned_elements(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_slot_assigned_elements(scope, args, mut rv) {
     if args.data().int32_value(scope) == Some(1) {
         // HTMLSlotElement.prototype.assign(...nodes)
         let global = scope.get_current_context().global(scope);
@@ -263,8 +237,8 @@ pub(super) unsafe extern "C" fn cb_slot_assigned_elements(info: *const FunctionC
         let mut nids = Vec::with_capacity(args.length() as usize);
         for i in 0..args.length() {
             let arg = args.get(i);
-            let valid_nid = Local::<v8::Object>::try_from(arg).ok().and_then(|o| {
-                let nt = get_prop(scope, o, "nodeType").and_then(|v| v.int32_value(scope))?;
+            let valid_nid = as_obj(arg).and_then(|o| {
+                let nt = prop_i32(scope, o, "nodeType")?;
                 if nt == 1 || nt == 3 {
                     crate::dom_wrapper::dom_node_nid(scope, o).and_then(|n| u32::try_from(n).ok())
                 } else {
@@ -297,18 +271,15 @@ pub(super) unsafe extern "C" fn cb_slot_assigned_elements(info: *const FunctionC
         }
         return;
     }
-    let Some(nodes) = call_method(scope, args.this(), "assignedNodes", &[args.get(0)])
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    let Some(nodes) =
+        call_method(scope, args.this(), "assignedNodes", &[args.get(0)]).and_then(as_arr)
     else {
         return;
     };
     let mut els = Vec::new();
     for i in 0..nodes.length() {
-        if let Some(no) = nodes
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            if get_prop(scope, no, "nodeType").and_then(|v| v.int32_value(scope)) == Some(1) {
+        if let Some(no) = idx_obj(scope, nodes, i) {
+            if prop_i32(scope, no, "nodeType") == Some(1) {
                 els.push(no);
             }
         }
@@ -318,30 +289,16 @@ pub(super) unsafe extern "C" fn cb_slot_assigned_elements(info: *const FunctionC
         arr.set_index(scope, i as u32, e.into());
     }
     rv.set(arr.into());
-}
+});
 
-pub(super) unsafe extern "C" fn cb_text_content_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_text_content_get(scope, args, mut rv) {
     if args.data().int32_value(scope) == Some(1) {
         let mut out = String::new();
-        if let Some(cn) = get_prop(scope, args.this(), "childNodes")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            let len = get_prop(scope, cn, "length")
-                .and_then(|v| v.uint32_value(scope))
-                .unwrap_or(0);
+        if let Some(cn) = prop_obj(scope, args.this(), "childNodes") {
+            let len = prop_u32(scope, cn, "length").unwrap_or(0);
             for i in 0..len {
-                if let Some(ch) = cn
-                    .get_index(scope, i)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
-                    let nt = get_prop(scope, ch, "nodeType")
-                        .and_then(|v| v.int32_value(scope))
-                        .unwrap_or(0);
+                if let Some(ch) = idx_obj(scope, cn, i) {
+                    let nt = prop_i32(scope, ch, "nodeType").unwrap_or(0);
                     if nt == 3 || nt == 4 {
                         if let Some(d) = get_prop(scope, ch, "data").filter(|v| v.is_string()) {
                             out.push_str(&d.to_rust_string_lossy(scope));
@@ -356,15 +313,11 @@ pub(super) unsafe extern "C" fn cb_text_content_get(info: *const FunctionCallbac
     if let Some(v) = get_prop(scope, args.this(), "textContent") {
         rv.set(v);
     }
-}
+});
 
-pub(super) unsafe extern "C" fn cb_text_content_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_text_content_set(scope, args) {
     set_prop(scope, args.this(), "textContent", args.get(0));
-}
+});
 
 pub(crate) fn mint_and_bind<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -714,26 +667,18 @@ pub(crate) fn install_htmlelem_core(
     super::htmlelem_svg_canvas_d2::install_html_dialog(scope, global);
 }
 
-unsafe extern "C" fn cb_iframe_screen_dim(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let out = Local::<v8::Array>::try_from(args.data())
-        .ok()
+webidl_cb!(fn cb_iframe_screen_dim(scope, args, mut rv) {
+    let out = as_arr(args.data())
         .and_then(|arr| {
-            let el = arr
-                .get_index(scope, 0)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-            if !get_prop(scope, el, "isConnected").is_some_and(|v| v.boolean_value(scope)) {
+            let el = idx_obj(scope, arr, 0)?;
+            if !prop_bool(scope, el, "isConnected") {
                 return Some(0);
             }
-            arr.get_index(scope, 1).and_then(|v| v.int32_value(scope))
+            idx_i32(scope, arr, 1)
         })
         .unwrap_or(0);
     rv.set_int32(out);
-}
+});
 
 pub(super) fn install_iframe_screen(
     scope: &mut v8::PinScope<'_, '_>,
@@ -742,8 +687,7 @@ pub(super) fn install_iframe_screen(
     iwin: Local<'_, v8::Object>,
 ) {
     let scr = v8::Object::new(scope);
-    let g_scr =
-        get_prop(scope, global, "screen").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let g_scr = prop_obj(scope, global, "screen");
     for (prop, def_v) in [
         ("width", 1440i32),
         ("height", 900),

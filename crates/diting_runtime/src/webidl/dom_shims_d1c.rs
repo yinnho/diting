@@ -17,8 +17,9 @@ use super::dom_form_shims_d1c::{
 pub use super::dom_form_shims_d1c::{install_form_state, install_html_input_conv};
 use super::finalize_window::{make_native_fn, RawCb};
 use super::htmlelement_api::has_own;
+use super::v8_util::{as_arr, as_fn, as_obj, idx_obj, istr, webidl_cb};
 use super::value_families::push_hide_list;
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
+use v8::{Local, PropertyAttribute};
 
 pub(crate) fn dom_shims_d1c_external_refs() -> [RawCb; 18] {
     [
@@ -43,10 +44,10 @@ pub(crate) fn dom_shims_d1c_external_refs() -> [RawCb; 18] {
     ]
 }
 
-unsafe extern "C" fn cb_unused_0(_info: *const FunctionCallbackInfo) {}
-unsafe extern "C" fn cb_unused_1(_info: *const FunctionCallbackInfo) {}
-unsafe extern "C" fn cb_unused_2(_info: *const FunctionCallbackInfo) {}
-unsafe extern "C" fn cb_unused_3(_info: *const FunctionCallbackInfo) {}
+unsafe extern "C" fn cb_unused_0(_info: *const v8::FunctionCallbackInfo) {}
+unsafe extern "C" fn cb_unused_1(_info: *const v8::FunctionCallbackInfo) {}
+unsafe extern "C" fn cb_unused_2(_info: *const v8::FunctionCallbackInfo) {}
+unsafe extern "C" fn cb_unused_3(_info: *const v8::FunctionCallbackInfo) {}
 
 pub(super) fn install_hidden_val(
     scope: &mut v8::PinScope<'_, '_>,
@@ -138,31 +139,23 @@ pub fn install_dom_op_tables(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
 // 2. shallow_clone.js
 // ---------------------------------------------------------------------------
 
-unsafe extern "C" fn cb_shallow_clone_node(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(node) = Local::<v8::Object>::try_from(args.get(0)) else {
-        ReturnValue::from_function_callback_info(info).set(v8::null(scope).into());
+webidl_cb!(fn cb_shallow_clone_node(scope, args, mut rv) {
+    let Some(node) = as_obj(args.get(0)) else {
+        rv.set(v8::null(scope).into());
         return;
     };
     let global = scope.get_current_context().global(scope);
-    let dk = v8::String::new(scope, "document").unwrap();
-    let Some(doc) = global
-        .get(scope, dk.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let dk = istr(scope, b"document");
+    let Some(doc) = global.get(scope, dk.into()).and_then(as_obj) else {
         return;
     };
-    let ntk = v8::String::new(scope, "nodeType").unwrap();
+    let ntk = istr(scope, b"nodeType");
     let nt = node
         .get(scope, ntk.into())
         .and_then(|v| v.int32_value(scope))
         .unwrap_or(0);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    if nt == 3 || nt == 8 {
-        let datak = v8::String::new(scope, "data").unwrap();
+if nt == 3 || nt == 8 {
+        let datak = istr(scope, b"data");
         let fallback_k =
             v8::String::new(scope, if nt == 3 { "textContent" } else { "nodeValue" }).unwrap();
         let text = match node.get(scope, datak.into()) {
@@ -178,10 +171,7 @@ unsafe extern "C" fn cb_shallow_clone_node(info: *const FunctionCallbackInfo) {
             "createComment"
         };
         let fk = v8::String::new(scope, fn_name).unwrap();
-        if let Some(f) = doc
-            .get(scope, fk.into())
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        {
+        if let Some(f) = doc.get(scope, fk.into()).and_then(as_fn) {
             if let Some(out) = f.call(scope, doc.into(), &[text]) {
                 rv.set(out);
             }
@@ -189,11 +179,8 @@ unsafe extern "C" fn cb_shallow_clone_node(info: *const FunctionCallbackInfo) {
         return;
     }
     if nt == 11 {
-        let fk = v8::String::new(scope, "createDocumentFragment").unwrap();
-        if let Some(f) = doc
-            .get(scope, fk.into())
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        {
+        let fk = istr(scope, b"createDocumentFragment");
+        if let Some(f) = doc.get(scope, fk.into()).and_then(as_fn) {
             if let Some(out) = f.call(scope, doc.into(), &[]) {
                 rv.set(out);
             }
@@ -204,23 +191,23 @@ unsafe extern "C" fn cb_shallow_clone_node(info: *const FunctionCallbackInfo) {
         rv.set(v8::null(scope).into());
         return;
     }
-    let nsk = v8::String::new(scope, "namespaceURI").unwrap();
+    let nsk = istr(scope, b"namespaceURI");
     let ns_v = node.get(scope, nsk.into());
     let non_html_ns = ns_v.filter(|v| {
         v.boolean_value(scope) && v.to_rust_string_lossy(scope) != "http://www.w3.org/1999/xhtml"
     });
     let el_val = if let Some(ns) = non_html_ns {
-        let nnk = v8::String::new(scope, "nodeName").unwrap();
+        let nnk = istr(scope, b"nodeName");
         let nn = node
             .get(scope, nnk.into())
             .unwrap_or_else(|| v8::String::empty(scope).into());
-        let fk = v8::String::new(scope, "createElementNS").unwrap();
+        let fk = istr(scope, b"createElementNS");
         doc.get(scope, fk.into())
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            .and_then(as_fn)
             .and_then(|f| f.call(scope, doc.into(), &[ns, nn]))
     } else {
-        let lnk = v8::String::new(scope, "localName").unwrap();
-        let nnk = v8::String::new(scope, "nodeName").unwrap();
+        let lnk = istr(scope, b"localName");
+        let nnk = istr(scope, b"nodeName");
         let tag = node
             .get(scope, lnk.into())
             .filter(|v| v.boolean_value(scope))
@@ -231,29 +218,23 @@ unsafe extern "C" fn cb_shallow_clone_node(info: *const FunctionCallbackInfo) {
                     .unwrap_or_default();
                 v8::String::new(scope, &raw).unwrap().into()
             });
-        let fk = v8::String::new(scope, "createElement").unwrap();
+        let fk = istr(scope, b"createElement");
         doc.get(scope, fk.into())
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            .and_then(as_fn)
             .and_then(|f| f.call(scope, doc.into(), &[tag]))
     };
-    let Some(el) = el_val.and_then(|v| Local::<v8::Object>::try_from(v).ok()) else {
+    let Some(el) = el_val.and_then(as_obj) else {
         return;
     };
-    let gank = v8::String::new(scope, "getAttributeNames").unwrap();
-    let gak = v8::String::new(scope, "getAttribute").unwrap();
-    let sak = v8::String::new(scope, "setAttribute").unwrap();
+    let gank = istr(scope, b"getAttributeNames");
+    let gak = istr(scope, b"getAttribute");
+    let sak = istr(scope, b"setAttribute");
     if let (Some(gan_f), Some(ga_f), Some(sa_f)) = (
-        node.get(scope, gank.into())
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
-        node.get(scope, gak.into())
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
-        el.get(scope, sak.into())
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
+        node.get(scope, gank.into()).and_then(as_fn),
+        node.get(scope, gak.into()).and_then(as_fn),
+        el.get(scope, sak.into()).and_then(as_fn),
     ) {
-        if let Some(names) = gan_f
-            .call(scope, node.into(), &[])
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        {
+        if let Some(names) = gan_f.call(scope, node.into(), &[]).and_then(as_arr) {
             for i in 0..names.length() {
                 let Some(nm) = names.get_index(scope, i) else {
                     continue;
@@ -266,13 +247,11 @@ unsafe extern "C" fn cb_shallow_clone_node(info: *const FunctionCallbackInfo) {
             }
         }
     }
-    let sk = v8::String::new(scope, "style").unwrap();
-    let ctk = v8::String::new(scope, "cssText").unwrap();
+    let sk = istr(scope, b"style");
+    let ctk = istr(scope, b"cssText");
     if let (Some(src_st), Some(dst_st)) = (
-        node.get(scope, sk.into())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        el.get(scope, sk.into())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        node.get(scope, sk.into()).and_then(as_obj),
+        el.get(scope, sk.into()).and_then(as_obj),
     ) {
         if let Some(ct) = src_st.get(scope, ctk.into()) {
             if ct.boolean_value(scope) {
@@ -281,7 +260,7 @@ unsafe extern "C" fn cb_shallow_clone_node(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set(el.into());
-}
+});
 
 pub fn install_shallow_clone(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     if let Some(f) = make_native_fn(scope, cb_shallow_clone_node, "_shallowCloneNode", 1, None) {
@@ -293,39 +272,32 @@ pub fn install_shallow_clone(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
 // 3. mirror_select.js
 // ---------------------------------------------------------------------------
 
-unsafe extern "C" fn cb_mirror_select_label(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(sel) = Local::<v8::Object>::try_from(args.get(0)) else {
+webidl_cb!(fn cb_mirror_select_label(scope, args) {
+    let Some(sel) = as_obj(args.get(0)) else {
         return;
     };
-    let qak = v8::String::new(scope, "querySelectorAll").unwrap();
-    let opt_s = v8::String::new(scope, "option").unwrap();
+    let qak = istr(scope, b"querySelectorAll");
+    let opt_s = istr(scope, b"option");
     let opts = sel
         .get(scope, qak.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        .and_then(as_fn)
         .and_then(|f| f.call(scope, sel.into(), &[opt_s.into()]))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        .and_then(as_obj);
     let mut chosen: Option<Local<v8::Object>> = None;
-    let emp_k = v8::String::new(scope, "_selEmpty").unwrap();
+    let emp_k = istr(scope, b"_selEmpty");
     let sel_empty = sel
         .get(scope, emp_k.into())
         .map(|v| v.boolean_value(scope))
         .unwrap_or(false);
     if let Some(list) = opts {
-        let lk = v8::String::new(scope, "length").unwrap();
+        let lk = istr(scope, b"length");
         let len = list
             .get(scope, lk.into())
             .and_then(|v| v.uint32_value(scope))
             .unwrap_or(0);
-        let selk = v8::String::new(scope, "selected").unwrap();
+        let selk = istr(scope, b"selected");
         for i in 0..len {
-            if let Some(o) = list
-                .get_index(scope, i)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(o) = idx_obj(scope, list, i) {
                 if o.get(scope, selk.into())
                     .map(|v| v.boolean_value(scope))
                     .unwrap_or(false)
@@ -336,12 +308,9 @@ unsafe extern "C" fn cb_mirror_select_label(info: *const FunctionCallbackInfo) {
             }
         }
         if chosen.is_none() && !sel_empty && len > 0 {
-            let disk = v8::String::new(scope, "disabled").unwrap();
+            let disk = istr(scope, b"disabled");
             for i in 0..len {
-                if let Some(o) = list
-                    .get_index(scope, i)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
+                if let Some(o) = idx_obj(scope, list, i) {
                     if !o
                         .get(scope, disk.into())
                         .map(|v| v.boolean_value(scope))
@@ -355,11 +324,11 @@ unsafe extern "C" fn cb_mirror_select_label(info: *const FunctionCallbackInfo) {
         }
     }
     let label = if let Some(o) = chosen {
-        let gak = v8::String::new(scope, "getAttribute").unwrap();
-        let lk = v8::String::new(scope, "label").unwrap();
+        let gak = istr(scope, b"getAttribute");
+        let lk = istr(scope, b"label");
         let attr = o
             .get(scope, gak.into())
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            .and_then(as_fn)
             .and_then(|f| f.call(scope, o.into(), &[lk.into()]));
         // HTML5 §4.10.10: `option.label` uses the `label` content attribute
         // ONLY when present AND non-empty; an empty `label=""` falls back to
@@ -368,7 +337,7 @@ unsafe extern "C" fn cb_mirror_select_label(info: *const FunctionCallbackInfo) {
             .filter(|v| !v.is_null() && v.boolean_value(scope))
             .map(|v| v.to_rust_string_lossy(scope));
         let raw = non_empty_attr.unwrap_or_else(|| {
-            let tck = v8::String::new(scope, "textContent").unwrap();
+            let tck = istr(scope, b"textContent");
             o.get(scope, tck.into())
                 .filter(|v| v.boolean_value(scope))
                 .map(|v| v.to_rust_string_lossy(scope))
@@ -380,17 +349,11 @@ unsafe extern "C" fn cb_mirror_select_label(info: *const FunctionCallbackInfo) {
     };
     let global = scope.get_current_context().global(scope);
     bump_mutation_epoch(scope, global);
-    let ok = v8::String::new(scope, "_OPS").unwrap();
-    let fk = v8::String::new(scope, "op_set_live_value").unwrap();
-    let nk = v8::String::new(scope, "_nid").unwrap();
-    if let Some(ops) = global
-        .get(scope, ok.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        if let Some(f) = ops
-            .get(scope, fk.into())
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        {
+    let ok = istr(scope, b"_OPS");
+    let fk = istr(scope, b"op_set_live_value");
+    let nk = istr(scope, b"_nid");
+    if let Some(ops) = global.get(scope, ok.into()).and_then(as_obj) {
+        if let Some(f) = ops.get(scope, fk.into()).and_then(as_fn) {
             let nid = sel
                 .get(scope, nk.into())
                 .unwrap_or_else(|| v8::undefined(scope).into());
@@ -398,7 +361,7 @@ unsafe extern "C" fn cb_mirror_select_label(info: *const FunctionCallbackInfo) {
             let _ = f.call(scope, ops.into(), &[nid, ls.into()]);
         }
     }
-}
+});
 
 pub fn install_mirror_select(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     if let Some(f) = make_native_fn(scope, cb_mirror_select_label, "_mirrorSelectLabel", 1, None) {
@@ -410,19 +373,15 @@ pub fn install_mirror_select(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
 // 4. document_membership.js
 // ---------------------------------------------------------------------------
 
-unsafe extern "C" fn cb_node_in_document(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let ntk = v8::String::new(scope, "nodeType").unwrap();
-    let pk = v8::String::new(scope, "parentNode").unwrap();
+webidl_cb!(fn cb_node_in_document(scope, args, mut rv) {
+    let ntk = istr(scope, b"nodeType");
+    let pk = istr(scope, b"parentNode");
     let mut cur = args.get(0);
     let mut steps = 0;
     let mut found = false;
     while steps < 200 {
         steps += 1;
-        let Ok(obj) = Local::<v8::Object>::try_from(cur) else {
+        let Some(obj) = as_obj(cur) else {
             break;
         };
         if obj
@@ -438,8 +397,8 @@ unsafe extern "C" fn cb_node_in_document(info: *const FunctionCallbackInfo) {
         };
         cur = next;
     }
-    ReturnValue::from_function_callback_info(info).set(v8::Boolean::new(scope, found).into());
-}
+    rv.set(v8::Boolean::new(scope, found).into());
+});
 
 pub fn install_document_membership(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     if let Some(f) = make_native_fn(scope, cb_node_in_document, "_nodeInDocument", 1, None) {
@@ -468,7 +427,7 @@ pub fn install_document_membership(scope: &mut v8::PinScope<'_, '_>, global: Loc
             "span",
         ],
     );
-    let k = v8::String::new(scope, "__diting_shadowHostNames").unwrap();
+    let k = istr(scope, b"__diting_shadowHostNames");
     global.set(scope, k.into(), hosts.into());
 }
 
@@ -476,18 +435,9 @@ pub fn install_document_membership(scope: &mut v8::PinScope<'_, '_>, global: Loc
 // 5. dom_parse.js
 // ---------------------------------------------------------------------------
 
-unsafe extern "C" fn cb_dom_parse(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let dk = v8::String::new(scope, "_dom").unwrap();
-    let Some(df) = global
-        .get(scope, dk.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_dom_parse(scope, global, args, mut rv) {
+    let dk = istr(scope, b"_dom");
+    let Some(df) = global.get(scope, dk.into()).and_then(as_fn) else {
         rv.set(v8::null(scope).into());
         return;
     };
@@ -512,7 +462,7 @@ unsafe extern "C" fn cb_dom_parse(info: *const FunctionCallbackInfo) {
             rv.set(v8::null(tc).into());
         }
     }
-}
+});
 
 pub fn install_dom_parse(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     if let Some(f) = make_native_fn(scope, cb_dom_parse, "_domParse", 3, None) {
@@ -525,11 +475,7 @@ pub fn install_dom_parse(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
 // ---------------------------------------------------------------------------
 
 // kind: 0=_scanAppend, 1=_scanInsertBefore, 2=_scanRemove, 3=_scanSubtree
-unsafe extern "C" fn cb_scan_op(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_scan_op(scope, args, mut rv) {
     let kind = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     let batch = match kind {
@@ -545,9 +491,9 @@ unsafe extern "C" fn cb_scan_op(info: *const FunctionCallbackInfo) {
     if let Some(scan_val) =
         super::dom_tokens_life_d1g::run_scan_op(scope, global, kind, args.get(0), a1, batch, None)
     {
-        ReturnValue::from_function_callback_info(info).set(scan_val);
+        rv.set(scan_val);
     }
-}
+});
 
 pub fn install_scan_bridge(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     for (kind, name, len) in [
@@ -567,16 +513,12 @@ pub fn install_scan_bridge(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
 // 7. hover_bridges.js
 // ---------------------------------------------------------------------------
 
-unsafe extern "C" fn cb_hover_active_bridge(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_hover_active_bridge(scope, args) {
     let is_active = args.data().int32_value(scope).unwrap_or(0) != 0;
     let cmd = if is_active { "set_active" } else { "set_hover" };
-    let nk = v8::String::new(scope, "_nid").unwrap();
+    let nk = istr(scope, b"_nid");
     let nid_of = |sc: &mut v8::PinScope<'_, '_>, v: Local<v8::Value>| -> Option<String> {
-        let o = Local::<v8::Object>::try_from(v).ok()?;
+        let o = as_obj(v)?;
         let nid = o.get(sc, nk.into())?;
         if nid.is_undefined() {
             return None;
@@ -592,17 +534,14 @@ unsafe extern "C" fn cb_hover_active_bridge(info: *const FunctionCallbackInfo) {
         return;
     };
     let global = scope.get_current_context().global(scope);
-    let rk = v8::String::new(scope, "__diting_domRaw").unwrap();
-    if let Some(rf) = global
-        .get(scope, rk.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    let rk = istr(scope, b"__diting_domRaw");
+    if let Some(rf) = global.get(scope, rk.into()).and_then(as_fn) {
         let c = v8::String::new(scope, cmd).unwrap();
         let n = v8::String::new(scope, &nid).unwrap();
         let f = v8::String::new(scope, flag).unwrap();
         let _ = rf.call(scope, global.into(), &[c.into(), n.into(), f.into()]);
     }
-}
+});
 
 pub fn install_hover_bridges(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     for (flag, name) in [(0, "__diting_setHoverTree"), (1, "__diting_setActiveTree")] {
@@ -672,12 +611,7 @@ fn format_px(n: f64) -> String {
     }
 }
 
-unsafe extern "C" fn cb_used_size(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+webidl_cb!(fn cb_used_size(scope, args, mut rv) {
     let name = args.get(1).to_rust_string_lossy(scope);
     let horizontal = name == "width" || name == "inline-size";
     let vertical = name == "height" || name == "block-size";
@@ -685,11 +619,11 @@ unsafe extern "C" fn cb_used_size(info: *const FunctionCallbackInfo) {
         rv.set(v8::null(scope).into());
         return;
     }
-    let Ok(el) = Local::<v8::Object>::try_from(args.get(0)) else {
+    let Some(el) = as_obj(args.get(0)) else {
         rv.set(v8::null(scope).into());
         return;
     };
-    let ck = v8::String::new(scope, "isConnected").unwrap();
+    let ck = istr(scope, b"isConnected");
     if !el
         .get(scope, ck.into())
         .map(|v| v.boolean_value(scope))
@@ -698,7 +632,7 @@ unsafe extern "C" fn cb_used_size(info: *const FunctionCallbackInfo) {
         rv.set(v8::null(scope).into());
         return;
     }
-    let Ok(read_fn) = Local::<v8::Function>::try_from(args.get(2)) else {
+    let Some(read_fn) = as_fn(args.get(2)) else {
         rv.set(v8::null(scope).into());
         return;
     };
@@ -712,23 +646,23 @@ unsafe extern "C" fn cb_used_size(info: *const FunctionCallbackInfo) {
     };
     let display = read_prop(scope, "display");
     if display == "none" || display == "contents" {
-        let sk = v8::String::new(scope, "style").unwrap();
-        let gk = v8::String::new(scope, "getPropertyValue").unwrap();
+        let sk = istr(scope, b"style");
+        let gk = istr(scope, b"getPropertyValue");
         let inline_v = el
             .get(scope, sk.into())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
             .and_then(|st| {
-                let gf = Local::<v8::Function>::try_from(st.get(scope, gk.into())?).ok()?;
+                let gf = as_fn(st.get(scope, gk.into())?)?;
                 let ns = v8::String::new(scope, &name).unwrap();
                 gf.call(scope, st.into(), &[ns.into()])
             })
             .filter(|v| v.boolean_value(scope));
-        let out = inline_v.unwrap_or_else(|| v8::String::new(scope, "auto").unwrap().into());
+        let out = inline_v.unwrap_or_else(|| istr(scope, b"auto").into());
         rv.set(out);
         return;
     }
     if display == "inline" {
-        let tk = v8::String::new(scope, "tagName").unwrap();
+        let tk = istr(scope, b"tagName");
         let tag = el
             .get(scope, tk.into())
             .map(|v| v.to_rust_string_lossy(scope).to_ascii_uppercase())
@@ -750,21 +684,21 @@ unsafe extern "C" fn cb_used_size(info: *const FunctionCallbackInfo) {
                 | "PROGRESS"
         );
         if !replaced {
-            let auto = v8::String::new(scope, "auto").unwrap();
+            let auto = istr(scope, b"auto");
             rv.set(auto.into());
             return;
         }
     }
     let global = scope.get_current_context().global(scope);
-    let lbk = v8::String::new(scope, "_ditingLocalBox").unwrap();
+    let lbk = istr(scope, b"_ditingLocalBox");
     let local_box = global
         .get(scope, lbk.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        .and_then(as_fn)
         .and_then(|f| f.call(scope, global.into(), &[el.into()]))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        .and_then(as_obj);
     let (w, h) = if let Some(lb) = local_box {
-        let wk = v8::String::new(scope, "w").unwrap();
-        let hk = v8::String::new(scope, "h").unwrap();
+        let wk = istr(scope, b"w");
+        let hk = istr(scope, b"h");
         (
             lb.get(scope, wk.into())
                 .and_then(|v| v.number_value(scope))
@@ -774,15 +708,15 @@ unsafe extern "C" fn cb_used_size(info: *const FunctionCallbackInfo) {
                 .unwrap_or(0.0),
         )
     } else {
-        let rk = v8::String::new(scope, "getBoundingClientRect").unwrap();
+        let rk = istr(scope, b"getBoundingClientRect");
         let rect = el
             .get(scope, rk.into())
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            .and_then(as_fn)
             .and_then(|f| f.call(scope, el.into(), &[]))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            .and_then(as_obj);
         if let Some(r) = rect {
-            let wk = v8::String::new(scope, "width").unwrap();
-            let hk = v8::String::new(scope, "height").unwrap();
+            let wk = istr(scope, b"width");
+            let hk = istr(scope, b"height");
             (
                 r.get(scope, wk.into())
                     .and_then(|v| v.number_value(scope))
@@ -819,11 +753,11 @@ unsafe extern "C" fn cb_used_size(info: *const FunctionCallbackInfo) {
     let formatted = format_px(if border_box { full } else { full - edges });
     let s = v8::String::new(scope, &formatted).unwrap();
     rv.set(s.into());
-}
+});
 
 pub fn install_computed_size(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     if let Some(f) = make_native_fn(scope, cb_used_size, "__usedSize", 3, None) {
-        let k = v8::String::new(scope, "__usedSize").unwrap();
+        let k = istr(scope, b"__usedSize");
         global.set(scope, k.into(), f.into());
     }
 }

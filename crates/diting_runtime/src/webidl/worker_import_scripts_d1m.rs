@@ -4,12 +4,16 @@
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
 use super::convert::throw_dom_exception;
 use super::finalize_window::make_native_fn;
+use super::v8_util::{
+    as_arr, as_obj, as_str, idx_i32, idx_obj, prop_bool, prop_fn, prop_i32, prop_obj, prop_str,
+    webidl_cb,
+};
 use super::worker_classic_d1m::{
     eval_classic_worker_script, extract_data_url_mime, ClassicEvalResult,
 };
 use super::worker_d1m::call_method;
 use super::worker_module_d1m::is_worker_js_mime;
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local};
+use v8::Local;
 
 pub(super) fn make_import_scripts_fn<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -51,15 +55,11 @@ fn load_import_script_sync<'s>(
             let s = String::from_utf8_lossy(&entry.bytes);
             return Some((v8_str(scope, &s).into(), url.to_string()));
         }
-        if let Some(bo) = get_prop(scope, global, "__blobObjs")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        if let Some(bo) = prop_obj(scope, global, "__blobObjs")
             .and_then(|m| get_prop(scope, m, url))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
         {
-            let btype = get_prop(scope, bo, "type")
-                .filter(|v| v.is_string())
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let btype = prop_str(scope, bo, "type").unwrap_or_default();
             if !btype.trim().is_empty() && !is_worker_js_mime(&btype) {
                 return None;
             }
@@ -89,9 +89,8 @@ fn load_import_script_sync<'s>(
         return None;
     }
     v8::tc_scope!(let tc, scope);
-    let ops = get_prop(tc, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    let page_origin = get_prop(tc, global, "location")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let ops = prop_obj(tc, global, "_OPS")?;
+    let page_origin = prop_obj(tc, global, "location")
         .and_then(|l| get_prop(tc, l, "origin"))
         .filter(|v| v.is_string())
         .map(|v| v.to_rust_string_lossy(tc))
@@ -120,28 +119,22 @@ fn load_import_script_sync<'s>(
             creds.into(),
         ],
     )
-    .and_then(|v| Local::<v8::String>::try_from(v).ok())
+    .and_then(as_str)
     .and_then(|s| v8::json::parse(tc, s))
-    .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    .and_then(as_obj)?;
     if tc.has_caught() {
         return None;
     }
-    if get_prop(tc, parsed, "blocked").is_some_and(|v| v.boolean_value(tc))
-        || get_prop(tc, parsed, "corsBlocked").is_some_and(|v| v.boolean_value(tc))
-    {
+    if prop_bool(tc, parsed, "blocked") || prop_bool(tc, parsed, "corsBlocked") {
         return None;
     }
-    let status = get_prop(tc, parsed, "status")
-        .and_then(|v| v.int32_value(tc))
-        .unwrap_or(0);
+    let status = prop_i32(tc, parsed, "status").unwrap_or(0);
     if !(200..300).contains(&status) {
         return None;
     }
     let mut ct_val = String::new();
     let mut nosniff = false;
-    if let Some(hdrs) =
-        get_prop(tc, parsed, "headers").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(hdrs) = prop_obj(tc, parsed, "headers") {
         if let Some(keys) = hdrs.get_own_property_names(tc, Default::default()) {
             for i in 0..keys.length() {
                 if let Some(k) = keys.get_index(tc, i) {
@@ -179,8 +172,7 @@ fn load_import_script_sync<'s>(
         .filter(|v| v.is_string())
         .unwrap_or_else(|| v8_str(tc, "").into());
     let bytes = call_global(tc, global, "_base64ToUint8Array", &[b64])?;
-    let td_ctor = get_prop(tc, global, "TextDecoder")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let td_ctor = prop_fn(tc, global, "TextDecoder")?;
     let utf8 = v8_str(tc, "utf-8");
     let td = td_ctor.new_instance(tc, &[utf8.into()])?;
     let text = call_method(tc, td, "decode", &[bytes])?;
@@ -211,14 +203,10 @@ fn strict_resolve_import_url(
     raw: &str,
     shim: Local<'_, v8::Object>,
 ) -> Option<String> {
-    let worker_url = get_prop(scope, shim, "_url")
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope))
-        .filter(|s| !s.is_empty());
+    let worker_url = prop_str(scope, shim, "_url").filter(|s| !s.is_empty());
     let try_parse = |sc: &mut v8::PinScope<'_, '_>, u: &str, b: Option<&str>| -> Option<String> {
         v8::tc_scope!(let tc, sc);
-        let u_ctor =
-            get_prop(tc, global, "URL").and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+        let u_ctor = prop_fn(tc, global, "URL")?;
         let uv = v8_str(tc, u);
         let inst = match b {
             Some(base_s) => {
@@ -254,8 +242,7 @@ fn strict_resolve_import_url(
         }
         return None;
     }
-    let page_href = get_prop(scope, global, "location")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let page_href = prop_obj(scope, global, "location")
         .and_then(|l| get_prop(scope, l, "href"))
         .filter(|v| v.is_string())
         .map(|v| v.to_rust_string_lossy(scope))
@@ -263,11 +250,7 @@ fn strict_resolve_import_url(
     try_parse(scope, raw, page_href.as_deref())
 }
 
-pub(super) unsafe extern "C" fn cb_import_scripts_call(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_import_scripts_call(scope, args) {
     if args.data().is_boolean() {
         super::convert::throw_type_error(
             scope,
@@ -276,17 +259,11 @@ pub(super) unsafe extern "C" fn cb_import_scripts_call(info: *const FunctionCall
         return;
     }
     let global = scope.get_current_context().global(scope);
-    let Ok(pair) = Local::<v8::Array>::try_from(args.data()) else {
+    let Some(pair) = as_arr(args.data()) else {
         return;
     };
-    let slot = pair
-        .get_index(scope, 0)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
-    let Some(shim) = pair
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let slot = idx_i32(scope, pair, 0).unwrap_or(0);
+    let Some(shim) = idx_obj(scope, pair, 1) else {
         return;
     };
 
@@ -302,8 +279,7 @@ pub(super) unsafe extern "C" fn cb_import_scripts_call(info: *const FunctionCall
         };
         raw_urls.push(js_s.to_rust_string_lossy(scope));
     }
-    let blob_objs =
-        get_prop(scope, global, "__blobObjs").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let blob_objs = prop_obj(scope, global, "__blobObjs");
     type ImportScriptTarget<'s> = (String, String, Option<Option<Local<'s, v8::Value>>>);
     let mut resolved_targets: Vec<ImportScriptTarget<'_>> = Vec::with_capacity(raw_urls.len());
     for raw in raw_urls {
@@ -335,11 +311,9 @@ pub(super) unsafe extern "C" fn cb_import_scripts_call(info: *const FunctionCall
             } else {
                 blob_objs
                     .and_then(|bo| get_prop(scope, bo, &u))
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .and_then(as_obj)
                     .and_then(|b| {
-                        let mime_ok = get_prop(scope, b, "type")
-                            .filter(|v| v.is_string())
-                            .map(|v| v.to_rust_string_lossy(scope))
+                        let mime_ok = prop_str(scope, b, "type")
                             .is_none_or(|t| t.trim().is_empty() || is_worker_js_mime(&t));
                         if !mime_ok {
                             return None;
@@ -359,10 +333,8 @@ pub(super) unsafe extern "C" fn cb_import_scripts_call(info: *const FunctionCall
         resolved_targets.push((raw, u, prepared_blob));
     }
 
-    let wself =
-        get_prop(scope, shim, "_workerSelf").and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    let wself_raw =
-        get_prop(scope, shim, "_workerRaw").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let wself = prop_obj(scope, shim, "_workerSelf");
+    let wself_raw = prop_obj(scope, shim, "_workerRaw");
     let scope_chain = get_prop(scope, shim, "_workerScopeChain");
     let worker_origin = wself_raw
         .and_then(|ws| get_prop(scope, ws, "origin"))
@@ -373,21 +345,18 @@ pub(super) unsafe extern "C" fn cb_import_scripts_call(info: *const FunctionCall
     for (raw, u, prepared_blob) in resolved_targets {
         let loaded_opt: Option<(Local<v8::Value>, String)> = match prepared_blob {
             Some(snap) => snap.map(|t| (t, u.clone())),
-            None => get_prop(scope, shim, "_imported")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            None => prop_obj(scope, shim, "_imported")
                 .and_then(|m| get_prop(scope, m, &u))
                 .filter(|v| v.is_string())
                 .map(|t| (t, u.clone()))
                 .or_else(|| {
                     let (loaded, final_url) = load_import_script_sync(scope, global, &u)?;
                     if final_url == u {
-                        let imp_map = get_prop(scope, shim, "_imported")
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                            .unwrap_or_else(|| {
-                                let m = v8::Object::new(scope);
-                                set_prop(scope, shim, "_imported", m.into());
-                                m
-                            });
+                        let imp_map = prop_obj(scope, shim, "_imported").unwrap_or_else(|| {
+                            let m = v8::Object::new(scope);
+                            set_prop(scope, shim, "_imported", m.into());
+                            m
+                        });
                         set_prop(scope, imp_map, &u, loaded);
                     }
                     Some((loaded, final_url))
@@ -436,9 +405,7 @@ pub(super) unsafe extern "C" fn cb_import_scripts_call(info: *const FunctionCall
                 }
                 return;
             }
-        } else if let Some(ev) =
-            get_prop(scope, global, "eval").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        {
+        } else if let Some(ev) = prop_fn(scope, global, "eval") {
             if crate::vm::with_internal_codegen_allowed(scope, |s| {
                 ev.call(s, global.into(), &[text_v])
             })
@@ -448,4 +415,4 @@ pub(super) unsafe extern "C" fn cb_import_scripts_call(info: *const FunctionCall
             }
         }
     }
-}
+});

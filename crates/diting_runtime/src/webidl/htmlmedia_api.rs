@@ -16,9 +16,7 @@ use super::reflect::{install_elem_reflector, to_uint32};
 use super::value_families::{
     build_iface, define_method_on, is_instance_of_global, require_args, seal_iface,
 };
-use v8::{
-    FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, PropertyAttribute, ReturnValue,
-};
+use v8::{Local, Name, PropertyAttribute};
 
 pub(crate) fn htmlmedia_external_refs() -> [RawCb; 11] {
     [
@@ -36,7 +34,7 @@ pub(crate) fn htmlmedia_external_refs() -> [RawCb; 11] {
     ]
 }
 
-use super::v8_util::new_wm;
+use super::v8_util::{as_arr, as_fn, as_obj, idx_fn, idx_i32, idx_obj, istr, new_wm, webidl_cb};
 
 use super::v8_util::get_proto;
 
@@ -47,9 +45,7 @@ fn media_st<'s>(
     wm: Local<v8::Object>,
     el: Local<v8::Object>,
 ) -> Local<'s, v8::Object> {
-    if let Some(s) =
-        wm_get(scope, wm, el.into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(s) = wm_get(scope, wm, el.into()).and_then(as_obj) {
         return s;
     }
     let s = v8::Object::new(scope);
@@ -80,16 +76,16 @@ fn media_st<'s>(
 
 fn fmt_num(scope: &mut v8::PinScope<'_, '_>, n: f64) -> String {
     let global = scope.get_current_context().global(scope);
-    let nk = v8::String::new(scope, "Number").unwrap();
-    let pk = v8::String::new(scope, "prototype").unwrap();
-    let tpk = v8::String::new(scope, "toPrecision").unwrap();
+    let nk = istr(scope, b"Number");
+    let pk = istr(scope, b"prototype");
+    let tpk = istr(scope, b"toPrecision");
     let raw = global
         .get(scope, nk.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .and_then(|c| c.get(scope, pk.into()))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .and_then(|p| p.get(scope, tpk.into()))
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        .and_then(as_fn)
         .and_then(|f| {
             let nv: Local<v8::Value> = v8::Number::new(scope, n).into();
             let six: Local<v8::Value> = v8::Integer::new(scope, 6).into();
@@ -135,8 +131,8 @@ fn make_dom_exc<'s>(
     name: &str,
 ) -> Option<Local<'s, v8::Value>> {
     let global = scope.get_current_context().global(scope);
-    let dk = v8::String::new(scope, "DOMException").unwrap();
-    let ctor = Local::<v8::Function>::try_from(global.get(scope, dk.into())?).ok()?;
+    let dk = istr(scope, b"DOMException");
+    let ctor = as_fn(global.get(scope, dk.into())?)?;
     let m = v8::String::new(scope, msg).unwrap();
     let n = v8::String::new(scope, name).unwrap();
     ctor.new_instance(scope, &[m.into(), n.into()])
@@ -165,78 +161,56 @@ fn promise_reject_dom<'s>(
 // Callbacks
 // ---------------------------------------------------------------------------
 
-unsafe extern "C" fn cb_vpq_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_vpq_ctor(scope) {
     fail(
         scope,
         "Illegal constructor",
         Some("Failed to construct 'VideoPlaybackQuality'"),
     );
-}
+});
 
 // 0=null, 1="", 2=0
-unsafe extern "C" fn cb_media_const(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_media_const(scope, args, mut rv) {
     let v: Local<v8::Value> = match args.data().int32_value(scope).unwrap_or(0) {
         1 => v8::String::empty(scope).into(),
         2 => v8::Integer::new(scope, 0).into(),
         _ => v8::null(scope).into(),
     };
-    ReturnValue::from_function_callback_info(info).set(v);
-}
+    rv.set(v);
+});
 
-unsafe extern "C" fn cb_chain_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    if let Some(f) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+webidl_cb!(fn cb_chain_get(scope, args, mut rv) {
+    if let Some(f) = read_patch_slot(scope, args.data()).and_then(as_fn) {
         if let Some(res) = f.call(scope, args.this().into(), &[]) {
-            ReturnValue::from_function_callback_info(info).set(res);
+            rv.set(res);
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_chain_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    if let Some(f) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+webidl_cb!(fn cb_chain_set(scope, args) {
+    if let Some(f) = read_patch_slot(scope, args.data()).and_then(as_fn) {
         let _ = f.call(scope, args.this().into(), &[args.get(0)]);
     }
-}
+});
 
-unsafe extern "C" fn cb_tt_length(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    if let Ok(s) = Local::<v8::Object>::try_from(args.data()) {
-        let tk = v8::String::new(scope, "tracks").unwrap();
+webidl_cb!(fn cb_tt_length(scope, args, mut rv) {
+    if let Some(s) = as_obj(args.data()) {
+        let tk = istr(scope, b"tracks");
         let len = s
             .get(scope, tk.into())
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            .and_then(as_arr)
             .map(|a| a.length())
             .unwrap_or(0);
-        ReturnValue::from_function_callback_info(info)
+        rv
             .set(v8::Integer::new_from_unsigned(scope, len).into());
     }
-}
+});
 
 fn ensure_text_tracks<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     s: Local<'s, v8::Object>,
 ) -> Option<Local<'s, v8::Value>> {
-    let ttk = v8::String::new(scope, "ttList").unwrap();
+    let ttk = istr(scope, b"ttList");
     if let Some(v) = s.get(scope, ttk.into()) {
         if !v.is_null_or_undefined() {
             return Some(v);
@@ -246,11 +220,11 @@ fn ensure_text_tracks<'s>(
     let h = obj_helpers(scope, global)?;
     let proto = get_proto(scope, global, "TextTrackList")?;
     let tracks = v8::Array::new(scope, 0);
-    let tk = v8::String::new(scope, "tracks").unwrap();
+    let tk = istr(scope, b"tracks");
     s.set(scope, tk.into(), tracks.into());
     let list = object_create(scope, proto)?;
     let g = make_native_fn(scope, cb_tt_length, "get length", 0, Some(s.into()));
-    let lk: Local<Name> = v8::String::new(scope, "length").unwrap().into();
+    let lk: Local<Name> = istr(scope, b"length").into();
     define_accessor(scope, &h, list, lk, g, None, true, true);
     s.set(scope, ttk.into(), list.into());
     Some(list.into())
@@ -259,29 +233,16 @@ fn ensure_text_tracks<'s>(
 // getter tags:
 // 0=volume, 1=muted, 2=preservesPitch, 3=defaultPlaybackRate, 4=mediaKeys,
 // 5=srcObject, 6=textTracks, 7=remote, 8=controlsList, 9=complete
-unsafe extern "C" fn cb_media_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(pair) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_media_get(scope, args, mut rv) {
+    let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
-    let tag = pair
-        .get_index(scope, 0)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
-    let Some(wm) = pair
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let tag = idx_i32(scope, pair, 0).unwrap_or(-1);
+    let Some(wm) = idx_obj(scope, pair, 1) else {
         return;
     };
     let el = args.this();
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    if tag == 9 {
+if tag == 9 {
         rv.set(v8::Boolean::new(scope, true).into());
         return;
     }
@@ -307,7 +268,7 @@ unsafe extern "C" fn cb_media_get(info: *const FunctionCallbackInfo) {
             }
         }
         7 => {
-            let rk = v8::String::new(scope, "remote").unwrap();
+            let rk = istr(scope, b"remote");
             if let Some(v) = s.get(scope, rk.into()) {
                 if !v.is_null_or_undefined() {
                     rv.set(v);
@@ -323,7 +284,7 @@ unsafe extern "C" fn cb_media_get(info: *const FunctionCallbackInfo) {
             }
         }
         8 => {
-            let ck = v8::String::new(scope, "controlsList").unwrap();
+            let ck = istr(scope, b"controlsList");
             if let Some(v) = s.get(scope, ck.into()) {
                 if !v.is_null_or_undefined() {
                     rv.set(v);
@@ -331,12 +292,9 @@ unsafe extern "C" fn cb_media_get(info: *const FunctionCallbackInfo) {
                 }
             }
             let global = scope.get_current_context().global(scope);
-            let dk = v8::String::new(scope, "DOMTokenList").unwrap();
-            if let Some(ctor) = global
-                .get(scope, dk.into())
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            {
-                let ak = v8::String::new(scope, "controlslist").unwrap();
+            let dk = istr(scope, b"DOMTokenList");
+            if let Some(ctor) = global.get(scope, dk.into()).and_then(as_fn) {
+                let ak = istr(scope, b"controlslist");
                 let sup = v8::Array::new(scope, 3);
                 for (i, t) in ["nodownload", "nofullscreen", "noremoteplayback"]
                     .iter()
@@ -353,28 +311,16 @@ unsafe extern "C" fn cb_media_get(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
 // setter tags: 0=volume, 1=muted, 2=preservesPitch, 3=defaultPlaybackRate,
 // 4=mediaKeys, 5=srcObject, 8=controlsList
-unsafe extern "C" fn cb_media_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(pair) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_media_set(scope, args) {
+    let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
-    let tag = pair
-        .get_index(scope, 0)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
-    let Some(wm) = pair
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let tag = idx_i32(scope, pair, 0).unwrap_or(-1);
+    let Some(wm) = idx_obj(scope, pair, 1) else {
         return;
     };
     let el = args.this();
@@ -394,19 +340,19 @@ unsafe extern "C" fn cb_media_set(info: *const FunctionCallbackInfo) {
                 return;
             }
             let s = media_st(scope, wm, el);
-            let k = v8::String::new(scope, "volume").unwrap();
+            let k = istr(scope, b"volume");
             let nv: Local<v8::Value> = v8::Number::new(scope, n).into();
             s.set(scope, k.into(), nv);
         }
         1 => {
             let s = media_st(scope, wm, el);
-            let k = v8::String::new(scope, "muted").unwrap();
+            let k = istr(scope, b"muted");
             let bv: Local<v8::Value> = v8::Boolean::new(scope, v.boolean_value(scope)).into();
             s.set(scope, k.into(), bv);
         }
         2 => {
             let s = media_st(scope, wm, el);
-            let k = v8::String::new(scope, "preservesPitch").unwrap();
+            let k = istr(scope, b"preservesPitch");
             let bv: Local<v8::Value> = v8::Boolean::new(scope, v.boolean_value(scope)).into();
             s.set(scope, k.into(), bv);
         }
@@ -416,14 +362,14 @@ unsafe extern "C" fn cb_media_set(info: *const FunctionCallbackInfo) {
             };
             if (0.0..=16.0).contains(&n) {
                 let s = media_st(scope, wm, el);
-                let k = v8::String::new(scope, "defaultPlaybackRate").unwrap();
+                let k = istr(scope, b"defaultPlaybackRate");
                 let nv: Local<v8::Value> = v8::Number::new(scope, n).into();
                 s.set(scope, k.into(), nv);
             }
         }
         4 => {
             let s = media_st(scope, wm, el);
-            let k = v8::String::new(scope, "mediaKeys").unwrap();
+            let k = istr(scope, b"mediaKeys");
             let mv: Local<v8::Value> = if v.is_undefined() {
                 v8::null(scope).into()
             } else {
@@ -433,7 +379,7 @@ unsafe extern "C" fn cb_media_set(info: *const FunctionCallbackInfo) {
         }
         5 => {
             let s = media_st(scope, wm, el);
-            let k = v8::String::new(scope, "srcObject").unwrap();
+            let k = istr(scope, b"srcObject");
             if v.is_null_or_undefined() {
                 let nv: Local<v8::Value> = v8::null(scope).into();
                 s.set(scope, k.into(), nv);
@@ -460,48 +406,32 @@ unsafe extern "C" fn cb_media_set(info: *const FunctionCallbackInfo) {
             ) else {
                 return;
             };
-            let sk = v8::String::new(scope, "setAttribute").unwrap();
-            if let Some(f) = el
-                .get(scope, sk.into())
-                .and_then(|x| Local::<v8::Function>::try_from(x).ok())
-            {
-                let a0 = v8::String::new(scope, "controlslist").unwrap();
+            let sk = istr(scope, b"setAttribute");
+            if let Some(f) = el.get(scope, sk.into()).and_then(as_fn) {
+                let a0 = istr(scope, b"controlslist");
                 let a1 = v8::String::new(scope, &val).unwrap();
                 let _ = f.call(scope, el.into(), &[a0.into(), a1.into()]);
             }
         }
         _ => {}
     }
-}
+});
 
 // call tags:
 // 0=addTextTrack(1), 1=captureStream(0), 2=setSinkId(1), 3=setMediaKeys(1),
 // 4=getVideoPlaybackQuality(0), 5=requestVideoFrameCallback(1),
 // 6=cancelVideoFrameCallback(1), 7=requestPictureInPicture(0), 8=decode(0)
-unsafe extern "C" fn cb_media_call(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(pair) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_media_call(scope, args, mut rv) {
+    let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
-    let tag = pair
-        .get_index(scope, 0)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
-    let Some(wm) = pair
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let tag = idx_i32(scope, pair, 0).unwrap_or(-1);
+    let Some(wm) = idx_obj(scope, pair, 1) else {
         return;
     };
     let el = args.this();
     let global = scope.get_current_context().global(scope);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    match tag {
+match tag {
         0 => {
             let ctx = "Failed to execute 'addTextTrack' on 'HTMLMediaElement'";
             if !require_args(scope, args.length(), 1, ctx) {
@@ -557,22 +487,16 @@ unsafe extern "C" fn cb_media_call(info: *const FunctionCallbackInfo) {
                 let _ =
                     tt.define_own_property(scope, kk.into(), vv.into(), PropertyAttribute::NONE);
             }
-            let tk = v8::String::new(scope, "tracks").unwrap();
-            if let Some(arr) = s
-                .get(scope, tk.into())
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            {
+            let tk = istr(scope, b"tracks");
+            if let Some(arr) = s.get(scope, tk.into()).and_then(as_arr) {
                 let idx = arr.length();
                 arr.set_index(scope, idx, tt.into());
             }
             rv.set(tt.into());
         }
         1 => {
-            let mk = v8::String::new(scope, "MediaStream").unwrap();
-            if let Some(ctor) = global
-                .get(scope, mk.into())
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            {
+            let mk = istr(scope, b"MediaStream");
+            if let Some(ctor) = global.get(scope, mk.into()).and_then(as_fn) {
                 if let Some(ms) = ctor.new_instance(scope, &[]) {
                     rv.set(ms.into());
                 }
@@ -605,7 +529,7 @@ unsafe extern "C" fn cb_media_call(info: *const FunctionCallbackInfo) {
                 return;
             }
             let s = media_st(scope, wm, el);
-            let k = v8::String::new(scope, "mediaKeys").unwrap();
+            let k = istr(scope, b"mediaKeys");
             let mv: Local<v8::Value> = if args.get(0).is_undefined() {
                 v8::null(scope).into()
             } else {
@@ -633,7 +557,7 @@ unsafe extern "C" fn cb_media_call(info: *const FunctionCallbackInfo) {
                 return;
             }
             let s = media_st(scope, wm, el);
-            let vk = v8::String::new(scope, "vfc").unwrap();
+            let vk = istr(scope, b"vfc");
             let next = s
                 .get(scope, vk.into())
                 .and_then(|v| v.int32_value(scope))
@@ -661,14 +585,11 @@ unsafe extern "C" fn cb_media_call(info: *const FunctionCallbackInfo) {
             }
         }
         8 => {
-            let gk = v8::String::new(scope, "getAttribute").unwrap();
+            let gk = istr(scope, b"getAttribute");
             let (mut has_src, mut has_srcset) = (false, false);
-            if let Some(gf) = el
-                .get(scope, gk.into())
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            {
-                let a0 = v8::String::new(scope, "src").unwrap();
-                let a1 = v8::String::new(scope, "srcset").unwrap();
+            if let Some(gf) = el.get(scope, gk.into()).and_then(as_fn) {
+                let a0 = istr(scope, b"src");
+                let a1 = istr(scope, b"srcset");
                 has_src = gf
                     .call(scope, el.into(), &[a0.into()])
                     .map(|v| !v.is_null())
@@ -693,7 +614,7 @@ unsafe extern "C" fn cb_media_call(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
 // ---- imagestate.impl.js wrappers
 fn img_state_get_rec<'s>(
@@ -701,17 +622,14 @@ fn img_state_get_rec<'s>(
     this: Local<v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
     let global = scope.get_current_context().global(scope);
-    let sk = v8::String::new(scope, "__diting_imgState").unwrap();
-    let wm = Local::<v8::Object>::try_from(global.get(scope, sk.into())?).ok()?;
-    wm_get(scope, wm, this.into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let sk = istr(scope, b"__diting_imgState");
+    let wm = as_obj(global.get(scope, sk.into())?)?;
+    wm_get(scope, wm, this.into()).and_then(as_obj)
 }
 
 fn is_broken_dim(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>, dim_attr: &str) -> bool {
-    let hak = v8::String::new(scope, "hasAttribute").unwrap();
-    let Some(ha_fn) = el
-        .get(scope, hak.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let hak = istr(scope, b"hasAttribute");
+    let Some(ha_fn) = el.get(scope, hak.into()).and_then(as_fn) else {
         return false;
     };
     let dk = v8::String::new(scope, dim_attr).unwrap();
@@ -722,7 +640,7 @@ fn is_broken_dim(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>, dim_at
     if has_dim {
         return false;
     }
-    let ic = v8::String::new(scope, "isConnected").unwrap();
+    let ic = istr(scope, b"isConnected");
     if !el
         .get(scope, ic.into())
         .map(|v| v.boolean_value(scope))
@@ -730,12 +648,12 @@ fn is_broken_dim(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>, dim_at
     {
         return false;
     }
-    let gak = v8::String::new(scope, "getAttribute").unwrap();
+    let gak = istr(scope, b"getAttribute");
     let has_src = el
         .get(scope, gak.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        .and_then(as_fn)
         .and_then(|f| {
-            let sk = v8::String::new(scope, "src").unwrap();
+            let sk = istr(scope, b"src");
             f.call(scope, el.into(), &[sk.into()])
         })
         .map(|v| v.boolean_value(scope))
@@ -743,7 +661,7 @@ fn is_broken_dim(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>, dim_at
     if !has_src {
         return false;
     }
-    let ck = v8::String::new(scope, "complete").unwrap();
+    let ck = istr(scope, b"complete");
     if el
         .get(scope, ck.into())
         .map(|v| v.boolean_value(scope))
@@ -751,36 +669,23 @@ fn is_broken_dim(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>, dim_at
     {
         return false;
     }
-    let nwk = v8::String::new(scope, "naturalWidth").unwrap();
+    let nwk = istr(scope, b"naturalWidth");
     el.get(scope, nwk.into())
         .and_then(|v| v.number_value(scope))
         == Some(0.0)
 }
 
 // img state get tags: 0=complete, 1=naturalWidth, 2=naturalHeight, 3=width, 4=height
-unsafe extern "C" fn cb_img_state_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(pair) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_img_state_get(scope, args, mut rv) {
+    let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
-    let tag = pair
-        .get_index(scope, 0)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
-    let Some(orig_get) = pair
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let tag = idx_i32(scope, pair, 0).unwrap_or(-1);
+    let Some(orig_get) = idx_fn(scope, pair, 1) else {
         return;
     };
     let el = args.this();
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    match tag {
+match tag {
         0..=2 => {
             if let Some(q) = img_state_get_rec(scope, el) {
                 let k = match tag {
@@ -828,10 +733,10 @@ unsafe extern "C" fn cb_img_state_get(info: *const FunctionCallbackInfo) {
                 rv.set(v8::Integer::new(scope, fallback).into());
                 return;
             }
-            let hak = v8::String::new(scope, "hasAttribute").unwrap();
+            let hak = istr(scope, b"hasAttribute");
             let has_attr = el
                 .get(scope, hak.into())
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                .and_then(as_fn)
                 .and_then(|f| {
                     let dk = v8::String::new(scope, dim_k).unwrap();
                     f.call(scope, el.into(), &[dk.into()])
@@ -856,22 +761,14 @@ unsafe extern "C" fn cb_img_state_get(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
-unsafe extern "C" fn cb_img_state_dim_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(pair) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_img_state_dim_set(scope, args) {
+    let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
-    let is_w = pair.get_index(scope, 0).and_then(|v| v.int32_value(scope)) == Some(3);
-    let orig_set = pair
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok());
+    let is_w = idx_i32(scope, pair, 0) == Some(3);
+    let orig_set = idx_fn(scope, pair, 1);
     let el = args.this();
     let v = args.get(0);
     if let Some(q) = img_state_get_rec(scope, el) {
@@ -885,31 +782,22 @@ unsafe extern "C" fn cb_img_state_dim_set(info: *const FunctionCallbackInfo) {
     } else if let Some(sf) = orig_set {
         let _ = sf.call(scope, el.into(), &[v]);
     }
-}
+});
 
-unsafe extern "C" fn cb_img_state_src_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_img_state_src_set(scope, args) {
     let el = args.this();
-    if let Some(orig_set) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    if let Some(orig_set) = read_patch_slot(scope, args.data()).and_then(as_fn) {
         if orig_set.call(scope, el.into(), &[args.get(0)]).is_none() {
             return;
         }
     }
     if let Some(q) = img_state_get_rec(scope, el) {
-        let lk = v8::String::new(scope, "load").unwrap();
-        if let Some(lf) = q
-            .get(scope, lk.into())
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        {
+        let lk = istr(scope, b"load");
+        if let Some(lf) = q.get(scope, lk.into()).and_then(as_fn) {
             let _ = lf.call(scope, q.into(), &[]);
         }
     }
-}
+});
 
 fn tag_wm<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -948,8 +836,8 @@ pub fn install_htmlmedia_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
         return;
     };
 
-    let gk = v8::String::new(scope, "get").unwrap();
-    let sk = v8::String::new(scope, "set").unwrap();
+    let gk = istr(scope, b"get");
+    let sk = istr(scope, b"set");
 
     let add_const =
         |sc: &mut v8::PinScope<'_, '_>, proto: Local<v8::Object>, name: &str, c: i32| {
@@ -964,10 +852,8 @@ pub fn install_htmlmedia_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
         if !has_own(sc, proto, name) {
             if let Some(d) = get_own_desc(sc, &h, el, name) {
                 if let (Some(dg), Some(ds)) = (
-                    d.get(sc, gk.into())
-                        .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
-                    d.get(sc, sk.into())
-                        .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
+                    d.get(sc, gk.into()).and_then(as_fn),
+                    d.get(sc, sk.into()).and_then(as_fn),
                 ) {
                     let gs = alloc_patch_slot(sc, global, dg.into());
                     let ss = alloc_patch_slot(sc, global, ds.into());
@@ -1029,15 +915,13 @@ pub fn install_htmlmedia_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
     add_refl(scope, med, "HTMLMediaElement", "crossOrigin", false);
     add_refl(scope, med, "HTMLMediaElement", "preload", false);
     if let Some(d) = get_own_desc(scope, &h, med, "duration") {
-        let gf = d
-            .get(scope, gk.into())
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok());
+        let gf = d.get(scope, gk.into()).and_then(as_fn);
         let has_s = d
             .get(scope, sk.into())
             .map(|v| !v.is_undefined())
             .unwrap_or(false);
         if gf.is_some() && has_s {
-            let k: Local<Name> = v8::String::new(scope, "duration").unwrap().into();
+            let k: Local<Name> = istr(scope, b"duration").into();
             define_accessor(scope, &h, med, k, gf, None, true, true);
         }
     }
@@ -1253,8 +1137,8 @@ pub fn install_htmlmedia_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
 
     // ---- imagestate.impl.js: wrap HTMLImageElement.prototype.{complete,
     // naturalWidth, naturalHeight, width, height, src} around __diting_imgState
-    let ek = v8::String::new(scope, "enumerable").unwrap();
-    let ck = v8::String::new(scope, "configurable").unwrap();
+    let ek = istr(scope, b"enumerable");
+    let ck = istr(scope, b"configurable");
     for (name, tag) in [
         ("complete", 0),
         ("naturalWidth", 1),
@@ -1263,10 +1147,7 @@ pub fn install_htmlmedia_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
         ("height", 4),
     ] {
         if let Some(d) = get_own_desc(scope, &h, img, name) {
-            if let Some(orig_g) = d
-                .get(scope, gk.into())
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            {
+            if let Some(orig_g) = d.get(scope, gk.into()).and_then(as_fn) {
                 let enum_b = d
                     .get(scope, ek.into())
                     .map(|v| v.boolean_value(scope))
@@ -1287,9 +1168,7 @@ pub fn install_htmlmedia_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
                     0,
                     Some(gslot),
                 );
-                let orig_s = d
-                    .get(scope, sk.into())
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok());
+                let orig_s = d.get(scope, sk.into()).and_then(as_fn);
                 let new_s = if tag >= 3 {
                     let sp = v8::Array::new(scope, 2);
                     sp.set_index(scope, 0, tv);
@@ -1314,10 +1193,7 @@ pub fn install_htmlmedia_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
         }
     }
     if let Some(d) = get_own_desc(scope, &h, img, "src") {
-        if let Some(orig_g) = d
-            .get(scope, gk.into())
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        {
+        if let Some(orig_g) = d.get(scope, gk.into()).and_then(as_fn) {
             let enum_b = d
                 .get(scope, ek.into())
                 .map(|v| v.boolean_value(scope))
@@ -1326,14 +1202,11 @@ pub fn install_htmlmedia_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
                 .get(scope, ck.into())
                 .map(|v| v.boolean_value(scope))
                 .unwrap_or(true);
-            let new_s = d
-                .get(scope, sk.into())
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                .and_then(|os| {
-                    let sslot = alloc_patch_slot(scope, global, os.into());
-                    make_native_fn(scope, cb_img_state_src_set, "set src", 1, Some(sslot))
-                });
-            let k: Local<Name> = v8::String::new(scope, "src").unwrap().into();
+            let new_s = d.get(scope, sk.into()).and_then(as_fn).and_then(|os| {
+                let sslot = alloc_patch_slot(scope, global, os.into());
+                make_native_fn(scope, cb_img_state_src_set, "set src", 1, Some(sslot))
+            });
+            let k: Local<Name> = istr(scope, b"src").into();
             define_accessor(scope, &h, img, k, Some(orig_g), new_s, enum_b, cfg_b);
         }
     }

@@ -10,7 +10,7 @@ use super::finalize_window::{
 use super::webgaps_core_d1n::install_webgaps_core;
 use super::webgaps_rtc_d1n::install_webgaps_rtc;
 use super::webrtc_media_d1n::{lift_slot, mk_op, read_op_arr};
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
+use v8::{Local, PropertyAttribute};
 
 pub(crate) fn webgaps_css_cookie_external_refs() -> [RawCb; 8] {
     [
@@ -31,8 +31,7 @@ fn new_weak_set<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    let ctor =
-        get_prop(scope, global, "WeakSet").and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let ctor = prop_fn(scope, global, "WeakSet")?;
     ctor.new_instance(scope, &[])
 }
 
@@ -52,12 +51,10 @@ fn is_abstract_range(
     global: Local<'_, v8::Object>,
     v: Local<'_, v8::Value>,
 ) -> bool {
-    let Ok(vo) = Local::<v8::Object>::try_from(v) else {
+    let Some(vo) = as_obj(v) else {
         return false;
     };
-    let Some(abs) = get_prop(scope, global, "AbstractRange")
-        .and_then(|x| Local::<v8::Object>::try_from(x).ok())
-    else {
+    let Some(abs) = prop_obj(scope, global, "AbstractRange") else {
         return false;
     };
     vo.instance_of(scope, abs).unwrap_or(false)
@@ -68,12 +65,10 @@ fn is_highlight(
     global: Local<'_, v8::Object>,
     v: Local<'_, v8::Value>,
 ) -> bool {
-    let Ok(vo) = Local::<v8::Object>::try_from(v) else {
+    let Some(vo) = as_obj(v) else {
         return false;
     };
-    let Some(hc) =
-        get_prop(scope, global, "Highlight").and_then(|x| Local::<v8::Object>::try_from(x).ok())
-    else {
+    let Some(hc) = prop_obj(scope, global, "Highlight") else {
         return false;
     };
     vo.instance_of(scope, hc).unwrap_or(false)
@@ -84,7 +79,7 @@ fn hset<'s>(
     hls_wm: Local<'_, v8::Object>,
     obj: Local<'_, v8::Value>,
 ) -> Local<'s, v8::Set> {
-    if let Some(s) = wm_get(scope, hls_wm, obj).and_then(|v| Local::<v8::Set>::try_from(v).ok()) {
+    if let Some(s) = wm_get(scope, hls_wm, obj).and_then(as_set) {
         return s;
     }
     let s = v8::Set::new(scope);
@@ -97,7 +92,7 @@ fn rmap<'s>(
     reg_wm: Local<'_, v8::Object>,
     obj: Local<'_, v8::Value>,
 ) -> Local<'s, v8::Map> {
-    if let Some(m) = wm_get(scope, reg_wm, obj).and_then(|v| Local::<v8::Map>::try_from(v).ok()) {
+    if let Some(m) = wm_get(scope, reg_wm, obj).and_then(as_map) {
         return m;
     }
     let m = v8::Map::new(scope);
@@ -107,12 +102,7 @@ fn rmap<'s>(
 
 // st layout: [0]=RBRAND(WeakSet), [1]=HBRAND(WeakSet), [2]=REGM(WeakMap), [3]=HLS(WeakMap), [4]=HPRIO(WeakMap)
 
-unsafe extern "C" fn cb_hl_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_hl_ctor(scope, args, mut rv) {
     if args.new_target().is_undefined() {
         throw_type_err(
             scope,
@@ -120,9 +110,7 @@ unsafe extern "C" fn cb_hl_ctor(info: *const FunctionCallbackInfo) {
         );
         return;
     }
-    let Some(st) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(st) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
     let global = scope.get_current_context().global(scope);
@@ -139,12 +127,10 @@ unsafe extern "C" fn cb_hl_ctor(info: *const FunctionCallbackInfo) {
         }
     }
     let (Some(refl), Some(obj_ctor), Some(hbrand), Some(hls_wm)) = (
-        get_prop(scope, global, "Reflect").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        prop_obj(scope, global, "Reflect"),
         get_prop(scope, global, "Object"),
-        st.get_index(scope, 1)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        st.get_index(scope, 3)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        idx_obj(scope, st, 1),
+        idx_obj(scope, st, 3),
     ) else {
         return;
     };
@@ -155,7 +141,7 @@ unsafe extern "C" fn cb_hl_ctor(info: *const FunctionCallbackInfo) {
         "construct",
         &[obj_ctor, empty_a.into(), args.new_target()],
     )
-    .and_then(|v| Local::<v8::Object>::try_from(v).ok()) else {
+    .and_then(as_obj) else {
         return;
     };
     let _ = call_method(scope, hbrand, "add", &[o.into()]);
@@ -164,19 +150,14 @@ unsafe extern "C" fn cb_hl_ctor(info: *const FunctionCallbackInfo) {
         let _ = s.add(scope, args.get(i));
     }
     rv.set(o.into());
-}
+});
 
-unsafe extern "C" fn cb_hl_foreach_step(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(cfg) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_hl_foreach_step(scope, args) {
+    let Some(cfg) = as_arr(args.data()) else {
         return;
     };
     let (Some(cb), Some(ta), Some(reg)) = (
-        cfg.get_index(scope, 0)
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
+        idx_fn(scope, cfg, 0),
         cfg.get_index(scope, 1),
         cfg.get_index(scope, 2),
     ) else {
@@ -184,14 +165,9 @@ unsafe extern "C" fn cb_hl_foreach_step(info: *const FunctionCallbackInfo) {
     };
     let v = args.get(0);
     let _ = cb.call(scope, ta, &[v, v, reg]);
-}
+});
 
-unsafe extern "C" fn cb_hl_member(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_hl_member(scope, args, mut rv) {
     let Some((st, op)) = read_op_arr(scope, args.data()) else {
         return;
     };
@@ -208,12 +184,9 @@ unsafe extern "C" fn cb_hl_member(info: *const FunctionCallbackInfo) {
         }
     }
     let (Some(hbrand), Some(hls_wm), Some(hprio_wm)) = (
-        st.get_index(scope, 1)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        st.get_index(scope, 3)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        st.get_index(scope, 4)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        idx_obj(scope, st, 1),
+        idx_obj(scope, st, 3),
+        idx_obj(scope, st, 4),
     ) else {
         return;
     };
@@ -305,42 +278,27 @@ unsafe extern "C" fn cb_hl_member(info: *const FunctionCallbackInfo) {
         12 => {} // type setter no-op
         _ => {}
     }
-}
+});
 
-unsafe extern "C" fn cb_reg_foreach_step(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(cfg) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_reg_foreach_step(scope, args) {
+    let Some(cfg) = as_arr(args.data()) else {
         return;
     };
     let (Some(cb), Some(ta), Some(reg)) = (
-        cfg.get_index(scope, 0)
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
+        idx_fn(scope, cfg, 0),
         cfg.get_index(scope, 1),
         cfg.get_index(scope, 2),
     ) else {
         return;
     };
     let _ = cb.call(scope, ta, &[args.get(0), args.get(1), reg]);
-}
+});
 
-unsafe extern "C" fn cb_reg_member(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_reg_member(scope, args, mut rv) {
     let Some((st, op)) = read_op_arr(scope, args.data()) else {
         return;
     };
-    let (Some(rbrand), Some(reg_wm)) = (
-        st.get_index(scope, 0)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        st.get_index(scope, 2)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-    ) else {
+    let (Some(rbrand), Some(reg_wm)) = (idx_obj(scope, st, 0), idx_obj(scope, st, 2)) else {
         return;
     };
     let this_v: Local<v8::Value> = args.this().into();
@@ -455,14 +413,9 @@ unsafe extern "C" fn cb_reg_member(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
-unsafe extern "C" fn cb_css_style_val_tostr(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_css_style_val_tostr(scope, args, mut rv) {
     let this = args.this();
     if let (Some(u), Some(v)) = (
         get_prop(scope, this, "_u").filter(|x| !x.is_undefined()),
@@ -481,22 +434,24 @@ unsafe extern "C" fn cb_css_style_val_tostr(info: *const FunctionCallbackInfo) {
         return;
     }
     let global = scope.get_current_context().global(scope);
-    if let Some(ts) = get_prop(scope, global, "Object")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(ts) = prop_obj(scope, global, "Object")
         .and_then(|c| get_prop(scope, c, "prototype"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .and_then(|p| get_prop(scope, p, "toString"))
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        .and_then(as_fn)
     {
         if let Some(r) = ts.call(scope, this.into(), &[]) {
             rv.set(r);
         }
     }
-}
+});
 
 // ---- CookieStore ----
 
-use super::v8_util::promise_resolve;
+use super::v8_util::{
+    as_arr, as_fn, as_map, as_obj, as_set, idx_fn, idx_obj, promise_resolve, prop_bool, prop_fn,
+    prop_obj, set_prop_str, webidl_cb,
+};
 
 use super::v8_util::promise_reject;
 
@@ -505,8 +460,7 @@ fn match_cookies<'s>(
     global: Local<'_, v8::Object>,
     arg: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Array>> {
-    let raw = get_prop(scope, global, "document")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let raw = prop_obj(scope, global, "document")
         .and_then(|d| get_prop(scope, d, "cookie"))
         .filter(|v| v.is_string())
         .map(|v| v.to_rust_string_lossy(scope))
@@ -515,7 +469,7 @@ fn match_cookies<'s>(
         None
     } else if arg.is_string() {
         Some(arg.to_rust_string_lossy(scope))
-    } else if let Ok(ao) = Local::<v8::Object>::try_from(arg) {
+    } else if let Some(ao) = as_obj(arg) {
         let mut caught = None;
         let w = {
             v8::tc_scope!(let tc, scope);
@@ -583,13 +537,7 @@ fn match_cookies<'s>(
     Some(out)
 }
 
-unsafe extern "C" fn cb_cookie_method(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_cookie_method(scope, global, args, mut rv) {
     let op = args.data().int32_value(scope).unwrap_or(-1);
     match op {
         0 => {
@@ -610,7 +558,7 @@ unsafe extern "C" fn cb_cookie_method(info: *const FunctionCallbackInfo) {
                 v8::tc_scope!(let tc, scope);
                 let a0 = args.get(0);
                 let (n, path, domain) = if !a0.is_null() && a0.is_object() {
-                    if let Ok(ao) = Local::<v8::Object>::try_from(a0) {
+                    if let Some(ao) = as_obj(a0) {
                         let n = get_prop(tc, ao, "name")
                             .filter(|v| !v.is_null_or_undefined())
                             .and_then(|v| v.to_string(tc))
@@ -640,13 +588,10 @@ unsafe extern "C" fn cb_cookie_method(info: *const FunctionCallbackInfo) {
                 if let Some(ex) = tc.exception() {
                     caught = Some(ex);
                     tc.reset();
-                } else if let Some(doc) = get_prop(tc, global, "document")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
+                } else if let Some(doc) = prop_obj(tc, global, "document") {
                     let line =
                         format!("{n}=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path={path}{domain}");
-                    let lv = v8_str(tc, &line);
-                    set_prop(tc, doc, "cookie", lv.into());
+                    set_prop_str(tc, doc, "cookie", &line);
                     if let Some(ex) = tc.exception() {
                         caught = Some(ex);
                         tc.reset();
@@ -728,7 +673,7 @@ unsafe extern "C" fn cb_cookie_method(info: *const FunctionCallbackInfo) {
             {
                 v8::tc_scope!(let tc, scope);
                 let mut pair = if is_obj {
-                    if let Ok(ao) = Local::<v8::Object>::try_from(a0) {
+                    if let Some(ao) = as_obj(a0) {
                         let n = get_prop(tc, ao, "name")
                             .filter(|v| !v.is_null_or_undefined())
                             .and_then(|v| v.to_string(tc))
@@ -744,9 +689,7 @@ unsafe extern "C" fn cb_cookie_method(info: *const FunctionCallbackInfo) {
                             get_prop(tc, ao, "expires").filter(|v| !v.is_null_or_undefined())
                         {
                             if let Some(en) = exp.number_value(tc).filter(|x| !x.is_nan()) {
-                                if let Some(dc) = get_prop(tc, global, "Date")
-                                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                                {
+                                if let Some(dc) = prop_fn(tc, global, "Date") {
                                     let env = v8::Number::new(tc, en);
                                     if let Some(d_obj) = dc.new_instance(tc, &[env.into()]) {
                                         if call_method(tc, d_obj, "getTime", &[])
@@ -804,9 +747,7 @@ unsafe extern "C" fn cb_cookie_method(info: *const FunctionCallbackInfo) {
                 if let Some(ex) = tc.exception() {
                     caught = Some(ex);
                     tc.reset();
-                } else if let Some(doc) = get_prop(tc, global, "document")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
+                } else if let Some(doc) = prop_obj(tc, global, "document") {
                     let pv = v8_str(tc, &pair);
                     let _ = &mut pair;
                     set_prop(tc, doc, "cookie", pv.into());
@@ -829,15 +770,9 @@ unsafe extern "C" fn cb_cookie_method(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
-unsafe extern "C" fn cb_cookie_onchange(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_cookie_onchange(scope, global, args, mut rv) {
     let this = args.this();
     let Some(ps) = lift_slot(scope, global, this) else {
         return;
@@ -867,13 +802,13 @@ unsafe extern "C" fn cb_cookie_onchange(info: *const FunctionCallbackInfo) {
             let _ = call_method(scope, this, "addEventListener", &[ch_s.into(), fn_val]);
         }
     }
-}
+});
 
 fn install_css_highlights_and_cookiestore(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) {
-    if get_prop(scope, global, "CSS").is_some_and(|v| v.boolean_value(scope)) {
+    if prop_bool(scope, global, "CSS") {
         if let (
             Some(rbrand),
             Some(hbrand),
@@ -889,10 +824,9 @@ fn install_css_highlights_and_cookiestore(
             new_weak_map(scope, global),
             new_weak_map(scope, global),
             new_weak_map(scope, global),
-            get_prop(scope, global, "Highlight")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-            get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-            get_prop(scope, global, "Reflect").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+            prop_obj(scope, global, "Highlight"),
+            prop_obj(scope, global, "Object"),
+            prop_obj(scope, global, "Reflect"),
         ) {
             let st = v8::Array::new(scope, 5);
             st.set_index(scope, 0, rbrand.into());
@@ -903,8 +837,7 @@ fn install_css_highlights_and_cookiestore(
             let slot = alloc_patch_slot(scope, global, st.into());
 
             if let (Some(hp), Some(w_ctor)) = (
-                get_prop(scope, orig_h, "prototype")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+                prop_obj(scope, orig_h, "prototype"),
                 v8::Function::builder_raw(cb_hl_ctor)
                     .data(slot)
                     .length(0)
@@ -927,8 +860,8 @@ fn install_css_highlights_and_cookiestore(
                         | PropertyAttribute::DONT_ENUM
                         | PropertyAttribute::DONT_DELETE,
                 );
-                if let Some(own_keys) = call_method(scope, refl, "ownKeys", &[orig_h.into()])
-                    .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                if let Some(own_keys) =
+                    call_method(scope, refl, "ownKeys", &[orig_h.into()]).and_then(as_arr)
                 {
                     for i in 0..own_keys.length() {
                         if let Some(k) = own_keys.get_index(scope, i) {
@@ -1025,10 +958,9 @@ fn install_css_highlights_and_cookiestore(
             }
 
             // HighlightRegistry
-            if let Some(rp) = get_prop(scope, global, "HighlightRegistry")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            if let Some(rp) = prop_obj(scope, global, "HighlightRegistry")
                 .and_then(|c| get_prop(scope, c, "prototype"))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
             {
                 for (name, nreq, op) in [
                     ("set", 2, 0),
@@ -1066,16 +998,13 @@ fn install_css_highlights_and_cookiestore(
                 }
 
                 if let (Some(css), Some(reg_inst)) = (
-                    get_prop(scope, global, "CSS")
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-                    call_method(scope, oc, "create", &[rp.into()])
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+                    prop_obj(scope, global, "CSS"),
+                    call_method(scope, oc, "create", &[rp.into()]).and_then(as_obj),
                 ) {
                     let _ = call_method(scope, rbrand, "add", &[reg_inst.into()]);
                     let _ = rmap(scope, regm, reg_inst.into());
                     set_prop(scope, css, "highlights", reg_inst.into());
-                    if let Some(wp) = get_prop(scope, global, "Worklet")
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    if let Some(wp) = prop_obj(scope, global, "Worklet")
                         .and_then(|c| get_prop(scope, c, "prototype"))
                     {
                         if let Some(pw) = call_method(scope, oc, "create", &[wp]) {
@@ -1084,10 +1013,9 @@ fn install_css_highlights_and_cookiestore(
                     }
                 }
             }
-            if let Some(csvp) = get_prop(scope, global, "CSSStyleValue")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            if let Some(csvp) = prop_obj(scope, global, "CSSStyleValue")
                 .and_then(|c| get_prop(scope, c, "prototype"))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
             {
                 if let Some(tf) = make_native_fn(scope, cb_css_style_val_tostr, "toString", 0, None)
                 {
@@ -1098,12 +1026,8 @@ fn install_css_highlights_and_cookiestore(
     }
 
     // CookieStore
-    if let Some(cs_ctor) =
-        get_prop(scope, global, "CookieStore").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        if let Some(p) = get_prop(scope, cs_ctor, "prototype")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+    if let Some(cs_ctor) = prop_obj(scope, global, "CookieStore") {
+        if let Some(p) = prop_obj(scope, cs_ctor, "prototype") {
             if let Some(keys) = p.get_own_property_names(
                 scope,
                 v8::GetPropertyNamesArgs {

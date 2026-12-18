@@ -4,13 +4,13 @@
 //!
 //! Replaces: `form_validation.js`
 
-use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::{self, Local};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::convert::throw_type_error;
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_ctor, mk_fn};
 use super::finalize_window::{wm_get, wm_set, RawCb};
-use super::tail_dom_canvas::{alloc_patch_slot, new_wm, read_patch_slot};
+use super::tail_dom_canvas::{alloc_patch_slot, new_wm};
 
 pub(crate) fn form_validation_d1k_external_refs() -> [RawCb; 8] {
     [
@@ -36,18 +36,19 @@ fn fv_wm<'s>(
     slot: i32,
     idx: u32,
 ) -> Option<Local<'s, v8::Object>> {
-    read_patch_slot(scope, global, slot)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    read_slot_arr(scope, global, slot)
         .and_then(|a| a.get_index(scope, idx))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
 }
 
 use super::forms_act_d1i::{elem_attr, elem_has_attr as elem_has};
+use super::v8_util::{
+    as_obj, idx_obj, prop_bool, prop_fn, prop_obj, prop_str_lossy, prop_u32, read_slot_arr,
+    set_prop_bool, set_prop_str, webidl_cb,
+};
 
 fn elem_local_name(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> String {
-    get_prop(scope, el, "localName")
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default()
+    prop_str_lossy(scope, el, "localName").unwrap_or_default()
 }
 
 fn type_of(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> String {
@@ -100,8 +101,7 @@ fn will_validate(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) ->
     if elem_has(scope, el, "disabled") || fieldset_disabled(scope, el) {
         return false;
     }
-    let mut cur =
-        get_prop(scope, el, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let mut cur = prop_obj(scope, el, "parentNode");
     let mut steps = 0usize;
     while let Some(p) = cur {
         if steps >= 16_384 || ((steps & 0x3ff) == 0 && scope.is_execution_terminating()) {
@@ -111,7 +111,7 @@ fn will_validate(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) ->
         if elem_local_name(scope, p) == "datalist" {
             return false;
         }
-        cur = get_prop(scope, p, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        cur = prop_obj(scope, p, "parentNode");
     }
     if n == "button" {
         let ty = elem_attr(scope, el, "type")
@@ -401,11 +401,8 @@ pub(super) fn radio_group_members<'s>(
     };
     let form = get_prop(scope, el, "form");
     let root = call_method(scope, el, "getRootNode", &[])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .or_else(|| {
-            form.filter(|v| v.boolean_value(scope))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        });
+        .and_then(as_obj)
+        .or_else(|| form.filter(|v| v.boolean_value(scope)).and_then(as_obj));
     let Some(root) = root else {
         return vec![el];
     };
@@ -433,17 +430,11 @@ pub(super) fn radio_group_members<'s>(
         out.push(root);
     }
     let sel = v8_str(scope, "input[type=radio]");
-    if let Some(list) = call_method(scope, root, "querySelectorAll", &[sel.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(list) = call_method(scope, root, "querySelectorAll", &[sel.into()]).and_then(as_obj)
     {
-        let len = get_prop(scope, list, "length")
-            .and_then(|v| v.uint32_value(scope))
-            .unwrap_or(0);
+        let len = prop_u32(scope, list, "length").unwrap_or(0);
         for i in 0..len {
-            if let Some(r) = list
-                .get_index(scope, i)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(r) = idx_obj(scope, list, i) {
                 if matches_group(scope, r) {
                     out.push(r);
                 }
@@ -556,8 +547,7 @@ fn compute_validity<'s>(
                 if let Some(&first_opt) = opts.first() {
                     let direct_child = get_prop(scope, first_opt, "parentNode")
                         .is_some_and(|p| p.strict_equals(el.into()));
-                    let first_empty = get_prop(scope, first_opt, "value")
-                        .map(|v| v.to_rust_string_lossy(scope))
+                    let first_empty = prop_str_lossy(scope, first_opt, "value")
                         .unwrap_or_default()
                         .is_empty();
                     if direct_child
@@ -573,9 +563,7 @@ fn compute_validity<'s>(
         return out;
     }
     if n == "textarea" {
-        let val = get_prop(scope, el, "value")
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
+        let val = prop_str_lossy(scope, el, "value").unwrap_or_default();
         out.value_missing = is_mutable && elem_has(scope, el, "required") && val.is_empty();
         (out.too_short, out.too_long, _) =
             super::html_input_sanitize_d1n::apply_user_edit_length_and_bad_input(
@@ -597,8 +585,7 @@ fn compute_validity<'s>(
         );
     if t == "checkbox" {
         if elem_has(scope, el, "required") {
-            out.value_missing =
-                !get_prop(scope, el, "checked").is_some_and(|x| x.boolean_value(scope));
+            out.value_missing = !prop_bool(scope, el, "checked");
         }
     } else if t == "radio" {
         if elem_attr(scope, el, "name").is_some_and(|s| !s.is_empty()) {
@@ -606,16 +593,13 @@ fn compute_validity<'s>(
             let group_req = elem_has(scope, el, "required")
                 || members.iter().any(|&r| elem_has(scope, r, "required"));
             if group_req {
-                let any_chk = members.iter().any(|&r| {
-                    get_prop(scope, r, "checked").is_some_and(|x| x.boolean_value(scope))
-                });
+                let any_chk = members.iter().any(|&r| prop_bool(scope, r, "checked"));
                 out.value_missing = !any_chk;
             }
         }
     } else if t == "file" {
         if elem_has(scope, el, "required") {
-            let flen = get_prop(scope, el, "files")
-                .and_then(|x| Local::<v8::Object>::try_from(x).ok())
+            let flen = prop_obj(scope, el, "files")
                 .and_then(|f| get_prop(scope, f, "length"))
                 .and_then(|x| x.uint32_value(scope))
                 .unwrap_or(0);
@@ -648,9 +632,7 @@ fn compute_validity<'s>(
                 out.type_mismatch = !is_valid_email(v.trim());
             }
         } else if t == "url" {
-            if let Some(uc) =
-                get_prop(scope, global, "URL").and_then(|x| Local::<v8::Function>::try_from(x).ok())
-            {
+            if let Some(uc) = prop_fn(scope, global, "URL") {
                 let vv = v8_str(scope, &v);
                 v8::tc_scope!(let tc, scope);
                 if uc.new_instance(tc, &[vv.into()]).is_none() {
@@ -666,8 +648,7 @@ fn compute_validity<'s>(
         {
             if let (Some(pat), Some(re_ctor)) = (
                 elem_attr(scope, el, "pattern"),
-                get_prop(scope, global, "RegExp")
-                    .and_then(|x| Local::<v8::Function>::try_from(x).ok()),
+                prop_fn(scope, global, "RegExp"),
             ) {
                 let raw_pat = v8_str(scope, &pat);
                 let full = v8_str(scope, &format!("^(?:{pat})$"));
@@ -768,8 +749,7 @@ fn fmt_num(x: f64) -> String {
 }
 
 fn is_zh(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> bool {
-    get_prop(scope, global, "navigator")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    prop_obj(scope, global, "navigator")
         .and_then(|n| get_prop(scope, n, "language"))
         .map(|v| v.to_rust_string_lossy(scope))
         .is_some_and(|s| s.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("zh")))
@@ -834,9 +814,7 @@ fn validation_message<'s>(
         };
     }
     if f.type_mismatch {
-        let v = get_prop(scope, el, "value")
-            .map(|x| x.to_rust_string_lossy(scope))
-            .unwrap_or_default();
+        let v = prop_str_lossy(scope, el, "value").unwrap_or_default();
         if t == "email" {
             if !v.contains('@') {
                 return if zh {
@@ -926,9 +904,7 @@ fn validation_message<'s>(
     }
     if f.step_mismatch {
         if let Some((step, base)) = step_info(scope, el, &t) {
-            let val = get_prop(scope, el, "value")
-                .map(|x| x.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let val = prop_str_lossy(scope, el, "value").unwrap_or_default();
             let x = parse_range_val(&t, &val);
             let lo = base + ((x - base) / step).floor() * step;
             let hi = lo + step;
@@ -975,14 +951,11 @@ fn fire_invalid(
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
 ) -> bool {
-    let Some(ev_ctor) =
-        get_prop(scope, global, "Event").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(ev_ctor) = prop_fn(scope, global, "Event") else {
         return true;
     };
     let init = v8::Object::new(scope);
-    let tv = v8::Boolean::new(scope, true);
-    set_prop(scope, init, "cancelable", tv.into());
+    set_prop_bool(scope, init, "cancelable", true);
     let ty = v8_str(scope, "invalid");
     let Some(ev) = ev_ctor.new_instance(scope, &[ty.into(), init.into()]) else {
         return true;
@@ -997,25 +970,17 @@ fn form_check(
     form: Local<'_, v8::Object>,
     report: bool,
 ) -> bool {
-    let list = get_prop(scope, form, "elements")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .or_else(|| {
-            let sel = v8_str(scope, "input,select,textarea,button");
-            call_method(scope, form, "querySelectorAll", &[sel.into()])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        });
+    let list = prop_obj(scope, form, "elements").or_else(|| {
+        let sel = v8_str(scope, "input,select,textarea,button");
+        call_method(scope, form, "querySelectorAll", &[sel.into()]).and_then(as_obj)
+    });
     let Some(list) = list else {
         return true;
     };
-    let len = get_prop(scope, list, "length")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
+    let len = prop_u32(scope, list, "length").unwrap_or(0);
     let mut bad = Vec::new();
     for i in 0..len {
-        if let Some(el) = list
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(el) = idx_obj(scope, list, i) {
             if super::face_d1q::is_face(scope, el) {
                 if super::face_d1q::face_is_invalid(scope, el) {
                     bad.push(el);
@@ -1047,33 +1012,23 @@ fn form_check(
 // Callbacks
 // =========================================================================
 
-unsafe extern "C" fn cb_vs_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let name = Local::<v8::Object>::try_from(args.new_target())
-        .ok()
+webidl_cb!(fn cb_vs_ctor(scope, args) {
+    let name = as_obj(args.new_target())
         .and_then(|nt| get_prop(scope, nt, "name"))
         .filter(|v| v.boolean_value(scope))
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_else(|| "?".to_string());
     let msg = format!("Failed to construct '{name}': Illegal constructor");
     throw_type_error(scope, &msg);
-}
+});
 
-unsafe extern "C" fn cb_vs_prop(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_vs_prop(scope, args, mut rv) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let (slot, kind) = (packed >> 4, packed & 15);
     let global = scope.get_current_context().global(scope);
     let Some(el) = fv_wm(scope, global, slot, 2)
         .and_then(|wm| wm_get(scope, wm, args.this().into()))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     else {
         throw_type_error(scope, "Illegal invocation");
         return;
@@ -1094,14 +1049,9 @@ unsafe extern "C" fn cb_vs_prop(info: *const FunctionCallbackInfo) {
         _ => false,
     };
     rv.set(v8::Boolean::new(scope, b).into());
-}
+});
 
-unsafe extern "C" fn cb_ctrl_acc(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_ctrl_acc(scope, args, mut rv) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let (slot, kind) = (packed >> 2, packed & 3);
     let global = scope.get_current_context().global(scope);
@@ -1118,8 +1068,7 @@ unsafe extern "C" fn cb_ctrl_acc(info: *const FunctionCallbackInfo) {
                 return;
             }
             let vs = v8::Object::new(scope);
-            if let Some(p) = get_prop(scope, global, "ValidityState")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            if let Some(p) = prop_obj(scope, global, "ValidityState")
                 .and_then(|c| get_prop(scope, c, "prototype"))
             {
                 vs.set_prototype(scope, p);
@@ -1142,7 +1091,7 @@ unsafe extern "C" fn cb_ctrl_acc(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
 const CTRL_METHOD_IFACES: [&str; 4] = [
     "HTMLInputElement",
@@ -1151,12 +1100,7 @@ const CTRL_METHOD_IFACES: [&str; 4] = [
     "HTMLButtonElement",
 ];
 
-unsafe extern "C" fn cb_ctrl_method(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_ctrl_method(scope, args, mut rv) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let (slot, iface_idx, kind) = (packed >> 4, ((packed >> 2) & 3) as usize, packed & 3);
     if kind == 2
@@ -1211,27 +1155,17 @@ unsafe extern "C" fn cb_ctrl_method(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
-unsafe extern "C" fn cb_form_check(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_form_check(scope, args, mut rv) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let (slot, report) = (packed >> 1, (packed & 1) != 0);
     let global = scope.get_current_context().global(scope);
     let ok = form_check(scope, global, slot, args.this(), report);
     rv.set(v8::Boolean::new(scope, ok).into());
-}
+});
 
-unsafe extern "C" fn cb_novalidate_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_novalidate_get(scope, args, mut rv) {
     let is_form_nv = args.data().int32_value(scope).unwrap_or(0) != 0;
     let attr = if is_form_nv {
         "formnovalidate"
@@ -1240,13 +1174,9 @@ unsafe extern "C" fn cb_novalidate_get(info: *const FunctionCallbackInfo) {
     };
     let ok = elem_has(scope, args.this(), attr);
     rv.set(v8::Boolean::new(scope, ok).into());
-}
+});
 
-unsafe extern "C" fn cb_novalidate_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_novalidate_set(scope, args) {
     let is_form_nv = args.data().int32_value(scope).unwrap_or(0) != 0;
     let attr = if is_form_nv {
         "formnovalidate"
@@ -1260,23 +1190,17 @@ unsafe extern "C" fn cb_novalidate_set(info: *const FunctionCallbackInfo) {
     } else {
         let _ = call_method(scope, args.this(), "removeAttribute", &[k.into()]);
     }
-}
+});
 
-unsafe extern "C" fn cb_interactive_validate(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_interactive_validate(scope, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
-    let Ok(form) = Local::<v8::Object>::try_from(args.get(0)) else {
+    let Some(form) = as_obj(args.get(0)) else {
         rv.set(v8::Boolean::new(scope, true).into());
         return;
     };
-    let form_nv = get_prop(scope, form, "noValidate").is_some_and(|v| v.boolean_value(scope));
-    let sub_nv = Local::<v8::Object>::try_from(args.get(1))
-        .ok()
+    let form_nv = prop_bool(scope, form, "noValidate");
+    let sub_nv = as_obj(args.get(1))
         .and_then(|s| get_prop(scope, s, "formNoValidate"))
         .is_some_and(|v| v.boolean_value(scope));
     if form_nv || sub_nv {
@@ -1285,7 +1209,7 @@ unsafe extern "C" fn cb_interactive_validate(info: *const FunctionCallbackInfo) 
     }
     let ok = form_check(scope, global, slot, form, true);
     rv.set(v8::Boolean::new(scope, ok).into());
-}
+});
 
 pub fn install_form_validation(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     let state = v8::Array::new(scope, 3);
@@ -1299,16 +1223,12 @@ pub fn install_form_validation(scope: &mut v8::PinScope<'_, '_>, global: Local<'
     let slot_v: Local<v8::Value> = v8::Integer::new(scope, slot).into();
     let undef: Local<v8::Value> = v8::undefined(scope).into();
 
-    let Some(oc) =
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(oc) = prop_obj(scope, global, "Object") else {
         return;
     };
 
     let vs_ctor = mk_ctor(scope, cb_vs_ctor, "ValidityState", 0, undef);
-    let vs_proto = get_prop(scope, vs_ctor.into(), "prototype")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .unwrap();
+    let vs_proto = prop_obj(scope, vs_ctor.into(), "prototype").unwrap();
     for (name, k) in [
         ("valid", 0),
         ("valueMissing", 1),
@@ -1329,8 +1249,7 @@ pub fn install_form_validation(scope: &mut v8::PinScope<'_, '_>, global: Local<'
         let sym = v8::Symbol::get_to_string_tag(scope);
         let desc = v8::Object::new(scope);
         let tv = v8::Boolean::new(scope, true);
-        let s = v8_str(scope, "ValidityState");
-        set_prop(scope, desc, "value", s.into());
+        set_prop_str(scope, desc, "value", "ValidityState");
         set_prop(scope, desc, "configurable", tv.into());
         let _ = call_method(
             scope,
@@ -1362,10 +1281,9 @@ pub fn install_form_validation(scope: &mut v8::PinScope<'_, '_>, global: Local<'
     };
 
     for (iface_idx, cname) in CTRL_METHOD_IFACES.iter().enumerate() {
-        let Some(proto) = get_prop(scope, global, cname)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        let Some(proto) = prop_obj(scope, global, cname)
             .and_then(|c| get_prop(scope, c, "prototype"))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
         else {
             continue;
         };
@@ -1392,10 +1310,9 @@ pub fn install_form_validation(scope: &mut v8::PinScope<'_, '_>, global: Local<'
         }
     }
 
-    if let Some(fproto) = get_prop(scope, global, "HTMLFormElement")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(fproto) = prop_obj(scope, global, "HTMLFormElement")
         .and_then(|c| get_prop(scope, c, "prototype"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     {
         let dc: Local<v8::Value> = v8::Integer::new(scope, slot << 1).into();
         let dr: Local<v8::Value> = v8::Integer::new(scope, (slot << 1) | 1).into();
@@ -1416,10 +1333,9 @@ pub fn install_form_validation(scope: &mut v8::PinScope<'_, '_>, global: Local<'
 
     let d1: Local<v8::Value> = v8::Integer::new(scope, 1).into();
     for cname in ["HTMLInputElement", "HTMLButtonElement"] {
-        if let Some(proto) = get_prop(scope, global, cname)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        if let Some(proto) = prop_obj(scope, global, cname)
             .and_then(|c| get_prop(scope, c, "prototype"))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
         {
             def_acc_data(
                 scope,

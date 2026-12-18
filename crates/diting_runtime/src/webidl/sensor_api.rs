@@ -8,11 +8,12 @@ use super::finalize_window::{
     wm_set, RawCb,
 };
 use super::notification_api::call_event_state_trusted;
+use super::v8_util::{as_arr, as_fn, as_obj, idx_i32, idx_obj, idx_u32, istr, webidl_cb};
 use super::value_families::{
     build_sub_iface, call_method, define_method_on, is_instance_of_global, parse_optional_dict,
     reflect_construct, require_args, require_new, seal_iface,
 };
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, ReturnValue};
+use v8::{Local, Name};
 
 pub(crate) fn sensor_external_refs() -> [RawCb; 12] {
     [
@@ -46,11 +47,7 @@ const SENSOR_CONCRETE: &[(&str, &str, i32)] = &[
 ];
 const COORD_SYSTEMS: &[&str] = &["device", "screen"];
 
-unsafe extern "C" fn cb_sensor_illegal_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_sensor_illegal_ctor(scope, args) {
     let idx = args.data().uint32_value(scope).unwrap_or(0) as usize;
     let name = SENSOR_ABSTRACT_NAMES.get(idx).copied().unwrap_or("Sensor");
     fail(
@@ -58,31 +55,17 @@ unsafe extern "C" fn cb_sensor_illegal_ctor(info: *const FunctionCallbackInfo) {
         "Illegal constructor",
         Some(&format!("Failed to construct '{name}'")),
     );
-}
+});
 
-unsafe extern "C" fn cb_sensor_concrete_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(data) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_sensor_concrete_ctor(scope, args, mut rv) {
+    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
-    let idx = data
-        .get_index(scope, 0)
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0) as usize;
+    let idx = idx_u32(scope, data, 0).unwrap_or(0) as usize;
     let Some(&(name, _, kind)) = SENSOR_CONCRETE.get(idx) else {
         return;
     };
-    let Some(wm) = data
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(wm) = idx_obj(scope, data, 1) else {
         return;
     };
     let ctx = format!("Failed to construct '{name}'");
@@ -93,7 +76,7 @@ unsafe extern "C" fn cb_sensor_concrete_ctor(info: *const FunctionCallbackInfo) 
         return;
     };
     if let Some(o) = opt {
-        let fk = v8::String::new(scope, "frequency").unwrap();
+        let fk = istr(scope, b"frequency");
         let Some(fv) = o.get(scope, fk.into()) else {
             return;
         };
@@ -104,7 +87,7 @@ unsafe extern "C" fn cb_sensor_concrete_ctor(info: *const FunctionCallbackInfo) 
                 return;
             }
         }
-        let rk = v8::String::new(scope, "referenceFrame").unwrap();
+        let rk = istr(scope, b"referenceFrame");
         let Some(rv_val) = o.get(scope, rk.into()) else {
             return;
         };
@@ -128,128 +111,80 @@ unsafe extern "C" fn cb_sensor_concrete_ctor(info: *const FunctionCallbackInfo) 
     for i in 0..3 {
         handlers.set_index(scope, i, v8::null(scope).into());
     }
-    let kh = v8::String::new(scope, "h").unwrap();
-    let kt = v8::String::new(scope, "t").unwrap();
-    let kk = v8::String::new(scope, "k").unwrap();
+    let kh = istr(scope, b"h");
+    let kt = istr(scope, b"t");
+    let kk = istr(scope, b"k");
     let _ = st.set(scope, kh.into(), handlers.into());
     let _ = st.set(scope, kt.into(), v8::null(scope).into());
     let _ = st.set(scope, kk.into(), v8::Integer::new(scope, kind).into());
     wm_set(scope, wm, self_v, st.into());
     rv.set(self_v);
-}
+});
 
-unsafe extern "C" fn cb_sensor_const_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(data) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_sensor_const_get(scope, args, mut rv) {
+    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         illegal_invocation(scope);
         return;
     };
-    let Some(wm) = data
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(wm) = idx_obj(scope, data, 0) else {
         illegal_invocation(scope);
         return;
     };
     if wm_get(scope, wm, args.this().into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .is_none()
     {
         illegal_invocation(scope);
         return;
     }
-    let mode = data
-        .get_index(scope, 1)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
+    let mode = idx_i32(scope, data, 1).unwrap_or(0);
     if mode == 0 {
         rv.set(v8::Boolean::new(scope, false).into());
     } else {
         rv.set(v8::null(scope).into());
     }
-}
+});
 
-unsafe extern "C" fn cb_sensor_handler_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(data) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_sensor_handler_get(scope, args, mut rv) {
+    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         illegal_invocation(scope);
         return;
     };
-    let Some(wm) = data
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(wm) = idx_obj(scope, data, 0) else {
         illegal_invocation(scope);
         return;
     };
-    let idx = data
-        .get_index(scope, 1)
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
-    let Some(st) =
-        wm_get(scope, wm, args.this().into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let idx = idx_u32(scope, data, 1).unwrap_or(0);
+    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
         illegal_invocation(scope);
         return;
     };
-    let kh = v8::String::new(scope, "h").unwrap();
+    let kh = istr(scope, b"h");
     if let Some(val) = st
         .get(scope, kh.into())
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        .and_then(as_arr)
         .and_then(|a| a.get_index(scope, idx))
     {
         rv.set(val);
     }
-}
+});
 
-unsafe extern "C" fn cb_sensor_handler_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(data) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_sensor_handler_set(scope, args) {
+    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         illegal_invocation(scope);
         return;
     };
-    let Some(wm) = data
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(wm) = idx_obj(scope, data, 0) else {
         illegal_invocation(scope);
         return;
     };
-    let idx = data
-        .get_index(scope, 1)
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
-    let Some(st) =
-        wm_get(scope, wm, args.this().into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let idx = idx_u32(scope, data, 1).unwrap_or(0);
+    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
         illegal_invocation(scope);
         return;
     };
-    let kh = v8::String::new(scope, "h").unwrap();
-    if let Some(arr) = st
-        .get(scope, kh.into())
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    let kh = istr(scope, b"h");
+    if let Some(arr) = st.get(scope, kh.into()).and_then(as_arr) {
         let v = args.get(0);
         let next: Local<v8::Value> = if v.is_function() {
             v
@@ -258,34 +193,21 @@ unsafe extern "C" fn cb_sensor_handler_set(info: *const FunctionCallbackInfo) {
         };
         arr.set_index(scope, idx, next);
     }
-}
+});
 
-unsafe extern "C" fn cb_sensor_fire_error(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Ok(pair) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_sensor_fire_error(scope, args) {
+    let Some(pair) = as_arr(args.data()) else {
         return;
     };
-    let (Some(self_obj), Some(st)) = (
-        pair.get_index(scope, 0)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        pair.get_index(scope, 1)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-    ) else {
+    let (Some(self_obj), Some(st)) = (idx_obj(scope, pair, 0), idx_obj(scope, pair, 1)) else {
         return;
     };
-    let kt = v8::String::new(scope, "t").unwrap();
+    let kt = istr(scope, b"t");
     let _ = st.set(scope, kt.into(), v8::null(scope).into());
 
     let global = scope.get_current_context().global(scope);
-    let ek = v8::String::new(scope, "SensorErrorEvent").unwrap();
-    let Some(ev_ctor) = global
-        .get(scope, ek.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let ek = istr(scope, b"SensorErrorEvent");
+    let Some(ev_ctor) = global.get(scope, ek.into()).and_then(as_fn) else {
         return;
     };
     let dom_err = super::convert::new_dom_exception(
@@ -294,36 +216,27 @@ unsafe extern "C" fn cb_sensor_fire_error(info: *const FunctionCallbackInfo) {
         "NotReadableError",
     );
     let init = v8::Object::new(scope);
-    let err_k = v8::String::new(scope, "error").unwrap();
+    let err_k = istr(scope, b"error");
     let _ = init.set(scope, err_k.into(), dom_err);
-    let err_s: Local<v8::Value> = v8::String::new(scope, "error").unwrap().into();
+    let err_s: Local<v8::Value> = istr(scope, b"error").into();
     let Some(ev) = ev_ctor.new_instance(scope, &[err_s, init.into()]) else {
         return;
     };
     call_event_state_trusted(scope, global, ev.into());
     let _ = call_method(scope, self_obj, "dispatchEvent", &[ev.into()]);
-}
+});
 
-unsafe extern "C" fn cb_sensor_start(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(wm) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_sensor_start(scope, args) {
+    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
         illegal_invocation(scope);
         return;
     };
     let this = args.this();
-    let Some(st) =
-        wm_get(scope, wm, this.into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(st) = wm_get(scope, wm, this.into()).and_then(as_obj) else {
         illegal_invocation(scope);
         return;
     };
-    let kt = v8::String::new(scope, "t").unwrap();
+    let kt = istr(scope, b"t");
     if let Some(cur) = st.get(scope, kt.into()) {
         if !cur.is_null() && !cur.is_undefined() {
             return;
@@ -344,27 +257,18 @@ unsafe extern "C" fn cb_sensor_start(info: *const FunctionCallbackInfo) {
     if let Some(tid) = call_method(scope, global, "setTimeout", &[fire_fn.into(), zero]) {
         let _ = st.set(scope, kt.into(), tid);
     }
-}
+});
 
-unsafe extern "C" fn cb_sensor_stop(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(wm) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_sensor_stop(scope, args) {
+    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
         illegal_invocation(scope);
         return;
     };
-    let Some(st) =
-        wm_get(scope, wm, args.this().into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
         illegal_invocation(scope);
         return;
     };
-    let kt = v8::String::new(scope, "t").unwrap();
+    let kt = istr(scope, b"t");
     if let Some(tid) = st.get(scope, kt.into()) {
         if !tid.is_null() && !tid.is_undefined() {
             let global = scope.get_current_context().global(scope);
@@ -372,7 +276,7 @@ unsafe extern "C" fn cb_sensor_stop(info: *const FunctionCallbackInfo) {
             let _ = st.set(scope, kt.into(), v8::null(scope).into());
         }
     }
-}
+});
 
 fn check_sensor_kind(
     scope: &mut v8::PinScope<'_, '_>,
@@ -380,13 +284,11 @@ fn check_sensor_kind(
     this: Local<v8::Object>,
     want_kind: i32,
 ) -> bool {
-    let Some(st) =
-        wm_get(scope, wm, this.into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(st) = wm_get(scope, wm, this.into()).and_then(as_obj) else {
         illegal_invocation(scope);
         return false;
     };
-    let kk = v8::String::new(scope, "k").unwrap();
+    let kk = istr(scope, b"k");
     let got = st
         .get(scope, kk.into())
         .and_then(|v| v.int32_value(scope))
@@ -398,45 +300,24 @@ fn check_sensor_kind(
     true
 }
 
-unsafe extern "C" fn cb_sensor_kind_null_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(data) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_sensor_kind_null_get(scope, args, mut rv) {
+    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         illegal_invocation(scope);
         return;
     };
-    let Some(wm) = data
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(wm) = idx_obj(scope, data, 0) else {
         illegal_invocation(scope);
         return;
     };
-    let want = data
-        .get_index(scope, 1)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
+    let want = idx_i32(scope, data, 1).unwrap_or(0);
     if !check_sensor_kind(scope, wm, args.this(), want) {
         return;
     }
     rv.set(v8::null(scope).into());
-}
+});
 
-unsafe extern "C" fn cb_orient_populate_matrix(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(wm) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_orient_populate_matrix(scope, args) {
+    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
         illegal_invocation(scope);
         return;
     };
@@ -478,22 +359,14 @@ unsafe extern "C" fn cb_orient_populate_matrix(info: *const FunctionCallbackInfo
         &format!("{PRE}: Sensor data is not available."),
         "NotReadableError",
     );
-}
+});
 
-unsafe extern "C" fn cb_sensor_err_ev_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
+webidl_cb!(fn cb_sensor_err_ev_ctor(scope, args, mut rv) {
     const PRE: &str = "Failed to construct 'SensorErrorEvent'";
     if !require_new(scope, &args, PRE) || !require_args(scope, args.length(), 2, PRE) {
         return;
     }
-    let Some(wm) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
         return;
     };
     let Some(type_s) = dom_string(scope, args.get(0), PRE) else {
@@ -508,7 +381,7 @@ unsafe extern "C" fn cb_sensor_err_ev_ctor(info: *const FunctionCallbackInfo) {
         );
         return;
     }
-    let Ok(init_obj) = Local::<v8::Object>::try_from(init) else {
+    let Some(init_obj) = as_obj(init) else {
         return;
     };
     let global = scope.get_current_context().global(scope);
@@ -517,7 +390,7 @@ unsafe extern "C" fn cb_sensor_err_ev_ctor(info: *const FunctionCallbackInfo) {
     else {
         return;
     };
-    let ek = v8::String::new(scope, "error").unwrap();
+    let ek = istr(scope, b"error");
     let Some(err) = init_obj.get(scope, ek.into()) else {
         return;
     };
@@ -536,18 +409,10 @@ unsafe extern "C" fn cb_sensor_err_ev_ctor(info: *const FunctionCallbackInfo) {
     }
     wm_set(scope, wm, ev, err);
     rv.set(ev);
-}
+});
 
-unsafe extern "C" fn cb_sensor_err_ev_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(wm) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_sensor_err_ev_get(scope, args, mut rv) {
+    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
         illegal_invocation(scope);
         return;
     };
@@ -560,7 +425,7 @@ unsafe extern "C" fn cb_sensor_err_ev_get(info: *const FunctionCallbackInfo) {
         return;
     }
     rv.set(err);
-}
+});
 
 // ---------------------------------------------------------------------------
 // Installers
@@ -631,7 +496,7 @@ pub fn install_sensor_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
                 0,
                 Some(null_slot),
             ) {
-                let fk: Local<Name> = v8::String::new(scope, "timestamp").unwrap().into();
+                let fk: Local<Name> = istr(scope, b"timestamp").into();
                 define_accessor(scope, &h, sp, fk, Some(gf), None, true, true);
             }
             for (i, ev) in ["error", "reading", "activate"].iter().enumerate() {
@@ -685,7 +550,7 @@ pub fn install_sensor_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
                 0,
                 Some(qslot),
             ) {
-                let fk: Local<Name> = v8::String::new(scope, "quaternion").unwrap().into();
+                let fk: Local<Name> = istr(scope, b"quaternion").into();
                 define_accessor(scope, &h, op, fk, Some(gf), None, true, true);
             }
             let wm_slot = alloc_patch_slot(scope, global, wm.into());
@@ -736,7 +601,7 @@ pub fn install_sensor_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
             if let Some(gf) =
                 make_native_fn(scope, cb_sensor_err_ev_get, "get error", 0, Some(ev_slot))
             {
-                let fk: Local<Name> = v8::String::new(scope, "error").unwrap().into();
+                let fk: Local<Name> = istr(scope, b"error").into();
                 define_accessor(scope, &h, ep, fk, Some(gf), None, true, true);
             }
             seal_iface(scope, ctor_obj, ep);

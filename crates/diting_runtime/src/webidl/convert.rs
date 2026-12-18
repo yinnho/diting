@@ -5,6 +5,7 @@
 //! pending on `scope`, preserving exact Chrome 157 error wording, getter
 //! side-effect ordering, and enumerable `message` descriptor shape.
 
+use super::v8_util::{as_fn, as_obj, istr};
 use v8::Local;
 
 /// Build a V8 string for an error message without ever panicking on oversized
@@ -29,7 +30,7 @@ pub fn fail(scope: &mut v8::PinScope<'_, '_>, message: &str, prefix: Option<&str
     let m = safe_err_v8_str(scope, message);
     let e = v8::Exception::type_error(scope, m);
     if let Some(prefix) = prefix {
-        if let Ok(obj) = Local::<v8::Object>::try_from(e) {
+        if let Some(obj) = as_obj(e) {
             let decorated = if prefix.is_empty() {
                 message.to_string()
             } else {
@@ -67,7 +68,7 @@ pub(crate) fn req_iface<'s>(
     param_idx: u32,
 ) -> Option<Local<'s, v8::Object>> {
     if v.is_object() && super::value_families::is_instance_of_global(scope, global, v, iface) {
-        return Local::<v8::Object>::try_from(v).ok();
+        return as_obj(v);
     }
     fail(
         scope,
@@ -124,10 +125,7 @@ pub fn new_dom_exception<'s>(
     if name == "QuotaExceededError" {
         v8::tc_scope!(let tc, scope);
         let qk = safe_err_v8_str(tc, "QuotaExceededError");
-        if let Some(qctor) = global
-            .get(tc, qk.into())
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        {
+        if let Some(qctor) = global.get(tc, qk.into()).and_then(as_fn) {
             if let Some(obj) = qctor.new_instance(tc, &[msg_v]) {
                 return obj.into();
             }
@@ -139,7 +137,7 @@ pub fn new_dom_exception<'s>(
     let key = safe_err_v8_str(scope, "DOMException");
     let name_v: Local<v8::Value> = safe_err_v8_str(scope, name).into();
     if let Some(ctor_v) = global.get(scope, key.into()) {
-        if let Ok(ctor) = Local::<v8::Function>::try_from(ctor_v) {
+        if let Some(ctor) = as_fn(ctor_v) {
             if let Some(obj) = ctor.new_instance(scope, &[msg_v, name_v]) {
                 return obj.into();
             }
@@ -443,7 +441,7 @@ pub fn sequence<'s>(
     prefix: &str,
 ) -> Option<Vec<Local<'s, v8::Value>>> {
     let obj = if (v.is_object() || v.is_function()) && !v.is_null() {
-        Local::<v8::Object>::try_from(v).ok()
+        as_obj(v)
     } else {
         None
     };
@@ -465,10 +463,10 @@ pub fn sequence<'s>(
         );
         return None;
     }
-    let iter_fn = Local::<v8::Function>::try_from(iter_fn).ok()?;
+    let iter_fn = as_fn(iter_fn)?;
     let recv: Local<v8::Value> = obj.into();
     let iter = iter_fn.call(scope, recv, &[])?;
-    let Ok(iter) = Local::<v8::Object>::try_from(iter) else {
+    let Some(iter) = as_obj(iter) else {
         fail(
             scope,
             "Result of the Symbol.iterator method is not an object",
@@ -476,9 +474,9 @@ pub fn sequence<'s>(
         );
         return None;
     };
-    let next_key = v8::String::new(scope, "next").unwrap();
+    let next_key = istr(scope, b"next");
     let next = iter.get(scope, next_key.into())?;
-    let Ok(next) = Local::<v8::Function>::try_from(next) else {
+    let Some(next) = as_fn(next) else {
         fail(
             scope,
             "The iterator's 'next' property is not callable.",
@@ -486,8 +484,8 @@ pub fn sequence<'s>(
         );
         return None;
     };
-    let value_key = v8::String::new(scope, "value").unwrap();
-    let done_key = v8::String::new(scope, "done").unwrap();
+    let value_key = istr(scope, b"value");
+    let done_key = istr(scope, b"done");
     let iter_recv: Local<v8::Value> = iter.into();
     const MAX_WEBIDL_SEQUENCE_LEN: usize = 65_536;
     let mut out = Vec::new();
@@ -503,7 +501,7 @@ pub fn sequence<'s>(
             return None;
         }
         let step = next.call(scope, iter_recv, &[])?;
-        let Ok(step) = Local::<v8::Object>::try_from(step) else {
+        let Some(step) = as_obj(step) else {
             fail(scope, "Iterator result is not an object", Some(prefix));
             return None;
         };
@@ -570,7 +568,7 @@ pub fn dict(
         }
         return Some(out);
     }
-    let Ok(obj) = Local::<v8::Object>::try_from(v) else {
+    let Some(obj) = as_obj(v) else {
         fail(
             scope,
             &format!("The provided value is not of type '{dict_name}'."),

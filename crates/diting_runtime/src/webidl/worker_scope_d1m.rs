@@ -4,6 +4,10 @@
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
 use super::dom_shims_d1c::install_hidden_val;
 use super::finalize_window::make_native_fn;
+use super::v8_util::{
+    as_arr, as_obj, idx_arr, idx_bool, idx_i32, idx_str_lossy, prop_bool, prop_f64, prop_fn,
+    prop_obj, set_prop_str, webidl_cb,
+};
 use super::worker_classic_d1m::{install_worker_nav_loc_protos, stamp_worker_priv_state};
 use super::worker_d1m::{
     call_method, get_slot, mk_fn, mk_step_fn, promise_reject, promise_resolve, unpack_step_data,
@@ -12,7 +16,7 @@ use super::worker_d1m::{
 pub(super) use super::worker_import_scripts_d1m::{
     cb_import_scripts_call, make_import_scripts_fn, make_module_reject_import_scripts,
 };
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::Local;
 
 pub(super) const WORKER_MAIN_ONLY: &[&str] = &[
     "document",
@@ -275,29 +279,16 @@ pub(super) fn apply_main_mask(
     global: Local<v8::Object>,
     saved: Local<v8::Array>,
 ) {
-    let win_slot = get_prop(scope, global, "__ditingWinSlot")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let win_slot = prop_obj(scope, global, "__ditingWinSlot");
     let hide_tok = get_prop(scope, global, "__ditingWinSlotHide")
         .unwrap_or_else(|| v8::undefined(scope).into());
     for i in 0..saved.length() {
-        let Some(entry) = saved
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        else {
+        let Some(entry) = idx_arr(scope, saved, i) else {
             continue;
         };
-        let name = entry
-            .get_index(scope, 0)
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
-        let has_d = entry
-            .get_index(scope, 1)
-            .map(|v| v.boolean_value(scope))
-            .unwrap_or(false);
-        let via_slot = entry
-            .get_index(scope, 3)
-            .map(|v| v.boolean_value(scope))
-            .unwrap_or(false);
+        let name = idx_str_lossy(scope, entry, 0).unwrap_or_default();
+        let has_d = idx_bool(scope, entry, 1);
+        let via_slot = idx_bool(scope, entry, 3);
         v8::tc_scope!(let tc, scope);
         if via_slot {
             if let Some(ws) = win_slot {
@@ -322,31 +313,20 @@ pub(super) fn restore_main_mask(
     global: Local<v8::Object>,
     saved: Local<v8::Array>,
 ) {
-    let win_slot = get_prop(scope, global, "__ditingWinSlot")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    let obj_ctor =
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let win_slot = prop_obj(scope, global, "__ditingWinSlot");
+    let obj_ctor = prop_obj(scope, global, "Object");
     for i in 0..saved.length() {
-        let Some(entry) = saved
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        else {
+        let Some(entry) = idx_arr(scope, saved, i) else {
             continue;
         };
-        let name = entry
-            .get_index(scope, 0)
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
+        let name = idx_str_lossy(scope, entry, 0).unwrap_or_default();
         let d_val = entry
             .get_index(scope, 1)
             .unwrap_or_else(|| v8::null(scope).into());
         let v_val = entry
             .get_index(scope, 2)
             .unwrap_or_else(|| v8::undefined(scope).into());
-        let via_slot = entry
-            .get_index(scope, 3)
-            .map(|v| v.boolean_value(scope))
-            .unwrap_or(false);
+        let via_slot = idx_bool(scope, entry, 3);
         v8::tc_scope!(let tc, scope);
         if via_slot {
             if let Some(ws) = win_slot {
@@ -369,21 +349,14 @@ pub(super) fn mask_main_thread_globals<'s>(
     slot: i32,
 ) -> Local<'s, v8::Function> {
     let null_v = v8::null(scope);
-    let Some(st) = get_slot(scope, global, slot).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(st) = get_slot(scope, global, slot).and_then(as_arr) else {
         return mk_step_fn(scope, cb_mask_toggle, "", 0, 0, null_v.into());
     };
-    if st
-        .get_index(scope, ST_MASK_SAVED)
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(false)
-    {
+    if idx_bool(scope, st, ST_MASK_SAVED) {
         return mk_step_fn(scope, cb_mask_toggle, "", 0, 0, null_v.into());
     }
-    let obj_ctor =
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    let win_slot = get_prop(scope, global, "__ditingWinSlot")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let obj_ctor = prop_obj(scope, global, "Object");
+    let win_slot = prop_obj(scope, global, "__ditingWinSlot");
     let saved = v8::Array::new(scope, 0);
     let mut sidx = 0u32;
     for &name in WORKER_MAIN_ONLY {
@@ -399,15 +372,11 @@ pub(super) fn mask_main_thread_globals<'s>(
         ) else {
             continue;
         };
-        let Ok(d_obj) = Local::<v8::Object>::try_from(d_v) else {
+        let Some(d_obj) = as_obj(d_v) else {
             continue;
         };
-        let cfg = get_prop(scope, d_obj, "configurable")
-            .map(|v| v.boolean_value(scope))
-            .unwrap_or(false);
-        let wr = get_prop(scope, d_obj, "writable")
-            .map(|v| v.boolean_value(scope))
-            .unwrap_or(false);
+        let cfg = prop_bool(scope, d_obj, "configurable");
+        let wr = prop_bool(scope, d_obj, "writable");
         let entry = v8::Array::new(scope, 4);
         entry.set_index(scope, 0, kv.into());
         if cfg {
@@ -459,14 +428,10 @@ pub(super) fn unmask_main_thread_globals<'s>(
     slot: i32,
 ) -> Local<'s, v8::Function> {
     let null_v = v8::null(scope);
-    let Some(st) = get_slot(scope, global, slot).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(st) = get_slot(scope, global, slot).and_then(as_arr) else {
         return mk_step_fn(scope, cb_mask_toggle, "", 0, 0, null_v.into());
     };
-    let Some(saved) = st
-        .get_index(scope, ST_MASK_SAVED)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(saved) = idx_arr(scope, st, ST_MASK_SAVED) else {
         return mk_step_fn(scope, cb_mask_toggle, "", 0, 0, null_v.into());
     };
     st.set_index(scope, ST_MASK_SAVED, null_v.into());
@@ -495,8 +460,7 @@ fn build_worker_iface_ctor<'s>(
     let ctor_fn = tmpl.get_function(scope)?;
     ctor_fn.set_name(name_s);
     let ctor_obj: Local<v8::Object> = ctor_fn.into();
-    let proto = get_prop(scope, ctor_obj, "prototype")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let proto = prop_obj(scope, ctor_obj, "prototype")?;
     let sym_tag: Local<v8::Name> = v8::Symbol::get_to_string_tag(scope).into();
     let mut tag_desc = v8::PropertyDescriptor::new_from_value_writable(name_s.into(), false);
     tag_desc.set_enumerable(false);
@@ -515,13 +479,10 @@ pub(super) fn ensure_worker_ifaces<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'s, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    if let Some(existing) = get_prop(scope, global, "__diting_workerIfaces")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(existing) = prop_obj(scope, global, "__diting_workerIfaces") {
         return Some(existing);
     }
-    let et_ctor =
-        get_prop(scope, global, "EventTarget").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let et_ctor = prop_obj(scope, global, "EventTarget");
     let et_proto = et_ctor.and_then(|c| get_prop(scope, c, "prototype"));
     let (wgs_c, wgs_p) = build_worker_iface_ctor(scope, "WorkerGlobalScope", et_ctor, et_proto)?;
     let (dwgs_c, dwgs_p) = build_worker_iface_ctor(
@@ -645,27 +606,22 @@ pub(super) fn build_worker_surface<'s>(
     }
     // Give each worker scope its own isolated TrustedTypePolicyFactory instance
     // so `trustedTypes.defaultPolicy` does not collide with Window's.
-    if let Some(tt_proto) = get_prop(scope, global, "TrustedTypePolicyFactory")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(tt_proto) = prop_obj(scope, global, "TrustedTypePolicyFactory")
         .and_then(|c| get_prop(scope, c, "prototype"))
     {
         let isolated_tt = v8::Object::with_prototype_and_properties(scope, tt_proto, &[], &[]);
         set_prop(scope, surf, "trustedTypes", isolated_tt.into());
     }
-    if let Some(gc) =
-        get_prop(scope, global, "crypto").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(gc) = prop_obj(scope, global, "crypto") {
         stamp_worker_priv_state(scope, surf, "diting#wgs_crypto", gc);
     }
 
-    let win_to = get_prop(scope, global, "performance")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let win_to = prop_obj(scope, global, "performance")
         .and_then(|p| get_prop(scope, p, "timeOrigin"))
         .and_then(|v| v.number_value(scope))
         .filter(|n| n.is_finite() && *n > 0.0)
         .unwrap_or(0.0);
-    let clock_ms = get_prop(scope, global, "_OPS")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let clock_ms = prop_obj(scope, global, "_OPS")
         .and_then(|ops| call_method(scope, ops, "op_clock_ms", &[]))
         .and_then(|v| v.number_value(scope))
         .filter(|n| n.is_finite() && *n > 0.0)
@@ -673,8 +629,8 @@ pub(super) fn build_worker_surface<'s>(
     let worker_to = (clock_ms - 0.05).max(win_to + 0.05);
     let to_v = v8::Number::new(scope, worker_to);
     let perf = if let Some(inst) = super::perf_api_d1n::create_iframe_performance(scope, global) {
-        if let Some(ps) = call_global(scope, global, "__diting_liftSlot", &[inst.into()])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        if let Some(ps) =
+            call_global(scope, global, "__diting_liftSlot", &[inst.into()]).and_then(as_obj)
         {
             set_prop(scope, ps, "_timeOrigin", to_v.into());
         }
@@ -688,8 +644,7 @@ pub(super) fn build_worker_surface<'s>(
     };
     stamp_worker_priv_state(scope, surf, "diting#wgs_performance", perf);
 
-    let loc_obj =
-        get_prop(scope, global, "location").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let loc_obj = prop_obj(scope, global, "location");
     let loc_str = |sc: &mut v8::PinScope<'_, '_>, key: &str, fallback: &str| -> String {
         loc_obj
             .and_then(|l| get_prop(sc, l, key))
@@ -731,12 +686,10 @@ pub(super) fn build_worker_surface<'s>(
         v8::tc_scope!(let tc, scope);
         let uv = v8_str(tc, parse_target);
         let bv = v8_str(tc, &s_href);
-        let parsed = get_prop(tc, global, "URL")
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            .and_then(|u| {
-                u.new_instance(tc, &[uv.into(), bv.into()])
-                    .or_else(|| u.new_instance(tc, &[uv.into()]))
-            });
+        let parsed = prop_fn(tc, global, "URL").and_then(|u| {
+            u.new_instance(tc, &[uv.into(), bv.into()])
+                .or_else(|| u.new_instance(tc, &[uv.into()]))
+        });
         if let Some(p) = parsed {
             for k in [
                 "href", "origin", "protocol", "host", "hostname", "port", "pathname", "search",
@@ -751,8 +704,7 @@ pub(super) fn build_worker_surface<'s>(
     let target_low = parse_target.to_ascii_lowercase();
     if target_low.starts_with("data:") {
         resolved_origin = "null".to_string();
-        let null_s = v8_str(scope, "null");
-        set_prop(scope, wloc_state, "origin", null_s.into());
+        set_prop_str(scope, wloc_state, "origin", "null");
     } else if let Some(rest) = parse_target
         .strip_prefix("blob:")
         .or_else(|| parse_target.strip_prefix("BLOB:"))
@@ -761,8 +713,7 @@ pub(super) fn build_worker_surface<'s>(
             .ok()
             .map(|u| u.origin().ascii_serialization())
             .unwrap_or_else(|| "null".to_string());
-        let bo = v8_str(scope, &resolved_origin);
-        set_prop(scope, wloc_state, "origin", bo.into());
+        set_prop_str(scope, wloc_state, "origin", &resolved_origin);
     } else if let Some(wo) = get_prop(scope, wloc_state, "origin").filter(|v| v.is_string()) {
         let s = wo.to_rust_string_lossy(scope);
         if !s.is_empty() {
@@ -783,9 +734,7 @@ pub(super) fn build_worker_surface<'s>(
     set_prop(scope, wnav_state, "appCodeName", s_moz.into());
     set_prop(scope, wnav_state, "appName", s_ns.into());
     set_prop(scope, wnav_state, "product", s_gecko.into());
-    if let Some(gnav) =
-        get_prop(scope, global, "navigator").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(gnav) = prop_obj(scope, global, "navigator") {
         for k in [
             "hardwareConcurrency",
             "userAgent",
@@ -880,14 +829,9 @@ pub(super) fn worker_scope_chain<'s>(
         .unwrap_or_else(|| target.into())
 }
 
-pub(super) unsafe extern "C" fn cb_scope_proxy(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_scope_proxy(scope, args, mut rv) {
     let op = args.data().int32_value(scope).unwrap_or(0);
-    let Ok(target) = Local::<v8::Object>::try_from(args.get(0)) else {
+    let Some(target) = as_obj(args.get(0)) else {
         return;
     };
     let global = scope.get_current_context().global(scope);
@@ -971,13 +915,9 @@ pub(super) unsafe extern "C" fn cb_scope_proxy(info: *const FunctionCallbackInfo
         }
         _ => {}
     }
-}
+});
 
-pub(super) unsafe extern "C" fn cb_mask_toggle(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_mask_toggle(scope, args) {
     let Some((op, payload)) = unpack_step_data(scope, args.data()) else {
         return;
     };
@@ -985,21 +925,14 @@ pub(super) unsafe extern "C" fn cb_mask_toggle(info: *const FunctionCallbackInfo
         return;
     }
     let global = scope.get_current_context().global(scope);
-    let Ok(pair) = Local::<v8::Array>::try_from(payload) else {
+    let Some(pair) = as_arr(payload) else {
         return;
     };
-    let slot = pair
-        .get_index(scope, 0)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
-    let Some(saved) = pair
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let slot = idx_i32(scope, pair, 0).unwrap_or(0);
+    let Some(saved) = idx_arr(scope, pair, 1) else {
         return;
     };
-    let Some(st) = get_slot(scope, global, slot).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(st) = get_slot(scope, global, slot).and_then(as_arr) else {
         return;
     };
     if op == 1 {
@@ -1010,24 +943,17 @@ pub(super) unsafe extern "C" fn cb_mask_toggle(info: *const FunctionCallbackInfo
         apply_main_mask(scope, global, saved);
         st.set_index(scope, ST_MASK_SAVED, saved.into());
     }
-}
+});
 
-pub(super) unsafe extern "C" fn cb_surface_fn(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_surface_fn(scope, args, mut rv) {
     let kind = args.data().int32_value(scope).unwrap_or(0);
     let global = scope.get_current_context().global(scope);
     match kind {
         0 => {
-            let to = get_prop(scope, args.this(), "timeOrigin")
-                .and_then(|v| v.number_value(scope))
+            let to = prop_f64(scope, args.this(), "timeOrigin")
                 .filter(|n| n.is_finite())
                 .unwrap_or(0.0);
-            let clock_ms = get_prop(scope, global, "_OPS")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            let clock_ms = prop_obj(scope, global, "_OPS")
                 .and_then(|ops| call_method(scope, ops, "op_clock_ms", &[]))
                 .and_then(|v| v.number_value(scope))
                 .filter(|n| n.is_finite())
@@ -1041,8 +967,7 @@ pub(super) unsafe extern "C" fn cb_surface_fn(info: *const FunctionCallbackInfo)
             }
         }
         2 => {
-            let err = get_prop(scope, global, "DOMException")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            let err = prop_fn(scope, global, "DOMException")
                 .and_then(|c| {
                     let s = v8_str(scope, "NotFoundError");
                     c.new_instance(scope, &[s.into()])
@@ -1067,4 +992,4 @@ pub(super) unsafe extern "C" fn cb_surface_fn(info: *const FunctionCallbackInfo)
         }
         _ => {}
     }
-}
+});

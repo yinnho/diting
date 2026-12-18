@@ -7,6 +7,10 @@ use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str}
 use super::convert::throw_type_error;
 use super::finalize_window::{make_native_fn, RawCb};
 use super::tail_dom_canvas::{alloc_patch_slot, read_patch_slot};
+use super::v8_util::{
+    as_arr, as_fn, as_obj, as_str, prop_arr, prop_bool, prop_fn, prop_obj, prop_u32, set_prop_bool,
+    set_prop_f64, set_prop_str, webidl_cb,
+};
 use super::window_console_d1f::{def_own_acc, json_stringify, mark_native};
 
 // ============================================================================
@@ -18,7 +22,7 @@ fn new_weak_set<'s>(
     global: Local<'_, v8::Object>,
 ) -> Local<'s, v8::Value> {
     if let Some(ws_v) = get_prop(scope, global, "WeakSet") {
-        if let Ok(ws_ctor) = Local::<v8::Function>::try_from(ws_v) {
+        if let Some(ws_ctor) = as_fn(ws_v) {
             if let Some(inst) = ws_ctor.new_instance(scope, &[]) {
                 return inst.into();
             }
@@ -48,8 +52,7 @@ fn console_emit(
 ) {
     {
         v8::tc_scope!(let tc, scope);
-        let cdp_cargs =
-            get_prop(tc, global, "__diting_cdp_cargs").is_some_and(|v| v.boolean_value(tc));
+        let cdp_cargs = prop_bool(tc, global, "__diting_cdp_cargs");
         if cdp_cargs && items.len() > 1 {
             let first_nul = items[0].is_string()
                 && items[0]
@@ -61,8 +64,7 @@ fn console_emit(
                 for (i, &a) in items.iter().enumerate() {
                     let obj = v8::Object::new(tc);
                     if a.is_undefined() {
-                        let t = v8_str(tc, "undefined");
-                        set_prop(tc, obj, "type", t.into());
+                        set_prop_str(tc, obj, "type", "undefined");
                     } else if a.is_null() {
                         let t = v8_str(tc, "object");
                         let st = v8_str(tc, "null");
@@ -71,16 +73,13 @@ fn console_emit(
                         set_prop(tc, obj, "subtype", st.into());
                         set_prop(tc, obj, "value", nv.into());
                     } else if a.is_string() {
-                        let t = v8_str(tc, "string");
-                        set_prop(tc, obj, "type", t.into());
+                        set_prop_str(tc, obj, "type", "string");
                         set_prop(tc, obj, "value", a);
                     } else if a.is_number() {
-                        let t = v8_str(tc, "number");
-                        set_prop(tc, obj, "type", t.into());
+                        set_prop_str(tc, obj, "type", "number");
                         set_prop(tc, obj, "value", a);
                     } else if a.is_boolean() {
-                        let t = v8_str(tc, "boolean");
-                        set_prop(tc, obj, "type", t.into());
+                        set_prop_str(tc, obj, "type", "boolean");
                         set_prop(tc, obj, "value", a);
                     } else {
                         let t = v8_str(tc, "object");
@@ -93,7 +92,7 @@ fn console_emit(
                 }
                 if let Some(js) = json_stringify(tc, global, typed.into()) {
                     if let Some(ops_v) = get_prop(tc, global, "_OPS") {
-                        if let Ok(ops) = Local::<v8::Object>::try_from(ops_v) {
+                        if let Some(ops) = as_obj(ops_v) {
                             let dl = v8_str(tc, "debug");
                             let msg = format!("\x00__diting_cargs__:{js}");
                             let mv = v8_str(tc, &msg);
@@ -108,9 +107,7 @@ fn console_emit(
             parts.push(fmt_val_str(tc, global, a));
         }
         let joined = parts.join(" ");
-        let fmt_max = get_prop(tc, global, "_FMT_MAX")
-            .and_then(|v| v.uint32_value(tc))
-            .unwrap_or(4096) as usize;
+        let fmt_max = prop_u32(tc, global, "_FMT_MAX").unwrap_or(4096) as usize;
         let final_str = {
             let u16_len: usize = joined.encode_utf16().count();
             if u16_len > fmt_max {
@@ -122,7 +119,7 @@ fn console_emit(
             }
         };
         if let Some(ops_v) = get_prop(tc, global, "_OPS") {
-            if let Ok(ops) = Local::<v8::Object>::try_from(ops_v) {
+            if let Some(ops) = as_obj(ops_v) {
                 let lv = v8_str(tc, level);
                 let mv = v8_str(tc, &final_str);
                 let _ = call_method(tc, ops, "op_console_msg", &[lv.into(), mv.into()]);
@@ -135,9 +132,7 @@ fn console_emit(
 
     if level == "error" {
         v8::tc_scope!(let tc, scope);
-        let errs = match get_prop(tc, global, "__diting_errors")
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        {
+        let errs = match prop_arr(tc, global, "__diting_errors") {
             Some(a) => a,
             None => {
                 let a = v8::Array::new(tc, 0);
@@ -151,7 +146,7 @@ fn console_emit(
         for &a in items {
             if a.is_object() && !a.is_null() {
                 let st = call_global(tc, global, "_peek", &[a, stack_k.into()]);
-                if let Some(sv) = st.and_then(|v| Local::<v8::String>::try_from(v).ok()) {
+                if let Some(sv) = st.and_then(as_str) {
                     let s = sv.to_rust_string_lossy(tc);
                     if !s.is_empty() {
                         err_parts.push(s);
@@ -159,7 +154,7 @@ fn console_emit(
                     }
                 }
                 let m = call_global(tc, global, "_peek", &[a, msg_k.into()]);
-                if let Some(mv) = m.and_then(|v| Local::<v8::String>::try_from(v).ok()) {
+                if let Some(mv) = m.and_then(as_str) {
                     let s = mv.to_rust_string_lossy(tc);
                     if !s.is_empty() {
                         err_parts.push(s);
@@ -177,8 +172,7 @@ fn console_emit(
         }
         let entry = v8::Object::new(tc);
         let msg_s = err_parts.join(" ");
-        let mv = v8_str(tc, &msg_s);
-        set_prop(tc, entry, "msg", mv.into());
+        set_prop_str(tc, entry, "msg", &msg_s);
         let idx = errs.length();
         let _ = errs.set_index(tc, idx, entry.into());
         if tc.has_caught() {
@@ -189,12 +183,7 @@ fn console_emit(
 
 const CONSOLE_LEVELS: [&str; 4] = ["log", "warn", "error", "debug"];
 
-pub(super) unsafe extern "C" fn cb_console_log_level(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_console_log_level(scope, global, args) {
     let lvl_idx = args.data().int32_value(scope).unwrap_or(0) as usize;
     let level = CONSOLE_LEVELS.get(lvl_idx).copied().unwrap_or("log");
     let n = args.length();
@@ -203,31 +192,21 @@ pub(super) unsafe extern "C" fn cb_console_log_level(info: *const FunctionCallba
         items.push(args.get(i));
     }
     console_emit(scope, global, level, &items);
-}
+});
 
-pub(super) unsafe extern "C" fn cb_console_noop(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_console_noop(scope, args) {
     // WHATWG Console: count / countReset / time / timeLog / timeEnd convert
     // their optional `label` argument to DOMString when provided (!== undefined).
     if args.data().int32_value(scope) == Some(1) && args.length() > 0 && !args.get(0).is_undefined()
     {
         let _ = args.get(0).to_string(scope);
     }
-}
+});
 
-pub(super) unsafe extern "C" fn cb_console_profile(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_console_profile(scope, global, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     if let Some(orig) = read_patch_slot(scope, global, slot) {
-        if let Ok(func) = Local::<v8::Function>::try_from(orig) {
+        if let Some(func) = as_fn(orig) {
             let n = args.length();
             let mut argv = Vec::with_capacity(n as usize);
             for i in 0..n {
@@ -238,13 +217,9 @@ pub(super) unsafe extern "C" fn cb_console_profile(info: *const FunctionCallback
             }
         }
     }
-}
+});
 
-pub(super) unsafe extern "C" fn cb_console_assert(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_console_assert(scope, args) {
     if args.get(0).boolean_value(scope) {
         return;
     }
@@ -256,14 +231,9 @@ pub(super) unsafe extern "C" fn cb_console_assert(info: *const FunctionCallbackI
         items.push(args.get(i));
     }
     console_emit(scope, global, "error", &items);
-}
+});
 
-pub(super) unsafe extern "C" fn cb_console_create_task(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+webidl_cb!(pub(super) fn cb_console_create_task(scope, args, mut rv) {
     if args.length() == 0 {
         throw_type_error(
             scope,
@@ -281,7 +251,7 @@ pub(super) unsafe extern "C" fn cb_console_create_task(info: *const FunctionCall
          args: v8::FunctionCallbackArguments<'_>,
          mut rv: v8::ReturnValue<'_>| {
             let fn_v = args.get(0);
-            let Ok(func) = Local::<v8::Function>::try_from(fn_v) else {
+            let Some(func) = as_fn(fn_v) else {
                 throw_type_error(
                     scope,
                     "Failed to execute 'run' on 'ConsoleTask': parameter 1 is not of type 'Function'.",
@@ -321,7 +291,7 @@ pub(super) unsafe extern "C" fn cb_console_create_task(info: *const FunctionCall
     run_fn.set_name(run_name);
     set_prop(scope, task, "run", run_fn.into());
     rv.set(task.into());
-}
+});
 
 pub(super) unsafe extern "C" fn cb_console_context(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
@@ -362,7 +332,7 @@ pub(super) unsafe extern "C" fn cb_console_context(info: *const FunctionCallback
         "assert",
     ] {
         if let Some(mv) = get_prop(scope, this, m) {
-            if let Ok(mf) = Local::<v8::Object>::try_from(mv) {
+            if let Some(mf) = as_obj(mv) {
                 if mv.is_function() {
                     if let Some(bound) = call_method(scope, mf, "bind", &[this.into()]) {
                         set_prop(scope, ctx, m, bound);
@@ -375,8 +345,7 @@ pub(super) unsafe extern "C" fn cb_console_context(info: *const FunctionCallback
 }
 
 pub fn install_console_face(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    let old_console =
-        get_prop(scope, global, "console").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let old_console = prop_obj(scope, global, "console");
     let v8_prof = old_console
         .and_then(|c| get_prop(scope, c, "profile"))
         .unwrap_or_else(|| v8::undefined(scope).into());
@@ -438,7 +407,7 @@ pub fn install_console_face(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
 
     // Prototype: Object.create(Object.prototype)
     if let Some(obj_ctor_v) = get_prop(scope, global, "Object") {
-        if let Ok(obj_ctor) = Local::<v8::Object>::try_from(obj_ctor_v) {
+        if let Some(obj_ctor) = as_obj(obj_ctor_v) {
             if let Some(obj_proto) = get_prop(scope, obj_ctor, "prototype") {
                 if let Some(proto) = call_method(scope, obj_ctor, "create", &[obj_proto]) {
                     let _ = con.set_prototype(scope, proto);
@@ -467,11 +436,11 @@ fn scroll_doc_and_root<'s>(
     let doc = get_prop(scope, win_obj, "document")
         .filter(|v| v.is_object() && !v.is_null())
         .or_else(|| get_prop(scope, global, "document"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+        .and_then(as_obj)?;
     let root = get_prop(scope, doc, "scrollingElement")
         .filter(|v| v.is_object() && !v.is_null())
         .or_else(|| get_prop(scope, doc, "documentElement"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+        .and_then(as_obj)?;
     Some((doc, root))
 }
 
@@ -557,18 +526,14 @@ pub(super) fn do_window_scroll_on(
     }
 
     super::domcore_elem_scroll_d2::cancel_smooth_scroll(scope, root);
-    let tv = v8::Boolean::new(scope, true);
-    set_prop(scope, root, "_scrollSuppress", tv.into());
+    set_prop_bool(scope, root, "_scrollSuppress", true);
     if let Some(lv) = left_num {
-        let nv = v8::Number::new(scope, lv);
-        set_prop(scope, root, "scrollLeft", nv.into());
+        set_prop_f64(scope, root, "scrollLeft", lv);
     }
     if let Some(tv_n) = top_num {
-        let nv = v8::Number::new(scope, tv_n);
-        set_prop(scope, root, "scrollTop", nv.into());
+        set_prop_f64(scope, root, "scrollTop", tv_n);
     }
-    let fv = v8::Boolean::new(scope, false);
-    set_prop(scope, root, "_scrollSuppress", fv.into());
+    set_prop_bool(scope, root, "_scrollSuppress", false);
 
     let after_left = num_prop_or_zero(scope, root, "scrollLeft");
     let after_top = num_prop_or_zero(scope, root, "scrollTop");
@@ -592,21 +557,17 @@ pub(super) fn do_window_scroll_on(
          _rv: v8::ReturnValue<'_>| {
             v8::tc_scope!(let tc, scope);
             let global = tc.get_current_context().global(tc);
-            let arr = Local::<v8::Array>::try_from(args.data()).ok();
-            let doc = arr
-                .and_then(|a| a.get_index(tc, 0))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            let arr = as_arr(args.data());
+            let doc = arr.and_then(|a| a.get_index(tc, 0)).and_then(as_obj);
             let win_target = arr
                 .and_then(|a| a.get_index(tc, 1))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
                 .unwrap_or(global);
-            let ev_ctor =
-                get_prop(tc, global, "Event").and_then(|v| Local::<v8::Function>::try_from(v).ok());
+            let ev_ctor = prop_fn(tc, global, "Event");
             if let Some(ctor) = ev_ctor {
                 let scroll_s = v8_str(tc, "scroll");
                 let no_bub = v8::Object::new(tc);
-                let f = v8::Boolean::new(tc, false);
-                set_prop(tc, no_bub, "bubbles", f.into());
+                set_prop_bool(tc, no_bub, "bubbles", false);
                 if let Some(d) = doc {
                     if let Some(ev) = ctor.new_instance(tc, &[scroll_s.into(), no_bub.into()]) {
                         let _ = call_method(tc, d, "dispatchEvent", &[ev.into()]);
@@ -618,8 +579,7 @@ pub(super) fn do_window_scroll_on(
                 if let Some(d) = doc {
                     let se_s = v8_str(tc, "scrollend");
                     let bub = v8::Object::new(tc);
-                    let t = v8::Boolean::new(tc, true);
-                    set_prop(tc, bub, "bubbles", t.into());
+                    set_prop_bool(tc, bub, "bubbles", true);
                     if let Some(ev) = ctor.new_instance(tc, &[se_s.into(), bub.into()]) {
                         let _ = call_method(tc, d, "dispatchEvent", &[ev.into()]);
                     }
@@ -648,41 +608,20 @@ fn do_window_scroll(
     do_window_scroll_on(scope, global, global, x, y, relative);
 }
 
-pub(super) unsafe extern "C" fn cb_scroll_to(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_scroll_to(scope, global, args) {
     do_window_scroll(scope, global, args.get(0), args.get(1), false);
-}
+});
 
-pub(super) unsafe extern "C" fn cb_scroll_by(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_scroll_by(scope, global, args) {
     do_window_scroll(scope, global, args.get(0), args.get(1), true);
-}
+});
 
-pub(super) unsafe extern "C" fn cb_scroll_alias(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_scroll_alias(scope, global, args) {
     do_window_scroll(scope, global, args.get(0), args.get(1), false);
-}
+});
 
 // data: 0 = scrollLeft, 1 = scrollTop
-pub(super) unsafe extern "C" fn cb_scroll_offset_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_scroll_offset_get(scope, global, args, mut rv) {
     let prop = if args.data().int32_value(scope).unwrap_or(0) == 0 {
         "scrollLeft"
     } else {
@@ -693,7 +632,7 @@ pub(super) unsafe extern "C" fn cb_scroll_offset_get(info: *const FunctionCallba
         .filter(|v| v.boolean_value(scope))
         .unwrap_or_else(|| v8::Integer::new(scope, 0).into());
     rv.set(val);
-}
+});
 
 pub fn install_scroll_family(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     for (name, cb) in [

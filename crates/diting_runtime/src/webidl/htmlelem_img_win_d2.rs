@@ -3,9 +3,7 @@
 //! `on*` event handlers (`_BODY_WINDOW_EVENT_SET`, `_bodyWindowInline`,
 //! `__diting_installWindowOnHandlers`).
 
-use v8::{
-    FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, PropertyDescriptor, ReturnValue,
-};
+use v8::{Local, Name, PropertyDescriptor};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::crypto_keys_d1p::set_bool;
@@ -18,6 +16,10 @@ use super::htmlelem_media_img_d2::{base64_encode_u8, dispatch_simple_ev};
 use super::svg_values_d1q::{
     el_get_attr, el_set_attr, get_num, set_num, svg_dacc, svg_proto, svg_throw_type,
 };
+use super::v8_util::{
+    as_arr, as_obj, idx_bool, idx_f64, idx_obj, idx_str_lossy, prop_arr, prop_bool, prop_fn,
+    prop_i32, prop_obj, prop_set, prop_to_str, prop_u32, webidl_cb,
+};
 
 // ---------- Image & Audio ---------------------------------------------------
 
@@ -27,9 +29,7 @@ fn dims_from_b64(
     b64: &str,
 ) -> String {
     v8::tc_scope!(let tc, scope);
-    let Some(ops) =
-        get_prop(tc, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(ops) = prop_obj(tc, global, "_OPS") else {
         return "{}".to_string();
     };
     let bv = v8_str(tc, b64);
@@ -57,9 +57,7 @@ fn img_succeed(
                 dims_json
             },
         );
-        if let Some(d_obj) =
-            v8::json::parse(tc, ds).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(d_obj) = v8::json::parse(tc, ds).and_then(as_obj) {
             if let Some(dw) = get_num(tc, d_obj, "width").filter(|&w| w > 0.0) {
                 let dh = get_num(tc, d_obj, "height").unwrap_or(0.0);
                 set_num(tc, st, "naturalWidth", dw);
@@ -93,24 +91,14 @@ fn img_fail(
 }
 
 // ctx = [img, st, fullUrl, is_blob_bool]
-pub(super) unsafe extern "C" fn cb_img_timer_data_blob(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(pub(super) fn cb_img_timer_data_blob(scope, args) {
+    let Some(ctx) = as_arr(args.data()) else {
         return;
     };
-    let Some(img) = ctx
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(img) = idx_obj(scope, ctx, 0) else {
         return;
     };
-    let Some(st) = ctx
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(st) = idx_obj(scope, ctx, 1) else {
         return;
     };
     let full_url = ctx
@@ -118,9 +106,7 @@ pub(super) unsafe extern "C" fn cb_img_timer_data_blob(info: *const FunctionCall
         .and_then(|v| v.to_string(scope))
         .map(|s| s.to_rust_string_lossy(scope))
         .unwrap_or_default();
-    let is_blob = ctx
-        .get_index(scope, 3)
-        .is_some_and(|v| v.boolean_value(scope));
+    let is_blob = idx_bool(scope, ctx, 3);
     let global = scope.get_current_context().global(scope);
     if !is_blob {
         let b64 = full_url.split_once(',').map(|(_, p)| p).unwrap_or("");
@@ -128,10 +114,9 @@ pub(super) unsafe extern "C" fn cb_img_timer_data_blob(info: *const FunctionCall
         img_succeed(scope, global, img, st, &dj);
         return;
     }
-    let Some(u8a) = get_prop(scope, global, "__blobObjs")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let Some(u8a) = prop_obj(scope, global, "__blobObjs")
         .and_then(|bo| get_prop(scope, bo, &full_url))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .and_then(|b| get_prop(scope, b, "_bytes"))
         .and_then(|v| Local::<v8::Uint8Array>::try_from(v).ok())
     else {
@@ -142,28 +127,17 @@ pub(super) unsafe extern "C" fn cb_img_timer_data_blob(info: *const FunctionCall
     u8a.copy_contents(&mut bytes);
     let dj = dims_from_b64(scope, global, &base64_encode_u8(&bytes));
     img_succeed(scope, global, img, st, &dj);
-}
+});
 
 // ctx = [img, st, fullUrl, pageOrigin, start_t, isCors, seq]
-pub(super) unsafe extern "C" fn cb_img_fetch_start(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(pub(super) fn cb_img_fetch_start(scope, args, mut rv) {
+    let Some(ctx) = as_arr(args.data()) else {
         return;
     };
-    let Some(img) = ctx
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(img) = idx_obj(scope, ctx, 0) else {
         return;
     };
-    let Some(st) = ctx
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(st) = idx_obj(scope, ctx, 1) else {
         return;
     };
     let Some(full_url) = ctx.get_index(scope, 2) else {
@@ -173,9 +147,7 @@ pub(super) unsafe extern "C" fn cb_img_fetch_start(info: *const FunctionCallback
         return;
     };
     let global = scope.get_current_context().global(scope);
-    if let Some(check) = get_prop(scope, global, "__diting_checkElementCsp")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    if let Some(check) = prop_fn(scope, global, "__diting_checkElementCsp") {
         let kind_v = v8_str(scope, "img");
         v8::tc_scope!(let tc, scope);
         let allowed = check
@@ -187,9 +159,7 @@ pub(super) unsafe extern "C" fn cb_img_fetch_start(info: *const FunctionCallback
             return;
         }
     }
-    let Some(ops) =
-        get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(ops) = prop_obj(scope, global, "_OPS") else {
         return;
     };
     let co_attr = el_get_attr(scope, img, "crossorigin");
@@ -224,26 +194,16 @@ pub(super) unsafe extern "C" fn cb_img_fetch_start(info: *const FunctionCallback
     ) {
         rv.set(p);
     }
-}
+});
 
-pub(super) unsafe extern "C" fn cb_img_fetch_ok(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(pub(super) fn cb_img_fetch_ok(scope, args) {
+    let Some(ctx) = as_arr(args.data()) else {
         return;
     };
-    let Some(img) = ctx
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(img) = idx_obj(scope, ctx, 0) else {
         return;
     };
-    let Some(st) = ctx
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(st) = idx_obj(scope, ctx, 1) else {
         return;
     };
     if let Some(raw_str) = args.get(0).to_string(scope) {
@@ -251,10 +211,7 @@ pub(super) unsafe extern "C" fn cb_img_fetch_ok(info: *const FunctionCallbackInf
             return;
         }
     }
-    let req_seq = ctx
-        .get_index(scope, 6)
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0);
+    let req_seq = idx_f64(scope, ctx, 6).unwrap_or(0.0);
     let cur_seq = get_num(scope, st, "_seq").unwrap_or(0.0);
     if req_seq != 0.0 && cur_seq != req_seq {
         return;
@@ -269,32 +226,18 @@ pub(super) unsafe extern "C" fn cb_img_fetch_ok(info: *const FunctionCallbackInf
             v8::tc_scope!(let tc, scope);
             v8::json::parse(tc, raw_s)
         })
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        .and_then(as_obj);
     if let Some(parsed) = parsed_obj {
-        let status_code = get_prop(scope, parsed, "status")
-            .and_then(|v| v.int32_value(scope))
-            .unwrap_or(0);
+        let status_code = prop_i32(scope, parsed, "status").unwrap_or(0);
         ok = (200..=299).contains(&status_code);
-        body_b64 = get_prop(scope, parsed, "bodyBase64")
-            .and_then(|v| v.to_string(scope))
-            .map(|s| s.to_rust_string_lossy(scope))
-            .unwrap_or_default();
-        let is_cors = ctx
-            .get_index(scope, 5)
-            .is_some_and(|v| v.boolean_value(scope));
+        body_b64 = prop_to_str(scope, parsed, "bodyBase64").unwrap_or_default();
+        let is_cors = idx_bool(scope, ctx, 5);
         if !is_cors {
-            let page_origin = ctx
-                .get_index(scope, 3)
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
-            let full_url_s = ctx
-                .get_index(scope, 2)
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let page_origin = idx_str_lossy(scope, ctx, 3).unwrap_or_default();
+            let full_url_s = idx_str_lossy(scope, ctx, 2).unwrap_or_default();
             let is_cross = {
                 v8::tc_scope!(let tc, scope);
-                get_prop(tc, global, "URL")
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                prop_fn(tc, global, "URL")
                     .and_then(|uc| {
                         let uv = v8_str(tc, &full_url_s);
                         uc.new_instance(tc, &[uv.into()])
@@ -309,10 +252,7 @@ pub(super) unsafe extern "C" fn cb_img_fetch_ok(info: *const FunctionCallbackInf
         }
     }
     if let Some(full_url_v) = ctx.get_index(scope, 2).filter(|v| v.is_string()) {
-        let start_t = ctx
-            .get_index(scope, 4)
-            .and_then(|v| v.number_value(scope))
-            .unwrap_or(0.0);
+        let start_t = idx_f64(scope, ctx, 4).unwrap_or(0.0);
         let stv = v8::Number::new(scope, start_t);
         let init_v = v8_str(scope, "img");
         let parsed_v: Local<v8::Value> = parsed_obj
@@ -332,51 +272,31 @@ pub(super) unsafe extern "C" fn cb_img_fetch_ok(info: *const FunctionCallbackInf
     } else {
         img_fail(scope, global, img, st);
     }
-}
+});
 
-pub(super) unsafe extern "C" fn cb_img_fetch_err(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(pub(super) fn cb_img_fetch_err(scope, args) {
+    let Some(ctx) = as_arr(args.data()) else {
         return;
     };
-    let Some(img) = ctx
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(img) = idx_obj(scope, ctx, 0) else {
         return;
     };
-    let Some(st) = ctx
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(st) = idx_obj(scope, ctx, 1) else {
         return;
     };
     let global = scope.get_current_context().global(scope);
     img_fail(scope, global, img, st);
-}
+});
 
 // data = [img, st]
-pub(super) unsafe extern "C" fn cb_img_st_load(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(pair) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(pub(super) fn cb_img_st_load(scope, args) {
+    let Some(pair) = as_arr(args.data()) else {
         return;
     };
-    let Some(img) = pair
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(img) = idx_obj(scope, pair, 0) else {
         return;
     };
-    let Some(st) = pair
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(st) = idx_obj(scope, pair, 1) else {
         return;
     };
     let Some(src) = el_get_attr(scope, img, "src").filter(|s| !s.is_empty()) else {
@@ -418,8 +338,7 @@ pub(super) unsafe extern "C" fn cb_img_st_load(info: *const FunctionCallbackInfo
             .and_then(|v| v.to_string(tc))
             .map(|s| s.to_rust_string_lossy(tc))
             .unwrap_or_else(|| "about:blank".to_string());
-        get_prop(tc, global, "URL")
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        prop_fn(tc, global, "URL")
             .and_then(|uc| {
                 let uv = v8_str(tc, &raw);
                 uc.new_instance(tc, &[uv.into()])
@@ -441,8 +360,7 @@ pub(super) unsafe extern "C" fn cb_img_st_load(info: *const FunctionCallbackInfo
     let pov = v8_str(scope, &page_origin);
     ctx.set_index(scope, 2, fuv.into());
     ctx.set_index(scope, 3, pov.into());
-    let start_t = get_prop(scope, global, "performance")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let start_t = prop_obj(scope, global, "performance")
         .and_then(|p| call_method(scope, p, "now", &[]))
         .and_then(|v| v.number_value(scope))
         .unwrap_or(0.0);
@@ -475,7 +393,7 @@ pub(super) unsafe extern "C" fn cb_img_st_load(info: *const FunctionCallbackInfo
     if let Some(p1) = p0.then(scope, f_start) {
         let _ = p1.then2(scope, f_ok, f_err);
     }
-}
+});
 
 fn attach_img_state_impl<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -484,8 +402,7 @@ fn attach_img_state_impl<'s>(
     w_arg: Local<'_, v8::Value>,
     h_arg: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
-    let wm = get_prop(scope, global, "__diting_imgState")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let wm = prop_obj(scope, global, "__diting_imgState")?;
     let st = v8::Object::new(scope);
     set_bool(scope, st, "complete", true);
     set_num(scope, st, "naturalWidth", 0.0);
@@ -518,27 +435,17 @@ fn attach_img_state_impl<'s>(
     Some(st)
 }
 
-pub(super) unsafe extern "C" fn cb_attach_img_state_fn(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(img) = Local::<v8::Object>::try_from(args.get(0)) else {
+webidl_cb!(pub(super) fn cb_attach_img_state_fn(scope, args, mut rv) {
+    let Some(img) = as_obj(args.get(0)) else {
         return;
     };
     let global = scope.get_current_context().global(scope);
     if let Some(st) = attach_img_state_impl(scope, global, img, args.get(1), args.get(2)) {
         rv.set(st.into());
     }
-}
+});
 
-pub(super) unsafe extern "C" fn cb_image_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_image_ctor(scope, args, mut rv) {
     if args.new_target().is_undefined() {
         svg_throw_type(
             scope,
@@ -547,15 +454,11 @@ pub(super) unsafe extern "C" fn cb_image_ctor(info: *const FunctionCallbackInfo)
         return;
     }
     let global = scope.get_current_context().global(scope);
-    let Some(doc) =
-        get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(doc) = prop_obj(scope, global, "document") else {
         return;
     };
     let tag = v8_str(scope, "img");
-    let Some(img) = call_method(scope, doc, "createElement", &[tag.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(img) = call_method(scope, doc, "createElement", &[tag.into()]).and_then(as_obj) else {
         return;
     };
     let w_arg = args.get(0);
@@ -564,24 +467,19 @@ pub(super) unsafe extern "C" fn cb_image_ctor(info: *const FunctionCallbackInfo)
         return;
     };
     if !w_arg.is_undefined() {
-        if let Some(u) = get_prop(scope, st, "w").and_then(|v| v.uint32_value(scope)) {
+        if let Some(u) = prop_u32(scope, st, "w") {
             el_set_attr(scope, img, "width", &u.to_string());
         }
     }
     if !h_arg.is_undefined() {
-        if let Some(u) = get_prop(scope, st, "h").and_then(|v| v.uint32_value(scope)) {
+        if let Some(u) = prop_u32(scope, st, "h") {
             el_set_attr(scope, img, "height", &u.to_string());
         }
     }
     rv.set(img.into());
-}
+});
 
-pub(super) unsafe extern "C" fn cb_audio_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_audio_ctor(scope, args, mut rv) {
     if args.new_target().is_undefined() {
         svg_throw_type(
             scope,
@@ -590,15 +488,11 @@ pub(super) unsafe extern "C" fn cb_audio_ctor(info: *const FunctionCallbackInfo)
         return;
     }
     let global = scope.get_current_context().global(scope);
-    let Some(doc) =
-        get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(doc) = prop_obj(scope, global, "document") else {
         return;
     };
     let tag = v8_str(scope, "audio");
-    let Some(aud) = call_method(scope, doc, "createElement", &[tag.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(aud) = call_method(scope, doc, "createElement", &[tag.into()]).and_then(as_obj) else {
         return;
     };
     el_set_attr(scope, aud, "preload", "auto");
@@ -611,7 +505,7 @@ pub(super) unsafe extern "C" fn cb_audio_ctor(info: *const FunctionCallbackInfo)
         el_set_attr(scope, aud, "src", &s);
     }
     rv.set(aud.into());
-}
+});
 
 // ---------- Body-Window reflecting on* cluster ------------------------------
 
@@ -647,10 +541,9 @@ fn body_window_inline<'s>(
     global: Local<'_, v8::Object>,
     key: Local<'_, v8::Value>,
 ) -> Local<'s, v8::Value> {
-    if let Some(body) = get_prop(scope, global, "document")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(body) = prop_obj(scope, global, "document")
         .and_then(|d| get_prop(scope, d, "body"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     {
         let is_body = get_prop(scope, body, "localName")
             .and_then(|v| v.to_string(scope))
@@ -691,15 +584,14 @@ pub(crate) fn sync_body_frameset_inline_handler(
     }
     let ev_name_str = &attr_name[2..];
     let ev_name = v8_str(scope, ev_name_str);
-    let in_body_set = get_prop(scope, global, "_BODY_WINDOW_EVENT_SET")
-        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
+    let in_body_set = prop_set(scope, global, "_BODY_WINDOW_EVENT_SET")
         .is_some_and(|set| set.has(scope, ev_name.into()).unwrap_or(false));
     if !in_body_set {
         return;
     }
     let store = get_prop(scope, global, "__windowOnHandlers")
         .filter(|v| !v.is_null_or_undefined())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .unwrap_or_else(|| {
             let s = v8::Object::new(scope);
             set_prop(scope, global, "__windowOnHandlers", s.into());
@@ -724,31 +616,17 @@ pub(crate) fn sync_body_frameset_inline_handler(
     }
 }
 
-pub(super) unsafe extern "C" fn cb_body_win_inline_fn(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_body_win_inline_fn(scope, global, args, mut rv) {
     rv.set(body_window_inline(scope, global, args.get(0)));
-}
+});
 
-pub(super) unsafe extern "C" fn cb_body_win_on_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_body_win_on_get(scope, global, args, mut rv) {
     let Some(key_v) = read_patch_slot(scope, args.data()) else {
         rv.set_null();
         return;
     };
     if let Ok(key_nm) = Local::<Name>::try_from(key_v) {
-        if let Some(store) = get_prop(scope, global, "__windowOnHandlers")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(store) = prop_obj(scope, global, "__windowOnHandlers") {
             if store.has_own_property(scope, key_nm).unwrap_or(false) {
                 if let Some(hit) = store.get(scope, key_v) {
                     rv.set(hit);
@@ -758,23 +636,15 @@ pub(super) unsafe extern "C" fn cb_body_win_on_get(info: *const FunctionCallback
         }
     }
     rv.set(body_window_inline(scope, global, key_v));
-}
+});
 
-pub(super) unsafe extern "C" fn cb_plain_win_on_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_plain_win_on_get(scope, global, args, mut rv) {
     let Some(key_v) = read_patch_slot(scope, args.data()) else {
         rv.set_null();
         return;
     };
     if let Ok(key_nm) = Local::<Name>::try_from(key_v) {
-        if let Some(store) = get_prop(scope, global, "__windowOnHandlers")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(store) = prop_obj(scope, global, "__windowOnHandlers") {
             if store.has_own_property(scope, key_nm).unwrap_or(false) {
                 if let Some(hit) = store.get(scope, key_v) {
                     rv.set(hit);
@@ -784,14 +654,9 @@ pub(super) unsafe extern "C" fn cb_plain_win_on_get(info: *const FunctionCallbac
         }
     }
     rv.set_null();
-}
+});
 
-pub(super) unsafe extern "C" fn cb_body_win_on_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_body_win_on_set(scope, global, args) {
     let Some(key_v) = read_patch_slot(scope, args.data()) else {
         return;
     };
@@ -803,7 +668,7 @@ pub(super) unsafe extern "C" fn cb_body_win_on_set(info: *const FunctionCallback
     };
     let store = get_prop(scope, global, "__windowOnHandlers")
         .filter(|v| !v.is_null_or_undefined())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .unwrap_or_else(|| {
             let s = v8::Object::new(scope);
             set_prop(scope, global, "__windowOnHandlers", s.into());
@@ -814,19 +679,13 @@ pub(super) unsafe extern "C" fn cb_body_win_on_set(info: *const FunctionCallback
     if let Some(ev_name) = prop.strip_prefix("on") {
         crate::native::event_target::sync_on_handler_listener(scope, global, ev_name, fn_v);
     }
-}
+});
 
-pub(super) unsafe extern "C" fn cb_install_win_on_handlers(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Some(names_arr) = get_prop(scope, global, "_WINDOW_EVENT_NAMES")
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(pub(super) fn cb_install_win_on_handlers(scope, global, _) {
+    let Some(names_arr) = prop_arr(scope, global, "_WINDOW_EVENT_NAMES") else {
         return;
     };
-    let body_set = get_prop(scope, global, "_BODY_WINDOW_EVENT_SET")
-        .and_then(|v| Local::<v8::Set>::try_from(v).ok());
+    let body_set = prop_set(scope, global, "_BODY_WINDOW_EVENT_SET");
     let get_k = v8_str(scope, "get");
 
     for i in 0..names_arr.length() {
@@ -843,7 +702,7 @@ pub(super) unsafe extern "C" fn cb_install_win_on_handlers(info: *const Function
 
         if let Some(cur_d) = global
             .get_own_property_descriptor(scope, key_nm)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
         {
             let has_get = cur_d.has(scope, get_k.into()).unwrap_or(false);
             let val_is_fn = get_prop(scope, cur_d, "value").is_some_and(|v| v.is_function());
@@ -872,7 +731,7 @@ pub(super) unsafe extern "C" fn cb_install_win_on_handlers(info: *const Function
         d.set_configurable(true);
         let _ = global.define_property(scope, key_nm, &d);
     }
-}
+});
 
 pub(super) fn install_image_audio_and_body_win(
     scope: &mut v8::PinScope<'_, '_>,
@@ -964,39 +823,27 @@ pub(super) fn eval_valid_invalid_pseudo(
     el: Local<'_, v8::Object>,
     want_valid: bool,
 ) -> Option<bool> {
-    let ln = get_prop(scope, el, "localName")
-        .and_then(|v| v.to_string(scope))
-        .map(|s| s.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let ln = prop_to_str(scope, el, "localName").unwrap_or_default();
     if matches!(ln.as_str(), "input" | "select" | "textarea" | "button") {
-        let wv = get_prop(scope, el, "willValidate").is_some_and(|v| v.boolean_value(scope));
+        let wv = prop_bool(scope, el, "willValidate");
         if !wv {
             return Some(false);
         }
-        let valid = get_prop(scope, el, "validity")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        let valid = prop_obj(scope, el, "validity")
             .and_then(|vs| get_prop(scope, vs, "valid"))
             .is_some_and(|v| v.boolean_value(scope));
         return Some(if want_valid { valid } else { !valid });
     }
     if matches!(ln.as_str(), "form" | "fieldset") {
         let sel = v8_str(scope, "input, select, textarea, button");
-        let list = call_method(scope, el, "querySelectorAll", &[sel.into()])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        let list = call_method(scope, el, "querySelectorAll", &[sel.into()]).and_then(as_obj);
         let mut all_valid = true;
         if let Some(lo) = list {
-            let len = get_prop(scope, lo, "length")
-                .and_then(|v| v.uint32_value(scope))
-                .unwrap_or(0);
+            let len = prop_u32(scope, lo, "length").unwrap_or(0);
             for i in 0..len {
-                if let Some(ctrl) = lo
-                    .get_index(scope, i)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
-                    if get_prop(scope, ctrl, "willValidate").is_some_and(|v| v.boolean_value(scope))
-                    {
-                        let ok = get_prop(scope, ctrl, "validity")
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                if let Some(ctrl) = idx_obj(scope, lo, i) {
+                    if prop_bool(scope, ctrl, "willValidate") {
+                        let ok = prop_obj(scope, ctrl, "validity")
                             .and_then(|vs| get_prop(scope, vs, "valid"))
                             .is_some_and(|v| v.boolean_value(scope));
                         if !ok {

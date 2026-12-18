@@ -1,7 +1,7 @@
 //! Phase D2b: Native `Element` interaction (`click`, `focus`, `blur`), Popover API,
 //! `attachInternals`, and `dataset` `v8::Proxy`.
 
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::Local;
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::crypto_keys_d1p::{set_bool, set_str};
@@ -14,6 +14,10 @@ use super::finalize_window::{
 use super::htmlelem_core_d2::def_own_hidden;
 use super::svg_lists_d1q::reflect_get;
 use super::svg_values_d1q::{set_num, svg_dacc, svg_dmth, svg_throw_dom};
+use super::v8_util::{
+    as_arr, as_map, as_obj, idx_bool, idx_obj, idx_u32, prop_bool, prop_fn, prop_i32, prop_obj,
+    prop_str_lossy, prop_u32, webidl_cb,
+};
 
 pub(crate) fn domcore_elem_ext_external_refs() -> [RawCb; 17] {
     [
@@ -39,11 +43,7 @@ pub(crate) fn domcore_elem_ext_external_refs() -> [RawCb; 17] {
 
 // ---------- click / focus / blur --------------------------------------------
 
-unsafe extern "C" fn cb_el_click(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_el_click(scope, args) {
     let this = args.this();
     let global = scope.get_current_context().global(scope);
     if call_global(scope, global, "_isFormControlDisabled", &[this.into()])
@@ -61,15 +61,13 @@ unsafe extern "C" fn cb_el_click(info: *const FunctionCallbackInfo) {
             .and_then(|v| v.to_string(scope))
             .is_some_and(|s| s.to_rust_string_lossy(scope).eq_ignore_ascii_case("file"));
         if is_file {
-            let gen = get_prop(scope, global, "__ditingFileChooser")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            let gen = prop_obj(scope, global, "__ditingFileChooser")
                 .and_then(|o| get_prop(scope, o, "gen"))
                 .and_then(|v| v.number_value(scope))
                 .filter(|n| !n.is_nan())
                 .map(|n| n + 1.0)
                 .unwrap_or(1.0);
-            let now = get_prop(scope, global, "Date")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            let now = prop_obj(scope, global, "Date")
                 .and_then(|d| call_method(scope, d, "now", &[]))
                 .and_then(|v| v.number_value(scope))
                 .unwrap_or(0.0);
@@ -80,7 +78,7 @@ unsafe extern "C" fn cb_el_click(info: *const FunctionCallbackInfo) {
             set_prop(scope, global, "__ditingFileChooser", rec.into());
         }
     }
-    if get_prop(scope, this, "_ditingClickInProgress").is_some_and(|v| v.boolean_value(scope)) {
+    if prop_bool(scope, this, "_ditingClickInProgress") {
         return;
     }
     let bt = v8::Boolean::new(scope, true);
@@ -89,9 +87,7 @@ unsafe extern "C" fn cb_el_click(info: *const FunctionCallbackInfo) {
         v8::tc_scope!(let tc, scope);
         let flip = call_global(tc, global, "_preClickFlip", &[this.into()])
             .unwrap_or_else(|| v8::null(tc).into());
-        if let Some(me_ctor) =
-            get_prop(tc, global, "MouseEvent").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        {
+        if let Some(me_ctor) = prop_fn(tc, global, "MouseEvent") {
             let init = v8::Object::new(tc);
             set_bool(tc, init, "bubbles", true);
             set_bool(tc, init, "cancelable", true);
@@ -102,12 +98,10 @@ unsafe extern "C" fn cb_el_click(info: *const FunctionCallbackInfo) {
                         let _ = call_global(tc, global, "_cancelPreClickFlip", &[flip]);
                     } else {
                         let _ = call_global(tc, global, "_commitPreClickFlip", &[flip]);
-                        let reverted = Local::<v8::Object>::try_from(flip)
-                            .ok()
+                        let reverted = as_obj(flip)
                             .filter(|_| flip.boolean_value(tc))
                             .and_then(|fo| {
-                                let el_o = get_prop(tc, fo, "el")
-                                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+                                let el_o = prop_obj(tc, fo, "el")?;
                                 let cur_c = get_prop(tc, el_o, "checked")?;
                                 let old_c = get_prop(tc, fo, "oldChecked")?;
                                 Some(!cur_c.strict_equals(old_c))
@@ -125,13 +119,9 @@ unsafe extern "C" fn cb_el_click(info: *const FunctionCallbackInfo) {
             tc.rethrow();
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_el_focus(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_el_focus(scope, args) {
     let this = args.this();
     let global = scope.get_current_context().global(scope);
     if call_global(scope, global, "_isFormControlDisabled", &[this.into()])
@@ -140,11 +130,7 @@ unsafe extern "C" fn cb_el_focus(info: *const FunctionCallbackInfo) {
         return;
     }
     // HTML §4.10.4: focusing a non-focusable <label> forwards focus to its labeled control.
-    if get_prop(scope, this, "localName")
-        .map(|v| v.to_rust_string_lossy(scope))
-        .as_deref()
-        == Some("label")
-    {
+    if prop_str_lossy(scope, this, "localName").as_deref() == Some("label") {
         let tk = v8_str(scope, "tabindex");
         let has_valid_tabindex = call_method(scope, this, "getAttribute", &[tk.into()])
             .filter(|v| v.is_string())
@@ -157,15 +143,12 @@ unsafe extern "C" fn cb_el_focus(info: *const FunctionCallbackInfo) {
                     .unwrap_or(t);
                 rest.chars().next().is_some_and(|c| c.is_ascii_digit())
             });
-        let is_hidden = get_prop(scope, this, "style")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        let is_hidden = prop_obj(scope, this, "style")
             .and_then(|st| get_prop(scope, st, "display"))
             .map(|v| v.to_rust_string_lossy(scope))
             .is_some_and(|d| d.eq_ignore_ascii_case("none"));
         if !has_valid_tabindex || is_hidden {
-            if let Some(ctrl) =
-                get_prop(scope, this, "control").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(ctrl) = prop_obj(scope, this, "control") {
                 let _ = call_method(scope, ctrl, "focus", &[args.get(0)]);
             }
             return;
@@ -173,8 +156,7 @@ unsafe extern "C" fn cb_el_focus(info: *const FunctionCallbackInfo) {
     }
     let opt_arg = args.get(0);
     let explicit_fv = if opt_arg.is_object() && !opt_arg.is_null() {
-        Local::<v8::Object>::try_from(opt_arg)
-            .ok()
+        as_obj(opt_arg)
             .and_then(|o| get_prop(scope, o, "focusVisible"))
             .filter(|v| !v.is_undefined())
             .map(|v| v.boolean_value(scope))
@@ -195,10 +177,7 @@ unsafe extern "C" fn cb_el_focus(info: *const FunctionCallbackInfo) {
             .unwrap_or((-1, false, true));
 
     if get_prop(scope, global, "__diting_focused").is_some_and(|v| v.strict_equals(this.into())) {
-        if let (Some(fv), Some(nid)) = (
-            explicit_fv,
-            get_prop(scope, this, "_nid").and_then(|v| v.int32_value(scope)),
-        ) {
+        if let (Some(fv), Some(nid)) = (explicit_fv, prop_i32(scope, this, "_nid")) {
             let nv = v8::Integer::new(scope, nid);
             let tr = v8::Boolean::new(scope, true);
             let vv = v8::Boolean::new(scope, fv);
@@ -233,7 +212,7 @@ unsafe extern "C" fn cb_el_focus(info: *const FunctionCallbackInfo) {
     // Set `:focus-visible` state BEFORE synchronously dispatching `focus` and
     // `focusin` so event listeners reading `getComputedStyle(el)` or
     // `el.matches(":focus-visible")` observe the updated state immediately.
-    if let Some(nid) = get_prop(scope, this, "_nid").and_then(|v| v.int32_value(scope)) {
+    if let Some(nid) = prop_i32(scope, this, "_nid") {
         let visible = match explicit_fv {
             Some(v) => v,
             None => {
@@ -259,10 +238,8 @@ unsafe extern "C" fn cb_el_focus(info: *const FunctionCallbackInfo) {
     if call_global(scope, global, "_ns_isTextEntry", &[this.into()])
         .is_some_and(|v| v.boolean_value(scope))
     {
-        let ss = get_prop(scope, global, "_ns_selectionStart")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-        let se = get_prop(scope, global, "_ns_selectionEnd")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        let ss = prop_obj(scope, global, "_ns_selectionStart");
+        let se = prop_obj(scope, global, "_ns_selectionEnd");
         let unset = ss
             .and_then(|m| call_method(scope, m, "get", &[this.into()]))
             .is_none_or(|v| v.is_null_or_undefined());
@@ -282,9 +259,7 @@ unsafe extern "C" fn cb_el_focus(info: *const FunctionCallbackInfo) {
             let _ = call_global(scope, global, "_ns_mirrorSelection", &[this.into()]);
         }
     }
-    if let Some(fe_ctor) =
-        get_prop(scope, global, "FocusEvent").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    if let Some(fe_ctor) = prop_fn(scope, global, "FocusEvent") {
         let rel = prev_focused.unwrap_or_else(|| v8::null(scope).into());
         let init1 = v8::Object::new(scope);
         set_bool(scope, init1, "bubbles", false);
@@ -303,8 +278,7 @@ unsafe extern "C" fn cb_el_focus(info: *const FunctionCallbackInfo) {
             let _ = call_method(scope, this, "dispatchEvent", &[ev2.into()]);
         }
     }
-    let prevent = Local::<v8::Object>::try_from(args.get(0))
-        .ok()
+    let prevent = as_obj(args.get(0))
         .and_then(|o| get_prop(scope, o, "preventScroll"))
         .is_some_and(|v| v.boolean_value(scope));
     if !prevent {
@@ -314,19 +288,15 @@ unsafe extern "C" fn cb_el_focus(info: *const FunctionCallbackInfo) {
         set_str(tc, opts, "inline", "nearest");
         let _ = call_method(tc, this, "scrollIntoView", &[opts.into()]);
     }
-}
+});
 
-unsafe extern "C" fn cb_el_blur(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_el_blur(scope, args) {
     let this = args.this();
     let global = scope.get_current_context().global(scope);
     if get_prop(scope, global, "__diting_focused").is_some_and(|v| v.strict_equals(this.into())) {
         let _ = call_global(scope, global, "_fireBlurFamily", &[this.into()]);
     }
-}
+});
 
 // ---------- Popover API -----------------------------------------------------
 
@@ -342,8 +312,8 @@ fn popover_attr_value<'s>(
     }
     let cmd = v8_str(scope, "attribute_names");
     let nid = nid_val(scope, el);
-    if let Some(names) = call_global(scope, global, "_domParse", &[cmd.into(), nid])
-        .and_then(|x| Local::<v8::Array>::try_from(x).ok())
+    if let Some(names) =
+        call_global(scope, global, "_domParse", &[cmd.into(), nid]).and_then(as_arr)
     {
         for i in 0..names.length() {
             if let Some(nv) = names.get_index(scope, i).and_then(|x| x.to_string(scope)) {
@@ -372,8 +342,8 @@ fn popover_remove_attr(
     }
     let cmd = v8_str(scope, "attribute_names");
     let nid = nid_val(scope, el);
-    if let Some(names) = call_global(scope, global, "_domParse", &[cmd.into(), nid])
-        .and_then(|x| Local::<v8::Array>::try_from(x).ok())
+    if let Some(names) =
+        call_global(scope, global, "_domParse", &[cmd.into(), nid]).and_then(as_arr)
     {
         for i in 0..names.length() {
             if let Some(nv) = names.get_index(scope, i).and_then(|x| x.to_string(scope)) {
@@ -408,7 +378,7 @@ fn check_popover_validity(
     if (expected_showing && !showing) || (!expected_showing && showing) {
         return Some(false);
     }
-    if !get_prop(scope, el, "isConnected").is_some_and(|v| v.boolean_value(scope)) {
+    if !prop_bool(scope, el, "isConnected") {
         svg_throw_dom(
             scope,
             "Invalid on popover elements which aren't connected",
@@ -427,8 +397,7 @@ fn make_pop_toggle_ev<'s>(
     new_s: &str,
     cancelable: bool,
 ) -> Option<Local<'s, v8::Object>> {
-    let te = get_prop(scope, global, "ToggleEvent")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let te = prop_fn(scope, global, "ToggleEvent")?;
     let init = v8::Object::new(scope);
     set_str(scope, init, "oldState", old_s);
     set_str(scope, init, "newState", new_s);
@@ -440,9 +409,7 @@ fn make_pop_toggle_ev<'s>(
 }
 
 fn bump_popover_toggle_gen(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> u32 {
-    let cur = get_prop(scope, el, "_popoverToggleGen")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
+    let cur = prop_u32(scope, el, "_popoverToggleGen").unwrap_or(0);
     let next = cur.wrapping_add(1).max(1);
     let nv = v8::Integer::new_from_unsigned(scope, next);
     def_own_hidden(scope, el, "_popoverToggleGen", nv.into());
@@ -472,33 +439,19 @@ fn schedule_popover_toggle(
     }
 }
 
-unsafe extern "C" fn cb_popover_timer(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(arr) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_popover_timer(scope, args) {
+    let Some(arr) = as_arr(args.data()) else {
         return;
     };
-    let Some(el) = arr
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(el) = idx_obj(scope, arr, 0) else {
         return;
     };
-    let expected_gen = arr
-        .get_index(scope, 2)
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
-    let cur_gen = get_prop(scope, el, "_popoverToggleGen")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
+    let expected_gen = idx_u32(scope, arr, 2).unwrap_or(0);
+    let cur_gen = prop_u32(scope, el, "_popoverToggleGen").unwrap_or(0);
     if expected_gen != 0 && cur_gen != expected_gen {
         return;
     }
-    let opening = arr
-        .get_index(scope, 1)
-        .is_some_and(|v| v.boolean_value(scope));
+    let opening = idx_bool(scope, arr, 1);
     let global = scope.get_current_context().global(scope);
     v8::tc_scope!(let tc, scope);
     let (o, n) = if opening {
@@ -509,7 +462,7 @@ unsafe extern "C" fn cb_popover_timer(info: *const FunctionCallbackInfo) {
     if let Some(ev) = make_pop_toggle_ev(tc, global, "toggle", o, n, false) {
         let _ = call_method(tc, el, "dispatchEvent", &[ev.into()]);
     }
-}
+});
 
 fn sync_popover_open(
     scope: &mut v8::PinScope<'_, '_>,
@@ -554,13 +507,7 @@ pub(crate) fn popover_type_maybe_changed(
     }
 }
 
-unsafe extern "C" fn cb_popover_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_popover_get(scope, global, args, mut rv) {
     let Some(raw) = popover_attr_value(scope, global, args.this()) else {
         rv.set_null();
         return;
@@ -575,13 +522,9 @@ unsafe extern "C" fn cb_popover_get(info: *const FunctionCallbackInfo) {
         _ => "manual",
     };
     rv.set(v8_str(scope, out).into());
-}
+});
 
-unsafe extern "C" fn cb_popover_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_popover_set(scope, args) {
     let this = args.this();
     let v = args.get(0);
     let global = scope.get_current_context().global(scope);
@@ -594,13 +537,9 @@ unsafe extern "C" fn cb_popover_set(info: *const FunctionCallbackInfo) {
     };
     let pk = v8_str(scope, "popover");
     let _ = call_method(scope, this, "setAttribute", &[pk.into(), vs.into()]);
-}
+});
 
-unsafe extern "C" fn cb_show_popover(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_show_popover(scope, args) {
     let this = args.this();
     if check_popover_validity(scope, this, false) != Some(true) {
         return;
@@ -620,13 +559,9 @@ unsafe extern "C" fn cb_show_popover(info: *const FunctionCallbackInfo) {
     def_own_hidden(scope, this, "_popoverState", sh.into());
     sync_popover_open(scope, global, this, true);
     schedule_popover_toggle(scope, global, this, true);
-}
+});
 
-unsafe extern "C" fn cb_hide_popover(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_hide_popover(scope, args) {
     let this = args.this();
     if check_popover_validity(scope, this, true) != Some(true) {
         return;
@@ -639,17 +574,12 @@ unsafe extern "C" fn cb_hide_popover(info: *const FunctionCallbackInfo) {
     def_own_hidden(scope, this, "_popoverState", hd.into());
     sync_popover_open(scope, global, this, false);
     schedule_popover_toggle(scope, global, this, false);
-}
+});
 
-unsafe extern "C" fn cb_toggle_popover(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_toggle_popover(scope, args, mut rv) {
     let this = args.this();
     let mut force = args.get(0);
-    if let Ok(oo) = Local::<v8::Object>::try_from(force) {
+    if let Some(oo) = as_obj(force) {
         force = get_prop(scope, oo, "force").unwrap_or_else(|| v8::undefined(scope).into());
     }
     let showing = get_prop(scope, this, "_popoverState")
@@ -668,22 +598,16 @@ unsafe extern "C" fn cb_toggle_popover(info: *const FunctionCallbackInfo) {
         .and_then(|v| v.to_string(scope))
         .is_some_and(|s| s.to_rust_string_lossy(scope) == "showing");
     rv.set_bool(now_showing);
-}
+});
 
 // ---------- attachInternals & dataset Proxy ---------------------------------
 
-unsafe extern "C" fn cb_attach_internals(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_attach_internals(scope, args, mut rv) {
     let this = args.this();
     let global = scope.get_current_context().global(scope);
-    let reg = get_prop(scope, global, "customElements")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let reg = prop_obj(scope, global, "customElements")
         .and_then(|ce| get_prop(scope, ce, "_registry"))
-        .and_then(|v| Local::<v8::Map>::try_from(v).ok());
+        .and_then(as_map);
     let ln = get_prop(scope, this, "localName").unwrap_or_else(|| v8_str(scope, "").into());
     let has_def = reg
         .and_then(|r| r.get(scope, ln))
@@ -707,7 +631,7 @@ unsafe extern "C" fn cb_attach_internals(info: *const FunctionCallbackInfo) {
         );
         return;
     }
-    if get_prop(scope, this, "_internalsAttached").is_some_and(|v| v.boolean_value(scope)) {
+    if prop_bool(scope, this, "_internalsAttached") {
         svg_throw_dom(
             scope,
             "Failed to execute 'attachInternals' on 'HTMLElement': ElementInternals for the specified element was already attached.",
@@ -717,14 +641,12 @@ unsafe extern "C" fn cb_attach_internals(info: *const FunctionCallbackInfo) {
     }
     let bt = v8::Boolean::new(scope, true);
     def_own_hidden(scope, this, "_internalsAttached", bt.into());
-    if let Some(ei_ctor) = get_prop(scope, global, "ElementInternals")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    if let Some(ei_ctor) = prop_fn(scope, global, "ElementInternals") {
         if let Some(inst) = ei_ctor.new_instance(scope, &[this.into()]) {
             rv.set(inst.into());
         }
     }
-}
+});
 
 fn camel_to_data_attr(k: &str) -> String {
     let mut out = String::with_capacity(5 + k.len() + 4);
@@ -772,18 +694,13 @@ fn ds_elem<'s>(
     data: Local<'_, v8::Value>,
     target: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
-    let wm = read_patch_slot(scope, data).and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let wm = read_patch_slot(scope, data).and_then(as_obj)?;
     wm_get(scope, wm, target)
         .filter(|v| !v.is_undefined())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
 }
 
-unsafe extern "C" fn cb_ds_px_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_ds_px_get(scope, args, mut rv) {
     let target = args.get(0);
     let k = args.get(1);
     let receiver = args.get(2);
@@ -803,27 +720,20 @@ unsafe extern "C" fn cb_ds_px_get(info: *const FunctionCallbackInfo) {
         }
     }
     let global = scope.get_current_context().global(scope);
-    if let Ok(to) = Local::<v8::Object>::try_from(target) {
+    if let Some(to) = as_obj(target) {
         if let Some(v) = reflect_get(scope, global, to, k, receiver) {
             rv.set(v);
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_ds_px_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_ds_px_set(scope, args, mut rv) {
     let target = args.get(0);
     let k = args.get(1);
     let v = args.get(2);
     if !k.is_string() {
         let global = scope.get_current_context().global(scope);
-        if let Some(refl) =
-            get_prop(scope, global, "Reflect").and_then(|x| Local::<v8::Object>::try_from(x).ok())
-        {
+        if let Some(refl) = prop_obj(scope, global, "Reflect") {
             if let Some(r) = call_method(scope, refl, "set", &[target, k, v, args.get(3)]) {
                 rv.set(r);
             }
@@ -864,14 +774,9 @@ unsafe extern "C" fn cb_ds_px_set(info: *const FunctionCallbackInfo) {
         }
         rv.set_bool(true);
     }
-}
+});
 
-unsafe extern "C" fn cb_ds_px_has(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_ds_px_has(scope, args, mut rv) {
     let target = args.get(0);
     let k = args.get(1);
     if k.is_string() {
@@ -890,26 +795,18 @@ unsafe extern "C" fn cb_ds_px_has(info: *const FunctionCallbackInfo) {
         }
     }
     let global = scope.get_current_context().global(scope);
-    let ok = get_prop(scope, global, "Reflect")
-        .and_then(|x| Local::<v8::Object>::try_from(x).ok())
+    let ok = prop_obj(scope, global, "Reflect")
         .and_then(|r| call_method(scope, r, "has", &[target, k]))
         .is_some_and(|x| x.boolean_value(scope));
     rv.set_bool(ok);
-}
+});
 
-unsafe extern "C" fn cb_ds_px_del(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_ds_px_del(scope, args, mut rv) {
     let target = args.get(0);
     let k = args.get(1);
     if !k.is_string() {
         let global = scope.get_current_context().global(scope);
-        if let Some(refl) =
-            get_prop(scope, global, "Reflect").and_then(|x| Local::<v8::Object>::try_from(x).ok())
-        {
+        if let Some(refl) = prop_obj(scope, global, "Reflect") {
             if let Some(r) = call_method(scope, refl, "deleteProperty", &[target, k]) {
                 rv.set(r);
             }
@@ -929,21 +826,16 @@ unsafe extern "C" fn cb_ds_px_del(info: *const FunctionCallbackInfo) {
         }
         rv.set_bool(true);
     }
-}
+});
 
-unsafe extern "C" fn cb_ds_px_keys(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_ds_px_keys(scope, args, mut rv) {
     let out = v8::Array::new(scope, 0);
     if let Some(el) = ds_elem(scope, args.data(), args.get(0)) {
         let global = scope.get_current_context().global(scope);
         let cmd = v8_str(scope, "attribute_names");
         let nid = nid_val(scope, el);
-        if let Some(names) = call_global(scope, global, "_domParse", &[cmd.into(), nid])
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        if let Some(names) =
+            call_global(scope, global, "_domParse", &[cmd.into(), nid]).and_then(as_arr)
         {
             let mut oi = 0u32;
             for i in 0..names.length() {
@@ -959,14 +851,9 @@ unsafe extern "C" fn cb_ds_px_keys(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set(out.into());
-}
+});
 
-unsafe extern "C" fn cb_ds_px_gopd(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_ds_px_gopd(scope, args, mut rv) {
     let target = args.get(0);
     let k = args.get(1);
     if k.is_string() {
@@ -990,44 +877,28 @@ unsafe extern "C" fn cb_ds_px_gopd(info: *const FunctionCallbackInfo) {
         }
     }
     let global = scope.get_current_context().global(scope);
-    if let Some(refl) =
-        get_prop(scope, global, "Reflect").and_then(|x| Local::<v8::Object>::try_from(x).ok())
-    {
+    if let Some(refl) = prop_obj(scope, global, "Reflect") {
         if let Some(r) = call_method(scope, refl, "getOwnPropertyDescriptor", &[target, k]) {
             rv.set(r);
         }
     }
-}
+});
 
 // data slot: `[wm, shared_handler_obj]`
-unsafe extern "C" fn cb_dataset_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_dataset_get(scope, args, mut rv) {
     let this = args.this();
     if let Some(ds) = get_prop(scope, this, "_dataset").filter(|v| v.boolean_value(scope)) {
         rv.set(ds);
         return;
     }
-    let Some(st) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(st) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
-    let (Some(wm), Some(handler)) = (
-        st.get_index(scope, 0)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        st.get_index(scope, 1)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-    ) else {
+    let (Some(wm), Some(handler)) = (idx_obj(scope, st, 0), idx_obj(scope, st, 1)) else {
         return;
     };
     let global = scope.get_current_context().global(scope);
-    let Some(dsm_ctor) = get_prop(scope, global, "DOMStringMap")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(dsm_ctor) = prop_fn(scope, global, "DOMStringMap") else {
         return;
     };
     let key =
@@ -1040,7 +911,7 @@ unsafe extern "C" fn cb_dataset_get(info: *const FunctionCallbackInfo) {
         def_own_hidden(scope, this, "_dataset", px.into());
         rv.set(px.into());
     }
-}
+});
 
 pub(crate) fn install_element_ext(
     scope: &mut v8::PinScope<'_, '_>,

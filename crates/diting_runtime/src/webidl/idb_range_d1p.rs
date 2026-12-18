@@ -1,7 +1,7 @@
 //! Phase D1p: Native `IDBKeyRange`, `IDBRecord`, structured-clone/event helpers,
 //! `localStorage` schema persistence, and cross-connection open/park/drain.
 
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
+use v8::{Local, PropertyAttribute};
 
 use super::audio_nodes_d1n::def_acc_on;
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
@@ -10,6 +10,11 @@ use super::idb_keys_d1p::{
     cb_idb_illegal_ctor, def_pub_method, idb_argc, idb_brand, idb_clone_key, idb_cmp, idb_st,
     idb_valid_key_checked, idb_wm, mint_proto_obj, throw_idb_ex, IDB_KEYERR, MAP_REGISTRY, WM_KR,
     WM_RC,
+};
+use super::v8_util::{
+    as_arr, as_fn, as_map, as_obj, as_str, idx_arr, idx_bool, idx_f64, idx_obj, prop_arr,
+    prop_bool, prop_f64, prop_fn, prop_i32, prop_map, prop_obj, prop_str_lossy, set_prop_f64,
+    set_prop_i32, webidl_cb,
 };
 use super::value_families::{build_iface, seal_iface};
 
@@ -72,22 +77,22 @@ pub(super) fn idb_in_range(
     };
     let Some(s) = idb_wm(scope, global, WM_KR)
         .and_then(|wm| wm_get(scope, wm, r.into()))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     else {
         return true;
     };
-    if get_prop(scope, s, "hasLo").is_some_and(|v| v.boolean_value(scope)) {
+    if prop_bool(scope, s, "hasLo") {
         let lo = get_prop(scope, s, "lo").unwrap_or_else(|| v8::undefined(scope).into());
         let c = idb_cmp(scope, k, lo);
-        let lo_open = get_prop(scope, s, "loOpen").is_some_and(|v| v.boolean_value(scope));
+        let lo_open = prop_bool(scope, s, "loOpen");
         if c < 0 || (c == 0 && lo_open) {
             return false;
         }
     }
-    if get_prop(scope, s, "hasHi").is_some_and(|v| v.boolean_value(scope)) {
+    if prop_bool(scope, s, "hasHi") {
         let hi = get_prop(scope, s, "hi").unwrap_or_else(|| v8::undefined(scope).into());
         let c = idb_cmp(scope, k, hi);
-        let hi_open = get_prop(scope, s, "hiOpen").is_some_and(|v| v.boolean_value(scope));
+        let hi_open = prop_bool(scope, s, "hiOpen");
         if c > 0 || (c == 0 && hi_open) {
             return false;
         }
@@ -110,7 +115,7 @@ pub(super) fn idb_to_range<'s>(
         }
         return Ok(None);
     }
-    if let Ok(qo) = Local::<v8::Object>::try_from(q) {
+    if let Some(qo) = as_obj(q) {
         if let Some(wm) = idb_wm(scope, global, WM_KR) {
             if wm_get(scope, wm, qo.into()).is_some_and(|v| !v.is_undefined()) {
                 return Ok(Some(qo));
@@ -130,76 +135,47 @@ pub(super) fn idb_to_range<'s>(
     Ok(idb_new_range(scope, global, k, k, false, false, true, true))
 }
 
-unsafe extern "C" fn cb_kr_lower(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_kr_lower(scope, global, args, mut rv) {
     let Some(s) = idb_brand(scope, global, WM_KR, args.this().into()) else {
         return;
     };
-    if get_prop(scope, s, "hasLo").is_some_and(|v| v.boolean_value(scope)) {
+    if prop_bool(scope, s, "hasLo") {
         if let Some(lo) = get_prop(scope, s, "lo") {
             rv.set(idb_clone_key(scope, lo));
             return;
         }
     }
     rv.set_undefined();
-}
+});
 
-unsafe extern "C" fn cb_kr_upper(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_kr_upper(scope, global, args, mut rv) {
     let Some(s) = idb_brand(scope, global, WM_KR, args.this().into()) else {
         return;
     };
-    if get_prop(scope, s, "hasHi").is_some_and(|v| v.boolean_value(scope)) {
+    if prop_bool(scope, s, "hasHi") {
         if let Some(hi) = get_prop(scope, s, "hi") {
             rv.set(idb_clone_key(scope, hi));
             return;
         }
     }
     rv.set_undefined();
-}
+});
 
-unsafe extern "C" fn cb_kr_lower_open(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_kr_lower_open(scope, global, args, mut rv) {
     let Some(s) = idb_brand(scope, global, WM_KR, args.this().into()) else {
         return;
     };
-    rv.set_bool(get_prop(scope, s, "loOpen").is_some_and(|v| v.boolean_value(scope)));
-}
+    rv.set_bool(prop_bool(scope, s, "loOpen"));
+});
 
-unsafe extern "C" fn cb_kr_upper_open(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_kr_upper_open(scope, global, args, mut rv) {
     let Some(s) = idb_brand(scope, global, WM_KR, args.this().into()) else {
         return;
     };
-    rv.set_bool(get_prop(scope, s, "hiOpen").is_some_and(|v| v.boolean_value(scope)));
-}
+    rv.set_bool(prop_bool(scope, s, "hiOpen"));
+});
 
-unsafe extern "C" fn cb_kr_includes(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_kr_includes(scope, args, mut rv) {
     if !idb_argc(scope, args.length(), 1, "includes", "IDBKeyRange") {
         return;
     }
@@ -225,7 +201,7 @@ unsafe extern "C" fn cb_kr_includes(info: *const FunctionCallbackInfo) {
         Err(()) => return,
     }
     rv.set_bool(idb_in_range(scope, global, Some(args.this()), key));
-}
+});
 
 fn idb_rk<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -244,12 +220,7 @@ fn idb_rk<'s>(
     }
 }
 
-unsafe extern "C" fn cb_kr_only(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_kr_only(scope, args, mut rv) {
     if !idb_argc(scope, args.length(), 1, "only", "IDBKeyRange") {
         return;
     }
@@ -260,14 +231,9 @@ unsafe extern "C" fn cb_kr_only(info: *const FunctionCallbackInfo) {
     if let Some(r) = idb_new_range(scope, global, k, k, false, false, true, true) {
         rv.set(r.into());
     }
-}
+});
 
-unsafe extern "C" fn cb_kr_lower_bound(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_kr_lower_bound(scope, args, mut rv) {
     if !idb_argc(scope, args.length(), 1, "lowerBound", "IDBKeyRange") {
         return;
     }
@@ -280,14 +246,9 @@ unsafe extern "C" fn cb_kr_lower_bound(info: *const FunctionCallbackInfo) {
     if let Some(r) = idb_new_range(scope, global, lo, undef.into(), open, true, true, false) {
         rv.set(r.into());
     }
-}
+});
 
-unsafe extern "C" fn cb_kr_upper_bound(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_kr_upper_bound(scope, args, mut rv) {
     if !idb_argc(scope, args.length(), 1, "upperBound", "IDBKeyRange") {
         return;
     }
@@ -300,14 +261,9 @@ unsafe extern "C" fn cb_kr_upper_bound(info: *const FunctionCallbackInfo) {
     if let Some(r) = idb_new_range(scope, global, undef.into(), hi, true, open, false, true) {
         rv.set(r.into());
     }
-}
+});
 
-unsafe extern "C" fn cb_kr_bound(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_kr_bound(scope, args, mut rv) {
     if !idb_argc(scope, args.length(), 2, "bound", "IDBKeyRange") {
         return;
     }
@@ -346,7 +302,7 @@ unsafe extern "C" fn cb_kr_bound(info: *const FunctionCallbackInfo) {
     if let Some(r) = idb_new_range(scope, global, lo, hi, lo_open, hi_open, true, true) {
         rv.set(r.into());
     }
-}
+});
 
 pub(super) fn idb_mk_record<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -365,13 +321,7 @@ pub(super) fn idb_mk_record<'s>(
     Some(r)
 }
 
-unsafe extern "C" fn cb_rc_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_rc_get(scope, global, args, mut rv) {
     let Some(s) = idb_brand(scope, global, WM_RC, args.this().into()) else {
         return;
     };
@@ -383,7 +333,7 @@ unsafe extern "C" fn cb_rc_get(info: *const FunctionCallbackInfo) {
     if let Some(v) = get_prop(scope, s, field) {
         rv.set(v);
     }
-}
+});
 
 // ============================================================================
 // Structured clone wrapper & EventTarget minting
@@ -401,17 +351,13 @@ fn find_uncloneable<'s>(
     if v.is_null_or_undefined() || !v.is_object() || seen.len() > 64 {
         return None;
     }
-    let Ok(obj) = Local::<v8::Object>::try_from(v) else {
-        return None;
-    };
+    let obj = as_obj(v)?;
     if seen.iter().any(|s| s.strict_equals(obj.into())) {
         return None;
     }
     seen.push(obj);
-    let oc =
-        get_prop(scope, global, "Object").and_then(|x| Local::<v8::Object>::try_from(x).ok())?;
-    let keys = call_method(scope, oc, "keys", &[obj.into()])
-        .and_then(|x| Local::<v8::Array>::try_from(x).ok())?;
+    let oc = prop_obj(scope, global, "Object")?;
+    let keys = call_method(scope, oc, "keys", &[obj.into()]).and_then(as_arr)?;
     for i in 0..keys.length() {
         if let Some(k) = keys.get_index(scope, i) {
             if let Some(sub) = obj.get(scope, k) {
@@ -446,8 +392,7 @@ pub(super) fn idb_clone<'s>(
         return Some(c);
     }
     if let Some(ex) = caught {
-        let is_data_clone = Local::<v8::Object>::try_from(ex)
-            .ok()
+        let is_data_clone = as_obj(ex)
             .and_then(|o| get_prop(scope, o, "name"))
             .is_some_and(|v| v.to_rust_string_lossy(scope) == "DataCloneError");
         if !is_data_clone {
@@ -458,12 +403,11 @@ pub(super) fn idb_clone<'s>(
     let mut seen = Vec::new();
     let bad = find_uncloneable(scope, global, val, &mut seen);
     let what = match bad {
-        Some(b) if b.is_function() => get_prop(scope, global, "Function")
-            .and_then(|x| Local::<v8::Object>::try_from(x).ok())
+        Some(b) if b.is_function() => prop_obj(scope, global, "Function")
             .and_then(|f| get_prop(scope, f, "prototype"))
-            .and_then(|x| Local::<v8::Object>::try_from(x).ok())
+            .and_then(as_obj)
             .and_then(|p| get_prop(scope, p, "toString"))
-            .and_then(|x| Local::<v8::Function>::try_from(x).ok())
+            .and_then(as_fn)
             .and_then(|ts| ts.call(scope, b, &[]))
             .map(|x| x.to_rust_string_lossy(scope))
             .unwrap_or_else(|| "#<Function>".to_string()),
@@ -489,13 +433,11 @@ pub(super) fn mint_idb_et<'s>(
     global: Local<'_, v8::Object>,
     cls_name: &str,
 ) -> Option<Local<'s, v8::Object>> {
-    let refl =
-        get_prop(scope, global, "Reflect").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let refl = prop_obj(scope, global, "Reflect")?;
     let et = get_prop(scope, global, "EventTarget")?;
     let cls = get_prop(scope, global, cls_name)?;
     let empty = v8::Array::new(scope, 0);
-    call_method(scope, refl, "construct", &[et, empty.into(), cls])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    call_method(scope, refl, "construct", &[et, empty.into(), cls]).and_then(as_obj)
 }
 
 pub(super) fn idb_fire(
@@ -518,12 +460,9 @@ pub(super) fn idb_fire_in_tx(
     tx_opt: Option<Local<'_, v8::Object>>,
     t_opt: Option<Local<'_, v8::Object>>,
 ) -> bool {
-    let tap = get_prop(scope, global, "__diting_etErrTap")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let tap = prop_obj(scope, global, "__diting_etErrTap");
     if let Some(tp) = tap {
-        let act = get_prop(scope, tp, "active")
-            .and_then(|v| v.int32_value(scope))
-            .unwrap_or(0);
+        let act = prop_i32(scope, tp, "active").unwrap_or(0);
         let av = v8::Integer::new(scope, act + 1);
         let nv = v8::null(scope);
         set_prop(scope, tp, "active", av.into());
@@ -532,20 +471,16 @@ pub(super) fn idb_fire_in_tx(
     idb_fire(scope, target, ev);
     let mut listener_threw = false;
     if let Some(tp) = tap {
-        let act = get_prop(scope, tp, "active")
-            .and_then(|v| v.int32_value(scope))
-            .unwrap_or(1);
-        let av = v8::Integer::new(scope, (act - 1).max(0));
-        set_prop(scope, tp, "active", av.into());
+        let act = prop_i32(scope, tp, "active").unwrap_or(1);
+        set_prop_i32(scope, tp, "active", (act - 1).max(0));
         if get_prop(scope, tp, "err").is_some_and(|v| !v.is_null_or_undefined()) {
             let nv = v8::null(scope);
             set_prop(scope, tp, "err", nv.into());
             listener_threw = true;
             if let (Some(tx), Some(t)) = (tx_opt, t_opt) {
-                let still_open = !get_prop(scope, t, "aborted")
-                    .is_some_and(|v| v.boolean_value(scope))
-                    && !get_prop(scope, t, "done").is_some_and(|v| v.boolean_value(scope))
-                    && !get_prop(scope, t, "committing").is_some_and(|v| v.boolean_value(scope));
+                let still_open = !prop_bool(scope, t, "aborted")
+                    && !prop_bool(scope, t, "done")
+                    && !prop_bool(scope, t, "committing");
                 if still_open {
                     let abort_err = super::idb_keys_d1p::idb_err(
                         scope,
@@ -568,8 +503,7 @@ pub(super) fn idb_new_event<'s>(
     bubbles: bool,
     cancelable: bool,
 ) -> Option<Local<'s, v8::Object>> {
-    let ctor =
-        get_prop(scope, global, "Event").and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let ctor = prop_fn(scope, global, "Event")?;
     let tv = v8_str(scope, ty);
     if !bubbles && !cancelable {
         return ctor.new_instance(scope, &[tv.into()]);
@@ -608,7 +542,7 @@ pub(super) fn has_array_cycle<'s>(
     v: Local<'s, v8::Value>,
     seen: &mut Vec<Local<'s, v8::Array>>,
 ) -> bool {
-    let Ok(arr) = Local::<v8::Array>::try_from(v) else {
+    let Some(arr) = as_arr(v) else {
         return false;
     };
     if seen.iter().any(|s| s.strict_equals(arr.into())) || seen.len() >= 64 {
@@ -657,13 +591,12 @@ pub(super) fn idb_meta_read_all<'s>(
     global: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
     let origin = super::storage_api::storage_origin(scope, global)?;
-    let ops =
-        get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let ops = prop_obj(scope, global, "_OPS")?;
     let orig_v = v8_str(scope, &origin);
     let raw = call_method(scope, ops, "op_idb_read", &[orig_v.into()])?;
     let raw_s = Local::<v8::String>::try_from(raw).ok()?;
     let parsed = v8::json::parse(scope, raw_s)?;
-    Local::<v8::Object>::try_from(parsed).ok()
+    as_obj(parsed)
 }
 
 pub(super) fn idb_meta_write(
@@ -676,9 +609,7 @@ pub(super) fn idb_meta_write(
     let Some(origin) = super::storage_api::storage_origin(scope, global) else {
         return;
     };
-    let Some(ops) =
-        get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(ops) = prop_obj(scope, global, "_OPS") else {
         return;
     };
     let payload = v8::Object::new(scope);
@@ -701,9 +632,7 @@ pub(super) fn idb_persist_meta(
     rec: Local<'_, v8::Object>,
 ) {
     v8::tc_scope!(let tc, scope);
-    let Some(stores_map) =
-        get_prop(tc, rec, "stores").and_then(|v| Local::<v8::Map>::try_from(v).ok())
-    else {
+    let Some(stores_map) = prop_map(tc, rec, "stores") else {
         return;
     };
     let s_arr = stores_map.as_array(tc);
@@ -711,43 +640,28 @@ pub(super) fn idb_persist_meta(
     let mut out_i = 0u32;
     let mut i = 0u32;
     while i + 1 < s_arr.length() {
-        if let Some(st) = s_arr
-            .get_index(tc, i + 1)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(st) = idx_obj(tc, s_arr, i + 1) {
             let nm = get_prop(tc, st, "name").unwrap_or_else(|| v8_str(tc, "").into());
             let kp = get_prop(tc, st, "keyPath").unwrap_or_else(|| v8::null(tc).into());
-            let ai = if get_prop(tc, st, "autoIncrement").is_some_and(|v| v.boolean_value(tc)) {
+            let ai = if prop_bool(tc, st, "autoIncrement") {
                 1
             } else {
                 0
             };
             let ix_out = v8::Array::new(tc, 0);
-            if let Some(ix_map) =
-                get_prop(tc, st, "indexes").and_then(|v| Local::<v8::Map>::try_from(v).ok())
-            {
+            if let Some(ix_map) = prop_map(tc, st, "indexes") {
                 let ia = ix_map.as_array(tc);
                 let mut j = 0u32;
                 let mut k_idx = 0u32;
                 while j + 1 < ia.length() {
-                    if let Some(ix) = ia
-                        .get_index(tc, j + 1)
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    {
+                    if let Some(ix) = idx_obj(tc, ia, j + 1) {
                         let row = v8::Array::new(tc, 4);
                         let iname =
                             get_prop(tc, ix, "name").unwrap_or_else(|| v8_str(tc, "").into());
                         let ikp =
                             get_prop(tc, ix, "keyPath").unwrap_or_else(|| v8_str(tc, "").into());
-                        let uq = if get_prop(tc, ix, "unique").is_some_and(|v| v.boolean_value(tc))
-                        {
-                            1
-                        } else {
-                            0
-                        };
-                        let me = if get_prop(tc, ix, "multiEntry")
-                            .is_some_and(|v| v.boolean_value(tc))
-                        {
+                        let uq = if prop_bool(tc, ix, "unique") { 1 } else { 0 };
+                        let me = if prop_bool(tc, ix, "multiEntry") {
                             1
                         } else {
                             0
@@ -766,18 +680,14 @@ pub(super) fn idb_persist_meta(
             }
             let seq = get_prop(tc, st, "seq").unwrap_or_else(|| v8::Number::new(tc, 0.0).into());
             let rows_out = v8::Array::new(tc, 0);
-            if let Some(data_map) =
-                get_prop(tc, st, "data").and_then(|v| Local::<v8::Map>::try_from(v).ok())
-            {
+            if let Some(data_map) = prop_map(tc, st, "data") {
                 let da = data_map.as_array(tc);
                 let mut rj = 0u32;
                 let mut r_idx = 0u32;
                 while rj + 1 < da.length() {
-                    if let (Some(enc_k), Some(row_obj)) = (
-                        da.get_index(tc, rj),
-                        da.get_index(tc, rj + 1)
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-                    ) {
+                    if let (Some(enc_k), Some(row_obj)) =
+                        (da.get_index(tc, rj), idx_obj(tc, da, rj + 1))
+                    {
                         let rk = get_prop(tc, row_obj, "key")
                             .unwrap_or_else(|| v8::undefined(tc).into());
                         let rv = get_prop(tc, row_obj, "value")
@@ -812,9 +722,7 @@ pub(super) fn idb_persist_meta(
     set_prop(tc, meta, "v", ver);
     set_prop(tc, meta, "s", stores_out.into());
     if let Some(json_s) = v8::json::stringify(tc, meta.into()) {
-        let rname = get_prop(tc, rec, "name")
-            .map(|v| v.to_rust_string_lossy(tc))
-            .unwrap_or_default();
+        let rname = prop_str_lossy(tc, rec, "name").unwrap_or_default();
         idb_meta_write(tc, global, "set", &rname, Some(json_s.into()));
     }
     if tc.has_caught() {
@@ -829,12 +737,12 @@ pub(super) fn idb_record<'s>(
 ) -> Option<Local<'s, v8::Object>> {
     let reg_map = idb_st(scope, global)?
         .get_index(scope, MAP_REGISTRY)
-        .and_then(|v| Local::<v8::Map>::try_from(v).ok())?;
+        .and_then(as_map)?;
     let nk = v8_str(scope, name);
     if let Some(existing) = reg_map
         .get(scope, nk.into())
         .filter(|v| !v.is_undefined())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     {
         return Some(existing);
     }
@@ -854,26 +762,17 @@ pub(super) fn idb_record<'s>(
                 .unwrap_or(false)
                 .then(|| entries.get(tc, db_k.into()))
                 .flatten()
-                .and_then(|v| Local::<v8::String>::try_from(v).ok())
+                .and_then(as_str)
             {
-                if let Some(meta) =
-                    v8::json::parse(tc, raw_s).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
-                    let ver = get_prop(tc, meta, "v")
-                        .and_then(|v| v.number_value(tc))
+                if let Some(meta) = v8::json::parse(tc, raw_s).and_then(as_obj) {
+                    let ver = prop_f64(tc, meta, "v")
                         .filter(|n| n.is_finite() && *n >= 0.0)
                         .map(|n| n.trunc())
                         .unwrap_or(0.0);
-                    let vv = v8::Number::new(tc, ver);
-                    set_prop(tc, rec, "version", vv.into());
-                    if let Some(sa) =
-                        get_prop(tc, meta, "s").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                    {
+                    set_prop_f64(tc, rec, "version", ver);
+                    if let Some(sa) = prop_arr(tc, meta, "s") {
                         for i in 0..sa.length() {
-                            let Some(s) = sa
-                                .get_index(tc, i)
-                                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                            else {
+                            let Some(s) = idx_arr(tc, sa, i) else {
                                 continue;
                             };
                             let snm_v = s
@@ -884,31 +783,21 @@ pub(super) fn idb_record<'s>(
                                 .get_index(tc, 1)
                                 .filter(|v| !v.is_null_or_undefined())
                                 .unwrap_or_else(|| v8::null(tc).into());
-                            let sai = s.get_index(tc, 2).is_some_and(|v| v.boolean_value(tc));
+                            let sai = idx_bool(tc, s, 2);
                             let sr = idb_new_store_rec(tc, snm_v, skp, sai);
-                            if let (Some(ixs), Some(ixa)) = (
-                                get_prop(tc, sr, "indexes")
-                                    .and_then(|v| Local::<v8::Map>::try_from(v).ok()),
-                                s.get_index(tc, 3)
-                                    .and_then(|v| Local::<v8::Array>::try_from(v).ok()),
-                            ) {
+                            if let (Some(ixs), Some(ixa)) =
+                                (prop_map(tc, sr, "indexes"), idx_arr(tc, s, 3))
+                            {
                                 for j in 0..ixa.length() {
-                                    if let Some(ix) = ixa
-                                        .get_index(tc, j)
-                                        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                                    {
+                                    if let Some(ix) = idx_arr(tc, ixa, j) {
                                         let iname = ix
                                             .get_index(tc, 0)
                                             .unwrap_or_else(|| v8_str(tc, "").into());
                                         let ikp = ix
                                             .get_index(tc, 1)
                                             .unwrap_or_else(|| v8_str(tc, "").into());
-                                        let uq = ix
-                                            .get_index(tc, 2)
-                                            .is_some_and(|v| v.boolean_value(tc));
-                                        let me = ix
-                                            .get_index(tc, 3)
-                                            .is_some_and(|v| v.boolean_value(tc));
+                                        let uq = idx_bool(tc, ix, 2);
+                                        let me = idx_bool(tc, ix, 3);
                                         let irec = v8::Object::new(tc);
                                         let uqb = v8::Boolean::new(tc, uq);
                                         let meb = v8::Boolean::new(tc, me);
@@ -920,25 +809,16 @@ pub(super) fn idb_record<'s>(
                                     }
                                 }
                             }
-                            if let Some(seq_n) = s
-                                .get_index(tc, 4)
-                                .and_then(|v| v.number_value(tc))
-                                .filter(|n| n.is_finite() && *n >= 0.0)
+                            if let Some(seq_n) =
+                                idx_f64(tc, s, 4).filter(|n| n.is_finite() && *n >= 0.0)
                             {
-                                let sq = v8::Number::new(tc, seq_n.floor());
-                                set_prop(tc, sr, "seq", sq.into());
+                                set_prop_f64(tc, sr, "seq", seq_n.floor());
                             }
-                            if let (Some(data_map), Some(ra)) = (
-                                get_prop(tc, sr, "data")
-                                    .and_then(|v| Local::<v8::Map>::try_from(v).ok()),
-                                s.get_index(tc, 5)
-                                    .and_then(|v| Local::<v8::Array>::try_from(v).ok()),
-                            ) {
+                            if let (Some(data_map), Some(ra)) =
+                                (prop_map(tc, sr, "data"), idx_arr(tc, s, 5))
+                            {
                                 for rj in 0..ra.length() {
-                                    let Some(rrow) = ra
-                                        .get_index(tc, rj)
-                                        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                                    else {
+                                    let Some(rrow) = idx_arr(tc, ra, rj) else {
                                         continue;
                                     };
                                     let (Some(enc_v), Some(sk), Some(sv)) = (
@@ -986,17 +866,12 @@ pub(super) fn idb_live_conns<'s>(
     rec: Local<'_, v8::Object>,
 ) -> Vec<Local<'s, v8::Object>> {
     let mut out = Vec::new();
-    let Some(conns) =
-        get_prop(scope, rec, "conns").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(conns) = prop_arr(scope, rec, "conns") else {
         return out;
     };
     for i in 0..conns.length() {
-        if let Some(c) = conns
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            if !get_prop(scope, c, "closed").is_some_and(|v| v.boolean_value(scope)) {
+        if let Some(c) = idx_obj(scope, conns, i) {
+            if !prop_bool(scope, c, "closed") {
                 out.push(c);
             }
         }
@@ -1004,24 +879,18 @@ pub(super) fn idb_live_conns<'s>(
     out
 }
 
-unsafe extern "C" fn cb_idb_drain_mt(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    if let Ok(run_fn) = Local::<v8::Function>::try_from(args.data()) {
+webidl_cb!(fn cb_idb_drain_mt(scope, args) {
+    if let Some(run_fn) = as_fn(args.data()) {
         let undef = v8::undefined(scope);
         let _ = run_fn.call(scope, undef.into(), &[]);
     }
-}
+});
 
 pub(super) fn idb_drain(scope: &mut v8::PinScope<'_, '_>, rec: Local<'_, v8::Object>) {
     if !idb_live_conns(scope, rec).is_empty() {
         return;
     }
-    let Some(parked) =
-        get_prop(scope, rec, "parked").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(parked) = prop_arr(scope, rec, "parked") else {
         return;
     };
     if parked.length() == 0 {
@@ -1037,15 +906,14 @@ pub(super) fn idb_park(
     rec: Local<'_, v8::Object>,
     run: Local<'_, v8::Function>,
 ) {
-    let parked =
-        match get_prop(scope, rec, "parked").and_then(|v| Local::<v8::Array>::try_from(v).ok()) {
-            Some(a) => a,
-            None => {
-                let a = v8::Array::new(scope, 0);
-                set_prop(scope, rec, "parked", a.into());
-                a
-            }
-        };
+    let parked = match prop_arr(scope, rec, "parked") {
+        Some(a) => a,
+        None => {
+            let a = v8::Array::new(scope, 0);
+            set_prop(scope, rec, "parked", a.into());
+            a
+        }
+    };
     parked.set_index(scope, parked.length(), run.into());
     if idb_live_conns(scope, rec).is_empty() {
         idb_drain(scope, rec);

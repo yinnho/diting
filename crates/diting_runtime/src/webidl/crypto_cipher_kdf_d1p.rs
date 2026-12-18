@@ -21,6 +21,7 @@ use super::crypto_subtle_d1p::crypto_modern_d1p::{
 };
 use super::fetch_helpers_d1j::{read_bytes_from_val, vec_to_u8_array};
 use super::finalize_window::RawCb;
+use super::v8_util::{as_obj, prop_obj, prop_str_lossy};
 
 pub(crate) fn crypto_cipher_kdf_external_refs() -> [RawCb; 3] {
     [cb_sc_digest, cb_sc_import_key, cb_sc_export_key]
@@ -286,20 +287,13 @@ pub(super) fn ecdh_derive_bits<'s>(
         ));
     }
     let pm = ec_material(scope, global, pub_o.into())?;
-    let pub_alg = get_prop(scope, pub_o, "algorithm")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let pub_alg = prop_obj(scope, pub_o, "algorithm")
         .and_then(|a| get_prop(scope, a, "name"))
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
-    let pub_type = get_prop(scope, pub_o, "type")
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    let m_crv = get_prop(scope, m, "curve")
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    let pm_crv = get_prop(scope, pm, "curve")
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let pub_type = prop_str_lossy(scope, pub_o, "type").unwrap_or_default();
+    let m_crv = prop_str_lossy(scope, m, "curve").unwrap_or_default();
+    let pm_crv = prop_str_lossy(scope, pm, "curve").unwrap_or_default();
     if pub_alg != "ECDH" || pub_type != "public" || pm_crv != m_crv {
         return Err(sc_dom_err(
             scope,
@@ -342,14 +336,11 @@ pub(super) fn x25519_derive_bits<'s>(
             "InvalidAccessError",
         ));
     }
-    let pub_alg = get_prop(scope, pub_o, "algorithm")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let pub_alg = prop_obj(scope, pub_o, "algorithm")
         .and_then(|a| get_prop(scope, a, "name"))
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
-    let pub_type = get_prop(scope, pub_o, "type")
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let pub_type = prop_str_lossy(scope, pub_o, "type").unwrap_or_default();
     if pub_alg != alg_name || pub_type != "public" {
         return Err(sc_dom_err(
             scope,
@@ -471,9 +462,7 @@ pub(super) fn subtle_cipher<'s>(
         let input = input_src.resolve(scope, cipher_op)?;
         require_base_key(scope, global, key, &alg_name, cipher_op)?;
         let m = rsa_material(scope, global, key.into())?;
-        let ktype = get_prop(scope, key, "type")
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
+        let ktype = prop_str_lossy(scope, key, "type").unwrap_or_default();
         if (encrypt && ktype != "public") || (!encrypt && ktype != "private") {
             return Err(sc_dom_err(
                 scope,
@@ -482,10 +471,9 @@ pub(super) fn subtle_cipher<'s>(
                 "InvalidAccessError",
             ));
         }
-        let hash = get_prop(scope, key, "algorithm")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        let hash = prop_obj(scope, key, "algorithm")
             .and_then(|a| get_prop(scope, a, "hash"))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
             .and_then(|h| get_prop(scope, h, "name"))
             .map(|v| v.to_rust_string_lossy(scope))
             .filter(|s| !s.is_empty())

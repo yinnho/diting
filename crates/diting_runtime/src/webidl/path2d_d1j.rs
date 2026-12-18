@@ -2,13 +2,16 @@
 //!
 //! Replaces: `path2d.js`
 
-use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::{self, Local};
 
 use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
 use super::convert::{throw_dom_exception, throw_type_error};
 use super::dom_wrap_sel_d1h::{mk_ctor, mk_fn};
 use super::finalize_window::{wm_get, wm_set, RawCb};
 use super::tail_dom_canvas::{alloc_patch_slot, new_wm};
+use super::v8_util::{
+    as_arr, as_obj, idx_arr, idx_f64, idx_obj, prop_arr, prop_obj, set_prop_bool, webidl_cb,
+};
 use super::videoframe_d1j::vf_wm;
 
 pub(crate) fn path2d_d1j_external_refs() -> [RawCb; 2] {
@@ -35,18 +38,15 @@ fn p2d_state<'s>(
     this: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Array>> {
     let wm = vf_wm(scope, global, slot)?;
-    wm_get(scope, wm, this.into()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    wm_get(scope, wm, this.into()).and_then(as_arr)
 }
 
 fn p2d_f64(scope: &mut v8::PinScope<'_, '_>, st: Local<'_, v8::Array>, idx: u32) -> f64 {
-    st.get_index(scope, idx)
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0)
+    idx_f64(scope, st, idx).unwrap_or(0.0)
 }
 
 fn p2d_push_pt(scope: &mut v8::PinScope<'_, '_>, cur: Local<'_, v8::Object>, x: f64, y: f64) {
-    if let Some(pts) = get_prop(scope, cur, "p").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    if let Some(pts) = prop_arr(scope, cur, "p") {
         let pt = v8::Array::new(scope, 2);
         let vx = v8::Number::new(scope, x);
         let vy = v8::Number::new(scope, y);
@@ -86,10 +86,7 @@ fn p2d_move_to(scope: &mut v8::PinScope<'_, '_>, st: Local<'_, v8::Array>, x: f6
     let fv = v8::Boolean::new(scope, false);
     set_prop(scope, cur, "p", pts.into());
     set_prop(scope, cur, "c", fv.into());
-    if let Some(subs) = st
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    if let Some(subs) = idx_arr(scope, st, 0) {
         let len = subs.length();
         subs.set_index(scope, len, cur.into());
     }
@@ -105,18 +102,13 @@ fn p2d_ensure_cur<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     st: Local<'_, v8::Array>,
 ) -> Option<Local<'s, v8::Object>> {
-    if let Some(c) = st
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .filter(|o| !o.is_null())
-    {
+    if let Some(c) = idx_obj(scope, st, 1).filter(|o| !o.is_null()) {
         return Some(c);
     }
     let cx = p2d_f64(scope, st, 2);
     let cy = p2d_f64(scope, st, 3);
     p2d_move_to(scope, st, cx, cy);
-    st.get_index(scope, 1)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    idx_obj(scope, st, 1)
 }
 
 fn p2d_line_to(scope: &mut v8::PinScope<'_, '_>, st: Local<'_, v8::Array>, x: f64, y: f64) {
@@ -132,13 +124,8 @@ fn p2d_line_to(scope: &mut v8::PinScope<'_, '_>, st: Local<'_, v8::Array>, x: f6
 }
 
 fn p2d_close_path(scope: &mut v8::PinScope<'_, '_>, st: Local<'_, v8::Array>) {
-    if let Some(cur) = st
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .filter(|o| !o.is_null())
-    {
-        let tv = v8::Boolean::new(scope, true);
-        set_prop(scope, cur, "c", tv.into());
+    if let Some(cur) = idx_obj(scope, st, 1).filter(|o| !o.is_null()) {
+        set_prop_bool(scope, cur, "c", true);
         let nv = v8::null(scope);
         st.set_index(scope, 1, nv.into());
     }
@@ -261,11 +248,7 @@ fn p2d_ellipse(
     let n = ((sweep.abs() / (std::f64::consts::PI / 32.0)).ceil() as usize).clamp(8, 256);
     for i in 1..=n {
         let (px, py) = pt_at(start + sweep * (i as f64) / (n as f64));
-        if let Some(cur) = st
-            .get_index(scope, 1)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .filter(|o| !o.is_null())
-        {
+        if let Some(cur) = idx_obj(scope, st, 1).filter(|o| !o.is_null()) {
             p2d_push_pt(scope, cur, px, py);
         } else {
             p2d_move_to(scope, st, px, py);
@@ -502,18 +485,9 @@ fn p2d_parse_svg(scope: &mut v8::PinScope<'_, '_>, st: Local<'_, v8::Array>, d: 
                     .get_index(scope, 7)
                     .is_some_and(|v| v.is_string() && v.to_rust_string_lossy(scope) == "c")
                 {
-                    if let Some(lc) = st
-                        .get_index(scope, 6)
-                        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                    {
-                        let lx = lc
-                            .get_index(scope, 0)
-                            .and_then(|v| v.number_value(scope))
-                            .unwrap_or(cx);
-                        let ly = lc
-                            .get_index(scope, 1)
-                            .and_then(|v| v.number_value(scope))
-                            .unwrap_or(cy);
+                    if let Some(lc) = idx_arr(scope, st, 6) {
+                        let lx = idx_f64(scope, lc, 0).unwrap_or(cx);
+                        let ly = idx_f64(scope, lc, 1).unwrap_or(cy);
                         (2.0 * cx - lx, 2.0 * cy - ly)
                     } else {
                         (cx, cy)
@@ -543,18 +517,9 @@ fn p2d_parse_svg(scope: &mut v8::PinScope<'_, '_>, st: Local<'_, v8::Array>, d: 
                     .get_index(scope, 7)
                     .is_some_and(|v| v.is_string() && v.to_rust_string_lossy(scope) == "q")
                 {
-                    if let Some(lc) = st
-                        .get_index(scope, 6)
-                        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                    {
-                        let lx = lc
-                            .get_index(scope, 0)
-                            .and_then(|v| v.number_value(scope))
-                            .unwrap_or(cx);
-                        let ly = lc
-                            .get_index(scope, 1)
-                            .and_then(|v| v.number_value(scope))
-                            .unwrap_or(cy);
+                    if let Some(lc) = idx_arr(scope, st, 6) {
+                        let lx = idx_f64(scope, lc, 0).unwrap_or(cx);
+                        let ly = idx_f64(scope, lc, 1).unwrap_or(cy);
                         (2.0 * cx - lx, 2.0 * cy - ly)
                     } else {
                         (cx, cy)
@@ -585,12 +550,7 @@ fn p2d_parse_svg(scope: &mut v8::PinScope<'_, '_>, st: Local<'_, v8::Array>, d: 
     }
 }
 
-unsafe extern "C" fn cb_p2d_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_p2d_ctor(scope, args, mut rv) {
     if !args.is_construct_call() {
         throw_type_error(scope,
             "Failed to construct 'Path2D': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
@@ -618,9 +578,7 @@ unsafe extern "C" fn cb_p2d_ctor(info: *const FunctionCallbackInfo) {
     wm_set(scope, wm, this.into(), st.into());
 
     // Keep `_subs` as non-enumerable own property for canvas2d.js compatibility
-    if let Some(oc) =
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(oc) = prop_obj(scope, global, "Object") {
         let desc = v8::Object::new(scope);
         let t = v8::Boolean::new(scope, true);
         let fl = v8::Boolean::new(scope, false);
@@ -645,13 +603,9 @@ unsafe extern "C" fn cb_p2d_ctor(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set(this.into());
-}
+});
 
-unsafe extern "C" fn cb_p2d_method(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_p2d_method(scope, args) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let (slot, kind) = (packed >> 4, packed & 15);
     const P2D_ARITY: [(&str, u8); 10] = [
@@ -864,20 +818,16 @@ unsafe extern "C" fn cb_p2d_method(info: *const FunctionCallbackInfo) {
             st.set_index(scope, 3, vby.into());
         }
         9 => {
-            let Ok(path) = Local::<v8::Object>::try_from(args.get(0)) else {
+            let Some(path) = as_obj(args.get(0)) else {
                 return;
             };
-            let Some(other_subs) =
-                get_prop(scope, path, "_subs").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            else {
+            let Some(other_subs) = prop_arr(scope, path, "_subs") else {
                 return;
             };
-            let xf: Option<[f64; 6]> = Local::<v8::Object>::try_from(args.get(1)).ok().map(|m| {
-                if let Ok(ma) = Local::<v8::Array>::try_from(m) {
+            let xf: Option<[f64; 6]> = as_obj(args.get(1)).map(|m| {
+                if let Some(ma) = as_arr(m) {
                     let g = |sc: &mut v8::PinScope<'_, '_>, idx: u32, def: f64| {
-                        ma.get_index(sc, idx)
-                            .and_then(|v| v.number_value(sc))
-                            .unwrap_or(def)
+                        idx_f64(sc, ma, idx).unwrap_or(def)
                     };
                     [
                         g(scope, 0, 1.0),
@@ -904,10 +854,7 @@ unsafe extern "C" fn cb_p2d_method(info: *const FunctionCallbackInfo) {
                     ]
                 }
             });
-            let Some(my_subs) = st
-                .get_index(scope, 0)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            else {
+            let Some(my_subs) = idx_arr(scope, st, 0) else {
                 return;
             };
             const MAX_ADD_SUBS: u32 = 65_536;
@@ -920,15 +867,10 @@ unsafe extern "C" fn cb_p2d_method(info: *const FunctionCallbackInfo) {
                 {
                     break;
                 }
-                let Some(sub) = other_subs
-                    .get_index(scope, i)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                else {
+                let Some(sub) = idx_obj(scope, other_subs, i) else {
                     continue;
                 };
-                let Some(pts) =
-                    get_prop(scope, sub, "p").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                else {
+                let Some(pts) = prop_arr(scope, sub, "p") else {
                     continue;
                 };
                 let c_val = get_prop(scope, sub, "c")
@@ -942,18 +884,9 @@ unsafe extern "C" fn cb_p2d_method(info: *const FunctionCallbackInfo) {
                     if (j & 0x3ff) == 0 && scope.is_execution_terminating() {
                         break;
                     }
-                    if let Some(pt) = pts
-                        .get_index(scope, j)
-                        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                    {
-                        let px = pt
-                            .get_index(scope, 0)
-                            .and_then(|v| v.number_value(scope))
-                            .unwrap_or(0.0);
-                        let py = pt
-                            .get_index(scope, 1)
-                            .and_then(|v| v.number_value(scope))
-                            .unwrap_or(0.0);
+                    if let Some(pt) = idx_arr(scope, pts, j) {
+                        let px = idx_f64(scope, pt, 0).unwrap_or(0.0);
+                        let py = idx_f64(scope, pt, 1).unwrap_or(0.0);
                         let (nx, ny) = match xf {
                             Some(m) => (m[0] * px + m[2] * py + m[4], m[1] * px + m[3] * py + m[5]),
                             None => (px, py),
@@ -978,7 +911,7 @@ unsafe extern "C" fn cb_p2d_method(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
 pub fn install_path2d(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     if get_prop(scope, global, "Path2D").is_some_and(|v| !v.is_undefined()) {
@@ -989,9 +922,7 @@ pub fn install_path2d(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Ob
     let slot_v: Local<v8::Value> = v8::Integer::new(scope, slot).into();
 
     let ctor = mk_ctor(scope, cb_p2d_ctor, "Path2D", 0, slot_v);
-    let proto = get_prop(scope, ctor.into(), "prototype")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .unwrap();
+    let proto = prop_obj(scope, ctor.into(), "prototype").unwrap();
 
     let methods = [
         ("moveTo", 2, 0),

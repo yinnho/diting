@@ -29,6 +29,10 @@ fn make_ab_from_bytes<'s>(
 use super::blob_form_d1e::{
     copy_array_buffer_bytes as copy_ab_bytes, copy_uint8_view_bytes as copy_view_bytes,
 };
+use super::v8_util::{
+    as_arr, as_map, as_obj, as_set, idx_arr, idx_bool, idx_f64, idx_str_lossy, idx_u32, prop_f64,
+    prop_fn, prop_obj, prop_str_lossy, set_prop_f64,
+};
 
 fn arr_def(
     scope: &mut v8::PinScope<'_, '_>,
@@ -72,23 +76,14 @@ fn encode_f64<'s>(scope: &mut v8::PinScope<'s, '_>, n: f64) -> Local<'s, v8::Arr
 }
 
 fn decode_f64(scope: &mut v8::PinScope<'_, '_>, node: Local<'_, v8::Value>) -> f64 {
-    let Ok(arr) = Local::<v8::Array>::try_from(node) else {
+    let Some(arr) = as_arr(node) else {
         return 0.0;
     };
-    let tag = arr
-        .get_index(scope, 0)
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let tag = idx_str_lossy(scope, arr, 0).unwrap_or_default();
     match tag.as_str() {
-        "n" => arr
-            .get_index(scope, 1)
-            .and_then(|v| v.number_value(scope))
-            .unwrap_or(0.0),
+        "n" => idx_f64(scope, arr, 1).unwrap_or(0.0),
         "nf" => {
-            let k = arr
-                .get_index(scope, 1)
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let k = idx_str_lossy(scope, arr, 1).unwrap_or_default();
             match k.as_str() {
                 "NaN" => f64::NAN,
                 "Inf" => f64::INFINITY,
@@ -137,8 +132,7 @@ fn is_ctor_instance(
     val: Local<'_, v8::Value>,
     ctor_name: &str,
 ) -> bool {
-    get_prop(scope, global, ctor_name)
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    prop_fn(scope, global, ctor_name)
         .and_then(|c| val.instance_of(scope, c.into()))
         .unwrap_or(false)
 }
@@ -193,7 +187,7 @@ fn ser_rec<'s>(
         }
     }
 
-    let Ok(obj) = Local::<v8::Object>::try_from(value) else {
+    let Some(obj) = as_obj(value) else {
         let a = v8::Array::new(scope, 1);
         let tv = v8_str(scope, "u");
         a.set_index(scope, 0, tv.into());
@@ -249,8 +243,7 @@ fn ser_rec<'s>(
             heap.set_index(scope, slot_id, node.into());
             return ref_node;
         }
-        let ctor_obj =
-            get_prop(scope, obj, "constructor").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        let ctor_obj = prop_obj(scope, obj, "constructor");
         let ctor_name = ctor_obj
             .and_then(|c| get_prop(scope, c, "name"))
             .map(|v| v.to_rust_string_lossy(scope))
@@ -290,9 +283,7 @@ fn ser_rec<'s>(
             .filter(|v| !v.is_null_or_undefined())
             .and_then(|v| v.to_string(scope))
             .unwrap_or_else(|| v8_str(scope, ""));
-        let lm = get_prop(scope, obj, "lastModified")
-            .and_then(|v| v.number_value(scope))
-            .unwrap_or(0.0);
+        let lm = prop_f64(scope, obj, "lastModified").unwrap_or(0.0);
         let node = v8::Array::new(scope, 5);
         let tv = v8_str(scope, "fi");
         let bs = v8_str(scope, &b64);
@@ -403,9 +394,7 @@ fn ser_rec<'s>(
 
     // Native Error
     if value.is_native_error() || is_ctor_instance(scope, global, value, "Error") {
-        let nm_s = get_prop(scope, obj, "name")
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_else(|| "Error".to_string());
+        let nm_s = prop_str_lossy(scope, obj, "name").unwrap_or_else(|| "Error".to_string());
         let ctor_name = match nm_s.as_str() {
             "EvalError" | "RangeError" | "ReferenceError" | "SyntaxError" | "TypeError"
             | "URIError" => nm_s.as_str(),
@@ -440,7 +429,7 @@ fn ser_rec<'s>(
     }
 
     // Map
-    if let Ok(mp) = Local::<v8::Map>::try_from(value) {
+    if let Some(mp) = as_map(value) {
         let flat = mp.as_array(scope);
         let pairs = v8::Array::new(scope, (flat.length() / 2) as i32);
         let mut p_idx = 0u32;
@@ -463,7 +452,7 @@ fn ser_rec<'s>(
     }
 
     // Set
-    if let Ok(st) = Local::<v8::Set>::try_from(value) {
+    if let Some(st) = as_set(value) {
         let flat = st.as_array(scope);
         let items = v8::Array::new(scope, flat.length() as i32);
         for i in 0..flat.length() {
@@ -478,7 +467,7 @@ fn ser_rec<'s>(
     }
 
     // Array
-    if let Ok(arr) = Local::<v8::Array>::try_from(value) {
+    if let Some(arr) = as_arr(value) {
         let len = arr.length();
         let props = v8::Array::new(scope, 0);
         if let Some(keys) = obj.get_own_property_names(scope, v8::GetPropertyNamesArgs::default()) {
@@ -537,16 +526,13 @@ pub(super) fn idb_deserialize_value<'s>(
     global: Local<'_, v8::Object>,
     encoded: Local<'s, v8::Value>,
 ) -> Local<'s, v8::Value> {
-    let Ok(pair) = Local::<v8::Array>::try_from(encoded) else {
+    let Some(pair) = as_arr(encoded) else {
         return encoded;
     };
     let Some(root) = pair.get_index(scope, 0) else {
         return v8::undefined(scope).into();
     };
-    let Some(heap) = pair
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(heap) = idx_arr(scope, pair, 1) else {
         return decode_val(scope, global, root, &[]);
     };
 
@@ -556,30 +542,18 @@ pub(super) fn idb_deserialize_value<'s>(
 
     // Pass 1: Allocate non-view heap objects and container shells.
     for (idx, slot) in objs.iter_mut().enumerate() {
-        let Some(node) = heap
-            .get_index(scope, idx as u32)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        else {
+        let Some(node) = idx_arr(scope, heap, idx as u32) else {
             continue;
         };
-        let tag = node
-            .get_index(scope, 0)
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
+        let tag = idx_str_lossy(scope, node, 0).unwrap_or_default();
         *slot = match tag.as_str() {
             "ab" => {
-                let b64 = node
-                    .get_index(scope, 1)
-                    .map(|v| v.to_rust_string_lossy(scope))
-                    .unwrap_or_default();
+                let b64 = idx_str_lossy(scope, node, 1).unwrap_or_default();
                 let bytes = decode_base64_clean(&b64);
                 Some(make_ab_from_bytes(scope, &bytes).into())
             }
             "fi" => {
-                let b64 = node
-                    .get_index(scope, 1)
-                    .map(|v| v.to_rust_string_lossy(scope))
-                    .unwrap_or_default();
+                let b64 = idx_str_lossy(scope, node, 1).unwrap_or_default();
                 let bytes = decode_base64_clean(&b64);
                 let ab = make_ab_from_bytes(scope, &bytes);
                 let u8a_opt = v8::Uint8Array::new(scope, ab, 0, bytes.len());
@@ -598,17 +572,13 @@ pub(super) fn idb_deserialize_value<'s>(
                     let opts = v8::Object::new(scope);
                     set_prop(scope, opts, "type", tp);
                     set_prop(scope, opts, "lastModified", lm);
-                    get_prop(scope, global, "File")
-                        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                    prop_fn(scope, global, "File")
                         .and_then(|c| c.new_instance(scope, &[parts.into(), nm, opts.into()]))
                         .map(Into::into)
                 })
             }
             "bl" => {
-                let b64 = node
-                    .get_index(scope, 1)
-                    .map(|v| v.to_rust_string_lossy(scope))
-                    .unwrap_or_default();
+                let b64 = idx_str_lossy(scope, node, 1).unwrap_or_default();
                 let bytes = decode_base64_clean(&b64);
                 let ab = make_ab_from_bytes(scope, &bytes);
                 let u8a_opt = v8::Uint8Array::new(scope, ab, 0, bytes.len());
@@ -620,8 +590,7 @@ pub(super) fn idb_deserialize_value<'s>(
                         .unwrap_or_else(|| v8_str(scope, "").into());
                     let opts = v8::Object::new(scope);
                     set_prop(scope, opts, "type", tp);
-                    get_prop(scope, global, "Blob")
-                        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                    prop_fn(scope, global, "Blob")
                         .and_then(|c| c.new_instance(scope, &[parts.into(), opts.into()]))
                         .map(Into::into)
                 })
@@ -640,18 +609,14 @@ pub(super) fn idb_deserialize_value<'s>(
                 let flags = node
                     .get_index(scope, 2)
                     .unwrap_or_else(|| v8_str(scope, "").into());
-                get_prop(scope, global, "RegExp")
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                prop_fn(scope, global, "RegExp")
                     .and_then(|c| c.new_instance(scope, &[src, flags]))
                     .map(Into::into)
             }
             "bo" => {
-                let b = node
-                    .get_index(scope, 1)
-                    .is_some_and(|v| v.boolean_value(scope));
+                let b = idx_bool(scope, node, 1);
                 let bv = v8::Boolean::new(scope, b);
-                get_prop(scope, global, "Boolean")
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                prop_fn(scope, global, "Boolean")
                     .and_then(|c| c.new_instance(scope, &[bv.into()]))
                     .map(Into::into)
             }
@@ -661,8 +626,7 @@ pub(super) fn idb_deserialize_value<'s>(
                     .map(|v| decode_f64(scope, v))
                     .unwrap_or(0.0);
                 let nv = v8::Number::new(scope, num);
-                get_prop(scope, global, "Number")
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                prop_fn(scope, global, "Number")
                     .and_then(|c| c.new_instance(scope, &[nv.into()]))
                     .map(Into::into)
             }
@@ -671,8 +635,7 @@ pub(super) fn idb_deserialize_value<'s>(
                     .get_index(scope, 1)
                     .and_then(|v| v.to_string(scope))
                     .unwrap_or_else(|| v8_str(scope, ""));
-                get_prop(scope, global, "String")
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                prop_fn(scope, global, "String")
                     .and_then(|c| c.new_instance(scope, &[s.into()]))
                     .map(Into::into)
             }
@@ -691,31 +654,20 @@ pub(super) fn idb_deserialize_value<'s>(
                 let nm = node
                     .get_index(scope, 2)
                     .unwrap_or_else(|| v8_str(scope, "Error").into());
-                get_prop(scope, global, "DOMException")
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                prop_fn(scope, global, "DOMException")
                     .and_then(|c| c.new_instance(scope, &[msg, nm]))
                     .map(Into::into)
             }
             "er" => {
-                let cn = node
-                    .get_index(scope, 1)
-                    .map(|v| v.to_rust_string_lossy(scope))
-                    .unwrap_or_else(|| "Error".to_string());
-                let has_msg = node
-                    .get_index(scope, 2)
-                    .is_some_and(|v| v.boolean_value(scope));
+                let cn = idx_str_lossy(scope, node, 1).unwrap_or_else(|| "Error".to_string());
+                let has_msg = idx_bool(scope, node, 2);
                 let msg = node
                     .get_index(scope, 3)
                     .unwrap_or_else(|| v8_str(scope, "").into());
                 let stack_v = node
                     .get_index(scope, 4)
                     .unwrap_or_else(|| v8::null(scope).into());
-                let ctor = get_prop(scope, global, &cn)
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                    .or_else(|| {
-                        get_prop(scope, global, "Error")
-                            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                    });
+                let ctor = prop_fn(scope, global, &cn).or_else(|| prop_fn(scope, global, "Error"));
                 ctor.and_then(|c| {
                     let inst = if has_msg {
                         c.new_instance(scope, &[msg])?
@@ -731,13 +683,9 @@ pub(super) fn idb_deserialize_value<'s>(
             "mp" => Some(v8::Map::new(scope).into()),
             "st" => Some(v8::Set::new(scope).into()),
             "ar" => {
-                let len = node
-                    .get_index(scope, 1)
-                    .and_then(|v| v.uint32_value(scope))
-                    .unwrap_or(0);
+                let len = idx_u32(scope, node, 1).unwrap_or(0);
                 let arr = v8::Array::new(scope, 0);
-                let lv = v8::Number::new(scope, len as f64);
-                set_prop(scope, arr.into(), "length", lv.into());
+                set_prop_f64(scope, arr.into(), "length", len as f64);
                 Some(arr.into())
             }
             "ob" => Some(v8::Object::new(scope).into()),
@@ -750,16 +698,10 @@ pub(super) fn idb_deserialize_value<'s>(
         if objs[idx].is_some() {
             continue;
         }
-        let Some(node) = heap
-            .get_index(scope, idx as u32)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        else {
+        let Some(node) = idx_arr(scope, heap, idx as u32) else {
             continue;
         };
-        let tag = node
-            .get_index(scope, 0)
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
+        let tag = idx_str_lossy(scope, node, 0).unwrap_or_default();
         match tag.as_str() {
             "dv" => {
                 let Some(buf_node) = node.get_index(scope, 1) else {
@@ -772,16 +714,12 @@ pub(super) fn idb_deserialize_value<'s>(
                 let blen = node
                     .get_index(scope, 3)
                     .unwrap_or_else(|| v8::Number::new(scope, 0.0).into());
-                objs[idx] = get_prop(scope, global, "DataView")
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                objs[idx] = prop_fn(scope, global, "DataView")
                     .and_then(|c| c.new_instance(scope, &[buf, off, blen]))
                     .map(Into::into);
             }
             "ta" => {
-                let cn = node
-                    .get_index(scope, 1)
-                    .map(|v| v.to_rust_string_lossy(scope))
-                    .unwrap_or_else(|| "Uint8Array".to_string());
+                let cn = idx_str_lossy(scope, node, 1).unwrap_or_else(|| "Uint8Array".to_string());
                 let Some(buf_node) = node.get_index(scope, 2) else {
                     continue;
                 };
@@ -792,8 +730,7 @@ pub(super) fn idb_deserialize_value<'s>(
                 let elen = node
                     .get_index(scope, 4)
                     .unwrap_or_else(|| v8::Number::new(scope, 0.0).into());
-                objs[idx] = get_prop(scope, global, &cn)
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                objs[idx] = prop_fn(scope, global, &cn)
                     .and_then(|c| c.new_instance(scope, &[buf, off, elen]))
                     .map(Into::into);
             }
@@ -806,28 +743,17 @@ pub(super) fn idb_deserialize_value<'s>(
         let Some(target) = *slot else {
             continue;
         };
-        let Some(node) = heap
-            .get_index(scope, idx as u32)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        else {
+        let Some(node) = idx_arr(scope, heap, idx as u32) else {
             continue;
         };
-        let tag = node
-            .get_index(scope, 0)
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
+        let tag = idx_str_lossy(scope, node, 0).unwrap_or_default();
         match tag.as_str() {
             "mp" => {
-                if let (Ok(mp), Some(pairs)) = (
-                    Local::<v8::Map>::try_from(target),
-                    node.get_index(scope, 1)
-                        .and_then(|v| Local::<v8::Array>::try_from(v).ok()),
-                ) {
+                if let (Ok(mp), Some(pairs)) =
+                    (Local::<v8::Map>::try_from(target), idx_arr(scope, node, 1))
+                {
                     for i in 0..pairs.length() {
-                        if let Some(p) = pairs
-                            .get_index(scope, i)
-                            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                        {
+                        if let Some(p) = idx_arr(scope, pairs, i) {
                             if let (Some(kn), Some(vn)) =
                                 (p.get_index(scope, 0), p.get_index(scope, 1))
                             {
@@ -840,11 +766,9 @@ pub(super) fn idb_deserialize_value<'s>(
                 }
             }
             "st" => {
-                if let (Ok(st), Some(items)) = (
-                    Local::<v8::Set>::try_from(target),
-                    node.get_index(scope, 1)
-                        .and_then(|v| Local::<v8::Array>::try_from(v).ok()),
-                ) {
+                if let (Ok(st), Some(items)) =
+                    (Local::<v8::Set>::try_from(target), idx_arr(scope, node, 1))
+                {
                     for i in 0..items.length() {
                         if let Some(vn) = items.get_index(scope, i) {
                             let v = decode_val(scope, global, vn, &objs);
@@ -856,14 +780,10 @@ pub(super) fn idb_deserialize_value<'s>(
             "ar" => {
                 if let (Ok(obj), Some(props)) = (
                     Local::<v8::Object>::try_from(target),
-                    node.get_index(scope, 2)
-                        .and_then(|v| Local::<v8::Array>::try_from(v).ok()),
+                    idx_arr(scope, node, 2),
                 ) {
                     for i in 0..props.length() {
-                        if let Some(p) = props
-                            .get_index(scope, i)
-                            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                        {
+                        if let Some(p) = idx_arr(scope, props, i) {
                             if let (Some(k), Some(vn)) =
                                 (p.get_index(scope, 0), p.get_index(scope, 1))
                             {
@@ -880,14 +800,10 @@ pub(super) fn idb_deserialize_value<'s>(
             "ob" => {
                 if let (Ok(obj), Some(props)) = (
                     Local::<v8::Object>::try_from(target),
-                    node.get_index(scope, 1)
-                        .and_then(|v| Local::<v8::Array>::try_from(v).ok()),
+                    idx_arr(scope, node, 1),
                 ) {
                     for i in 0..props.length() {
-                        if let Some(p) = props
-                            .get_index(scope, i)
-                            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                        {
+                        if let Some(p) = idx_arr(scope, props, i) {
                             if let (Some(k), Some(vn)) =
                                 (p.get_index(scope, 0), p.get_index(scope, 1))
                             {
@@ -914,20 +830,15 @@ fn decode_val<'s>(
     node: Local<'s, v8::Value>,
     objs: &[Option<Local<'s, v8::Value>>],
 ) -> Local<'s, v8::Value> {
-    let Ok(arr) = Local::<v8::Array>::try_from(node) else {
+    let Some(arr) = as_arr(node) else {
         return node;
     };
-    let tag = arr
-        .get_index(scope, 0)
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let tag = idx_str_lossy(scope, arr, 0).unwrap_or_default();
     match tag.as_str() {
         "u" => v8::undefined(scope).into(),
         "l" => v8::null(scope).into(),
         "b" => {
-            let b = arr
-                .get_index(scope, 1)
-                .is_some_and(|v| v.boolean_value(scope));
+            let b = idx_bool(scope, arr, 1);
             v8::Boolean::new(scope, b).into()
         }
         "n" | "nf" => {
@@ -945,10 +856,7 @@ fn decode_val<'s>(
             .get_index(scope, 1)
             .unwrap_or_else(|| v8_str(scope, "").into()),
         "r" => {
-            let idx = arr
-                .get_index(scope, 1)
-                .and_then(|v| v.uint32_value(scope))
-                .unwrap_or(u32::MAX) as usize;
+            let idx = idx_u32(scope, arr, 1).unwrap_or(u32::MAX) as usize;
             objs.get(idx)
                 .and_then(|o| *o)
                 .unwrap_or_else(|| v8::undefined(scope).into())

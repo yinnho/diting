@@ -1,7 +1,7 @@
 //! Phase D1k (split): Native `WritableStream`, `WritableStreamDefaultController`,
 //! `TransformStreamDefaultController`, and `TransformStream` installation.
 
-use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::{self, FunctionCallbackArguments, Local};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::convert::throw_type_error;
@@ -15,6 +15,10 @@ use super::streams_qs_d1k::{
 use super::streams_ts_d1k::{
     cb_ts_ctor, mk_resolver_box, settle_any_box_err, settle_any_box_ok, ws_state, WS_CLOSED,
     WS_ERRORED, WS_ERRORING, WS_WRITABLE,
+};
+use super::v8_util::{
+    as_arr, as_fn, as_obj, idx_arr, idx_bool, idx_f64, idx_fn, idx_i32, idx_obj, prop_fn, prop_obj,
+    webidl_cb,
 };
 
 // `ws_rec` Array layout (len 24):
@@ -51,14 +55,8 @@ pub(crate) fn ws_desired_size_raw(
         WS_ERRORING | WS_ERRORED => None,
         WS_CLOSED => Some(0.0),
         _ => {
-            let hwm = ws_rec
-                .get_index(scope, 6)
-                .and_then(|v| v.number_value(scope))
-                .unwrap_or(1.0);
-            let qtot = ws_rec
-                .get_index(scope, 8)
-                .and_then(|v| v.number_value(scope))
-                .unwrap_or(0.0);
+            let hwm = idx_f64(scope, ws_rec, 6).unwrap_or(1.0);
+            let qtot = idx_f64(scope, ws_rec, 8).unwrap_or(0.0);
             Some(hwm - qtot)
         }
     }
@@ -81,10 +79,7 @@ fn ws_ensure_ready_rejected(
     if !has_writer {
         return;
     }
-    if let Some(rbox) = ws_rec
-        .get_index(scope, 9)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    if let Some(rbox) = idx_arr(scope, ws_rec, 9) {
         if box_is_pending(scope, rbox) {
             settle_any_box_err(scope, rbox, err, true);
             return;
@@ -101,9 +96,7 @@ fn ws_set_backpressure(
     ws_rec: Local<'_, v8::Array>,
     new_bp: bool,
 ) {
-    let old_bp = ws_rec
-        .get_index(scope, 10)
-        .is_some_and(|v| v.boolean_value(scope));
+    let old_bp = idx_bool(scope, ws_rec, 10);
     if new_bp == old_bp {
         return;
     }
@@ -118,10 +111,7 @@ fn ws_set_backpressure(
         if let Some(rbox) = mk_resolver_box(scope) {
             ws_rec.set_index(scope, 9, rbox.into());
         }
-    } else if let Some(rbox) = ws_rec
-        .get_index(scope, 9)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    } else if let Some(rbox) = idx_arr(scope, ws_rec, 9) {
         settle_any_box_ok(scope, rbox, None);
     }
 }
@@ -137,10 +127,7 @@ fn ws_reject_close_and_closed(
     if let Some(cl_box) = queued_close {
         settle_any_box_err(scope, cl_box, stored, true);
     }
-    if let Some(cbox) = ws_rec
-        .get_index(scope, 13)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    if let Some(cbox) = idx_arr(scope, ws_rec, 13) {
         settle_any_box_err(scope, cbox, stored, true);
     }
 }
@@ -158,10 +145,7 @@ pub(crate) fn ws_start_erroring(
     ws_rec.set_index(scope, 12, tv.into());
     ws_rec.set_index(scope, 16, v8::Integer::new(scope, WS_ERRORING).into());
     ws_ensure_ready_rejected(scope, ws_rec, err);
-    let in_flight = ws_rec
-        .get_index(scope, 21)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
+    let in_flight = idx_i32(scope, ws_rec, 21).unwrap_or(0);
     if in_flight == 0 {
         ws_finish_erroring(scope, ws_rec);
     }
@@ -182,24 +166,13 @@ pub(crate) fn ws_finish_erroring(scope: &mut v8::PinScope<'_, '_>, ws_rec: Local
 
     // Drain writeQueue: reject all queued write ops immediately; save queued close op if any.
     let mut queued_close: Option<Local<v8::Array>> = None;
-    if let Some(wq) = ws_rec
-        .get_index(scope, 22)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    if let Some(wq) = idx_arr(scope, ws_rec, 22) {
         let fresh = v8::Array::new(scope, 0);
         ws_rec.set_index(scope, 22, fresh.into());
         for i in 0..wq.length() {
-            if let Some(entry) = wq
-                .get_index(scope, i)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            {
-                let is_cl = entry
-                    .get_index(scope, 0)
-                    .is_some_and(|v| v.boolean_value(scope));
-                if let Some(op_box) = entry
-                    .get_index(scope, 3)
-                    .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                {
+            if let Some(entry) = idx_arr(scope, wq, i) {
+                let is_cl = idx_bool(scope, entry, 0);
+                if let Some(op_box) = idx_arr(scope, entry, 3) {
                     if is_cl {
                         queued_close = Some(op_box);
                     } else {
@@ -210,23 +183,17 @@ pub(crate) fn ws_finish_erroring(scope: &mut v8::PinScope<'_, '_>, ws_rec: Local
         }
     }
 
-    let pending_abort = ws_rec
-        .get_index(scope, 20)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok());
+    let pending_abort = idx_arr(scope, ws_rec, 20);
     let Some(ab_req) = pending_abort else {
         ws_reject_close_and_closed(scope, ws_rec, queued_close);
         return;
     };
     ws_rec.set_index(scope, 20, nv.into());
-    let pbox = ab_req
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok());
+    let pbox = idx_arr(scope, ab_req, 0);
     let reason = ab_req
         .get_index(scope, 1)
         .unwrap_or_else(|| v8::undefined(scope).into());
-    let was_already_erroring = ab_req
-        .get_index(scope, 2)
-        .is_some_and(|v| v.boolean_value(scope));
+    let was_already_erroring = idx_bool(scope, ab_req, 2);
     if was_already_erroring {
         if let Some(pb) = pbox {
             settle_any_box_err(scope, pb, stored, true);
@@ -236,18 +203,11 @@ pub(crate) fn ws_finish_erroring(scope: &mut v8::PinScope<'_, '_>, ws_rec: Local
     }
 
     // Invoke underlying sink.abort(reason).
-    let cached_abort = ws_rec
-        .get_index(scope, 19)
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok());
+    let cached_abort = idx_fn(scope, ws_rec, 19);
     let mut ret_v: Option<Local<v8::Value>> = None;
     let mut caught_err: Option<Local<v8::Value>> = None;
-    if let Some(sink) = ws_rec
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        let afn = cached_abort.or_else(|| {
-            get_prop(scope, sink, "abort").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        });
+    if let Some(sink) = idx_obj(scope, ws_rec, 0) {
+        let afn = cached_abort.or_else(|| prop_fn(scope, sink, "abort"));
         if let Some(f) = afn {
             v8::tc_scope!(let tc, scope);
             ret_v = f.call(tc, sink.into(), &[reason]);
@@ -307,10 +267,7 @@ fn ws_fire_abort_signal(
     ws_rec: Local<'_, v8::Array>,
     reason: Local<'_, v8::Value>,
 ) {
-    if let Some(ac) = ws_rec
-        .get_index(scope, 5)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(ac) = idx_obj(scope, ws_rec, 5) {
         v8::tc_scope!(let tc, scope);
         if reason.is_undefined() {
             let _ = call_method(tc, ac, "abort", &[]);
@@ -338,11 +295,9 @@ pub(crate) fn ws_abort_internal<'s>(
     if st == WS_CLOSED || st == WS_ERRORED {
         return p_to_promise(scope, None).map(Into::into);
     }
-    if let Some(existing) = ws_rec
-        .get_index(scope, 20)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    if let Some(existing) = idx_arr(scope, ws_rec, 20)
         .and_then(|a| a.get_index(scope, 0))
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        .and_then(as_arr)
         .and_then(|pb| pb.get_index(scope, 0))
     {
         return Some(existing);
@@ -366,10 +321,7 @@ pub(crate) fn ws_abort_internal<'s>(
 
 fn ws_dec_queue(scope: &mut v8::PinScope<'_, '_>, ws_rec: Local<'_, v8::Array>, chunk_sz: f64) {
     if chunk_sz >= 0.0 {
-        let cur = ws_rec
-            .get_index(scope, 8)
-            .and_then(|v| v.number_value(scope))
-            .unwrap_or(0.0);
+        let cur = idx_f64(scope, ws_rec, 8).unwrap_or(0.0);
         let next = (cur - chunk_sz).max(0.0);
         ws_rec.set_index(scope, 8, v8::Number::new(scope, next).into());
     }
@@ -384,39 +336,19 @@ pub(crate) fn ws_ctrl_has_queued_writes(
 ) -> bool {
     let pk_s = v8_str(scope, "diting:ws_ctrl_rec");
     let pk = v8::Private::for_api(scope, Some(pk_s));
-    let Some(ws_rec) = ws_ctrl
-        .get_private(scope, pk)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(ws_rec) = ws_ctrl.get_private(scope, pk).and_then(as_arr) else {
         return false;
     };
-    if ws_rec
-        .get_index(scope, 21)
-        .and_then(|v| v.int32_value(scope))
-        == Some(2)
-    {
+    if idx_i32(scope, ws_rec, 21) == Some(2) {
         return true;
     }
-    ws_rec
-        .get_index(scope, 22)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        .is_some_and(|wq| {
-            (0..wq.length()).any(|i| {
-                wq.get_index(scope, i)
-                    .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                    .is_some_and(|e| {
-                        !e.get_index(scope, 0)
-                            .is_some_and(|v| v.boolean_value(scope))
-                    })
-            })
-        })
+    idx_arr(scope, ws_rec, 22).is_some_and(|wq| {
+        (0..wq.length()).any(|i| idx_arr(scope, wq, i).is_some_and(|e| !idx_bool(scope, e, 0)))
+    })
 }
 
 fn ws_advance_queue_if_needed(scope: &mut v8::PinScope<'_, '_>, ws_rec: Local<'_, v8::Array>) {
-    let in_flight = ws_rec
-        .get_index(scope, 21)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
+    let in_flight = idx_i32(scope, ws_rec, 21).unwrap_or(0);
     if in_flight != 0 {
         return;
     }
@@ -428,30 +360,20 @@ fn ws_advance_queue_if_needed(scope: &mut v8::PinScope<'_, '_>, ws_rec: Local<'_
     if st != WS_WRITABLE {
         return;
     }
-    let Some(wq) = ws_rec
-        .get_index(scope, 22)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(wq) = idx_arr(scope, ws_rec, 22) else {
         return;
     };
     if wq.length() == 0 {
         return;
     }
-    let Some(entry) = call_method(scope, wq.into(), "shift", &[])
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(entry) = call_method(scope, wq.into(), "shift", &[]).and_then(as_arr) else {
         return;
     };
-    let is_close = entry
-        .get_index(scope, 0)
-        .is_some_and(|v| v.boolean_value(scope));
+    let is_close = idx_bool(scope, entry, 0);
     let chunk = entry
         .get_index(scope, 1)
         .unwrap_or_else(|| v8::undefined(scope).into());
-    let chunk_sz = entry
-        .get_index(scope, 2)
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(-1.0);
+    let chunk_sz = idx_f64(scope, entry, 2).unwrap_or(-1.0);
     let op_box = entry
         .get_index(scope, 3)
         .unwrap_or_else(|| v8::null(scope).into());
@@ -467,17 +389,10 @@ fn ws_advance_queue_if_needed(scope: &mut v8::PinScope<'_, '_>, ws_rec: Local<'_
 
     let mut ret_v: Option<Local<v8::Value>> = None;
     let mut caught_err: Option<Local<v8::Value>> = None;
-    let cached_fn = ws_rec
-        .get_index(scope, if is_close { 18 } else { 17 })
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok());
-    if let Some(sink) = ws_rec
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    let cached_fn = idx_fn(scope, ws_rec, if is_close { 18 } else { 17 });
+    if let Some(sink) = idx_obj(scope, ws_rec, 0) {
         let mname = if is_close { "close" } else { "write" };
-        let mfn = cached_fn.or_else(|| {
-            get_prop(scope, sink, mname).and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        });
+        let mfn = cached_fn.or_else(|| prop_fn(scope, sink, mname));
         if let Some(f) = mfn {
             let ctrl = ws_rec
                 .get_index(scope, 2)
@@ -497,33 +412,21 @@ fn ws_advance_queue_if_needed(scope: &mut v8::PinScope<'_, '_>, ws_rec: Local<'_
     let is_native_sync = !is_close
         && caught_err.is_none()
         && ret_v.is_none_or(|v| v.is_undefined())
-        && ws_rec
-            .get_index(scope, 24)
-            .is_some_and(|v| v.boolean_value(scope));
+        && idx_bool(scope, ws_rec, 24);
     if is_native_sync {
         ws_rec.set_index(scope, 23, v8::null(scope).into());
         ws_rec.set_index(scope, 21, v8::Integer::new(scope, 0).into());
         ws_rec.set_index(scope, 3, v8::null(scope).into());
-        if let Ok(ob) = Local::<v8::Array>::try_from(op_box) {
+        if let Some(ob) = as_arr(op_box) {
             settle_any_box_ok(scope, ob, None);
         }
         ws_dec_queue(scope, ws_rec, chunk_sz);
         let st = ws_state(scope, ws_rec);
         if st == WS_ERRORING {
             ws_finish_erroring(scope, ws_rec);
-        } else if st == WS_WRITABLE
-            && !ws_rec
-                .get_index(scope, 15)
-                .is_some_and(|v| v.boolean_value(scope))
-        {
-            let hwm = ws_rec
-                .get_index(scope, 6)
-                .and_then(|v| v.number_value(scope))
-                .unwrap_or(1.0);
-            let qtot = ws_rec
-                .get_index(scope, 8)
-                .and_then(|v| v.number_value(scope))
-                .unwrap_or(0.0);
+        } else if st == WS_WRITABLE && !idx_bool(scope, ws_rec, 15) {
+            let hwm = idx_f64(scope, ws_rec, 6).unwrap_or(1.0);
+            let qtot = idx_f64(scope, ws_rec, 8).unwrap_or(0.0);
             ws_set_backpressure(scope, ws_rec, (hwm - qtot) <= 0.0);
         }
         return;
@@ -558,9 +461,7 @@ fn enqueue_ws_op_inner<'s>(
 ) -> Option<Local<'s, v8::Value>> {
     if is_close {
         let st = ws_state(scope, ws_rec);
-        let close_req = ws_rec
-            .get_index(scope, 15)
-            .is_some_and(|v| v.boolean_value(scope));
+        let close_req = idx_bool(scope, ws_rec, 15);
         if st == WS_CLOSED || st == WS_ERRORED || close_req {
             let msg = v8_str(
                 scope,
@@ -569,18 +470,11 @@ fn enqueue_ws_op_inner<'s>(
             return p_reject_native(scope, v8::Exception::type_error(scope, msg)).map(Into::into);
         }
         ws_rec.set_index(scope, 15, v8::Boolean::new(scope, true).into());
-        if st == WS_WRITABLE
-            && ws_rec
-                .get_index(scope, 10)
-                .is_some_and(|v| v.boolean_value(scope))
-        {
+        if st == WS_WRITABLE && idx_bool(scope, ws_rec, 10) {
             ws_set_backpressure(scope, ws_rec, false);
         }
         let op_box = mk_resolver_box(scope)?;
-        if let Some(wq) = ws_rec
-            .get_index(scope, 22)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        {
+        if let Some(wq) = idx_arr(scope, ws_rec, 22) {
             let entry = v8::Array::new(scope, 4);
             entry.set_index(scope, 0, v8::Boolean::new(scope, true).into());
             entry.set_index(scope, 1, v8::undefined(scope).into());
@@ -594,9 +488,7 @@ fn enqueue_ws_op_inner<'s>(
     }
 
     // Write path: run strategy.size() first, then re-check writer release & stream state.
-    let sfn = ws_rec
-        .get_index(scope, 7)
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok());
+    let sfn = idx_fn(scope, ws_rec, 7);
     let chunk_sz = match compute_chunk_size(scope, sfn, chunk) {
         Ok(sz) => sz,
         Err(e) => {
@@ -623,26 +515,16 @@ fn enqueue_ws_op_inner<'s>(
             .unwrap_or_else(|| v8::undefined(scope).into());
         return p_reject_native(scope, err).map(Into::into);
     }
-    if st == WS_CLOSED
-        || ws_rec
-            .get_index(scope, 15)
-            .is_some_and(|v| v.boolean_value(scope))
-    {
+    if st == WS_CLOSED || idx_bool(scope, ws_rec, 15) {
         let msg = v8_str(scope, "Cannot write to a closing or closed WritableStream");
         return p_reject_native(scope, v8::Exception::type_error(scope, msg)).map(Into::into);
     }
 
     let op_box = mk_resolver_box(scope)?;
-    let cur = ws_rec
-        .get_index(scope, 8)
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0);
+    let cur = idx_f64(scope, ws_rec, 8).unwrap_or(0.0);
     let next_tot = cur + chunk_sz;
     ws_rec.set_index(scope, 8, v8::Number::new(scope, next_tot).into());
-    if let Some(wq) = ws_rec
-        .get_index(scope, 22)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    if let Some(wq) = idx_arr(scope, ws_rec, 22) {
         let entry = v8::Array::new(scope, 4);
         entry.set_index(scope, 0, v8::Boolean::new(scope, false).into());
         entry.set_index(scope, 1, chunk);
@@ -651,15 +533,8 @@ fn enqueue_ws_op_inner<'s>(
         let idx = wq.length();
         wq.set_index(scope, idx, entry.into());
     }
-    if !ws_rec
-        .get_index(scope, 15)
-        .is_some_and(|v| v.boolean_value(scope))
-        && ws_state(scope, ws_rec) == WS_WRITABLE
-    {
-        let hwm = ws_rec
-            .get_index(scope, 6)
-            .and_then(|v| v.number_value(scope))
-            .unwrap_or(1.0);
+    if !idx_bool(scope, ws_rec, 15) && ws_state(scope, ws_rec) == WS_WRITABLE {
+        let hwm = idx_f64(scope, ws_rec, 6).unwrap_or(1.0);
         ws_set_backpressure(scope, ws_rec, (hwm - next_tot) <= 0.0);
     }
     ws_advance_queue_if_needed(scope, ws_rec);
@@ -681,9 +556,7 @@ fn ws_writer_is_released<'s>(
     ws_rec: Local<'_, v8::Array>,
     ctx: Local<'_, v8::Array>,
 ) -> Option<Local<'s, v8::Object>> {
-    let w = ctx
-        .get_index(scope, 3)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let w = idx_obj(scope, ctx, 3)?;
     let active = ws_rec.get_index(scope, 14);
     if active.is_some_and(|a| a.strict_equals(w.into())) {
         None
@@ -698,13 +571,8 @@ pub(crate) fn handle_ws_runtime_cb<'s>(
     ctx: Local<'_, v8::Array>,
     args: &FunctionCallbackArguments<'s>,
 ) -> Option<Local<'s, v8::Value>> {
-    let ws_rec = ctx
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())?;
-    let mkind = ctx
-        .get_index(scope, 2)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
+    let ws_rec = idx_arr(scope, ctx, 1)?;
+    let mkind = idx_i32(scope, ctx, 2).unwrap_or(0);
     match mkind {
         0 | 1 => {
             if ws_writer_is_released(scope, ws_rec, ctx).is_some() {
@@ -712,9 +580,7 @@ pub(crate) fn handle_ws_runtime_cb<'s>(
                 let err = v8::Exception::type_error(scope, msg);
                 return p_reject_native(scope, err).map(Into::into);
             }
-            let w_opt = ctx
-                .get_index(scope, 3)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            let w_opt = idx_obj(scope, ctx, 3);
             enqueue_ws_op_inner(scope, ws_rec, mkind == 1, args.get(0), w_opt)
         }
         2 => {
@@ -731,11 +597,7 @@ pub(crate) fn handle_ws_runtime_cb<'s>(
                 let pk = v8::Private::for_api(scope, Some(pk_s));
                 return w.get_private(scope, pk);
             }
-            if let Some(p) = ws_rec
-                .get_index(scope, 9)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                .and_then(|b| b.get_index(scope, 0))
-            {
+            if let Some(p) = idx_arr(scope, ws_rec, 9).and_then(|b| b.get_index(scope, 0)) {
                 return Some(p);
             }
             p_to_promise(scope, None).map(Into::into)
@@ -746,11 +608,7 @@ pub(crate) fn handle_ws_runtime_cb<'s>(
                 let pk = v8::Private::for_api(scope, Some(pk_s));
                 return w.get_private(scope, pk);
             }
-            if let Some(p) = ws_rec
-                .get_index(scope, 13)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                .and_then(|b| b.get_index(scope, 0))
-            {
+            if let Some(p) = idx_arr(scope, ws_rec, 13).and_then(|b| b.get_index(scope, 0)) {
                 return Some(p);
             }
             p_to_promise(scope, None).map(Into::into)
@@ -759,9 +617,7 @@ pub(crate) fn handle_ws_runtime_cb<'s>(
             if ws_writer_is_released(scope, ws_rec, ctx).is_some() {
                 return None;
             }
-            let w = ctx
-                .get_index(scope, 3)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+            let w = idx_obj(scope, ctx, 3)?;
             let fv = v8::Boolean::new(scope, false);
             let nv = v8::null(scope);
             ws_rec.set_index(scope, 1, fv.into());
@@ -771,10 +627,8 @@ pub(crate) fn handle_ws_runtime_cb<'s>(
                 "Writer was released and can no longer be used to monitor the stream's closedness",
             );
             let rel_err = v8::Exception::type_error(scope, msg);
-            let ready_p: Option<Local<v8::Value>> = if let Some(rbox) = ws_rec
-                .get_index(scope, 9)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                .filter(|b| box_is_pending(scope, *b))
+            let ready_p: Option<Local<v8::Value>> = if let Some(rbox) =
+                idx_arr(scope, ws_rec, 9).filter(|b| box_is_pending(scope, *b))
             {
                 settle_any_box_err(scope, rbox, rel_err, true);
                 rbox.get_index(scope, 0)
@@ -785,10 +639,8 @@ pub(crate) fn handle_ws_runtime_cb<'s>(
                 })
             };
             ws_rec.set_index(scope, 9, nv.into());
-            let closed_p: Option<Local<v8::Value>> = if let Some(cbox) = ws_rec
-                .get_index(scope, 13)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                .filter(|b| box_is_pending(scope, *b))
+            let closed_p: Option<Local<v8::Value>> = if let Some(cbox) =
+                idx_arr(scope, ws_rec, 13).filter(|b| box_is_pending(scope, *b))
             {
                 settle_any_box_err(scope, cbox, rel_err, true);
                 cbox.get_index(scope, 0)
@@ -838,48 +690,30 @@ pub(crate) fn handle_ws_runtime_cb<'s>(
         }
         // 16: in-flight write or close fulfilled
         16 => {
-            let if_op = ws_rec
-                .get_index(scope, 23)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok());
+            let if_op = idx_arr(scope, ws_rec, 23);
             ws_rec.set_index(scope, 23, v8::null(scope).into());
             ws_rec.set_index(scope, 21, v8::Integer::new(scope, 0).into());
             ws_rec.set_index(scope, 3, v8::null(scope).into());
             let op = if_op?;
-            let is_close = op
-                .get_index(scope, 0)
-                .is_some_and(|v| v.boolean_value(scope));
-            let chunk_sz = op
-                .get_index(scope, 1)
-                .and_then(|v| v.number_value(scope))
-                .unwrap_or(-1.0);
-            let op_box = op
-                .get_index(scope, 2)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok());
+            let is_close = idx_bool(scope, op, 0);
+            let chunk_sz = idx_f64(scope, op, 1).unwrap_or(-1.0);
+            let op_box = idx_arr(scope, op, 2);
             if is_close {
                 // WHATWG WritableStreamFinishInFlightClose:
                 // close succeeds even if controller.error() or abort() arrived mid-close.
                 if let Some(ob) = op_box {
                     settle_any_box_ok(scope, ob, None);
                 }
-                if let Some(ab_req) = ws_rec
-                    .get_index(scope, 20)
-                    .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                {
+                if let Some(ab_req) = idx_arr(scope, ws_rec, 20) {
                     ws_rec.set_index(scope, 20, v8::null(scope).into());
-                    if let Some(pb) = ab_req
-                        .get_index(scope, 0)
-                        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                    {
+                    if let Some(pb) = idx_arr(scope, ab_req, 0) {
                         settle_any_box_ok(scope, pb, None);
                     }
                 }
                 ws_rec.set_index(scope, 11, v8::Boolean::new(scope, true).into());
                 ws_rec.set_index(scope, 12, v8::Boolean::new(scope, false).into());
                 ws_rec.set_index(scope, 16, v8::Integer::new(scope, WS_CLOSED).into());
-                if let Some(cbox) = ws_rec
-                    .get_index(scope, 13)
-                    .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                {
+                if let Some(cbox) = idx_arr(scope, ws_rec, 13) {
                     settle_any_box_ok(scope, cbox, None);
                 }
             } else {
@@ -893,18 +727,9 @@ pub(crate) fn handle_ws_runtime_cb<'s>(
                 if st == WS_ERRORING {
                     ws_finish_erroring(scope, ws_rec);
                 } else if st == WS_WRITABLE {
-                    if !ws_rec
-                        .get_index(scope, 15)
-                        .is_some_and(|v| v.boolean_value(scope))
-                    {
-                        let hwm = ws_rec
-                            .get_index(scope, 6)
-                            .and_then(|v| v.number_value(scope))
-                            .unwrap_or(1.0);
-                        let qtot = ws_rec
-                            .get_index(scope, 8)
-                            .and_then(|v| v.number_value(scope))
-                            .unwrap_or(0.0);
+                    if !idx_bool(scope, ws_rec, 15) {
+                        let hwm = idx_f64(scope, ws_rec, 6).unwrap_or(1.0);
+                        let qtot = idx_f64(scope, ws_rec, 8).unwrap_or(0.0);
                         ws_set_backpressure(scope, ws_rec, (hwm - qtot) <= 0.0);
                     }
                     ws_advance_queue_if_needed(scope, ws_rec);
@@ -915,36 +740,21 @@ pub(crate) fn handle_ws_runtime_cb<'s>(
         // 17: in-flight write or close rejected
         17 => {
             let e = args.get(0);
-            let if_op = ws_rec
-                .get_index(scope, 23)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok());
+            let if_op = idx_arr(scope, ws_rec, 23);
             ws_rec.set_index(scope, 23, v8::null(scope).into());
             ws_rec.set_index(scope, 21, v8::Integer::new(scope, 0).into());
             ws_rec.set_index(scope, 3, v8::null(scope).into());
             if let Some(op) = if_op {
-                let is_close = op
-                    .get_index(scope, 0)
-                    .is_some_and(|v| v.boolean_value(scope));
-                let chunk_sz = op
-                    .get_index(scope, 1)
-                    .and_then(|v| v.number_value(scope))
-                    .unwrap_or(-1.0);
-                let op_box = op
-                    .get_index(scope, 2)
-                    .and_then(|v| Local::<v8::Array>::try_from(v).ok());
+                let is_close = idx_bool(scope, op, 0);
+                let chunk_sz = idx_f64(scope, op, 1).unwrap_or(-1.0);
+                let op_box = idx_arr(scope, op, 2);
                 if is_close {
                     if let Some(ob) = op_box {
                         settle_any_box_err(scope, ob, e, true);
                     }
-                    if let Some(ab_req) = ws_rec
-                        .get_index(scope, 20)
-                        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                    {
+                    if let Some(ab_req) = idx_arr(scope, ws_rec, 20) {
                         ws_rec.set_index(scope, 20, v8::null(scope).into());
-                        if let Some(pb) = ab_req
-                            .get_index(scope, 0)
-                            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                        {
+                        if let Some(pb) = idx_arr(scope, ab_req, 0) {
                             settle_any_box_err(scope, pb, e, true);
                         }
                     }
@@ -960,30 +770,20 @@ pub(crate) fn handle_ws_runtime_cb<'s>(
         }
         // 18: sink.abort() fulfilled
         18 => {
-            if let Some(pb) = ctx
-                .get_index(scope, 3)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            {
+            if let Some(pb) = idx_arr(scope, ctx, 3) {
                 settle_any_box_ok(scope, pb, None);
             }
-            let qcl = ctx
-                .get_index(scope, 4)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok());
+            let qcl = idx_arr(scope, ctx, 4);
             ws_reject_close_and_closed(scope, ws_rec, qcl);
             None
         }
         // 19: sink.abort() rejected
         19 => {
             let r = args.get(0);
-            if let Some(pb) = ctx
-                .get_index(scope, 3)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            {
+            if let Some(pb) = idx_arr(scope, ctx, 3) {
                 settle_any_box_err(scope, pb, r, true);
             }
-            let qcl = ctx
-                .get_index(scope, 4)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok());
+            let qcl = idx_arr(scope, ctx, 4);
             ws_reject_close_and_closed(scope, ws_rec, qcl);
             None
         }
@@ -991,37 +791,24 @@ pub(crate) fn handle_ws_runtime_cb<'s>(
     }
 }
 
-pub(crate) unsafe extern "C" fn cb_ws_ctrl_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(crate) fn cb_ws_ctrl_ctor(scope, args) {
     illegal_ctor_throw(scope, &args);
-}
+});
 
-pub(crate) unsafe extern "C" fn cb_ws_ctrl_error(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(crate) fn cb_ws_ctrl_error(scope, args) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     let Some(ws_rec) = st_wm(scope, global, slot, 5)
         .and_then(|wm| wm_get(scope, wm, args.this().into()))
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        .and_then(as_arr)
     else {
         throw_type_error(scope, "Illegal invocation");
         return;
     };
     ws_start_erroring(scope, ws_rec, args.get(0));
-}
+});
 
-pub(crate) unsafe extern "C" fn cb_ws_ctrl_signal(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(crate) fn cb_ws_ctrl_signal(scope, args, mut rv) {
     let pk_s = v8_str(scope, "diting:ws_ctrl_signal");
     let pk = v8::Private::for_api(scope, Some(pk_s));
     let Some(sig) = args
@@ -1033,22 +820,13 @@ pub(crate) unsafe extern "C" fn cb_ws_ctrl_signal(info: *const FunctionCallbackI
         return;
     };
     rv.set(sig);
-}
+});
 
-pub(crate) unsafe extern "C" fn cb_ts_ctrl_member(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(crate) fn cb_ts_ctrl_member(scope, args, mut rv) {
     let sub = args.data().int32_value(scope).unwrap_or(0);
     let pk_s = v8_str(scope, "diting:ts_ctrl_state");
     let pk = v8::Private::for_api(scope, Some(pk_s));
-    let Some(st) = args
-        .this()
-        .get_private(scope, pk)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(st) = args.this().get_private(scope, pk).and_then(as_arr) else {
         throw_type_error(scope, "Illegal invocation");
         return;
     };
@@ -1068,14 +846,9 @@ pub(crate) unsafe extern "C" fn cb_ts_ctrl_member(info: *const FunctionCallbackI
     if let Some(res) = super::streams_ts_d1k::handle_ts_runtime_cb(scope, global, ctx, &args) {
         rv.set(res);
     }
-}
+});
 
-pub(crate) unsafe extern "C" fn cb_ws_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(crate) fn cb_ws_ctor(scope, args, mut rv) {
     if !args.is_construct_call() {
         throw_type_error(
             scope,
@@ -1117,7 +890,7 @@ pub(crate) unsafe extern "C" fn cb_ws_ctor(info: *const FunctionCallbackInfo) {
                 return;
             };
             if !mv.is_undefined() {
-                let Ok(f) = Local::<v8::Function>::try_from(mv) else {
+                let Some(f) = as_fn(mv) else {
                     throw_type_error(
                         scope,
                         &format!(
@@ -1150,8 +923,7 @@ pub(crate) unsafe extern "C" fn cb_ws_ctor(info: *const FunctionCallbackInfo) {
         return;
     };
     let ctrl = v8::Object::new(scope);
-    if let Some(p) = get_prop(scope, global, "WritableStreamDefaultController")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(p) = prop_obj(scope, global, "WritableStreamDefaultController")
         .and_then(|c| get_prop(scope, c, "prototype"))
     {
         ctrl.set_prototype(scope, p);
@@ -1172,8 +944,7 @@ pub(crate) unsafe extern "C" fn cb_ws_ctor(info: *const FunctionCallbackInfo) {
     let nv = v8::null(scope);
     let undef = v8::undefined(scope);
     let size_fn: Local<v8::Value> = size_opt.map(Into::into).unwrap_or_else(|| nv.into());
-    let ac_val: Local<v8::Value> = get_prop(scope, global, "AbortController")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    let ac_val: Local<v8::Value> = prop_fn(scope, global, "AbortController")
         .and_then(|c| c.new_instance(scope, &[]))
         .map(|ac| {
             if let Some(sig) = get_prop(scope, ac, "signal") {
@@ -1277,35 +1048,23 @@ pub(crate) unsafe extern "C" fn cb_ws_ctor(info: *const FunctionCallbackInfo) {
         wm_set(scope, wm, args.this().into(), rec.into());
     }
     rv.set(args.this().into());
-}
+});
 
-pub(crate) unsafe extern "C" fn cb_ws_locked(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(crate) fn cb_ws_locked(scope, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     let Some(r) = st_wm(scope, global, slot, 2)
         .and_then(|wm| wm_get(scope, wm, args.this().into()))
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        .and_then(as_arr)
     else {
         throw_type_error(scope, "Illegal invocation");
         return;
     };
-    let locked = r
-        .get_index(scope, 1)
-        .is_some_and(|v| v.boolean_value(scope));
+    let locked = idx_bool(scope, r, 1);
     rv.set(v8::Boolean::new(scope, locked).into());
-}
+});
 
-pub(crate) unsafe extern "C" fn cb_ws_method(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(crate) fn cb_ws_method(scope, args, mut rv) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let (slot, kind) = (packed >> 2, packed & 3);
     let global = scope.get_current_context().global(scope);
@@ -1314,15 +1073,12 @@ pub(crate) unsafe extern "C" fn cb_ws_method(info: *const FunctionCallbackInfo) 
         0 => {
             let Some(rec) = st_wm(scope, global, slot, 2)
                 .and_then(|wm| wm_get(scope, wm, args.this().into()))
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                .and_then(as_arr)
             else {
                 throw_type_error(scope, "Illegal invocation");
                 return;
             };
-            if rec
-                .get_index(scope, 1)
-                .is_some_and(|v| v.boolean_value(scope))
-            {
+            if idx_bool(scope, rec, 1) {
                 throw_type_error(
                     scope,
                     "Failed to execute 'getWriter' on 'WritableStream': Cannot create writer when WritableStream is locked",
@@ -1330,8 +1086,7 @@ pub(crate) unsafe extern "C" fn cb_ws_method(info: *const FunctionCallbackInfo) 
                 return;
             }
             let w = v8::Object::new(scope);
-            if let Some(p) = get_prop(scope, global, "WritableStreamDefaultWriter")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            if let Some(p) = prop_obj(scope, global, "WritableStreamDefaultWriter")
                 .and_then(|c| get_prop(scope, c, "prototype"))
             {
                 w.set_prototype(scope, p);
@@ -1343,7 +1098,7 @@ pub(crate) unsafe extern "C" fn cb_ws_method(info: *const FunctionCallbackInfo) 
         1 | 2 => {
             let Some(rec) = st_wm(scope, global, slot, 2)
                 .and_then(|wm| wm_get(scope, wm, args.this().into()))
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                .and_then(as_arr)
             else {
                 let msg = v8_str(scope, "Illegal invocation");
                 let err = v8::Exception::type_error(scope, msg);
@@ -1352,10 +1107,7 @@ pub(crate) unsafe extern "C" fn cb_ws_method(info: *const FunctionCallbackInfo) 
                 }
                 return;
             };
-            if rec
-                .get_index(scope, 1)
-                .is_some_and(|v| v.boolean_value(scope))
-            {
+            if idx_bool(scope, rec, 1) {
                 let mname = if kind == 1 { "close" } else { "abort" };
                 let msg = v8_str(
                     scope,
@@ -1380,7 +1132,7 @@ pub(crate) unsafe extern "C" fn cb_ws_method(info: *const FunctionCallbackInfo) 
         }
         _ => {}
     }
-}
+});
 
 pub(crate) fn install_writable_transform<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -1398,9 +1150,7 @@ pub(crate) fn install_writable_transform<'s>(
             0,
             undef,
         );
-        let proto = get_prop(scope, ctor.into(), "prototype")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .unwrap();
+        let proto = prop_obj(scope, ctor.into(), "prototype").unwrap();
         let f_err = make_native_fn(scope, cb_ws_ctrl_error, "error", 0, Some(slot_v)).unwrap();
         set_prop(scope, proto, "error", f_err.into());
         def_acc_data(scope, proto, "signal", cb_ws_ctrl_signal, None, None);
@@ -1416,10 +1166,9 @@ pub(crate) fn install_writable_transform<'s>(
 
     // TransformStreamDefaultController prototype members
     {
-        let proto = get_prop(scope, global, "TransformStreamDefaultController")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        let proto = prop_obj(scope, global, "TransformStreamDefaultController")
             .and_then(|c| get_prop(scope, c, "prototype"))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
             .unwrap_or_else(|| {
                 let ctor = mk_ctor(
                     scope,
@@ -1428,9 +1177,7 @@ pub(crate) fn install_writable_transform<'s>(
                     0,
                     undef,
                 );
-                let p = get_prop(scope, ctor.into(), "prototype")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    .unwrap();
+                let p = prop_obj(scope, ctor.into(), "prototype").unwrap();
                 super::streams_qs_d1k::seal_ctor_proto(scope, global, ctor.into());
                 set_prop(
                     scope,
@@ -1460,9 +1207,7 @@ pub(crate) fn install_writable_transform<'s>(
     // WritableStream
     if get_prop(scope, global, "WritableStream").is_none_or(|v| v.is_undefined()) {
         let ctor = mk_ctor(scope, cb_ws_ctor, "WritableStream", 0, slot_v);
-        let proto = get_prop(scope, ctor.into(), "prototype")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .unwrap();
+        let proto = prop_obj(scope, ctor.into(), "prototype").unwrap();
         def_acc_data(scope, proto, "locked", cb_ws_locked, None, Some(slot_v));
         for (name, k) in [("getWriter", 0), ("close", 1), ("abort", 2)] {
             let d: Local<v8::Value> = v8::Integer::new(scope, (slot << 2) | k).into();

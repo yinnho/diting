@@ -10,11 +10,7 @@ use v8::Local;
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, v8_str};
 use super::domcore_node_d2::{nid_val, ops_obj, sr_slot_arr};
-
-#[inline]
-fn istr<'s>(scope: &mut v8::PinScope<'s, '_>, bytes: &[u8]) -> Local<'s, v8::String> {
-    v8::String::new_from_one_byte(scope, bytes, v8::NewStringType::Internalized).unwrap()
-}
+use super::v8_util::{as_arr, as_obj, istr, prop_bool, prop_fn, prop_obj};
 
 #[inline]
 pub(crate) fn ce_ever_fast(
@@ -50,8 +46,7 @@ pub(super) fn scan_has_bit(
     scan_v: Local<'_, v8::Value>,
     mask: i32,
 ) -> bool {
-    Local::<v8::Object>::try_from(scan_v)
-        .ok()
+    as_obj(scan_v)
         .and_then(|o| scan_bits_of(scope, o))
         .is_some_and(|b| (b & mask) != 0)
 }
@@ -89,8 +84,7 @@ pub(super) fn run_post_scan_csp_and_prefetch(
     node_v: Local<'_, v8::Value>,
     scan_v: Local<'_, v8::Value>,
 ) {
-    let bits = Local::<v8::Object>::try_from(scan_v)
-        .ok()
+    let bits = as_obj(scan_v)
         .and_then(|o| scan_bits_of(scope, o))
         .unwrap_or(0);
     if (bits & 0x001) == 0 {
@@ -112,8 +106,7 @@ pub(super) fn run_post_scan_csp_and_prefetch(
 pub(super) fn sync_doc_base_uri(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     if let (Some(ops), Some(doc_base)) = (
         ops_obj(scope, global),
-        get_prop(scope, global, "document")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        prop_obj(scope, global, "document")
             .and_then(|d| get_prop(scope, d, "baseURI"))
             .filter(|v| v.is_string()),
     ) {
@@ -135,7 +128,7 @@ pub(crate) fn post_remove_scan_reactions_ex(
     if let Some(sc) = scan {
         let has_frames = sr_arr
             .and_then(|a| a.get_index(scope, 5))
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            .and_then(as_arr)
             .map(|ir| super::iframe_registry_d1l::has_registered_frames_in_state(scope, ir))
             .unwrap_or_else(|| {
                 let lk = istr(scope, b"length");
@@ -170,9 +163,7 @@ pub(crate) fn post_remove_scan_reactions_ex(
         let nv: Local<v8::Value> = v8::null(scope).into();
         let _ = call_global(scope, global, "__disconnectCustomElementsIn", &[node_w, nv]);
     }
-    let anim_st = sr_arr
-        .and_then(|a| a.get_index(scope, 4))
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok());
+    let anim_st = sr_arr.and_then(|a| a.get_index(scope, 4)).and_then(as_arr);
     super::anim_lifecycle_d1n::cancel_anims_and_transitions_direct(
         scope,
         global,
@@ -184,7 +175,7 @@ pub(crate) fn post_remove_scan_reactions_ex(
     );
     super::face_d1q::sync_face_after_dom_mutation(scope, global, node_w);
     if (bits & 0x8000) != 0 {
-        if let Ok(no) = Local::<v8::Object>::try_from(node_w) {
+        if let Some(no) = as_obj(node_w) {
             super::dom_shims_d1d::on_details_inserted_subtree(scope, global, no, false);
         }
     }
@@ -194,16 +185,16 @@ pub(crate) fn in_iframe_doc_root(
     scope: &mut v8::PinScope<'_, '_>,
     node_w: Local<'_, v8::Value>,
 ) -> bool {
-    let mut cur = Local::<v8::Object>::try_from(node_w).ok();
+    let mut cur = as_obj(node_w);
     for _ in 0..512 {
         let Some(n) = cur else { return false };
-        if get_prop(scope, n, "_isIframeDocRoot").is_some_and(|v| v.boolean_value(scope)) {
+        if prop_bool(scope, n, "_isIframeDocRoot") {
             return true;
         }
         cur = get_prop(scope, n, "parentNode")
             .filter(|v| !v.is_null_or_undefined())
             .or_else(|| get_prop(scope, n, "host").filter(|v| !v.is_null_or_undefined()))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            .and_then(as_obj);
     }
     false
 }
@@ -212,21 +203,20 @@ fn iframe_doc_host_win<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     node_w: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
-    let mut cur = Local::<v8::Object>::try_from(node_w).ok();
+    let mut cur = as_obj(node_w);
     for _ in 0..512 {
         let n = cur?;
-        if get_prop(scope, n, "_isIframeDocRoot").is_some_and(|v| v.boolean_value(scope)) {
-            return get_prop(scope, n, "_ownerDoc")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        if prop_bool(scope, n, "_isIframeDocRoot") {
+            return prop_obj(scope, n, "_ownerDoc")
                 .and_then(|d| get_prop(scope, d, "_iframeEl"))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
                 .and_then(|ie| get_prop(scope, ie, "_iframeWin"))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+                .and_then(as_obj);
         }
         cur = get_prop(scope, n, "parentNode")
             .filter(|v| !v.is_null_or_undefined())
             .or_else(|| get_prop(scope, n, "host").filter(|v| !v.is_null_or_undefined()))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            .and_then(as_obj);
     }
     None
 }
@@ -240,27 +230,21 @@ fn iframe_load_allowed(
     let mut abs = url.to_string();
     {
         v8::tc_scope!(let tc, scope);
-        let parent_base = get_prop(tc, f, "_parentWin")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        let parent_base = prop_obj(tc, f, "_parentWin")
             .filter(|pw| !pw.strict_equals(global.into()))
             .and_then(|pw| {
-                get_prop(tc, pw, "document")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                prop_obj(tc, pw, "document")
                     .and_then(|d| get_prop(tc, d, "baseURI"))
                     .filter(|v| v.is_string() && v.boolean_value(tc))
                     .or_else(|| {
-                        get_prop(tc, pw, "location")
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        prop_obj(tc, pw, "location")
                             .and_then(|l| get_prop(tc, l, "href"))
                             .filter(|v| v.is_string() && v.boolean_value(tc))
                     })
             })
             .or_else(|| get_prop(tc, f, "baseURI").filter(|v| v.is_string() && v.boolean_value(tc)))
             .or_else(|| call_global(tc, global, "_docBase", &[]));
-        if let (Some(uct), Some(base)) = (
-            get_prop(tc, global, "URL").and_then(|v| Local::<v8::Function>::try_from(v).ok()),
-            parent_base,
-        ) {
+        if let (Some(uct), Some(base)) = (prop_fn(tc, global, "URL"), parent_base) {
             let uv = v8_str(tc, url);
             if let Some(u) = uct.new_instance(tc, &[uv.into(), base]) {
                 if let Some(h) = get_prop(tc, u, "href") {
@@ -271,8 +255,7 @@ fn iframe_load_allowed(
     }
     let abs_stripped = abs.split('#').next().unwrap_or("");
     let mut depth = 0u32;
-    let mut cur =
-        get_prop(scope, f, "_parentWin").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let mut cur = prop_obj(scope, f, "_parentWin");
     while let Some(w) = cur {
         if w.strict_equals(global.into()) {
             break;
@@ -281,8 +264,7 @@ fn iframe_load_allowed(
         if depth > 8 {
             return false;
         }
-        if let Some(href) = get_prop(scope, w, "location")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        if let Some(href) = prop_obj(scope, w, "location")
             .and_then(|l| get_prop(scope, l, "href"))
             .map(|v| v.to_rust_string_lossy(scope))
         {
@@ -290,7 +272,7 @@ fn iframe_load_allowed(
                 return false;
             }
         }
-        cur = get_prop(scope, w, "parent").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        cur = prop_obj(scope, w, "parent");
     }
     true
 }
@@ -305,14 +287,11 @@ pub(crate) fn register_iframes_in_host(
         let Some(host_win) = iframe_doc_host_win(scope, node_w) else {
             return;
         };
-        let Ok(scan) = Local::<v8::Object>::try_from(scan_v) else {
+        let Some(scan) = as_obj(scan_v) else {
             return;
         };
         let k_f = istr(scope, b"f");
-        let Some(f_arr) = scan
-            .get(scope, k_f.into())
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        else {
+        let Some(f_arr) = scan.get(scope, k_f.into()).and_then(as_arr) else {
             return;
         };
         if f_arr.length() == 0 {
@@ -322,8 +301,8 @@ pub(crate) fn register_iframes_in_host(
         for i in 0..f_arr.length() {
             if let Some(nid_v) = f_arr.get_index(scope, i) {
                 let nv = v8::Number::new(scope, nid_v.number_value(scope).unwrap_or(f64::NAN));
-                if let Some(f) = call_global(scope, global, "_wrapEl", &[nv.into()])
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                if let Some(f) =
+                    call_global(scope, global, "_wrapEl", &[nv.into()]).and_then(as_obj)
                 {
                     frames.push(f);
                 }
@@ -378,10 +357,7 @@ fn prepare_iframe_inserted_scripts(
     sub: Local<'_, v8::Object>,
 ) {
     let k_s = istr(scope, b"s");
-    let Some(s_arr) = sub
-        .get(scope, k_s.into())
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(s_arr) = sub.get(scope, k_s.into()).and_then(as_arr) else {
         return;
     };
     for i in 0..s_arr.length() {
@@ -390,8 +366,8 @@ fn prepare_iframe_inserted_scripts(
         };
         let n = nv.number_value(scope).unwrap_or(0.0);
         let num_v = v8::Number::new(scope, n);
-        if let Some(script) = call_global(scope, global, "_wrapEl", &[num_v.into()])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        if let Some(script) =
+            call_global(scope, global, "_wrapEl", &[num_v.into()]).and_then(as_obj)
         {
             super::iframe_scripts_d1l::prepare_iframe_dynamic_script(scope, global, script);
         }
@@ -408,18 +384,18 @@ pub(crate) fn post_insert_scan_reactions_ex(
 ) {
     if scan_v.is_int32() && scan_v.int32_value(scope) == Some(0) {
         if has_iframe_docs_fast(scope, global) && in_iframe_doc_root(scope, node_w) {
-            if let Ok(no) = Local::<v8::Object>::try_from(node_w) {
+            if let Some(no) = as_obj(node_w) {
                 let nid = nid_val(scope, no);
                 let k_f = istr(scope, b"f");
                 let undef: Local<v8::Value> = v8::undefined(scope).into();
                 if let Some(sub) = super::dom_tokens_life_d1g::run_scan_op(
                     scope, global, 3, nid, undef, false, None,
                 )
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
                 {
                     if sub
                         .get(scope, k_f.into())
-                        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                        .and_then(as_arr)
                         .is_some_and(|a| a.length() > 0)
                     {
                         register_iframes_in_host(scope, global, node_w, sub.into());
@@ -443,7 +419,7 @@ pub(crate) fn post_insert_scan_reactions_ex(
             }
         }
         if ce_ever_fast(scope, global) {
-            if let Ok(no) = Local::<v8::Object>::try_from(node_w) {
+            if let Some(no) = as_obj(node_w) {
                 if super::face_d1q::is_foreign_doc_connected(scope, global, no) {
                     super::face_d1q::connect_upgraded_ces_in_foreign_doc(scope, global, no);
                 }
@@ -452,7 +428,7 @@ pub(crate) fn post_insert_scan_reactions_ex(
         super::face_d1q::sync_face_after_dom_mutation(scope, global, node_w);
         return;
     }
-    let Ok(sc) = Local::<v8::Object>::try_from(scan_v) else {
+    let Some(sc) = as_obj(scan_v) else {
         let nv: Local<v8::Value> = v8::null(scope).into();
         let _ = call_global(scope, global, "__prepareInsertedSubtree", &[node_w, nv]);
         return;
@@ -484,17 +460,17 @@ pub(crate) fn post_insert_scan_reactions_ex(
         && has_iframe_docs_fast(scope, global)
         && in_iframe_doc_root(scope, node_w)
     {
-        if let Ok(no) = Local::<v8::Object>::try_from(node_w) {
+        if let Some(no) = as_obj(node_w) {
             let nid = nid_val(scope, no);
             let k_f = istr(scope, b"f");
             let undef: Local<v8::Value> = v8::undefined(scope).into();
             if let Some(sub) =
                 super::dom_tokens_life_d1g::run_scan_op(scope, global, 3, nid, undef, false, None)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .and_then(as_obj)
             {
                 if sub
                     .get(scope, k_f.into())
-                    .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                    .and_then(as_arr)
                     .is_some_and(|a| a.length() > 0)
                 {
                     register_iframes_in_host(scope, global, node_w, sub.into());
@@ -523,9 +499,7 @@ pub(crate) fn post_insert_scan_reactions_ex(
             let _ = call_global(scope, global, "_namedDelta", &[nd]);
         }
     }
-    let anim_st = sr_arr
-        .and_then(|a| a.get_index(scope, 4))
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok());
+    let anim_st = sr_arr.and_then(|a| a.get_index(scope, 4)).and_then(as_arr);
     super::domhit_prep_d1j::prepare_inserted_subtree_direct(
         scope,
         global,
@@ -536,7 +510,7 @@ pub(crate) fn post_insert_scan_reactions_ex(
         is_elem_known,
     );
     if (bits & 0x001) == 0 && (bits & 0x020) == 0 && ce_ever_fast(scope, global) {
-        if let Ok(no) = Local::<v8::Object>::try_from(node_w) {
+        if let Some(no) = as_obj(node_w) {
             if super::face_d1q::is_foreign_doc_connected(scope, global, no) {
                 super::face_d1q::connect_upgraded_ces_in_foreign_doc(scope, global, no);
             }
@@ -544,7 +518,7 @@ pub(crate) fn post_insert_scan_reactions_ex(
     }
     super::face_d1q::sync_face_after_dom_mutation(scope, global, node_w);
     if (bits & 0x8000) != 0 {
-        if let Ok(no) = Local::<v8::Object>::try_from(node_w) {
+        if let Some(no) = as_obj(node_w) {
             super::dom_shims_d1d::on_details_inserted_subtree(scope, global, no, false);
         }
     }

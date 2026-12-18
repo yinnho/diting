@@ -33,7 +33,11 @@ pub(crate) fn forms_act_reset_external_refs() -> [RawCb; 1] {
 const LABELABLE_SELECTOR: &str =
     "button,input:not([type=hidden]),meter,output,progress,select,textarea";
 
-use super::v8_util::read_slot_obj;
+use super::v8_util::{
+    as_fn, as_obj, as_str, idx_arr, idx_bool, idx_obj, prop_arr, prop_bool, prop_f64, prop_fn,
+    prop_i32, prop_obj, prop_str, prop_to_str, prop_u32, read_slot_obj, set_prop_bool,
+    set_prop_f64, set_prop_str, webidl_cb,
+};
 
 pub(crate) fn elem_attr(
     scope: &mut v8::PinScope<'_, '_>,
@@ -56,10 +60,7 @@ pub(crate) fn elem_has_attr(
 }
 
 fn elem_tag(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> String {
-    get_prop(scope, el, "tagName")
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default()
+    prop_str(scope, el, "tagName").unwrap_or_default()
 }
 
 // ============================================================================
@@ -67,7 +68,7 @@ fn elem_tag(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> Stri
 // ============================================================================
 
 fn is_submit_button_impl(scope: &mut v8::PinScope<'_, '_>, v: Local<'_, v8::Value>) -> bool {
-    let Ok(el) = Local::<v8::Object>::try_from(v) else {
+    let Some(el) = as_obj(v) else {
         return false;
     };
     let Some(ln_v) = get_prop(scope, el, "localName").filter(|v| v.is_string()) else {
@@ -87,8 +88,7 @@ fn is_submit_button_impl(scope: &mut v8::PinScope<'_, '_>, v: Local<'_, v8::Valu
         if elem_has_attr(scope, el, "command") || elem_has_attr(scope, el, "commandfor") {
             return false;
         }
-        let parent_is_select = get_prop(scope, el, "parentElement")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        let parent_is_select = prop_obj(scope, el, "parentElement")
             .and_then(|p| get_prop(scope, p, "localName"))
             .is_some_and(|v| v.to_rust_string_lossy(scope) == "select");
         return !parent_is_select;
@@ -100,7 +100,7 @@ fn is_submit_button_impl(scope: &mut v8::PinScope<'_, '_>, v: Local<'_, v8::Valu
 }
 
 fn is_reset_button_impl(scope: &mut v8::PinScope<'_, '_>, v: Local<'_, v8::Value>) -> bool {
-    let Ok(el) = Local::<v8::Object>::try_from(v) else {
+    let Some(el) = as_obj(v) else {
         return false;
     };
     if is_form_control_disabled_impl(scope, el) {
@@ -121,7 +121,7 @@ fn labeled_control_impl<'s>(
     global: Local<'_, v8::Object>,
     v: Local<'s, v8::Value>,
 ) -> Local<'s, v8::Value> {
-    let Ok(label) = Local::<v8::Object>::try_from(v) else {
+    let Some(label) = as_obj(v) else {
         return v8::null(scope).into();
     };
     if elem_tag(scope, label) != "LABEL" {
@@ -134,13 +134,11 @@ fn labeled_control_impl<'s>(
         // HTML §4.10.4: search the label's root (tree order), NOT ownerDocument,
         // so disconnected labels don't match document elements and ShadowRoot
         // labels find controls inside their shadow tree.
-        let root_opt = call_method(scope, label, "getRootNode", &[])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        let root_opt = call_method(scope, label, "getRootNode", &[]).and_then(as_obj);
         let fk = v8_str(scope, &for_id);
         let el = root_opt.and_then(|root| {
             if get_prop(scope, root, "getElementById").is_some_and(|v| v.is_function()) {
-                call_method(scope, root, "getElementById", &[fk.into()])
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                call_method(scope, root, "getElementById", &[fk.into()]).and_then(as_obj)
             } else {
                 let mut stack = vec![root];
                 let mut steps = 0usize;
@@ -149,23 +147,15 @@ fn labeled_control_impl<'s>(
                     if steps > 16_384 {
                         break;
                     }
-                    if get_prop(scope, cur, "nodeType").and_then(|v| v.int32_value(scope))
-                        == Some(1)
+                    if prop_i32(scope, cur, "nodeType") == Some(1)
                         && elem_attr(scope, cur, "id").as_deref() == Some(for_id.as_str())
                     {
                         return Some(cur);
                     }
-                    if let Some(kids) = get_prop(scope, cur, "children")
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    {
-                        let len = get_prop(scope, kids, "length")
-                            .and_then(|v| v.uint32_value(scope))
-                            .unwrap_or(0);
+                    if let Some(kids) = prop_obj(scope, cur, "children") {
+                        let len = prop_u32(scope, kids, "length").unwrap_or(0);
                         for i in (0..len).rev() {
-                            if let Some(k) = kids
-                                .get_index(scope, i)
-                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                            {
+                            if let Some(k) = idx_obj(scope, kids, i) {
                                 stack.push(k);
                             }
                         }
@@ -187,19 +177,14 @@ fn labeled_control_impl<'s>(
         return v8::null(scope).into();
     }
     let sel = v8_str(scope, LABELABLE_SELECTOR);
-    if get_prop(scope, global, "__diting_faceEver").is_some_and(|v| v.boolean_value(scope)) {
+    if prop_bool(scope, global, "__diting_faceEver") {
         let star = v8_str(scope, "*");
-        if let Some(all) = call_method(scope, label, "querySelectorAll", &[star.into()])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        if let Some(all) =
+            call_method(scope, label, "querySelectorAll", &[star.into()]).and_then(as_obj)
         {
-            let len = get_prop(scope, all, "length")
-                .and_then(|v| v.uint32_value(scope))
-                .unwrap_or(0);
+            let len = prop_u32(scope, all, "length").unwrap_or(0);
             for i in 0..len {
-                if let Some(cand) = all
-                    .get_index(scope, i)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
+                if let Some(cand) = idx_obj(scope, all, i) {
                     if super::face_d1q::is_face(scope, cand)
                         || call_method(scope, cand, "matches", &[sel.into()])
                             .is_some_and(|v| v.boolean_value(scope))
@@ -219,16 +204,10 @@ fn first_legend<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     fieldset: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    let kids = get_prop(scope, fieldset, "children")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    let len = get_prop(scope, kids, "length")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
+    let kids = prop_obj(scope, fieldset, "children")?;
+    let len = prop_u32(scope, kids, "length").unwrap_or(0);
     for i in 0..len {
-        if let Some(k) = kids
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(k) = idx_obj(scope, kids, i) {
             if elem_tag(scope, k).eq_ignore_ascii_case("LEGEND") {
                 return Some(k);
             }
@@ -243,9 +222,7 @@ pub(crate) fn fieldset_disabled(
 ) -> bool {
     let mut cur = el;
     for _ in 0..256 {
-        let Some(p) =
-            get_prop(scope, cur, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(p) = prop_obj(scope, cur, "parentNode") else {
             break;
         };
         let ptag = elem_tag(scope, p);
@@ -274,11 +251,7 @@ fn is_form_control_disabled_impl(
     if !matches!(t.as_str(), "INPUT" | "BUTTON" | "SELECT" | "TEXTAREA") {
         return false;
     }
-    if elem_has_attr(scope, el, "disabled")
-        || get_prop(scope, el, "disabled")
-            .map(|v| v.boolean_value(scope))
-            .unwrap_or(false)
-    {
+    if elem_has_attr(scope, el, "disabled") || prop_bool(scope, el, "disabled") {
         return true;
     }
     fieldset_disabled(scope, el)
@@ -293,7 +266,7 @@ pub(crate) fn enforce_radio_group_exclusivity(
     }
     let is_radio =
         elem_attr(scope, el, "type").is_some_and(|t| t.trim().eq_ignore_ascii_case("radio"));
-    if !is_radio || !get_prop(scope, el, "checked").is_some_and(|v| v.boolean_value(scope)) {
+    if !is_radio || !prop_bool(scope, el, "checked") {
         return;
     }
     let name = elem_attr(scope, el, "name").unwrap_or_default();
@@ -301,12 +274,10 @@ pub(crate) fn enforce_radio_group_exclusivity(
         return;
     }
     let el_form = get_prop(scope, el, "form").unwrap_or_else(|| v8::null(scope).into());
-    let search_root = if let Ok(fo) = Local::<v8::Object>::try_from(el_form) {
-        call_method(scope, fo, "getRootNode", &[])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let search_root = if let Some(fo) = as_obj(el_form) {
+        call_method(scope, fo, "getRootNode", &[]).and_then(as_obj)
     } else {
-        call_method(scope, el, "getRootNode", &[])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        call_method(scope, el, "getRootNode", &[]).and_then(as_obj)
     };
     let Some(root) = search_root
         .filter(|r| get_prop(scope, *r, "querySelectorAll").is_some_and(|v| v.is_function()))
@@ -324,26 +295,19 @@ pub(crate) fn enforce_radio_group_exclusivity(
             } else {
                 el_form.strict_equals(r_form)
             };
-            if same_form && get_prop(scope, root, "checked").is_some_and(|v| v.boolean_value(scope))
-            {
+            if same_form && prop_bool(scope, root, "checked") {
                 set_prop(scope, root, "checked", fl.into());
             }
         }
     }
     let sel = v8_str(scope, "input");
-    let Some(all) = call_method(scope, root, "querySelectorAll", &[sel.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let Some(all) = call_method(scope, root, "querySelectorAll", &[sel.into()]).and_then(as_obj)
     else {
         return;
     };
-    let len = get_prop(scope, all, "length")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
+    let len = prop_u32(scope, all, "length").unwrap_or(0);
     for i in 0..len {
-        let Some(r) = all
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(r) = idx_obj(scope, all, i) else {
             continue;
         };
         if r.strict_equals(el.into()) {
@@ -360,51 +324,33 @@ pub(crate) fn enforce_radio_group_exclusivity(
         } else {
             el_form.strict_equals(r_form)
         };
-        if same_form && get_prop(scope, r, "checked").is_some_and(|v| v.boolean_value(scope)) {
+        if same_form && prop_bool(scope, r, "checked") {
             set_prop(scope, r, "checked", fl.into());
         }
     }
 }
 
-unsafe extern "C" fn cb_is_submit_button(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_is_submit_button(scope, args, mut rv) {
     let ok = is_submit_button_impl(scope, args.get(0));
-    ReturnValue::from_function_callback_info(info).set(v8::Boolean::new(scope, ok).into());
-}
+    rv.set(v8::Boolean::new(scope, ok).into());
+});
 
-unsafe extern "C" fn cb_labeled_control(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_labeled_control(scope, global, args, mut rv) {
     let res = labeled_control_impl(scope, global, args.get(0));
-    ReturnValue::from_function_callback_info(info).set(res);
-}
+    rv.set(res);
+});
 
-unsafe extern "C" fn cb_is_form_control_disabled(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_is_form_control_disabled(scope, args, mut rv) {
     let ok = Local::<v8::Object>::try_from(args.get(0))
         .map(|el| is_form_control_disabled_impl(scope, el))
         .unwrap_or(false);
-    ReturnValue::from_function_callback_info(info).set(v8::Boolean::new(scope, ok).into());
-}
+    rv.set(v8::Boolean::new(scope, ok).into());
+});
 
-unsafe extern "C" fn cb_fire_blur_family(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_fire_blur_family(scope, global, args) {
     let null_v = v8::null(scope);
     set_prop(scope, global, "__diting_focused", null_v.into());
-    let Ok(el) = Local::<v8::Object>::try_from(args.get(0)) else {
+    let Some(el) = as_obj(args.get(0)) else {
         return;
     };
     if let Some(nid) = get_prop(scope, el, "_nid").filter(|v| !v.is_undefined()) {
@@ -419,9 +365,7 @@ unsafe extern "C" fn cb_fire_blur_family(info: *const FunctionCallbackInfo) {
     } else {
         v8::null(scope).into()
     };
-    if let Some(fe_ctor) =
-        get_prop(scope, global, "FocusEvent").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    if let Some(fe_ctor) = prop_fn(scope, global, "FocusEvent") {
         let tr = v8::Boolean::new(scope, true);
         let fl = v8::Boolean::new(scope, false);
         let bk = v8_str(scope, "blur");
@@ -441,23 +385,15 @@ unsafe extern "C" fn cb_fire_blur_family(info: *const FunctionCallbackInfo) {
             let _ = call_method(scope, el, "dispatchEvent", &[ev2.into()]);
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_dispatch_trusted_click(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Ok(target) = Local::<v8::Object>::try_from(args.get(0)) else {
-        ReturnValue::from_function_callback_info(info).set(v8::Boolean::new(scope, false).into());
+webidl_cb!(fn cb_dispatch_trusted_click(scope, global, args, mut rv) {
+    let Some(target) = as_obj(args.get(0)) else {
+        rv.set(v8::Boolean::new(scope, false).into());
         return;
     };
-    if get_prop(scope, target, "_ditingClickInProgress")
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(false)
-    {
-        ReturnValue::from_function_callback_info(info).set(v8::Boolean::new(scope, true).into());
+    if prop_bool(scope, target, "_ditingClickInProgress") {
+        rv.set(v8::Boolean::new(scope, true).into());
         return;
     }
     let tr = v8::Boolean::new(scope, true);
@@ -468,19 +404,16 @@ unsafe extern "C" fn cb_dispatch_trusted_click(info: *const FunctionCallbackInfo
     if elem_tag(scope, target) == "INPUT"
         && elem_attr(scope, target, "type").is_some_and(|t| t.eq_ignore_ascii_case("image"))
     {
-        if let Ok(ev_o) = Local::<v8::Object>::try_from(event) {
-            let ox = get_prop(scope, ev_o, "offsetX")
-                .and_then(|v| v.number_value(scope))
+        if let Some(ev_o) = as_obj(event) {
+            let ox = prop_f64(scope, ev_o, "offsetX")
                 .filter(|v| v.is_finite())
                 .unwrap_or(0.0)
                 .trunc() as i64;
-            let oy = get_prop(scope, ev_o, "offsetY")
-                .and_then(|v| v.number_value(scope))
+            let oy = prop_f64(scope, ev_o, "offsetY")
                 .filter(|v| v.is_finite())
                 .unwrap_or(0.0)
                 .trunc() as i64;
-            let xy = v8_str(scope, &format!("{ox},{oy}"));
-            set_prop(scope, target, "_ditingLastClickXY", xy.into());
+            set_prop_str(scope, target, "_ditingLastClickXY", &format!("{ox},{oy}"));
         }
     }
     let triple = args.get(2).boolean_value(scope);
@@ -500,32 +433,21 @@ unsafe extern "C" fn cb_dispatch_trusted_click(info: *const FunctionCallbackInfo
                     }
                     result = false;
                 } else {
-                    let flip_changed = flip
-                        .and_then(|fv| Local::<v8::Object>::try_from(fv).ok())
-                        .and_then(|fo| {
-                            let fel = get_prop(tc, fo, "el")
-                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-                            let cur = get_prop(tc, fel, "checked")
-                                .map(|v| v.boolean_value(tc))
-                                .unwrap_or(false);
-                            let old = get_prop(tc, fo, "oldChecked")
-                                .map(|v| v.boolean_value(tc))
-                                .unwrap_or(false);
-                            if cur != old {
-                                Some(fel)
-                            } else {
-                                None
-                            }
-                        });
+                    let flip_changed = flip.and_then(as_obj).and_then(|fo| {
+                        let fel = prop_obj(tc, fo, "el")?;
+                        let cur = prop_bool(tc, fel, "checked");
+                        let old = prop_bool(tc, fo, "oldChecked");
+                        if cur != old {
+                            Some(fel)
+                        } else {
+                            None
+                        }
+                    });
                     if let Some(fel) = flip_changed {
-                        let connected =
-                            get_prop(tc, fel, "isConnected").is_some_and(|v| v.boolean_value(tc));
+                        let connected = prop_bool(tc, fel, "isConnected");
                         if connected {
-                            let mk = get_prop(tc, global, "__diting_markTrusted")
-                                .and_then(|v| Local::<v8::Function>::try_from(v).ok());
-                            if let Some(ev_ctor) = get_prop(tc, global, "Event")
-                                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                            {
+                            let mk = prop_fn(tc, global, "__diting_markTrusted");
+                            if let Some(ev_ctor) = prop_fn(tc, global, "Event") {
                                 for ename in ["input", "change"] {
                                     v8::tc_scope!(let tc2, tc);
                                     let ek = v8_str(tc2, ename);
@@ -563,15 +485,12 @@ unsafe extern "C" fn cb_dispatch_trusted_click(info: *const FunctionCallbackInfo
                             if tag == "INPUT" || tag == "TEXTAREA" {
                                 let len = get_prop(tc, target, "value")
                                     .filter(|v| v.is_string())
-                                    .and_then(|v| Local::<v8::String>::try_from(v).ok())
+                                    .and_then(as_str)
                                     .map(|s| s.length() as i32)
                                     .unwrap_or(0);
                                 let z = v8::Integer::new(tc, 0);
                                 let lv = v8::Integer::new(tc, len);
-                                if get_prop(tc, target, "setSelectionRange")
-                                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                                    .is_some()
-                                {
+                                if prop_fn(tc, target, "setSelectionRange").is_some() {
                                     let _ = call_method(
                                         tc,
                                         target,
@@ -599,8 +518,8 @@ unsafe extern "C" fn cb_dispatch_trusted_click(info: *const FunctionCallbackInfo
         scope.throw_exception(ex);
         return;
     }
-    ReturnValue::from_function_callback_info(info).set(v8::Boolean::new(scope, result).into());
-}
+    rv.set(v8::Boolean::new(scope, result).into());
+});
 
 // ============================================================================
 // 2. form_activation.js
@@ -617,25 +536,22 @@ fn activation_native_set(
     let val_v = v8::Boolean::new(scope, value);
     let cached = get_prop(scope, cache, prop);
     let setter_opt: Option<Local<v8::Function>> = match cached {
-        Some(v) if !v.is_undefined() => Local::<v8::Function>::try_from(v).ok(),
+        Some(v) if !v.is_undefined() => as_fn(v),
         _ => {
             let pk = v8_str(scope, prop);
-            let obj_ctor = get_prop(scope, global, "Object")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            let obj_ctor = prop_obj(scope, global, "Object");
             let mut found: Option<Local<v8::Function>> = None;
             if let Some(oc) = obj_ctor {
-                let c_proto = get_prop(scope, el, "constructor")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                let c_proto = prop_obj(scope, el, "constructor")
                     .and_then(|c| get_prop(scope, c, "prototype"));
-                let hi_proto = get_prop(scope, global, "HTMLInputElement")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                let hi_proto = prop_obj(scope, global, "HTMLInputElement")
                     .and_then(|c| get_prop(scope, c, "prototype"));
                 for p in [c_proto, hi_proto].into_iter().flatten() {
                     if let Some(s) =
                         call_method(scope, oc, "getOwnPropertyDescriptor", &[p, pk.into()])
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                            .and_then(as_obj)
                             .and_then(|d| get_prop(scope, d, "set"))
-                            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                            .and_then(as_fn)
                     {
                         found = Some(s);
                         break;
@@ -657,35 +573,28 @@ fn activation_native_set(
     }
 }
 
-unsafe extern "C" fn cb_pre_click_flip(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_pre_click_flip(scope, global, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(cache) = read_slot_obj(scope, global, slot) else {
-        ReturnValue::from_function_callback_info(info).set(v8::null(scope).into());
+        rv.set(v8::null(scope).into());
         return;
     };
-    let Ok(el) = Local::<v8::Object>::try_from(args.get(0)) else {
-        ReturnValue::from_function_callback_info(info).set(v8::null(scope).into());
+    let Some(el) = as_obj(args.get(0)) else {
+        rv.set(v8::null(scope).into());
         return;
     };
     if elem_tag(scope, el) != "INPUT" || is_form_control_disabled_impl(scope, el) {
-        ReturnValue::from_function_callback_info(info).set(v8::null(scope).into());
+        rv.set(v8::null(scope).into());
         return;
     }
     let ty = elem_attr(scope, el, "type")
         .unwrap_or_default()
         .to_ascii_lowercase();
     if ty != "checkbox" && ty != "radio" {
-        ReturnValue::from_function_callback_info(info).set(v8::null(scope).into());
+        rv.set(v8::null(scope).into());
         return;
     }
-    let old_checked = get_prop(scope, el, "checked")
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(false);
+    let old_checked = prop_bool(scope, el, "checked");
     let st = v8::Object::new(scope);
     let ty_v = v8_str(scope, &ty);
     let oc_v = v8::Boolean::new(scope, old_checked);
@@ -704,12 +613,10 @@ unsafe extern "C" fn cb_pre_click_flip(info: *const FunctionCallbackInfo) {
             let mut s_idx = 0u32;
             let el_form =
                 get_prop(scope, el, "form").unwrap_or_else(|| v8::undefined(scope).into());
-            let search_root = if let Ok(fo) = Local::<v8::Object>::try_from(el_form) {
-                call_method(scope, fo, "getRootNode", &[])
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            let search_root = if let Some(fo) = as_obj(el_form) {
+                call_method(scope, fo, "getRootNode", &[]).and_then(as_obj)
             } else {
-                call_method(scope, el, "getRootNode", &[])
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                call_method(scope, el, "getRootNode", &[]).and_then(as_obj)
             };
             let inp_sel = v8_str(scope, "input");
             if let Some(all) = search_root
@@ -717,16 +624,11 @@ unsafe extern "C" fn cb_pre_click_flip(info: *const FunctionCallbackInfo) {
                     get_prop(scope, *r, "querySelectorAll").is_some_and(|v| v.is_function())
                 })
                 .and_then(|d| call_method(scope, d, "querySelectorAll", &[inp_sel.into()]))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
             {
-                let len = get_prop(scope, all, "length")
-                    .and_then(|v| v.uint32_value(scope))
-                    .unwrap_or(0);
+                let len = prop_u32(scope, all, "length").unwrap_or(0);
                 for i in 0..len {
-                    let Some(r) = all
-                        .get_index(scope, i)
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    else {
+                    let Some(r) = idx_obj(scope, all, i) else {
                         continue;
                     };
                     if !elem_attr(scope, r, "type")
@@ -741,9 +643,7 @@ unsafe extern "C" fn cb_pre_click_flip(info: *const FunctionCallbackInfo) {
                     if r_name != name || !r_form.strict_equals(el_form) {
                         continue;
                     }
-                    let rc = get_prop(scope, r, "checked")
-                        .map(|v| v.boolean_value(scope))
-                        .unwrap_or(false);
+                    let rc = prop_bool(scope, r, "checked");
                     let pair = v8::Array::new(scope, 2);
                     let rcv = v8::Boolean::new(scope, rc);
                     pair.set_index(scope, 0, r.into());
@@ -760,97 +660,60 @@ unsafe extern "C" fn cb_pre_click_flip(info: *const FunctionCallbackInfo) {
         activation_native_set(scope, global, cache, el, "checked", true);
     } else {
         activation_native_set(scope, global, cache, el, "checked", !old_checked);
-        let old_ind = get_prop(scope, el, "indeterminate")
-            .map(|v| v.boolean_value(scope))
-            .unwrap_or(false);
-        let oiv = v8::Boolean::new(scope, old_ind);
-        set_prop(scope, st, "oldIndeterminate", oiv.into());
+        let old_ind = prop_bool(scope, el, "indeterminate");
+        set_prop_bool(scope, st, "oldIndeterminate", old_ind);
         activation_native_set(scope, global, cache, el, "indeterminate", false);
     }
-    ReturnValue::from_function_callback_info(info).set(st.into());
-}
+    rv.set(st.into());
+});
 
-unsafe extern "C" fn cb_cancel_pre_click_flip(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_cancel_pre_click_flip(scope, global, args) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(cache) = read_slot_obj(scope, global, slot) else {
         return;
     };
-    let Ok(st) = Local::<v8::Object>::try_from(args.get(0)) else {
+    let Some(st) = as_obj(args.get(0)) else {
         return;
     };
-    if let Some(states) =
-        get_prop(scope, st, "radioStates").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    if let Some(states) = prop_arr(scope, st, "radioStates") {
         for i in 0..states.length() {
-            if let Some(pair) = states
-                .get_index(scope, i)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            {
-                if let Some(r) = pair
-                    .get_index(scope, 0)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
-                    let was = pair
-                        .get_index(scope, 1)
-                        .map(|v| v.boolean_value(scope))
-                        .unwrap_or(false);
+            if let Some(pair) = idx_arr(scope, states, i) {
+                if let Some(r) = idx_obj(scope, pair, 0) {
+                    let was = idx_bool(scope, pair, 1);
                     activation_native_set(scope, global, cache, r, "checked", was);
                 }
             }
         }
-    } else if let Some(el) =
-        get_prop(scope, st, "el").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        let oc = get_prop(scope, st, "oldChecked")
-            .map(|v| v.boolean_value(scope))
-            .unwrap_or(false);
+    } else if let Some(el) = prop_obj(scope, st, "el") {
+        let oc = prop_bool(scope, st, "oldChecked");
         activation_native_set(scope, global, cache, el, "checked", oc);
         let is_cb = get_prop(scope, st, "type")
             .filter(|v| v.is_string())
             .map(|v| v.to_rust_string_lossy(scope) == "checkbox")
             .unwrap_or(false);
         if is_cb {
-            let oi = get_prop(scope, st, "oldIndeterminate")
-                .map(|v| v.boolean_value(scope))
-                .unwrap_or(false);
+            let oi = prop_bool(scope, st, "oldIndeterminate");
             activation_native_set(scope, global, cache, el, "indeterminate", oi);
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_commit_pre_click_flip(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Ok(st) = Local::<v8::Object>::try_from(args.get(0)) else {
+webidl_cb!(fn cb_commit_pre_click_flip(scope, global, args) {
+    let Some(st) = as_obj(args.get(0)) else {
         return;
     };
-    let Some(el) = get_prop(scope, st, "el").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(el) = prop_obj(scope, st, "el") else {
         return;
     };
-    let cur = get_prop(scope, el, "checked")
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(false);
-    let old = get_prop(scope, st, "oldChecked")
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(false);
+    let cur = prop_bool(scope, el, "checked");
+    let old = prop_bool(scope, st, "oldChecked");
     if cur == old {
         return;
     }
-    if !get_prop(scope, el, "isConnected").is_some_and(|v| v.boolean_value(scope)) {
+    if !prop_bool(scope, el, "isConnected") {
         return;
     }
-    if let Some(ev_ctor) =
-        get_prop(scope, global, "Event").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    if let Some(ev_ctor) = prop_fn(scope, global, "Event") {
         for ename in ["input", "change"] {
             v8::tc_scope!(let tc, scope);
             let ek = v8_str(tc, ename);
@@ -872,7 +735,7 @@ unsafe extern "C" fn cb_commit_pre_click_flip(info: *const FunctionCallbackInfo)
             }
         }
     }
-}
+});
 
 unsafe extern "C" fn cb_post_click_activation(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
@@ -880,7 +743,7 @@ unsafe extern "C" fn cb_post_click_activation(info: *const FunctionCallbackInfo)
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
-    let Ok(el) = Local::<v8::Object>::try_from(args.get(0)) else {
+    let Some(el) = as_obj(args.get(0)) else {
         ReturnValue::from_function_callback_info(info).set(v8::null(scope).into());
         return;
     };
@@ -897,17 +760,10 @@ unsafe extern "C" fn cb_post_click_activation(info: *const FunctionCallbackInfo)
     // an implicit UA-generated summary; clicking the `<details>` toggles `open`.
     if tag == "DETAILS" {
         let mut has_direct_summary = false;
-        if let Some(kids) =
-            get_prop(scope, el, "children").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            let len = get_prop(scope, kids, "length")
-                .and_then(|v| v.uint32_value(scope))
-                .unwrap_or(0);
+        if let Some(kids) = prop_obj(scope, el, "children") {
+            let len = prop_u32(scope, kids, "length").unwrap_or(0);
             for i in 0..len {
-                if let Some(k) = kids
-                    .get_index(scope, i)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
+                if let Some(k) = idx_obj(scope, kids, i) {
                     if elem_tag(scope, k) == "SUMMARY" {
                         has_direct_summary = true;
                         break;
@@ -916,9 +772,8 @@ unsafe extern "C" fn cb_post_click_activation(info: *const FunctionCallbackInfo)
             }
         }
         if !has_direct_summary {
-            let cur_open = get_prop(scope, el, "open").is_some_and(|v| v.boolean_value(scope));
-            let next_open = v8::Boolean::new(scope, !cur_open);
-            set_prop(scope, el, "open", next_open.into());
+            let cur_open = prop_bool(scope, el, "open");
+            set_prop_bool(scope, el, "open", !cur_open);
             let s = v8_str(scope, "summary");
             ReturnValue::from_function_callback_info(info).set(s.into());
             return;
@@ -953,8 +808,7 @@ unsafe extern "C" fn cb_post_click_activation(info: *const FunctionCallbackInfo)
                 blocked = true;
                 break;
             }
-            cur = get_prop(scope, node, "parentElement")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            cur = prop_obj(scope, node, "parentElement");
         }
         if blocked {
             None
@@ -964,7 +818,7 @@ unsafe extern "C" fn cb_post_click_activation(info: *const FunctionCallbackInfo)
     };
     if let Some(lh) = label_host {
         let ctrl_v = labeled_control_impl(scope, global, lh.into());
-        if let Ok(ctrl) = Local::<v8::Object>::try_from(ctrl_v) {
+        if let Some(ctrl) = as_obj(ctrl_v) {
             if !ctrl.strict_equals(el.into()) && !is_form_control_disabled_impl(scope, ctrl) {
                 let _ = call_method(scope, ctrl, "click", &[]);
                 let s = v8_str(scope, "label");
@@ -977,8 +831,7 @@ unsafe extern "C" fn cb_post_click_activation(info: *const FunctionCallbackInfo)
         Some(el)
     } else {
         let ak = v8_str(scope, "a[href]");
-        call_method(scope, el, "closest", &[ak.into()])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        call_method(scope, el, "closest", &[ak.into()]).and_then(as_obj)
     };
     if let Some(a) = link {
         if let Some(href) = elem_attr(scope, a, "href") {
@@ -987,13 +840,11 @@ unsafe extern "C" fn cb_post_click_activation(info: *const FunctionCallbackInfo)
                 if elem_has_attr(scope, a, "download") {
                     let resolved = {
                         v8::tc_scope!(let tc, scope);
-                        let base = get_prop(tc, global, "location")
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        let base = prop_obj(tc, global, "location")
                             .and_then(|l| get_prop(tc, l, "href"))
                             .filter(|v| !v.is_null_or_undefined() && v.boolean_value(tc))
                             .unwrap_or_else(|| v8_str(tc, "about:blank").into());
-                        let res = get_prop(tc, global, "URL")
-                            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                        let res = prop_fn(tc, global, "URL")
                             .and_then(|c| c.new_instance(tc, &[hv.into(), base]))
                             .and_then(|u| get_prop(tc, u, "href"))
                             .map(|v| v.to_rust_string_lossy(tc));
@@ -1005,9 +856,7 @@ unsafe extern "C" fn cb_post_click_activation(info: *const FunctionCallbackInfo)
                         }
                     };
                     let dl = elem_attr(scope, a, "download").unwrap_or_default();
-                    if let Some(ops) = get_prop(scope, global, "_OPS")
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    {
+                    if let Some(ops) = prop_obj(scope, global, "_OPS") {
                         let rv = v8_str(scope, &resolved);
                         let dv = v8_str(scope, &format!("DOWNLOAD:{dl}"));
                         let empty = v8_str(scope, "");
@@ -1036,28 +885,24 @@ unsafe extern "C" fn cb_post_click_activation(info: *const FunctionCallbackInfo)
                     if iframe_target.is_none()
                         && (target_trim.is_empty() || target_trim.eq_ignore_ascii_case("_self"))
                     {
-                        iframe_target = get_prop(scope, a, "ownerDocument")
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        iframe_target = prop_obj(scope, a, "ownerDocument")
                             .and_then(|d| get_prop(scope, d, "defaultView"))
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                            .and_then(as_obj)
                             .and_then(|w| get_prop(scope, w, "frameElement"))
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+                            .and_then(as_obj);
                     }
                     if let Some(iframe_el) = iframe_target {
                         let resolved = {
                             v8::tc_scope!(let tc, scope);
-                            let base = get_prop(tc, global, "document")
-                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                            let base = prop_obj(tc, global, "document")
                                 .and_then(|d| get_prop(tc, d, "baseURI"))
                                 .filter(|v| v.is_string() && v.boolean_value(tc))
                                 .unwrap_or_else(|| {
-                                    get_prop(tc, global, "location")
-                                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                                    prop_obj(tc, global, "location")
                                         .and_then(|l| get_prop(tc, l, "href"))
                                         .unwrap_or_else(|| v8_str(tc, "about:blank").into())
                                 });
-                            let res = get_prop(tc, global, "URL")
-                                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                            let res = prop_fn(tc, global, "URL")
                                 .and_then(|c| c.new_instance(tc, &[hv.into(), base]))
                                 .and_then(|u| get_prop(tc, u, "href"))
                                 .map(|v| v.to_rust_string_lossy(tc));
@@ -1076,10 +921,7 @@ unsafe extern "C" fn cb_post_click_activation(info: *const FunctionCallbackInfo)
                             "__diting_loadIframeSrc",
                             &[iframe_el.into(), rv.into(), tr.into()],
                         );
-                    } else if get_prop(scope, global, "__diting_locNav")
-                        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                        .is_some()
-                    {
+                    } else if prop_fn(scope, global, "__diting_locNav").is_some() {
                         let fl = v8::Boolean::new(scope, false);
                         let tr = v8::Boolean::new(scope, true);
                         let _ = call_global(
@@ -1088,9 +930,7 @@ unsafe extern "C" fn cb_post_click_activation(info: *const FunctionCallbackInfo)
                             "__diting_locNav",
                             &[hv.into(), fl.into(), tr.into()],
                         );
-                    } else if let Some(loc) = get_prop(scope, global, "location")
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    {
+                    } else if let Some(loc) = prop_obj(scope, global, "location") {
                         let _ = call_method(scope, loc, "assign", &[hv.into()]);
                     }
                 }
@@ -1104,21 +944,12 @@ unsafe extern "C" fn cb_post_click_activation(info: *const FunctionCallbackInfo)
         let fk = v8_str(scope, "form");
         let owner_form = get_prop(scope, el, "form")
             .filter(|v| v.is_object() && !v.is_null())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .or_else(|| {
-                call_method(scope, el, "closest", &[fk.into()])
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            });
+            .and_then(as_obj)
+            .or_else(|| call_method(scope, el, "closest", &[fk.into()]).and_then(as_obj));
         if let Some(form) = owner_form {
-            if get_prop(scope, form, "requestSubmit")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                .is_some()
-            {
+            if prop_fn(scope, form, "requestSubmit").is_some() {
                 let _ = call_method(scope, form, "requestSubmit", &[el.into()]);
-            } else if get_prop(scope, form, "submit")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                .is_some()
-            {
+            } else if prop_fn(scope, form, "submit").is_some() {
                 let _ = call_method(scope, form, "submit", &[]);
             }
             let s = v8_str(scope, "submit");
@@ -1129,7 +960,7 @@ unsafe extern "C" fn cb_post_click_activation(info: *const FunctionCallbackInfo)
     if is_reset_button_impl(scope, el.into()) {
         let owner_form = get_prop(scope, el, "form")
             .filter(|v| v.is_object() && !v.is_null())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            .and_then(as_obj);
         if let Some(form) = owner_form {
             if get_prop(scope, form, "reset").is_some_and(|v| v.is_function()) {
                 let _ = call_method(scope, form, "reset", &[]);
@@ -1142,163 +973,133 @@ unsafe extern "C" fn cb_post_click_activation(info: *const FunctionCallbackInfo)
     ReturnValue::from_function_callback_info(info).set(v8::null(scope).into());
 }
 
-/// HTML §4.10.18.7 `HTMLFormElement.prototype.reset()`: fires a cancelable
-/// trusted `reset` event and resets every associated control's dirty value,
-/// dirty checkedness, and `<select>` option selectedness flags cleanly.
-pub(crate) unsafe extern "C" fn cb_form_reset_v2(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let this = args.this();
-    if elem_tag(scope, this) != "FORM" {
-        super::convert::illegal_invocation(scope);
-        return;
-    }
-    let global = scope.get_current_context().global(scope);
-    let Some(ev_ctor) =
-        get_prop(scope, global, "Event").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
-        return;
-    };
-    let init = v8::Object::new(scope);
-    let tr = v8::Boolean::new(scope, true);
-    set_prop(scope, init, "bubbles", tr.into());
-    set_prop(scope, init, "cancelable", tr.into());
-    let tv = v8_str(scope, "reset");
-    let Some(ev) = ev_ctor.new_instance(scope, &[tv.into(), init.into()]) else {
-        return;
-    };
-    if let Some(st) = crate::native::event::state_of(scope, ev) {
-        st.set_index(scope, crate::native::event::S_TRUSTED, tr.into());
-    }
-    let ok = call_method(scope, this, "dispatchEvent", &[ev.into()])
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(true);
-    if !ok {
-        return;
-    }
-    let Some(els) =
-        get_prop(scope, this, "elements").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
-        return;
-    };
-    let len = get_prop(scope, els, "length")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
-    let ops = get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    let clear_live = |sc: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>| {
-        if let (Some(o), Some(nid)) = (ops, get_prop(sc, obj, "_nid")) {
-            if nid.is_number() {
-                let _ = call_method(sc, o, "op_clear_live_state", &[nid]);
-            }
+webidl_cb!(
+    /// HTML §4.10.18.7 `HTMLFormElement.prototype.reset()`: fires a cancelable
+    /// trusted `reset` event and resets every associated control's dirty value,
+    /// dirty checkedness, and `<select>` option selectedness flags cleanly.
+    pub(crate) fn cb_form_reset_v2(scope, args) {
+        let this = args.this();
+        if elem_tag(scope, this) != "FORM" {
+            super::convert::illegal_invocation(scope);
+            return;
         }
-    };
-    let sel_k = v8_str(scope, "_selected");
-    let init_sel_k = v8_str(scope, "_initSelected");
-    for i in 0..len {
-        let Some(f) = els
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
-            continue;
+        let global = scope.get_current_context().global(scope);
+        let Some(ev_ctor) = prop_fn(scope, global, "Event") else {
+            return;
         };
-        if super::face_d1q::is_face(scope, f) {
-            if get_prop(scope, f, "formResetCallback").is_some_and(|v| v.is_function()) {
-                v8::tc_scope!(let tc, scope);
-                let _ = call_method(tc, f, "formResetCallback", &[]);
-                if tc.has_caught() {
-                    tc.reset();
+        let init = v8::Object::new(scope);
+        let tr = v8::Boolean::new(scope, true);
+        set_prop(scope, init, "bubbles", tr.into());
+        set_prop(scope, init, "cancelable", tr.into());
+        let tv = v8_str(scope, "reset");
+        let Some(ev) = ev_ctor.new_instance(scope, &[tv.into(), init.into()]) else {
+            return;
+        };
+        if let Some(st) = crate::native::event::state_of(scope, ev) {
+            st.set_index(scope, crate::native::event::S_TRUSTED, tr.into());
+        }
+        let ok = call_method(scope, this, "dispatchEvent", &[ev.into()])
+            .map(|v| v.boolean_value(scope))
+            .unwrap_or(true);
+        if !ok {
+            return;
+        }
+        let Some(els) = prop_obj(scope, this, "elements") else {
+            return;
+        };
+        let len = prop_u32(scope, els, "length").unwrap_or(0);
+        let ops = prop_obj(scope, global, "_OPS");
+        let clear_live = |sc: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>| {
+            if let (Some(o), Some(nid)) = (ops, get_prop(sc, obj, "_nid")) {
+                if nid.is_number() {
+                    let _ = call_method(sc, o, "op_clear_live_state", &[nid]);
                 }
             }
-            continue;
-        }
-        let tag = get_prop(scope, f, "localName")
-            .and_then(|v| v.to_string(scope))
-            .map(|s| s.to_rust_string_lossy(scope))
-            .unwrap_or_default();
-        if tag == "select" {
-            if let Some(opts) =
-                get_prop(scope, f, "options").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                let olen = get_prop(scope, opts, "length")
-                    .and_then(|v| v.uint32_value(scope))
-                    .unwrap_or(0);
-                for j in 0..olen {
-                    if let Some(o) = opts
-                        .get_index(scope, j)
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    {
-                        let _ = o.delete(scope, sel_k.into());
-                        let _ = o.delete(scope, init_sel_k.into());
-                        clear_live(scope, o);
+        };
+        let sel_k = v8_str(scope, "_selected");
+        let init_sel_k = v8_str(scope, "_initSelected");
+        for i in 0..len {
+            let Some(f) = idx_obj(scope, els, i) else {
+                continue;
+            };
+            if super::face_d1q::is_face(scope, f) {
+                if get_prop(scope, f, "formResetCallback").is_some_and(|v| v.is_function()) {
+                    v8::tc_scope!(let tc, scope);
+                    let _ = call_method(tc, f, "formResetCallback", &[]);
+                    if tc.has_caught() {
+                        tc.reset();
                     }
                 }
+                continue;
             }
-            super::html_controls_sel_d1n::select_ask_for_reset(scope, global, f);
-            continue;
-        }
-        if tag == "input" {
-            super::html_input_sanitize_d1n::clear_user_edit(scope, global, f);
-            if let Some(dd) = get_prop(scope, global, "_ns_dateDraft")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                let _ = call_method(scope, dd, "delete", &[f.into()]);
-            }
-            let ftype = elem_attr(scope, f, "type")
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            if ftype == "file" {
-                if let (Some(fi), Some(nid)) = (
-                    get_prop(scope, global, "_fileInputs")
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-                    get_prop(scope, f, "_nid"),
-                ) {
-                    let _ = fi.delete(scope, nid);
-                }
-                super::html_input_sanitize_d1n::clear_cached_file_list(scope, global, f);
-                if let Some(swm) = get_prop(scope, global, "__diting_sharedFileList")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
-                    let _ = call_method(scope, swm, "delete", &[f.into()]);
-                }
-            }
-            clear_live(scope, f);
-            if matches!(ftype.as_str(), "checkbox" | "radio") {
-                let ck = v8_str(scope, "checked");
-                let def_checked = call_method(scope, f, "hasAttribute", &[ck.into()])
-                    .is_some_and(|v| v.boolean_value(scope));
-                if let (Some(o), Some(nid)) = (ops, get_prop(scope, f, "_nid")) {
-                    if nid.is_number() {
-                        let bv = v8::Boolean::new(scope, def_checked);
-                        let _ = call_method(scope, o, "op_set_live_checked", &[nid, bv.into()]);
+            let tag = prop_to_str(scope, f, "localName").unwrap_or_default();
+            if tag == "select" {
+                if let Some(opts) = prop_obj(scope, f, "options") {
+                    let olen = prop_u32(scope, opts, "length").unwrap_or(0);
+                    for j in 0..olen {
+                        if let Some(o) = idx_obj(scope, opts, j) {
+                            let _ = o.delete(scope, sel_k.into());
+                            let _ = o.delete(scope, init_sel_k.into());
+                            clear_live(scope, o);
+                        }
                     }
                 }
-                super::html_input_sanitize_d1n::set_checked_clean_after_reset(scope, f, true);
+                super::html_controls_sel_d1n::select_ask_for_reset(scope, global, f);
+                continue;
             }
-            continue;
+            if tag == "input" {
+                super::html_input_sanitize_d1n::clear_user_edit(scope, global, f);
+                if let Some(dd) = prop_obj(scope, global, "_ns_dateDraft") {
+                    let _ = call_method(scope, dd, "delete", &[f.into()]);
+                }
+                let ftype = elem_attr(scope, f, "type")
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if ftype == "file" {
+                    if let (Some(fi), Some(nid)) = (
+                        prop_obj(scope, global, "_fileInputs"),
+                        get_prop(scope, f, "_nid"),
+                    ) {
+                        let _ = fi.delete(scope, nid);
+                    }
+                    super::html_input_sanitize_d1n::clear_cached_file_list(scope, global, f);
+                    if let Some(swm) = prop_obj(scope, global, "__diting_sharedFileList") {
+                        let _ = call_method(scope, swm, "delete", &[f.into()]);
+                    }
+                }
+                clear_live(scope, f);
+                if matches!(ftype.as_str(), "checkbox" | "radio") {
+                    let ck = v8_str(scope, "checked");
+                    let def_checked = call_method(scope, f, "hasAttribute", &[ck.into()])
+                        .is_some_and(|v| v.boolean_value(scope));
+                    if let (Some(o), Some(nid)) = (ops, get_prop(scope, f, "_nid")) {
+                        if nid.is_number() {
+                            let bv = v8::Boolean::new(scope, def_checked);
+                            let _ = call_method(scope, o, "op_set_live_checked", &[nid, bv.into()]);
+                        }
+                    }
+                    super::html_input_sanitize_d1n::set_checked_clean_after_reset(scope, f, true);
+                }
+                continue;
+            }
+            if tag == "textarea" {
+                super::html_input_sanitize_d1n::clear_user_edit(scope, global, f);
+                clear_live(scope, f);
+                continue;
+            }
+            if tag == "output" {
+                let dv = get_prop(scope, f, "defaultValue")
+                    .filter(|v| !v.is_null_or_undefined())
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .unwrap_or_default();
+                set_prop(scope, f, "_resetOutput", tr.into());
+                set_prop_str(scope, f, "defaultValue", &dv);
+            }
         }
-        if tag == "textarea" {
-            super::html_input_sanitize_d1n::clear_user_edit(scope, global, f);
-            clear_live(scope, f);
-            continue;
-        }
-        if tag == "output" {
-            let dv = get_prop(scope, f, "defaultValue")
-                .filter(|v| !v.is_null_or_undefined())
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
-            set_prop(scope, f, "_resetOutput", tr.into());
-            let dvs = v8_str(scope, &dv);
-            set_prop(scope, f, "defaultValue", dvs.into());
-        }
+        let cur_ep = prop_f64(scope, global, "_ditingMutationEpoch").unwrap_or(0.0);
+        set_prop_f64(scope, global, "_ditingMutationEpoch", cur_ep + 1.0);
     }
-    let cur_ep = get_prop(scope, global, "_ditingMutationEpoch")
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0);
-    let next_ep = v8::Number::new(scope, cur_ep + 1.0);
-    set_prop(scope, global, "_ditingMutationEpoch", next_ep.into());
-}
+);
 
 pub fn install_form_controls(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let undef: Local<v8::Value> = v8::undefined(scope).into();

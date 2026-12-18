@@ -2,7 +2,7 @@
 //!
 //! Replaces: `message_port.js`
 
-use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::{self, Local};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::clone_worker_d1h::structured_clone_with_transfer_ports;
@@ -51,7 +51,11 @@ fn mp_slot_of(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -
         .and_then(|v| v.int32_value(scope))
 }
 
-use super::v8_util::read_slot_arr as mp_state;
+use super::v8_util::{
+    as_arr, as_obj, as_set, idx_arr, idx_bool, idx_f64, idx_fn, idx_i32, idx_obj, idx_set,
+    idx_str_lossy, prop_f64, prop_fn, prop_i32, prop_obj, read_slot_arr as mp_state, set_prop_bool,
+    set_prop_f64, set_prop_i32, set_prop_str, webidl_cb,
+};
 
 fn mp_rec<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -61,8 +65,8 @@ fn mp_rec<'s>(
 ) -> Option<Local<'s, v8::Array>> {
     let wm = mp_state(scope, global, slot)?
         .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    wm_get(scope, wm, port.into()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        .and_then(as_obj)?;
+    wm_get(scope, wm, port.into()).and_then(as_arr)
 }
 
 pub(crate) fn is_port_neutered(
@@ -76,8 +80,7 @@ pub(crate) fn is_port_neutered(
     let Some(rec) = mp_rec(scope, global, slot, port) else {
         return true;
     };
-    rec.get_index(scope, 11)
-        .is_some_and(|v| v.boolean_value(scope))
+    idx_bool(scope, rec, 11)
 }
 
 pub(crate) use super::worker_port_bc_d1r::{
@@ -101,7 +104,7 @@ pub(super) fn mp_unregister_port(
     if let Some(reg) = mp_slot_of(scope, global)
         .and_then(|slot| mp_state(scope, global, slot))
         .and_then(|st| st.get_index(scope, 1))
-        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
+        .and_then(as_set)
     {
         let _ = reg.delete(scope, port.into());
     }
@@ -120,13 +123,9 @@ pub(super) fn mp_mint_fresh_port<'s>(
         } else {
             make_native_fn(scope, cb_mp_default_deliver, "", 1, None)?.into()
         };
-    let mp_ctor = get_prop(scope, global, "MessagePort")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let mp_ctor = prop_fn(scope, global, "MessagePort")?;
     let port = mp_ctor.new_instance(scope, &[mint, deliver])?;
-    if let Some(reg) = st
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
-    {
+    if let Some(reg) = idx_set(scope, st, 1) {
         let _ = reg.add(scope, port.into());
     }
     Some(port)
@@ -183,9 +182,7 @@ pub(super) fn commit_port_transfers<'s>(
     let Some(st) = mp_state(scope, global, slot) else {
         return;
     };
-    let reg = st
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Set>::try_from(v).ok());
+    let reg = idx_set(scope, st, 1);
 
     // Snapshot each old port's target peer before mutating any records,
     // handling simultaneous transfer of both entangled ends.
@@ -193,7 +190,7 @@ pub(super) fn commit_port_transfers<'s>(
     for (old_p, _) in pairs {
         let old_peer = mp_rec(scope, global, slot, *old_p)
             .and_then(|r| r.get_index(scope, 3))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            .and_then(as_obj);
         let mapped = old_peer.map(|peer| {
             pairs
                 .iter()
@@ -215,10 +212,7 @@ pub(super) fn commit_port_transfers<'s>(
         };
         let new_q = v8::Array::new(scope, 0);
         let mut qidx = 0u32;
-        if let Some(old_q) = old_rec
-            .get_index(scope, 6)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        {
+        if let Some(old_q) = idx_arr(scope, old_rec, 6) {
             for i in 0..old_q.length() {
                 if let Some(item) = old_q.get_index(scope, i) {
                     new_q.set_index(scope, qidx, item);
@@ -226,22 +220,12 @@ pub(super) fn commit_port_transfers<'s>(
                 }
             }
         }
-        if let Some(old_pend) = old_rec
-            .get_index(scope, 7)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        {
+        if let Some(old_pend) = idx_arr(scope, old_rec, 7) {
             for i in 0..old_pend.length() {
-                if let Some(entry) = old_pend
-                    .get_index(scope, i)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
+                if let Some(entry) = idx_obj(scope, old_pend, i) {
                     // Invalidate old scheduled arm and move payload to new unstarted queue.
-                    let g = get_prop(scope, entry, "gen")
-                        .and_then(|v| v.int32_value(scope))
-                        .unwrap_or(0)
-                        + 1;
-                    let gv = v8::Integer::new(scope, g);
-                    set_prop(scope, entry, "gen", gv.into());
+                    let g = prop_i32(scope, entry, "gen").unwrap_or(0) + 1;
+                    set_prop_i32(scope, entry, "gen", g);
                     let item = v8::Array::new(scope, 2);
                     let d = get_prop(scope, entry, "data")
                         .unwrap_or_else(|| v8::undefined(scope).into());
@@ -253,8 +237,7 @@ pub(super) fn commit_port_transfers<'s>(
                     qidx += 1;
                 }
             }
-            let z = v8::Integer::new(scope, 0);
-            set_prop(scope, old_pend.into(), "length", z.into());
+            set_prop_i32(scope, old_pend.into(), "length", 0);
         }
         new_rec.set_index(scope, 6, new_q.into());
         let empty_q = v8::Array::new(scope, 0);
@@ -281,31 +264,17 @@ pub(super) fn commit_port_transfers<'s>(
 
 use super::v8_util::date_now;
 
-unsafe extern "C" fn cb_mp_default_deliver(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    if let Some(pctor) =
-        get_prop(scope, global, "Promise").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        if let Some(p) = call_method(scope, pctor, "resolve", &[])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+webidl_cb!(fn cb_mp_default_deliver(scope, global, args) {
+    if let Some(pctor) = prop_obj(scope, global, "Promise") {
+        if let Some(p) = call_method(scope, pctor, "resolve", &[]).and_then(as_obj) {
             let _ = call_method(scope, p, "then", &[args.get(0)]);
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_mp_macrotask_deliver(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_mp_macrotask_deliver(scope, global, args) {
     let _ = call_global(scope, global, "_runAsMacrotask", &[args.get(0)]);
-}
+});
 
 fn mp_fire(
     scope: &mut v8::PinScope<'_, '_>,
@@ -316,22 +285,11 @@ fn mp_fire(
     ports: Local<'_, v8::Value>,
 ) {
     let now = date_now(scope, global);
-    if rec
-        .get_index(scope, 8)
-        .is_some_and(|v| v.boolean_value(scope))
-    {
-        let t0 = rec
-            .get_index(scope, 9)
-            .and_then(|v| v.number_value(scope))
-            .unwrap_or(now);
-        let fn_s = rec
-            .get_index(scope, 1)
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
+    if idx_bool(scope, rec, 8) {
+        let t0 = idx_f64(scope, rec, 9).unwrap_or(now);
+        let fn_s = idx_str_lossy(scope, rec, 1).unwrap_or_default();
         let short: String = fn_s.chars().take(100).collect();
-        if let Some(cons) =
-            get_prop(scope, global, "console").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(cons) = prop_obj(scope, global, "console") {
             let msg = v8_str(
                 scope,
                 &format!(
@@ -372,13 +330,10 @@ fn mp_fire(
     };
     let caught = {
         v8::tc_scope!(let tc, scope);
-        if let Some(me_ctor) = get_prop(tc, global, "MessageEvent")
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        {
+        if let Some(me_ctor) = prop_fn(tc, global, "MessageEvent") {
             let init = v8::Object::new(tc);
             if data.is_undefined() {
-                let raw_t = v8::Boolean::new(tc, true);
-                set_prop(tc, init, "__rawUndefinedData", raw_t.into());
+                set_prop_bool(tc, init, "__rawUndefinedData", true);
             }
             set_prop(tc, init, "data", data);
             if ports.is_array() {
@@ -416,14 +371,9 @@ fn mp_fire(
     let fv = v8::Boolean::new(scope, false);
     rec.set_index(scope, 8, fv.into());
     if dur > 2000.0 {
-        let fn_s = rec
-            .get_index(scope, 1)
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
+        let fn_s = idx_str_lossy(scope, rec, 1).unwrap_or_default();
         let short: String = fn_s.chars().take(100).collect();
-        if let Some(cons) =
-            get_prop(scope, global, "console").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(cons) = prop_obj(scope, global, "console") {
             let msg = v8_str(
                 scope,
                 &format!("[PORT-SLOW] handler ran {}ms; fn={short}", dur as i64),
@@ -432,18 +382,11 @@ fn mp_fire(
         }
     }
     if let Some(e) = caught {
-        if let Some(sw_inst) = get_prop(scope, port, "__diting_swInst")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            let wscope = get_prop(scope, sw_inst, "scope")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-            let wself = get_prop(scope, sw_inst, "wself")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .or(wscope);
-            let et =
-                get_prop(scope, sw_inst, "_et").and_then(|v| Local::<v8::Object>::try_from(v).ok());
-            let sw_url = get_prop(scope, sw_inst, "shim")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        if let Some(sw_inst) = prop_obj(scope, port, "__diting_swInst") {
+            let wscope = prop_obj(scope, sw_inst, "scope");
+            let wself = prop_obj(scope, sw_inst, "wself").or(wscope);
+            let et = prop_obj(scope, sw_inst, "_et");
+            let sw_url = prop_obj(scope, sw_inst, "shim")
                 .and_then(|s| get_prop(scope, s, "_url"))
                 .filter(|v| v.is_string())
                 .map(|v| v.to_rust_string_lossy(scope))
@@ -457,42 +400,24 @@ fn mp_fire(
     }
 }
 
-unsafe extern "C" fn cb_mp_arm_run(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_mp_arm_run(scope, global, args) {
+    let Some(ctx) = as_arr(args.data()) else {
         return;
     };
     let (Some(port), Some(rec), Some(entry)) = (
-        ctx.get_index(scope, 0)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        ctx.get_index(scope, 1)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok()),
-        ctx.get_index(scope, 2)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        idx_obj(scope, ctx, 0),
+        idx_arr(scope, ctx, 1),
+        idx_obj(scope, ctx, 2),
     ) else {
         return;
     };
-    let my_gen = ctx
-        .get_index(scope, 3)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
-    let closed = rec
-        .get_index(scope, 5)
-        .is_some_and(|v| v.boolean_value(scope));
-    let cur_gen = get_prop(scope, entry, "gen")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
+    let my_gen = idx_i32(scope, ctx, 3).unwrap_or(0);
+    let closed = idx_bool(scope, rec, 5);
+    let cur_gen = prop_i32(scope, entry, "gen").unwrap_or(0);
     if closed || my_gen != cur_gen {
         return;
     }
-    if let Some(pend) = rec
-        .get_index(scope, 7)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    if let Some(pend) = idx_arr(scope, rec, 7) {
         for i in 0..pend.length() {
             if pend
                 .get_index(scope, i)
@@ -508,7 +433,7 @@ unsafe extern "C" fn cb_mp_arm_run(info: *const FunctionCallbackInfo) {
     let data = get_prop(scope, entry, "data").unwrap_or_else(|| v8::undefined(scope).into());
     let ports = get_prop(scope, entry, "ports").unwrap_or_else(|| v8::Array::new(scope, 0).into());
     mp_fire(scope, global, port, rec, data, ports);
-}
+});
 
 fn mp_arm_entry(
     scope: &mut v8::PinScope<'_, '_>,
@@ -517,19 +442,13 @@ fn mp_arm_entry(
     rec: Local<'_, v8::Array>,
     entry: Local<'_, v8::Object>,
 ) {
-    let gen = get_prop(scope, entry, "gen")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0)
-        + 1;
+    let gen = prop_i32(scope, entry, "gen").unwrap_or(0) + 1;
     let gv = v8::Integer::new(scope, gen);
     set_prop(scope, entry, "gen", gv.into());
-    let since = get_prop(scope, entry, "since")
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0);
+    let since = prop_f64(scope, entry, "since").unwrap_or(0.0);
     if since == 0.0 {
         let now = date_now(scope, global);
-        let nv = v8::Number::new(scope, now);
-        set_prop(scope, entry, "since", nv.into());
+        set_prop_f64(scope, entry, "since", now);
     }
     let ctx = v8::Array::new(scope, 4);
     ctx.set_index(scope, 0, port.into());
@@ -537,10 +456,7 @@ fn mp_arm_entry(
     ctx.set_index(scope, 2, entry.into());
     ctx.set_index(scope, 3, gv.into());
     let run_fn = mk_fn(scope, cb_mp_arm_run, "", 0, ctx.into());
-    if let Some(deliver) = rec
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    if let Some(deliver) = idx_fn(scope, rec, 0) {
         let undef: Local<v8::Value> = v8::undefined(scope).into();
         let _ = deliver.call(scope, undef, &[run_fn.into()]);
     }
@@ -560,10 +476,7 @@ fn mp_dispatch(
     set_prop(scope, entry, "ports", ports);
     set_prop(scope, entry, "gen", z.into());
     set_prop(scope, entry, "since", z.into());
-    if let Some(pend) = rec
-        .get_index(scope, 7)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    if let Some(pend) = idx_arr(scope, rec, 7) {
         let len = pend.length();
         pend.set_index(scope, len, entry.into());
     }
@@ -578,20 +491,11 @@ fn mp_enqueue(
     data: Local<'_, v8::Value>,
     ports: Local<'_, v8::Value>,
 ) {
-    if rec
-        .get_index(scope, 5)
-        .is_some_and(|v| v.boolean_value(scope))
-    {
+    if idx_bool(scope, rec, 5) {
         return;
     }
-    if !rec
-        .get_index(scope, 4)
-        .is_some_and(|v| v.boolean_value(scope))
-    {
-        if let Some(q) = rec
-            .get_index(scope, 6)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        {
+    if !idx_bool(scope, rec, 4) {
+        if let Some(q) = idx_arr(scope, rec, 6) {
             let pair = v8::Array::new(scope, 2);
             pair.set_index(scope, 0, data);
             pair.set_index(scope, 1, ports);
@@ -609,23 +513,18 @@ fn mp_start(
     port: Local<'_, v8::Object>,
     rec: Local<'_, v8::Array>,
 ) {
-    if rec
-        .get_index(scope, 4)
-        .is_some_and(|v| v.boolean_value(scope))
-    {
+    if idx_bool(scope, rec, 4) {
         return;
     }
     let tv = v8::Boolean::new(scope, true);
     rec.set_index(scope, 4, tv.into());
-    let old_q = rec
-        .get_index(scope, 6)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok());
+    let old_q = idx_arr(scope, rec, 6);
     let empty = v8::Array::new(scope, 0);
     rec.set_index(scope, 6, empty.into());
     if let Some(q) = old_q {
         for i in 0..q.length() {
             if let Some(item) = q.get_index(scope, i) {
-                if let Ok(pair) = Local::<v8::Array>::try_from(item) {
+                if let Some(pair) = as_arr(item) {
                     let d = pair
                         .get_index(scope, 0)
                         .unwrap_or_else(|| v8::undefined(scope).into());
@@ -649,35 +548,22 @@ fn mp_recover_stalled(
     rec: Local<'_, v8::Array>,
     force: bool,
 ) -> u32 {
-    if rec
-        .get_index(scope, 5)
-        .is_some_and(|v| v.boolean_value(scope))
-        || rec
-            .get_index(scope, 8)
-            .is_some_and(|v| v.boolean_value(scope))
-    {
+    if idx_bool(scope, rec, 5) || idx_bool(scope, rec, 8) {
         return 0;
     }
-    let Some(pend) = rec
-        .get_index(scope, 7)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(pend) = idx_arr(scope, rec, 7) else {
         return 0;
     };
     let plen = pend.length();
     if plen == 0 {
         return 0;
     }
-    let oldest_since = pend
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let oldest_since = idx_obj(scope, pend, 0)
         .and_then(|e| get_prop(scope, e, "since"))
         .and_then(|v| v.number_value(scope))
         .unwrap_or(0.0);
     let now = date_now(scope, global);
-    let has_onmsg = rec
-        .get_index(scope, 1)
-        .is_some_and(|v| v.boolean_value(scope));
+    let has_onmsg = idx_bool(scope, rec, 1);
     let has_lsn =
         if get_prop(scope, global, "__diting_etHasListeners").is_some_and(|v| v.is_function()) {
             let ms = v8_str(scope, "message");
@@ -693,8 +579,7 @@ fn mp_recover_stalled(
         };
     if !has_onmsg && !has_lsn {
         if force || now - oldest_since >= STALL_MS {
-            let z = v8::Integer::new(scope, 0);
-            set_prop(scope, pend.into(), "length", z.into());
+            set_prop_i32(scope, pend.into(), "length", 0);
         }
         return 0;
     }
@@ -704,7 +589,7 @@ fn mp_recover_stalled(
     if !force {
         let qlen = if get_prop(scope, global, "__MT_STATE").is_some_and(|v| v.is_function()) {
             call_global(scope, global, "__MT_STATE", &[])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
                 .and_then(|o| get_prop(scope, o, "qlen"))
                 .and_then(|v| v.number_value(scope))
                 .unwrap_or(0.0)
@@ -721,10 +606,7 @@ fn mp_recover_stalled(
     }
     let mut entries = Vec::with_capacity(plen as usize);
     for i in 0..plen {
-        if let Some(e) = pend
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(e) = idx_obj(scope, pend, i) {
             entries.push(e);
         }
     }
@@ -738,36 +620,24 @@ fn mp_port_sweep(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>
     let Some(st) = mp_state(scope, global, slot) else {
         return;
     };
-    let Some(reg) = st
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
-    else {
+    let Some(reg) = idx_set(scope, st, 1) else {
         return;
     };
     let arr = reg.as_array(scope);
     let now = date_now(scope, global);
     let ms = v8_str(scope, "message");
     for i in 0..arr.length() {
-        let Some(p) = arr
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(p) = idx_obj(scope, arr, i) else {
             continue;
         };
         let Some(rec) = mp_rec(scope, global, slot, p) else {
             continue;
         };
-        let pend_len = rec
-            .get_index(scope, 7)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            .map(|a| a.length())
-            .unwrap_or(0);
+        let pend_len = idx_arr(scope, rec, 7).map(|a| a.length()).unwrap_or(0);
         if pend_len > 0 {
-            let since = rec
-                .get_index(scope, 7)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            let since = idx_arr(scope, rec, 7)
                 .and_then(|a| a.get_index(scope, 0))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
                 .and_then(|e| get_prop(scope, e, "since"))
                 .and_then(|v| v.number_value(scope))
                 .unwrap_or(now);
@@ -775,14 +645,9 @@ fn mp_port_sweep(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>
                 let waited = now - since;
                 let n = mp_recover_stalled(scope, global, p, rec, false);
                 if n > 0 {
-                    let fn_s = rec
-                        .get_index(scope, 1)
-                        .map(|v| v.to_rust_string_lossy(scope))
-                        .unwrap_or_default();
+                    let fn_s = idx_str_lossy(scope, rec, 1).unwrap_or_default();
                     let short: String = fn_s.chars().take(120).collect();
-                    if let Some(cons) = get_prop(scope, global, "console")
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    {
+                    if let Some(cons) = prop_obj(scope, global, "console") {
                         let msg = v8_str(
                             scope,
                             &format!(
@@ -795,17 +660,9 @@ fn mp_port_sweep(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>
                 }
             }
         }
-        let closed = rec
-            .get_index(scope, 5)
-            .is_some_and(|v| v.boolean_value(scope));
-        let pend_len2 = rec
-            .get_index(scope, 7)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            .map(|a| a.length())
-            .unwrap_or(0);
-        let has_onmsg = rec
-            .get_index(scope, 1)
-            .is_some_and(|v| v.boolean_value(scope));
+        let closed = idx_bool(scope, rec, 5);
+        let pend_len2 = idx_arr(scope, rec, 7).map(|a| a.length()).unwrap_or(0);
+        let has_onmsg = idx_bool(scope, rec, 1);
         let has_lsn = call_global(
             scope,
             global,
@@ -819,12 +676,7 @@ fn mp_port_sweep(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>
     }
 }
 
-unsafe extern "C" fn cb_mp_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_mp_ctor(scope, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     let st = mp_state(scope, global, slot);
@@ -868,22 +720,14 @@ unsafe extern "C" fn cb_mp_ctor(info: *const FunctionCallbackInfo) {
     rec.set_index(scope, 10, inc);
     rec.set_index(scope, 11, fv.into());
     rec.set_index(scope, 12, nv.into());
-    if let Some(wm) = st
-        .and_then(|s| s.get_index(scope, 0))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(wm) = st.and_then(|s| s.get_index(scope, 0)).and_then(as_obj) {
         wm_set(scope, wm, args.this().into(), rec.into());
     }
     set_prop(scope, args.this(), "_pending", p.into());
     rv.set(args.this().into());
-}
+});
 
-unsafe extern "C" fn cb_mp_on_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_mp_on_get(scope, args, mut rv) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let (slot, kind) = (packed >> 2, packed & 3);
     let global = scope.get_current_context().global(scope);
@@ -898,13 +742,9 @@ unsafe extern "C" fn cb_mp_on_get(info: *const FunctionCallbackInfo) {
     } else {
         rv.set(v8::null(scope).into());
     }
-}
+});
 
-unsafe extern "C" fn cb_mp_on_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_mp_on_set(scope, args) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let (slot, kind) = (packed >> 2, packed & 3);
     let global = scope.get_current_context().global(scope);
@@ -941,7 +781,7 @@ unsafe extern "C" fn cb_mp_on_set(info: *const FunctionCallbackInfo) {
         v8::null(scope).into()
     };
     crate::native::event_target::sync_on_handler_listener(scope, this, ev_name, listener_val);
-}
+});
 
 pub(super) fn close_port_internal(
     scope: &mut v8::PinScope<'_, '_>,
@@ -964,29 +804,20 @@ fn mp_close_rec(
     slot: i32,
     rec: Local<'_, v8::Array>,
 ) {
-    if rec
-        .get_index(scope, 5)
-        .is_some_and(|v| v.boolean_value(scope))
-    {
+    if idx_bool(scope, rec, 5) {
         return;
     }
     let tv = v8::Boolean::new(scope, true);
     let nv = v8::null(scope);
     let q = v8::Array::new(scope, 0);
-    let peer_opt = rec
-        .get_index(scope, 3)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let peer_opt = idx_obj(scope, rec, 3);
     rec.set_index(scope, 3, nv.into());
     rec.set_index(scope, 5, tv.into());
     rec.set_index(scope, 6, q.into());
     // Per HTML spec, closing a MessagePort detaches it (but NOT its entangled peer).
     rec.set_index(scope, 11, tv.into());
-    if let Some(pend) = rec
-        .get_index(scope, 7)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
-        let z = v8::Integer::new(scope, 0);
-        set_prop(scope, pend.into(), "length", z.into());
+    if let Some(pend) = idx_arr(scope, rec, 7) {
+        set_prop_i32(scope, pend.into(), "length", 0);
     }
     let Some(peer) = peer_opt else {
         return;
@@ -997,11 +828,7 @@ fn mp_close_rec(
     prec.set_index(scope, 3, nv.into());
 }
 
-unsafe extern "C" fn cb_mp_method(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_mp_method(scope, args) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let (slot, kind) = (packed >> 2, packed & 3);
     if kind == 0
@@ -1041,20 +868,16 @@ unsafe extern "C" fn cb_mp_method(info: *const FunctionCallbackInfo) {
             ) {
                 return;
             }
-            let other_opt = rec
-                .get_index(scope, 3)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            let other_opt = idx_obj(scope, rec, 3);
             let mut doomed = false;
             if let Some(raw_tx) = tx_opt.filter(|v| v.is_object() && !v.is_null()) {
-                if let Ok(tx_obj) = Local::<v8::Object>::try_from(raw_tx) {
+                if let Some(tx_obj) = as_obj(raw_tx) {
                     let check_arr = if tx_obj.is_array() {
                         Some(tx_obj)
                     } else {
-                        get_prop(scope, tx_obj, "transfer")
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        prop_obj(scope, tx_obj, "transfer")
                     };
-                    if let Some(arr) = check_arr.and_then(|o| Local::<v8::Array>::try_from(o).ok())
-                    {
+                    if let Some(arr) = check_arr.and_then(as_arr) {
                         for i in 0..arr.length() {
                             if let Some(item) = arr.get_index(scope, i) {
                                 if item.strict_equals(this.into()) {
@@ -1078,17 +901,10 @@ unsafe extern "C" fn cb_mp_method(info: *const FunctionCallbackInfo) {
             else {
                 return;
             };
-            if doomed
-                || rec
-                    .get_index(scope, 5)
-                    .is_some_and(|v| v.boolean_value(scope))
-            {
+            if doomed || idx_bool(scope, rec, 5) {
                 return;
             }
-            let Some(other) = rec
-                .get_index(scope, 3)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
+            let Some(other) = idx_obj(scope, rec, 3) else {
                 return;
             };
             if let Some(orec) = mp_rec(scope, global, slot, other) {
@@ -1104,7 +920,7 @@ unsafe extern "C" fn cb_mp_method(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
 fn new_port_pair_impl<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -1114,8 +930,7 @@ fn new_port_pair_impl<'s>(
 ) -> Option<Local<'s, v8::Array>> {
     let st = mp_state(scope, global, slot)?;
     let mint = st.get_index(scope, 4)?;
-    let mp_ctor = get_prop(scope, global, "MessagePort")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let mp_ctor = prop_fn(scope, global, "MessagePort")?;
     let a = mp_ctor.new_instance(scope, &[mint, deliver])?;
     let b = mp_ctor.new_instance(scope, &[mint, deliver])?;
     if let (Some(ra), Some(rb)) = (
@@ -1126,17 +941,11 @@ fn new_port_pair_impl<'s>(
         rb.set_index(scope, 3, a.into());
     }
     if let Some(st) = mp_state(scope, global, slot) {
-        if let Some(reg) = st
-            .get_index(scope, 1)
-            .and_then(|v| Local::<v8::Set>::try_from(v).ok())
-        {
+        if let Some(reg) = idx_set(scope, st, 1) {
             let _ = reg.add(scope, a.into());
             let _ = reg.add(scope, b.into());
         }
-        if !st
-            .get_index(scope, 2)
-            .is_some_and(|v| v.boolean_value(scope))
-        {
+        if !idx_bool(scope, st, 2) {
             let tv = v8::Boolean::new(scope, true);
             st.set_index(scope, 2, tv.into());
             let sv: Local<v8::Value> = v8::Integer::new(scope, slot).into();
@@ -1151,12 +960,7 @@ fn new_port_pair_impl<'s>(
     Some(pair)
 }
 
-unsafe extern "C" fn cb_mp_new_pair(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_mp_new_pair(scope, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     let deliver = if args.get(0).is_function() {
@@ -1171,14 +975,9 @@ unsafe extern "C" fn cb_mp_new_pair(info: *const FunctionCallbackInfo) {
     if let Some(pair) = new_port_pair_impl(scope, global, slot, deliver) {
         rv.set(pair.into());
     }
-}
+});
 
-unsafe extern "C" fn cb_mc_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_mc_ctor(scope, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     let deliver = make_native_fn(scope, cb_mp_macrotask_deliver, "", 1, None).unwrap();
@@ -1186,8 +985,8 @@ unsafe extern "C" fn cb_mc_ctor(info: *const FunctionCallbackInfo) {
         return;
     };
     let this = args.this();
-    if let Some(ps) = call_global(scope, global, "__diting_liftSlot", &[this.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(ps) =
+        call_global(scope, global, "__diting_liftSlot", &[this.into()]).and_then(as_obj)
     {
         if let Some(p1) = pair.get_index(scope, 0) {
             set_prop(scope, ps, "port1", p1);
@@ -1197,47 +996,28 @@ unsafe extern "C" fn cb_mc_ctor(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set(this.into());
-}
+});
 
-unsafe extern "C" fn cb_mp_sweep(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_mp_sweep(scope, args) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     mp_port_sweep(scope, global, slot);
-}
+});
 
-unsafe extern "C" fn cb_mp_interval_sweep(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_mp_interval_sweep(scope, args) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     mp_port_sweep(scope, global, slot);
-}
+});
 
-unsafe extern "C" fn cb_mp_recover_wrap(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_mp_recover_wrap(scope, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     if let Some(st) = mp_state(scope, global, slot) {
-        if let Some(reg) = st
-            .get_index(scope, 1)
-            .and_then(|v| Local::<v8::Set>::try_from(v).ok())
-        {
+        if let Some(reg) = idx_set(scope, st, 1) {
             let arr = reg.as_array(scope);
             for i in 0..arr.length() {
-                if let Some(p) = arr
-                    .get_index(scope, i)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
+                if let Some(p) = idx_obj(scope, arr, i) {
                     if let Some(rec) = mp_rec(scope, global, slot, p) {
                         v8::tc_scope!(let tc, scope);
                         let _ = mp_recover_stalled(tc, global, p, rec, true);
@@ -1245,10 +1025,7 @@ unsafe extern "C" fn cb_mp_recover_wrap(info: *const FunctionCallbackInfo) {
                 }
             }
         }
-        if let Some(orig) = st
-            .get_index(scope, 3)
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        {
+        if let Some(orig) = idx_fn(scope, st, 3) {
             let mut a = Vec::with_capacity(args.length() as usize);
             for i in 0..args.length() {
                 a.push(args.get(i));
@@ -1258,7 +1035,7 @@ unsafe extern "C" fn cb_mp_recover_wrap(info: *const FunctionCallbackInfo) {
             }
         }
     }
-}
+});
 
 pub fn install_message_port(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     let state = v8::Array::new(scope, 5);
@@ -1280,9 +1057,7 @@ pub fn install_message_port(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, 
     let _ = global.set_private(scope, priv_k, slot_v);
 
     let mp_ctor = mk_ctor(scope, cb_mp_ctor, "MessagePort", 0, slot_v);
-    let mp_proto = get_prop(scope, mp_ctor.into(), "prototype")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .unwrap();
+    let mp_proto = prop_obj(scope, mp_ctor.into(), "prototype").unwrap();
 
     let d_om: Local<v8::Value> = v8::Integer::new(scope, slot << 2).into();
     let d_ome: Local<v8::Value> = v8::Integer::new(scope, (slot << 2) | 1).into();
@@ -1310,14 +1085,11 @@ pub fn install_message_port(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, 
             super::finalize_ladders::mark_self_arity(scope, f, "MessagePort", name, 1, false);
         }
     }
-    if let Some(oc) =
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(oc) = prop_obj(scope, global, "Object") {
         let sym = v8::Symbol::get_to_string_tag(scope);
         let desc = v8::Object::new(scope);
         let tv = v8::Boolean::new(scope, true);
-        let s = v8_str(scope, "MessagePort");
-        set_prop(scope, desc, "value", s.into());
+        set_prop_str(scope, desc, "value", "MessagePort");
         set_prop(scope, desc, "configurable", tv.into());
         let _ = call_method(
             scope,

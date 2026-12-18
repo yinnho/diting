@@ -6,7 +6,7 @@
 
 use regex::Regex;
 use std::sync::OnceLock;
-use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::{self, Local};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::convert::{throw_dom_exception, throw_type_error};
@@ -23,7 +23,10 @@ pub(crate) fn css_rects_d1f_external_refs() -> [RawCb; 5] {
     ]
 }
 
-use super::v8_util::mark_native_val as mark_native;
+use super::v8_util::{
+    as_arr, as_fn, as_map, as_obj, idx_f64, mark_native_val as mark_native, prop_bool, prop_f64,
+    prop_i32, prop_obj, prop_to_str, prop_u32, set_prop_f64, webidl_cb,
+};
 
 // ============================================================================
 // 1. css_register.js
@@ -274,18 +277,12 @@ fn matches_syntax(alts: &[SyntaxAlt<'_>], value: &str) -> bool {
     })
 }
 
-unsafe extern "C" fn cb_custom_prop_initial(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_custom_prop_initial(scope, global, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     if let Some(map_v) = read_patch_slot(scope, global, slot) {
-        if let Ok(map) = Local::<v8::Map>::try_from(map_v) {
+        if let Some(map) = as_map(map_v) {
             if let Some(entry_v) = map.get(scope, args.get(0)) {
-                if let Ok(entry) = Local::<v8::Object>::try_from(entry_v) {
+                if let Some(entry) = as_obj(entry_v) {
                     if let Some(init) = get_prop(scope, entry, "initial") {
                         rv.set(init);
                         return;
@@ -295,14 +292,9 @@ unsafe extern "C" fn cb_custom_prop_initial(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set_undefined();
-}
+});
 
-unsafe extern "C" fn cb_css_register_property(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_css_register_property(scope, global, args) {
     if args.length() < 1 {
         throw_type_error(
             scope,
@@ -318,7 +310,7 @@ unsafe extern "C" fn cb_css_register_property(info: *const FunctionCallbackInfo)
         );
         return;
     }
-    let Ok(def) = Local::<v8::Object>::try_from(def_v) else {
+    let Some(def) = as_obj(def_v) else {
         return;
     };
     let Some(inherits_v) = get_prop(scope, def, "inherits") else {
@@ -370,9 +362,7 @@ unsafe extern "C" fn cb_css_register_property(info: *const FunctionCallbackInfo)
     }
 
     let slot = args.data().int32_value(scope).unwrap_or(-1);
-    let Some(map) =
-        read_patch_slot(scope, global, slot).and_then(|v| Local::<v8::Map>::try_from(v).ok())
-    else {
+    let Some(map) = read_patch_slot(scope, global, slot).and_then(as_map) else {
         return;
     };
     let name_js = v8_str(scope, &name);
@@ -450,7 +440,7 @@ unsafe extern "C" fn cb_css_register_property(info: *const FunctionCallbackInfo)
     let _ = map.set(scope, name_js.into(), entry.into());
 
     if let Some(ops_v) = get_prop(scope, global, "_OPS") {
-        if let Ok(ops) = Local::<v8::Object>::try_from(ops_v) {
+        if let Some(ops) = as_obj(ops_v) {
             let _ = call_method(
                 scope,
                 ops,
@@ -459,12 +449,9 @@ unsafe extern "C" fn cb_css_register_property(info: *const FunctionCallbackInfo)
             );
         }
     }
-    let cur_ep = get_prop(scope, global, "_ditingMutationEpoch")
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0);
-    let next_ep = v8::Number::new(scope, cur_ep + 1.0);
-    set_prop(scope, global, "_ditingMutationEpoch", next_ep.into());
-}
+    let cur_ep = prop_f64(scope, global, "_ditingMutationEpoch").unwrap_or(0.0);
+    set_prop_f64(scope, global, "_ditingMutationEpoch", cur_ep + 1.0);
+});
 
 pub fn install_css_register(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let reg = v8::Map::new(scope);
@@ -484,7 +471,7 @@ pub fn install_css_register(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
         set_prop(scope, global, "__customPropInitial", f.into());
     }
     if let Some(css_v) = get_prop(scope, global, "CSS") {
-        if let Ok(css_obj) = Local::<v8::Object>::try_from(css_v) {
+        if let Some(css_obj) = as_obj(css_v) {
             if let Some(f) = make_native_fn(
                 scope,
                 cb_css_register_property,
@@ -504,16 +491,15 @@ pub fn install_css_register(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
 // ============================================================================
 
 fn get_scroll_xy(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> (f64, f64) {
-    let nid = get_prop(scope, global, "document")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let nid = prop_obj(scope, global, "document")
         .and_then(|d| get_prop(scope, d, "documentElement"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .and_then(|r| get_prop(scope, r, "_nid"))
         .filter(|v| !v.is_null_or_undefined())
         .and_then(|v| v.int32_value(scope))
         .unwrap_or(0);
     if let Some(ops_v) = get_prop(scope, global, "_OPS") {
-        if let Ok(ops) = Local::<v8::Object>::try_from(ops_v) {
+        if let Some(ops) = as_obj(ops_v) {
             let nid_v = v8::Integer::new(scope, nid);
             let t = v8::Boolean::new(scope, true);
             let sx = call_method(scope, ops, "op_get_scroll_x", &[nid_v.into(), t.into()])
@@ -537,7 +523,7 @@ fn make_rect<'s>(
     h: f64,
 ) -> Local<'s, v8::Value> {
     if let Some(dc_v) = get_prop(scope, global, "DOMRect") {
-        if let Ok(dc) = Local::<v8::Function>::try_from(dc_v) {
+        if let Some(dc) = as_fn(dc_v) {
             let xv = v8::Number::new(scope, x);
             let yv = v8::Number::new(scope, y);
             let wv = v8::Number::new(scope, w);
@@ -598,27 +584,15 @@ fn ask_rects(
     } else {
         raw
     };
-    if let Ok(arr) = Local::<v8::Array>::try_from(val) {
+    if let Some(arr) = as_arr(val) {
         let mut out = Vec::with_capacity(arr.length() as usize);
         for i in 0..arr.length() {
             if let Some(rv) = arr.get_index(tc, i) {
-                if let Ok(r) = Local::<v8::Array>::try_from(rv) {
-                    let x = r
-                        .get_index(tc, 0)
-                        .and_then(|v| v.number_value(tc))
-                        .unwrap_or(0.0);
-                    let y = r
-                        .get_index(tc, 1)
-                        .and_then(|v| v.number_value(tc))
-                        .unwrap_or(0.0);
-                    let w = r
-                        .get_index(tc, 2)
-                        .and_then(|v| v.number_value(tc))
-                        .unwrap_or(0.0);
-                    let h = r
-                        .get_index(tc, 3)
-                        .and_then(|v| v.number_value(tc))
-                        .unwrap_or(0.0);
+                if let Some(r) = as_arr(rv) {
+                    let x = idx_f64(tc, r, 0).unwrap_or(0.0);
+                    let y = idx_f64(tc, r, 1).unwrap_or(0.0);
+                    let w = idx_f64(tc, r, 2).unwrap_or(0.0);
+                    let h = idx_f64(tc, r, 3).unwrap_or(0.0);
                     out.push([x, y, w, h]);
                 }
             }
@@ -662,19 +636,12 @@ fn make_rect_list_from_val<'s>(
     call_global(scope, global, "__diting_mkRectList", &[val]).unwrap_or(val)
 }
 
-unsafe extern "C" fn cb_el_get_client_rects(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_el_get_client_rects(scope, global, args, mut rv) {
     let this = args.this();
     let orig_slot = args.data().int32_value(scope).unwrap_or(-1);
-    let orig_fn = read_patch_slot(scope, global, orig_slot)
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok());
+    let orig_fn = read_patch_slot(scope, global, orig_slot).and_then(as_fn);
 
-    if get_prop(scope, this, "isConnected").is_some_and(|v| v.boolean_value(scope)) {
+    if prop_bool(scope, this, "isConnected") {
         let mut cur = Some(this);
         let mut steps = 0usize;
         while let Some(p) = cur {
@@ -682,27 +649,20 @@ unsafe extern "C" fn cb_el_get_client_rects(info: *const FunctionCallbackInfo) {
                 break;
             }
             steps += 1;
-            let nt = get_prop(scope, p, "nodeType")
-                .and_then(|v| v.int32_value(scope))
-                .unwrap_or(0);
+            let nt = prop_i32(scope, p, "nodeType").unwrap_or(0);
             if nt != 1 {
                 break;
             }
             if let Some(cs_v) = call_global(scope, global, "getComputedStyle", &[p.into()]) {
-                if let Ok(cs) = Local::<v8::Object>::try_from(cs_v) {
-                    let disp = get_prop(scope, cs, "display")
-                        .and_then(|v| v.to_string(scope))
-                        .map(|s| s.to_rust_string_lossy(scope))
-                        .unwrap_or_default();
+                if let Some(cs) = as_obj(cs_v) {
+                    let disp = prop_to_str(scope, cs, "display").unwrap_or_default();
                     if disp == "none" {
                         rv.set(make_rect_list(scope, global, &[]));
                         return;
                     }
                 }
             }
-            cur = get_prop(scope, p, "parentElement")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .filter(|next| !next.strict_equals(p.into()));
+            cur = prop_obj(scope, p, "parentElement").filter(|next| !next.strict_equals(p.into()));
         }
         if let Some(nid) = get_prop(scope, this, "_nid") {
             if !nid.is_null_or_undefined() {
@@ -733,13 +693,11 @@ unsafe extern "C" fn cb_el_get_client_rects(info: *const FunctionCallbackInfo) {
         rv.set(make_rect_list(scope, global, &[]));
         return;
     };
-    let Ok(fb_obj) = Local::<v8::Object>::try_from(fb_v) else {
+    let Some(fb_obj) = as_obj(fb_v) else {
         rv.set(make_rect_list(scope, global, &[]));
         return;
     };
-    let len = get_prop(scope, fb_obj, "length")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
+    let len = prop_u32(scope, fb_obj, "length").unwrap_or(0);
     if len == 0 {
         rv.set(make_rect_list(scope, global, &[]));
         return;
@@ -748,28 +706,20 @@ unsafe extern "C" fn cb_el_get_client_rects(info: *const FunctionCallbackInfo) {
         rv.set(make_rect_list(scope, global, &[]));
         return;
     };
-    let Ok(r0) = Local::<v8::Object>::try_from(r0_v) else {
+    let Some(r0) = as_obj(r0_v) else {
         rv.set(make_rect_list(scope, global, &[]));
         return;
     };
-    let w = get_prop(scope, r0, "width")
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0);
-    let h = get_prop(scope, r0, "height")
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0);
-    let x = get_prop(scope, r0, "x")
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0);
-    let y = get_prop(scope, r0, "y")
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0);
+    let w = prop_f64(scope, r0, "width").unwrap_or(0.0);
+    let h = prop_f64(scope, r0, "height").unwrap_or(0.0);
+    let x = prop_f64(scope, r0, "x").unwrap_or(0.0);
+    let y = prop_f64(scope, r0, "y").unwrap_or(0.0);
     if w == 0.0 && h == 0.0 && x == 0.0 && y == 0.0 {
         rv.set(make_rect_list(scope, global, &[]));
         return;
     }
     rv.set(make_rect_list_from_val(scope, global, fb_v));
-}
+});
 
 fn rng_before(
     scope: &mut v8::PinScope<'_, '_>,
@@ -851,9 +801,7 @@ fn walk_range_rects_depth<'s>(
     if depth >= 256 || scope.is_execution_terminating() {
         return;
     }
-    let nt = get_prop(scope, n, "nodeType")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
+    let nt = prop_i32(scope, n, "nodeType").unwrap_or(0);
     if nt == 3 || nt == 4 {
         let is_sc = n.strict_equals(sc);
         let is_ec = n.strict_equals(ec);
@@ -881,18 +829,13 @@ fn walk_range_rects_depth<'s>(
         return;
     }
     if nt == 1 && !n.strict_equals(root) && rng_node_contained(scope, global, n, sc, so, ec, eo) {
-        let parent_contained = get_prop(scope, n, "parentNode")
-            .and_then(|p| Local::<v8::Object>::try_from(p).ok())
-            .is_some_and(|p| {
-                !p.strict_equals(root) && rng_node_contained(scope, global, p, sc, so, ec, eo)
-            });
+        let parent_contained = prop_obj(scope, n, "parentNode").is_some_and(|p| {
+            !p.strict_equals(root) && rng_node_contained(scope, global, p, sc, so, ec, eo)
+        });
         if !parent_contained {
             if let Some(rs_v) = call_method(scope, n, "getClientRects", &[]) {
-                if let Ok(rs) = Local::<v8::Object>::try_from(rs_v) {
-                    let len = get_prop(scope, rs, "length")
-                        .and_then(|v| v.uint32_value(scope))
-                        .unwrap_or(0)
-                        .min(65_536);
+                if let Some(rs) = as_obj(rs_v) {
+                    let len = prop_u32(scope, rs, "length").unwrap_or(0).min(65_536);
                     for i in 0..len {
                         if let Some(r) = rs.get_index(scope, i) {
                             out.push(r);
@@ -903,17 +846,14 @@ fn walk_range_rects_depth<'s>(
         }
     }
     if let Some(cn_v) = get_prop(scope, n, "childNodes") {
-        if let Ok(cn) = Local::<v8::Object>::try_from(cn_v) {
-            let len = get_prop(scope, cn, "length")
-                .and_then(|v| v.uint32_value(scope))
-                .unwrap_or(0)
-                .min(100_000);
+        if let Some(cn) = as_obj(cn_v) {
+            let len = prop_u32(scope, cn, "length").unwrap_or(0).min(100_000);
             for i in 0..len {
                 if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
                     break;
                 }
                 if let Some(c_v) = cn.get_index(scope, i) {
-                    if let Ok(c) = Local::<v8::Object>::try_from(c_v) {
+                    if let Some(c) = as_obj(c_v) {
                         walk_range_rects_depth(
                             scope,
                             global,
@@ -949,22 +889,18 @@ fn collect_range_rects<'s>(
     if !sc.boolean_value(scope) || !ec.boolean_value(scope) {
         return out;
     }
-    let so = get_prop(scope, range, "startOffset")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
-    let eo = get_prop(scope, range, "endOffset")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
+    let so = prop_i32(scope, range, "startOffset").unwrap_or(0);
+    let eo = prop_i32(scope, range, "endOffset").unwrap_or(0);
     let Some(root_v) = get_prop(scope, range, "commonAncestorContainer") else {
         return out;
     };
-    let Ok(root) = Local::<v8::Object>::try_from(root_v) else {
+    let Some(root) = as_obj(root_v) else {
         return out;
     };
-    let collapsed = get_prop(scope, range, "collapsed").is_some_and(|v| v.boolean_value(scope));
+    let collapsed = prop_bool(scope, range, "collapsed");
     if collapsed {
-        if let Ok(sc_obj) = Local::<v8::Object>::try_from(sc) {
-            if get_prop(scope, sc_obj, "nodeType").and_then(|v| v.int32_value(scope)) == Some(3) {
+        if let Some(sc_obj) = as_obj(sc) {
+            if prop_i32(scope, sc_obj, "nodeType") == Some(3) {
                 walk_range_rects(
                     scope, global, sc_obj, root_v, sc, so, ec, eo, true, &mut out,
                 );
@@ -972,19 +908,15 @@ fn collect_range_rects<'s>(
         }
         return out;
     }
-    let root_nt = get_prop(scope, root, "nodeType")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
+    let root_nt = prop_i32(scope, root, "nodeType").unwrap_or(0);
     if root_nt == 3 {
         walk_range_rects(scope, global, root, root_v, sc, so, ec, eo, false, &mut out);
     } else if let Some(cn_v) = get_prop(scope, root, "childNodes") {
-        if let Ok(cn) = Local::<v8::Object>::try_from(cn_v) {
-            let len = get_prop(scope, cn, "length")
-                .and_then(|v| v.uint32_value(scope))
-                .unwrap_or(0);
+        if let Some(cn) = as_obj(cn_v) {
+            let len = prop_u32(scope, cn, "length").unwrap_or(0);
             for i in 0..len {
                 if let Some(c_v) = cn.get_index(scope, i) {
-                    if let Ok(c) = Local::<v8::Object>::try_from(c_v) {
+                    if let Some(c) = as_obj(c_v) {
                         walk_range_rects(scope, global, c, root_v, sc, so, ec, eo, false, &mut out);
                     }
                 }
@@ -994,24 +926,12 @@ fn collect_range_rects<'s>(
     out
 }
 
-unsafe extern "C" fn cb_range_get_client_rects(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_range_get_client_rects(scope, global, args, mut rv) {
     let rs = collect_range_rects(scope, global, args.this());
     rv.set(make_rect_list(scope, global, &rs));
-}
+});
 
-unsafe extern "C" fn cb_range_get_bounding_client_rect(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_range_get_bounding_client_rect(scope, global, args, mut rv) {
     let rs = collect_range_rects(scope, global, args.this());
     if rs.is_empty() {
         rv.set(make_rect(scope, global, 0.0, 0.0, 0.0, 0.0));
@@ -1022,19 +942,11 @@ unsafe extern "C" fn cb_range_get_bounding_client_rect(info: *const FunctionCall
     let mut x1 = f64::NEG_INFINITY;
     let mut y1 = f64::NEG_INFINITY;
     for r_v in rs {
-        if let Ok(r) = Local::<v8::Object>::try_from(r_v) {
-            let x = get_prop(scope, r, "x")
-                .and_then(|v| v.number_value(scope))
-                .unwrap_or(0.0);
-            let y = get_prop(scope, r, "y")
-                .and_then(|v| v.number_value(scope))
-                .unwrap_or(0.0);
-            let w = get_prop(scope, r, "width")
-                .and_then(|v| v.number_value(scope))
-                .unwrap_or(0.0);
-            let h = get_prop(scope, r, "height")
-                .and_then(|v| v.number_value(scope))
-                .unwrap_or(0.0);
+        if let Some(r) = as_obj(r_v) {
+            let x = prop_f64(scope, r, "x").unwrap_or(0.0);
+            let y = prop_f64(scope, r, "y").unwrap_or(0.0);
+            let w = prop_f64(scope, r, "width").unwrap_or(0.0);
+            let h = prop_f64(scope, r, "height").unwrap_or(0.0);
             x0 = x0.min(x);
             y0 = y0.min(y);
             x1 = x1.max(x + w);
@@ -1042,7 +954,7 @@ unsafe extern "C" fn cb_range_get_bounding_client_rect(info: *const FunctionCall
         }
     }
     rv.set(make_rect(scope, global, x0, y0, x1 - x0, y1 - y0));
-}
+});
 
 pub fn install_client_rects(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     if let Some(el_proto) = proto_of(scope, global, "Element") {

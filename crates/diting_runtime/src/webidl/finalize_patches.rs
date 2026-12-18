@@ -7,9 +7,8 @@ use super::finalize_window::{
     alloc_patch_slot, cb_const_getter, define_accessor, make_native_fn, new_weak_map,
     read_patch_slot, wm_get, wm_set, RawCb,
 };
-use v8::{
-    FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, PropertyAttribute, ReturnValue,
-};
+use super::v8_util::{as_arr, as_fn, as_obj, idx_obj, istr, webidl_cb};
+use v8::{Local, Name, PropertyAttribute};
 
 #[derive(Clone, Copy)]
 pub struct PropListSpec {
@@ -40,7 +39,7 @@ pub fn install_internal_names(
         let s = v8::String::new(scope, n).unwrap();
         let _ = set.add(scope, s.into());
     }
-    let k = v8::String::new(scope, "__diting_internal_names").unwrap();
+    let k = istr(scope, b"__diting_internal_names");
     let _ = global.define_own_property(scope, k.into(), set.into(), PropertyAttribute::DONT_ENUM);
 }
 
@@ -75,11 +74,7 @@ pub fn apply_hide_priv(
     }
 }
 
-unsafe extern "C" fn cb_hide_priv_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_hide_priv_set(scope, args) {
     let Ok(name) = Local::<Name>::try_from(args.data()) else {
         return;
     };
@@ -87,7 +82,7 @@ unsafe extern "C" fn cb_hide_priv_set(info: *const FunctionCallbackInfo) {
     let val = args.get(0);
     v8::tc_scope!(let tc, scope);
     let _ = this.define_own_property(tc, name, val, PropertyAttribute::DONT_ENUM);
-}
+});
 
 /// Replaces `lift_own.js`: installs prototype accessors over WeakMap slots for RW and RO props.
 pub fn apply_lift_own(
@@ -144,29 +139,17 @@ pub fn apply_lift_own(
     }
 }
 
-unsafe extern "C" fn cb_lift_rw_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(pair) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_lift_rw_get(scope, args, mut rv) {
+    let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
-    let Some(wm) = pair
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(wm) = idx_obj(scope, pair, 0) else {
         return;
     };
     let Some(key) = pair.get_index(scope, 1) else {
         return;
     };
-    let Some(slot) =
-        wm_get(scope, wm, args.this().into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(slot) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
         rv.set_undefined();
         return;
     };
@@ -175,61 +158,41 @@ unsafe extern "C" fn cb_lift_rw_get(info: *const FunctionCallbackInfo) {
     } else {
         rv.set_undefined();
     }
-}
+});
 
-unsafe extern "C" fn cb_lift_rw_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(pair) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_lift_rw_set(scope, args) {
+    let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
-    let Some(wm) = pair
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(wm) = idx_obj(scope, pair, 0) else {
         return;
     };
     let Some(key) = pair.get_index(scope, 1) else {
         return;
     };
     let this = args.this();
-    let slot =
-        match wm_get(scope, wm, this.into()).and_then(|v| Local::<v8::Object>::try_from(v).ok()) {
-            Some(s) => s,
-            None => {
-                let null_v: Local<v8::Value> = v8::null(scope).into();
-                let s = v8::Object::with_prototype_and_properties(scope, null_v, &[], &[]);
-                wm_set(scope, wm, this.into(), s.into());
-                s
-            }
-        };
+    let slot = match wm_get(scope, wm, this.into()).and_then(as_obj) {
+        Some(s) => s,
+        None => {
+            let null_v: Local<v8::Value> = v8::null(scope).into();
+            let s = v8::Object::with_prototype_and_properties(scope, null_v, &[], &[]);
+            wm_set(scope, wm, this.into(), s.into());
+            s
+        }
+    };
     let _ = slot.set(scope, key, args.get(0));
-}
+});
 
-unsafe extern "C" fn cb_lift_ro_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_lift_ro_get(scope, args, mut rv) {
     let key = args.data();
     let global = scope.get_current_context().global(scope);
-    let lk = v8::String::new(scope, "__diting_liftSlots").unwrap();
-    let Some(wm) = global
-        .get(scope, lk.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let lk = istr(scope, b"__diting_liftSlots");
+    let Some(wm) = global.get(scope, lk.into()).and_then(as_obj) else {
         rv.set_undefined();
         return;
     };
-    let Some(slot) =
-        wm_get(scope, wm, args.this().into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
-        let msg = v8::String::new(scope, "Illegal invocation").unwrap();
+    let Some(slot) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
+        let msg = istr(scope, b"Illegal invocation");
         let err = v8::Exception::type_error(scope, msg);
         scope.throw_exception(err);
         return;
@@ -239,34 +202,28 @@ unsafe extern "C" fn cb_lift_ro_get(info: *const FunctionCallbackInfo) {
     } else {
         rv.set_undefined();
     }
-}
+});
 
 fn call_lift_slot<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     target: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
-    let lk = v8::String::new(scope, "__diting_liftSlot").unwrap();
-    let lfn = Local::<v8::Function>::try_from(global.get(scope, lk.into())?).ok()?;
+    let lk = istr(scope, b"__diting_liftSlot");
+    let lfn = as_fn(global.get(scope, lk.into())?)?;
     let v = lfn.call(scope, global.into(), &[target])?;
-    Local::<v8::Object>::try_from(v).ok()
+    as_obj(v)
 }
 
-unsafe extern "C" fn cb_demote_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let lk = v8::String::new(scope, "__diting_liftSlots").unwrap();
+webidl_cb!(fn cb_demote_get(scope, global, args, mut rv) {
+    let lk = istr(scope, b"__diting_liftSlots");
     let slot = global
         .get(scope, lk.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .and_then(|wm| wm_get(scope, wm, args.this().into()))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        .and_then(as_obj);
     let Some(slot) = slot else {
-        let msg = v8::String::new(scope, "Illegal invocation").unwrap();
+        let msg = istr(scope, b"Illegal invocation");
         let err = v8::Exception::type_error(scope, msg);
         scope.throw_exception(err);
         return;
@@ -276,18 +233,13 @@ unsafe extern "C" fn cb_demote_get(info: *const FunctionCallbackInfo) {
     } else {
         rv.set_undefined();
     }
-}
+});
 
-unsafe extern "C" fn cb_demote_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_demote_set(scope, global, args) {
     if let Some(slot) = call_lift_slot(scope, global, args.this().into()) {
         let _ = slot.set(scope, args.data(), args.get(0));
     }
-}
+});
 
 fn is_demote_ro(cn: &str, name: &str) -> bool {
     match cn {
@@ -314,7 +266,7 @@ fn resolve_path<'s>(
         return None;
     }
     for &seg in rest {
-        let obj = Local::<v8::Object>::try_from(cur).ok()?;
+        let obj = as_obj(cur)?;
         let k = v8::String::new(scope, seg).unwrap();
         v8::tc_scope!(let tc, scope);
         cur = obj.get(tc, k.into())?;
@@ -322,7 +274,7 @@ fn resolve_path<'s>(
             return None;
         }
     }
-    Local::<v8::Object>::try_from(cur).ok()
+    as_obj(cur)
 }
 
 /// Replaces `demote_own.js`: moves singleton own properties onto their interface prototype.
@@ -348,10 +300,10 @@ pub fn apply_demote_own(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obje
     let Some(h) = obj_helpers(scope, global) else {
         return;
     };
-    let k_val = v8::String::new(scope, "value").unwrap();
-    let k_enum = v8::String::new(scope, "enumerable").unwrap();
-    let k_writ = v8::String::new(scope, "writable").unwrap();
-    let k_conf = v8::String::new(scope, "configurable").unwrap();
+    let k_val = istr(scope, b"value");
+    let k_enum = istr(scope, b"enumerable");
+    let k_writ = istr(scope, b"writable");
+    let k_conf = istr(scope, b"configurable");
     let v_true: Local<v8::Value> = v8::Boolean::new(scope, true).into();
     let v_false: Local<v8::Value> = v8::Boolean::new(scope, false).into();
 
@@ -449,7 +401,7 @@ pub fn apply_demote_own(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obje
             let _ = obj.delete(tc, k.into());
         }
         if let Some(syms_v) = h.gops.call(scope, h.object.into(), &[obj.into()]) {
-            if let Ok(arr) = Local::<v8::Array>::try_from(syms_v) {
+            if let Some(arr) = as_arr(syms_v) {
                 for i in 0..arr.length() {
                     if let Some(sv) = arr.get_index(scope, i) {
                         if let Ok(sym) = Local::<Name>::try_from(sv) {
@@ -469,17 +421,14 @@ pub fn apply_demote_own(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obje
     }
 }
 
-unsafe extern "C" fn cb_demote_own(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_demote_own(scope, global, _) {
     apply_demote_own(scope, global);
-}
+});
 
 /// Expose `globalThis.__diting_demote_own` backed by native [`cb_demote_own`].
 pub fn install_demote_own_fn(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     if let Some(f) = make_native_fn(scope, cb_demote_own, "__diting_demote_own", 0, None) {
-        let k = v8::String::new(scope, "__diting_demote_own").unwrap();
+        let k = istr(scope, b"__diting_demote_own");
         let _ = global.define_own_property(scope, k.into(), f.into(), PropertyAttribute::DONT_ENUM);
     }
 }

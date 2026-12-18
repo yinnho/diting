@@ -5,6 +5,7 @@
 //! Split out of `storage_api.rs` and shared with `BroadcastChannel` partitioning.
 
 use super::storage_api::storage_origin;
+use super::v8_util::{as_arr, as_fn, as_obj, idx_obj, istr};
 use super::value_families::call_method;
 use v8::Local;
 
@@ -14,7 +15,7 @@ pub(super) enum StorageAccessErr {
 }
 
 pub(super) fn win_raw_url(scope: &mut v8::PinScope<'_, '_>, win: Local<'_, v8::Object>) -> String {
-    let uk = v8::String::new(scope, "_url").unwrap();
+    let uk = istr(scope, b"_url");
     if let Some(u) = win
         .has_own_property(scope, uk.into())
         .unwrap_or(false)
@@ -24,10 +25,10 @@ pub(super) fn win_raw_url(scope: &mut v8::PinScope<'_, '_>, win: Local<'_, v8::O
     {
         return u.to_rust_string_lossy(scope);
     }
-    let lk = v8::String::new(scope, "location").unwrap();
-    let hk = v8::String::new(scope, "href").unwrap();
+    let lk = istr(scope, b"location");
+    let hk = istr(scope, b"href");
     win.get(scope, lk.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .and_then(|loc| loc.get(scope, hk.into()))
         .filter(|v| !v.is_null_or_undefined())
         .map(|v| v.to_rust_string_lossy(scope))
@@ -46,25 +47,25 @@ fn frame_el_lacks_allow_same_origin(
     scope: &mut v8::PinScope<'_, '_>,
     win: Local<'_, v8::Object>,
 ) -> bool {
-    let f_priv = v8::String::new(scope, "_frameEl").unwrap();
-    let fek = v8::String::new(scope, "frameElement").unwrap();
+    let f_priv = istr(scope, b"_frameEl");
+    let fek = istr(scope, b"frameElement");
     let fe_opt = win
         .has_own_property(scope, f_priv.into())
         .unwrap_or(false)
         .then(|| win.get(scope, f_priv.into()))
         .flatten()
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .or_else(|| {
             win.has_own_property(scope, fek.into())
                 .unwrap_or(false)
                 .then(|| win.get(scope, fek.into()))
                 .flatten()
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
         });
     let Some(fe) = fe_opt else {
         return false;
     };
-    let sb = v8::String::new(scope, "sandbox").unwrap();
+    let sb = istr(scope, b"sandbox");
     let has_sb = call_method(scope, fe, "hasAttribute", &[sb.into()])
         .is_some_and(|v| v.boolean_value(scope));
     if !has_sb {
@@ -82,8 +83,8 @@ pub(super) fn check_win_storage_access(
     scope: &mut v8::PinScope<'_, '_>,
     win: Local<'_, v8::Object>,
 ) -> Result<(), StorageAccessErr> {
-    let pk = v8::String::new(scope, "parent").unwrap();
-    let fek = v8::String::new(scope, "frameElement").unwrap();
+    let pk = istr(scope, b"parent");
+    let fek = istr(scope, b"frameElement");
     let mut cur = win;
     let mut inherits = true;
     for _ in 0..16 {
@@ -91,7 +92,7 @@ pub(super) fn check_win_storage_access(
             return Err(StorageAccessErr::Sandboxed);
         }
         let u = win_raw_url(scope, cur);
-        let f_priv = v8::String::new(scope, "_frameEl").unwrap();
+        let f_priv = istr(scope, b"_frameEl");
         let is_subframe = (cur.has_own_property(scope, f_priv.into()).unwrap_or(false)
             && cur
                 .get(scope, f_priv.into())
@@ -107,10 +108,7 @@ pub(super) fn check_win_storage_access(
             inherits = false;
             break;
         }
-        let Some(next) = cur
-            .get(scope, pk.into())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(next) = cur.get(scope, pk.into()).and_then(as_obj) else {
             break;
         };
         if next.strict_equals(cur.into()) {
@@ -174,7 +172,7 @@ pub(super) fn resolve_win_origin(
     scope: &mut v8::PinScope<'_, '_>,
     win: Local<'_, v8::Object>,
 ) -> Option<String> {
-    let pk = v8::String::new(scope, "parent").unwrap();
+    let pk = istr(scope, b"parent");
     let mut cur = win;
     for _ in 0..16 {
         let u = win_raw_url(scope, cur);
@@ -187,10 +185,7 @@ pub(super) fn resolve_win_origin(
             }
             return storage_origin(scope, cur);
         }
-        let Some(next) = cur
-            .get(scope, pk.into())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(next) = cur.get(scope, pk.into()).and_then(as_obj) else {
             return storage_origin(scope, cur);
         };
         if next.strict_equals(cur.into()) {
@@ -217,13 +212,10 @@ pub(super) fn win_storage_identity(
     let top_site = schemeful_site_for_origin(&top_origin);
     let frame_site = schemeful_site_for_origin(&frame_origin);
     let mut cross_site_ancestor = false;
-    let pk = v8::String::new(scope, "parent").unwrap();
+    let pk = istr(scope, b"parent");
     let mut cur = win;
     for _ in 0..16 {
-        let Some(next) = cur
-            .get(scope, pk.into())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(next) = cur.get(scope, pk.into()).and_then(as_obj) else {
             break;
         };
         if next.strict_equals(cur.into()) || next.strict_equals(global.into()) {
@@ -251,20 +243,15 @@ pub(super) fn storage_ctx_array<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Array>> {
-    let k = v8::String::new(scope, "__diting_storageCtx").unwrap();
-    global
-        .get(scope, k.into())
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    let k = istr(scope, b"__diting_storageCtx");
+    global.get(scope, k.into()).and_then(as_arr)
 }
 
 pub(super) fn storage_backing_owner<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     backing: Local<'_, v8::Array>,
 ) -> Local<'s, v8::Object> {
-    backing
-        .get_index(scope, 2)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .unwrap_or_else(|| scope.get_current_context().global(scope))
+    idx_obj(scope, backing, 2).unwrap_or_else(|| scope.get_current_context().global(scope))
 }
 
 fn collect_tab_windows<'s>(
@@ -278,36 +265,28 @@ fn collect_tab_windows<'s>(
     }
     let _ = seen.add(scope, win.into());
     out.push(win);
-    let dk = v8::String::new(scope, "document").unwrap();
-    let Some(doc) = win
-        .get(scope, dk.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let dk = istr(scope, b"document");
+    let Some(doc) = win.get(scope, dk.into()).and_then(as_obj) else {
         return;
     };
-    let q: Local<v8::Value> = v8::String::new(scope, "iframe").unwrap().into();
-    let Some(frames) = call_method(scope, doc, "querySelectorAll", &[q])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let q: Local<v8::Value> = istr(scope, b"iframe").into();
+    let Some(frames) = call_method(scope, doc, "querySelectorAll", &[q]).and_then(as_obj) else {
         return;
     };
-    let lk = v8::String::new(scope, "length").unwrap();
+    let lk = istr(scope, b"length");
     let len = frames
         .get(scope, lk.into())
         .and_then(|v| v.uint32_value(scope))
         .unwrap_or(0);
-    let iwk = v8::String::new(scope, "_iframeWin").unwrap();
-    let cwk = v8::String::new(scope, "contentWindow").unwrap();
+    let iwk = istr(scope, b"_iframeWin");
+    let cwk = istr(scope, b"contentWindow");
     for i in 0..len {
-        if let Some(fr) = frames
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(fr) = idx_obj(scope, frames, i) {
             let child = fr
                 .get(scope, iwk.into())
                 .filter(|v| v.is_object() && !v.is_null())
                 .or_else(|| fr.get(scope, cwk.into()))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+                .and_then(as_obj);
             if let Some(cw) = child {
                 collect_tab_windows(scope, cw, seen, out);
             }
@@ -331,12 +310,12 @@ pub(super) fn storage_notify(
     }
     let source_ident = win_storage_identity(tc, global, source_win);
     let url_str = {
-        let lk = v8::String::new(tc, "location").unwrap();
+        let lk = istr(tc, b"location");
         source_win
             .get(tc, lk.into())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
             .and_then(|loc| {
-                let hk = v8::String::new(tc, "href").unwrap();
+                let hk = istr(tc, b"href");
                 loc.get(tc, hk.into())
             })
             .filter(|v| !v.is_null_or_undefined())
@@ -354,11 +333,8 @@ pub(super) fn storage_notify(
     let n_val = opt_s(tc, new_val);
     let url_v: Local<v8::Value> = v8::String::new(tc, &url_str).unwrap().into();
 
-    let cb_k = v8::String::new(tc, "__diting_onStorageMutation").unwrap();
-    if let Some(cb) = global
-        .get(tc, cb_k.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    let cb_k = istr(tc, b"__diting_onStorageMutation");
+    if let Some(cb) = global.get(tc, cb_k.into()).and_then(as_fn) {
         let origin_s = source_ident
             .as_ref()
             .map(|(orig, _)| orig.as_str())
@@ -371,11 +347,8 @@ pub(super) fn storage_notify(
         }
     }
 
-    let sek = v8::String::new(tc, "StorageEvent").unwrap();
-    let Some(se_ctor) = global
-        .get(tc, sek.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let sek = istr(tc, b"StorageEvent");
+    let Some(se_ctor) = global.get(tc, sek.into()).and_then(as_fn) else {
         return;
     };
     let seen = v8::Set::new(tc);
@@ -423,7 +396,7 @@ pub(super) fn storage_notify(
             let ks = v8::String::new(itc, k).unwrap();
             let _ = init.set(itc, ks.into(), v);
         }
-        let st_s: Local<v8::Value> = v8::String::new(itc, "storage").unwrap().into();
+        let st_s: Local<v8::Value> = istr(itc, b"storage").into();
         if let Some(ev) = se_ctor.new_instance(itc, &[st_s, init.into()]) {
             let et = if win.strict_equals(global.into()) {
                 win
@@ -439,15 +412,13 @@ pub(super) fn storage_notify(
                 |scope: &mut v8::PinScope<'_, '_>,
                  args: v8::FunctionCallbackArguments<'_>,
                  _rv: v8::ReturnValue<'_>| {
-                    let Ok(arr) = Local::<v8::Array>::try_from(args.data()) else {
+                    let Some(arr) = as_arr(args.data()) else {
                         return;
                     };
                     let (Some(et), Some(ev), Some(win)) = (
-                        arr.get_index(scope, 0)
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+                        idx_obj(scope, arr, 0),
                         arr.get_index(scope, 1),
-                        arr.get_index(scope, 2)
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+                        idx_obj(scope, arr, 2),
                     ) else {
                         return;
                     };
@@ -456,31 +427,31 @@ pub(super) fn storage_notify(
                     // Reflect iframe `<body onstorage="...">` onto iframe window if no JS `window.onstorage` ran.
                     if !win.strict_equals(global.into()) {
                         v8::tc_scope!(let btc, scope);
-                        let ok = v8::String::new(btc, "onstorage").unwrap();
+                        let ok = istr(btc, b"onstorage");
                         let has_fn = win
                             .get(btc, ok.into())
                             .is_some_and(|v| v.is_function());
                         if !has_fn {
-                            let dk = v8::String::new(btc, "document").unwrap();
-                            let bk = v8::String::new(btc, "body").unwrap();
+                            let dk = istr(btc, b"document");
+                            let bk = istr(btc, b"body");
                             if let Some(body) = win
                                 .get(btc, dk.into())
-                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                                .and_then(as_obj)
                                 .and_then(|d| d.get(btc, bk.into()))
-                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                                .and_then(as_obj)
                             {
-                                let ak = v8::String::new(btc, "onstorage").unwrap();
+                                let ak = istr(btc, b"onstorage");
                                 if let Some(code) = call_method(btc, body, "getAttribute", &[ak.into()])
                                     .filter(|v| v.is_string())
                                     .map(|v| v.to_rust_string_lossy(btc))
                                     .filter(|s| !s.is_empty())
                                 {
-                                    let fk = v8::String::new(btc, "Function").unwrap();
+                                    let fk = istr(btc, b"Function");
                                     if let Some(fctor) = global
                                         .get(btc, fk.into())
-                                        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                                        .and_then(as_fn)
                                     {
-                                        let pk = v8::String::new(btc, "parent").unwrap();
+                                        let pk = istr(btc, b"parent");
                                         let par = win
                                             .get(btc, pk.into())
                                             .filter(|v| v.boolean_value(btc))
@@ -489,13 +460,13 @@ pub(super) fn storage_notify(
                                             .get(btc, dk.into())
                                             .unwrap_or_else(|| v8::undefined(btc).into());
                                         let params: [Local<v8::Value>; 8] = [
-                                            v8::String::new(btc, "window").unwrap().into(),
-                                            v8::String::new(btc, "self").unwrap().into(),
-                                            v8::String::new(btc, "document").unwrap().into(),
-                                            v8::String::new(btc, "parent").unwrap().into(),
-                                            v8::String::new(btc, "top").unwrap().into(),
-                                            v8::String::new(btc, "__w").unwrap().into(),
-                                            v8::String::new(btc, "__ev").unwrap().into(),
+                                            istr(btc, b"window").into(),
+                                            istr(btc, b"self").into(),
+                                            istr(btc, b"document").into(),
+                                            istr(btc, b"parent").into(),
+                                            istr(btc, b"top").into(),
+                                            istr(btc, b"__w").into(),
+                                            istr(btc, b"__ev").into(),
                                             v8::String::new(
                                                 btc,
                                                 &format!(
@@ -508,7 +479,7 @@ pub(super) fn storage_notify(
                                         if let Some(fn_v) =
                                             crate::vm::with_internal_codegen_allowed(btc, |s| {
                                                 fctor.new_instance(s, &params).and_then(|v| {
-                                                    Local::<v8::Function>::try_from(v).ok()
+                                                    as_fn(v)
                                                 })
                                             })
                                         {
@@ -536,10 +507,10 @@ pub(super) fn storage_notify(
             .data(pack.into())
             .build(itc)
             {
-                let stk = v8::String::new(itc, "setTimeout").unwrap();
+                let stk = istr(itc, b"setTimeout");
                 if let Some(st) = global
                     .get(itc, stk.into())
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                    .and_then(as_fn)
                 {
                     let z = v8::Integer::new(itc, 0);
                     let _ = st.call(itc, global.into(), &[cb.into(), z.into()]);

@@ -17,7 +17,7 @@ use super::convert::{new_dom_exception, throw_dom_exception, throw_type_error};
 use super::dom_shims_d1c::install_hidden_val;
 use super::finalize_window::{make_native_fn, RawCb};
 use super::value_families::{build_iface, seal_iface};
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::Local;
 
 use super::custom_elements_core_d1n::{
     alloc_slot, call_method, ce_bind, ce_get, ce_get_binding, ce_name_registered, ce_option,
@@ -25,6 +25,10 @@ use super::custom_elements_core_d1n::{
     fire_disconnected, get_state, is_constructor_ce, is_instance_of, is_valid_ce_name, mk_fn,
     pack_data, unpack_op, unpack_slot, upgrade_element, ST_BINDS_EVER, ST_ORIG_CREATE, ST_ORIG_NS,
     ST_ORIG_SHADOW, ST_REG_OBJECTS, ST_UPGRADE_TARGET,
+};
+use super::v8_util::{
+    as_arr, as_fn, as_obj, idx_bool, idx_f64, idx_fn, idx_obj, idx_str, prop_arr, prop_bool,
+    prop_f64, prop_fn, prop_i32, prop_obj, prop_str_lossy, prop_u32, webidl_cb,
 };
 
 pub(crate) fn custom_elements_d1n_external_refs() -> [RawCb; 7] {
@@ -39,17 +43,9 @@ pub(crate) fn custom_elements_d1n_external_refs() -> [RawCb; 7] {
     ]
 }
 
-unsafe extern "C" fn cb_cer_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_cer_ctor(scope, global, args, mut rv) {
     let this = args.this();
-    let Some(map_ctor) =
-        get_prop(scope, global, "Map").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(map_ctor) = prop_fn(scope, global, "Map") else {
         return;
     };
     if let (Some(m1), Some(m2), Some(m3)) = (
@@ -65,7 +61,7 @@ unsafe extern "C" fn cb_cer_ctor(info: *const FunctionCallbackInfo) {
     }
     let _ = call_global(scope, global, "__hideOwn", &[this.into()]);
     rv.set(this.into());
-}
+});
 
 // CustomElementRegistry.prototype methods:
 // 0: define(name, cls, opts)
@@ -76,12 +72,7 @@ unsafe extern "C" fn cb_cer_ctor(info: *const FunctionCallbackInfo) {
 // 5: whenDefined(name)
 // 6: upgrade(root)
 // 7: initialize(root)
-unsafe extern "C" fn cb_cer_method(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_cer_method(scope, args, mut rv) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let slot = unpack_slot(packed);
     let op = unpack_op(packed);
@@ -111,10 +102,7 @@ unsafe extern "C" fn cb_cer_method(info: *const FunctionCallbackInfo) {
                 );
                 return;
             }
-            if get_prop(scope, this, "_defining")
-                .map(|v| v.boolean_value(scope))
-                .unwrap_or(false)
-            {
+            if prop_bool(scope, this, "_defining") {
                 throw_dom_exception(
                     scope,
                     "Failed to execute 'define' on 'CustomElementRegistry': operation is not supported while a definition is in progress",
@@ -122,14 +110,10 @@ unsafe extern "C" fn cb_cer_method(info: *const FunctionCallbackInfo) {
                 );
                 return;
             }
-            let Some(reg) = get_prop(scope, this, "_registry")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
+            let Some(reg) = prop_obj(scope, this, "_registry") else {
                 return;
             };
-            let Some(by_ctor) = get_prop(scope, this, "_byCtor")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
+            let Some(by_ctor) = prop_obj(scope, this, "_byCtor") else {
                 return;
             };
             if call_method(scope, reg, "has", &[name_v])
@@ -167,7 +151,7 @@ unsafe extern "C" fn cb_cer_method(info: *const FunctionCallbackInfo) {
                 v8::tc_scope!(let tc, scope);
                 match call_global(tc, global, "__diting_ceCapture", &[cls]) {
                     Some(arr_v) if !tc.has_caught() => {
-                        if let Ok(arr) = Local::<v8::Array>::try_from(arr_v) {
+                        if let Some(arr) = as_arr(arr_v) {
                             for i in 0..arr.length() {
                                 if let Some(v) = arr.get_index(tc, i) {
                                     obs_vec.push(v.to_rust_string_lossy(tc));
@@ -223,28 +207,23 @@ unsafe extern "C" fn cb_cer_method(info: *const FunctionCallbackInfo) {
             let name_v = args.get(0);
             let want_name = name_v.to_rust_string_lossy(scope);
             let cls = args.get(1);
-            if let Some(reg) = get_prop(scope, this, "_registry")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(reg) = prop_obj(scope, this, "_registry") {
                 let _ = call_method(scope, reg, "set", &[name_v, cls]);
             }
             {
                 v8::tc_scope!(let tc, scope);
-                let scan_root_nid = get_prop(tc, this, "_ownerDoc")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                let scan_root_nid = prop_obj(tc, this, "_ownerDoc")
                     .and_then(|od| get_prop(tc, od, "_root"))
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .and_then(as_obj)
                     .and_then(|r| get_prop(tc, r, "_nid"))
                     .or_else(|| {
-                        get_prop(tc, global, "document")
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                            .and_then(|doc| get_prop(tc, doc, "_nid"))
+                        prop_obj(tc, global, "document").and_then(|doc| get_prop(tc, doc, "_nid"))
                     });
                 if let Some(doc_nid) = scan_root_nid {
                     let cmd = v8_str(tc, "shadow_including_elements");
                     if let Some(nids_arr) =
                         call_global(tc, global, "_domParse", &[cmd.into(), doc_nid, name_v])
-                            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                            .and_then(as_arr)
                     {
                         for i in 0..nids_arr.length() {
                             let Some(nv) = nids_arr.get_index(tc, i) else {
@@ -252,7 +231,7 @@ unsafe extern "C" fn cb_cer_method(info: *const FunctionCallbackInfo) {
                             };
                             let Some(el) = call_global(tc, global, "_wrapEl", &[nv])
                                 .filter(|v| !v.is_null_or_undefined() && v.boolean_value(tc))
-                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                                .and_then(as_obj)
                             else {
                                 continue;
                             };
@@ -283,16 +262,11 @@ unsafe extern "C" fn cb_cer_method(info: *const FunctionCallbackInfo) {
                     tc.reset();
                 }
             }
-            if let Some(wdr) = get_prop(scope, this, "_whenDefinedResolvers")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(wdr) = prop_obj(scope, this, "_whenDefinedResolvers") {
                 if let Some(list_v) = call_method(scope, wdr, "get", &[name_v]) {
-                    if let Ok(list) = Local::<v8::Array>::try_from(list_v) {
+                    if let Some(list) = as_arr(list_v) {
                         for i in 0..list.length() {
-                            if let Some(rfn) = list
-                                .get_index(scope, i)
-                                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                            {
+                            if let Some(rfn) = idx_fn(scope, list, i) {
                                 let _ = rfn.call(scope, global.into(), &[cls]);
                             }
                         }
@@ -302,14 +276,12 @@ unsafe extern "C" fn cb_cer_method(info: *const FunctionCallbackInfo) {
             }
         }
         2 => {
-            if let Ok(el) = Local::<v8::Object>::try_from(args.get(0)) {
+            if let Some(el) = as_obj(args.get(0)) {
                 upgrade_element(scope, global, slot, this, el, args.get(1));
             }
         }
         3 => {
-            if let Some(reg) = get_prop(scope, this, "_registry")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(reg) = prop_obj(scope, this, "_registry") {
                 if let Some(v) = call_method(scope, reg, "get", &[args.get(0)]) {
                     rv.set(v);
                 }
@@ -324,9 +296,7 @@ unsafe extern "C" fn cb_cer_method(info: *const FunctionCallbackInfo) {
                 );
                 return;
             }
-            if let Some(bc) =
-                get_prop(scope, this, "_byCtor").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(bc) = prop_obj(scope, this, "_byCtor") {
                 let has = call_method(scope, bc, "has", &[cls])
                     .map(|v| v.boolean_value(scope))
                     .unwrap_or(false);
@@ -342,9 +312,7 @@ unsafe extern "C" fn cb_cer_method(info: *const FunctionCallbackInfo) {
         5 => {
             let name_v = args.get(0);
             let name = name_v.to_rust_string_lossy(scope);
-            let Some(pc) = get_prop(scope, global, "Promise")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
+            let Some(pc) = prop_obj(scope, global, "Promise") else {
                 return;
             };
             if !name_v.is_string() || !is_valid_ce_name(&name) {
@@ -360,9 +328,7 @@ unsafe extern "C" fn cb_cer_method(info: *const FunctionCallbackInfo) {
                 }
                 return;
             }
-            if let Some(reg) = get_prop(scope, this, "_registry")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(reg) = prop_obj(scope, this, "_registry") {
                 if let Some(cls) = call_method(scope, reg, "get", &[name_v]) {
                     if cls.boolean_value(scope) {
                         if let Some(p) = call_method(scope, pc, "resolve", &[cls]) {
@@ -377,7 +343,7 @@ unsafe extern "C" fn cb_cer_method(info: *const FunctionCallbackInfo) {
             ctx.set_index(scope, 1, name_v);
             if let Some(exec) = make_native_fn(scope, cb_when_defined_exec, "", 1, Some(ctx.into()))
             {
-                if let Ok(pfn) = Local::<v8::Function>::try_from(Local::<v8::Value>::from(pc)) {
+                if let Some(pfn) = as_fn(Local::<v8::Value>::from(pc)) {
                     if let Some(p) = pfn.new_instance(scope, &[exec.into()]) {
                         rv.set(p.into());
                     }
@@ -386,8 +352,7 @@ unsafe extern "C" fn cb_cer_method(info: *const FunctionCallbackInfo) {
         }
         6 => {
             let root_v = args.get(0);
-            let root_obj = Local::<v8::Object>::try_from(root_v)
-                .ok()
+            let root_obj = as_obj(root_v)
                 .filter(|o| get_prop(scope, *o, "nodeType").is_some_and(|v| v.is_number()));
             let Some(root) = root_obj else {
                 throw_type_error(
@@ -396,9 +361,7 @@ unsafe extern "C" fn cb_cer_method(info: *const FunctionCallbackInfo) {
                 );
                 return;
             };
-            let Some(reg) = get_prop(scope, this, "_registry")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
+            let Some(reg) = prop_obj(scope, this, "_registry") else {
                 return;
             };
             let Some(root_nid) = get_prop(scope, root, "_nid").filter(|v| v.is_number()) else {
@@ -412,7 +375,7 @@ unsafe extern "C" fn cb_cer_method(info: *const FunctionCallbackInfo) {
                 "_domParse",
                 &[cmd.into(), root_nid, star.into()],
             )
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok()) else {
+            .and_then(as_arr) else {
                 return;
             };
             for i in 0..nids_arr.length() {
@@ -421,7 +384,7 @@ unsafe extern "C" fn cb_cer_method(info: *const FunctionCallbackInfo) {
                 };
                 let Some(el) = call_global(scope, global, "_wrapEl", &[nv])
                     .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .and_then(as_obj)
                 else {
                     continue;
                 };
@@ -449,8 +412,7 @@ unsafe extern "C" fn cb_cer_method(info: *const FunctionCallbackInfo) {
         }
         7 => {
             let root_v = args.get(0);
-            let valid = Local::<v8::Object>::try_from(root_v)
-                .ok()
+            let valid = as_obj(root_v)
                 .and_then(|o| get_prop(scope, o, "nodeType"))
                 .map(|v| v.is_number())
                 .unwrap_or(false);
@@ -463,9 +425,7 @@ unsafe extern "C" fn cb_cer_method(info: *const FunctionCallbackInfo) {
             }
             let root = Local::<v8::Object>::try_from(root_v).unwrap();
             let fill_one = |sc: &mut v8::PinScope<'_, '_>, node: Local<v8::Object>| {
-                let nt = get_prop(sc, node, "nodeType")
-                    .and_then(|v| v.int32_value(sc))
-                    .unwrap_or(0);
+                let nt = prop_i32(sc, node, "nodeType").unwrap_or(0);
                 let is_doc = nt == 9;
                 let is_shadow = is_instance_of(sc, global, node.into(), "ShadowRoot");
                 let is_el = nt == 1;
@@ -479,9 +439,7 @@ unsafe extern "C" fn cb_cer_method(info: *const FunctionCallbackInfo) {
                     if cur == 0 {
                         ce_bind(sc, global, slot, node.into(), this.into());
                         if is_el {
-                            let ln = get_prop(sc, node, "localName")
-                                .map(|v| v.to_rust_string_lossy(sc))
-                                .unwrap_or_default();
+                            let ln = prop_str_lossy(sc, node, "localName").unwrap_or_default();
                             ce_upgrade_from(sc, global, node, this.into(), &ln);
                         }
                     }
@@ -494,15 +452,10 @@ unsafe extern "C" fn cb_cer_method(info: *const FunctionCallbackInfo) {
             {
                 let star = v8_str(scope, "*");
                 if let Some(list_v) = call_method(scope, root, "querySelectorAll", &[star.into()]) {
-                    if let Ok(list) = Local::<v8::Object>::try_from(list_v) {
-                        let len = get_prop(scope, list, "length")
-                            .and_then(|v| v.uint32_value(scope))
-                            .unwrap_or(0);
+                    if let Some(list) = as_obj(list_v) {
+                        let len = prop_u32(scope, list, "length").unwrap_or(0);
                         for i in 0..len {
-                            if let Some(el) = list
-                                .get_index(scope, i)
-                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                            {
+                            if let Some(el) = idx_obj(scope, list, i) {
                                 fill_one(scope, el);
                             }
                         }
@@ -512,35 +465,25 @@ unsafe extern "C" fn cb_cer_method(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
-unsafe extern "C" fn cb_when_defined_exec(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_when_defined_exec(scope, args) {
+    let Some(ctx) = as_arr(args.data()) else {
         return;
     };
-    let (Some(reg_obj), Some(name_v)) = (
-        ctx.get_index(scope, 0)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        ctx.get_index(scope, 1),
-    ) else {
+    let (Some(reg_obj), Some(name_v)) = (idx_obj(scope, ctx, 0), ctx.get_index(scope, 1)) else {
         return;
     };
-    let Some(wdr) = get_prop(scope, reg_obj, "_whenDefinedResolvers")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(wdr) = prop_obj(scope, reg_obj, "_whenDefinedResolvers") else {
         return;
     };
     let list = call_method(scope, wdr, "get", &[name_v])
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        .and_then(as_arr)
         .unwrap_or_else(|| v8::Array::new(scope, 0));
     let len = list.length();
     list.set_index(scope, len, args.get(0));
     let _ = call_method(scope, wdr, "set", &[name_v, list.into()]);
-}
+});
 
 // Exported global helpers:
 // 0: __upgradeCustomElementsIn(root, includeRoot, scan)
@@ -549,12 +492,7 @@ unsafe extern "C" fn cb_when_defined_exec(info: *const FunctionCallbackInfo) {
 // 3: __diting_ceBind(node, reg)
 // 4: _ceSetUpgraded(el, reg)
 // 5: _ceUpgraded(el)
-unsafe extern "C" fn cb_ce_helper(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_ce_helper(scope, args, mut rv) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let slot = unpack_slot(packed);
     let op = unpack_op(packed);
@@ -565,35 +503,25 @@ unsafe extern "C" fn cb_ce_helper(info: *const FunctionCallbackInfo) {
             let Some(reg) = custom_registry_map(scope, global) else {
                 return;
             };
-            let Ok(root) = Local::<v8::Object>::try_from(args.get(0)) else {
+            let Some(root) = as_obj(args.get(0)) else {
                 return;
             };
             let include_root = args.get(1).boolean_value(scope);
             let scan_v = args.get(2);
-            let ce_obj = get_prop(scope, global, "customElements")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            let ce_obj = prop_obj(scope, global, "customElements");
 
-            let scan_reactions = Local::<v8::Object>::try_from(scan_v)
-                .ok()
+            let scan_reactions = as_obj(scan_v)
                 .and_then(|s| get_prop(scope, s, "ce"))
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok());
+                .and_then(as_arr);
             if let Some(reactions) = scan_reactions {
-                let root_nid = get_prop(scope, root, "_nid")
-                    .and_then(|v| v.number_value(scope))
-                    .unwrap_or(-1.0) as i64;
+                let root_nid = prop_f64(scope, root, "_nid").unwrap_or(-1.0) as i64;
                 for i in 0..reactions.length() {
                     let Some(r) = reactions.get_index(scope, i) else {
                         continue;
                     };
-                    let (nid, kind) = if let Ok(ra) = Local::<v8::Array>::try_from(r) {
-                        let n = ra
-                            .get_index(scope, 0)
-                            .and_then(|v| v.number_value(scope))
-                            .unwrap_or(0.0) as i64;
-                        let k = ra
-                            .get_index(scope, 1)
-                            .filter(|v| v.is_string())
-                            .map(|v| v.to_rust_string_lossy(scope));
+                    let (nid, kind) = if let Some(ra) = as_arr(r) {
+                        let n = idx_f64(scope, ra, 0).unwrap_or(0.0) as i64;
+                        let k = idx_str(scope, ra, 1);
                         (n, k)
                     } else {
                         (r.number_value(scope).unwrap_or(0.0) as i64, None)
@@ -602,8 +530,8 @@ unsafe extern "C" fn cb_ce_helper(info: *const FunctionCallbackInfo) {
                         continue;
                     }
                     let nv = v8::Number::new(scope, nid as f64);
-                    let Some(el) = call_global(scope, global, "_wrapEl", &[nv.into()])
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    let Some(el) =
+                        call_global(scope, global, "_wrapEl", &[nv.into()]).and_then(as_obj)
                     else {
                         continue;
                     };
@@ -621,12 +549,7 @@ unsafe extern "C" fn cb_ce_helper(info: *const FunctionCallbackInfo) {
                         if let Some(ce) = ce_obj {
                             let _ = call_method(scope, ce, "_upgradeElement", &[el.into(), cls]);
                         }
-                    } else if up
-                        && !conn
-                        && get_prop(scope, el, "isConnected")
-                            .map(|v| v.boolean_value(scope))
-                            .unwrap_or(false)
-                    {
+                    } else if up && !conn && prop_bool(scope, el, "isConnected") {
                         ce_set(scope, global, nid, true, true, None);
                         if get_prop(scope, el, "connectedCallback")
                             .map(|v| v.is_function())
@@ -653,7 +576,7 @@ unsafe extern "C" fn cb_ce_helper(info: *const FunctionCallbackInfo) {
                     "_domParse",
                     &[cmd.into(), root_nid_v, star.into()],
                 )
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                .and_then(as_arr)
                 {
                     for i in 0..nids_arr.length() {
                         let Some(nv) = nids_arr.get_index(scope, i) else {
@@ -665,7 +588,7 @@ unsafe extern "C" fn cb_ce_helper(info: *const FunctionCallbackInfo) {
                         }
                         let Some(el) = call_global(scope, global, "_wrapEl", &[nv])
                             .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                            .and_then(as_obj)
                         else {
                             continue;
                         };
@@ -684,11 +607,7 @@ unsafe extern "C" fn cb_ce_helper(info: *const FunctionCallbackInfo) {
                                 let _ =
                                     call_method(scope, ce, "_upgradeElement", &[el.into(), cls]);
                             }
-                        } else if !conn
-                            && get_prop(scope, el, "isConnected")
-                                .map(|v| v.boolean_value(scope))
-                                .unwrap_or(false)
-                        {
+                        } else if !conn && prop_bool(scope, el, "isConnected") {
                             ce_set(scope, global, nid, true, true, None);
                             if get_prop(scope, el, "connectedCallback")
                                 .map(|v| v.is_function())
@@ -710,21 +629,12 @@ unsafe extern "C" fn cb_ce_helper(info: *const FunctionCallbackInfo) {
             if include_root {
                 queue.push(root);
             } else {
-                let nt = get_prop(scope, root, "nodeType")
-                    .and_then(|v| v.int32_value(scope))
-                    .unwrap_or(0);
+                let nt = prop_i32(scope, root, "nodeType").unwrap_or(0);
                 if nt == 1 || nt == 11 {
-                    if let Some(kids) = get_prop(scope, root, "childNodes")
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    {
-                        let len = get_prop(scope, kids, "length")
-                            .and_then(|v| v.uint32_value(scope))
-                            .unwrap_or(0);
+                    if let Some(kids) = prop_obj(scope, root, "childNodes") {
+                        let len = prop_u32(scope, kids, "length").unwrap_or(0);
                         for i in 0..len {
-                            if let Some(k) = kids
-                                .get_index(scope, i)
-                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                            {
+                            if let Some(k) = idx_obj(scope, kids, i) {
                                 queue.push(k);
                             }
                         }
@@ -735,24 +645,15 @@ unsafe extern "C" fn cb_ce_helper(info: *const FunctionCallbackInfo) {
             while idx < queue.len() {
                 let el = queue[idx];
                 idx += 1;
-                if let Some(kids) = get_prop(scope, el, "childNodes")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
-                    let len = get_prop(scope, kids, "length")
-                        .and_then(|v| v.uint32_value(scope))
-                        .unwrap_or(0);
+                if let Some(kids) = prop_obj(scope, el, "childNodes") {
+                    let len = prop_u32(scope, kids, "length").unwrap_or(0);
                     for j in 0..len {
-                        if let Some(k) = kids
-                            .get_index(scope, j)
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                        {
+                        if let Some(k) = idx_obj(scope, kids, j) {
                             queue.push(k);
                         }
                     }
                 }
-                let nt = get_prop(scope, el, "nodeType")
-                    .and_then(|v| v.int32_value(scope))
-                    .unwrap_or(0);
+                let nt = prop_i32(scope, el, "nodeType").unwrap_or(0);
                 if nt != 1 {
                     continue;
                 }
@@ -765,19 +666,13 @@ unsafe extern "C" fn cb_ce_helper(info: *const FunctionCallbackInfo) {
                 if !cls.boolean_value(scope) {
                     continue;
                 }
-                let nid = get_prop(scope, el, "_nid")
-                    .and_then(|v| v.number_value(scope))
-                    .unwrap_or(0.0) as i64;
+                let nid = prop_f64(scope, el, "_nid").unwrap_or(0.0) as i64;
                 let (up, conn) = ce_get(scope, global, nid);
                 if !up {
                     if let Some(ce) = ce_obj {
                         let _ = call_method(scope, ce, "_upgradeElement", &[el.into(), cls]);
                     }
-                } else if !conn
-                    && get_prop(scope, el, "isConnected")
-                        .map(|v| v.boolean_value(scope))
-                        .unwrap_or(false)
-                {
+                } else if !conn && prop_bool(scope, el, "isConnected") {
                     ce_set(scope, global, nid, true, true, None);
                     if get_prop(scope, el, "connectedCallback")
                         .map(|v| v.is_function())
@@ -793,20 +688,13 @@ unsafe extern "C" fn cb_ce_helper(info: *const FunctionCallbackInfo) {
             }
         }
         1 => {
-            let Ok(scan) = Local::<v8::Object>::try_from(args.get(0)) else {
+            let Some(scan) = as_obj(args.get(0)) else {
                 return;
             };
-            if !get_prop(scope, scan, "mc")
-                .map(|v| v.boolean_value(scope))
-                .unwrap_or(false)
-            {
+            if !prop_bool(scope, scan, "mc") {
                 return;
             }
-            let reactions = get_prop(scope, scan, "dce")
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                .or_else(|| {
-                    get_prop(scope, scan, "e").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                });
+            let reactions = prop_arr(scope, scan, "dce").or_else(|| prop_arr(scope, scan, "e"));
             let Some(reactions) = reactions else {
                 return;
             };
@@ -817,16 +705,14 @@ unsafe extern "C" fn cb_ce_helper(info: *const FunctionCallbackInfo) {
                 let Some(r) = reactions.get_index(scope, i) else {
                     continue;
                 };
-                let nid = if let Ok(ra) = Local::<v8::Array>::try_from(r) {
-                    ra.get_index(scope, 0)
-                        .and_then(|v| v.number_value(scope))
-                        .unwrap_or(0.0)
+                let nid = if let Some(ra) = as_arr(r) {
+                    idx_f64(scope, ra, 0).unwrap_or(0.0)
                 } else {
                     r.number_value(scope).unwrap_or(0.0)
                 };
                 let nv = v8::Number::new(scope, nid);
-                if let Some(el) = call_global(scope, global, "_wrapEl", &[nv.into()])
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                if let Some(el) =
+                    call_global(scope, global, "_wrapEl", &[nv.into()]).and_then(as_obj)
                 {
                     if ce_name_registered(scope, global, el) {
                         fire_disconnected(scope, global, el);
@@ -838,32 +724,27 @@ unsafe extern "C" fn cb_ce_helper(info: *const FunctionCallbackInfo) {
             if custom_registry_map(scope, global).is_none() {
                 return;
             }
-            let Ok(root) = Local::<v8::Object>::try_from(args.get(0)) else {
+            let Some(root) = as_obj(args.get(0)) else {
                 return;
             };
-            let scan_reactions = Local::<v8::Object>::try_from(args.get(1))
-                .ok()
+            let scan_reactions = as_obj(args.get(1))
                 .and_then(|s| get_prop(scope, s, "ce"))
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok());
+                .and_then(as_arr);
             if let Some(reactions) = scan_reactions {
                 for i in 0..reactions.length() {
                     let Some(r) = reactions.get_index(scope, i) else {
                         continue;
                     };
-                    let nid = if let Ok(ra) = Local::<v8::Array>::try_from(r) {
-                        ra.get_index(scope, 0)
-                            .and_then(|v| v.number_value(scope))
-                            .unwrap_or(0.0)
+                    let nid = if let Some(ra) = as_arr(r) {
+                        idx_f64(scope, ra, 0).unwrap_or(0.0)
                     } else {
                         r.number_value(scope).unwrap_or(0.0)
                     };
                     let nv = v8::Number::new(scope, nid);
-                    if let Some(el) = call_global(scope, global, "_wrapEl", &[nv.into()])
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    if let Some(el) =
+                        call_global(scope, global, "_wrapEl", &[nv.into()]).and_then(as_obj)
                     {
-                        let nt = get_prop(scope, el, "nodeType")
-                            .and_then(|v| v.int32_value(scope))
-                            .unwrap_or(0);
+                        let nt = prop_i32(scope, el, "nodeType").unwrap_or(0);
                         if nt == 1 && ce_name_registered(scope, global, el) {
                             fire_disconnected(scope, global, el);
                         }
@@ -876,24 +757,15 @@ unsafe extern "C" fn cb_ce_helper(info: *const FunctionCallbackInfo) {
             while idx < queue.len() {
                 let el = queue[idx];
                 idx += 1;
-                if let Some(kids) = get_prop(scope, el, "childNodes")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
-                    let len = get_prop(scope, kids, "length")
-                        .and_then(|v| v.uint32_value(scope))
-                        .unwrap_or(0);
+                if let Some(kids) = prop_obj(scope, el, "childNodes") {
+                    let len = prop_u32(scope, kids, "length").unwrap_or(0);
                     for j in 0..len {
-                        if let Some(k) = kids
-                            .get_index(scope, j)
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                        {
+                        if let Some(k) = idx_obj(scope, kids, j) {
                             queue.push(k);
                         }
                     }
                 }
-                let nt = get_prop(scope, el, "nodeType")
-                    .and_then(|v| v.int32_value(scope))
-                    .unwrap_or(0);
+                let nt = prop_i32(scope, el, "nodeType").unwrap_or(0);
                 if nt == 1 && ce_name_registered(scope, global, el) {
                     fire_disconnected(scope, global, el);
                 }
@@ -901,14 +773,13 @@ unsafe extern "C" fn cb_ce_helper(info: *const FunctionCallbackInfo) {
         }
         3 => ce_bind(scope, global, slot, args.get(0), args.get(1)),
         4 => {
-            if let Ok(el) = Local::<v8::Object>::try_from(args.get(0)) {
-                let reg = Local::<v8::Object>::try_from(args.get(1)).ok();
+            if let Some(el) = as_obj(args.get(0)) {
+                let reg = as_obj(args.get(1));
                 ce_set_upgraded(scope, global, slot, el, reg);
             }
         }
         5 => {
-            let up = Local::<v8::Object>::try_from(args.get(0))
-                .ok()
+            let up = as_obj(args.get(0))
                 .and_then(|el| get_prop(scope, el, "_nid"))
                 .and_then(|v| v.number_value(scope))
                 .map(|n| ce_get(scope, global, n as i64).0)
@@ -917,14 +788,9 @@ unsafe extern "C" fn cb_ce_helper(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
-unsafe extern "C" fn cb_ce_target_acc(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_ce_target_acc(scope, args, mut rv) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let slot = unpack_slot(packed);
     let op = unpack_op(packed);
@@ -938,20 +804,15 @@ unsafe extern "C" fn cb_ce_target_acc(info: *const FunctionCallbackInfo) {
     } else {
         st.set_index(scope, ST_UPGRADE_TARGET, args.get(0));
     }
-}
+});
 
-unsafe extern "C" fn cb_ce_reg_getter(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_ce_reg_getter(scope, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(0);
     let this = args.this();
     let global = scope.get_current_context().global(scope);
     let v = ce_get_binding(scope, global, slot, this.into());
     rv.set(v);
-}
+});
 
 #[inline]
 fn maybe_has_hyphen(scope: &mut v8::PinScope<'_, '_>, val: Local<'_, v8::Value>) -> bool {
@@ -973,12 +834,7 @@ fn maybe_has_hyphen(scope: &mut v8::PinScope<'_, '_>, val: Local<'_, v8::Value>)
 // 0: Document.prototype.createElement(t, options)
 // 1: Document.prototype.createElementNS(ns, t, options)
 // 2: Element.prototype.attachShadow(opts)
-unsafe extern "C" fn cb_doc_wrap(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_doc_wrap(scope, args, mut rv) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let slot = unpack_slot(packed);
     let op = unpack_op(packed);
@@ -1016,18 +872,13 @@ unsafe extern "C" fn cb_doc_wrap(info: *const FunctionCallbackInfo) {
                 };
                 c
             };
-            let Some(orig) = st
-                .get_index(scope, ST_ORIG_CREATE)
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            else {
+            let Some(orig) = idx_fn(scope, st, ST_ORIG_CREATE) else {
                 return;
             };
             let Some(el_v) = orig.call(scope, this.into(), &[t]) else {
                 return;
             };
-            let binds_ever = st
-                .get_index(scope, ST_BINDS_EVER)
-                .is_some_and(|v| v.boolean_value(scope));
+            let binds_ever = idx_bool(scope, st, ST_BINDS_EVER);
             if options.is_undefined() && !binds_ever && !maybe_has_hyphen(scope, t) {
                 rv.set(el_v);
                 return;
@@ -1040,7 +891,7 @@ unsafe extern "C" fn cb_doc_wrap(info: *const FunctionCallbackInfo) {
                 ce_bind(scope, global, slot, el_v, inherited);
             }
             if inherited.boolean_value(scope) {
-                if let Ok(el) = Local::<v8::Object>::try_from(el_v) {
+                if let Some(el) = as_obj(el_v) {
                     let ts = t.to_rust_string_lossy(scope);
                     ce_upgrade_from(scope, global, el, inherited, &ts);
                 }
@@ -1075,18 +926,13 @@ unsafe extern "C" fn cb_doc_wrap(info: *const FunctionCallbackInfo) {
                 };
                 c
             };
-            let Some(orig) = st
-                .get_index(scope, ST_ORIG_NS)
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            else {
+            let Some(orig) = idx_fn(scope, st, ST_ORIG_NS) else {
                 return;
             };
             let Some(el_v) = orig.call(scope, this.into(), &[ns, t]) else {
                 return;
             };
-            let binds_ever = st
-                .get_index(scope, ST_BINDS_EVER)
-                .is_some_and(|v| v.boolean_value(scope));
+            let binds_ever = idx_bool(scope, st, ST_BINDS_EVER);
             if options.is_undefined() && !binds_ever && !maybe_has_hyphen(scope, t) {
                 rv.set(el_v);
                 return;
@@ -1104,7 +950,7 @@ unsafe extern "C" fn cb_doc_wrap(info: *const FunctionCallbackInfo) {
                 ns.to_rust_string_lossy(scope)
             };
             if inherited.boolean_value(scope) && ns_s == "http://www.w3.org/1999/xhtml" {
-                if let Ok(el) = Local::<v8::Object>::try_from(el_v) {
+                if let Some(el) = as_obj(el_v) {
                     let ts = t.to_rust_string_lossy(scope);
                     ce_upgrade_from(scope, global, el, inherited, &ts);
                 }
@@ -1132,10 +978,7 @@ unsafe extern "C" fn cb_doc_wrap(info: *const FunctionCallbackInfo) {
             ) else {
                 return;
             };
-            let Some(orig) = st
-                .get_index(scope, ST_ORIG_SHADOW)
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            else {
+            let Some(orig) = idx_fn(scope, st, ST_ORIG_SHADOW) else {
                 return;
             };
             let Some(sr_v) = orig.call(scope, this.into(), &[opts]) else {
@@ -1148,16 +991,14 @@ unsafe extern "C" fn cb_doc_wrap(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
 pub fn install_custom_elements(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let st = v8::Array::new(scope, 6);
     let null_v = v8::null(scope);
     let false_v = v8::Boolean::new(scope, false);
     st.set_index(scope, ST_UPGRADE_TARGET, null_v.into());
-    if let Some(mc) =
-        get_prop(scope, global, "Map").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    if let Some(mc) = prop_fn(scope, global, "Map") {
         if let Some(m) = mc.new_instance(scope, &[]) {
             st.set_index(scope, ST_REG_OBJECTS, m.into());
         }
@@ -1188,7 +1029,7 @@ pub fn install_custom_elements(scope: &mut v8::PinScope<'_, '_>, global: Local<v
             let _ = proto.define_property(scope, k.into(), &desc);
         }
         seal_iface(scope, cer_ctor_obj, proto);
-        if let Ok(cer_ctor) = Local::<v8::Function>::try_from(cer_ctor_obj) {
+        if let Some(cer_ctor) = as_fn(cer_ctor_obj) {
             if let Some(inst) = cer_ctor.new_instance(scope, &[]) {
                 set_prop(scope, global, "customElements", inst.into());
             }
@@ -1206,10 +1047,9 @@ pub fn install_custom_elements(scope: &mut v8::PinScope<'_, '_>, global: Local<v
     let _ = call_global(scope, global, "__diting_markNative", &[reg_get.into()]);
     let rk = v8_str(scope, "customElementRegistry");
     for cls in ["Document", "Element", "ShadowRoot"] {
-        if let Some(proto) = get_prop(scope, global, cls)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        if let Some(proto) = prop_obj(scope, global, cls)
             .and_then(|c| get_prop(scope, c, "prototype"))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
         {
             if !proto.has_own_property(scope, rk.into()).unwrap_or(false) {
                 let mut desc = v8::PropertyDescriptor::new_from_get_set(
@@ -1224,10 +1064,9 @@ pub fn install_custom_elements(scope: &mut v8::PinScope<'_, '_>, global: Local<v
     }
 
     // 3. Wrap Document.prototype.{createElement, createElementNS} & Element.prototype.attachShadow
-    if let Some(doc_proto) = get_prop(scope, global, "Document")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(doc_proto) = prop_obj(scope, global, "Document")
         .and_then(|c| get_prop(scope, c, "prototype"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     {
         if let Some(orig) = get_prop(scope, doc_proto, "createElement") {
             st.set_index(scope, ST_ORIG_CREATE, orig);
@@ -1258,10 +1097,9 @@ pub fn install_custom_elements(scope: &mut v8::PinScope<'_, '_>, global: Local<v
             );
         }
     }
-    if let Some(el_proto) = get_prop(scope, global, "Element")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(el_proto) = prop_obj(scope, global, "Element")
         .and_then(|c| get_prop(scope, c, "prototype"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     {
         if let Some(orig) = get_prop(scope, el_proto, "attachShadow") {
             st.set_index(scope, ST_ORIG_SHADOW, orig);
@@ -1281,9 +1119,7 @@ pub fn install_custom_elements(scope: &mut v8::PinScope<'_, '_>, global: Local<v
         desc.set_enumerable(false);
         desc.set_configurable(true);
         let _ = global.define_property(scope, tk.into(), &desc);
-        if let Some(hide) = get_prop(scope, global, "__diting_hide_list")
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        {
+        if let Some(hide) = prop_arr(scope, global, "__diting_hide_list") {
             let len = hide.length();
             hide.set_index(scope, len, tk.into());
         }

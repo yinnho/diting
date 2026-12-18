@@ -2,7 +2,7 @@
 //! (`ParentNode.children`, `getElementsByTagName`, `getElementsByTagNameNS`,
 //! `getElementsByClassName`) backing helpers.
 
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::Local;
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::domcore_node_d2::{nid_val, ops_obj, wrap_elem, wrap_node};
@@ -21,7 +21,10 @@ pub(crate) fn live_collections_external_refs() -> [RawCb; 7] {
     ]
 }
 
-use super::v8_util::priv_key;
+use super::v8_util::{
+    as_arr, as_obj, priv_key, prop_arr, prop_i32, prop_obj, prop_str, prop_str_lossy, set_prop_str,
+    webidl_cb,
+};
 
 use super::v8_util::parse_array_index;
 
@@ -46,14 +49,10 @@ fn owner_node_doc<'s>(
     global: Local<'_, v8::Object>,
     owner: Local<'s, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    if get_prop(scope, owner, "nodeType").and_then(|v| v.int32_value(scope)) == Some(9) {
+    if prop_i32(scope, owner, "nodeType") == Some(9) {
         return Some(owner);
     }
-    get_prop(scope, owner, "ownerDocument")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .or_else(|| {
-            get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        })
+    prop_obj(scope, owner, "ownerDocument").or_else(|| prop_obj(scope, global, "document"))
 }
 
 /// Live children of any Node (DomTree-backed via `_nid`, or detached JS-backed).
@@ -64,13 +63,12 @@ pub(crate) fn live_children_of<'s>(
 ) -> Vec<Local<'s, v8::Value>> {
     let nid = nid_val(scope, owner);
     let mut out = Vec::new();
-    let has_js_root = get_prop(scope, owner, "nodeType").and_then(|v| v.int32_value(scope))
-        == Some(9)
+    let has_js_root = prop_i32(scope, owner, "nodeType") == Some(9)
         && get_prop(scope, owner, "_root").is_some_and(|v| !v.is_undefined());
     if nid.is_number() && !has_js_root {
         if let Some(ids) = ops_obj(scope, global)
             .and_then(|ops| call_method(scope, ops, "op_child_nodes", &[nid]))
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            .and_then(as_arr)
         {
             for i in 0..ids.length() {
                 if let Some(id_v) = ids.get_index(scope, i) {
@@ -84,9 +82,7 @@ pub(crate) fn live_children_of<'s>(
         return out;
     }
     // Detached/JS-backed Document or Node (e.g. DOMParser document without _nid)
-    if let Some(arr) =
-        get_prop(scope, owner, "_children").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    if let Some(arr) = prop_arr(scope, owner, "_children") {
         for i in 0..arr.length() {
             if let Some(v) = arr.get_index(scope, i) {
                 if !v.is_null_or_undefined() {
@@ -96,7 +92,7 @@ pub(crate) fn live_children_of<'s>(
         }
         return out;
     }
-    if get_prop(scope, owner, "nodeType").and_then(|v| v.int32_value(scope)) == Some(9) {
+    if prop_i32(scope, owner, "nodeType") == Some(9) {
         if let Some(dt) = get_prop(scope, owner, "doctype").filter(|v| v.is_object()) {
             out.push(dt);
         }
@@ -112,8 +108,7 @@ fn nl_owner<'s>(
     obj: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
     let pk = priv_key(scope, "diting#nl-owner");
-    obj.get_private(scope, pk)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    obj.get_private(scope, pk).and_then(as_obj)
 }
 
 fn nl_is_labels(scope: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>) -> bool {
@@ -181,9 +176,7 @@ pub(crate) fn live_cache_stamp(
         .and_then(|v| v.number_value(scope))
         .filter(|n| !n.is_nan())?;
     let js_ep = super::bootstrap_d2::current_mutation_epoch(scope, global);
-    let ceil = get_prop(scope, global, "__parserScriptCeiling")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
+    let ceil = prop_i32(scope, global, "__parserScriptCeiling").unwrap_or(-1);
     Some((dom_ep, js_ep, ceil))
 }
 
@@ -200,9 +193,7 @@ pub(crate) fn read_cached_array<'s>(
     let j = holder.get_private(scope, kj)?.number_value(scope)?;
     let c = holder.get_private(scope, kc)?.int32_value(scope)?;
     if d == stamp.0 && j == stamp.1 && c == stamp.2 {
-        holder
-            .get_private(scope, ka)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        holder.get_private(scope, ka).and_then(as_arr)
     } else {
         None
     }
@@ -270,8 +261,7 @@ fn reflect_call<'s>(
     method: &str,
     call_args: &[Local<'_, v8::Value>],
 ) -> Option<Local<'s, v8::Value>> {
-    let refl =
-        get_prop(scope, global, "Reflect").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let refl = prop_obj(scope, global, "Reflect")?;
     call_method(scope, refl, method, call_args)
 }
 
@@ -308,14 +298,11 @@ pub(crate) fn get_or_create_child_nodes<'s>(
             return Some(cached);
         }
     }
-    let nl_proto = get_prop(scope, global, "NodeList")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let nl_proto = prop_obj(scope, global, "NodeList")
         .and_then(|c| get_prop(scope, c, "prototype"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+        .and_then(as_obj)?;
     let handler_k = priv_key(scope, "diting#nl-handler");
-    let handler = global
-        .get_private(scope, handler_k)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let handler = global.get_private(scope, handler_k).and_then(as_obj)?;
     let target = object_create(scope, nl_proto)?;
     let owner_k = priv_key(scope, "diting#nl-owner");
     target.set_private(scope, owner_k, owner.into());
@@ -337,14 +324,11 @@ pub(crate) fn get_or_create_ctrl_labels<'s>(
             return Some(cached);
         }
     }
-    let nl_proto = get_prop(scope, global, "NodeList")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let nl_proto = prop_obj(scope, global, "NodeList")
         .and_then(|c| get_prop(scope, c, "prototype"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+        .and_then(as_obj)?;
     let handler_k = priv_key(scope, "diting#nl-handler");
-    let handler = global
-        .get_private(scope, handler_k)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let handler = global.get_private(scope, handler_k).and_then(as_obj)?;
     let target = object_create(scope, nl_proto)?;
     let owner_k = priv_key(scope, "diting#nl-owner");
     let kind_k = priv_key(scope, "diting#nl-kind");
@@ -366,14 +350,11 @@ pub(crate) fn make_live_elements_by_name<'s>(
     owner: Local<'_, v8::Object>,
     name: Local<'_, v8::String>,
 ) -> Option<Local<'s, v8::Value>> {
-    let nl_proto = get_prop(scope, global, "NodeList")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let nl_proto = prop_obj(scope, global, "NodeList")
         .and_then(|c| get_prop(scope, c, "prototype"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+        .and_then(as_obj)?;
     let handler_k = priv_key(scope, "diting#nl-handler");
-    let handler = global
-        .get_private(scope, handler_k)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let handler = global.get_private(scope, handler_k).and_then(as_obj)?;
     let target = object_create(scope, nl_proto)?;
     let owner_k = priv_key(scope, "diting#nl-owner");
     let name_k = priv_key(scope, "diting#nl-name");
@@ -385,13 +366,8 @@ pub(crate) fn make_live_elements_by_name<'s>(
     Some(proxy.into())
 }
 
-unsafe extern "C" fn cb_nl_proxy_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(target) = Local::<v8::Object>::try_from(args.get(0)) else {
+webidl_cb!(fn cb_nl_proxy_get(scope, args, mut rv) {
+    let Some(target) = as_obj(args.get(0)) else {
         return;
     };
     let prop = args.get(1);
@@ -423,15 +399,10 @@ unsafe extern "C" fn cb_nl_proxy_get(info: *const FunctionCallbackInfo) {
     if let Some(v) = reflect_call(scope, global, "get", &[target.into(), prop, receiver]) {
         rv.set(v);
     }
-}
+});
 
-unsafe extern "C" fn cb_nl_proxy_has(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(target) = Local::<v8::Object>::try_from(args.get(0)) else {
+webidl_cb!(fn cb_nl_proxy_has(scope, args, mut rv) {
+    let Some(target) = as_obj(args.get(0)) else {
         return;
     };
     let prop = args.get(1);
@@ -449,15 +420,10 @@ unsafe extern "C" fn cb_nl_proxy_has(info: *const FunctionCallbackInfo) {
     if let Some(v) = reflect_call(scope, global, "has", &[target.into(), prop]) {
         rv.set(v);
     }
-}
+});
 
-unsafe extern "C" fn cb_nl_proxy_ownkeys(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(target) = Local::<v8::Object>::try_from(args.get(0)) else {
+webidl_cb!(fn cb_nl_proxy_ownkeys(scope, args, mut rv) {
+    let Some(target) = as_obj(args.get(0)) else {
         return;
     };
     let global = scope.get_current_context().global(scope);
@@ -471,9 +437,7 @@ unsafe extern "C" fn cb_nl_proxy_ownkeys(info: *const FunctionCallbackInfo) {
             oi += 1;
         }
     }
-    if let Some(tkeys) = reflect_call(scope, global, "ownKeys", &[target.into()])
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    if let Some(tkeys) = reflect_call(scope, global, "ownKeys", &[target.into()]).and_then(as_arr) {
         for i in 0..tkeys.length() {
             if let Some(k) = tkeys.get_index(scope, i) {
                 if k.is_string() && parse_array_index(&k.to_rust_string_lossy(scope)).is_some() {
@@ -485,15 +449,10 @@ unsafe extern "C" fn cb_nl_proxy_ownkeys(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set(out.into());
-}
+});
 
-unsafe extern "C" fn cb_nl_proxy_gopd(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(target) = Local::<v8::Object>::try_from(args.get(0)) else {
+webidl_cb!(fn cb_nl_proxy_gopd(scope, args, mut rv) {
+    let Some(target) = as_obj(args.get(0)) else {
         return;
     };
     let prop = args.get(1);
@@ -529,14 +488,9 @@ unsafe extern "C" fn cb_nl_proxy_gopd(info: *const FunctionCallbackInfo) {
     ) {
         rv.set(v);
     }
-}
+});
 
-unsafe extern "C" fn cb_nl_proxy_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_nl_proxy_set(scope, args, mut rv) {
     let prop = args.get(1);
     if prop.is_string() && parse_array_index(&prop.to_rust_string_lossy(scope)).is_some() {
         rv.set_bool(false);
@@ -551,14 +505,9 @@ unsafe extern "C" fn cb_nl_proxy_set(info: *const FunctionCallbackInfo) {
     ) {
         rv.set(v);
     }
-}
+});
 
-unsafe extern "C" fn cb_nl_proxy_defprop(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_nl_proxy_defprop(scope, args, mut rv) {
     let prop = args.get(1);
     if prop.is_string() && parse_array_index(&prop.to_rust_string_lossy(scope)).is_some() {
         rv.set_bool(false);
@@ -573,14 +522,9 @@ unsafe extern "C" fn cb_nl_proxy_defprop(info: *const FunctionCallbackInfo) {
     ) {
         rv.set(v);
     }
-}
+});
 
-unsafe extern "C" fn cb_nl_proxy_delprop(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_nl_proxy_delprop(scope, args, mut rv) {
     let prop = args.get(1);
     if prop.is_string() && parse_array_index(&prop.to_rust_string_lossy(scope)).is_some() {
         rv.set_bool(false);
@@ -590,7 +534,7 @@ unsafe extern "C" fn cb_nl_proxy_delprop(info: *const FunctionCallbackInfo) {
     if let Some(v) = reflect_call(scope, global, "deleteProperty", &[args.get(0), prop]) {
         rv.set(v);
     }
-}
+});
 
 // ============================================================================
 // Live HTMLCollection queries (children, tagName, tagNameNS, className)
@@ -604,8 +548,7 @@ pub(crate) fn collect_descendant_elements_sel<'s>(
 ) -> Vec<Local<'s, v8::Object>> {
     let nid = nid_val(scope, root);
     let mut out = Vec::new();
-    let has_js_root = get_prop(scope, root, "nodeType").and_then(|v| v.int32_value(scope))
-        == Some(9)
+    let has_js_root = prop_i32(scope, root, "nodeType") == Some(9)
         && get_prop(scope, root, "_root").is_some_and(|v| !v.is_undefined());
     if nid.is_number() && !has_js_root {
         if let Some(ops) = ops_obj(scope, global) {
@@ -619,7 +562,7 @@ pub(crate) fn collect_descendant_elements_sel<'s>(
                     v8::Array::new(scope, 0).into()
                 };
                 let vis = call_global(scope, global, "_parserVisibleIds", &[raw_arr])
-                    .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                    .and_then(as_arr)
                     .unwrap_or_else(|| v8::Array::new(scope, 0));
                 for i in 0..vis.length() {
                     if scope.is_execution_terminating() {
@@ -627,7 +570,7 @@ pub(crate) fn collect_descendant_elements_sel<'s>(
                     }
                     if let Some(iv) = vis.get_index(scope, i) {
                         let w = wrap_elem(scope, global, iv);
-                        if let Ok(eo) = Local::<v8::Object>::try_from(w) {
+                        if let Some(eo) = as_obj(w) {
                             out.push(eo);
                         }
                     }
@@ -640,7 +583,7 @@ pub(crate) fn collect_descendant_elements_sel<'s>(
     let mut stack: Vec<Local<'s, v8::Object>> = Vec::new();
     let kids = live_children_of(scope, global, root);
     for v in kids.into_iter().rev() {
-        if let Ok(o) = Local::<v8::Object>::try_from(v) {
+        if let Some(o) = as_obj(v) {
             stack.push(o);
         }
     }
@@ -649,11 +592,11 @@ pub(crate) fn collect_descendant_elements_sel<'s>(
             return Vec::new();
         }
         let raw_cur = super::dispatch::unwrap_platform_proxy(scope, cur).unwrap_or(cur);
-        if get_prop(scope, raw_cur, "nodeType").and_then(|v| v.int32_value(scope)) == Some(1) {
+        if prop_i32(scope, raw_cur, "nodeType") == Some(1) {
             out.push(cur);
             let sub = live_children_of(scope, global, raw_cur);
             for v in sub.into_iter().rev() {
-                if let Ok(o) = Local::<v8::Object>::try_from(v) {
+                if let Some(o) = as_obj(v) {
                     stack.push(o);
                 }
             }
@@ -701,10 +644,7 @@ fn elem_qualified_name(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Objec
         .filter(|v| !v.is_null_or_undefined())
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
-    let pfx = get_prop(scope, raw, "prefix")
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope))
-        .filter(|s| !s.is_empty());
+    let pfx = prop_str(scope, raw, "prefix").filter(|s| !s.is_empty());
     match pfx {
         Some(p) => format!("{p}:{ln}"),
         None => ln,
@@ -722,7 +662,7 @@ pub(crate) fn eval_live_spec<'s>(
     st: Local<'_, v8::Object>,
     spec: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Array>> {
-    let owner = get_prop(scope, st, "owner").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let owner = prop_obj(scope, st, "owner")?;
     let global = scope.get_current_context().global(scope);
     let kind = get_prop(scope, spec, "kind")?.to_rust_string_lossy(scope);
     let cacheable = matches!(
@@ -790,9 +730,7 @@ fn eval_live_spec_uncached<'s>(
             Some(nl)
         }
         "radioNodeList" => {
-            let name = get_prop(scope, spec, "a0")
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let name = prop_str_lossy(scope, spec, "a0").unwrap_or_default();
             let nl = super::htmlelem_form_iframe_d2::collect_form_associated_controls(
                 scope,
                 global,
@@ -805,7 +743,7 @@ fn eval_live_spec_uncached<'s>(
                 let Some(el_v) = nl.get_index(scope, i) else {
                     continue;
                 };
-                let Ok(el) = Local::<v8::Object>::try_from(el_v) else {
+                let Some(el) = as_obj(el_v) else {
                     continue;
                 };
                 let id_match = el
@@ -825,7 +763,7 @@ fn eval_live_spec_uncached<'s>(
             if nid.is_number() {
                 if let Some(ids) = ops_obj(scope, global)
                     .and_then(|ops| call_method(scope, ops, "op_element_children", &[nid]))
-                    .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                    .and_then(as_arr)
                 {
                     for i in 0..ids.length() {
                         if let Some(id_v) = ids.get_index(scope, i) {
@@ -840,9 +778,8 @@ fn eval_live_spec_uncached<'s>(
                 }
             }
             for child in live_children_of(scope, global, owner) {
-                if let Ok(co) = Local::<v8::Object>::try_from(child) {
-                    if get_prop(scope, co, "nodeType").and_then(|v| v.int32_value(scope)) == Some(1)
-                    {
+                if let Some(co) = as_obj(child) {
+                    if prop_i32(scope, co, "nodeType") == Some(1) {
                         out.set_index(scope, oi, co.into());
                         oi += 1;
                     }
@@ -851,9 +788,7 @@ fn eval_live_spec_uncached<'s>(
             Some(out)
         }
         "tagName" => {
-            let qn = get_prop(scope, spec, "a0")
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let qn = prop_str_lossy(scope, spec, "a0").unwrap_or_default();
             if qn == "*" {
                 let elems = collect_descendant_elements(scope, global, owner);
                 for el in elems {
@@ -876,9 +811,7 @@ fn eval_live_spec_uncached<'s>(
                     return None;
                 }
                 let raw_el = super::dispatch::unwrap_platform_proxy(scope, el).unwrap_or(el);
-                let ns = get_prop(scope, raw_el, "namespaceURI")
-                    .filter(|v| v.is_string())
-                    .map(|v| v.to_rust_string_lossy(scope));
+                let ns = prop_str(scope, raw_el, "namespaceURI");
                 let el_qn = elem_qualified_name(scope, raw_el);
                 let matched =
                     if is_html_doc && ns.as_deref() == Some("http://www.w3.org/1999/xhtml") {
@@ -906,9 +839,7 @@ fn eval_live_spec_uncached<'s>(
                 }
                 _ => None,
             };
-            let want_ln = get_prop(scope, spec, "a1")
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let want_ln = prop_str_lossy(scope, spec, "a1").unwrap_or_default();
             let ns_wild = want_ns.as_deref() == Some("*");
             let ln_wild = want_ln == "*";
             let elems = collect_descendant_elements(scope, global, owner);
@@ -916,10 +847,7 @@ fn eval_live_spec_uncached<'s>(
                 if scope.is_execution_terminating() {
                     return None;
                 }
-                let el_ns = get_prop(scope, el, "namespaceURI")
-                    .filter(|v| v.is_string())
-                    .map(|v| v.to_rust_string_lossy(scope))
-                    .filter(|s| !s.is_empty());
+                let el_ns = prop_str(scope, el, "namespaceURI").filter(|s| !s.is_empty());
                 let ns_ok = ns_wild || el_ns == want_ns;
                 if !ns_ok {
                     continue;
@@ -936,9 +864,7 @@ fn eval_live_spec_uncached<'s>(
             Some(out)
         }
         "className" => {
-            let raw = get_prop(scope, spec, "a0")
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let raw = prop_str_lossy(scope, spec, "a0").unwrap_or_default();
             let tokens = split_ascii_ws(&raw);
             if tokens.is_empty() {
                 return Some(out);
@@ -993,9 +919,7 @@ fn eval_live_spec_uncached<'s>(
                     return None;
                 }
                 let raw = super::dispatch::unwrap_platform_proxy(scope, el).unwrap_or(el);
-                let ln = get_prop(scope, raw, "localName")
-                    .filter(|v| v.is_string())
-                    .map(|v| v.to_rust_string_lossy(scope));
+                let ln = prop_str(scope, raw, "localName");
                 if is_html_ns(scope, el) && ln.as_deref() == Some(tag) {
                     out.set_index(scope, oi, el.into());
                     oi += 1;
@@ -1012,9 +936,7 @@ fn eval_live_spec_uncached<'s>(
                     return None;
                 }
                 let raw = super::dispatch::unwrap_platform_proxy(scope, el).unwrap_or(el);
-                let ln = get_prop(scope, raw, "localName")
-                    .filter(|v| v.is_string())
-                    .map(|v| v.to_rust_string_lossy(scope));
+                let ln = prop_str(scope, raw, "localName");
                 let has_href = call_method(scope, el, "hasAttribute", &[hk.into()])
                     .is_some_and(|v| v.boolean_value(scope));
                 if is_html_ns(scope, el) && matches!(ln.as_deref(), Some("a" | "area")) && has_href
@@ -1038,8 +960,7 @@ pub(crate) fn make_live_html_collection<'s>(
     a1: Option<Local<'_, v8::Value>>,
 ) -> Option<Local<'s, v8::Value>> {
     let spec = v8::Object::new(scope);
-    let kv = v8_str(scope, kind);
-    set_prop(scope, spec, "kind", kv.into());
+    set_prop_str(scope, spec, "kind", kind);
     if let Some(v0) = a0 {
         set_prop(scope, spec, "a0", v0);
     }

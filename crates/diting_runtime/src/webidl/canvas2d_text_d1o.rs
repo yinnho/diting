@@ -2,7 +2,7 @@
 //! measurement & rasterization (`measureText`, `fillText`, `strokeText`).
 
 use std::sync::OnceLock;
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
+use v8::{FunctionCallbackArguments, Local, PropertyAttribute};
 
 use super::audio_nodes_d1n::def_acc_on;
 use super::blob_form_d1e::{call_global, call_method, get_prop, v8_str};
@@ -71,6 +71,10 @@ pub(crate) fn canvas2d_text_external_refs() -> [RawCb; 6] {
 }
 
 use super::convert::throw_type_error as throw_type_err;
+use super::v8_util::{
+    as_arr, as_obj, idx_obj, idx_u32, prop_arr, prop_bool, prop_f64, prop_i32, prop_obj,
+    prop_str_lossy, webidl_cb,
+};
 
 #[inline]
 fn r4(n: f64) -> f64 {
@@ -102,32 +106,19 @@ fn has_descender_char(s: &str) -> bool {
     })
 }
 
-unsafe extern "C" fn cb_tm_illegal_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_tm_illegal_ctor(scope) {
     throw_type_err(
         scope,
         "Failed to construct 'TextMetrics': Illegal constructor",
     );
-}
+});
 
-unsafe extern "C" fn cb_tm_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(pair) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_tm_get(scope, args, mut rv) {
+    let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         throw_type_err(scope, "Illegal invocation");
         return;
     };
-    let (Some(wm), Some(idx)) = (
-        pair.get_index(scope, 0)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        pair.get_index(scope, 1).and_then(|v| v.uint32_value(scope)),
-    ) else {
+    let (Some(wm), Some(idx)) = (idx_obj(scope, pair, 0), idx_u32(scope, pair, 1)) else {
         throw_type_err(scope, "Illegal invocation");
         return;
     };
@@ -136,15 +127,14 @@ unsafe extern "C" fn cb_tm_get(info: *const FunctionCallbackInfo) {
         throw_type_err(scope, "Illegal invocation");
         return;
     }
-    let Some(arr) = wm_get(scope, wm, this_val).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(arr) = wm_get(scope, wm, this_val).and_then(as_arr) else {
         throw_type_err(scope, "Illegal invocation");
         return;
     };
     if let Some(v) = arr.get_index(scope, idx) {
         rv.set(v);
     }
-}
+});
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn mint_text_metrics<'s>(
@@ -158,15 +148,11 @@ pub(super) fn mint_text_metrics<'s>(
     align: &str,
     vmet: Option<[i32; 2]>,
 ) -> Option<Local<'s, v8::Object>> {
-    let wm = get_prop(scope, global, "__diting_tm_wm")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    let tm_proto = get_prop(scope, global, "TextMetrics")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|c| get_prop(scope, c, "prototype"))?;
-    let oc =
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    let o = call_method(scope, oc, "create", &[tm_proto])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let wm = prop_obj(scope, global, "__diting_tm_wm")?;
+    let tm_proto =
+        prop_obj(scope, global, "TextMetrics").and_then(|c| get_prop(scope, c, "prototype"))?;
+    let oc = prop_obj(scope, global, "Object")?;
+    let o = call_method(scope, oc, "create", &[tm_proto]).and_then(as_obj)?;
 
     let (r0, r1) = match family_class {
         "mono" => (0.928, 0.236),
@@ -223,48 +209,28 @@ pub(super) fn mint_text_metrics<'s>(
     Some(o)
 }
 
-unsafe extern "C" fn cb_new_text_metrics(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Some(m) = Local::<v8::Object>::try_from(args.get(0)).ok() else {
+webidl_cb!(fn cb_new_text_metrics(scope, global, args, mut rv) {
+    let Some(m) = as_obj(args.get(0)) else {
         return;
     };
-    let width = get_prop(scope, m, "width")
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0);
-    let size = get_prop(scope, m, "size")
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0);
-    let fam = get_prop(scope, m, "family")
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    let text = get_prop(scope, m, "text")
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    let baseline = get_prop(scope, m, "baseline")
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    let align = get_prop(scope, m, "align")
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    let vmet = get_prop(scope, m, "vmet")
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        .and_then(|a| {
-            Some([
-                a.get_index(scope, 0)?.int32_value(scope)?,
-                a.get_index(scope, 1)?.int32_value(scope)?,
-            ])
-        });
+    let width = prop_f64(scope, m, "width").unwrap_or(0.0);
+    let size = prop_f64(scope, m, "size").unwrap_or(0.0);
+    let fam = prop_str_lossy(scope, m, "family").unwrap_or_default();
+    let text = prop_str_lossy(scope, m, "text").unwrap_or_default();
+    let baseline = prop_str_lossy(scope, m, "baseline").unwrap_or_default();
+    let align = prop_str_lossy(scope, m, "align").unwrap_or_default();
+    let vmet = prop_arr(scope, m, "vmet").and_then(|a| {
+        Some([
+            a.get_index(scope, 0)?.int32_value(scope)?,
+            a.get_index(scope, 1)?.int32_value(scope)?,
+        ])
+    });
     if let Some(o) = mint_text_metrics(
         scope, global, width, size, &fam, &text, &baseline, &align, vmet,
     ) {
         rv.set(o.into());
     }
-}
+});
 
 fn family_ratio_class(fl_lc: &str) -> &'static str {
     if fl_lc.contains("mono")
@@ -411,12 +377,7 @@ fn parse_fallback_font_str(font_str: &str) -> ParsedFallbackFont {
     )
 }
 
-pub(super) unsafe extern "C" fn cb_c2d_measure_text(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_c2d_measure_text(scope, args, mut rv) {
     if args.length() < 1 {
         throw_type_err(
             scope,
@@ -434,36 +395,24 @@ pub(super) unsafe extern "C" fn cb_c2d_measure_text(info: *const FunctionCallbac
     t_v8.write_v2(scope, 0, &mut text_utf16, v8::WriteFlags::empty());
     let text_str = String::from_utf16_lossy(&text_utf16);
 
-    let fsp = get_prop(scope, global, "_dFontSlots")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let fsp = prop_obj(scope, global, "_dFontSlots")
         .and_then(|wm| wm_get(scope, wm, this.into()))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        .and_then(as_obj);
 
     let (px, fl_joined, owned_fams, weight, weight_num, italic_tok, bold_tok, small_caps) =
         if let Some(sp) = fsp {
-            let px = get_prop(scope, sp, "px")
-                .and_then(|v| v.number_value(scope))
-                .unwrap_or(10.0);
-            let wv = get_prop(scope, sp, "weight")
-                .and_then(|v| v.int32_value(scope))
-                .unwrap_or(0);
-            let wn = get_prop(scope, sp, "weightNum").is_some_and(|v| v.boolean_value(scope));
-            let it = get_prop(scope, sp, "italic").is_some_and(|v| v.boolean_value(scope));
-            let sc = get_prop(scope, sp, "smallCaps").is_some_and(|v| v.boolean_value(scope));
+            let px = prop_f64(scope, sp, "px").unwrap_or(10.0);
+            let wv = prop_i32(scope, sp, "weight").unwrap_or(0);
+            let wn = prop_bool(scope, sp, "weightNum");
+            let it = prop_bool(scope, sp, "italic");
+            let sc = prop_bool(scope, sp, "smallCaps");
             let mut fams = Vec::new();
             let mut names_only = Vec::new();
-            if let Some(fa) =
-                get_prop(scope, sp, "fams").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            {
+            if let Some(fa) = prop_arr(scope, sp, "fams") {
                 for i in 0..fa.length() {
-                    if let Some(fo) = fa
-                        .get_index(scope, i)
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    {
-                        let n = get_prop(scope, fo, "n")
-                            .map(|v| v.to_rust_string_lossy(scope))
-                            .unwrap_or_default();
-                        let q = get_prop(scope, fo, "q").is_some_and(|v| v.boolean_value(scope));
+                    if let Some(fo) = idx_obj(scope, fa, i) {
+                        let n = prop_str_lossy(scope, fo, "n").unwrap_or_default();
+                        let q = prop_bool(scope, fo, "q");
                         names_only.push(n.clone());
                         fams.push((n, q));
                     }
@@ -471,9 +420,7 @@ pub(super) unsafe extern "C" fn cb_c2d_measure_text(info: *const FunctionCallbac
             }
             (px, names_only.join(" "), fams, wv, wn, it, wv >= 600, sc)
         } else {
-            let font_s = get_prop(scope, this, "font")
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let font_s = prop_str_lossy(scope, this, "font").unwrap_or_default();
             let (px, fam_part, fams, wv, wn, it, bt) = parse_fallback_font_str(&font_s);
             let sc = font_s
                 .to_ascii_lowercase()
@@ -483,12 +430,9 @@ pub(super) unsafe extern "C" fn cb_c2d_measure_text(info: *const FunctionCallbac
         };
 
     let fam_class = family_ratio_class(&fl_joined.to_lowercase());
-    let baseline = get_prop(scope, this, "textBaseline")
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_else(|| "alphabetic".to_string());
-    let align = get_prop(scope, this, "textAlign")
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_else(|| "start".to_string());
+    let baseline =
+        prop_str_lossy(scope, this, "textBaseline").unwrap_or_else(|| "alphabetic".to_string());
+    let align = prop_str_lossy(scope, this, "textAlign").unwrap_or_else(|| "start".to_string());
 
     let zero = px <= 0.0;
     let (w, vmet) = if zero {
@@ -535,7 +479,7 @@ pub(super) unsafe extern "C" fn cb_c2d_measure_text(info: *const FunctionCallbac
     ) {
         rv.set(tm.into());
     }
-}
+});
 
 fn parse_px_size(font_s: &str) -> i32 {
     let b = font_s.as_bytes();
@@ -577,24 +521,14 @@ fn fill_text_impl(scope: &mut v8::PinScope<'_, '_>, args: &FunctionCallbackArgum
         return;
     };
     let str_s = t_v8.to_rust_string_lossy(scope);
-    let fill_s = get_prop(scope, this, "fillStyle")
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let fill_s = prop_str_lossy(scope, this, "fillStyle").unwrap_or_default();
     let [r, g, b, a] = parse_css_color(&fill_s);
-    let font_s = get_prop(scope, this, "font")
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let font_s = prop_str_lossy(scope, this, "font").unwrap_or_default();
     let font_size = parse_px_size(&font_s);
 
-    let w = get_prop(scope, st, "w")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(300);
-    let h = get_prop(scope, st, "h")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(150);
-    let g_alpha = get_prop(scope, this, "globalAlpha")
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(1.0);
+    let w = prop_i32(scope, st, "w").unwrap_or(300);
+    let h = prop_i32(scope, st, "h").unwrap_or(150);
+    let g_alpha = prop_f64(scope, this, "globalAlpha").unwrap_or(1.0);
     let Some(ab) =
         get_prop(scope, st, "ab").and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())
     else {
@@ -643,36 +577,26 @@ fn fill_text_impl(scope: &mut v8::PinScope<'_, '_>, args: &FunctionCallbackArgum
                     ],
                 )
                 .filter(|_| !tc.has_caught())
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
             };
             if let Some(tile) = tile_opt {
-                let tw = get_prop(scope, tile, "width")
-                    .and_then(|v| v.int32_value(scope))
-                    .unwrap_or(0);
-                let th = get_prop(scope, tile, "height")
-                    .and_then(|v| v.int32_value(scope))
-                    .unwrap_or(0);
-                let tbl = get_prop(scope, tile, "baseline")
-                    .and_then(|v| v.number_value(scope))
-                    .unwrap_or(0.0);
+                let tw = prop_i32(scope, tile, "width").unwrap_or(0);
+                let th = prop_i32(scope, tile, "height").unwrap_or(0);
+                let tbl = prop_f64(scope, tile, "baseline").unwrap_or(0.0);
                 if tw > 0 && th > 0 {
                     if let Some(td_view) = get_prop(scope, tile, "data")
                         .and_then(|v| Local::<v8::ArrayBufferView>::try_from(v).ok())
                     {
                         let mut td = vec![0u8; td_view.byte_length()];
                         td_view.copy_contents(&mut td);
-                        let bl = get_prop(scope, this, "textBaseline")
-                            .map(|v| v.to_rust_string_lossy(scope))
-                            .unwrap_or_default();
+                        let bl = prop_str_lossy(scope, this, "textBaseline").unwrap_or_default();
                         let top = match bl.as_str() {
                             "top" | "hanging" => y,
                             "middle" => y - th as f64 / 2.0,
                             "bottom" | "ideographic" => y - th as f64,
                             _ => y - tbl,
                         };
-                        let al = get_prop(scope, this, "textAlign")
-                            .map(|v| v.to_rust_string_lossy(scope))
-                            .unwrap_or_default();
+                        let al = prop_str_lossy(scope, this, "textAlign").unwrap_or_default();
                         let left = match al.as_str() {
                             "center" => x - tw as f64 / 2.0,
                             "right" | "end" => x - tw as f64,
@@ -777,11 +701,7 @@ fn fill_text_impl(scope: &mut v8::PinScope<'_, '_>, args: &FunctionCallbackArgum
     }
 }
 
-pub(super) unsafe extern "C" fn cb_c2d_fill_text(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_c2d_fill_text(scope, args) {
     let iface = if args.data().int32_value(scope).unwrap_or(0) == 1 {
         "OffscreenCanvasRenderingContext2D"
     } else {
@@ -791,13 +711,9 @@ pub(super) unsafe extern "C" fn cb_c2d_fill_text(info: *const FunctionCallbackIn
         return;
     }
     fill_text_impl(scope, &args);
-}
+});
 
-pub(super) unsafe extern "C" fn cb_c2d_stroke_text(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_c2d_stroke_text(scope, args) {
     let iface = if args.data().int32_value(scope).unwrap_or(0) == 1 {
         "OffscreenCanvasRenderingContext2D"
     } else {
@@ -807,7 +723,7 @@ pub(super) unsafe extern "C" fn cb_c2d_stroke_text(info: *const FunctionCallback
         return;
     }
     fill_text_impl(scope, &args);
-}
+});
 
 pub(super) fn install_text_metrics(
     scope: &mut v8::PinScope<'_, '_>,

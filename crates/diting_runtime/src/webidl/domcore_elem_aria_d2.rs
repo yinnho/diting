@@ -2,7 +2,7 @@
 //! `ARIAMixin`) and Shadow DOM (`attachShadow`, `shadowRoot`), split out of
 //! `domcore_elem_query_d2.rs` to stay below the production-line ceiling.
 
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, ReturnValue};
+use v8::{Local, Name};
 
 use super::blob_form_d1e::{call_method, get_prop, v8_str};
 use super::dom_shims_d1c::install_hidden_val;
@@ -11,13 +11,9 @@ use super::domcore_node_d2::{nid_val, ops_obj};
 use super::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot};
 use super::htmlelem_core_d2::{def_own_hidden, push_hide_list};
 use super::svg_values_d1q::{svg_dacc, svg_dmth, svg_throw_dom, svg_throw_type};
+use super::v8_util::{as_obj, prop_bool, prop_obj, prop_set, prop_to_str, webidl_cb};
 
-pub(super) unsafe extern "C" fn cb_refl_str_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_refl_str_get(scope, args, mut rv) {
     let Some(attr) = read_patch_slot(scope, args.data()) else {
         return;
     };
@@ -29,13 +25,9 @@ pub(super) unsafe extern "C" fn cb_refl_str_get(info: *const FunctionCallbackInf
     } else {
         rv.set(v);
     }
-}
+});
 
-pub(super) unsafe extern "C" fn cb_refl_str_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_refl_str_set(scope, args) {
     let Some(attr) = read_patch_slot(scope, args.data()) else {
         return;
     };
@@ -43,27 +35,18 @@ pub(super) unsafe extern "C" fn cb_refl_str_set(info: *const FunctionCallbackInf
         return;
     };
     let _ = call_method(scope, args.this(), "setAttribute", &[attr, sv.into()]);
-}
+});
 
-pub(crate) unsafe extern "C" fn cb_refl_null_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(crate) fn cb_refl_null_get(scope, args, mut rv) {
     let Some(attr) = read_patch_slot(scope, args.data()) else {
         return;
     };
     if let Some(v) = call_method(scope, args.this(), "getAttribute", &[attr]) {
         rv.set(v);
     }
-}
+});
 
-pub(crate) unsafe extern "C" fn cb_refl_null_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(crate) fn cb_refl_null_set(scope, args) {
     let Some(attr) = read_patch_slot(scope, args.data()) else {
         return;
     };
@@ -73,14 +56,9 @@ pub(crate) unsafe extern "C" fn cb_refl_null_set(info: *const FunctionCallbackIn
     } else if let Some(sv) = val.to_string(scope) {
         let _ = call_method(scope, args.this(), "setAttribute", &[attr, sv.into()]);
     }
-}
+});
 
-pub(super) unsafe extern "C" fn cb_tab_index_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_tab_index_get(scope, args, mut rv) {
     let this = args.this();
     let tk = v8_str(scope, "tabindex");
     if let Some(raw_s) = call_method(scope, this, "getAttribute", &[tk.into()])
@@ -107,10 +85,7 @@ pub(super) unsafe extern "C" fn cb_tab_index_get(info: *const FunctionCallbackIn
             }
         }
     }
-    let ln = get_prop(scope, this, "localName")
-        .and_then(|v| v.to_string(scope))
-        .map(|s| s.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let ln = prop_to_str(scope, this, "localName").unwrap_or_default();
     let dflt = if matches!(ln.as_str(), "a" | "area") {
         0
     } else if ln == "link" {
@@ -131,32 +106,22 @@ pub(super) unsafe extern "C" fn cb_tab_index_get(info: *const FunctionCallbackIn
         -1
     };
     rv.set(v8::Integer::new(scope, dflt).into());
-}
+});
 
-pub(super) unsafe extern "C" fn cb_tab_index_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_tab_index_set(scope, args) {
     let Some(i) = args.get(0).int32_value(scope) else {
         return;
     };
     let tk = v8_str(scope, "tabindex");
     let sv = v8_str(scope, &i.to_string());
     let _ = call_method(scope, args.this(), "setAttribute", &[tk.into(), sv.into()]);
-}
+});
 
 pub(crate) const SR_CTOR_SLOT_KEY: &str = "__diting_sr_ctor_slot";
 
-pub(super) unsafe extern "C" fn cb_attach_shadow(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_attach_shadow(scope, args, mut rv) {
     let opts_v = args.get(0);
-    let mode_s = Local::<v8::Object>::try_from(opts_v)
-        .ok()
+    let mode_s = as_obj(opts_v)
         .and_then(|o| get_prop(scope, o, "mode"))
         .filter(|v| v.is_string())
         .and_then(|v| v.to_string(scope))
@@ -181,8 +146,7 @@ pub(super) unsafe extern "C" fn cb_attach_shadow(info: *const FunctionCallbackIn
         .unwrap_or_default();
     let ln_v = v8_str(scope, &ln);
     let allowed = ns_ok
-        && (get_prop(scope, global, "__diting_shadowHostNames")
-            .and_then(|v| Local::<v8::Set>::try_from(v).ok())
+        && (prop_set(scope, global, "__diting_shadowHostNames")
             .and_then(|s| s.has(scope, ln_v.into()))
             .unwrap_or(false)
             || super::custom_elements_core_d1n::is_valid_ce_name(&ln));
@@ -194,7 +158,7 @@ pub(super) unsafe extern "C" fn cb_attach_shadow(info: *const FunctionCallbackIn
         );
         return;
     }
-    if get_prop(scope, this, "_shadowRoot").is_some_and(|v| v.boolean_value(scope)) {
+    if prop_bool(scope, this, "_shadowRoot") {
         svg_throw_dom(
             scope,
             "Failed to execute attachShadow on Element: the element already hosts a shadow tree.",
@@ -227,7 +191,7 @@ pub(super) unsafe extern "C" fn cb_attach_shadow(info: *const FunctionCallbackIn
         );
         return;
     }
-    let opts_obj = Local::<v8::Object>::try_from(opts_v).ok();
+    let opts_obj = as_obj(opts_v);
     let is_closed = opts_obj
         .and_then(|o| get_prop(scope, o, "mode"))
         .and_then(|v| v.to_string(scope))
@@ -284,27 +248,20 @@ pub(super) unsafe extern "C" fn cb_attach_shadow(info: *const FunctionCallbackIn
         .filter(|v| v.is_object() && !v.is_null())
         .filter(|v| !main_doc.is_some_and(|md| v.strict_equals(md)))
     {
-        if let Some(od) = get_prop(scope, global, "__diting_ownerDocs")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(od) = prop_obj(scope, global, "__diting_ownerDocs") {
             let _ = call_method(scope, od, "set", &[shadow.into(), host_doc]);
         }
     }
     def_own_hidden(scope, this, "_shadowRoot", shadow.into());
     rv.set(shadow.into());
-}
+});
 
-pub(super) unsafe extern "C" fn cb_shadow_root_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_shadow_root_get(scope, args, mut rv) {
     let this = args.this();
     let global = scope.get_current_context().global(scope);
     let mut sr_opt = get_prop(scope, this, "_shadowRoot")
         .filter(|v| v.boolean_value(scope))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        .and_then(as_obj);
     if sr_opt.is_none() {
         let Some(ops) = ops_obj(scope, global) else {
             rv.set_null();
@@ -358,7 +315,7 @@ pub(super) unsafe extern "C" fn cb_shadow_root_get(info: *const FunctionCallback
         }
     }
     rv.set_null();
-}
+});
 
 const ARIA_PROPS: [(&str, &str); 46] = [
     ("ariaAtomic", "aria-atomic"),

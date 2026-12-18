@@ -3,8 +3,12 @@
 
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
 use super::finalize_window::{make_native_fn, read_patch_slot, RawCb};
+use super::v8_util::{
+    as_arr, as_fn, as_obj, idx_arr, idx_bool, idx_f64, idx_fn, idx_i32, idx_obj, idx_u32,
+    prop_bool, prop_f64, prop_fn, prop_obj, webidl_cb,
+};
 use super::value_families::call_method;
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local};
+use v8::Local;
 
 // State array indices (stored in one patch slot):
 pub(super) const ST_HEAP: u32 = 0; // _timerHeap: Array
@@ -32,10 +36,10 @@ pub(super) fn st_arr<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     slot_or_st: Local<'s, v8::Value>,
 ) -> Option<Local<'s, v8::Array>> {
-    if let Ok(arr) = Local::<v8::Array>::try_from(slot_or_st) {
+    if let Some(arr) = as_arr(slot_or_st) {
         return Some(arr);
     }
-    Local::<v8::Array>::try_from(read_patch_slot(scope, slot_or_st)?).ok()
+    as_arr(read_patch_slot(scope, slot_or_st)?)
 }
 
 pub(super) fn st_obj<'s>(
@@ -43,7 +47,7 @@ pub(super) fn st_obj<'s>(
     st: Local<'_, v8::Array>,
     idx: u32,
 ) -> Option<Local<'s, v8::Object>> {
-    Local::<v8::Object>::try_from(st.get_index(scope, idx)?).ok()
+    as_obj(st.get_index(scope, idx)?)
 }
 
 pub(super) fn st_vec<'s>(
@@ -51,7 +55,7 @@ pub(super) fn st_vec<'s>(
     st: Local<'_, v8::Array>,
     idx: u32,
 ) -> Option<Local<'s, v8::Array>> {
-    Local::<v8::Array>::try_from(st.get_index(scope, idx)?).ok()
+    as_arr(st.get_index(scope, idx)?)
 }
 
 pub(super) fn now_ms(_scope: &mut v8::PinScope<'_, '_>, _global: Local<'_, v8::Object>) -> f64 {
@@ -85,9 +89,7 @@ pub(super) fn sc_idx_i32(
     sc: Local<'_, v8::Object>,
     i: u32,
 ) -> i32 {
-    sc.get_index(scope, i)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0)
+    idx_i32(scope, sc, i).unwrap_or(0)
 }
 
 #[inline]
@@ -103,9 +105,7 @@ pub(super) fn sc_set_idx_i32(
 
 #[inline]
 fn sc_idx_f64(scope: &mut v8::PinScope<'_, '_>, sc: Local<'_, v8::Object>, i: u32) -> f64 {
-    sc.get_index(scope, i)
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0)
+    idx_f64(scope, sc, i).unwrap_or(0.0)
 }
 
 #[inline]
@@ -155,14 +155,9 @@ fn sc_slot(k: &str) -> Option<u32> {
 
 pub(super) fn sc_f64(scope: &mut v8::PinScope<'_, '_>, sc: Local<'_, v8::Object>, k: &str) -> f64 {
     if let Some(idx) = sc_slot(k) {
-        return sc
-            .get_index(scope, idx)
-            .and_then(|v| v.number_value(scope))
-            .unwrap_or(0.0);
+        return idx_f64(scope, sc, idx).unwrap_or(0.0);
     }
-    get_prop(scope, sc, k)
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0)
+    prop_f64(scope, sc, k).unwrap_or(0.0)
 }
 
 pub(super) fn sc_set_f64(
@@ -190,14 +185,9 @@ pub(super) fn sc_bool(
     k: &str,
 ) -> bool {
     if let Some(idx) = sc_slot(k) {
-        return sc
-            .get_index(scope, idx)
-            .map(|v| v.boolean_value(scope))
-            .unwrap_or(false);
+        return idx_bool(scope, sc, idx);
     }
-    get_prop(scope, sc, k)
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(false)
+    prop_bool(scope, sc, k)
 }
 
 pub(super) fn sc_set_bool(
@@ -231,10 +221,7 @@ fn entry_ds(
         .get(scope, k_d)
         .and_then(|v| v.number_value(scope))
         .unwrap_or(0.0);
-    let s = e
-        .get_index(scope, 2)
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0);
+    let s = idx_f64(scope, e, 2).unwrap_or(0.0);
     (d, s)
 }
 
@@ -249,10 +236,7 @@ pub(super) fn timer_push(
     let mut i = heap.length();
     while i > 0 {
         let p = (i - 1) >> 1;
-        let Some(hp) = heap
-            .get_index(scope, p)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(hp) = idx_obj(scope, heap, p) else {
             break;
         };
         let (pd, ps) = entry_ds(scope, hp, k_d);
@@ -273,9 +257,7 @@ pub(super) fn timer_pop<'s>(
     if hlen_before == 0 {
         return None;
     }
-    let top = heap
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let top = idx_obj(scope, heap, 0)?;
     let hlen = hlen_before - 1;
     let last_v = heap.get_index(scope, hlen)?;
     let k_len = intern_key(scope, b"length");
@@ -283,7 +265,7 @@ pub(super) fn timer_pop<'s>(
     let _ = heap.set(scope, k_len, new_len.into());
     if hlen > 0 {
         let k_d = intern_key(scope, b"d");
-        let last_obj = Local::<v8::Object>::try_from(last_v).ok()?;
+        let last_obj = as_obj(last_v)?;
         let (ld, ls) = entry_ds(scope, last_obj, k_d);
         let mut i = 0u32;
         loop {
@@ -291,10 +273,7 @@ pub(super) fn timer_pop<'s>(
             if l >= hlen {
                 break;
             }
-            let Some(hl) = heap
-                .get_index(scope, l)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
+            let Some(hl) = idx_obj(scope, heap, l) else {
                 break;
             };
             let (mut cd, mut cs) = entry_ds(scope, hl, k_d);
@@ -302,10 +281,7 @@ pub(super) fn timer_pop<'s>(
             let mut c_obj = hl;
             let r = l + 1;
             if r < hlen {
-                if let Some(hr) = heap
-                    .get_index(scope, r)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
+                if let Some(hr) = idx_obj(scope, heap, r) {
                     let (rd, rs) = entry_ds(scope, hr, k_d);
                     if rd < cd || (rd == cd && rs < cs) {
                         cd = rd;
@@ -343,11 +319,10 @@ pub(super) fn op_sleep<'s>(
     global: Local<'_, v8::Object>,
     ms: f64,
 ) -> Option<Local<'s, v8::Object>> {
-    let ops =
-        get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let ops = prop_obj(scope, global, "_OPS")?;
     let mv = v8::Number::new(scope, ms);
     let pr = call_method(scope, ops, "op_sleep", &[mv.into()])?;
-    Local::<v8::Object>::try_from(pr).ok()
+    as_obj(pr)
 }
 
 pub(super) fn promise_then_native(
@@ -414,13 +389,8 @@ pub(super) fn timer_patrol_fn(
     let Some(heap) = st_vec(scope, st, ST_HEAP) else {
         return;
     };
-    if let Some(e) = heap
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        let ed = get_prop(scope, e, "d")
-            .and_then(|v| v.number_value(scope))
-            .unwrap_or(f64::INFINITY);
+    if let Some(e) = idx_obj(scope, heap, 0) {
+        let ed = prop_f64(scope, e, "d").unwrap_or(f64::INFINITY);
         if ed <= now_ms(scope, global) {
             let armed = sc_f64(scope, sc, "timerArmed");
             if armed != f64::INFINITY {
@@ -463,10 +433,7 @@ pub(super) fn timer_wake(
         let mut due = Vec::new();
         let mut rem = Vec::new();
         for i in 0..hlen0 {
-            if let Some(obj) = heap
-                .get_index(scope, i)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(obj) = idx_obj(scope, heap, i) {
                 let (ed, es) = entry_ds(scope, obj, k_d);
                 if ed <= now {
                     due.push((ed, es, obj));
@@ -496,9 +463,9 @@ pub(super) fn timer_wake(
                 let (caught, can_cont) = {
                     v8::tc_scope!(let tc, scope);
                     if let Some(fv) = e.get_index(tc, 3) {
-                        if let Ok(f) = Local::<v8::Function>::try_from(fv) {
+                        if let Some(f) = as_fn(fv) {
                             let _ = f.call(tc, global.into(), &[]);
-                        } else if let Ok(fcfg) = Local::<v8::Array>::try_from(fv) {
+                        } else if let Some(fcfg) = as_arr(fv) {
                             super::timer_belt_d1n::fire_tb_timer(tc, global, fcfg);
                         }
                     }
@@ -530,10 +497,7 @@ pub(super) fn timer_wake(
             }
         }
     }
-    while let Some(top) = heap
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    while let Some(top) = idx_obj(scope, heap, 0) {
         if scope.is_execution_terminating() {
             return;
         }
@@ -550,9 +514,9 @@ pub(super) fn timer_wake(
         let (caught, can_cont) = {
             v8::tc_scope!(let tc, scope);
             if let Some(fv) = e.get_index(tc, 3) {
-                if let Ok(f) = Local::<v8::Function>::try_from(fv) {
+                if let Some(f) = as_fn(fv) {
                     let _ = f.call(tc, global.into(), &[]);
-                } else if let Ok(fcfg) = Local::<v8::Array>::try_from(fv) {
+                } else if let Some(fcfg) = as_arr(fv) {
                     super::timer_belt_d1n::fire_tb_timer(tc, global, fcfg);
                 }
             }
@@ -594,15 +558,10 @@ pub(super) fn timer_arm_next(
     let Some(sc) = st_obj(scope, st, ST_SCALARS) else {
         return;
     };
-    let Some(e) = heap
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(e) = idx_obj(scope, heap, 0) else {
         return;
     };
-    let ed = get_prop(scope, e, "d")
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(f64::INFINITY);
+    let ed = prop_f64(scope, e, "d").unwrap_or(f64::INFINITY);
     let prev = sc_f64(scope, sc, "timerArmed");
     if ed >= prev {
         return;
@@ -755,13 +714,9 @@ pub(super) fn mt_arm(
     chain.set_index(scope, 1, gv.into());
     chain.set_index(scope, 2, z_i.into());
     chain.set_index(scope, 3, z_f.into());
-    if let Some(ops) =
-        get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(ops) = prop_obj(scope, global, "_OPS") {
         chain.set_index(scope, 7, ops.into());
-        if let Some(sf) =
-            get_prop(scope, ops, "op_sleep").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        {
+        if let Some(sf) = prop_fn(scope, ops, "op_sleep") {
             chain.set_index(scope, 8, sf.into());
         }
     }
@@ -809,9 +764,7 @@ pub(super) fn run_as_macrotask(
     q.set_index(scope, idx, fn_val);
     let st_cnt = sc_idx_i32(scope, sc, SC_MT_STALE).saturating_add(1);
     sc_set_idx_i32(scope, sc, SC_MT_STALE, st_cnt);
-    let armed = sc
-        .get_index(scope, SC_MT_ARMED)
-        .is_some_and(|v| v.boolean_value(scope));
+    let armed = idx_bool(scope, sc, SC_MT_ARMED);
     if armed {
         // A macrotask is actively executing inside `cb_tb_drain_step`; its
         // tail will enqueue the next beat when it returns, so never bump
@@ -829,22 +782,14 @@ pub(super) fn run_as_macrotask(
     mt_arm(scope, global, slot_v, st);
 }
 
-pub(super) unsafe extern "C" fn cb_tb_noop(_info: *const FunctionCallbackInfo) {}
+pub(super) unsafe extern "C" fn cb_tb_noop(_info: *const v8::FunctionCallbackInfo) {}
 
 // [kind, slot_v, arg] (0=timer_wake(d), 1=timer_patrol_fn(Some(gen)), 2=timer_patrol_fn(None))
-pub(super) unsafe extern "C" fn cb_tb_wake_or_patrol(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Ok(cfg) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(pub(super) fn cb_tb_wake_or_patrol(scope, global, args) {
+    let Some(cfg) = as_arr(args.data()) else {
         return;
     };
-    let kind = cfg
-        .get_index(scope, 0)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
+    let kind = idx_i32(scope, cfg, 0).unwrap_or(-1);
     let Some(slot_v) = cfg.get_index(scope, 1) else {
         return;
     };
@@ -853,28 +798,20 @@ pub(super) unsafe extern "C" fn cb_tb_wake_or_patrol(info: *const FunctionCallba
     };
     match kind {
         0 => {
-            let d = cfg
-                .get_index(scope, 2)
-                .and_then(|v| v.number_value(scope))
-                .unwrap_or(0.0);
+            let d = idx_f64(scope, cfg, 2).unwrap_or(0.0);
             timer_wake(scope, global, slot_v, st, d);
         }
         1 => {
-            let g = cfg.get_index(scope, 2).and_then(|v| v.number_value(scope));
+            let g = idx_f64(scope, cfg, 2);
             timer_patrol_fn(scope, global, slot_v, st, g);
         }
         2 => timer_patrol_fn(scope, global, slot_v, st, None),
         _ => {}
     }
-}
+});
 
-pub(super) unsafe extern "C" fn cb_tb_mt_patrol(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Ok(cfg) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(pub(super) fn cb_tb_mt_patrol(scope, global, args) {
+    let Some(cfg) = as_arr(args.data()) else {
         return;
     };
     let Some(slot_v) = cfg.get_index(scope, 0) else {
@@ -886,10 +823,7 @@ pub(super) unsafe extern "C" fn cb_tb_mt_patrol(info: *const FunctionCallbackInf
     let Some(sc) = st_obj(scope, st, ST_SCALARS) else {
         return;
     };
-    let gen = cfg
-        .get_index(scope, 1)
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(-1.0);
+    let gen = idx_f64(scope, cfg, 1).unwrap_or(-1.0);
     if sc_bool(scope, sc, "mtArmed")
         && sc_idx_i32(scope, sc, SC_MT_DEPTH) == 0
         && gen == sc_f64(scope, sc, "mtGen")
@@ -897,7 +831,7 @@ pub(super) unsafe extern "C" fn cb_tb_mt_patrol(info: *const FunctionCallbackInf
     {
         mt_arm(scope, global, slot_v, st);
     }
-}
+});
 
 fn schedule_chain_sleep(
     scope: &mut v8::PinScope<'_, '_>,
@@ -907,17 +841,12 @@ fn schedule_chain_sleep(
     next_idx: u32,
     noop: Local<'_, v8::Value>,
 ) {
-    let Some(next_fn) = chain
-        .get_index(scope, next_idx)
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(next_fn) = idx_fn(scope, chain, next_idx) else {
         return;
     };
     let pr_opt = if let (Some(ops), Some(sf)) = (
         chain.get_index(scope, 7).filter(|v| v.is_object()),
-        chain
-            .get_index(scope, 8)
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
+        idx_fn(scope, chain, 8),
     ) {
         let mv: Local<v8::Value> = if ms == 0.0 {
             v8::Integer::new(scope, 0).into()
@@ -936,39 +865,25 @@ fn schedule_chain_sleep(
         Local::<v8::Function>::try_from(noop),
     ) {
         let _ = pr.then2(scope, next_fn, nf);
-    } else if let Ok(pr_obj) = Local::<v8::Object>::try_from(pr_v) {
+    } else if let Some(pr_obj) = as_obj(pr_v) {
         let _ = call_method(scope, pr_obj, "then", &[next_fn.into(), noop]);
     }
 }
 
 // Per-generation drain phase callback: data = [chain, phase (0|1|2)]
 // where chain = [slot_v, gen, tick, yt0, d0, d1, d2, ops, op_sleep_fn].
-pub(super) unsafe extern "C" fn cb_tb_drain_step(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Ok(step_cfg) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(pub(super) fn cb_tb_drain_step(scope, global, args) {
+    let Some(step_cfg) = as_arr(args.data()) else {
         return;
     };
-    let Some(chain) = step_cfg
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(chain) = idx_arr(scope, step_cfg, 0) else {
         return;
     };
-    let phase = step_cfg
-        .get_index(scope, 1)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
+    let phase = idx_i32(scope, step_cfg, 1).unwrap_or(0);
     let Some(slot_v) = chain.get_index(scope, 0) else {
         return;
     };
-    let my_gen = chain
-        .get_index(scope, 1)
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(-1.0);
+    let my_gen = idx_f64(scope, chain, 1).unwrap_or(-1.0);
     let Some(st) = st_arr(scope, slot_v) else {
         return;
     };
@@ -987,10 +902,7 @@ pub(super) unsafe extern "C" fn cb_tb_drain_step(info: *const FunctionCallbackIn
 
     if phase == 2 {
         let now = now_ms(scope, global);
-        let yt0 = chain
-            .get_index(scope, 3)
-            .and_then(|v| v.number_value(scope))
-            .unwrap_or(0.0);
+        let yt0 = idx_f64(scope, chain, 3).unwrap_or(0.0);
         let dy = now - yt0;
         if dy >= 1.0 {
             let yms = sc_idx_f64(scope, sc, SC_MT_YIELD_MS) + dy;
@@ -1009,10 +921,7 @@ pub(super) unsafe extern "C" fn cb_tb_drain_step(info: *const FunctionCallbackIn
             schedule_chain_sleep(scope, global, chain, 0.0, 6, noop);
             return;
         }
-        let cur_tick = chain
-            .get_index(scope, 2)
-            .and_then(|v| v.uint32_value(scope))
-            .unwrap_or(0);
+        let cur_tick = idx_u32(scope, chain, 2).unwrap_or(0);
         let next_tick = cur_tick.wrapping_add(1);
         let tv = v8::Integer::new_from_unsigned(scope, next_tick);
         chain.set_index(scope, 2, tv.into());
@@ -1027,11 +936,7 @@ pub(super) unsafe extern "C" fn cb_tb_drain_step(info: *const FunctionCallbackIn
     }
 
     // Phase 0 (also fallthrough after phase 1 non-yield and phase 2)
-    let sample_clock = phase != 1
-        || chain
-            .get_index(scope, 2)
-            .and_then(|v| v.uint32_value(scope))
-            .is_none_or(|t| (t & 15) == 0);
+    let sample_clock = phase != 1 || idx_u32(scope, chain, 2).is_none_or(|t| (t & 15) == 0);
     let t0_inst = std::time::Instant::now();
     if sample_clock {
         let now = now_ms(scope, global);
@@ -1066,9 +971,9 @@ pub(super) unsafe extern "C" fn cb_tb_drain_step(info: *const FunctionCallbackIn
     let (caught, can_cont) = {
         v8::tc_scope!(let tc, scope);
         if let Some(fv) = fn_val {
-            if let Ok(f) = Local::<v8::Function>::try_from(fv) {
+            if let Some(f) = as_fn(fv) {
                 let _ = f.call(tc, global.into(), &[]);
-            } else if let Ok(pcfg) = Local::<v8::Array>::try_from(fv) {
+            } else if let Some(pcfg) = as_arr(fv) {
                 super::timer_belt_d1n::run_tb_payload(tc, global, st, sc, pcfg);
             }
         }
@@ -1088,10 +993,9 @@ pub(super) unsafe extern "C" fn cb_tb_drain_step(info: *const FunctionCallbackIn
     };
     if let Some(err) = caught {
         let handler_obj = fn_val.and_then(|fv| {
-            if let Ok(f) = Local::<v8::Object>::try_from(fv) {
-                if let Ok(pcfg) = Local::<v8::Array>::try_from(fv) {
-                    pcfg.get_index(scope, 4)
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            if let Some(f) = as_obj(fv) {
+                if let Some(pcfg) = as_arr(fv) {
+                    idx_obj(scope, pcfg, 4)
                 } else {
                     Some(f)
                 }
@@ -1101,11 +1005,10 @@ pub(super) unsafe extern "C" fn cb_tb_drain_step(info: *const FunctionCallbackIn
         });
         let realm_win = handler_obj
             .and_then(|h| get_prop(scope, h, "__diting_realmGlobal"))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
             .filter(|w| !w.strict_equals(global.into()));
         if let Some(rw) = realm_win {
-            let msg = Local::<v8::Object>::try_from(err)
-                .ok()
+            let msg = as_obj(err)
                 .and_then(|o| get_prop(scope, o, "message"))
                 .filter(|v| v.boolean_value(scope))
                 .map(|v| v.to_rust_string_lossy(scope))
@@ -1114,9 +1017,7 @@ pub(super) unsafe extern "C" fn cb_tb_drain_step(info: *const FunctionCallbackIn
             let sv = v8_str(scope, "");
             let zv = v8::Integer::new(scope, 0);
             let mut handled = false;
-            if let Some(oe) =
-                get_prop(scope, rw, "onerror").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            {
+            if let Some(oe) = prop_fn(scope, rw, "onerror") {
                 v8::tc_scope!(let tc, scope);
                 if let Some(r) = oe.call(
                     tc,
@@ -1130,9 +1031,7 @@ pub(super) unsafe extern "C" fn cb_tb_drain_step(info: *const FunctionCallbackIn
                 }
             }
             if !handled {
-                if let Some(ee_ctor) = get_prop(scope, global, "ErrorEvent")
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                {
+                if let Some(ee_ctor) = prop_fn(scope, global, "ErrorEvent") {
                     let init = v8::Object::new(scope);
                     set_prop(scope, init, "message", mv.into());
                     set_prop(scope, init, "filename", sv.into());
@@ -1154,8 +1053,7 @@ pub(super) unsafe extern "C" fn cb_tb_drain_step(info: *const FunctionCallbackIn
             .and_then(|h| get_prop(scope, h, "_isTimerStrEval"))
             .is_some_and(|v| v.boolean_value(scope))
         {
-            let loc = get_prop(scope, global, "location")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            let loc = prop_obj(scope, global, "location")
                 .and_then(|l| get_prop(scope, l, "href"))
                 .unwrap_or_else(|| v8_str(scope, "").into());
             let _ = call_global(scope, global, "__diting_reportUncaughtError", &[err, loc]);
@@ -1182,8 +1080,8 @@ pub(super) unsafe extern "C" fn cb_tb_drain_step(info: *const FunctionCallbackIn
     if dt > 500.0 {
         let tag = {
             v8::tc_scope!(let tc, scope);
-            let tuple_opt = fn_val.and_then(|v| Local::<v8::Array>::try_from(v).ok());
-            let fn_obj = fn_val.and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            let tuple_opt = fn_val.and_then(as_arr);
+            let fn_obj = fn_val.and_then(as_obj);
             let explicit = fn_obj
                 .and_then(|o| get_prop(tc, o, "_dtag"))
                 .filter(|v| v.boolean_value(tc))
@@ -1192,10 +1090,7 @@ pub(super) unsafe extern "C" fn cb_tb_drain_step(info: *const FunctionCallbackIn
             let res = if let Some(t) = explicit {
                 t
             } else if let Some(arr) = tuple_opt {
-                let is_iv = arr
-                    .get_index(tc, 1)
-                    .map(|v| v.boolean_value(tc))
-                    .unwrap_or(false);
+                let is_iv = idx_bool(tc, arr, 1);
                 let k = if is_iv { "interval" } else { "timeout" };
                 let hs: String = arr
                     .get_index(tc, 4)
@@ -1240,13 +1135,10 @@ pub(super) unsafe extern "C" fn cb_tb_drain_step(info: *const FunctionCallbackIn
     let beats = sc_idx_i32(scope, sc, SC_MT_BEATS) + 1;
     sc_set_idx_i32(scope, sc, SC_MT_BEATS, beats);
 
-    if let Some(d1) = chain
-        .get_index(scope, 5)
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    if let Some(d1) = idx_fn(scope, chain, 5) {
         scope.enqueue_microtask(d1);
     }
-}
+});
 
 /// True when the macrotask queue currently has a shallow, responsive batch of
 /// pending items and is not stalled.
@@ -1263,19 +1155,15 @@ pub(super) fn mt_queue_pending(
     let Some(state) = get_prop(scope, global, "__MT_STATE")
         .filter(|v| v.is_function())
         .and_then(|_| call_global(scope, global, "__MT_STATE", &[]))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     else {
         return false;
     };
-    let qlen = get_prop(scope, state, "qlen")
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0);
+    let qlen = prop_f64(scope, state, "qlen").unwrap_or(0.0);
     if qlen <= 0.0 || qlen > MAX_FETCH_DEFER_QLEN {
         return false;
     }
-    let lag = get_prop(scope, state, "lag")
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0);
+    let lag = prop_f64(scope, state, "lag").unwrap_or(0.0);
     if lag >= MAX_FETCH_DEFER_LAG_MS {
         return false;
     }

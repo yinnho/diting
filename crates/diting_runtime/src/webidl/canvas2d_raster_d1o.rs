@@ -6,6 +6,7 @@ use v8::Local;
 
 use super::blob_form_d1e::{get_prop, set_prop, v8_str};
 use super::finalize_window::{wm_get, wm_set};
+use super::v8_util::{as_obj, idx_arr, idx_f64, idx_obj, prop_arr, prop_bool, prop_fn, prop_obj};
 
 pub(super) const MAX_C2D_BYTES: usize = 128 * 1024 * 1024;
 
@@ -28,9 +29,8 @@ pub(super) fn c2d_state<'s>(
     global: Local<'_, v8::Object>,
     ctx: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    let wm = get_prop(scope, global, "__diting_c2d_wm")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    wm_get(scope, wm, ctx.into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let wm = prop_obj(scope, global, "__diting_c2d_wm")?;
+    wm_get(scope, wm, ctx.into()).and_then(as_obj)
 }
 
 pub(super) fn init_c2d_state(
@@ -67,23 +67,15 @@ pub(super) fn init_c2d_state(
     let stack = v8::Array::new(scope, 0);
     set_prop(scope, st, "stack", stack.into());
 
-    if let Some(wm) = get_prop(scope, global, "__diting_c2d_wm")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(wm) = prop_obj(scope, global, "__diting_c2d_wm") {
         wm_set(scope, wm, ctx.into(), st.into());
     }
-    if let Some(attr_wm) = get_prop(scope, global, "__diting_c2d_attr_wm")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        if let Some(attr_st) =
-            wm_get(scope, attr_wm, ctx.into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+    if let Some(attr_wm) = prop_obj(scope, global, "__diting_c2d_attr_wm") {
+        if let Some(attr_st) = wm_get(scope, attr_wm, ctx.into()).and_then(as_obj) {
             super::canvas_api::fill_state_defaults(scope, attr_st);
         }
     }
-    if let Some(font_wm) =
-        get_prop(scope, global, "_dFontSlots").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(font_wm) = prop_obj(scope, global, "_dFontSlots") {
         let _ = super::blob_form_d1e::call_method(scope, font_wm, "delete", &[ctx.into()]);
     }
 
@@ -118,12 +110,9 @@ pub(super) fn mk_mat_arr<'s>(
 
 pub(super) fn read_mat(scope: &mut v8::PinScope<'_, '_>, st: Local<'_, v8::Object>) -> [f64; 6] {
     let mut out = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
-    if let Some(arr) = get_prop(scope, st, "m").and_then(|v| Local::<v8::Array>::try_from(v).ok()) {
+    if let Some(arr) = prop_arr(scope, st, "m") {
         for (i, slot) in out.iter_mut().enumerate() {
-            if let Some(n) = arr
-                .get_index(scope, i as u32)
-                .and_then(|v| v.number_value(scope))
-            {
+            if let Some(n) = idx_f64(scope, arr, i as u32) {
                 *slot = n;
             }
         }
@@ -350,12 +339,11 @@ pub(super) fn ensure_p2d<'s>(
 ) -> Option<Local<'s, v8::Object>> {
     if let Some(p) = get_prop(scope, st, "p2d")
         .filter(|v| !v.is_null_or_undefined())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     {
         return Some(p);
     }
-    let ctor =
-        get_prop(scope, global, "Path2D").and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let ctor = prop_fn(scope, global, "Path2D")?;
     let p = ctor.new_instance(scope, &[])?;
     set_prop(scope, st, "p2d", p.into());
     Some(p)
@@ -373,9 +361,7 @@ pub(super) fn extract_subs(
     const MAX_SUBS: u32 = 65_536;
     const MAX_PTS_PER_SUB: u32 = 65_536;
     const MAX_TOTAL_PTS: usize = 262_144;
-    let Some(subs) = get_prop(scope, p2d_or_subs_owner, "_subs")
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(subs) = prop_arr(scope, p2d_or_subs_owner, "_subs") else {
         return Vec::new();
     };
     let sub_len = subs.length().min(MAX_SUBS);
@@ -385,17 +371,13 @@ pub(super) fn extract_subs(
         if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
             break;
         }
-        let Some(s) = subs
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(s) = idx_obj(scope, subs, i) else {
             continue;
         };
-        let Some(pa) = get_prop(scope, s, "p").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        else {
+        let Some(pa) = prop_arr(scope, s, "p") else {
             continue;
         };
-        let closed = get_prop(scope, s, "c").is_some_and(|v| v.boolean_value(scope));
+        let closed = prop_bool(scope, s, "c");
         let pt_len = pa.length().min(MAX_PTS_PER_SUB);
         let mut pts = Vec::with_capacity(pt_len.min(4096) as usize);
         for j in 0..pt_len {
@@ -403,18 +385,9 @@ pub(super) fn extract_subs(
             {
                 break;
             }
-            if let Some(pt) = pa
-                .get_index(scope, j)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            {
-                let px = pt
-                    .get_index(scope, 0)
-                    .and_then(|v| v.number_value(scope))
-                    .unwrap_or(0.0);
-                let py = pt
-                    .get_index(scope, 1)
-                    .and_then(|v| v.number_value(scope))
-                    .unwrap_or(0.0);
+            if let Some(pt) = idx_arr(scope, pa, j) {
+                let px = idx_f64(scope, pt, 0).unwrap_or(0.0);
+                let py = idx_f64(scope, pt, 1).unwrap_or(0.0);
                 pts.push([px, py]);
                 total_pts += 1;
             }

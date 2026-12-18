@@ -4,6 +4,10 @@
 //! `window.stop()` abort hook, and shared XHR response-clearing/upload helpers.
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
+use super::v8_util::{
+    as_arr, as_obj, as_set, as_str, idx_i32, idx_obj, prop_bool, prop_f64, prop_fn, prop_i32,
+    prop_obj, prop_str_lossy, prop_u32, set_prop_bool, set_prop_i32, set_prop_str,
+};
 use super::xhr_d1n::{
     clear_timeout_timer, fire_xhr_event, fire_xhr_progress_event, lift_slot, set_ready_state,
     throw_dom_exception,
@@ -64,8 +68,7 @@ pub(super) fn decode_xhr_bytes_with_bom_and_charset<'s>(
     } else {
         None
     };
-    let td_ctor = get_prop(scope, global, "TextDecoder")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok());
+    let td_ctor = prop_fn(scope, global, "TextDecoder");
     if let Some(ctor) = td_ctor {
         let mut candidates: Vec<String> = Vec::new();
         if let Some(b) = bom_label {
@@ -118,8 +121,7 @@ pub(super) fn decode_xhr_bytes_with_bom_and_charset<'s>(
             }
             // WHATWG Encoding §4.2: the "replacement" encoding is rejected by
             // `TextDecoder` but still valid for XHR/document decoding (non-empty -> U+FFFD).
-            let is_replacement = get_prop(scope, global, "_OPS")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            let is_replacement = prop_obj(scope, global, "_OPS")
                 .and_then(|ops| {
                     let lv = v8_str(scope, &label);
                     call_method(scope, ops, "op_encoding_for_label", &[lv.into()])
@@ -136,7 +138,7 @@ pub(super) fn decode_xhr_bytes_with_bom_and_charset<'s>(
                 let lv = v8_str(tc, &label);
                 ctor.new_instance(tc, &[lv.into()])
                     .and_then(|td| call_method(tc, td, "decode", &[bytes]))
-                    .and_then(|v| Local::<v8::String>::try_from(v).ok())
+                    .and_then(as_str)
             };
             if let Some(s) = decoded {
                 return s;
@@ -145,7 +147,7 @@ pub(super) fn decode_xhr_bytes_with_bom_and_charset<'s>(
         if let Some(s) = ctor
             .new_instance(scope, &[])
             .and_then(|td| call_method(scope, td, "decode", &[bytes]))
-            .and_then(|v| Local::<v8::String>::try_from(v).ok())
+            .and_then(as_str)
         {
             return s;
         }
@@ -165,20 +167,18 @@ pub(super) fn parse_xhr_json_utf8<'s>(
         let u8_v: Option<Local<v8::Value>> = if buf.is_uint8_array() {
             Some(buf)
         } else if buf.is_array_buffer() {
-            get_prop(scope, global, "Uint8Array")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            prop_fn(scope, global, "Uint8Array")
                 .and_then(|c| c.new_instance(scope, &[buf]))
                 .map(Into::into)
         } else {
             None
         };
         u8_v.and_then(|u8a| {
-            let ctor = get_prop(scope, global, "TextDecoder")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+            let ctor = prop_fn(scope, global, "TextDecoder")?;
             v8::tc_scope!(let tc, scope);
             ctor.new_instance(tc, &[])
                 .and_then(|td| call_method(tc, td, "decode", &[u8a]))
-                .and_then(|v| Local::<v8::String>::try_from(v).ok())
+                .and_then(as_str)
         })
         .unwrap_or(fallback_text)
     };
@@ -255,7 +255,7 @@ pub(super) fn serialize_xhr_document(
     {
         return None;
     }
-    let doc = Local::<v8::Object>::try_from(body).ok()?;
+    let doc = as_obj(body)?;
     let ctype = get_prop(scope, doc, "contentType")
         .filter(|v| v.is_string())
         .map(|v| v.to_rust_string_lossy(scope).to_ascii_lowercase())
@@ -266,28 +266,18 @@ pub(super) fn serialize_xhr_document(
     if is_html {
         let mut out = String::new();
         let mut serialized_children = false;
-        if let Some(cn) =
-            get_prop(scope, doc, "childNodes").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            let len = get_prop(scope, cn, "length")
-                .and_then(|v| v.uint32_value(scope))
-                .unwrap_or(0);
+        if let Some(cn) = prop_obj(scope, doc, "childNodes") {
+            let len = prop_u32(scope, cn, "length").unwrap_or(0);
             if len > 0 {
                 serialized_children = true;
                 for i in 0..len {
-                    let Some(node) = cn
-                        .get_index(scope, i)
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    else {
+                    let Some(node) = idx_obj(scope, cn, i) else {
                         continue;
                     };
-                    let ntype = get_prop(scope, node, "nodeType")
-                        .and_then(|v| v.int32_value(scope))
-                        .unwrap_or(0);
+                    let ntype = prop_i32(scope, node, "nodeType").unwrap_or(0);
                     match ntype {
                         10 => {
-                            let nm = get_prop(scope, node, "name")
-                                .map(|v| v.to_rust_string_lossy(scope))
+                            let nm = prop_str_lossy(scope, node, "name")
                                 .unwrap_or_else(|| "html".to_string());
                             out.push_str("<!DOCTYPE ");
                             out.push_str(&nm);
@@ -301,20 +291,14 @@ pub(super) fn serialize_xhr_document(
                             }
                         }
                         8 => {
-                            let d = get_prop(scope, node, "data")
-                                .map(|v| v.to_rust_string_lossy(scope))
-                                .unwrap_or_default();
+                            let d = prop_str_lossy(scope, node, "data").unwrap_or_default();
                             out.push_str("<!--");
                             out.push_str(&d);
                             out.push_str("-->");
                         }
                         7 => {
-                            let t = get_prop(scope, node, "target")
-                                .map(|v| v.to_rust_string_lossy(scope))
-                                .unwrap_or_default();
-                            let d = get_prop(scope, node, "data")
-                                .map(|v| v.to_rust_string_lossy(scope))
-                                .unwrap_or_default();
+                            let t = prop_str_lossy(scope, node, "target").unwrap_or_default();
+                            let d = prop_str_lossy(scope, node, "data").unwrap_or_default();
                             out.push_str("<?");
                             out.push_str(&t);
                             out.push(' ');
@@ -327,9 +311,7 @@ pub(super) fn serialize_xhr_document(
             }
         }
         if !serialized_children {
-            if let Some(de) = get_prop(scope, doc, "documentElement")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(de) = prop_obj(scope, doc, "documentElement") {
                 if let Some(oh) = get_prop(scope, de, "outerHTML").filter(|v| v.is_string()) {
                     out.push_str(&oh.to_rust_string_lossy(scope));
                 }
@@ -337,8 +319,7 @@ pub(super) fn serialize_xhr_document(
         }
         return Some((out, "text/html;charset=UTF-8"));
     }
-    let ser = get_prop(scope, global, "XMLSerializer")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    let ser = prop_fn(scope, global, "XMLSerializer")
         .and_then(|c| c.new_instance(scope, &[]))
         .and_then(|s| call_method(scope, s, "serializeToString", &[body]))
         .map(|v| v.to_rust_string_lossy(scope))
@@ -372,9 +353,7 @@ pub(super) fn parse_xhr_document<'s>(
     if !is_html && !is_xml {
         return v8::null(scope).into();
     }
-    let Some(dp_ctor) =
-        get_prop(scope, global, "DOMParser").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(dp_ctor) = prop_fn(scope, global, "DOMParser") else {
         return v8::null(scope).into();
     };
     let mime_arg = if is_html {
@@ -395,8 +374,8 @@ pub(super) fn parse_xhr_document<'s>(
         return v8::null(tc).into();
     }
     let mv = v8_str(tc, mime_arg);
-    let Some(doc) = call_method(tc, dp, "parseFromString", &[text.into(), mv.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let Some(doc) =
+        call_method(tc, dp, "parseFromString", &[text.into(), mv.into()]).and_then(as_obj)
     else {
         return v8::null(tc).into();
     };
@@ -407,7 +386,7 @@ pub(super) fn parse_xhr_document<'s>(
     if is_xml {
         let pe = v8_str(tc, "parsererror");
         let has_err = call_method(tc, doc, "getElementsByTagName", &[pe.into()])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
             .and_then(|list| get_prop(tc, list, "length"))
             .and_then(|v| v.uint32_value(tc))
             .is_some_and(|n| n > 0);
@@ -442,9 +421,7 @@ pub(super) fn xhr_clear_response_fields(
     bag: Local<'_, v8::Object>,
 ) {
     if let Some(xs) = lift_slot(scope, global, xhr) {
-        let rtype = get_prop(scope, xs, "responseType")
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
+        let rtype = prop_str_lossy(scope, xs, "responseType").unwrap_or_default();
         let z = v8::Integer::new(scope, 0);
         let emp = v8_str(scope, "");
         let null_v: Local<v8::Value> = v8::null(scope).into();
@@ -469,7 +446,7 @@ pub(super) fn xhr_upload_has_listeners(
 ) -> bool {
     let Some(upload) = lift_slot(scope, global, xhr)
         .and_then(|xs| get_prop(scope, xs, "upload"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     else {
         return false;
     };
@@ -500,29 +477,26 @@ pub(super) fn xhr_finish_upload_events(
     bag: Local<'_, v8::Object>,
     kind: &str,
 ) {
-    let was_upload = get_prop(scope, bag, "uploadActive").is_some_and(|v| v.boolean_value(scope));
+    let was_upload = prop_bool(scope, bag, "uploadActive");
     if !was_upload {
         return;
     }
-    let fv = v8::Boolean::new(scope, false);
-    set_prop(scope, bag, "uploadActive", fv.into());
+    set_prop_bool(scope, bag, "uploadActive", false);
     let Some(upload) = lift_slot(scope, global, xhr)
         .and_then(|xs| get_prop(scope, xs, "upload"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     else {
         return;
     };
-    let total = get_prop(scope, bag, "uploadTotal")
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0);
+    let total = prop_f64(scope, bag, "uploadTotal").unwrap_or(0.0);
     if kind == "load" {
         let comp = total > 0.0;
         fire_xhr_progress_event(scope, global, upload, "progress", total, total, comp);
-        if get_prop(scope, bag, "aborted").is_some_and(|v| v.boolean_value(scope)) {
+        if prop_bool(scope, bag, "aborted") {
             return;
         }
         fire_xhr_progress_event(scope, global, upload, "load", total, total, comp);
-        if get_prop(scope, bag, "aborted").is_some_and(|v| v.boolean_value(scope)) {
+        if prop_bool(scope, bag, "aborted") {
             return;
         }
         fire_xhr_progress_event(scope, global, upload, "loadend", total, total, comp);
@@ -542,9 +516,7 @@ pub(super) fn xhr_validate_open_url(
     let base_s = super::iframe_nav_d1n::window_base_url(scope, global, inc);
     let ok = {
         v8::tc_scope!(let tc, scope);
-        let Some(uc) =
-            get_prop(tc, global, "URL").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        else {
+        let Some(uc) = prop_fn(tc, global, "URL") else {
             return true;
         };
         let uv = v8_str(tc, url_s);
@@ -605,9 +577,7 @@ pub(super) fn xhr_validate_send_body(
         return true;
     }
     for ctor_name in ["Blob", "FormData", "URLSearchParams", "Document"] {
-        if let Some(ctor) =
-            get_prop(scope, global, ctor_name).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(ctor) = prop_obj(scope, global, ctor_name) {
             if super::event_hooks_d1j::is_instance_of_ctor(scope, body, ctor) {
                 return true;
             }
@@ -632,10 +602,7 @@ pub(super) fn xhr_register_stop_hook(
 ) {
     xhr_unregister_stop_hook(scope, global, bag);
     let hk_key = v8_str(scope, "__diting_onStop");
-    let hooks = match global
-        .get(scope, hk_key.into())
-        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
-    {
+    let hooks = match global.get(scope, hk_key.into()).and_then(as_set) {
         Some(s) => s,
         None => {
             let s = v8::Set::new(scope);
@@ -648,9 +615,7 @@ pub(super) fn xhr_register_stop_hook(
             s
         }
     };
-    let seq = get_prop(scope, bag, "seq")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
+    let seq = prop_i32(scope, bag, "seq").unwrap_or(0);
     let data = v8::Array::new(scope, 3);
     data.set_index(scope, 0, xhr.into());
     data.set_index(scope, 1, bag.into());
@@ -660,36 +625,20 @@ pub(super) fn xhr_register_stop_hook(
         |sc: &mut v8::PinScope<'_, '_>,
          args: FunctionCallbackArguments<'_>,
          _rv: ReturnValue<'_>| {
-            let Ok(arr) = Local::<v8::Array>::try_from(args.data()) else {
+            let Some(arr) = as_arr(args.data()) else {
                 return;
             };
-            let (Some(x), Some(b)) = (
-                arr.get_index(sc, 0)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-                arr.get_index(sc, 1)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-            ) else {
+            let (Some(x), Some(b)) = (idx_obj(sc, arr, 0), idx_obj(sc, arr, 1)) else {
                 return;
             };
-            let exp_seq = arr
-                .get_index(sc, 2)
-                .and_then(|v| v.int32_value(sc))
-                .unwrap_or(0);
-            let cur_seq = get_prop(sc, b, "seq")
-                .and_then(|v| v.int32_value(sc))
-                .unwrap_or(0);
-            let rs = get_prop(sc, x, "readyState")
-                .and_then(|v| v.int32_value(sc))
-                .unwrap_or(0);
-            if cur_seq != exp_seq
-                || get_prop(sc, b, "aborted").is_some_and(|v| v.boolean_value(sc))
-                || rs == 4
-            {
+            let exp_seq = idx_i32(sc, arr, 2).unwrap_or(0);
+            let cur_seq = prop_i32(sc, b, "seq").unwrap_or(0);
+            let rs = prop_i32(sc, x, "readyState").unwrap_or(0);
+            if cur_seq != exp_seq || prop_bool(sc, b, "aborted") || rs == 4 {
                 return;
             }
             let gl = sc.get_current_context().global(sc);
-            let tv = v8::Boolean::new(sc, true);
-            set_prop(sc, b, "stopPending", tv.into());
+            set_prop_bool(sc, b, "stopPending", true);
             clear_timeout_timer(sc, gl, b);
             super::xhr_gate_d1n::abort_xhr_controller(sc, b);
             // XHR / HTML stop(): abort the in-flight fetch via a queued task so
@@ -698,31 +647,17 @@ pub(super) fn xhr_register_stop_hook(
                 |sc2: &mut v8::PinScope<'_, '_>,
                  a2: FunctionCallbackArguments<'_>,
                  _rv2: ReturnValue<'_>| {
-                    let Ok(arr2) = Local::<v8::Array>::try_from(a2.data()) else {
+                    let Some(arr2) = as_arr(a2.data()) else {
                         return;
                     };
-                    let (Some(x2), Some(b2)) = (
-                        arr2.get_index(sc2, 0)
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-                        arr2.get_index(sc2, 1)
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-                    ) else {
+                    let (Some(x2), Some(b2)) = (idx_obj(sc2, arr2, 0), idx_obj(sc2, arr2, 1))
+                    else {
                         return;
                     };
-                    let es = arr2
-                        .get_index(sc2, 2)
-                        .and_then(|v| v.int32_value(sc2))
-                        .unwrap_or(0);
-                    let cs = get_prop(sc2, b2, "seq")
-                        .and_then(|v| v.int32_value(sc2))
-                        .unwrap_or(0);
-                    let rs2 = get_prop(sc2, x2, "readyState")
-                        .and_then(|v| v.int32_value(sc2))
-                        .unwrap_or(0);
-                    if cs != es
-                        || get_prop(sc2, b2, "aborted").is_some_and(|v| v.boolean_value(sc2))
-                        || rs2 == 4
-                    {
+                    let es = idx_i32(sc2, arr2, 2).unwrap_or(0);
+                    let cs = prop_i32(sc2, b2, "seq").unwrap_or(0);
+                    let rs2 = prop_i32(sc2, x2, "readyState").unwrap_or(0);
+                    if cs != es || prop_bool(sc2, b2, "aborted") || rs2 == 4 {
                         return;
                     }
                     let gl2 = sc2.get_current_context().global(sc2);
@@ -754,10 +689,7 @@ pub(super) fn xhr_unregister_stop_hook(
         let nv: Local<v8::Value> = v8::null(scope).into();
         set_prop(scope, bag, "stopHook", nv);
         let hk_key = v8_str(scope, "__diting_onStop");
-        if let Some(hooks) = global
-            .get(scope, hk_key.into())
-            .and_then(|v| Local::<v8::Set>::try_from(v).ok())
-        {
+        if let Some(hooks) = global.get(scope, hk_key.into()).and_then(as_set) {
             let _ = hooks.delete(scope, cb);
         }
     }
@@ -829,48 +761,36 @@ pub(super) fn xhr_abort_impl(
 ) {
     let t = v8::Boolean::new(scope, true);
     let f = v8::Boolean::new(scope, false);
-    let was_sent = get_prop(scope, bag, "sent").is_some_and(|v| v.boolean_value(scope));
-    let rs = get_prop(scope, xhr, "readyState")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
+    let was_sent = prop_bool(scope, bag, "sent");
+    let rs = prop_i32(scope, xhr, "readyState").unwrap_or(0);
     set_prop(scope, bag, "aborted", t.into());
     set_prop(scope, bag, "sent", f.into());
     xhr_unregister_stop_hook(scope, global, bag);
     super::xhr_gate_d1n::abort_xhr_controller(scope, bag);
 
     if (rs == 1 && was_sent) || rs == 2 || rs == 3 {
-        let abort_seq = get_prop(scope, bag, "seq")
-            .and_then(|v| v.int32_value(scope))
-            .unwrap_or(0);
+        let abort_seq = prop_i32(scope, bag, "seq").unwrap_or(0);
         xhr_clear_response_fields(scope, global, xhr, bag);
         set_ready_state(scope, global, xhr, 4);
-        let seq_now = get_prop(scope, bag, "seq")
-            .and_then(|v| v.int32_value(scope))
-            .unwrap_or(0);
+        let seq_now = prop_i32(scope, bag, "seq").unwrap_or(0);
         if seq_now == abort_seq {
             xhr_finish_upload_events(scope, global, xhr, bag, "abort");
         }
-        let seq_now2 = get_prop(scope, bag, "seq")
-            .and_then(|v| v.int32_value(scope))
-            .unwrap_or(0);
+        let seq_now2 = prop_i32(scope, bag, "seq").unwrap_or(0);
         if seq_now2 == abort_seq {
             fire_xhr_event(scope, global, xhr, "abort");
             fire_xhr_event(scope, global, xhr, "loadend");
         }
-        let seq_now3 = get_prop(scope, bag, "seq")
-            .and_then(|v| v.int32_value(scope))
-            .unwrap_or(0);
+        let seq_now3 = prop_i32(scope, bag, "seq").unwrap_or(0);
         if seq_now3 == abort_seq {
             if let Some(xs) = lift_slot(scope, global, xhr) {
-                let z = v8::Integer::new(scope, 0);
-                set_prop(scope, xs, "readyState", z.into());
+                set_prop_i32(scope, xs, "readyState", 0);
             }
         }
     } else if rs == 4 {
         xhr_clear_response_fields(scope, global, xhr, bag);
         if let Some(xs) = lift_slot(scope, global, xhr) {
-            let z = v8::Integer::new(scope, 0);
-            set_prop(scope, xs, "readyState", z.into());
+            set_prop_i32(scope, xs, "readyState", 0);
         }
     }
     // XHR §4.6.4: when readyState is UNSENT (0) or OPENED (1) with send() flag unset,
@@ -903,9 +823,7 @@ pub(super) fn xhr_query_in_doc_charset(
     if query.is_ascii() {
         return url.to_string();
     }
-    let Some(ops) =
-        get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(ops) = prop_obj(scope, global, "_OPS") else {
         return url.to_string();
     };
     let mut out = String::with_capacity(url.len() + 16);
@@ -1059,18 +977,11 @@ pub(super) fn xhr_open_impl(
             return;
         }
     }
-    let prev_rs = get_prop(scope, this, "readyState")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
-    let next_seq = get_prop(scope, bag, "seq")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0)
-        .wrapping_add(1);
-    let sv = v8::Integer::new(scope, next_seq);
-    set_prop(scope, bag, "seq", sv.into());
+    let prev_rs = prop_i32(scope, this, "readyState").unwrap_or(0);
+    let next_seq = prop_i32(scope, bag, "seq").unwrap_or(0).wrapping_add(1);
+    set_prop_i32(scope, bag, "seq", next_seq);
     clear_timeout_timer(scope, global, bag);
-    let mv = v8_str(scope, &norm);
-    set_prop(scope, bag, "method", mv.into());
+    set_prop_str(scope, bag, "method", &norm);
     let enc_url = xhr_query_in_doc_charset(scope, global, &url_s);
     // XHR §4.5.1: resolve the request URL against the document base URL at open()
     // time so subsequent <base> mutations before send() do not redirect the request.
@@ -1082,9 +993,7 @@ pub(super) fn xhr_open_impl(
         let base_s = super::iframe_nav_d1n::window_base_url(scope, global, inc);
         let mut out_u = enc_url.clone();
         v8::tc_scope!(let tc, scope);
-        if let Some(uc) =
-            get_prop(tc, global, "URL").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        {
+        if let Some(uc) = prop_fn(tc, global, "URL") {
             let uv = v8_str(tc, &enc_url);
             let bv = v8_str(tc, &base_s);
             let inst = if base_s.is_empty() || base_s == "about:blank" {
@@ -1105,8 +1014,7 @@ pub(super) fn xhr_open_impl(
     let uv = v8_str(scope, &enc_url);
     set_prop(scope, bag, "url", uv.into());
     set_prop(scope, bag, "rawUrl", uv.into());
-    let ruv = v8_str(scope, &resolved_url);
-    set_prop(scope, bag, "resolvedUrl", ruv.into());
+    set_prop_str(scope, bag, "resolvedUrl", &resolved_url);
     // FileAPI §8.3: snapshot blob: URL entry at open() time so revoking
     // the URL between open() and send() still resolves the opened Blob.
     let null_snap: Local<v8::Value> = v8::null(scope).into();
@@ -1129,14 +1037,12 @@ pub(super) fn xhr_open_impl(
             }
             if let Some(u8a) = v8::Uint8Array::new(scope, ab, 0, entry.bytes.len()) {
                 set_prop(scope, sb, "_bytes", u8a.into());
-                let mv = v8_str(scope, &entry.mime);
-                set_prop(scope, sb, "type", mv.into());
+                set_prop_str(scope, sb, "type", &entry.mime);
                 set_prop(scope, bag, "_blobSnap", sb.into());
             }
         }
     }
-    let av = v8::Boolean::new(scope, is_async);
-    set_prop(scope, bag, "async", av.into());
+    set_prop_bool(scope, bag, "async", is_async);
     let h1 = v8::Object::new(scope);
     let h2 = v8::Object::new(scope);
     let f = v8::Boolean::new(scope, false);
@@ -1172,10 +1078,8 @@ pub(super) fn xhr_set_request_header_impl(
         );
         return;
     }
-    let rs = get_prop(scope, this, "readyState")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
-    let sent = get_prop(scope, bag, "sent").is_some_and(|v| v.boolean_value(scope));
+    let rs = prop_i32(scope, this, "readyState").unwrap_or(0);
+    let sent = prop_bool(scope, bag, "sent");
     if rs != 1 || sent {
         throw_dom_exception(
             scope,
@@ -1215,9 +1119,7 @@ pub(super) fn xhr_set_request_header_impl(
     if super::xhr_resp_d1n::is_forbidden_xhr_request_header(&ks, vs) {
         return;
     }
-    if let Some(hdrs) =
-        get_prop(scope, bag, "headers").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(hdrs) = prop_obj(scope, bag, "headers") {
         let mut existing_key: Option<Local<v8::Value>> = None;
         let mut existing_val = String::new();
         if let Some(keys) = hdrs.get_own_property_names(scope, Default::default()) {

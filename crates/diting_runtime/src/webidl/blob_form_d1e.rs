@@ -4,7 +4,7 @@
 //! - `blob_file.js`
 //! - `form_data.js`
 
-use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, ReturnValue};
+use v8::{self, Local, Name};
 
 use super::convert::throw_type_error;
 use super::dom_shims_d1c::install_hidden_val;
@@ -19,6 +19,7 @@ use super::tail_chrome157::make_ctor;
 use super::tail_dom_canvas::{
     alloc_patch_slot, define_accessor, define_method_on, read_patch_slot,
 };
+use super::v8_util::{as_fn, as_obj, idx_u32, istr, webidl_cb};
 use super::value_families::is_instance_of_global;
 
 pub(crate) fn blob_form_d1e_external_refs() -> [RawCb; 20] {
@@ -57,7 +58,7 @@ pub(crate) fn v8_str<'s>(scope: &mut v8::PinScope<'s, '_>, s: &str) -> Local<'s,
     } else if let Some(st) = v8::String::new(scope, s) {
         st
     } else {
-        let msg = v8::String::new(scope, "Invalid string length").unwrap();
+        let msg = istr(scope, b"Invalid string length");
         let err = v8::Exception::range_error(scope, msg);
         scope.throw_exception(err);
         v8::String::empty(scope)
@@ -93,7 +94,7 @@ pub(crate) fn call_method<'s>(
     args: &[Local<'_, v8::Value>],
 ) -> Option<Local<'s, v8::Value>> {
     let f = get_prop(scope, recv, name)?;
-    let func = Local::<v8::Function>::try_from(f).ok()?;
+    let func = as_fn(f)?;
     func.call(scope, recv.into(), args)
 }
 
@@ -105,7 +106,7 @@ pub(super) fn call_global<'s>(
     args: &[Local<'_, v8::Value>],
 ) -> Option<Local<'s, v8::Value>> {
     let f = get_prop(scope, global, name)?;
-    let func = Local::<v8::Function>::try_from(f).ok()?;
+    let func = as_fn(f)?;
     func.call(scope, global.into(), args)
 }
 
@@ -185,18 +186,12 @@ pub(super) fn define_to_string_tag_getter(
     }
 }
 
-unsafe extern "C" fn cb_const_tag_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_const_tag_get(scope, global, args, mut rv) {
     let idx = args.data().int32_value(scope).unwrap_or(-1);
     if let Some(v) = read_patch_slot(scope, global, idx) {
         rv.set(v);
     }
-}
+});
 
 /// Collect all values from a JS iterable (`val[Symbol.iterator]()`), capped at
 /// `max_items` items (throwing `RangeError` if exceeded). Returns `None` if an
@@ -209,12 +204,12 @@ pub(super) fn collect_iterable_capped<'s>(
     let obj = val.to_object(scope)?;
     let sym = v8::Symbol::get_iterator(scope);
     let iter_fn_v = obj.get(scope, sym.into())?;
-    let Ok(iter_fn) = Local::<v8::Function>::try_from(iter_fn_v) else {
+    let Some(iter_fn) = as_fn(iter_fn_v) else {
         throw_type_error(scope, "The provided value is not iterable");
         return None;
     };
     let iter_v = iter_fn.call(scope, val, &[])?;
-    let Ok(iter_obj) = Local::<v8::Object>::try_from(iter_v) else {
+    let Some(iter_obj) = as_obj(iter_v) else {
         throw_type_error(
             scope,
             "Result of the Symbol.iterator method is not an object",
@@ -222,7 +217,7 @@ pub(super) fn collect_iterable_capped<'s>(
         return None;
     };
     let next_v = get_prop(scope, iter_obj, "next")?;
-    let Ok(next_fn) = Local::<v8::Function>::try_from(next_v) else {
+    let Some(next_fn) = as_fn(next_v) else {
         throw_type_error(scope, "The iterator's 'next' property is not callable.");
         return None;
     };
@@ -239,7 +234,7 @@ pub(super) fn collect_iterable_capped<'s>(
             return None;
         }
         let step_v = next_fn.call(scope, iter_obj.into(), &[])?;
-        let Ok(step) = Local::<v8::Object>::try_from(step_v) else {
+        let Some(step) = as_obj(step_v) else {
             throw_type_error(scope, "Iterator result is not an object");
             return None;
         };
@@ -304,11 +299,11 @@ fn get_iterator_proto<'s>(scope: &mut v8::PinScope<'s, '_>) -> Option<Local<'s, 
     let arr = v8::Array::new(scope, 0);
     let sym = v8::Symbol::get_iterator(scope);
     let f = arr.get(scope, sym.into())?;
-    let func = Local::<v8::Function>::try_from(f).ok()?;
+    let func = as_fn(f)?;
     let it = func.call(scope, arr.into(), &[])?;
-    let it_obj = Local::<v8::Object>::try_from(it).ok()?;
+    let it_obj = as_obj(it)?;
     let arr_iter_proto = it_obj.get_prototype(scope)?;
-    let arr_iter_obj = Local::<v8::Object>::try_from(arr_iter_proto).ok()?;
+    let arr_iter_obj = as_obj(arr_iter_proto)?;
     arr_iter_obj.get_prototype(scope)
 }
 
@@ -334,7 +329,7 @@ pub(super) fn make_pair_iterator<'s>(
         |scope: &mut v8::PinScope<'_, '_>,
          args: v8::FunctionCallbackArguments<'_>,
          mut rv: v8::ReturnValue<'_>| {
-            let Ok(st) = Local::<v8::Object>::try_from(args.data()) else {
+            let Some(st) = as_obj(args.data()) else {
                 return;
             };
             let Some(arr_v) = get_prop(scope, st, "a") else {
@@ -346,8 +341,7 @@ pub(super) fn make_pair_iterator<'s>(
             let mode = get_prop(scope, st, "m")
                 .and_then(|v| v.int32_value(scope))
                 .unwrap_or(0);
-            let len = Local::<v8::Object>::try_from(arr_v)
-                .ok()
+            let len = as_obj(arr_v)
                 .and_then(|o| get_prop(scope, o, "length"))
                 .and_then(|v| v.uint32_value(scope))
                 .unwrap_or(0);
@@ -363,23 +357,20 @@ pub(super) fn make_pair_iterator<'s>(
             }
             let next_i = v8::Integer::new_from_unsigned(scope, idx + 1);
             set_prop(scope, st, "i", next_i.into());
-            let pair_v = Local::<v8::Object>::try_from(arr_v)
-                .ok()
+            let pair_v = as_obj(arr_v)
                 .and_then(|o| o.get_index(scope, idx))
                 .unwrap_or_else(|| v8::undefined(scope).into());
 
             let out_val: Local<'_, v8::Value> = match mode {
                 0 => pair_v,
-                1 => Local::<v8::Object>::try_from(pair_v)
-                    .ok()
+                1 => as_obj(pair_v)
                     .and_then(|p| p.get_index(scope, 0))
                     .unwrap_or_else(|| v8::undefined(scope).into()),
-                2 => Local::<v8::Object>::try_from(pair_v)
-                    .ok()
+                2 => as_obj(pair_v)
                     .and_then(|p| p.get_index(scope, 1))
                     .unwrap_or_else(|| v8::undefined(scope).into()),
                 _ => {
-                    if let Ok(p) = Local::<v8::Object>::try_from(pair_v) {
+                    if let Some(p) = as_obj(pair_v) {
                         let k = p
                             .get_index(scope, 0)
                             .unwrap_or_else(|| v8::undefined(scope).into());
@@ -459,7 +450,7 @@ fn init_blob_instance(
 ) -> bool {
     let opts_obj = if opts_val.is_null_or_undefined() {
         v8::Object::new(scope)
-    } else if let Ok(o) = Local::<v8::Object>::try_from(opts_val) {
+    } else if let Some(o) = as_obj(opts_val) {
         o
     } else {
         throw_type_error(
@@ -485,7 +476,7 @@ fn init_blob_instance(
         let Some(iter_fn_v) = parts_obj.get(scope, iter_sym.into()) else {
             return false;
         };
-        let Ok(iter_fn) = Local::<v8::Function>::try_from(iter_fn_v) else {
+        let Some(iter_fn) = as_fn(iter_fn_v) else {
             throw_type_error(
                 scope,
                 "Failed to construct 'Blob': The provided value cannot be converted to a sequence.",
@@ -495,7 +486,7 @@ fn init_blob_instance(
         let Some(iter_v) = iter_fn.call(scope, parts_val, &[]) else {
             return false;
         };
-        let Ok(iter_obj) = Local::<v8::Object>::try_from(iter_v) else {
+        let Some(iter_obj) = as_obj(iter_v) else {
             throw_type_error(
                 scope,
                 "Failed to construct 'Blob': Iterator result is not an object.",
@@ -505,7 +496,7 @@ fn init_blob_instance(
         let Some(next_v) = get_prop(scope, iter_obj, "next") else {
             return false;
         };
-        let Ok(next_fn) = Local::<v8::Function>::try_from(next_v) else {
+        let Some(next_fn) = as_fn(next_v) else {
             throw_type_error(
                 scope,
                 "Failed to construct 'Blob': Iterator 'next' is not callable.",
@@ -529,7 +520,7 @@ fn init_blob_instance(
             let Some(step_v) = next_fn.call(scope, iter_obj.into(), &[]) else {
                 return false;
             };
-            let Ok(step_obj) = Local::<v8::Object>::try_from(step_v) else {
+            let Some(step_obj) = as_obj(step_v) else {
                 throw_type_error(
                     scope,
                     "Failed to construct 'Blob': Iterator result is not an object.",
@@ -602,7 +593,7 @@ fn init_blob_instance(
     set_prop(scope, this, "_bytes", u8_arr.into());
 
     if let Some(slot_v) = call_global(scope, global, "__diting_liftSlot", &[this.into()]) {
-        if let Ok(slot) = Local::<v8::Object>::try_from(slot_v) {
+        if let Some(slot) = as_obj(slot_v) {
             let sz = v8::Number::new(scope, total as f64);
             set_prop(scope, slot, "size", sz.into());
             let Some(type_raw) = get_prop(scope, opts_obj, "type") else {
@@ -629,13 +620,7 @@ fn init_blob_instance(
     true
 }
 
-unsafe extern "C" fn cb_bytes_to_binary_string(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-
+webidl_cb!(fn cb_bytes_to_binary_string(scope, args, mut rv) {
     let val = args.get(0);
     if let Ok(view) = Local::<v8::ArrayBufferView>::try_from(val) {
         let bytes = copy_uint8_view_bytes(view);
@@ -644,7 +629,7 @@ unsafe extern "C" fn cb_bytes_to_binary_string(info: *const FunctionCallbackInfo
         rv.set(s.into());
         return;
     }
-    if let Ok(obj) = Local::<v8::Object>::try_from(val) {
+    if let Some(obj) = as_obj(val) {
         let len = get_prop(scope, obj, "length")
             .and_then(|v| v.uint32_value(scope))
             .unwrap_or(0)
@@ -654,10 +639,7 @@ unsafe extern "C" fn cb_bytes_to_binary_string(info: *const FunctionCallbackInfo
             if (i & 1023) == 1023 && scope.is_execution_terminating() {
                 break;
             }
-            let b = obj
-                .get_index(scope, i)
-                .and_then(|v| v.uint32_value(scope))
-                .unwrap_or(0) as u16;
+            let b = idx_u32(scope, obj, i).unwrap_or(0) as u16;
             units.push(b);
         }
         let s = v8::String::new_from_two_byte(scope, &units, v8::NewStringType::Normal)
@@ -666,14 +648,9 @@ unsafe extern "C" fn cb_bytes_to_binary_string(info: *const FunctionCallbackInfo
         return;
     }
     rv.set(v8_str(scope, "").into());
-}
+});
 
-unsafe extern "C" fn cb_blob_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+webidl_cb!(fn cb_blob_ctor(scope, args, mut rv) {
     if !args.is_construct_call() {
         throw_type_error(
             scope,
@@ -686,15 +663,9 @@ unsafe extern "C" fn cb_blob_ctor(info: *const FunctionCallbackInfo) {
     if init_blob_instance(scope, global, this, args.get(0), args.get(1), false) {
         rv.set(this.into());
     }
-}
+});
 
-unsafe extern "C" fn cb_blob_slice(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_blob_slice(scope, global, args, mut rv) {
     let this = args.this();
     if !is_blob_this(scope, global, this) {
         throw_type_error(scope, "Illegal invocation");
@@ -768,7 +739,7 @@ unsafe extern "C" fn cb_blob_slice(info: *const FunctionCallbackInfo) {
     let Some(blob_ctor_v) = blob_ctor_v else {
         return;
     };
-    let Ok(blob_ctor) = Local::<v8::Function>::try_from(blob_ctor_v) else {
+    let Some(blob_ctor) = as_fn(blob_ctor_v) else {
         return;
     };
     let empty_arr = v8::Array::new(scope, 0);
@@ -781,21 +752,15 @@ unsafe extern "C" fn cb_blob_slice(info: *const FunctionCallbackInfo) {
     let sliced_u8 = uint8_array_from_slice(scope, sliced);
     set_prop(scope, out_obj, "_bytes", sliced_u8.into());
     if let Some(slot_v) = call_global(scope, global, "__diting_liftSlot", &[out_obj.into()]) {
-        if let Ok(slot) = Local::<v8::Object>::try_from(slot_v) {
+        if let Some(slot) = as_obj(slot_v) {
             let sz = v8::Number::new(scope, sliced.len() as f64);
             set_prop(scope, slot, "size", sz.into());
         }
     }
     rv.set(out_obj.into());
-}
+});
 
-unsafe extern "C" fn cb_blob_text(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_blob_text(scope, global, args, mut rv) {
     let this = args.this();
     if !is_blob_this(scope, global, this) {
         rv.set(promise_reject_illegal(scope));
@@ -806,15 +771,9 @@ unsafe extern "C" fn cb_blob_text(info: *const FunctionCallbackInfo) {
     let decoded = String::from_utf8_lossy(slice);
     let s = v8_str(scope, &decoded);
     rv.set(promise_resolve(scope, s.into()));
-}
+});
 
-unsafe extern "C" fn cb_blob_array_buffer(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_blob_array_buffer(scope, global, args, mut rv) {
     let this = args.this();
     if !is_blob_this(scope, global, this) {
         rv.set(promise_reject_illegal(scope));
@@ -832,15 +791,9 @@ unsafe extern "C" fn cb_blob_array_buffer(info: *const FunctionCallbackInfo) {
         ab.into()
     });
     rv.set(promise_resolve(scope, ab));
-}
+});
 
-unsafe extern "C" fn cb_blob_bytes(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_blob_bytes(scope, global, args, mut rv) {
     let this = args.this();
     if !is_blob_this(scope, global, this) {
         rv.set(promise_reject_illegal(scope));
@@ -849,14 +802,9 @@ unsafe extern "C" fn cb_blob_bytes(info: *const FunctionCallbackInfo) {
     let bytes = read_blob_bytes(scope, this);
     let u8_copy = uint8_array_from_slice(scope, &bytes);
     rv.set(promise_resolve(scope, u8_copy.into()));
-}
+});
 
-unsafe extern "C" fn cb_file_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+webidl_cb!(fn cb_file_ctor(scope, args, mut rv) {
     if !args.is_construct_call() {
         throw_type_error(
             scope,
@@ -877,7 +825,7 @@ unsafe extern "C" fn cb_file_ctor(info: *const FunctionCallbackInfo) {
     let opts_v = args.get(2);
     let opts_obj = if opts_v.is_null_or_undefined() {
         v8::Object::new(scope)
-    } else if let Ok(o) = Local::<v8::Object>::try_from(opts_v) {
+    } else if let Some(o) = as_obj(opts_v) {
         o
     } else {
         throw_type_error(
@@ -890,7 +838,7 @@ unsafe extern "C" fn cb_file_ctor(info: *const FunctionCallbackInfo) {
         return;
     }
     if let Some(slot_v) = call_global(scope, global, "__diting_liftSlot", &[this.into()]) {
-        if let Ok(slot) = Local::<v8::Object>::try_from(slot_v) {
+        if let Some(slot) = as_obj(slot_v) {
             let Some(name_s) = args.get(1).to_string(scope) else {
                 return;
             };
@@ -906,7 +854,7 @@ unsafe extern "C" fn cb_file_ctor(info: *const FunctionCallbackInfo) {
                 v8::Number::new(scope, clamped).into()
             } else {
                 get_prop(scope, global, "Date")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .and_then(as_obj)
                     .and_then(|d| call_method(scope, d, "now", &[]))
                     .unwrap_or_else(|| v8::Number::new(scope, 0.0).into())
             };
@@ -914,7 +862,7 @@ unsafe extern "C" fn cb_file_ctor(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set(this.into());
-}
+});
 
 pub fn install_blob_file(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     if let Some(f_bin) = make_native_fn(
@@ -932,7 +880,7 @@ pub fn install_blob_file(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
             let blob_slot = alloc_patch_slot(scope, global, blob_ctor.into());
             let blob_slot_v = v8::Integer::new(scope, blob_slot);
             let blob_proto = get_prop(scope, blob_ctor.into(), "prototype")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
                 .unwrap();
             define_to_string_tag_getter(scope, global, blob_proto, "Blob");
             define_method_on(
@@ -960,10 +908,10 @@ pub fn install_blob_file(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
     if !get_prop(scope, global, "File").is_some_and(|v| v.boolean_value(scope)) {
         if let Some(file_ctor) = make_ctor(scope, cb_file_ctor, "File", 3, None) {
             let file_proto = get_prop(scope, file_ctor.into(), "prototype")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
                 .unwrap();
             if let Some(blob_ctor_v) = get_prop(scope, global, "Blob") {
-                if let Ok(blob_ctor_obj) = Local::<v8::Object>::try_from(blob_ctor_v) {
+                if let Some(blob_ctor_obj) = as_obj(blob_ctor_v) {
                     let _ = file_ctor.set_prototype(scope, blob_ctor_v);
                     if let Some(blob_proto) = get_prop(scope, blob_ctor_obj, "prototype") {
                         let _ = file_proto.set_prototype(scope, blob_proto);

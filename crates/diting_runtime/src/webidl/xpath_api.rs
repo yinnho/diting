@@ -8,6 +8,7 @@ use super::finalize_window::{
     alloc_patch_slot, define_accessor, make_native_fn, new_weak_map, read_patch_slot, wm_get,
     wm_set, RawCb,
 };
+use super::v8_util::{as_arr, as_obj, idx_arr, idx_i32, istr, webidl_cb};
 use super::value_families::{
     build_iface, define_method_on, is_instance_of_global, object_create, require_args, require_new,
     seal_iface,
@@ -15,9 +16,7 @@ use super::value_families::{
 use super::xpath_bridge::{
     ctx_obj, is_iter, is_one, is_snap, resolve_map, run_native, sync_version,
 };
-use v8::{
-    FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, PropertyAttribute, ReturnValue,
-};
+use v8::{FunctionCallbackArguments, Local, Name, PropertyAttribute};
 
 pub(crate) fn xpath_external_refs() -> [RawCb; 10] {
     [
@@ -55,7 +54,7 @@ fn rslot<'s>(
     if this.is_object() {
         if let Some(o) = ctx_obj(scope, ctx, 1)
             .and_then(|wm| wm_get(scope, wm, this))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
         {
             return Some(o);
         }
@@ -68,8 +67,8 @@ fn is_node_like<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     v: Local<'s, v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
-    let o = Local::<v8::Object>::try_from(v).ok()?;
-    let ntk = v8::String::new(scope, "nodeType").unwrap();
+    let o = as_obj(v)?;
+    let ntk = istr(scope, b"nodeType");
     o.get(scope, ntk.into())
         .map(|t| t.is_number())
         .unwrap_or(false)
@@ -81,7 +80,7 @@ fn check_context_node(
     node: Local<v8::Object>,
     pre: &str,
 ) -> bool {
-    let ntk = v8::String::new(scope, "nodeType").unwrap();
+    let ntk = istr(scope, b"nodeType");
     let t = node
         .get(scope, ntk.into())
         .and_then(|v| v.int32_value(scope))
@@ -90,7 +89,7 @@ fn check_context_node(
         let name = if t == 11 {
             "#document-fragment".to_string()
         } else {
-            let nnk = v8::String::new(scope, "nodeName").unwrap();
+            let nnk = istr(scope, b"nodeName");
             node.get(scope, nnk.into())
                 .map(|v| v.to_rust_string_lossy(scope))
                 .unwrap_or_default()
@@ -143,8 +142,8 @@ fn do_create_expression<'s>(
     let xep = ctx_obj(scope, ctx, 5)?;
     let e = object_create(scope, xep)?;
     let slot = v8::Object::new(scope);
-    let sk = v8::String::new(scope, "src").unwrap();
-    let rk = v8::String::new(scope, "resolver").unwrap();
+    let sk = istr(scope, b"src");
+    let rk = istr(scope, b"resolver");
     slot.set(
         scope,
         sk.into(),
@@ -207,160 +206,134 @@ fn do_evaluate<'s>(
 // Callbacks
 // ---------------------------------------------------------------------------
 
-unsafe extern "C" fn cb_xpath_illegal_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_xpath_illegal_ctor(scope) {
     fail(
         scope,
         "Illegal constructor",
         Some("Failed to construct 'XPathResult'"),
     );
-}
+});
 
-unsafe extern "C" fn cb_xpath_illegal_expr_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_xpath_illegal_expr_ctor(scope) {
     fail(
         scope,
         "Illegal constructor",
         Some("Failed to construct 'XPathExpression'"),
     );
-}
+});
 
-unsafe extern "C" fn cb_xpath_eval_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_xpath_eval_ctor(scope, args) {
     if !require_new(scope, &args, "Failed to construct 'XPathEvaluator'") {
         return;
     }
     if let Some(wm) = read_patch_slot(scope, args.data())
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        .and_then(as_arr)
         .and_then(|ctx| ctx_obj(scope, ctx, 3))
     {
         let tv: Local<v8::Value> = v8::Boolean::new(scope, true).into();
         wm_set(scope, wm, args.this().into(), tv);
     }
-}
+});
 
-unsafe extern "C" fn cb_xpath_noop(_info: *const FunctionCallbackInfo) {}
+unsafe extern "C" fn cb_xpath_noop(_info: *const v8::FunctionCallbackInfo) {}
 
-/// XPathResult getters: 0=resultType, 1=numberValue, 2=stringValue,
-/// 3=booleanValue, 4=singleNodeValue, 5=invalidIteratorState, 6=snapshotLength.
-unsafe extern "C" fn cb_xpath_res_getter(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let Some(pair) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
-        return;
-    };
-    let tag = pair
-        .get_index(scope, 0)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
-    let Some(ctx) = pair
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
-        return;
-    };
-    let Some(s) = rslot(scope, ctx, args.this().into()) else {
-        return;
-    };
-    let tk = v8::String::new(scope, "type").unwrap();
-    let ty = s
-        .get(scope, tk.into())
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
-    let vk = v8::String::new(scope, "value").unwrap();
-    let nk = v8::String::new(scope, "nodes").unwrap();
-    match tag {
-        0 => rv.set(v8::Integer::new(scope, ty).into()),
-        1..=3 => {
-            if ty != tag {
-                let (prop, kind) = match tag {
-                    1 => ("numberValue", "number"),
-                    2 => ("stringValue", "string"),
-                    _ => ("booleanValue", "boolean"),
-                };
-                fail(
-                    scope,
-                    &format!("The result type is not a {kind}."),
-                    Some(&format!(
-                        "Failed to read the '{prop}' property from 'XPathResult'"
-                    )),
-                );
-                return;
+webidl_cb!(
+    /// XPathResult getters: 0=resultType, 1=numberValue, 2=stringValue,
+    /// 3=booleanValue, 4=singleNodeValue, 5=invalidIteratorState, 6=snapshotLength.
+    fn cb_xpath_res_getter(scope, args, mut rv) {
+        let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+            return;
+        };
+        let tag = idx_i32(scope, pair, 0).unwrap_or(-1);
+        let Some(ctx) = idx_arr(scope, pair, 1) else {
+            return;
+        };
+        let Some(s) = rslot(scope, ctx, args.this().into()) else {
+            return;
+        };
+        let tk = istr(scope, b"type");
+        let ty = s
+            .get(scope, tk.into())
+            .and_then(|v| v.int32_value(scope))
+            .unwrap_or(0);
+        let vk = istr(scope, b"value");
+        let nk = istr(scope, b"nodes");
+        match tag {
+            0 => rv.set(v8::Integer::new(scope, ty).into()),
+            1..=3 => {
+                if ty != tag {
+                    let (prop, kind) = match tag {
+                        1 => ("numberValue", "number"),
+                        2 => ("stringValue", "string"),
+                        _ => ("booleanValue", "boolean"),
+                    };
+                    fail(
+                        scope,
+                        &format!("The result type is not a {kind}."),
+                        Some(&format!(
+                            "Failed to read the '{prop}' property from 'XPathResult'"
+                        )),
+                    );
+                    return;
+                }
+                if let Some(v) = s.get(scope, vk.into()) {
+                    rv.set(v);
+                }
             }
-            if let Some(v) = s.get(scope, vk.into()) {
-                rv.set(v);
+            4 => {
+                if !is_one(ty) {
+                    fail(
+                        scope,
+                        "The result type is not a single node.",
+                        Some("Failed to read the 'singleNodeValue' property from 'XPathResult'"),
+                    );
+                    return;
+                }
+                let out = s
+                    .get(scope, nk.into())
+                    .and_then(as_arr)
+                    .filter(|a| a.length() > 0)
+                    .and_then(|a| a.get_index(scope, 0))
+                    .unwrap_or_else(|| v8::null(scope).into());
+                rv.set(out);
             }
-        }
-        4 => {
-            if !is_one(ty) {
-                fail(
-                    scope,
-                    "The result type is not a single node.",
-                    Some("Failed to read the 'singleNodeValue' property from 'XPathResult'"),
-                );
-                return;
+            5 => {
+                let invk = istr(scope, b"invalid");
+                let inv = s
+                    .get(scope, invk.into())
+                    .map(|v| v.is_true())
+                    .unwrap_or(false);
+                rv.set(v8::Boolean::new(scope, inv).into());
             }
-            let out = s
-                .get(scope, nk.into())
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                .filter(|a| a.length() > 0)
-                .and_then(|a| a.get_index(scope, 0))
-                .unwrap_or_else(|| v8::null(scope).into());
-            rv.set(out);
-        }
-        5 => {
-            let invk = v8::String::new(scope, "invalid").unwrap();
-            let inv = s
-                .get(scope, invk.into())
-                .map(|v| v.is_true())
-                .unwrap_or(false);
-            rv.set(v8::Boolean::new(scope, inv).into());
-        }
-        6 => {
-            if !is_snap(ty) {
-                fail(
-                    scope,
-                    "The result type is not a snapshot.",
-                    Some("Failed to read the 'snapshotLength' property from 'XPathResult'"),
-                );
-                return;
+            6 => {
+                if !is_snap(ty) {
+                    fail(
+                        scope,
+                        "The result type is not a snapshot.",
+                        Some("Failed to read the 'snapshotLength' property from 'XPathResult'"),
+                    );
+                    return;
+                }
+                let len = s
+                    .get(scope, nk.into())
+                    .and_then(as_arr)
+                    .map(|a| a.length())
+                    .unwrap_or(0);
+                rv.set(v8::Integer::new_from_unsigned(scope, len).into());
             }
-            let len = s
-                .get(scope, nk.into())
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                .map(|a| a.length())
-                .unwrap_or(0);
-            rv.set(v8::Integer::new_from_unsigned(scope, len).into());
+            _ => {}
         }
-        _ => {}
     }
-}
+);
 
-unsafe extern "C" fn cb_xpath_res_iterate_next(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let Some(ctx) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_xpath_res_iterate_next(scope, args, mut rv) {
+    let Some(ctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
     let Some(s) = rslot(scope, ctx, args.this().into()) else {
         return;
     };
-    let tk = v8::String::new(scope, "type").unwrap();
+    let tk = istr(scope, b"type");
     let ty = s
         .get(scope, tk.into())
         .and_then(|v| v.int32_value(scope))
@@ -373,8 +346,8 @@ unsafe extern "C" fn cb_xpath_res_iterate_next(info: *const FunctionCallbackInfo
         );
         return;
     }
-    let invk = v8::String::new(scope, "invalid").unwrap();
-    let verk = v8::String::new(scope, "version").unwrap();
+    let invk = istr(scope, b"invalid");
+    let verk = istr(scope, b"version");
     let inv = s
         .get(scope, invk.into())
         .map(|v| v.boolean_value(scope))
@@ -394,16 +367,13 @@ unsafe extern "C" fn cb_xpath_res_iterate_next(info: *const FunctionCallbackInfo
         scope.throw_exception(exc);
         return;
     }
-    let ik = v8::String::new(scope, "idx").unwrap();
-    let nk = v8::String::new(scope, "nodes").unwrap();
+    let ik = istr(scope, b"idx");
+    let nk = istr(scope, b"nodes");
     let idx = s
         .get(scope, ik.into())
         .and_then(|v| v.uint32_value(scope))
         .unwrap_or(0);
-    if let Some(arr) = s
-        .get(scope, nk.into())
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    if let Some(arr) = s.get(scope, nk.into()).and_then(as_arr) {
         if idx < arr.length() {
             let next_i: Local<v8::Value> = v8::Integer::new_from_unsigned(scope, idx + 1).into();
             s.set(scope, ik.into(), next_i);
@@ -414,17 +384,10 @@ unsafe extern "C" fn cb_xpath_res_iterate_next(info: *const FunctionCallbackInfo
         }
     }
     rv.set(v8::null(scope).into());
-}
+});
 
-unsafe extern "C" fn cb_xpath_res_snapshot_item(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let Some(ctx) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_xpath_res_snapshot_item(scope, args, mut rv) {
+    let Some(ctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
     let Some(s) = rslot(scope, ctx, args.this().into()) else {
@@ -434,7 +397,7 @@ unsafe extern "C" fn cb_xpath_res_snapshot_item(info: *const FunctionCallbackInf
     if !require_args(scope, args.length(), 1, pre) {
         return;
     }
-    let tk = v8::String::new(scope, "type").unwrap();
+    let tk = istr(scope, b"type");
     let ty = s
         .get(scope, tk.into())
         .and_then(|v| v.int32_value(scope))
@@ -447,11 +410,8 @@ unsafe extern "C" fn cb_xpath_res_snapshot_item(info: *const FunctionCallbackInf
         return;
     };
     let i = i_f as u32;
-    let nk = v8::String::new(scope, "nodes").unwrap();
-    if let Some(arr) = s
-        .get(scope, nk.into())
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    let nk = istr(scope, b"nodes");
+    if let Some(arr) = s.get(scope, nk.into()).and_then(as_arr) {
         if i < arr.length() {
             if let Some(item) = arr.get_index(scope, i) {
                 rv.set(item);
@@ -460,16 +420,10 @@ unsafe extern "C" fn cb_xpath_res_snapshot_item(info: *const FunctionCallbackInf
         }
     }
     rv.set(v8::null(scope).into());
-}
+});
 
-unsafe extern "C" fn cb_xpath_expr_evaluate(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(ctx) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_xpath_expr_evaluate(scope, args, mut rv) {
+    let Some(ctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
     let this_v: Local<v8::Value> = args.this().into();
@@ -478,7 +432,7 @@ unsafe extern "C" fn cb_xpath_expr_evaluate(info: *const FunctionCallbackInfo) {
         .then(|| ctx_obj(scope, ctx, 2))
         .flatten()
         .and_then(|wm| wm_get(scope, wm, this_v))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     else {
         illegal_invocation(scope);
         return;
@@ -503,8 +457,8 @@ unsafe extern "C" fn cb_xpath_expr_evaluate(info: *const FunctionCallbackInfo) {
         };
         (v as u32) & 0xffff
     };
-    let sk = v8::String::new(scope, "src").unwrap();
-    let rk = v8::String::new(scope, "resolver").unwrap();
+    let sk = istr(scope, b"src");
+    let rk = istr(scope, b"resolver");
     let src = s
         .get(scope, sk.into())
         .map(|v| v.to_rust_string_lossy(scope))
@@ -513,117 +467,97 @@ unsafe extern "C" fn cb_xpath_expr_evaluate(info: *const FunctionCallbackInfo) {
         .get(scope, rk.into())
         .filter(|v| !v.is_null_or_undefined());
     if let Some(res) = run_native(scope, ctx, &src, node, ty, pre, resolver) {
-        ReturnValue::from_function_callback_info(info).set(res);
+        rv.set(res);
     }
-}
+});
 
-/// Document.prototype.{createExpression(0), createNSResolver(1), evaluate(2)}.
-unsafe extern "C" fn cb_doc_xpath_method(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(pair) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
-        return;
-    };
-    let tag = pair
-        .get_index(scope, 0)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
-    let Some(ctx) = pair
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
-        return;
-    };
-    let global = scope.get_current_context().global(scope);
-    if !is_instance_of_global(scope, global, args.this().into(), "Document") {
-        illegal_invocation(scope);
-        return;
+webidl_cb!(
+    /// Document.prototype.{createExpression(0), createNSResolver(1), evaluate(2)}.
+    fn cb_doc_xpath_method(scope, args, mut rv) {
+        let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+            return;
+        };
+        let tag = idx_i32(scope, pair, 0).unwrap_or(-1);
+        let Some(ctx) = idx_arr(scope, pair, 1) else {
+            return;
+        };
+        let global = scope.get_current_context().global(scope);
+        if !is_instance_of_global(scope, global, args.this().into(), "Document") {
+            illegal_invocation(scope);
+            return;
+        }
+        let res = match tag {
+            0 => do_create_expression(
+                scope,
+                ctx,
+                &args,
+                "Failed to execute 'createExpression' on 'Document'",
+            ),
+            1 => do_create_ns_resolver(
+                scope,
+                &args,
+                "Failed to execute 'createNSResolver' on 'Document'",
+            ),
+            2 => do_evaluate(
+                scope,
+                ctx,
+                &args,
+                "Failed to execute 'evaluate' on 'Document'",
+            ),
+            _ => None,
+        };
+        if let Some(v) = res {
+            rv.set(v);
+        }
     }
-    let res = match tag {
-        0 => do_create_expression(
-            scope,
-            ctx,
-            &args,
-            "Failed to execute 'createExpression' on 'Document'",
-        ),
-        1 => do_create_ns_resolver(
-            scope,
-            &args,
-            "Failed to execute 'createNSResolver' on 'Document'",
-        ),
-        2 => do_evaluate(
-            scope,
-            ctx,
-            &args,
-            "Failed to execute 'evaluate' on 'Document'",
-        ),
-        _ => None,
-    };
-    if let Some(v) = res {
-        ReturnValue::from_function_callback_info(info).set(v);
-    }
-}
+);
 
-/// XPathEvaluator.prototype.{createExpression(0), createNSResolver(1), evaluate(2)}.
-unsafe extern "C" fn cb_eval_method(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(pair) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
-        return;
-    };
-    let tag = pair
-        .get_index(scope, 0)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
-    let Some(ctx) = pair
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
-        return;
-    };
-    let (pre, req) = match tag {
-        0 => (
-            "Failed to execute 'createExpression' on 'XPathEvaluator'",
-            1,
-        ),
-        1 => (
-            "Failed to execute 'createNSResolver' on 'XPathEvaluator'",
-            1,
-        ),
-        2 => ("Failed to execute 'evaluate' on 'XPathEvaluator'", 2),
-        _ => return,
-    };
-    if !require_args(scope, args.length(), req, pre) {
-        return;
+webidl_cb!(
+    /// XPathEvaluator.prototype.{createExpression(0), createNSResolver(1), evaluate(2)}.
+    fn cb_eval_method(scope, args, mut rv) {
+        let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+            return;
+        };
+        let tag = idx_i32(scope, pair, 0).unwrap_or(-1);
+        let Some(ctx) = idx_arr(scope, pair, 1) else {
+            return;
+        };
+        let (pre, req) = match tag {
+            0 => (
+                "Failed to execute 'createExpression' on 'XPathEvaluator'",
+                1,
+            ),
+            1 => (
+                "Failed to execute 'createNSResolver' on 'XPathEvaluator'",
+                1,
+            ),
+            2 => ("Failed to execute 'evaluate' on 'XPathEvaluator'", 2),
+            _ => return,
+        };
+        if !require_args(scope, args.length(), req, pre) {
+            return;
+        }
+        let this_v: Local<v8::Value> = args.this().into();
+        let branded = this_v.is_object()
+            && ctx_obj(scope, ctx, 3)
+                .and_then(|wm| wm_get(scope, wm, this_v))
+                .map(|v| v.is_true())
+                .unwrap_or(false);
+        if !branded {
+            illegal_invocation(scope);
+            return;
+        }
+        let res = match tag {
+            0 => do_create_expression(scope, ctx, &args, pre),
+            1 => do_create_ns_resolver(scope, &args, pre),
+            2 => do_evaluate(scope, ctx, &args, pre),
+            _ => None,
+        };
+        if let Some(v) = res {
+            rv.set(v);
+        }
     }
-    let this_v: Local<v8::Value> = args.this().into();
-    let branded = this_v.is_object()
-        && ctx_obj(scope, ctx, 3)
-            .and_then(|wm| wm_get(scope, wm, this_v))
-            .map(|v| v.is_true())
-            .unwrap_or(false);
-    if !branded {
-        illegal_invocation(scope);
-        return;
-    }
-    let res = match tag {
-        0 => do_create_expression(scope, ctx, &args, pre),
-        1 => do_create_ns_resolver(scope, &args, pre),
-        2 => do_evaluate(scope, ctx, &args, pre),
-        _ => None,
-    };
-    if let Some(v) = res {
-        ReturnValue::from_function_callback_info(info).set(v);
-    }
-}
+);
 
 // ---------------------------------------------------------------------------
 // Installer
@@ -658,8 +592,8 @@ pub fn install_xpath_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
     };
 
     let state = v8::Object::new(scope);
-    let vk = v8::String::new(scope, "version").unwrap();
-    let mk = v8::String::new(scope, "mo").unwrap();
+    let vk = istr(scope, b"version");
+    let mk = istr(scope, b"mo");
     state.set(scope, vk.into(), v8::Integer::new(scope, 0).into());
     state.set(scope, mk.into(), v8::null(scope).into());
     let Some(noop) = make_native_fn(scope, cb_xpath_noop, "", 0, None) else {
@@ -768,13 +702,13 @@ pub fn install_xpath_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
     }
     seal_iface(scope, ev_ctor, evp);
 
-    let dk = v8::String::new(scope, "Document").unwrap();
-    let pk = v8::String::new(scope, "prototype").unwrap();
+    let dk = istr(scope, b"Document");
+    let pk = istr(scope, b"prototype");
     if let Some(dp) = global
         .get(scope, dk.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .and_then(|c| c.get(scope, pk.into()))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     {
         for &(name, len, tag) in methods {
             let pair = v8::Array::new(scope, 2);

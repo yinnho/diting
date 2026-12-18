@@ -14,8 +14,13 @@ use super::anim_lifecycle_d1n::{
 };
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::finalize_window::{make_native_fn, wm_get, wm_set, RawCb};
+use super::v8_util::{
+    as_arr, as_obj, idx_arr, idx_f64, idx_map, idx_obj, idx_str_lossy, prop_arr, prop_bool,
+    prop_fn, prop_i32, prop_map, prop_obj, prop_str_lossy, prop_u32, set_prop_f64, set_prop_str,
+    webidl_cb,
+};
 use crate::dom_host::with_dom_host;
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local};
+use v8::Local;
 
 const TRANS_WATCHED: [&str; 4] = ["opacity", "color", "background-color", "transform"];
 
@@ -37,21 +42,16 @@ fn dispatch_transition_event(
     elapsed: f64,
 ) {
     v8::tc_scope!(let tc, scope);
-    let Some(ctor) = get_prop(tc, global, "TransitionEvent")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(ctor) = prop_fn(tc, global, "TransitionEvent") else {
         return;
     };
     let init = v8::Object::new(tc);
     let t = v8::Boolean::new(tc, true);
     set_prop(tc, init, "bubbles", t.into());
     set_prop(tc, init, "composed", t.into());
-    let pv = v8_str(tc, prop);
-    set_prop(tc, init, "propertyName", pv.into());
-    let ev_num = v8::Number::new(tc, elapsed);
-    set_prop(tc, init, "elapsedTime", ev_num.into());
-    let empty = v8_str(tc, "");
-    set_prop(tc, init, "pseudoElement", empty.into());
+    set_prop_str(tc, init, "propertyName", prop);
+    set_prop_f64(tc, init, "elapsedTime", elapsed);
+    set_prop_str(tc, init, "pseudoElement", "");
     let tv = v8_str(tc, ev_type);
     if let Some(ev) = ctor.new_instance(tc, &[tv.into(), init.into()]) {
         let _ = call_method(tc, el, "dispatchEvent", &[ev.into()]);
@@ -91,9 +91,7 @@ fn fire_trans_start(
     t: Local<'_, v8::Object>,
     prop: &str,
 ) {
-    let Some(timers) =
-        get_prop(scope, tr, "timers").and_then(|v| Local::<v8::Map>::try_from(v).ok())
-    else {
+    let Some(timers) = prop_map(scope, tr, "timers") else {
         return;
     };
     let Some(tracked) = st_map(scope, state, ST_TRANS_TRACKED) else {
@@ -116,70 +114,43 @@ fn fire_trans_start(
         return;
     }
     let now = date_now(scope, global);
-    let nv = v8::Number::new(scope, now);
-    set_prop(scope, t, "startWall", nv.into());
+    set_prop_f64(scope, t, "startWall", now);
     dispatch_transition_event(scope, global, el, "transitionstart", prop, 0.0);
 }
 
-unsafe extern "C" fn cb_trans_start_timer(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(cfg) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_trans_start_timer(scope, args) {
+    let Some(cfg) = as_arr(args.data()) else {
         return;
     };
     let global = scope.get_current_context().global(scope);
     let (Some(state), Some(el), Some(tr), Some(t)) = (
-        cfg.get_index(scope, 0)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok()),
-        cfg.get_index(scope, 1)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        cfg.get_index(scope, 2)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        cfg.get_index(scope, 4)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        idx_arr(scope, cfg, 0),
+        idx_obj(scope, cfg, 1),
+        idx_obj(scope, cfg, 2),
+        idx_obj(scope, cfg, 4),
     ) else {
         return;
     };
-    let prop = cfg
-        .get_index(scope, 5)
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let prop = idx_str_lossy(scope, cfg, 5).unwrap_or_default();
     fire_trans_start(scope, global, state, el, tr, t, &prop);
-}
+});
 
-unsafe extern "C" fn cb_trans_end_timer(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(cfg) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_trans_end_timer(scope, args) {
+    let Some(cfg) = as_arr(args.data()) else {
         return;
     };
     let global = scope.get_current_context().global(scope);
     let (Some(state), Some(el), Some(tr), Some(timers), Some(t)) = (
-        cfg.get_index(scope, 0)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok()),
-        cfg.get_index(scope, 1)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        cfg.get_index(scope, 2)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        cfg.get_index(scope, 3)
-            .and_then(|v| Local::<v8::Map>::try_from(v).ok()),
-        cfg.get_index(scope, 4)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        idx_arr(scope, cfg, 0),
+        idx_obj(scope, cfg, 1),
+        idx_obj(scope, cfg, 2),
+        idx_map(scope, cfg, 3),
+        idx_obj(scope, cfg, 4),
     ) else {
         return;
     };
-    let prop = cfg
-        .get_index(scope, 5)
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    let duration = cfg
-        .get_index(scope, 6)
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0);
+    let prop = idx_str_lossy(scope, cfg, 5).unwrap_or_default();
+    let duration = idx_f64(scope, cfg, 6).unwrap_or(0.0);
     let Some(tracked) = st_map(scope, state, ST_TRANS_TRACKED) else {
         return;
     };
@@ -207,7 +178,7 @@ unsafe extern "C" fn cb_trans_end_timer(info: *const FunctionCallbackInfo) {
         return;
     }
     dispatch_transition_event(scope, global, el, "transitionend", &prop, duration);
-}
+});
 
 fn arm_transition_events(
     scope: &mut v8::PinScope<'_, '_>,
@@ -224,13 +195,8 @@ fn arm_transition_events(
     let Some(nid) = get_prop(scope, el, "_nid") else {
         return;
     };
-    let (tr, timers) = if let Some(existing) = tracked
-        .get(scope, nid)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        let tm = get_prop(scope, existing, "timers")
-            .and_then(|v| Local::<v8::Map>::try_from(v).ok())
-            .unwrap_or_else(|| v8::Map::new(scope));
+    let (tr, timers) = if let Some(existing) = tracked.get(scope, nid).and_then(as_obj) {
+        let tm = prop_map(scope, existing, "timers").unwrap_or_else(|| v8::Map::new(scope));
         (existing, tm)
     } else {
         let obj = v8::Object::new(scope);
@@ -241,10 +207,7 @@ fn arm_transition_events(
         (obj, tm)
     };
     let pk = v8_str(scope, prop);
-    if let Some(old) = timers
-        .get(scope, pk.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(old) = timers.get(scope, pk.into()).and_then(as_obj) {
         clear_trans_timers(scope, global, old);
         let elapsed = trans_elapsed(scope, global, old);
         dispatch_transition_event(scope, global, el, "transitioncancel", prop, elapsed);
@@ -297,7 +260,7 @@ pub(super) fn transition_check_one(
     state: Local<'_, v8::Array>,
     el: Local<'_, v8::Object>,
 ) {
-    if get_prop(scope, el, "nodeType").and_then(|v| v.int32_value(scope)) != Some(1) {
+    if prop_i32(scope, el, "nodeType") != Some(1) {
         return;
     }
     let Some(nid) = get_prop(scope, el, "_nid").filter(|v| !v.is_null_or_undefined()) else {
@@ -320,8 +283,7 @@ pub(super) fn transition_check_one(
     }
     let snap = {
         v8::tc_scope!(let tc, scope);
-        call_global(tc, global, "getComputedStyle", &[el.into()])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        call_global(tc, global, "getComputedStyle", &[el.into()]).and_then(as_obj)
     };
     let Some(snap) = snap else {
         return;
@@ -337,13 +299,10 @@ pub(super) fn transition_check_one(
     let mut now_vals: [String; 4] = Default::default();
     for (idx, &p) in TRANS_WATCHED.iter().enumerate() {
         let v = read_prop(scope, p);
-        let sv = v8_str(scope, &v);
-        set_prop(scope, now_obj, p, sv.into());
+        set_prop_str(scope, now_obj, p, &v);
         now_vals[idx] = v;
     }
-    if let Some(prev) =
-        wm_get(scope, tlast, el.into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(prev) = wm_get(scope, tlast, el.into()).and_then(as_obj) {
         let dur_raw = read_prop(scope, "transition-duration");
         let durations: Vec<f64> = dur_raw.split(',').map(css_seconds).collect();
         let dur_max = durations.iter().copied().fold(0.0_f64, f64::max);
@@ -375,9 +334,7 @@ pub(super) fn transition_check_one(
                 .collect();
             let nid_str = nid.to_rust_string_lossy(scope);
             for (idx, &p) in TRANS_WATCHED.iter().enumerate() {
-                let prev_v = get_prop(scope, prev, p)
-                    .map(|v| v.to_rust_string_lossy(scope))
-                    .unwrap_or_default();
+                let prev_v = prop_str_lossy(scope, prev, p).unwrap_or_default();
                 if now_vals[idx] == prev_v {
                     continue;
                 }
@@ -402,18 +359,12 @@ pub(super) fn transition_check_one(
                     .map(|s| s.as_str())
                     .unwrap_or("ease");
                 let payload = v8::Object::new(scope);
-                let pv = v8_str(scope, p);
-                set_prop(scope, payload, "prop", pv.into());
-                let fv = v8_str(scope, &prev_v);
-                set_prop(scope, payload, "from", fv.into());
-                let tv = v8_str(scope, &now_vals[idx]);
-                set_prop(scope, payload, "to", tv.into());
-                let dmv = v8::Number::new(scope, duration * 1000.0);
-                set_prop(scope, payload, "duration", dmv.into());
-                let lmv = v8::Number::new(scope, delay * 1000.0);
-                set_prop(scope, payload, "delay", lmv.into());
-                let ev = v8_str(scope, easing);
-                set_prop(scope, payload, "easing", ev.into());
+                set_prop_str(scope, payload, "prop", p);
+                set_prop_str(scope, payload, "from", &prev_v);
+                set_prop_str(scope, payload, "to", &now_vals[idx]);
+                set_prop_f64(scope, payload, "duration", duration * 1000.0);
+                set_prop_f64(scope, payload, "delay", delay * 1000.0);
+                set_prop_str(scope, payload, "easing", easing);
                 let ok = {
                     v8::tc_scope!(let tc, scope);
                     if let Some(json) = v8::json::stringify(tc, payload.into()) {
@@ -452,7 +403,7 @@ pub(super) fn cancel_transitions_in_subtree(
     }
     if !is_elem_known
         && !super::domcore_node_d2::is_element_proto_fast(scope, global, root)
-        && get_prop(scope, root, "nodeType").and_then(|v| v.int32_value(scope)) != Some(1)
+        && prop_i32(scope, root, "nodeType") != Some(1)
     {
         return;
     }
@@ -463,15 +414,10 @@ pub(super) fn cancel_transitions_in_subtree(
         let nid = flat.get_index(scope, i);
         let tr_v = flat.get_index(scope, i + 1);
         i += 2;
-        let (Some(nid), Some(tr)) = (
-            nid,
-            tr_v.and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        ) else {
+        let (Some(nid), Some(tr)) = (nid, tr_v.and_then(as_obj)) else {
             continue;
         };
-        let Some(el) =
-            get_prop(scope, tr, "el").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(el) = prop_obj(scope, tr, "el") else {
             continue;
         };
         let hit = if let Some(ss) = scan_set {
@@ -484,20 +430,13 @@ pub(super) fn cancel_transitions_in_subtree(
         if !hit {
             continue;
         }
-        if let Some(timers) =
-            get_prop(scope, tr, "timers").and_then(|v| Local::<v8::Map>::try_from(v).ok())
-        {
+        if let Some(timers) = prop_map(scope, tr, "timers") {
             let tflat = timers.as_array(scope);
             let tlen = tflat.length();
             let mut j = 0u32;
             while j + 1 < tlen {
-                let prop = tflat
-                    .get_index(scope, j)
-                    .map(|v| v.to_rust_string_lossy(scope))
-                    .unwrap_or_default();
-                let tv = tflat
-                    .get_index(scope, j + 1)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+                let prop = idx_str_lossy(scope, tflat, j).unwrap_or_default();
+                let tv = idx_obj(scope, tflat, j + 1);
                 j += 2;
                 if let Some(t) = tv {
                     clear_trans_timers(scope, global, t);
@@ -517,31 +456,23 @@ pub(super) fn cancel_transitions_in_subtree(
     }
 }
 
-pub(super) unsafe extern "C" fn cb_cancel_transitions(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(root) = Local::<v8::Object>::try_from(args.get(0)) else {
+webidl_cb!(pub(super) fn cb_cancel_transitions(scope, args) {
+    let Some(root) = as_obj(args.get(0)) else {
         return;
     };
-    let scan_set = Local::<v8::Object>::try_from(args.get(1)).ok();
+    let scan_set = as_obj(args.get(1));
     let global = scope.get_current_context().global(scope);
     let Some(state) = read_state(scope, global, args.data()) else {
         return;
     };
     cancel_transitions_in_subtree(scope, global, state, root, scan_set, false);
-}
+});
 
-pub(super) unsafe extern "C" fn cb_schedule_transition(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(el) = Local::<v8::Object>::try_from(args.get(0)) else {
+webidl_cb!(pub(super) fn cb_schedule_transition(scope, args) {
+    let Some(el) = as_obj(args.get(0)) else {
         return;
     };
-    if get_prop(scope, el, "nodeType").and_then(|v| v.int32_value(scope)) != Some(1) {
+    if prop_i32(scope, el, "nodeType") != Some(1) {
         return;
     }
     let global = scope.get_current_context().global(scope);
@@ -551,7 +482,7 @@ pub(super) unsafe extern "C" fn cb_schedule_transition(info: *const FunctionCall
     if let Some(tp) = st_set(scope, state, ST_TRANS_PENDING) {
         let _ = tp.add(scope, el.into());
     }
-}
+});
 
 fn split_top_commas(s: &str) -> Vec<&str> {
     let mut out = Vec::new();
@@ -641,16 +572,12 @@ fn adopted_sheets_obj_fast<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     doc: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    if let Some(arr) = get_prop(scope, doc, "_adoptedStyleSheets")
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    if let Some(arr) = prop_arr(scope, doc, "_adoptedStyleSheets") {
         return Some(arr.into());
     }
     let ak = v8_str(scope, "adoptedStyleSheets");
     if doc.has_own_property(scope, ak.into()).unwrap_or(false) {
-        return doc
-            .get(scope, ak.into())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        return doc.get(scope, ak.into()).and_then(as_obj);
     }
     None
 }
@@ -659,12 +586,10 @@ fn adopted_sheets_len_fast(scope: &mut v8::PinScope<'_, '_>, doc: Local<'_, v8::
     let Some(adopted) = adopted_sheets_obj_fast(scope, doc) else {
         return 0;
     };
-    if let Ok(arr) = Local::<v8::Array>::try_from(adopted) {
+    if let Some(arr) = as_arr(adopted) {
         return arr.length();
     }
-    get_prop(scope, adopted, "length")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0)
+    prop_u32(scope, adopted, "length").unwrap_or(0)
 }
 
 /// Fast O(adoptedStyleSheets.length) signature for `document.adoptedStyleSheets`.
@@ -675,28 +600,20 @@ fn adopted_sig_fast(scope: &mut v8::PinScope<'_, '_>, doc: Local<'_, v8::Object>
     let Some(adopted) = adopted_sheets_obj_fast(scope, doc) else {
         return 0;
     };
-    let alen = if let Ok(arr) = Local::<v8::Array>::try_from(adopted) {
+    let alen = if let Some(arr) = as_arr(adopted) {
         arr.length()
     } else {
-        get_prop(scope, adopted, "length")
-            .and_then(|v| v.uint32_value(scope))
-            .unwrap_or(0)
+        prop_u32(scope, adopted, "length").unwrap_or(0)
     };
     if alen == 0 {
         return 0;
     }
     let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ u64::from(alen);
     for i in 0..alen.min(4_096) {
-        if let Some(sh) = adopted
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(sh) = idx_obj(scope, adopted, i) {
             let id_hash = u64::from(sh.get_identity_hash().get() as u32);
-            let rlen = get_prop(scope, sh, "_rules")
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                .map_or(0, |a| u64::from(a.length()));
-            let dis =
-                u64::from(get_prop(scope, sh, "disabled").is_some_and(|v| v.boolean_value(scope)));
+            let rlen = prop_arr(scope, sh, "_rules").map_or(0, |a| u64::from(a.length()));
+            let dis = u64::from(prop_bool(scope, sh, "disabled"));
             h = (h ^ id_hash).wrapping_mul(0x0100_0000_01b3);
             h = (h ^ ((rlen << 1) | dis)).wrapping_mul(0x0100_0000_01b3);
         }
@@ -734,9 +651,7 @@ pub(super) fn animation_css_gate(
             true
         } else {
             v8::tc_scope!(let tc, scope);
-            if let Some(doc) =
-                get_prop(tc, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(doc) = prop_obj(tc, global, "document") {
                 if adopted_sheets_len_fast(tc, doc) > 0 {
                     true
                 } else {
@@ -784,9 +699,7 @@ pub(super) fn animation_css_gate(
     st_set_f64(scope, state, ST_ANIM_CSS_PROBE_EPOCH, epoch);
     let possible = {
         v8::tc_scope!(let tc, scope);
-        if let Some(doc) =
-            get_prop(tc, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(doc) = prop_obj(tc, global, "document") {
             let has_adopted = adopted_sheets_len_fast(tc, doc) > 0;
             if has_adopted {
                 true
@@ -834,26 +747,17 @@ fn collect_rule_selectors_depth(
     if depth >= 64 || scope.is_execution_terminating() {
         return;
     }
-    let len = get_prop(scope, rules, "length")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0)
-        .min(65_536);
+    let len = prop_u32(scope, rules, "length").unwrap_or(0).min(65_536);
     for i in 0..len {
         if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
             break;
         }
-        let Some(r) = rules
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(r) = idx_obj(scope, rules, i) else {
             continue;
         };
-        let rtype = get_prop(scope, r, "type")
-            .and_then(|v| v.int32_value(scope))
-            .unwrap_or(0);
+        let rtype = prop_i32(scope, r, "type").unwrap_or(0);
         if rtype == 1 {
-            let text = get_prop(scope, r, "style")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            let text = prop_obj(scope, r, "style")
                 .and_then(|st| get_prop(scope, st, "cssText"))
                 .filter(|v| !v.is_null_or_undefined())
                 .map(|v| v.to_rust_string_lossy(scope))
@@ -889,9 +793,7 @@ fn collect_rule_selectors_depth(
                     }
                 }
             }
-        } else if let Some(sub) =
-            get_prop(scope, r, "cssRules").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        } else if let Some(sub) = prop_obj(scope, r, "cssRules") {
             collect_rule_selectors_depth(scope, probe_el, sub, sels, tsels, depth + 1);
         }
     }
@@ -905,9 +807,7 @@ pub(super) fn doc_has_inline_style(
         return has;
     }
     v8::tc_scope!(let tc, scope);
-    let Some(doc) =
-        get_prop(tc, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(doc) = prop_obj(tc, global, "document") else {
         return true;
     };
     let q = v8_str(tc, "[style]");
@@ -928,21 +828,12 @@ fn rebuild_anim_candidate_selectors(
     let sheets_ok = {
         v8::tc_scope!(let tc, scope);
         let div_tag = v8_str(tc, "div");
-        let probe_el = call_method(tc, doc, "createElement", &[div_tag.into()])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-        if let (Some(probe_el), Some(sheets)) = (
-            probe_el,
-            get_prop(tc, doc, "styleSheets").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        ) {
-            let slen = get_prop(tc, sheets, "length")
-                .and_then(|v| v.uint32_value(tc))
-                .unwrap_or(0);
+        let probe_el = call_method(tc, doc, "createElement", &[div_tag.into()]).and_then(as_obj);
+        if let (Some(probe_el), Some(sheets)) = (probe_el, prop_obj(tc, doc, "styleSheets")) {
+            let slen = prop_u32(tc, sheets, "length").unwrap_or(0);
             let mut ok = true;
             for i in 0..slen {
-                let Some(sh) = sheets
-                    .get_index(tc, i)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                else {
+                let Some(sh) = idx_obj(tc, sheets, i) else {
                     continue;
                 };
                 let rules_opt = {
@@ -958,25 +849,18 @@ fn rebuild_anim_candidate_selectors(
                     ok = false;
                     break;
                 };
-                if let Some(rules) = r_inner.and_then(|v| Local::<v8::Object>::try_from(v).ok()) {
+                if let Some(rules) = r_inner.and_then(as_obj) {
                     collect_rule_selectors(tc, probe_el, rules, &mut sels, &mut tsels);
                 }
             }
             if ok {
                 if let Some(adopted) = adopted_sheets_obj_fast(tc, doc) {
-                    let alen = get_prop(tc, adopted, "length")
-                        .and_then(|v| v.uint32_value(tc))
-                        .unwrap_or(0);
+                    let alen = prop_u32(tc, adopted, "length").unwrap_or(0);
                     for i in 0..alen {
-                        let Some(sh) = adopted
-                            .get_index(tc, i)
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                        else {
+                        let Some(sh) = idx_obj(tc, adopted, i) else {
                             continue;
                         };
-                        if let Some(rules) = get_prop(tc, sh, "cssRules")
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                        {
+                        if let Some(rules) = prop_obj(tc, sh, "cssRules") {
                             collect_rule_selectors(tc, probe_el, rules, &mut sels, &mut tsels);
                         }
                     }
@@ -1015,9 +899,7 @@ pub(super) fn anim_candidate_selector(
     // (stylesheet_epoch, cssom_gen, adopted_sig_fast) with ZERO querySelectorAll,
     // ZERO <style>.textContent copy, and ZERO cssRules traversal on normal DOM edits.
     if let Some(sheet_ep) = with_dom_host(scope, |h| h.stylesheet_epoch()) {
-        let Some(doc) =
-            get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(doc) = prop_obj(scope, global, "document") else {
             let null_v: Local<v8::Value> = v8::null(scope).into();
             let neg1 = v8::Number::new(scope, -1.0);
             state.set_index(scope, ST_ANIM_SEL_SHEET_EPOCH, neg1.into());
@@ -1061,9 +943,7 @@ pub(super) fn anim_candidate_selector(
     st_set_f64(scope, state, ST_ANIM_SEL_EPOCH, epoch);
     st_set_i32(scope, state, ST_ANIM_SEL_CSSOM_GEN, gen);
     let mut sig = gen.to_string();
-    let Some(doc) =
-        get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(doc) = prop_obj(scope, global, "document") else {
         let null_v: Local<v8::Value> = v8::null(scope).into();
         state.set_index(scope, ST_ANIM_SEL_SIG, null_v);
         state.set_index(scope, ST_ANIM_SEL, null_v);
@@ -1073,20 +953,11 @@ pub(super) fn anim_candidate_selector(
     let sig_ok = {
         v8::tc_scope!(let tc, scope);
         let q = v8_str(tc, "style, link[rel~=\"stylesheet\"]");
-        if let Some(list) = call_method(tc, doc, "querySelectorAll", &[q.into()])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            let len = get_prop(tc, list, "length")
-                .and_then(|v| v.uint32_value(tc))
-                .unwrap_or(0);
+        if let Some(list) = call_method(tc, doc, "querySelectorAll", &[q.into()]).and_then(as_obj) {
+            let len = prop_u32(tc, list, "length").unwrap_or(0);
             for i in 0..len {
-                if let Some(n) = list
-                    .get_index(tc, i)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
-                    let tag = get_prop(tc, n, "tagName")
-                        .map(|v| v.to_rust_string_lossy(tc))
-                        .unwrap_or_default();
+                if let Some(n) = idx_obj(tc, list, i) {
+                    let tag = prop_str_lossy(tc, n, "tagName").unwrap_or_default();
                     sig.push('|');
                     if tag == "STYLE" {
                         let tc_len = get_prop(tc, n, "textContent")
@@ -1106,21 +977,13 @@ pub(super) fn anim_candidate_selector(
                 }
             }
             if let Some(adopted) = adopted_sheets_obj_fast(tc, doc) {
-                let alen = get_prop(tc, adopted, "length")
-                    .and_then(|v| v.uint32_value(tc))
-                    .unwrap_or(0);
+                let alen = prop_u32(tc, adopted, "length").unwrap_or(0);
                 if alen > 0 {
                     sig.push_str("|a");
                     sig.push_str(&alen.to_string());
                     for i in 0..alen {
-                        if let Some(sh) = adopted
-                            .get_index(tc, i)
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                        {
-                            let rlen = get_prop(tc, sh, "_rules")
-                                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                                .map(|a| a.length())
-                                .unwrap_or(0);
+                        if let Some(sh) = idx_obj(tc, adopted, i) {
+                            let rlen = prop_arr(tc, sh, "_rules").map(|a| a.length()).unwrap_or(0);
                             sig.push(':');
                             sig.push_str(&rlen.to_string());
                         }

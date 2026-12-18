@@ -9,8 +9,11 @@
 use crate::webidl::blob_form_d1e::{get_prop, set_prop, v8_str};
 use crate::webidl::csp_report_d2::{get_priv, set_priv};
 use crate::webidl::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot, RawCb};
+use crate::webidl::v8_util::{
+    as_arr, as_fn, as_obj, prop_map, prop_obj, prop_str, set_prop_str, webidl_cb,
+};
 use crate::webidl::worker_d1m::call_method;
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
+use v8::{Local, PropertyAttribute};
 
 const PRIV_OPS_FETCH_HOOKED: &str = "diting:ops_fetch_sec_hooked";
 
@@ -1082,9 +1085,7 @@ pub(crate) fn ensure_ops_fetch_hooked(
     if get_priv(scope, global, PRIV_OPS_FETCH_HOOKED).is_some() {
         return;
     }
-    let Some(ops) =
-        get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(ops) = prop_obj(scope, global, "_OPS") else {
         return;
     };
     if !get_prop(scope, ops, "op_fetch_url").is_some_and(|v| v.is_function()) {
@@ -1112,9 +1113,7 @@ fn push_map_queue(
     key: &str,
     val: Local<'_, v8::Value>,
 ) {
-    let map = match get_prop(scope, global, map_name)
-        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
-    {
+    let map = match prop_map(scope, global, map_name) {
         Some(m) => m,
         None => {
             let m = v8::Map::new(scope);
@@ -1128,10 +1127,7 @@ fn push_map_queue(
         map.clear();
     }
     let kv = v8_str(scope, key);
-    let arr = match map
-        .get(scope, kv.into())
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    let arr = match map.get(scope, kv.into()).and_then(as_arr) {
         Some(a) => a,
         None => {
             let a = v8::Array::new(scope, 0);
@@ -1149,8 +1145,7 @@ fn resolve_elem_url(
     el: Local<'_, v8::Object>,
     raw: &str,
 ) -> (String, String) {
-    let owner_doc_url = get_prop(scope, el, "ownerDocument")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let owner_doc_url = prop_obj(scope, el, "ownerDocument")
         .and_then(|d| {
             get_prop(scope, d, "_url")
                 .or_else(|| get_prop(scope, d, "URL"))
@@ -1159,15 +1154,13 @@ fn resolve_elem_url(
         })
         .filter(|s| !s.is_empty() && s != "about:blank")
         .unwrap_or_else(|| {
-            get_prop(scope, global, "location")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            prop_obj(scope, global, "location")
                 .and_then(|l| get_prop(scope, l, "href"))
                 .filter(|v| v.is_string())
                 .map(|v| v.to_rust_string_lossy(scope))
                 .unwrap_or_default()
         });
-    let base_uri = get_prop(scope, el, "ownerDocument")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let base_uri = prop_obj(scope, el, "ownerDocument")
         .and_then(|d| get_prop(scope, d, "baseURI"))
         .filter(|v| v.is_string())
         .map(|v| v.to_rust_string_lossy(scope))
@@ -1192,7 +1185,7 @@ pub(crate) fn record_inserted_subresource_meta(
     global: Local<'_, v8::Object>,
     node: Local<'_, v8::Value>,
 ) {
-    let Ok(el) = Local::<v8::Object>::try_from(node) else {
+    let Some(el) = as_obj(node) else {
         return;
     };
     let tag = get_prop(scope, el, "localName")
@@ -1242,17 +1235,13 @@ pub(crate) fn record_inserted_subresource_meta(
     };
     ensure_ops_fetch_hooked(scope, global);
     let integrity = attr_str(scope, "integrity");
-    let nonce = get_prop(scope, el, "nonce")
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope))
+    let nonce = prop_str(scope, el, "nonce")
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| attr_str(scope, "nonce"));
     let has_cors = has_attr(scope, "crossorigin");
     let (resolved, owner_doc_url) = resolve_elem_url(scope, global, el, raw_url.trim());
     if is_script {
-        if let Some(ops) =
-            get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(ops) = prop_obj(scope, global, "_OPS") {
             let k = v8_str(scope, "__record_script_meta__");
             let payload = v8_str(
                 scope,
@@ -1280,9 +1269,7 @@ pub(crate) fn record_inserted_subresource_meta(
     set_prop(scope, meta, "hasCors", cv.into());
     set_prop(scope, meta, "ownerDocUrl", ov.into());
     set_prop(scope, meta, "el", el.into());
-    if let Some(od) =
-        get_prop(scope, el, "ownerDocument").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(od) = prop_obj(scope, el, "ownerDocument") {
         set_prop(scope, meta, "ownerDoc", od.into());
         if let Some(ow) = get_prop(scope, od, "_win")
             .or_else(|| get_prop(scope, od, "defaultView"))
@@ -1310,8 +1297,7 @@ pub(crate) fn record_pending_img_meta(
 ) {
     ensure_ops_fetch_hooked(scope, global);
     let meta = v8::Object::new(scope);
-    let dv = v8_str(scope, "img");
-    set_prop(scope, meta, "dest", dv.into());
+    set_prop_str(scope, meta, "dest", "img");
     set_prop(scope, meta, "el", el.into());
     push_map_queue(
         scope,
@@ -1336,10 +1322,9 @@ pub(crate) fn record_pending_iframe_csp(
         .filter(|v| v.is_string())
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
-    let parent_req = get_prop(scope, el, "ownerDocument")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let parent_req = prop_obj(scope, el, "ownerDocument")
         .and_then(|d| get_prop(scope, d, "__diting_iframeCsp"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .and_then(|c| get_prop(scope, c, "requiredCsp"))
         .filter(|v| v.is_string())
         .map(|v| v.to_rust_string_lossy(scope))
@@ -1348,8 +1333,7 @@ pub(crate) fn record_pending_iframe_csp(
     let effective = if child_attr.is_empty() && parent_req.is_empty() {
         String::new()
     } else {
-        get_prop(scope, global, "_OPS")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        prop_obj(scope, global, "_OPS")
             .and_then(|ops| {
                 let pobj = v8::Object::new(scope);
                 let pr = v8_str(scope, &parent_req);
@@ -1403,16 +1387,8 @@ pub(crate) fn record_pending_iframe_csp(
     );
 }
 
-unsafe extern "C" fn cb_fetch_sec_wrap(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Some(orig_fetch) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_fetch_sec_wrap(scope, global, args, mut rv) {
+    let Some(orig_fetch) = read_patch_slot(scope, args.data()).and_then(as_fn) else {
         return;
     };
     ensure_ops_fetch_hooked(scope, global);
@@ -1421,21 +1397,18 @@ unsafe extern "C" fn cb_fetch_sec_wrap(info: *const FunctionCallbackInfo) {
     if args.length() >= 1 {
         let input = args.get(0);
         let init = args.get(1);
-        let integ_opt = Local::<v8::Object>::try_from(init)
-            .ok()
+        let integ_opt = as_obj(init)
             .and_then(|o| get_prop(scope, o, "integrity"))
             .filter(|v| v.is_string())
             .or_else(|| {
-                Local::<v8::Object>::try_from(input)
-                    .ok()
+                as_obj(input)
                     .and_then(|o| get_prop(scope, o, "integrity"))
                     .filter(|v| v.is_string())
             })
             .map(|v| v.to_rust_string_lossy(scope))
             .filter(|s| !s.trim().is_empty());
         if let Some(integ) = integ_opt {
-            let raw_u = Local::<v8::Object>::try_from(input)
-                .ok()
+            let raw_u = as_obj(input)
                 .and_then(|o| get_prop(scope, o, "url"))
                 .filter(|v| v.is_string())
                 .map(|v| v.to_rust_string_lossy(scope))
@@ -1445,8 +1418,7 @@ unsafe extern "C" fn cb_fetch_sec_wrap(info: *const FunctionCallbackInfo) {
                         .map(|s| s.to_rust_string_lossy(scope))
                 })
                 .unwrap_or_default();
-            let base = get_prop(scope, global, "location")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            let base = prop_obj(scope, global, "location")
                 .and_then(|l| get_prop(scope, l, "href"))
                 .filter(|v| v.is_string())
                 .map(|v| v.to_rust_string_lossy(scope))
@@ -1477,7 +1449,7 @@ unsafe extern "C" fn cb_fetch_sec_wrap(info: *const FunctionCallbackInfo) {
     if let Some(res) = orig_fetch.call(scope, args.this().into(), &fwd) {
         rv.set(res);
     }
-}
+});
 
 pub(super) fn install_fetch_sec_wrapper(
     scope: &mut v8::PinScope<'_, '_>,

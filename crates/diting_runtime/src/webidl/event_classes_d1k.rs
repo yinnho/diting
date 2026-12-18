@@ -5,7 +5,7 @@
 //!
 //! Replaces: `event_classes.js`
 
-use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::{self, FunctionCallbackArguments, Local};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::convert::throw_type_error;
@@ -35,7 +35,10 @@ pub(crate) fn event_classes_d1k_external_refs() -> [RawCb; 12] {
 // 0: _evx WeakMap
 // 1: key name table (Array of strings for Smi-indexed _evxProps/_evxRo getters/setters)
 
-use super::v8_util::read_slot_arr as evx_arr;
+use super::v8_util::{
+    as_arr, as_obj, prop_bool, prop_f64, prop_fn, prop_obj, read_slot_arr as evx_arr,
+    set_prop_bool, set_prop_str, webidl_cb,
+};
 
 fn evx_wm<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -44,7 +47,7 @@ fn evx_wm<'s>(
 ) -> Option<Local<'s, v8::Object>> {
     evx_arr(scope, global, slot)
         .and_then(|a| a.get_index(scope, 0))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
 }
 
 fn evx_intern_key(
@@ -55,7 +58,7 @@ fn evx_intern_key(
 ) -> i32 {
     let Some(keys) = evx_arr(scope, global, slot)
         .and_then(|a| a.get_index(scope, 1))
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        .and_then(as_arr)
     else {
         return -1;
     };
@@ -81,23 +84,18 @@ fn evx_key_at<'s>(
 ) -> Option<Local<'s, v8::Value>> {
     evx_arr(scope, global, slot)
         .and_then(|a| a.get_index(scope, 1))
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        .and_then(as_arr)
         .and_then(|keys| keys.get_index(scope, kidx as u32))
 }
 
-unsafe extern "C" fn cb_evx_guard(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_evx_guard(scope, args, mut rv) {
     let s = args.get(0);
     if !s.boolean_value(scope) {
         throw_type_error(scope, "Illegal invocation");
         return;
     }
     rv.set(s);
-}
+});
 
 fn evx_lookup_or_throw<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -106,7 +104,7 @@ fn evx_lookup_or_throw<'s>(
     this: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
     let wm = evx_wm(scope, global, slot)?;
-    let got = wm_get(scope, wm, this.into()).and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let got = wm_get(scope, wm, this.into()).and_then(as_obj);
     if got.is_none() {
         throw_type_error(scope, "Illegal invocation");
     }
@@ -114,12 +112,7 @@ fn evx_lookup_or_throw<'s>(
 }
 
 // packed data: (slot << 10) | kidx
-unsafe extern "C" fn cb_evx_prop_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_evx_prop_get(scope, args, mut rv) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let (slot, kidx) = (packed >> 10, packed & 1023);
     let global = scope.get_current_context().global(scope);
@@ -131,13 +124,9 @@ unsafe extern "C" fn cb_evx_prop_get(info: *const FunctionCallbackInfo) {
             rv.set(v);
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_evx_prop_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_evx_prop_set(scope, args) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let (slot, kidx) = (packed >> 10, packed & 1023);
     let global = scope.get_current_context().global(scope);
@@ -147,7 +136,7 @@ unsafe extern "C" fn cb_evx_prop_set(info: *const FunctionCallbackInfo) {
     if let Some(k) = evx_key_at(scope, global, slot, kidx) {
         s.set(scope, k, args.get(0));
     }
-}
+});
 
 fn install_evx_accessors(
     scope: &mut v8::PinScope<'_, '_>,
@@ -157,9 +146,7 @@ fn install_evx_accessors(
     keys: &[&str],
     writable: bool,
 ) {
-    let Some(proto) =
-        get_prop(scope, ctor, "prototype").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(proto) = prop_obj(scope, ctor, "prototype") else {
         return;
     };
     for &k in keys {
@@ -180,11 +167,7 @@ fn install_evx_accessors(
     }
 }
 
-unsafe extern "C" fn cb_evx_props(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_evx_props(scope, args) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     let (Ok(ctor), Ok(keys_arr)) = (
@@ -202,13 +185,9 @@ unsafe extern "C" fn cb_evx_props(info: *const FunctionCallbackInfo) {
     }
     let refs: Vec<&str> = keys.iter().map(|s| s.as_str()).collect();
     install_evx_accessors(scope, global, slot, ctor, &refs, true);
-}
+});
 
-unsafe extern "C" fn cb_evx_ro(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_evx_ro(scope, args) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     let (Ok(ctor), Ok(keys_arr)) = (
@@ -226,24 +205,16 @@ unsafe extern "C" fn cb_evx_ro(info: *const FunctionCallbackInfo) {
     }
     let refs: Vec<&str> = keys.iter().map(|s| s.as_str()).collect();
     install_evx_accessors(scope, global, slot, ctor, &refs, false);
-}
+});
 
 // =========================================================================
 // Unhandled / handled promise rejection routing
 // =========================================================================
 
-unsafe extern "C" fn cb_unhandled_rejection(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_unhandled_rejection(scope, global, args, mut rv) {
     let promise = args.get(0);
     let reason = args.get(1);
-    if let Some(pre) = get_prop(scope, global, "PromiseRejectionEvent")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    if let Some(pre) = prop_fn(scope, global, "PromiseRejectionEvent") {
         let init = v8::Object::new(scope);
         let tv = v8::Boolean::new(scope, true);
         set_prop(scope, init, "promise", promise);
@@ -252,12 +223,9 @@ unsafe extern "C" fn cb_unhandled_rejection(info: *const FunctionCallbackInfo) {
         let ty = v8_str(scope, "unhandledrejection");
         if let Some(ev) = pre.new_instance(scope, &[ty.into(), init.into()]) {
             let _ = call_method(scope, global, "dispatchEvent", &[ev.into()]);
-            let dp =
-                get_prop(scope, ev, "defaultPrevented").is_some_and(|v| v.boolean_value(scope));
+            let dp = prop_bool(scope, ev, "defaultPrevented");
             if !dp {
-                if let Some(cons) = get_prop(scope, global, "console")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
+                if let Some(cons) = prop_obj(scope, global, "console") {
                     let msg = v8_str(scope, "Uncaught (in promise)");
                     v8::tc_scope!(let tc, scope);
                     let _ = call_method(tc, cons, "error", &[msg.into(), reason]);
@@ -266,18 +234,11 @@ unsafe extern "C" fn cb_unhandled_rejection(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set(v8::Boolean::new(scope, true).into());
-}
+});
 
-unsafe extern "C" fn cb_handled_rejection(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_handled_rejection(scope, global, args) {
     let promise = args.get(0);
-    if let Some(pre) = get_prop(scope, global, "PromiseRejectionEvent")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    if let Some(pre) = prop_fn(scope, global, "PromiseRejectionEvent") {
         let init = v8::Object::new(scope);
         set_prop(scope, init, "promise", promise);
         let ty = v8_str(scope, "rejectionhandled");
@@ -285,7 +246,7 @@ unsafe extern "C" fn cb_handled_rejection(info: *const FunctionCallbackInfo) {
             let _ = call_method(scope, global, "dispatchEvent", &[ev.into()]);
         }
     }
-}
+});
 
 // =========================================================================
 // Event subclass constructors (Reflect.construct(Event, [t, o], newTarget))
@@ -355,12 +316,7 @@ fn opt_bool<'s>(
     v8::Boolean::new(scope, b).into()
 }
 
-unsafe extern "C" fn cb_ev_sub_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_ev_sub_ctor(scope, args, mut rv) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let (slot, kind) = (packed >> 5, packed & 31);
     let global = scope.get_current_context().global(scope);
@@ -389,13 +345,8 @@ unsafe extern "C" fn cb_ev_sub_ctor(info: *const FunctionCallbackInfo) {
             .and_then(|obj| get_prop(scope, obj, "formData"))
             .filter(|v| !v.is_null_or_undefined());
         let is_fd = fd_v.is_some_and(|v| {
-            get_prop(scope, global, "FormData")
-                .and_then(|c| Local::<v8::Object>::try_from(c).ok())
-                .and_then(|c| {
-                    Local::<v8::Object>::try_from(v)
-                        .ok()
-                        .and_then(|o| o.instance_of(scope, c))
-                })
+            prop_obj(scope, global, "FormData")
+                .and_then(|c| as_obj(v).and_then(|o| o.instance_of(scope, c)))
                 .unwrap_or(false)
         });
         if !is_fd {
@@ -434,10 +385,10 @@ unsafe extern "C" fn cb_ev_sub_ctor(info: *const FunctionCallbackInfo) {
     } else {
         o_raw
     };
-    let o = Local::<v8::Object>::try_from(o_arg).ok();
+    let o = as_obj(o_arg);
 
     let (Some(refl), Some(ev_ctor)) = (
-        get_prop(scope, global, "Reflect").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        prop_obj(scope, global, "Reflect"),
         get_prop(scope, global, "Event"),
     ) else {
         return;
@@ -452,7 +403,7 @@ unsafe extern "C" fn cb_ev_sub_ctor(info: *const FunctionCallbackInfo) {
         "construct",
         &[ev_ctor, call_arr.into(), new_target],
     )
-    .and_then(|v| Local::<v8::Object>::try_from(v).ok()) else {
+    .and_then(as_obj) else {
         return;
     };
 
@@ -583,7 +534,7 @@ unsafe extern "C" fn cb_ev_sub_ctor(info: *const FunctionCallbackInfo) {
                 .and_then(|obj| get_prop(scope, obj, "ports"))
                 .filter(|v| !v.is_undefined())
             {
-                if let Ok(arr) = Local::<v8::Array>::try_from(raw_p) {
+                if let Some(arr) = as_arr(raw_p) {
                     const MAX_EVENT_PORTS: u32 = 4_096;
                     if arr.length() > MAX_EVENT_PORTS {
                         let msg = v8_str(
@@ -699,13 +650,9 @@ unsafe extern "C" fn cb_ev_sub_ctor(info: *const FunctionCallbackInfo) {
         wm_set(scope, wm, inst.into(), s.into());
     }
     rv.set(inst.into());
-}
+});
 
-unsafe extern "C" fn cb_init_ui_event(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_init_ui_event(scope, args) {
     if args.length() < 1 {
         throw_type_error(
             scope,
@@ -737,13 +684,9 @@ unsafe extern "C" fn cb_init_ui_event(info: *const FunctionCallbackInfo) {
     };
     set_prop(scope, s, "view", view);
     set_prop(scope, s, "detail", detail);
-}
+});
 
-unsafe extern "C" fn cb_init_mouse_event(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_init_mouse_event(scope, args) {
     if args.length() < 1 {
         throw_type_error(
             scope,
@@ -799,8 +742,7 @@ unsafe extern "C" fn cb_init_mouse_event(info: *const FunctionCallbackInfo) {
         ("metaKey", 12),
     ] {
         let b = args.get(i).boolean_value(scope);
-        let bv = v8::Boolean::new(scope, b);
-        set_prop(scope, s, k, bv.into());
+        set_prop_bool(scope, s, k, b);
     }
     let rt = if args.get(14).is_undefined() {
         v8::null(scope).into()
@@ -808,14 +750,9 @@ unsafe extern "C" fn cb_init_mouse_event(info: *const FunctionCallbackInfo) {
         args.get(14)
     };
     set_prop(scope, s, "relatedTarget", rt);
-}
+});
 
-unsafe extern "C" fn cb_mouse_xy_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_mouse_xy_get(scope, args, mut rv) {
     let kind = args.data().int32_value(scope).unwrap_or(0);
     let global = scope.get_current_context().global(scope);
     let this = args.this();
@@ -831,9 +768,7 @@ unsafe extern "C" fn cb_mouse_xy_get(info: *const FunctionCallbackInfo) {
             }
         }
         2 => {
-            let cx = get_prop(scope, this, "clientX")
-                .and_then(|v| v.number_value(scope))
-                .unwrap_or(0.0);
+            let cx = prop_f64(scope, this, "clientX").unwrap_or(0.0);
             let sx = get_prop(scope, global, "scrollX")
                 .filter(|v| v.boolean_value(scope))
                 .or_else(|| {
@@ -844,9 +779,7 @@ unsafe extern "C" fn cb_mouse_xy_get(info: *const FunctionCallbackInfo) {
             rv.set(v8::Number::new(scope, cx + sx).into());
         }
         3 => {
-            let cy = get_prop(scope, this, "clientY")
-                .and_then(|v| v.number_value(scope))
-                .unwrap_or(0.0);
+            let cy = prop_f64(scope, this, "clientY").unwrap_or(0.0);
             let sy = get_prop(scope, global, "scrollY")
                 .filter(|v| v.boolean_value(scope))
                 .or_else(|| {
@@ -858,13 +791,9 @@ unsafe extern "C" fn cb_mouse_xy_get(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
-unsafe extern "C" fn cb_init_kbd_comp_event(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_init_kbd_comp_event(scope, args) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let (slot, is_comp) = (packed >> 1, (packed & 1) != 0);
     if args.length() < 1 {
@@ -899,16 +828,14 @@ unsafe extern "C" fn cb_init_kbd_comp_event(info: *const FunctionCallbackInfo) {
         } else {
             args.get(4).to_rust_string_lossy(scope)
         };
-        let dv = v8_str(scope, &ds);
-        set_prop(scope, s, "data", dv.into());
+        set_prop_str(scope, s, "data", &ds);
     } else {
         let ks = if args.get(4).is_undefined() {
             String::new()
         } else {
             args.get(4).to_rust_string_lossy(scope)
         };
-        let kv = v8_str(scope, &ks);
-        set_prop(scope, s, "key", kv.into());
+        set_prop_str(scope, s, "key", &ks);
         let loc = if args.get(5).boolean_value(scope) {
             args.get(5)
         } else {
@@ -922,11 +849,10 @@ unsafe extern "C" fn cb_init_kbd_comp_event(info: *const FunctionCallbackInfo) {
             ("metaKey", 9),
         ] {
             let b = args.get(i).boolean_value(scope);
-            let bv = v8::Boolean::new(scope, b);
-            set_prop(scope, s, k, bv.into());
+            set_prop_bool(scope, s, k, b);
         }
     }
-}
+});
 
 fn make_ev_subclass<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -939,12 +865,9 @@ fn make_ev_subclass<'s>(
 ) -> Local<'s, v8::Function> {
     let d: Local<v8::Value> = v8::Integer::new(scope, (slot << 5) | kind).into();
     let ctor = mk_ctor(scope, cb_ev_sub_ctor, name, len, d);
-    if let Some(parent) =
-        get_prop(scope, global, parent_name).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(parent) = prop_obj(scope, global, parent_name) {
         if let (Some(cp), Some(pp)) = (
-            get_prop(scope, ctor.into(), "prototype")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+            prop_obj(scope, ctor.into(), "prototype"),
             get_prop(scope, parent, "prototype"),
         ) {
             cp.set_prototype(scope, pp);
@@ -973,10 +896,9 @@ pub fn install_event_classes(scope: &mut v8::PinScope<'_, '_>, global: Local<'_,
     install_hidden_val(scope, global, "_evxRo", f_ro.into());
 
     // Register unhandledrejection / rejectionhandled on Deno.core while Deno is still on globalThis
-    if let Some(core) = get_prop(scope, global, "Deno")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(core) = prop_obj(scope, global, "Deno")
         .and_then(|d| get_prop(scope, d, "core"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     {
         if get_prop(scope, core, "setUnhandledPromiseRejectionHandler")
             .is_some_and(|v| v.is_function())
@@ -1004,18 +926,14 @@ pub fn install_event_classes(scope: &mut v8::PinScope<'_, '_>, global: Local<'_,
 
     // 1. UIEvent
     let uie = make_ev_subclass(scope, global, slot, "UIEvent", 1, 0, "Event");
-    let uie_p = get_prop(scope, uie.into(), "prototype")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .unwrap();
+    let uie_p = prop_obj(scope, uie.into(), "prototype").unwrap();
     let f_iui = mk_fn(scope, cb_init_ui_event, "initUIEvent", 5, slot_v);
     set_prop(scope, uie_p, "initUIEvent", f_iui.into());
     install_evx_accessors(scope, global, slot, uie.into(), &["view", "detail"], true);
 
     // 2. MouseEvent
     let me = make_ev_subclass(scope, global, slot, "MouseEvent", 1, 1, "UIEvent");
-    let me_p = get_prop(scope, me.into(), "prototype")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .unwrap();
+    let me_p = prop_obj(scope, me.into(), "prototype").unwrap();
     let f_ime = mk_fn(scope, cb_init_mouse_event, "initMouseEvent", 15, slot_v);
     set_prop(scope, me_p, "initMouseEvent", f_ime.into());
     install_evx_accessors(
@@ -1049,9 +967,7 @@ pub fn install_event_classes(scope: &mut v8::PinScope<'_, '_>, global: Local<'_,
 
     // 3. KeyboardEvent
     let ke = make_ev_subclass(scope, global, slot, "KeyboardEvent", 1, 2, "UIEvent");
-    let ke_p = get_prop(scope, ke.into(), "prototype")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .unwrap();
+    let ke_p = prop_obj(scope, ke.into(), "prototype").unwrap();
     let d_ke: Local<v8::Value> = v8::Integer::new(scope, slot << 1).into();
     let f_ike = mk_fn(scope, cb_init_kbd_comp_event, "initKeyboardEvent", 10, d_ke);
     set_prop(scope, ke_p, "initKeyboardEvent", f_ike.into());
@@ -1095,9 +1011,7 @@ pub fn install_event_classes(scope: &mut v8::PinScope<'_, '_>, global: Local<'_,
     );
 
     let ce = make_ev_subclass(scope, global, slot, "CompositionEvent", 1, 7, "UIEvent");
-    let ce_p = get_prop(scope, ce.into(), "prototype")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .unwrap();
+    let ce_p = prop_obj(scope, ce.into(), "prototype").unwrap();
     let d_ce: Local<v8::Value> = v8::Integer::new(scope, (slot << 1) | 1).into();
     let f_ice = mk_fn(
         scope,

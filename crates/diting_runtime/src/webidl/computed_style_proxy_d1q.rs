@@ -19,6 +19,7 @@ use super::computed_style_tables_d1q::COMPUTED_PROPS_KEBAB;
 use super::crypto_keys_d1p::{set_bool, set_str};
 use super::dom_shims_d1c::install_hidden_val;
 use super::finalize_window::{make_native_fn, new_weak_map, RawCb};
+use super::v8_util::{as_arr, as_obj, as_set, idx_obj, prop_obj, prop_u32, webidl_cb};
 
 pub(super) fn collect_custom_props(
     scope: &mut v8::PinScope<'_, '_>,
@@ -36,12 +37,10 @@ pub(super) fn collect_custom_props(
             out.push(name);
         }
     };
-    let rend_opt = ctx
-        .get_index(scope, 3)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let rend_opt = idx_obj(scope, ctx, 3)
         .and_then(|s| get_prop(scope, s, "rendered"))
         .filter(|v| !v.is_null_or_undefined())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        .and_then(as_obj);
     if let Some(rend) = rend_opt {
         if let Some(names) = rend.get_own_property_names(scope, Default::default()) {
             for i in 0..names.length() {
@@ -56,14 +55,10 @@ pub(super) fn collect_custom_props(
     }
     let pseudo_is_none = ctx.get_index(scope, 2).is_none_or(|v| !v.is_string());
     if pseudo_is_none {
-        if let Some(target) = ctx
-            .get_index(scope, 1)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(target) = idx_obj(scope, ctx, 1) {
             const MAX_STYLE_CUSTOM_SCAN: u32 = 16_384;
             v8::tc_scope!(let tc, scope);
-            let len = get_prop(tc, target, "length")
-                .and_then(|v| v.uint32_value(tc))
+            let len = prop_u32(tc, target, "length")
                 .unwrap_or(0)
                 .min(MAX_STYLE_CUSTOM_SCAN);
             for i in 0..len {
@@ -117,24 +112,18 @@ fn css_names_has(
     global: Local<'_, v8::Object>,
     prop: Local<'_, v8::Value>,
 ) -> bool {
-    get_prop(scope, global, "__diting_cssNames")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    prop_obj(scope, global, "__diting_cssNames")
         .and_then(|cn| get_prop(scope, cn, "set"))
-        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
+        .and_then(as_set)
         .and_then(|s| s.has(scope, prop))
         .unwrap_or(false)
 }
 
-pub(super) unsafe extern "C" fn cb_cs_px_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(pub(super) fn cb_cs_px_get(scope, args, mut rv) {
+    let Some(ctx) = as_arr(args.data()) else {
         return;
     };
-    let Ok(target) = Local::<v8::Object>::try_from(args.get(0)) else {
+    let Some(target) = as_obj(args.get(0)) else {
         return;
     };
     let prop = args.get(1);
@@ -250,30 +239,20 @@ pub(super) unsafe extern "C" fn cb_cs_px_get(info: *const FunctionCallbackInfo) 
         return;
     }
     rv.set(v8_str(scope, &val).into());
-}
+});
 
-pub(super) unsafe extern "C" fn cb_cs_px_own_keys(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let empty = Local::<v8::Array>::try_from(args.data())
-        .ok()
-        .is_some_and(|ctx| is_empty_computed_style(scope, ctx));
+webidl_cb!(pub(super) fn cb_cs_px_own_keys(scope, global, args, mut rv) {
+    let empty = as_arr(args.data()).is_some_and(|ctx| is_empty_computed_style(scope, ctx));
     let custom_n = if empty {
         0
     } else {
-        Local::<v8::Array>::try_from(args.data())
-            .ok()
+        as_arr(args.data())
             .map(|ctx| collect_custom_props(scope, global, ctx).len() as u32)
             .unwrap_or(0)
     };
-    let list_opt = get_prop(scope, global, "__diting_cssNames")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let list_opt = prop_obj(scope, global, "__diting_cssNames")
         .and_then(|cn| get_prop(scope, cn, "list"))
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok());
+        .and_then(as_arr);
     let extra_n = list_opt.map(|a| a.length()).unwrap_or(0);
     let base_n = if empty {
         0
@@ -293,18 +272,13 @@ pub(super) unsafe extern "C" fn cb_cs_px_own_keys(info: *const FunctionCallbackI
         }
     }
     rv.set(out.into());
-}
+});
 
-pub(super) unsafe extern "C" fn cb_cs_px_gopd(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(pub(super) fn cb_cs_px_gopd(scope, args, mut rv) {
+    let Some(ctx) = as_arr(args.data()) else {
         return;
     };
-    let Ok(target) = Local::<v8::Object>::try_from(args.get(0)) else {
+    let Some(target) = as_obj(args.get(0)) else {
         return;
     };
     let prop = args.get(1);
@@ -352,15 +326,10 @@ pub(super) unsafe extern "C" fn cb_cs_px_gopd(info: *const FunctionCallbackInfo)
             rv.set(desc);
         }
     }
-}
+});
 
-pub(super) unsafe extern "C" fn cb_cs_px_has(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(target) = Local::<v8::Object>::try_from(args.get(0)) else {
+webidl_cb!(pub(super) fn cb_cs_px_has(scope, args, mut rv) {
+    let Some(target) = as_obj(args.get(0)) else {
         return;
     };
     let prop = args.get(1);
@@ -368,16 +337,13 @@ pub(super) unsafe extern "C" fn cb_cs_px_has(info: *const FunctionCallbackInfo) 
     if prop.is_string() {
         let s = prop.to_rust_string_lossy(scope);
         if let Some(idx) = parse_canonical_uint(&s) {
-            let empty = Local::<v8::Array>::try_from(args.data())
-                .ok()
-                .is_some_and(|ctx| is_empty_computed_style(scope, ctx));
+            let empty = as_arr(args.data()).is_some_and(|ctx| is_empty_computed_style(scope, ctx));
             if empty {
                 rv.set_bool(false);
                 return;
             }
             let total = COMPUTED_PROPS_KEBAB.len()
-                + Local::<v8::Array>::try_from(args.data())
-                    .ok()
+                + as_arr(args.data())
                     .map(|ctx| collect_custom_props(scope, global, ctx).len())
                     .unwrap_or(0);
             rv.set_bool(idx < total);
@@ -389,14 +355,9 @@ pub(super) unsafe extern "C" fn cb_cs_px_has(info: *const FunctionCallbackInfo) 
         }
     }
     rv.set_bool(target.has(scope, prop).unwrap_or(false));
-}
+});
 
-pub(super) unsafe extern "C" fn cb_get_computed_style(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_get_computed_style(scope, args, mut rv) {
     if !super::finalize_ladders::check_min_args(
         scope,
         args.length(),
@@ -412,24 +373,19 @@ pub(super) unsafe extern "C" fn cb_get_computed_style(info: *const FunctionCallb
     let global = scope.get_current_context().global(scope);
     let mut el = args.get(0);
     if !el.boolean_value(scope) {
-        el = get_prop(scope, global, "document")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        el = prop_obj(scope, global, "document")
             .and_then(|d| get_prop(scope, d, "body"))
             .filter(|v| v.boolean_value(scope))
             .unwrap_or_else(|| v8::Object::new(scope).into());
     }
-    let style = Local::<v8::Object>::try_from(el)
-        .ok()
+    let style = as_obj(el)
         .and_then(|eo| {
             get_prop(scope, eo, "style")
                 .filter(|v| v.boolean_value(scope))
                 .or_else(|| get_prop(scope, eo, "_style").filter(|v| v.boolean_value(scope)))
         })
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .or_else(|| {
-            call_global(scope, global, "_newCssDecl", &[])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        })
+        .and_then(as_obj)
+        .or_else(|| call_global(scope, global, "_newCssDecl", &[]).and_then(as_obj))
         .unwrap_or_else(|| v8::Object::new(scope));
 
     let snapshot = get_snapshot_obj(scope, global, el, pseudo_opt.as_deref());
@@ -469,7 +425,7 @@ pub(super) unsafe extern "C" fn cb_get_computed_style(info: *const FunctionCallb
     if let Some(px) = super::dispatch::new_platform_proxy(scope, style, handler) {
         rv.set(px.into());
     }
-}
+});
 
 pub fn install_computed_style(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     let st = v8::Array::new(scope, 2);

@@ -5,10 +5,7 @@
 //! detached-iframe gating, per-iframe realms, and `EventTarget.prototype.when`.
 //! Operators and Promise consumers live in [`super::observable_ops_d2`].
 
-use v8::{
-    self, FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, PropertyAttribute,
-    ReturnValue,
-};
+use v8::{self, FunctionCallbackArguments, Local, Name, PropertyAttribute};
 
 use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
 use super::convert::{new_dom_exception, throw_type_error};
@@ -26,6 +23,10 @@ use super::observable_ops_d2::{
     install_observable_ops, observable_ops_external_refs, run_operator_subscribe,
 };
 use super::tail_chrome157::make_ctor;
+use super::v8_util::{
+    as_arr, as_fn, as_obj, idx_arr, idx_bool, idx_fn, idx_i32, idx_obj, prop_arr, prop_bool,
+    prop_fn, prop_obj, set_prop_bool, webidl_cb,
+};
 
 pub(super) const KIND_USER: i32 = 0;
 pub(super) const KIND_FROM_SYNC_ITER: i32 = 1;
@@ -95,8 +96,7 @@ pub(super) fn arr_obj<'s>(
     arr: Local<'_, v8::Array>,
     idx: u32,
 ) -> Option<Local<'s, v8::Object>> {
-    arr.get_index(scope, idx)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    idx_obj(scope, arr, idx)
 }
 
 #[inline]
@@ -105,8 +105,7 @@ pub(super) fn arr_arr<'s>(
     arr: Local<'_, v8::Array>,
     idx: u32,
 ) -> Option<Local<'s, v8::Array>> {
-    arr.get_index(scope, idx)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    idx_arr(scope, arr, idx)
 }
 
 #[inline]
@@ -115,8 +114,7 @@ pub(super) fn arr_fn<'s>(
     arr: Local<'_, v8::Array>,
     idx: u32,
 ) -> Option<Local<'s, v8::Function>> {
-    arr.get_index(scope, idx)
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    idx_fn(scope, arr, idx)
 }
 
 #[inline]
@@ -125,8 +123,7 @@ pub(super) fn arr_bool(
     arr: Local<'_, v8::Array>,
     idx: u32,
 ) -> bool {
-    arr.get_index(scope, idx)
-        .is_some_and(|v| v.boolean_value(scope))
+    idx_bool(scope, arr, idx)
 }
 
 #[inline]
@@ -159,18 +156,18 @@ pub(super) fn obs_state_of<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     val: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Array>> {
-    let obj = Local::<v8::Object>::try_from(val).ok()?;
+    let obj = as_obj(val)?;
     let key = priv_key(scope, b"diting:obs_state");
-    Local::<v8::Array>::try_from(obj.get_private(scope, key)?).ok()
+    as_arr(obj.get_private(scope, key)?)
 }
 
 pub(super) fn sub_state_of<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     val: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Array>> {
-    let obj = Local::<v8::Object>::try_from(val).ok()?;
+    let obj = as_obj(val)?;
     let key = priv_key(scope, b"diting:sub_state");
-    Local::<v8::Array>::try_from(obj.get_private(scope, key)?).ok()
+    as_arr(obj.get_private(scope, key)?)
 }
 
 pub(super) fn is_owner_live(
@@ -182,7 +179,7 @@ pub(super) fn is_owner_live(
         if v.is_null_or_undefined() || v.strict_equals(global.into()) {
             None
         } else {
-            Local::<v8::Object>::try_from(v).ok()
+            as_obj(v)
         }
     }) else {
         return true;
@@ -227,20 +224,18 @@ pub(super) fn obs_proto_for_win<'s>(
 ) -> Option<Local<'s, v8::Object>> {
     let target = win
         .filter(|v| !v.is_null_or_undefined() && !v.strict_equals(global.into()))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        .and_then(as_obj);
     if let Some(w_obj) = target {
-        if let Some(p) = get_prop(scope, w_obj, "Observable")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        if let Some(p) = prop_obj(scope, w_obj, "Observable")
             .and_then(|c| get_prop(scope, c, "prototype"))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
         {
             return Some(p);
         }
     }
-    get_prop(scope, global, "Observable")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    prop_obj(scope, global, "Observable")
         .and_then(|c| get_prop(scope, c, "prototype"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
 }
 
 pub(super) fn new_observable<'s>(
@@ -286,12 +281,12 @@ pub(super) fn report_observable_error(
     }
     let target = owner_win
         .filter(|v| !v.is_null_or_undefined())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .unwrap_or(global);
 
     let (message, mut filename, mut lineno, mut colno) = {
         v8::tc_scope!(let tc, scope);
-        let eo = Local::<v8::Object>::try_from(err).ok();
+        let eo = as_obj(err);
         let nm = eo
             .and_then(|o| get_prop(tc, o, "name"))
             .filter(|v| !v.is_null_or_undefined())
@@ -345,9 +340,7 @@ pub(super) fn report_observable_error(
     }
 
     v8::tc_scope!(let tc, scope);
-    if let Some(ee_ctor) =
-        get_prop(tc, global, "ErrorEvent").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    if let Some(ee_ctor) = prop_fn(tc, global, "ErrorEvent") {
         let ev_name = v8_str(tc, "error");
         let init = v8::Object::new(tc);
         let tr = v8::Boolean::new(tc, true);
@@ -381,8 +374,7 @@ pub(super) fn new_abort_controller<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    let ctor = get_prop(scope, global, "AbortController")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let ctor = prop_fn(scope, global, "AbortController")?;
     ctor.new_instance(scope, &[])
 }
 
@@ -391,21 +383,19 @@ pub(super) fn abort_signal_any<'s>(
     global: Local<'_, v8::Object>,
     signals: &[Local<'_, v8::Value>],
 ) -> Option<Local<'s, v8::Object>> {
-    let as_ctor = get_prop(scope, global, "AbortSignal")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let as_ctor = prop_obj(scope, global, "AbortSignal")?;
     let arr = v8::Array::new(scope, signals.len() as i32);
     for (i, &s) in signals.iter().enumerate() {
         arr.set_index(scope, i as u32, s);
     }
-    call_method(scope, as_ctor, "any", &[arr.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    call_method(scope, as_ctor, "any", &[arr.into()]).and_then(as_obj)
 }
 
 pub(super) fn is_signal_aborted(
     scope: &mut v8::PinScope<'_, '_>,
     sig: Local<'_, v8::Object>,
 ) -> bool {
-    get_prop(scope, sig, "aborted").is_some_and(|v| v.boolean_value(scope))
+    prop_bool(scope, sig, "aborted")
 }
 
 pub(super) fn signal_reason<'s>(
@@ -423,7 +413,7 @@ pub(super) fn add_abort_algo<'s>(
     let key = priv_key(scope, b"diting:abort_algos");
     let arr = sig
         .get_private(scope, key)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        .and_then(as_arr)
         .unwrap_or_else(|| {
             let a = v8::Array::new(scope, 0);
             let _ = sig.set_private(scope, key, a.into());
@@ -438,7 +428,7 @@ pub(super) fn add_abort_algo<'s>(
 }
 
 pub(super) fn remove_abort_algo(scope: &mut v8::PinScope<'_, '_>, entry_val: Local<'_, v8::Value>) {
-    if let Ok(entry) = Local::<v8::Array>::try_from(entry_val) {
+    if let Some(entry) = as_arr(entry_val) {
         entry.set_index(scope, 0, v8::Boolean::new(scope, false).into());
     }
 }
@@ -449,10 +439,7 @@ fn run_signal_abort_algos(
     reason: Local<'_, v8::Value>,
 ) -> bool {
     let key = priv_key(scope, b"diting:abort_algos");
-    let Some(arr) = sig
-        .get_private(scope, key)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(arr) = sig.get_private(scope, key).and_then(as_arr) else {
         return true;
     };
     let len = arr.length();
@@ -487,9 +474,7 @@ fn dispatch_trusted_abort_ev(
     global: Local<'_, v8::Object>,
     target: Local<'_, v8::Object>,
 ) {
-    if let Some(ev_ctor) =
-        get_prop(scope, global, "Event").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    if let Some(ev_ctor) = prop_fn(scope, global, "Event") {
         let ab = v8_str(scope, "abort");
         if let Some(ev) = ev_ctor.new_instance(scope, &[ab.into()]) {
             if let Some(st) = crate::native::event::state_of(scope, ev) {
@@ -504,24 +489,17 @@ fn dispatch_trusted_abort_ev(
     }
 }
 
-unsafe extern "C" fn cb_as_signal_abort_ext(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_as_signal_abort_ext(scope, global, args) {
     let this = args.this();
-    if get_prop(scope, this, "_aborted").is_some_and(|v| v.boolean_value(scope)) {
+    if prop_bool(scope, this, "_aborted") {
         return;
     }
     let reason_arg = args.get(0);
-    let realm_win =
-        get_prop(scope, this, "_realmWin").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let realm_win = prop_obj(scope, this, "_realmWin");
     let reason: Local<'_, v8::Value> = if !reason_arg.is_undefined() {
         reason_arg
     } else if let Some(rw) = realm_win.filter(|w| !w.strict_equals(global.into())) {
-        get_prop(scope, rw, "DOMException")
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        prop_fn(scope, rw, "DOMException")
             .and_then(|ctor| {
                 let mv = v8_str(scope, "The operation was aborted.");
                 let nv = v8_str(scope, "AbortError");
@@ -538,12 +516,10 @@ unsafe extern "C" fn cb_as_signal_abort_ext(info: *const FunctionCallbackInfo) {
     set_prop(scope, this, "_reason", reason);
 
     let mut deps_to_fire = Vec::new();
-    if let Some(deps) =
-        get_prop(scope, this, "_depSignals").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    if let Some(deps) = prop_arr(scope, this, "_depSignals") {
         for i in 0..deps.length() {
             if let Some(dep) = arr_obj(scope, deps, i) {
-                if !get_prop(scope, dep, "_aborted").is_some_and(|v| v.boolean_value(scope)) {
+                if !prop_bool(scope, dep, "_aborted") {
                     set_prop(scope, dep, "_aborted", tr);
                     set_prop(scope, dep, "_reason", reason);
                     deps_to_fire.push(dep);
@@ -562,7 +538,7 @@ unsafe extern "C" fn cb_as_signal_abort_ext(info: *const FunctionCallbackInfo) {
         }
         dispatch_trusted_abort_ev(scope, global, dep);
     }
-}
+});
 
 // ============================================================================
 // Subscriber
@@ -575,14 +551,13 @@ pub(super) fn create_subscriber<'s>(
     owner_win: Option<Local<'_, v8::Value>>,
     pre_aborted_reason: Option<Local<'_, v8::Value>>,
 ) -> Option<(Local<'s, v8::Object>, Local<'s, v8::Array>)> {
-    let sub_proto = get_prop(scope, global, "Subscriber")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let sub_proto = prop_obj(scope, global, "Subscriber")
         .and_then(|c| get_prop(scope, c, "prototype"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+        .and_then(as_obj)?;
     let ac = new_abort_controller(scope, global)?;
-    let sig = get_prop(scope, ac, "signal").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let sig = prop_obj(scope, ac, "signal")?;
     if let Some(reason) = pre_aborted_reason {
-        set_prop(scope, sig, "_aborted", v8::Boolean::new(scope, true).into());
+        set_prop_bool(scope, sig, "_aborted", true);
         set_prop(scope, sig, "_reason", reason);
     }
     let sub_obj = v8::Object::with_prototype_and_properties(scope, sub_proto.into(), &[], &[]);
@@ -834,22 +809,15 @@ pub(super) fn subscriber_error(
     }
 }
 
-pub(super) unsafe extern "C" fn cb_subscriber_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_subscriber_ctor(scope) {
     throw_type_error(
         scope,
         "Failed to construct 'Subscriber': Illegal constructor",
     );
-}
+});
 
 // data: 0 = active, 1 = signal
-unsafe extern "C" fn cb_sub_getter(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+webidl_cb!(fn cb_sub_getter(scope, args, mut rv) {
     let Some(st) = sub_state_of(scope, args.this().into()) else {
         throw_type_error(scope, "Illegal invocation");
         return;
@@ -863,14 +831,10 @@ unsafe extern "C" fn cb_sub_getter(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
 // data: 0 = next, 1 = error, 2 = complete, 3 = addTeardown
-unsafe extern "C" fn cb_sub_method(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_sub_method(scope, args) {
     let Some(st) = sub_state_of(scope, args.this().into()) else {
         throw_type_error(scope, "Illegal invocation");
         return;
@@ -906,7 +870,7 @@ unsafe extern "C" fn cb_sub_method(info: *const FunctionCallbackInfo) {
                 );
                 return;
             }
-            let Ok(fn_val) = Local::<v8::Function>::try_from(args.get(0)) else {
+            let Some(fn_val) = as_fn(args.get(0)) else {
                 throw_type_error(
                     scope,
                     "Failed to execute 'addTeardown' on 'Subscriber': parameter 1 is not of type 'Function'.",
@@ -917,7 +881,7 @@ unsafe extern "C" fn cb_sub_method(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
 // ============================================================================
 // Core subscribe algorithm + InternalObserver
@@ -959,7 +923,7 @@ pub(super) fn parse_subscribe_options<'s>(
     if val.is_null_or_undefined() {
         return Ok(None);
     }
-    let Ok(obj) = Local::<v8::Object>::try_from(val) else {
+    let Some(obj) = as_obj(val) else {
         throw_type_error(
             scope,
             &format!(
@@ -968,16 +932,14 @@ pub(super) fn parse_subscribe_options<'s>(
         );
         return Err(());
     };
-    let k = v8_str(scope, "signal");
-    let Some(sv) = obj.get(scope, k.into()) else {
+    let Some(sv) = get_prop(scope, obj, "signal") else {
         return Err(());
     };
     if sv.is_undefined() {
         return Ok(None);
     }
-    let is_as = Local::<v8::Object>::try_from(sv).ok().filter(|sig_obj| {
-        get_prop(scope, global, "AbortSignal")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let is_as = as_obj(sv).filter(|sig_obj| {
+        prop_obj(scope, global, "AbortSignal")
             .and_then(|c| sig_obj.instance_of(scope, c))
             .unwrap_or(false)
     });
@@ -995,12 +957,8 @@ pub(super) fn parse_subscribe_options<'s>(
     }
 }
 
-unsafe extern "C" fn cb_sub_abort_unsubscribe(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(data) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_sub_abort_unsubscribe(scope, args) {
+    let Some(data) = as_arr(args.data()) else {
         return;
     };
     let (Some(sub_st), Some(io)) = (arr_arr(scope, data, 0), arr_arr(scope, data, 1)) else {
@@ -1027,7 +985,7 @@ unsafe extern "C" fn cb_sub_abort_unsubscribe(info: *const FunctionCallbackInfo)
         let global = scope.get_current_context().global(scope);
         let _ = close_subscription(scope, global, sub_st, Some(args.get(0)));
     }
-}
+});
 
 fn attach_io_signal(
     scope: &mut v8::PinScope<'_, '_>,
@@ -1093,17 +1051,14 @@ pub(super) fn subscribe_internal(
         io.set_index(scope, IO_ACTIVE, v8::Boolean::new(scope, false).into());
     }
 
-    let kind = obs_state
-        .get_index(scope, OBS_KIND)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(KIND_USER);
+    let kind = idx_i32(scope, obs_state, OBS_KIND).unwrap_or(KIND_USER);
     let payload = obs_state
         .get_index(scope, OBS_PAYLOAD)
         .unwrap_or_else(|| v8::undefined(scope).into());
 
     match kind {
         KIND_USER => {
-            if let Ok(cb) = Local::<v8::Function>::try_from(payload) {
+            if let Some(cb) = as_fn(payload) {
                 let undef: Local<v8::Value> = v8::undefined(scope).into();
                 v8::tc_scope!(let tc, scope);
                 let _ = cb.call(tc, undef, &[sub_obj.into()]);
@@ -1147,7 +1102,7 @@ pub(super) fn construct_observable<'s>(
         );
         return None;
     }
-    let Ok(cb) = Local::<v8::Function>::try_from(args.get(0)) else {
+    let Some(cb) = as_fn(args.get(0)) else {
         throw_type_error(
             scope,
             "Failed to construct 'Observable': parameter 1 is not of type 'Function'.",
@@ -1169,24 +1124,14 @@ pub(super) fn construct_observable<'s>(
     Some(this)
 }
 
-unsafe extern "C" fn cb_observable_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_observable_ctor(scope, global, args, mut rv) {
     let inc = active_incumbent_window(scope, global).map(Into::into);
     if let Some(inst) = construct_observable(scope, &args, None, inc) {
         rv.set(inst.into());
     }
-}
+});
 
-unsafe extern "C" fn cb_observable_subscribe(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_observable_subscribe(scope, args) {
     let Some(obs_st) = obs_state_of(scope, args.this().into()) else {
         throw_type_error(scope, "Illegal invocation");
         return;
@@ -1195,9 +1140,9 @@ unsafe extern "C" fn cb_observable_subscribe(info: *const FunctionCallbackInfo) 
     let obs_arg = args.get(0);
     let (mut next_fn, mut error_fn, mut complete_fn) = (None, None, None);
     if obs_arg.is_function() {
-        next_fn = Local::<v8::Function>::try_from(obs_arg).ok();
+        next_fn = as_fn(obs_arg);
     } else if !obs_arg.is_null_or_undefined() {
-        let Ok(obj) = Local::<v8::Object>::try_from(obs_arg) else {
+        let Some(obj) = as_obj(obs_arg) else {
             throw_type_error(
                 scope,
                 "Failed to execute 'subscribe' on 'Observable': parameter 1 is not an object or function.",
@@ -1235,7 +1180,7 @@ unsafe extern "C" fn cb_observable_subscribe(info: *const FunctionCallbackInfo) 
     let inc = active_incumbent_window(scope, global);
     let io = make_internal_observer(scope, next_fn, error_fn, complete_fn, inc);
     subscribe_internal(scope, global, obs_st, io, sig_opt);
-}
+});
 
 // ============================================================================
 // Installer
@@ -1257,10 +1202,9 @@ fn define_proto_method_data(
 }
 
 pub fn install_observable(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
-    if let Some(as_proto) = get_prop(scope, global, "AbortSignal")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(as_proto) = prop_obj(scope, global, "AbortSignal")
         .and_then(|c| get_prop(scope, c, "prototype"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     {
         if let Some(f) = make_native_fn(scope, cb_as_signal_abort_ext, "_signalAbort", 1, None) {
             let k = v8_str(scope, "_signalAbort");
@@ -1390,10 +1334,9 @@ pub fn install_observable(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8
         );
     }
 
-    if let Some(et_proto) = get_prop(scope, global, "EventTarget")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(et_proto) = prop_obj(scope, global, "EventTarget")
         .and_then(|c| get_prop(scope, c, "prototype"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     {
         define_proto_method_data(scope, et_proto, "when", cb_et_when, 1, None);
     }

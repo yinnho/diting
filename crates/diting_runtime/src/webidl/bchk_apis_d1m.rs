@@ -4,7 +4,7 @@
 //!
 //! Replaces: `bchk_apis.js`
 
-use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::{self, Local};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::convert::{new_dom_exception, throw_type_error};
@@ -34,8 +34,7 @@ fn p_resolve<'s>(
     global: Local<'_, v8::Object>,
     val: Option<Local<'s, v8::Value>>,
 ) -> Option<Local<'s, v8::Value>> {
-    let pctor =
-        get_prop(scope, global, "Promise").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let pctor = prop_obj(scope, global, "Promise")?;
     match val {
         Some(v) => call_method(scope, pctor, "resolve", &[v]),
         None => call_method(scope, pctor, "resolve", &[]),
@@ -47,8 +46,7 @@ fn p_reject_dom<'s>(
     global: Local<'_, v8::Object>,
     msg: &str,
 ) -> Option<Local<'s, v8::Value>> {
-    let pctor =
-        get_prop(scope, global, "Promise").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let pctor = prop_obj(scope, global, "Promise")?;
     let exc = new_dom_exception(scope, msg, "Error");
     call_method(scope, pctor, "reject", &[exc])
 }
@@ -57,25 +55,19 @@ fn new_pending_promise<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Value>> {
-    let pctor =
-        get_prop(scope, global, "Promise").and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let pctor = prop_fn(scope, global, "Promise")?;
     let noop = make_native_fn(scope, cb_noop, "", 0, None)?;
     pctor.new_instance(scope, &[noop.into()]).map(Into::into)
 }
 
-unsafe extern "C" fn cb_noop(_: *const FunctionCallbackInfo) {}
+unsafe extern "C" fn cb_noop(_: *const v8::FunctionCallbackInfo) {}
 
-unsafe extern "C" fn cb_illegal_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_illegal_ctor(scope, args) {
     let fixed = args.data();
     let msg = if fixed.is_string() {
         fixed.to_rust_string_lossy(scope)
     } else {
-        let name = Local::<v8::Object>::try_from(args.new_target())
-            .ok()
+        let name = as_obj(args.new_target())
             .and_then(|o| get_prop(scope, o, "name"))
             .filter(|v| v.boolean_value(scope))
             .map(|v| v.to_rust_string_lossy(scope))
@@ -83,14 +75,9 @@ unsafe extern "C" fn cb_illegal_ctor(info: *const FunctionCallbackInfo) {
         format!("Failed to construct '{name}': Illegal constructor")
     };
     throw_type_error(scope, &msg);
-}
+});
 
-unsafe extern "C" fn cb_bchk_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_bchk_ctor(scope, args, mut rv) {
     let kind = args.data().int32_value(scope).unwrap_or(0);
     let global = scope.get_current_context().global(scope);
     let this = args.this();
@@ -111,8 +98,7 @@ unsafe extern "C" fn cb_bchk_ctor(info: *const FunctionCallbackInfo) {
                     Some(val) if !val.is_undefined() => val.to_rust_string_lossy(scope),
                     _ => String::new(),
                 };
-                let sv = v8_str(scope, &s);
-                set_prop(scope, this, prop, sv.into());
+                set_prop_str(scope, this, prop, &s);
             }
             let art = get_prop(scope, init, "artwork")
                 .filter(|v| v.is_array())
@@ -130,7 +116,7 @@ unsafe extern "C" fn cb_bchk_ctor(info: *const FunctionCallbackInfo) {
                 return;
             }
             let data_v = args.get(0);
-            let Ok(data) = Local::<v8::Object>::try_from(data_v) else {
+            let Some(data) = as_obj(data_v) else {
                 throw_type_error(
                     scope,
                     "Failed to construct 'PasswordCredential': The provided value is not of type 'PasswordCredentialData'.",
@@ -193,8 +179,7 @@ unsafe extern "C" fn cb_bchk_ctor(info: *const FunctionCallbackInfo) {
                 v8::tc_scope!(let tc, scope);
                 let base = call_global(tc, global, "_docBase", &[])
                     .unwrap_or_else(|| v8::undefined(tc).into());
-                get_prop(tc, global, "URL")
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                prop_fn(tc, global, "URL")
                     .and_then(|u| u.new_instance(tc, &[args.get(0), base]))
                     .and_then(|u| get_prop(tc, u, "href"))
                     .map(|v| v.to_rust_string_lossy(tc))
@@ -206,8 +191,7 @@ unsafe extern "C" fn cb_bchk_ctor(info: *const FunctionCallbackInfo) {
                 );
                 return;
             };
-            let hv = v8_str(scope, &href_s);
-            set_prop(scope, this, "_url", hv.into());
+            set_prop_str(scope, this, "_url", &href_s);
             rv.set(this.into());
         }
         // 4: WebSocketStream(url, options)
@@ -232,7 +216,7 @@ unsafe extern "C" fn cb_bchk_ctor(info: *const FunctionCallbackInfo) {
                     );
                     return;
                 }
-                if let Ok(opts_obj) = Local::<v8::Object>::try_from(opts_arg) {
+                if let Some(opts_obj) = as_obj(opts_arg) {
                     let Some(pv) = get_prop(scope, opts_obj, "protocols") else {
                         return;
                     };
@@ -244,14 +228,14 @@ unsafe extern "C" fn cb_bchk_ctor(info: *const FunctionCallbackInfo) {
                             );
                             return;
                         }
-                        let Ok(pobj) = Local::<v8::Object>::try_from(pv) else {
+                        let Some(pobj) = as_obj(pv) else {
                             return;
                         };
                         let sym_iter = v8::Symbol::get_iterator(scope);
                         let Some(iter_fn_v) = pobj.get(scope, sym_iter.into()) else {
                             return;
                         };
-                        let Ok(iter_fn) = Local::<v8::Function>::try_from(iter_fn_v) else {
+                        let Some(iter_fn) = as_fn(iter_fn_v) else {
                             throw_type_error(
                                 scope,
                                 "Failed to construct 'WebSocketStream': Failed to read the 'protocols' property from 'WebSocketStreamOptions': The provided value cannot be converted to a sequence.",
@@ -288,11 +272,10 @@ unsafe extern "C" fn cb_bchk_ctor(info: *const FunctionCallbackInfo) {
                     }
                 }
             }
-            if let Some(wss) = call_global(scope, global, "__diting_liftSlot", &[this.into()])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            if let Some(wss) =
+                call_global(scope, global, "__diting_liftSlot", &[this.into()]).and_then(as_obj)
             {
-                let us = v8_str(scope, &us_raw);
-                set_prop(scope, wss, "url", us.into());
+                set_prop_str(scope, wss, "url", &us_raw);
                 if let Some(p1) = new_pending_promise(scope, global) {
                     set_prop(scope, wss, "opened", p1);
                 }
@@ -304,14 +287,9 @@ unsafe extern "C" fn cb_bchk_ctor(info: *const FunctionCallbackInfo) {
         }
         _ => rv.set(this.into()),
     }
-}
+});
 
-unsafe extern "C" fn cb_bchk_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_bchk_get(scope, args, mut rv) {
     let kind = args.data().int32_value(scope).unwrap_or(0);
     let global = scope.get_current_context().global(scope);
     let this = args.this();
@@ -465,14 +443,12 @@ unsafe extern "C" fn cb_bchk_get(info: *const FunctionCallbackInfo) {
                 rv.set(v);
             } else {
                 let dg = v8::Object::new(scope);
-                if let Some(rs) = get_prop(scope, global, "ReadableStream")
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                if let Some(rs) = prop_fn(scope, global, "ReadableStream")
                     .and_then(|c| c.new_instance(scope, &[]))
                 {
                     set_prop(scope, dg, "readable", rs.into());
                 }
-                if let Some(ws) = get_prop(scope, global, "WritableStream")
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                if let Some(ws) = prop_fn(scope, global, "WritableStream")
                     .and_then(|c| c.new_instance(scope, &[]))
                 {
                     set_prop(scope, dg, "writable", ws.into());
@@ -485,39 +461,31 @@ unsafe extern "C" fn cb_bchk_get(info: *const FunctionCallbackInfo) {
         45 => rv.set_null(),
         46 => rv.set(get_or_empty(scope, this, "_name")),
         47 => {
-            let sz = get_prop(scope, this, "_set")
-                .and_then(|v| Local::<v8::Set>::try_from(v).ok())
+            let sz = prop_set(scope, this, "_set")
                 .map(|s| s.size() as i32)
                 .unwrap_or(0);
             rv.set(v8::Integer::new(scope, sz).into());
         }
         _ => {}
     }
-}
+});
 
-unsafe extern "C" fn cb_bchk_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_bchk_set(scope, args) {
     let kind = args.data().int32_value(scope).unwrap_or(0);
     let this = args.this();
     let v = args.get(0);
     match kind {
         20 => {
             let raw = v.to_rust_string_lossy(scope);
-            let s = v8_str(scope, &raw);
-            set_prop(scope, this, "_title", s.into());
+            set_prop_str(scope, this, "_title", &raw);
         }
         21 => {
             let raw = v.to_rust_string_lossy(scope);
-            let s = v8_str(scope, &raw);
-            set_prop(scope, this, "_artist", s.into());
+            set_prop_str(scope, this, "_artist", &raw);
         }
         22 => {
             let raw = v.to_rust_string_lossy(scope);
-            let s = v8_str(scope, &raw);
-            set_prop(scope, this, "_album", s.into());
+            set_prop_str(scope, this, "_album", &raw);
         }
         23 => {
             let a: Local<v8::Value> = if v.is_array() {
@@ -529,8 +497,7 @@ unsafe extern "C" fn cb_bchk_set(info: *const FunctionCallbackInfo) {
         }
         30 => {
             let raw = v.to_rust_string_lossy(scope);
-            let s = v8_str(scope, &raw);
-            set_prop(scope, this, "_id", s.into());
+            set_prop_str(scope, this, "_id", &raw);
         }
         31 | 32 => {
             let n = v.number_value(scope).unwrap_or(f64::NAN);
@@ -543,19 +510,14 @@ unsafe extern "C" fn cb_bchk_set(info: *const FunctionCallbackInfo) {
             );
         }
         33 => {
-            let bv = v8::Boolean::new(scope, v.boolean_value(scope));
-            set_prop(scope, this, "_pauseOnExit", bv.into());
+            let b = v.boolean_value(scope);
+            set_prop_bool(scope, this, "_pauseOnExit", b);
         }
         _ => {}
     }
-}
+});
 
-unsafe extern "C" fn cb_bchk_method(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_bchk_method(scope, args, mut rv) {
     let kind = args.data().int32_value(scope).unwrap_or(0);
     let global = scope.get_current_context().global(scope);
     let this = args.this();
@@ -601,10 +563,7 @@ unsafe extern "C" fn cb_bchk_method(info: *const FunctionCallbackInfo) {
         7 => {
             let empty = v8::Array::new(scope, 0);
             let sym = v8::Symbol::get_iterator(scope);
-            if let Some(it_fn) = empty
-                .get(scope, sym.into())
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            {
+            if let Some(it_fn) = empty.get(scope, sym.into()).and_then(as_fn) {
                 if let Some(it) = it_fn.call(scope, empty.into(), &[]) {
                     rv.set(it);
                 }
@@ -614,15 +573,11 @@ unsafe extern "C" fn cb_bchk_method(info: *const FunctionCallbackInfo) {
         8 => rv.set(args.get(0)),
         // 9: CustomStateSet.add(val)
         9 => {
-            if let Some(set) =
-                get_prop(scope, this, "_set").and_then(|v| Local::<v8::Set>::try_from(v).ok())
-            {
+            if let Some(set) = prop_set(scope, this, "_set") {
                 let s = args.get(0).to_rust_string_lossy(scope);
                 let sv = v8_str(scope, &s);
                 let _ = set.add(scope, sv.into());
-                if let Some(el) =
-                    get_prop(scope, this, "_el").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
+                if let Some(el) = prop_obj(scope, this, "_el") {
                     super::face_d1q::dom_cmd_nid(scope, global, el, "ce_state_add", &s);
                 }
             }
@@ -630,8 +585,7 @@ unsafe extern "C" fn cb_bchk_method(info: *const FunctionCallbackInfo) {
         }
         // 10: CustomStateSet.has(val)
         10 => {
-            let ok = get_prop(scope, this, "_set")
-                .and_then(|v| Local::<v8::Set>::try_from(v).ok())
+            let ok = prop_set(scope, this, "_set")
                 .and_then(|set| {
                     let s = args.get(0).to_rust_string_lossy(scope);
                     let sv = v8_str(scope, &s);
@@ -642,16 +596,13 @@ unsafe extern "C" fn cb_bchk_method(info: *const FunctionCallbackInfo) {
         }
         // 11: CustomStateSet.delete(val)
         11 => {
-            let ok = get_prop(scope, this, "_set")
-                .and_then(|v| Local::<v8::Set>::try_from(v).ok())
+            let ok = prop_set(scope, this, "_set")
                 .and_then(|set| {
                     let s = args.get(0).to_rust_string_lossy(scope);
                     let sv = v8_str(scope, &s);
                     let del = set.delete(scope, sv.into())?;
                     if del {
-                        if let Some(el) = get_prop(scope, this, "_el")
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                        {
+                        if let Some(el) = prop_obj(scope, this, "_el") {
                             super::face_d1q::dom_cmd_nid(scope, global, el, "ce_state_del", &s);
                         }
                     }
@@ -662,22 +613,16 @@ unsafe extern "C" fn cb_bchk_method(info: *const FunctionCallbackInfo) {
         }
         // 12: CustomStateSet.clear()
         12 => {
-            if let Some(set) =
-                get_prop(scope, this, "_set").and_then(|v| Local::<v8::Set>::try_from(v).ok())
-            {
+            if let Some(set) = prop_set(scope, this, "_set") {
                 set.clear();
-                if let Some(el) =
-                    get_prop(scope, this, "_el").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
+                if let Some(el) = prop_obj(scope, this, "_el") {
                     super::face_d1q::dom_cmd_nid(scope, global, el, "ce_state_clear", "");
                 }
             }
         }
         // 13: CustomStateSet.forEach(cb, thisArg)
         13 => {
-            if let Some(set) =
-                get_prop(scope, this, "_set").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(set) = prop_obj(scope, this, "_set") {
                 let _ = call_method(scope, set, "forEach", &[args.get(0), args.get(1)]);
             }
         }
@@ -688,9 +633,7 @@ unsafe extern "C" fn cb_bchk_method(info: *const FunctionCallbackInfo) {
                 15 => "keys",
                 _ => "values",
             };
-            if let Some(set) =
-                get_prop(scope, this, "_set").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(set) = prop_obj(scope, this, "_set") {
                 if let Some(it) = call_method(scope, set, m, &[]) {
                     rv.set(it);
                     return;
@@ -698,10 +641,7 @@ unsafe extern "C" fn cb_bchk_method(info: *const FunctionCallbackInfo) {
             }
             let empty = v8::Array::new(scope, 0);
             let sym = v8::Symbol::get_iterator(scope);
-            if let Some(it_fn) = empty
-                .get(scope, sym.into())
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            {
+            if let Some(it_fn) = empty.get(scope, sym.into()).and_then(as_fn) {
                 if let Some(it) = it_fn.call(scope, empty.into(), &[]) {
                     rv.set(it);
                 }
@@ -709,33 +649,23 @@ unsafe extern "C" fn cb_bchk_method(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
-unsafe extern "C" fn cb_make_geo_pos(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Some(oc) =
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_make_geo_pos(scope, global, args, mut rv) {
+    let Some(oc) = prop_obj(scope, global, "Object") else {
         return;
     };
     let (Some(cp), Some(pp)) = (
-        get_prop(scope, global, "GeolocationCoordinates")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        prop_obj(scope, global, "GeolocationCoordinates")
             .and_then(|c| get_prop(scope, c, "prototype")),
-        get_prop(scope, global, "GeolocationPosition")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        prop_obj(scope, global, "GeolocationPosition")
             .and_then(|c| get_prop(scope, c, "prototype")),
     ) else {
         return;
     };
     let (Some(coords), Some(pos)) = (
-        call_method(scope, oc, "create", &[cp]).and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        call_method(scope, oc, "create", &[pp]).and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        call_method(scope, oc, "create", &[cp]).and_then(as_obj),
+        call_method(scope, oc, "create", &[pp]).and_then(as_obj),
     ) else {
         return;
     };
@@ -743,44 +673,32 @@ unsafe extern "C" fn cb_make_geo_pos(info: *const FunctionCallbackInfo) {
     set_prop(scope, coords, "_longitude", args.get(1));
     set_prop(scope, coords, "_accuracy", args.get(2));
     set_prop(scope, pos, "_coords", coords.into());
-    let now = get_prop(scope, global, "Date")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let now = prop_obj(scope, global, "Date")
         .and_then(|d| call_method(scope, d, "now", &[]))
         .unwrap_or_else(|| v8::Number::new(scope, 0.0).into());
     set_prop(scope, pos, "_timestamp", now);
     rv.set(pos.into());
-}
+});
 
-unsafe extern "C" fn cb_crop_from_el(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_crop_from_el(scope, global, _, mut rv) {
     if let (Some(oc), Some(cp)) = (
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        get_prop(scope, global, "CropTarget")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .and_then(|c| get_prop(scope, c, "prototype")),
+        prop_obj(scope, global, "Object"),
+        prop_obj(scope, global, "CropTarget").and_then(|c| get_prop(scope, c, "prototype")),
     ) {
         if let Some(o) = call_method(scope, oc, "create", &[cp]) {
             rv.set(o);
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_notif_req_perm(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let perm = get_prop(scope, global, "Notification")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+webidl_cb!(fn cb_notif_req_perm(scope, global, _, mut rv) {
+    let perm = prop_obj(scope, global, "Notification")
         .and_then(|n| get_prop(scope, n, "permission"))
         .unwrap_or_else(|| v8_str(scope, "default").into());
     if let Some(p) = p_resolve(scope, global, Some(perm)) {
         rv.set(p);
     }
-}
+});
 
 fn fp_rand(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>, seed: i32) -> f64 {
     let sv = v8::Integer::new(scope, seed);
@@ -789,13 +707,12 @@ fn fp_rand(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>, seed
         .unwrap_or(0.5)
 }
 
-use super::v8_util::date_now;
+use super::v8_util::{
+    as_fn, as_obj, date_now, prop_fn, prop_obj, prop_set, set_prop_bool, set_prop_f64,
+    set_prop_str, webidl_cb,
+};
 
-unsafe extern "C" fn cb_chrome_load_times(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_chrome_load_times(scope, global, _, mut rv) {
     let t = date_now(scope, global) / 1000.0;
     let request = t - 0.5 - fp_rand(scope, global, 611) * 0.5;
     let start_load = request + 0.05 + fp_rand(scope, global, 612) * 0.02;
@@ -816,8 +733,7 @@ unsafe extern "C" fn cb_chrome_load_times(info: *const FunctionCallbackInfo) {
         ("firstPaintTime", first_paint * 1000.0),
         ("firstPaintAfterLoadTime", 0.0),
     ] {
-        let nv = v8::Number::new(scope, val);
-        set_prop(scope, o, k, nv.into());
+        set_prop_f64(scope, o, k, val);
     }
     let nt = v8_str(scope, nav_types[nav_idx]);
     let fl = v8::Boolean::new(scope, false);
@@ -829,13 +745,9 @@ unsafe extern "C" fn cb_chrome_load_times(info: *const FunctionCallbackInfo) {
     set_prop(scope, o, "wasAlternateProtocolAvailable", fl.into());
     set_prop(scope, o, "connectionInfo", h11.into());
     rv.set(o.into());
-}
+});
 
-unsafe extern "C" fn cb_chrome_csi(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_chrome_csi(scope, global, _, mut rv) {
     let t = date_now(scope, global);
     let start_e = t - (100.0 + fp_rand(scope, global, 610) * 200.0).floor();
     let o = v8::Object::new(scope);
@@ -848,21 +760,16 @@ unsafe extern "C" fn cb_chrome_csi(info: *const FunctionCallbackInfo) {
     set_prop(scope, o, "pageT", v2.into());
     set_prop(scope, o, "tran", v3.into());
     rv.set(o.into());
-}
+});
 
-unsafe extern "C" fn cb_chrome_app_method(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_chrome_app_method(scope, args, mut rv) {
     match args.data().int32_value(scope).unwrap_or(0) {
         0 => rv.set_null(),
         1 => rv.set(v8::Boolean::new(scope, false).into()),
         2 => rv.set(v8_str(scope, "disabled").into()),
         _ => rv.set(v8_str(scope, "cannot_run").into()),
     }
-}
+});
 
 fn def_class_proto<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -874,9 +781,7 @@ fn def_class_proto<'s>(
 ) -> Local<'s, v8::Object> {
     let ctor = mk_ctor(scope, ctor_cb, name, len, data);
     set_prop(scope, global, name, ctor.into());
-    get_prop(scope, ctor.into(), "prototype")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .unwrap()
+    prop_obj(scope, ctor.into(), "prototype").unwrap()
 }
 
 fn def_proto_method(
@@ -925,9 +830,7 @@ fn def_proto_acc(
 }
 
 pub fn install_bchk_apis(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
-    let Some(oc) =
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(oc) = prop_obj(scope, global, "Object") else {
         return;
     };
     let undef: Local<v8::Value> = v8::undefined(scope).into();
@@ -976,9 +879,8 @@ pub fn install_bchk_apis(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
     ] {
         def_proto_acc(scope, bm_p, n, k, false);
     }
-    if let Some(et_p) = get_prop(scope, global, "EventTarget")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|c| get_prop(scope, c, "prototype"))
+    if let Some(et_p) =
+        prop_obj(scope, global, "EventTarget").and_then(|c| get_prop(scope, c, "prototype"))
     {
         let _ = call_method(scope, oc, "setPrototypeOf", &[bm_p.into(), et_p]);
     }
@@ -1264,8 +1166,7 @@ pub fn install_bchk_apis(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
         ("INSTALLED", "installed"),
         ("NOT_INSTALLED", "not_installed"),
     ] {
-        let vs = v8_str(scope, v);
-        set_prop(scope, inst_st, k, vs.into());
+        set_prop_str(scope, inst_st, k, v);
     }
     let run_st = v8::Object::new(scope);
     for (k, v) in [
@@ -1273,8 +1174,7 @@ pub fn install_bchk_apis(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
         ("READY_TO_RUN", "ready_to_run"),
         ("RUNNING", "running"),
     ] {
-        let vs = v8_str(scope, v);
-        set_prop(scope, run_st, k, vs.into());
+        set_prop_str(scope, run_st, k, v);
     }
     set_prop(scope, app, "InstallState", inst_st.into());
     set_prop(scope, app, "RunningState", run_st.into());
@@ -1289,9 +1189,7 @@ pub fn install_bchk_apis(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
     set_prop(scope, n_ctor.into(), "permission", perm_s.into());
     set_prop(scope, n_ctor.into(), "maxActions", max_a.into());
     set_prop(scope, n_ctor.into(), "requestPermission", req_p.into());
-    if let Some(np) = get_prop(scope, n_ctor.into(), "prototype")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(np) = prop_obj(scope, n_ctor.into(), "prototype") {
         def_proto_acc(scope, np, "image", 45, false);
     }
     let _ = call_global(scope, global, "__diting_markNative", &[n_ctor.into()]);

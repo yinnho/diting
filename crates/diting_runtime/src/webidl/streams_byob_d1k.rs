@@ -5,7 +5,7 @@
 //!
 //! Split out of `streams_d1k.rs` to stay under the 1,500-line cap.
 
-use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::{self, FunctionCallbackArguments, Local};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::convert::throw_type_error;
@@ -24,6 +24,10 @@ use super::streams_qs_d1k::{
 };
 use super::streams_reader_d1k::{cb_rs_reader_closed, reader_cache_closed};
 use super::streams_ts_d1k::{reject_pending_byob, rs_has_error};
+use super::v8_util::{
+    as_arr, as_obj, idx_arr, idx_bool, idx_f64, idx_fn, idx_i32, idx_obj, idx_u32, prop_obj,
+    webidl_cb,
+};
 
 pub(crate) fn streams_byob_external_refs() -> [RawCb; 8] {
     [
@@ -61,10 +65,7 @@ fn byob_req_view_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Priv
 }
 
 pub(crate) fn invalidate_byob_request(scope: &mut v8::PinScope<'_, '_>, rec: Local<'_, v8::Array>) {
-    if let Some(req) = rec
-        .get_index(scope, 23)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(req) = idx_obj(scope, rec, 23) {
         let nv = v8::null(scope);
         let rk = byob_req_rec_key(scope);
         let vk = byob_req_view_key(scope);
@@ -82,10 +83,7 @@ fn drain_byte_queue_into(
     dst_offset: usize,
     max_bytes: usize,
 ) -> usize {
-    let Some(q) = rec
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(q) = idx_arr(scope, rec, 1) else {
         return 0;
     };
     if q.length() == 0 || max_bytes == 0 {
@@ -103,10 +101,7 @@ fn drain_byte_queue_into(
         let Some(head) = call_method(scope, q.into(), "shift", &[]) else {
             break;
         };
-        if let Some(qs) = rec
-            .get_index(scope, 14)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        {
+        if let Some(qs) = idx_arr(scope, rec, 14) {
             let _ = call_method(scope, qs.into(), "shift", &[]);
         }
         let head_abv = Local::<v8::ArrayBufferView>::try_from(head).ok();
@@ -142,20 +137,14 @@ fn drain_byte_queue_into(
             };
             if let Some(rem_u8) = rem_u8_opt {
                 let _ = call_method(scope, q.into(), "unshift", &[rem_u8.into()]);
-                if let Some(qs) = rec
-                    .get_index(scope, 14)
-                    .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                {
+                if let Some(qs) = idx_arr(scope, rec, 14) {
                     let rsz = v8::Number::new(scope, rem_len as f64);
                     let _ = call_method(scope, qs.into(), "unshift", &[rsz.into()]);
                 }
             }
         }
     }
-    let cur_tot = rec
-        .get_index(scope, 15)
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0);
+    let cur_tot = idx_f64(scope, rec, 15).unwrap_or(0.0);
     let next_tot = if q.length() == 0 {
         0.0
     } else {
@@ -172,31 +161,17 @@ fn commit_pull_into_descriptor(
     desc: Local<'_, v8::Array>,
     done: bool,
 ) {
-    let reader_type = desc
-        .get_index(scope, 9)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
+    let reader_type = idx_i32(scope, desc, 9).unwrap_or(0);
     let Some(ab) = desc
         .get_index(scope, 0)
         .and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())
     else {
         return;
     };
-    let byte_offset = desc
-        .get_index(scope, 2)
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0) as usize;
-    let bytes_filled = desc
-        .get_index(scope, 4)
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0) as usize;
-    let elem_size = desc
-        .get_index(scope, 6)
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(1) as usize;
-    let view_ctor = desc
-        .get_index(scope, 7)
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok());
+    let byte_offset = idx_u32(scope, desc, 2).unwrap_or(0) as usize;
+    let bytes_filled = idx_u32(scope, desc, 4).unwrap_or(0) as usize;
+    let elem_size = idx_u32(scope, desc, 6).unwrap_or(1) as usize;
+    let view_ctor = idx_fn(scope, desc, 7);
 
     if reader_type == 1 {
         // autoAllocate descriptor for a default reader.
@@ -231,22 +206,13 @@ fn commit_pull_into_descriptor(
         }
         if let Some(rem_u8) = v8::Uint8Array::new(scope, rem_ab, 0, rem_len) {
             if !try_fill_byob_from_enqueue(scope, global, rec, rem_u8.into()) {
-                if let Some(q) = rec
-                    .get_index(scope, 1)
-                    .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                {
+                if let Some(q) = idx_arr(scope, rec, 1) {
                     let _ = call_method(scope, q.into(), "unshift", &[rem_u8.into()]);
-                    if let Some(qs) = rec
-                        .get_index(scope, 14)
-                        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                    {
+                    if let Some(qs) = idx_arr(scope, rec, 14) {
                         let rsz = v8::Number::new(scope, rem_len as f64);
                         let _ = call_method(scope, qs.into(), "unshift", &[rsz.into()]);
                     }
-                    let cur = rec
-                        .get_index(scope, 15)
-                        .and_then(|v| v.number_value(scope))
-                        .unwrap_or(0.0);
+                    let cur = idx_f64(scope, rec, 15).unwrap_or(0.0);
                     rec.set_index(
                         scope,
                         15,
@@ -281,19 +247,13 @@ pub(crate) fn try_fill_byob_from_enqueue(
     rec: Local<'_, v8::Array>,
     chunk: Local<'_, v8::Value>,
 ) -> bool {
-    let Some(byob_q) = rec
-        .get_index(scope, 21)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(byob_q) = idx_arr(scope, rec, 21) else {
         return false;
     };
     if byob_q.length() == 0 {
         return false;
     }
-    if let Some(first_desc) = byob_q
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    if let Some(first_desc) = idx_arr(scope, byob_q, 0) {
         if first_desc
             .get_index(scope, 0)
             .and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())
@@ -302,12 +262,7 @@ pub(crate) fn try_fill_byob_from_enqueue(
             throw_type_error(scope, "Cannot enqueue when BYOB request buffer is detached");
             return true;
         }
-        if first_desc
-            .get_index(scope, 9)
-            .and_then(|v| v.int32_value(scope))
-            .unwrap_or(0)
-            == 1
-        {
+        if idx_i32(scope, first_desc, 9).unwrap_or(0) == 1 {
             // WHATWG ReadableByteStreamControllerEnqueue: discard autoAllocate descriptor
             // so caller's chunk is delivered directly without copying into the larger buffer.
             invalidate_byob_request(scope, rec);
@@ -325,10 +280,7 @@ pub(crate) fn try_fill_byob_from_enqueue(
     let mut to_commit: Vec<Local<v8::Array>> = Vec::new();
 
     while pos < data.len() && byob_q.length() > 0 {
-        let Some(desc) = byob_q
-            .get_index(scope, 0)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        else {
+        let Some(desc) = idx_arr(scope, byob_q, 0) else {
             break;
         };
         let Some(ab) = desc
@@ -338,22 +290,10 @@ pub(crate) fn try_fill_byob_from_enqueue(
             let _ = call_method(scope, byob_q.into(), "shift", &[]);
             continue;
         };
-        let byte_offset = desc
-            .get_index(scope, 2)
-            .and_then(|v| v.uint32_value(scope))
-            .unwrap_or(0) as usize;
-        let byte_length = desc
-            .get_index(scope, 3)
-            .and_then(|v| v.uint32_value(scope))
-            .unwrap_or(0) as usize;
-        let mut filled = desc
-            .get_index(scope, 4)
-            .and_then(|v| v.uint32_value(scope))
-            .unwrap_or(0) as usize;
-        let min_fill = desc
-            .get_index(scope, 5)
-            .and_then(|v| v.uint32_value(scope))
-            .unwrap_or(1) as usize;
+        let byte_offset = idx_u32(scope, desc, 2).unwrap_or(0) as usize;
+        let byte_length = idx_u32(scope, desc, 3).unwrap_or(0) as usize;
+        let mut filled = idx_u32(scope, desc, 4).unwrap_or(0) as usize;
+        let min_fill = idx_u32(scope, desc, 5).unwrap_or(1) as usize;
         let cap_left = byte_length.saturating_sub(filled);
         let take = (data.len() - pos).min(cap_left);
         let bs = ab.get_backing_store();
@@ -389,22 +329,13 @@ pub(crate) fn try_fill_byob_from_enqueue(
             rbs[i].set(b);
         }
         if let Some(rem_u8) = v8::Uint8Array::new(scope, rem_ab, 0, rem.len()) {
-            if let Some(q) = rec
-                .get_index(scope, 1)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            {
+            if let Some(q) = idx_arr(scope, rec, 1) {
                 let len = q.length();
                 q.set_index(scope, len, rem_u8.into());
-                if let Some(qs) = rec
-                    .get_index(scope, 14)
-                    .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                {
+                if let Some(qs) = idx_arr(scope, rec, 14) {
                     qs.set_index(scope, len, v8::Number::new(scope, rem.len() as f64).into());
                 }
-                let cur_tot = rec
-                    .get_index(scope, 15)
-                    .and_then(|v| v.number_value(scope))
-                    .unwrap_or(0.0);
+                let cur_tot = idx_f64(scope, rec, 15).unwrap_or(0.0);
                 rec.set_index(
                     scope,
                     15,
@@ -424,10 +355,7 @@ pub(crate) fn settle_pending_byob_on_close(
     rec: Local<'_, v8::Array>,
 ) {
     invalidate_byob_request(scope, rec);
-    let Some(byob_q) = rec
-        .get_index(scope, 21)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(byob_q) = idx_arr(scope, rec, 21) else {
         return;
     };
     if byob_q.length() == 0 {
@@ -436,16 +364,10 @@ pub(crate) fn settle_pending_byob_on_close(
     let fresh = v8::Array::new(scope, 0);
     rec.set_index(scope, 21, fresh.into());
     for i in 0..byob_q.length() {
-        let Some(desc) = byob_q
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        else {
+        let Some(desc) = idx_arr(scope, byob_q, i) else {
             continue;
         };
-        let filled = desc
-            .get_index(scope, 4)
-            .and_then(|v| v.uint32_value(scope))
-            .unwrap_or(0);
+        let filled = idx_u32(scope, desc, 4).unwrap_or(0);
         if filled > 0 {
             commit_pull_into_descriptor(scope, global, rec, desc, false);
         } else {
@@ -469,17 +391,11 @@ pub(crate) fn maybe_setup_auto_allocate(
     else {
         return;
     };
-    let has_pending_default = rec
-        .get_index(scope, 6)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        .is_some_and(|p| p.length() > 0);
+    let has_pending_default = idx_arr(scope, rec, 6).is_some_and(|p| p.length() > 0);
     if !has_pending_default {
         return;
     }
-    let Some(byob_q) = rec
-        .get_index(scope, 21)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(byob_q) = idx_arr(scope, rec, 21) else {
         return;
     };
     if byob_q.length() > 0 {
@@ -530,8 +446,7 @@ pub(crate) fn byob_reader_read<'s>(
         let msg = v8_str(scope, "Invalid ArrayBufferView");
         return p_reject_native(scope, v8::Exception::type_error(scope, msg)).map(Into::into);
     };
-    let is_sab = Local::<v8::Object>::try_from(view_val)
-        .ok()
+    let is_sab = as_obj(view_val)
         .and_then(|o| get_prop(scope, o, "buffer"))
         .is_some_and(|b| b.is_shared_array_buffer());
     if is_sab {
@@ -576,7 +491,7 @@ pub(crate) fn byob_reader_read<'s>(
             );
             return p_reject_native(scope, v8::Exception::type_error(scope, msg)).map(Into::into);
         }
-        if let Ok(opt_obj) = Local::<v8::Object>::try_from(opt_val) {
+        if let Some(opt_obj) = as_obj(opt_val) {
             let min_raw = {
                 v8::tc_scope!(let tc, scope);
                 let mk = v8_str(tc, "min");
@@ -656,16 +571,8 @@ pub(crate) fn byob_reader_read<'s>(
     let max_aligned = byte_length - (byte_length % elem_size.max(1));
 
     // If closed already (and queue empty), return { value: 0-len view, done: true }.
-    let queue_len = rec
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        .map(|q| q.length())
-        .unwrap_or(0);
-    if queue_len == 0
-        && rec
-            .get_index(scope, 2)
-            .is_some_and(|v| v.boolean_value(scope))
-    {
+    let queue_len = idx_arr(scope, rec, 1).map(|q| q.length()).unwrap_or(0);
+    if queue_len == 0 && idx_bool(scope, rec, 2) {
         let zero_v = construct_view(scope, global, view_ctor, ab_out, byte_offset, 0, elem_size)
             .unwrap_or_else(|| v8::undefined(scope).into());
         let obj = mk_iter_res(scope, zero_v, true);
@@ -690,14 +597,10 @@ pub(crate) fn byob_reader_read<'s>(
             }
             if let (Some(rem_u8), Some(q)) = (
                 v8::Uint8Array::new(scope, rem_ab, 0, tail_len),
-                rec.get_index(scope, 1)
-                    .and_then(|v| Local::<v8::Array>::try_from(v).ok()),
+                idx_arr(scope, rec, 1),
             ) {
                 let _ = call_method(scope, q.into(), "unshift", &[rem_u8.into()]);
-                if let Some(qs) = rec
-                    .get_index(scope, 14)
-                    .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                {
+                if let Some(qs) = idx_arr(scope, rec, 14) {
                     let _ = call_method(
                         scope,
                         qs.into(),
@@ -705,10 +608,7 @@ pub(crate) fn byob_reader_read<'s>(
                         &[v8::Number::new(scope, tail_len as f64).into()],
                     );
                 }
-                let cur_tot = rec
-                    .get_index(scope, 15)
-                    .and_then(|v| v.number_value(scope))
-                    .unwrap_or(0.0);
+                let cur_tot = idx_f64(scope, rec, 15).unwrap_or(0.0);
                 rec.set_index(
                     scope,
                     15,
@@ -727,16 +627,8 @@ pub(crate) fn byob_reader_read<'s>(
         )
         .unwrap_or_else(|| v8::undefined(scope).into());
         let obj = mk_iter_res(scope, out_v, false);
-        let q_now = rec
-            .get_index(scope, 1)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            .map(|q| q.length())
-            .unwrap_or(0);
-        if q_now == 0
-            && rec
-                .get_index(scope, 17)
-                .is_some_and(|v| v.boolean_value(scope))
-        {
+        let q_now = idx_arr(scope, rec, 1).map(|q| q.length()).unwrap_or(0);
+        if q_now == 0 && idx_bool(scope, rec, 17) {
             rs_finalize_close(scope, rec);
         } else {
             rs_pull_if_needed(scope, global, rec);
@@ -745,16 +637,8 @@ pub(crate) fn byob_reader_read<'s>(
     }
 
     // Queue empty & closeRequested: resolve with whatever aligned bytes we got or done:true.
-    let q_now = rec
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        .map(|q| q.length())
-        .unwrap_or(0);
-    if q_now == 0
-        && rec
-            .get_index(scope, 17)
-            .is_some_and(|v| v.boolean_value(scope))
-    {
+    let q_now = idx_arr(scope, rec, 1).map(|q| q.length()).unwrap_or(0);
+    if q_now == 0 && idx_bool(scope, rec, 17) {
         if filled > 0 && !filled.is_multiple_of(elem_size.max(1)) {
             let msg = v8_str(scope, "Insufficient bytes to fill element");
             let err = v8::Exception::type_error(scope, msg);
@@ -820,10 +704,7 @@ pub(crate) fn byob_reader_read<'s>(
     );
     desc.set_index(scope, 8, resolver.into());
     desc.set_index(scope, 9, v8::Integer::new(scope, 0).into());
-    if let Some(byob_q) = rec
-        .get_index(scope, 21)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    if let Some(byob_q) = idx_arr(scope, rec, 21) {
         let len = byob_q.length();
         byob_q.set_index(scope, len, desc.into());
     }
@@ -835,20 +716,11 @@ pub(crate) fn byob_reader_read<'s>(
 // ReadableByteStreamController / ReadableStreamBYOBRequest / BYOBReader CBs
 // =========================================================================
 
-unsafe extern "C" fn cb_byte_ctrl_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_byte_ctrl_ctor(scope, args) {
     illegal_ctor_throw(scope, &args);
-}
+});
 
-unsafe extern "C" fn cb_byte_ctrl_desired(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_byte_ctrl_desired(scope, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     let Some((_, rec)) = rs_from_aux(scope, global, slot, args.this()) else {
@@ -859,14 +731,9 @@ unsafe extern "C" fn cb_byte_ctrl_desired(info: *const FunctionCallbackInfo) {
         None => rv.set(v8::null(scope).into()),
         Some(d) => rv.set(v8::Number::new(scope, d).into()),
     }
-}
+});
 
-unsafe extern "C" fn cb_byte_ctrl_byob_req_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_byte_ctrl_byob_req_get(scope, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     let Some((_, rec)) = rs_from_aux(scope, global, slot, args.this()) else {
@@ -877,12 +744,10 @@ unsafe extern "C" fn cb_byte_ctrl_byob_req_get(info: *const FunctionCallbackInfo
         rv.set(existing);
         return;
     }
-    let Some(desc) = rec
-        .get_index(scope, 21)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    let Some(desc) = idx_arr(scope, rec, 21)
         .filter(|q| q.length() > 0)
         .and_then(|q| q.get_index(scope, 0))
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        .and_then(as_arr)
     else {
         rv.set(v8::null(scope).into());
         return;
@@ -894,18 +759,9 @@ unsafe extern "C" fn cb_byte_ctrl_byob_req_get(info: *const FunctionCallbackInfo
         rv.set(v8::null(scope).into());
         return;
     };
-    let byte_offset = desc
-        .get_index(scope, 2)
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0) as usize;
-    let byte_length = desc
-        .get_index(scope, 3)
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0) as usize;
-    let filled = desc
-        .get_index(scope, 4)
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0) as usize;
+    let byte_offset = idx_u32(scope, desc, 2).unwrap_or(0) as usize;
+    let byte_length = idx_u32(scope, desc, 3).unwrap_or(0) as usize;
+    let filled = idx_u32(scope, desc, 4).unwrap_or(0) as usize;
     let Some(u8v) = v8::Uint8Array::new(
         scope,
         ab,
@@ -916,8 +772,7 @@ unsafe extern "C" fn cb_byte_ctrl_byob_req_get(info: *const FunctionCallbackInfo
         return;
     };
     let req = v8::Object::new(scope);
-    if let Some(p) = get_prop(scope, global, "ReadableStreamBYOBRequest")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(p) = prop_obj(scope, global, "ReadableStreamBYOBRequest")
         .and_then(|c| get_prop(scope, c, "prototype"))
     {
         req.set_prototype(scope, p);
@@ -928,13 +783,9 @@ unsafe extern "C" fn cb_byte_ctrl_byob_req_get(info: *const FunctionCallbackInfo
     let _ = req.set_private(scope, vk, u8v.into());
     rec.set_index(scope, 23, req.into());
     rv.set(req.into());
-}
+});
 
-unsafe extern "C" fn cb_byte_ctrl_method(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_byte_ctrl_method(scope, args) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let (slot, kind) = (packed >> 2, packed & 3);
     let global = scope.get_current_context().global(scope);
@@ -944,34 +795,20 @@ unsafe extern "C" fn cb_byte_ctrl_method(info: *const FunctionCallbackInfo) {
     };
     match kind {
         0 => {
-            if rec
-                .get_index(scope, 2)
-                .is_some_and(|v| v.boolean_value(scope))
-                || rec
-                    .get_index(scope, 17)
-                    .is_some_and(|v| v.boolean_value(scope))
-            {
+            if idx_bool(scope, rec, 2) || idx_bool(scope, rec, 17) {
                 throw_type_error(
                     scope,
                     "Failed to execute 'close' on 'ReadableByteStreamController': Cannot close a closed or closing readable stream",
                 );
                 return;
             }
-            if let Some(first_desc) = rec
-                .get_index(scope, 21)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            if let Some(first_desc) = idx_arr(scope, rec, 21)
                 .filter(|q| q.length() > 0)
                 .and_then(|q| q.get_index(scope, 0))
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                .and_then(as_arr)
             {
-                let filled = first_desc
-                    .get_index(scope, 4)
-                    .and_then(|v| v.uint32_value(scope))
-                    .unwrap_or(0) as usize;
-                let elem_sz = first_desc
-                    .get_index(scope, 6)
-                    .and_then(|v| v.uint32_value(scope))
-                    .unwrap_or(1) as usize;
+                let filled = idx_u32(scope, first_desc, 4).unwrap_or(0) as usize;
+                let elem_sz = idx_u32(scope, first_desc, 6).unwrap_or(1) as usize;
                 if filled > 0 && !filled.is_multiple_of(elem_sz.max(1)) {
                     let msg = v8_str(scope, "Insufficient bytes to fill element");
                     let err = v8::Exception::type_error(scope, msg);
@@ -993,8 +830,7 @@ unsafe extern "C" fn cb_byte_ctrl_method(info: *const FunctionCallbackInfo) {
             }
             let mut enq_val = chunk;
             if let Ok(abv) = Local::<v8::ArrayBufferView>::try_from(chunk) {
-                let is_sab = Local::<v8::Object>::try_from(chunk)
-                    .ok()
+                let is_sab = as_obj(chunk)
                     .and_then(|o| get_prop(scope, o, "buffer"))
                     .is_some_and(|b| b.is_shared_array_buffer());
                 let ab_opt = abv.buffer(scope);
@@ -1008,12 +844,10 @@ unsafe extern "C" fn cb_byte_ctrl_method(info: *const FunctionCallbackInfo) {
                     );
                     return;
                 }
-                if rec
-                    .get_index(scope, 21)
-                    .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                if idx_arr(scope, rec, 21)
                     .filter(|q| q.length() > 0)
                     .and_then(|q| q.get_index(scope, 0))
-                    .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                    .and_then(as_arr)
                     .and_then(|d| d.get_index(scope, 0))
                     .and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())
                     .is_some_and(|b| b.was_detached())
@@ -1046,22 +880,13 @@ unsafe extern "C" fn cb_byte_ctrl_method(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
-unsafe extern "C" fn cb_byob_req_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_byob_req_ctor(scope, args) {
     illegal_ctor_throw(scope, &args);
-}
+});
 
-unsafe extern "C" fn cb_byob_req_view_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_byob_req_view_get(scope, args, mut rv) {
     let vk = byob_req_view_key(scope);
     let Some(v) = args
         .this()
@@ -1072,13 +897,9 @@ unsafe extern "C" fn cb_byob_req_view_get(info: *const FunctionCallbackInfo) {
         return;
     };
     rv.set(v);
-}
+});
 
-unsafe extern "C" fn cb_byob_req_method(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_byob_req_method(scope, args) {
     let kind = args.data().int32_value(scope).unwrap_or(0);
     let global = scope.get_current_context().global(scope);
     let rk = byob_req_rec_key(scope);
@@ -1090,53 +911,26 @@ unsafe extern "C" fn cb_byob_req_method(info: *const FunctionCallbackInfo) {
         throw_type_error(scope, "Illegal invocation");
         return;
     };
-    let Ok(rec) = Local::<v8::Array>::try_from(rec_v) else {
+    let Some(rec) = as_arr(rec_v) else {
         throw_type_error(
             scope,
             "Cannot respond to an already-invalidated ReadableStreamBYOBRequest",
         );
         return;
     };
-    let Some(byob_q) = rec
-        .get_index(scope, 21)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        .filter(|q| q.length() > 0)
-    else {
+    let Some(byob_q) = idx_arr(scope, rec, 21).filter(|q| q.length() > 0) else {
         throw_type_error(scope, "No pending pull-into descriptor");
         return;
     };
-    let Some(desc) = byob_q
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(desc) = idx_arr(scope, byob_q, 0) else {
         return;
     };
-    let buf_byte_len = desc
-        .get_index(scope, 1)
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0) as usize;
-    let byte_offset = desc
-        .get_index(scope, 2)
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0) as usize;
-    let byte_length = desc
-        .get_index(scope, 3)
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0) as usize;
-    let filled = desc
-        .get_index(scope, 4)
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0) as usize;
-    let min_fill = desc
-        .get_index(scope, 5)
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(1) as usize;
-    let is_closed = rec
-        .get_index(scope, 2)
-        .is_some_and(|v| v.boolean_value(scope))
-        || rec
-            .get_index(scope, 17)
-            .is_some_and(|v| v.boolean_value(scope));
+    let buf_byte_len = idx_u32(scope, desc, 1).unwrap_or(0) as usize;
+    let byte_offset = idx_u32(scope, desc, 2).unwrap_or(0) as usize;
+    let byte_length = idx_u32(scope, desc, 3).unwrap_or(0) as usize;
+    let filled = idx_u32(scope, desc, 4).unwrap_or(0) as usize;
+    let min_fill = idx_u32(scope, desc, 5).unwrap_or(1) as usize;
+    let is_closed = idx_bool(scope, rec, 2) || idx_bool(scope, rec, 17);
 
     if kind == 0 {
         // respond(bytesWritten)
@@ -1206,8 +1000,7 @@ unsafe extern "C" fn cb_byob_req_method(info: *const FunctionCallbackInfo) {
         let Ok(view) = Local::<v8::ArrayBufferView>::try_from(args.get(0)) else {
             return;
         };
-        let is_sab = Local::<v8::Object>::try_from(args.get(0))
-            .ok()
+        let is_sab = as_obj(args.get(0))
             .and_then(|o| get_prop(scope, o, "buffer"))
             .is_some_and(|b| b.is_shared_array_buffer());
         if is_sab {
@@ -1282,14 +1075,9 @@ unsafe extern "C" fn cb_byob_req_method(info: *const FunctionCallbackInfo) {
         }
         rs_pull_if_needed(scope, global, rec);
     }
-}
+});
 
-unsafe extern "C" fn cb_byob_reader_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_byob_reader_ctor(scope, args, mut rv) {
     if !args.is_construct_call() {
         throw_type_error(
             scope,
@@ -1307,8 +1095,7 @@ unsafe extern "C" fn cb_byob_reader_ctor(info: *const FunctionCallbackInfo) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     let stream_val = args.get(0);
-    let is_rs = get_prop(scope, global, "ReadableStream")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let is_rs = prop_obj(scope, global, "ReadableStream")
         .is_some_and(|c| c.is_function() && is_instance_of_ctor(scope, stream_val, c));
     if !is_rs {
         throw_type_error(
@@ -1317,26 +1104,20 @@ unsafe extern "C" fn cb_byob_reader_ctor(info: *const FunctionCallbackInfo) {
         );
         return;
     }
-    let Ok(stream) = Local::<v8::Object>::try_from(stream_val) else {
+    let Some(stream) = as_obj(stream_val) else {
         return;
     };
     let Some(rec) = rs_rec(scope, global, slot, stream) else {
         return;
     };
-    if !rec
-        .get_index(scope, 11)
-        .is_some_and(|v| v.boolean_value(scope))
-    {
+    if !idx_bool(scope, rec, 11) {
         throw_type_error(
             scope,
             "Failed to construct 'ReadableStreamBYOBReader': Cannot use a BYOB reader with a non-byte stream",
         );
         return;
     }
-    if rec
-        .get_index(scope, 4)
-        .is_some_and(|v| v.boolean_value(scope))
-    {
+    if idx_bool(scope, rec, 4) {
         throw_type_error(
             scope,
             "Failed to construct 'ReadableStreamBYOBReader': ReadableStreamBYOBReader constructor can only accept readable streams that are not yet locked to a reader",
@@ -1353,7 +1134,7 @@ unsafe extern "C" fn cb_byob_reader_ctor(info: *const FunctionCallbackInfo) {
         wm_set(scope, wm_aux, this.into(), stream.into());
     }
     rv.set(this.into());
-}
+});
 
 pub(crate) fn install_byob_interfaces<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -1369,9 +1150,7 @@ pub(crate) fn install_byob_interfaces<'s>(
                     len: i32,
                     data: Local<'s, v8::Value>| {
         let ctor = mk_ctor(sc, cb, name, len, data);
-        let proto = get_prop(sc, ctor.into(), "prototype")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .unwrap();
+        let proto = prop_obj(sc, ctor.into(), "prototype").unwrap();
         super::streams_qs_d1k::seal_ctor_proto(sc, global, ctor.into());
         set_prop(sc, global, name, ctor.into());
         let _ = call_global(sc, global, "_markNativeProto", &[proto.into()]);

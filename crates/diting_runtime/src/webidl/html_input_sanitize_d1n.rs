@@ -7,6 +7,7 @@
 use super::blob_form_d1e::{call_global, call_method, get_prop, v8_str};
 use super::dom_shims_d1c::install_hidden_val;
 use super::finalize_window::{wm_get, wm_set};
+use super::v8_util::{as_obj, idx_obj, prop_bool, prop_fn, prop_i32, prop_obj, prop_str, prop_u32};
 use v8::Local;
 
 fn ensure_provenance_wm<'s>(
@@ -14,14 +15,10 @@ fn ensure_provenance_wm<'s>(
     global: Local<'_, v8::Object>,
     name: &str,
 ) -> Option<Local<'s, v8::Object>> {
-    if let Some(wm) = get_prop(scope, global, name)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .filter(|_| true)
-    {
+    if let Some(wm) = prop_obj(scope, global, name).filter(|_| true) {
         return Some(wm);
     }
-    let wm_ctor =
-        get_prop(scope, global, "WeakMap").and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let wm_ctor = prop_fn(scope, global, "WeakMap")?;
     let wm = wm_ctor.new_instance(scope, &[])?;
     install_hidden_val(scope, global, name, wm.into());
     super::htmlelem_core_d2::push_hide_list(scope, global, name);
@@ -54,9 +51,7 @@ pub(crate) fn clear_user_edit(
     el: Local<'_, v8::Object>,
 ) {
     for name in ["__diting_userEditedWm", "__diting_badInputWm"] {
-        if let Some(wm) =
-            get_prop(scope, global, name).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(wm) = prop_obj(scope, global, name) {
             let _ = call_method(scope, wm, "delete", &[el.into()]);
         }
     }
@@ -88,8 +83,7 @@ pub(super) fn is_user_edited(
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
 ) -> bool {
-    get_prop(scope, global, "__diting_userEditedWm")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    prop_obj(scope, global, "__diting_userEditedWm")
         .and_then(|wm| wm_get(scope, wm, el.into()))
         .is_some_and(|v| v.boolean_value(scope))
 }
@@ -99,8 +93,7 @@ pub(super) fn is_bad_input(
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
 ) -> bool {
-    get_prop(scope, global, "__diting_badInputWm")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    prop_obj(scope, global, "__diting_badInputWm")
         .and_then(|wm| wm_get(scope, wm, el.into()))
         .is_some_and(|v| v.boolean_value(scope))
 }
@@ -162,9 +155,7 @@ pub(crate) fn clear_cached_file_list(
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
 ) {
-    if let Some(wm) = get_prop(scope, global, "__diting_fileListCacheWm")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(wm) = prop_obj(scope, global, "__diting_fileListCacheWm") {
         let _ = call_method(scope, wm, "delete", &[el.into()]);
     }
 }
@@ -178,8 +169,7 @@ pub(super) fn get_or_build_file_list<'s>(
     if let Some(cached) = cache_file_list(scope, global, el, None) {
         return Some(cached);
     }
-    let list = get_prop(scope, global, "_fileInputs")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let list = prop_obj(scope, global, "_fileInputs")
         .and_then(|fi| fi.get(scope, nid))
         .filter(|v| v.boolean_value(scope))
         .unwrap_or_else(|| v8::Array::new(scope, 0).into());
@@ -197,9 +187,7 @@ pub(super) fn set_input_files_value<'s>(
     is_file_list: bool,
     is_file: bool,
 ) {
-    let Some(fi) =
-        get_prop(scope, global, "_fileInputs").and_then(|x| Local::<v8::Object>::try_from(x).ok())
-    else {
+    let Some(fi) = prop_obj(scope, global, "_fileInputs") else {
         return;
     };
     if v.is_null() || v.is_undefined() {
@@ -214,7 +202,7 @@ pub(super) fn set_input_files_value<'s>(
         clear_cached_file_list(scope, global, el);
         return;
     }
-    let Ok(vo) = Local::<v8::Object>::try_from(v) else {
+    let Some(vo) = as_obj(v) else {
         return;
     };
     let Some(lv) = get_prop(scope, vo, "length").filter(|x| x.is_number()) else {
@@ -376,12 +364,8 @@ pub(super) fn apply_user_edit_length_and_bad_input(
         return (false, false, bad_input);
     }
     let u16_len = val.encode_utf16().count() as i32;
-    let min_l = get_prop(scope, el, "minLength")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
-    let max_l = get_prop(scope, el, "maxLength")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
+    let min_l = prop_i32(scope, el, "minLength").unwrap_or(-1);
+    let max_l = prop_i32(scope, el, "maxLength").unwrap_or(-1);
     (
         min_l >= 0 && u16_len < min_l,
         max_l >= 0 && u16_len > max_l,
@@ -431,7 +415,7 @@ fn ops_obj<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    prop_obj(scope, global, "_OPS")
 }
 
 pub(super) fn resolve_control_form_owner<'s>(
@@ -442,10 +426,7 @@ pub(super) fn resolve_control_form_owner<'s>(
     // HTML §4.10.10: `HTMLOptionElement.form` delegates to its owning `<select>`
     // (parent `<select>`, or parent `<optgroup>` whose parent is `<select>`),
     // ignoring any `form` content attribute on `<option>` itself.
-    let ln = get_prop(scope, ctrl, "localName")
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let ln = prop_str(scope, ctrl, "localName").unwrap_or_default();
     if ln == "option" {
         let is_select = |sc: &mut v8::PinScope<'_, '_>, o: Local<'_, v8::Object>| -> bool {
             get_prop(sc, o, "localName").is_some_and(|v| v.to_rust_string_lossy(sc) == "select")
@@ -453,15 +434,11 @@ pub(super) fn resolve_control_form_owner<'s>(
         let is_optgroup = |sc: &mut v8::PinScope<'_, '_>, o: Local<'_, v8::Object>| -> bool {
             get_prop(sc, o, "localName").is_some_and(|v| v.to_rust_string_lossy(sc) == "optgroup")
         };
-        if let Some(p) =
-            get_prop(scope, ctrl, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(p) = prop_obj(scope, ctrl, "parentNode") {
             let sel = if is_select(scope, p) {
                 Some(p)
             } else if is_optgroup(scope, p) {
-                get_prop(scope, p, "parentNode")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    .filter(|gp| is_select(scope, *gp))
+                prop_obj(scope, p, "parentNode").filter(|gp| is_select(scope, *gp))
             } else {
                 None
             };
@@ -482,7 +459,7 @@ pub(super) fn resolve_control_form_owner<'s>(
     ) {
         call_method(scope, ops, "op_is_connected", &[nid]).is_some_and(|v| v.boolean_value(scope))
     } else {
-        get_prop(scope, ctrl, "isConnected").is_some_and(|v| v.boolean_value(scope))
+        prop_bool(scope, ctrl, "isConnected")
     };
     let has_form_attr = is_connected
         && get_prop(scope, ctrl, "hasAttribute").is_some_and(|v| v.is_function())
@@ -496,9 +473,7 @@ pub(super) fn resolve_control_form_owner<'s>(
         if form_id.is_empty() {
             return v8::null(scope).into();
         }
-        let Some(root) = call_method(scope, ctrl, "getRootNode", &[])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(root) = call_method(scope, ctrl, "getRootNode", &[]).and_then(as_obj) else {
             return v8::null(scope).into();
         };
         let is_html_form = |sc: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>| -> bool {
@@ -522,8 +497,8 @@ pub(super) fn resolve_control_form_owner<'s>(
         };
         if get_prop(scope, root, "getElementById").is_some_and(|v| v.is_function()) {
             let id_v = v8_str(scope, &form_id);
-            if let Some(found) = call_method(scope, root, "getElementById", &[id_v.into()])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            if let Some(found) =
+                call_method(scope, root, "getElementById", &[id_v.into()]).and_then(as_obj)
             {
                 if is_html_form(scope, found) {
                     return found.into();
@@ -545,17 +520,12 @@ pub(super) fn resolve_control_form_owner<'s>(
         }
         if get_prop(scope, root, "querySelectorAll").is_some_and(|v| v.is_function()) {
             let q = v8_str(scope, "[id]");
-            if let Some(list) = call_method(scope, root, "querySelectorAll", &[q.into()])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            if let Some(list) =
+                call_method(scope, root, "querySelectorAll", &[q.into()]).and_then(as_obj)
             {
-                let len = get_prop(scope, list, "length")
-                    .and_then(|v| v.uint32_value(scope))
-                    .unwrap_or(0);
+                let len = prop_u32(scope, list, "length").unwrap_or(0);
                 for i in 0..len {
-                    if let Some(cand) = list
-                        .get_index(scope, i)
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    {
+                    if let Some(cand) = idx_obj(scope, list, i) {
                         let cid = call_method(scope, cand, "getAttribute", &[ik.into()])
                             .filter(|v| !v.is_null_or_undefined())
                             .map(|v| v.to_rust_string_lossy(scope))

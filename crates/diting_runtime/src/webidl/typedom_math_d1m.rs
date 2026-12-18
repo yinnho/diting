@@ -6,7 +6,7 @@
 //! Replaces: `typedom_math.js`
 
 use std::collections::HashMap;
-use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::{self, Local};
 
 use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
 use super::convert::throw_type_error;
@@ -14,6 +14,10 @@ use super::dom_wrap_sel_d1h::{def_acc_data, mk_fn};
 use super::event_hooks_d1j::is_instance_of_ctor;
 use super::finalize_window::{make_native_fn, wm_get, wm_set, RawCb};
 use super::tail_dom_canvas::new_wm;
+use super::v8_util::{
+    as_arr, as_fn, as_obj, idx_arr, idx_i32, idx_u32, prop_arr, prop_bool, prop_fn, prop_obj,
+    prop_str_lossy, set_prop_bool, set_prop_i32, set_prop_str, webidl_cb,
+};
 
 pub(crate) fn typedom_math_d1m_external_refs() -> [RawCb; 8] {
     [
@@ -84,9 +88,7 @@ fn tom_wm<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    if let Some(w) =
-        get_prop(scope, global, "__ditingTOM").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(w) = prop_obj(scope, global, "__ditingTOM") {
         return Some(w);
     }
     let wm = new_wm(scope, global)?;
@@ -100,7 +102,7 @@ fn st_of<'s>(
     x: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
     let wm = tom_wm(scope, global)?;
-    wm_get(scope, wm, x).and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    wm_get(scope, wm, x).and_then(as_obj)
 }
 
 fn kids_vec<'s>(
@@ -112,8 +114,7 @@ fn kids_vec<'s>(
     let Some(st) = st_of(scope, global, x) else {
         return out;
     };
-    let Some(k) = get_prop(scope, st, "kids").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(k) = prop_arr(scope, st, "kids") else {
         return out;
     };
     for i in 0..k.length() {
@@ -129,8 +130,7 @@ fn is_uv(
     global: Local<'_, v8::Object>,
     x: Local<'_, v8::Value>,
 ) -> bool {
-    get_prop(scope, global, "CSSUnitValue")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    prop_obj(scope, global, "CSSUnitValue")
         .is_some_and(|c| c.is_function() && is_instance_of_ctor(scope, x, c))
 }
 
@@ -140,8 +140,7 @@ fn new_uv<'s>(
     v: f64,
     u: &str,
 ) -> Option<Local<'s, v8::Value>> {
-    let ctor = get_prop(scope, global, "CSSUnitValue")
-        .and_then(|x| Local::<v8::Function>::try_from(x).ok())?;
+    let ctor = prop_fn(scope, global, "CSSUnitValue")?;
     let vv = v8::Number::new(scope, v);
     let uv = v8_str(scope, u);
     ctor.new_instance(scope, &[vv.into(), uv.into()])
@@ -149,7 +148,7 @@ fn new_uv<'s>(
 }
 
 fn uv_parts(scope: &mut v8::PinScope<'_, '_>, x: Local<'_, v8::Value>) -> Option<(f64, String)> {
-    let o = Local::<v8::Object>::try_from(x).ok()?;
+    let o = as_obj(x)?;
     let u = get_prop(scope, o, "_u").filter(|v| !v.is_undefined())?;
     let v = get_prop(scope, o, "_v")?.number_value(scope)?;
     Some((v, u.to_rust_string_lossy(scope)))
@@ -163,13 +162,9 @@ fn mint_math<'s>(
     div: bool,
     src: Option<&str>,
 ) -> Option<Local<'s, v8::Value>> {
-    let oc =
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    let proto = get_prop(scope, global, ctor_name)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|c| get_prop(scope, c, "prototype"))?;
-    let o = call_method(scope, oc, "create", &[proto])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let oc = prop_obj(scope, global, "Object")?;
+    let proto = prop_obj(scope, global, ctor_name).and_then(|c| get_prop(scope, c, "prototype"))?;
+    let o = call_method(scope, oc, "create", &[proto]).and_then(as_obj)?;
     let ka = v8::Array::new(scope, kids.len() as i32);
     for (i, &k) in kids.iter().enumerate() {
         ka.set_index(scope, i as u32, k);
@@ -189,12 +184,10 @@ fn mint_math<'s>(
     set_prop(scope, st, "kids", ka.into());
     set_prop(scope, st, "op", op_v.into());
     if div {
-        let tv = v8::Boolean::new(scope, true);
-        set_prop(scope, st, "div", tv.into());
+        set_prop_bool(scope, st, "div", true);
     }
     if let Some(s) = src {
-        let sv = v8_str(scope, s);
-        set_prop(scope, st, "src", sv.into());
+        set_prop_str(scope, st, "src", s);
     }
     if let Some(wm) = tom_wm(scope, global) {
         wm_set(scope, wm, o.into(), st.into());
@@ -208,8 +201,7 @@ fn coerce_cnv<'s>(
     v: Local<'s, v8::Value>,
     op: &str,
 ) -> Option<Local<'s, v8::Value>> {
-    let is_cnv = get_prop(scope, global, "CSSNumericValue")
-        .and_then(|c| Local::<v8::Object>::try_from(c).ok())
+    let is_cnv = prop_obj(scope, global, "CSSNumericValue")
         .is_some_and(|c| c.is_function() && is_instance_of_ctor(scope, v, c));
     if is_cnv {
         return Some(v);
@@ -248,12 +240,10 @@ fn ser_val(
     if depth >= MAX_MATH_DEPTH || x.is_null_or_undefined() {
         return None;
     }
-    if let Ok(o) = Local::<v8::Object>::try_from(x) {
+    if let Some(o) = as_obj(x) {
         if let Some(u_v) = get_prop(scope, o, "_u").filter(|v| !v.is_undefined()) {
             let u = u_v.to_rust_string_lossy(scope);
-            let v_str = get_prop(scope, o, "_v")
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let v_str = prop_str_lossy(scope, o, "_v").unwrap_or_default();
             return Some(if u == "number" {
                 v_str
             } else if u == "percent" {
@@ -277,7 +267,7 @@ fn ser_val(
             .collect::<Vec<_>>()
             .join(sep)
     };
-    let div = get_prop(scope, st, "div").is_some_and(|v| v.boolean_value(scope));
+    let div = prop_bool(scope, st, "div");
     Some(match op.as_str() {
         "sum" => format!("calc({})", ser_join(scope, " + ")),
         "product" => format!("calc({})", ser_join(scope, if div { " / " } else { " * " })),
@@ -302,43 +292,33 @@ fn ser_val(
     })
 }
 
-unsafe extern "C" fn cb_css_sv_to_string(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_css_sv_to_string(scope, global, args, mut rv) {
     let this = args.this();
     if let Some(s) = ser_val(scope, global, this.into(), 0) {
         rv.set(v8_str(scope, &s).into());
         return;
     }
-    if let Some(op_ts) = get_prop(scope, global, "Object")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(op_ts) = prop_obj(scope, global, "Object")
         .and_then(|o| get_prop(scope, o, "prototype"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .and_then(|p| get_prop(scope, p, "toString"))
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        .and_then(as_fn)
     {
         if let Some(r) = op_ts.call(scope, this.into(), &[]) {
             rv.set(r);
         }
     }
-}
+});
 
 fn make_num_array<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     kids: &[Local<'s, v8::Value>],
 ) -> Option<Local<'s, v8::Value>> {
-    let oc =
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    let proto = get_prop(scope, global, "CSSNumericArray")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|c| get_prop(scope, c, "prototype"))?;
-    let o = call_method(scope, oc, "create", &[proto])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let oc = prop_obj(scope, global, "Object")?;
+    let proto =
+        prop_obj(scope, global, "CSSNumericArray").and_then(|c| get_prop(scope, c, "prototype"))?;
+    let o = call_method(scope, oc, "create", &[proto]).and_then(as_obj)?;
     let tv = v8::Boolean::new(scope, true);
     let ka = v8::Array::new(scope, kids.len() as i32);
     for (i, &k) in kids.iter().enumerate() {
@@ -364,44 +344,24 @@ fn make_num_array<'s>(
     Some(o.into())
 }
 
-unsafe extern "C" fn cb_num_arr_len(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_num_arr_len(scope, global, args, mut rv) {
     let n = kids_vec(scope, global, args.this().into()).len() as u32;
     rv.set(v8::Integer::new_from_unsigned(scope, n).into());
-}
+});
 
-unsafe extern "C" fn cb_num_arr_iter_next(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_num_arr_iter_next(scope, args, mut rv) {
+    let Some(ctx) = as_arr(args.data()) else {
         return;
     };
-    let kind = ctx
-        .get_index(scope, 0)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
+    let kind = idx_i32(scope, ctx, 0).unwrap_or(0);
     if kind == 3 {
         rv.set(args.this().into());
         return;
     }
-    let Some(arr) = ctx
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(arr) = idx_arr(scope, ctx, 1) else {
         return;
     };
-    let idx = ctx
-        .get_index(scope, 2)
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
+    let idx = idx_u32(scope, ctx, 2).unwrap_or(0);
     let res = v8::Object::new(scope);
     if idx >= arr.length() {
         let u = v8::undefined(scope);
@@ -430,14 +390,9 @@ unsafe extern "C" fn cb_num_arr_iter_next(info: *const FunctionCallbackInfo) {
         set_prop(scope, res, "done", fl.into());
     }
     rv.set(res.into());
-}
+});
 
-unsafe extern "C" fn cb_num_arr_iter(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_num_arr_iter(scope, args, mut rv) {
     let kind = args.data().int32_value(scope).unwrap_or(0);
     let global = scope.get_current_context().global(scope);
     let kids = kids_vec(scope, global, args.this().into());
@@ -467,14 +422,10 @@ unsafe extern "C" fn cb_num_arr_iter(info: *const FunctionCallbackInfo) {
     let sym = v8::Symbol::get_iterator(scope);
     let _ = it.set(scope, sym.into(), self_f.into());
     rv.set(it.into());
-}
+});
 
-unsafe extern "C" fn cb_num_arr_foreach(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(cb) = Local::<v8::Function>::try_from(args.get(0)) else {
+webidl_cb!(fn cb_num_arr_foreach(scope, args) {
+    let Some(cb) = as_fn(args.get(0)) else {
         return;
     };
     let this_arg = args.get(1);
@@ -485,14 +436,9 @@ unsafe extern "C" fn cb_num_arr_foreach(info: *const FunctionCallbackInfo) {
         let iv = v8::Integer::new_from_unsigned(scope, i as u32);
         let _ = cb.call(scope, this_arg, &[k, iv.into(), this.into()]);
     }
-}
+});
 
-unsafe extern "C" fn cb_math_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_math_get(scope, args, mut rv) {
     let kind = args.data().int32_value(scope).unwrap_or(0);
     let global = scope.get_current_context().global(scope);
     let this = args.this();
@@ -535,7 +481,7 @@ unsafe extern "C" fn cb_math_get(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
 fn plus_vals<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -718,12 +664,7 @@ fn collect_type_map(
     }
 }
 
-unsafe extern "C" fn cb_cnv_method(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_cnv_method(scope, args, mut rv) {
     let kind = args.data().int32_value(scope).unwrap_or(0);
     let global = scope.get_current_context().global(scope);
     let this: Local<v8::Value> = args.this().into();
@@ -920,14 +861,13 @@ unsafe extern "C" fn cb_cnv_method(info: *const FunctionCallbackInfo) {
             collect_type_map(scope, global, this, &mut map, 0);
             let o = v8::Object::new(scope);
             for (k, v) in map {
-                let iv = v8::Integer::new(scope, v);
-                set_prop(scope, o, k, iv.into());
+                set_prop_i32(scope, o, k, v);
             }
             rv.set(o.into());
         }
         _ => {}
     }
-}
+});
 
 fn parse_term_rust(s: &str) -> Option<(f64, String)> {
     let t = s.trim();
@@ -1056,12 +996,7 @@ fn parse_calc_rust<'s>(
     mint_math(scope, global, "CSSMathSum", &kids, false, Some(src))
 }
 
-unsafe extern "C" fn cb_parse_static(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_parse_static(scope, args, mut rv) {
     let is_style_value = args.data().int32_value(scope).unwrap_or(0) == 1;
     let global = scope.get_current_context().global(scope);
     if is_style_value {
@@ -1082,9 +1017,7 @@ unsafe extern "C" fn cb_parse_static(info: *const FunctionCallbackInfo) {
             low.as_str(),
             "initial" | "inherit" | "unset" | "revert" | "revert-layer"
         ) {
-            if let Some(kw_c) = get_prop(scope, global, "CSSKeywordValue")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            {
+            if let Some(kw_c) = prop_fn(scope, global, "CSSKeywordValue") {
                 let sv = v8_str(scope, st);
                 if let Some(o) = kw_c.new_instance(scope, &[sv.into()]) {
                     rv.set(o.into());
@@ -1099,17 +1032,12 @@ unsafe extern "C" fn cb_parse_static(info: *const FunctionCallbackInfo) {
             return;
         }
         if let (Some(oc), Some(p)) = (
-            get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-            get_prop(scope, global, "CSSStyleValue")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .and_then(|c| get_prop(scope, c, "prototype")),
+            prop_obj(scope, global, "Object"),
+            prop_obj(scope, global, "CSSStyleValue").and_then(|c| get_prop(scope, c, "prototype")),
         ) {
-            if let Some(o) = call_method(scope, oc, "create", &[p])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(o) = call_method(scope, oc, "create", &[p]).and_then(as_obj) {
                 let rec = v8::Object::new(scope);
-                let sv = v8_str(scope, st);
-                set_prop(scope, rec, "src", sv.into());
+                set_prop_str(scope, rec, "src", st);
                 if let Some(wm) = tom_wm(scope, global) {
                     wm_set(scope, wm, o.into(), rec.into());
                 }
@@ -1186,34 +1114,29 @@ unsafe extern "C" fn cb_parse_static(info: *const FunctionCallbackInfo) {
         scope,
         "Failed to execute 'parse' on 'CSSNumericValue': Invalid math expression",
     );
-}
+});
 
 pub fn install_typedom_math(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     let (Some(cnv), Some(_uv), Some(csssv), Some(oc)) = (
-        get_prop(scope, global, "CSSNumericValue")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        get_prop(scope, global, "CSSUnitValue").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        get_prop(scope, global, "CSSStyleValue")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        prop_obj(scope, global, "CSSNumericValue"),
+        prop_obj(scope, global, "CSSUnitValue"),
+        prop_obj(scope, global, "CSSStyleValue"),
+        prop_obj(scope, global, "Object"),
     ) else {
         return;
     };
     let _ = tom_wm(scope, global);
 
     // CSSStyleValue.prototype.toString
-    if let Some(svp) =
-        get_prop(scope, csssv, "prototype").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(svp) = prop_obj(scope, csssv, "prototype") {
         let ts = make_native_fn(scope, cb_css_sv_to_string, "toString", 0, None).unwrap();
         set_prop(scope, svp, "toString", ts.into());
     }
 
     // CSSNumericArray.prototype
-    if let Some(np) = get_prop(scope, global, "CSSNumericArray")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(np) = prop_obj(scope, global, "CSSNumericArray")
         .and_then(|c| get_prop(scope, c, "prototype"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     {
         def_acc_data(scope, np, "length", cb_num_arr_len, None, None);
         let tv = v8::Boolean::new(scope, true);
@@ -1272,44 +1195,38 @@ pub fn install_typedom_math(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, 
     let d3: Local<v8::Value> = v8::Integer::new(scope, 3).into();
     let d4: Local<v8::Value> = v8::Integer::new(scope, 4).into();
     for cname in ["CSSMathSum", "CSSMathMax", "CSSMathMin", "CSSMathProduct"] {
-        if let Some(p) = get_prop(scope, global, cname)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        if let Some(p) = prop_obj(scope, global, cname)
             .and_then(|c| get_prop(scope, c, "prototype"))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
         {
             def_acc_data(scope, p, "values", cb_math_get, None, Some(d0));
         }
     }
     for cname in ["CSSMathInvert", "CSSMathNegate"] {
-        if let Some(p) = get_prop(scope, global, cname)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        if let Some(p) = prop_obj(scope, global, cname)
             .and_then(|c| get_prop(scope, c, "prototype"))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
         {
             def_acc_data(scope, p, "value", cb_math_get, None, Some(d1));
         }
     }
-    if let Some(cp) = get_prop(scope, global, "CSSMathClamp")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(cp) = prop_obj(scope, global, "CSSMathClamp")
         .and_then(|c| get_prop(scope, c, "prototype"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     {
         def_acc_data(scope, cp, "lower", cb_math_get, None, Some(d1));
         def_acc_data(scope, cp, "value", cb_math_get, None, Some(d2));
         def_acc_data(scope, cp, "upper", cb_math_get, None, Some(d3));
     }
-    if let Some(mp) = get_prop(scope, global, "CSSMathValue")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(mp) = prop_obj(scope, global, "CSSMathValue")
         .and_then(|c| get_prop(scope, c, "prototype"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     {
         def_acc_data(scope, mp, "operator", cb_math_get, None, Some(d4));
     }
 
     // CSSNumericValue.prototype arithmetic & conversion methods
-    if let Some(p) =
-        get_prop(scope, cnv, "prototype").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(p) = prop_obj(scope, cnv, "prototype") {
         for (name, len, k) in [
             ("add", 0, 0),
             ("sub", 0, 1),

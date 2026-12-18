@@ -3,8 +3,11 @@
 
 use super::blob_form_d1e::{get_prop, set_prop, v8_str};
 use super::finalize_window::{make_native_fn, read_patch_slot, wm_get, wm_set, RawCb};
+use super::v8_util::{
+    as_arr, as_obj, idx_i32, prop_arr, prop_f64, prop_fn, prop_obj, prop_u32, webidl_cb,
+};
 use super::value_families::{call_method, object_create, reflect_construct};
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
+use v8::{Local, PropertyAttribute};
 
 // Shared Audio state array indices (stored in patch slot):
 // 0: _anState (WeakMap)
@@ -32,9 +35,9 @@ pub(super) fn st_wm<'s>(
     slot_val: Local<'_, v8::Value>,
     idx: u32,
 ) -> Option<Local<'s, v8::Object>> {
-    let arr = Local::<v8::Array>::try_from(read_patch_slot(scope, slot_val)?).ok()?;
+    let arr = as_arr(read_patch_slot(scope, slot_val)?)?;
     let v = arr.get_index(scope, idx)?;
-    Local::<v8::Object>::try_from(v).ok()
+    as_obj(v)
 }
 
 pub(super) fn def_non_enum(
@@ -55,9 +58,7 @@ pub(super) fn def_acc_on(
     getter: Local<'_, v8::Function>,
     setter: Option<Local<'_, v8::Function>>,
 ) {
-    let Some(oc) =
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(oc) = prop_obj(scope, global, "Object") else {
         return;
     };
     let desc = v8::Object::new(scope);
@@ -77,21 +78,16 @@ pub(super) fn def_acc_on(
     );
 }
 
-pub(super) unsafe extern "C" fn cb_audio_noop(_info: *const FunctionCallbackInfo) {}
+pub(super) unsafe extern "C" fn cb_audio_noop(_info: *const v8::FunctionCallbackInfo) {}
 
 // op: 0=setValueAtTime, 1=return this
-pub(super) unsafe extern "C" fn cb_audio_param_fn(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_audio_param_fn(scope, args, mut rv) {
     let this = args.this();
     if args.data().int32_value(scope).unwrap_or(1) == 0 {
         set_prop(scope, this, "value", args.get(0));
     }
     rv.set(this.into());
-}
+});
 
 pub(super) fn make_audio_param<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -101,10 +97,9 @@ pub(super) fn make_audio_param<'s>(
     max: Option<f64>,
 ) -> Local<'s, v8::Object> {
     const FLT_MAX: f64 = 3.4028234663852886e38;
-    let proto = get_prop(scope, global, "AudioParam")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let proto = prop_obj(scope, global, "AudioParam")
         .and_then(|c| get_prop(scope, c, "prototype"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        .and_then(as_obj);
     let o = proto
         .and_then(|p| object_create(scope, p))
         .unwrap_or_else(|| v8::Object::new(scope));
@@ -147,10 +142,9 @@ pub(super) fn make_audio_listener<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
 ) -> Local<'s, v8::Object> {
-    let proto = get_prop(scope, global, "AudioListener")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let proto = prop_obj(scope, global, "AudioListener")
         .and_then(|c| get_prop(scope, c, "prototype"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        .and_then(as_obj);
     let o = proto
         .and_then(|p| object_create(scope, p))
         .unwrap_or_else(|| v8::Object::new(scope));
@@ -183,7 +177,7 @@ pub(super) fn ctx_bag<'s>(
 ) -> Option<Local<'s, v8::Object>> {
     let wm = st_wm(scope, slot_val, ST_CTX_BAG)?;
     if let Some(existing) = wm_get(scope, wm, ctx) {
-        if let Ok(obj) = Local::<v8::Object>::try_from(existing) {
+        if let Some(obj) = as_obj(existing) {
             return Some(obj);
         }
     }
@@ -200,27 +194,25 @@ pub(super) fn make_audio_node<'s>(
     ctor_name: Option<&str>,
     extra: &[(&str, Local<'_, v8::Value>)],
 ) -> Option<Local<'s, v8::Object>> {
-    let an_proto = get_prop(scope, global, "AudioNode")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let an_proto = prop_obj(scope, global, "AudioNode")
         .and_then(|c| get_prop(scope, c, "prototype"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    let et_proto = get_prop(scope, global, "EventTarget")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj);
+    let et_proto = prop_obj(scope, global, "EventTarget")
         .and_then(|c| get_prop(scope, c, "prototype"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        .and_then(as_obj);
     let ctor_obj = ctor_name
         .and_then(|cn| get_prop(scope, global, cn))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        .and_then(as_obj);
     let proto = ctor_obj
         .and_then(|c| get_prop(scope, c, "prototype"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .or(an_proto)
         .or(et_proto);
     let new_target: Local<v8::Value> = ctor_obj
         .map(Into::into)
         .or_else(|| get_prop(scope, global, "Object"))?;
     let inst_v = reflect_construct(scope, global, "EventTarget", &[], new_target)?;
-    let o = Local::<v8::Object>::try_from(inst_v).ok()?;
+    let o = as_obj(inst_v)?;
     if let Some(p) = proto {
         let _ = o.set_prototype(scope, p.into());
     }
@@ -258,12 +250,7 @@ pub(super) fn make_audio_node<'s>(
     Some(o)
 }
 
-pub(super) unsafe extern "C" fn cb_an_connect(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_an_connect(scope, args, mut rv) {
     let this = args.this();
     let dest = args.get(0);
     {
@@ -273,9 +260,7 @@ pub(super) unsafe extern "C" fn cb_an_connect(info: *const FunctionCallbackInfo)
                 if let Some(b) = ctx_bag(tc, args.data(), ctx) {
                     let tr = v8::Boolean::new(tc, true);
                     set_prop(tc, b, "__graph", tr.into());
-                    let nodes = match get_prop(tc, b, "__nodes")
-                        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                    {
+                    let nodes = match prop_arr(tc, b, "__nodes") {
                         Some(a) => a,
                         None => {
                             let a = v8::Array::new(tc, 0);
@@ -285,9 +270,7 @@ pub(super) unsafe extern "C" fn cb_an_connect(info: *const FunctionCallbackInfo)
                     };
                     let idx = nodes.length();
                     nodes.set_index(tc, idx, this.into());
-                    let ctx_dest = Local::<v8::Object>::try_from(ctx)
-                        .ok()
-                        .and_then(|co| get_prop(tc, co, "destination"));
+                    let ctx_dest = as_obj(ctx).and_then(|co| get_prop(tc, co, "destination"));
                     let bag_dest = get_prop(tc, b, "destination");
                     let to_dest = ctx_dest.map(|d| d.strict_equals(dest)).unwrap_or(false)
                         || (dest.boolean_value(tc)
@@ -307,17 +290,11 @@ pub(super) unsafe extern "C" fn cb_an_connect(info: *const FunctionCallbackInfo)
     } else {
         rv.set(this.into());
     }
-}
+});
 
-pub(super) unsafe extern "C" fn cb_ab_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_ab_ctor(scope, global, args, mut rv) {
     let this = args.this();
-    let o = Local::<v8::Object>::try_from(args.get(0)).ok();
+    let o = as_obj(args.get(0));
     let nc = o
         .and_then(|x| get_prop(scope, x, "numberOfChannels"))
         .and_then(|v| v.int32_value(scope))
@@ -336,9 +313,8 @@ pub(super) unsafe extern "C" fn cb_ab_ctor(info: *const FunctionCallbackInfo) {
         .unwrap_or(44100.0);
     let ch_data = o
         .and_then(|x| get_prop(scope, x, "channelData"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    let f32_ctor = get_prop(scope, global, "Float32Array")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok());
+        .and_then(as_obj);
+    let f32_ctor = prop_fn(scope, global, "Float32Array");
     const MAX_AUDIO_CHANNELS: u32 = 32;
     const MAX_AUDIO_BYTES: usize = 64 * 1024 * 1024;
     if nc > MAX_AUDIO_CHANNELS {
@@ -389,33 +365,21 @@ pub(super) unsafe extern "C" fn cb_ab_ctor(info: *const FunctionCallbackInfo) {
         wm_set(scope, wm, this.into(), bag.into());
     }
     rv.set(this.into());
-}
+});
 
 // AudioBuffer getters: [slot, op] (0=length, 1=duration, 2=sampleRate, 3=numberOfChannels)
-pub(super) unsafe extern "C" fn cb_ab_acc(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(cfg) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(pub(super) fn cb_ab_acc(scope, args, mut rv) {
+    let Some(cfg) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
     let Some(slot_v) = cfg.get_index(scope, 0) else {
         return;
     };
-    let op = cfg
-        .get_index(scope, 1)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
+    let op = idx_i32(scope, cfg, 1).unwrap_or(-1);
     let Some(wm) = st_wm(scope, slot_v, ST_AB_BAG) else {
         return;
     };
-    let Some(b) =
-        wm_get(scope, wm, args.this().into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(b) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
         return;
     };
     match op {
@@ -425,12 +389,8 @@ pub(super) unsafe extern "C" fn cb_ab_acc(info: *const FunctionCallbackInfo) {
             }
         }
         1 => {
-            let len = get_prop(scope, b, "len")
-                .and_then(|v| v.number_value(scope))
-                .unwrap_or(0.0);
-            let sr = get_prop(scope, b, "sr")
-                .and_then(|v| v.number_value(scope))
-                .unwrap_or(44100.0);
+            let len = prop_f64(scope, b, "len").unwrap_or(0.0);
+            let sr = prop_f64(scope, b, "sr").unwrap_or(44100.0);
             rv.set(v8::Number::new(scope, len / sr).into());
         }
         2 => {
@@ -439,54 +399,36 @@ pub(super) unsafe extern "C" fn cb_ab_acc(info: *const FunctionCallbackInfo) {
             }
         }
         3 => {
-            let nc = get_prop(scope, b, "ch")
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                .map(|a| a.length())
-                .unwrap_or(0);
+            let nc = prop_arr(scope, b, "ch").map(|a| a.length()).unwrap_or(0);
             rv.set(v8::Integer::new_from_unsigned(scope, nc).into());
         }
         _ => {}
     }
-}
+});
 
 // AudioBuffer methods: [slot, op] (0=copyFromChannel, 1=copyToChannel, 2=getChannelData)
-pub(super) unsafe extern "C" fn cb_ab_method(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_ab_method(scope, global, args, mut rv) {
     let this = args.this();
-    let Some(cfg) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(cfg) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
     let Some(slot_v) = cfg.get_index(scope, 0) else {
         return;
     };
-    let op = cfg
-        .get_index(scope, 1)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
+    let op = idx_i32(scope, cfg, 1).unwrap_or(-1);
     match op {
         0 => {
-            let Ok(dest) = Local::<v8::Object>::try_from(args.get(0)) else {
+            let Some(dest) = as_obj(args.get(0)) else {
                 return;
             };
-            let Some(src) = call_method(scope, this, "getChannelData", &[args.get(1)])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            let Some(src) =
+                call_method(scope, this, "getChannelData", &[args.get(1)]).and_then(as_obj)
             else {
                 return;
             };
             let off = args.get(2).uint32_value(scope).unwrap_or(0);
-            let dlen = get_prop(scope, dest, "length")
-                .and_then(|v| v.uint32_value(scope))
-                .unwrap_or(0);
-            let slen = get_prop(scope, src, "length")
-                .and_then(|v| v.uint32_value(scope))
-                .unwrap_or(0);
+            let dlen = prop_u32(scope, dest, "length").unwrap_or(0);
+            let slen = prop_u32(scope, src, "length").unwrap_or(0);
             const MAX_AUDIO_COPY: u32 = 16 * 1024 * 1024;
             let n = dlen.min(slen.saturating_sub(off)).min(MAX_AUDIO_COPY);
             if let (Ok(d_arr), Ok(s_arr)) = (
@@ -522,21 +464,17 @@ pub(super) unsafe extern "C" fn cb_ab_method(info: *const FunctionCallbackInfo) 
             }
         }
         1 => {
-            let Ok(src) = Local::<v8::Object>::try_from(args.get(0)) else {
+            let Some(src) = as_obj(args.get(0)) else {
                 return;
             };
-            let Some(dst) = call_method(scope, this, "getChannelData", &[args.get(1)])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            let Some(dst) =
+                call_method(scope, this, "getChannelData", &[args.get(1)]).and_then(as_obj)
             else {
                 return;
             };
             let off = args.get(2).uint32_value(scope).unwrap_or(0);
-            let slen = get_prop(scope, src, "length")
-                .and_then(|v| v.uint32_value(scope))
-                .unwrap_or(0);
-            let dlen = get_prop(scope, dst, "length")
-                .and_then(|v| v.uint32_value(scope))
-                .unwrap_or(0);
+            let slen = prop_u32(scope, src, "length").unwrap_or(0);
+            let dlen = prop_u32(scope, dst, "length").unwrap_or(0);
             const MAX_AUDIO_COPY: u32 = 16 * 1024 * 1024;
             let n = slen.min(dlen.saturating_sub(off)).min(MAX_AUDIO_COPY);
             if let (Ok(s_arr), Ok(d_arr)) = (
@@ -575,14 +513,10 @@ pub(super) unsafe extern "C" fn cb_ab_method(info: *const FunctionCallbackInfo) 
             let Some(wm) = st_wm(scope, slot_v, ST_AB_BAG) else {
                 return;
             };
-            let Some(b) =
-                wm_get(scope, wm, this.into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
+            let Some(b) = wm_get(scope, wm, this.into()).and_then(as_obj) else {
                 return;
             };
-            let Some(chs) =
-                get_prop(scope, b, "ch").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            else {
+            let Some(chs) = prop_arr(scope, b, "ch") else {
                 return;
             };
             let Some(c) = args.get(0).uint32_value(scope) else {
@@ -605,9 +539,7 @@ pub(super) unsafe extern "C" fn cb_ab_method(info: *const FunctionCallbackInfo) 
                     return;
                 }
             }
-            if let Some(fc) = get_prop(scope, global, "Float32Array")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            {
+            if let Some(fc) = prop_fn(scope, global, "Float32Array") {
                 let len =
                     get_prop(scope, b, "len").unwrap_or_else(|| v8::Integer::new(scope, 0).into());
                 if let Some(fresh) = fc.new_instance(scope, &[len]) {
@@ -618,6 +550,6 @@ pub(super) unsafe extern "C" fn cb_ab_method(info: *const FunctionCallbackInfo) 
         }
         _ => {}
     }
-}
+});
 
 // Microtask: kind=0 -> dispatchEvent(new Event('statechange')); kind=1 -> OAC complete

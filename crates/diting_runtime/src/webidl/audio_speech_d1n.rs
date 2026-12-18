@@ -10,7 +10,7 @@ use super::finalize_window::{make_native_fn, wm_get, wm_set, RawCb};
 use super::value_families::{
     build_sub_iface, call_method, is_instance_of_global, reflect_construct, seal_iface,
 };
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
+use v8::{Local, PropertyAttribute};
 
 pub(crate) fn audio_speech_d1n_external_refs() -> [RawCb; 8] {
     [
@@ -106,20 +106,12 @@ const VOICES: &[(&str, &str, bool, bool)] = &[
     ("Google闽南话（台湾）", "zh-TW", false, false),
 ];
 
-unsafe extern "C" fn cb_audio_filter_noop(_info: *const FunctionCallbackInfo) {}
+unsafe extern "C" fn cb_audio_filter_noop(_info: *const v8::FunctionCallbackInfo) {}
 
-unsafe extern "C" fn cb_oac_ev_buf_check(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_oac_ev_buf_check(scope, global, args, mut rv) {
     let raw = args.get(0);
     if !is_instance_of_global(scope, global, raw, "AudioBuffer") {
-        if let Some(p_obj) = get_prop(scope, global, "__diting_P")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(p_obj) = prop_obj(scope, global, "__diting_P") {
             let msg = v8_str(scope, "The provided value is not of type 'AudioBuffer'.");
             let _ = call_method(
                 scope,
@@ -131,15 +123,9 @@ unsafe extern "C" fn cb_oac_ev_buf_check(info: *const FunctionCallbackInfo) {
         return;
     }
     rv.set(raw);
-}
+});
 
-unsafe extern "C" fn cb_oac_ev_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_oac_ev_ctor(scope, global, args, mut rv) {
     let pre = "Failed to construct 'OfflineAudioCompletionEvent'";
     if args.new_target().is_undefined() {
         throw_type_error(
@@ -150,9 +136,7 @@ unsafe extern "C" fn cb_oac_ev_ctor(info: *const FunctionCallbackInfo) {
         );
         return;
     }
-    let Some(p_obj) =
-        get_prop(scope, global, "__diting_P").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(p_obj) = prop_obj(scope, global, "__diting_P") else {
         return;
     };
     let ctor_v = get_prop(scope, global, "OfflineAudioCompletionEvent")
@@ -170,9 +154,7 @@ unsafe extern "C" fn cb_oac_ev_ctor(info: *const FunctionCallbackInfo) {
     {
         return;
     }
-    let Some(conv) =
-        get_prop(scope, p_obj, "conv").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(conv) = prop_obj(scope, p_obj, "conv") else {
         return;
     };
     let Some(type_str) = call_method(
@@ -216,7 +198,7 @@ unsafe extern "C" fn cb_oac_ev_ctor(info: *const FunctionCallbackInfo) {
         "dict",
         &[pre_s.into(), args.get(1), tname.into(), spec.into(), ctor_v],
     )
-    .and_then(|v| Local::<v8::Object>::try_from(v).ok()) else {
+    .and_then(as_obj) else {
         return;
     };
     let ev_init = v8::Object::new(scope);
@@ -252,14 +234,9 @@ unsafe extern "C" fn cb_oac_ev_ctor(info: *const FunctionCallbackInfo) {
         wm_set(scope, wm, ev_v, rb);
     }
     rv.set(ev_v);
-}
+});
 
-unsafe extern "C" fn cb_oac_ev_rendered_buf(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_oac_ev_rendered_buf(scope, args, mut rv) {
     let this_v: Local<v8::Value> = args.this().into();
     let Some(wm) = st_wm(scope, args.data(), ST_OAC_EV_BUF) else {
         throw_type_error(scope, "Illegal invocation");
@@ -275,15 +252,9 @@ unsafe extern "C" fn cb_oac_ev_rendered_buf(info: *const FunctionCallbackInfo) {
     if let Some(v) = wm_get(scope, wm, this_v) {
         rv.set(v);
     }
-}
+});
 
-unsafe extern "C" fn cb_biquad_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_biquad_ctor(scope, global, args, mut rv) {
     if args.length() < 1 {
         throw_type_error(
             scope,
@@ -322,18 +293,10 @@ unsafe extern "C" fn cb_biquad_ctor(info: *const FunctionCallbackInfo) {
     ) {
         rv.set(o.into());
     }
-}
+});
 
-unsafe extern "C" fn cb_iir_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Some(p_obj) =
-        get_prop(scope, global, "__diting_P").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_iir_ctor(scope, global, args, mut rv) {
+    let Some(p_obj) = prop_obj(scope, global, "__diting_P") else {
         return;
     };
     let iir_ctor =
@@ -377,23 +340,16 @@ unsafe extern "C" fn cb_iir_ctor(info: *const FunctionCallbackInfo) {
         "dict",
         &[pre.into(), args.get(1), tname.into(), spec.into(), iir_ctor],
     )
-    .and_then(|v| Local::<v8::Object>::try_from(v).ok()) else {
+    .and_then(as_obj) else {
         return;
     };
-    let Some(fb) =
-        get_prop(scope, o, "feedback").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(fb) = prop_arr(scope, o, "feedback") else {
         return;
     };
-    let Some(ff) =
-        get_prop(scope, o, "feedforward").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(ff) = prop_arr(scope, o, "feedforward") else {
         return;
     };
-    let fb0 = fb
-        .get_index(scope, 0)
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(f64::NAN);
+    let fb0 = idx_f64(scope, fb, 0).unwrap_or(f64::NAN);
     if fb0 == 0.0 {
         throw_dom_exception(
             scope,
@@ -404,10 +360,7 @@ unsafe extern "C" fn cb_iir_ctor(info: *const FunctionCallbackInfo) {
     }
     let mut any_nonzero = false;
     for i in 0..ff.length() {
-        let x = ff
-            .get_index(scope, i)
-            .and_then(|v| v.number_value(scope))
-            .unwrap_or(0.0);
+        let x = idx_f64(scope, ff, i).unwrap_or(0.0);
         if x != 0.0 {
             any_nonzero = true;
             break;
@@ -431,18 +384,20 @@ unsafe extern "C" fn cb_iir_ctor(info: *const FunctionCallbackInfo) {
     ) {
         rv.set(n.into());
     }
-}
+});
 
 fn speech_lift<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     ss: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    call_global(scope, global, "__diting_liftSlot", &[ss.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    call_global(scope, global, "__diting_liftSlot", &[ss.into()]).and_then(as_obj)
 }
 
-use super::v8_util::date_now as now_ms;
+use super::v8_util::{
+    as_arr, as_obj, date_now as now_ms, idx_f64, idx_i32, idx_obj, idx_str_lossy, prop_arr,
+    prop_bool, prop_f64, prop_fn, prop_obj, set_prop_bool, set_prop_f64, set_prop_str, webidl_cb,
+};
 
 fn speech_fire(
     scope: &mut v8::PinScope<'_, '_>,
@@ -458,9 +413,7 @@ fn speech_fire(
     } else {
         "SpeechSynthesisEvent"
     };
-    if let Some(ev_ctor) =
-        get_prop(tc, global, cname).and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    if let Some(ev_ctor) = prop_fn(tc, global, cname) {
         let init = v8::Object::new(tc);
         let z = v8::Integer::new(tc, 0);
         let et = v8::Number::new(tc, elapsed);
@@ -471,8 +424,7 @@ fn speech_fire(
         set_prop(tc, init, "elapsedTime", et.into());
         set_prop(tc, init, "name", emp.into());
         if let Some(es) = err {
-            let ev_s = v8_str(tc, es);
-            set_prop(tc, init, "error", ev_s.into());
+            set_prop_str(tc, init, "error", es);
         }
         let ts = v8_str(tc, etype);
         if let Some(ev) = ev_ctor.new_instance(tc, &[ts.into(), init.into()]) {
@@ -486,38 +438,22 @@ fn speech_fire(
 
 // speechSynthesis timers: [kind, ss, u?]
 // 0=voiceschanged (40ms), 1=utterance start (0ms), 2=utterance end (left ms), 3=cancel error (0ms)
-unsafe extern "C" fn cb_speech_timer(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Ok(cfg) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_speech_timer(scope, global, args) {
+    let Some(cfg) = as_arr(args.data()) else {
         return;
     };
-    let kind = cfg
-        .get_index(scope, 0)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
-    let Some(ss) = cfg
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let kind = idx_i32(scope, cfg, 0).unwrap_or(-1);
+    let Some(ss) = idx_obj(scope, cfg, 1) else {
         return;
     };
     match kind {
         0 => {
-            let tr = v8::Boolean::new(scope, true);
-            set_prop(scope, ss, "_loaded", tr.into());
+            set_prop_bool(scope, ss, "_loaded", true);
             v8::tc_scope!(let tc, scope);
-            if let Some(ec) =
-                get_prop(tc, global, "Event").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            {
+            if let Some(ec) = prop_fn(tc, global, "Event") {
                 let vs = v8_str(tc, "voiceschanged");
                 if let Some(ev) = ec.new_instance(tc, &[vs.into()]) {
-                    if let Some(onvc) = get_prop(tc, ss, "onvoiceschanged")
-                        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                    {
+                    if let Some(onvc) = prop_fn(tc, ss, "onvoiceschanged") {
                         let _ = onvc.call(tc, ss.into(), &[ev.into()]);
                     }
                     let _ = call_method(tc, ss, "dispatchEvent", &[ev.into()]);
@@ -528,15 +464,10 @@ unsafe extern "C" fn cb_speech_timer(info: *const FunctionCallbackInfo) {
             }
         }
         1 => {
-            let Some(u) = cfg
-                .get_index(scope, 2)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
+            let Some(u) = idx_obj(scope, cfg, 2) else {
                 return;
             };
-            let cur = get_prop(scope, ss, "_q")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .and_then(|q| get_prop(scope, q, "cur"));
+            let cur = prop_obj(scope, ss, "_q").and_then(|q| get_prop(scope, q, "cur"));
             if !cur.map(|c| c.strict_equals(u.into())).unwrap_or(false) {
                 return;
             }
@@ -544,15 +475,10 @@ unsafe extern "C" fn cb_speech_timer(info: *const FunctionCallbackInfo) {
             let _ = call_method(scope, ss, "_arm", &[]);
         }
         2 => {
-            let Some(u) = cfg
-                .get_index(scope, 2)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
+            let Some(u) = idx_obj(scope, cfg, 2) else {
                 return;
             };
-            let Some(q) =
-                get_prop(scope, ss, "_q").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
+            let Some(q) = prop_obj(scope, ss, "_q") else {
                 return;
             };
             let cur = get_prop(scope, q, "cur");
@@ -562,59 +488,40 @@ unsafe extern "C" fn cb_speech_timer(info: *const FunctionCallbackInfo) {
             let nl = v8::null(scope);
             set_prop(scope, q, "timer", nl.into());
             set_prop(scope, q, "cur", nl.into());
-            let list_len = get_prop(scope, q, "list")
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                .map(|a| a.length())
-                .unwrap_or(0);
+            let list_len = prop_arr(scope, q, "list").map(|a| a.length()).unwrap_or(0);
             if let Some(sl) = speech_lift(scope, global, ss) {
                 let fl = v8::Boolean::new(scope, false);
                 let pend = v8::Boolean::new(scope, list_len > 0);
                 set_prop(scope, sl, "speaking", fl.into());
                 set_prop(scope, sl, "pending", pend.into());
             }
-            let left = get_prop(scope, q, "left")
-                .and_then(|v| v.number_value(scope))
-                .unwrap_or(0.0);
+            let left = prop_f64(scope, q, "left").unwrap_or(0.0);
             speech_fire(scope, global, u, "end", left / 1000.0, None);
             let _ = call_method(scope, ss, "_next", &[]);
         }
         3 => {
-            if let Some(u) = cfg
-                .get_index(scope, 2)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(u) = idx_obj(scope, cfg, 2) {
                 speech_fire(scope, global, u, "error", 0.0, Some("canceled"));
             }
         }
         _ => {}
     }
-}
+});
 
 // speechSynthesis methods:
 // 0=getVoices, 1=speak, 2=_fire, 3=_next, 4=_arm, 5=cancel, 6=pause, 7=resume
-unsafe extern "C" fn cb_speech_method(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_speech_method(scope, global, args, mut rv) {
     let this = args.this();
     let op = args.data().int32_value(scope).unwrap_or(-1);
 
     match op {
         0 => {
             // getVoices()
-            let loaded = get_prop(scope, this, "_loaded")
-                .map(|v| v.boolean_value(scope))
-                .unwrap_or(false);
+            let loaded = prop_bool(scope, this, "_loaded");
             if !loaded {
-                let armed = get_prop(scope, this, "_armTimer")
-                    .map(|v| v.boolean_value(scope))
-                    .unwrap_or(false);
+                let armed = prop_bool(scope, this, "_armTimer");
                 if !armed {
-                    let tr = v8::Boolean::new(scope, true);
-                    set_prop(scope, this, "_armTimer", tr.into());
+                    set_prop_bool(scope, this, "_armTimer", true);
                     let cfg = v8::Array::new(scope, 2);
                     let k0 = v8::Integer::new(scope, 0);
                     cfg.set_index(scope, 0, k0.into());
@@ -629,9 +536,7 @@ unsafe extern "C" fn cb_speech_method(info: *const FunctionCallbackInfo) {
                 rv.set(v8::Array::new(scope, 0).into());
                 return;
             }
-            let voices = match get_prop(scope, this, "_voices")
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            {
+            let voices = match prop_arr(scope, this, "_voices") {
                 Some(a) => a,
                 None => {
                     let arr = v8::Array::new(scope, VOICES.len() as i32);
@@ -678,9 +583,7 @@ unsafe extern "C" fn cb_speech_method(info: *const FunctionCallbackInfo) {
                 );
                 return;
             }
-            let q = match get_prop(scope, this, "_q")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            let q = match prop_obj(scope, this, "_q") {
                 Some(o) => o,
                 None => {
                     let o = v8::Object::new(scope);
@@ -696,28 +599,23 @@ unsafe extern "C" fn cb_speech_method(info: *const FunctionCallbackInfo) {
                     o
                 }
             };
-            let list = get_prop(scope, q, "list")
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                .unwrap();
+            let list = prop_arr(scope, q, "list").unwrap();
             let idx = list.length();
             list.set_index(scope, idx, u);
-            let cur_truthy = get_prop(scope, q, "cur")
-                .map(|v| v.boolean_value(scope))
-                .unwrap_or(false);
+            let cur_truthy = prop_bool(scope, q, "cur");
             let new_len = list.length();
             let pend = new_len > if cur_truthy { 0 } else { 1 };
             if let Some(sl) = speech_lift(scope, global, this) {
-                let pv = v8::Boolean::new(scope, pend);
-                set_prop(scope, sl, "pending", pv.into());
+                set_prop_bool(scope, sl, "pending", pend);
             }
             if !cur_truthy {
                 let _ = call_method(scope, this, "_next", &[]);
             }
         }
         2 => {
-            if let Ok(u) = Local::<v8::Object>::try_from(args.get(0)) {
+            if let Some(u) = as_obj(args.get(0)) {
                 let et = args.get(1).to_rust_string_lossy(scope);
-                let extra = Local::<v8::Object>::try_from(args.get(2)).ok();
+                let extra = as_obj(args.get(2));
                 let elapsed = extra
                     .and_then(|o| get_prop(scope, o, "elapsedTime"))
                     .and_then(|v| v.number_value(scope))
@@ -731,14 +629,14 @@ unsafe extern "C" fn cb_speech_method(info: *const FunctionCallbackInfo) {
         }
         3 => {
             // _next()
-            let q = get_prop(scope, this, "_q").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            let q = prop_obj(scope, this, "_q");
             let cur_truthy = q
                 .and_then(|qo| get_prop(scope, qo, "cur"))
                 .map(|v| v.boolean_value(scope))
                 .unwrap_or(false);
             let list = q
                 .and_then(|qo| get_prop(scope, qo, "list"))
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok());
+                .and_then(as_arr);
             if q.is_none() || cur_truthy || list.map(|l| l.length()).unwrap_or(0) == 0 {
                 if let Some(sl) = speech_lift(scope, global, this) {
                     let fl = v8::Boolean::new(scope, false);
@@ -749,9 +647,7 @@ unsafe extern "C" fn cb_speech_method(info: *const FunctionCallbackInfo) {
             }
             let q = q.unwrap();
             let list = list.unwrap();
-            let Some(u) = call_method(scope, list.into(), "shift", &[])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
+            let Some(u) = call_method(scope, list.into(), "shift", &[]).and_then(as_obj) else {
                 return;
             };
             set_prop(scope, q, "cur", u.into());
@@ -761,16 +657,14 @@ unsafe extern "C" fn cb_speech_method(info: *const FunctionCallbackInfo) {
                 set_prop(scope, sl, "speaking", tr.into());
                 set_prop(scope, sl, "pending", pend.into());
             }
-            let rate = get_prop(scope, u, "rate")
-                .and_then(|v| v.number_value(scope))
+            let rate = prop_f64(scope, u, "rate")
                 .filter(|&r| r > 0.0)
                 .unwrap_or(1.0);
             let text_len = get_prop(scope, u, "text")
                 .map(|v| v.to_rust_string_lossy(scope).encode_utf16().count() as f64)
                 .unwrap_or(0.0);
             let left = (text_len * 60.0 / rate).clamp(60.0, 5000.0);
-            let lv = v8::Number::new(scope, left);
-            set_prop(scope, q, "left", lv.into());
+            set_prop_f64(scope, q, "left", left);
             let cfg = v8::Array::new(scope, 3);
             let k1 = v8::Integer::new(scope, 1);
             cfg.set_index(scope, 0, k1.into());
@@ -783,25 +677,17 @@ unsafe extern "C" fn cb_speech_method(info: *const FunctionCallbackInfo) {
         }
         4 => {
             // _arm()
-            let Some(q) =
-                get_prop(scope, this, "_q").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
+            let Some(q) = prop_obj(scope, this, "_q") else {
                 return;
             };
-            let Some(u) =
-                get_prop(scope, q, "cur").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
+            let Some(u) = prop_obj(scope, q, "cur") else {
                 return;
             };
-            if get_prop(scope, this, "paused")
-                .map(|v| v.boolean_value(scope))
-                .unwrap_or(false)
-            {
+            if prop_bool(scope, this, "paused") {
                 return;
             }
             let t0 = now_ms(scope, global);
-            let t0v = v8::Number::new(scope, t0);
-            set_prop(scope, q, "t0", t0v.into());
+            set_prop_f64(scope, q, "t0", t0);
             let left =
                 get_prop(scope, q, "left").unwrap_or_else(|| v8::Integer::new(scope, 60).into());
             let cfg = v8::Array::new(scope, 3);
@@ -817,9 +703,7 @@ unsafe extern "C" fn cb_speech_method(info: *const FunctionCallbackInfo) {
         }
         5 => {
             // cancel()
-            let Some(q) =
-                get_prop(scope, this, "_q").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
+            let Some(q) = prop_obj(scope, this, "_q") else {
                 return;
             };
             if let Some(tid) = get_prop(scope, q, "timer") {
@@ -835,9 +719,7 @@ unsafe extern "C" fn cb_speech_method(info: *const FunctionCallbackInfo) {
                     all.push(cur);
                 }
             }
-            if let Some(list) =
-                get_prop(scope, q, "list").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            {
+            if let Some(list) = prop_arr(scope, q, "list") {
                 for i in 0..list.length() {
                     if let Some(u) = list.get_index(scope, i) {
                         all.push(u);
@@ -868,36 +750,23 @@ unsafe extern "C" fn cb_speech_method(info: *const FunctionCallbackInfo) {
         }
         6 => {
             // pause()
-            if get_prop(scope, this, "paused")
-                .map(|v| v.boolean_value(scope))
-                .unwrap_or(false)
-            {
+            if prop_bool(scope, this, "paused") {
                 return;
             }
             if let Some(sl) = speech_lift(scope, global, this) {
-                let tr = v8::Boolean::new(scope, true);
-                set_prop(scope, sl, "paused", tr.into());
+                set_prop_bool(scope, sl, "paused", true);
             }
-            if let Some(q) =
-                get_prop(scope, this, "_q").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                if let Some(cur) =
-                    get_prop(scope, q, "cur").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
+            if let Some(q) = prop_obj(scope, this, "_q") {
+                if let Some(cur) = prop_obj(scope, q, "cur") {
                     if let Some(tid) = get_prop(scope, q, "timer") {
                         if tid.boolean_value(scope) {
                             let _ = call_global(scope, global, "clearTimeout", &[tid]);
                             let nl = v8::null(scope);
                             set_prop(scope, q, "timer", nl.into());
-                            let left = get_prop(scope, q, "left")
-                                .and_then(|v| v.number_value(scope))
-                                .unwrap_or(0.0);
-                            let t0 = get_prop(scope, q, "t0")
-                                .and_then(|v| v.number_value(scope))
-                                .unwrap_or(0.0);
+                            let left = prop_f64(scope, q, "left").unwrap_or(0.0);
+                            let t0 = prop_f64(scope, q, "t0").unwrap_or(0.0);
                             let rem = (left - (now_ms(scope, global) - t0)).max(0.0);
-                            let rv_n = v8::Number::new(scope, rem);
-                            set_prop(scope, q, "left", rv_n.into());
+                            set_prop_f64(scope, q, "left", rem);
                         }
                     }
                     speech_fire(scope, global, cur, "pause", 0.0, None);
@@ -906,22 +775,14 @@ unsafe extern "C" fn cb_speech_method(info: *const FunctionCallbackInfo) {
         }
         7 => {
             // resume()
-            if !get_prop(scope, this, "paused")
-                .map(|v| v.boolean_value(scope))
-                .unwrap_or(false)
-            {
+            if !prop_bool(scope, this, "paused") {
                 return;
             }
             if let Some(sl) = speech_lift(scope, global, this) {
-                let fl = v8::Boolean::new(scope, false);
-                set_prop(scope, sl, "paused", fl.into());
+                set_prop_bool(scope, sl, "paused", false);
             }
-            if let Some(q) =
-                get_prop(scope, this, "_q").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                if let Some(cur) =
-                    get_prop(scope, q, "cur").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
+            if let Some(q) = prop_obj(scope, this, "_q") {
+                if let Some(cur) = prop_obj(scope, q, "cur") {
                     speech_fire(scope, global, cur, "resume", 0.0, None);
                     let _ = call_method(scope, this, "_arm", &[]);
                 }
@@ -929,7 +790,7 @@ unsafe extern "C" fn cb_speech_method(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
 pub fn install_audio_and_speech(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let Some(slot) = install_audio_contexts(scope, global) else {
@@ -993,17 +854,13 @@ pub fn install_audio_and_speech(scope: &mut v8::PinScope<'_, '_>, global: Local<
     }
 
     // EventTarget.prototype constructor-last ordering (matching audio.js P4 sweep)
-    if let Some(etp) = get_prop(scope, global, "EventTarget")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(etp) = prop_obj(scope, global, "EventTarget")
         .and_then(|c| get_prop(scope, c, "prototype"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     {
         if let Some(names) = etp.get_own_property_names(scope, v8::GetPropertyNamesArgs::default())
         {
-            let first = names
-                .get_index(scope, 0)
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let first = idx_str_lossy(scope, names, 0).unwrap_or_default();
             if first == "constructor" {
                 if let Some(c) = get_prop(scope, etp, "constructor") {
                     let ck = v8_str(scope, "constructor");

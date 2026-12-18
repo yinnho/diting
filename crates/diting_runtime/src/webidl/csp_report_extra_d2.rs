@@ -25,10 +25,12 @@ use crate::webidl::finalize::{get_own_desc, obj_helpers, ObjHelpers};
 use crate::webidl::finalize_window::{
     alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, RawCb,
 };
-use crate::webidl::worker_d1m::call_method;
-use v8::{
-    FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, PropertyAttribute, ReturnValue,
+use crate::webidl::v8_util::{
+    as_arr, as_fn, as_map, as_obj, as_set, idx_arr, idx_i32, idx_obj, idx_u32, prop_arr, prop_bool,
+    prop_fn, prop_i32, prop_obj, prop_str, set_prop_bool, set_prop_str, webidl_cb,
 };
+use crate::webidl::worker_d1m::call_method;
+use v8::{Local, Name, PropertyAttribute};
 
 const PRIV_SENT_CSP_REPORTS: &str = "diting:sent_csp_reports";
 const PRIV_IMG_CSP_PRECHECKED: &str = "diting:img_csp_prechecked";
@@ -67,44 +69,25 @@ pub(super) fn iv_array_to_plain_obj<'s>(
     out
 }
 
-unsafe extern "C" fn cb_iv_body_getter(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(vals) = get_priv(scope, args.this(), PRIV_IV_BODY)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_iv_body_getter(scope, args, mut rv) {
+    let Some(vals) = get_priv(scope, args.this(), PRIV_IV_BODY).and_then(as_arr) else {
         illegal_invocation(scope);
         return;
     };
     if let Some(v) = vals.get_index(scope, args.data().uint32_value(scope).unwrap_or(0)) {
         rv.set(v);
     }
-}
+});
 
-unsafe extern "C" fn cb_iv_body_to_json(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(vals) = get_priv(scope, args.this(), PRIV_IV_BODY)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_iv_body_to_json(scope, args, mut rv) {
+    let Some(vals) = get_priv(scope, args.this(), PRIV_IV_BODY).and_then(as_arr) else {
         illegal_invocation(scope);
         return;
     };
     rv.set(iv_array_to_plain_obj(scope, vals).into());
-}
+});
 
-pub(super) unsafe extern "C" fn cb_push_integrity_report(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_push_integrity_report(scope, global, args) {
     let doc_url = args.get(0).to_rust_string_lossy(scope);
     let blocked_url = args.get(1).to_rust_string_lossy(scope);
     let dest = args.get(2).to_rust_string_lossy(scope);
@@ -120,8 +103,7 @@ pub(super) unsafe extern "C" fn cb_push_integrity_report(info: *const FunctionCa
     vals.set_index(scope, 2, dsv.into());
     vals.set_index(scope, 3, rov.into());
 
-    let body = if let Some(proto) = get_prop(scope, global, "IntegrityViolationReportBody")
-        .and_then(|c| Local::<v8::Object>::try_from(c).ok())
+    let body = if let Some(proto) = prop_obj(scope, global, "IntegrityViolationReportBody")
         .and_then(|c| get_prop(scope, c, "prototype"))
     {
         v8::Object::with_prototype_and_properties(scope, proto, &[], &[])
@@ -133,8 +115,7 @@ pub(super) unsafe extern "C" fn cb_push_integrity_report(info: *const FunctionCa
     set_priv(scope, body, PRIV_REPORT_BODY_BRAND, tv.into());
 
     let report = v8::Object::new(scope);
-    let ty_v = v8_str(scope, "integrity-violation");
-    set_prop(scope, report, "type", ty_v.into());
+    set_prop_str(scope, report, "type", "integrity-violation");
     set_prop(scope, report, "url", dv.into());
     set_prop(scope, report, "body", body.into());
     let undef: Local<v8::Value> = v8::undefined(scope).into();
@@ -144,7 +125,7 @@ pub(super) unsafe extern "C" fn cb_push_integrity_report(info: *const FunctionCa
             report.define_own_property(scope, k.into(), tj.into(), PropertyAttribute::DONT_ENUM);
     }
     push_typed_report_to_observers(scope, global, "integrity-violation", report);
-}
+});
 
 pub(super) fn install_iv_body_proto<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -178,8 +159,7 @@ pub(super) fn consume_next_spv_overrides<'s>(
     col_override: u32,
 ) -> (Option<Local<'s, v8::Object>>, u32, u32) {
     let next_tgt = if want_target {
-        let t = get_prop(scope, global, "__diting_nextSpvTarget")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        let t = prop_obj(scope, global, "__diting_nextSpvTarget");
         if t.is_some() {
             let undef: Local<v8::Value> = v8::undefined(scope).into();
             set_prop(scope, global, "__diting_nextSpvTarget", undef);
@@ -190,17 +170,9 @@ pub(super) fn consume_next_spv_overrides<'s>(
     };
     let (mut eff_line, mut eff_col) = (line_override, col_override);
     if eff_line == 0 {
-        if let Some(loc_arr) = get_prop(scope, global, "__diting_nextSpvLoc")
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        {
-            eff_line = loc_arr
-                .get_index(scope, 0)
-                .and_then(|v| v.uint32_value(scope))
-                .unwrap_or(0);
-            eff_col = loc_arr
-                .get_index(scope, 1)
-                .and_then(|v| v.uint32_value(scope))
-                .unwrap_or(0);
+        if let Some(loc_arr) = prop_arr(scope, global, "__diting_nextSpvLoc") {
+            eff_line = idx_u32(scope, loc_arr, 0).unwrap_or(0);
+            eff_col = idx_u32(scope, loc_arr, 1).unwrap_or(0);
             let undef: Local<v8::Value> = v8::undefined(scope).into();
             set_prop(scope, global, "__diting_nextSpvLoc", undef);
         }
@@ -220,12 +192,11 @@ pub(super) fn resolve_spv_target_arg<'s>(
         let nid = arg.number_value(scope).unwrap_or(0.0);
         if nid > 0.0 {
             let nv = v8::Number::new(scope, nid);
-            return call_global(scope, global, "_wrapEl", &[nv.into()])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            return call_global(scope, global, "_wrapEl", &[nv.into()]).and_then(as_obj);
         }
         return None;
     }
-    Local::<v8::Object>::try_from(arg).ok()
+    as_obj(arg)
 }
 
 pub(super) fn resolve_connected_spv_target<'s>(
@@ -233,18 +204,15 @@ pub(super) fn resolve_connected_spv_target<'s>(
     global: Local<'s, v8::Object>,
     explicit_target: Option<Local<'s, v8::Object>>,
 ) -> Local<'s, v8::Object> {
-    let doc_opt =
-        get_prop(scope, global, "document").and_then(|d| Local::<v8::Object>::try_from(d).ok());
+    let doc_opt = prop_obj(scope, global, "document");
     let connected = explicit_target.and_then(|t| {
         let is_doc_or_win = doc_opt.is_some_and(|d| d.strict_equals(t.into()))
             || global.strict_equals(t.into())
-            || get_prop(scope, t, "nodeType")
-                .and_then(|nt| nt.int32_value(scope))
-                .is_some_and(|nt| nt == 9);
+            || prop_i32(scope, t, "nodeType").is_some_and(|nt| nt == 9);
         if is_doc_or_win {
             return Some(t);
         }
-        let is_conn = get_prop(scope, t, "isConnected").is_some_and(|b| b.boolean_value(scope));
+        let is_conn = prop_bool(scope, t, "isConnected");
         let same_doc = doc_opt.is_none_or(|d| {
             get_prop(scope, t, "ownerDocument").is_none_or(|od| od.strict_equals(d.into()))
         });
@@ -262,11 +230,10 @@ pub(super) fn is_same_doc_fragment_nav(
     if !trimmed.contains('#') {
         return false;
     }
-    let Ok(el) = Local::<v8::Object>::try_from(el_val) else {
+    let Some(el) = as_obj(el_val) else {
         return false;
     };
-    let cur = get_prop(scope, el, "_iframeDoc")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let cur = prop_obj(scope, el, "_iframeDoc")
         .and_then(|d| get_prop(scope, d, "_url"))
         .or_else(|| get_prop(scope, el, "_iframeLoadUrl"))
         .filter(|v| v.is_string())
@@ -275,8 +242,7 @@ pub(super) fn is_same_doc_fragment_nav(
     if cur.is_empty() || cur == "about:blank" || cur == "about:srcdoc" {
         return false;
     }
-    let base = get_prop(scope, global, "location")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let base = prop_obj(scope, global, "location")
         .and_then(|l| get_prop(scope, l, "href"))
         .filter(|v| v.is_string())
         .map(|v| v.to_rust_string_lossy(scope))
@@ -304,15 +270,14 @@ pub(super) fn should_suppress_duplicate_csp_report(
     endpoint_url: &str,
     body_json: &str,
 ) -> bool {
-    let set = if let Some(existing) = get_priv(scope, global, PRIV_SENT_CSP_REPORTS)
-        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
-    {
-        existing
-    } else {
-        let s = v8::Set::new(scope);
-        set_priv(scope, global, PRIV_SENT_CSP_REPORTS, s.into());
-        s
-    };
+    let set =
+        if let Some(existing) = get_priv(scope, global, PRIV_SENT_CSP_REPORTS).and_then(as_set) {
+            existing
+        } else {
+            let s = v8::Set::new(scope);
+            set_priv(scope, global, PRIV_SENT_CSP_REPORTS, s.into());
+            s
+        };
     let key_s = format!("{endpoint_url}\0{body_json}");
     let key = v8_str(scope, &key_s);
     if set.has(scope, key.into()).unwrap_or(false) {
@@ -330,15 +295,14 @@ fn record_prechecked_img_csp(
     global: Local<'_, v8::Object>,
     full_url: &str,
 ) {
-    let map = if let Some(existing) = get_priv(scope, global, PRIV_IMG_CSP_PRECHECKED)
-        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
-    {
-        existing
-    } else {
-        let m = v8::Map::new(scope);
-        set_priv(scope, global, PRIV_IMG_CSP_PRECHECKED, m.into());
-        m
-    };
+    let map =
+        if let Some(existing) = get_priv(scope, global, PRIV_IMG_CSP_PRECHECKED).and_then(as_map) {
+            existing
+        } else {
+            let m = v8::Map::new(scope);
+            set_priv(scope, global, PRIV_IMG_CSP_PRECHECKED, m.into());
+            m
+        };
     if map.size() >= 256 {
         map.clear();
     }
@@ -359,9 +323,7 @@ pub(super) fn consume_prechecked_img_csp(
     global: Local<'_, v8::Object>,
     url: &str,
 ) -> bool {
-    let Some(map) = get_priv(scope, global, PRIV_IMG_CSP_PRECHECKED)
-        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
-    else {
+    let Some(map) = get_priv(scope, global, PRIV_IMG_CSP_PRECHECKED).and_then(as_map) else {
         return false;
     };
     let k = v8_str(scope, url);
@@ -385,18 +347,18 @@ fn is_iframe_connected_or_nested(
     scope: &mut v8::PinScope<'_, '_>,
     el: Local<'_, v8::Object>,
 ) -> bool {
-    if get_prop(scope, el, "isConnected").is_some_and(|v| v.boolean_value(scope)) {
+    if prop_bool(scope, el, "isConnected") {
         return true;
     }
     let mut cur = el;
     for _ in 0..64 {
         let Some(p) = get_prop(scope, cur, "parentNode")
             .filter(|v| !v.is_null_or_undefined())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
         else {
             return false;
         };
-        if get_prop(scope, p, "nodeType").and_then(|v| v.int32_value(scope)) == Some(9) {
+        if prop_i32(scope, p, "nodeType") == Some(9) {
             return true;
         }
         cur = p;
@@ -411,11 +373,10 @@ fn detect_and_stamp_iframe_blocked(
     scope: &mut v8::PinScope<'_, '_>,
     el: Local<'_, v8::Object>,
 ) -> bool {
-    if get_prop(scope, el, "_iframeBlocked").is_some_and(|v| v.boolean_value(scope)) {
+    if prop_bool(scope, el, "_iframeBlocked") {
         return true;
     }
-    let doc_url = get_prop(scope, el, "_iframeDoc")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let doc_url = prop_obj(scope, el, "_iframeDoc")
         .and_then(|d| get_prop(scope, d, "_url"))
         .filter(|v| v.is_string())
         .map(|v| v.to_rust_string_lossy(scope))
@@ -440,15 +401,8 @@ fn detect_and_stamp_iframe_blocked(
     true
 }
 
-unsafe extern "C" fn cb_csp_iframe_cdoc_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(orig_get) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_csp_iframe_cdoc_get(scope, args, mut rv) {
+    let Some(orig_get) = read_patch_slot(scope, args.data()).and_then(as_fn) else {
         return;
     };
     let this = args.this();
@@ -459,17 +413,10 @@ unsafe extern "C" fn cb_csp_iframe_cdoc_get(info: *const FunctionCallbackInfo) {
     if let Some(res) = orig_get.call(scope, this.into(), &[]) {
         rv.set(res);
     }
-}
+});
 
-unsafe extern "C" fn cb_csp_iframe_cwin_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(orig_get) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_csp_iframe_cwin_get(scope, args, mut rv) {
+    let Some(orig_get) = read_patch_slot(scope, args.data()).and_then(as_fn) else {
         return;
     };
     let this = args.this();
@@ -493,7 +440,7 @@ unsafe extern "C" fn cb_csp_iframe_cwin_get(info: *const FunctionCallbackInfo) {
     if let Some(res) = orig_get.call(scope, this.into(), &[]) {
         rv.set(res);
     }
-}
+});
 
 fn is_iframe_receiver(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8::Object>) -> bool {
     get_prop(scope, this, "localName")
@@ -502,12 +449,7 @@ fn is_iframe_receiver(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8::Obje
         .is_some_and(|v| v.to_rust_string_lossy(scope).eq_ignore_ascii_case("iframe"))
 }
 
-unsafe extern "C" fn cb_iframe_csp_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_iframe_csp_get(scope, args, mut rv) {
     let this = args.this();
     if !is_iframe_receiver(scope, this) {
         illegal_invocation(scope);
@@ -518,13 +460,9 @@ unsafe extern "C" fn cb_iframe_csp_get(info: *const FunctionCallbackInfo) {
         .filter(|v| v.is_string())
         .unwrap_or_else(|| v8_str(scope, "").into());
     rv.set(val);
-}
+});
 
-unsafe extern "C" fn cb_iframe_csp_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_iframe_csp_set(scope, args) {
     let this = args.this();
     if !is_iframe_receiver(scope, this) {
         illegal_invocation(scope);
@@ -535,16 +473,10 @@ unsafe extern "C" fn cb_iframe_csp_set(info: *const FunctionCallbackInfo) {
     };
     let k = v8_str(scope, "csp");
     let _ = call_method(scope, this, "setAttribute", &[k.into(), vs.into()]);
-}
+});
 
-unsafe extern "C" fn cb_csp_iframe_src_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(orig_set) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_csp_iframe_src_set(scope, args) {
+    let Some(orig_set) = read_patch_slot(scope, args.data()).and_then(as_fn) else {
         return;
     };
     let this = args.this();
@@ -552,8 +484,8 @@ unsafe extern "C" fn cb_csp_iframe_src_set(info: *const FunctionCallbackInfo) {
     let global = scope.get_current_context().global(scope);
     if v.boolean_value(scope) {
         ensure_ops_fetch_hooked(scope, global);
-        let is_conn = get_prop(scope, this, "isConnected").is_some_and(|c| c.boolean_value(scope))
-            || is_iframe_connected_or_nested(scope, this);
+        let is_conn =
+            prop_bool(scope, this, "isConnected") || is_iframe_connected_or_nested(scope, this);
         if is_conn {
             if let Some(vs_js) = v.to_string(scope) {
                 let vs = vs_js.to_rust_string_lossy(scope);
@@ -562,21 +494,15 @@ unsafe extern "C" fn cb_csp_iframe_src_set(info: *const FunctionCallbackInfo) {
         }
     }
     let _ = orig_set.call(scope, this.into(), &[v]);
-}
+});
 
-unsafe extern "C" fn cb_csp_img_error_dispatch(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(img) = Local::<v8::Object>::try_from(args.data()) else {
+webidl_cb!(fn cb_csp_img_error_dispatch(scope, args) {
+    let Some(img) = as_obj(args.data()) else {
         return;
     };
     let global = scope.get_current_context().global(scope);
     v8::tc_scope!(let tc, scope);
-    if let Some(ev_ctor) =
-        get_prop(tc, global, "Event").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    if let Some(ev_ctor) = prop_fn(tc, global, "Event") {
         let ev_ty = v8_str(tc, "error");
         if let Some(ev) = ev_ctor.new_instance(tc, &[ev_ty.into()]) {
             let _ = call_method(tc, img, "dispatchEvent", &[ev.into()]);
@@ -585,16 +511,10 @@ unsafe extern "C" fn cb_csp_img_error_dispatch(info: *const FunctionCallbackInfo
     if tc.has_caught() {
         tc.reset();
     }
-}
+});
 
-unsafe extern "C" fn cb_csp_img_src_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(orig_set) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_csp_img_src_set(scope, args) {
+    let Some(orig_set) = read_patch_slot(scope, args.data()).and_then(as_fn) else {
         return;
     };
     let this = args.this();
@@ -623,11 +543,10 @@ unsafe extern "C" fn cb_csp_img_src_set(info: *const FunctionCallbackInfo) {
         return;
     }
     let global = scope.get_current_context().global(scope);
-    let owner_doc =
-        get_prop(scope, this, "ownerDocument").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let owner_doc = prop_obj(scope, this, "ownerDocument");
     let iframe_csp_obj = owner_doc
         .and_then(|d| get_prop(scope, d, "__diting_iframeCsp"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        .and_then(as_obj);
     let full_url = if let Some(od) = owner_doc.filter(|_| iframe_csp_obj.is_some()) {
         let base = get_prop(scope, od, "baseURI")
             .or_else(|| get_prop(scope, od, "_url"))
@@ -652,22 +571,11 @@ unsafe extern "C" fn cb_csp_img_src_set(info: *const FunctionCallbackInfo) {
     };
 
     let allowed = if let (Some(ic), Some(od)) = (iframe_csp_obj, owner_doc) {
-        let csp_s = get_prop(scope, ic, "csp")
-            .filter(|v| v.is_string())
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
-        let csp_ro_s = get_prop(scope, ic, "cspRo")
-            .filter(|v| v.is_string())
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
-        let doc_u = get_prop(scope, ic, "docUrl")
-            .filter(|v| v.is_string())
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
+        let csp_s = prop_str(scope, ic, "csp").unwrap_or_default();
+        let csp_ro_s = prop_str(scope, ic, "cspRo").unwrap_or_default();
+        let doc_u = prop_str(scope, ic, "docUrl").unwrap_or_default();
         let mut meta_list = Vec::new();
-        if let Some(ma) =
-            get_prop(scope, ic, "metaPolicies").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        {
+        if let Some(ma) = prop_arr(scope, ic, "metaPolicies") {
             for i in 0..ma.length() {
                 if let Some(mv) = ma.get_index(scope, i).filter(|v| v.is_string()) {
                     meta_list.push(mv.to_rust_string_lossy(scope));
@@ -698,8 +606,7 @@ unsafe extern "C" fn cb_csp_img_src_set(info: *const FunctionCallbackInfo) {
             set_prop(scope, pobj, "isInline", flv.into());
             let raw = v8::json::stringify(scope, pobj.into())
                 .and_then(|pv| {
-                    let ops = get_prop(scope, global, "_OPS")
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+                    let ops = prop_obj(scope, global, "_OPS")?;
                     let emp = v8_str(scope, "");
                     let kv = v8_str(scope, "__csp_check_iframe__");
                     call_method(
@@ -718,20 +625,13 @@ unsafe extern "C" fn cb_csp_img_src_set(info: *const FunctionCallbackInfo) {
                 let parsed = {
                     v8::tc_scope!(let tc, scope);
                     let rv = v8_str(tc, &raw);
-                    v8::json::parse(tc, rv).and_then(|x| Local::<v8::Object>::try_from(x).ok())
+                    v8::json::parse(tc, rv).and_then(as_obj)
                 };
                 if let Some(res_obj) = parsed {
-                    if let Some(vs) = get_prop(scope, res_obj, "violations")
-                        .and_then(|x| Local::<v8::Array>::try_from(x).ok())
-                    {
-                        if let Some(ctor) = get_prop(scope, global, "SecurityPolicyViolationEvent")
-                            .and_then(|x| Local::<v8::Function>::try_from(x).ok())
-                        {
+                    if let Some(vs) = prop_arr(scope, res_obj, "violations") {
+                        if let Some(ctor) = prop_fn(scope, global, "SecurityPolicyViolationEvent") {
                             for vi in 0..vs.length() {
-                                let Some(viol) = vs
-                                    .get_index(scope, vi)
-                                    .and_then(|x| Local::<v8::Object>::try_from(x).ok())
-                                else {
+                                let Some(viol) = idx_obj(scope, vs, vi) else {
                                     continue;
                                 };
                                 let init = v8::Object::new(scope);
@@ -761,7 +661,7 @@ unsafe extern "C" fn cb_csp_img_src_set(info: *const FunctionCallbackInfo) {
                             }
                         }
                     }
-                    !get_prop(scope, res_obj, "blocked").is_some_and(|x| x.boolean_value(scope))
+                    !prop_bool(scope, res_obj, "blocked")
                 } else {
                     true
                 }
@@ -773,13 +673,11 @@ unsafe extern "C" fn cb_csp_img_src_set(info: *const FunctionCallbackInfo) {
     if !allowed {
         let sk = v8_str(scope, "src");
         let _ = call_method(scope, this, "setAttribute", &[sk.into(), val_v8_s.into()]);
-        if let Some(st) = get_prop(scope, global, "__diting_imgState")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        if let Some(st) = prop_obj(scope, global, "__diting_imgState")
             .and_then(|wm| call_method(scope, wm, "get", &[this.into()]))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
         {
-            let fv = v8::Boolean::new(scope, false);
-            set_prop(scope, st, "complete", fv.into());
+            set_prop_bool(scope, st, "complete", false);
         }
         if let Some(cb) = mk_runtime_fn(scope, cb_csp_img_error_dispatch, this.into(), 0) {
             let _ = call_global(scope, global, "queueMicrotask", &[cb.into()]);
@@ -799,7 +697,7 @@ unsafe extern "C" fn cb_csp_img_src_set(info: *const FunctionCallbackInfo) {
         val_v8_s.into()
     };
     let _ = orig_set.call(scope, this.into(), &[pass_val]);
-}
+});
 
 pub(super) fn install_csp_extra_wrappers(
     scope: &mut v8::PinScope<'_, '_>,
@@ -813,10 +711,9 @@ pub(super) fn install_csp_extra_wrappers(
     let ek = v8_str(scope, "enumerable");
     let ck = v8_str(scope, "configurable");
 
-    if let Some(iframe_proto) = get_prop(scope, global, "HTMLIFrameElement")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(iframe_proto) = prop_obj(scope, global, "HTMLIFrameElement")
         .and_then(|c| get_prop(scope, c, "prototype"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     {
         for (prop, cb, gname) in [
             (
@@ -832,13 +729,8 @@ pub(super) fn install_csp_extra_wrappers(
         ] {
             let pk: Local<Name> = v8_str(scope, prop).into();
             if let Some(d) = get_own_desc(scope, &h, iframe_proto, pk) {
-                if let Some(orig_g) = d
-                    .get(scope, gk.into())
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                {
-                    let orig_s = d
-                        .get(scope, sk.into())
-                        .and_then(|v| Local::<v8::Function>::try_from(v).ok());
+                if let Some(orig_g) = d.get(scope, gk.into()).and_then(as_fn) {
+                    let orig_s = d.get(scope, sk.into()).and_then(as_fn);
                     let enum_b = d
                         .get(scope, ek.into())
                         .is_none_or(|v| v.boolean_value(scope));
@@ -874,13 +766,8 @@ pub(super) fn install_csp_extra_wrappers(
         // iframe records `Sec-Required-CSP` before navigation.
         let src_k: Local<Name> = v8_str(scope, "src").into();
         if let Some(d) = get_own_desc(scope, &h, iframe_proto, src_k) {
-            if let Some(orig_s) = d
-                .get(scope, sk.into())
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            {
-                let orig_g = d
-                    .get(scope, gk.into())
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok());
+            if let Some(orig_s) = d.get(scope, sk.into()).and_then(as_fn) {
+                let orig_g = d.get(scope, gk.into()).and_then(as_fn);
                 let enum_b = d
                     .get(scope, ek.into())
                     .is_none_or(|v| v.boolean_value(scope));
@@ -907,20 +794,14 @@ pub(super) fn install_csp_extra_wrappers(
         }
     }
 
-    if let Some(img_proto) = get_prop(scope, global, "HTMLImageElement")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(img_proto) = prop_obj(scope, global, "HTMLImageElement")
         .and_then(|c| get_prop(scope, c, "prototype"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     {
         let sk_name: Local<Name> = v8_str(scope, "src").into();
         if let Some(d) = get_own_desc(scope, &h, img_proto, sk_name) {
-            if let Some(orig_s) = d
-                .get(scope, sk.into())
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            {
-                let orig_g = d
-                    .get(scope, gk.into())
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok());
+            if let Some(orig_s) = d.get(scope, sk.into()).and_then(as_fn) {
+                let orig_g = d.get(scope, gk.into()).and_then(as_fn);
                 let enum_b = d
                     .get(scope, ek.into())
                     .is_none_or(|v| v.boolean_value(scope));
@@ -941,12 +822,7 @@ pub(super) fn install_csp_extra_wrappers(
     install_nav_server_timing_wrapper(scope, global, &h);
 }
 
-unsafe extern "C" fn cb_nav_st_to_json(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_nav_st_to_json(scope, args, mut rv) {
     let this = args.this();
     let out = v8::Object::new(scope);
     for k in ["name", "duration", "description"] {
@@ -955,17 +831,10 @@ unsafe extern "C" fn cb_nav_st_to_json(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set(out.into());
-}
+});
 
-unsafe extern "C" fn cb_nav_server_timing_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(orig_get) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_nav_server_timing_get(scope, args, mut rv) {
+    let Some(orig_get) = read_patch_slot(scope, args.data()).and_then(as_fn) else {
         return;
     };
     let this = args.this();
@@ -984,15 +853,12 @@ unsafe extern "C" fn cb_nav_server_timing_get(info: *const FunctionCallbackInfo)
         rv.set(orig_val);
         return;
     }
-    if let Some(cached) = get_priv(scope, this, "diting:nav_server_timing")
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    if let Some(cached) = get_priv(scope, this, "diting:nav_server_timing").and_then(as_arr) {
         rv.set(cached.into());
         return;
     }
     let global = scope.get_current_context().global(scope);
-    let raw_json = get_prop(scope, global, "_OPS")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let raw_json = prop_obj(scope, global, "_OPS")
         .and_then(|ops| {
             let k = v8_str(scope, "__doc_server_timing__");
             let emp = v8_str(scope, "");
@@ -1013,23 +879,19 @@ unsafe extern "C" fn cb_nav_server_timing_get(info: *const FunctionCallbackInfo)
     let parsed_arr = {
         v8::tc_scope!(let tc, scope);
         let jv = v8_str(tc, &raw_json);
-        v8::json::parse(tc, jv).and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        v8::json::parse(tc, jv).and_then(as_arr)
     };
     let Some(items) = parsed_arr else {
         rv.set(orig_val);
         return;
     };
-    let pst_proto = get_prop(scope, global, "PerformanceServerTiming")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let pst_proto = prop_obj(scope, global, "PerformanceServerTiming")
         .and_then(|c| get_prop(scope, c, "prototype"));
-    let oc = get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let oc = prop_obj(scope, global, "Object");
     let out = v8::Array::new(scope, 0);
     let mut oi = 0u32;
     for i in 0..items.length() {
-        let Some(item) = items
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(item) = idx_obj(scope, items, i) else {
             continue;
         };
         let entry = match pst_proto {
@@ -1063,17 +925,16 @@ unsafe extern "C" fn cb_nav_server_timing_get(info: *const FunctionCallbackInfo)
     }
     set_priv(scope, this, "diting:nav_server_timing", out.into());
     rv.set(out.into());
-}
+});
 
 fn install_nav_server_timing_wrapper(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     h: &ObjHelpers<'_>,
 ) {
-    let Some(prt_proto) = get_prop(scope, global, "PerformanceResourceTiming")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let Some(prt_proto) = prop_obj(scope, global, "PerformanceResourceTiming")
         .and_then(|c| get_prop(scope, c, "prototype"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     else {
         return;
     };
@@ -1084,10 +945,7 @@ fn install_nav_server_timing_wrapper(
     let gk = v8_str(scope, "get");
     let ek = v8_str(scope, "enumerable");
     let ck = v8_str(scope, "configurable");
-    let Some(orig_g) = d
-        .get(scope, gk.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(orig_g) = d.get(scope, gk.into()).and_then(as_fn) else {
         return;
     };
     let enum_b = d
@@ -1113,9 +971,7 @@ pub(super) fn sync_reporting_frame_globals(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) {
-    let Some(fg) = get_prop(scope, global, "__diting_frame_globals")
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(fg) = prop_arr(scope, global, "__diting_frame_globals") else {
         return;
     };
     let Some(h) = obj_helpers(scope, global) else {
@@ -1135,10 +991,7 @@ pub(super) fn sync_reporting_frame_globals(
         };
         let mut updated = false;
         for i in 0..fg.length() {
-            if let Some(pair) = fg
-                .get_index(scope, i)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            {
+            if let Some(pair) = idx_arr(scope, fg, i) {
                 if pair
                     .get_index(scope, 0)
                     .filter(|v| v.is_string())
@@ -1160,36 +1013,25 @@ pub(super) fn sync_reporting_frame_globals(
     }
 }
 
-unsafe extern "C" fn cb_wasm_streaming_entry(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-
-    if let Ok(step_arr) = Local::<v8::Array>::try_from(args.data()) {
-        let step = step_arr
-            .get_index(scope, 0)
-            .and_then(|v| v.int32_value(scope))
-            .unwrap_or(0);
+webidl_cb!(fn cb_wasm_streaming_entry(scope, global, args, mut rv) {
+    if let Some(step_arr) = as_arr(args.data()) {
+        let step = idx_i32(scope, step_arr, 0).unwrap_or(0);
         let import_obj = step_arr
             .get_index(scope, 1)
             .unwrap_or_else(|| v8::undefined(scope).into());
         if step == 10 || step == 11 {
-            let Ok(resp) = Local::<v8::Object>::try_from(args.get(0)) else {
+            let Some(resp) = as_obj(args.get(0)) else {
                 throw_type_error(scope, "Argument 0 must be a Response");
                 return;
             };
-            if !get_prop(scope, resp, "ok").is_some_and(|v| v.boolean_value(scope)) {
+            if !prop_bool(scope, resp, "ok") {
                 throw_type_error(
                     scope,
                     "HTTP error status code in WebAssembly streaming compilation",
                 );
                 return;
             }
-            let ct = get_prop(scope, resp, "headers")
-                .and_then(|h| Local::<v8::Object>::try_from(h).ok())
+            let ct = prop_obj(scope, resp, "headers")
                 .and_then(|h| {
                     let ck = v8_str(scope, "content-type");
                     call_method(scope, h, "get", &[ck.into()])
@@ -1210,9 +1052,7 @@ unsafe extern "C" fn cb_wasm_streaming_entry(info: *const FunctionCallbackInfo) 
                 );
                 return;
             }
-            let Some(ab_p) = call_method(scope, resp, "arrayBuffer", &[])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
+            let Some(ab_p) = call_method(scope, resp, "arrayBuffer", &[]).and_then(as_obj) else {
                 throw_type_error(scope, "Response missing arrayBuffer()");
                 return;
             };
@@ -1227,9 +1067,7 @@ unsafe extern "C" fn cb_wasm_streaming_entry(info: *const FunctionCallbackInfo) 
             }
             return;
         }
-        let Some(wasm) = get_prop(scope, global, "WebAssembly")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(wasm) = prop_obj(scope, global, "WebAssembly") else {
             return;
         };
         let bytes = args.get(0);
@@ -1247,10 +1085,9 @@ unsafe extern "C" fn cb_wasm_streaming_entry(info: *const FunctionCallbackInfo) 
     }
 
     let is_inst = args.data().int32_value(scope).unwrap_or(0) == 1;
-    let Some(resolved) = get_prop(scope, global, "Promise")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let Some(resolved) = prop_obj(scope, global, "Promise")
         .and_then(|pc| call_method(scope, pc, "resolve", &[args.get(0)]))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     else {
         return;
     };
@@ -1263,15 +1100,13 @@ unsafe extern "C" fn cb_wasm_streaming_entry(info: *const FunctionCallbackInfo) 
             rv.set(p);
         }
     }
-}
+});
 
 pub fn install_wasm_compile_streaming(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) {
-    let Some(wasm) =
-        get_prop(scope, global, "WebAssembly").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(wasm) = prop_obj(scope, global, "WebAssembly") else {
         return;
     };
     for (name, flag) in [("compileStreaming", 0i32), ("instantiateStreaming", 1i32)] {

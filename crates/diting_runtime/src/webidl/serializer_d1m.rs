@@ -5,14 +5,18 @@
 //! Replaces: `serializer.js`
 
 use std::collections::HashMap;
-use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::{self, Local};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::dom_shims_d1c::install_hidden_val;
 use super::dom_wrap_sel_d1h::{mk_ctor, mk_fn};
 use super::finalize_window::{make_native_fn, RawCb};
-use super::tail_dom_canvas::{alloc_patch_slot, read_patch_slot};
+use super::tail_dom_canvas::alloc_patch_slot;
 
+use super::v8_util::{
+    as_obj, idx_obj, prop_fn, prop_i32, prop_obj, prop_set, prop_str, prop_str_lossy, prop_u32,
+    read_slot_arr, set_prop_bool, set_prop_str, webidl_cb,
+};
 pub(super) use super::xml_wellformed::extract_xml_doctype;
 use super::xml_wellformed::{
     check_xml_well_formed_rust, parse_xml_doctype, xml_decode_entities, xml_well_formed_rust,
@@ -27,18 +31,12 @@ pub(crate) fn serializer_d1m_external_refs() -> [RawCb; 5] {
     ]
 }
 
-unsafe extern "C" fn cb_check_xml_well_formed(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_check_xml_well_formed(scope, args, mut rv) {
     let html = args.get(0).to_rust_string_lossy(scope);
     let out = v8::Object::new(scope);
     match check_xml_well_formed_rust(&html) {
         Ok(()) => {
-            let tv = v8::Boolean::new(scope, true);
-            set_prop(scope, out, "wellFormed", tv.into());
+            set_prop_bool(scope, out, "wellFormed", true);
         }
         Err(err) => {
             let fv = v8::Boolean::new(scope, false);
@@ -48,17 +46,12 @@ unsafe extern "C" fn cb_check_xml_well_formed(info: *const FunctionCallbackInfo)
         }
     }
     rv.set(out.into());
-}
+});
 
-unsafe extern "C" fn cb_xml_well_formed(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_xml_well_formed(scope, args, mut rv) {
     let src = args.get(0).to_rust_string_lossy(scope);
     rv.set(v8::Boolean::new(scope, xml_well_formed_rust(&src)).into());
-}
+});
 
 #[derive(Clone)]
 struct NsScope {
@@ -76,18 +69,12 @@ impl NsScope {
     }
 }
 
-unsafe extern "C" fn cb_xml_build_tree(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_xml_build_tree(scope, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
-    let Some(ops) = read_patch_slot(scope, global, slot)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    let Some(ops) = read_slot_arr(scope, global, slot)
         .and_then(|a| a.get_index(scope, 0))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     else {
         rv.set_null();
         return;
@@ -101,7 +88,7 @@ unsafe extern "C" fn cb_xml_build_tree(info: *const FunctionCallbackInfo) {
     let mut stack: Vec<Local<v8::Object>> = Vec::new();
     let mut scopes: Vec<NsScope> = Vec::new();
     let mut entities: HashMap<String, String> = HashMap::new();
-    let doc = get_prop(tc, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let doc = prop_obj(tc, global, "document");
 
     let mut i = 0usize;
     while i < n {
@@ -144,13 +131,11 @@ unsafe extern "C" fn cb_xml_build_tree(info: *const FunctionCallbackInfo) {
                 return;
             };
             crate::dom_wrapper::wrapper_insert_strong(tc, nid_i, cdata);
-            let cset = get_prop(tc, global, "__diting_cdataNids")
-                .and_then(|v| Local::<v8::Set>::try_from(v).ok())
-                .unwrap_or_else(|| {
-                    let s = v8::Set::new(tc);
-                    install_hidden_val(tc, global, "__diting_cdataNids", s.into());
-                    s
-                });
+            let cset = prop_set(tc, global, "__diting_cdataNids").unwrap_or_else(|| {
+                let s = v8::Set::new(tc);
+                install_hidden_val(tc, global, "__diting_cdataNids", s.into());
+                s
+            });
             let _ = cset.add(tc, nid);
             let _ = call_method(tc, parent, "appendChild", &[cdata.into()]);
             i += 9 + e + 3;
@@ -303,9 +288,7 @@ unsafe extern "C" fn cb_xml_build_tree(info: *const FunctionCallbackInfo) {
                 rv.set_null();
                 return;
             };
-            let Some(el) = call_global(tc, global, "_wrapEl", &[nid])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
+            let Some(el) = call_global(tc, global, "_wrapEl", &[nid]).and_then(as_obj) else {
                 rv.set_null();
                 return;
             };
@@ -314,14 +297,12 @@ unsafe extern "C" fn cb_xml_build_tree(info: *const FunctionCallbackInfo) {
                 Some((p, r)) => (Some(p), r),
                 None => (None, qname),
             };
-            let lnv = v8_str(tc, lname);
-            set_prop(tc, el, "_lname", lnv.into());
+            set_prop_str(tc, el, "_lname", lname);
             if lname == "script" {
                 let _ = call_method(tc, ops, "op_script_mark_started", &[nid]);
             }
             if let Some(p) = pfx {
-                let pv = v8_str(tc, p);
-                set_prop(tc, el, "_pfx", pv.into());
+                set_prop_str(tc, el, "_pfx", p);
             }
             for (ak, av) in &attrs {
                 v8::tc_scope!(let atc, tc);
@@ -389,7 +370,7 @@ unsafe extern "C" fn cb_xml_build_tree(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set_null();
-}
+});
 
 const HTML_NS: &str = "http://www.w3.org/1999/xhtml";
 const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
@@ -463,35 +444,23 @@ fn serialize_xml_node(
     if depth >= MAX_XML_SERIALIZE_DEPTH {
         return;
     }
-    let nt = get_prop(scope, node, "nodeType")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
+    let nt = prop_i32(scope, node, "nodeType").unwrap_or(0);
     match nt {
         1 => {
             let mut map = prefix_map.clone();
             let mut local_prefixes: HashMap<String, Option<String>> = HashMap::new();
             let mut local_default_ns: Option<String> = None;
 
-            let el_ns: Option<String> = get_prop(scope, node, "namespaceURI")
-                .filter(|v| v.is_string())
-                .map(|v| v.to_rust_string_lossy(scope))
-                .filter(|s| !s.is_empty());
-            let raw_tag = get_prop(scope, node, "tagName")
-                .filter(|v| v.is_string())
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
-            let el_local = get_prop(scope, node, "localName")
-                .filter(|v| v.is_string())
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_else(|| {
-                    raw_tag
-                        .split_once(':')
-                        .map(|(_, l)| l.to_string())
-                        .unwrap_or_else(|| raw_tag.clone())
-                });
-            let el_prefix = get_prop(scope, node, "prefix")
-                .filter(|v| v.is_string())
-                .map(|v| v.to_rust_string_lossy(scope))
+            let el_ns: Option<String> =
+                prop_str(scope, node, "namespaceURI").filter(|s| !s.is_empty());
+            let raw_tag = prop_str(scope, node, "tagName").unwrap_or_default();
+            let el_local = prop_str(scope, node, "localName").unwrap_or_else(|| {
+                raw_tag
+                    .split_once(':')
+                    .map(|(_, l)| l.to_string())
+                    .unwrap_or_else(|| raw_tag.clone())
+            });
+            let el_prefix = prop_str(scope, node, "prefix")
                 .filter(|s| !s.is_empty())
                 .or_else(|| {
                     raw_tag
@@ -507,38 +476,19 @@ fn serialize_xml_node(
                 prefix: Option<String>,
             }
             let mut attr_list: Vec<XmlAttrEntry> = Vec::new();
-            if let Some(attrs) = get_prop(scope, node, "attributes")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                let alen = get_prop(scope, attrs, "length")
-                    .and_then(|v| v.uint32_value(scope))
-                    .unwrap_or(0);
+            if let Some(attrs) = prop_obj(scope, node, "attributes") {
+                let alen = prop_u32(scope, attrs, "length").unwrap_or(0);
                 for i in 0..alen {
-                    if let Some(a) = attrs
-                        .get_index(scope, i)
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    {
-                        let an = get_prop(scope, a, "name")
-                            .map(|v| v.to_rust_string_lossy(scope))
-                            .unwrap_or_default();
-                        let av = get_prop(scope, a, "value")
-                            .map(|v| v.to_rust_string_lossy(scope))
-                            .unwrap_or_default();
-                        let ans = get_prop(scope, a, "namespaceURI")
-                            .filter(|v| v.is_string())
-                            .map(|v| v.to_rust_string_lossy(scope))
-                            .filter(|s| !s.is_empty());
-                        let alocal = get_prop(scope, a, "localName")
-                            .filter(|v| v.is_string())
-                            .map(|v| v.to_rust_string_lossy(scope))
-                            .unwrap_or_else(|| {
-                                an.split_once(':')
-                                    .map(|(_, l)| l.to_string())
-                                    .unwrap_or_else(|| an.clone())
-                            });
-                        let apfx = get_prop(scope, a, "prefix")
-                            .filter(|v| v.is_string())
-                            .map(|v| v.to_rust_string_lossy(scope))
+                    if let Some(a) = idx_obj(scope, attrs, i) {
+                        let an = prop_str_lossy(scope, a, "name").unwrap_or_default();
+                        let av = prop_str_lossy(scope, a, "value").unwrap_or_default();
+                        let ans = prop_str(scope, a, "namespaceURI").filter(|s| !s.is_empty());
+                        let alocal = prop_str(scope, a, "localName").unwrap_or_else(|| {
+                            an.split_once(':')
+                                .map(|(_, l)| l.to_string())
+                                .unwrap_or_else(|| an.clone())
+                        });
+                        let apfx = prop_str(scope, a, "prefix")
                             .filter(|s| !s.is_empty())
                             .or_else(|| {
                                 an.split_once(':')
@@ -676,8 +626,7 @@ fn serialize_xml_node(
                 out.push('"');
             }
 
-            let kids = get_prop(scope, node, "childNodes")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            let kids = prop_obj(scope, node, "childNodes");
             let klen = kids
                 .and_then(|k| get_prop(scope, k, "length"))
                 .and_then(|v| v.uint32_value(scope))
@@ -697,10 +646,7 @@ fn serialize_xml_node(
                 out.push('>');
                 if let Some(k) = kids {
                     for i in 0..klen {
-                        if let Some(ch) = k
-                            .get_index(scope, i)
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                        {
+                        if let Some(ch) = idx_obj(scope, k, i) {
                             serialize_xml_node(
                                 scope,
                                 ch,
@@ -762,8 +708,7 @@ fn serialize_xml_node(
             out.push_str("-->");
         }
         9 => {
-            let kids = get_prop(scope, node, "childNodes")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            let kids = prop_obj(scope, node, "childNodes");
             let klen = kids
                 .and_then(|k| get_prop(scope, k, "length"))
                 .and_then(|v| v.uint32_value(scope))
@@ -771,10 +716,7 @@ fn serialize_xml_node(
             if klen > 0 {
                 if let Some(k) = kids {
                     for i in 0..klen {
-                        if let Some(ch) = k
-                            .get_index(scope, i)
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                        {
+                        if let Some(ch) = idx_obj(scope, k, i) {
                             serialize_xml_node(
                                 scope,
                                 ch,
@@ -788,9 +730,7 @@ fn serialize_xml_node(
                     }
                 }
             } else {
-                if let Some(dt) = get_prop(scope, node, "doctype")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
+                if let Some(dt) = prop_obj(scope, node, "doctype") {
                     serialize_xml_node(
                         scope,
                         dt,
@@ -801,9 +741,7 @@ fn serialize_xml_node(
                         depth + 1,
                     );
                 }
-                if let Some(de) = get_prop(scope, node, "documentElement")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
+                if let Some(de) = prop_obj(scope, node, "documentElement") {
                     serialize_xml_node(
                         scope,
                         de,
@@ -845,17 +783,10 @@ fn serialize_xml_node(
             out.push('>');
         }
         11 => {
-            if let Some(kids) = get_prop(scope, node, "childNodes")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                let klen = get_prop(scope, kids, "length")
-                    .and_then(|v| v.uint32_value(scope))
-                    .unwrap_or(0);
+            if let Some(kids) = prop_obj(scope, node, "childNodes") {
+                let klen = prop_u32(scope, kids, "length").unwrap_or(0);
                 for i in 0..klen {
-                    if let Some(ch) = kids
-                        .get_index(scope, i)
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    {
+                    if let Some(ch) = idx_obj(scope, kids, i) {
                         serialize_xml_node(
                             scope,
                             ch,
@@ -898,10 +829,9 @@ pub(super) fn restore_xml_serializer_method(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) {
-    let Some(proto) = get_prop(scope, global, "XMLSerializer")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let Some(proto) = prop_obj(scope, global, "XMLSerializer")
         .and_then(|c| get_prop(scope, c, "prototype"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     else {
         return;
     };
@@ -914,9 +844,7 @@ pub(super) fn restore_xml_serializer_method(
     ) else {
         return;
     };
-    if let Some(oc) =
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(oc) = prop_obj(scope, global, "Object") {
         let desc = v8::Object::new(scope);
         let tv = v8::Boolean::new(scope, true);
         let fl = v8::Boolean::new(scope, false);
@@ -943,21 +871,11 @@ pub(super) fn restore_xml_serializer_method(
     );
 }
 
-unsafe extern "C" fn cb_xml_serializer_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_xml_serializer_ctor(scope, args, mut rv) {
     rv.set(args.this().into());
-}
+});
 
-unsafe extern "C" fn cb_xml_serialize_to_string(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_xml_serialize_to_string(scope, args, mut rv) {
     if !super::finalize_ladders::check_min_args(
         scope,
         args.length(),
@@ -967,13 +885,13 @@ unsafe extern "C" fn cb_xml_serialize_to_string(info: *const FunctionCallbackInf
     ) {
         return;
     }
-    let Ok(node) = Local::<v8::Object>::try_from(args.get(0)) else {
+    let Some(node) = as_obj(args.get(0)) else {
         rv.set(v8_str(scope, "").into());
         return;
     };
     let s = serialize_node_to_string(scope, node, 0);
     rv.set(v8_str(scope, &s).into());
-}
+});
 
 pub(super) fn build_dp_stylesheets<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -982,8 +900,7 @@ pub(super) fn build_dp_stylesheets<'s>(
 ) -> Local<'s, v8::Object> {
     let sheets = v8::Array::new(scope, 0);
     let mut count = 0u32;
-    let css_ctor = get_prop(scope, global, "CSSStyleSheet")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok());
+    let css_ctor = prop_fn(scope, global, "CSSStyleSheet");
     if let (Some(r), Some(ctor)) = (root, css_ctor) {
         let mut style_els: Vec<Local<v8::Object>> = Vec::new();
         if get_prop(scope, r, "localName")
@@ -992,17 +909,12 @@ pub(super) fn build_dp_stylesheets<'s>(
             style_els.push(r);
         }
         let sel = v8_str(scope, "style");
-        if let Some(list) = call_method(scope, r, "querySelectorAll", &[sel.into()])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        if let Some(list) =
+            call_method(scope, r, "querySelectorAll", &[sel.into()]).and_then(as_obj)
         {
-            let len = get_prop(scope, list, "length")
-                .and_then(|v| v.uint32_value(scope))
-                .unwrap_or(0);
+            let len = prop_u32(scope, list, "length").unwrap_or(0);
             for i in 0..len {
-                if let Some(el) = list
-                    .get_index(scope, i)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
+                if let Some(el) = idx_obj(scope, list, i) {
                     style_els.push(el);
                 }
             }
@@ -1040,10 +952,9 @@ pub(super) fn build_dp_stylesheets<'s>(
     );
     set_prop(scope, ss, "item", item.into());
     let sym = v8::Symbol::get_iterator(scope);
-    if let Some(arr_iter) = get_prop(scope, global, "Array")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(arr_iter) = prop_obj(scope, global, "Array")
         .and_then(|a| get_prop(scope, a, "prototype"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .and_then(|p| p.get(scope, sym.into()))
     {
         ss.set(scope, sym.into(), arr_iter);
@@ -1053,10 +964,9 @@ pub(super) fn build_dp_stylesheets<'s>(
 
 pub fn install_serializer(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     let state = v8::Array::new(scope, 1);
-    if let Some(ops) = get_prop(scope, global, "Deno")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(ops) = prop_obj(scope, global, "Deno")
         .and_then(|d| get_prop(scope, d, "core"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .and_then(|c| get_prop(scope, c, "ops"))
     {
         state.set_index(scope, 0, ops);
@@ -1080,9 +990,7 @@ pub fn install_serializer(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8
     install_hidden_val(scope, global, "_xmlBuildTree", f_bt.into());
 
     let ctor = mk_ctor(scope, cb_xml_serializer_ctor, "XMLSerializer", 0, undef);
-    let proto = get_prop(scope, ctor.into(), "prototype")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .unwrap();
+    let proto = prop_obj(scope, ctor.into(), "prototype").unwrap();
     let ser_fn = make_native_fn(
         scope,
         cb_xml_serialize_to_string,
@@ -1091,9 +999,7 @@ pub fn install_serializer(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8
         None,
     )
     .unwrap();
-    if let Some(oc) =
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(oc) = prop_obj(scope, global, "Object") {
         let desc = v8::Object::new(scope);
         let tv = v8::Boolean::new(scope, true);
         let fl = v8::Boolean::new(scope, false);

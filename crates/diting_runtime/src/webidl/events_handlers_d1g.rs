@@ -4,7 +4,7 @@
 //! - `on_handlers.js`
 //! - `pointer_touch.js`
 
-use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, ReturnValue};
+use v8::{self, Local, Name};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::convert::{throw_type_error, unsigned_long};
@@ -33,7 +33,10 @@ pub(crate) fn events_handlers_d1g_external_refs() -> [RawCb; 14] {
     ]
 }
 
-use super::v8_util::mark_native_val as mark_native;
+use super::v8_util::{
+    as_arr, as_map, as_obj, mark_native_val as mark_native, prop_bool, prop_fn, prop_i32, prop_map,
+    prop_obj, prop_u32, set_prop_bool, webidl_cb,
+};
 
 // ============================================================================
 // 1. on_handlers.js
@@ -320,7 +323,7 @@ fn check_on_handler_receiver(
         2 => {
             this.strict_equals(global.into())
                 || super::iframe_proxy_d1n::unwrap_window_proxy_el(scope, global, this).is_some()
-                || get_prop(scope, this, "_isIframeWin").is_some_and(|v| v.boolean_value(scope))
+                || prop_bool(scope, this, "_isIframeWin")
                 || get_prop(scope, this, "frameElement")
                     .is_some_and(|v| v.is_object() && !v.is_null())
         }
@@ -332,12 +335,7 @@ fn check_on_handler_receiver(
     ok
 }
 
-unsafe extern "C" fn cb_on_handler_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+webidl_cb!(fn cb_on_handler_get(scope, args, mut rv) {
     let packed = args.data().int32_value(scope).unwrap_or(-1);
     let Some((mode, ev_name, store_key, inline_fb)) = unpack_on_handler(packed) else {
         rv.set_null();
@@ -350,9 +348,7 @@ unsafe extern "C" fn cb_on_handler_get(info: *const FunctionCallbackInfo) {
     }
     let prop_name = format!("on{ev_name}");
     let prop_k = v8_str(scope, &prop_name);
-    if let Some(store) =
-        get_prop(scope, this, store_key).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(store) = prop_obj(scope, this, store_key) {
         if store.has_own_property(scope, prop_k.into()) == Some(true) {
             if let Some(v) = store.get(scope, prop_k.into()) {
                 rv.set(v);
@@ -360,8 +356,7 @@ unsafe extern "C" fn cb_on_handler_get(info: *const FunctionCallbackInfo) {
             }
         }
     }
-    if inline_fb && get_prop(scope, this, "nodeType").and_then(|v| v.int32_value(scope)) == Some(1)
-    {
+    if inline_fb && prop_i32(scope, this, "nodeType") == Some(1) {
         if let Some(v) = call_global(
             scope,
             global,
@@ -373,13 +368,9 @@ unsafe extern "C" fn cb_on_handler_get(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set_null();
-}
+});
 
-unsafe extern "C" fn cb_on_handler_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_on_handler_set(scope, args) {
     let packed = args.data().int32_value(scope).unwrap_or(-1);
     let Some((mode, ev_name, store_key, _)) = unpack_on_handler(packed) else {
         return;
@@ -396,9 +387,7 @@ unsafe extern "C" fn cb_on_handler_set(info: *const FunctionCallbackInfo) {
     } else {
         v8::null(scope).into()
     };
-    let store = match get_prop(scope, this, store_key)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    let store = match prop_obj(scope, this, store_key) {
         Some(s) => s,
         None => {
             let s = v8::Object::new(scope);
@@ -419,7 +408,7 @@ unsafe extern "C" fn cb_on_handler_set(info: *const FunctionCallbackInfo) {
     ) {
         crate::native::event_target::sync_on_handler_listener(scope, this, ev_name, stored);
     }
-}
+});
 
 fn install_on_handlers_on(
     scope: &mut v8::PinScope<'_, '_>,
@@ -444,17 +433,14 @@ fn install_on_handlers_on(
     }
 }
 
-unsafe extern "C" fn cb_on_handlers_deferred(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_on_handlers_deferred(scope, global, _) {
     if let Some(el_proto) = proto_of(scope, global, "Element") {
         install_on_handlers_on(scope, el_proto, GLOBAL_EVENT_NAMES, 0);
     }
     if let Some(doc_proto) = proto_of(scope, global, "Document") {
         install_on_handlers_on(scope, doc_proto, GLOBAL_EVENT_NAMES, 1);
     }
-}
+});
 
 pub fn install_on_handlers_belt(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     if let Some(cb) = make_native_fn(scope, cb_on_handlers_deferred, "", 0, None) {
@@ -499,12 +485,7 @@ fn num_val_or_default<'s>(
     Some(v8::Number::new(scope, n))
 }
 
-unsafe extern "C" fn cb_pointer_event_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+webidl_cb!(fn cb_pointer_event_ctor(scope, args, mut rv) {
     if !args.is_construct_call() {
         throw_type_error(
             scope,
@@ -524,7 +505,7 @@ unsafe extern "C" fn cb_pointer_event_ctor(info: *const FunctionCallbackInfo) {
     let opts_raw = args.get(1);
     let opts = if opts_raw.is_null_or_undefined() {
         v8::Object::new(scope)
-    } else if let Ok(o) = Local::<v8::Object>::try_from(opts_raw) {
+    } else if let Some(o) = as_obj(opts_raw) {
         o
     } else {
         throw_type_error(
@@ -538,15 +519,14 @@ unsafe extern "C" fn cb_pointer_event_ctor(info: *const FunctionCallbackInfo) {
     else {
         return;
     };
-    let Ok(inst) = Local::<v8::Object>::try_from(inst_v) else {
+    let Some(inst) = as_obj(inst_v) else {
         return;
     };
-    let existing = get_prop(scope, global, "_evx")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let existing = prop_obj(scope, global, "_evx")
         .and_then(|evx| call_method(scope, evx, "get", &[inst.into()]))
         .unwrap_or_else(|| v8::undefined(scope).into());
     if let Some(s_v) = call_global(scope, global, "_evxGuard", &[existing]) {
-        if let Ok(s) = Local::<v8::Object>::try_from(s_v) {
+        if let Some(s) = as_obj(s_v) {
             let Some(pid) = num_val_or_default(scope, opts, "pointerId", 0.0) else {
                 return;
             };
@@ -559,8 +539,7 @@ unsafe extern "C" fn cb_pointer_event_ctor(info: *const FunctionCallbackInfo) {
             let Some(pr) = num_val_or_default(scope, opts, "pressure", 0.0) else {
                 return;
             };
-            let pt_k = v8_str(scope, "pointerType");
-            let Some(pt_raw) = opts.get(scope, pt_k.into()) else {
+            let Some(pt_raw) = get_prop(scope, opts, "pointerType") else {
                 return;
             };
             let pt: Local<v8::Value> = if pt_raw.is_undefined() {
@@ -571,8 +550,7 @@ unsafe extern "C" fn cb_pointer_event_ctor(info: *const FunctionCallbackInfo) {
                 };
                 ps.into()
             };
-            let ip_k = v8_str(scope, "isPrimary");
-            let Some(ip_raw) = opts.get(scope, ip_k.into()) else {
+            let Some(ip_raw) = get_prop(scope, opts, "isPrimary") else {
                 return;
             };
             let ip = ip_raw.boolean_value(scope);
@@ -586,7 +564,7 @@ unsafe extern "C" fn cb_pointer_event_ctor(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set(inst.into());
-}
+});
 
 fn dispatch_pointer_capture_ev(
     scope: &mut v8::PinScope<'_, '_>,
@@ -596,9 +574,7 @@ fn dispatch_pointer_capture_ev(
     id: Local<'_, v8::Value>,
 ) {
     v8::tc_scope!(let tc, scope);
-    if let Some(pe_ctor) =
-        get_prop(tc, global, "PointerEvent").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    if let Some(pe_ctor) = prop_fn(tc, global, "PointerEvent") {
         let t = v8_str(tc, ev_type);
         let init = v8::Object::new(tc);
         set_prop(tc, init, "pointerId", id);
@@ -611,17 +587,9 @@ fn dispatch_pointer_capture_ev(
     }
 }
 
-unsafe extern "C" fn cb_ptr_cap_for(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_ptr_cap_for(scope, global, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
-    let Some(map) =
-        read_patch_slot(scope, global, slot).and_then(|v| Local::<v8::Map>::try_from(v).ok())
-    else {
+    let Some(map) = read_patch_slot(scope, global, slot).and_then(as_map) else {
         rv.set_null();
         return;
     };
@@ -630,46 +598,35 @@ unsafe extern "C" fn cb_ptr_cap_for(info: *const FunctionCallbackInfo) {
         rv.set_null();
         return;
     };
-    let Ok(el) = Local::<v8::Object>::try_from(el_v) else {
+    let Some(el) = as_obj(el_v) else {
         rv.set_null();
         return;
     };
-    if !get_prop(scope, el, "isConnected").is_some_and(|v| v.boolean_value(scope)) {
+    if !prop_bool(scope, el, "isConnected") {
         let _ = map.delete(scope, id);
         rv.set_null();
         return;
     }
     rv.set(el_v);
-}
+});
 
-unsafe extern "C" fn cb_ptr_cap_release(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_ptr_cap_release(scope, global, args) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
-    let Some(map) =
-        read_patch_slot(scope, global, slot).and_then(|v| Local::<v8::Map>::try_from(v).ok())
-    else {
+    let Some(map) = read_patch_slot(scope, global, slot).and_then(as_map) else {
         return;
     };
     let id = args.get(0);
     let Some(el_v) = map.get(scope, id) else {
         return;
     };
-    let Ok(el) = Local::<v8::Object>::try_from(el_v) else {
+    let Some(el) = as_obj(el_v) else {
         return;
     };
     let _ = map.delete(scope, id);
     dispatch_pointer_capture_ev(scope, global, el, "lostpointercapture", id);
-}
+});
 
-unsafe extern "C" fn cb_el_set_ptr_cap(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_el_set_ptr_cap(scope, args) {
     if !super::finalize_ladders::check_min_args(
         scope,
         args.length(),
@@ -681,22 +638,16 @@ unsafe extern "C" fn cb_el_set_ptr_cap(info: *const FunctionCallbackInfo) {
     }
     let global = scope.get_current_context().global(scope);
     let slot = args.data().int32_value(scope).unwrap_or(-1);
-    let Some(map) =
-        read_patch_slot(scope, global, slot).and_then(|v| Local::<v8::Map>::try_from(v).ok())
-    else {
+    let Some(map) = read_patch_slot(scope, global, slot).and_then(as_map) else {
         return;
     };
     let id = args.get(0);
     let this = args.this();
     let _ = map.set(scope, id, this.into());
     dispatch_pointer_capture_ev(scope, global, this, "gotpointercapture", id);
-}
+});
 
-unsafe extern "C" fn cb_el_release_ptr_cap(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_el_release_ptr_cap(scope, args) {
     if !super::finalize_ladders::check_min_args(
         scope,
         args.length(),
@@ -708,9 +659,7 @@ unsafe extern "C" fn cb_el_release_ptr_cap(info: *const FunctionCallbackInfo) {
     }
     let global = scope.get_current_context().global(scope);
     let slot = args.data().int32_value(scope).unwrap_or(-1);
-    let Some(map) =
-        read_patch_slot(scope, global, slot).and_then(|v| Local::<v8::Map>::try_from(v).ok())
-    else {
+    let Some(map) = read_patch_slot(scope, global, slot).and_then(as_map) else {
         return;
     };
     let id = args.get(0);
@@ -720,14 +669,9 @@ unsafe extern "C" fn cb_el_release_ptr_cap(info: *const FunctionCallbackInfo) {
     {
         let _ = call_global(scope, global, "__diting_pointerCaptureRelease", &[id]);
     }
-}
+});
 
-unsafe extern "C" fn cb_el_has_ptr_cap(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+webidl_cb!(fn cb_el_has_ptr_cap(scope, args, mut rv) {
     if !super::finalize_ladders::check_min_args(
         scope,
         args.length(),
@@ -740,18 +684,13 @@ unsafe extern "C" fn cb_el_has_ptr_cap(info: *const FunctionCallbackInfo) {
     let global = scope.get_current_context().global(scope);
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let has = read_patch_slot(scope, global, slot)
-        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+        .and_then(as_map)
         .and_then(|map| map.get(scope, args.get(0)))
         .is_some_and(|v| v.strict_equals(args.this().into()));
     rv.set_bool(has);
-}
+});
 
-unsafe extern "C" fn cb_touch_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+webidl_cb!(fn cb_touch_ctor(scope, args, mut rv) {
     if !args.is_construct_call() {
         throw_type_error(
             scope,
@@ -770,7 +709,7 @@ unsafe extern "C" fn cb_touch_ctor(info: *const FunctionCallbackInfo) {
     let this = args.this();
     let opts_raw = args.get(0);
     let opts = if !opts_raw.is_null_or_undefined() {
-        if let Ok(o) = Local::<v8::Object>::try_from(opts_raw) {
+        if let Some(o) = as_obj(opts_raw) {
             o
         } else {
             throw_type_error(
@@ -787,12 +726,11 @@ unsafe extern "C" fn cb_touch_ctor(info: *const FunctionCallbackInfo) {
         return;
     };
     if let Some(s_v) = call_global(scope, global, "__diting_liftSlot", &[this.into()]) {
-        if let Ok(s) = Local::<v8::Object>::try_from(s_v) {
+        if let Some(s) = as_obj(s_v) {
             let Some(ident) = num_val_or_default(scope, opts, "identifier", 0.0) else {
                 return;
             };
-            let tk = v8_str(scope, "target");
-            let Some(target_raw) = opts.get(scope, tk.into()) else {
+            let Some(target_raw) = get_prop(scope, opts, "target") else {
                 return;
             };
             let target = if target_raw.is_undefined() {
@@ -847,23 +785,16 @@ unsafe extern "C" fn cb_touch_ctor(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set(this.into());
-}
+});
 
-unsafe extern "C" fn cb_touch_list_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_touch_list_ctor(scope) {
     throw_type_error(
         scope,
         "Failed to construct 'TouchList': Illegal constructor",
     );
-}
+});
 
-unsafe extern "C" fn cb_touch_list_length_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+webidl_cb!(fn cb_touch_list_length_get(scope, args, mut rv) {
     let k = v8_str(scope, "diting#touch-list-len");
     let pk = v8::Private::for_api(scope, Some(k));
     let Some(v) = args.this().get_private(scope, pk).filter(|v| v.is_number()) else {
@@ -871,14 +802,9 @@ unsafe extern "C" fn cb_touch_list_length_get(info: *const FunctionCallbackInfo)
         return;
     };
     rv.set(v);
-}
+});
 
-unsafe extern "C" fn cb_touch_list_item(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+webidl_cb!(fn cb_touch_list_item(scope, args, mut rv) {
     let k = v8_str(scope, "diting#touch-list-len");
     let pk = v8::Private::for_api(scope, Some(k));
     let Some(len_v) = args.this().get_private(scope, pk).filter(|v| v.is_number()) else {
@@ -903,7 +829,7 @@ unsafe extern "C" fn cb_touch_list_item(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set_null();
-}
+});
 
 fn make_touch_list<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -916,17 +842,15 @@ fn make_touch_list<'s>(
     }
     let mut len: u32 = 0;
     if let Some(v) = raw.filter(|v| !v.is_null_or_undefined()) {
-        if let Ok(arr) = Local::<v8::Array>::try_from(v) {
+        if let Some(arr) = as_arr(v) {
             len = arr.length();
             for i in 0..len {
                 if let Some(el) = arr.get_index(scope, i) {
                     obj.set_index(scope, i, el);
                 }
             }
-        } else if let Ok(src) = Local::<v8::Object>::try_from(v) {
-            let slen = get_prop(scope, src, "length")
-                .and_then(|x| x.uint32_value(scope))
-                .unwrap_or(0);
+        } else if let Some(src) = as_obj(v) {
+            let slen = prop_u32(scope, src, "length").unwrap_or(0);
             len = slen;
             for i in 0..len {
                 if let Some(el) = src.get_index(scope, i) {
@@ -942,12 +866,7 @@ fn make_touch_list<'s>(
     obj.into()
 }
 
-unsafe extern "C" fn cb_touch_event_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+webidl_cb!(fn cb_touch_event_ctor(scope, args, mut rv) {
     if !args.is_construct_call() {
         throw_type_error(
             scope,
@@ -967,7 +886,7 @@ unsafe extern "C" fn cb_touch_event_ctor(info: *const FunctionCallbackInfo) {
     let opts_raw = args.get(1);
     let opts = if opts_raw.is_null_or_undefined() {
         v8::Object::new(scope)
-    } else if let Ok(o) = Local::<v8::Object>::try_from(opts_raw) {
+    } else if let Some(o) = as_obj(opts_raw) {
         o
     } else {
         throw_type_error(
@@ -981,7 +900,7 @@ unsafe extern "C" fn cb_touch_event_ctor(info: *const FunctionCallbackInfo) {
     else {
         return;
     };
-    let Ok(inst) = Local::<v8::Object>::try_from(inst_v) else {
+    let Some(inst) = as_obj(inst_v) else {
         return;
     };
     let raw_touches = get_prop(scope, opts, "touches");
@@ -996,24 +915,19 @@ unsafe extern "C" fn cb_touch_event_ctor(info: *const FunctionCallbackInfo) {
     set_prop(scope, rec, "targetTouches", target_touches);
     set_prop(scope, rec, "changedTouches", changed_touches);
     for key in ["altKey", "ctrlKey", "metaKey", "shiftKey"] {
-        let b = get_prop(scope, opts, key).is_some_and(|v| v.boolean_value(scope));
-        let bv = v8::Boolean::new(scope, b);
-        set_prop(scope, rec, key, bv.into());
+        let b = prop_bool(scope, opts, key);
+        set_prop_bool(scope, rec, key, b);
     }
-    if let Some(evx) =
-        get_prop(scope, global, "_evx").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(evx) = prop_obj(scope, global, "_evx") {
         let _ = call_method(scope, evx, "set", &[inst.into(), rec.into()]);
     }
     rv.set(inst.into());
-}
+});
 
 pub fn install_pointer_touch(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     // 1. PointerEvent extends MouseEvent
     if let Some(pe_ctor) = make_ctor(scope, cb_pointer_event_ctor, "PointerEvent", 1, None) {
-        let pe_proto = get_prop(scope, pe_ctor.into(), "prototype")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .unwrap();
+        let pe_proto = prop_obj(scope, pe_ctor.into(), "prototype").unwrap();
         if let Some(me_ctor) = get_prop(scope, global, "MouseEvent") {
             let _ = pe_ctor.set_prototype(scope, me_ctor);
         }
@@ -1038,8 +952,7 @@ pub fn install_pointer_touch(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
 
     // 2. Pointer capture on Element.prototype
     if let Some(el_proto) = proto_of(scope, global, "Element") {
-        let has_spc =
-            get_prop(scope, el_proto, "setPointerCapture").is_some_and(|v| v.boolean_value(scope));
+        let has_spc = prop_bool(scope, el_proto, "setPointerCapture");
         if !has_spc {
             let caps = v8::Map::new(scope);
             let slot = alloc_patch_slot(scope, global, caps.into());
@@ -1082,9 +995,7 @@ pub fn install_pointer_touch(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
         set_prop(scope, global, "Touch", t_ctor.into());
     }
     if let Some(tl_ctor) = make_ctor(scope, cb_touch_list_ctor, "TouchList", 0, None) {
-        if let Some(tl_proto) = get_prop(scope, tl_ctor.into(), "prototype")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(tl_proto) = prop_obj(scope, tl_ctor.into(), "prototype") {
             if let Some(lg) = make_native_fn(scope, cb_touch_list_length_get, "get length", 0, None)
             {
                 let lk: Local<Name> = v8_str(scope, "length").into();
@@ -1100,9 +1011,7 @@ pub fn install_pointer_touch(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
 
     // 4. TouchEvent extends UIEvent
     if let Some(te_ctor) = make_ctor(scope, cb_touch_event_ctor, "TouchEvent", 1, None) {
-        let te_proto = get_prop(scope, te_ctor.into(), "prototype")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .unwrap();
+        let te_proto = prop_obj(scope, te_ctor.into(), "prototype").unwrap();
         if let Some(ue_ctor) = get_prop(scope, global, "UIEvent") {
             let _ = te_ctor.set_prototype(scope, ue_ctor);
         }
@@ -1141,9 +1050,7 @@ pub(super) fn iframe_doc_is_fully_active(
         if get_prop(scope, global, "document").is_some_and(|d| d.strict_equals(cur_doc.into())) {
             return true;
         }
-        let Some(el) = get_prop(scope, cur_doc, "_iframeEl")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(el) = prop_obj(scope, cur_doc, "_iframeEl") else {
             return true;
         };
         if get_prop(scope, el, "_iframeDoc")
@@ -1152,26 +1059,21 @@ pub(super) fn iframe_doc_is_fully_active(
         {
             return false;
         }
-        let Some(parent_doc) = get_prop(scope, el, "ownerDocument")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(parent_doc) = prop_obj(scope, el, "ownerDocument") else {
             return false;
         };
         let attached = if get_prop(scope, global, "document")
             .is_some_and(|d| d.strict_equals(parent_doc.into()))
         {
-            get_prop(scope, el, "isConnected").is_some_and(|v| v.boolean_value(scope))
+            prop_bool(scope, el, "isConnected")
         } else {
             let mut cur = get_prop(scope, el, "parentNode");
             let mut ok = false;
             for _ in 0..512 {
-                let Some(co) = cur.and_then(|v| Local::<v8::Object>::try_from(v).ok()) else {
+                let Some(co) = cur.and_then(as_obj) else {
                     break;
                 };
-                if co.strict_equals(parent_doc.into())
-                    || get_prop(scope, co, "_isIframeDocRoot")
-                        .is_some_and(|v| v.boolean_value(scope))
-                {
+                if co.strict_equals(parent_doc.into()) || prop_bool(scope, co, "_isIframeDocRoot") {
                     ok = true;
                     break;
                 }
@@ -1224,9 +1126,7 @@ pub(super) fn has_active_pointer_captures(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) -> bool {
-    get_prop(scope, global, "__diting_ptrCaps")
-        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
-        .is_some_and(|m| m.size() > 0)
+    prop_map(scope, global, "__diting_ptrCaps").is_some_and(|m| m.size() > 0)
 }
 
 pub(super) fn release_pointer_capture_subtree(
@@ -1234,9 +1134,7 @@ pub(super) fn release_pointer_capture_subtree(
     global: Local<'_, v8::Object>,
     root: Local<'_, v8::Object>,
 ) {
-    let Some(map) = get_prop(scope, global, "__diting_ptrCaps")
-        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
-    else {
+    let Some(map) = prop_map(scope, global, "__diting_ptrCaps") else {
         return;
     };
     if map.size() == 0 {
@@ -1248,7 +1146,7 @@ pub(super) fn release_pointer_capture_subtree(
     let mut i = 0u32;
     while i + 1 < len {
         if let (Some(pid), Some(el_v)) = (arr.get_index(scope, i), arr.get_index(scope, i + 1)) {
-            if let Ok(el) = Local::<v8::Object>::try_from(el_v) {
+            if let Some(el) = as_obj(el_v) {
                 if super::range_ops_d1n::is_shadow_including_descendant(scope, el, root) {
                     to_release.push(pid);
                 }
@@ -1270,22 +1168,16 @@ pub(super) fn iframe_win_is_fully_active(
         return true;
     }
     if let Some(el) = super::iframe_proxy_d1n::unwrap_window_proxy_el(scope, global, win) {
-        if let Some(doc) =
-            get_prop(scope, el, "_iframeDoc").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(doc) = prop_obj(scope, el, "_iframeDoc") {
             return iframe_doc_is_fully_active(scope, global, doc);
         }
-        return get_prop(scope, el, "isConnected").is_some_and(|v| v.boolean_value(scope));
+        return prop_bool(scope, el, "isConnected");
     }
-    if get_prop(scope, win, "closed").is_some_and(|v| v.boolean_value(scope)) {
+    if prop_bool(scope, win, "closed") {
         return false;
     }
-    if let Some(el) =
-        get_prop(scope, win, "frameElement").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        if let Some(cur_w) =
-            get_prop(scope, el, "_iframeWin").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+    if let Some(el) = prop_obj(scope, win, "frameElement") {
+        if let Some(cur_w) = prop_obj(scope, el, "_iframeWin") {
             let cur_proxy = get_prop(scope, el, "_iframeWinProxy");
             if !cur_w.strict_equals(win.into())
                 && !cur_proxy.is_some_and(|p| p.strict_equals(win.into()))
@@ -1294,9 +1186,7 @@ pub(super) fn iframe_win_is_fully_active(
             }
         }
     }
-    if let Some(doc) =
-        get_prop(scope, win, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(doc) = prop_obj(scope, win, "document") {
         if get_prop(scope, doc, "_iframeEl").is_some_and(|v| v.is_object() && !v.is_null()) {
             return iframe_doc_is_fully_active(scope, global, doc);
         }
@@ -1312,15 +1202,12 @@ pub(super) fn target_is_fully_active(
     if target.strict_equals(global.into()) {
         return true;
     }
-    let nt = get_prop(scope, target, "nodeType")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
+    let nt = prop_i32(scope, target, "nodeType").unwrap_or(0);
     if nt > 0 {
         let doc = if nt == 9 {
             Some(target)
         } else {
-            get_prop(scope, target, "ownerDocument")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            prop_obj(scope, target, "ownerDocument")
         };
         if let Some(d) = doc {
             if get_prop(scope, d, "_iframeEl").is_some_and(|v| v.is_object() && !v.is_null()) {
@@ -1329,13 +1216,11 @@ pub(super) fn target_is_fully_active(
         }
         return true;
     }
-    if let Some(rw) =
-        get_prop(scope, target, "_realmWin").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(rw) = prop_obj(scope, target, "_realmWin") {
         return iframe_win_is_fully_active(scope, global, rw);
     }
     if get_prop(scope, target, "frameElement").is_some_and(|v| v.is_object() && !v.is_null())
-        || get_prop(scope, target, "_isIframeWin").is_some_and(|v| v.boolean_value(scope))
+        || prop_bool(scope, target, "_isIframeWin")
     {
         return iframe_win_is_fully_active(scope, global, target);
     }

@@ -18,8 +18,12 @@ use super::range_ops_d1n::{
     focus_editing_host_for, is_in_flattened_tree, lift_composed_endpoint, sel_cross_tree_range,
 };
 use super::selection_text_d1n::{is_text_node, node_type, sel_plain_text};
+use super::v8_util::{
+    as_arr, as_obj, idx_i32, idx_obj, idx_u32, prop_bool, prop_fn, prop_obj, prop_str_lossy,
+    prop_u32, set_prop_bool, set_prop_str, webidl_cb,
+};
 use super::value_families::{build_iface, call_method, is_instance_of_global, seal_iface};
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
+use v8::{Local, PropertyAttribute};
 
 pub(crate) fn selection_d1n_external_refs() -> [RawCb; 6] {
     [
@@ -38,9 +42,7 @@ fn sel_chk(
     this: Local<'_, v8::Object>,
 ) -> bool {
     let ok = is_instance_of_global(scope, global, this.into(), "Selection")
-        && get_prop(scope, this, "_doc")
-            .map(|v| v.boolean_value(scope))
-            .unwrap_or(false);
+        && prop_bool(scope, this, "_doc");
     if !ok {
         throw_type_error(scope, "Illegal invocation");
     }
@@ -52,12 +54,10 @@ fn sel_in_doc(
     this: Local<'_, v8::Object>,
     node: Local<'_, v8::Value>,
 ) -> bool {
-    let Ok(start) = Local::<v8::Object>::try_from(node) else {
+    let Some(start) = as_obj(node) else {
         return false;
     };
-    let Some(doc) =
-        get_prop(scope, this, "_doc").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(doc) = prop_obj(scope, this, "_doc") else {
         return false;
     };
     let has_contains = get_prop(scope, doc, "contains")
@@ -75,10 +75,9 @@ fn sel_in_doc(
         {
             return true;
         }
-        let mut up =
-            get_prop(scope, n, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        let mut up = prop_obj(scope, n, "parentNode");
         if up.is_none() && node_type(scope, n) == 11 {
-            up = get_prop(scope, n, "host").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            up = prop_obj(scope, n, "host");
         }
         cur = up;
     }
@@ -89,24 +88,16 @@ fn sel_range_key(
     scope: &mut v8::PinScope<'_, '_>,
     this: Local<'_, v8::Object>,
 ) -> Option<(i64, u32, i64, u32, String)> {
-    let r = get_prop(scope, this, "_range").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    let sc = get_prop(scope, r, "_sc")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let r = prop_obj(scope, this, "_range")?;
+    let sc = prop_obj(scope, r, "_sc")
         .map(|o| super::range_d1n::node_nid(scope, o))
         .unwrap_or(-1);
-    let so = get_prop(scope, r, "_so")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
-    let ec = get_prop(scope, r, "_ec")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let so = prop_u32(scope, r, "_so").unwrap_or(0);
+    let ec = prop_obj(scope, r, "_ec")
         .map(|o| super::range_d1n::node_nid(scope, o))
         .unwrap_or(-1);
-    let eo = get_prop(scope, r, "_eo")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
-    let dir = get_prop(scope, this, "_direction")
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let eo = prop_u32(scope, r, "_eo").unwrap_or(0);
+    let dir = prop_str_lossy(scope, this, "_direction").unwrap_or_default();
     Some((sc, so, ec, eo, dir))
 }
 
@@ -115,29 +106,23 @@ fn schedule_selectionchange(
     global: Local<'_, v8::Object>,
     this: Local<'_, v8::Object>,
 ) {
-    let Some(doc) =
-        get_prop(scope, this, "_doc").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(doc) = prop_obj(scope, this, "_doc") else {
         return;
     };
-    if get_prop(scope, doc, "_selChangePending").is_some_and(|v| v.boolean_value(scope)) {
+    if prop_bool(scope, doc, "_selChangePending") {
         return;
     }
-    let tr = v8::Boolean::new(scope, true);
-    set_prop(scope, doc, "_selChangePending", tr.into());
+    set_prop_bool(scope, doc, "_selChangePending", true);
     if let Some(cb) = v8::Function::builder(
         |scope: &mut v8::PinScope<'_, '_>,
          args: v8::FunctionCallbackArguments<'_>,
          _rv: v8::ReturnValue<'_>| {
             let global = scope.get_current_context().global(scope);
-            let Ok(doc) = Local::<v8::Object>::try_from(args.data()) else {
+            let Some(doc) = as_obj(args.data()) else {
                 return;
             };
-            let fl = v8::Boolean::new(scope, false);
-            set_prop(scope, doc, "_selChangePending", fl.into());
-            if let Some(ev_ctor) = get_prop(scope, global, "Event")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            {
+            set_prop_bool(scope, doc, "_selChangePending", false);
+            if let Some(ev_ctor) = prop_fn(scope, global, "Event") {
                 let nm = v8_str(scope, "selectionchange");
                 if let Some(ev) = ev_ctor.new_instance(scope, &[nm.into()]) {
                     if let Some(st) = crate::native::event::state_of(scope, ev) {
@@ -186,38 +171,20 @@ pub(super) fn get_sel_composed<'s>(
     sel: Local<'_, v8::Object>,
 ) -> Option<(Local<'s, v8::Object>, u32, Local<'s, v8::Object>, u32)> {
     let pk = sel_composed_priv(scope);
-    let arr = sel
-        .get_private(scope, pk)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())?;
-    let mut sn = arr
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    let mut so = arr
-        .get_index(scope, 1)
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
-    let mut en = arr
-        .get_index(scope, 2)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    let mut eo = arr
-        .get_index(scope, 3)
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
+    let arr = sel.get_private(scope, pk).and_then(as_arr)?;
+    let mut sn = idx_obj(scope, arr, 0)?;
+    let mut so = idx_u32(scope, arr, 1).unwrap_or(0);
+    let mut en = idx_obj(scope, arr, 2)?;
+    let mut eo = idx_u32(scope, arr, 3).unwrap_or(0);
     let mut updated = false;
-    if let Some(sroot) = arr
-        .get_index(scope, 4)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(sroot) = idx_obj(scope, arr, 4) {
         if !sel_in_doc(scope, sel, sn.into()) && sel_in_doc(scope, sel, sroot.into()) {
             sn = sroot;
             so = 0;
             updated = true;
         }
     }
-    if let Some(eroot) = arr
-        .get_index(scope, 5)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(eroot) = idx_obj(scope, arr, 5) {
         if !sel_in_doc(scope, sel, en.into()) && sel_in_doc(scope, sel, eroot.into()) {
             en = eroot;
             eo = 0;
@@ -275,10 +242,7 @@ pub(super) fn sync_selection_range_boundary(
     prev_other_o: u32,
 ) {
     let rpk = range_sel_priv(scope);
-    let Some(sel) = range
-        .get_private(scope, rpk)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(sel) = range.get_private(scope, rpk).and_then(as_obj) else {
         return;
     };
     if !get_prop(scope, sel, "_range").is_some_and(|r| r.strict_equals(range.into())) {
@@ -287,8 +251,7 @@ pub(super) fn sync_selection_range_boundary(
     if !sel_in_doc(scope, sel, new_n.into()) {
         let nl = v8::null(scope);
         set_prop(scope, sel, "_range", nl.into());
-        let none = v8_str(scope, "none");
-        set_prop(scope, sel, "_direction", none.into());
+        set_prop_str(scope, sel, "_direction", "none");
         clear_sel_composed(scope, sel);
         return;
     }
@@ -323,10 +286,7 @@ pub(super) fn sync_selection_range_reset(
     range: Local<'_, v8::Object>,
 ) {
     let rpk = range_sel_priv(scope);
-    let Some(sel) = range
-        .get_private(scope, rpk)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(sel) = range.get_private(scope, rpk).and_then(as_obj) else {
         return;
     };
     if get_prop(scope, sel, "_range").is_some_and(|r| r.strict_equals(range.into())) {
@@ -348,10 +308,9 @@ pub(super) fn sel_has_composed_or_shadow(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) -> bool {
-    let Some(sel) = get_prop(scope, global, "document")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let Some(sel) = prop_obj(scope, global, "document")
         .and_then(|d| get_prop(scope, d, "_selection"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     else {
         return false;
     };
@@ -377,26 +336,21 @@ fn sel_set_range(
     let prev_key = sel_range_key(scope, this);
     set_prop(scope, this, "_range", r);
     let mut in_shadow = false;
-    if let Ok(ro) = Local::<v8::Object>::try_from(r) {
+    if let Some(ro) = as_obj(r) {
         let rpk = range_sel_priv(scope);
         let _ = ro.set_private(scope, rpk, this.into());
-        if let Some(sc) =
-            get_prop(scope, ro, "_sc").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(sc) = prop_obj(scope, ro, "_sc") {
             in_shadow |= super::event_hooks_d1j::is_in_shadow_tree(scope, sc);
         }
         if !in_shadow {
-            if let Some(ec) =
-                get_prop(scope, ro, "_ec").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(ec) = prop_obj(scope, ro, "_ec") {
                 in_shadow |= super::event_hooks_d1j::is_in_shadow_tree(scope, ec);
             }
         }
     }
     let spk = sel_shadow_flag_priv(scope);
     let _ = this.set_private(scope, spk, v8::Boolean::new(scope, in_shadow).into());
-    let ds = v8_str(scope, dir);
-    set_prop(scope, this, "_direction", ds.into());
+    set_prop_str(scope, this, "_direction", dir);
     clear_sel_composed(scope, this);
     let vpk = sel_vis_k_priv(scope);
     let _ = this.set_private(scope, vpk, v8::null(scope).into());
@@ -414,7 +368,7 @@ fn sel_anchor_or_focus<'s>(
     this: Local<'_, v8::Object>,
     is_focus: bool,
 ) -> Option<(Local<'s, v8::Value>, Local<'s, v8::Value>)> {
-    let r = get_prop(scope, this, "_range").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let r = prop_obj(scope, this, "_range")?;
     let backwards = get_prop(scope, this, "_direction")
         .map(|v| v.to_rust_string_lossy(scope) == "backwards")
         .unwrap_or(false);
@@ -437,10 +391,9 @@ pub(crate) fn mint_selection<'s>(
 ) -> Option<Local<'s, v8::Object>> {
     let proto = crate::dom_wrapper::get_priv_proto(scope, global, b"diting::selectionProto")
         .or_else(|| {
-            get_prop(scope, global, "Selection")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            prop_obj(scope, global, "Selection")
                 .and_then(|c| get_prop(scope, c, "prototype"))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
         })?;
     let inst = crate::dom_wrapper::alloc_plain_instance(scope, proto)?;
     let k_doc = v8_str(scope, "_doc");
@@ -464,11 +417,7 @@ pub(crate) fn mint_selection<'s>(
     Some(inst)
 }
 
-unsafe extern "C" fn cb_selection_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_selection_ctor(scope, args) {
     if !args.is_construct_call() {
         throw_type_error(
             scope,
@@ -480,19 +429,13 @@ unsafe extern "C" fn cb_selection_ctor(info: *const FunctionCallbackInfo) {
         scope,
         "Failed to construct 'Selection': Illegal constructor",
     );
-}
+});
 
 // Getters:
 // 0: rangeCount, 1: isCollapsed, 2: type, 3: _anchor, 4: _focus,
 // 5: anchorNode, 6: anchorOffset, 7: focusNode, 8: focusOffset,
 // 9: direction, 10: baseNode, 11: baseOffset, 12: extentNode, 13: extentOffset
-unsafe extern "C" fn cb_selection_getter(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_selection_getter(scope, global, args, mut rv) {
     let this = args.this();
     let op = args.data().int32_value(scope).unwrap_or(-1);
     if !matches!(op, 3 | 4) && !sel_chk(scope, global, this) {
@@ -500,32 +443,21 @@ unsafe extern "C" fn cb_selection_getter(info: *const FunctionCallbackInfo) {
     }
     match op {
         0 => {
-            let has = get_prop(scope, this, "_range")
-                .map(|v| v.boolean_value(scope))
-                .unwrap_or(false);
+            let has = prop_bool(scope, this, "_range");
             rv.set(v8::Integer::new(scope, if has { 1 } else { 0 }).into());
         }
         1 => {
-            let collapsed = match get_prop(scope, this, "_range")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            let collapsed = match prop_obj(scope, this, "_range") {
                 None => true,
-                Some(r) => get_prop(scope, r, "collapsed")
-                    .map(|v| v.boolean_value(scope))
-                    .unwrap_or(false),
+                Some(r) => prop_bool(scope, r, "collapsed"),
             };
             rv.set(v8::Boolean::new(scope, collapsed).into());
         }
         2 => {
-            let t = match get_prop(scope, this, "_range")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            let t = match prop_obj(scope, this, "_range") {
                 None => "None",
                 Some(r) => {
-                    if get_prop(scope, r, "collapsed")
-                        .map(|v| v.boolean_value(scope))
-                        .unwrap_or(false)
-                    {
+                    if prop_bool(scope, r, "collapsed") {
                         "Caret"
                     } else {
                         "Range"
@@ -576,9 +508,7 @@ unsafe extern "C" fn cb_selection_getter(info: *const FunctionCallbackInfo) {
             if !sel_chk(scope, global, this) {
                 return;
             }
-            let dir = get_prop(scope, this, "_direction")
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let dir = prop_str_lossy(scope, this, "_direction").unwrap_or_default();
             let out = match dir.as_str() {
                 "backwards" => "backward",
                 "forwards" => "forward",
@@ -620,33 +550,20 @@ unsafe extern "C" fn cb_selection_getter(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
 // Methods data: [sel_raw_slot, op_int]
 // 0: _setRange, 1: _inDoc, 2: getComposedRanges, 3: getRangeAt, 4: addRange,
 // 5: removeRange, 6: removeAllRanges, 7: empty, 8: collapse, 9: setPosition,
 // 10: collapseToStart, 11: collapseToEnd, 12: extend, 13: setBaseAndExtent,
 // 14: selectAllChildren, 15: containsNode, 16: deleteFromDocument, 17: toString, 18: modify
-unsafe extern "C" fn cb_selection_method(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_selection_method(scope, global, args, mut rv) {
     let this = args.this();
-    let Some(cfg) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(cfg) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
-    let sel_raw = cfg
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    let op = cfg
-        .get_index(scope, 1)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
+    let sel_raw = idx_obj(scope, cfg, 0);
+    let op = idx_i32(scope, cfg, 1).unwrap_or(-1);
     let arity_spec = match op {
         3 => Some(("getRangeAt", 1)),
         4 => Some(("addRange", 1)),
@@ -698,10 +615,10 @@ unsafe extern "C" fn cb_selection_method(info: *const FunctionCallbackInfo) {
                     );
                     return;
                 }
-                if let Ok(opt_obj) = Local::<v8::Object>::try_from(options) {
+                if let Some(opt_obj) = as_obj(options) {
                     if let Some(sr) = get_prop(scope, opt_obj, "shadowRoots") {
                         if !sr.is_undefined() {
-                            let is_iter = if let Ok(sro) = Local::<v8::Object>::try_from(sr) {
+                            let is_iter = if let Some(sro) = as_obj(sr) {
                                 let sym: Local<v8::Name> = v8::Symbol::get_iterator(scope).into();
                                 sro.get(scope, sym.into())
                                     .map(|v| v.is_function())
@@ -728,7 +645,7 @@ unsafe extern "C" fn cb_selection_method(info: *const FunctionCallbackInfo) {
                                     );
                                     return;
                                 }
-                                if let Ok(ro) = Local::<v8::Object>::try_from(item) {
+                                if let Some(ro) = as_obj(item) {
                                     roots.push(ro);
                                 }
                             }
@@ -739,35 +656,23 @@ unsafe extern "C" fn cb_selection_method(info: *const FunctionCallbackInfo) {
             let (sc_n, sc_o, ec_n, ec_o) = if let Some(comp) = get_sel_composed(scope, this) {
                 comp
             } else {
-                let Some(rg) = get_prop(scope, this, "_range")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                else {
+                let Some(rg) = prop_obj(scope, this, "_range") else {
                     rv.set(v8::Array::new(scope, 0).into());
                     return;
                 };
-                let Some(sn) = get_prop(scope, rg, "startContainer")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                else {
+                let Some(sn) = prop_obj(scope, rg, "startContainer") else {
                     return;
                 };
-                let so = get_prop(scope, rg, "startOffset")
-                    .and_then(|v| v.uint32_value(scope))
-                    .unwrap_or(0);
-                let Some(en) = get_prop(scope, rg, "endContainer")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                else {
+                let so = prop_u32(scope, rg, "startOffset").unwrap_or(0);
+                let Some(en) = prop_obj(scope, rg, "endContainer") else {
                     return;
                 };
-                let eo = get_prop(scope, rg, "endOffset")
-                    .and_then(|v| v.uint32_value(scope))
-                    .unwrap_or(0);
+                let eo = prop_u32(scope, rg, "endOffset").unwrap_or(0);
                 (sn, so, en, eo)
             };
             let (a_n, a_o) = lift_composed_endpoint(scope, &roots, sc_n, sc_o, false);
             let (b_n, b_o) = lift_composed_endpoint(scope, &roots, ec_n, ec_o, true);
-            let Some(sr_ctor) = get_prop(scope, global, "StaticRange")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            else {
+            let Some(sr_ctor) = prop_fn(scope, global, "StaticRange") else {
                 return;
             };
             let init = v8::Object::new(scope);
@@ -814,10 +719,7 @@ unsafe extern "C" fn cb_selection_method(info: *const FunctionCallbackInfo) {
             else {
                 return;
             };
-            if get_prop(scope, this, "_range")
-                .map(|v| v.boolean_value(scope))
-                .unwrap_or(false)
-            {
+            if prop_bool(scope, this, "_range") {
                 return;
             }
             let sc = get_prop(scope, r, "startContainer").unwrap_or_else(|| v8::null(scope).into());
@@ -901,9 +803,7 @@ unsafe extern "C" fn cb_selection_method(info: *const FunctionCallbackInfo) {
             if !sel_in_doc(scope, this, node_v) {
                 return;
             }
-            let Some(rc) = get_prop(scope, global, "Range")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            else {
+            let Some(rc) = prop_fn(scope, global, "Range") else {
                 return;
             };
             let Some(r) = rc.new_instance(scope, &[]) else {
@@ -917,9 +817,7 @@ unsafe extern "C" fn cb_selection_method(info: *const FunctionCallbackInfo) {
         }
         10 | 11 => {
             // collapseToStart / collapseToEnd
-            let Some(cur) =
-                get_prop(scope, this, "_range").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
+            let Some(cur) = prop_obj(scope, this, "_range") else {
                 throw_dom_exception(
                     scope,
                     "There is no selection to collapse.",
@@ -927,9 +825,7 @@ unsafe extern "C" fn cb_selection_method(info: *const FunctionCallbackInfo) {
                 );
                 return;
             };
-            let Some(rc) = get_prop(scope, global, "Range")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            else {
+            let Some(rc) = prop_fn(scope, global, "Range") else {
                 return;
             };
             let Some(r) = rc.new_instance(scope, &[]) else {
@@ -968,10 +864,7 @@ unsafe extern "C" fn cb_selection_method(info: *const FunctionCallbackInfo) {
             if !sel_in_doc(scope, this, node_v) {
                 return;
             }
-            if !get_prop(scope, this, "_range")
-                .map(|v| v.boolean_value(scope))
-                .unwrap_or(false)
-            {
+            if !prop_bool(scope, this, "_range") {
                 throw_dom_exception(
                     scope,
                     "There is no selection to extend.",
@@ -985,13 +878,11 @@ unsafe extern "C" fn cb_selection_method(info: *const FunctionCallbackInfo) {
             let Some((an_v, ao_v)) = sel_anchor_or_focus(scope, this, false) else {
                 return;
             };
-            let Ok(an) = Local::<v8::Object>::try_from(an_v) else {
+            let Some(an) = as_obj(an_v) else {
                 return;
             };
             let ao = ao_v.uint32_value(scope).unwrap_or(0);
-            let Some(rc) = get_prop(scope, global, "Range")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            else {
+            let Some(rc) = prop_fn(scope, global, "Range") else {
                 return;
             };
             let Some(r) = rc.new_instance(scope, &[]) else {
@@ -1050,9 +941,7 @@ unsafe extern "C" fn cb_selection_method(info: *const FunctionCallbackInfo) {
                 sel_set_range(scope, global, sel_raw, this, nl.into(), "none");
                 return;
             }
-            let Some(rc) = get_prop(scope, global, "Range")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            else {
+            let Some(rc) = prop_fn(scope, global, "Range") else {
                 return;
             };
             let Some(r) = rc.new_instance(scope, &[]) else {
@@ -1104,14 +993,11 @@ unsafe extern "C" fn cb_selection_method(info: *const FunctionCallbackInfo) {
             if !sel_in_doc(scope, this, node_v) {
                 return;
             }
-            let len = get_prop(scope, node, "childNodes")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            let len = prop_obj(scope, node, "childNodes")
                 .and_then(|cn| get_prop(scope, cn, "length"))
                 .and_then(|v| v.uint32_value(scope))
                 .unwrap_or(0);
-            let Some(rc) = get_prop(scope, global, "Range")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            else {
+            let Some(rc) = prop_fn(scope, global, "Range") else {
                 return;
             };
             let Some(r) = rc.new_instance(scope, &[]) else {
@@ -1130,15 +1016,11 @@ unsafe extern "C" fn cb_selection_method(info: *const FunctionCallbackInfo) {
                 return;
             };
             let allow_partial = args.get(1).boolean_value(scope);
-            let Some(r) =
-                get_prop(scope, this, "_range").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
+            let Some(r) = prop_obj(scope, this, "_range") else {
                 rv.set(v8::Boolean::new(scope, false).into());
                 return;
             };
-            let Some(sc) = get_prop(scope, r, "startContainer")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
+            let Some(sc) = prop_obj(scope, r, "startContainer") else {
                 rv.set(v8::Boolean::new(scope, false).into());
                 return;
             };
@@ -1150,18 +1032,12 @@ unsafe extern "C" fn cb_selection_method(info: *const FunctionCallbackInfo) {
                 rv.set(v8::Boolean::new(scope, false).into());
                 return;
             }
-            let Some(ec) = get_prop(scope, r, "endContainer")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
+            let Some(ec) = prop_obj(scope, r, "endContainer") else {
                 rv.set(v8::Boolean::new(scope, false).into());
                 return;
             };
-            let so = get_prop(scope, r, "startOffset")
-                .and_then(|v| v.uint32_value(scope))
-                .unwrap_or(0);
-            let eo = get_prop(scope, r, "endOffset")
-                .and_then(|v| v.uint32_value(scope))
-                .unwrap_or(0);
+            let so = prop_u32(scope, r, "startOffset").unwrap_or(0);
+            let eo = prop_u32(scope, r, "endOffset").unwrap_or(0);
             let len = rng_node_length(scope, node);
             let hit = if allow_partial {
                 rng_cmp(scope, global, node, len, sc, so) > 0
@@ -1172,21 +1048,14 @@ unsafe extern "C" fn cb_selection_method(info: *const FunctionCallbackInfo) {
                     if node_type(scope, eff_sc) != 1 {
                         break;
                     }
-                    let Some(kids) = get_prop(scope, eff_sc, "childNodes")
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    else {
+                    let Some(kids) = prop_obj(scope, eff_sc, "childNodes") else {
                         break;
                     };
-                    let klen = get_prop(scope, kids, "length")
-                        .and_then(|v| v.uint32_value(scope))
-                        .unwrap_or(0);
+                    let klen = prop_u32(scope, kids, "length").unwrap_or(0);
                     if klen == 0 || eff_so >= klen {
                         break;
                     }
-                    let Some(ch) = kids
-                        .get_index(scope, eff_so)
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    else {
+                    let Some(ch) = idx_obj(scope, kids, eff_so) else {
                         break;
                     };
                     eff_sc = ch;
@@ -1197,21 +1066,14 @@ unsafe extern "C" fn cb_selection_method(info: *const FunctionCallbackInfo) {
                     if node_type(scope, eff_ec) != 1 || eff_eo == 0 {
                         break;
                     }
-                    let Some(kids) = get_prop(scope, eff_ec, "childNodes")
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    else {
+                    let Some(kids) = prop_obj(scope, eff_ec, "childNodes") else {
                         break;
                     };
-                    let klen = get_prop(scope, kids, "length")
-                        .and_then(|v| v.uint32_value(scope))
-                        .unwrap_or(0);
+                    let klen = prop_u32(scope, kids, "length").unwrap_or(0);
                     if klen == 0 || eff_eo > klen {
                         break;
                     }
-                    let Some(ch) = kids
-                        .get_index(scope, eff_eo - 1)
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    else {
+                    let Some(ch) = idx_obj(scope, kids, eff_eo - 1) else {
                         break;
                     };
                     eff_ec = ch;
@@ -1229,17 +1091,13 @@ unsafe extern "C" fn cb_selection_method(info: *const FunctionCallbackInfo) {
         }
         16 => {
             // deleteFromDocument()
-            if let Some(r) =
-                get_prop(scope, this, "_range").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(r) = prop_obj(scope, this, "_range") {
                 let _ = call_method(scope, r, "deleteContents", &[]);
             }
         }
         17 => {
             // toString()
-            let Some(r) =
-                get_prop(scope, this, "_range").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
+            let Some(r) = prop_obj(scope, this, "_range") else {
                 rv.set(v8_str(scope, "").into());
                 return;
             };
@@ -1280,7 +1138,7 @@ unsafe extern "C" fn cb_selection_method(info: *const FunctionCallbackInfo) {
             let dir_lc = dir.to_ascii_lowercase();
             let gran_lc = gran.to_ascii_lowercase();
             if let Some((fn_v, fo_v)) = sel_anchor_or_focus(scope, this, true) {
-                if let Ok(fn_obj) = Local::<v8::Object>::try_from(fn_v) {
+                if let Some(fn_obj) = as_obj(fn_v) {
                     let cur_off = fo_v.uint32_value(scope).unwrap_or(0);
                     super::range_d1n::sel_modify_impl(
                         scope, global, this, fn_obj, cur_off, &alter_lc, &dir_lc, &gran_lc,
@@ -1290,14 +1148,14 @@ unsafe extern "C" fn cb_selection_method(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
 fn selection_for<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     doc_val: Local<'_, v8::Value>,
 ) -> Local<'s, v8::Value> {
-    let Ok(doc) = Local::<v8::Object>::try_from(doc_val) else {
+    let Some(doc) = as_obj(doc_val) else {
         return v8::null(scope).into();
     };
     if let Some(existing) = get_prop(scope, doc, "_selection") {
@@ -1312,28 +1170,16 @@ fn selection_for<'s>(
     v8::null(scope).into()
 }
 
-unsafe extern "C" fn cb_selection_for(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_selection_for(scope, global, args, mut rv) {
     let out = selection_for(scope, global, args.get(0));
     rv.set(out);
-}
+});
 
-unsafe extern "C" fn cb_get_selection(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_get_selection(scope, global, args, mut rv) {
     let this = args.this();
     let is_win = this.strict_equals(global.into())
         || super::iframe_proxy_d1n::unwrap_window_proxy_el(scope, global, this).is_some()
-        || get_prop(scope, this, "_isIframeWin").is_some_and(|v| v.boolean_value(scope))
+        || prop_bool(scope, this, "_isIframeWin")
         || get_prop(scope, this, "frameElement").is_some_and(|v| v.is_object() && !v.is_null());
     if !is_win {
         throw_type_error(scope, "Illegal invocation");
@@ -1345,15 +1191,9 @@ unsafe extern "C" fn cb_get_selection(info: *const FunctionCallbackInfo) {
         .unwrap_or_else(|| v8::null(scope).into());
     let out = selection_for(scope, global, doc);
     rv.set(out);
-}
+});
 
-pub(super) unsafe extern "C" fn cb_doc_get_selection_v2(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_doc_get_selection_v2(scope, global, args, mut rv) {
     let this = args.this();
     let is_doc = get_prop(scope, global, "document").is_some_and(|d| d.strict_equals(this.into()))
         || (is_instance_of_global(scope, global, this.into(), "Document")
@@ -1370,7 +1210,7 @@ pub(super) unsafe extern "C" fn cb_doc_get_selection_v2(info: *const FunctionCal
     }
     let out = selection_for(scope, global, this.into());
     rv.set(out);
-}
+});
 
 fn def_sel_getter(
     scope: &mut v8::PinScope<'_, '_>,
@@ -1379,9 +1219,7 @@ fn def_sel_getter(
     name: &str,
     op: i32,
 ) {
-    let Some(obj_ctor) =
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(obj_ctor) = prop_obj(scope, global, "Object") else {
         return;
     };
     let dv = v8::Integer::new(scope, op);

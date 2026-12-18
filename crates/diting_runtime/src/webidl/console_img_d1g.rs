@@ -4,7 +4,7 @@
 //! - `console_format.js`
 //! - `image_bitmap.js`
 
-use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::{self, Local};
 
 use super::blob_form_d1e::{
     call_global, call_method, collect_iterable, get_prop, set_prop, v8_str,
@@ -14,6 +14,9 @@ use super::dom_shims_d1c::install_hidden_val;
 use super::finalize_window::{make_native_fn, RawCb};
 use super::tail_chrome157::make_ctor;
 use super::tail_dom_canvas::{alloc_patch_slot, define_method_on, read_patch_slot};
+use super::v8_util::{
+    as_arr, as_fn, as_obj, prop_bool, prop_f64, prop_fn, prop_obj, prop_u32, webidl_cb,
+};
 use super::value_families::is_instance_of_global;
 
 pub(crate) fn console_img_d1g_external_refs() -> [RawCb; 10] {
@@ -46,10 +49,9 @@ fn own_prop_desc<'s>(
     obj: Local<'_, v8::Value>,
     key: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
-    let oc =
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let oc = prop_obj(scope, global, "Object")?;
     let res = call_method(scope, oc, "getOwnPropertyDescriptor", &[obj, key])?;
-    Local::<v8::Object>::try_from(res).ok()
+    as_obj(res)
 }
 
 enum PeekResult<'s> {
@@ -117,7 +119,7 @@ fn err_stack_safe(
             return None;
         }
     }
-    let gf = Local::<v8::Function>::try_from(getter).ok()?;
+    let gf = as_fn(getter)?;
     v8::tc_scope!(let tc, scope);
     let res = gf.call(tc, val, &[]);
     if tc.has_caught() {
@@ -137,9 +139,7 @@ fn json_quote_str(
     global: Local<'_, v8::Object>,
     val: Local<'_, v8::Value>,
 ) -> String {
-    if let Some(j) =
-        get_prop(scope, global, "JSON").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(j) = prop_obj(scope, global, "JSON") {
         if let Some(res) = call_method(scope, j, "stringify", &[val]) {
             if let Some(s) = res.to_string(scope) {
                 return s.to_rust_string_lossy(scope);
@@ -179,9 +179,7 @@ fn fmt_val_rec(
     }
     if v.is_number() || v.is_boolean() || v.is_big_int() || v.is_symbol() {
         if v.is_symbol() {
-            if let Some(sc) = get_prop(scope, global, "String")
-                .and_then(|f| Local::<v8::Function>::try_from(f).ok())
-            {
+            if let Some(sc) = prop_fn(scope, global, "String") {
                 let u = v8::undefined(scope);
                 if let Some(r) = sc.call(scope, u.into(), &[v]) {
                     if let Some(s) = r.to_string(scope) {
@@ -197,8 +195,7 @@ fn fmt_val_rec(
             .unwrap_or_default();
     }
     if v.is_function() {
-        let name = Local::<v8::Object>::try_from(v)
-            .ok()
+        let name = as_obj(v)
             .and_then(|o| get_prop(scope, o, "name"))
             .filter(|x| x.boolean_value(scope))
             .and_then(|x| x.to_string(scope))
@@ -290,10 +287,8 @@ fn fmt_obj_inner(
         if seen_has {
             return Some("[Circular]".to_string());
         }
-        let obj = Local::<v8::Object>::try_from(v).ok()?;
-        let sz = get_prop(scope, obj, "size")
-            .and_then(|x| x.uint32_value(scope))
-            .unwrap_or(0) as usize;
+        let obj = as_obj(v)?;
+        let sz = prop_u32(scope, obj, "size").unwrap_or(0) as usize;
         if depth >= FMT_DEPTH {
             return Some(format!("Map({sz})"));
         }
@@ -305,7 +300,7 @@ fn fmt_obj_inner(
                     items.push(format!("\u{2026} +{} more", sz.saturating_sub(FMT_WIDTH)));
                     break;
                 }
-                if let Ok(pair) = Local::<v8::Object>::try_from(pair_v) {
+                if let Some(pair) = as_obj(pair_v) {
                     let k = pair
                         .get_index(scope, 0)
                         .unwrap_or_else(|| v8::undefined(scope).into());
@@ -343,10 +338,8 @@ fn fmt_obj_inner(
         if seen_has {
             return Some("[Circular]".to_string());
         }
-        let obj = Local::<v8::Object>::try_from(v).ok()?;
-        let sz = get_prop(scope, obj, "size")
-            .and_then(|x| x.uint32_value(scope))
-            .unwrap_or(0) as usize;
+        let obj = as_obj(v)?;
+        let sz = prop_u32(scope, obj, "size").unwrap_or(0) as usize;
         if depth >= FMT_DEPTH {
             return Some(format!("Set({sz})"));
         }
@@ -378,7 +371,7 @@ fn fmt_obj_inner(
         if seen_has {
             return Some("[Circular]".to_string());
         }
-        let arr = Local::<v8::Array>::try_from(v).ok()?;
+        let arr = as_arr(v)?;
         let len = arr.length() as usize;
         if depth >= FMT_DEPTH {
             return Some(format!("Array({len})"));
@@ -411,7 +404,7 @@ fn fmt_obj_inner(
     if seen_has {
         return Some("[Circular]".to_string());
     }
-    let obj = Local::<v8::Object>::try_from(v).ok()?;
+    let obj = as_obj(v)?;
     if depth >= FMT_DEPTH {
         let n = {
             v8::tc_scope!(let tc, scope);
@@ -476,13 +469,7 @@ fn fmt_obj_inner(
     Some(format!("{{{}}}", parts.join(", ")))
 }
 
-unsafe extern "C" fn cb_peek(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_peek(scope, global, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let sentinel =
         read_patch_slot(scope, global, slot).unwrap_or_else(|| v8::undefined(scope).into());
@@ -492,16 +479,10 @@ unsafe extern "C" fn cb_peek(info: *const FunctionCallbackInfo) {
             PeekResult::Getter => rv.set(sentinel),
         }
     }
-}
+});
 
 // data = (sentinel_slot << 12) | stack_get_slot
-unsafe extern "C" fn cb_fmt_val(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_fmt_val(scope, global, args, mut rv) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let stack_slot = packed & 0xFFF;
     let sent_slot = packed >> 12;
@@ -510,8 +491,7 @@ unsafe extern "C" fn cb_fmt_val(info: *const FunctionCallbackInfo) {
     let native_stack_get = read_patch_slot(scope, global, stack_slot).filter(|v| !v.is_undefined());
     let depth = args.get(1).int32_value(scope).unwrap_or(0);
     let seen = Local::<v8::Object>::try_from(args.get(2)).unwrap_or_else(|_| {
-        get_prop(scope, global, "WeakSet")
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        prop_fn(scope, global, "WeakSet")
             .and_then(|c| c.new_instance(scope, &[]))
             .unwrap_or_else(|| v8::Object::new(scope))
     });
@@ -525,7 +505,7 @@ unsafe extern "C" fn cb_fmt_val(info: *const FunctionCallbackInfo) {
         native_stack_get,
     );
     rv.set(v8_str(scope, &out).into());
-}
+});
 
 pub fn install_console_format(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let sym_desc = v8_str(scope, "getter");
@@ -534,8 +514,7 @@ pub fn install_console_format(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
 
     let native_stack_get: Local<'_, v8::Value> = {
         v8::tc_scope!(let tc, scope);
-        let g = get_prop(tc, global, "Error")
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        let g = prop_fn(tc, global, "Error")
             .and_then(|c| {
                 let empty = v8_str(tc, "");
                 c.new_instance(tc, &[empty.into()])
@@ -575,12 +554,7 @@ use super::fetch_helpers_d1j::encode_base64;
 
 const MAX_IMAGE_DATA_BYTES: usize = 128 * 1024 * 1024;
 
-unsafe extern "C" fn cb_image_data_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+webidl_cb!(fn cb_image_data_ctor(scope, args, mut rv) {
     if !args.is_construct_call() {
         throw_type_error(
             scope,
@@ -625,7 +599,7 @@ unsafe extern "C" fn cb_image_data_ctor(info: *const FunctionCallbackInfo) {
                 );
             return None;
         }
-        let Ok(so) = Local::<v8::Object>::try_from(settings_v) else {
+        let Some(so) = as_obj(settings_v) else {
             return Some("srgb".to_string());
         };
         let ck = v8_str(sc, "colorSpace");
@@ -707,8 +681,8 @@ unsafe extern "C" fn cb_image_data_ctor(info: *const FunctionCallbackInfo) {
         } else {
             calc_h
         };
-        if let Some(is) = call_global(scope, global, "__diting_liftSlot", &[this.into()])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        if let Some(is) =
+            call_global(scope, global, "__diting_liftSlot", &[this.into()]).and_then(as_obj)
         {
             let wv = v8::Integer::new_from_unsigned(scope, sw);
             let hv = v8::Integer::new_from_unsigned(scope, sh);
@@ -751,8 +725,8 @@ unsafe extern "C" fn cb_image_data_ctor(info: *const FunctionCallbackInfo) {
             return;
         };
         let ab = v8::ArrayBuffer::new(scope, byte_len);
-        if let Some(is) = call_global(scope, global, "__diting_liftSlot", &[this.into()])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        if let Some(is) =
+            call_global(scope, global, "__diting_liftSlot", &[this.into()]).and_then(as_obj)
         {
             let wv = v8::Integer::new_from_unsigned(scope, sw);
             let hv = v8::Integer::new_from_unsigned(scope, sh);
@@ -766,30 +740,17 @@ unsafe extern "C" fn cb_image_data_ctor(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set(this.into());
-}
+});
 
-unsafe extern "C" fn cb_offscreen_canvas_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+webidl_cb!(fn cb_offscreen_canvas_ctor(scope, args, mut rv) {
     let this = args.this();
     set_prop(scope, this, "width", args.get(0));
     set_prop(scope, this, "height", args.get(1));
     rv.set(this.into());
-}
+});
 
-unsafe extern "C" fn cb_oc_get_context(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
-    if let Some(f) = get_prop(scope, global, "__diting_canvasGetContext")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+webidl_cb!(fn cb_oc_get_context(scope, global, args, mut rv) {
+    if let Some(f) = prop_fn(scope, global, "__diting_canvasGetContext") {
         let n = args.length();
         let mut argv = Vec::with_capacity(n as usize);
         for i in 0..n {
@@ -801,10 +762,9 @@ unsafe extern "C" fn cb_oc_get_context(info: *const FunctionCallbackInfo) {
                 .to_string(scope)
                 .is_some_and(|s| s.to_rust_string_lossy(scope) == "2d")
             {
-                if let Ok(ctx_obj) = Local::<v8::Object>::try_from(res) {
+                if let Some(ctx_obj) = as_obj(res) {
                     if let Some(o2d_proto) =
-                        get_prop(scope, global, "OffscreenCanvasRenderingContext2D")
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        prop_obj(scope, global, "OffscreenCanvasRenderingContext2D")
                             .and_then(|c| get_prop(scope, c, "prototype"))
                             .filter(|v| v.is_object())
                     {
@@ -817,15 +777,10 @@ unsafe extern "C" fn cb_oc_get_context(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set_null();
-}
+});
 
-unsafe extern "C" fn cb_oc_convert_to_blob(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
-    let blob_val: Local<'_, v8::Value> = get_prop(scope, global, "Blob")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+webidl_cb!(fn cb_oc_convert_to_blob(scope, global, _, mut rv) {
+    let blob_val: Local<'_, v8::Value> = prop_fn(scope, global, "Blob")
         .and_then(|ctor| {
             let empty_s = v8_str(scope, "");
             let parts = v8::Array::new_with_elements(scope, &[empty_s.into()]);
@@ -836,13 +791,11 @@ unsafe extern "C" fn cb_oc_convert_to_blob(info: *const FunctionCallbackInfo) {
         let _ = resolver.resolve(scope, blob_val);
         rv.set(resolver.get_promise(scope).into());
     }
-}
+});
 
-unsafe extern "C" fn cb_oc_transfer_to_bitmap(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    v8::callback_scope!(unsafe scope, info);
-    ReturnValue::from_function_callback_info(info).set(v8::Object::new(scope).into());
-}
+webidl_cb!(fn cb_oc_transfer_to_bitmap(scope, mut rv) {
+    rv.set(v8::Object::new(scope).into());
+});
 
 /// Allocate a raw `ImageBitmap` instance directly via its private native
 /// allocator (zero JS constructor call, immune to `delete globalThis.ImageBitmap`).
@@ -852,19 +805,14 @@ pub(crate) fn alloc_image_bitmap_raw<'s>(
 ) -> Option<Local<'s, v8::Object>> {
     let proto = crate::dom_wrapper::get_priv_proto(scope, global, b"diting::imageBitmapProto")
         .or_else(|| {
-            get_prop(scope, global, "ImageBitmap")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            prop_obj(scope, global, "ImageBitmap")
                 .and_then(|c| get_prop(scope, c, "prototype"))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
         })?;
     crate::dom_wrapper::alloc_plain_instance(scope, proto)
 }
 
-unsafe extern "C" fn cb_image_bitmap_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_image_bitmap_ctor(scope, args) {
     if !args.is_construct_call() {
         super::convert::throw_type_error(
             scope,
@@ -876,14 +824,9 @@ unsafe extern "C" fn cb_image_bitmap_ctor(info: *const FunctionCallbackInfo) {
         scope,
         "Failed to construct 'ImageBitmap': Illegal constructor",
     );
-}
+});
 
-unsafe extern "C" fn cb_ib_close(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_ib_close(scope, global, args) {
     let this = args.this();
     super::v8_util::set_priv_bool(
         scope,
@@ -891,14 +834,14 @@ unsafe extern "C" fn cb_ib_close(info: *const FunctionCallbackInfo) {
         super::clone_helpers_d1h::PRIV_IB_DETACHED,
         true,
     );
-    if let Some(slot) = call_global(scope, global, "__diting_liftSlot", &[this.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(slot) =
+        call_global(scope, global, "__diting_liftSlot", &[this.into()]).and_then(as_obj)
     {
         let z = v8::Integer::new(scope, 0);
         set_prop(scope, slot, "width", z.into());
         set_prop(scope, slot, "height", z.into());
     }
-}
+});
 
 fn ib_reject_with(
     scope: &mut v8::PinScope<'_, '_>,
@@ -920,8 +863,8 @@ fn ib_mint_bitmap<'s>(
         return None;
     }
     let bmp = alloc_image_bitmap_raw(scope, global)?;
-    if let Some(slot) = call_global(scope, global, "__diting_liftSlot", &[bmp.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(slot) =
+        call_global(scope, global, "__diting_liftSlot", &[bmp.into()]).and_then(as_obj)
     {
         let wv = v8::Number::new(scope, w);
         let hv = v8::Number::new(scope, h);
@@ -950,12 +893,7 @@ fn ib_resolve_dims(
     }
 }
 
-unsafe extern "C" fn cb_create_image_bitmap(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+webidl_cb!(fn cb_create_image_bitmap(scope, args, mut rv) {
     if !super::finalize_ladders::check_min_args_promise(
         scope,
         &mut rv,
@@ -969,12 +907,10 @@ unsafe extern "C" fn cb_create_image_bitmap(info: *const FunctionCallbackInfo) {
     let global = scope.get_current_context().global(scope);
     let source = args.get(0);
 
-    if let Ok(src_obj) = Local::<v8::Object>::try_from(source) {
-        if let Some(ab_fn) = get_prop(scope, src_obj, "arrayBuffer")
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        {
+    if let Some(src_obj) = as_obj(source) {
+        if let Some(ab_fn) = prop_fn(scope, src_obj, "arrayBuffer") {
             if let Some(p_v) = ab_fn.call(scope, src_obj.into(), &[]) {
-                if let Ok(p_obj) = Local::<v8::Object>::try_from(p_v) {
+                if let Some(p_obj) = as_obj(p_v) {
                     let on_ok = v8::Function::builder(
                         |scope: &mut v8::PinScope<'_, '_>,
                          args: v8::FunctionCallbackArguments<'_>,
@@ -986,15 +922,14 @@ unsafe extern "C" fn cb_create_image_bitmap(info: *const FunctionCallbackInfo) {
                             let b64 = encode_base64(&bytes);
                             let dims: Option<(f64, f64)> = {
                                 v8::tc_scope!(let tc, scope);
-                                let res = get_prop(tc, global, "_OPS")
-                                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                                let res = prop_obj(tc, global, "_OPS")
                                     .and_then(|ops| {
                                         let bv = v8_str(tc, &b64);
                                         call_method(tc, ops, "op_image_info", &[bv.into()])
                                     })
                                     .and_then(|v| v.to_string(tc))
                                     .and_then(|s| v8::json::parse(tc, s))
-                                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                                    .and_then(as_obj)
                                     .and_then(|d| {
                                         let w = get_prop(tc, d, "width")?.number_value(tc)?;
                                         let h = get_prop(tc, d, "height")?.number_value(tc)?;
@@ -1053,15 +988,11 @@ unsafe extern "C" fn cb_create_image_bitmap(info: *const FunctionCallbackInfo) {
     };
     let promise = resolver.get_promise(scope);
 
-    if let Ok(src_obj) = Local::<v8::Object>::try_from(source) {
+    if let Some(src_obj) = as_obj(source) {
         // Live image-data sources
         if get_prop(scope, src_obj, "getContext").is_some_and(|v| v.is_function()) {
-            let w = get_prop(scope, src_obj, "width")
-                .and_then(|v| v.number_value(scope))
-                .unwrap_or(0.0);
-            let h = get_prop(scope, src_obj, "height")
-                .and_then(|v| v.number_value(scope))
-                .unwrap_or(0.0);
+            let w = prop_f64(scope, src_obj, "width").unwrap_or(0.0);
+            let h = prop_f64(scope, src_obj, "height").unwrap_or(0.0);
             ib_resolve_dims(scope, global, resolver, w, h);
             rv.set(promise.into());
             return;
@@ -1069,25 +1000,17 @@ unsafe extern "C" fn cb_create_image_bitmap(info: *const FunctionCallbackInfo) {
         if get_prop(scope, src_obj, "close").is_some_and(|v| v.is_function())
             && get_prop(scope, src_obj, "width").is_some_and(|v| v.is_number())
         {
-            let w = get_prop(scope, src_obj, "width")
-                .and_then(|v| v.number_value(scope))
-                .unwrap_or(0.0);
-            let h = get_prop(scope, src_obj, "height")
-                .and_then(|v| v.number_value(scope))
-                .unwrap_or(0.0);
+            let w = prop_f64(scope, src_obj, "width").unwrap_or(0.0);
+            let h = prop_f64(scope, src_obj, "height").unwrap_or(0.0);
             ib_resolve_dims(scope, global, resolver, w, h);
             rv.set(promise.into());
             return;
         }
-        if get_prop(scope, src_obj, "data").is_some_and(|v| v.boolean_value(scope))
+        if prop_bool(scope, src_obj, "data")
             && get_prop(scope, src_obj, "width").is_some_and(|v| v.is_number())
         {
-            let w = get_prop(scope, src_obj, "width")
-                .and_then(|v| v.number_value(scope))
-                .unwrap_or(0.0);
-            let h = get_prop(scope, src_obj, "height")
-                .and_then(|v| v.number_value(scope))
-                .unwrap_or(0.0);
+            let w = prop_f64(scope, src_obj, "width").unwrap_or(0.0);
+            let h = prop_f64(scope, src_obj, "height").unwrap_or(0.0);
             ib_resolve_dims(scope, global, resolver, w, h);
             rv.set(promise.into());
             return;
@@ -1095,25 +1018,17 @@ unsafe extern "C" fn cb_create_image_bitmap(info: *const FunctionCallbackInfo) {
         if get_prop(scope, src_obj, "complete").is_some_and(|v| v.is_boolean())
             && get_prop(scope, src_obj, "naturalWidth").is_some_and(|v| v.is_number())
         {
-            let nw = get_prop(scope, src_obj, "naturalWidth")
-                .and_then(|v| v.number_value(scope))
-                .unwrap_or(0.0);
-            let nh = get_prop(scope, src_obj, "naturalHeight")
-                .and_then(|v| v.number_value(scope))
-                .unwrap_or(0.0);
+            let nw = prop_f64(scope, src_obj, "naturalWidth").unwrap_or(0.0);
+            let nh = prop_f64(scope, src_obj, "naturalHeight").unwrap_or(0.0);
             let w = if nw != 0.0 {
                 nw
             } else {
-                get_prop(scope, src_obj, "width")
-                    .and_then(|v| v.number_value(scope))
-                    .unwrap_or(0.0)
+                prop_f64(scope, src_obj, "width").unwrap_or(0.0)
             };
             let h = if nh != 0.0 {
                 nh
             } else {
-                get_prop(scope, src_obj, "height")
-                    .and_then(|v| v.number_value(scope))
-                    .unwrap_or(0.0)
+                prop_f64(scope, src_obj, "height").unwrap_or(0.0)
             };
             ib_resolve_dims(scope, global, resolver, w, h);
             rv.set(promise.into());
@@ -1128,7 +1043,7 @@ unsafe extern "C" fn cb_create_image_bitmap(info: *const FunctionCallbackInfo) {
         "The provided value is not of type (Blob or image data)",
     );
     rv.set(promise.into());
-}
+});
 
 pub fn install_image_bitmap(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     if get_prop(scope, global, "ImageData").is_none_or(|v| v.is_undefined()) {
@@ -1138,9 +1053,7 @@ pub fn install_image_bitmap(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
     }
     if get_prop(scope, global, "OffscreenCanvas").is_none_or(|v| v.is_undefined()) {
         if let Some(ctor) = make_ctor(scope, cb_offscreen_canvas_ctor, "OffscreenCanvas", 2, None) {
-            let proto = get_prop(scope, ctor.into(), "prototype")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .unwrap();
+            let proto = prop_obj(scope, ctor.into(), "prototype").unwrap();
             define_method_on(scope, proto, "getContext", cb_oc_get_context, 1, None);
             define_method_on(
                 scope,
@@ -1163,9 +1076,7 @@ pub fn install_image_bitmap(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
     }
     if get_prop(scope, global, "ImageBitmap").is_none_or(|v| v.is_undefined()) {
         if let Some(ctor) = make_ctor(scope, cb_image_bitmap_ctor, "ImageBitmap", 0, None) {
-            let proto = get_prop(scope, ctor.into(), "prototype")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .unwrap();
+            let proto = prop_obj(scope, ctor.into(), "prototype").unwrap();
             define_method_on(scope, proto, "close", cb_ib_close, 0, None);
             crate::dom_wrapper::attach_plain_allocator(scope, proto);
             crate::dom_wrapper::store_priv_proto(scope, global, b"diting::imageBitmapProto", proto);

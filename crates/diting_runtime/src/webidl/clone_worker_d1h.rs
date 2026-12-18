@@ -2,7 +2,7 @@
 //!
 //! Replaces `structured_clone.js` and `sharedworker.js`.
 
-use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::{self, Local};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::clone_helpers_d1h::cb_structured_clone;
@@ -31,14 +31,14 @@ pub(crate) fn clone_worker_d1h_external_refs() -> [RawCb; 8] {
 // 2. sharedworker.js
 // ============================================================================
 
+use super::v8_util::{
+    as_arr, as_fn, as_obj, idx_obj, prop_arr, prop_bool, prop_fn, prop_map, prop_obj, prop_str,
+    prop_str_lossy, set_prop_bool, webidl_cb,
+};
 pub(super) use super::worker_d1m::{context_partition_key, parse_worker_options};
 
-unsafe extern "C" fn cb_sw_scope_add(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    if let Ok(et) = Local::<v8::Object>::try_from(args.data()) {
+webidl_cb!(fn cb_sw_scope_add(scope, args) {
+    if let Some(et) = as_obj(args.data()) {
         let main_ctx = et
             .get_creation_context(scope)
             .unwrap_or_else(|| scope.get_current_context());
@@ -50,14 +50,10 @@ unsafe extern "C" fn cb_sw_scope_add(info: *const FunctionCallbackInfo) {
         }
         let _ = call_method(scope, et, "addEventListener", &fwd);
     }
-}
+});
 
-unsafe extern "C" fn cb_sw_scope_remove(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    if let Ok(et) = Local::<v8::Object>::try_from(args.data()) {
+webidl_cb!(fn cb_sw_scope_remove(scope, args) {
+    if let Some(et) = as_obj(args.data()) {
         let main_ctx = et
             .get_creation_context(scope)
             .unwrap_or_else(|| scope.get_current_context());
@@ -69,14 +65,10 @@ unsafe extern "C" fn cb_sw_scope_remove(info: *const FunctionCallbackInfo) {
         }
         let _ = call_method(scope, et, "removeEventListener", &fwd);
     }
-}
+});
 
-unsafe extern "C" fn cb_sw_scope_close(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(inst) = Local::<v8::Object>::try_from(args.data()) else {
+webidl_cb!(fn cb_sw_scope_close(scope, args) {
+    let Some(inst) = as_obj(args.data()) else {
         return;
     };
     let main_ctx = inst
@@ -87,34 +79,26 @@ unsafe extern "C" fn cb_sw_scope_close(info: *const FunctionCallbackInfo) {
     let global = main_ctx.global(scope);
     let tr = v8::Boolean::new(scope, true);
     set_prop(scope, inst, "closed", tr.into());
-    if let Some(shim) =
-        get_prop(scope, inst, "shim").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(shim) = prop_obj(scope, inst, "shim") {
         set_prop(scope, shim, "_closed", tr.into());
         super::worker_net_d1m::terminate_child_workers(scope, shim);
     }
     if let (Some(map), Some(key_v)) = (
-        get_prop(scope, global, "__sharedWorkerInstances")
-            .and_then(|v| Local::<v8::Map>::try_from(v).ok()),
+        prop_map(scope, global, "__sharedWorkerInstances"),
         get_prop(scope, inst, "mapKey"),
     ) {
         let _ = map.delete(scope, key_v);
     }
     for arr_key in ["connectedPorts", "pendingPorts"] {
-        if let Some(ports) =
-            get_prop(scope, inst, arr_key).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        {
+        if let Some(ports) = prop_arr(scope, inst, arr_key) {
             for i in 0..ports.length() {
-                if let Some(p) = ports
-                    .get_index(scope, i)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
+                if let Some(p) = idx_obj(scope, ports, i) {
                     super::message_port_d1k::close_port_internal(scope, global, p);
                 }
             }
         }
     }
-}
+});
 
 fn sw_make_scope<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -137,11 +121,8 @@ fn sw_make_scope<'s>(
         "_workerSurfaceCommon",
         &[imp, kind_s.into(), url_v],
     )
-    .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    let wid_s = get_prop(scope, inst, "wid")
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    .and_then(as_obj)?;
+    let wid_s = prop_str(scope, inst, "wid").unwrap_or_default();
     super::worker_net_d1m::attach_worker_network_wrappers(
         scope,
         global,
@@ -154,8 +135,7 @@ fn sw_make_scope<'s>(
     set_prop(scope, wscope, "onerror", null_v.into());
     let nm_v = get_prop(scope, inst, "workerName").unwrap_or_else(|| v8_str(scope, "").into());
     set_prop(scope, wscope, "name", nm_v);
-    let et = get_prop(scope, global, "EventTarget")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    let et = prop_fn(scope, global, "EventTarget")
         .and_then(|c| c.new_instance(scope, &[]))
         .unwrap_or_else(|| v8::Object::new(scope));
     set_prop(scope, inst, "_et", et.into());
@@ -171,9 +151,7 @@ fn sw_make_scope<'s>(
     let f_close = mk_fn(scope, cb_sw_scope_close, "close", 0, inst.into());
     set_prop(scope, wscope, "addEventListener", f_add.into());
     set_prop(scope, wscope, "removeEventListener", f_rem.into());
-    if let Some(dis_fn) =
-        get_prop(scope, et, "dispatchEvent").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(dis_fn) = prop_obj(scope, et, "dispatchEvent") {
         if let Some(bound) = call_method(scope, dis_fn, "bind", &[et.into()]) {
             set_prop(scope, wscope, "dispatchEvent", bound);
         }
@@ -197,13 +175,11 @@ fn sw_log_error(
     global: Local<'_, v8::Object>,
     err: Local<'_, v8::Value>,
 ) {
-    let Some(cons) =
-        get_prop(scope, global, "console").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(cons) = prop_obj(scope, global, "console") else {
         return;
     };
     let pfx = v8_str(scope, "SharedWorker error:");
-    let err_obj = Local::<v8::Object>::try_from(err).ok();
+    let err_obj = as_obj(err);
     let msg = err_obj
         .and_then(|o| get_prop(scope, o, "message"))
         .unwrap_or_else(|| v8::undefined(scope).into());
@@ -218,10 +194,8 @@ pub(super) fn sw_drain_pending_ports(
     global: Local<'_, v8::Object>,
     inst: Local<'_, v8::Object>,
 ) {
-    let tr = v8::Boolean::new(scope, true);
-    set_prop(scope, inst, "ready", tr.into());
-    let pending =
-        get_prop(scope, inst, "pendingPorts").and_then(|v| Local::<v8::Array>::try_from(v).ok());
+    set_prop_bool(scope, inst, "ready", true);
+    let pending = prop_arr(scope, inst, "pendingPorts");
     let empty_arr = v8::Array::new(scope, 0);
     set_prop(scope, inst, "pendingPorts", empty_arr.into());
     if let Some(ports) = pending {
@@ -239,29 +213,21 @@ pub(super) fn sw_fire_clients_error(
     inst: Local<'_, v8::Object>,
 ) {
     if let (Some(map), Some(key_v)) = (
-        get_prop(scope, global, "__sharedWorkerInstances")
-            .and_then(|v| Local::<v8::Map>::try_from(v).ok()),
+        prop_map(scope, global, "__sharedWorkerInstances"),
         get_prop(scope, inst, "mapKey"),
     ) {
         let _ = map.delete(scope, key_v);
     }
-    let Some(clients) =
-        get_prop(scope, inst, "clients").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(clients) = prop_arr(scope, inst, "clients") else {
         return;
     };
-    let Some(ev_ctor) =
-        get_prop(scope, global, "Event").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(ev_ctor) = prop_fn(scope, global, "Event") else {
         return;
     };
     let ty = v8_str(scope, "error");
     let tr = v8::Boolean::new(scope, true);
     for i in 0..clients.length() {
-        if let Some(client) = clients
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(client) = idx_obj(scope, clients, i) {
             if let Some(ev) = ev_ctor.new_instance(scope, &[ty.into()]) {
                 if let Some(st) = crate::native::event::state_of(scope, ev) {
                     st.set_index(scope, crate::native::event::S_TRUSTED, tr.into());
@@ -278,36 +244,28 @@ fn sw_connect_port(
     inst: Local<'_, v8::Object>,
     worker_end: Local<'_, v8::Value>,
 ) {
-    if get_prop(scope, inst, "closed").is_some_and(|v| v.boolean_value(scope)) {
-        if let Ok(po) = Local::<v8::Object>::try_from(worker_end) {
+    if prop_bool(scope, inst, "closed") {
+        if let Some(po) = as_obj(worker_end) {
             super::message_port_d1k::close_port_internal(scope, global, po);
         }
         return;
     }
-    if let Some(cp) =
-        get_prop(scope, inst, "connectedPorts").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    if let Some(cp) = prop_arr(scope, inst, "connectedPorts") {
         let clen = cp.length();
         cp.set_index(scope, clen, worker_end);
     }
-    let Some(wscope) =
-        get_prop(scope, inst, "scope").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(wscope) = prop_obj(scope, inst, "scope") else {
         return;
     };
-    let wself = get_prop(scope, inst, "wself")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .unwrap_or(wscope);
-    let et = get_prop(scope, inst, "_et").and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    if let Ok(po) = Local::<v8::Object>::try_from(worker_end) {
+    let wself = prop_obj(scope, inst, "wself").unwrap_or(wscope);
+    let et = prop_obj(scope, inst, "_et");
+    if let Some(po) = as_obj(worker_end) {
         super::dom_shims_d1c::install_hidden_val(scope, po, "__diting_swInst", inst.into());
     }
     let ty = v8_str(scope, "connect");
     let ports = v8::Array::new(scope, 1);
     ports.set_index(scope, 0, worker_end);
-    let evt = if let Some(me_ctor) = get_prop(scope, global, "MessageEvent")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    let evt = if let Some(me_ctor) = prop_fn(scope, global, "MessageEvent") {
         let init = v8::Object::new(scope);
         let empty_s = v8_str(scope, "");
         set_prop(scope, init, "data", empty_s.into());
@@ -336,19 +294,16 @@ fn sw_connect_port(
         o
     };
 
-    let restore = call_global(scope, global, "_maskMainThreadGlobals", &[])
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok());
+    let restore = call_global(scope, global, "_maskMainThreadGlobals", &[]).and_then(as_fn);
     let prev_self = super::worker_d1m::swap_win_slot_self(scope, global, wself.into());
-    let sw_url = get_prop(scope, inst, "shim")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let sw_url = prop_obj(scope, inst, "shim")
         .and_then(|s| get_prop(scope, s, "_url"))
         .filter(|v| v.is_string())
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
     let caught: Option<Local<v8::Value>> = {
         v8::tc_scope!(let tc, scope);
-        let handler =
-            get_prop(tc, wscope, "onconnect").and_then(|v| Local::<v8::Function>::try_from(v).ok());
+        let handler = prop_fn(tc, wscope, "onconnect");
         if let Some(h) = handler {
             let _ = h.call(tc, wself.into(), &[evt.into()]);
         }
@@ -390,30 +345,19 @@ fn sw_connect_port(
     }
 }
 
-unsafe extern "C" fn cb_sw_then_return_code(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    ReturnValue::from_function_callback_info(info).set(args.data());
-}
+webidl_cb!(fn cb_sw_then_return_code(scope, args, mut rv) {
+    rv.set(args.data());
+});
 
-unsafe extern "C" fn cb_sw_then_preload(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Ok(inst) = Local::<v8::Object>::try_from(args.data()) else {
+webidl_cb!(fn cb_sw_then_preload(scope, global, args, mut rv) {
+    let Some(inst) = as_obj(args.data()) else {
         return;
     };
-    let Ok(res) = Local::<v8::Object>::try_from(args.get(0)) else {
+    let Some(res) = as_obj(args.get(0)) else {
         return;
     };
     super::worker_csp_d1m::copy_response_policy_meta(scope, res, inst);
-    let Some(shim) =
-        get_prop(scope, inst, "shim").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(shim) = prop_obj(scope, inst, "shim") else {
         return;
     };
     if let Some(fu) = get_prop(scope, res, "fetchUrl") {
@@ -428,39 +372,32 @@ unsafe extern "C" fn cb_sw_then_preload(info: *const FunctionCallbackInfo) {
     }
     let is_mod = get_prop(scope, inst, "workerType")
         .is_some_and(|v| v.to_rust_string_lossy(scope) == "module");
-    let ct = get_prop(scope, res, "contentType")
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope));
+    let ct = prop_str(scope, res, "contentType");
     if let Some(ct_s) = ct.filter(|s| !s.is_empty()) {
         if !super::worker_loader_d1m::is_worker_js_mime(&ct_s) {
             let undef: Local<v8::Value> = v8::undefined(scope).into();
-            ReturnValue::from_function_callback_info(info).set(undef);
+            rv.set(undef);
             return;
         }
     }
     let code = get_prop(scope, res, "code").unwrap_or_else(|| v8::undefined(scope).into());
     if is_mod {
         if let Some(p) = super::worker_d1m::promise_resolve(scope, global, code) {
-            ReturnValue::from_function_callback_info(info).set(p);
+            rv.set(p);
         }
         return;
     }
     let preload_p = call_global(scope, global, "_preloadWorkerImports", &[shim.into(), code]);
-    if let Some(p) = preload_p.and_then(|v| Local::<v8::Object>::try_from(v).ok()) {
+    if let Some(p) = preload_p.and_then(as_obj) {
         let cb = mk_fn(scope, cb_sw_then_return_code, "", 0, code);
         if let Some(chained) = call_method(scope, p, "then", &[cb.into()]) {
-            ReturnValue::from_function_callback_info(info).set(chained);
+            rv.set(chained);
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_sw_then_run(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Ok(inst) = Local::<v8::Object>::try_from(args.data()) else {
+webidl_cb!(fn cb_sw_then_run(scope, global, args) {
+    let Some(inst) = as_obj(args.data()) else {
         return;
     };
     let code = args.get(0);
@@ -473,9 +410,7 @@ unsafe extern "C" fn cb_sw_then_run(info: *const FunctionCallbackInfo) {
         .is_some_and(|v| v.to_rust_string_lossy(scope) == "module");
     let code_str = code.to_rust_string_lossy(scope);
     if is_mod {
-        if let Some(shim) =
-            get_prop(scope, inst, "shim").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(shim) = prop_obj(scope, inst, "shim") {
             if let Some(wscope) = sw_make_scope(scope, global, inst, shim) {
                 set_prop(scope, inst, "scope", wscope.into());
                 super::worker_d1m::run_shared_module_worker(
@@ -488,21 +423,13 @@ unsafe extern "C" fn cb_sw_then_run(info: *const FunctionCallbackInfo) {
         return;
     }
 
-    if let Some(shim) =
-        get_prop(scope, inst, "shim").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        let sw_url = get_prop(scope, shim, "_url")
-            .filter(|v| v.is_string())
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
+    if let Some(shim) = prop_obj(scope, inst, "shim") {
+        let sw_url = prop_str(scope, shim, "_url").unwrap_or_default();
         if let Some(wscope) = sw_make_scope(scope, global, inst, shim) {
             set_prop(scope, inst, "scope", wscope.into());
-            let wself = get_prop(scope, inst, "wself")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .unwrap_or(wscope);
+            let wself = prop_obj(scope, inst, "wself").unwrap_or(wscope);
             let chain = get_prop(scope, inst, "scopeChain").unwrap_or_else(|| wscope.into());
-            let et =
-                get_prop(scope, inst, "_et").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            let et = prop_obj(scope, inst, "_et");
             match super::worker_classic_d1m::eval_classic_worker_script(
                 scope,
                 global,
@@ -540,16 +467,14 @@ unsafe extern "C" fn cb_sw_then_run(info: *const FunctionCallbackInfo) {
         }
     }
     sw_drain_pending_ports(scope, global, inst);
-}
+});
 
 fn schedule_async_error_on(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     target: Local<'_, v8::Object>,
 ) {
-    let Some(ev_ctor) =
-        get_prop(scope, global, "Event").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(ev_ctor) = prop_fn(scope, global, "Event") else {
         return;
     };
     let ty = v8_str(scope, "error");
@@ -560,9 +485,7 @@ fn schedule_async_error_on(
         let tr = v8::Boolean::new(scope, true);
         st.set_index(scope, crate::native::event::S_TRUSTED, tr.into());
     }
-    let Some(dis_fn) = get_prop(scope, target, "dispatchEvent")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(dis_fn) = prop_obj(scope, target, "dispatchEvent") else {
         return;
     };
     if let Some(bound) = call_method(scope, dis_fn, "bind", &[target.into(), ev.into()]) {
@@ -571,11 +494,7 @@ fn schedule_async_error_on(
     }
 }
 
-unsafe extern "C" fn cb_sw_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_sw_ctor(scope, args) {
     if !args.is_construct_call() {
         super::convert::throw_type_error(
             scope,
@@ -618,15 +537,11 @@ unsafe extern "C" fn cb_sw_ctor(info: *const FunctionCallbackInfo) {
     let key = format!("{part_key}\0{abs_url}\0{}", opts.name);
     let key_v = v8_str(scope, &key);
 
-    let Some(map) = get_prop(scope, global, "__sharedWorkerInstances")
-        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
-    else {
+    let Some(map) = prop_map(scope, global, "__sharedWorkerInstances") else {
         return;
     };
 
-    let Some(pair) = call_global(scope, global, "_newPortPair", &[])
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(pair) = call_global(scope, global, "_newPortPair", &[]).and_then(as_arr) else {
         return;
     };
     let page_end = pair
@@ -635,23 +550,18 @@ unsafe extern "C" fn cb_sw_ctor(info: *const FunctionCallbackInfo) {
     let worker_end = pair
         .get_index(scope, 1)
         .unwrap_or_else(|| v8::undefined(scope).into());
-    if let Some(slot) = call_global(scope, global, "__diting_liftSlot", &[this.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(slot) =
+        call_global(scope, global, "__diting_liftSlot", &[this.into()]).and_then(as_obj)
     {
         set_prop(scope, slot, "port", page_end);
     }
 
-    let inst = if let Some(existing) = map
-        .get(scope, key_v.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    let inst = if let Some(existing) = map.get(scope, key_v.into()).and_then(as_obj) {
         // HTML §10.2.6.4 step 11.4: option mismatch (type or credentials) fires an
         // async error event on the new SharedWorker handle without connecting.
-        let ex_type = get_prop(scope, existing, "workerType")
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_else(|| "classic".to_string());
-        let ex_creds = get_prop(scope, existing, "credentials")
-            .map(|v| v.to_rust_string_lossy(scope))
+        let ex_type =
+            prop_str_lossy(scope, existing, "workerType").unwrap_or_else(|| "classic".to_string());
+        let ex_creds = prop_str_lossy(scope, existing, "credentials")
             .unwrap_or_else(|| "same-origin".to_string());
         if ex_type != opts.worker_type || ex_creds != opts.credentials {
             schedule_async_error_on(scope, global, this);
@@ -660,9 +570,7 @@ unsafe extern "C" fn cb_sw_ctor(info: *const FunctionCallbackInfo) {
         if let Some(w_id) = get_prop(scope, existing, "wid") {
             super::dom_shims_d1c::install_hidden_val(scope, this, "__diting_wid", w_id);
         }
-        if let Some(clients) =
-            get_prop(scope, existing, "clients").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        {
+        if let Some(clients) = prop_arr(scope, existing, "clients") {
             let clen = clients.length();
             clients.set_index(scope, clen, this.into());
         }
@@ -710,12 +618,10 @@ unsafe extern "C" fn cb_sw_ctor(info: *const FunctionCallbackInfo) {
             "_workerSourceFor",
             &[abs_v.into(), src_opts.into()],
         )
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         {
             let f1 = mk_fn(scope, cb_sw_then_preload, "", 1, inst.into());
-            if let Some(p2) = call_method(scope, p1, "then", &[f1.into()])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(p2) = call_method(scope, p1, "then", &[f1.into()]).and_then(as_obj) {
                 let f2 = mk_fn(scope, cb_sw_then_run, "", 1, inst.into());
                 let _ = call_method(scope, p2, "then", &[f2.into()]);
             }
@@ -724,21 +630,15 @@ unsafe extern "C" fn cb_sw_ctor(info: *const FunctionCallbackInfo) {
     };
     super::dom_shims_d1c::install_hidden_val(scope, this, "_inst", inst.into());
 
-    let ready = get_prop(scope, inst, "ready")
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(false);
-    let has_scope = get_prop(scope, inst, "scope")
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(false);
+    let ready = prop_bool(scope, inst, "ready");
+    let has_scope = prop_bool(scope, inst, "scope");
     if ready && has_scope {
         sw_connect_port(scope, global, inst, worker_end);
-    } else if let Some(pending) =
-        get_prop(scope, inst, "pendingPorts").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    } else if let Some(pending) = prop_arr(scope, inst, "pendingPorts") {
         let idx = pending.length();
         pending.set_index(scope, idx, worker_end);
     }
-}
+});
 
 pub fn install_sharedworker(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     if let Some(existing) = get_prop(scope, global, "SharedWorker") {
@@ -746,22 +646,17 @@ pub fn install_sharedworker(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
             return;
         }
     }
-    let has_map = get_prop(scope, global, "__sharedWorkerInstances")
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(false);
+    let has_map = prop_bool(scope, global, "__sharedWorkerInstances");
     if !has_map {
         let m = v8::Map::new(scope);
         set_prop(scope, global, "__sharedWorkerInstances", m.into());
     }
     let undef: Local<v8::Value> = v8::undefined(scope).into();
     let ctor = mk_ctor(scope, cb_sw_ctor, "SharedWorker", 1, undef);
-    if let Some(et) =
-        get_prop(scope, global, "EventTarget").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(et) = prop_obj(scope, global, "EventTarget") {
         if let (Some(et_proto), Some(sw_proto)) = (
             get_prop(scope, et, "prototype"),
-            get_prop(scope, ctor.into(), "prototype")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+            prop_obj(scope, ctor.into(), "prototype"),
         ) {
             let _ = sw_proto.set_prototype(scope, et_proto);
             let _ = ctor.set_prototype(scope, et.into());

@@ -6,10 +6,14 @@ use super::convert::throw_type_error;
 use super::finalize_window::{
     alloc_patch_slot, make_native_fn, new_weak_map, read_patch_slot, wm_get, wm_set, RawCb,
 };
+use super::v8_util::{
+    as_arr, as_obj, idx_obj, prop_bool, prop_fn, prop_i32, prop_obj, set_prop_bool, set_prop_i32,
+    webidl_cb,
+};
 use super::value_families::{
     build_iface, call_method, is_instance_of_global, object_create, reflect_construct, seal_iface,
 };
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
+use v8::{Local, PropertyAttribute};
 
 // Indices into the shared WebGL state array stored in a patch slot:
 pub(super) const ST_CANVAS_MAP: u32 = 0;
@@ -41,7 +45,7 @@ pub(super) fn get_state<'s>(
     slot_val: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Array>> {
     let v = read_patch_slot(scope, slot_val)?;
-    Local::<v8::Array>::try_from(v).ok()
+    as_arr(v)
 }
 
 pub(super) fn st_obj<'s>(
@@ -50,7 +54,7 @@ pub(super) fn st_obj<'s>(
     idx: u32,
 ) -> Option<Local<'s, v8::Object>> {
     let v = st.get_index(scope, idx)?;
-    Local::<v8::Object>::try_from(v).ok()
+    as_obj(v)
 }
 
 pub(super) fn new_global_instance<'s>(
@@ -58,8 +62,7 @@ pub(super) fn new_global_instance<'s>(
     global: Local<'_, v8::Object>,
     name: &str,
 ) -> Option<Local<'s, v8::Object>> {
-    let ctor =
-        get_prop(scope, global, name).and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let ctor = prop_fn(scope, global, name)?;
     ctor.new_instance(scope, &[])
 }
 
@@ -124,7 +127,7 @@ pub(super) fn gl_x_state<'s>(
 ) -> Option<Local<'s, v8::Object>> {
     let xst = st_obj(scope, st, ST_XST)?;
     if let Some(existing) = wm_get(scope, xst, base) {
-        if let Ok(obj) = Local::<v8::Object>::try_from(existing) {
+        if let Some(obj) = as_obj(existing) {
             return Some(obj);
         }
     }
@@ -157,22 +160,22 @@ pub(super) fn gl_x_state<'s>(
     let (mut vp_w, mut vp_h) = (300i32, 150i32);
     if let Some(attrs) = st_obj(scope, st, ST_ATTRS)
         .and_then(|m| wm_get(scope, m, base))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     {
-        if let Some(w) = get_prop(scope, attrs, "_initVpW").and_then(|v| v.int32_value(scope)) {
+        if let Some(w) = prop_i32(scope, attrs, "_initVpW") {
             vp_w = w.clamp(0, 16384);
         }
-        if let Some(h) = get_prop(scope, attrs, "_initVpH").and_then(|v| v.int32_value(scope)) {
+        if let Some(h) = prop_i32(scope, attrs, "_initVpH") {
             vp_h = h.clamp(0, 16384);
         }
     } else if let Some(c) = st_obj(scope, st, ST_CANVAS_MAP)
         .and_then(|m| wm_get(scope, m, base))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     {
-        if let Some(w) = get_prop(scope, c, "width").and_then(|v| v.int32_value(scope)) {
+        if let Some(w) = prop_i32(scope, c, "width") {
             vp_w = w.clamp(0, 16384);
         }
-        if let Some(h) = get_prop(scope, c, "height").and_then(|v| v.int32_value(scope)) {
+        if let Some(h) = prop_i32(scope, c, "height") {
             vp_h = h.clamp(0, 16384);
         }
     }
@@ -198,7 +201,7 @@ fn gl_obj_proto<'s>(
     let protos = st_obj(scope, st, ST_OBJ_PROTOS)?;
     let tk = v8_str(scope, tag);
     if let Some(existing) = call_method(scope, protos, "get", &[tk.into()]) {
-        if let Ok(obj) = Local::<v8::Object>::try_from(existing) {
+        if let Some(obj) = as_obj(existing) {
             return Some(obj);
         }
     }
@@ -210,12 +213,8 @@ fn gl_obj_proto<'s>(
         tk.into(),
         PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_ENUM,
     );
-    if let Some(wgo) =
-        get_prop(scope, global, "WebGLObject").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        if let Some(wgp) =
-            get_prop(scope, wgo, "prototype").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+    if let Some(wgo) = prop_obj(scope, global, "WebGLObject") {
+        if let Some(wgp) = prop_obj(scope, wgo, "prototype") {
             let _ = p.set_prototype(scope, wgp.into());
         }
     }
@@ -271,70 +270,39 @@ fn u32_arg(scope: &mut v8::PinScope<'_, '_>, a: Local<'_, v8::Object>, idx: u32)
 }
 
 fn set_err(scope: &mut v8::PinScope<'_, '_>, xst: Local<'_, v8::Object>, code: i32) {
-    let v = v8::Integer::new(scope, code);
-    set_prop(scope, xst, "err", v.into());
+    set_prop_i32(scope, xst, "err", code);
 }
 
-unsafe extern "C" fn cb_gl_lose_timer(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Some(pair) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_gl_lose_timer(scope, global, args) {
+    let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
-    let Some(xst) = pair
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(xst) = idx_obj(scope, pair, 0) else {
         return;
     };
-    let Some(canvas) = pair
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(canvas) = idx_obj(scope, pair, 1) else {
         return;
     };
-    let Some(ce_ctor) = get_prop(scope, global, "WebGLContextEvent")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(ce_ctor) = prop_fn(scope, global, "WebGLContextEvent") else {
         return;
     };
     let init = v8::Object::new(scope);
-    let tr = v8::Boolean::new(scope, true);
-    set_prop(scope, init, "cancelable", tr.into());
+    set_prop_bool(scope, init, "cancelable", true);
     let etype = v8_str(scope, "webglcontextlost");
     let Some(ev) = ce_ctor.new_instance(scope, &[etype.into(), init.into()]) else {
         return;
     };
     let _ = call_method(scope, canvas, "dispatchEvent", &[ev.into()]);
-    if get_prop(scope, ev, "defaultPrevented")
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(false)
-    {
-        let t = v8::Boolean::new(scope, true);
-        set_prop(scope, xst, "lostPrevented", t.into());
+    if prop_bool(scope, ev, "defaultPrevented") {
+        set_prop_bool(scope, xst, "lostPrevented", true);
     }
-}
+});
 
-unsafe extern "C" fn cb_gl_restore_timer(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Some(pair) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_gl_restore_timer(scope, global, args) {
+    let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
-    let Some(xst) = pair
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(xst) = idx_obj(scope, pair, 0) else {
         return;
     };
     let fls = v8::Boolean::new(scope, false);
@@ -362,28 +330,17 @@ unsafe extern "C" fn cb_gl_restore_timer(info: *const FunctionCallbackInfo) {
     if let Some(qa) = new_global_instance(scope, global, "WeakSet") {
         set_prop(scope, xst, "qAct", qa.into());
     }
-    if let Some(canvas) = pair
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        if let Some(ce_ctor) = get_prop(scope, global, "WebGLContextEvent")
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        {
+    if let Some(canvas) = idx_obj(scope, pair, 1) {
+        if let Some(ce_ctor) = prop_fn(scope, global, "WebGLContextEvent") {
             let etype = v8_str(scope, "webglcontextrestored");
             if let Some(ev) = ce_ctor.new_instance(scope, &[etype.into()]) {
                 let _ = call_method(scope, canvas, "dispatchEvent", &[ev.into()]);
             }
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_gl_ext_call(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_gl_ext_call(scope, global, args, mut rv) {
     let Some(st) = get_state(scope, args.data()) else {
         return;
     };
@@ -392,12 +349,10 @@ unsafe extern "C" fn cb_gl_ext_call(info: *const FunctionCallbackInfo) {
     let nreq = args.get(2).int32_value(scope).unwrap_or(0);
     let recv = args.get(3);
     let a_val = args.get(4);
-    let Ok(a_obj) = Local::<v8::Object>::try_from(a_val) else {
+    let Some(a_obj) = as_obj(a_val) else {
         return;
     };
-    let a_len = get_prop(scope, a_obj, "length")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
+    let a_len = prop_i32(scope, a_obj, "length").unwrap_or(0);
     if a_len < nreq {
         let plural = if nreq > 1 { "s" } else { "" };
         let msg = format!(
@@ -422,10 +377,7 @@ unsafe extern "C" fn cb_gl_ext_call(info: *const FunctionCallbackInfo) {
     let key = format!("{iface}.{meth}");
     match key.as_str() {
         "OESVertexArrayObject.createVertexArrayOES" => {
-            if get_prop(scope, xst, "lost")
-                .map(|v| v.boolean_value(scope))
-                .unwrap_or(false)
-            {
+            if prop_bool(scope, xst, "lost") {
                 rv.set(v8::null(scope).into());
                 return;
             }
@@ -452,9 +404,7 @@ unsafe extern "C" fn cb_gl_ext_call(info: *const FunctionCallbackInfo) {
             ) {
                 return;
             }
-            if let Some(vact) =
-                get_prop(scope, xst, "vAct").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(vact) = prop_obj(scope, xst, "vAct") {
                 ws_add(scope, vact, v);
             }
         }
@@ -477,9 +427,7 @@ unsafe extern "C" fn cb_gl_ext_call(info: *const FunctionCallbackInfo) {
             ) {
                 return;
             }
-            if let Some(vact) =
-                get_prop(scope, xst, "vAct").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(vact) = prop_obj(scope, xst, "vAct") {
                 ws_delete(scope, vact, v);
             }
         }
@@ -503,17 +451,13 @@ unsafe extern "C" fn cb_gl_ext_call(info: *const FunctionCallbackInfo) {
             ) {
                 return;
             }
-            let has = get_prop(scope, xst, "vAct")
-                .and_then(|o| Local::<v8::Object>::try_from(o).ok())
+            let has = prop_obj(scope, xst, "vAct")
                 .map(|vact| wm_has(scope, vact, v))
                 .unwrap_or(false);
             rv.set(v8::Boolean::new(scope, has).into());
         }
         "EXTDisjointTimerQuery.createQueryEXT" => {
-            if get_prop(scope, xst, "lost")
-                .map(|v| v.boolean_value(scope))
-                .unwrap_or(false)
-            {
+            if prop_bool(scope, xst, "lost") {
                 rv.set(v8::null(scope).into());
                 return;
             }
@@ -549,9 +493,7 @@ unsafe extern "C" fn cb_gl_ext_call(info: *const FunctionCallbackInfo) {
                 return;
             }
             set_prop(scope, xst, "curQ", q);
-            if let Some(qact) =
-                get_prop(scope, xst, "qAct").and_then(|o| Local::<v8::Object>::try_from(o).ok())
-            {
+            if let Some(qact) = prop_obj(scope, xst, "qAct") {
                 ws_add(scope, qact, q);
             }
         }
@@ -643,9 +585,7 @@ unsafe extern "C" fn cb_gl_ext_call(info: *const FunctionCallbackInfo) {
                 set_err(scope, xst, 1280);
                 return;
             }
-            if let Some(qact) =
-                get_prop(scope, xst, "qAct").and_then(|o| Local::<v8::Object>::try_from(o).ok())
-            {
+            if let Some(qact) = prop_obj(scope, xst, "qAct") {
                 ws_add(scope, qact, q);
             }
         }
@@ -669,8 +609,7 @@ unsafe extern "C" fn cb_gl_ext_call(info: *const FunctionCallbackInfo) {
             ) {
                 return;
             }
-            let has = get_prop(scope, xst, "qAct")
-                .and_then(|o| Local::<v8::Object>::try_from(o).ok())
+            let has = prop_obj(scope, xst, "qAct")
                 .map(|qact| wm_has(scope, qact, q))
                 .unwrap_or(false);
             rv.set(v8::Boolean::new(scope, has).into());
@@ -694,9 +633,7 @@ unsafe extern "C" fn cb_gl_ext_call(info: *const FunctionCallbackInfo) {
             ) {
                 return;
             }
-            if let Some(qact) =
-                get_prop(scope, xst, "qAct").and_then(|o| Local::<v8::Object>::try_from(o).ok())
-            {
+            if let Some(qact) = prop_obj(scope, xst, "qAct") {
                 ws_delete(scope, qact, q);
             }
             if let Some(cur) = get_prop(scope, xst, "curQ") {
@@ -766,7 +703,7 @@ unsafe extern "C" fn cb_gl_ext_call(info: *const FunctionCallbackInfo) {
         }
         "WebGLDrawBuffers.drawBuffersWEBGL" => {
             let bufs = arr_arg(scope, a_obj, 0);
-            let is_iter = if let Ok(bo) = Local::<v8::Object>::try_from(bufs) {
+            let is_iter = if let Some(bo) = as_obj(bufs) {
                 let iter_sym: Local<v8::Name> = v8::Symbol::get_iterator(scope).into();
                 bo.get(scope, iter_sym.into())
                     .map(|v| v.is_function())
@@ -852,10 +789,7 @@ unsafe extern "C" fn cb_gl_ext_call(info: *const FunctionCallbackInfo) {
             set_prop(scope, xst, "provoking", cv.into());
         }
         "WebGLLoseContext.loseContext" => {
-            if get_prop(scope, xst, "lost")
-                .map(|v| v.boolean_value(scope))
-                .unwrap_or(false)
-            {
+            if prop_bool(scope, xst, "lost") {
                 return;
             }
             let tr = v8::Boolean::new(scope, true);
@@ -877,20 +811,13 @@ unsafe extern "C" fn cb_gl_ext_call(info: *const FunctionCallbackInfo) {
             }
         }
         "WebGLLoseContext.restoreContext" => {
-            let lost = get_prop(scope, xst, "lost")
-                .map(|v| v.boolean_value(scope))
-                .unwrap_or(false);
-            let restoring = get_prop(scope, xst, "restoring")
-                .map(|v| v.boolean_value(scope))
-                .unwrap_or(false);
-            let prevented = get_prop(scope, xst, "lostPrevented")
-                .map(|v| v.boolean_value(scope))
-                .unwrap_or(false);
+            let lost = prop_bool(scope, xst, "lost");
+            let restoring = prop_bool(scope, xst, "restoring");
+            let prevented = prop_bool(scope, xst, "lostPrevented");
             if !lost || restoring || !prevented {
                 return;
             }
-            let tr = v8::Boolean::new(scope, true);
-            set_prop(scope, xst, "restoring", tr.into());
+            set_prop_bool(scope, xst, "restoring", true);
             let c = wm_get(scope, cmap, base).unwrap_or_else(|| v8::undefined(scope).into());
             let pair = v8::Array::new(scope, 2);
             pair.set_index(scope, 0, xst.into());
@@ -902,15 +829,9 @@ unsafe extern "C" fn cb_gl_ext_call(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
-unsafe extern "C" fn cb_gl_ce_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_gl_ce_ctor(scope, global, args, mut rv) {
     if args.new_target().is_undefined() {
         throw_type_error(
             scope,
@@ -937,7 +858,7 @@ unsafe extern "C" fn cb_gl_ce_ctor(info: *const FunctionCallbackInfo) {
     ) else {
         return;
     };
-    let sm = if let Ok(io) = Local::<v8::Object>::try_from(init_v) {
+    let sm = if let Some(io) = as_obj(init_v) {
         if let Some(sv) = get_prop(scope, io, "statusMessage") {
             if !sv.is_undefined() && !sv.is_null() {
                 sv.to_rust_string_lossy(scope)
@@ -955,14 +876,9 @@ unsafe extern "C" fn cb_gl_ce_ctor(info: *const FunctionCallbackInfo) {
         wm_set(scope, sm_map, ev, sv.into());
     }
     rv.set(ev);
-}
+});
 
-unsafe extern "C" fn cb_gl_ce_status_message(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_gl_ce_status_message(scope, args, mut rv) {
     let Some(st) = get_state(scope, args.data()) else {
         return;
     };
@@ -975,7 +891,7 @@ unsafe extern "C" fn cb_gl_ce_status_message(info: *const FunctionCallbackInfo) 
         }
     }
     rv.set(v8_str(scope, "").into());
-}
+});
 
 pub(super) fn alloc_webgl_state<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -1041,9 +957,7 @@ pub(super) fn install_webgl_ext_and_event<'s>(
             set_prop(scope, desc, "get", getter.into());
             set_prop(scope, desc, "enumerable", tr.into());
             set_prop(scope, desc, "configurable", tr.into());
-            if let Some(obj_ctor) = get_prop(scope, global, "Object")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(obj_ctor) = prop_obj(scope, global, "Object") {
                 let sk = v8_str(scope, "statusMessage");
                 let _ = call_method(
                     scope,
@@ -1056,12 +970,8 @@ pub(super) fn install_webgl_ext_and_event<'s>(
         seal_iface(scope, ctor_obj, proto);
     }
 
-    if let Some(wgo) =
-        get_prop(scope, global, "WebGLObject").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        if let Some(wgp) =
-            get_prop(scope, wgo, "prototype").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+    if let Some(wgo) = prop_obj(scope, global, "WebGLObject") {
+        if let Some(wgp) = prop_obj(scope, wgo, "prototype") {
             let tag_sym: Local<v8::Name> = v8::Symbol::get_to_string_tag(scope).into();
             let tv = v8_str(scope, "WebGLObject");
             let _ =

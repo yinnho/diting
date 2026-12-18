@@ -4,11 +4,15 @@ use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
 use super::convert::throw_type_error;
 use super::finalize_window::make_native_fn;
 use super::navigator_persona_d1m::mk_fn;
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::Local;
 
 pub(super) use super::v8_util::promise_resolve;
 
 pub(super) use super::v8_util::promise_reject;
+use super::v8_util::{
+    as_arr, as_fn, as_obj, idx_fn, idx_str_lossy, prop_bool, prop_fn, prop_i32, prop_obj,
+    prop_str_lossy, webidl_cb,
+};
 
 pub(super) fn new_dom_exception<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -16,9 +20,7 @@ pub(super) fn new_dom_exception<'s>(
     msg: &str,
     name: Option<&str>,
 ) -> Local<'s, v8::Value> {
-    if let Some(ctor) = get_prop(scope, global, "DOMException")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    if let Some(ctor) = prop_fn(scope, global, "DOMException") {
         let m = v8_str(scope, msg);
         let inst = if let Some(n) = name {
             let nv = v8_str(scope, n);
@@ -108,12 +110,7 @@ pub(super) fn make_sw_registration<'s>(
     obj
 }
 
-pub(super) unsafe extern "C" fn cb_sub_method(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_sub_method(scope, args, mut rv) {
     let kind = args.data().int32_value(scope).unwrap_or(0);
     let global = scope.get_current_context().global(scope);
 
@@ -189,12 +186,12 @@ pub(super) unsafe extern "C" fn cb_sub_method(info: *const FunctionCallbackInfo)
                 &[a0, a1, a2],
             )
             .unwrap_or_else(|| v8::undefined(scope).into());
-            if let Ok(cb) = Local::<v8::Function>::try_from(args.get(0)) {
+            if let Some(cb) = as_fn(args.get(0)) {
                 let _ = cb.call(scope, global.into(), &[pos]);
             }
         }
         12 => {
-            if let Ok(cb) = Local::<v8::Function>::try_from(args.get(0)) {
+            if let Some(cb) = as_fn(args.get(0)) {
                 let lat = 50.1109 + (fp_rand(scope, global, 503) - 0.5) * 0.1;
                 let lon = 8.6821 + (fp_rand(scope, global, 504) - 0.5) * 0.1;
                 let acc = 10.0 + fp_rand(scope, global, 505) * 40.0;
@@ -213,7 +210,7 @@ pub(super) unsafe extern "C" fn cb_sub_method(info: *const FunctionCallbackInfo)
             rv.set(v8::Integer::new(scope, 0).into());
         }
         13 => {
-            if let Ok(cb) = Local::<v8::Function>::try_from(args.get(0)) {
+            if let Some(cb) = as_fn(args.get(0)) {
                 let a0 = v8::Number::new(scope, 0.0).into();
                 let a1 = v8::Number::new(scope, 5_000_000_000.0).into();
                 let _ = cb.call(scope, global.into(), &[a0, a1]);
@@ -244,8 +241,7 @@ pub(super) unsafe extern "C" fn cb_sub_method(info: *const FunctionCallbackInfo)
             }
         }
         15 => {
-            let loc = get_prop(scope, global, "location")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            let loc = prop_obj(scope, global, "location");
             let loc_href = loc
                 .and_then(|l| get_prop(scope, l, "href"))
                 .map(|v| v.to_rust_string_lossy(scope))
@@ -257,16 +253,11 @@ pub(super) unsafe extern "C" fn cb_sub_method(info: *const FunctionCallbackInfo)
             let su_res = {
                 v8::tc_scope!(let tc, scope);
                 let lh = v8_str(tc, &loc_href);
-                get_prop(tc, global, "URL")
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                prop_fn(tc, global, "URL")
                     .and_then(|u| u.new_instance(tc, &[args.get(0), lh.into()]))
                     .map(|u| {
-                        let href = get_prop(tc, u, "href")
-                            .map(|v| v.to_rust_string_lossy(tc))
-                            .unwrap_or_default();
-                        let origin = get_prop(tc, u, "origin")
-                            .map(|v| v.to_rust_string_lossy(tc))
-                            .unwrap_or_default();
+                        let href = prop_str_lossy(tc, u, "href").unwrap_or_default();
+                        let origin = prop_str_lossy(tc, u, "origin").unwrap_or_default();
                         (href, origin)
                     })
             };
@@ -281,14 +272,13 @@ pub(super) unsafe extern "C" fn cb_sub_method(info: *const FunctionCallbackInfo)
                 return;
             };
             let mut scope_str = dir_scope(&su_href);
-            if let Ok(opts) = Local::<v8::Object>::try_from(args.get(1)) {
+            if let Some(opts) = as_obj(args.get(1)) {
                 if let Some(sc_v) = get_prop(scope, opts, "scope") {
                     if sc_v.boolean_value(scope) {
                         let parsed = {
                             v8::tc_scope!(let tc, scope);
                             let lh = v8_str(tc, &loc_href);
-                            get_prop(tc, global, "URL")
-                                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                            prop_fn(tc, global, "URL")
                                 .and_then(|u| u.new_instance(tc, &[sc_v, lh.into()]))
                                 .and_then(|u| get_prop(tc, u, "href"))
                                 .map(|v| v.to_rust_string_lossy(tc))
@@ -321,10 +311,8 @@ pub(super) unsafe extern "C" fn cb_sub_method(info: *const FunctionCallbackInfo)
             let fp = call_global(scope, global, "fetch", &[hu_v.into()]);
             super::service_worker_d2::exit_internal_sw_fetch(scope, global);
             if let Some(fp) = fp {
-                if let Ok(po) = Local::<v8::Object>::try_from(fp) {
-                    if let Some(then_f) = get_prop(scope, po, "then")
-                        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                    {
+                if let Some(po) = as_obj(fp) {
+                    if let Some(then_f) = prop_fn(scope, po, "then") {
                         if let (Some(on_ok), Some(on_err)) = (
                             make_native_fn(scope, cb_sw_reg_then, "", 1, Some(ctx.into())),
                             make_native_fn(scope, cb_sw_reg_catch, "", 1, Some(ctx.into())),
@@ -365,8 +353,7 @@ pub(super) unsafe extern "C" fn cb_sub_method(info: *const FunctionCallbackInfo)
                 }
                 return;
             }
-            let mode = Local::<v8::Object>::try_from(opts_v)
-                .ok()
+            let mode = as_obj(opts_v)
                 .and_then(|o| get_prop(scope, o, "mode"))
                 .map(|v| v.to_rust_string_lossy(scope))
                 .filter(|s| s == "shared")
@@ -382,10 +369,8 @@ pub(super) unsafe extern "C" fn cb_sub_method(info: *const FunctionCallbackInfo)
             pair.set_index(scope, 1, lock.into());
             let u = v8::undefined(scope);
             if let Some(p) = promise_resolve(scope, global, u.into()) {
-                if let Ok(po) = Local::<v8::Object>::try_from(p) {
-                    if let Some(tf) = get_prop(scope, po, "then")
-                        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                    {
+                if let Some(po) = as_obj(p) {
+                    if let Some(tf) = prop_fn(scope, po, "then") {
                         if let Some(f) =
                             make_native_fn(scope, cb_locks_then, "", 0, Some(pair.into()))
                         {
@@ -430,8 +415,7 @@ pub(super) unsafe extern "C" fn cb_sub_method(info: *const FunctionCallbackInfo)
             }
         }
         21 => {
-            let name = Local::<v8::Object>::try_from(args.get(0))
-                .ok()
+            let name = as_obj(args.get(0))
                 .and_then(|o| get_prop(scope, o, "name"))
                 .filter(|v| !v.is_null_or_undefined())
                 .map(|v| v.to_rust_string_lossy(scope))
@@ -441,12 +425,10 @@ pub(super) unsafe extern "C" fn cb_sub_method(info: *const FunctionCallbackInfo)
             } else {
                 "granted"
             };
-            let proto = get_prop(scope, global, "PermissionStatus")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            let proto = prop_obj(scope, global, "PermissionStatus")
                 .and_then(|c| get_prop(scope, c, "prototype"))
                 .or_else(|| {
-                    get_prop(scope, global, "EventTarget")
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    prop_obj(scope, global, "EventTarget")
                         .and_then(|c| get_prop(scope, c, "prototype"))
                 })
                 .unwrap_or_else(|| v8::null(scope).into());
@@ -487,37 +469,21 @@ pub(super) unsafe extern "C" fn cb_sub_method(info: *const FunctionCallbackInfo)
         }
         _ => {}
     }
-}
+});
 
-pub(super) unsafe extern "C" fn cb_sw_reg_then(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(pub(super) fn cb_sw_reg_then(scope, global, args, mut rv) {
+    let Some(ctx) = as_arr(args.data()) else {
         return;
     };
-    let scope_str = ctx
-        .get_index(scope, 0)
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    let su_href = ctx
-        .get_index(scope, 1)
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    let Ok(r) = Local::<v8::Object>::try_from(args.get(0)) else {
+    let scope_str = idx_str_lossy(scope, ctx, 0).unwrap_or_default();
+    let su_href = idx_str_lossy(scope, ctx, 1).unwrap_or_default();
+    let Some(r) = as_obj(args.get(0)) else {
         return;
     };
-    let ok = get_prop(scope, r, "ok")
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(false);
+    let ok = prop_bool(scope, r, "ok");
     if !ok {
         super::service_worker_d2::clear_inflight_register(scope, global, &scope_str);
-        let status = get_prop(scope, r, "status")
-            .and_then(|v| v.int32_value(scope))
-            .unwrap_or(0);
+        let status = prop_i32(scope, r, "status").unwrap_or(0);
         throw_type_error(
             scope,
             &format!(
@@ -526,11 +492,9 @@ pub(super) unsafe extern "C" fn cb_sw_reg_then(info: *const FunctionCallbackInfo
         );
         return;
     }
-    let ct = get_prop(scope, r, "headers")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let ct = prop_obj(scope, r, "headers")
         .and_then(|h| {
-            let gf =
-                get_prop(scope, h, "get").and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+            let gf = prop_fn(scope, h, "get")?;
             let k = v8_str(scope, "content-type");
             gf.call(scope, h.into(), &[k.into()])
         })
@@ -561,25 +525,14 @@ pub(super) unsafe extern "C" fn cb_sw_reg_then(info: *const FunctionCallbackInfo
     ) {
         rv.set(reg_v);
     }
-}
+});
 
-pub(super) unsafe extern "C" fn cb_sw_reg_catch(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(pub(super) fn cb_sw_reg_catch(scope, global, args) {
+    let Some(ctx) = as_arr(args.data()) else {
         return;
     };
-    let scope_str = ctx
-        .get_index(scope, 0)
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    let su_href = ctx
-        .get_index(scope, 1)
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let scope_str = idx_str_lossy(scope, ctx, 0).unwrap_or_default();
+    let su_href = idx_str_lossy(scope, ctx, 1).unwrap_or_default();
     super::service_worker_d2::clear_inflight_register(scope, global, &scope_str);
     throw_type_error(
         scope,
@@ -587,22 +540,13 @@ pub(super) unsafe extern "C" fn cb_sw_reg_catch(info: *const FunctionCallbackInf
             "Failed to register a ServiceWorker for scope ('{scope_str}') with script ('{su_href}'): Registration failed - the worker script fetch failed."
         ),
     );
-}
+});
 
-pub(super) unsafe extern "C" fn cb_locks_then(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Ok(pair) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(pub(super) fn cb_locks_then(scope, global, args, mut rv) {
+    let Some(pair) = as_arr(args.data()) else {
         return;
     };
-    let Some(cb) = pair
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(cb) = idx_fn(scope, pair, 0) else {
         return;
     };
     let lock = pair
@@ -611,4 +555,4 @@ pub(super) unsafe extern "C" fn cb_locks_then(info: *const FunctionCallbackInfo)
     if let Some(res) = cb.call(scope, global.into(), &[lock]) {
         rv.set(res);
     }
-}
+});

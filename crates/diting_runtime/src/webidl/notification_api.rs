@@ -10,13 +10,15 @@ use super::finalize_window::{
     alloc_patch_slot, define_accessor, make_native_fn, new_weak_map, read_patch_slot, wm_get,
     wm_set, RawCb,
 };
+use super::v8_util::{
+    as_arr, as_fn, as_map, as_obj, as_set, idx_arr, idx_fn, idx_obj, idx_str_lossy, idx_u32, istr,
+    webidl_cb,
+};
 use super::value_families::{
     build_sub_iface, call_method, define_method_on, parse_optional_dict, reflect_construct,
     require_args, require_new, seal_iface,
 };
-use v8::{
-    FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, PropertyAttribute, ReturnValue,
-};
+use v8::{Local, Name, PropertyAttribute};
 
 pub(crate) fn notification_external_refs() -> [RawCb; 10] {
     [
@@ -42,11 +44,8 @@ fn object_freeze<'s>(
     global: Local<'_, v8::Object>,
     val: Local<'s, v8::Value>,
 ) -> Local<'s, v8::Value> {
-    let ok = v8::String::new(scope, "Object").unwrap();
-    if let Some(obj_ctor) = global
-        .get(scope, ok.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    let ok = istr(scope, b"Object");
+    if let Some(obj_ctor) = global.get(scope, ok.into()).and_then(as_obj) {
         if let Some(frozen) = call_method(scope, obj_ctor, "freeze", &[val]) {
             return frozen;
         }
@@ -59,12 +58,9 @@ pub(super) fn call_event_state_trusted(
     global: Local<v8::Object>,
     ev: Local<v8::Value>,
 ) {
-    let ek = v8::String::new(scope, "_eventState").unwrap();
-    if let Some(f) = global
-        .get(scope, ek.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
-        let k: Local<v8::Value> = v8::String::new(scope, "isTrusted").unwrap().into();
+    let ek = istr(scope, b"_eventState");
+    if let Some(f) = global.get(scope, ek.into()).and_then(as_fn) {
+        let k: Local<v8::Value> = istr(scope, b"isTrusted").into();
         let t: Local<v8::Value> = v8::Boolean::new(scope, true).into();
         let _ = f.call(scope, global.into(), &[ev, k, t]);
     }
@@ -78,26 +74,24 @@ fn resolve_url_against_doc(
     if raw.is_empty() {
         return String::new();
     }
-    let dk = v8::String::new(scope, "document").unwrap();
-    let base: Option<Local<v8::Value>> = global
-        .get(scope, dk.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|doc| {
-            let bk = v8::String::new(scope, "baseURI").unwrap();
-            let uk = v8::String::new(scope, "URL").unwrap();
-            let b = doc.get(scope, bk.into());
-            if let Some(bv) = b {
-                if bv.boolean_value(scope) {
-                    return Some(bv);
+    let dk = istr(scope, b"document");
+    let base: Option<Local<v8::Value>> =
+        global
+            .get(scope, dk.into())
+            .and_then(as_obj)
+            .and_then(|doc| {
+                let bk = istr(scope, b"baseURI");
+                let uk = istr(scope, b"URL");
+                let b = doc.get(scope, bk.into());
+                if let Some(bv) = b {
+                    if bv.boolean_value(scope) {
+                        return Some(bv);
+                    }
                 }
-            }
-            doc.get(scope, uk.into())
-        });
-    let url_k = v8::String::new(scope, "URL").unwrap();
-    let Some(url_ctor) = global
-        .get(scope, url_k.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+                doc.get(scope, uk.into())
+            });
+    let url_k = istr(scope, b"URL");
+    let Some(url_ctor) = global.get(scope, url_k.into()).and_then(as_fn) else {
         return String::new();
     };
     let raw_v: Local<v8::Value> = v8::String::new(scope, raw).unwrap().into();
@@ -110,7 +104,7 @@ fn resolve_url_against_doc(
     let Some(u) = inst else {
         return String::new();
     };
-    let hk = v8::String::new(tc, "href").unwrap();
+    let hk = istr(tc, b"href");
     u.get(tc, hk.into())
         .map(|v| v.to_rust_string_lossy(tc))
         .unwrap_or_default()
@@ -127,11 +121,11 @@ fn find_uncloneable<'s>(
         // (ECMA-262 §7.1.17); format via `String(v)` inside a TryCatch so no
         // stray exception leaks ahead of the caller's `DataCloneError`.
         v8::tc_scope!(let tc, scope);
-        let sk = v8::String::new(tc, "String").unwrap();
+        let sk = istr(tc, b"String");
         let g = tc.get_current_context().global(tc);
         return g
             .get(tc, sk.into())
-            .and_then(|f| Local::<v8::Function>::try_from(f).ok())
+            .and_then(as_fn)
             .and_then(|f| f.call(tc, g.into(), &[v]))
             .map(|s| s.to_rust_string_lossy(tc));
     }
@@ -142,14 +136,12 @@ fn find_uncloneable<'s>(
     if !v.is_object() || v.is_null() || depth > 8 || seen.len() > 128 {
         return None;
     }
-    let Ok(obj) = Local::<v8::Object>::try_from(v) else {
-        return None;
-    };
+    let obj = as_obj(v)?;
     if seen.iter().any(|s| s.strict_equals(obj.into())) {
         return None;
     }
     seen.push(obj);
-    if let Ok(map) = Local::<v8::Map>::try_from(v) {
+    if let Some(map) = as_map(v) {
         let arr = map.as_array(scope);
         for i in 0..arr.length() {
             if let Some(el) = arr.get_index(scope, i) {
@@ -160,7 +152,7 @@ fn find_uncloneable<'s>(
         }
         return None;
     }
-    if let Ok(set) = Local::<v8::Set>::try_from(v) {
+    if let Some(set) = as_set(v) {
         let arr = set.as_array(scope);
         for i in 0..arr.length() {
             if let Some(el) = arr.get_index(scope, i) {
@@ -171,7 +163,7 @@ fn find_uncloneable<'s>(
         }
         return None;
     }
-    if let Ok(arr) = Local::<v8::Array>::try_from(v) {
+    if let Some(arr) = as_arr(v) {
         for i in 0..arr.length() {
             if let Some(el) = arr.get_index(scope, i) {
                 if let Some(bad) = find_uncloneable(scope, el, depth + 1, seen) {
@@ -217,53 +209,32 @@ const NOTIF_FIELDS: &[&str] = &[
 ];
 const NOTIF_DIRS: &[&str] = &["auto", "ltr", "rtl"];
 
-unsafe extern "C" fn cb_notif_fire_error(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Ok(n) = Local::<v8::Object>::try_from(args.data()) else {
+webidl_cb!(fn cb_notif_fire_error(scope, args) {
+    let Some(n) = as_obj(args.data()) else {
         return;
     };
     let global = scope.get_current_context().global(scope);
-    let ek = v8::String::new(scope, "Event").unwrap();
-    let Some(ev_ctor) = global
-        .get(scope, ek.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let ek = istr(scope, b"Event");
+    let Some(ev_ctor) = global.get(scope, ek.into()).and_then(as_fn) else {
         return;
     };
-    let err_s: Local<v8::Value> = v8::String::new(scope, "error").unwrap().into();
+    let err_s: Local<v8::Value> = istr(scope, b"error").into();
     let Some(ev) = ev_ctor.new_instance(scope, &[err_s]) else {
         return;
     };
     call_event_state_trusted(scope, global, ev.into());
     let _ = call_method(scope, n, "dispatchEvent", &[ev.into()]);
-}
+});
 
-unsafe extern "C" fn cb_notif_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
+webidl_cb!(fn cb_notif_ctor(scope, args, mut rv) {
     const PRE: &str = "Failed to construct 'Notification'";
     if !require_new(scope, &args, PRE) || !require_args(scope, args.length(), 1, PRE) {
         return;
     }
-    let Some(data) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
-    let (Some(wm), Some(perm_box)) = (
-        data.get_index(scope, 0)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        data.get_index(scope, 1)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok()),
-    ) else {
+    let (Some(wm), Some(perm_box)) = (idx_obj(scope, data, 0), idx_arr(scope, data, 1)) else {
         return;
     };
     let Some(title) = dom_string(scope, args.get(0), PRE) else {
@@ -296,7 +267,7 @@ unsafe extern "C" fn cb_notif_ctor(info: *const FunctionCallbackInfo) {
         // WebIDL lexicographic read order:
         // actions, badge, body, data, dir, icon, image, lang, renotify,
         // requireInteraction, silent, tag, timestamp, vibrate
-        let k = v8::String::new(scope, "actions").unwrap();
+        let k = istr(scope, b"actions");
         let Some(v) = o.get(scope, k.into()) else {
             return;
         };
@@ -307,7 +278,7 @@ unsafe extern "C" fn cb_notif_ctor(info: *const FunctionCallbackInfo) {
             actions_len = items.len() as u32;
         }
 
-        let k = v8::String::new(scope, "badge").unwrap();
+        let k = istr(scope, b"badge");
         let Some(v) = o.get(scope, k.into()) else {
             return;
         };
@@ -318,7 +289,7 @@ unsafe extern "C" fn cb_notif_ctor(info: *const FunctionCallbackInfo) {
             badge = resolve_url_against_doc(scope, global, &s);
         }
 
-        let k = v8::String::new(scope, "body").unwrap();
+        let k = istr(scope, b"body");
         let Some(v) = o.get(scope, k.into()) else {
             return;
         };
@@ -329,13 +300,13 @@ unsafe extern "C" fn cb_notif_ctor(info: *const FunctionCallbackInfo) {
             body = s;
         }
 
-        let k = v8::String::new(scope, "data").unwrap();
+        let k = istr(scope, b"data");
         let Some(v) = o.get(scope, k.into()) else {
             return;
         };
         data_raw = v;
 
-        let k = v8::String::new(scope, "dir").unwrap();
+        let k = istr(scope, b"dir");
         let Some(v) = o.get(scope, k.into()) else {
             return;
         };
@@ -347,7 +318,7 @@ unsafe extern "C" fn cb_notif_ctor(info: *const FunctionCallbackInfo) {
             dir = d;
         }
 
-        let k = v8::String::new(scope, "icon").unwrap();
+        let k = istr(scope, b"icon");
         let Some(v) = o.get(scope, k.into()) else {
             return;
         };
@@ -358,7 +329,7 @@ unsafe extern "C" fn cb_notif_ctor(info: *const FunctionCallbackInfo) {
             icon = resolve_url_against_doc(scope, global, &s);
         }
 
-        let k = v8::String::new(scope, "image").unwrap();
+        let k = istr(scope, b"image");
         let Some(v) = o.get(scope, k.into()) else {
             return;
         };
@@ -366,7 +337,7 @@ unsafe extern "C" fn cb_notif_ctor(info: *const FunctionCallbackInfo) {
             return;
         }
 
-        let k = v8::String::new(scope, "lang").unwrap();
+        let k = istr(scope, b"lang");
         let Some(v) = o.get(scope, k.into()) else {
             return;
         };
@@ -377,25 +348,25 @@ unsafe extern "C" fn cb_notif_ctor(info: *const FunctionCallbackInfo) {
             lang = s;
         }
 
-        let k = v8::String::new(scope, "renotify").unwrap();
+        let k = istr(scope, b"renotify");
         let Some(v) = o.get(scope, k.into()) else {
             return;
         };
         renotify = boolean(scope, v);
 
-        let k = v8::String::new(scope, "requireInteraction").unwrap();
+        let k = istr(scope, b"requireInteraction");
         let Some(v) = o.get(scope, k.into()) else {
             return;
         };
         require_interaction = boolean(scope, v);
 
-        let k = v8::String::new(scope, "silent").unwrap();
+        let k = istr(scope, b"silent");
         let Some(v) = o.get(scope, k.into()) else {
             return;
         };
         silent = boolean(scope, v);
 
-        let k = v8::String::new(scope, "tag").unwrap();
+        let k = istr(scope, b"tag");
         let Some(v) = o.get(scope, k.into()) else {
             return;
         };
@@ -406,7 +377,7 @@ unsafe extern "C" fn cb_notif_ctor(info: *const FunctionCallbackInfo) {
             tag = s;
         }
 
-        let k = v8::String::new(scope, "timestamp").unwrap();
+        let k = istr(scope, b"timestamp");
         let Some(v) = o.get(scope, k.into()) else {
             return;
         };
@@ -417,14 +388,14 @@ unsafe extern "C" fn cb_notif_ctor(info: *const FunctionCallbackInfo) {
             timestamp = Some(u as f64);
         }
 
-        let k = v8::String::new(scope, "vibrate").unwrap();
+        let k = istr(scope, b"vibrate");
         let Some(v) = o.get(scope, k.into()) else {
             return;
         };
         if !v.is_undefined() {
             let mut pat = Vec::new();
             let is_iter = if v.is_object() && !v.is_null() && !v.is_function() {
-                if let Ok(vo) = Local::<v8::Object>::try_from(v) {
+                if let Some(vo) = as_obj(v) {
                     let sym = v8::Symbol::get_iterator(scope);
                     vo.get(scope, sym.into()).is_some_and(|f| f.is_function())
                 } else {
@@ -482,10 +453,10 @@ unsafe extern "C" fn cb_notif_ctor(info: *const FunctionCallbackInfo) {
     let ts = match timestamp {
         Some(n) => n,
         None => {
-            let dk = v8::String::new(scope, "Date").unwrap();
+            let dk = istr(scope, b"Date");
             global
                 .get(scope, dk.into())
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
                 .and_then(|d| call_method(scope, d, "now", &[]))
                 .and_then(|v| v.number_value(scope))
                 .unwrap_or(0.0)
@@ -511,10 +482,8 @@ unsafe extern "C" fn cb_notif_ctor(info: *const FunctionCallbackInfo) {
     let cloned_data: Local<v8::Value> = if data_raw.is_null_or_undefined() {
         v8::null(scope).into()
     } else {
-        let sck = v8::String::new(scope, "structuredClone").unwrap();
-        let sc_fn = global
-            .get(scope, sck.into())
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok());
+        let sck = istr(scope, b"structuredClone");
+        let sc_fn = global.get(scope, sck.into()).and_then(as_fn);
         let cloned = if let Some(f) = sc_fn {
             v8::tc_scope!(let tc, scope);
             match f.call(tc, global.into(), &[data_raw]) {
@@ -522,9 +491,9 @@ unsafe extern "C" fn cb_notif_ctor(info: *const FunctionCallbackInfo) {
                 None => {
                     let msg = tc
                         .exception()
-                        .and_then(|e| Local::<v8::Object>::try_from(e).ok())
+                        .and_then(as_obj)
                         .and_then(|eo| {
-                            let mk = v8::String::new(tc, "message").unwrap();
+                            let mk = istr(tc, b"message");
                             eo.get(tc, mk.into())
                         })
                         .map(|m| m.to_rust_string_lossy(tc))
@@ -579,18 +548,15 @@ unsafe extern "C" fn cb_notif_ctor(info: *const FunctionCallbackInfo) {
     fields.set_index(scope, 12, cloned_data);
     fields.set_index(scope, 13, frozen_actions);
 
-    let kh = v8::String::new(scope, "h").unwrap();
-    let kf = v8::String::new(scope, "f").unwrap();
-    let kc = v8::String::new(scope, "c").unwrap();
+    let kh = istr(scope, b"h");
+    let kf = istr(scope, b"f");
+    let kc = istr(scope, b"c");
     let _ = st.set(scope, kh.into(), handlers.into());
     let _ = st.set(scope, kf.into(), fields.into());
     let _ = st.set(scope, kc.into(), v8::Boolean::new(scope, false).into());
     wm_set(scope, wm, self_v, st.into());
 
-    let perm = perm_box
-        .get_index(scope, 0)
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_else(|| "default".to_string());
+    let perm = idx_str_lossy(scope, perm_box, 0).unwrap_or_else(|| "default".to_string());
     if perm != "granted" {
         if let Some(fire_fn) = v8::Function::builder_raw(cb_notif_fire_error)
             .data(self_v)
@@ -602,82 +568,48 @@ unsafe extern "C" fn cb_notif_ctor(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set(self_v);
-}
+});
 
-unsafe extern "C" fn cb_notif_handler_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(data) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_notif_handler_get(scope, args, mut rv) {
+    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         illegal_invocation(scope);
         return;
     };
-    let Some(wm) = data
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(wm) = idx_obj(scope, data, 0) else {
         illegal_invocation(scope);
         return;
     };
-    let idx = data
-        .get_index(scope, 1)
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
-    let Some(st) =
-        wm_get(scope, wm, args.this().into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let idx = idx_u32(scope, data, 1).unwrap_or(0);
+    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
         illegal_invocation(scope);
         return;
     };
-    let kh = v8::String::new(scope, "h").unwrap();
+    let kh = istr(scope, b"h");
     if let Some(val) = st
         .get(scope, kh.into())
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        .and_then(as_arr)
         .and_then(|a| a.get_index(scope, idx))
     {
         rv.set(val);
     }
-}
+});
 
-unsafe extern "C" fn cb_notif_handler_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(data) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_notif_handler_set(scope, args) {
+    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         illegal_invocation(scope);
         return;
     };
-    let Some(wm) = data
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(wm) = idx_obj(scope, data, 0) else {
         illegal_invocation(scope);
         return;
     };
-    let idx = data
-        .get_index(scope, 1)
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
-    let Some(st) =
-        wm_get(scope, wm, args.this().into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let idx = idx_u32(scope, data, 1).unwrap_or(0);
+    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
         illegal_invocation(scope);
         return;
     };
-    let kh = v8::String::new(scope, "h").unwrap();
-    if let Some(arr) = st
-        .get(scope, kh.into())
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    let kh = istr(scope, b"h");
+    if let Some(arr) = st.get(scope, kh.into()).and_then(as_arr) {
         let v = args.get(0);
         let next: Local<v8::Value> = if v.is_function() {
             v
@@ -686,123 +618,72 @@ unsafe extern "C" fn cb_notif_handler_set(info: *const FunctionCallbackInfo) {
         };
         arr.set_index(scope, idx, next);
     }
-}
+});
 
-unsafe extern "C" fn cb_notif_field_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(data) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_notif_field_get(scope, args, mut rv) {
+    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         illegal_invocation(scope);
         return;
     };
-    let Some(wm) = data
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(wm) = idx_obj(scope, data, 0) else {
         illegal_invocation(scope);
         return;
     };
-    let idx = data
-        .get_index(scope, 1)
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
-    let Some(st) =
-        wm_get(scope, wm, args.this().into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let idx = idx_u32(scope, data, 1).unwrap_or(0);
+    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
         illegal_invocation(scope);
         return;
     };
-    let kf = v8::String::new(scope, "f").unwrap();
+    let kf = istr(scope, b"f");
     if let Some(val) = st
         .get(scope, kf.into())
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        .and_then(as_arr)
         .and_then(|a| a.get_index(scope, idx))
     {
         rv.set(val);
     }
-}
+});
 
-unsafe extern "C" fn cb_notif_close(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(wm) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_notif_close(scope, args) {
+    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
         illegal_invocation(scope);
         return;
     };
-    let Some(st) =
-        wm_get(scope, wm, args.this().into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
         illegal_invocation(scope);
         return;
     };
-    let kc = v8::String::new(scope, "c").unwrap();
+    let kc = istr(scope, b"c");
     let _ = st.set(scope, kc.into(), v8::Boolean::new(scope, true).into());
-}
+});
 
-unsafe extern "C" fn cb_notif_perm_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
-    if let Some(perm_box) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+webidl_cb!(fn cb_notif_perm_get(scope, args, mut rv) {
+    if let Some(perm_box) = read_patch_slot(scope, args.data()).and_then(as_arr) {
         if let Some(v) = perm_box.get_index(scope, 0) {
             rv.set(v);
             return;
         }
     }
-    rv.set(v8::String::new(scope, "default").unwrap().into());
-}
+    rv.set(istr(scope, b"default").into());
+});
 
-unsafe extern "C" fn cb_notif_max_actions_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_notif_max_actions_get(scope, mut rv) {
     rv.set(v8::Integer::new(scope, 2).into());
-}
+});
 
-unsafe extern "C" fn cb_notif_perm_cb(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Ok(pair) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_notif_perm_cb(scope, args) {
+    let Some(pair) = as_arr(args.data()) else {
         return;
     };
-    let (Some(cb), Some(res)) = (
-        pair.get_index(scope, 0)
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
-        pair.get_index(scope, 1),
-    ) else {
+    let (Some(cb), Some(res)) = (idx_fn(scope, pair, 0), pair.get_index(scope, 1)) else {
         return;
     };
     let undef: Local<v8::Value> = v8::undefined(scope).into();
     v8::tc_scope!(let tc, scope);
     let _ = cb.call(tc, undef, &[res]);
-}
+});
 
-unsafe extern "C" fn cb_notif_req_perm(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
+webidl_cb!(fn cb_notif_req_perm(scope, args, mut rv) {
     let cb = args.get(0);
     if !cb.is_undefined() && !cb.is_function() {
         fail(
@@ -812,17 +693,12 @@ unsafe extern "C" fn cb_notif_req_perm(info: *const FunctionCallbackInfo) {
         );
         return;
     }
-    let Some(perm_box) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(perm_box) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
-    let cur = perm_box
-        .get_index(scope, 0)
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_else(|| "default".to_string());
+    let cur = idx_str_lossy(scope, perm_box, 0).unwrap_or_else(|| "default".to_string());
     let next_str = if cur == "default" {
-        let d: Local<v8::Value> = v8::String::new(scope, "denied").unwrap().into();
+        let d: Local<v8::Value> = istr(scope, b"denied").into();
         perm_box.set_index(scope, 0, d);
         "denied"
     } else {
@@ -848,7 +724,7 @@ unsafe extern "C" fn cb_notif_req_perm(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set(promise.into());
-}
+});
 
 pub fn install_notification_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let Some(h) = obj_helpers(scope, global) else {
@@ -857,7 +733,7 @@ pub fn install_notification_api(scope: &mut v8::PinScope<'_, '_>, global: Local<
     // --- Notification ---
     if let Some(wm) = new_weak_map(scope, global) {
         let perm_box = v8::Array::new(scope, 1);
-        perm_box.set_index(scope, 0, v8::String::new(scope, "default").unwrap().into());
+        perm_box.set_index(scope, 0, istr(scope, b"default").into());
 
         let ctor_data = v8::Array::new(scope, 2);
         ctor_data.set_index(scope, 0, wm.into());
@@ -924,13 +800,13 @@ pub fn install_notification_api(scope: &mut v8::PinScope<'_, '_>, global: Local<
                 0,
                 Some(perm_slot),
             ) {
-                let pk: Local<Name> = v8::String::new(scope, "permission").unwrap().into();
+                let pk: Local<Name> = istr(scope, b"permission").into();
                 define_accessor(scope, &h, ctor_obj, pk, Some(gf), None, true, true);
             }
             if let Some(gf) =
                 make_native_fn(scope, cb_notif_max_actions_get, "get maxActions", 0, None)
             {
-                let mk: Local<Name> = v8::String::new(scope, "maxActions").unwrap().into();
+                let mk: Local<Name> = istr(scope, b"maxActions").into();
                 define_accessor(scope, &h, ctor_obj, mk, Some(gf), None, true, true);
             }
             if let Some(rf) = make_native_fn(
@@ -940,7 +816,7 @@ pub fn install_notification_api(scope: &mut v8::PinScope<'_, '_>, global: Local<
                 0,
                 Some(perm_slot),
             ) {
-                let rk = v8::String::new(scope, "requestPermission").unwrap();
+                let rk = istr(scope, b"requestPermission");
                 let _ = ctor_obj.define_own_property(
                     scope,
                     rk.into(),

@@ -7,11 +7,15 @@
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
+use v8::{Local, PropertyAttribute};
 
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
 use super::convert::{new_dom_exception, throw_type_error};
 use super::finalize_window::make_native_fn;
+use super::v8_util::{
+    as_fn, as_obj, prop_bool, prop_fn, prop_obj, prop_str, set_prop_bool, set_prop_f64,
+    set_prop_i32, set_prop_str, webidl_cb,
+};
 use super::worker_classic_d1m::{
     define_readonly_self, extract_data_url_mime, format_worker_err_details, make_error_event,
     stamp_worker_priv_state,
@@ -144,13 +148,10 @@ fn compute_worker_origin_and_location<'s>(
     ] {
         set_prop(scope, wloc_state, k, empty_s.into());
     }
-    let href_v = v8_str(scope, effective_url);
-    set_prop(scope, wloc_state, "href", href_v.into());
+    set_prop_str(scope, wloc_state, "href", effective_url);
     {
         v8::tc_scope!(let tc, scope);
-        if let Some(u_ctor) =
-            get_prop(tc, global, "URL").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        {
+        if let Some(u_ctor) = prop_fn(tc, global, "URL") {
             let uv = v8_str(tc, effective_url);
             if let Some(parsed) = u_ctor.new_instance(tc, &[uv.into()]) {
                 for k in [
@@ -169,8 +170,7 @@ fn compute_worker_origin_and_location<'s>(
     }
     let low = effective_url.to_ascii_lowercase();
     let resolved_origin = if low.starts_with("data:") {
-        let ns = v8_str(scope, "null");
-        set_prop(scope, wloc_state, "origin", ns.into());
+        set_prop_str(scope, wloc_state, "origin", "null");
         "null".to_string()
     } else if low.starts_with("blob:") {
         let bo = crate::worker_bridge::extract_blob_url_origin(effective_url);
@@ -179,25 +179,17 @@ fn compute_worker_origin_and_location<'s>(
         } else {
             bo
         };
-        let ov = v8_str(scope, &eff);
-        set_prop(scope, wloc_state, "origin", ov.into());
+        set_prop_str(scope, wloc_state, "origin", &eff);
         eff
     } else {
-        get_prop(scope, wloc_state, "origin")
-            .filter(|v| v.is_string())
-            .map(|v| v.to_rust_string_lossy(scope))
+        prop_str(scope, wloc_state, "origin")
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| caller_origin.to_string())
     };
     (resolved_origin, wloc_state)
 }
 
-unsafe extern "C" fn cb_dwgs_on_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_dwgs_on_get(scope, args, mut rv) {
     let kind = args.data().int32_value(scope).unwrap_or(0);
     let key_name = match kind {
         1 => "diting#dwgs_onmsgerr",
@@ -211,13 +203,9 @@ unsafe extern "C" fn cb_dwgs_on_get(info: *const FunctionCallbackInfo) {
         .filter(|v| v.is_object() && !v.is_null())
         .unwrap_or_else(|| v8::null(scope).into());
     rv.set(val);
-}
+});
 
-unsafe extern "C" fn cb_dwgs_on_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_dwgs_on_set(scope, args) {
     let kind = args.data().int32_value(scope).unwrap_or(0);
     let (key_name, ev_type) = match kind {
         1 => ("diting#dwgs_onmsgerr", Some("messageerror")),
@@ -241,13 +229,9 @@ unsafe extern "C" fn cb_dwgs_on_set(info: *const FunctionCallbackInfo) {
         };
         crate::native::event_target::sync_on_handler_listener(scope, global, ev_name, listener_v);
     }
-}
+});
 
-unsafe extern "C" fn cb_dwgs_post_message(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_dwgs_post_message(scope, args) {
     if args.length() < 1 {
         throw_type_error(
             scope,
@@ -268,11 +252,9 @@ unsafe extern "C" fn cb_dwgs_post_message(info: *const FunctionCallbackInfo) {
             b.send_outbound(WorkerOutboundEvent::Message(payload));
         }
     });
-}
+});
 
-unsafe extern "C" fn cb_dwgs_close(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_dwgs_close(scope) {
     let _ = with_worker_self_bridge(scope, |b| {
         b.closing.store(true, Ordering::SeqCst);
     });
@@ -281,7 +263,7 @@ unsafe extern "C" fn cb_dwgs_close(info: *const FunctionCallbackInfo) {
     define_hidden_overwrite(scope, global, "_closing", tv.into());
     define_hidden_overwrite(scope, global, "_closed", tv.into());
     close_dedicated_worker_scope_ports_and_children(scope);
-}
+});
 
 fn decode_data_script_in_realm(
     scope: &mut v8::PinScope<'_, '_>,
@@ -307,8 +289,7 @@ fn resolve_worker_import_script_url(
 ) -> Option<String> {
     let try_parse = |sc: &mut v8::PinScope<'_, '_>, u: &str, b: Option<&str>| -> Option<String> {
         v8::tc_scope!(let tc, sc);
-        let u_ctor =
-            get_prop(tc, global, "URL").and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+        let u_ctor = prop_fn(tc, global, "URL")?;
         let uv = v8_str(tc, u);
         let inst = match b {
             Some(base_s) if !base_s.is_empty() => {
@@ -350,7 +331,7 @@ pub(super) fn stamp_direct_script_err_loc<'s>(
     msg_opt: Option<Local<'s, v8::Message>>,
     script_url: &str,
 ) {
-    let Ok(err_obj) = Local::<v8::Object>::try_from(err) else {
+    let Some(err_obj) = as_obj(err) else {
         return;
     };
     let fk = priv_key(scope, "diting#err_file");
@@ -388,7 +369,7 @@ fn throw_worker_dom_exception_at_callsite(
     name: &str,
 ) {
     let exc = new_dom_exception(scope, message, name);
-    if let Ok(err_obj) = Local::<v8::Object>::try_from(exc) {
+    if let Some(err_obj) = as_obj(exc) {
         if let Some(trace) = v8::StackTrace::current_stack_trace(scope, 8) {
             let count = trace.get_frame_count().min(8);
             for i in 0..count {
@@ -423,12 +404,7 @@ fn throw_worker_dom_exception_at_callsite(
     scope.throw_exception(exc);
 }
 
-unsafe extern "C" fn cb_threaded_import_scripts(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-
+webidl_cb!(fn cb_threaded_import_scripts(scope, args) {
     let meta = with_worker_self_bridge(scope, |b| {
         (
             b.is_module,
@@ -518,8 +494,7 @@ unsafe extern "C" fn cb_threaded_import_scripts(info: *const FunctionCallbackInf
             return;
         }
         let low = resolved.to_ascii_lowercase();
-        let start_t = get_prop(scope, global, "performance")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        let start_t = prop_obj(scope, global, "performance")
             .and_then(|p| call_method(scope, p, "now", &[]))
             .and_then(|v| v.number_value(scope))
             .unwrap_or(0.0);
@@ -557,27 +532,20 @@ unsafe extern "C" fn cb_threaded_import_scripts(info: *const FunctionCallbackInf
         }
         let low_final = final_url.to_ascii_lowercase();
         if low_final.starts_with("http:") || low_final.starts_with("https:") {
-            if let Some(perf) = get_prop(scope, global, "performance")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(perf) = prop_obj(scope, global, "performance") {
                 let end_t = call_method(scope, perf, "now", &[])
                     .and_then(|v| v.number_value(scope))
                     .unwrap_or(start_t);
                 let rec = v8::Object::new(scope);
-                let nv = v8_str(scope, &final_url);
-                set_prop(scope, rec, "name", nv.into());
-                let stv = v8::Number::new(scope, start_t);
-                set_prop(scope, rec, "startTime", stv.into());
-                let durv = v8::Number::new(scope, (end_t - start_t).max(0.0));
-                set_prop(scope, rec, "duration", durv.into());
-                let init_s = v8_str(scope, "other");
-                set_prop(scope, rec, "initiatorType", init_s.into());
+                set_prop_str(scope, rec, "name", &final_url);
+                set_prop_f64(scope, rec, "startTime", start_t);
+                set_prop_f64(scope, rec, "duration", (end_t - start_t).max(0.0));
+                set_prop_str(scope, rec, "initiatorType", "other");
                 let sz = v8::Number::new(scope, code_src.len() as f64);
                 set_prop(scope, rec, "transferSize", sz.into());
                 set_prop(scope, rec, "encodedBodySize", sz.into());
                 set_prop(scope, rec, "decodedBodySize", sz.into());
-                let stsv = v8::Integer::new(scope, 200);
-                set_prop(scope, rec, "responseStatus", stsv.into());
+                set_prop_i32(scope, rec, "responseStatus", 200);
                 v8::tc_scope!(let tc, scope);
                 let _ = call_method(tc, perf, "_recordResource", &[rec.into()]);
             }
@@ -652,14 +620,9 @@ unsafe extern "C" fn cb_threaded_import_scripts(info: *const FunctionCallbackInf
             return;
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_worker_report_uncaught_error(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_worker_report_uncaught_error(scope, global, args) {
     let err = args.get(0);
     let fallback_url = with_worker_self_bridge(scope, |b| b.effective_url.clone())
         .or_else(|| {
@@ -669,7 +632,7 @@ unsafe extern "C" fn cb_worker_report_uncaught_error(info: *const FunctionCallba
         })
         .unwrap_or_default();
     report_dedicated_worker_exception(scope, global, err, &fallback_url);
-}
+});
 
 pub fn report_dedicated_worker_exception(
     scope: &mut v8::PinScope<'_, '_>,
@@ -678,8 +641,7 @@ pub fn report_dedicated_worker_exception(
     fallback_url: &str,
 ) {
     let muted_pk = priv_key(scope, "diting#muted_script_err");
-    let is_muted = Local::<v8::Object>::try_from(err)
-        .ok()
+    let is_muted = as_obj(err)
         .and_then(|o| o.get_private(scope, muted_pk))
         .is_some_and(|v| v.boolean_value(scope));
     let (msg, filename, lineno, colno, err_for_ev) = if is_muted {
@@ -721,10 +683,7 @@ pub fn report_dedicated_worker_exception(
     let mut nested_err: Option<Local<v8::Value>> = None;
     if let Some(ev) = make_error_event(scope, global, &msg, &filename, lineno, colno, err_for_ev) {
         let onerr_pk = priv_key(scope, "diting#dwgs_onerr");
-        if let Some(onerr_fn) = global
-            .get_private(scope, onerr_pk)
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        {
+        if let Some(onerr_fn) = global.get_private(scope, onerr_pk).and_then(as_fn) {
             v8::tc_scope!(let tc, scope);
             let mv = v8_str(tc, &msg);
             let fn_v = v8_str(tc, &filename);
@@ -763,7 +722,7 @@ pub fn report_dedicated_worker_exception(
                 }
             }
         }
-        handled = get_prop(scope, ev, "defaultPrevented").is_some_and(|v| v.boolean_value(scope));
+        handled = prop_bool(scope, ev, "defaultPrevented");
     }
 
     let _ = global.set_private(scope, in_err_pk, fv.into());
@@ -798,10 +757,8 @@ pub fn dress_dedicated_worker_global_scope(
 ) {
     let global = scope.get_current_context().global(scope);
 
-    let saved_crypto =
-        get_prop(scope, global, "crypto").and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    let saved_nav_subs: Vec<(&str, Local<v8::Value>)> = get_prop(scope, global, "navigator")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let saved_crypto = prop_obj(scope, global, "crypto");
+    let saved_nav_subs: Vec<(&str, Local<v8::Value>)> = prop_obj(scope, global, "navigator")
         .map(|gnav| {
             let mut v = Vec::new();
             for prop in [
@@ -851,24 +808,18 @@ pub fn dress_dedicated_worker_global_scope(
     if let Some(bag) = ifaces {
         if let Some(dwgs_p) = get_prop(scope, bag, "_dwgsProto") {
             let tag_sym: Local<v8::Value> = v8::Symbol::get_to_string_tag(scope).into();
-            if let Some(real_global) = global
-                .get_prototype(scope)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(real_global) = global.get_prototype(scope).and_then(as_obj) {
                 let _ = real_global.delete(scope, tag_sym);
                 let _ = real_global.set_prototype(scope, dwgs_p);
             }
             let _ = global.delete(scope, tag_sym);
-            if let Some(obj_ctor) = get_prop(scope, global, "Object")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(obj_ctor) = prop_obj(scope, global, "Object") {
                 let _ = call_method(scope, obj_ctor, "setPrototypeOf", &[global.into(), dwgs_p]);
             }
         }
     }
 
-    let win_slot = get_prop(scope, global, "__ditingWinSlot")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let win_slot = prop_obj(scope, global, "__ditingWinSlot");
     let hide_tok = get_prop(scope, global, "__ditingWinSlotHide")
         .unwrap_or_else(|| v8::undefined(scope).into());
 
@@ -989,9 +940,7 @@ pub fn dress_dedicated_worker_global_scope(
                     global.define_own_property(scope, k.into(), c, PropertyAttribute::DONT_ENUM);
             }
         }
-        if let Some(dwgs_p) =
-            get_prop(scope, bag, "_dwgsProto").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(dwgs_p) = prop_obj(scope, bag, "_dwgsProto") {
             for (nm, kind) in [("onmessage", 0i32), ("onmessageerror", 1), ("onerror", 2)] {
                 let dv = v8::Integer::new(scope, kind);
                 if let (Some(gf), Some(sf)) = (
@@ -1025,12 +974,8 @@ pub fn dress_dedicated_worker_global_scope(
                 set_prop(scope, dwgs_p, "close", cl_fn.into());
             }
         }
-        if let Some(wgs_c) = get_prop(scope, bag, "WorkerGlobalScope")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            if let Some(wgs_p) = get_prop(scope, wgs_c, "prototype")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+        if let Some(wgs_c) = prop_obj(scope, bag, "WorkerGlobalScope") {
+            if let Some(wgs_p) = prop_obj(scope, wgs_c, "prototype") {
                 if let Some(imp_fn) =
                     make_native_fn(scope, cb_threaded_import_scripts, "importScripts", 0, None)
                 {
@@ -1044,12 +989,14 @@ pub fn dress_dedicated_worker_global_scope(
     if let Some(c) = saved_crypto {
         stamp_worker_priv_state(scope, global, "diting#wgs_crypto", c);
     }
-    let name_v = v8_str(scope, &init.name);
-    set_prop(scope, global, "name", name_v.into());
-    let orig_v = v8_str(scope, &resolved_origin);
-    set_prop(scope, global, "origin", orig_v.into());
-    let sec_v = v8::Boolean::new(scope, init.parent_is_secure_context);
-    set_prop(scope, global, "isSecureContext", sec_v.into());
+    set_prop_str(scope, global, "name", &init.name);
+    set_prop_str(scope, global, "origin", &resolved_origin);
+    set_prop_bool(
+        scope,
+        global,
+        "isSecureContext",
+        init.parent_is_secure_context,
+    );
     let url_v = v8_str(scope, &init.effective_url);
     define_hidden_overwrite(scope, global, "_url", url_v.into());
 
@@ -1105,7 +1052,7 @@ pub fn dress_dedicated_worker_global_scope(
     if !init.parent_is_secure_context {
         if let Some(wnav_p) = ifaces
             .and_then(|b| get_prop(scope, b, "_wnavProto"))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
         {
             let uk = v8_str(scope, "userAgentData");
             let _ = wnav_p.delete(scope, uk.into());
@@ -1116,8 +1063,7 @@ pub fn dress_dedicated_worker_global_scope(
     stamp_worker_priv_state(scope, wnav, "diting#wnav", wnav_state);
     set_prop(scope, global, "navigator", wnav.into());
 
-    let clock_ms = get_prop(scope, global, "_OPS")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let clock_ms = prop_obj(scope, global, "_OPS")
         .and_then(|ops| call_method(scope, ops, "op_clock_ms", &[]))
         .and_then(|v| v.number_value(scope))
         .filter(|n| n.is_finite() && *n > 0.0)
@@ -1128,10 +1074,9 @@ pub fn dress_dedicated_worker_global_scope(
     } else {
         bucket
     };
-    if let Some(perf_p) = get_prop(scope, global, "Performance")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(perf_p) = prop_obj(scope, global, "Performance")
         .and_then(|c| get_prop(scope, c, "prototype"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     {
         for k in ["timing", "navigation"] {
             let ks = v8_str(scope, k);
@@ -1139,11 +1084,10 @@ pub fn dress_dedicated_worker_global_scope(
         }
     }
     if let Some(perf) = super::perf_api_d1n::create_iframe_performance(scope, global) {
-        if let Some(ps) = call_global(scope, global, "__diting_liftSlot", &[perf.into()])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        if let Some(ps) =
+            call_global(scope, global, "__diting_liftSlot", &[perf.into()]).and_then(as_obj)
         {
-            let to_v = v8::Number::new(scope, worker_to);
-            set_prop(scope, ps, "_timeOrigin", to_v.into());
+            set_prop_f64(scope, ps, "_timeOrigin", worker_to);
         }
         let pk = v8_str(scope, "performance");
         let _ = global.delete(scope, pk.into());
@@ -1264,9 +1208,7 @@ pub fn dispatch_dedicated_worker_inbound_message(
     }
     let global = scope.get_current_context().global(scope);
     let Some((data, ports_arr)) = deserialize_wire_value(scope, global, payload) else {
-        if let Some(me_ctor) = get_prop(scope, global, "MessageEvent")
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        {
+        if let Some(me_ctor) = prop_fn(scope, global, "MessageEvent") {
             let ty = v8_str(scope, "messageerror");
             if let Some(ev) = me_ctor.new_instance(scope, &[ty.into()]) {
                 let _ = call_method(scope, global, "dispatchEvent", &[ev.into()]);
@@ -1278,15 +1220,12 @@ pub fn dispatch_dedicated_worker_inbound_message(
 
     let script_url =
         with_worker_self_bridge(scope, |b| b.effective_url.clone()).unwrap_or_default();
-    let Some(me_ctor) = get_prop(scope, global, "MessageEvent")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(me_ctor) = prop_fn(scope, global, "MessageEvent") else {
         return;
     };
     let init = v8::Object::new(scope);
     if data.is_undefined() {
-        let raw_t = v8::Boolean::new(scope, true);
-        set_prop(scope, init, "__rawUndefinedData", raw_t.into());
+        set_prop_bool(scope, init, "__rawUndefinedData", true);
     }
     set_prop(scope, init, "data", data);
     set_prop(scope, init, "ports", ports_arr.into());
@@ -1414,7 +1353,7 @@ pub fn start_dedicated_worker_cdp_eval(
             "Failed to initialize CDP worker runner".to_string()
         });
     };
-    let Ok(runner_fn) = Local::<v8::Function>::try_from(runner_val) else {
+    let Some(runner_fn) = as_fn(runner_val) else {
         return Err("CDP worker runner is not a function".to_string());
     };
     let expr_v = v8_str(tc, expr);

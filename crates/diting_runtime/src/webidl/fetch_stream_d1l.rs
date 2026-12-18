@@ -2,6 +2,7 @@
 
 use super::blob_form_d1e::{call_method, get_prop, v8_str};
 use super::dom_shims_d1c::install_hidden_val;
+use super::v8_util::{as_fn, as_obj, prop_fn, prop_obj, prop_str};
 use v8::Local;
 
 pub(super) fn verify_fetch_sri(
@@ -14,8 +15,7 @@ pub(super) fn verify_fetch_sri(
     if integrity.trim().is_empty() {
         return true;
     }
-    get_prop(scope, global, "_OPS")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    prop_obj(scope, global, "_OPS")
         .and_then(|ops| {
             let bv = v8::Boolean::new(scope, is_b64);
             let iv = v8_str(scope, integrity);
@@ -37,14 +37,10 @@ pub(super) fn make_streaming_fetch_body<'s>(
     signal: Option<Local<'_, v8::Value>>,
     rt_meta: Option<Local<'_, v8::Value>>,
 ) -> Local<'s, v8::Value> {
-    let factory = match get_prop(scope, global, "__diting_mkFetchStreamBody")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    let factory = match prop_fn(scope, global, "__diting_mkFetchStreamBody") {
         Some(f) => f,
         None => {
-            let Some(fc) = get_prop(scope, global, "Function")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            else {
+            let Some(fc) = prop_fn(scope, global, "Function") else {
                 return v8::null(scope).into();
             };
             let src = r#"
@@ -174,7 +170,7 @@ pub(super) fn make_streaming_fetch_body<'s>(
             ];
             let Some(f) = crate::vm::with_internal_codegen_allowed(scope, |s| {
                 fc.new_instance(s, &params)
-                    .and_then(|o| Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok())
+                    .and_then(|o| as_fn(Local::<v8::Value>::from(o)))
             }) else {
                 return v8::null(scope).into();
             };
@@ -247,9 +243,7 @@ pub(super) fn build_validated_fetch_req<'s>(
     input: Local<'s, v8::Value>,
     orig_init: Option<Local<'s, v8::Object>>,
 ) -> Result<(Local<'s, v8::Object>, Local<'s, v8::Object>), Local<'s, v8::Value>> {
-    let Some(req_ctor) =
-        get_prop(scope, global, "Request").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(req_ctor) = prop_fn(scope, global, "Request") else {
         let m = v8_str(scope, "Request constructor unavailable");
         return Err(v8::Exception::type_error(scope, m));
     };
@@ -265,11 +259,8 @@ pub(super) fn build_validated_fetch_req<'s>(
                 v8::Exception::type_error(tc, m)
             });
             tc.reset();
-            if let Ok(eo) = Local::<v8::Object>::try_from(ex) {
-                if let Some(msg) = get_prop(tc, eo, "message")
-                    .filter(|v| v.is_string())
-                    .map(|v| v.to_rust_string_lossy(tc))
-                {
+            if let Some(eo) = as_obj(ex) {
+                if let Some(msg) = prop_str(tc, eo, "message") {
                     if let Some(stripped) =
                         msg.strip_prefix("Failed to construct 'Request': Failed to parse URL")
                     {
@@ -292,11 +283,9 @@ pub(super) fn build_validated_fetch_req<'s>(
     let has_explicit_signal = orig_init
         .and_then(|io| get_prop(scope, io, "signal"))
         .is_some_and(|v| !v.is_null_or_undefined())
-        || get_prop(scope, global, "Request")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .is_some_and(|c| {
-                c.is_function() && super::event_hooks_d1j::is_instance_of_ctor(scope, input, c)
-            });
+        || prop_obj(scope, global, "Request").is_some_and(|c| {
+            c.is_function() && super::event_hooks_d1j::is_instance_of_ctor(scope, input, c)
+        });
     if has_explicit_signal {
         super::v8_util::set_priv_bool(
             scope,
@@ -306,9 +295,7 @@ pub(super) fn build_validated_fetch_req<'s>(
         );
     }
     if let Some(io) = orig_init {
-        if let Some(rs_ctor) = get_prop(scope, global, "ReadableStream")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .filter(|c| c.is_function())
+        if let Some(rs_ctor) = prop_obj(scope, global, "ReadableStream").filter(|c| c.is_function())
         {
             if let Some(bv) = get_prop(scope, io, "body") {
                 if super::event_hooks_d1j::is_instance_of_ctor(scope, bv, rs_ctor) {
@@ -344,10 +331,9 @@ pub(super) fn make_boundary(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) -> String {
-    let rand_hex = get_prop(scope, global, "Math")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let rand_hex = prop_obj(scope, global, "Math")
         .and_then(|m| call_method(scope, m, "random", &[]))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .and_then(|n| {
             let r16 = v8::Integer::new(scope, 16);
             call_method(scope, n, "toString", &[r16.into()])
@@ -357,8 +343,7 @@ pub(super) fn make_boundary(
             s.get(2..).unwrap_or(&s).to_string()
         })
         .unwrap_or_else(|| "a1b2c3".to_string());
-    let now_hex = get_prop(scope, global, "Date")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let now_hex = prop_obj(scope, global, "Date")
         .and_then(|d| call_method(scope, d, "now", &[]))
         .and_then(|v| v.number_value(scope))
         .map(|n| format!("{:x}", n as u64))
@@ -375,22 +360,18 @@ pub(super) fn fetch_input_url(
     let mut url = if input.is_string() {
         input.to_rust_string_lossy(scope)
     } else {
-        let is_req = get_prop(scope, global, "Request")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        let is_req = prop_obj(scope, global, "Request")
             .is_some_and(|c| c.is_function() && is_instance_of_ctor(scope, input, c));
         if is_req {
-            Local::<v8::Object>::try_from(input)
-                .ok()
+            as_obj(input)
                 .and_then(|o| get_prop(scope, o, "url"))
                 .map(|v| v.to_rust_string_lossy(scope))
                 .unwrap_or_default()
         } else {
-            let is_url = get_prop(scope, global, "URL")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            let is_url = prop_obj(scope, global, "URL")
                 .is_some_and(|c| c.is_function() && is_instance_of_ctor(scope, input, c));
             if is_url {
-                Local::<v8::Object>::try_from(input)
-                    .ok()
+                as_obj(input)
                     .and_then(|o| get_prop(scope, o, "href"))
                     .map(|v| v.to_rust_string_lossy(scope))
                     .unwrap_or_default()
@@ -407,9 +388,7 @@ pub(super) fn fetch_input_url(
         let inc = super::iframe_nav_d1n::active_incumbent_window(scope, global);
         let base_s = super::iframe_nav_d1n::window_base_url(scope, global, inc);
         v8::tc_scope!(let tc, scope);
-        if let Some(uct) =
-            get_prop(tc, global, "URL").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        {
+        if let Some(uct) = prop_fn(tc, global, "URL") {
             let uv = v8_str(tc, &url);
             let bv = v8_str(tc, &base_s);
             if let Some(u) = uct.new_instance(tc, &[uv.into(), bv.into()]) {

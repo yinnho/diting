@@ -11,14 +11,13 @@ mod nodelevel;
 use super::convert::throw_type_error;
 use super::finalize::{get_own_desc, get_proto, obj_helpers};
 use super::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot, RawCb};
+use super::v8_util::{as_arr, as_fn, as_map, as_obj, as_set, idx_fn, idx_set, istr, webidl_cb};
 use super::value_families::push_hide_list;
 use nodelevel::{
     cb_nodelevel_get, cb_nodelevel_method, cb_nodelevel_set, cb_owner_docs_set,
     install_owner_docs_hook_and_nodelevel,
 };
-use v8::{
-    FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, PropertyAttribute, ReturnValue,
-};
+use v8::{Local, Name, PropertyAttribute};
 
 pub(crate) fn dom_patches_external_refs() -> [RawCb; 6] {
     [
@@ -35,29 +34,18 @@ pub(crate) fn dom_patches_external_refs() -> [RawCb; 6] {
 // 1. Custom-element attribute reactions (ce_attr)
 // ---------------------------------------------------------------------------
 
-unsafe extern "C" fn cb_ce_capture(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(defs_map) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Map>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_ce_capture(scope, args, mut rv) {
+    let Some(defs_map) = read_patch_slot(scope, args.data()).and_then(as_map) else {
         return;
     };
-    let Ok(cls) = Local::<v8::Object>::try_from(args.get(0)) else {
+    let Some(cls) = as_obj(args.get(0)) else {
         return;
     };
-    let pk = v8::String::new(scope, "prototype").unwrap();
-    let Some(proto) = cls
-        .get(scope, pk.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let pk = istr(scope, b"prototype");
+    let Some(proto) = cls.get(scope, pk.into()).and_then(as_obj) else {
         return;
     };
-    let ack = v8::String::new(scope, "attributeChangedCallback").unwrap();
+    let ack = istr(scope, b"attributeChangedCallback");
     let Some(acc) = proto.get(scope, ack.into()) else {
         return;
     };
@@ -71,7 +59,7 @@ unsafe extern "C" fn cb_ce_capture(info: *const FunctionCallbackInfo) {
 
     let out = v8::Array::new(scope, 0);
     if !acc.is_undefined() {
-        let oak = v8::String::new(scope, "observedAttributes").unwrap();
+        let oak = istr(scope, b"observedAttributes");
         let Some(oa) = cls.get(scope, oak.into()) else {
             return;
         };
@@ -97,17 +85,10 @@ unsafe extern "C" fn cb_ce_capture(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set(out.into());
-}
+});
 
-unsafe extern "C" fn cb_ce_attr_invoke(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(defs_map) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Map>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_ce_attr_invoke(scope, args) {
+    let Some(defs_map) = read_patch_slot(scope, args.data()).and_then(as_map) else {
         return;
     };
     if defs_map.size() == 0 {
@@ -115,16 +96,16 @@ unsafe extern "C" fn cb_ce_attr_invoke(info: *const FunctionCallbackInfo) {
     }
     let el = args.get(0);
     let global = scope.get_current_context().global(scope);
-    let uk = v8::String::new(scope, "_ceUpgraded").unwrap();
+    let uk = istr(scope, b"_ceUpgraded");
     let upgraded = global
         .get(scope, uk.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        .and_then(as_fn)
         .and_then(|f| f.call(scope, global.into(), &[el]))
         .is_some_and(|v| v.boolean_value(scope));
     if !upgraded {
         return;
     }
-    let Ok(raw_el) = Local::<v8::Object>::try_from(el) else {
+    let Some(raw_el) = as_obj(el) else {
         return;
     };
     let Some(el_obj) = super::dispatch::unwrap_platform_proxy(scope, raw_el) else {
@@ -139,7 +120,7 @@ unsafe extern "C" fn cb_ce_attr_invoke(info: *const FunctionCallbackInfo) {
     let ns_raw = args.get(4);
 
     let kv = defs_map.as_array(scope);
-    let pk = v8::String::new(scope, "prototype").unwrap();
+    let pk = istr(scope, b"prototype");
     let mut i = 0;
     while i + 1 < kv.length() {
         let (Some(cls_v), Some(entry_v)) = (kv.get_index(scope, i), kv.get_index(scope, i + 1))
@@ -148,7 +129,7 @@ unsafe extern "C" fn cb_ce_attr_invoke(info: *const FunctionCallbackInfo) {
             continue;
         };
         i += 2;
-        let Ok(cls) = Local::<v8::Object>::try_from(cls_v) else {
+        let Some(cls) = as_obj(cls_v) else {
             continue;
         };
         let Some(cls_proto) = cls.get(scope, pk.into()) else {
@@ -157,17 +138,10 @@ unsafe extern "C" fn cb_ce_attr_invoke(info: *const FunctionCallbackInfo) {
         if !cls_proto.strict_equals(proto) {
             continue;
         }
-        let Ok(entry) = Local::<v8::Array>::try_from(entry_v) else {
+        let Some(entry) = as_arr(entry_v) else {
             continue;
         };
-        let (Some(acc), Some(obs_set)) = (
-            entry
-                .get_index(scope, 0)
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
-            entry
-                .get_index(scope, 1)
-                .and_then(|v| Local::<v8::Set>::try_from(v).ok()),
-        ) else {
+        let (Some(acc), Some(obs_set)) = (idx_fn(scope, entry, 0), idx_set(scope, entry, 1)) else {
             continue;
         };
         if !obs_set.has(scope, name).unwrap_or(false) {
@@ -189,7 +163,7 @@ unsafe extern "C" fn cb_ce_attr_invoke(info: *const FunctionCallbackInfo) {
         let _ = acc.call(tc, el, &[name, old_val, new_val, ns_v]);
         return;
     }
-}
+});
 
 // ---------------------------------------------------------------------------
 // 3. HTML element interfaces (htmlifaces)
@@ -995,7 +969,7 @@ pub fn install_dom_patches_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v
         1,
         Some(defs_slot),
     ) {
-        let k = v8::String::new(scope, "__diting_ceCapture").unwrap();
+        let k = istr(scope, b"__diting_ceCapture");
         let _ = global.define_own_property(scope, k.into(), f.into(), PropertyAttribute::DONT_ENUM);
         push_hide_list(scope, global, "__diting_ceCapture");
     }
@@ -1006,7 +980,7 @@ pub fn install_dom_patches_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v
         5,
         Some(defs_slot),
     ) {
-        let k = v8::String::new(scope, "__diting_ceAttrInvoke").unwrap();
+        let k = istr(scope, b"__diting_ceAttrInvoke");
         let _ = global.define_own_property(scope, k.into(), f.into(), PropertyAttribute::DONT_ENUM);
         push_hide_list(scope, global, "__diting_ceAttrInvoke");
     }
@@ -1015,11 +989,8 @@ pub fn install_dom_patches_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v
     install_owner_docs_hook_and_nodelevel(scope, global, &h);
 
     // 3. htmlifaces
-    let hik = v8::String::new(scope, "_htmlInterface").unwrap();
-    if let Some(hi_fn) = global
-        .get(scope, hik.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    let hik = istr(scope, b"_htmlInterface");
+    if let Some(hi_fn) = global.get(scope, hik.into()).and_then(as_fn) {
         for &(name, tags) in HTML_IFACE_DEFS {
             let nk = v8::String::new(scope, name).unwrap();
             if global
@@ -1099,21 +1070,14 @@ pub fn install_dom_patches_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v
     }
 
     // 4. cssnames
-    let cnk = v8::String::new(scope, "__diting_cssNames").unwrap();
-    if let Some(cn) = global
-        .get(scope, cnk.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        let lk = v8::String::new(scope, "list").unwrap();
-        let sk = v8::String::new(scope, "set").unwrap();
-        let list_opt = cn
-            .get(scope, lk.into())
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok());
-        let set_opt = cn
-            .get(scope, sk.into())
-            .and_then(|v| Local::<v8::Set>::try_from(v).ok());
+    let cnk = istr(scope, b"__diting_cssNames");
+    if let Some(cn) = global.get(scope, cnk.into()).and_then(as_obj) {
+        let lk = istr(scope, b"list");
+        let sk = istr(scope, b"set");
+        let list_opt = cn.get(scope, lk.into()).and_then(as_arr);
+        let set_opt = cn.get(scope, sk.into()).and_then(as_set);
         if let (Some(list), Some(set)) = (list_opt, set_opt) {
-            let len_k = v8::String::new(scope, "length").unwrap();
+            let len_k = istr(scope, b"length");
             let _ = list.set(scope, len_k.into(), v8::Integer::new(scope, 0).into());
             for (i, &n) in CSS_157_NAMES.iter().enumerate() {
                 let ns: Local<v8::Value> = v8::String::new(scope, n).unwrap().into();

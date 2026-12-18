@@ -7,7 +7,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
+use v8::{Local, PropertyAttribute};
 
 use crate::modules::{decode_utf8_bom_only, is_valid_json_mime, RequestedModuleType};
 
@@ -24,6 +24,10 @@ use super::script_prep_d1l::decode_data_text_url_rust;
 use super::tail_chrome157::make_ctor;
 use super::tail_dom_canvas::{obj_create_proto, proto_of};
 use super::trusted_types_d2::priv_key;
+use super::v8_util::{
+    as_arr, as_fn, as_obj, idx_f64, idx_i32, idx_str_lossy, prop_bool, prop_fn, prop_obj,
+    prop_str_lossy, webidl_cb,
+};
 use super::worker_classic_d1m::extract_data_url_mime;
 use super::worker_d1m::{
     call_method, context_partition_key, mk_step_fn, promise_reject, promise_resolve,
@@ -153,7 +157,7 @@ fn is_proto_instance(
     val: Local<'_, v8::Value>,
     iface: &str,
 ) -> bool {
-    let Ok(obj) = Local::<v8::Object>::try_from(val) else {
+    let Some(obj) = as_obj(val) else {
         return false;
     };
     let Some(target_proto) = proto_of(scope, global, iface) else {
@@ -168,9 +172,7 @@ fn is_proto_instance(
         if p == target_v {
             return true;
         }
-        cur = Local::<v8::Object>::try_from(p)
-            .ok()
-            .and_then(|o| o.get_prototype(scope));
+        cur = as_obj(p).and_then(|o| o.get_prototype(scope));
     }
     false
 }
@@ -318,8 +320,7 @@ fn load_worklet_children<'s>(
         let dp = ensure_worklet_module(scope, global, reg, job_id, dep_url, *mt)?;
         arr.set_index(scope, i as u32, dp);
     }
-    let pc =
-        get_prop(scope, global, "Promise").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let pc = prop_obj(scope, global, "Promise")?;
     call_method(scope, pc, "all", &[arr.into()])
 }
 
@@ -406,10 +407,9 @@ fn ensure_worklet_module<'s>(
             &caller_part,
         );
         let mime_opt = entry_opt.as_ref().map(|e| e.mime.clone()).or_else(|| {
-            get_prop(scope, global, "__blobObjs")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            prop_obj(scope, global, "__blobObjs")
                 .and_then(|bo| get_prop(scope, bo, req_url))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
                 .and_then(|b| get_prop(scope, b, "type"))
                 .filter(|v| v.is_string())
                 .map(|v| v.to_rust_string_lossy(scope))
@@ -428,10 +428,9 @@ fn ensure_worklet_module<'s>(
             entry_opt
                 .map(|e| decode_utf8_bom_only(&e.bytes))
                 .or_else(|| {
-                    let bo = get_prop(scope, global, "__blobObjs")
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    let bo = prop_obj(scope, global, "__blobObjs")
                         .and_then(|m| get_prop(scope, m, req_url))
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+                        .and_then(as_obj)?;
                     let bv = get_prop(scope, bo, "_bytes")?;
                     let view = Local::<v8::ArrayBufferView>::try_from(bv).ok()?;
                     let mut raw = vec![0u8; view.byte_length()];
@@ -496,7 +495,7 @@ fn ensure_worklet_module<'s>(
             rp.into(),
         ],
     )
-    .and_then(|v| Local::<v8::Object>::try_from(v).ok()) else {
+    .and_then(as_obj) else {
         return reject_abort(scope, global, "Failed to initiate worklet fetch.");
     };
 
@@ -787,13 +786,7 @@ fn evaluate_audio_worklet_job(
     }
 }
 
-unsafe extern "C" fn cb_worklet_add_module(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_worklet_add_module(scope, global, args, mut rv) {
     let this = args.this();
     if !is_proto_instance(scope, global, this.into(), "Worklet") {
         let msg = v8_str(scope, "Illegal invocation");
@@ -835,7 +828,7 @@ unsafe extern "C" fn cb_worklet_add_module(info: *const FunctionCallbackInfo) {
     if args.length() >= 2 {
         let opt_v = args.get(1);
         if !opt_v.is_undefined() && !opt_v.is_null() {
-            let Ok(opt_obj) = Local::<v8::Object>::try_from(opt_v) else {
+            let Some(opt_obj) = as_obj(opt_v) else {
                 let msg = v8_str(
                     scope,
                     "Failed to execute 'addModule' on 'Worklet': parameter 2 is not of type 'WorkletOptions'.",
@@ -867,15 +860,13 @@ unsafe extern "C" fn cb_worklet_add_module(info: *const FunctionCallbackInfo) {
         }
     }
 
-    let base_url = get_prop(scope, global, "document")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let base_url = prop_obj(scope, global, "document")
         .and_then(|d| get_prop(scope, d, "baseURI"))
         .filter(|v| v.is_string())
         .map(|v| v.to_rust_string_lossy(scope))
         .filter(|s| !s.is_empty() && s != "about:blank")
         .or_else(|| {
-            get_prop(scope, global, "location")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            prop_obj(scope, global, "location")
                 .and_then(|l| get_prop(scope, l, "href"))
                 .filter(|v| v.is_string())
                 .map(|v| v.to_rust_string_lossy(scope))
@@ -941,7 +932,7 @@ unsafe extern "C" fn cb_worklet_add_module(info: *const FunctionCallbackInfo) {
         &root_url,
         RequestedModuleType::JavaScript,
     );
-    let Some(po) = load_p.and_then(|v| Local::<v8::Object>::try_from(v).ok()) else {
+    let Some(po) = load_p.and_then(as_obj) else {
         let res_g = reg
             .borrow_mut()
             .jobs
@@ -959,22 +950,13 @@ unsafe extern "C" fn cb_worklet_add_module(info: *const FunctionCallbackInfo) {
     let f_fail = mk_step_fn(scope, cb_worklet_step, "", 1, 4, jn.into());
     let _ = call_method(scope, po, "then", &[f_done.into(), f_fail.into()]);
     rv.set(out_prom.into());
-}
+});
 
-unsafe extern "C" fn cb_worklet_step(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Ok(data) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_worklet_step(scope, global, args, mut rv) {
+    let Some(data) = as_arr(args.data()) else {
         return;
     };
-    let op = data
-        .get_index(scope, 0)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
+    let op = idx_i32(scope, data, 0).unwrap_or(-1);
     let Some(ctx) = data.get_index(scope, 1) else {
         return;
     };
@@ -986,22 +968,12 @@ unsafe extern "C" fn cb_worklet_step(info: *const FunctionCallbackInfo) {
         // 1: `op_csp_fetch_url` resolved
         1 => {
             flush_csp_violations(scope, global);
-            let Ok(fbox) = Local::<v8::Array>::try_from(ctx) else {
+            let Some(fbox) = as_arr(ctx) else {
                 return;
             };
-            let job_id = fbox
-                .get_index(scope, 0)
-                .and_then(|v| v.number_value(scope))
-                .unwrap_or(0.0) as u64;
-            let req_url = fbox
-                .get_index(scope, 1)
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
-            let mod_type = mod_type_from_code(
-                fbox.get_index(scope, 2)
-                    .and_then(|v| v.int32_value(scope))
-                    .unwrap_or(0),
-            );
+            let job_id = idx_f64(scope, fbox, 0).unwrap_or(0.0) as u64;
+            let req_url = idx_str_lossy(scope, fbox, 1).unwrap_or_default();
+            let mod_type = mod_type_from_code(idx_i32(scope, fbox, 2).unwrap_or(0));
             {
                 let mut borrow = reg.borrow_mut();
                 if let Some(job) = borrow.jobs.get_mut(&job_id) {
@@ -1012,7 +984,7 @@ unsafe extern "C" fn cb_worklet_step(info: *const FunctionCallbackInfo) {
             let parsed_obj = {
                 v8::tc_scope!(let tc, scope);
                 let sv = v8_str(tc, &raw_s);
-                let p = v8::json::parse(tc, sv).and_then(|v| Local::<v8::Object>::try_from(v).ok());
+                let p = v8::json::parse(tc, sv).and_then(as_obj);
                 if tc.has_caught() {
                     tc.reset();
                 }
@@ -1024,12 +996,10 @@ unsafe extern "C" fn cb_worklet_step(info: *const FunctionCallbackInfo) {
                 }
                 return;
             };
-            let ok = get_prop(scope, res, "ok").is_some_and(|v| v.boolean_value(scope));
-            let csp_blocked =
-                get_prop(scope, res, "cspBlocked").is_some_and(|v| v.boolean_value(scope));
+            let ok = prop_bool(scope, res, "ok");
+            let csp_blocked = prop_bool(scope, res, "cspBlocked");
             if !ok || csp_blocked {
-                let err_msg = get_prop(scope, res, "error")
-                    .map(|v| v.to_rust_string_lossy(scope))
+                let err_msg = prop_str_lossy(scope, res, "error")
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| "Worklet module fetch aborted.".to_string());
                 if let Some(p) = reject_abort(scope, global, &err_msg) {
@@ -1037,9 +1007,7 @@ unsafe extern "C" fn cb_worklet_step(info: *const FunctionCallbackInfo) {
                 }
                 return;
             }
-            let ct = get_prop(scope, res, "contentType")
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let ct = prop_str_lossy(scope, res, "contentType").unwrap_or_default();
             let mime_ok = match mod_type {
                 RequestedModuleType::JavaScript => !ct.is_empty() && is_worker_js_mime(&ct),
                 RequestedModuleType::Json => !ct.is_empty() && is_valid_json_mime(&ct),
@@ -1052,13 +1020,9 @@ unsafe extern "C" fn cb_worklet_step(info: *const FunctionCallbackInfo) {
                 }
                 return;
             }
-            let resp_url = get_prop(scope, res, "url")
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let resp_url = prop_str_lossy(scope, res, "url").unwrap_or_default();
             let final_url = apply_redirect_fragment(&req_url, &resp_url);
-            let b64 = get_prop(scope, res, "bodyBase64")
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let b64 = prop_str_lossy(scope, res, "bodyBase64").unwrap_or_default();
             let Some(bytes) = b64_decode_std(&b64) else {
                 if let Some(p) = reject_abort(scope, global, "Failed to decode worklet body.") {
                     rv.set(p);
@@ -1105,20 +1069,10 @@ unsafe extern "C" fn cb_worklet_step(info: *const FunctionCallbackInfo) {
         // 2: `op_csp_fetch_url` rejected
         2 => {
             flush_csp_violations(scope, global);
-            if let Ok(fbox) = Local::<v8::Array>::try_from(ctx) {
-                let job_id = fbox
-                    .get_index(scope, 0)
-                    .and_then(|v| v.number_value(scope))
-                    .unwrap_or(0.0) as u64;
-                let req_url = fbox
-                    .get_index(scope, 1)
-                    .map(|v| v.to_rust_string_lossy(scope))
-                    .unwrap_or_default();
-                let mod_type = mod_type_from_code(
-                    fbox.get_index(scope, 2)
-                        .and_then(|v| v.int32_value(scope))
-                        .unwrap_or(0),
-                );
+            if let Some(fbox) = as_arr(ctx) {
+                let job_id = idx_f64(scope, fbox, 0).unwrap_or(0.0) as u64;
+                let req_url = idx_str_lossy(scope, fbox, 1).unwrap_or_default();
+                let mod_type = mod_type_from_code(idx_i32(scope, fbox, 2).unwrap_or(0));
                 let mut borrow = reg.borrow_mut();
                 if let Some(job) = borrow.jobs.get_mut(&job_id) {
                     job.in_flight.remove(&(req_url, mod_type));
@@ -1156,13 +1110,9 @@ unsafe extern "C" fn cb_worklet_step(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
-unsafe extern "C" fn cb_audio_worklet_proc_or_reg(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_audio_worklet_proc_or_reg(scope, args) {
     let kind = args.data().int32_value(scope).unwrap_or(0);
     let ctx = scope.get_current_context();
     let Some(aw_id) = aw_id_for_context(scope, ctx) else {
@@ -1197,7 +1147,7 @@ unsafe extern "C" fn cb_audio_worklet_proc_or_reg(info: *const FunctionCallbackI
             );
             return;
         }
-        let Ok(ctor) = Local::<v8::Function>::try_from(args.get(1)) else {
+        let Some(ctor) = as_fn(args.get(1)) else {
             throw_type_error(scope, "Processor constructor must be a function");
             return;
         };
@@ -1206,14 +1156,9 @@ unsafe extern "C" fn cb_audio_worklet_proc_or_reg(info: *const FunctionCallbackI
             realm.processors.insert(name, v8::Global::new(scope, ctor));
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_audio_worklet_node_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_audio_worklet_node_ctor(scope, args, mut rv) {
     if !args.is_construct_call() {
         throw_type_error(
             scope,
@@ -1232,7 +1177,7 @@ unsafe extern "C" fn cb_audio_worklet_node_ctor(info: *const FunctionCallbackInf
         return;
     }
     let global = scope.get_current_context().global(scope);
-    let Ok(ctx_obj) = Local::<v8::Object>::try_from(args.get(0)) else {
+    let Some(ctx_obj) = as_obj(args.get(0)) else {
         throw_type_error(
             scope,
             "Failed to construct 'AudioWorkletNode': parameter 1 is not of type 'BaseAudioContext'.",
@@ -1240,9 +1185,7 @@ unsafe extern "C" fn cb_audio_worklet_node_ctor(info: *const FunctionCallbackInf
         return;
     };
     let name = args.get(1).to_rust_string_lossy(scope);
-    let Some(aw_obj) = get_prop(scope, ctx_obj, "audioWorklet")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(aw_obj) = prop_obj(scope, ctx_obj, "audioWorklet") else {
         throw_type_error(
             scope,
             "Failed to construct 'AudioWorkletNode': parameter 1 is not of type 'BaseAudioContext'.",
@@ -1284,23 +1227,17 @@ unsafe extern "C" fn cb_audio_worklet_node_ctor(info: *const FunctionCallbackInf
         (realm.context.clone(), pc)
     };
 
-    let Some(mc_ctor) = get_prop(scope, global, "MessageChannel")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(mc_ctor) = prop_fn(scope, global, "MessageChannel") else {
         throw_dom_exception(scope, "MessageChannel unavailable.", "InvalidStateError");
         return;
     };
     let Some(mc) = mc_ctor.new_instance(scope, &[]) else {
         return;
     };
-    let Some(port1) =
-        get_prop(scope, mc, "port1").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(port1) = prop_obj(scope, mc, "port1") else {
         return;
     };
-    let Some(port2) =
-        get_prop(scope, mc, "port2").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(port2) = prop_obj(scope, mc, "port2") else {
         return;
     };
     let port2_g = v8::Global::new(scope, port2);
@@ -1345,7 +1282,7 @@ unsafe extern "C" fn cb_audio_worklet_node_ctor(info: *const FunctionCallbackInf
     let _ = inst.set_private(scope, pk_pm, params.into());
     let _ = inst.set_private(scope, pk_oe, nv.into());
     rv.set(inst.into());
-}
+});
 
 fn check_awn_brand(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8::Object>) -> bool {
     let pk = priv_key(scope, PRIV_AWN_BRAND);
@@ -1359,11 +1296,7 @@ fn check_awn_brand(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8::Object>
     false
 }
 
-unsafe extern "C" fn cb_audio_worklet_node_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_audio_worklet_node_get(scope, args, mut rv) {
     let this = args.this();
     if !check_awn_brand(scope, this) {
         return;
@@ -1377,14 +1310,10 @@ unsafe extern "C" fn cb_audio_worklet_node_get(info: *const FunctionCallbackInfo
     let val = this
         .get_private(scope, pk)
         .unwrap_or_else(|| v8::null(scope).into());
-    ReturnValue::from_function_callback_info(info).set(val);
-}
+    rv.set(val);
+});
 
-unsafe extern "C" fn cb_audio_worklet_node_onerr_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_audio_worklet_node_onerr_set(scope, args) {
     let this = args.this();
     if !check_awn_brand(scope, this) {
         return;
@@ -1397,7 +1326,7 @@ unsafe extern "C" fn cb_audio_worklet_node_onerr_set(info: *const FunctionCallba
     };
     let pk = priv_key(scope, PRIV_AWN_ONERR);
     let _ = this.set_private(scope, pk, stored);
-}
+});
 
 pub(crate) fn install_worklets(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     if let Some(wp) = proto_of(scope, global, "Worklet") {
@@ -1405,9 +1334,7 @@ pub(crate) fn install_worklets(scope: &mut v8::PinScope<'_, '_>, global: Local<'
             let k = v8_str(scope, "addModule");
             let _ = wp.define_own_property(scope, k.into(), f.into(), PropertyAttribute::NONE);
         }
-        if let Some(css) =
-            get_prop(scope, global, "CSS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(css) = prop_obj(scope, global, "CSS") {
             for name in ["animationWorklet", "layoutWorklet"] {
                 let k = v8_str(scope, name);
                 if css.has_own_property(scope, k.into()) != Some(true) {

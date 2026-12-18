@@ -20,8 +20,12 @@ use crate::webidl::trusted_types_d2::{
     tt_sink_flags, with_skip_attr_tt_check, with_skip_doc_tt_policy_check, PRIV_SCRIPT_TAINTED,
     PRIV_SCRIPT_TEXT,
 };
+use crate::webidl::v8_util::{
+    as_arr, as_fn, as_obj, as_set, idx_bool, idx_fn, idx_obj, promise_reject as reject_promise,
+    prop_bool, prop_fn, prop_obj, prop_str, prop_u32, set_prop_bool, webidl_cb,
+};
 use crate::webidl::worker_d1m::call_method;
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::Local;
 
 const PRIV_NNM_OWNER_WM: &str = "diting#tt_nnm_owner_wm";
 const PRIV_META_CSP_APPLIED: &str = "diting#meta_csp_applied";
@@ -53,8 +57,7 @@ pub(super) fn is_doc_head(
             return el.strict_equals(h);
         }
     }
-    let Some(head) = get_prop(scope, global, "document")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let Some(head) = prop_obj(scope, global, "document")
         .and_then(|d| get_prop(scope, d, "head"))
         .filter(|v| v.is_object())
     else {
@@ -73,14 +76,11 @@ pub(super) fn scan_head_meta_csp(
         return;
     };
     let sel = v8_str(scope, "meta[http-equiv]");
-    let Some(metas) = call_method(scope, head, "querySelectorAll", &[sel.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let Some(metas) = call_method(scope, head, "querySelectorAll", &[sel.into()]).and_then(as_obj)
     else {
         return;
     };
-    let len = get_prop(scope, metas, "length")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
+    let len = prop_u32(scope, metas, "length").unwrap_or(0);
     if len == 0 {
         return;
     }
@@ -89,10 +89,7 @@ pub(super) fn scan_head_meta_csp(
     let ct_k = v8_str(scope, "content");
     let tv = v8::Boolean::new(scope, true);
     for i in 0..len {
-        let Some(m) = metas
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(m) = idx_obj(scope, metas, i) else {
             continue;
         };
         if m.has_private(scope, applied_pk) == Some(true) {
@@ -123,10 +120,7 @@ pub(super) fn ensure_nnm_owner_wm<'s>(
 ) -> Option<Local<'s, v8::Object>> {
     let pk = priv_key(scope, PRIV_NNM_OWNER_WM);
     if global.has_private(scope, pk) == Some(true) {
-        if let Some(wm) = global
-            .get_private(scope, pk)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(wm) = global.get_private(scope, pk).and_then(as_obj) {
             return Some(wm);
         }
     }
@@ -142,7 +136,7 @@ pub(super) fn lookup_nnm_owner<'s>(
 ) -> Option<Local<'s, v8::Object>> {
     ensure_nnm_owner_wm(scope, global)
         .and_then(|wm| wm_get(scope, wm, nnm.into()))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
 }
 
 /// Ensure `HTMLScriptElement.prototype` owns `textContent` and `innerText`
@@ -153,9 +147,7 @@ pub(super) fn ensure_html_script_text_accessors(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) {
-    let Some(oc) =
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(oc) = prop_obj(scope, global, "Object") else {
         return;
     };
     let Some(sp) = get_proto_obj(scope, global, "HTMLScriptElement") else {
@@ -182,7 +174,7 @@ pub(super) fn ensure_html_script_text_accessors(
             "getOwnPropertyDescriptor",
             &[src_p.into(), pk.into()],
         )
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok()) else {
+        .and_then(as_obj) else {
             continue;
         };
         let _ = call_method(
@@ -194,50 +186,40 @@ pub(super) fn ensure_html_script_text_accessors(
     }
 }
 
-/// `Node.prototype.textContent` and `HTMLElement.prototype.innerText` are NOT
-/// TrustedScript sinks; calling them directly on a `<script>` drops its
-/// `[[ScriptText]]` trustworthiness so prepare-a-script enforces TT.
-unsafe extern "C" fn cb_tt_drop_script_trust_wrap(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(orig) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
-        return;
-    };
-    let this = args.this();
-    let drop_trust = !is_skip_attr_tt_check() && is_script_element(scope, this);
-    if drop_trust {
-        let global = scope.get_current_context().global(scope);
-        let _ = tt_sink_flags(scope, global);
-        let pk = priv_key(scope, PRIV_SCRIPT_TEXT);
-        let _ = this.delete_private(scope, pk);
-        let tpk = priv_key(scope, PRIV_SCRIPT_TAINTED);
-        let tv = v8::Boolean::new(scope, true);
-        let _ = this.set_private(scope, tpk, tv.into());
-        // `HTMLElement.prototype.innerText` internally delegates to
-        // `this.textContent = ...`; skip nested `HTMLScriptElement.textContent`
-        // TT enforcement so calling `HTMLElement.prototype.innerText` directly
-        // drops trustworthiness instead of throwing TypeError.
-        with_skip_attr_tt_check(|| {
-            let _ = orig.call(scope, this.into(), &[args.get(0)]);
-        });
-        let _ = this.delete_private(scope, pk);
-        let _ = this.set_private(scope, tpk, tv.into());
-        return;
+webidl_cb!(
+    /// `Node.prototype.textContent` and `HTMLElement.prototype.innerText` are NOT
+    /// TrustedScript sinks; calling them directly on a `<script>` drops its
+    /// `[[ScriptText]]` trustworthiness so prepare-a-script enforces TT.
+    fn cb_tt_drop_script_trust_wrap(scope, args) {
+        let Some(orig) = read_patch_slot(scope, args.data()).and_then(as_fn) else {
+            return;
+        };
+        let this = args.this();
+        let drop_trust = !is_skip_attr_tt_check() && is_script_element(scope, this);
+        if drop_trust {
+            let global = scope.get_current_context().global(scope);
+            let _ = tt_sink_flags(scope, global);
+            let pk = priv_key(scope, PRIV_SCRIPT_TEXT);
+            let _ = this.delete_private(scope, pk);
+            let tpk = priv_key(scope, PRIV_SCRIPT_TAINTED);
+            let tv = v8::Boolean::new(scope, true);
+            let _ = this.set_private(scope, tpk, tv.into());
+            // `HTMLElement.prototype.innerText` internally delegates to
+            // `this.textContent = ...`; skip nested `HTMLScriptElement.textContent`
+            // TT enforcement so calling `HTMLElement.prototype.innerText` directly
+            // drops trustworthiness instead of throwing TypeError.
+            with_skip_attr_tt_check(|| {
+                let _ = orig.call(scope, this.into(), &[args.get(0)]);
+            });
+            let _ = this.delete_private(scope, pk);
+            let _ = this.set_private(scope, tpk, tv.into());
+            return;
+        }
+        let _ = orig.call(scope, this.into(), &[args.get(0)]);
     }
-    let _ = orig.call(scope, this.into(), &[args.get(0)]);
-}
+);
 
-unsafe extern "C" fn cb_tt_window_getter(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_tt_window_getter(scope, global, args, mut rv) {
     let this = args.this();
     if this.strict_equals(global.into()) {
         if let Some(tt_val) = read_patch_slot(scope, args.data()) {
@@ -268,17 +250,10 @@ unsafe extern "C" fn cb_tt_window_getter(info: *const FunctionCallbackInfo) {
         }
     }
     illegal_invocation(scope);
-}
+});
 
-unsafe extern "C" fn cb_tt_attrs_get_wrap(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(orig) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_tt_attrs_get_wrap(scope, args, mut rv) {
+    let Some(orig) = read_patch_slot(scope, args.data()).and_then(as_fn) else {
         return;
     };
     let this = args.this();
@@ -292,221 +267,186 @@ unsafe extern "C" fn cb_tt_attrs_get_wrap(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set(nnm);
-}
+});
 
-/// W3C Trusted Types §4.1.1: `setAttributeNS` compares exact `localName`
-/// without ASCII lowercasing, so non-lowercase names (`SRCDOC`, `SRC`, `HREF`)
-/// are not Trusted Types sinks.
-unsafe extern "C" fn cb_tt_set_attr_ns_wrap(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(orig) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
-        return;
-    };
-    let fwd: Vec<Local<v8::Value>> = (0..args.length()).map(|i| args.get(i)).collect();
-    let has_upper_local = args.length() >= 3
-        && args.get(1).to_string(scope).is_some_and(|s| {
-            let qn = s.to_rust_string_lossy(scope);
-            let local = qn.split_once(':').map(|(_, l)| l).unwrap_or(&qn);
-            local.bytes().any(|b| b.is_ascii_uppercase())
-        });
-    let res = if has_upper_local {
-        with_skip_attr_tt_check(|| orig.call(scope, args.this().into(), &fwd))
-    } else {
-        orig.call(scope, args.this().into(), &fwd)
-    };
-    if let Some(v) = res {
-        rv.set(v);
-    }
-}
-
-/// WebIDL `DOMString` input coercion for `TrustedTypePolicy.prototype.create*`:
-/// `null` -> `"null"` and `undefined` -> `"undefined"` (not empty string).
-unsafe extern "C" fn cb_tt_policy_create_wrap(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(orig) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
-        return;
-    };
-    let mut fwd: Vec<Local<v8::Value>> = (0..args.length()).map(|i| args.get(i)).collect();
-    if !fwd.is_empty() && fwd[0].is_null_or_undefined() {
-        let coerced = if fwd[0].is_null() {
-            v8_str(scope, "null")
-        } else {
-            v8_str(scope, "undefined")
+webidl_cb!(
+    /// W3C Trusted Types §4.1.1: `setAttributeNS` compares exact `localName`
+    /// without ASCII lowercasing, so non-lowercase names (`SRCDOC`, `SRC`, `HREF`)
+    /// are not Trusted Types sinks.
+    fn cb_tt_set_attr_ns_wrap(scope, args, mut rv) {
+        let Some(orig) = read_patch_slot(scope, args.data()).and_then(as_fn) else {
+            return;
         };
-        fwd[0] = coerced.into();
+        let fwd: Vec<Local<v8::Value>> = (0..args.length()).map(|i| args.get(i)).collect();
+        let has_upper_local = args.length() >= 3
+            && args.get(1).to_string(scope).is_some_and(|s| {
+                let qn = s.to_rust_string_lossy(scope);
+                let local = qn.split_once(':').map(|(_, l)| l).unwrap_or(&qn);
+                local.bytes().any(|b| b.is_ascii_uppercase())
+            });
+        let res = if has_upper_local {
+            with_skip_attr_tt_check(|| orig.call(scope, args.this().into(), &fwd))
+        } else {
+            orig.call(scope, args.this().into(), &fwd)
+        };
+        if let Some(v) = res {
+            rv.set(v);
+        }
     }
-    if let Some(v) = orig.call(scope, args.this().into(), &fwd) {
-        rv.set(v);
-    }
-}
+);
 
-unsafe extern "C" fn cb_tt_doc_open_wrap(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(orig) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+webidl_cb!(
+    /// WebIDL `DOMString` input coercion for `TrustedTypePolicy.prototype.create*`:
+    /// `null` -> `"null"` and `undefined` -> `"undefined"` (not empty string).
+    fn cb_tt_policy_create_wrap(scope, args, mut rv) {
+        let Some(orig) = read_patch_slot(scope, args.data()).and_then(as_fn) else {
+            return;
+        };
+        let mut fwd: Vec<Local<v8::Value>> = (0..args.length()).map(|i| args.get(i)).collect();
+        if !fwd.is_empty() && fwd[0].is_null_or_undefined() {
+            let coerced = if fwd[0].is_null() {
+                v8_str(scope, "null")
+            } else {
+                v8_str(scope, "undefined")
+            };
+            fwd[0] = coerced.into();
+        }
+        if let Some(v) = orig.call(scope, args.this().into(), &fwd) {
+            rv.set(v);
+        }
+    }
+);
+
+webidl_cb!(fn cb_tt_doc_open_wrap(scope, args, mut rv) {
+    let Some(orig) = read_patch_slot(scope, args.data()).and_then(as_fn) else {
         return;
     };
     let fwd: Vec<Local<v8::Value>> = (0..args.length()).map(|i| args.get(i)).collect();
     if let Some(res) = with_skip_attr_tt_check(|| orig.call(scope, args.this().into(), &fwd)) {
         rv.set(res);
     }
-}
+});
 
-/// HTML §8.4.3 / Trusted Types `document.write` & `document.writeln`:
-/// 1. Concatenate all arguments (bypassing default policy if every arg is `TrustedHTML`).
-/// 2. Run `Get Trusted Type compliant string(TrustedHTML, ..., combined, sink)` ONCE.
-/// 3. Append `\n` for `writeln` AFTER sanitization.
-/// 4. Throw `InvalidStateError` for XML documents AFTER the Trusted Types check.
-/// 5. For secondary documents (e.g. `DOMParser` / `createHTMLDocument`), write into
-///    `this.body` rather than the main document's active parser script anchor.
-unsafe extern "C" fn cb_tt_doc_write_wrap(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Some(cfg) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
-        return;
-    };
-    let Some(orig_write) = cfg
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
-        return;
-    };
-    let is_writeln = cfg
-        .get_index(scope, 1)
-        .is_some_and(|v| v.boolean_value(scope));
-    let sink = if is_writeln {
-        "Document writeln"
-    } else {
-        "Document write"
-    };
-
-    let argc = args.length();
-    let mut all_trusted = true;
-    let mut combined = String::new();
-    for i in 0..argc {
-        let a = args.get(i);
-        if let Ok(obj) = Local::<v8::Object>::try_from(a) {
-            if read_tt_kind(scope, obj) == Some(0) {
-                combined.push_str(&read_tt_val_v8_str(scope, obj).to_rust_string_lossy(scope));
-                continue;
-            }
-        }
-        all_trusted = false;
-        let Some(s) = a.to_string(scope) else {
+webidl_cb!(
+    /// HTML §8.4.3 / Trusted Types `document.write` & `document.writeln`:
+    /// 1. Concatenate all arguments (bypassing default policy if every arg is `TrustedHTML`).
+    /// 2. Run `Get Trusted Type compliant string(TrustedHTML, ..., combined, sink)` ONCE.
+    /// 3. Append `\n` for `writeln` AFTER sanitization.
+    /// 4. Throw `InvalidStateError` for XML documents AFTER the Trusted Types check.
+    /// 5. For secondary documents (e.g. `DOMParser` / `createHTMLDocument`), write into
+    ///    `this.body` rather than the main document's active parser script anchor.
+    fn cb_tt_doc_write_wrap(scope, global, args) {
+        let Some(cfg) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
             return;
         };
-        combined.push_str(&s.to_rust_string_lossy(scope));
-    }
-
-    let mut sanitized = if all_trusted || is_skip_attr_tt_check() {
-        combined
-    } else {
-        let comb_v = v8_str(scope, &combined);
-        let Some((compliant, _)) =
-            get_trusted_type_compliant_string(scope, global, 0, comb_v.into(), sink)
-        else {
+        let Some(orig_write) = idx_fn(scope, cfg, 0) else {
             return;
         };
-        compliant.to_rust_string_lossy(scope)
-    };
-    if is_writeln {
-        sanitized.push('\n');
-    }
+        let is_writeln = idx_bool(scope, cfg, 1);
+        let sink = if is_writeln {
+            "Document writeln"
+        } else {
+            "Document write"
+        };
 
-    let this = args.this();
-    let ct = get_prop(scope, this, "contentType")
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    if !ct.is_empty() && !ct.eq_ignore_ascii_case("text/html") {
-        let exc = new_dom_exception(
-            scope,
-            "Failed to execute 'write' on 'Document': Only HTML documents support write().",
-            "InvalidStateError",
-        );
-        scope.throw_exception(exc);
-        return;
-    }
-
-    let is_main_doc = get_prop(scope, global, "document").is_some_and(|d| this.strict_equals(d));
-    if !is_main_doc {
-        with_skip_attr_tt_check(|| {
-            if !get_prop(scope, this, "_writeStreamOpen").is_some_and(|v| v.boolean_value(scope)) {
-                let _ = call_method(scope, this, "open", &[]);
-            }
-            if !sanitized.is_empty() {
-                if let Some(body) = get_prop(scope, this, "body")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
-                    let pos = v8_str(scope, "beforeend");
-                    let hv = v8_str(scope, &sanitized);
-                    let _ =
-                        call_method(scope, body, "insertAdjacentHTML", &[pos.into(), hv.into()]);
+        let argc = args.length();
+        let mut all_trusted = true;
+        let mut combined = String::new();
+        for i in 0..argc {
+            let a = args.get(i);
+            if let Some(obj) = as_obj(a) {
+                if read_tt_kind(scope, obj) == Some(0) {
+                    combined.push_str(&read_tt_val_v8_str(scope, obj).to_rust_string_lossy(scope));
+                    continue;
                 }
             }
+            all_trusted = false;
+            let Some(s) = a.to_string(scope) else {
+                return;
+            };
+            combined.push_str(&s.to_rust_string_lossy(scope));
+        }
+
+        let mut sanitized = if all_trusted || is_skip_attr_tt_check() {
+            combined
+        } else {
+            let comb_v = v8_str(scope, &combined);
+            let Some((compliant, _)) =
+                get_trusted_type_compliant_string(scope, global, 0, comb_v.into(), sink)
+            else {
+                return;
+            };
+            compliant.to_rust_string_lossy(scope)
+        };
+        if is_writeln {
+            sanitized.push('\n');
+        }
+
+        let this = args.this();
+        let ct = prop_str(scope, this, "contentType").unwrap_or_default();
+        if !ct.is_empty() && !ct.eq_ignore_ascii_case("text/html") {
+            let exc = new_dom_exception(
+                scope,
+                "Failed to execute 'write' on 'Document': Only HTML documents support write().",
+                "InvalidStateError",
+            );
+            scope.throw_exception(exc);
+            return;
+        }
+
+        let is_main_doc = get_prop(scope, global, "document").is_some_and(|d| this.strict_equals(d));
+        if !is_main_doc {
+            with_skip_attr_tt_check(|| {
+                if !prop_bool(scope, this, "_writeStreamOpen") {
+                    let _ = call_method(scope, this, "open", &[]);
+                }
+                if !sanitized.is_empty() {
+                    if let Some(body) = prop_obj(scope, this, "body") {
+                        let pos = v8_str(scope, "beforeend");
+                        let hv = v8_str(scope, &sanitized);
+                        let _ =
+                            call_method(scope, body, "insertAdjacentHTML", &[pos.into(), hv.into()]);
+                    }
+                }
+            });
+            return;
+        }
+
+        // If `document.body` was emptied (e.g., `document.body.innerText = ''`)
+        // after a previous `document.write()` actually populated `body`, reset the
+        // stale write-stream parser whose open node was detached from the DOM tree.
+        // Guard on `_writeHadBodyChild` so split-tag writes like `write('<di');
+        // write('v>x</div>')` — where `body` still has 0 children mid-token — are
+        // never wiped between chunks.
+        let body_child_count = |scope: &mut v8::PinScope<'_, '_>| -> Option<u32> {
+            prop_obj(scope, this, "body")
+                .and_then(|b| get_prop(scope, b, "childNodes"))
+                .and_then(as_obj)
+                .and_then(|cn| get_prop(scope, cn, "length"))
+                .and_then(|v| v.uint32_value(scope))
+        };
+        if prop_bool(scope, this, "_writeHadBodyChild")
+            && (prop_bool(scope, this, "_writeAnchorNid") || prop_bool(scope, this, "_writeStreamOpen"))
+            && body_child_count(scope) == Some(0)
+        {
+            let cmd = v8_str(scope, "document_write_reset");
+            let emp = v8_str(scope, "");
+            let _ = call_global(
+                scope,
+                global,
+                "_domParse",
+                &[cmd.into(), emp.into(), emp.into()],
+            );
+        }
+
+        let hv = v8_str(scope, &sanitized);
+        with_skip_attr_tt_check(|| {
+            let _ = orig_write.call(scope, this.into(), &[hv.into()]);
         });
-        return;
+        let has_children = body_child_count(scope).unwrap_or(0) > 0;
+        set_prop_bool(scope, this, "_writeHadBodyChild", has_children);
     }
-
-    // If `document.body` was emptied (e.g., `document.body.innerText = ''`)
-    // after a previous `document.write()` actually populated `body`, reset the
-    // stale write-stream parser whose open node was detached from the DOM tree.
-    // Guard on `_writeHadBodyChild` so split-tag writes like `write('<di');
-    // write('v>x</div>')` — where `body` still has 0 children mid-token — are
-    // never wiped between chunks.
-    let body_child_count = |scope: &mut v8::PinScope<'_, '_>| -> Option<u32> {
-        get_prop(scope, this, "body")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .and_then(|b| get_prop(scope, b, "childNodes"))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .and_then(|cn| get_prop(scope, cn, "length"))
-            .and_then(|v| v.uint32_value(scope))
-    };
-    if get_prop(scope, this, "_writeHadBodyChild").is_some_and(|v| v.boolean_value(scope))
-        && (get_prop(scope, this, "_writeAnchorNid").is_some_and(|v| v.boolean_value(scope))
-            || get_prop(scope, this, "_writeStreamOpen").is_some_and(|v| v.boolean_value(scope)))
-        && body_child_count(scope) == Some(0)
-    {
-        let cmd = v8_str(scope, "document_write_reset");
-        let emp = v8_str(scope, "");
-        let _ = call_global(
-            scope,
-            global,
-            "_domParse",
-            &[cmd.into(), emp.into(), emp.into()],
-        );
-    }
-
-    let hv = v8_str(scope, &sanitized);
-    with_skip_attr_tt_check(|| {
-        let _ = orig_write.call(scope, this.into(), &[hv.into()]);
-    });
-    let has_children = body_child_count(scope).unwrap_or(0) > 0;
-    let had_child = v8::Boolean::new(scope, has_children);
-    set_prop(scope, this, "_writeHadBodyChild", had_child.into());
-}
+);
 
 fn is_tt_preparable_script_type(ty_lower: &str) -> bool {
     matches!(
@@ -537,8 +477,7 @@ fn mark_script_blocked(
     global: Local<'_, v8::Object>,
     script: Local<'_, v8::Object>,
 ) {
-    let tv = v8::Boolean::new(scope, true);
-    set_prop(scope, script, "_ditingScriptStarted", tv.into());
+    set_prop_bool(scope, script, "_ditingScriptStarted", true);
     if let (Some(ops), Some(nid)) = (
         ops_obj(scope, global),
         get_prop(scope, script, "_nid").filter(|v| v.is_number()),
@@ -552,12 +491,10 @@ fn pre_prepare_single_script_tt(
     global: Local<'_, v8::Object>,
     script: Local<'_, v8::Object>,
 ) {
-    if get_prop(scope, script, "_ditingScriptStarted").is_some_and(|v| v.boolean_value(scope)) {
+    if prop_bool(scope, script, "_ditingScriptStarted") {
         return;
     }
-    let elem_ns = get_prop(scope, script, "namespaceURI")
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope));
+    let elem_ns = prop_str(scope, script, "namespaceURI");
     let is_svg = elem_ns.as_deref() == Some("http://www.w3.org/2000/svg");
     let has_attr = |scope: &mut v8::PinScope<'_, '_>, name: &str| -> bool {
         let k = v8_str(scope, name);
@@ -618,9 +555,7 @@ fn pre_prepare_single_script_tt(
     let _ = script.set_private(scope, st_pk, out_v8);
     let _ = script.delete_private(scope, taint_pk);
     if ty_lower == "importmap" {
-        let nonce_s = get_prop(scope, script, "nonce")
-            .filter(|v| v.is_string())
-            .map(|v| v.to_rust_string_lossy(scope))
+        let nonce_s = prop_str(scope, script, "nonce")
             .filter(|s| !s.is_empty())
             .or_else(|| {
                 let nk = v8_str(scope, "nonce");
@@ -656,8 +591,7 @@ pub(crate) fn pre_prepare_inserted_script_tt(
     if tt_sink_flags(scope, global) == 0 {
         return;
     }
-    let is_parent_connected = get_prop(scope, parent, "isConnected")
-        .is_some_and(|v| v.boolean_value(scope))
+    let is_parent_connected = prop_bool(scope, parent, "isConnected")
         || get_prop(scope, global, "document").is_some_and(|d| d.strict_equals(parent.into()));
     if !is_parent_connected || find_owner_iframe_csp(scope, global, parent).is_some() {
         return;
@@ -667,146 +601,126 @@ pub(crate) fn pre_prepare_inserted_script_tt(
         return;
     }
     let sel = v8_str(scope, "script");
-    if let Some(list) = call_method(scope, item, "querySelectorAll", &[sel.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(list) = call_method(scope, item, "querySelectorAll", &[sel.into()]).and_then(as_obj)
     {
-        let len = get_prop(scope, list, "length")
-            .and_then(|v| v.uint32_value(scope))
-            .unwrap_or(0);
+        let len = prop_u32(scope, list, "length").unwrap_or(0);
         for i in 0..len {
-            if let Some(sc) = list
-                .get_index(scope, i)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(sc) = idx_obj(scope, list, i) {
                 pre_prepare_single_script_tt(scope, global, sc);
             }
         }
     }
 }
 
-/// Fast-path `<head>` insertion hook for dynamic `<meta http-equiv="Content-Security-Policy">`
-/// and `<script>` trustworthiness invalidation on child mutations.
-unsafe extern "C" fn cb_tt_head_insert_wrap(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(cfg) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
-        return;
-    };
-    let Some(orig) = cfg
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
-        return;
-    };
-    let this = args.this();
-    let taint_on_script = cfg
-        .get_index(scope, 3)
-        .is_some_and(|v| v.boolean_value(scope));
-    if taint_on_script && args.length() > 0 {
-        if let Some(proto) = this.get_prototype(scope) {
-            let is_script = cfg
-                .get_index(scope, 1)
-                .is_some_and(|p| p.is_object() && proto.strict_equals(p))
-                || cfg
-                    .get_index(scope, 2)
-                    .is_some_and(|p| p.is_object() && proto.strict_equals(p));
-            if is_script {
-                // Mark as tainted so late `seed_parser_svg_scripts_once` cannot
-                // stamp mutated child text as parser-trusted, without clearing
-                // an existing `PRIV_SCRIPT_TEXT` (which preserves
-                // `Text.prototype.splitText()`, whose concat text is unchanged).
-                let tpk = priv_key(scope, PRIV_SCRIPT_TAINTED);
-                let tv = v8::Boolean::new(scope, true);
-                let _ = this.set_private(scope, tpk, tv.into());
+webidl_cb!(
+    /// Fast-path `<head>` insertion hook for dynamic `<meta http-equiv="Content-Security-Policy">`
+    /// and `<script>` trustworthiness invalidation on child mutations.
+    fn cb_tt_head_insert_wrap(scope, args, mut rv) {
+        let Some(cfg) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+            return;
+        };
+        let Some(orig) = idx_fn(scope, cfg, 0) else {
+            return;
+        };
+        let this = args.this();
+        let taint_on_script = idx_bool(scope, cfg, 3);
+        if taint_on_script && args.length() > 0 {
+            if let Some(proto) = this.get_prototype(scope) {
+                let is_script = cfg
+                    .get_index(scope, 1)
+                    .is_some_and(|p| p.is_object() && proto.strict_equals(p))
+                    || cfg
+                        .get_index(scope, 2)
+                        .is_some_and(|p| p.is_object() && proto.strict_equals(p));
+                if is_script {
+                    // Mark as tainted so late `seed_parser_svg_scripts_once` cannot
+                    // stamp mutated child text as parser-trusted, without clearing
+                    // an existing `PRIV_SCRIPT_TEXT` (which preserves
+                    // `Text.prototype.splitText()`, whose concat text is unchanged).
+                    let tpk = priv_key(scope, PRIV_SCRIPT_TAINTED);
+                    let tv = v8::Boolean::new(scope, true);
+                    let _ = this.set_private(scope, tpk, tv.into());
+                }
             }
         }
-    }
-    let global = scope.get_current_context().global(scope);
-    let nargs = args.length();
-    let check_subresource = |scope: &mut v8::PinScope<'_, '_>, item: Local<'_, v8::Value>| {
-        let Ok(item_obj) = Local::<v8::Object>::try_from(item) else {
+        let global = scope.get_current_context().global(scope);
+        let nargs = args.length();
+        let check_subresource = |scope: &mut v8::PinScope<'_, '_>, item: Local<'_, v8::Value>| {
+            let Some(item_obj) = as_obj(item) else {
+                return;
+            };
+            let Some(ip) = item_obj.get_prototype(scope) else {
+                return;
+            };
+            let is_sub = cfg
+                .get_index(scope, 1)
+                .is_some_and(|p| p.is_object() && ip.strict_equals(p))
+                || cfg
+                    .get_index(scope, 2)
+                    .is_some_and(|p| p.is_object() && ip.strict_equals(p))
+                || cfg
+                    .get_index(scope, 4)
+                    .is_some_and(|p| p.is_object() && ip.strict_equals(p))
+                || cfg
+                    .get_index(scope, 5)
+                    .is_some_and(|p| p.is_object() && ip.strict_equals(p));
+            if is_sub {
+                crate::webidl::csp_report_d2::record_inserted_subresource_meta(scope, global, item);
+            }
+        };
+        let res = if nargs == 1 {
+            let a0 = args.get(0);
+            check_subresource(scope, a0);
+            orig.call(scope, this.into(), &[a0])
+        } else if nargs == 2 {
+            let a0 = args.get(0);
+            let a1 = args.get(1);
+            check_subresource(scope, a0);
+            check_subresource(scope, a1);
+            orig.call(scope, this.into(), &[a0, a1])
+        } else {
+            let fwd: Vec<Local<v8::Value>> = (0..nargs).map(|i| args.get(i)).collect();
+            for &item in &fwd {
+                check_subresource(scope, item);
+            }
+            orig.call(scope, this.into(), &fwd)
+        };
+        let Some(res) = res else {
             return;
         };
-        let Some(ip) = item_obj.get_prototype(scope) else {
-            return;
-        };
-        let is_sub = cfg
-            .get_index(scope, 1)
-            .is_some_and(|p| p.is_object() && ip.strict_equals(p))
-            || cfg
-                .get_index(scope, 2)
-                .is_some_and(|p| p.is_object() && ip.strict_equals(p))
-            || cfg
-                .get_index(scope, 4)
-                .is_some_and(|p| p.is_object() && ip.strict_equals(p))
-            || cfg
-                .get_index(scope, 5)
-                .is_some_and(|p| p.is_object() && ip.strict_equals(p));
-        if is_sub {
-            crate::webidl::csp_report_d2::record_inserted_subresource_meta(scope, global, item);
+        if is_doc_head(scope, global, this) {
+            scan_head_meta_csp(scope, global, this);
         }
-    };
-    let res = if nargs == 1 {
-        let a0 = args.get(0);
-        check_subresource(scope, a0);
-        orig.call(scope, this.into(), &[a0])
-    } else if nargs == 2 {
-        let a0 = args.get(0);
-        let a1 = args.get(1);
-        check_subresource(scope, a0);
-        check_subresource(scope, a1);
-        orig.call(scope, this.into(), &[a0, a1])
-    } else {
-        let fwd: Vec<Local<v8::Value>> = (0..nargs).map(|i| args.get(i)).collect();
-        for &item in &fwd {
-            check_subresource(scope, item);
-        }
-        orig.call(scope, this.into(), &fwd)
-    };
-    let Some(res) = res else {
-        return;
-    };
-    if is_doc_head(scope, global, this) {
-        scan_head_meta_csp(scope, global, this);
+        rv.set(res);
     }
-    rv.set(res);
-}
+);
 
-/// WICG Sanitizer API: `Element.prototype.setHTML` uses the default safe
-/// sanitizer, which strips `<script>` context content (preventing script
-/// source injection via `script.setHTML(...)`).
-unsafe extern "C" fn cb_tt_set_html_wrap(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(orig) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
-        return;
-    };
-    let this = args.this();
-    let has_custom_cfg = args.length() >= 2 && !args.get(1).is_null_or_undefined();
-    if !has_custom_cfg && is_script_element(scope, this) {
-        let pk = priv_key(scope, PRIV_SCRIPT_TEXT);
-        let _ = this.delete_private(scope, pk);
-        let tpk = priv_key(scope, PRIV_SCRIPT_TAINTED);
-        let tv = v8::Boolean::new(scope, true);
-        let _ = this.set_private(scope, tpk, tv.into());
-        let emp = v8_str(scope, "");
-        with_skip_attr_tt_check(|| {
-            let _ = orig.call(scope, this.into(), &[emp.into()]);
-        });
-        return;
+webidl_cb!(
+    /// WICG Sanitizer API: `Element.prototype.setHTML` uses the default safe
+    /// sanitizer, which strips `<script>` context content (preventing script
+    /// source injection via `script.setHTML(...)`).
+    fn cb_tt_set_html_wrap(scope, args) {
+        let Some(orig) = read_patch_slot(scope, args.data()).and_then(as_fn) else {
+            return;
+        };
+        let this = args.this();
+        let has_custom_cfg = args.length() >= 2 && !args.get(1).is_null_or_undefined();
+        if !has_custom_cfg && is_script_element(scope, this) {
+            let pk = priv_key(scope, PRIV_SCRIPT_TEXT);
+            let _ = this.delete_private(scope, pk);
+            let tpk = priv_key(scope, PRIV_SCRIPT_TAINTED);
+            let tv = v8::Boolean::new(scope, true);
+            let _ = this.set_private(scope, tpk, tv.into());
+            let emp = v8_str(scope, "");
+            with_skip_attr_tt_check(|| {
+                let _ = orig.call(scope, this.into(), &[emp.into()]);
+            });
+            return;
+        }
+        let fwd: Vec<Local<v8::Value>> = (0..args.length()).map(|i| args.get(i)).collect();
+        let _ = orig.call(scope, this.into(), &fwd);
     }
-    let fwd: Vec<Local<v8::Value>> = (0..args.length()).map(|i| args.get(i)).collect();
-    let _ = orig.call(scope, this.into(), &fwd);
-}
+);
 
 pub(super) fn install_trusted_types_sinks_ext(
     scope: &mut v8::PinScope<'_, '_>,
@@ -899,8 +813,7 @@ pub(super) fn install_trusted_types_sinks_ext(
         wrap_method(scope, global, doc_p, "open", cb_tt_doc_open_wrap, |_, o| {
             o.into()
         });
-        let orig_write =
-            get_prop(scope, doc_p, "write").and_then(|v| Local::<v8::Function>::try_from(v).ok());
+        let orig_write = prop_fn(scope, doc_p, "write");
         if let Some(ow) = orig_write {
             for (m, is_ln) in [("write", false), ("writeln", true)] {
                 wrap_method(scope, global, doc_p, m, cb_tt_doc_write_wrap, |s, _| {
@@ -939,10 +852,9 @@ pub(super) fn install_trusted_types_sinks_ext(
             |_, o| o.into(),
         );
     }
-    if let Some(sw_obj) = get_prop(scope, global, "navigator")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(sw_obj) = prop_obj(scope, global, "navigator")
         .and_then(|n| get_prop(scope, n, "serviceWorker"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     {
         let rk = v8_str(scope, "register");
         if sw_obj.has_own_property(scope, rk.into()) == Some(true) {
@@ -960,9 +872,7 @@ pub(super) fn install_trusted_types_sinks_ext(
     // Install brand-checked `Window.trustedTypes` getter on `global` before
     // `install_and_run_window_accessors` normalizes Window accessors.
     if let Some(tt_val) = get_prop(scope, global, "trustedTypes").filter(|v| v.is_object()) {
-        if let Some(oc) =
-            get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(oc) = prop_obj(scope, global, "Object") {
             let slot = alloc_patch_slot(scope, global, tt_val);
             if let Some(gf) = make_native_fn(
                 scope,
@@ -988,26 +898,15 @@ pub(super) fn install_trusted_types_sinks_ext(
     }
 }
 
-unsafe extern "C" fn cb_tt_create_policy_wrap(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(orig) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_tt_create_policy_wrap(scope, args, mut rv) {
+    let Some(orig) = read_patch_slot(scope, args.data()).and_then(as_fn) else {
         return;
     };
     let this = args.this();
     let global = scope.get_current_context().global(scope);
     let fwd: Vec<Local<v8::Value>> = (0..args.length()).map(|i| args.get(i)).collect();
-    let Some(sw_meta) = get_prop(scope, this, "__diting_swCspMeta")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
-        if let Some(iframe_csp) = get_prop(scope, this, "__diting_iframeCsp")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+    let Some(sw_meta) = prop_obj(scope, this, "__diting_swCspMeta") else {
+        if let Some(iframe_csp) = prop_obj(scope, this, "__diting_iframeCsp") {
             if args.length() < 1 {
                 if let Some(res) = orig.call(scope, this.into(), &fwd) {
                     rv.set(res);
@@ -1021,15 +920,11 @@ unsafe extern "C" fn cb_tt_create_policy_wrap(info: *const FunctionCallbackInfo)
             let names_priv = priv_key(scope, "diting.tt.createdNames");
             let is_dup = this
                 .get_private(scope, names_priv)
-                .and_then(|v| Local::<v8::Set>::try_from(v).ok())
+                .and_then(as_set)
                 .is_some_and(|set| set.has(scope, name_s.into()).unwrap_or(false));
             let (file, line, col) = capture_js_callsite(scope);
-            let doc = get_prop(scope, this, "__diting_iframeDoc")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .unwrap_or(global);
-            let win = get_prop(scope, this, "__diting_iframeWin")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .unwrap_or(global);
+            let doc = prop_obj(scope, this, "__diting_iframeDoc").unwrap_or(global);
+            let win = prop_obj(scope, this, "__diting_iframeWin").unwrap_or(global);
             let opts = v8::Object::new(scope);
             let kv = v8_str(scope, "tt-policy");
             let dv = v8::Boolean::new(scope, is_dup);
@@ -1046,7 +941,7 @@ unsafe extern "C" fn cb_tt_create_policy_wrap(info: *const FunctionCallbackInfo)
                 eval_iframe_csp_action(scope, global, iframe_csp, doc, win, doc, opts)
             {
                 queue_iframe_csp_violations(scope, global, doc, win, doc, res_obj);
-                if get_prop(scope, res_obj, "blocked").is_some_and(|v| v.boolean_value(scope)) {
+                if prop_bool(scope, res_obj, "blocked") {
                     throw_type_error(
                         scope,
                         &format!(
@@ -1081,7 +976,7 @@ unsafe extern "C" fn cb_tt_create_policy_wrap(info: *const FunctionCallbackInfo)
     let names_priv = priv_key(scope, "diting.tt.createdNames");
     let is_dup = this
         .get_private(scope, names_priv)
-        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
+        .and_then(as_set)
         .is_some_and(|set| set.has(scope, name_s.into()).unwrap_or(false));
     let (file, line, col) = capture_js_callsite(scope);
     let dv = v8::Boolean::new(scope, is_dup);
@@ -1108,28 +1003,10 @@ unsafe extern "C" fn cb_tt_create_policy_wrap(info: *const FunctionCallbackInfo)
     if let Some(v) = res {
         rv.set(v);
     }
-}
+});
 
-fn reject_promise<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    reason: Local<'_, v8::Value>,
-) -> Option<Local<'s, v8::Value>> {
-    let p_ctor =
-        get_prop(scope, global, "Promise").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    call_method(scope, p_ctor, "reject", &[reason])
-}
-
-unsafe extern "C" fn cb_tt_sw_register_wrap(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Some(orig) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_tt_sw_register_wrap(scope, global, args, mut rv) {
+    let Some(orig) = read_patch_slot(scope, args.data()).and_then(as_fn) else {
         return;
     };
     let this = args.this();
@@ -1207,4 +1084,4 @@ unsafe extern "C" fn cb_tt_sw_register_wrap(info: *const FunctionCallbackInfo) {
     if let Some(v) = res {
         rv.set(v);
     }
-}
+});

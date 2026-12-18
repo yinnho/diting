@@ -9,6 +9,10 @@ use super::nav_core_d1j::{
     cb_nav_runtime_helper, nav_current_entry, nav_entry_change, nav_loc_href, nav_state_for_global,
     nav_uuid,
 };
+use super::v8_util::{
+    as_arr, as_fn, as_obj, idx_fn, idx_obj, idx_str, prop_arr, prop_bool, prop_fn, prop_i32,
+    prop_obj, prop_str, set_prop_i32,
+};
 
 /// Returns true if a session-history stack entry should be visible in
 /// `navigation.entries()`, `canGoBack`, and `canGoForward`: either it belongs
@@ -18,15 +22,11 @@ pub(super) fn nav_entry_visible(
     global: Local<'_, v8::Object>,
     entry: Local<'_, v8::Object>,
 ) -> bool {
-    let is_cross = get_prop(scope, entry, "cross").is_some_and(|v| v.boolean_value(scope));
+    let is_cross = prop_bool(scope, entry, "cross");
     if !is_cross {
         return true;
     }
-    let Some(u_str) = get_prop(scope, entry, "url")
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope))
-        .filter(|s| !s.is_empty())
-    else {
+    let Some(u_str) = prop_str(scope, entry, "url").filter(|s| !s.is_empty()) else {
         return false;
     };
     let cur_href = nav_loc_href(scope, global);
@@ -45,20 +45,16 @@ pub(super) fn hist_read_seed_urls(
     let val = call_global(tc, global, "_domParse", &[k.into()]);
     let mut out = Vec::new();
     if let Some(v) = val.filter(|v| !v.is_null_or_undefined()) {
-        let arr_opt = Local::<v8::Array>::try_from(v).ok().or_else(|| {
+        let arr_opt = as_arr(v).or_else(|| {
             v.is_string()
                 .then(|| v.to_string(tc))
                 .flatten()
                 .and_then(|s| v8::json::parse(tc, s))
-                .and_then(|p| Local::<v8::Array>::try_from(p).ok())
+                .and_then(as_arr)
         });
         if let Some(arr) = arr_opt {
             for i in 0..arr.length() {
-                let s = arr
-                    .get_index(tc, i)
-                    .filter(|v| v.is_string())
-                    .map(|v| v.to_rust_string_lossy(tc))
-                    .unwrap_or_default();
+                let s = idx_str(tc, arr, i).unwrap_or_default();
                 out.push(s);
             }
         }
@@ -79,7 +75,7 @@ pub(super) fn hist_dispatch_hashchange_raw(
     v8::tc_scope!(let tc, scope);
     let ctor = get_prop(tc, global, "HashChangeEvent")
         .or_else(|| get_prop(tc, global, "Event"))
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok());
+        .and_then(as_fn);
     if let Some(ev_ctor) = ctor {
         let hk = v8_str(tc, "hashchange");
         let pv = v8_str(tc, prev_url);
@@ -119,18 +115,11 @@ fn nav_mk_snapshot_entry<'s>(
     index: i32,
     same_document: bool,
 ) -> Local<'s, v8::Value> {
-    let et_ctor = state
-        .get_index(scope, 15)
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        .or_else(|| {
-            get_prop(scope, global, "EventTarget")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        });
+    let et_ctor = idx_fn(scope, state, 15).or_else(|| prop_fn(scope, global, "EventTarget"));
     let w = et_ctor
         .and_then(|c| c.new_instance(scope, &[]))
         .unwrap_or_else(|| v8::Object::new(scope));
-    let proto = get_prop(scope, global, "NavigationHistoryEntry")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let proto = prop_obj(scope, global, "NavigationHistoryEntry")
         .and_then(|c| get_prop(scope, c, "prototype"))
         .or_else(|| state.get_index(scope, 16).filter(|v| v.is_object()));
     if let Some(p) = proto {
@@ -186,40 +175,30 @@ pub(super) fn nav_ensure_activation<'s>(
         if let Some(v) =
             call_global(tc, global, "_domParse", &[k.into()]).filter(|v| !v.is_null_or_undefined())
         {
-            let parsed_opt = Local::<v8::Object>::try_from(v).ok().or_else(|| {
+            let parsed_opt = as_obj(v).or_else(|| {
                 v.is_string()
                     .then(|| v.to_string(tc))
                     .flatten()
                     .and_then(|s| v8::json::parse(tc, s))
-                    .and_then(|p| Local::<v8::Object>::try_from(p).ok())
+                    .and_then(as_obj)
             });
             if let Some(parsed) = parsed_opt {
-                if let Some(nt) = get_prop(tc, parsed, "navigationType")
-                    .filter(|v| v.is_string())
-                    .map(|v| v.to_rust_string_lossy(tc))
-                {
+                if let Some(nt) = prop_str(tc, parsed, "navigationType") {
                     if !nt.is_empty() {
                         nav_type = nt;
                     }
                 }
-                if let Some(fu) = get_prop(tc, parsed, "fromUrl")
-                    .filter(|v| v.is_string())
-                    .map(|v| v.to_rust_string_lossy(tc))
-                {
+                if let Some(fu) = prop_str(tc, parsed, "fromUrl") {
                     if !fu.is_empty() {
                         from_url = Some(fu);
                     }
                 }
-                if let Some(fk) = get_prop(tc, parsed, "fromKey")
-                    .filter(|v| v.is_string())
-                    .map(|v| v.to_rust_string_lossy(tc))
-                {
+                if let Some(fk) = prop_str(tc, parsed, "fromKey") {
                     if !fk.is_empty() {
                         from_key = Some(fk);
                     }
                 }
-                if let Some(fi) = get_prop(tc, parsed, "fromIndex").and_then(|v| v.int32_value(tc))
-                {
+                if let Some(fi) = prop_i32(tc, parsed, "fromIndex") {
                     from_index = fi;
                 }
             }
@@ -244,16 +223,13 @@ pub(super) fn nav_ensure_activation<'s>(
         v8::null(scope).into()
     };
     let act = v8::Object::new(scope);
-    if let Some(p) = get_prop(scope, global, "NavigationActivation")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(p) = prop_obj(scope, global, "NavigationActivation")
         .and_then(|c| get_prop(scope, c, "prototype"))
     {
         act.set_prototype(scope, p);
     }
     let ntv = v8_str(scope, &nav_type);
-    if let Some(oc) =
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(oc) = prop_obj(scope, global, "Object") {
         let tv = v8::Boolean::new(scope, true);
         for (k, v) in [
             ("entry", entry_v),
@@ -287,9 +263,7 @@ pub(crate) fn nav_async_hist_traverse(
     hst: Local<'_, v8::Object>,
     target_idx: i32,
 ) {
-    let Some(stack) =
-        get_prop(scope, hst, "stack").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(stack) = prop_arr(scope, hst, "stack") else {
         return;
     };
     let len = stack.length() as i32;
@@ -302,26 +276,18 @@ pub(crate) fn nav_async_hist_traverse(
         nav_current_entry(scope, global, slot, state)
     });
     let prev_url = nav_loc_href(scope, global);
-    let nv = v8::Integer::new(scope, target_idx);
-    set_prop(scope, hst, "idx", nv.into());
-    let url_v = stack
-        .get_index(scope, target_idx as u32)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    set_prop_i32(scope, hst, "idx", target_idx);
+    let url_v = idx_obj(scope, stack, target_idx as u32)
         .and_then(|e| get_prop(scope, e, "url"))
         .filter(|v| !v.is_null_or_undefined())
         .unwrap_or_else(|| v8::null(scope).into());
     set_prop(scope, global, "__virtualUrl", url_v);
     let next_url = nav_loc_href(scope, global);
-    let st_v = stack
-        .get_index(scope, target_idx as u32)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let st_v = idx_obj(scope, stack, target_idx as u32)
         .and_then(|e| get_prop(scope, e, "state"))
         .unwrap_or_else(|| v8::null(scope).into());
     if let (Some((_, state)), Some(from_entry)) = (nav_pair, from) {
-        if let Some(nav) = state
-            .get_index(scope, 3)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(nav) = idx_obj(scope, state, 3) {
             nav_entry_change(scope, global, nav, Some("traverse"), from_entry);
         }
     }

@@ -4,12 +4,16 @@
 //! Lifecycle tasks and `FetchEvent` interception live in
 //! [`super::service_worker_fetch_d2`].
 
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyDescriptor, ReturnValue};
+use v8::{Local, PropertyDescriptor};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::domcore_node_d2::ops_obj;
 use super::finalize_window::{make_native_fn, RawCb};
 use super::navigator_subs_d1m::{dir_scope, make_sw_registration, new_dom_exception};
+use super::v8_util::{
+    as_arr, as_fn, as_obj, idx_arr, idx_bool, idx_fn, idx_i32, idx_map, idx_obj, idx_set,
+    idx_str_lossy, istr, prop_arr, prop_fn, prop_obj, webidl_cb,
+};
 
 pub(crate) fn service_worker_d2_external_refs() -> [RawCb; 6] {
     [
@@ -47,38 +51,26 @@ const RE_SKIP_WAITING: u32 = 6;
 const RE_CLAIMED: u32 = 7;
 pub(super) const RE_UNREGISTERED: u32 = 8;
 
-#[inline]
-fn istr<'s>(scope: &mut v8::PinScope<'s, '_>, bytes: &[u8]) -> Local<'s, v8::String> {
-    v8::String::new_from_one_byte(scope, bytes, v8::NewStringType::Internalized).unwrap()
-}
-
 fn sw_priv_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
     let k = istr(scope, b"diting:swst");
     v8::Private::for_api(scope, Some(k))
 }
 
-unsafe extern "C" fn cb_sw_promise_exec(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    if let Ok(b) = Local::<v8::Array>::try_from(args.data()) {
+webidl_cb!(fn cb_sw_promise_exec(scope, args) {
+    if let Some(b) = as_arr(args.data()) {
         b.set_index(scope, 0, args.get(0));
     }
-}
+});
 
 fn new_waiter_promise<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'s, v8::Object>,
 ) -> Option<(Local<'s, v8::Value>, Local<'s, v8::Function>)> {
-    let pctor =
-        get_prop(scope, global, "Promise").and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let pctor = prop_fn(scope, global, "Promise")?;
     let b = v8::Array::new(scope, 1);
     let exec = make_native_fn(scope, cb_sw_promise_exec, "", 2, Some(b.into()))?;
     let p = pctor.new_instance(scope, &[exec.into()])?;
-    let res_fn = b
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let res_fn = idx_fn(scope, b, 0)?;
     Some((p.into(), res_fn))
 }
 
@@ -87,9 +79,7 @@ pub(super) fn peek_sw_state<'s>(
     global: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Array>> {
     let pk = sw_priv_key(scope);
-    global
-        .get_private(scope, pk)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    global.get_private(scope, pk).and_then(as_arr)
 }
 
 pub(super) fn ensure_sw_state<'s>(
@@ -137,8 +127,7 @@ fn doc_href_and_origin(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) -> (String, String) {
-    let loc =
-        get_prop(scope, global, "location").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let loc = prop_obj(scope, global, "location");
     let href = loc
         .and_then(|l| get_prop(scope, l, "href"))
         .map(|v| v.to_rust_string_lossy(scope))
@@ -157,8 +146,7 @@ fn url_origin(
 ) -> String {
     v8::tc_scope!(let tc, scope);
     let hv = v8_str(tc, href);
-    get_prop(tc, global, "URL")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    prop_fn(tc, global, "URL")
         .and_then(|u| u.new_instance(tc, &[hv.into()]))
         .and_then(|u| get_prop(tc, u, "origin"))
         .map(|v| v.to_rust_string_lossy(tc))
@@ -170,14 +158,11 @@ fn proto_or_et<'s>(
     global: Local<'_, v8::Object>,
     iface: &str,
 ) -> Local<'s, v8::Value> {
-    get_prop(scope, global, iface)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    prop_obj(scope, global, iface)
         .and_then(|c| get_prop(scope, c, "prototype"))
         .filter(|v| v.is_object())
         .or_else(|| {
-            get_prop(scope, global, "EventTarget")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .and_then(|c| get_prop(scope, c, "prototype"))
+            prop_obj(scope, global, "EventTarget").and_then(|c| get_prop(scope, c, "prototype"))
         })
         .unwrap_or_else(|| v8::null(scope).into())
 }
@@ -187,10 +172,7 @@ pub(crate) fn enter_internal_sw_fetch<'s>(
     global: Local<'s, v8::Object>,
 ) {
     let st = ensure_sw_state(scope, global);
-    let d = st
-        .get_index(scope, ST_INTERNAL_DEPTH)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
+    let d = idx_i32(scope, st, ST_INTERNAL_DEPTH).unwrap_or(0);
     let nv = v8::Integer::new(scope, d + 1);
     st.set_index(scope, ST_INTERNAL_DEPTH, nv.into());
 }
@@ -200,10 +182,7 @@ pub(crate) fn exit_internal_sw_fetch<'s>(
     global: Local<'_, v8::Object>,
 ) {
     if let Some(st) = peek_sw_state(scope, global) {
-        let d = st
-            .get_index(scope, ST_INTERNAL_DEPTH)
-            .and_then(|v| v.int32_value(scope))
-            .unwrap_or(0);
+        let d = idx_i32(scope, st, ST_INTERNAL_DEPTH).unwrap_or(0);
         let nv = v8::Integer::new(scope, (d - 1).max(0));
         st.set_index(scope, ST_INTERNAL_DEPTH, nv.into());
     }
@@ -215,22 +194,16 @@ fn set_swc_controller(
     sw_val: Local<'_, v8::Value>,
     fire_event: bool,
 ) {
-    let Some(nav) =
-        get_prop(scope, global, "navigator").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(nav) = prop_obj(scope, global, "navigator") else {
         return;
     };
-    let Some(swc) =
-        get_prop(scope, nav, "serviceWorker").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(swc) = prop_obj(scope, nav, "serviceWorker") else {
         return;
     };
-    if let Some(lift_fn) = get_prop(scope, global, "__diting_liftSlot")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    if let Some(lift_fn) = prop_fn(scope, global, "__diting_liftSlot") {
         if let Some(slot_obj) = lift_fn
             .call(scope, global.into(), &[swc.into()])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
         {
             set_prop(scope, slot_obj, "controller", sw_val);
         } else {
@@ -240,9 +213,7 @@ fn set_swc_controller(
         def_own_val(scope, swc, "controller", sw_val, true);
     }
     if fire_event {
-        if let Some(ev_ctor) =
-            get_prop(scope, global, "Event").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        {
+        if let Some(ev_ctor) = prop_fn(scope, global, "Event") {
             let ty = v8_str(scope, "controllerchange");
             if let Some(ev) = ev_ctor.new_instance(scope, &[ty.into()]) {
                 v8::tc_scope!(let tc, scope);
@@ -260,9 +231,7 @@ pub(super) fn set_sw_state_prop(
 ) {
     let sv = v8_str(scope, new_state);
     def_own_val(scope, sw_obj, "state", sv.into(), true);
-    if let Some(ev_ctor) =
-        get_prop(scope, global, "Event").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    if let Some(ev_ctor) = prop_fn(scope, global, "Event") {
         let ty = v8_str(scope, "statechange");
         if let Some(ev) = ev_ctor.new_instance(scope, &[ty.into()]) {
             v8::tc_scope!(let tc, scope);
@@ -277,9 +246,7 @@ fn find_matching_reg_entry<'s>(
     st: Local<'_, v8::Array>,
     target_url: &str,
 ) -> Option<Local<'s, v8::Array>> {
-    let regs = st
-        .get_index(scope, ST_REGS)
-        .and_then(|v| Local::<v8::Map>::try_from(v).ok())?;
+    let regs = idx_map(scope, st, ST_REGS)?;
     if regs.size() == 0 {
         return None;
     }
@@ -288,24 +255,15 @@ fn find_matching_reg_entry<'s>(
     let mut best: Option<(usize, Local<'s, v8::Array>)> = None;
     let mut i = 0u32;
     while i + 1 < flat.length() {
-        let Some(entry) = flat
-            .get_index(scope, i + 1)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        else {
+        let Some(entry) = idx_arr(scope, flat, i + 1) else {
             i += 2;
             continue;
         };
         i += 2;
-        if entry
-            .get_index(scope, RE_UNREGISTERED)
-            .is_some_and(|v| v.boolean_value(scope))
-        {
+        if idx_bool(scope, entry, RE_UNREGISTERED) {
             continue;
         }
-        let sc = entry
-            .get_index(scope, RE_SCOPE)
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
+        let sc = idx_str_lossy(scope, entry, RE_SCOPE).unwrap_or_default();
         if !sc.is_empty()
             && target_url.starts_with(&sc)
             && url_origin(scope, global, &sc) == want_origin
@@ -322,10 +280,7 @@ fn has_inflight_for_url(
     st: Local<'_, v8::Array>,
     target_url: &str,
 ) -> bool {
-    let Some(inf) = st
-        .get_index(scope, ST_INFLIGHT)
-        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
-    else {
+    let Some(inf) = idx_set(scope, st, ST_INFLIGHT) else {
         return false;
     };
     if inf.size() == 0 {
@@ -333,10 +288,7 @@ fn has_inflight_for_url(
     }
     let arr = inf.as_array(scope);
     for i in 0..arr.length() {
-        let sc = arr
-            .get_index(scope, i)
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
+        let sc = idx_str_lossy(scope, arr, i).unwrap_or_default();
         if !sc.is_empty() && target_url.starts_with(&sc) {
             return true;
         }
@@ -349,10 +301,7 @@ pub(super) fn settle_ready_waiters_if_possible<'s>(
     global: Local<'s, v8::Object>,
     st: Local<'s, v8::Array>,
 ) {
-    let Some(waiters) = st
-        .get_index(scope, ST_READY_WAITERS)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(waiters) = idx_arr(scope, st, ST_READY_WAITERS) else {
         return;
     };
     if waiters.length() == 0 {
@@ -361,9 +310,7 @@ pub(super) fn settle_ready_waiters_if_possible<'s>(
     let undef: Local<v8::Value> = v8::undefined(scope).into();
     let (href, _) = doc_href_and_origin(scope, global);
     if let Some(entry) = find_matching_reg_entry(scope, global, st, &href) {
-        let active = entry
-            .get_index(scope, RE_REG_OBJ)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        let active = idx_obj(scope, entry, RE_REG_OBJ)
             .and_then(|ro| get_prop(scope, ro, "active"))
             .is_some_and(|v| v.is_object() && !v.is_null());
         if !active {
@@ -375,10 +322,7 @@ pub(super) fn settle_ready_waiters_if_possible<'s>(
         let fresh = v8::Array::new(scope, 0);
         st.set_index(scope, ST_READY_WAITERS, fresh.into());
         for i in 0..waiters.length() {
-            if let Some(res_fn) = waiters
-                .get_index(scope, i)
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            {
+            if let Some(res_fn) = idx_fn(scope, waiters, i) {
                 let _ = res_fn.call(scope, undef, &[reg_obj]);
             }
         }
@@ -391,10 +335,7 @@ pub(super) fn settle_ready_waiters_if_possible<'s>(
     let fresh = v8::Array::new(scope, 0);
     st.set_index(scope, ST_READY_WAITERS, fresh.into());
     for i in 0..waiters.length() {
-        if let Some(res_fn) = waiters
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        {
+        if let Some(res_fn) = idx_fn(scope, waiters, i) {
             let _ = res_fn.call(scope, undef, &[fallback]);
         }
     }
@@ -406,10 +347,7 @@ pub(crate) fn note_inflight_register<'s>(
     scope_str: &str,
 ) {
     let st = ensure_sw_state(scope, global);
-    if let Some(inf) = st
-        .get_index(scope, ST_INFLIGHT)
-        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
-    {
+    if let Some(inf) = idx_set(scope, st, ST_INFLIGHT) {
         if inf.size() < 128 {
             let sv = v8_str(scope, scope_str);
             let _ = inf.add(scope, sv.into());
@@ -425,10 +363,7 @@ pub(crate) fn clear_inflight_register<'s>(
     let Some(st) = peek_sw_state(scope, global) else {
         return;
     };
-    if let Some(inf) = st
-        .get_index(scope, ST_INFLIGHT)
-        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
-    {
+    if let Some(inf) = idx_set(scope, st, ST_INFLIGHT) {
         let sv = v8_str(scope, scope_str);
         let _ = inf.delete(scope, sv.into());
     }
@@ -443,8 +378,7 @@ pub(crate) fn sw_ready_promise<'s>(
     let (href, _) = doc_href_and_origin(scope, global);
     if let Some(entry) = find_matching_reg_entry(scope, global, st, &href) {
         let reg_obj = entry.get_index(scope, RE_REG_OBJ)?;
-        let is_active = Local::<v8::Object>::try_from(reg_obj)
-            .ok()
+        let is_active = as_obj(reg_obj)
             .and_then(|ro| get_prop(scope, ro, "active"))
             .is_some_and(|v| v.is_object() && !v.is_null());
         if is_active {
@@ -453,10 +387,7 @@ pub(crate) fn sw_ready_promise<'s>(
             return Some(resolver.get_promise(scope).into());
         }
         let (p, res_fn) = new_waiter_promise(scope, global)?;
-        if let Some(waiters) = st
-            .get_index(scope, ST_READY_WAITERS)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        {
+        if let Some(waiters) = idx_arr(scope, st, ST_READY_WAITERS) {
             if waiters.length() < 1024 {
                 waiters.set_index(scope, waiters.length(), res_fn.into());
             }
@@ -465,10 +396,7 @@ pub(crate) fn sw_ready_promise<'s>(
     }
     if has_inflight_for_url(scope, st, &href) {
         let (p, res_fn) = new_waiter_promise(scope, global)?;
-        if let Some(waiters) = st
-            .get_index(scope, ST_READY_WAITERS)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        {
+        if let Some(waiters) = idx_arr(scope, st, ST_READY_WAITERS) {
             if waiters.length() < 1024 {
                 waiters.set_index(scope, waiters.length(), res_fn.into());
             }
@@ -494,8 +422,7 @@ pub(crate) fn sw_get_registration<'s>(
         let resolved = {
             v8::tc_scope!(let tc, scope);
             let dh = v8_str(tc, &doc_href);
-            get_prop(tc, global, "URL")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            prop_fn(tc, global, "URL")
                 .and_then(|u| u.new_instance(tc, &[client_url_arg, dh.into()]))
                 .and_then(|u| get_prop(tc, u, "href"))
                 .map(|v| v.to_rust_string_lossy(tc))
@@ -542,25 +469,14 @@ pub(crate) fn sw_get_registrations<'s>(
     let st = ensure_sw_state(scope, global);
     let (_, doc_origin) = doc_href_and_origin(scope, global);
     let out = v8::Array::new(scope, 0);
-    if let Some(regs) = st
-        .get_index(scope, ST_REGS)
-        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
-    {
+    if let Some(regs) = idx_map(scope, st, ST_REGS) {
         let flat = regs.as_array(scope);
         let mut idx = 0u32;
         let mut i = 0u32;
         while i + 1 < flat.length() {
-            if let Some(entry) = flat
-                .get_index(scope, i + 1)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            {
-                let unreg = entry
-                    .get_index(scope, RE_UNREGISTERED)
-                    .is_some_and(|v| v.boolean_value(scope));
-                let sc = entry
-                    .get_index(scope, RE_SCOPE)
-                    .map(|v| v.to_rust_string_lossy(scope))
-                    .unwrap_or_default();
+            if let Some(entry) = idx_arr(scope, flat, i + 1) {
+                let unreg = idx_bool(scope, entry, RE_UNREGISTERED);
+                let sc = idx_str_lossy(scope, entry, RE_SCOPE).unwrap_or_default();
                 if !unreg && url_origin(scope, global, &sc) == doc_origin {
                     if let Some(ro) = entry.get_index(scope, RE_REG_OBJ) {
                         out.set_index(scope, idx, ro);
@@ -577,24 +493,12 @@ pub(crate) fn sw_get_registrations<'s>(
 }
 
 // 0: reg.update(), 1: reg.unregister(), 2: sw.postMessage(msg)
-unsafe extern "C" fn cb_sw_reg_method(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_sw_reg_method(scope, global, args, mut rv) {
+    let Some(ctx) = as_arr(args.data()) else {
         return;
     };
-    let op = ctx
-        .get_index(scope, 0)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
-    let Some(entry) = ctx
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let op = idx_i32(scope, ctx, 0).unwrap_or(0);
+    let Some(entry) = idx_arr(scope, ctx, 1) else {
         return;
     };
     match op {
@@ -608,24 +512,16 @@ unsafe extern "C" fn cb_sw_reg_method(info: *const FunctionCallbackInfo) {
             }
         }
         1 => {
-            let was_unreg = entry
-                .get_index(scope, RE_UNREGISTERED)
-                .is_some_and(|v| v.boolean_value(scope));
+            let was_unreg = idx_bool(scope, entry, RE_UNREGISTERED);
             let tv = v8::Boolean::new(scope, true);
             entry.set_index(scope, RE_UNREGISTERED, tv.into());
-            let scope_str = entry
-                .get_index(scope, RE_SCOPE)
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let scope_str = idx_str_lossy(scope, entry, RE_SCOPE).unwrap_or_default();
             if let Some(ops) = ops_obj(scope, global) {
                 let sv = v8_str(scope, &scope_str);
                 let _ = call_method(scope, ops, "op_sw_remove_reg", &[sv.into()]);
             }
             if let Some(st) = peek_sw_state(scope, global) {
-                if let Some(regs) = st
-                    .get_index(scope, ST_REGS)
-                    .and_then(|v| Local::<v8::Map>::try_from(v).ok())
-                {
+                if let Some(regs) = idx_map(scope, st, ST_REGS) {
                     let sv = v8_str(scope, &scope_str);
                     let _ = regs.delete(scope, sv.into());
                 }
@@ -650,10 +546,7 @@ unsafe extern "C" fn cb_sw_reg_method(info: *const FunctionCallbackInfo) {
             let origin_str = if op == 2 {
                 doc_href_and_origin(scope, global).1
             } else {
-                let su = entry
-                    .get_index(scope, RE_SCRIPT_URL)
-                    .map(|v| v.to_rust_string_lossy(scope))
-                    .unwrap_or_default();
+                let su = idx_str_lossy(scope, entry, RE_SCRIPT_URL).unwrap_or_default();
                 url_origin(scope, global, &su)
             };
             let origin_v = v8_str(scope, &origin_str);
@@ -677,7 +570,7 @@ unsafe extern "C" fn cb_sw_reg_method(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
 fn make_sw_client_obj<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -704,24 +597,12 @@ fn make_sw_client_obj<'s>(
     cl
 }
 
-unsafe extern "C" fn cb_sw_post_msg_task(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Ok(tctx) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_sw_post_msg_task(scope, global, args) {
+    let Some(tctx) = as_arr(args.data()) else {
         return;
     };
-    let dir = tctx
-        .get_index(scope, 0)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
-    let (Some(entry), Some(data)) = (
-        tctx.get_index(scope, 1)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok()),
-        tctx.get_index(scope, 2),
-    ) else {
+    let dir = idx_i32(scope, tctx, 0).unwrap_or(0);
+    let (Some(entry), Some(data)) = (idx_arr(scope, tctx, 1), tctx.get_index(scope, 2)) else {
         return;
     };
     let ports_v = tctx
@@ -733,10 +614,7 @@ unsafe extern "C" fn cb_sw_post_msg_task(info: *const FunctionCallbackInfo) {
     let empty_id = v8_str(scope, "");
 
     if dir == 0 {
-        let Some(wself) = entry
-            .get_index(scope, RE_WSELF)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(wself) = idx_obj(scope, entry, RE_WSELF) else {
             return;
         };
         // W3C Service Workers §4.5: `ExtendableMessageEvent` inherits from
@@ -752,14 +630,10 @@ unsafe extern "C" fn cb_sw_post_msg_task(info: *const FunctionCallbackInfo) {
         set_prop(scope, ev, "ports", ports_v);
         dispatch_wself_event(scope, global, wself, "message", ev);
     } else {
-        let Some(nav) = get_prop(scope, global, "navigator")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(nav) = prop_obj(scope, global, "navigator") else {
             return;
         };
-        let Some(swc) = get_prop(scope, nav, "serviceWorker")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(swc) = prop_obj(scope, nav, "serviceWorker") else {
             return;
         };
         let sw_src = entry
@@ -772,8 +646,7 @@ unsafe extern "C" fn cb_sw_post_msg_task(info: *const FunctionCallbackInfo) {
         set_prop(scope, init, "lastEventId", empty_id.into());
         set_prop(scope, init, "source", sw_src);
         set_prop(scope, init, "ports", ports_v);
-        let ev = get_prop(scope, global, "MessageEvent")
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        let ev = prop_fn(scope, global, "MessageEvent")
             .and_then(|c| c.new_instance(scope, &[ty.into(), init.into()]))
             .unwrap_or_else(|| {
                 let o = v8::Object::new(scope);
@@ -788,7 +661,7 @@ unsafe extern "C" fn cb_sw_post_msg_task(info: *const FunctionCallbackInfo) {
         v8::tc_scope!(let tc, scope);
         let _ = call_method(tc, swc, "dispatchEvent", &[ev.into()]);
     }
-}
+});
 
 // `wself` methods:
 // 0: addEventListener(type, fn)
@@ -796,26 +669,14 @@ unsafe extern "C" fn cb_sw_post_msg_task(info: *const FunctionCallbackInfo) {
 // 2: skipWaiting()
 // 3: sw_self_fetch(input, init) -> bypasses SW re-entrancy
 // 4: noop importScripts
-unsafe extern "C" fn cb_sw_wself_fn(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_sw_wself_fn(scope, global, args, mut rv) {
+    let Some(ctx) = as_arr(args.data()) else {
         return;
     };
-    let op = ctx
-        .get_index(scope, 0)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
+    let op = idx_i32(scope, ctx, 0).unwrap_or(-1);
     match op {
         0 | 1 => {
-            let Some(wself) = ctx
-                .get_index(scope, 1)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
+            let Some(wself) = idx_obj(scope, ctx, 1) else {
                 return;
             };
             let ty = args.get(0).to_rust_string_lossy(scope);
@@ -823,18 +684,14 @@ unsafe extern "C" fn cb_sw_wself_fn(info: *const FunctionCallbackInfo) {
             if !cb.is_function() {
                 return;
             }
-            let Some(tbl) = get_prop(scope, wself, "_swListeners")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
+            let Some(tbl) = prop_obj(scope, wself, "_swListeners") else {
                 return;
             };
-            let list = get_prop(scope, tbl, &ty)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                .unwrap_or_else(|| {
-                    let a = v8::Array::new(scope, 0);
-                    set_prop(scope, tbl, &ty, a.into());
-                    a
-                });
+            let list = prop_arr(scope, tbl, &ty).unwrap_or_else(|| {
+                let a = v8::Array::new(scope, 0);
+                set_prop(scope, tbl, &ty, a.into());
+                a
+            });
             if op == 0 {
                 for i in 0..list.length() {
                     if list
@@ -862,10 +719,7 @@ unsafe extern "C" fn cb_sw_wself_fn(info: *const FunctionCallbackInfo) {
             }
         }
         2 => {
-            if let Some(entry) = ctx
-                .get_index(scope, 1)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            {
+            if let Some(entry) = idx_arr(scope, ctx, 1) {
                 let tv = v8::Boolean::new(scope, true);
                 entry.set_index(scope, RE_SKIP_WAITING, tv.into());
             }
@@ -907,28 +761,16 @@ unsafe extern "C" fn cb_sw_wself_fn(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
 // `self.clients` methods:
 // 0: claim(), 1: matchAll(opts), 2: get(id)
-unsafe extern "C" fn cb_sw_clients_fn(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_sw_clients_fn(scope, global, args, mut rv) {
+    let Some(ctx) = as_arr(args.data()) else {
         return;
     };
-    let op = ctx
-        .get_index(scope, 0)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
-    let Some(entry) = ctx
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let op = idx_i32(scope, ctx, 0).unwrap_or(0);
+    let Some(entry) = idx_arr(scope, ctx, 1) else {
         return;
     };
     match op {
@@ -936,17 +778,12 @@ unsafe extern "C" fn cb_sw_clients_fn(info: *const FunctionCallbackInfo) {
             let tv = v8::Boolean::new(scope, true);
             entry.set_index(scope, RE_CLAIMED, tv.into());
             let (doc_href, doc_origin) = doc_href_and_origin(scope, global);
-            let sc = entry
-                .get_index(scope, RE_SCOPE)
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let sc = idx_str_lossy(scope, entry, RE_SCOPE).unwrap_or_default();
             let bypass = ops_obj(scope, global)
                 .and_then(|ops| call_method(scope, ops, "op_bypass_service_worker", &[]))
                 .is_some_and(|v| v.boolean_value(scope));
             if !bypass
-                && !entry
-                    .get_index(scope, RE_UNREGISTERED)
-                    .is_some_and(|v| v.boolean_value(scope))
+                && !idx_bool(scope, entry, RE_UNREGISTERED)
                 && doc_href.starts_with(&sc)
                 && url_origin(scope, global, &sc) == doc_origin
             {
@@ -963,8 +800,7 @@ unsafe extern "C" fn cb_sw_clients_fn(info: *const FunctionCallbackInfo) {
             }
         }
         1 => {
-            let include_uncontrolled = Local::<v8::Object>::try_from(args.get(0))
-                .ok()
+            let include_uncontrolled = as_obj(args.get(0))
                 .and_then(|o| get_prop(scope, o, "includeUncontrolled"))
                 .is_some_and(|v| v.boolean_value(scope));
             let st = ensure_sw_state(scope, global);
@@ -972,10 +808,7 @@ unsafe extern "C" fn cb_sw_clients_fn(info: *const FunctionCallbackInfo) {
                 .get_index(scope, ST_CONTROLLER)
                 .is_some_and(|c| c.strict_equals(entry.into()));
             let (doc_href, doc_origin) = doc_href_and_origin(scope, global);
-            let sc = entry
-                .get_index(scope, RE_SCOPE)
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let sc = idx_str_lossy(scope, entry, RE_SCOPE).unwrap_or_default();
             let out = v8::Array::new(scope, 0);
             if url_origin(scope, global, &sc) == doc_origin && (is_ctrl || include_uncontrolled) {
                 let cl = make_sw_client_obj(scope, global, entry, &doc_href);
@@ -989,10 +822,7 @@ unsafe extern "C" fn cb_sw_clients_fn(info: *const FunctionCallbackInfo) {
         2 => {
             let want = args.get(0).to_rust_string_lossy(scope);
             let (doc_href, doc_origin) = doc_href_and_origin(scope, global);
-            let sc = entry
-                .get_index(scope, RE_SCOPE)
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let sc = idx_str_lossy(scope, entry, RE_SCOPE).unwrap_or_default();
             let val: Local<v8::Value> =
                 if want == "client-document-1" && url_origin(scope, global, &sc) == doc_origin {
                     make_sw_client_obj(scope, global, entry, &doc_href).into()
@@ -1006,7 +836,7 @@ unsafe extern "C" fn cb_sw_clients_fn(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
 fn mk_ctx_fn<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -1040,7 +870,7 @@ fn boot_service_worker<'s>(
         "_workerSurfaceCommon",
         &[noop_imp.into(), kind_s.into(), su_v],
     )
-    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    .and_then(as_obj)
     .unwrap_or_else(|| v8::Object::new(scope));
 
     let null_proto = v8::null(scope);
@@ -1092,9 +922,7 @@ fn boot_service_worker<'s>(
 
     if !code.trim().is_empty() {
         let body = format!("with (self) {{\n{code}\n}}");
-        let Some(fn_ctor) = get_prop(scope, global, "Function")
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        else {
+        let Some(fn_ctor) = prop_fn(scope, global, "Function") else {
             return Ok(wself);
         };
         let params = [
@@ -1113,8 +941,7 @@ fn boot_service_worker<'s>(
             params.iter().map(|p| v8_str(scope, p).into()).collect();
         fn_args.push(v8_str(scope, &body).into());
 
-        let restore = call_global(scope, global, "_maskMainThreadGlobals", &[])
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok());
+        let restore = call_global(scope, global, "_maskMainThreadGlobals", &[]).and_then(as_fn);
         let scope_chain = call_global(scope, global, "_workerScopeChain", &[wself.into()])
             .unwrap_or_else(|| wself.into());
         let undef: Local<v8::Value> = v8::undefined(scope).into();
@@ -1124,7 +951,7 @@ fn boot_service_worker<'s>(
             let compiled = crate::vm::with_internal_codegen_allowed(tc, |s| {
                 fn_ctor
                     .new_instance(s, &fn_args)
-                    .and_then(|o| Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok())
+                    .and_then(|o| as_fn(Local::<v8::Value>::from(o)))
             });
             match compiled {
                 Some(func) => {
@@ -1173,30 +1000,23 @@ pub(super) fn dispatch_wself_event(
     ty: &str,
     ev: Local<'_, v8::Object>,
 ) {
-    let restore = call_global(scope, global, "_maskMainThreadGlobals", &[])
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok());
+    let restore = call_global(scope, global, "_maskMainThreadGlobals", &[]).and_then(as_fn);
     {
         v8::tc_scope!(let tc, scope);
-        if let Some(on_fn) = get_prop(tc, wself, &format!("on{ty}"))
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        {
+        if let Some(on_fn) = prop_fn(tc, wself, &format!("on{ty}")) {
             let _ = on_fn.call(tc, wself.into(), &[ev.into()]);
             if tc.has_caught() {
                 tc.reset();
             }
         }
-        if let Some(list) = get_prop(tc, wself, "_swListeners")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        if let Some(list) = prop_obj(tc, wself, "_swListeners")
             .and_then(|t| get_prop(tc, t, ty))
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            .and_then(as_arr)
         {
             let snap_len = list.length();
             let mut fns = Vec::with_capacity(snap_len as usize);
             for i in 0..snap_len {
-                if let Some(f) = list
-                    .get_index(tc, i)
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                {
+                if let Some(f) = idx_fn(tc, list, i) {
                     fns.push(f);
                 }
             }
@@ -1213,26 +1033,19 @@ pub(super) fn dispatch_wself_event(
     }
 }
 
-unsafe extern "C" fn cb_sw_wait_until(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Ok(wait_arr) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_sw_wait_until(scope, global, args) {
+    let Some(wait_arr) = as_arr(args.data()) else {
         return;
     };
     if wait_arr.length() >= 256 {
         return;
     }
-    if let Some(pctor) =
-        get_prop(scope, global, "Promise").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(pctor) = prop_obj(scope, global, "Promise") {
         if let Some(pr) = call_method(scope, pctor, "resolve", &[args.get(0)]) {
             wait_arr.set_index(scope, wait_arr.length(), pr);
         }
     }
-}
+});
 
 pub(super) fn make_extendable_event<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -1240,8 +1053,7 @@ pub(super) fn make_extendable_event<'s>(
     ty: &str,
 ) -> (Local<'s, v8::Object>, Local<'s, v8::Array>) {
     let ty_v = v8_str(scope, ty);
-    let ev = get_prop(scope, global, "Event")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    let ev = prop_fn(scope, global, "Event")
         .and_then(|c| c.new_instance(scope, &[ty_v.into()]))
         .unwrap_or_else(|| {
             let o = v8::Object::new(scope);
@@ -1356,10 +1168,7 @@ fn maybe_hydrate_from_host<'s>(
     global: Local<'s, v8::Object>,
     st: Local<'s, v8::Array>,
 ) {
-    if st
-        .get_index(scope, ST_HYDRATED)
-        .is_some_and(|v| v.boolean_value(scope))
-    {
+    if idx_bool(scope, st, ST_HYDRATED) {
         return;
     }
     let tv = v8::Boolean::new(scope, true);
@@ -1379,36 +1188,19 @@ fn maybe_hydrate_from_host<'s>(
     else {
         return;
     };
-    let Some(arr) =
-        v8::json::parse(scope, json_s).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(arr) = v8::json::parse(scope, json_s).and_then(as_arr) else {
         return;
     };
-    let Some(regs) = st
-        .get_index(scope, ST_REGS)
-        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
-    else {
+    let Some(regs) = idx_map(scope, st, ST_REGS) else {
         return;
     };
     for i in 0..arr.length() {
-        let Some(tup) = arr
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        else {
+        let Some(tup) = idx_arr(scope, arr, i) else {
             continue;
         };
-        let sc = tup
-            .get_index(scope, 0)
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
-        let su = tup
-            .get_index(scope, 1)
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
-        let cd = tup
-            .get_index(scope, 2)
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
+        let sc = idx_str_lossy(scope, tup, 0).unwrap_or_default();
+        let su = idx_str_lossy(scope, tup, 1).unwrap_or_default();
+        let cd = idx_str_lossy(scope, tup, 2).unwrap_or_default();
         if sc.is_empty() {
             continue;
         }
@@ -1438,10 +1230,7 @@ fn attach_claimed_controller_if_needed<'s>(
     }
     let (doc_href, _) = doc_href_and_origin(scope, global);
     if let Some(best) = find_matching_reg_entry(scope, global, st, &doc_href) {
-        if best
-            .get_index(scope, RE_CLAIMED)
-            .is_some_and(|v| v.boolean_value(scope))
-        {
+        if idx_bool(scope, best, RE_CLAIMED) {
             st.set_index(scope, ST_CONTROLLER, best.into());
             if let Some(sw_obj) = best.get_index(scope, RE_SW_OBJ) {
                 set_swc_controller(scope, global, sw_obj, false);

@@ -6,7 +6,7 @@
 mod snapshot;
 
 use std::collections::HashSet;
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::Local;
 
 pub(super) use self::snapshot::refresh_rendered_for_ctx;
 use self::snapshot::{
@@ -28,6 +28,10 @@ use super::computed_style_proxy_d1q::{
 };
 use super::computed_style_tables_d1q::default_kebab;
 use super::finalize_window::{wm_get, wm_set, RawCb};
+use super::v8_util::{
+    as_arr, as_fn, as_map, as_obj, idx_arr, idx_obj, idx_str, idx_u32, prop_arr, prop_bool,
+    prop_fn, prop_obj, set_prop_str, webidl_cb,
+};
 
 pub(crate) fn computed_style_external_refs() -> [RawCb; 11] {
     [
@@ -170,7 +174,7 @@ pub(super) fn is_empty_computed_style(
     let Some(el) = ctx.get_index(scope, 0) else {
         return false;
     };
-    let Ok(eo) = Local::<v8::Object>::try_from(el) else {
+    let Some(eo) = as_obj(el) else {
         return false;
     };
     if el.is_null_or_undefined() {
@@ -185,8 +189,8 @@ pub(super) fn is_empty_computed_style(
     }
     let doc_opt = get_prop(scope, eo, "ownerDocument")
         .filter(|v| v.is_object() && !v.is_null())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    let is_conn = get_prop(scope, eo, "isConnected").is_some_and(|v| v.boolean_value(scope));
+        .and_then(as_obj);
+    let is_conn = prop_bool(scope, eo, "isConnected");
     if is_conn {
         return doc_opt
             .and_then(|doc| get_prop(scope, doc, "defaultView"))
@@ -196,9 +200,9 @@ pub(super) fn is_empty_computed_style(
         if get_prop(scope, doc, "defaultView").is_some_and(|v| !v.is_null_or_undefined()) {
             if let Some(iframe) = get_prop(scope, doc, "_iframeEl")
                 .filter(|v| v.is_object() && !v.is_null())
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
             {
-                if get_prop(scope, iframe, "isConnected").is_some_and(|v| v.boolean_value(scope))
+                if prop_bool(scope, iframe, "isConnected")
                     && call_method(scope, doc, "contains", &[el])
                         .is_some_and(|v| v.boolean_value(scope))
                 {
@@ -224,10 +228,7 @@ fn wm_insert_bounded(
     val: Local<'_, v8::Value>,
 ) {
     let (ring_slot, head_slot) = slots;
-    let ring = match st_arr
-        .get_index(scope, ring_slot)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    let ring = match idx_arr(scope, st_arr, ring_slot) {
         Some(r) => r,
         None => {
             let r = v8::Array::new(scope, CS_CACHE_CAP as i32);
@@ -235,21 +236,14 @@ fn wm_insert_bounded(
             r
         }
     };
-    let head = st_arr
-        .get_index(scope, head_slot)
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0)
-        % CS_CACHE_CAP;
+    let head = idx_u32(scope, st_arr, head_slot).unwrap_or(0) % CS_CACHE_CAP;
     if let Some(old_key) = ring
         .get_index(scope, head)
         .filter(|v| !v.is_null_or_undefined() && !v.strict_equals(key))
     {
         let dk = v8::String::new_from_one_byte(scope, b"delete", v8::NewStringType::Internalized)
             .unwrap();
-        if let Some(dfn) = wm
-            .get(scope, dk.into())
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        {
+        if let Some(dfn) = wm.get(scope, dk.into()).and_then(as_fn) {
             v8::tc_scope!(let tc, scope);
             let _ = dfn.call(tc, wm.into(), &[old_key]);
             if tc.has_caught() {
@@ -272,22 +266,17 @@ pub(super) fn get_snapshot_obj<'s>(
     if !((!el.is_null() && el.is_object()) || el.is_function()) {
         return new_empty_snapshot(scope);
     }
-    let Some(st) = get_prop(scope, global, "__diting_cs_st")
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(st) = prop_arr(scope, global, "__diting_cs_st") else {
         return new_empty_snapshot(scope);
     };
     let wm_idx = u32::from(pseudo_name.is_some());
-    let Some(wm) = st
-        .get_index(scope, wm_idx)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(wm) = idx_obj(scope, st, wm_idx) else {
         return new_empty_snapshot(scope);
     };
     if let Some(pn) = pseudo_name {
         let per_pseudo = match wm_get(scope, wm, el)
             .filter(|v| !v.is_undefined())
-            .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+            .and_then(as_map)
         {
             Some(m) => m,
             None => {
@@ -300,7 +289,7 @@ pub(super) fn get_snapshot_obj<'s>(
         if let Some(hit) = per_pseudo
             .get(scope, pk.into())
             .filter(|v| !v.is_undefined())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
         {
             return hit;
         }
@@ -310,7 +299,7 @@ pub(super) fn get_snapshot_obj<'s>(
     }
     if let Some(hit) = wm_get(scope, wm, el)
         .filter(|v| !v.is_undefined())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     {
         return hit;
     }
@@ -345,18 +334,14 @@ fn dimension_for(
         "bottom" => "bottom",
         _ => return None,
     };
-    let el_o = Local::<v8::Object>::try_from(el)
-        .ok()
-        .filter(|_| !el.is_null_or_undefined())?;
+    let el_o = as_obj(el).filter(|_| !el.is_null_or_undefined())?;
     v8::tc_scope!(let tc, scope);
     let res = call_method(tc, el_o, "getBoundingClientRect", &[]);
     if tc.has_caught() {
         tc.reset();
         return None;
     }
-    let r_obj = res
-        .filter(|v| !v.is_null_or_undefined())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let r_obj = res.filter(|v| !v.is_null_or_undefined()).and_then(as_obj)?;
     let fv = get_prop(tc, r_obj, fld).filter(|v| !v.is_null_or_undefined())?;
     let s = fv.to_string(tc)?.to_rust_string_lossy(tc);
     Some(format!("{s}px"))
@@ -408,7 +393,7 @@ fn rendered_raw_prop(
 ) -> Option<String> {
     let rend = get_prop(scope, snapshot, "rendered")
         .filter(|v| !v.is_null_or_undefined())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+        .and_then(as_obj)?;
     let ks = v8_str(scope, key);
     if !rend.has_own_property(scope, ks.into()).unwrap_or(false) {
         return None;
@@ -418,13 +403,8 @@ fn rendered_raw_prop(
         .map(|s| s.to_rust_string_lossy(scope))
 }
 
-pub(super) unsafe extern "C" fn cb_cs_lookup_fn(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(pub(super) fn cb_cs_lookup_fn(scope, args, mut rv) {
+    let Some(ctx) = as_arr(args.data()) else {
         return;
     };
     let arg0 = args.get(0);
@@ -436,7 +416,7 @@ pub(super) unsafe extern "C" fn cb_cs_lookup_fn(info: *const FunctionCallbackInf
     let global = scope.get_current_context().global(scope);
     let val = lookup_prop(scope, global, ctx, &prop);
     rv.set(v8_str(scope, &val).into());
-}
+});
 
 // `ctx` Array layout: [0: el, 1: target(style), 2: pseudoName_or_null, 3: snapshot, 4: lookup_fn]
 pub(super) fn lookup_prop(
@@ -452,14 +432,8 @@ pub(super) fn lookup_prop(
     let el = ctx
         .get_index(scope, 0)
         .unwrap_or_else(|| v8::undefined(scope).into());
-    let pseudo_opt = ctx
-        .get_index(scope, 2)
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope));
-    if let Some(snapshot) = ctx
-        .get_index(scope, 3)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    let pseudo_opt = idx_str(scope, ctx, 2);
+    if let Some(snapshot) = idx_obj(scope, ctx, 3) {
         let kebab = prop_to_kebab(raw_prop);
         if let Some(anim_v) = super::anim_interp_d2::flush_and_sample(
             scope,
@@ -552,21 +526,12 @@ fn lookup_prop_base(
     let el = ctx
         .get_index(scope, 0)
         .unwrap_or_else(|| v8::undefined(scope).into());
-    let Some(target) = ctx
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(target) = idx_obj(scope, ctx, 1) else {
         return String::new();
     };
-    let pseudo_opt = ctx
-        .get_index(scope, 2)
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope));
+    let pseudo_opt = idx_str(scope, ctx, 2);
     let pseudo_ref = pseudo_opt.as_deref();
-    let Some(snapshot) = ctx
-        .get_index(scope, 3)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(snapshot) = idx_obj(scope, ctx, 3) else {
         return String::new();
     };
 
@@ -588,7 +553,7 @@ fn lookup_prop_base(
     // lazily via `op_dom_custom_prop` (caching non-empty hits on `rendered`)
     // and NEVER fall back to raw inline (guaranteed-invalid).
     if kebab.starts_with("--") && has_rendered {
-        if get_prop(scope, snapshot, "customAll").is_some_and(|v| v.boolean_value(scope)) {
+        if prop_bool(scope, snapshot, "customAll") {
             return String::new();
         }
         let val = call_custom_op(
@@ -601,11 +566,8 @@ fn lookup_prop_base(
         )
         .unwrap_or_default();
         if !val.is_empty() {
-            if let Some(rend) = get_prop(scope, snapshot, "rendered")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                let rv = v8_str(scope, &val);
-                set_prop(scope, rend, &kebab, rv.into());
+            if let Some(rend) = prop_obj(scope, snapshot, "rendered") {
+                set_prop_str(scope, rend, &kebab, &val);
             }
         }
         return val;
@@ -618,9 +580,7 @@ fn lookup_prop_base(
     }
 
     if pseudo_ref.is_none() {
-        if let Some(used_fn) = get_prop(scope, global, "__usedSize")
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        {
+        if let Some(used_fn) = prop_fn(scope, global, "__usedSize") {
             let used_kebab = match kebab.as_str() {
                 "inline-size" | "block-size" => {
                     let wm = lookup_prop(scope, global, ctx, "writing-mode");
@@ -892,10 +852,7 @@ fn lookup_prop_base(
     }
 
     if kebab == "perspective-origin" {
-        if let Some(el_o) = Local::<v8::Object>::try_from(el)
-            .ok()
-            .filter(|_| !el.is_null_or_undefined())
-        {
+        if let Some(el_o) = as_obj(el).filter(|_| !el.is_null_or_undefined()) {
             if let Some(nid_v) = get_prop(scope, el_o, "_nid").filter(|v| !v.is_null_or_undefined())
             {
                 let nid = nid_v.int32_value(scope).unwrap_or(0);
@@ -917,7 +874,7 @@ fn lookup_prop_base(
     }
 
     if kebab == "display" {
-        if let Ok(eo) = Local::<v8::Object>::try_from(el) {
+        if let Some(eo) = as_obj(el) {
             if get_prop(scope, eo, "tagName").is_some_and(|v| v.to_rust_string_lossy(scope) == "LI")
             {
                 return "list-item".to_string();
@@ -930,9 +887,7 @@ fn lookup_prop_base(
     if let Some(d) = default_kebab(&kebab) {
         return d.to_string();
     }
-    if let Some(cp_fn) = get_prop(scope, global, "__customPropInitial")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    if let Some(cp_fn) = prop_fn(scope, global, "__customPropInitial") {
         let kv = v8_str(scope, &kebab);
         if let Some(cv) = cp_fn
             .call(scope, global.into(), &[kv.into()])

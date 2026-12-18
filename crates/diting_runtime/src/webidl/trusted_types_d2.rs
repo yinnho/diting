@@ -7,6 +7,9 @@ use std::cell::Cell;
 use super::blob_form_d1e::{get_prop, set_prop, v8_str};
 use super::convert::throw_type_error;
 use super::html_insert_d1l::{read_tt_kind, read_tt_val_string, read_tt_val_v8_str};
+use super::v8_util::{
+    as_obj, as_str, idx_obj, prop_bool, prop_fn, prop_map, prop_obj, prop_str, prop_u32,
+};
 use super::worker_d1m::call_method;
 use v8::Local;
 
@@ -70,8 +73,7 @@ pub(crate) fn get_crypto_nonce_slot<'s>(
     if el.has_private(scope, pk) != Some(true) {
         return None;
     }
-    el.get_private(scope, pk)
-        .and_then(|v| Local::<v8::String>::try_from(v).ok())
+    el.get_private(scope, pk).and_then(as_str)
 }
 
 pub(crate) fn set_crypto_nonce_slot(
@@ -324,27 +326,19 @@ pub(super) fn seed_parser_svg_scripts_once(
         return;
     }
     v8::tc_scope!(let tc, scope);
-    let Some(doc) =
-        get_prop(tc, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(doc) = prop_obj(tc, global, "document") else {
         return;
     };
-    let ready = get_prop(tc, doc, "readyState")
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(tc))
-        .unwrap_or_default();
+    let ready = prop_str(tc, doc, "readyState").unwrap_or_default();
     let sel = v8_str(tc, "script");
-    let Some(list) = call_method(tc, doc, "querySelectorAll", &[sel.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let Some(list) = call_method(tc, doc, "querySelectorAll", &[sel.into()]).and_then(as_obj)
     else {
         if tc.has_caught() {
             tc.reset();
         }
         return;
     };
-    let len = get_prop(tc, list, "length")
-        .and_then(|v| v.uint32_value(tc))
-        .unwrap_or(0);
+    let len = prop_u32(tc, list, "length").unwrap_or(0);
     if len == 0 && ready == "loading" {
         return;
     }
@@ -355,10 +349,7 @@ pub(super) fn seed_parser_svg_scripts_once(
     let st_pk = priv_key(tc, PRIV_SCRIPT_TEXT);
     let taint_pk = priv_key(tc, PRIV_SCRIPT_TAINTED);
     for i in 0..len {
-        let Some(el) = list
-            .get_index(tc, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(el) = idx_obj(tc, list, i) else {
             continue;
         };
         if el.has_private(tc, st_pk) == Some(true) || el.has_private(tc, taint_pk) == Some(true) {
@@ -378,8 +369,7 @@ pub(crate) fn tt_sink_flags(
     global: Local<'_, v8::Object>,
 ) -> i32 {
     v8::tc_scope!(let tc, scope);
-    let flags = get_prop(tc, global, "_OPS")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let flags = prop_obj(tc, global, "_OPS")
         .and_then(|ops| call_method(tc, ops, "op_csp_tt_sink_required", &[]))
         .and_then(|v| v.int32_value(tc))
         .unwrap_or(0);
@@ -421,14 +411,12 @@ pub(crate) fn capture_js_callsite(scope: &mut v8::PinScope<'_, '_>) -> (String, 
         }
         if script == "<script>" || script == "<inline>" || script.starts_with("<inline>") {
             let global = scope.get_current_context().global(scope);
-            script = get_prop(scope, global, "document")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            script = prop_obj(scope, global, "document")
                 .and_then(|d| get_prop(scope, d, "URL"))
                 .filter(|v| v.is_string())
                 .map(|v| v.to_rust_string_lossy(scope))
                 .or_else(|| {
-                    get_prop(scope, global, "location")
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    prop_obj(scope, global, "location")
                         .and_then(|l| get_prop(scope, l, "href"))
                         .filter(|v| v.is_string())
                         .map(|v| v.to_rust_string_lossy(scope))
@@ -475,9 +463,7 @@ pub(crate) fn record_tt_violation_with_callsite(
     callsite: Option<(&str, u32, u32)>,
 ) {
     v8::tc_scope!(let tc, scope);
-    let Some(ops) =
-        get_prop(tc, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(ops) = prop_obj(tc, global, "_OPS") else {
         return;
     };
     let (file, line, col) = match callsite {
@@ -507,20 +493,16 @@ fn find_default_policy_cb_on_factory<'s>(
     kind: i32,
 ) -> Option<Local<'s, v8::Function>> {
     let def_priv = priv_key(scope, PRIV_TT_DEFAULT_POLICY);
-    let def_pol = tt
-        .get_private(scope, def_priv)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let def_pol = tt.get_private(scope, def_priv).and_then(as_obj)?;
     let sym_k = v8_str(scope, "diting.tt.policy");
     let sym = v8::Symbol::for_key(scope, sym_k);
-    let rec = def_pol
-        .get(scope, sym.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let rec = def_pol.get(scope, sym.into()).and_then(as_obj)?;
     let slot_k = match kind {
         0 => "html",
         1 => "script",
         _ => "url",
     };
-    get_prop(scope, rec, slot_k).and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    prop_fn(scope, rec, slot_k)
 }
 
 fn find_default_policy_cb<'s>(
@@ -528,8 +510,7 @@ fn find_default_policy_cb<'s>(
     global: Local<'_, v8::Object>,
     kind: i32,
 ) -> Option<Local<'s, v8::Function>> {
-    let tt = get_prop(scope, global, "trustedTypes")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let tt = prop_obj(scope, global, "trustedTypes")?;
     find_default_policy_cb_on_factory(scope, tt, kind)
 }
 
@@ -603,7 +584,7 @@ pub(super) fn get_trusted_type_compliant_string_ex<'s>(
     sink_name: &str,
     legacy_null_to_empty: bool,
 ) -> Option<(Local<'s, v8::String>, bool)> {
-    if let Ok(obj) = Local::<v8::Object>::try_from(input) {
+    if let Some(obj) = as_obj(input) {
         if read_tt_kind(scope, obj) == Some(expected_kind) {
             return Some((read_tt_val_v8_str(scope, obj), true));
         }
@@ -659,9 +640,7 @@ pub(crate) fn check_element_attribute_tt<'s>(
         .and_then(|v| v.to_string(scope))
         .map(|s| s.to_rust_string_lossy(scope).to_ascii_lowercase())
         .unwrap_or_default();
-    let elem_ns = get_prop(scope, el, "namespaceURI")
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope));
+    let elem_ns = prop_str(scope, el, "namespaceURI");
     let Some(kind) =
         tt_attr_expected_kind(&tag_lower, attr_local_lower, elem_ns.as_deref(), attr_ns)
     else {
@@ -692,8 +671,7 @@ pub(super) fn eval_iframe_csp_action<'s>(
     target: Local<'_, v8::Object>,
     opts: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    let fn_v = get_prop(scope, global, "__diting_evalIframeCspAction")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let fn_v = prop_fn(scope, global, "__diting_evalIframeCspAction")?;
     let undef: Local<v8::Value> = v8::undefined(scope).into();
     let res = fn_v.call(
         scope,
@@ -706,7 +684,7 @@ pub(super) fn eval_iframe_csp_action<'s>(
             opts.into(),
         ],
     )?;
-    Local::<v8::Object>::try_from(res).ok()
+    as_obj(res)
 }
 
 pub(super) fn queue_iframe_csp_violations(
@@ -720,9 +698,7 @@ pub(super) fn queue_iframe_csp_violations(
     let Some(viols) = get_prop(scope, res_obj, "violations").filter(|v| v.is_array()) else {
         return;
     };
-    let Some(qfn) = get_prop(scope, global, "__diting_queueIframeSpvs")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(qfn) = prop_fn(scope, global, "__diting_queueIframeSpvs") else {
         return;
     };
     let undef: Local<v8::Value> = v8::undefined(scope).into();
@@ -742,18 +718,13 @@ pub(super) fn find_owner_iframe_csp<'s>(
     Local<'s, v8::Object>,
     Local<'s, v8::Object>,
 )> {
-    let owner_doc = get_prop(scope, obj, "ownerDocument")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .unwrap_or_else(|| Local::new(scope, obj));
-    let iframe_csp = get_prop(scope, owner_doc, "__diting_iframeCsp")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    let doc = get_prop(scope, owner_doc, "__diting_iframeDoc")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .unwrap_or(owner_doc);
+    let owner_doc = prop_obj(scope, obj, "ownerDocument").unwrap_or_else(|| Local::new(scope, obj));
+    let iframe_csp = prop_obj(scope, owner_doc, "__diting_iframeCsp")?;
+    let doc = prop_obj(scope, owner_doc, "__diting_iframeDoc").unwrap_or(owner_doc);
     let win = get_prop(scope, owner_doc, "__diting_iframeWin")
         .or_else(|| get_prop(scope, owner_doc, "defaultView"))
         .or_else(|| get_prop(scope, owner_doc, "_iframeWin"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .unwrap_or_else(|| Local::new(scope, global));
     Some((iframe_csp, doc, win))
 }
@@ -771,7 +742,7 @@ pub(super) fn check_iframe_tt_sink<'s>(
     sink_name: &str,
     legacy_null_to_empty: bool,
 ) -> Option<(Local<'s, v8::String>, bool)> {
-    if let Ok(obj) = Local::<v8::Object>::try_from(input) {
+    if let Some(obj) = as_obj(input) {
         if read_tt_kind(scope, obj) == Some(expected_kind) {
             return Some((read_tt_val_v8_str(scope, obj), true));
         }
@@ -800,8 +771,7 @@ pub(super) fn check_iframe_tt_sink<'s>(
         return Some((raw_v8, false));
     }
     let raw_str = raw_v8.to_rust_string_lossy(scope);
-    let win_tt =
-        get_prop(scope, win, "trustedTypes").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let win_tt = prop_obj(scope, win, "trustedTypes");
     let dp_res = match win_tt {
         Some(tt) => invoke_default_policy_on_factory(scope, tt, expected_kind, &raw_str, sink_name),
         None => EvalDefaultPolicyResult::Rejected,
@@ -867,9 +837,7 @@ pub(crate) fn check_script_text_on_prepare<'s>(
             }
         }
     }
-    let elem_ns = get_prop(scope, script, "namespaceURI")
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope));
+    let elem_ns = prop_str(scope, script, "namespaceURI");
     let sink = if elem_ns.as_deref() == Some("http://www.w3.org/2000/svg") {
         "SVGScriptElement text"
     } else {
@@ -927,8 +895,7 @@ pub(crate) fn decode_js_url_body(raw_trimmed: &str) -> Option<String> {
 
 fn read_eval_gate_state(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> i32 {
     v8::tc_scope!(let tc, scope);
-    let st = get_prop(tc, global, "_OPS")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let st = prop_obj(tc, global, "_OPS")
         .and_then(|ops| call_method(tc, ops, "op_csp_eval_gate_state", &[]))
         .and_then(|v| v.int32_value(tc))
         .unwrap_or(0);
@@ -979,15 +946,13 @@ fn find_active_shared_worker_meta<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    if let Some(meta) = get_prop(scope, global, "self")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(meta) = prop_obj(scope, global, "self")
         .and_then(|s| get_prop(scope, s, "__diting_swCspMeta"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
     {
         return Some(meta);
     }
-    let map = get_prop(scope, global, "__diting_swMetaByUrl")
-        .and_then(|v| Local::<v8::Map>::try_from(v).ok())?;
+    let map = prop_map(scope, global, "__diting_swMetaByUrl")?;
     if map.size() == 0 {
         return None;
     }
@@ -1005,10 +970,7 @@ fn find_active_shared_worker_meta<'s>(
             continue;
         }
         let sk = v8_str(scope, &script);
-        if let Some(meta) = map
-            .get(scope, sk.into())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(meta) = map.get(scope, sk.into()).and_then(as_obj) {
             return Some(meta);
         }
         if !script.starts_with('<') {
@@ -1098,7 +1060,7 @@ fn evaluate_shared_worker_codegen<'s>(
         codegen_allowed: false,
         modified_source: None,
     };
-    if let Ok(obj) = Local::<v8::Object>::try_from(source) {
+    if let Some(obj) = as_obj(source) {
         if read_tt_kind(scope, obj) == Some(1) {
             let inner = read_tt_val_string(scope, obj);
             if !sw_check_eval(scope, sw_meta, false, true, &inner) {
@@ -1144,10 +1106,9 @@ fn evaluate_shared_worker_codegen<'s>(
     };
     let mut is_trusted_script = all_trusted;
     if (tt_enforced || tt_ro) && !all_trusted {
-        let sw_tt = get_prop(scope, sw_meta, "surf")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        let sw_tt = prop_obj(scope, sw_meta, "surf")
             .and_then(|s| get_prop(scope, s, "trustedTypes"))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            .and_then(as_obj);
         let dp_res = match sw_tt {
             Some(tt) => invoke_default_policy_on_factory(scope, tt, 1, &src_str, sink_name),
             None => EvalDefaultPolicyResult::Rejected,
@@ -1186,9 +1147,8 @@ fn find_active_iframe_eval_ctx<'s>(
     Local<'s, v8::Object>,
     Local<'s, v8::Object>,
 )> {
-    if get_prop(scope, global, "__diting_inWrappedIframeEval")
-        .is_some_and(|v| v.boolean_value(scope))
-        || get_prop(scope, global, "__diting_inJsUrlEval").is_some_and(|v| v.boolean_value(scope))
+    if prop_bool(scope, global, "__diting_inWrappedIframeEval")
+        || prop_bool(scope, global, "__diting_inJsUrlEval")
     {
         return None;
     }
@@ -1196,18 +1156,11 @@ fn find_active_iframe_eval_ctx<'s>(
     if inc.strict_equals(global.into()) {
         return None;
     }
-    let iframe_csp = get_prop(scope, inc, "__diting_iframeCsp")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    let is_local = get_prop(scope, iframe_csp, "isLocal").is_some_and(|v| v.boolean_value(scope));
+    let iframe_csp = prop_obj(scope, inc, "__diting_iframeCsp")?;
+    let is_local = prop_bool(scope, iframe_csp, "isLocal");
     let in_fn_ctor = crate::vm::is_in_function_ctor(scope);
-    let csp_s = get_prop(scope, iframe_csp, "csp")
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    let csp_ro_s = get_prop(scope, iframe_csp, "cspRo")
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let csp_s = prop_str(scope, iframe_csp, "csp").unwrap_or_default();
+    let csp_ro_s = prop_str(scope, iframe_csp, "cspRo").unwrap_or_default();
     let has_tt = csp_s
         .to_ascii_lowercase()
         .contains("require-trusted-types-for")
@@ -1217,9 +1170,7 @@ fn find_active_iframe_eval_ctx<'s>(
     if !is_local && !in_fn_ctor && !has_tt {
         return None;
     }
-    let doc = get_prop(scope, inc, "document")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .unwrap_or(inc);
+    let doc = prop_obj(scope, inc, "document").unwrap_or(inc);
     Some((iframe_csp, doc, inc))
 }
 
@@ -1262,10 +1213,10 @@ fn evaluate_iframe_codegen<'s>(
             return true;
         };
         queue_iframe_csp_violations(scope, global, doc, win, doc, res);
-        !get_prop(scope, res, "blocked").is_some_and(|v| v.boolean_value(scope))
+        !prop_bool(scope, res, "blocked")
     };
 
-    if let Ok(obj) = Local::<v8::Object>::try_from(source) {
+    if let Some(obj) = as_obj(source) {
         if read_tt_kind(scope, obj) == Some(1) {
             let inner = read_tt_val_string(scope, obj);
             if !eval_csp_check(scope, true, &inner) {
@@ -1309,8 +1260,7 @@ fn evaluate_iframe_codegen<'s>(
             .and_then(|o| get_prop(scope, o, "ttReportOnly"))
             .is_some_and(|v| v.boolean_value(scope));
         if tt_enforced || tt_ro {
-            let win_tt = get_prop(scope, win, "trustedTypes")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            let win_tt = prop_obj(scope, win, "trustedTypes");
             let dp_res = match win_tt {
                 Some(tt) => invoke_default_policy_on_factory(scope, tt, 1, &src_str, sink_name),
                 None => EvalDefaultPolicyResult::Rejected,
@@ -1389,7 +1339,7 @@ pub(crate) fn evaluate_codegen_from_strings<'s>(
     }
 
     // 1. Direct `TrustedScript` passed to `eval(ts)`: unwrap even with no CSP.
-    if let Ok(obj) = Local::<v8::Object>::try_from(source) {
+    if let Some(obj) = as_obj(source) {
         if read_tt_kind(scope, obj) == Some(1) {
             let inner = read_tt_val_string(scope, obj);
             if !super::csp_report_d2::check_eval_csp(scope, global, false, true, &inner) {

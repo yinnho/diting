@@ -4,7 +4,7 @@
 //!
 //! Split out of `fetch_d1l.rs` to stay under the 1,500-line cap.
 
-use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::{self, Local};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::convert::throw_type_error;
@@ -13,13 +13,18 @@ use super::dom_wrap_sel_d1h::mk_fn;
 use super::fetch_d1l::continue_network_fetch;
 use super::fetch_helpers_d1j::{encode_base64, filter_fetch_response_headers, read_bytes_from_val};
 use super::fetch_stream_d1l::{make_streaming_fetch_body, verify_fetch_sri};
+use super::v8_util::{
+    as_arr, as_obj, as_str, idx_bool, idx_f64, idx_fn, idx_i32, idx_obj, idx_str_lossy, prop_bool,
+    prop_f64, prop_fn, prop_i32, prop_map, prop_obj, prop_str, set_prop_bool, set_prop_str,
+    webidl_cb,
+};
 
 fn abort_reason_if_aborted<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     sig_val: Option<Local<'s, v8::Value>>,
 ) -> Option<Local<'s, v8::Value>> {
-    let so = sig_val.and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    if !get_prop(scope, so, "aborted").is_some_and(|v| v.boolean_value(scope)) {
+    let so = sig_val.and_then(as_obj)?;
+    if !prop_bool(scope, so, "aborted") {
         return None;
     }
     Some(get_prop(scope, so, "reason").unwrap_or_else(|| v8::undefined(scope).into()))
@@ -37,30 +42,18 @@ fn attach_response_abort_signal(
     }
 }
 
-pub(super) unsafe extern "C" fn cb_fetch_promise_exec(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    if let Ok(b) = Local::<v8::Array>::try_from(args.data()) {
+webidl_cb!(pub(super) fn cb_fetch_promise_exec(scope, args) {
+    if let Some(b) = as_arr(args.data()) {
         b.set_index(scope, 0, args.get(0));
         b.set_index(scope, 1, args.get(1));
     }
-}
+});
 
-pub(super) unsafe extern "C" fn cb_fetch_step(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(pub(super) fn cb_fetch_step(scope, args, mut rv) {
+    let Some(ctx) = as_arr(args.data()) else {
         return;
     };
-    let kind = ctx
-        .get_index(scope, 0)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
+    let kind = idx_i32(scope, ctx, 0).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     match kind {
         // 0: local data: URL scheduled task
@@ -70,10 +63,8 @@ pub(super) unsafe extern "C" fn cb_fetch_step(info: *const FunctionCallbackInfo)
                 ctx.get_index(scope, 1),
                 ctx.get_index(scope, 2),
                 ctx.get_index(scope, 3),
-                ctx.get_index(scope, 4)
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
-                ctx.get_index(scope, 5)
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
+                idx_fn(scope, ctx, 4),
+                idx_fn(scope, ctx, 5),
             ) else {
                 return;
             };
@@ -107,10 +98,7 @@ pub(super) unsafe extern "C" fn cb_fetch_step(info: *const FunctionCallbackInfo)
                 _ => return,
             };
             let bytes = get_prop(scope, r_obj, "bytes").unwrap_or(undef);
-            let integ = ctx
-                .get_index(scope, 6)
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let integ = idx_str_lossy(scope, ctx, 6).unwrap_or_default();
             if !integ.trim().is_empty() {
                 let raw_vec = read_bytes_from_val(scope, bytes);
                 let b64 = v8_str(scope, &encode_base64(&raw_vec));
@@ -125,8 +113,7 @@ pub(super) unsafe extern "C" fn cb_fetch_step(info: *const FunctionCallbackInfo)
                 }
             }
             let mime = get_prop(scope, r_obj, "mime").unwrap_or_else(|| v8_str(scope, "").into());
-            let blen = Local::<v8::Object>::try_from(bytes)
-                .ok()
+            let blen = as_obj(bytes)
                 .and_then(|b| get_prop(scope, b, "length"))
                 .unwrap_or_else(|| v8::Integer::new(scope, 0).into());
             let st_o = v8::Object::new(scope);
@@ -158,9 +145,7 @@ pub(super) unsafe extern "C" fn cb_fetch_step(info: *const FunctionCallbackInfo)
             set_prop(scope, opts, "type", basic.into());
             set_prop(scope, opts, "url", uv);
             set_prop(scope, opts, "redirected", fl.into());
-            let is_head = ctx
-                .get_index(scope, 7)
-                .is_some_and(|v| v.boolean_value(scope));
+            let is_head = idx_bool(scope, ctx, 7);
             let resp_payload: Local<v8::Value> = if is_head {
                 v8::null(scope).into()
             } else {
@@ -183,10 +168,8 @@ pub(super) unsafe extern "C" fn cb_fetch_step(info: *const FunctionCallbackInfo)
                 ctx.get_index(scope, 1),
                 ctx.get_index(scope, 2),
                 ctx.get_index(scope, 3),
-                ctx.get_index(scope, 5)
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
-                ctx.get_index(scope, 6)
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
+                idx_fn(scope, ctx, 5),
+                idx_fn(scope, ctx, 6),
             ) else {
                 return;
             };
@@ -196,16 +179,12 @@ pub(super) unsafe extern "C" fn cb_fetch_step(info: *const FunctionCallbackInfo)
                 let _ = rej_f.call(scope, undef, &[reason]);
                 return;
             }
-            let blob = ctx
-                .get_index(scope, 4)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            let blob = idx_obj(scope, ctx, 4);
             let raw_b = blob
                 .and_then(|b| get_prop(scope, b, "_bytes"))
                 .filter(|v| v.is_uint8_array());
             let (Some(blob), Some(raw_b)) = (blob, raw_b) else {
-                if let Some(ops) = get_prop(scope, global, "_OPS")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
+                if let Some(ops) = prop_obj(scope, global, "_OPS") {
                     let gm = v8_str(scope, "GET");
                     let rs = v8_str(scope, "net::ERR_FILE_NOT_FOUND");
                     let _ = call_method(
@@ -234,15 +213,11 @@ pub(super) unsafe extern "C" fn cb_fetch_step(info: *const FunctionCallbackInfo)
                 let _ = rej_f.call(scope, undef, &[err]);
                 return;
             };
-            let copied = get_prop(scope, global, "Uint8Array")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            let copied = prop_fn(scope, global, "Uint8Array")
                 .and_then(|c| c.new_instance(scope, &[raw_b]))
                 .map(Into::into)
                 .unwrap_or(raw_b);
-            let integ = ctx
-                .get_index(scope, 7)
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let integ = idx_str_lossy(scope, ctx, 7).unwrap_or_default();
             if !integ.trim().is_empty() {
                 let raw_vec = read_bytes_from_val(scope, copied);
                 let b64 = v8_str(scope, &encode_base64(&raw_vec));
@@ -256,8 +231,7 @@ pub(super) unsafe extern "C" fn cb_fetch_step(info: *const FunctionCallbackInfo)
                     return;
                 }
             }
-            let blen = Local::<v8::Object>::try_from(copied)
-                .ok()
+            let blen = as_obj(copied)
                 .and_then(|b| get_prop(scope, b, "length"))
                 .unwrap_or_else(|| v8::Integer::new(scope, 0).into());
             let st_o = v8::Object::new(scope);
@@ -278,23 +252,18 @@ pub(super) unsafe extern "C" fn cb_fetch_step(info: *const FunctionCallbackInfo)
                 &[t0, uv, init_v, st_o.into(), sz_o.into()],
             );
             let hdrs = v8::Object::new(scope);
-            let raw_ct = get_prop(scope, blob, "type")
-                .filter(|v| v.is_string())
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let raw_ct = prop_str(scope, blob, "type").unwrap_or_default();
             let valid_ct = if raw_ct.contains('/') {
                 raw_ct.as_str()
             } else {
                 ""
             };
-            let ct_v = v8_str(scope, valid_ct);
-            set_prop(scope, hdrs, "content-type", ct_v.into());
+            set_prop_str(scope, hdrs, "content-type", valid_ct);
             let cl_s = blen
                 .uint32_value(scope)
                 .map(|n| n.to_string())
                 .unwrap_or_else(|| "0".to_string());
-            let cl_v = v8_str(scope, &cl_s);
-            set_prop(scope, hdrs, "content-length", cl_v.into());
+            set_prop_str(scope, hdrs, "content-length", &cl_s);
             let opts = v8::Object::new(scope);
             let ok_s = v8_str(scope, "OK");
             let basic = v8_str(scope, "basic");
@@ -314,28 +283,16 @@ pub(super) unsafe extern "C" fn cb_fetch_step(info: *const FunctionCallbackInfo)
         }
         // 2: opCall resolved(raw), 3: opCall rejected(e)
         2 | 3 => {
-            if let Some(ka) = ctx
-                .get_index(scope, 4)
-                .and_then(|v| v.number_value(scope))
-                .filter(|&n| n > 0.0)
-            {
-                let cur = get_prop(scope, global, "__diting_keepaliveBytes")
-                    .and_then(|v| v.number_value(scope))
-                    .unwrap_or(0.0);
+            if let Some(ka) = idx_f64(scope, ctx, 4).filter(|&n| n > 0.0) {
+                let cur = prop_f64(scope, global, "__diting_keepaliveBytes").unwrap_or(0.0);
                 let next_v = v8::Number::new(scope, (cur - ka).max(0.0));
                 install_hidden_val(scope, global, "__diting_keepaliveBytes", next_v.into());
                 set_prop(scope, global, "__diting_keepaliveBytes", next_v.into());
             }
-            if let (Some(fk), Some(cb)) = (
-                ctx.get_index(scope, 1),
-                ctx.get_index(scope, 2)
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
-            ) {
+            if let (Some(fk), Some(cb)) = (ctx.get_index(scope, 1), idx_fn(scope, ctx, 2)) {
                 let st = v8_str(scope, if kind == 2 { "opok" } else { "operr" });
                 let _ = call_global(scope, global, "_fetchStage", &[st.into(), fk]);
-                if let Some(m) = get_prop(scope, global, "__inflightFetches")
-                    .and_then(|v| Local::<v8::Map>::try_from(v).ok())
-                {
+                if let Some(m) = prop_map(scope, global, "__inflightFetches") {
                     let _ = m.delete(scope, fk);
                     super::async_shims_d1d::ack_fetch_settlement(scope, global, fk, m.size() == 0);
                 }
@@ -373,17 +330,14 @@ pub(super) unsafe extern "C" fn cb_fetch_step(info: *const FunctionCallbackInfo)
             let Some(raw_s) = args.get(0).to_string(scope) else {
                 return;
             };
-            let Some(parsed) =
-                v8::json::parse(scope, raw_s).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
+            let Some(parsed) = v8::json::parse(scope, raw_s).and_then(as_obj) else {
                 return;
             };
             if let Some(iu) = ctx.get_index(scope, 11).filter(|v| v.is_string()) {
                 set_prop(scope, parsed, "initiatorUrl", iu);
             }
-            let is_blocked = get_prop(scope, parsed, "blocked")
-                .is_some_and(|v| v.boolean_value(scope))
-                || get_prop(scope, parsed, "corsBlocked").is_some_and(|v| v.boolean_value(scope));
+            let is_blocked =
+                prop_bool(scope, parsed, "blocked") || prop_bool(scope, parsed, "corsBlocked");
             let has_stream_id = get_prop(scope, parsed, "streamId").is_some_and(|v| v.is_number());
             if is_blocked || !has_stream_id {
                 let _ = call_global(
@@ -397,16 +351,10 @@ pub(super) unsafe extern "C" fn cb_fetch_step(info: *const FunctionCallbackInfo)
                 throw_type_error(scope, "Failed to fetch");
                 return;
             }
-            let raw_status = get_prop(scope, parsed, "status")
-                .and_then(|v| v.int32_value(scope))
-                .unwrap_or(0);
+            let raw_status = prop_i32(scope, parsed, "status").unwrap_or(0);
             let fmode = mod_v.to_rust_string_lossy(scope);
-            let explicit_type = get_prop(scope, parsed, "responseType")
-                .filter(|v| v.is_string())
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
-            let cors_tainted =
-                get_prop(scope, parsed, "corsTainted").is_some_and(|v| v.boolean_value(scope));
+            let explicit_type = prop_str(scope, parsed, "responseType").unwrap_or_default();
+            let cors_tainted = prop_bool(scope, parsed, "corsTainted");
             let resp_type = if explicit_type == "opaqueredirect" {
                 "opaqueredirect"
             } else if (cors_tainted && fmode == "no-cors") || raw_status == 0 {
@@ -417,10 +365,7 @@ pub(super) unsafe extern "C" fn cb_fetch_step(info: *const FunctionCallbackInfo)
                 "basic"
             };
             let is_null_filtered = matches!(resp_type, "opaque" | "opaqueredirect");
-            let integ = ctx
-                .get_index(scope, 7)
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let integ = idx_str_lossy(scope, ctx, 7).unwrap_or_default();
             if !integ.trim().is_empty() {
                 if is_null_filtered {
                     throw_type_error(scope, "Failed to fetch: Subresource Integrity check failed");
@@ -442,9 +387,7 @@ pub(super) unsafe extern "C" fn cb_fetch_step(info: *const FunctionCallbackInfo)
                 }
             }
             let status = if is_null_filtered { 0 } else { raw_status };
-            let is_head = ctx
-                .get_index(scope, 10)
-                .is_some_and(|v| v.boolean_value(scope));
+            let is_head = idx_bool(scope, ctx, 10);
             let resp_body = if is_head
                 || matches!(status, 101 | 204 | 205 | 304)
                 || is_null_filtered
@@ -459,24 +402,20 @@ pub(super) unsafe extern "C" fn cb_fetch_step(info: *const FunctionCallbackInfo)
                     // For opaque/null-filtered streaming fetches (e.g. `no-cors` with
                     // AbortSignal), hook signal abort onto `__DITING_STREAM_ABORT` so
                     // aborting after receiving headers still closes the wire connection.
-                    if let (Some(sig_obj), Some(ops_v)) = (
-                        sig.and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-                        ctx.get_index(scope, 9),
-                    ) {
+                    if let (Some(sig_obj), Some(ops_v)) =
+                        (sig.and_then(as_obj), ctx.get_index(scope, 9))
+                    {
                         let ab_ctx = v8::Array::new(scope, 3);
                         ab_ctx.set_index(scope, 0, v8::Integer::new(scope, 9).into());
                         ab_ctx.set_index(scope, 1, ops_v);
                         ab_ctx.set_index(scope, 2, sid);
                         let on_ab = mk_fn(scope, cb_fetch_step, "", 0, ab_ctx.into());
-                        if get_prop(scope, sig_obj, "aborted")
-                            .is_some_and(|v| v.boolean_value(scope))
-                        {
+                        if prop_bool(scope, sig_obj, "aborted") {
                             let _ = on_ab.call(scope, v8::undefined(scope).into(), &[]);
                         } else {
                             let ev_k = v8_str(scope, "abort");
                             let opts = v8::Object::new(scope);
-                            let tv = v8::Boolean::new(scope, true);
-                            set_prop(scope, opts, "once", tv.into());
+                            set_prop_bool(scope, opts, "once", true);
                             let _ = call_method(
                                 scope,
                                 sig_obj,
@@ -499,8 +438,7 @@ pub(super) unsafe extern "C" fn cb_fetch_step(info: *const FunctionCallbackInfo)
             } else if let Some(dec_err) =
                 get_prop(scope, parsed, "bodyDecodeError").filter(|v| v.is_string())
             {
-                let rs_ctor = get_prop(scope, global, "ReadableStream")
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok());
+                let rs_ctor = prop_fn(scope, global, "ReadableStream");
                 if let Some(rc) = rs_ctor {
                     let d_ctx = v8::Array::new(scope, 2);
                     d_ctx.set_index(scope, 0, v8::Integer::new(scope, 10).into());
@@ -533,9 +471,8 @@ pub(super) unsafe extern "C" fn cb_fetch_step(info: *const FunctionCallbackInfo)
             let hdrs: Local<v8::Value> = if is_null_filtered {
                 v8::Object::new(scope).into()
             } else {
-                let raw_hdrs = get_prop(scope, parsed, "headers")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    .unwrap_or_else(|| v8::Object::new(scope));
+                let raw_hdrs =
+                    prop_obj(scope, parsed, "headers").unwrap_or_else(|| v8::Object::new(scope));
                 filter_fetch_response_headers(scope, raw_hdrs, resp_type == "cors", creds_include)
                     .into()
             };
@@ -561,8 +498,7 @@ pub(super) unsafe extern "C" fn cb_fetch_step(info: *const FunctionCallbackInfo)
                     let no_frag = raw_u.split('#').next().unwrap_or(&raw_u);
                     (v8_str(scope, no_frag).into(), Some(raw_u))
                 };
-            let is_redir = !is_null_filtered
-                && get_prop(scope, parsed, "redirected").is_some_and(|v| v.boolean_value(scope));
+            let is_redir = !is_null_filtered && prop_bool(scope, parsed, "redirected");
             let redir = v8::Boolean::new(scope, is_redir);
             let status_text_v = super::fetch_helpers_d1j::resolve_fetch_status_text(
                 scope,
@@ -619,14 +555,10 @@ pub(super) unsafe extern "C" fn cb_fetch_step(info: *const FunctionCallbackInfo)
         }
         // 6: __diting_reqTake(input) resolved(takenBody) -> continue_network_fetch
         6 => {
-            let slot = ctx
-                .get_index(scope, 1)
-                .and_then(|v| v.int32_value(scope))
-                .unwrap_or(-1);
+            let slot = idx_i32(scope, ctx, 1).unwrap_or(-1);
             let (Some(input), Some(init), Some(uv), Some(mv), Some(rt_init_v)) = (
                 ctx.get_index(scope, 2),
-                ctx.get_index(scope, 3)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+                idx_obj(scope, ctx, 3),
                 ctx.get_index(scope, 4),
                 ctx.get_index(scope, 5),
                 ctx.get_index(scope, 8),
@@ -636,10 +568,7 @@ pub(super) unsafe extern "C" fn cb_fetch_step(info: *const FunctionCallbackInfo)
             let url = uv.to_rust_string_lossy(scope);
             let method = mv.to_rust_string_lossy(scope);
             let signal = ctx.get_index(scope, 6).filter(|v| !v.is_undefined());
-            let rt_t0 = ctx
-                .get_index(scope, 7)
-                .and_then(|v| v.number_value(scope))
-                .unwrap_or(0.0);
+            let rt_t0 = idx_f64(scope, ctx, 7).unwrap_or(0.0);
             let rt_init = rt_init_v.to_rust_string_lossy(scope);
             let tb = args.get(0);
             let body_ovr = if tb.is_null() { None } else { Some(tb) };
@@ -651,23 +580,14 @@ pub(super) unsafe extern "C" fn cb_fetch_step(info: *const FunctionCallbackInfo)
         }
         // 7: deferred fetch settlement queued behind pending macrotasks (HTML §8.1.7.3)
         7 => {
-            if let (Some(cb), Some(val)) = (
-                ctx.get_index(scope, 1)
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
-                ctx.get_index(scope, 2),
-            ) {
+            if let (Some(cb), Some(val)) = (idx_fn(scope, ctx, 1), ctx.get_index(scope, 2)) {
                 let inc = ctx.get_index(scope, 3);
                 call_with_incumbent(scope, global, cb, val, inc);
             }
         }
         // 8: abort listener cancelling an in-flight ReadableStream upload body
         8 => {
-            if let (Some(stream), Some(sig)) = (
-                ctx.get_index(scope, 1)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-                ctx.get_index(scope, 2)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-            ) {
+            if let (Some(stream), Some(sig)) = (idx_obj(scope, ctx, 1), idx_obj(scope, ctx, 2)) {
                 let reason =
                     get_prop(scope, sig, "reason").unwrap_or_else(|| v8::undefined(scope).into());
                 if let Some(rec) = super::streams_d1k::rs_rec_priv(scope, stream) {
@@ -679,11 +599,7 @@ pub(super) unsafe extern "C" fn cb_fetch_step(info: *const FunctionCallbackInfo)
         }
         // 9: abort listener closing an opaque/null-filtered live fetch stream
         9 => {
-            if let (Some(ops), Some(sid_v)) = (
-                ctx.get_index(scope, 1)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-                ctx.get_index(scope, 2),
-            ) {
+            if let (Some(ops), Some(sid_v)) = (idx_obj(scope, ctx, 1), ctx.get_index(scope, 2)) {
                 let sid_str = sid_v.to_rust_string_lossy(scope);
                 let sid_s = v8_str(scope, &sid_str);
                 let act = v8_str(scope, "__DITING_STREAM_ABORT");
@@ -712,11 +628,11 @@ pub(super) unsafe extern "C" fn cb_fetch_step(info: *const FunctionCallbackInfo)
         }
         // 10: lazy pull() callback for responses with invalid Content-Encoding
         10 => {
-            if let Ok(ctrl) = Local::<v8::Object>::try_from(args.get(0)) {
+            if let Some(ctrl) = as_obj(args.get(0)) {
                 let msg = ctx
                     .get_index(scope, 1)
                     .filter(|v| v.is_string())
-                    .and_then(|v| Local::<v8::String>::try_from(v).ok())
+                    .and_then(as_str)
                     .unwrap_or_else(|| v8_str(scope, "Content-Encoding decode error"));
                 let err = v8::Exception::type_error(scope, msg);
                 let _ = call_method(scope, ctrl, "error", &[err]);
@@ -724,7 +640,7 @@ pub(super) unsafe extern "C" fn cb_fetch_step(info: *const FunctionCallbackInfo)
         }
         _ => {}
     }
-}
+});
 
 fn call_with_incumbent(
     scope: &mut v8::PinScope<'_, '_>,

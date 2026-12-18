@@ -15,11 +15,12 @@ use super::finalize_window::{
     alloc_patch_slot, define_accessor, make_native_fn, new_weak_map, read_patch_slot, wm_get,
     wm_set, RawCb,
 };
+use super::v8_util::{as_arr, as_obj, idx_obj, idx_u32, istr, webidl_cb};
 use super::value_families::{
     build_iface, call_method, define_method_on, is_instance_of_global, object_create, require_args,
     seal_iface,
 };
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, ReturnValue};
+use v8::{Local, Name};
 
 pub(crate) fn canvas_api_external_refs() -> [RawCb; 16] {
     [
@@ -46,11 +47,7 @@ pub(crate) fn canvas_api_external_refs() -> [RawCb; 16] {
 // CanvasGradient & CanvasPattern
 // ---------------------------------------------------------------------------
 
-unsafe extern "C" fn cb_canvas_illegal_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_canvas_illegal_ctor(scope, args) {
     let name = if args.data().int32_value(scope).unwrap_or(0) == 0 {
         "CanvasGradient"
     } else {
@@ -61,7 +58,7 @@ unsafe extern "C" fn cb_canvas_illegal_ctor(info: *const FunctionCallbackInfo) {
         "Illegal constructor",
         Some(&format!("Failed to construct '{name}'")),
     );
-}
+});
 
 fn check_ctx_receiver(scope: &mut v8::PinScope<'_, '_>, this: Local<v8::Object>) -> bool {
     let global = scope.get_current_context().global(scope);
@@ -88,12 +85,9 @@ fn is_valid_color(scope: &mut v8::PinScope<'_, '_>, raw: &str) -> bool {
         return true;
     }
     let global = scope.get_current_context().global(scope);
-    let ck = v8::String::new(scope, "CSS").unwrap();
-    if let Some(css) = global
-        .get(scope, ck.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        let prop_v: Local<v8::Value> = v8::String::new(scope, "color").unwrap().into();
+    let ck = istr(scope, b"CSS");
+    if let Some(css) = global.get(scope, ck.into()).and_then(as_obj) {
+        let prop_v: Local<v8::Value> = istr(scope, b"color").into();
         let val_v: Local<v8::Value> = v8::String::new(scope, x).unwrap().into();
         v8::tc_scope!(let tc, scope);
         if let Some(res) = call_method(tc, css, "supports", &[prop_v, val_v]) {
@@ -127,21 +121,12 @@ fn is_valid_color(scope: &mut v8::PinScope<'_, '_>, raw: &str) -> bool {
     false
 }
 
-unsafe extern "C" fn cb_gradient_add_stop(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(wm) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_gradient_add_stop(scope, args) {
+    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
         illegal_invocation(scope);
         return;
     };
-    let Some(g) =
-        wm_get(scope, wm, args.this().into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(g) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
         illegal_invocation(scope);
         return;
     };
@@ -175,18 +160,15 @@ unsafe extern "C" fn cb_gradient_add_stop(info: *const FunctionCallbackInfo) {
         );
         return;
     }
-    let sk = v8::String::new(scope, "stops").unwrap();
-    if let Some(stops) = g
-        .get(scope, sk.into())
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    let sk = istr(scope, b"stops");
+    if let Some(stops) = g.get(scope, sk.into()).and_then(as_arr) {
         let idx = stops.length();
         let pair = v8::Array::new(scope, 2);
         pair.set_index(scope, 0, v8::Number::new(scope, o).into());
         pair.set_index(scope, 1, v8::String::new(scope, &c).unwrap().into());
         stops.set_index(scope, idx, pair.into());
     }
-}
+});
 
 fn make_gradient<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -194,14 +176,14 @@ fn make_gradient<'s>(
     kind: &str,
     nums: &[f64],
 ) -> Option<Local<'s, v8::Value>> {
-    let data = Local::<v8::Array>::try_from(read_patch_slot(scope, data_slot)?).ok()?;
-    let proto = Local::<v8::Object>::try_from(data.get_index(scope, 0)?).ok()?;
-    let wm = Local::<v8::Object>::try_from(data.get_index(scope, 1)?).ok()?;
+    let data = as_arr(read_patch_slot(scope, data_slot)?)?;
+    let proto = as_obj(data.get_index(scope, 0)?)?;
+    let wm = as_obj(data.get_index(scope, 1)?)?;
     let g = object_create(scope, proto)?;
     let st = v8::Object::new(scope);
-    let kk = v8::String::new(scope, "kind").unwrap();
-    let vk = v8::String::new(scope, "vals").unwrap();
-    let sk = v8::String::new(scope, "stops").unwrap();
+    let kk = istr(scope, b"kind");
+    let vk = istr(scope, b"vals");
+    let sk = istr(scope, b"stops");
     let vals = v8::Array::new(scope, nums.len() as i32);
     for (i, &n) in nums.iter().enumerate() {
         vals.set_index(scope, i as u32, v8::Number::new(scope, n).into());
@@ -217,13 +199,7 @@ fn make_gradient<'s>(
     Some(g.into())
 }
 
-unsafe extern "C" fn cb_ctx_linear_grad(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
+webidl_cb!(fn cb_ctx_linear_grad(scope, args, mut rv) {
     if !check_ctx_receiver(scope, args.this()) {
         return;
     }
@@ -241,15 +217,9 @@ unsafe extern "C" fn cb_ctx_linear_grad(info: *const FunctionCallbackInfo) {
     if let Some(g) = make_gradient(scope, args.data(), "linear", &nums) {
         rv.set(g);
     }
-}
+});
 
-unsafe extern "C" fn cb_ctx_radial_grad(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
+webidl_cb!(fn cb_ctx_radial_grad(scope, args, mut rv) {
     if !check_ctx_receiver(scope, args.this()) {
         return;
     }
@@ -283,15 +253,9 @@ unsafe extern "C" fn cb_ctx_radial_grad(info: *const FunctionCallbackInfo) {
     if let Some(g) = make_gradient(scope, args.data(), "radial", &nums) {
         rv.set(g);
     }
-}
+});
 
-unsafe extern "C" fn cb_ctx_conic_grad(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
+webidl_cb!(fn cb_ctx_conic_grad(scope, args, mut rv) {
     if !check_ctx_receiver(scope, args.this()) {
         return;
     }
@@ -309,7 +273,7 @@ unsafe extern "C" fn cb_ctx_conic_grad(info: *const FunctionCallbackInfo) {
     if let Some(g) = make_gradient(scope, args.data(), "conic", &nums) {
         rv.set(g);
     }
-}
+});
 
 const IMAGE_SOURCE_CTORS: &[&str] = &[
     "HTMLCanvasElement",
@@ -322,13 +286,7 @@ const IMAGE_SOURCE_CTORS: &[&str] = &[
 ];
 const PATTERN_REPS: &[&str] = &["repeat", "no-repeat", "repeat-x", "repeat-y"];
 
-unsafe extern "C" fn cb_ctx_create_pattern(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
+webidl_cb!(fn cb_ctx_create_pattern(scope, args, mut rv) {
     if !check_ctx_receiver(scope, args.this()) {
         return;
     }
@@ -372,10 +330,10 @@ unsafe extern "C" fn cb_ctx_create_pattern(info: *const FunctionCallbackInfo) {
         }
     };
 
-    if let Ok(img_obj) = Local::<v8::Object>::try_from(img) {
+    if let Some(img_obj) = as_obj(img) {
         if is_instance_of_global(scope, global, img, "HTMLCanvasElement") {
-            let wk = v8::String::new(scope, "width").unwrap();
-            let hk = v8::String::new(scope, "height").unwrap();
+            let wk = istr(scope, b"width");
+            let hk = istr(scope, b"height");
             let w = img_obj
                 .get(scope, wk.into())
                 .and_then(|v| v.number_value(scope))
@@ -394,7 +352,7 @@ unsafe extern "C" fn cb_ctx_create_pattern(info: *const FunctionCallbackInfo) {
             }
         }
         if is_instance_of_global(scope, global, img, "HTMLImageElement") {
-            let ck = v8::String::new(scope, "complete").unwrap();
+            let ck = istr(scope, b"complete");
             if let Some(cv) = img_obj.get(scope, ck.into()) {
                 if cv.is_boolean() && !cv.boolean_value(scope) {
                     rv.set(v8::null(scope).into());
@@ -404,26 +362,19 @@ unsafe extern "C" fn cb_ctx_create_pattern(info: *const FunctionCallbackInfo) {
         }
     }
 
-    let Some(data) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
-    let (Some(proto), Some(wm)) = (
-        data.get_index(scope, 0)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        data.get_index(scope, 1)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-    ) else {
+    let (Some(proto), Some(wm)) = (idx_obj(scope, data, 0), idx_obj(scope, data, 1)) else {
         return;
     };
     let Some(p) = object_create(scope, proto) else {
         return;
     };
     let st = v8::Object::new(scope);
-    let ik = v8::String::new(scope, "image").unwrap();
-    let rk = v8::String::new(scope, "repetition").unwrap();
-    let tk = v8::String::new(scope, "transform").unwrap();
+    let ik = istr(scope, b"image");
+    let rk = istr(scope, b"repetition");
+    let tk = istr(scope, b"transform");
     let _ = st.set(scope, ik.into(), img);
     let _ = st.set(
         scope,
@@ -433,23 +384,14 @@ unsafe extern "C" fn cb_ctx_create_pattern(info: *const FunctionCallbackInfo) {
     let _ = st.set(scope, tk.into(), v8::null(scope).into());
     wm_set(scope, wm, p.into(), st.into());
     rv.set(p.into());
-}
+});
 
-unsafe extern "C" fn cb_pattern_set_transform(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(wm) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_pattern_set_transform(scope, args) {
+    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
         illegal_invocation(scope);
         return;
     };
-    let Some(st) =
-        wm_get(scope, wm, args.this().into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
         illegal_invocation(scope);
         return;
     };
@@ -462,14 +404,14 @@ unsafe extern "C" fn cb_pattern_set_transform(info: *const FunctionCallbackInfo)
         );
         return;
     }
-    let tk = v8::String::new(scope, "transform").unwrap();
+    let tk = istr(scope, b"transform");
     let val: Local<v8::Value> = if m.is_undefined() {
         v8::null(scope).into()
     } else {
         m
     };
     let _ = st.set(scope, tk.into(), val);
-}
+});
 
 // ---------------------------------------------------------------------------
 // CanvasRenderingContext2D state attributes & methods
@@ -518,7 +460,7 @@ pub(super) fn fill_state_defaults(scope: &mut v8::PinScope<'_, '_>, s: Local<v8:
         let vs = v8::String::new(scope, v).unwrap();
         let _ = s.set(scope, ks.into(), vs.into());
     }
-    let k_ise = v8::String::new(scope, "imageSmoothingEnabled").unwrap();
+    let k_ise = istr(scope, b"imageSmoothingEnabled");
     let _ = s.set(scope, k_ise.into(), v8::Boolean::new(scope, true).into());
     let num_fields: [(&str, f64); 5] = [
         ("shadowOffsetX", 0.0),
@@ -531,7 +473,7 @@ pub(super) fn fill_state_defaults(scope: &mut v8::PinScope<'_, '_>, s: Local<v8:
         let ks = v8::String::new(scope, k).unwrap();
         let _ = s.set(scope, ks.into(), v8::Number::new(scope, n).into());
     }
-    let k_ld = v8::String::new(scope, "lineDash").unwrap();
+    let k_ld = istr(scope, b"lineDash");
     let _ = s.set(scope, k_ld.into(), v8::Array::new(scope, 0).into());
 }
 
@@ -543,9 +485,7 @@ fn get_or_init_ctx_state<'s>(
     if !check_ctx_receiver(scope, this) {
         return None;
     }
-    if let Some(existing) =
-        wm_get(scope, wm, this.into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(existing) = wm_get(scope, wm, this.into()).and_then(as_obj) {
         return Some(existing);
     }
     let s = v8::Object::new(scope);
@@ -617,30 +557,16 @@ fn is_valid_filter(s: &str) -> bool {
             .all(|b| b.is_ascii_alphabetic() || b == b'-')
 }
 
-unsafe extern "C" fn cb_ctx_state_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(data) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_ctx_state_get(scope, args, mut rv) {
+    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         illegal_invocation(scope);
         return;
     };
-    let Some(wm) = data
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(wm) = idx_obj(scope, data, 0) else {
         illegal_invocation(scope);
         return;
     };
-    let idx = data
-        .get_index(scope, 1)
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0) as usize;
+    let idx = idx_u32(scope, data, 1).unwrap_or(0) as usize;
     let Some(&name) = STATE_ATTRS.get(idx) else {
         illegal_invocation(scope);
         return;
@@ -652,7 +578,7 @@ unsafe extern "C" fn cb_ctx_state_get(info: *const FunctionCallbackInfo) {
     if let Some(v) = st.get(scope, k.into()) {
         rv.set(v);
     }
-}
+});
 
 fn enum_allowed(name: &str) -> Option<&'static [&'static str]> {
     Some(match name {
@@ -691,29 +617,16 @@ fn enum_allowed(name: &str) -> Option<&'static [&'static str]> {
     })
 }
 
-unsafe extern "C" fn cb_ctx_state_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(data) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_ctx_state_set(scope, args) {
+    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         illegal_invocation(scope);
         return;
     };
-    let Some(wm) = data
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(wm) = idx_obj(scope, data, 0) else {
         illegal_invocation(scope);
         return;
     };
-    let idx = data
-        .get_index(scope, 1)
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0) as usize;
+    let idx = idx_u32(scope, data, 1).unwrap_or(0) as usize;
     let Some(&name) = STATE_ATTRS.get(idx) else {
         illegal_invocation(scope);
         return;
@@ -793,30 +706,19 @@ unsafe extern "C" fn cb_ctx_state_set(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
-unsafe extern "C" fn cb_ctx_get_line_dash(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(wm) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_ctx_get_line_dash(scope, args, mut rv) {
+    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
         illegal_invocation(scope);
         return;
     };
     let Some(st) = get_or_init_ctx_state(scope, wm, args.this()) else {
         return;
     };
-    let lk = v8::String::new(scope, "lineDash").unwrap();
+    let lk = istr(scope, b"lineDash");
     let out = v8::Array::new(scope, 0);
-    if let Some(arr) = st
-        .get(scope, lk.into())
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    if let Some(arr) = st.get(scope, lk.into()).and_then(as_arr) {
         for i in 0..arr.length() {
             if let Some(v) = arr.get_index(scope, i) {
                 out.set_index(scope, i, v);
@@ -824,17 +726,10 @@ unsafe extern "C" fn cb_ctx_get_line_dash(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set(out.into());
-}
+});
 
-unsafe extern "C" fn cb_ctx_set_line_dash(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(wm) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_ctx_set_line_dash(scope, args) {
+    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
         illegal_invocation(scope);
         return;
     };
@@ -876,48 +771,29 @@ unsafe extern "C" fn cb_ctx_set_line_dash(info: *const FunctionCallbackInfo) {
             );
         }
     }
-    let lk = v8::String::new(scope, "lineDash").unwrap();
+    let lk = istr(scope, b"lineDash");
     let _ = st.set(scope, lk.into(), out.into());
-}
+});
 
-unsafe extern "C" fn cb_ctx_is_lost(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
+webidl_cb!(fn cb_ctx_is_lost(scope, args, mut rv) {
     if !check_ctx_receiver(scope, args.this()) {
         return;
     }
     rv.set(v8::Boolean::new(scope, false).into());
-}
+});
 
-unsafe extern "C" fn cb_ctx_get_attrs(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
+webidl_cb!(fn cb_ctx_get_attrs(scope, args, mut rv) {
     if !check_ctx_receiver(scope, args.this()) {
         return;
     }
     let out = v8::Object::new(scope);
     let tm = v8::Object::new(scope);
-    let mk = v8::String::new(scope, "mode").unwrap();
-    let _ = tm.set(
-        scope,
-        mk.into(),
-        v8::String::new(scope, "standard").unwrap().into(),
-    );
+    let mk = istr(scope, b"mode");
+    let _ = tm.set(scope, mk.into(), istr(scope, b"standard").into());
     let pairs: [(&str, Local<v8::Value>); 6] = [
         ("alpha", v8::Boolean::new(scope, true).into()),
-        ("colorSpace", v8::String::new(scope, "srgb").unwrap().into()),
-        (
-            "colorType",
-            v8::String::new(scope, "unorm8").unwrap().into(),
-        ),
+        ("colorSpace", istr(scope, b"srgb").into()),
+        ("colorType", istr(scope, b"unorm8").into()),
         ("desynchronized", v8::Boolean::new(scope, false).into()),
         ("toneMapping", tm.into()),
         ("willReadFrequently", v8::Boolean::new(scope, false).into()),
@@ -927,30 +803,18 @@ unsafe extern "C" fn cb_ctx_get_attrs(info: *const FunctionCallbackInfo) {
         let _ = out.set(scope, ks.into(), v);
     }
     rv.set(out.into());
-}
+});
 
-unsafe extern "C" fn cb_ctx_draw_focus(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-
+webidl_cb!(fn cb_ctx_draw_focus(scope, args) {
     if !check_ctx_receiver(scope, args.this()) {
         return;
     }
     const PRE: &str = "Failed to execute 'drawFocusIfNeeded' on 'CanvasRenderingContext2D'";
     require_args(scope, args.length(), 1, PRE);
-}
+});
 
-unsafe extern "C" fn cb_ctx_reset(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(wm) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_ctx_reset(scope, args) {
+    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
         illegal_invocation(scope);
         return;
     };
@@ -961,8 +825,8 @@ unsafe extern "C" fn cb_ctx_reset(info: *const FunctionCallbackInfo) {
     fill_state_defaults(scope, st);
 
     let global = scope.get_current_context().global(scope);
-    if let Some(font_wm) = super::blob_form_d1e::get_prop(scope, global, "_dFontSlots")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(font_wm) =
+        super::blob_form_d1e::get_prop(scope, global, "_dFontSlots").and_then(as_obj)
     {
         let _ = call_method(scope, font_wm, "delete", &[this.into()]);
     }
@@ -983,35 +847,23 @@ unsafe extern "C" fn cb_ctx_reset(info: *const FunctionCallbackInfo) {
         super::blob_form_d1e::set_prop(scope, c2d_st, "stack", empty_stack.into());
     }
     let props: [(&str, Local<v8::Value>); 8] = [
-        (
-            "fillStyle",
-            v8::String::new(scope, "#000000").unwrap().into(),
-        ),
-        (
-            "strokeStyle",
-            v8::String::new(scope, "#000000").unwrap().into(),
-        ),
+        ("fillStyle", istr(scope, b"#000000").into()),
+        ("strokeStyle", istr(scope, b"#000000").into()),
         ("lineWidth", v8::Number::new(scope, 1.0).into()),
         ("globalAlpha", v8::Number::new(scope, 1.0).into()),
         (
             "globalCompositeOperation",
-            v8::String::new(scope, "source-over").unwrap().into(),
+            istr(scope, b"source-over").into(),
         ),
-        (
-            "font",
-            v8::String::new(scope, "10px sans-serif").unwrap().into(),
-        ),
-        ("textAlign", v8::String::new(scope, "start").unwrap().into()),
-        (
-            "textBaseline",
-            v8::String::new(scope, "alphabetic").unwrap().into(),
-        ),
+        ("font", istr(scope, b"10px sans-serif").into()),
+        ("textAlign", istr(scope, b"start").into()),
+        ("textBaseline", istr(scope, b"alphabetic").into()),
     ];
     for (k, v) in props {
         let ks = v8::String::new(scope, k).unwrap();
         let _ = this.set(scope, ks.into(), v);
     }
-}
+});
 
 fn throw_range_error(scope: &mut v8::PinScope<'_, '_>, msg: &str) {
     let m = v8::String::new(scope, msg).unwrap();
@@ -1019,12 +871,7 @@ fn throw_range_error(scope: &mut v8::PinScope<'_, '_>, msg: &str) {
     scope.throw_exception(e);
 }
 
-unsafe extern "C" fn cb_ctx_round_rect(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-
+webidl_cb!(fn cb_ctx_round_rect(scope, args) {
     let this = args.this();
     if !check_ctx_receiver(scope, this) {
         return;
@@ -1048,7 +895,7 @@ unsafe extern "C" fn cb_ctx_round_rect(info: *const FunctionCallbackInfo) {
     if r_arg.is_undefined() {
         raw_list.push(v8::Number::new(scope, 0.0).into());
     } else if r_arg.is_array() {
-        if let Ok(arr) = Local::<v8::Array>::try_from(r_arg) {
+        if let Some(arr) = as_arr(r_arg) {
             let len = arr.length();
             if len == 0 || len > 4 {
                 throw_range_error(
@@ -1081,10 +928,10 @@ unsafe extern "C" fn cb_ctx_round_rect(info: *const FunctionCallbackInfo) {
     let mut rad = Vec::with_capacity(raw_list.len());
     for q in raw_list {
         let n = if q.is_object() && !q.is_null() && !q.is_function() {
-            let Ok(qo) = Local::<v8::Object>::try_from(q) else {
+            let Some(qo) = as_obj(q) else {
                 return;
             };
-            let xk = v8::String::new(scope, "x").unwrap();
+            let xk = istr(scope, b"x");
             let Some(xv) = qo.get(scope, xk.into()) else {
                 return;
             };
@@ -1164,7 +1011,7 @@ unsafe extern "C" fn cb_ctx_round_rect(info: *const FunctionCallbackInfo) {
     ];
     let _ = call_method(scope, this, "arcTo", &a);
     let _ = call_method(scope, this, "closePath", &[]);
-}
+});
 
 // ---------------------------------------------------------------------------
 // Installer

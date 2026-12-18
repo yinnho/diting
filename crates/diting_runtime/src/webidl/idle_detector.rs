@@ -8,13 +8,12 @@ use super::finalize_window::{
     wm_set, RawCb,
 };
 use super::notification_api::call_event_state_trusted;
+use super::v8_util::{as_arr, as_fn, as_obj, idx_i32, idx_obj, istr, webidl_cb};
 use super::value_families::{
     build_sub_iface, call_method, define_method_on, is_instance_of_global, reflect_construct,
     require_new, seal_iface,
 };
-use v8::{
-    FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, PropertyAttribute, ReturnValue,
-};
+use v8::{Local, Name, PropertyAttribute, ReturnValue};
 
 pub(crate) fn idle_detector_external_refs() -> [RawCb; 9] {
     [
@@ -35,14 +34,12 @@ fn get_or_create_win_entry<'s>(
     win_wm: Local<'_, v8::Object>,
     win: Local<'_, v8::Value>,
 ) -> Local<'s, v8::Object> {
-    if let Some(existing) =
-        wm_get(scope, win_wm, win).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(existing) = wm_get(scope, win_wm, win).and_then(as_obj) {
         return existing;
     }
     let entry = v8::Object::new(scope);
-    let ko = v8::String::new(scope, "override").unwrap();
-    let kd = v8::String::new(scope, "detectors").unwrap();
+    let ko = istr(scope, b"override");
+    let kd = istr(scope, b"detectors");
     let arr = v8::Array::new(scope, 0);
     let _ = entry.set(scope, ko.into(), v8::null(scope).into());
     let _ = entry.set(scope, kd.into(), arr.into());
@@ -55,14 +52,11 @@ fn fire_change_event(
     global: Local<v8::Object>,
     detector: Local<v8::Object>,
 ) {
-    let ek = v8::String::new(scope, "Event").unwrap();
-    let Some(ev_ctor) = global
-        .get(scope, ek.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let ek = istr(scope, b"Event");
+    let Some(ev_ctor) = global.get(scope, ek.into()).and_then(as_fn) else {
         return;
     };
-    let change_s: Local<v8::Value> = v8::String::new(scope, "change").unwrap().into();
+    let change_s: Local<v8::Value> = istr(scope, b"change").into();
     let Some(ev) = ev_ctor.new_instance(scope, &[change_s]) else {
         return;
     };
@@ -82,27 +76,23 @@ fn notify_detectors(
     user_state: &str,
     screen_state: &str,
 ) {
-    let kd = v8::String::new(scope, "detectors").unwrap();
-    let Some(detectors) = win_entry
-        .get(scope, kd.into())
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let kd = istr(scope, b"detectors");
+    let Some(detectors) = win_entry.get(scope, kd.into()).and_then(as_arr) else {
         return;
     };
     let len = detectors.length();
-    let ku = v8::String::new(scope, "userState").unwrap();
-    let ks = v8::String::new(scope, "screenState").unwrap();
-    let kst = v8::String::new(scope, "started").unwrap();
-    let kab = v8::String::new(scope, "aborted").unwrap();
+    let ku = istr(scope, b"userState");
+    let ks = istr(scope, b"screenState");
+    let kst = istr(scope, b"started");
+    let kab = istr(scope, b"aborted");
     for i in 0..len {
         let Some(det_v) = detectors.get_index(scope, i) else {
             continue;
         };
-        let Ok(det) = Local::<v8::Object>::try_from(det_v) else {
+        let Some(det) = as_obj(det_v) else {
             continue;
         };
-        let Some(st) = wm_get(scope, wm, det_v).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(st) = wm_get(scope, wm, det_v).and_then(as_obj) else {
             continue;
         };
         let started = st
@@ -147,19 +137,11 @@ fn reject_type_error(
     rv.set(resolver.get_promise(scope).into());
 }
 
-unsafe extern "C" fn cb_idle_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
+webidl_cb!(fn cb_idle_ctor(scope, args, mut rv) {
     if !require_new(scope, &args, "Failed to construct 'IdleDetector'") {
         return;
     }
-    let Some(wm) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
         return;
     };
     let global = scope.get_current_context().global(scope);
@@ -167,7 +149,7 @@ unsafe extern "C" fn cb_idle_ctor(info: *const FunctionCallbackInfo) {
     else {
         return;
     };
-    let kcw = v8::String::new(scope, "__diting_current_win").unwrap();
+    let kcw = istr(scope, b"__diting_current_win");
     let owner_win: Local<v8::Value> = global
         .get(scope, kcw.into())
         .filter(|v| v.is_object() && !v.is_null())
@@ -189,101 +171,62 @@ unsafe extern "C" fn cb_idle_ctor(info: *const FunctionCallbackInfo) {
     }
     wm_set(scope, wm, self_v, st.into());
     rv.set(self_v);
-}
+});
 
-unsafe extern "C" fn cb_idle_user_state_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(wm) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_idle_user_state_get(scope, args, mut rv) {
+    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
         illegal_invocation(scope);
         return;
     };
-    let Some(st) =
-        wm_get(scope, wm, args.this().into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
         illegal_invocation(scope);
         return;
     };
-    let k = v8::String::new(scope, "userState").unwrap();
+    let k = istr(scope, b"userState");
     rv.set(
         st.get(scope, k.into())
             .unwrap_or_else(|| v8::null(scope).into()),
     );
-}
+});
 
-unsafe extern "C" fn cb_idle_screen_state_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(wm) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_idle_screen_state_get(scope, args, mut rv) {
+    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
         illegal_invocation(scope);
         return;
     };
-    let Some(st) =
-        wm_get(scope, wm, args.this().into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
         illegal_invocation(scope);
         return;
     };
-    let k = v8::String::new(scope, "screenState").unwrap();
+    let k = istr(scope, b"screenState");
     rv.set(
         st.get(scope, k.into())
             .unwrap_or_else(|| v8::null(scope).into()),
     );
-}
+});
 
-unsafe extern "C" fn cb_idle_onchange_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(wm) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_idle_onchange_get(scope, args, mut rv) {
+    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
         illegal_invocation(scope);
         return;
     };
-    let Some(st) =
-        wm_get(scope, wm, args.this().into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
         illegal_invocation(scope);
         return;
     };
-    let k = v8::String::new(scope, "onchange").unwrap();
+    let k = istr(scope, b"onchange");
     rv.set(
         st.get(scope, k.into())
             .unwrap_or_else(|| v8::null(scope).into()),
     );
-}
+});
 
-unsafe extern "C" fn cb_idle_onchange_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(wm) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_idle_onchange_set(scope, args) {
+    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
         illegal_invocation(scope);
         return;
     };
-    let Some(st) =
-        wm_get(scope, wm, args.this().into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
         illegal_invocation(scope);
         return;
     };
@@ -293,51 +236,31 @@ unsafe extern "C" fn cb_idle_onchange_set(info: *const FunctionCallbackInfo) {
     } else {
         v8::null(scope).into()
     };
-    let k = v8::String::new(scope, "onchange").unwrap();
+    let k = istr(scope, b"onchange");
     let _ = st.set(scope, k.into(), next);
-}
+});
 
-unsafe extern "C" fn cb_idle_abort(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Ok(st) = Local::<v8::Object>::try_from(args.data()) else {
+webidl_cb!(fn cb_idle_abort(scope, args) {
+    let Some(st) = as_obj(args.data()) else {
         return;
     };
-    let kab = v8::String::new(scope, "aborted").unwrap();
-    let kst = v8::String::new(scope, "started").unwrap();
+    let kab = istr(scope, b"aborted");
+    let kst = istr(scope, b"started");
     let _ = st.set(scope, kab.into(), v8::Boolean::new(scope, true).into());
     let _ = st.set(scope, kst.into(), v8::Boolean::new(scope, false).into());
-}
+});
 
-unsafe extern "C" fn cb_idle_start(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(data) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_idle_start(scope, args, mut rv) {
+    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         reject_type_error(scope, "Illegal invocation", &mut rv);
         return;
     };
-    let (Some(wm), Some(win_wm)) = (
-        data.get_index(scope, 0)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        data.get_index(scope, 1)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-    ) else {
+    let (Some(wm), Some(win_wm)) = (idx_obj(scope, data, 0), idx_obj(scope, data, 1)) else {
         reject_type_error(scope, "Illegal invocation", &mut rv);
         return;
     };
     let this = args.this();
-    let Some(st) =
-        wm_get(scope, wm, this.into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(st) = wm_get(scope, wm, this.into()).and_then(as_obj) else {
         reject_type_error(scope, "Illegal invocation", &mut rv);
         return;
     };
@@ -354,7 +277,7 @@ unsafe extern "C" fn cb_idle_start(info: *const FunctionCallbackInfo) {
             );
             return;
         }
-        let Ok(o) = Local::<v8::Object>::try_from(opt) else {
+        let Some(o) = as_obj(opt) else {
             reject_type_error(
                 scope,
                 "Failed to execute 'start' on 'IdleDetector': The provided value is not of type 'IdleOptions'.",
@@ -362,7 +285,7 @@ unsafe extern "C" fn cb_idle_start(info: *const FunctionCallbackInfo) {
             );
             return;
         };
-        let tk = v8::String::new(scope, "threshold").unwrap();
+        let tk = istr(scope, b"threshold");
         if let Some(tv) = o.get(scope, tk.into()) {
             if !tv.is_undefined() {
                 let n = tv.number_value(scope).unwrap_or(f64::NAN);
@@ -376,7 +299,7 @@ unsafe extern "C" fn cb_idle_start(info: *const FunctionCallbackInfo) {
                 }
             }
         }
-        let sk = v8::String::new(scope, "signal").unwrap();
+        let sk = istr(scope, b"signal");
         if let Some(sv) = o.get(scope, sk.into()) {
             if !sv.is_undefined() {
                 if !is_instance_of_global(scope, global, sv, "AbortSignal") {
@@ -387,13 +310,13 @@ unsafe extern "C" fn cb_idle_start(info: *const FunctionCallbackInfo) {
                     );
                     return;
                 }
-                if let Ok(sig) = Local::<v8::Object>::try_from(sv) {
-                    let abk = v8::String::new(scope, "aborted").unwrap();
+                if let Some(sig) = as_obj(sv) {
+                    let abk = istr(scope, b"aborted");
                     if sig
                         .get(scope, abk.into())
                         .is_some_and(|v| v.boolean_value(scope))
                     {
-                        let rk = v8::String::new(scope, "reason").unwrap();
+                        let rk = istr(scope, b"reason");
                         let reason = sig
                             .get(scope, rk.into())
                             .filter(|v| !v.is_undefined())
@@ -417,8 +340,8 @@ unsafe extern "C" fn cb_idle_start(info: *const FunctionCallbackInfo) {
     };
     let promise = resolver.get_promise(scope);
 
-    let kst = v8::String::new(scope, "started").unwrap();
-    let kab = v8::String::new(scope, "aborted").unwrap();
+    let kst = istr(scope, b"started");
+    let kab = istr(scope, b"aborted");
     let already_started = st
         .get(scope, kst.into())
         .is_some_and(|v| v.boolean_value(scope))
@@ -437,7 +360,7 @@ unsafe extern "C" fn cb_idle_start(info: *const FunctionCallbackInfo) {
             .constructor_behavior(v8::ConstructorBehavior::Throw)
             .build(scope)
         {
-            let ev_s: Local<v8::Value> = v8::String::new(scope, "abort").unwrap().into();
+            let ev_s: Local<v8::Value> = istr(scope, b"abort").into();
             let _ = call_method(scope, sig, "addEventListener", &[ev_s, ab_fn.into()]);
         }
     }
@@ -445,18 +368,15 @@ unsafe extern "C" fn cb_idle_start(info: *const FunctionCallbackInfo) {
     let _ = st.set(scope, kst.into(), v8::Boolean::new(scope, true).into());
     let _ = st.set(scope, kab.into(), v8::Boolean::new(scope, false).into());
 
-    let kw = v8::String::new(scope, "win").unwrap();
+    let kw = istr(scope, b"win");
     let owner_win = st
         .get(scope, kw.into())
         .filter(|v| v.is_object() && !v.is_null())
         .unwrap_or_else(|| global.into());
 
     let win_entry = get_or_create_win_entry(scope, win_wm, owner_win);
-    let kd = v8::String::new(scope, "detectors").unwrap();
-    if let Some(detectors) = win_entry
-        .get(scope, kd.into())
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    let kd = istr(scope, b"detectors");
+    if let Some(detectors) = win_entry.get(scope, kd.into()).and_then(as_arr) {
         let mut found = false;
         let len = detectors.length();
         for i in 0..len {
@@ -473,13 +393,10 @@ unsafe extern "C" fn cb_idle_start(info: *const FunctionCallbackInfo) {
         }
     }
 
-    let ko = v8::String::new(scope, "override").unwrap();
-    let ku = v8::String::new(scope, "userState").unwrap();
-    let ks = v8::String::new(scope, "screenState").unwrap();
-    let (user_s, screen_s) = match win_entry
-        .get(scope, ko.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    let ko = istr(scope, b"override");
+    let ku = istr(scope, b"userState");
+    let ks = istr(scope, b"screenState");
+    let (user_s, screen_s) = match win_entry.get(scope, ko.into()).and_then(as_obj) {
         Some(ov) => (
             ov.get(scope, ku.into())
                 .map(|v| v.to_rust_string_lossy(scope))
@@ -500,20 +417,12 @@ unsafe extern "C" fn cb_idle_start(info: *const FunctionCallbackInfo) {
 
     let _ = resolver.resolve(scope, v8::undefined(scope).into());
     rv.set(promise.into());
-}
+});
 
-unsafe extern "C" fn cb_idle_req_perm(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_idle_req_perm(scope, global, _, mut rv) {
     let mut perm = "prompt".to_string();
-    let pk = v8::String::new(scope, "__diting_permissions").unwrap();
-    if let Some(map) = global
-        .get(scope, pk.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    let pk = istr(scope, b"__diting_permissions");
+    if let Some(map) = global.get(scope, pk.into()).and_then(as_obj) {
         for key_name in ["idleDetection", "idle-detection"] {
             let k = v8::String::new(scope, key_name).unwrap();
             if let Some(val) = map.get(scope, k.into()).filter(|v| v.is_string()) {
@@ -528,35 +437,19 @@ unsafe extern "C" fn cb_idle_req_perm(info: *const FunctionCallbackInfo) {
     let pv: Local<v8::Value> = v8::String::new(scope, &perm).unwrap().into();
     let _ = resolver.resolve(scope, pv);
     rv.set(resolver.get_promise(scope).into());
-}
+});
 
-unsafe extern "C" fn cb_idle_override_op(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(data) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_idle_override_op(scope, args) {
+    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
-    let (Some(wm), Some(win_wm)) = (
-        data.get_index(scope, 0)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        data.get_index(scope, 1)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-    ) else {
+    let (Some(wm), Some(win_wm)) = (idx_obj(scope, data, 0), idx_obj(scope, data, 1)) else {
         return;
     };
-    let is_clear = data
-        .get_index(scope, 2)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0)
-        != 0;
+    let is_clear = idx_i32(scope, data, 2).unwrap_or(0) != 0;
     let global = scope.get_current_context().global(scope);
     let win_entry = get_or_create_win_entry(scope, win_wm, global.into());
-    let ko = v8::String::new(scope, "override").unwrap();
+    let ko = istr(scope, b"override");
 
     if is_clear {
         let _ = win_entry.set(scope, ko.into(), v8::null(scope).into());
@@ -573,8 +466,8 @@ unsafe extern "C" fn cb_idle_override_op(info: *const FunctionCallbackInfo) {
             "locked"
         };
         let ov = v8::Object::new(scope);
-        let ku = v8::String::new(scope, "userState").unwrap();
-        let ks = v8::String::new(scope, "screenState").unwrap();
+        let ku = istr(scope, b"userState");
+        let ks = istr(scope, b"screenState");
         let uv: Local<v8::Value> = v8::String::new(scope, user_s).unwrap().into();
         let sv: Local<v8::Value> = v8::String::new(scope, screen_s).unwrap().into();
         let _ = ov.set(scope, ku.into(), uv);
@@ -582,7 +475,7 @@ unsafe extern "C" fn cb_idle_override_op(info: *const FunctionCallbackInfo) {
         let _ = win_entry.set(scope, ko.into(), ov.into());
         notify_detectors(scope, global, wm, win_entry, user_s, screen_s);
     }
-}
+});
 
 pub fn install_idle_detector(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let Some(h) = obj_helpers(scope, global) else {
@@ -615,7 +508,7 @@ pub fn install_idle_detector(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
             0,
             Some(wm_slot),
         ) {
-            let k: Local<Name> = v8::String::new(scope, "userState").unwrap().into();
+            let k: Local<Name> = istr(scope, b"userState").into();
             define_accessor(scope, &h, proto, k, Some(gf), None, true, true);
         }
         if let Some(gf) = make_native_fn(
@@ -625,7 +518,7 @@ pub fn install_idle_detector(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
             0,
             Some(wm_slot),
         ) {
-            let k: Local<Name> = v8::String::new(scope, "screenState").unwrap().into();
+            let k: Local<Name> = istr(scope, b"screenState").into();
             define_accessor(scope, &h, proto, k, Some(gf), None, true, true);
         }
         let og = make_native_fn(
@@ -642,14 +535,14 @@ pub fn install_idle_detector(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
             1,
             Some(wm_slot),
         );
-        let ok: Local<Name> = v8::String::new(scope, "onchange").unwrap().into();
+        let ok: Local<Name> = istr(scope, b"onchange").into();
         define_accessor(scope, &h, proto, ok, og, os, true, true);
 
         define_method_on(scope, proto, "start", 0, cb_idle_start, Some(start_slot));
         seal_iface(scope, ctor_obj, proto);
 
         if let Some(rf) = make_native_fn(scope, cb_idle_req_perm, "requestPermission", 0, None) {
-            let rk = v8::String::new(scope, "requestPermission").unwrap();
+            let rk = istr(scope, b"requestPermission");
             let _ =
                 ctor_obj.define_own_property(scope, rk.into(), rf.into(), PropertyAttribute::NONE);
         }

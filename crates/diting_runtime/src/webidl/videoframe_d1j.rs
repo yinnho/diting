@@ -2,7 +2,7 @@
 //!
 //! Replaces: `videoframe.js`
 
-use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::{self, Local};
 
 use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
 use super::convert::{throw_dom_exception, throw_type_error};
@@ -10,6 +10,10 @@ use super::dom_wrap_sel_d1h::{def_acc_data, mk_ctor, mk_fn};
 use super::event_hooks_d1j::is_instance_of_ctor;
 use super::finalize_window::{wm_get, wm_set, RawCb};
 use super::tail_dom_canvas::{alloc_patch_slot, new_wm};
+use super::v8_util::{
+    as_arr, as_obj, idx_arr, idx_bool, idx_f64, idx_i32, idx_obj, idx_str_lossy, idx_u32, prop_fn,
+    prop_obj, prop_u32, webidl_cb,
+};
 
 pub(crate) fn videoframe_d1j_external_refs() -> [RawCb; 4] {
     [cb_vf_ctor, cb_vf_getter, cb_vf_method, cb_vf_copy_then]
@@ -167,7 +171,7 @@ fn vf_guard<'s>(
     this: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Array>> {
     let wm = vf_wm(scope, global, slot)?;
-    let arr = wm_get(scope, wm, this.into()).and_then(|v| Local::<v8::Array>::try_from(v).ok());
+    let arr = wm_get(scope, wm, this.into()).and_then(as_arr);
     if arr.is_none() {
         throw_type_error(scope, "Illegal invocation");
     }
@@ -200,9 +204,7 @@ fn vf_reject<'s>(
     global: Local<'_, v8::Object>,
     err: Local<'s, v8::Value>,
 ) -> Local<'s, v8::Value> {
-    if let Some(pctor) =
-        get_prop(scope, global, "Promise").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(pctor) = prop_obj(scope, global, "Promise") {
         if let Some(p) = call_method(scope, pctor, "reject", &[err]) {
             return p;
         }
@@ -216,9 +218,7 @@ fn vf_dom_exc<'s>(
     msg: &str,
     name: &str,
 ) -> Local<'s, v8::Value> {
-    if let Some(ctor) = get_prop(scope, global, "DOMException")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    if let Some(ctor) = prop_fn(scope, global, "DOMException") {
         let mv = v8_str(scope, msg);
         let nv = v8_str(scope, name);
         if let Some(ex) = ctor.new_instance(scope, &[mv.into(), nv.into()]) {
@@ -229,12 +229,7 @@ fn vf_dom_exc<'s>(
     v8::Exception::error(scope, mv)
 }
 
-unsafe extern "C" fn cb_vf_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_vf_ctor(scope, args, mut rv) {
     if !args.is_construct_call() {
         throw_type_error(scope,
             "Failed to construct 'VideoFrame': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
@@ -266,15 +261,13 @@ unsafe extern "C" fn cb_vf_ctor(info: *const FunctionCallbackInfo) {
         "OffscreenCanvas",
         "SVGImageElement",
     ];
-    let vf_ctor =
-        get_prop(scope, global, "VideoFrame").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let vf_ctor = prop_obj(scope, global, "VideoFrame");
     let is_vf = vf_ctor.is_some_and(|c| is_instance_of_ctor(scope, image, c));
     let is_img = is_vf
         || (image.is_object()
             && !image.is_null()
             && img_names.iter().any(|n| {
-                get_prop(scope, global, n)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                prop_obj(scope, global, n)
                     .is_some_and(|c| c.is_function() && is_instance_of_ctor(scope, image, c))
             }));
     let is_buf = image.is_array_buffer() || image.is_array_buffer_view();
@@ -288,7 +281,7 @@ unsafe extern "C" fn cb_vf_ctor(info: *const FunctionCallbackInfo) {
             throw_type_error(scope, SRC);
             return;
         }
-        let Ok(o) = Local::<v8::Object>::try_from(options) else {
+        let Some(o) = as_obj(options) else {
             throw_type_error(scope,
                 "Failed to construct 'VideoFrame': The provided value is not of type 'VideoFrameBufferInit'.",
             );
@@ -302,9 +295,7 @@ unsafe extern "C" fn cb_vf_ctor(info: *const FunctionCallbackInfo) {
         }
         (Some(o), "VideoFrameBufferInit")
     } else {
-        let o = Local::<v8::Object>::try_from(options)
-            .ok()
-            .filter(|o| !o.is_null());
+        let o = as_obj(options).filter(|o| !o.is_null());
         (o, "VideoFrameInit")
     };
 
@@ -323,19 +314,14 @@ unsafe extern "C" fn cb_vf_ctor(info: *const FunctionCallbackInfo) {
     let bytes: Local<v8::Uint8Array>;
 
     if is_vf {
-        let Ok(img_obj) = Local::<v8::Object>::try_from(image) else {
+        let Some(img_obj) = as_obj(image) else {
             return;
         };
-        let Some(src_arr) =
-            wm_get(scope, wm, img_obj.into()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        else {
+        let Some(src_arr) = wm_get(scope, wm, img_obj.into()).and_then(as_arr) else {
             throw_type_error(scope, SRC);
             return;
         };
-        if src_arr
-            .get_index(scope, 13)
-            .is_some_and(|v| v.boolean_value(scope))
-        {
+        if idx_bool(scope, src_arr, 13) {
             throw_dom_exception(
                 scope,
                 "Failed to construct 'VideoFrame': Cannot clone closed VideoFrame.",
@@ -343,45 +329,16 @@ unsafe extern "C" fn cb_vf_ctor(info: *const FunctionCallbackInfo) {
             );
             return;
         }
-        fmt = src_arr
-            .get_index(scope, 0)
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
-        cw = src_arr
-            .get_index(scope, 3)
-            .and_then(|v| v.uint32_value(scope))
-            .unwrap_or(0);
-        ch = src_arr
-            .get_index(scope, 4)
-            .and_then(|v| v.uint32_value(scope))
-            .unwrap_or(0);
-        vw = src_arr
-            .get_index(scope, 5)
-            .and_then(|v| v.uint32_value(scope))
-            .unwrap_or(0);
-        vh = src_arr
-            .get_index(scope, 6)
-            .and_then(|v| v.uint32_value(scope))
-            .unwrap_or(0);
-        dw = src_arr
-            .get_index(scope, 7)
-            .and_then(|v| v.uint32_value(scope))
-            .unwrap_or(0);
-        dh = src_arr
-            .get_index(scope, 8)
-            .and_then(|v| v.uint32_value(scope))
-            .unwrap_or(0);
-        rot = src_arr
-            .get_index(scope, 9)
-            .and_then(|v| v.int32_value(scope))
-            .unwrap_or(0);
-        flip = src_arr
-            .get_index(scope, 10)
-            .is_some_and(|v| v.boolean_value(scope));
-        if let Some(scs) = src_arr
-            .get_index(scope, 11)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        fmt = idx_str_lossy(scope, src_arr, 0).unwrap_or_default();
+        cw = idx_u32(scope, src_arr, 3).unwrap_or(0);
+        ch = idx_u32(scope, src_arr, 4).unwrap_or(0);
+        vw = idx_u32(scope, src_arr, 5).unwrap_or(0);
+        vh = idx_u32(scope, src_arr, 6).unwrap_or(0);
+        dw = idx_u32(scope, src_arr, 7).unwrap_or(0);
+        dh = idx_u32(scope, src_arr, 8).unwrap_or(0);
+        rot = idx_i32(scope, src_arr, 9).unwrap_or(0);
+        flip = idx_bool(scope, src_arr, 10);
+        if let Some(scs) = idx_obj(scope, src_arr, 11) {
             cs = scs;
         }
         bytes = src_arr
@@ -397,10 +354,7 @@ unsafe extern "C" fn cb_vf_ctor(info: *const FunctionCallbackInfo) {
                 None => return,
             }
         } else {
-            src_arr
-                .get_index(scope, 1)
-                .and_then(|v| v.number_value(scope))
-                .unwrap_or(0.0)
+            idx_f64(scope, src_arr, 1).unwrap_or(0.0)
         };
         if let Some(dv) = opts
             .and_then(|o| get_prop(scope, o, "duration"))
@@ -472,7 +426,7 @@ unsafe extern "C" fn cb_vf_ctor(info: *const FunctionCallbackInfo) {
         let view = vf_view_bytes(image).unwrap_or_default();
         if let Some(vr) = get_prop(scope, o, "visibleRect")
             .filter(|v| !v.is_null_or_undefined())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
         {
             let rd = |scope: &mut v8::PinScope<'_, '_>, k: &str| -> Option<i64> {
                 let v = get_prop(scope, vr, k);
@@ -687,15 +641,11 @@ unsafe extern "C" fn cb_vf_ctor(info: *const FunctionCallbackInfo) {
             .and_then(|o| get_prop(scope, o, "alpha"))
             .is_some_and(|v| v.to_rust_string_lossy(scope) == "discard");
         fmt = if alpha_discard { "BGRX" } else { "BGRA" }.to_string();
-        let Ok(img_obj) = Local::<v8::Object>::try_from(image) else {
+        let Some(img_obj) = as_obj(image) else {
             return;
         };
-        cw = get_prop(scope, img_obj, "width")
-            .and_then(|v| v.uint32_value(scope))
-            .unwrap_or(0);
-        ch = get_prop(scope, img_obj, "height")
-            .and_then(|v| v.uint32_value(scope))
-            .unwrap_or(0);
+        cw = prop_u32(scope, img_obj, "width").unwrap_or(0);
+        ch = prop_u32(scope, img_obj, "height").unwrap_or(0);
         if cw == 0 {
             throw_type_error(
                 scope,
@@ -729,8 +679,8 @@ unsafe extern "C" fn cb_vf_ctor(info: *const FunctionCallbackInfo) {
         let mut bgra = vec![0u8; byte_len];
         if get_prop(scope, img_obj, "getContext").is_some_and(|v| v.is_function()) {
             let s2d = v8_str(scope, "2d");
-            if let Some(ctx) = call_method(scope, img_obj, "getContext", &[s2d.into()])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            if let Some(ctx) =
+                call_method(scope, img_obj, "getContext", &[s2d.into()]).and_then(as_obj)
             {
                 if get_prop(scope, ctx, "getImageData").is_some_and(|v| v.is_function()) {
                     let z = v8::Integer::new(scope, 0);
@@ -742,7 +692,7 @@ unsafe extern "C" fn cb_vf_ctor(info: *const FunctionCallbackInfo) {
                         "getImageData",
                         &[z.into(), z.into(), wc.into(), hc.into()],
                     )
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .and_then(as_obj)
                     {
                         if let Some(d_val) = get_prop(scope, idata, "data") {
                             if let Some(rgba) = vf_view_bytes(d_val) {
@@ -784,7 +734,7 @@ unsafe extern "C" fn cb_vf_ctor(info: *const FunctionCallbackInfo) {
     }
     if let Some(c) = opts
         .and_then(|o| get_prop(scope, o, "colorSpace"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .filter(|o| !o.is_null())
     {
         let ncs = v8::Object::new(scope);
@@ -847,23 +797,16 @@ unsafe extern "C" fn cb_vf_ctor(info: *const FunctionCallbackInfo) {
     let this = args.this();
     wm_set(scope, wm, this.into(), rec.into());
     rv.set(this.into());
-}
+});
 
-unsafe extern "C" fn cb_vf_getter(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_vf_getter(scope, args, mut rv) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let (slot, kind) = (packed >> 4, packed & 15);
     let global = scope.get_current_context().global(scope);
     let Some(rec) = vf_guard(scope, global, slot, args.this()) else {
         return;
     };
-    let closed = rec
-        .get_index(scope, 13)
-        .is_some_and(|v| v.boolean_value(scope));
+    let closed = idx_bool(scope, rec, 13);
     match kind {
         0 => rv.set(if closed {
             v8::null(scope).into()
@@ -917,9 +860,7 @@ unsafe extern "C" fn cb_vf_getter(info: *const FunctionCallbackInfo) {
             let h = rec
                 .get_index(scope, hi)
                 .unwrap_or_else(|| v8::Integer::new(scope, 0).into());
-            if let Some(ctor) = get_prop(scope, global, "DOMRectReadOnly")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            {
+            if let Some(ctor) = prop_fn(scope, global, "DOMRectReadOnly") {
                 let z = v8::Integer::new(scope, 0);
                 if let Some(r) = ctor.new_instance(scope, &[z.into(), z.into(), w, h]) {
                     rec.set_index(scope, cache_i, r.into());
@@ -928,9 +869,7 @@ unsafe extern "C" fn cb_vf_getter(info: *const FunctionCallbackInfo) {
             }
         }
         13 => {
-            let Some(vcs_ctor) = get_prop(scope, global, "VideoColorSpace")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            else {
+            let Some(vcs_ctor) = prop_fn(scope, global, "VideoColorSpace") else {
                 return;
             };
             if closed {
@@ -959,46 +898,26 @@ unsafe extern "C" fn cb_vf_getter(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
-unsafe extern "C" fn cb_vf_copy_then(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_vf_copy_then(scope, args, mut rv) {
+    let Some(ctx) = as_arr(args.data()) else {
         return;
     };
     let (Some(out), Some(src), Some(planes_arr)) = (
-        ctx.get_index(scope, 0)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        ctx.get_index(scope, 1)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        ctx.get_index(scope, 2)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok()),
+        idx_obj(scope, ctx, 0),
+        idx_obj(scope, ctx, 1),
+        idx_arr(scope, ctx, 2),
     ) else {
         return;
     };
     let len = planes_arr.length();
     let res = v8::Array::new(scope, len as i32);
     for i in 0..len {
-        if let Some(po) = planes_arr
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        {
-            let o = po
-                .get_index(scope, 0)
-                .and_then(|v| v.uint32_value(scope))
-                .unwrap_or(0);
-            let s = po
-                .get_index(scope, 1)
-                .and_then(|v| v.uint32_value(scope))
-                .unwrap_or(0);
-            let n = po
-                .get_index(scope, 2)
-                .and_then(|v| v.uint32_value(scope))
-                .unwrap_or(0);
+        if let Some(po) = idx_arr(scope, planes_arr, i) {
+            let o = idx_u32(scope, po, 0).unwrap_or(0);
+            let s = idx_u32(scope, po, 1).unwrap_or(0);
+            let n = idx_u32(scope, po, 2).unwrap_or(0);
             let vo = v8::Integer::new_from_unsigned(scope, o);
             let ve = v8::Integer::new_from_unsigned(scope, o.saturating_add(n));
             if let Some(sub) = call_method(scope, src, "subarray", &[vo.into(), ve.into()]) {
@@ -1012,23 +931,16 @@ unsafe extern "C" fn cb_vf_copy_then(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set(res.into());
-}
+});
 
-unsafe extern "C" fn cb_vf_method(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_vf_method(scope, args, mut rv) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let (slot, kind) = (packed >> 3, packed & 7);
     let global = scope.get_current_context().global(scope);
     let Some(rec) = vf_guard(scope, global, slot, args.this()) else {
         return;
     };
-    let closed = rec
-        .get_index(scope, 13)
-        .is_some_and(|v| v.boolean_value(scope));
+    let closed = idx_bool(scope, rec, 13);
     match kind {
         // 0: allocationSize()
         0 => {
@@ -1040,18 +952,9 @@ unsafe extern "C" fn cb_vf_method(info: *const FunctionCallbackInfo) {
                 );
                 return;
             }
-            let fmt = rec
-                .get_index(scope, 0)
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
-            let vw = rec
-                .get_index(scope, 5)
-                .and_then(|v| v.uint32_value(scope))
-                .unwrap_or(0);
-            let vh = rec
-                .get_index(scope, 6)
-                .and_then(|v| v.uint32_value(scope))
-                .unwrap_or(0);
+            let fmt = idx_str_lossy(scope, rec, 0).unwrap_or_default();
+            let vw = idx_u32(scope, rec, 5).unwrap_or(0);
+            let vh = idx_u32(scope, rec, 6).unwrap_or(0);
             let sz = vf_planes_checked(&fmt, vw as usize, vh as usize)
                 .and_then(|p| p.last().map(|x| x.o + x.n))
                 .unwrap_or(0);
@@ -1083,8 +986,7 @@ unsafe extern "C" fn cb_vf_method(info: *const FunctionCallbackInfo) {
                 return;
             };
             let c = v8::Object::new(scope);
-            if let Some(p) = get_prop(scope, global, "VideoFrame")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            if let Some(p) = prop_obj(scope, global, "VideoFrame")
                 .and_then(|ctor| get_prop(scope, ctor, "prototype"))
             {
                 c.set_prototype(scope, p);
@@ -1129,18 +1031,9 @@ unsafe extern "C" fn cb_vf_method(info: *const FunctionCallbackInfo) {
                 rv.set(vf_reject(scope, global, err));
                 return;
             }
-            let fmt = rec
-                .get_index(scope, 0)
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
-            let vw = rec
-                .get_index(scope, 5)
-                .and_then(|v| v.uint32_value(scope))
-                .unwrap_or(0);
-            let vh = rec
-                .get_index(scope, 6)
-                .and_then(|v| v.uint32_value(scope))
-                .unwrap_or(0);
+            let fmt = idx_str_lossy(scope, rec, 0).unwrap_or_default();
+            let vw = idx_u32(scope, rec, 5).unwrap_or(0);
+            let vh = idx_u32(scope, rec, 6).unwrap_or(0);
             let Some(planes) = vf_planes_checked(&fmt, vw as usize, vh as usize) else {
                 let msg = v8_str(
                     scope,
@@ -1178,8 +1071,7 @@ unsafe extern "C" fn cb_vf_method(info: *const FunctionCallbackInfo) {
                         return;
                     }
                 }
-                let bv = Local::<v8::Object>::try_from(dst)
-                    .ok()
+                let bv = as_obj(dst)
                     .and_then(|o| get_prop(scope, o, "buffer"))
                     .unwrap_or(dst);
                 (v.byte_length(), bv, v.byte_offset())
@@ -1195,9 +1087,7 @@ unsafe extern "C" fn cb_vf_method(info: *const FunctionCallbackInfo) {
                 rv.set(vf_reject(scope, global, err));
                 return;
             }
-            let Some(u8_ctor) = get_prop(scope, global, "Uint8Array")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            else {
+            let Some(u8_ctor) = prop_fn(scope, global, "Uint8Array") else {
                 return;
             };
             let off_v = v8::Number::new(scope, byte_off as f64);
@@ -1234,12 +1124,8 @@ unsafe extern "C" fn cb_vf_method(info: *const FunctionCallbackInfo) {
                 item.set_index(scope, 2, vn.into());
                 parr.set_index(scope, i as u32, item.into());
             }
-            if let Some(pctor) = get_prop(scope, global, "Promise")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                if let Some(pr) = call_method(scope, pctor, "resolve", &[])
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
+            if let Some(pctor) = prop_obj(scope, global, "Promise") {
+                if let Some(pr) = call_method(scope, pctor, "resolve", &[]).and_then(as_obj) {
                     let ctx = v8::Array::new(scope, 3);
                     ctx.set_index(scope, 0, out.into());
                     ctx.set_index(scope, 1, src);
@@ -1262,7 +1148,7 @@ unsafe extern "C" fn cb_vf_method(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
 pub fn install_videoframe(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     let wm = new_wm(scope, global).unwrap();
@@ -1270,9 +1156,7 @@ pub fn install_videoframe(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8
     let slot_v: Local<v8::Value> = v8::Integer::new(scope, slot).into();
 
     let ctor = mk_ctor(scope, cb_vf_ctor, "VideoFrame", 2, slot_v);
-    let proto = get_prop(scope, ctor.into(), "prototype")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .unwrap();
+    let proto = prop_obj(scope, ctor.into(), "prototype").unwrap();
 
     let getters = [
         ("format", 0),

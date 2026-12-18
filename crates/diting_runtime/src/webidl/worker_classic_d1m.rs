@@ -343,7 +343,7 @@ use super::dom_shims_d1c::install_hidden_val;
 use super::finalize_window::make_native_fn;
 use super::worker_d1m::{call_method, mk_step_fn, swap_win_slot_self, unpack_step_data};
 use super::worker_scope_d1m::{is_main_only, mask_main_thread_globals};
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::Local;
 
 pub(super) enum ClassicEvalResult<'s> {
     Ok,
@@ -375,7 +375,10 @@ const WLOC_PROPS: &[&str] = &[
     "href", "origin", "protocol", "host", "hostname", "port", "pathname", "search", "hash",
 ];
 
-use super::v8_util::priv_key;
+use super::v8_util::{
+    as_arr, as_fn, as_obj, idx_i32, idx_obj, priv_key, prop_bool, prop_fn, prop_obj, prop_str,
+    webidl_cb,
+};
 
 pub(super) fn stamp_worker_priv_state(
     scope: &mut v8::PinScope<'_, '_>,
@@ -446,12 +449,7 @@ pub(super) fn define_readonly_self<'s>(
     }
 }
 
-pub(super) unsafe extern "C" fn cb_worker_proto_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_worker_proto_get(scope, args, mut rv) {
     let data = args.data();
     if data.is_object() && !data.is_number() {
         rv.set(data);
@@ -461,10 +459,7 @@ pub(super) unsafe extern "C" fn cb_worker_proto_get(info: *const FunctionCallbac
     let this = args.this();
     if (0..20).contains(&op) {
         let pk = priv_key(scope, "diting#wnav");
-        let Some(bag) = this
-            .get_private(scope, pk)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(bag) = this.get_private(scope, pk).and_then(as_obj) else {
             super::convert::illegal_invocation(scope);
             return;
         };
@@ -497,9 +492,7 @@ pub(super) unsafe extern "C" fn cb_worker_proto_get(info: *const FunctionCallbac
                             let els: Vec<Local<v8::Value>> =
                                 tags.iter().map(|t| v8_str(scope, t).into()).collect();
                             let arr = v8::Array::new_with_elements(scope, &els);
-                            if let Some(oc) = get_prop(scope, global, "Object")
-                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                            {
+                            if let Some(oc) = prop_obj(scope, global, "Object") {
                                 let _ = call_method(scope, oc, "freeze", &[arr.into()]);
                             }
                             rv.set(arr.into());
@@ -516,10 +509,7 @@ pub(super) unsafe extern "C" fn cb_worker_proto_get(info: *const FunctionCallbac
     }
     if (20..=40).contains(&op) {
         let pk = priv_key(scope, "diting#wloc");
-        let Some(bag) = this
-            .get_private(scope, pk)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(bag) = this.get_private(scope, pk).and_then(as_obj) else {
             super::convert::illegal_invocation(scope);
             return;
         };
@@ -566,7 +556,7 @@ pub(super) unsafe extern "C" fn cb_worker_proto_get(info: *const FunctionCallbac
         desc.set_configurable(true);
         let _ = this.define_property(scope, k.into(), &desc);
     }
-}
+});
 
 pub(super) fn extract_data_url_mime(url: &str) -> String {
     let Some(comma) = url.find(',') else {
@@ -590,7 +580,7 @@ pub(super) fn stamp_err_loc<'s>(
     msg_opt: Option<Local<'s, v8::Message>>,
     script_url: Option<&str>,
 ) {
-    let Ok(err_obj) = Local::<v8::Object>::try_from(err) else {
+    let Some(err_obj) = as_obj(err) else {
         return;
     };
     let fk = priv_key(scope, "diting#err_file");
@@ -664,9 +654,7 @@ pub(super) fn eval_classic_worker_script<'s>(
     script_url: Option<&str>,
     rethrow_on_scope: bool,
 ) -> ClassicEvalResult<'s> {
-    let Some(fn_ctor) =
-        get_prop(scope, global, "Function").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(fn_ctor) = prop_fn(scope, global, "Function") else {
         return ClassicEvalResult::ParseError(None);
     };
     let params = [
@@ -699,7 +687,7 @@ pub(super) fn eval_classic_worker_script<'s>(
         let inst = crate::vm::with_internal_codegen_allowed(tc, |s| {
             fn_ctor
                 .new_instance(s, &raw_fn_args)
-                .and_then(|o| Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok())
+                .and_then(|o| as_fn(Local::<v8::Value>::from(o)))
         });
         if let Some(f) = inst.filter(|_| !tc.has_caught()) {
             Ok(f)
@@ -727,8 +715,7 @@ pub(super) fn eval_classic_worker_script<'s>(
 
     let (var_names, fn_names, lex_names) = scan_classic_script_decls(code);
     if !var_names.is_empty() {
-        let obj_ctor =
-            get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        let obj_ctor = prop_obj(scope, global, "Object");
         let undef_v: Local<v8::Value> = v8::undefined(scope).into();
         for v in &var_names {
             let vk = v8_str(scope, v);
@@ -747,10 +734,9 @@ pub(super) fn eval_classic_worker_script<'s>(
                         "getOwnPropertyDescriptor",
                         &[global.into(), vk.into()],
                     )
-                    .and_then(|d| Local::<v8::Object>::try_from(d).ok())
+                    .and_then(as_obj)
                     {
-                        let is_enum = get_prop(scope, d_obj, "enumerable")
-                            .is_some_and(|e| e.boolean_value(scope));
+                        let is_enum = prop_bool(scope, d_obj, "enumerable");
                         if !is_enum {
                             if let Some(gv) = get_prop(scope, global, v) {
                                 init_val = gv;
@@ -792,7 +778,7 @@ pub(super) fn eval_classic_worker_script<'s>(
         if let Some(inst_fn) = crate::vm::with_internal_codegen_allowed(tc, |s| {
             fn_ctor
                 .new_instance(s, &inst_args)
-                .and_then(|o| Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok())
+                .and_then(|o| as_fn(Local::<v8::Value>::from(o)))
         }) {
             if !tc.has_caught() {
                 func = inst_fn;
@@ -806,8 +792,7 @@ pub(super) fn eval_classic_worker_script<'s>(
     let restore = if slot >= 0 {
         Some(mask_main_thread_globals(scope, global, slot))
     } else {
-        call_global(scope, global, "_maskMainThreadGlobals", &[])
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        call_global(scope, global, "_maskMainThreadGlobals", &[]).and_then(as_fn)
     };
     let prev_self = swap_win_slot_self(scope, global, wself.into());
     let undef: Local<v8::Value> = v8::undefined(scope).into();
@@ -876,14 +861,10 @@ pub(super) fn attach_worker_timers(
     ctx.set_index(scope, 4, ow);
     let run_cb = mk_step_fn(scope, cb_worker_timer_bridge, "", 2, 0, ctx.into());
 
-    let factory = match get_prop(scope, global, "__diting_attachWorkerTimers")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    let factory = match prop_fn(scope, global, "__diting_attachWorkerTimers") {
         Some(f) => f,
         None => {
-            let Some(fc) = get_prop(scope, global, "Function")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            else {
+            let Some(fc) = prop_fn(scope, global, "Function") else {
                 return;
             };
             let src = r#"
@@ -952,7 +933,7 @@ pub(super) fn attach_worker_timers(
             ];
             let Some(f) = crate::vm::with_internal_codegen_allowed(scope, |s| {
                 fc.new_instance(s, &params)
-                    .and_then(|o| Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok())
+                    .and_then(|o| as_fn(Local::<v8::Value>::from(o)))
             }) else {
                 return;
             };
@@ -963,56 +944,37 @@ pub(super) fn attach_worker_timers(
     let _ = factory.call(scope, global.into(), &[surf.into(), run_cb.into()]);
 }
 
-pub(super) unsafe extern "C" fn cb_worker_timer_bridge(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_worker_timer_bridge(scope, args) {
     let Some((_op, payload)) = unpack_step_data(scope, args.data()) else {
         return;
     };
-    let Ok(ctx) = Local::<v8::Array>::try_from(payload) else {
+    let Some(ctx) = as_arr(payload) else {
         return;
     };
     let global = scope.get_current_context().global(scope);
-    let slot = ctx
-        .get_index(scope, 0)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
+    let slot = idx_i32(scope, ctx, 0).unwrap_or(-1);
     let (Some(orig_wself_raw), Some(shim), Some(et_inst)) = (
-        ctx.get_index(scope, 1)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        ctx.get_index(scope, 2)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        ctx.get_index(scope, 3)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        idx_obj(scope, ctx, 1),
+        idx_obj(scope, ctx, 2),
+        idx_obj(scope, ctx, 3),
     ) else {
         return;
     };
-    let wself_raw = get_prop(scope, shim, "_workerRaw")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .unwrap_or(orig_wself_raw);
+    let wself_raw = prop_obj(scope, shim, "_workerRaw").unwrap_or(orig_wself_raw);
     let outer_worker = ctx
         .get_index(scope, 4)
         .filter(|v| v.is_object() && !v.is_null())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    if get_prop(scope, shim, "_terminated").is_some_and(|v| v.boolean_value(scope))
-        || get_prop(scope, shim, "_closing").is_some_and(|v| v.boolean_value(scope))
-        || get_prop(scope, shim, "_closed").is_some_and(|v| v.boolean_value(scope))
-        || outer_worker.is_some_and(|w| {
-            get_prop(scope, w, "_terminated").is_some_and(|v| v.boolean_value(scope))
-                || get_prop(scope, w, "_closing").is_some_and(|v| v.boolean_value(scope))
-        })
+        .and_then(as_obj);
+    if prop_bool(scope, shim, "_terminated")
+        || prop_bool(scope, shim, "_closing")
+        || prop_bool(scope, shim, "_closed")
+        || outer_worker
+            .is_some_and(|w| prop_bool(scope, w, "_terminated") || prop_bool(scope, w, "_closing"))
     {
         return;
     }
-    let wself = get_prop(scope, shim, "_workerSelf")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .unwrap_or(wself_raw);
-    let wurl = get_prop(scope, shim, "_url")
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let wself = prop_obj(scope, shim, "_workerSelf").unwrap_or(wself_raw);
+    let wurl = prop_str(scope, shim, "_url").unwrap_or_default();
     let handler = args.get(0);
     if handler.is_string() {
         let code_s = handler.to_rust_string_lossy(scope);
@@ -1062,11 +1024,11 @@ pub(super) unsafe extern "C" fn cb_worker_timer_bridge(info: *const FunctionCall
         }
         return;
     }
-    let Ok(fn_cb) = Local::<v8::Function>::try_from(handler) else {
+    let Some(fn_cb) = as_fn(handler) else {
         return;
     };
     let mut call_args = Vec::new();
-    if let Ok(extra_arr) = Local::<v8::Array>::try_from(args.get(1)) {
+    if let Some(extra_arr) = as_arr(args.get(1)) {
         for i in 0..extra_arr.length() {
             if let Some(v) = extra_arr.get_index(scope, i) {
                 call_args.push(v);
@@ -1076,8 +1038,7 @@ pub(super) unsafe extern "C" fn cb_worker_timer_bridge(info: *const FunctionCall
     let restore = if slot >= 0 {
         Some(mask_main_thread_globals(scope, global, slot))
     } else {
-        call_global(scope, global, "_maskMainThreadGlobals", &[])
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        call_global(scope, global, "_maskMainThreadGlobals", &[]).and_then(as_fn)
     };
     let prev_self = swap_win_slot_self(scope, global, wself.into());
     let caught: Option<Local<v8::Value>> = {
@@ -1113,7 +1074,7 @@ pub(super) unsafe extern "C" fn cb_worker_timer_bridge(info: *const FunctionCall
             &wurl,
         );
     }
-}
+});
 
 fn parse_first_stack_location(stack: &str) -> Option<(String, i32, i32)> {
     for raw_line in stack.lines() {
@@ -1158,7 +1119,7 @@ pub(super) fn format_worker_err_details(
     let mut filename = fallback_url.to_string();
     let mut lineno = 0i32;
     let mut colno = 0i32;
-    let msg = if let Ok(eo) = Local::<v8::Object>::try_from(err) {
+    let msg = if let Some(eo) = as_obj(err) {
         let fk = priv_key(scope, "diting#err_file");
         let lk = priv_key(scope, "diting#err_line");
         let ck = priv_key(scope, "diting#err_col");
@@ -1175,10 +1136,7 @@ pub(super) fn format_worker_err_details(
             colno = cv;
         }
         if lineno == 0 {
-            if let Some(stack_s) = get_prop(scope, eo, "stack")
-                .filter(|v| v.is_string())
-                .map(|v| v.to_rust_string_lossy(scope))
-            {
+            if let Some(stack_s) = prop_str(scope, eo, "stack") {
                 if let Some((sf, sl, sc)) = parse_first_stack_location(&stack_s) {
                     if !sf.is_empty() && sf != "<anonymous>" && sf != "undefined" {
                         filename = sf;
@@ -1224,8 +1182,7 @@ pub(super) fn make_error_event<'s>(
     colno: i32,
     err_val: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
-    let ee_ctor = get_prop(scope, global, "ErrorEvent")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let ee_ctor = prop_fn(scope, global, "ErrorEvent")?;
     let init = v8::Object::new(scope);
     let mv = v8_str(scope, msg);
     let fv = v8_str(scope, filename);
@@ -1276,9 +1233,7 @@ pub(super) fn report_worker_exception(
             if let Some(inner_ev) =
                 make_error_event(scope, global, &msg, &filename, lineno, colno, err)
             {
-                if let Some(onerr_fn) = get_prop(scope, ws_raw, "onerror")
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                {
+                if let Some(onerr_fn) = prop_fn(scope, ws_raw, "onerror") {
                     v8::tc_scope!(let tc, scope);
                     let mv = v8_str(tc, &msg);
                     let fv = v8_str(tc, &filename);
@@ -1317,8 +1272,7 @@ pub(super) fn report_worker_exception(
                         }
                     }
                 }
-                handled = get_prop(scope, inner_ev, "defaultPrevented")
-                    .is_some_and(|v| v.boolean_value(scope));
+                handled = prop_bool(scope, inner_ev, "defaultPrevented");
             }
             if let Some((ws_slot, prev)) = prev_self {
                 set_prop(scope, ws_slot, "self", prev);
@@ -1367,7 +1321,7 @@ pub(super) fn dispatch_outer_worker_error(
     let Some(worker) = outer_worker else {
         return;
     };
-    if get_prop(scope, worker, "_terminated").is_some_and(|v| v.boolean_value(scope)) {
+    if prop_bool(scope, worker, "_terminated") {
         return;
     }
     let null_v: Local<v8::Value> = v8::null(scope).into();
@@ -1376,15 +1330,13 @@ pub(super) fn dispatch_outer_worker_error(
         return;
     };
     let _ = call_method(scope, worker, "dispatchEvent", &[outer_ev.into()]);
-    let handled =
-        get_prop(scope, outer_ev, "defaultPrevented").is_some_and(|v| v.boolean_value(scope));
+    let handled = prop_bool(scope, outer_ev, "defaultPrevented");
     if handled {
         return;
     }
     // 3. Propagate unhandled DedicatedWorker error to Window (`window.onerror` 5-arg + ErrorEvent).
     let onerr_v = {
-        let hs = get_prop(scope, global, "__windowOnHandlers")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        let hs = prop_obj(scope, global, "__windowOnHandlers");
         let onerror_k = v8_str(scope, "onerror");
         match hs {
             Some(h) if h.has_own_property(scope, onerror_k.into()) == Some(true) => {
@@ -1394,7 +1346,7 @@ pub(super) fn dispatch_outer_worker_error(
         }
     };
     let mut win_handled = false;
-    if let Some(oe_fn) = onerr_v.and_then(|v| Local::<v8::Function>::try_from(v).ok()) {
+    if let Some(oe_fn) = onerr_v.and_then(as_fn) {
         v8::tc_scope!(let tc, scope);
         let mv = v8_str(tc, msg);
         let fv = v8_str(tc, filename);

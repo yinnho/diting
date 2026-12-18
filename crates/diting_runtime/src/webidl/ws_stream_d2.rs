@@ -12,6 +12,10 @@ use super::fetch_helpers_d1j::read_bytes_from_val;
 use super::finalize::obj_helpers;
 use super::finalize_window::{define_accessor, make_native_fn, RawCb};
 use super::headers_api::is_http_token;
+use super::v8_util::{
+    as_arr, as_fn, as_obj, idx_arr, idx_bool, idx_fn, idx_i32, idx_obj, idx_str_lossy, prop_bool,
+    prop_fn, prop_i32, prop_obj, prop_str, prop_str_lossy, webidl_cb,
+};
 use super::worker_d1m::call_method;
 use super::ws_policy_d2::{
     cb_iframe_ws_spv_microtask, cb_ws_err_ctor, cb_ws_err_get, encode_base64_std, get_priv,
@@ -22,7 +26,7 @@ pub(super) use super::ws_policy_d2::{
     check_ws_iframe_csp, encode_ws_open_payload, has_ws_url_fragment, is_ws_mixed_content_blocked,
     validate_ws_target_address_space,
 };
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
+use v8::{Local, PropertyAttribute};
 
 const PRIV_WSS_STATE: &str = "diting:wss_state";
 
@@ -54,12 +58,7 @@ pub(crate) fn ws_stream_d2_external_refs() -> [RawCb; 17] {
 }
 
 fn wss_detach_abort(scope: &mut v8::PinScope<'_, '_>, st: Local<'_, v8::Array>) {
-    if let (Some(sig), Some(afn)) = (
-        st.get_index(scope, 13)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        st.get_index(scope, 14)
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
-    ) {
+    if let (Some(sig), Some(afn)) = (idx_obj(scope, st, 13), idx_fn(scope, st, 14)) {
         let ev = v8_str(scope, "abort");
         v8::tc_scope!(let tc, scope);
         let _ = call_method(tc, sig, "removeEventListener", &[ev.into(), afn.into()]);
@@ -87,9 +86,7 @@ fn wss_send_close(
     reason: &str,
 ) {
     if let Some(id) = st.get_index(scope, 6).filter(|v| !v.is_undefined()) {
-        if let Some(ops) =
-            get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(ops) = prop_obj(scope, global, "_OPS") {
             let cv = v8::Integer::new(scope, i32::from(wire_code));
             let rv_s = v8_str(scope, reason);
             v8::tc_scope!(let tc, scope);
@@ -122,10 +119,7 @@ fn wss_finish(
     reason: &str,
     was_clean: bool,
 ) {
-    if st
-        .get_index(scope, 8)
-        .is_some_and(|v| v.boolean_value(scope))
-    {
+    if idx_bool(scope, st, 8) {
         return;
     }
     let s3 = v8::Integer::new(scope, WSS_STATE_CLOSED);
@@ -136,23 +130,14 @@ fn wss_finish(
     st.set_index(scope, 6, undef.into());
     wss_detach_abort(scope, st);
 
-    let opened_settled = st
-        .get_index(scope, 7)
-        .is_some_and(|v| v.boolean_value(scope));
-    let rs_ctrl = st
-        .get_index(scope, 9)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    let ws_ctrl = st
-        .get_index(scope, 10)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let opened_settled = idx_bool(scope, st, 7);
+    let rs_ctrl = idx_obj(scope, st, 9);
+    let ws_ctrl = idx_obj(scope, st, 10);
     let cw_res = st.get_index(scope, 11).and_then(as_resolver);
     let closed_res = st.get_index(scope, 3).and_then(as_resolver);
     let mut had_pending_writes = false;
     let werr = wss_write_invalid_state_err(scope, st);
-    if let Some(pw) = st
-        .get_index(scope, 18)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
+    if let Some(pw) = idx_arr(scope, st, 18) {
         if pw.length() > 0 {
             had_pending_writes = true;
             let fresh = v8::Array::new(scope, 0);
@@ -250,22 +235,15 @@ fn wss_finish(
 }
 
 fn wss_should_pump(scope: &mut v8::PinScope<'_, '_>, st: Local<'_, v8::Array>) -> bool {
-    let cur_state = st
-        .get_index(scope, 1)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(WSS_STATE_CLOSED);
+    let cur_state = idx_i32(scope, st, 1).unwrap_or(WSS_STATE_CLOSED);
     if cur_state == WSS_STATE_CONNECTING || cur_state == WSS_STATE_CLOSING {
         return true;
     }
-    let has_pending_writes = st
-        .get_index(scope, 18)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        .is_some_and(|pw| pw.length() > 0);
+    let has_pending_writes = idx_arr(scope, st, 18).is_some_and(|pw| pw.length() > 0);
     if has_pending_writes {
         return true;
     }
-    st.get_index(scope, 9)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    idx_obj(scope, st, 9)
         .and_then(|rc| get_prop(scope, rc, "desiredSize"))
         .and_then(|v| v.number_value(scope))
         .is_none_or(|ds| ds > 0.0)
@@ -277,16 +255,10 @@ fn wss_schedule_pump(
     st: Local<'_, v8::Array>,
     id: Local<'_, v8::Value>,
 ) {
-    if st
-        .get_index(scope, 8)
-        .is_some_and(|v| v.boolean_value(scope))
-    {
+    if idx_bool(scope, st, 8) {
         return;
     }
-    if st
-        .get_index(scope, 19)
-        .is_some_and(|v| v.boolean_value(scope))
-    {
+    if idx_bool(scope, st, 19) {
         return;
     }
     if !st
@@ -295,17 +267,14 @@ fn wss_schedule_pump(
     {
         return;
     }
-    let Some(ops) =
-        get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(ops) = prop_obj(scope, global, "_OPS") else {
         return;
     };
     let tv_active = v8::Boolean::new(scope, true);
     st.set_index(scope, 19, tv_active.into());
     let next_p = {
         v8::tc_scope!(let tc, scope);
-        call_method(tc, ops, "op_ws_next_message", &[id])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        call_method(tc, ops, "op_ws_next_message", &[id]).and_then(as_obj)
     };
     let Some(next_p) = next_p else {
         let fv_active = v8::Boolean::new(scope, false);
@@ -343,10 +312,7 @@ fn wss_initiate_stream_close<'s>(
         return v8::undefined(scope).into();
     };
     let prom = res.get_promise(scope);
-    let cur_state = st
-        .get_index(scope, 1)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(WSS_STATE_CLOSED);
+    let cur_state = idx_i32(scope, st, 1).unwrap_or(WSS_STATE_CLOSED);
     if cur_state == WSS_STATE_CLOSED {
         let u = v8::undefined(scope);
         let _ = res.resolve(scope, u.into());
@@ -358,7 +324,7 @@ fn wss_initiate_stream_close<'s>(
         let mut wire_code: u16 = 0;
         let mut reason_s = String::new();
         if let Some(r_val) = reason_arg {
-            if let Ok(r_obj) = Local::<v8::Object>::try_from(r_val) {
+            if let Some(r_obj) = as_obj(r_val) {
                 if let Some(cv) = get_priv(scope, r_obj, PRIV_WS_ERR_CODE) {
                     if !cv.is_null_or_undefined() {
                         wire_code = cv.int32_value(scope).unwrap_or(0) as u16;
@@ -382,51 +348,32 @@ fn wss_initiate_stream_close<'s>(
     prom.into()
 }
 
-unsafe extern "C" fn cb_wss_rs_start(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    if let Ok(st) = Local::<v8::Array>::try_from(args.data()) {
+webidl_cb!(fn cb_wss_rs_start(scope, args) {
+    if let Some(st) = as_arr(args.data()) {
         st.set_index(scope, 9, args.get(0));
     }
-}
+});
 
-unsafe extern "C" fn cb_wss_rs_pull(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    if let Ok(st) = Local::<v8::Array>::try_from(args.data()) {
+webidl_cb!(fn cb_wss_rs_pull(scope, global, args) {
+    if let Some(st) = as_arr(args.data()) {
         if let Some(id) = st.get_index(scope, 6).filter(|v| !v.is_undefined()) {
             wss_schedule_pump(scope, global, st, id);
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_wss_rs_cancel(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    if let Ok(st) = Local::<v8::Array>::try_from(args.data()) {
+webidl_cb!(fn cb_wss_rs_cancel(scope, global, args, mut rv) {
+    if let Some(st) = as_arr(args.data()) {
         let p = wss_initiate_stream_close(scope, global, st, Some(args.get(0)));
         rv.set(p);
     }
-}
+});
 
-unsafe extern "C" fn cb_wss_ws_start(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    if let Ok(st) = Local::<v8::Array>::try_from(args.data()) {
+webidl_cb!(fn cb_wss_ws_start(scope, args) {
+    if let Some(st) = as_arr(args.data()) {
         st.set_index(scope, 10, args.get(0));
     }
-}
+});
 
 fn reject_promise<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -439,20 +386,11 @@ fn reject_promise<'s>(
     v8::undefined(scope).into()
 }
 
-unsafe extern "C" fn cb_wss_ws_write(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Ok(st) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_wss_ws_write(scope, global, args, mut rv) {
+    let Some(st) = as_arr(args.data()) else {
         return;
     };
-    let cur_state = st
-        .get_index(scope, 1)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(WSS_STATE_CLOSED);
+    let cur_state = idx_i32(scope, st, 1).unwrap_or(WSS_STATE_CLOSED);
     if cur_state != WSS_STATE_OPEN {
         let err = wss_write_invalid_state_err(scope, st);
         rv.set(reject_promise(scope, err));
@@ -471,8 +409,7 @@ unsafe extern "C" fn cb_wss_ws_write(info: *const FunctionCallbackInfo) {
         let Ok(ab) = Local::<v8::ArrayBuffer>::try_from(chunk) else {
             return;
         };
-        let is_resizable =
-            get_prop(scope, ab.into(), "resizable").is_some_and(|v| v.boolean_value(scope));
+        let is_resizable = prop_bool(scope, ab.into(), "resizable");
         if is_resizable || ab.was_detached() {
             let msg = v8_str(
                 scope,
@@ -485,13 +422,12 @@ unsafe extern "C" fn cb_wss_ws_write(info: *const FunctionCallbackInfo) {
         let raw = read_bytes_from_val(scope, chunk);
         ("binary", encode_base64_std(&raw))
     } else if chunk.is_array_buffer_view() {
-        let Ok(view_obj) = Local::<v8::Object>::try_from(chunk) else {
+        let Some(view_obj) = as_obj(chunk) else {
             return;
         };
         if let Some(buf_v) = get_prop(scope, view_obj, "buffer") {
             let is_shared = buf_v.is_shared_array_buffer();
-            let is_resiz = Local::<v8::Object>::try_from(buf_v)
-                .ok()
+            let is_resiz = as_obj(buf_v)
                 .and_then(|bo| get_prop(scope, bo, "resizable"))
                 .is_some_and(|v| v.boolean_value(scope));
             let is_det = Local::<v8::ArrayBuffer>::try_from(buf_v)
@@ -530,17 +466,14 @@ unsafe extern "C" fn cb_wss_ws_write(info: *const FunctionCallbackInfo) {
     };
     if let (Some(id), Some(ops)) = (
         st.get_index(scope, 6).filter(|v| !v.is_undefined()),
-        get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        prop_obj(scope, global, "_OPS"),
     ) {
         let kv = v8_str(scope, kind);
         let pv = v8_str(scope, &payload_s);
         let _ = call_method(scope, ops, "op_ws_send", &[id, kv.into(), pv.into()]);
         if let Some(res) = v8::PromiseResolver::new(scope) {
             let prom = res.get_promise(scope);
-            if let Some(pw) = st
-                .get_index(scope, 18)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            {
+            if let Some(pw) = idx_arr(scope, st, 18) {
                 let idx = pw.length();
                 pw.set_index(scope, idx, res.into());
             }
@@ -548,84 +481,52 @@ unsafe extern "C" fn cb_wss_ws_write(info: *const FunctionCallbackInfo) {
             rv.set(prom.into());
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_wss_ws_close(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    if let Ok(st) = Local::<v8::Array>::try_from(args.data()) {
+webidl_cb!(fn cb_wss_ws_close(scope, global, args, mut rv) {
+    if let Some(st) = as_arr(args.data()) {
         let p = wss_initiate_stream_close(scope, global, st, None);
         rv.set(p);
     }
-}
+});
 
-unsafe extern "C" fn cb_wss_ws_abort(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    if let Ok(st) = Local::<v8::Array>::try_from(args.data()) {
+webidl_cb!(fn cb_wss_ws_abort(scope, global, args, mut rv) {
+    if let Some(st) = as_arr(args.data()) {
         let p = wss_initiate_stream_close(scope, global, st, Some(args.get(0)));
         rv.set(p);
     }
-}
+});
 
-unsafe extern "C" fn cb_wss_pump_step(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_wss_pump_step(scope, global, args) {
+    let Some(ctx) = as_arr(args.data()) else {
         return;
     };
-    let (Some(st), Some(id)) = (
-        ctx.get_index(scope, 0)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok()),
-        ctx.get_index(scope, 1),
-    ) else {
+    let (Some(st), Some(id)) = (idx_arr(scope, ctx, 0), ctx.get_index(scope, 1)) else {
         return;
     };
     let fv_active = v8::Boolean::new(scope, false);
     st.set_index(scope, 19, fv_active.into());
-    let is_err = ctx
-        .get_index(scope, 2)
-        .is_some_and(|v| v.boolean_value(scope));
+    let is_err = idx_bool(scope, ctx, 2);
     if is_err {
         wss_finish(scope, global, st, 1006, "", false);
         return;
     }
-    if st
-        .get_index(scope, 8)
-        .is_some_and(|v| v.boolean_value(scope))
-    {
+    if idx_bool(scope, st, 8) {
         return;
     }
     let raw_s = args.get(0).to_rust_string_lossy(scope);
     let rs = v8_str(scope, &raw_s);
     let ev = {
         v8::tc_scope!(let tc, scope);
-        v8::json::parse(tc, rs).and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        v8::json::parse(tc, rs).and_then(as_obj)
     };
     let Some(ev) = ev else {
         return;
     };
-    let kind = get_prop(scope, ev, "kind")
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let kind = prop_str(scope, ev, "kind").unwrap_or_default();
     match kind.as_str() {
         "open" => {
-            let cur_state = st
-                .get_index(scope, 1)
-                .and_then(|v| v.int32_value(scope))
-                .unwrap_or(WSS_STATE_CLOSED);
+            let cur_state = idx_i32(scope, st, 1).unwrap_or(WSS_STATE_CLOSED);
             if cur_state != WSS_STATE_CONNECTING {
                 wss_send_close(scope, global, st, 0, "");
                 return;
@@ -653,8 +554,7 @@ unsafe extern "C" fn cb_wss_pump_step(info: *const FunctionCallbackInfo) {
             if let Some(f) = mk_rt_fn(scope, cb_wss_rs_cancel, st.into(), 1) {
                 set_prop(scope, rs_src, "cancel", f.into());
             }
-            let readable = get_prop(scope, global, "ReadableStream")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            let readable = prop_fn(scope, global, "ReadableStream")
                 .and_then(|c| c.new_instance(scope, &[rs_src.into()]))
                 .map(Into::into)
                 .unwrap_or_else(|| v8::undefined(scope).into());
@@ -672,8 +572,7 @@ unsafe extern "C" fn cb_wss_pump_step(info: *const FunctionCallbackInfo) {
             if let Some(f) = mk_rt_fn(scope, cb_wss_ws_abort, st.into(), 1) {
                 set_prop(scope, ws_sink, "abort", f.into());
             }
-            let writable = get_prop(scope, global, "WritableStream")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            let writable = prop_fn(scope, global, "WritableStream")
                 .and_then(|c| c.new_instance(scope, &[ws_sink.into()]))
                 .map(Into::into)
                 .unwrap_or_else(|| v8::undefined(scope).into());
@@ -689,7 +588,7 @@ unsafe extern "C" fn cb_wss_pump_step(info: *const FunctionCallbackInfo) {
             wss_schedule_pump(scope, global, st, id);
         }
         "message" => {
-            let is_bin = get_prop(scope, ev, "binary").is_some_and(|v| v.boolean_value(scope));
+            let is_bin = prop_bool(scope, ev, "binary");
             let raw_data = get_prop(scope, ev, "data").unwrap_or_else(|| v8_str(scope, "").into());
             let val: Local<v8::Value> = if is_bin {
                 let b64 = raw_data.to_rust_string_lossy(scope);
@@ -698,10 +597,7 @@ unsafe extern "C" fn cb_wss_pump_step(info: *const FunctionCallbackInfo) {
             } else {
                 raw_data
             };
-            if let Some(rc) = st
-                .get_index(scope, 9)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(rc) = idx_obj(scope, st, 9) {
                 v8::tc_scope!(let tc, scope);
                 let _ = call_method(tc, rc, "enqueue", &[val]);
             }
@@ -710,10 +606,7 @@ unsafe extern "C" fn cb_wss_pump_step(info: *const FunctionCallbackInfo) {
             }
         }
         "write_done" => {
-            if let Some(pw) = st
-                .get_index(scope, 18)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            {
+            if let Some(pw) = idx_arr(scope, st, 18) {
                 if pw.length() > 0 {
                     if let Some(res) =
                         call_method(scope, pw.into(), "shift", &[]).and_then(as_resolver)
@@ -733,13 +626,8 @@ unsafe extern "C" fn cb_wss_pump_step(info: *const FunctionCallbackInfo) {
             wss_schedule_pump(scope, global, st, id);
         }
         "close" => {
-            let code = get_prop(scope, ev, "code")
-                .and_then(|v| v.int32_value(scope))
-                .unwrap_or(1006) as u16;
-            let reason = get_prop(scope, ev, "reason")
-                .filter(|v| v.is_string())
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let code = prop_i32(scope, ev, "code").unwrap_or(1006) as u16;
+            let reason = prop_str(scope, ev, "reason").unwrap_or_default();
             let was_clean = get_prop(scope, ev, "wasClean")
                 .filter(|v| v.is_boolean())
                 .map(|v| v.boolean_value(scope))
@@ -748,26 +636,16 @@ unsafe extern "C" fn cb_wss_pump_step(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
-unsafe extern "C" fn cb_wss_open_then(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_wss_open_then(scope, global, args) {
+    let Some(ctx) = as_arr(args.data()) else {
         return;
     };
-    let Some(st) = ctx
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(st) = idx_arr(scope, ctx, 0) else {
         return;
     };
-    let is_err = ctx
-        .get_index(scope, 1)
-        .is_some_and(|v| v.boolean_value(scope));
+    let is_err = idx_bool(scope, ctx, 1);
     if is_err {
         wss_finish(scope, global, st, 1006, "", false);
         return;
@@ -776,29 +654,20 @@ unsafe extern "C" fn cb_wss_open_then(info: *const FunctionCallbackInfo) {
     let rs = v8_str(scope, &raw_s);
     let res = {
         v8::tc_scope!(let tc, scope);
-        v8::json::parse(tc, rs).and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        v8::json::parse(tc, rs).and_then(as_obj)
     };
     let Some(res) = res else {
         wss_finish(scope, global, st, 1006, "", false);
         return;
     };
-    if get_prop(scope, res, "error").is_some_and(|v| v.boolean_value(scope)) {
+    if prop_bool(scope, res, "error") {
         wss_finish(scope, global, st, 1006, "", false);
         return;
     }
     let id = get_prop(scope, res, "id").unwrap_or_else(|| v8::undefined(scope).into());
-    let cur_state = st
-        .get_index(scope, 1)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(WSS_STATE_CLOSED);
-    if st
-        .get_index(scope, 8)
-        .is_some_and(|v| v.boolean_value(scope))
-        || cur_state >= WSS_STATE_CLOSING
-    {
-        if let Some(ops) =
-            get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+    let cur_state = idx_i32(scope, st, 1).unwrap_or(WSS_STATE_CLOSED);
+    if idx_bool(scope, st, 8) || cur_state >= WSS_STATE_CLOSING {
+        if let Some(ops) = prop_obj(scope, global, "_OPS") {
             let c0 = v8::Integer::new(scope, 0);
             let emp = v8_str(scope, "");
             v8::tc_scope!(let tc, scope);
@@ -809,45 +678,26 @@ unsafe extern "C" fn cb_wss_open_then(info: *const FunctionCallbackInfo) {
     }
     st.set_index(scope, 6, id);
     wss_schedule_pump(scope, global, st, id);
-}
+});
 
-unsafe extern "C" fn cb_wss_open_kick(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Ok(st) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_wss_open_kick(scope, global, args) {
+    let Some(st) = as_arr(args.data()) else {
         return;
     };
-    let cur_state = st
-        .get_index(scope, 1)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(WSS_STATE_CLOSED);
-    if cur_state != WSS_STATE_CONNECTING
-        || st
-            .get_index(scope, 8)
-            .is_some_and(|v| v.boolean_value(scope))
-    {
+    let cur_state = idx_i32(scope, st, 1).unwrap_or(WSS_STATE_CLOSED);
+    if cur_state != WSS_STATE_CONNECTING || idx_bool(scope, st, 8) {
         return;
     }
     let url_v = st
         .get_index(scope, 0)
         .unwrap_or_else(|| v8_str(scope, "").into());
     let url_s = url_v.to_rust_string_lossy(scope);
-    let iwin = st
-        .get_index(scope, 16)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    let Some(ops) =
-        get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let iwin = idx_obj(scope, st, 16);
+    let Some(ops) = prop_obj(scope, global, "_OPS") else {
         wss_finish(scope, global, st, 1006, "", false);
         return;
     };
-    let mut payload_s = st
-        .get_index(scope, 17)
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_else(|| "[]".to_string());
+    let mut payload_s = idx_str_lossy(scope, st, 17).unwrap_or_else(|| "[]".to_string());
     match check_ws_iframe_csp(scope, global, iwin, &url_s) {
         Some(false) => {
             wss_finish(scope, global, st, 1006, "", false);
@@ -885,8 +735,7 @@ unsafe extern "C" fn cb_wss_open_kick(info: *const FunctionCallbackInfo) {
         return;
     }
     let pv = v8_str(scope, &payload_s);
-    let Some(op_p) = call_method(scope, ops, "op_ws_open", &[url_v, pv.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let Some(op_p) = call_method(scope, ops, "op_ws_open", &[url_v, pv.into()]).and_then(as_obj)
     else {
         wss_finish(scope, global, st, 1006, "", false);
         return;
@@ -905,31 +754,17 @@ unsafe extern "C" fn cb_wss_open_kick(info: *const FunctionCallbackInfo) {
     ) {
         let _ = call_method(scope, op_p, "then", &[ok_cb.into(), err_cb.into()]);
     }
-}
+});
 
-unsafe extern "C" fn cb_wss_abort_handler(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Ok(st) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_wss_abort_handler(scope, global, args) {
+    let Some(st) = as_arr(args.data()) else {
         return;
     };
-    let cur_state = st
-        .get_index(scope, 1)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(WSS_STATE_CLOSED);
-    if cur_state != WSS_STATE_CONNECTING
-        || st
-            .get_index(scope, 7)
-            .is_some_and(|v| v.boolean_value(scope))
-    {
+    let cur_state = idx_i32(scope, st, 1).unwrap_or(WSS_STATE_CLOSED);
+    if cur_state != WSS_STATE_CONNECTING || idx_bool(scope, st, 7) {
         return;
     }
-    let reason = st
-        .get_index(scope, 13)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let reason = idx_obj(scope, st, 13)
         .map(|sig| wss_abort_reason(scope, sig))
         .unwrap_or_else(|| new_dom_exception(scope, "The operation was aborted.", "AbortError"));
     let s3 = v8::Integer::new(scope, WSS_STATE_CLOSED);
@@ -947,14 +782,9 @@ unsafe extern "C" fn cb_wss_abort_handler(info: *const FunctionCallbackInfo) {
     if let Some(cres) = st.get_index(scope, 3).and_then(as_resolver) {
         let _ = cres.reject(scope, reason);
     }
-}
+});
 
-unsafe extern "C" fn cb_wss_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_wss_ctor(scope, args, mut rv) {
     if !args.is_construct_call() {
         throw_type_error(
             scope,
@@ -974,9 +804,7 @@ unsafe extern "C" fn cb_wss_ctor(info: *const FunctionCallbackInfo) {
         return;
     };
     let raw_url = url_sv.to_rust_string_lossy(scope);
-    let Some(url_ctor) =
-        get_prop(scope, global, "URL").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(url_ctor) = prop_fn(scope, global, "URL") else {
         return;
     };
     let iwin = super::iframe_nav_d1n::active_incumbent_window(scope, global);
@@ -995,15 +823,12 @@ unsafe extern "C" fn cb_wss_ctor(info: *const FunctionCallbackInfo) {
         throw_dom_exception(scope, &msg, "SyntaxError");
         return;
     };
-    let mut scheme = get_prop(scope, parsed, "protocol")
-        .map(|v| v.to_rust_string_lossy(scope))
+    let mut scheme = prop_str_lossy(scope, parsed, "protocol")
         .unwrap_or_default()
         .trim_end_matches(':')
         .to_ascii_lowercase();
     if scheme == "http" || scheme == "https" {
-        let href = get_prop(scope, parsed, "href")
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
+        let href = prop_str_lossy(scope, parsed, "href").unwrap_or_default();
         let ns = if scheme == "http" { "ws" } else { "wss" };
         let replaced = if let Some(rest) = href.get(scheme.len() + 1..) {
             format!("{ns}:{rest}")
@@ -1038,7 +863,7 @@ unsafe extern "C" fn cb_wss_ctor(info: *const FunctionCallbackInfo) {
 
     let opts_v = args.get(1);
     if !opts_v.is_undefined() && !opts_v.is_null() {
-        let Ok(opts_obj) = Local::<v8::Object>::try_from(opts_v) else {
+        let Some(opts_obj) = as_obj(opts_v) else {
             throw_type_error(
                 scope,
                 "Failed to construct 'WebSocketStream': The provided value is not of type 'WebSocketStreamOptions'.",
@@ -1054,14 +879,14 @@ unsafe extern "C" fn cb_wss_ctor(info: *const FunctionCallbackInfo) {
                     );
                     return;
                 }
-                let Ok(p_obj) = Local::<v8::Object>::try_from(p_val) else {
+                let Some(p_obj) = as_obj(p_val) else {
                     return;
                 };
                 let sym_iter = v8::Symbol::get_iterator(scope);
                 let Some(iter_v) = p_obj.get(scope, sym_iter.into()) else {
                     return;
                 };
-                let Ok(iter_fn) = Local::<v8::Function>::try_from(iter_v) else {
+                let Some(iter_fn) = as_fn(iter_v) else {
                     throw_type_error(
                         scope,
                         "Failed to construct 'WebSocketStream': Failed to read the 'protocols' property from 'WebSocketStreamOptions': The provided value cannot be converted to a sequence.",
@@ -1099,9 +924,8 @@ unsafe extern "C" fn cb_wss_ctor(info: *const FunctionCallbackInfo) {
         if let Some(s_val) = get_prop(scope, opts_obj, "signal") {
             if !s_val.is_undefined() {
                 let ak = v8_str(scope, "_aborted");
-                let valid = Local::<v8::Object>::try_from(s_val)
-                    .ok()
-                    .filter(|so| so.has_own_property(scope, ak.into()) == Some(true));
+                let valid =
+                    as_obj(s_val).filter(|so| so.has_own_property(scope, ak.into()) == Some(true));
                 let Some(so) = valid else {
                     throw_type_error(
                         scope,
@@ -1118,9 +942,7 @@ unsafe extern "C" fn cb_wss_ctor(info: *const FunctionCallbackInfo) {
         target_addr_space = tas;
     }
 
-    let href = get_prop(scope, parsed, "href")
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let href = prop_str_lossy(scope, parsed, "href").unwrap_or_default();
     let (Some(opened_res), Some(closed_res)) = (
         v8::PromiseResolver::new(scope),
         v8::PromiseResolver::new(scope),
@@ -1164,7 +986,7 @@ unsafe extern "C" fn cb_wss_ctor(info: *const FunctionCallbackInfo) {
     set_priv(scope, this, PRIV_WSS_STATE, st.into());
 
     if let Some(sig) = sig_opt {
-        let already = get_prop(scope, sig, "aborted").is_some_and(|v| v.boolean_value(scope));
+        let already = prop_bool(scope, sig, "aborted");
         if already {
             let reason = wss_abort_reason(scope, sig);
             let s3 = v8::Integer::new(scope, WSS_STATE_CLOSED);
@@ -1189,18 +1011,11 @@ unsafe extern "C" fn cb_wss_ctor(info: *const FunctionCallbackInfo) {
         let _ = call_global(scope, global, "queueMicrotask", &[kfn.into()]);
     }
     rv.set(this.into());
-}
+});
 
-unsafe extern "C" fn cb_wss_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_wss_get(scope, args, mut rv) {
     let which = args.data().int32_value(scope).unwrap_or(0);
-    let Some(st) = get_priv(scope, args.this(), PRIV_WSS_STATE)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(st) = get_priv(scope, args.this(), PRIV_WSS_STATE).and_then(as_arr) else {
         throw_type_error(scope, "Illegal invocation");
         return;
     };
@@ -1212,17 +1027,10 @@ unsafe extern "C" fn cb_wss_get(info: *const FunctionCallbackInfo) {
     if let Some(v) = st.get_index(scope, idx) {
         rv.set(v);
     }
-}
+});
 
-unsafe extern "C" fn cb_wss_close(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Some(st) = get_priv(scope, args.this(), PRIV_WSS_STATE)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_wss_close(scope, global, args) {
+    let Some(st) = get_priv(scope, args.this(), PRIV_WSS_STATE).and_then(as_arr) else {
         throw_type_error(scope, "Illegal invocation");
         return;
     };
@@ -1239,15 +1047,8 @@ unsafe extern "C" fn cb_wss_close(info: *const FunctionCallbackInfo) {
     ) else {
         return;
     };
-    let cur_state = st
-        .get_index(scope, 1)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(WSS_STATE_CLOSED);
-    if cur_state >= WSS_STATE_CLOSING
-        || st
-            .get_index(scope, 8)
-            .is_some_and(|v| v.boolean_value(scope))
-    {
+    let cur_state = idx_i32(scope, st, 1).unwrap_or(WSS_STATE_CLOSED);
+    if cur_state >= WSS_STATE_CLOSING || idx_bool(scope, st, 8) {
         return;
     }
     let wire_code = code_opt.unwrap_or(0);
@@ -1262,7 +1063,7 @@ unsafe extern "C" fn cb_wss_close(info: *const FunctionCallbackInfo) {
     if let Some(id) = st.get_index(scope, 6).filter(|v| !v.is_undefined()) {
         wss_schedule_pump(scope, global, st, id);
     }
-}
+});
 
 pub(super) fn install_ws_stream(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     install_ws_error(scope, global);
@@ -1278,9 +1079,7 @@ pub(super) fn install_ws_stream(scope: &mut v8::PinScope<'_, '_>, global: Local<
     wss_tmpl.read_only_prototype();
     if let Some(wss_ctor) = wss_tmpl.get_function(scope) {
         wss_ctor.set_name(wss_name);
-        if let Some(wss_proto) = get_prop(scope, wss_ctor.into(), "prototype")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(wss_proto) = prop_obj(scope, wss_ctor.into(), "prototype") {
             for (name, idx) in [("url", 0i32), ("opened", 1i32), ("closed", 2i32)] {
                 let d: Local<v8::Value> = v8::Integer::new(scope, idx).into();
                 let gname = format!("get {name}");

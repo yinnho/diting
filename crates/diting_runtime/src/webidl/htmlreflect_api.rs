@@ -20,9 +20,7 @@ use super::reflect::{
     install_host_reflector, ConstGetterVal, ReflectEntry, ReflectIfacePlan, WrapConv,
 };
 use super::value_families::{define_method_on, push_hide_list};
-use v8::{
-    FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, PropertyAttribute, ReturnValue,
-};
+use v8::{Local, Name, PropertyAttribute};
 
 pub(crate) fn htmlreflect_external_refs() -> Vec<RawCb> {
     let mut v: Vec<RawCb> = vec![
@@ -37,54 +35,35 @@ pub(crate) fn htmlreflect_external_refs() -> Vec<RawCb> {
     v
 }
 
-use super::v8_util::new_wm;
+use super::v8_util::{
+    as_arr, as_fn, as_map, as_obj, idx_arr, idx_fn, idx_i32, idx_str_lossy, istr, new_wm, webidl_cb,
+};
 
 use super::v8_util::get_proto;
 
 // ---- Delegate / Token / Const callbacks
 
-unsafe extern "C" fn cb_del_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    if let Some(f) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+webidl_cb!(fn cb_del_get(scope, args, mut rv) {
+    if let Some(f) = read_patch_slot(scope, args.data()).and_then(as_fn) {
         if let Some(r) = f.call(scope, args.this().into(), &[]) {
-            ReturnValue::from_function_callback_info(info).set(r);
+            rv.set(r);
         }
     }
-}
+});
 
 // data: [orig_set, conv_tag (0=none, 1=str, 2=nte), prefix]
-unsafe extern "C" fn cb_del_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(arr) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_del_set(scope, args) {
+    let Some(arr) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
-    let Some(orig_set) = arr
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(orig_set) = idx_fn(scope, arr, 0) else {
         return;
     };
-    let cv = arr
-        .get_index(scope, 1)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
+    let cv = idx_i32(scope, arr, 1).unwrap_or(0);
     let v = args.get(0);
     let converted: Local<v8::Value> = match cv {
         1 => {
-            let pre = arr
-                .get_index(scope, 2)
-                .map(|x| x.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let pre = idx_str_lossy(scope, arr, 2).unwrap_or_default();
             let Some(s) = dom_string(scope, v, &pre) else {
                 return;
             };
@@ -94,10 +73,7 @@ unsafe extern "C" fn cb_del_set(info: *const FunctionCallbackInfo) {
             if v.is_null() {
                 v8::String::empty(scope).into()
             } else {
-                let pre = arr
-                    .get_index(scope, 2)
-                    .map(|x| x.to_rust_string_lossy(scope))
-                    .unwrap_or_default();
+                let pre = idx_str_lossy(scope, arr, 2).unwrap_or_default();
                 let Some(s) = dom_string(scope, v, &pre) else {
                     return;
                 };
@@ -107,39 +83,24 @@ unsafe extern "C" fn cb_del_set(info: *const FunctionCallbackInfo) {
         _ => v,
     };
     let _ = orig_set.call(scope, args.this().into(), &[converted]);
-}
+});
 
-unsafe extern "C" fn cb_del_fn(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(f) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_del_fn(scope, args, mut rv) {
+    let Some(f) = read_patch_slot(scope, args.data()).and_then(as_fn) else {
         return;
     };
     let argv: Vec<Local<v8::Value>> = (0..args.length()).map(|i| args.get(i)).collect();
     if let Some(r) = f.call(scope, args.this().into(), &argv) {
-        ReturnValue::from_function_callback_info(info).set(r);
+        rv.set(r);
     }
-}
+});
 
 // data: [hrctx, attr_str, supported_arr_or_null]
-unsafe extern "C" fn cb_tok_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(arr) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_tok_get(scope, args, mut rv) {
+    let Some(arr) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
-    let Some(hrctx) = arr
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(hrctx) = idx_arr(scope, arr, 0) else {
         return;
     };
     let Some(attr_v) = arr.get_index(scope, 1) else {
@@ -152,7 +113,7 @@ unsafe extern "C" fn cb_tok_get(info: *const FunctionCallbackInfo) {
         return;
     };
     let el = args.this();
-    let map = match wm_get(scope, wm, el.into()).and_then(|v| Local::<v8::Map>::try_from(v).ok()) {
+    let map = match wm_get(scope, wm, el.into()).and_then(as_map) {
         Some(m) => m,
         None => {
             let m = v8::Map::new(scope);
@@ -162,16 +123,13 @@ unsafe extern "C" fn cb_tok_get(info: *const FunctionCallbackInfo) {
     };
     if let Some(t) = map.get(scope, attr_v) {
         if !t.is_undefined() {
-            ReturnValue::from_function_callback_info(info).set(t);
+            rv.set(t);
             return;
         }
     }
     let global = scope.get_current_context().global(scope);
-    let dk = v8::String::new(scope, "DOMTokenList").unwrap();
-    let Some(ctor) = global
-        .get(scope, dk.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let dk = istr(scope, b"DOMTokenList");
+    let Some(ctor) = global.get(scope, dk.into()).and_then(as_fn) else {
         return;
     };
     let inst = if sup_v.is_null() {
@@ -181,28 +139,19 @@ unsafe extern "C" fn cb_tok_get(info: *const FunctionCallbackInfo) {
     };
     if let Some(t) = inst {
         let _ = map.set(scope, attr_v, t.into());
-        ReturnValue::from_function_callback_info(info).set(t.into());
+        rv.set(t.into());
     }
-}
+});
 
 // data: [attr_str, prefix]
-unsafe extern "C" fn cb_tok_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(arr) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_tok_set(scope, args) {
+    let Some(arr) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
     let Some(attr_v) = arr.get_index(scope, 0) else {
         return;
     };
-    let pre = arr
-        .get_index(scope, 1)
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let pre = idx_str_lossy(scope, arr, 1).unwrap_or_default();
     let Some(s) = dom_string(scope, args.get(0), &pre) else {
         return;
     };
@@ -214,22 +163,18 @@ unsafe extern "C" fn cb_tok_set(info: *const FunctionCallbackInfo) {
     } else {
         let _ = call_m(scope, this, "setAttribute", &[attr_v, sv.into()]);
     }
-}
+});
 
 // 0=null, 1="fieldset", 2="output", 3="textarea"
-unsafe extern "C" fn cb_hr_const(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_hr_const(scope, args, mut rv) {
     let v: Local<v8::Value> = match args.data().int32_value(scope).unwrap_or(0) {
-        1 => v8::String::new(scope, "fieldset").unwrap().into(),
-        2 => v8::String::new(scope, "output").unwrap().into(),
-        3 => v8::String::new(scope, "textarea").unwrap().into(),
+        1 => istr(scope, b"fieldset").into(),
+        2 => istr(scope, b"output").into(),
+        3 => istr(scope, b"textarea").into(),
         _ => v8::null(scope).into(),
     };
-    ReturnValue::from_function_callback_info(info).set(v);
-}
+    rv.set(v);
+});
 
 // ---- Plan installer helpers
 
@@ -245,7 +190,7 @@ fn chain_desc<'s>(
         if v.is_null_or_undefined() || v.strict_equals(obj_proto) {
             break;
         }
-        let Ok(o) = Local::<v8::Object>::try_from(v) else {
+        let Some(o) = as_obj(v) else {
             break;
         };
         if let Some(d) = get_own_desc(scope, h, o, name) {
@@ -278,14 +223,10 @@ fn delegate_prop(
     let Some(d) = chain_desc(scope, h, proto, obj_proto, name) else {
         return false;
     };
-    let gk = v8::String::new(scope, "get").unwrap();
-    let sk = v8::String::new(scope, "set").unwrap();
-    let dg = d
-        .get(scope, gk.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok());
-    let ds = d
-        .get(scope, sk.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok());
+    let gk = istr(scope, b"get");
+    let sk = istr(scope, b"set");
+    let dg = d.get(scope, gk.into()).and_then(as_fn);
+    let ds = d.get(scope, sk.into()).and_then(as_fn);
     if dg.is_none() && ds.is_none() {
         return false;
     }
@@ -324,7 +265,7 @@ fn wrap_set(
     let Some(d) = get_own_desc(scope, h, proto, name) else {
         return;
     };
-    let ck = v8::String::new(scope, "configurable").unwrap();
+    let ck = istr(scope, b"configurable");
     if !d
         .get(scope, ck.into())
         .map(|v| v.boolean_value(scope))
@@ -332,17 +273,12 @@ fn wrap_set(
     {
         return;
     }
-    let gk = v8::String::new(scope, "get").unwrap();
-    let sk = v8::String::new(scope, "set").unwrap();
-    let Some(eset) = d
-        .get(scope, sk.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let gk = istr(scope, b"get");
+    let sk = istr(scope, b"set");
+    let Some(eset) = d.get(scope, sk.into()).and_then(as_fn) else {
         return;
     };
-    let eget = d
-        .get(scope, gk.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok());
+    let eget = d.get(scope, gk.into()).and_then(as_fn);
     let arr = v8::Array::new(scope, 3);
     let cv_v: Local<v8::Value> = v8::Integer::new(scope, wrap_conv_tag(wrap)).into();
     let pre = format!("Failed to set the '{name}' property on '{iface}'");
@@ -368,11 +304,8 @@ fn delegate_fn(
     let Some(d) = chain_desc(scope, h, proto, obj_proto, name) else {
         return false;
     };
-    let vk = v8::String::new(scope, "value").unwrap();
-    let Some(f) = d
-        .get(scope, vk.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let vk = istr(scope, b"value");
+    let Some(f) = d.get(scope, vk.into()).and_then(as_fn) else {
         return false;
     };
     let fs = alloc_patch_slot(scope, global, f.into());
@@ -390,7 +323,7 @@ pub fn install_htmlreflect_api(
     let Some(h) = obj_helpers(scope, global) else {
         return;
     };
-    let pk = v8::String::new(scope, "prototype").unwrap();
+    let pk = istr(scope, b"prototype");
     let Some(obj_proto) = h.object.get(scope, pk.into()) else {
         return;
     };
@@ -398,8 +331,8 @@ pub fn install_htmlreflect_api(
     // Native coverage ledger (verified by `htmlreflect_no_measured_member_falls_back_to_js`)
     let native_list = v8::Array::new(scope, 0);
     let fallback_list = v8::Array::new(scope, 0);
-    let nk = v8::String::new(scope, "__diting_reflect_native").unwrap();
-    let fk = v8::String::new(scope, "__diting_reflect_fallback").unwrap();
+    let nk = istr(scope, b"__diting_reflect_native");
+    let fk = istr(scope, b"__diting_reflect_fallback");
     let _ = global.define_own_property(
         scope,
         nk.into(),
@@ -431,8 +364,8 @@ pub fn install_htmlreflect_api(
     hrctx.set_index(scope, 3, wm_trk.into());
     if let Some(np) = get_proto(scope, global, "Node") {
         if let Some(d) = get_own_desc(scope, &h, np, "textContent") {
-            let gk = v8::String::new(scope, "get").unwrap();
-            let sk = v8::String::new(scope, "set").unwrap();
+            let gk = istr(scope, b"get");
+            let sk = istr(scope, b"set");
             if let Some(g) = d.get(scope, gk.into()) {
                 hrctx.set_index(scope, 4, g);
             }
@@ -442,15 +375,13 @@ pub fn install_htmlreflect_api(
         }
     }
 
-    let ck = v8::String::new(scope, "configurable").unwrap();
+    let ck = istr(scope, b"configurable");
     for ip in plan {
         let Some(proto) = get_proto(scope, global, ip.iface) else {
             continue;
         };
         let iface_k = v8::String::new(scope, ip.iface).unwrap();
-        let ctor_obj = global
-            .get(scope, iface_k.into())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        let ctor_obj = global.get(scope, iface_k.into()).and_then(as_obj);
 
         for entry in ip.entries {
             match *entry {

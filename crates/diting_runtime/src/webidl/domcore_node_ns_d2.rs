@@ -1,22 +1,18 @@
 //! Phase D2b split: `Node.prototype.{isEqualNode, isSameNode, lookupNamespaceURI,
 //! lookupPrefix, isDefaultNamespace}`, split out of `domcore_chardata_d2.rs`.
 
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::Local;
 
 use super::blob_form_d1e::{call_method, get_prop, v8_str};
 use super::domcore_node_d2::{collect_array_like, nid_val};
 use super::finalize_ladders::check_min_args;
+use super::v8_util::{as_obj, idx_obj, prop_i32, prop_obj, webidl_cb};
 
-pub(super) unsafe extern "C" fn cb_node_is_equal_node(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_node_is_equal_node(scope, args, mut rv) {
     if !check_min_args(scope, args.length(), 1, "Node", "isEqualNode") {
         return;
     }
-    let Ok(other) = Local::<v8::Object>::try_from(args.get(0)) else {
+    let Some(other) = as_obj(args.get(0)) else {
         rv.set_bool(false);
         return;
     };
@@ -27,12 +23,8 @@ pub(super) unsafe extern "C" fn cb_node_is_equal_node(info: *const FunctionCallb
         rv.set_bool(true);
         return;
     }
-    let nt1 = get_prop(scope, this, "nodeType")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
-    let nt2 = get_prop(scope, other, "nodeType")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
+    let nt1 = prop_i32(scope, this, "nodeType").unwrap_or(0);
+    let nt2 = prop_i32(scope, other, "nodeType").unwrap_or(-1);
     if nt1 != nt2 {
         rv.set_bool(false);
         return;
@@ -53,10 +45,8 @@ pub(super) unsafe extern "C" fn cb_node_is_equal_node(info: *const FunctionCallb
                 rv.set_bool(false);
                 return;
             }
-            let a = get_prop(scope, this, "attributes")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-            let b = get_prop(scope, other, "attributes")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            let a = prop_obj(scope, this, "attributes");
+            let b = prop_obj(scope, other, "attributes");
             let alen = a
                 .and_then(|o| get_prop(scope, o, "length"))
                 .and_then(|v| v.uint32_value(scope))
@@ -71,10 +61,7 @@ pub(super) unsafe extern "C" fn cb_node_is_equal_node(info: *const FunctionCallb
             }
             if let (Some(ao), Some(_)) = (a, b) {
                 for i in 0..alen {
-                    let Some(ai) = ao
-                        .get_index(scope, i)
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    else {
+                    let Some(ai) = idx_obj(scope, ao, i) else {
                         rv.set_bool(false);
                         return;
                     };
@@ -117,10 +104,8 @@ pub(super) unsafe extern "C" fn cb_node_is_equal_node(info: *const FunctionCallb
         }
         _ => {}
     }
-    let ca =
-        get_prop(scope, this, "childNodes").and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    let cb =
-        get_prop(scope, other, "childNodes").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let ca = prop_obj(scope, this, "childNodes");
+    let cb = prop_obj(scope, other, "childNodes");
     let calen = ca
         .and_then(|o| get_prop(scope, o, "length"))
         .and_then(|v| v.uint32_value(scope))
@@ -135,10 +120,7 @@ pub(super) unsafe extern "C" fn cb_node_is_equal_node(info: *const FunctionCallb
     }
     if let (Some(cao), Some(cbo)) = (ca, cb) {
         for i in 0..calen {
-            let Some(ka) = cao
-                .get_index(scope, i)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
+            let Some(ka) = idx_obj(scope, cao, i) else {
                 rv.set_bool(false);
                 return;
             };
@@ -153,18 +135,13 @@ pub(super) unsafe extern "C" fn cb_node_is_equal_node(info: *const FunctionCallb
         }
     }
     rv.set_bool(true);
-}
+});
 
-pub(super) unsafe extern "C" fn cb_node_is_same_node(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_node_is_same_node(scope, args, mut rv) {
     if !check_min_args(scope, args.length(), 1, "Node", "isSameNode") {
         return;
     }
-    let Ok(other) = Local::<v8::Object>::try_from(args.get(0)) else {
+    let Some(other) = as_obj(args.get(0)) else {
         rv.set_bool(false);
         return;
     };
@@ -172,34 +149,24 @@ pub(super) unsafe extern "C" fn cb_node_is_same_node(info: *const FunctionCallba
     let n1 = nid_val(scope, this);
     let n2 = nid_val(scope, other);
     rv.set_bool(this.strict_equals(other.into()) || (n1.is_number() && n1.strict_equals(n2)));
-}
+});
 
 fn ns_start_element<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     node: Local<'s, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    let nt = get_prop(scope, node, "nodeType")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
+    let nt = prop_i32(scope, node, "nodeType").unwrap_or(0);
     let target = match nt {
         1 => Some(node),
-        9 => get_prop(scope, node, "documentElement")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        9 => prop_obj(scope, node, "documentElement"),
         10 | 11 => None,
-        2 => get_prop(scope, node, "ownerElement")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        _ => get_prop(scope, node, "parentElement")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        2 => prop_obj(scope, node, "ownerElement"),
+        _ => prop_obj(scope, node, "parentElement"),
     };
-    target.filter(|n| get_prop(scope, *n, "nodeType").and_then(|v| v.int32_value(scope)) == Some(1))
+    target.filter(|n| prop_i32(scope, *n, "nodeType") == Some(1))
 }
 
-pub(super) unsafe extern "C" fn cb_node_lookup_ns_uri(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_node_lookup_ns_uri(scope, args, mut rv) {
     if !check_min_args(scope, args.length(), 1, "Node", "lookupNamespaceURI") {
         return;
     }
@@ -233,7 +200,7 @@ pub(super) unsafe extern "C" fn cb_node_lookup_ns_uri(info: *const FunctionCallb
             break;
         }
         steps += 1;
-        if get_prop(scope, node, "nodeType").and_then(|v| v.int32_value(scope)) != Some(1) {
+        if prop_i32(scope, node, "nodeType") != Some(1) {
             break;
         }
         if let Some(ref p) = prefix {
@@ -282,19 +249,13 @@ pub(super) unsafe extern "C" fn cb_node_lookup_ns_uri(info: *const FunctionCallb
                 return;
             }
         }
-        cur = get_prop(scope, node, "parentElement")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .filter(|next| !next.strict_equals(node.into()));
+        cur =
+            prop_obj(scope, node, "parentElement").filter(|next| !next.strict_equals(node.into()));
     }
     rv.set_null();
-}
+});
 
-pub(super) unsafe extern "C" fn cb_node_lookup_prefix(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_node_lookup_prefix(scope, args, mut rv) {
     if !check_min_args(scope, args.length(), 1, "Node", "lookupPrefix") {
         return;
     }
@@ -324,7 +285,7 @@ pub(super) unsafe extern "C" fn cb_node_lookup_prefix(info: *const FunctionCallb
             break;
         }
         steps += 1;
-        if get_prop(scope, node, "nodeType").and_then(|v| v.int32_value(scope)) != Some(1) {
+        if prop_i32(scope, node, "nodeType") != Some(1) {
             break;
         }
         if get_prop(scope, node, "namespaceURI").is_some_and(|v| v.strict_equals(ns_v)) {
@@ -335,9 +296,7 @@ pub(super) unsafe extern "C" fn cb_node_lookup_prefix(info: *const FunctionCallb
                 return;
             }
         }
-        if let Some(attrs) =
-            get_prop(scope, node, "attributes").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(attrs) = prop_obj(scope, node, "attributes") {
             for attr in collect_array_like(scope, attrs) {
                 let an = get_prop(scope, attr, "name")
                     .filter(|v| v.boolean_value(scope))
@@ -361,19 +320,13 @@ pub(super) unsafe extern "C" fn cb_node_lookup_prefix(info: *const FunctionCallb
                 }
             }
         }
-        cur = get_prop(scope, node, "parentElement")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .filter(|next| !next.strict_equals(node.into()));
+        cur =
+            prop_obj(scope, node, "parentElement").filter(|next| !next.strict_equals(node.into()));
     }
     rv.set_null();
-}
+});
 
-pub(super) unsafe extern "C" fn cb_node_is_default_ns(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_node_is_default_ns(scope, args, mut rv) {
     if !check_min_args(scope, args.length(), 1, "Node", "isDefaultNamespace") {
         return;
     }
@@ -386,4 +339,4 @@ pub(super) unsafe extern "C" fn cb_node_is_default_ns(info: *const FunctionCallb
         nl.into()
     };
     rv.set_bool(looked.strict_equals(want));
-}
+});

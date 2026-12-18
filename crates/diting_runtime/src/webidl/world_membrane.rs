@@ -16,6 +16,7 @@ use v8::{
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::convert::throw_type_error;
 use super::finalize_window::{make_native_fn, new_weak_map, wm_get, wm_set, RawCb};
+use super::v8_util::{as_fn, as_obj, prop_bool, prop_fn, prop_obj, set_prop_str, webidl_cb};
 
 pub(crate) fn world_membrane_external_refs() -> [RawCb; 8] {
     [
@@ -40,10 +41,7 @@ fn get_or_create_nav_ev_wm<'s>(
     global: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
     let sym = priv_sym(scope, "__diting_nav_ev_slots");
-    if let Some(wm) = global
-        .get_private(scope, sym)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(wm) = global.get_private(scope, sym).and_then(as_obj) {
         return Some(wm);
     }
     let wm = new_weak_map(scope, global)?;
@@ -102,24 +100,21 @@ unsafe extern "C" fn cb_nav_ev_ctor(info: *const FunctionCallbackInfo) {
     let global = scope.get_current_context().global(scope);
     let type_v = args.get(0);
     let init_raw = args.get(1);
-    let Ok(init) = Local::<v8::Object>::try_from(init_raw) else {
+    let Some(init) = as_obj(init_raw) else {
         throw_type_error(
             scope,
             "Failed to construct 'NavigateEvent': The provided value is not of type 'NavigateEventInit'.",
         );
         return;
     };
-    let Some(ev_ctor) =
-        get_prop(scope, global, "Event").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(ev_ctor) = prop_fn(scope, global, "Event") else {
         return;
     };
     let Some(ev) = ev_ctor.new_instance(scope, &[type_v, init.into()]) else {
         return;
     };
-    if let Some(proto) = get_prop(scope, global, "NavigateEvent")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|c| get_prop(scope, c, "prototype"))
+    if let Some(proto) =
+        prop_obj(scope, global, "NavigateEvent").and_then(|c| get_prop(scope, c, "prototype"))
     {
         ev.set_prototype(scope, proto);
     }
@@ -131,12 +126,11 @@ unsafe extern "C" fn cb_nav_ev_ctor(info: *const FunctionCallbackInfo) {
     let dest = get_prop(scope, init, "destination")
         .filter(|v| !v.is_undefined())
         .unwrap_or_else(|| v8::null(scope).into());
-    let can_ic_b = get_prop(scope, init, "canIntercept").is_some_and(|v| v.boolean_value(scope));
+    let can_ic_b = prop_bool(scope, init, "canIntercept");
     let can_ic = v8::Boolean::new(scope, can_ic_b);
-    let user_init_b =
-        get_prop(scope, init, "userInitiated").is_some_and(|v| v.boolean_value(scope));
+    let user_init_b = prop_bool(scope, init, "userInitiated");
     let user_init = v8::Boolean::new(scope, user_init_b);
-    let hash_chg_b = get_prop(scope, init, "hashChange").is_some_and(|v| v.boolean_value(scope));
+    let hash_chg_b = prop_bool(scope, init, "hashChange");
     let hash_chg = v8::Boolean::new(scope, hash_chg_b);
     let sig = get_prop(scope, init, "signal")
         .filter(|v| !v.is_undefined())
@@ -151,8 +145,7 @@ unsafe extern "C" fn cb_nav_ev_ctor(info: *const FunctionCallbackInfo) {
     let src_el = get_prop(scope, init, "sourceElement")
         .filter(|v| !v.is_undefined())
         .unwrap_or_else(|| v8::null(scope).into());
-    let ua_vis_b =
-        get_prop(scope, init, "hasUAVisualTransition").is_some_and(|v| v.boolean_value(scope));
+    let ua_vis_b = prop_bool(scope, init, "hasUAVisualTransition");
     let ua_vis = v8::Boolean::new(scope, ua_vis_b);
     set_prop(scope, fields, "navigationType", nav_type.into());
     set_prop(scope, fields, "destination", dest);
@@ -169,12 +162,7 @@ unsafe extern "C" fn cb_nav_ev_ctor(info: *const FunctionCallbackInfo) {
     rv.set(ev.into());
 }
 
-unsafe extern "C" fn cb_nav_ev_prop_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_nav_ev_prop_get(scope, args, mut rv) {
     let idx = args.data().int32_value(scope).unwrap_or(-1);
     let Some(&prop) = NAV_EV_PROPS.get(idx as usize) else {
         rv.set_undefined();
@@ -183,13 +171,8 @@ unsafe extern "C" fn cb_nav_ev_prop_get(info: *const FunctionCallbackInfo) {
     let global = scope.get_current_context().global(scope);
     let this = args.this();
     let sym = priv_sym(scope, "__diting_nav_ev_slots");
-    if let Some(wm) = global
-        .get_private(scope, sym)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        if let Some(fields) =
-            wm_get(scope, wm, this.into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+    if let Some(wm) = global.get_private(scope, sym).and_then(as_obj) {
+        if let Some(fields) = wm_get(scope, wm, this.into()).and_then(as_obj) {
             if let Some(val) = get_prop(scope, fields, prop) {
                 rv.set(val);
                 return;
@@ -197,23 +180,19 @@ unsafe extern "C" fn cb_nav_ev_prop_get(info: *const FunctionCallbackInfo) {
         }
     }
     throw_type_error(scope, "Illegal invocation");
-}
+});
 
-unsafe extern "C" fn cb_nav_ev_noop(_info: *const FunctionCallbackInfo) {}
+unsafe extern "C" fn cb_nav_ev_noop(_info: *const v8::FunctionCallbackInfo) {}
 
 pub(crate) fn install_navigate_event_ctor(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) {
     let _ = get_or_create_nav_ev_wm(scope, global);
-    let Some(old_ctor) = get_prop(scope, global, "NavigateEvent")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(old_ctor) = prop_obj(scope, global, "NavigateEvent") else {
         return;
     };
-    let Some(proto) =
-        get_prop(scope, old_ctor, "prototype").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(proto) = prop_obj(scope, old_ctor, "prototype") else {
         return;
     };
     let tmpl = v8::FunctionTemplate::builder_raw(cb_nav_ev_ctor)
@@ -269,9 +248,8 @@ fn proto_chain_matches(
     obj: Local<'_, v8::Object>,
     ctor_name: &str,
 ) -> bool {
-    let Some(target_proto) = get_prop(scope, global, ctor_name)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|c| get_prop(scope, c, "prototype"))
+    let Some(target_proto) =
+        prop_obj(scope, global, ctor_name).and_then(|c| get_prop(scope, c, "prototype"))
     else {
         return false;
     };
@@ -283,7 +261,7 @@ fn proto_chain_matches(
         if pv.strict_equals(target_proto) {
             return true;
         }
-        let Ok(po) = Local::<v8::Object>::try_from(pv) else {
+        let Some(po) = as_obj(pv) else {
             return false;
         };
         if po.is_null() {
@@ -300,8 +278,7 @@ fn own_data_prop<'s>(
     obj: Local<'_, v8::Object>,
     name: &str,
 ) -> Option<Local<'s, v8::Value>> {
-    let oc =
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let oc = prop_obj(scope, global, "Object")?;
     let k = v8_str(scope, name);
     let desc = call_method(
         scope,
@@ -309,7 +286,7 @@ fn own_data_prop<'s>(
         "getOwnPropertyDescriptor",
         &[obj.into(), k.into()],
     )
-    .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    .and_then(as_obj)?;
     let vk = v8_str(scope, "value");
     if desc.has(scope, vk.into()) == Some(true) {
         desc.get(scope, vk.into())
@@ -318,13 +295,8 @@ fn own_data_prop<'s>(
     }
 }
 
-unsafe extern "C" fn cb_wm_event_fields(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(ev) = Local::<v8::Object>::try_from(args.get(0)) else {
+webidl_cb!(fn cb_wm_event_fields(scope, args, mut rv) {
+    let Some(ev) = as_obj(args.get(0)) else {
         rv.set_null();
         return;
     };
@@ -370,14 +342,12 @@ unsafe extern "C" fn cb_wm_event_fields(info: *const FunctionCallbackInfo) {
     } else {
         "Event"
     };
-    let kv = v8_str(scope, kind);
-    set_prop(scope, out, "kind", kv.into());
+    set_prop_str(scope, out, "kind", kind);
 
     if kind == "ToggleEvent" {
-        if let Some(evx_s) = get_prop(scope, global, "_evx")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        if let Some(evx_s) = prop_obj(scope, global, "_evx")
             .and_then(|wm| wm_get(scope, wm, ev.into()))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
         {
             for k in ["oldState", "newState", "source"] {
                 if let Some(v) = get_prop(scope, evx_s, k) {
@@ -389,9 +359,9 @@ unsafe extern "C" fn cb_wm_event_fields(info: *const FunctionCallbackInfo) {
         let sym = priv_sym(scope, "__diting_nav_ev_slots");
         let slot_fields = global
             .get_private(scope, sym)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
             .and_then(|wm| wm_get(scope, wm, ev.into()))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            .and_then(as_obj);
         let nf = v8::Object::new(scope);
         for &k in NAV_EV_PROPS {
             let val = slot_fields
@@ -410,14 +380,10 @@ unsafe extern "C" fn cb_wm_event_fields(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set(out.into());
-}
+});
 
-unsafe extern "C" fn cb_wm_event_set_target(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(ev) = Local::<v8::Object>::try_from(args.get(0)) else {
+webidl_cb!(fn cb_wm_event_set_target(scope, args) {
+    let Some(ev) = as_obj(args.get(0)) else {
         return;
     };
     let Some(st) = crate::native::event::state_of(scope, ev) else {
@@ -426,18 +392,12 @@ unsafe extern "C" fn cb_wm_event_set_target(info: *const FunctionCallbackInfo) {
     st.set_index(scope, crate::native::event::S_TARGET, args.get(1));
     st.set_index(scope, crate::native::event::S_CURRENT, args.get(2));
     st.set_index(scope, crate::native::event::S_PATH, args.get(3));
-}
+});
 
-unsafe extern "C" fn cb_wm_entry_get_state(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_wm_entry_get_state(scope, global, args, mut rv) {
     let val = super::nav_core_d1j::read_nav_entry_state(scope, global, args.get(0));
     rv.set(val);
-}
+});
 
 const MEMBRANE_JS: &str = r#"(function(evFields, evSetTarget, entryGetState) {
   var realNav = globalThis.navigation;
@@ -1086,11 +1046,7 @@ const MEMBRANE_JS: &str = r#"(function(evFields, evSetTarget, entryGetState) {
   });
 })"#;
 
-unsafe extern "C" fn cb_iso_worlds_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_iso_worlds_get(scope, global, _, mut rv) {
     let sym = priv_sym(scope, "__diting_iso_worlds_proxy");
     if let Some(existing) = global.get_private(scope, sym) {
         if !existing.is_undefined() {
@@ -1114,7 +1070,7 @@ unsafe extern "C" fn cb_iso_worlds_get(info: *const FunctionCallbackInfo) {
     let src = v8_str(tc, MEMBRANE_JS);
     let proxy = v8::Script::compile(tc, src, None)
         .and_then(|s| s.run(tc))
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        .and_then(as_fn)
         .and_then(|factory| {
             let undef = v8::undefined(tc);
             factory.call(
@@ -1136,17 +1092,12 @@ unsafe extern "C" fn cb_iso_worlds_get(info: *const FunctionCallbackInfo) {
     } else {
         rv.set_undefined();
     }
-}
+});
 
-unsafe extern "C" fn cb_iso_worlds_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_iso_worlds_set(scope, global, args) {
     let sym = priv_sym(scope, "__diting_iso_worlds_proxy");
     let _ = global.set_private(scope, sym, args.get(0));
-}
+});
 
 pub(crate) fn install_world_membrane(
     scope: &mut v8::PinScope<'_, '_>,

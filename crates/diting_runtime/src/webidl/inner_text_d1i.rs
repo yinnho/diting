@@ -2,12 +2,16 @@
 //!
 //! Replaces `inner_text.js`.
 
-use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::{self, Local};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::dom_shims_d1c::install_hidden_val;
 use super::dom_wrap_sel_d1h::mk_fn;
 use super::finalize_window::RawCb;
+use super::v8_util::{
+    as_obj, as_str, idx_obj, prop_bool, prop_fn, prop_i32, prop_obj, prop_str, prop_str_lossy,
+    prop_u32, set_prop_bool, set_prop_str, webidl_cb,
+};
 
 pub(crate) fn inner_text_d1i_external_refs() -> [RawCb; 3] {
     [cb_it_cascade, cb_inner_text_display, cb_inner_text_collect]
@@ -165,12 +169,12 @@ fn it_cascade_impl<'s>(
         "_domRaw",
         &[cmd.into(), ns.into(), empty.into()],
     )
-    .and_then(|v| Local::<v8::String>::try_from(v).ok())?;
+    .and_then(as_str)?;
     let raw_s = raw.to_rust_string_lossy(tc);
     if raw_s.is_empty() || raw_s == "null" {
         return None;
     }
-    let parsed = v8::json::parse(tc, raw).and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let parsed = v8::json::parse(tc, raw).and_then(as_obj);
     if tc.has_caught() {
         tc.reset();
         None
@@ -184,8 +188,7 @@ fn inner_text_display_impl(
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
 ) -> Option<String> {
-    if let Some(s) = get_prop(scope, el, "style")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(s) = prop_obj(scope, el, "style")
         .and_then(|st| get_prop(scope, st, "display"))
         .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
     {
@@ -244,24 +247,18 @@ fn it_strip_trailing_spaces(scope: &mut v8::PinScope<'_, '_>, out: Local<'_, v8:
         if len == 0 {
             return;
         }
-        let Some(last) = out
-            .get_index(scope, len - 1)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(last) = idx_obj(scope, out, len - 1) else {
             break;
         };
-        let last_sep = get_prop(scope, last, "sep").is_some_and(|v| v.boolean_value(scope));
-        let last_pre = get_prop(scope, last, "pre").is_some_and(|v| v.boolean_value(scope));
-        let last_pre_nl = get_prop(scope, last, "preNl").is_some_and(|v| v.boolean_value(scope));
+        let last_sep = prop_bool(scope, last, "sep");
+        let last_pre = prop_bool(scope, last, "pre");
+        let last_pre_nl = prop_bool(scope, last, "preNl");
         if last_sep || last_pre || last_pre_nl {
             break;
         }
-        let last_s = get_prop(scope, last, "s")
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
+        let last_s = prop_str_lossy(scope, last, "s").unwrap_or_default();
         let trimmed = last_s.trim_end_matches([' ', '\t']);
-        let tv = v8_str(scope, trimmed);
-        set_prop(scope, last, "s", tv.into());
+        set_prop_str(scope, last, "s", trimmed);
         if trimmed.is_empty() {
             let nl = v8::Integer::new_from_unsigned(scope, len - 1);
             set_prop(scope, out.into(), "length", nl.into());
@@ -291,24 +288,13 @@ fn it_push_sep(scope: &mut v8::PinScope<'_, '_>, out: Local<'_, v8::Array>, sep:
         if len == 0 {
             return;
         }
-        let Some(last) = out
-            .get_index(scope, len - 1)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(last) = idx_obj(scope, out, len - 1) else {
             break;
         };
-        let last_s = get_prop(scope, last, "s")
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
-        let last_sep = get_prop(scope, last, "sep")
-            .map(|v| v.boolean_value(scope))
-            .unwrap_or(false);
-        let last_pre = get_prop(scope, last, "pre")
-            .map(|v| v.boolean_value(scope))
-            .unwrap_or(false);
-        let last_pre_nl = get_prop(scope, last, "preNl")
-            .map(|v| v.boolean_value(scope))
-            .unwrap_or(false);
+        let last_s = prop_str_lossy(scope, last, "s").unwrap_or_default();
+        let last_sep = prop_bool(scope, last, "sep");
+        let last_pre = prop_bool(scope, last, "pre");
+        let last_pre_nl = prop_bool(scope, last, "preNl");
         if last_sep {
             if last_s.ends_with('\n') {
                 return;
@@ -322,8 +308,7 @@ fn it_push_sep(scope: &mut v8::PinScope<'_, '_>, out: Local<'_, v8::Array>, sep:
         }
         if !last_pre && !last_pre_nl {
             let trimmed = last_s.trim_end_matches([' ', '\t']);
-            let tv = v8_str(scope, trimmed);
-            set_prop(scope, last, "s", tv.into());
+            set_prop_str(scope, last, "s", trimmed);
             if trimmed.is_empty() {
                 let nl = v8::Integer::new_from_unsigned(scope, len - 1);
                 set_prop(scope, out.into(), "length", nl.into());
@@ -360,17 +345,12 @@ fn inner_text_collect_rec(
     if depth >= MAX_INNER_TEXT_DEPTH {
         return;
     }
-    let Ok(node) = Local::<v8::Object>::try_from(node_val) else {
+    let Some(node) = as_obj(node_val) else {
         return;
     };
-    let nt = get_prop(scope, node, "nodeType")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
+    let nt = prop_i32(scope, node, "nodeType").unwrap_or(0);
     if nt == 3 || nt == 4 {
-        if get_prop(scope, st, "hidden")
-            .map(|v| v.boolean_value(scope))
-            .unwrap_or(false)
-        {
+        if prop_bool(scope, st, "hidden") {
             return;
         }
         let raw = get_prop(scope, node, "data")
@@ -380,14 +360,9 @@ fn inner_text_collect_rec(
         if raw.is_empty() {
             return;
         }
-        let tt = get_prop(scope, st, "tt")
-            .filter(|v| v.is_string())
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
+        let tt = prop_str(scope, st, "tt").unwrap_or_default();
         let mut s = it_apply_transform(&raw, &tt);
-        let pre_spaces = get_prop(scope, st, "pre")
-            .map(|v| v.boolean_value(scope))
-            .unwrap_or(false);
+        let pre_spaces = prop_bool(scope, st, "pre");
         let pre_nl = get_prop(scope, st, "preNl")
             .map(|v| v.boolean_value(scope))
             .unwrap_or(pre_spaces);
@@ -412,19 +387,12 @@ fn inner_text_collect_rec(
                 let mut piece = collapse_inline_spaces_only(seg);
                 let len = out.length();
                 if len > 0 {
-                    let strip_lead = out
-                        .get_index(scope, len - 1)
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                        .is_some_and(|o| {
-                            let ls = get_prop(scope, o, "s")
-                                .map(|v| v.to_rust_string_lossy(scope))
-                                .unwrap_or_default();
-                            let lp =
-                                get_prop(scope, o, "pre").is_some_and(|v| v.boolean_value(scope));
-                            let lsep =
-                                get_prop(scope, o, "sep").is_some_and(|v| v.boolean_value(scope));
-                            ls.ends_with('\n') || (!lp && !lsep && ls.ends_with(' '))
-                        });
+                    let strip_lead = idx_obj(scope, out, len - 1).is_some_and(|o| {
+                        let ls = prop_str_lossy(scope, o, "s").unwrap_or_default();
+                        let lp = prop_bool(scope, o, "pre");
+                        let lsep = prop_bool(scope, o, "sep");
+                        ls.ends_with('\n') || (!lp && !lsep && ls.ends_with(' '))
+                    });
                     if strip_lead {
                         piece = piece.trim_start_matches(' ').to_string();
                     }
@@ -451,17 +419,12 @@ fn inner_text_collect_rec(
         s = collapse_html_spaces(&s);
         let len = out.length();
         if len > 0 {
-            let strip_lead = out
-                .get_index(scope, len - 1)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .is_some_and(|o| {
-                    let ls = get_prop(scope, o, "s")
-                        .map(|v| v.to_rust_string_lossy(scope))
-                        .unwrap_or_default();
-                    let lp = get_prop(scope, o, "pre").is_some_and(|v| v.boolean_value(scope));
-                    let lsep = get_prop(scope, o, "sep").is_some_and(|v| v.boolean_value(scope));
-                    ls.ends_with('\n') || (!lp && !lsep && ls.ends_with(' '))
-                });
+            let strip_lead = idx_obj(scope, out, len - 1).is_some_and(|o| {
+                let ls = prop_str_lossy(scope, o, "s").unwrap_or_default();
+                let lp = prop_bool(scope, o, "pre");
+                let lsep = prop_bool(scope, o, "sep");
+                ls.ends_with('\n') || (!lp && !lsep && ls.ends_with(' '))
+            });
             if strip_lead {
                 s = s.trim_start_matches(' ').to_string();
             }
@@ -480,22 +443,18 @@ fn inner_text_collect_rec(
     if nt != 1 {
         return;
     }
-    let tag = get_prop(scope, node, "localName")
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let tag = prop_str(scope, node, "localName").unwrap_or_default();
     if is_skip_tag(&tag) {
         return;
     }
     if tag == "br" {
-        if !get_prop(scope, st, "hidden").is_some_and(|v| v.boolean_value(scope)) {
+        if !prop_bool(scope, st, "hidden") {
             it_push_br(scope, out);
         }
         return;
     }
     let cs = it_cascade_impl(scope, global, node);
-    let style_obj =
-        get_prop(scope, node, "style").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let style_obj = prop_obj(scope, node, "style");
     let mut display: Option<String> = style_obj
         .and_then(|s| get_prop(scope, s, "display"))
         .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
@@ -573,11 +532,9 @@ fn inner_text_collect_rec(
     let prev_tt = get_prop(scope, st, "tt").unwrap_or_else(|| v8::undefined(scope).into());
 
     if visibility == "hidden" || visibility == "collapse" {
-        let tr = v8::Boolean::new(scope, true);
-        set_prop(scope, st, "hidden", tr.into());
+        set_prop_bool(scope, st, "hidden", true);
     } else if vis_declared && visibility == "visible" {
-        let fl = v8::Boolean::new(scope, false);
-        set_prop(scope, st, "hidden", fl.into());
+        set_prop_bool(scope, st, "hidden", false);
     }
     if !ws.is_empty() {
         let p_nl = matches!(
@@ -596,8 +553,7 @@ fn inner_text_collect_rec(
     }
     if let Some(ref tt_s) = tt {
         if !tt_s.is_empty() {
-            let tv = v8_str(scope, tt_s);
-            set_prop(scope, st, "tt", tv.into());
+            set_prop_str(scope, st, "tt", tt_s);
         }
     }
 
@@ -606,15 +562,11 @@ fn inner_text_collect_rec(
     }
 
     let kids: Option<Local<v8::Object>> = if tag == "slot"
-        && get_prop(scope, node, "assignedNodes")
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            .is_some()
+        && prop_fn(scope, node, "assignedNodes").is_some()
     {
         let opts = v8::Object::new(scope);
-        let tr = v8::Boolean::new(scope, true);
-        set_prop(scope, opts, "flatten", tr.into());
-        let assigned = call_method(scope, node, "assignedNodes", &[opts.into()])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        set_prop_bool(scope, opts, "flatten", true);
+        let assigned = call_method(scope, node, "assignedNodes", &[opts.into()]).and_then(as_obj);
         let has_assigned = assigned
             .and_then(|a| get_prop(scope, a, "length"))
             .and_then(|v| v.uint32_value(scope))
@@ -623,21 +575,19 @@ fn inner_text_collect_rec(
         if has_assigned {
             assigned
         } else {
-            get_prop(scope, node, "childNodes").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            prop_obj(scope, node, "childNodes")
         }
     } else {
         let sr = get_prop(scope, node, "_shadowRoot")
             .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
             .or_else(|| get_prop(scope, node, "shadowRoot"))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            .and_then(as_obj);
         let container = sr.unwrap_or(node);
-        get_prop(scope, container, "childNodes").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        prop_obj(scope, container, "childNodes")
     };
 
     if let Some(klist) = kids {
-        let len = get_prop(scope, klist, "length")
-            .and_then(|v| v.uint32_value(scope))
-            .unwrap_or(0);
+        let len = prop_u32(scope, klist, "length").unwrap_or(0);
         for i in 0..len {
             if let Some(child) = klist.get_index(scope, i) {
                 inner_text_collect_rec(scope, global, child, out, st, depth + 1);
@@ -654,40 +604,23 @@ fn inner_text_collect_rec(
     set_prop(scope, st, "tt", prev_tt);
 }
 
-unsafe extern "C" fn cb_it_cascade(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let out = Local::<v8::Object>::try_from(args.get(0))
-        .ok()
+webidl_cb!(fn cb_it_cascade(scope, global, args, mut rv) {
+    let out = as_obj(args.get(0))
         .and_then(|el| it_cascade_impl(scope, global, el))
         .map(Into::into)
         .unwrap_or_else(|| v8::null(scope).into());
-    ReturnValue::from_function_callback_info(info).set(out);
-}
+    rv.set(out);
+});
 
-unsafe extern "C" fn cb_inner_text_display(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let out = Local::<v8::Object>::try_from(args.get(0))
-        .ok()
+webidl_cb!(fn cb_inner_text_display(scope, global, args, mut rv) {
+    let out = as_obj(args.get(0))
         .and_then(|el| inner_text_display_impl(scope, global, el))
         .map(|s| v8_str(scope, &s).into())
         .unwrap_or_else(|| v8::null(scope).into());
-    ReturnValue::from_function_callback_info(info).set(out);
-}
+    rv.set(out);
+});
 
-unsafe extern "C" fn cb_inner_text_collect(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_inner_text_collect(scope, global, args) {
     let (Ok(out), Ok(st)) = (
         Local::<v8::Array>::try_from(args.get(1)),
         Local::<v8::Object>::try_from(args.get(2)),
@@ -695,7 +628,7 @@ unsafe extern "C" fn cb_inner_text_collect(info: *const FunctionCallbackInfo) {
         return;
     };
     inner_text_collect_rec(scope, global, args.get(0), out, st, 0);
-}
+});
 
 pub fn install_inner_text(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let undef: Local<v8::Value> = v8::undefined(scope).into();
@@ -722,8 +655,7 @@ pub(crate) fn build_rendered_text_fragment<'s>(
     doc: Local<'_, v8::Object>,
     input: &str,
 ) -> Option<Local<'s, v8::Object>> {
-    let frag = call_method(scope, doc, "createDocumentFragment", &[])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let frag = call_method(scope, doc, "createDocumentFragment", &[]).and_then(as_obj)?;
     if input.is_empty() {
         return Some(frag);
     }

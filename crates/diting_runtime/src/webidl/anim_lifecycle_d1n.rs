@@ -20,7 +20,12 @@ use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str}
 use super::finalize_window::{
     alloc_patch_slot, make_native_fn, new_weak_map, read_patch_slot, wm_get, wm_set, RawCb,
 };
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute};
+use super::v8_util::{
+    as_arr, as_obj, idx_arr, idx_bool, idx_f64, idx_i32, idx_map, idx_obj, idx_set, idx_str_lossy,
+    prop_arr, prop_bool, prop_f64, prop_fn, prop_i32, prop_obj, prop_str_lossy, set_prop_f64,
+    set_prop_i32, set_prop_str, webidl_cb,
+};
+use v8::{Local, PropertyAttribute};
 
 pub(super) const ST_ANIM_TRACKED: u32 = 0;
 pub(super) const ST_ANIM_SCAN_DEPTH: u32 = 1;
@@ -86,19 +91,15 @@ pub(super) fn read_state<'s>(
     slot_val: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Array>> {
     let v = read_patch_slot(scope, slot_val)?;
-    Local::<v8::Array>::try_from(v).ok()
+    as_arr(v)
 }
 
 pub(super) fn st_i32(scope: &mut v8::PinScope<'_, '_>, st: Local<'_, v8::Array>, idx: u32) -> i32 {
-    st.get_index(scope, idx)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0)
+    idx_i32(scope, st, idx).unwrap_or(0)
 }
 
 pub(super) fn st_f64(scope: &mut v8::PinScope<'_, '_>, st: Local<'_, v8::Array>, idx: u32) -> f64 {
-    st.get_index(scope, idx)
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0)
+    idx_f64(scope, st, idx).unwrap_or(0.0)
 }
 
 pub(super) fn st_bool(
@@ -106,9 +107,7 @@ pub(super) fn st_bool(
     st: Local<'_, v8::Array>,
     idx: u32,
 ) -> bool {
-    st.get_index(scope, idx)
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(false)
+    idx_bool(scope, st, idx)
 }
 
 pub(super) fn st_set_i32(
@@ -146,8 +145,7 @@ pub(super) fn st_map<'s>(
     st: Local<'_, v8::Array>,
     idx: u32,
 ) -> Option<Local<'s, v8::Map>> {
-    st.get_index(scope, idx)
-        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+    idx_map(scope, st, idx)
 }
 
 pub(super) fn st_set<'s>(
@@ -155,8 +153,7 @@ pub(super) fn st_set<'s>(
     st: Local<'_, v8::Array>,
     idx: u32,
 ) -> Option<Local<'s, v8::Set>> {
-    st.get_index(scope, idx)
-        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
+    idx_set(scope, st, idx)
 }
 
 pub(super) fn st_obj<'s>(
@@ -164,8 +161,7 @@ pub(super) fn st_obj<'s>(
     st: Local<'_, v8::Array>,
     idx: u32,
 ) -> Option<Local<'s, v8::Object>> {
-    st.get_index(scope, idx)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    idx_obj(scope, st, idx)
 }
 
 pub(super) fn st_arr<'s>(
@@ -173,17 +169,14 @@ pub(super) fn st_arr<'s>(
     st: Local<'_, v8::Array>,
     idx: u32,
 ) -> Option<Local<'s, v8::Array>> {
-    st.get_index(scope, idx)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    idx_arr(scope, st, idx)
 }
 
 pub(super) fn mutation_epoch(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) -> f64 {
-    get_prop(scope, global, "_ditingMutationEpoch")
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0)
+    prop_f64(scope, global, "_ditingMutationEpoch").unwrap_or(0.0)
 }
 
 pub(super) use super::v8_util::date_now;
@@ -205,7 +198,7 @@ pub(super) fn anim_node_in_subtree(
 ) -> bool {
     let mut cur = el;
     let mut steps = 0usize;
-    while let Ok(obj) = Local::<v8::Object>::try_from(cur) {
+    while let Some(obj) = as_obj(cur) {
         if cur.strict_equals(root) {
             return true;
         }
@@ -230,21 +223,16 @@ pub(super) fn dispatch_animation_event(
     elapsed: f64,
 ) {
     v8::tc_scope!(let tc, scope);
-    let Some(ctor) = get_prop(tc, global, "AnimationEvent")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(ctor) = prop_fn(tc, global, "AnimationEvent") else {
         return;
     };
     let init = v8::Object::new(tc);
     let t = v8::Boolean::new(tc, true);
     set_prop(tc, init, "bubbles", t.into());
     set_prop(tc, init, "composed", t.into());
-    let nv = v8_str(tc, name);
-    set_prop(tc, init, "animationName", nv.into());
-    let ev_num = v8::Number::new(tc, elapsed);
-    set_prop(tc, init, "elapsedTime", ev_num.into());
-    let empty = v8_str(tc, "");
-    set_prop(tc, init, "pseudoElement", empty.into());
+    set_prop_str(tc, init, "animationName", name);
+    set_prop_f64(tc, init, "elapsedTime", elapsed);
+    set_prop_str(tc, init, "pseudoElement", "");
     let tv = v8_str(tc, ev_type);
     if let Some(ev) = ctor.new_instance(tc, &[tv.into(), init.into()]) {
         let _ = call_method(tc, el, "dispatchEvent", &[ev.into()]);
@@ -272,8 +260,7 @@ fn anim_facts_of(
         iterations: 1.0,
     };
     v8::tc_scope!(let tc, scope);
-    let Some(cs) = call_global(tc, global, "getComputedStyle", &[el.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let Some(cs) = call_global(tc, global, "getComputedStyle", &[el.into()]).and_then(as_obj)
     else {
         return facts;
     };
@@ -328,16 +315,11 @@ fn cancel_animation(
     if let Some(tracked) = st_map(scope, state, ST_ANIM_TRACKED) {
         let _ = tracked.delete(scope, nid);
     }
-    let Some(el) = get_prop(scope, entry, "el").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(el) = prop_obj(scope, entry, "el") else {
         return;
     };
-    let name = get_prop(scope, entry, "name")
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    let elapsed = get_prop(scope, entry, "startElapsed")
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0);
+    let name = prop_str_lossy(scope, entry, "name").unwrap_or_default();
+    let elapsed = prop_f64(scope, entry, "startElapsed").unwrap_or(0.0);
     dispatch_animation_event(scope, global, el, "animationcancel", &name, elapsed);
 }
 
@@ -383,22 +365,15 @@ fn arm_iteration_timer(
     }
 }
 
-unsafe extern "C" fn cb_anim_iter_timer(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(cfg) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_anim_iter_timer(scope, args) {
+    let Some(cfg) = as_arr(args.data()) else {
         return;
     };
     let global = scope.get_current_context().global(scope);
     let (Some(state), Some(el), Some(entry)) = (
-        cfg.get_index(scope, 0)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok()),
-        cfg.get_index(scope, 1)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        cfg.get_index(scope, 2)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        idx_arr(scope, cfg, 0),
+        idx_obj(scope, cfg, 1),
+        idx_obj(scope, cfg, 2),
     ) else {
         return;
     };
@@ -414,30 +389,12 @@ unsafe extern "C" fn cb_anim_iter_timer(info: *const FunctionCallbackInfo) {
     }
     let null_v: Local<v8::Value> = v8::null(scope).into();
     set_prop(scope, entry, "iterTimer", null_v);
-    let name = cfg
-        .get_index(scope, 3)
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    let delay = cfg
-        .get_index(scope, 4)
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0);
-    let duration = cfg
-        .get_index(scope, 5)
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0);
-    let infinite = cfg
-        .get_index(scope, 6)
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(false);
-    let iterations = cfg
-        .get_index(scope, 7)
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(1.0);
-    let k = cfg
-        .get_index(scope, 8)
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(1.0);
+    let name = idx_str_lossy(scope, cfg, 3).unwrap_or_default();
+    let delay = idx_f64(scope, cfg, 4).unwrap_or(0.0);
+    let duration = idx_f64(scope, cfg, 5).unwrap_or(0.0);
+    let infinite = idx_bool(scope, cfg, 6);
+    let iterations = idx_f64(scope, cfg, 7).unwrap_or(1.0);
+    let k = idx_f64(scope, cfg, 8).unwrap_or(1.0);
     dispatch_animation_event(
         scope,
         global,
@@ -464,24 +421,17 @@ unsafe extern "C" fn cb_anim_iter_timer(info: *const FunctionCallbackInfo) {
             },
         );
     }
-}
+});
 
-unsafe extern "C" fn cb_anim_end_timer(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(cfg) = Local::<v8::Array>::try_from(args.data()) else {
+webidl_cb!(fn cb_anim_end_timer(scope, args) {
+    let Some(cfg) = as_arr(args.data()) else {
         return;
     };
     let global = scope.get_current_context().global(scope);
     let (Some(state), Some(el), Some(entry)) = (
-        cfg.get_index(scope, 0)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok()),
-        cfg.get_index(scope, 1)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        cfg.get_index(scope, 2)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        idx_arr(scope, cfg, 0),
+        idx_obj(scope, cfg, 1),
+        idx_obj(scope, cfg, 2),
     ) else {
         return;
     };
@@ -501,24 +451,15 @@ unsafe extern "C" fn cb_anim_end_timer(info: *const FunctionCallbackInfo) {
         set_prop(scope, entry, "iterTimer", null_v);
     }
     let _ = tracked.delete(scope, nid);
-    let name = cfg
-        .get_index(scope, 3)
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    let start_elapsed = cfg
-        .get_index(scope, 4)
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0);
-    let end_elapsed = cfg
-        .get_index(scope, 5)
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0);
+    let name = idx_str_lossy(scope, cfg, 3).unwrap_or_default();
+    let start_elapsed = idx_f64(scope, cfg, 4).unwrap_or(0.0);
+    let end_elapsed = idx_f64(scope, cfg, 5).unwrap_or(0.0);
     if !node_in_document(scope, global, el.into()) {
         dispatch_animation_event(scope, global, el, "animationcancel", &name, start_elapsed);
         return;
     }
     dispatch_animation_event(scope, global, el, "animationend", &name, end_elapsed);
-}
+});
 
 fn start_animation(
     scope: &mut v8::PinScope<'_, '_>,
@@ -531,10 +472,8 @@ fn start_animation(
     let start_elapsed = if facts.delay < 0.0 { -facts.delay } else { 0.0 };
     let entry = v8::Object::new(scope);
     set_prop(scope, entry, "el", el.into());
-    let nv = v8_str(scope, name);
-    set_prop(scope, entry, "name", nv.into());
-    let sev = v8::Number::new(scope, start_elapsed);
-    set_prop(scope, entry, "startElapsed", sev.into());
+    set_prop_str(scope, entry, "name", name);
+    set_prop_f64(scope, entry, "startElapsed", start_elapsed);
     let null_v: Local<v8::Value> = v8::null(scope).into();
     set_prop(scope, entry, "endTimer", null_v);
     set_prop(scope, entry, "iterTimer", null_v);
@@ -600,9 +539,7 @@ fn animation_check_one(
     let Some(nid) = get_prop(scope, el, "_nid") else {
         return;
     };
-    let existing = tracked
-        .get(scope, nid)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let existing = tracked.get(scope, nid).and_then(as_obj);
     if existing.is_none() && anim_cannot_animate(scope, global, state, el, false) {
         if let Some(started) = st_obj(scope, state, ST_ANIM_STARTED) {
             let _ = call_method(scope, started, "delete", &[el.into()]);
@@ -633,9 +570,9 @@ fn animation_check_one(
     let started = st_obj(scope, state, ST_ANIM_STARTED);
     let prev = started
         .and_then(|wm| wm_get(scope, wm, el.into()))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        .and_then(as_obj);
     if let Some(p) = prev {
-        let pname = get_prop(scope, p, "name").map(|v| v.to_rust_string_lossy(scope));
+        let pname = prop_str_lossy(scope, p, "name");
         if pname.as_deref() != facts.name.as_deref() {
             if let Some(wm) = started {
                 let _ = call_method(scope, wm, "delete", &[el.into()]);
@@ -654,15 +591,13 @@ fn animation_check_one(
         if existing.is_none() || existing_name.as_deref() != Some(name.as_str()) {
             if existing.is_none() {
                 if let Some(p) = prev {
-                    let pname = get_prop(scope, p, "name").map(|v| v.to_rust_string_lossy(scope));
+                    let pname = prop_str_lossy(scope, p, "name");
                     if pname.as_deref() == Some(name.as_str()) {
                         let last_ins = st_obj(scope, state, ST_ANIM_LAST_INSERT)
                             .and_then(|wm| wm_get(scope, wm, el.into()))
                             .and_then(|v| v.int32_value(scope))
                             .unwrap_or(0);
-                        let pgen = get_prop(scope, p, "gen")
-                            .and_then(|v| v.int32_value(scope))
-                            .unwrap_or(0);
+                        let pgen = prop_i32(scope, p, "gen").unwrap_or(0);
                         if last_ins <= pgen {
                             return;
                         }
@@ -671,11 +606,9 @@ fn animation_check_one(
             }
             if let Some(wm) = started {
                 let rec = v8::Object::new(scope);
-                let nv = v8_str(scope, name);
-                set_prop(scope, rec, "name", nv.into());
+                set_prop_str(scope, rec, "name", name);
                 let cur_gen = st_i32(scope, state, ST_ANIM_INSERT_GEN);
-                let gv = v8::Integer::new(scope, cur_gen);
-                set_prop(scope, rec, "gen", gv.into());
+                set_prop_i32(scope, rec, "gen", cur_gen);
                 wm_set(scope, wm, el.into(), rec.into());
             }
             start_animation(scope, global, state, el, name, &facts);
@@ -709,7 +642,7 @@ fn drain_deferred_animation_checks(
             break;
         };
         let _ = def.delete(scope, first);
-        if let Ok(el) = Local::<v8::Object>::try_from(first) {
+        if let Some(el) = as_obj(first) {
             animation_check_in(scope, global, state, el, false);
         }
     }
@@ -729,7 +662,7 @@ pub(super) fn cancel_animations_in_subtree(
     if tracked.size() == 0 {
         return;
     }
-    if get_prop(scope, root, "nodeType").and_then(|v| v.int32_value(scope)) != Some(1) {
+    if prop_i32(scope, root, "nodeType") != Some(1) {
         return;
     }
     let flat = tracked.as_array(scope);
@@ -739,10 +672,7 @@ pub(super) fn cancel_animations_in_subtree(
         let nid = flat.get_index(scope, i);
         let st_v = flat.get_index(scope, i + 1);
         i += 2;
-        let (Some(nid), Some(entry)) = (
-            nid,
-            st_v.and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        ) else {
+        let (Some(nid), Some(entry)) = (nid, st_v.and_then(as_obj)) else {
             continue;
         };
         let hit = if let Some(ss) = scan_set {
@@ -767,10 +697,10 @@ pub(super) fn animation_check_in(
     root: Local<'_, v8::Object>,
     solo: bool,
 ) {
-    if get_prop(scope, root, "nodeType").and_then(|v| v.int32_value(scope)) != Some(1) {
+    if prop_i32(scope, root, "nodeType") != Some(1) {
         return;
     }
-    if !get_prop(scope, root, "isConnected").is_some_and(|v| v.boolean_value(scope)) {
+    if !prop_bool(scope, root, "isConnected") {
         return;
     }
     if st_i32(scope, state, ST_ANIM_SCAN_DEPTH) > 0 {
@@ -782,10 +712,9 @@ pub(super) fn animation_check_in(
     if !animation_css_gate(scope, global, state) {
         if let Some(tracked) = st_map(scope, state, ST_ANIM_TRACKED) {
             if tracked.size() > 0 {
-                if let Some(de) = get_prop(scope, global, "document")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                if let Some(de) = prop_obj(scope, global, "document")
                     .and_then(|d| get_prop(scope, d, "documentElement"))
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .and_then(as_obj)
                 {
                     cancel_animations_in_subtree(scope, global, state, de, None);
                 }
@@ -798,10 +727,9 @@ pub(super) fn animation_check_in(
     }
     if st_i32(scope, state, ST_ANIM_CSS_TRANSITION) > 0 {
         st_set_i32(scope, state, ST_ANIM_CSS_TRANSITION, 0);
-        if let Some(de) = get_prop(scope, global, "document")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        if let Some(de) = prop_obj(scope, global, "document")
             .and_then(|d| get_prop(scope, d, "documentElement"))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
         {
             if !root.strict_equals(de.into()) {
                 st_set_i32(scope, state, ST_ANIM_SCAN_DEPTH, 1);
@@ -838,10 +766,9 @@ pub(super) fn animation_check_in(
                 .unwrap_or(0)
         };
         if !solo {
-            if let (Some(ops), Some(rnid)) = (
-                get_prop(tc, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-                get_prop(tc, root, "_nid"),
-            ) {
+            if let (Some(ops), Some(rnid)) =
+                (prop_obj(tc, global, "_OPS"), get_prop(tc, root, "_nid"))
+            {
                 let m3 = v8::Integer::new(tc, 3);
                 let has_elem_child = call_method(tc, ops, "op_element_nav", &[rnid, m3.into()])
                     .and_then(|v| v.int32_value(tc))
@@ -852,7 +779,7 @@ pub(super) fn animation_check_in(
                         let sv = v8_str(tc, sel);
                         if let Some(ids) =
                             call_method(tc, ops, "op_query_selector_all", &[rnid, sv.into()])
-                                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                                .and_then(as_arr)
                         {
                             let ilen = ids.length();
                             for i in 0..ilen {
@@ -902,10 +829,7 @@ pub(super) fn animation_check_in(
             if idx < 0 || (idx as u32) >= wlen {
                 break;
             }
-            if let Some(el) = walk
-                .get_index(tc, idx as u32)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(el) = idx_obj(tc, walk, idx as u32) {
                 animation_check_one(tc, global, state, el);
             }
             if tc.has_caught() {
@@ -921,15 +845,12 @@ pub(super) fn animation_check_in(
 }
 
 fn push_hide(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>, name: &str) {
-    let hl = get_prop(scope, global, "__diting_hide_list")
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        .unwrap_or_else(|| {
-            let a = v8::Array::new(scope, 0);
-            let k = v8_str(scope, "__diting_hide_list");
-            let _ =
-                global.define_own_property(scope, k.into(), a.into(), PropertyAttribute::DONT_ENUM);
-            a
-        });
+    let hl = prop_arr(scope, global, "__diting_hide_list").unwrap_or_else(|| {
+        let a = v8::Array::new(scope, 0);
+        let k = v8_str(scope, "__diting_hide_list");
+        let _ = global.define_own_property(scope, k.into(), a.into(), PropertyAttribute::DONT_ENUM);
+        a
+    });
     let len = hl.length();
     let nv = v8_str(scope, name);
     hl.set_index(scope, len, nv.into());

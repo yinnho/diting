@@ -15,6 +15,7 @@ use super::dispatch::{
     cb_static_set, cb_stub_promise, cb_stub_sync,
 };
 use super::registry::{encode_ref, iter_segments};
+use super::v8_util::{as_fn, as_obj, istr};
 use std::collections::HashMap;
 use v8::{FunctionCallbackInfo, FunctionTemplate, Local, Name, PropertyAttribute};
 
@@ -291,7 +292,7 @@ pub fn install_segment(
 
     // Pass 2: materialize constructor functions, chain inheritance, wire aliases.
     let mut fns: Vec<Option<Local<v8::Function>>> = Vec::with_capacity(reg.ifaces.len());
-    let proto_key = v8::String::new(scope, "prototype").unwrap();
+    let proto_key = istr(scope, b"prototype");
     for (ii, it) in reg.ifaces.iter().enumerate() {
         let Some(tmpl) = templates[ii] else {
             fns.push(None);
@@ -305,16 +306,10 @@ pub fn install_segment(
                 f.set_prototype(scope, pf.into());
             }
         }
-        if let Some(proto_obj) = f
-            .get(scope, proto_key.into())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(proto_obj) = f.get(scope, proto_key.into()).and_then(as_obj) {
             if it.flags.contains(IfaceFlags::ERROR_LIKE) {
-                let ek = v8::String::new(scope, "Error").unwrap();
-                if let Some(err) = global
-                    .get(scope, ek.into())
-                    .and_then(|e| Local::<v8::Object>::try_from(e).ok())
-                {
+                let ek = istr(scope, b"Error");
+                if let Some(err) = global.get(scope, ek.into()).and_then(as_obj) {
                     if let Some(ep) = err.get(scope, proto_key.into()) {
                         proto_obj.set_prototype(scope, ep);
                     }
@@ -406,24 +401,24 @@ pub fn patch_missing_segment(
     segment: u8,
     reg: &'static WebIdlRegistry,
 ) {
-    let obj_k = v8::String::new(scope, "Object").unwrap();
-    let dp_k = v8::String::new(scope, "defineProperty").unwrap();
+    let obj_k = istr(scope, b"Object");
+    let dp_k = istr(scope, b"defineProperty");
     let Some(define_prop) = global
         .get(scope, obj_k.into())
-        .and_then(|o| Local::<v8::Object>::try_from(o).ok())
+        .and_then(as_obj)
         .and_then(|o| o.get(scope, dp_k.into()))
-        .and_then(|f| Local::<v8::Function>::try_from(f).ok())
+        .and_then(as_fn)
     else {
         return;
     };
 
-    let proto_k = v8::String::new(scope, "prototype").unwrap();
-    let k_get = v8::String::new(scope, "get").unwrap();
-    let k_set = v8::String::new(scope, "set").unwrap();
-    let k_val = v8::String::new(scope, "value").unwrap();
-    let k_enum = v8::String::new(scope, "enumerable").unwrap();
-    let k_conf = v8::String::new(scope, "configurable").unwrap();
-    let k_writ = v8::String::new(scope, "writable").unwrap();
+    let proto_k = istr(scope, b"prototype");
+    let k_get = istr(scope, b"get");
+    let k_set = istr(scope, b"set");
+    let k_val = istr(scope, b"value");
+    let k_enum = istr(scope, b"enumerable");
+    let k_conf = istr(scope, b"configurable");
+    let k_writ = istr(scope, b"writable");
     let v_true: Local<v8::Value> = v8::Boolean::new(scope, true).into();
     let v_false: Local<v8::Value> = v8::Boolean::new(scope, false).into();
     let v_undef: Local<v8::Value> = v8::undefined(scope).into();
@@ -549,14 +544,11 @@ pub fn patch_missing_segment(
         let Some(ctor_v) = global.get(scope, cname.into()) else {
             continue;
         };
-        let Ok(ctor_fn) = Local::<v8::Function>::try_from(ctor_v) else {
+        let Some(ctor_fn) = as_fn(ctor_v) else {
             continue;
         };
         let ctor_obj: Local<v8::Object> = ctor_fn.into();
-        if let Some(proto_obj) = ctor_obj
-            .get(scope, proto_k.into())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(proto_obj) = ctor_obj.get(scope, proto_k.into()).and_then(as_obj) {
             let (p_start, p_len) = it.proto_members;
             for offset in 0..p_len {
                 let midx = p_start + offset;

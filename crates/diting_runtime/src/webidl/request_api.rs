@@ -10,8 +10,9 @@ use super::headers_api::{
     headers_add_raw, headers_copy, headers_has_raw, headers_make, is_cors_safelisted_ct,
     is_http_token,
 };
+use super::v8_util::{as_arr, as_fn, as_obj, idx_arr, istr, webidl_cb};
 use super::value_families::{is_instance_of_global, reflect_construct, require_args, require_new};
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::Local;
 
 const RPRE: &str = "Failed to construct 'Request'";
 
@@ -27,7 +28,7 @@ pub(super) fn get_req_slot<'s>(
     if this.is_object() {
         if let Some(s) = ctx_obj(scope, fctx, 0)
             .and_then(|wm| wm_get(scope, wm, this))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
         {
             return Some(s);
         }
@@ -101,28 +102,21 @@ fn read_req_enum(
 
 use super::blob_form_d1e::get_prop;
 
-pub(super) unsafe extern "C" fn cb_req_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-
+webidl_cb!(pub(super) fn cb_req_ctor(scope, args, mut rv) {
     if !require_new(scope, &args, RPRE) {
         return;
     }
     if !require_args(scope, args.length(), 1, RPRE) {
         return;
     }
-    let Some(fctx) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(fctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
     let init = args.get(1);
     let init_obj = if init.is_undefined() || init.is_null() {
         v8::Object::new(scope)
     } else if init.is_object() || init.is_function() {
-        let Ok(o) = Local::<v8::Object>::try_from(init) else {
+        let Some(o) = as_obj(init) else {
             return;
         };
         o
@@ -141,7 +135,7 @@ pub(super) unsafe extern "C" fn cb_req_ctor(info: *const FunctionCallbackInfo) {
         .then(|| ctx_obj(scope, fctx, 0))
         .flatten()
         .and_then(|wm| wm_get(scope, wm, input))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        .and_then(as_obj);
 
     let (
         url,
@@ -155,7 +149,7 @@ pub(super) unsafe extern "C" fn cb_req_ctor(info: *const FunctionCallbackInfo) {
         mut integrity,
         mut keepalive,
     ) = if let Some(f) = from {
-        let kk = v8::String::new(scope, "keepalive").unwrap();
+        let kk = istr(scope, b"keepalive");
         let ka = f
             .get(scope, kk.into())
             .map(|v| v.boolean_value(scope))
@@ -319,10 +313,10 @@ pub(super) unsafe extern "C" fn cb_req_ctor(info: *const FunctionCallbackInfo) {
                 return;
             };
             let global = scope.get_current_context().global(scope);
-            let lk = v8::String::new(scope, "location").unwrap();
+            let lk = istr(scope, b"location");
             let loc_origin = global
                 .get(scope, lk.into())
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
                 .map(|o| get_str(scope, o, "origin"))
                 .unwrap_or_default();
             referrer = if get_str(scope, ru, "origin") == loc_origin {
@@ -375,7 +369,7 @@ pub(super) unsafe extern "C" fn cb_req_ctor(info: *const FunctionCallbackInfo) {
             );
             return;
         }
-        let Ok(so) = Local::<v8::Object>::try_from(signal_v) else {
+        let Some(so) = as_obj(signal_v) else {
             return;
         };
         let Some(fs) = follow_signal(scope, so) else {
@@ -383,12 +377,8 @@ pub(super) unsafe extern "C" fn cb_req_ctor(info: *const FunctionCallbackInfo) {
         };
         fs
     } else if signal_v.is_undefined() && from.is_some() {
-        let sk = v8::String::new(scope, "signal").unwrap();
-        let Some(prev_s) = from
-            .unwrap()
-            .get(scope, sk.into())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let sk = istr(scope, b"signal");
+        let Some(prev_s) = from.unwrap().get(scope, sk.into()).and_then(as_obj) else {
             return;
         };
         let Some(fs) = follow_signal(scope, prev_s) else {
@@ -396,15 +386,15 @@ pub(super) unsafe extern "C" fn cb_req_ctor(info: *const FunctionCallbackInfo) {
         };
         fs
     } else {
-        let ack = v8::String::new(scope, "AbortController").unwrap();
+        let ack = istr(scope, b"AbortController");
         let Some(ac) = global
             .get(scope, ack.into())
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            .and_then(as_fn)
             .and_then(|f| f.new_instance(scope, &[]))
         else {
             return;
         };
-        let sk = v8::String::new(scope, "signal").unwrap();
+        let sk = istr(scope, b"signal");
         ac.get(scope, sk.into())
             .unwrap_or_else(|| v8::undefined(scope).into())
     };
@@ -423,11 +413,8 @@ pub(super) unsafe extern "C" fn cb_req_ctor(info: *const FunctionCallbackInfo) {
         };
         h
     } else if let Some(f) = from {
-        let hk = v8::String::new(scope, "headers").unwrap();
-        let Some(fh) = f
-            .get(scope, hk.into())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let hk = istr(scope, b"headers");
+        let Some(fh) = f.get(scope, hk.into()).and_then(as_obj) else {
             return;
         };
         let Some(h) = headers_copy(scope, hctx, fh, Some(guard)) else {
@@ -475,14 +462,12 @@ pub(super) unsafe extern "C" fn cb_req_ctor(info: *const FunctionCallbackInfo) {
         implied_ct = ct;
         make_rec(scope, body_o)
     } else if let Some(f) = from {
-        let rk = v8::String::new(scope, "rec").unwrap();
-        let bk = v8::String::new(scope, "body").unwrap();
-        let from_rec = f
-            .get(scope, rk.into())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        let rk = istr(scope, b"rec");
+        let bk = istr(scope, b"body");
+        let from_rec = f.get(scope, rk.into()).and_then(as_obj);
         let from_body = from_rec
             .and_then(|r| r.get(scope, bk.into()))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            .and_then(as_obj);
         if let (Some(fr), Some(fb)) = (from_rec, from_body) {
             if matches!(method.as_str(), "GET" | "HEAD") {
                 fail(
@@ -492,7 +477,7 @@ pub(super) unsafe extern "C" fn cb_req_ctor(info: *const FunctionCallbackInfo) {
                 );
                 return;
             }
-            let sk = v8::String::new(scope, "stream").unwrap();
+            let sk = istr(scope, b"stream");
             let from_is_stream = fb
                 .get(scope, sk.into())
                 .is_some_and(|v| !v.is_null_or_undefined());
@@ -512,7 +497,7 @@ pub(super) unsafe extern "C" fn cb_req_ctor(info: *const FunctionCallbackInfo) {
                 );
                 return;
             }
-            let uk = v8::String::new(scope, "used").unwrap();
+            let uk = istr(scope, b"used");
             let tv: Local<v8::Value> = v8::Boolean::new(scope, true).into();
             fr.set(scope, uk.into(), tv);
             make_rec(scope, Some(fb))
@@ -544,23 +529,22 @@ pub(super) unsafe extern "C" fn cb_req_ctor(info: *const FunctionCallbackInfo) {
     set_str(scope, slot, "cache", &cache);
     set_str(scope, slot, "redirect", &redirect);
     set_str(scope, slot, "integrity", &integrity);
-    let kk = v8::String::new(scope, "keepalive").unwrap();
+    let kk = istr(scope, b"keepalive");
     let kav: Local<v8::Value> = v8::Boolean::new(scope, keepalive).into();
     slot.set(scope, kk.into(), kav);
-    let hk = v8::String::new(scope, "headers").unwrap();
+    let hk = istr(scope, b"headers");
     slot.set(scope, hk.into(), headers.into());
-    let sk = v8::String::new(scope, "signal").unwrap();
+    let sk = istr(scope, b"signal");
     slot.set(scope, sk.into(), signal);
-    let rk = v8::String::new(scope, "rec").unwrap();
+    let rk = istr(scope, b"rec");
     slot.set(scope, rk.into(), rec.into());
     if let Some(wm) = ctx_obj(scope, fctx, 0) {
         wm_set(scope, wm, self_v, slot.into());
     }
     if url.len() >= 5 && url.as_bytes()[..5].eq_ignore_ascii_case(b"blob:") {
-        if let Ok(self_o) = Local::<v8::Object>::try_from(self_v) {
-            let snap_k = v8::String::new(scope, "_blobSnap").unwrap();
-            let inherited = Local::<v8::Object>::try_from(args.get(0))
-                .ok()
+        if let Some(self_o) = as_obj(self_v) {
+            let snap_k = istr(scope, b"_blobSnap");
+            let inherited = as_obj(args.get(0))
                 .and_then(|o| o.get(scope, snap_k.into()))
                 .filter(|v| v.is_object());
             let snap = inherited.or_else(|| {
@@ -576,8 +560,8 @@ pub(super) unsafe extern "C" fn cb_req_ctor(info: *const FunctionCallbackInfo) {
                     }
                 }
                 let u8a = v8::Uint8Array::new(scope, ab, 0, entry.bytes.len())?;
-                let bk = v8::String::new(scope, "_bytes").unwrap();
-                let tk = v8::String::new(scope, "type").unwrap();
+                let bk = istr(scope, b"_bytes");
+                let tk = istr(scope, b"type");
                 let tv = v8::String::new(scope, &entry.mime).unwrap();
                 let _ = sb.set(scope, bk.into(), u8a.into());
                 let _ = sb.set(scope, tk.into(), tv.into());
@@ -593,27 +577,17 @@ pub(super) unsafe extern "C" fn cb_req_ctor(info: *const FunctionCallbackInfo) {
             }
         }
     }
-    ReturnValue::from_function_callback_info(info).set(self_v);
-}
+    rv.set(self_v);
+});
 
-pub(super) unsafe extern "C" fn cb_req_getter(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let Some(pair) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(pub(super) fn cb_req_getter(scope, args, mut rv) {
+    let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
     let Some(tag_v) = pair.get_index(scope, 0) else {
         return;
     };
-    let Some(fctx) = pair
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(fctx) = idx_arr(scope, pair, 1) else {
         return;
     };
     let Some(s) = get_req_slot(scope, fctx, args.this().into()) else {
@@ -625,25 +599,22 @@ pub(super) unsafe extern "C" fn cb_req_getter(info: *const FunctionCallbackInfo)
         }
         return;
     }
-    let rk = v8::String::new(scope, "rec").unwrap();
+    let rk = istr(scope, b"rec");
     match tag_v.int32_value(scope).unwrap_or(-1) {
-        1 => rv.set(v8::String::new(scope, "").unwrap().into()),
-        2 => rv.set(v8::String::new(scope, "half").unwrap().into()),
+        1 => rv.set(istr(scope, b"").into()),
+        2 => rv.set(istr(scope, b"half").into()),
         3 => rv.set(v8::Boolean::new(scope, false).into()),
-        4 => rv.set(v8::String::new(scope, "unknown").unwrap().into()),
+        4 => rv.set(istr(scope, b"unknown").into()),
         5 => {
             let used = s
                 .get(scope, rk.into())
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(as_obj)
                 .map(|r| is_disturbed(scope, r))
                 .unwrap_or(false);
             rv.set(v8::Boolean::new(scope, used).into());
         }
         6 => {
-            if let Some(rec) = s
-                .get(scope, rk.into())
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(rec) = s.get(scope, rk.into()).and_then(as_obj) {
                 if let Some(st) = own_stream(scope, rec) {
                     rv.set(st);
                 }
@@ -651,17 +622,10 @@ pub(super) unsafe extern "C" fn cb_req_getter(info: *const FunctionCallbackInfo)
         }
         _ => {}
     }
-}
+});
 
-pub(super) unsafe extern "C" fn cb_req_take(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let Some(fctx) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(pub(super) fn cb_req_take(scope, args, mut rv) {
+    let Some(fctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
     let Some(resolver) = v8::PromiseResolver::new(scope) else {
@@ -674,19 +638,16 @@ pub(super) unsafe extern "C" fn cb_req_take(info: *const FunctionCallbackInfo) {
         .then(|| ctx_obj(scope, fctx, 0))
         .flatten()
         .and_then(|wm| wm_get(scope, wm, req))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        .and_then(as_obj);
     let Some(s) = s else {
         let nv: Local<v8::Value> = v8::null(scope).into();
         resolver.resolve(scope, nv);
         rv.set(promise.into());
         return;
     };
-    let rk = v8::String::new(scope, "rec").unwrap();
-    let bk = v8::String::new(scope, "body").unwrap();
-    let Some(rec) = s
-        .get(scope, rk.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let rk = istr(scope, b"rec");
+    let bk = istr(scope, b"body");
+    let Some(rec) = s.get(scope, rk.into()).and_then(as_obj) else {
         let nv: Local<v8::Value> = v8::null(scope).into();
         resolver.resolve(scope, nv);
         rv.set(promise.into());
@@ -713,10 +674,10 @@ pub(super) unsafe extern "C" fn cb_req_take(info: *const FunctionCallbackInfo) {
         rv.set(promise.into());
         return;
     }
-    let uk = v8::String::new(scope, "used").unwrap();
+    let uk = istr(scope, b"used");
     let tv: Local<v8::Value> = v8::Boolean::new(scope, true).into();
     rec.set(scope, uk.into(), tv);
     if let Some(dp) = drain_body(scope, rec) {
         rv.set(dp.into());
     }
-}
+});

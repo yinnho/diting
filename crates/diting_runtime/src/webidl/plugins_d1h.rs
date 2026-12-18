@@ -41,7 +41,9 @@ pub(crate) fn plugins_d1h_external_refs() -> [RawCb; 26] {
     ]
 }
 
-use super::v8_util::read_slot_obj;
+use super::v8_util::{
+    as_arr, as_obj, idx_obj, prop_fn, prop_obj, prop_u32, read_slot_obj, webidl_cb,
+};
 
 use super::v8_util::define_hidden_live_accessor;
 
@@ -73,12 +75,7 @@ fn set_to_string_tag_data(
 // 1. plugins.js
 // ============================================================================
 
-unsafe extern "C" fn cb_plugin_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_plugin_ctor(scope, global, args) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(wm) = read_slot_obj(scope, global, slot) else {
         return;
@@ -95,7 +92,7 @@ unsafe extern "C" fn cb_plugin_ctor(info: *const FunctionCallbackInfo) {
             for m in items {
                 def_data_prop(scope, this, &n.to_string(), m, true);
                 n += 1;
-                if let Ok(mo) = Local::<v8::Object>::try_from(m) {
+                if let Some(mo) = as_obj(m) {
                     if let Some(tv) = get_prop(scope, mo, "type")
                         .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
                     {
@@ -109,7 +106,7 @@ unsafe extern "C" fn cb_plugin_ctor(info: *const FunctionCallbackInfo) {
     let lv = v8::Integer::new_from_unsigned(scope, n);
     set_prop(scope, st, "length", lv.into());
     wm_set(scope, wm, this.into(), st.into());
-}
+});
 
 fn read_wm_prop(info: *const FunctionCallbackInfo, prop: &str) {
     let info = unsafe { &*info };
@@ -120,7 +117,7 @@ fn read_wm_prop(info: *const FunctionCallbackInfo, prop: &str) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     if let Some(val) = read_slot_obj(scope, global, slot)
         .and_then(|wm| wm_get(scope, wm, args.this().into()))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .and_then(|st| get_prop(scope, st, prop))
     {
         ReturnValue::from_function_callback_info(info).set(val);
@@ -140,11 +137,7 @@ unsafe extern "C" fn cb_plugin_length_get(info: *const FunctionCallbackInfo) {
     read_wm_prop(info, "length");
 }
 
-unsafe extern "C" fn cb_plugin_item(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_plugin_item(scope, args, mut rv) {
     let Some(idx) = args.get(0).uint32_value(scope) else {
         return;
     };
@@ -153,41 +146,27 @@ unsafe extern "C" fn cb_plugin_item(info: *const FunctionCallbackInfo) {
         .get_index(scope, idx)
         .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
         .unwrap_or_else(|| v8::null(scope).into());
-    ReturnValue::from_function_callback_info(info).set(out);
-}
+    rv.set(out);
+});
 
-unsafe extern "C" fn cb_plugin_named_item(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_plugin_named_item(scope, args, mut rv) {
     let this = args.this();
     let needle = args.get(0);
-    let len = get_prop(scope, this, "length")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
+    let len = prop_u32(scope, this, "length").unwrap_or(0);
     for i in 0..len {
-        if let Some(item) = this
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(item) = idx_obj(scope, this, i) {
             if let Some(tv) = get_prop(scope, item, "type") {
                 if tv.strict_equals(needle) {
-                    ReturnValue::from_function_callback_info(info).set(item.into());
+                    rv.set(item.into());
                     return;
                 }
             }
         }
     }
-    ReturnValue::from_function_callback_info(info).set(v8::null(scope).into());
-}
+    rv.set(v8::null(scope).into());
+});
 
-unsafe extern "C" fn cb_mime_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_mime_ctor(scope, global, args) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(wm) = read_slot_obj(scope, global, slot) else {
         return;
@@ -198,7 +177,7 @@ unsafe extern "C" fn cb_mime_ctor(info: *const FunctionCallbackInfo) {
     set_prop(scope, st, "suffixes", args.get(2));
     set_prop(scope, st, "enabledPlugin", args.get(3));
     wm_set(scope, wm, args.this().into(), st.into());
-}
+});
 
 unsafe extern "C" fn cb_mime_type_get(info: *const FunctionCallbackInfo) {
     read_wm_prop(info, "type");
@@ -233,7 +212,7 @@ fn init_named_array_ctor(info: *const FunctionCallbackInfo, key_prop: &str) {
     }
     for i in 0..n {
         let item = args.get(i);
-        if let Ok(obj) = Local::<v8::Object>::try_from(item) {
+        if let Some(obj) = as_obj(item) {
             if let Some(kv) = get_prop(scope, obj, key_prop) {
                 let ks = kv.to_rust_string_lossy(scope);
                 let k_v8 = v8_str(scope, &ks);
@@ -262,7 +241,7 @@ fn arr_length_get(info: *const FunctionCallbackInfo) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let len = read_slot_obj(scope, global, slot)
         .and_then(|wm| wm_get(scope, wm, args.this().into()))
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        .and_then(as_arr)
         .map(|a| a.length())
         .unwrap_or(0);
     ReturnValue::from_function_callback_info(info)
@@ -293,13 +272,10 @@ fn arr_named_item(info: *const FunctionCallbackInfo, key_prop: &str) {
     let needle = args.get(0);
     if let Some(arr) = read_slot_obj(scope, global, slot)
         .and_then(|wm| wm_get(scope, wm, args.this().into()))
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        .and_then(as_arr)
     {
         for i in 0..arr.length() {
-            if let Some(item) = arr
-                .get_index(scope, i)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(item) = idx_obj(scope, arr, i) {
                 if let Some(kv) = get_prop(scope, item, key_prop) {
                     if kv.strict_equals(needle) {
                         ReturnValue::from_function_callback_info(info).set(item.into());
@@ -318,14 +294,9 @@ unsafe extern "C" fn cb_plugin_arr_named_item(info: *const FunctionCallbackInfo)
 unsafe extern "C" fn cb_mime_arr_named_item(info: *const FunctionCallbackInfo) {
     arr_named_item(info, "type");
 }
-unsafe extern "C" fn cb_plugin_arr_refresh(_info: *const FunctionCallbackInfo) {}
+unsafe extern "C" fn cb_plugin_arr_refresh(_info: *const v8::FunctionCallbackInfo) {}
 
-unsafe extern "C" fn cb_build_pdf_persona(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_build_pdf_persona(scope, global, args) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(state) = read_slot_obj(scope, global, slot) else {
         return;
@@ -335,24 +306,16 @@ unsafe extern "C" fn cb_build_pdf_persona(info: *const FunctionCallbackInfo) {
             return;
         }
     }
-    let Some(mt_ctor) =
-        get_prop(scope, global, "MimeType").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(mt_ctor) = prop_fn(scope, global, "MimeType") else {
         return;
     };
-    let Some(mta_ctor) = get_prop(scope, global, "MimeTypeArray")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(mta_ctor) = prop_fn(scope, global, "MimeTypeArray") else {
         return;
     };
-    let Some(pl_ctor) =
-        get_prop(scope, global, "Plugin").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(pl_ctor) = prop_fn(scope, global, "Plugin") else {
         return;
     };
-    let Some(pla_ctor) = get_prop(scope, global, "PluginArray")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
+    let Some(pla_ctor) = prop_fn(scope, global, "PluginArray") else {
         return;
     };
     let desc = v8_str(scope, "Portable Document Format");
@@ -397,67 +360,45 @@ unsafe extern "C" fn cb_build_pdf_persona(info: *const FunctionCallbackInfo) {
         return;
     };
     if let (Some(mime_wm), Some(p0)) = (
-        get_prop(scope, state, "mimeWm").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        prop_obj(scope, state, "mimeWm"),
         plugins_inst.get_index(scope, 0),
     ) {
         for mt in [mt_app, mt_text] {
-            if let Some(st) = wm_get(scope, mime_wm, mt.into())
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
+            if let Some(st) = wm_get(scope, mime_wm, mt.into()).and_then(as_obj) {
                 set_prop(scope, st, "enabledPlugin", p0);
             }
         }
     }
     set_prop(scope, state, "mimes", mimes_inst.into());
     set_prop(scope, state, "plugins", plugins_inst.into());
-}
+});
 
-unsafe extern "C" fn cb_plugins_inst_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_plugins_inst_get(scope, global, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let out = read_slot_obj(scope, global, slot)
         .and_then(|st| get_prop(scope, st, "plugins"))
         .unwrap_or_else(|| v8::null(scope).into());
-    ReturnValue::from_function_callback_info(info).set(out);
-}
-unsafe extern "C" fn cb_plugins_inst_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+    rv.set(out);
+});
+webidl_cb!(fn cb_plugins_inst_set(scope, global, args) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     if let Some(st) = read_slot_obj(scope, global, slot) {
         set_prop(scope, st, "plugins", args.get(0));
     }
-}
-unsafe extern "C" fn cb_mimes_inst_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+});
+webidl_cb!(fn cb_mimes_inst_get(scope, global, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let out = read_slot_obj(scope, global, slot)
         .and_then(|st| get_prop(scope, st, "mimes"))
         .unwrap_or_else(|| v8::null(scope).into());
-    ReturnValue::from_function_callback_info(info).set(out);
-}
-unsafe extern "C" fn cb_mimes_inst_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+    rv.set(out);
+});
+webidl_cb!(fn cb_mimes_inst_set(scope, global, args) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     if let Some(st) = read_slot_obj(scope, global, slot) {
         set_prop(scope, st, "mimes", args.get(0));
     }
-}
+});
 
 pub fn install_plugins(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let Some(plugin_wm) = new_wm(scope, global) else {
@@ -484,9 +425,7 @@ pub fn install_plugins(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Objec
 
     // Plugin
     let plugin_ctor = mk_ctor(scope, cb_plugin_ctor, "Plugin", 4, p_v);
-    if let Some(pr) = get_prop(scope, plugin_ctor.into(), "prototype")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(pr) = prop_obj(scope, plugin_ctor.into(), "prototype") {
         def_acc_data(scope, pr, "name", cb_plugin_name_get, None, Some(p_v));
         def_acc_data(
             scope,
@@ -513,9 +452,7 @@ pub fn install_plugins(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Objec
 
     // MimeType
     let mime_ctor = mk_ctor(scope, cb_mime_ctor, "MimeType", 4, m_v);
-    if let Some(pr) = get_prop(scope, mime_ctor.into(), "prototype")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(pr) = prop_obj(scope, mime_ctor.into(), "prototype") {
         def_acc_data(scope, pr, "type", cb_mime_type_get, None, Some(m_v));
         def_acc_data(scope, pr, "description", cb_mime_desc_get, None, Some(m_v));
         def_acc_data(scope, pr, "suffixes", cb_mime_suffixes_get, None, Some(m_v));
@@ -533,9 +470,7 @@ pub fn install_plugins(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Objec
 
     // PluginArray
     let pa_ctor = mk_ctor(scope, cb_plugin_arr_ctor, "PluginArray", 0, pa_v);
-    if let Some(pr) = get_prop(scope, pa_ctor.into(), "prototype")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(pr) = prop_obj(scope, pa_ctor.into(), "prototype") {
         def_acc_data(
             scope,
             pr,
@@ -560,9 +495,7 @@ pub fn install_plugins(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Objec
 
     // MimeTypeArray
     let ma_ctor = mk_ctor(scope, cb_mime_arr_ctor, "MimeTypeArray", 0, ma_v);
-    if let Some(pr) = get_prop(scope, ma_ctor.into(), "prototype")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(pr) = prop_obj(scope, ma_ctor.into(), "prototype") {
         def_acc_data(
             scope,
             pr,

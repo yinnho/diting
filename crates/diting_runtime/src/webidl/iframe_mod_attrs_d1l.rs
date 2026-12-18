@@ -11,6 +11,10 @@ use super::iframe_runner_d1l::{
     cb_run_srcdoc_cb, eval_module_in_frame, iframe_promise_reject, resolve_iframe_module_url,
 };
 use super::iframe_scripts_d1l::resolve_iframe_import_map_spec;
+use super::v8_util::{
+    as_obj, idx_bool, idx_i32, idx_obj, idx_str, prop_fn, prop_i32, prop_map, prop_obj, prop_str,
+    set_prop_bool,
+};
 
 const IFRAME_ATTR_TYPE_PREFIX: &str = "__diting_imp_type__:";
 const IFRAME_ATTR_ERR_PREFIX: &str = "__diting_imp_err__:";
@@ -251,12 +255,12 @@ fn extract_iframe_import_type(
             (raw_spec.to_string(), None)
         };
     if ty_str.is_none() && opts_arg.is_object() {
-        if let Ok(opts) = Local::<v8::Object>::try_from(opts_arg) {
+        if let Some(opts) = as_obj(opts_arg) {
             let bag = get_prop(scope, opts, "with")
                 .filter(|v| !v.is_undefined())
                 .or_else(|| get_prop(scope, opts, "assert").filter(|v| !v.is_undefined()));
             if let Some(bv) = bag {
-                let Ok(bo) = Local::<v8::Object>::try_from(bv) else {
+                let Some(bo) = as_obj(bv) else {
                     return Err("Import options 'with' must be an object".to_string());
                 };
                 if let Some(keys) = bo.get_own_property_names(scope, Default::default()) {
@@ -294,9 +298,7 @@ pub(super) fn extract_response_content_type(
     scope: &mut v8::PinScope<'_, '_>,
     parsed_resp: Local<'_, v8::Object>,
 ) -> String {
-    let Some(hdrs) =
-        get_prop(scope, parsed_resp, "headers").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(hdrs) = prop_obj(scope, parsed_resp, "headers") else {
         return String::new();
     };
     if let Some(v) = get_prop(scope, hdrs, "content-type").filter(|v| v.is_string()) {
@@ -352,9 +354,8 @@ pub(super) fn is_iframe_js_mime(raw: &str) -> bool {
 }
 
 fn mark_module_fetch_error(scope: &mut v8::PinScope<'_, '_>, err: Local<'_, v8::Value>) {
-    if let Ok(o) = Local::<v8::Object>::try_from(err) {
-        let tr = v8::Boolean::new(scope, true);
-        set_prop(scope, o, "_ditingModuleFetchError", tr.into());
+    if let Some(o) = as_obj(err) {
+        set_prop_bool(scope, o, "_ditingModuleFetchError", true);
     }
 }
 
@@ -363,13 +364,12 @@ fn make_iframe_default_module_ns<'s>(
     global: Local<'_, v8::Object>,
     default_val: Local<'_, v8::Value>,
 ) -> Local<'s, v8::Object> {
-    let ns = get_prop(scope, global, "Object")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let ns = prop_obj(scope, global, "Object")
         .and_then(|oc| {
             let nv: Local<v8::Value> = v8::null(scope).into();
             call_method(scope, oc, "create", &[nv])
         })
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(as_obj)
         .unwrap_or_else(|| v8::Object::new(scope));
     set_prop(scope, ns, "default", default_val);
     let sym_tag = v8::Symbol::get_to_string_tag(scope);
@@ -389,8 +389,7 @@ fn resolve_iframe_typed_module<'s>(
     body: &str,
     url: &str,
 ) -> Option<Local<'s, v8::Value>> {
-    let pctor =
-        get_prop(scope, global, "Promise").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let pctor = prop_obj(scope, global, "Promise")?;
     let ess = mime_essence(content_type);
     let reject_fetch = |sc: &mut v8::PinScope<'s, '_>, msg: String| {
         let mv = v8_str(sc, &msg);
@@ -444,8 +443,7 @@ fn resolve_iframe_typed_module<'s>(
                     format!("Failed to load CSS module {url}: MIME type ({ess}) is not text/css"),
                 );
             }
-            let sheet_ctor = get_prop(scope, global, "CSSStyleSheet")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+            let sheet_ctor = prop_fn(scope, global, "CSSStyleSheet")?;
             let sheet = sheet_ctor.new_instance(scope, &[])?;
             let bs = v8_str(scope, body);
             let _ = call_method(scope, sheet, "replaceSync", &[bs.into()]);
@@ -470,25 +468,17 @@ pub(super) fn handle_iframe_mod_import(
     opts_arg: Local<'_, v8::Value>,
     rv: &mut ReturnValue<v8::Value>,
 ) {
-    let slot = ctx
-        .get_index(scope, 1)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
+    let slot = idx_i32(scope, ctx, 1).unwrap_or(-1);
     let (Some(el), Some(seq), Some(doc), Some(win), Some(base_v)) = (
-        ctx.get_index(scope, 2)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        idx_obj(scope, ctx, 2),
         ctx.get_index(scope, 3),
-        ctx.get_index(scope, 4)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        ctx.get_index(scope, 5)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        idx_obj(scope, ctx, 4),
+        idx_obj(scope, ctx, 5),
         ctx.get_index(scope, 6),
     ) else {
         return;
     };
-    let cred_inc = ctx
-        .get_index(scope, 7)
-        .is_some_and(|v| v.boolean_value(scope));
+    let cred_inc = idx_bool(scope, ctx, 7);
     let raw_spec = spec_arg
         .to_string(scope)
         .map(|s| s.to_rust_string_lossy(scope))
@@ -509,9 +499,7 @@ pub(super) fn handle_iframe_mod_import(
     let resolved = resolve_iframe_import_map_spec(scope, doc, &clean_spec, &base_u)
         .unwrap_or_else(|| resolve_iframe_module_url(&clean_spec, &base_u));
     let cache_k_s = format!("{mod_type}\0{resolved}");
-    if let Some(mc) =
-        get_prop(scope, win, "_iframeModCache").and_then(|v| Local::<v8::Map>::try_from(v).ok())
-    {
+    if let Some(mc) = prop_map(scope, win, "_iframeModCache") {
         let rk = v8_str(scope, &cache_k_s);
         if mc.has(scope, rk.into()).unwrap_or(false) {
             if let Some(cached) = mc.get(scope, rk.into()) {
@@ -575,18 +563,14 @@ pub(super) fn handle_iframe_mod_import(
         )
         .map(|e| (String::from_utf8_lossy(&e.bytes).into_owned(), e.mime))
         .or_else(|| {
-            let bo = get_prop(scope, global, "__blobObjs")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            let bo = prop_obj(scope, global, "__blobObjs")
                 .and_then(|m| get_prop(scope, m, &resolved))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+                .and_then(as_obj)?;
             let bv = get_prop(scope, bo, "_bytes")?;
             let view = Local::<v8::ArrayBufferView>::try_from(bv).ok()?;
             let mut raw = vec![0u8; view.byte_length()];
             view.copy_contents(&mut raw);
-            let mime = get_prop(scope, bo, "type")
-                .filter(|v| v.is_string())
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let mime = prop_str(scope, bo, "type").unwrap_or_default();
             Some((String::from_utf8_lossy(&raw).into_owned(), mime))
         });
         if let Some((code_s, mime)) = blob_opt {
@@ -617,10 +601,8 @@ pub(super) fn handle_iframe_mod_import(
     }
     let Some(ops) = ir_state(scope, global, slot)
         .and_then(|s| s.get_index(scope, 3))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .or_else(|| {
-            get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        })
+        .and_then(as_obj)
+        .or_else(|| prop_obj(scope, global, "_OPS"))
     else {
         let msg = v8_str(scope, &format!("Failed to load iframe module: {resolved}"));
         let err = v8::Exception::type_error(scope, msg);
@@ -657,7 +639,7 @@ pub(super) fn handle_iframe_mod_import(
             refp.into(),
         ],
     )
-    .and_then(|v| Local::<v8::Object>::try_from(v).ok()) else {
+    .and_then(as_obj) else {
         let msg = v8_str(scope, &format!("Failed to fetch iframe module: {resolved}"));
         let err = v8::Exception::type_error(scope, msg);
         mark_module_fetch_error(scope, err);
@@ -682,9 +664,7 @@ pub(super) fn handle_iframe_mod_import(
     dctx.set_index(scope, 8, cv.into());
     let then_fn = mk_fn(scope, cb_run_srcdoc_cb, "", 1, dctx.into());
     if let Some(mod_p) = call_method(scope, fetch_p, "then", &[then_fn.into()]) {
-        if let Some(mc) =
-            get_prop(scope, win, "_iframeModCache").and_then(|v| Local::<v8::Map>::try_from(v).ok())
-        {
+        if let Some(mc) = prop_map(scope, win, "_iframeModCache") {
             let ckv = v8_str(scope, &cache_k_s);
             let _ = mc.set(scope, ckv.into(), mod_p);
         }
@@ -700,47 +680,29 @@ pub(super) fn handle_iframe_mod_dep_fetched(
     arg0: Local<'_, v8::Value>,
     rv: &mut ReturnValue<v8::Value>,
 ) {
-    let slot = ctx
-        .get_index(scope, 1)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
+    let slot = idx_i32(scope, ctx, 1).unwrap_or(-1);
     let (Some(el), Some(seq), Some(doc), Some(win), Some(url_v)) = (
-        ctx.get_index(scope, 2)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        idx_obj(scope, ctx, 2),
         ctx.get_index(scope, 3),
-        ctx.get_index(scope, 4)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        ctx.get_index(scope, 5)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        idx_obj(scope, ctx, 4),
+        idx_obj(scope, ctx, 5),
         ctx.get_index(scope, 6),
     ) else {
         return;
     };
     let req_url = url_v.to_rust_string_lossy(scope);
-    let mod_type = ctx
-        .get_index(scope, 7)
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_else(|| "js".to_string());
-    let cred_inc = ctx
-        .get_index(scope, 8)
-        .is_some_and(|v| v.boolean_value(scope));
+    let mod_type = idx_str(scope, ctx, 7).unwrap_or_else(|| "js".to_string());
+    let cred_inc = idx_bool(scope, ctx, 8);
     let fetched = {
         v8::tc_scope!(let tc, scope);
         arg0.to_string(tc)
             .and_then(|s| v8::json::parse(tc, s))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(as_obj)
             .and_then(|p| {
-                let st = get_prop(tc, p, "status")
-                    .and_then(|v| v.int32_value(tc))
-                    .unwrap_or(0);
+                let st = prop_i32(tc, p, "status").unwrap_or(0);
                 if (200..=299).contains(&st) {
-                    let body = get_prop(tc, p, "body")
-                        .filter(|v| v.is_string())
-                        .map(|v| v.to_rust_string_lossy(tc))?;
-                    let final_u = get_prop(tc, p, "url")
-                        .filter(|v| v.is_string())
-                        .map(|v| v.to_rust_string_lossy(tc))
+                    let body = prop_str(tc, p, "body")?;
+                    let final_u = prop_str(tc, p, "url")
                         .filter(|u| !u.is_empty())
                         .unwrap_or_else(|| req_url.clone());
                     let ct = extract_response_content_type(tc, p);

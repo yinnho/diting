@@ -14,7 +14,8 @@ use super::desc::{
     StubReturn, WebIdlRegistry,
 };
 use super::registry::{resolve_iface, resolve_member};
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use super::v8_util::{as_fn, as_obj, istr, webidl_cb};
+use v8::{FunctionCallbackInfo, Local, ReturnValue};
 
 type RawCb = unsafe extern "C" fn(*const FunctionCallbackInfo);
 
@@ -308,7 +309,7 @@ pub fn unwrap_platform_proxy<'s>(
         if proxy.is_revoked() {
             return None;
         }
-        let handler = Local::<v8::Object>::try_from(proxy.get_handler(scope)).ok()?;
+        let handler = as_obj(proxy.get_handler(scope))?;
         if handler.is_proxy() {
             return None;
         }
@@ -316,7 +317,7 @@ pub fn unwrap_platform_proxy<'s>(
         if handler.has_private(scope, key) != Some(true) {
             return None;
         }
-        obj = Local::<v8::Object>::try_from(proxy.get_target(scope)).ok()?;
+        obj = as_obj(proxy.get_target(scope))?;
     }
     Some(obj)
 }
@@ -385,12 +386,12 @@ pub fn is_iface_instance(
     {
         let global = scope.get_current_context().global(scope);
         let k = v8::String::new(scope, iface.name).unwrap();
-        let pk = v8::String::new(scope, "prototype").unwrap();
+        let pk = istr(scope, b"prototype");
         let Some(proto) = global
             .get(scope, k.into())
-            .and_then(|c| Local::<v8::Object>::try_from(c).ok())
+            .and_then(as_obj)
             .and_then(|c| c.get(scope, pk.into()))
-            .and_then(|p| Local::<v8::Object>::try_from(p).ok())
+            .and_then(as_obj)
         else {
             return false;
         };
@@ -399,7 +400,7 @@ pub fn is_iface_instance(
             if p.strict_equals(proto.into()) {
                 return true;
             }
-            let Ok(po) = Local::<v8::Object>::try_from(p) else {
+            let Some(po) = as_obj(p) else {
                 break;
             };
             cur = po.get_prototype(scope);
@@ -555,13 +556,13 @@ fn stub_value<'s>(
         StubReturn::False => Some(v8::Boolean::new(scope, false).into()),
         StubReturn::True => Some(v8::Boolean::new(scope, true).into()),
         StubReturn::Zero => Some(v8::Integer::new(scope, 0).into()),
-        StubReturn::EmptyStr => Some(v8::String::new(scope, "").unwrap().into()),
+        StubReturn::EmptyStr => Some(istr(scope, b"").into()),
         StubReturn::Str(s) => Some(v8::String::new(scope, s).unwrap().into()),
         StubReturn::EmptyArray => Some(v8::Array::new(scope, 0).into()),
         StubReturn::EmptyObject => Some(v8::Object::new(scope).into()),
         StubReturn::SupportedFalse => {
             let o = v8::Object::new(scope);
-            let k = v8::String::new(scope, "supported").unwrap();
+            let k = istr(scope, b"supported");
             let v = v8::Boolean::new(scope, false);
             o.set(scope, k.into(), v.into());
             Some(o.into())
@@ -626,11 +627,7 @@ fn emit_stub_promise(
 
 // ---- The 10 fixed raw V8 callbacks ----
 
-pub(crate) unsafe extern "C" fn cb_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(crate) fn cb_ctor(scope, args, mut rv) {
     let raw = args.data().int32_value(scope).unwrap_or(0);
     let Some((_reg, iface, _idx)) = resolve_iface(raw) else {
         illegal_constructor(scope);
@@ -646,8 +643,7 @@ pub(crate) unsafe extern "C" fn cb_ctor(info: *const FunctionCallbackInfo) {
         );
         return;
     }
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    match iface.ctor {
+match iface.ctor {
         CtorKind::Illegal => illegal_constructor(scope),
         CtorKind::ValueSlots { slots, .. } => {
             let prefix = format!("Failed to construct '{}'", iface.name);
@@ -664,27 +660,20 @@ pub(crate) unsafe extern "C" fn cb_ctor(info: *const FunctionCallbackInfo) {
             func(scope, &args, iface, &mut rv);
         }
     }
-}
+});
 
-pub(crate) unsafe extern "C" fn cb_illegal_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(crate) fn cb_illegal_ctor(scope) {
     illegal_constructor(scope);
-}
+});
 
-pub(crate) unsafe extern "C" fn cb_getter(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(crate) fn cb_getter(scope, args, mut rv) {
     let raw = args.data().int32_value(scope).unwrap_or(0);
     let Some((reg, iface, member)) = resolve_member(raw) else {
         illegal_invocation(scope);
         return;
     };
     let this = args.this();
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    match member.handler {
+match member.handler {
         MemberHandler::NativeGet(get_fn) | MemberHandler::NativeGetSet(get_fn, _) => {
             if !is_iface_instance(scope, this, iface) {
                 illegal_invocation(scope);
@@ -729,13 +718,9 @@ pub(crate) unsafe extern "C" fn cb_getter(info: *const FunctionCallbackInfo) {
         }
         _ => illegal_invocation(scope),
     }
-}
+});
 
-pub(crate) unsafe extern "C" fn cb_setter(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(crate) fn cb_setter(scope, args) {
     let raw = args.data().int32_value(scope).unwrap_or(0);
     let Some((reg, iface, member)) = resolve_member(raw) else {
         illegal_invocation(scope);
@@ -793,21 +778,16 @@ pub(crate) unsafe extern "C" fn cb_setter(info: *const FunctionCallbackInfo) {
         }
         _ => illegal_invocation(scope),
     }
-}
+});
 
-pub(crate) unsafe extern "C" fn cb_method(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(crate) fn cb_method(scope, args, mut rv) {
     let raw = args.data().int32_value(scope).unwrap_or(0);
     let Some((reg, iface, member)) = resolve_member(raw) else {
         illegal_invocation(scope);
         return;
     };
     let this = args.this();
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    match member.handler {
+match member.handler {
         MemberHandler::NativeMethod(method_fn) => {
             if !is_iface_instance(scope, this, iface) {
                 illegal_invocation(scope);
@@ -845,20 +825,15 @@ pub(crate) unsafe extern "C" fn cb_method(info: *const FunctionCallbackInfo) {
         }
         _ => illegal_invocation(scope),
     }
-}
+});
 
-pub(crate) unsafe extern "C" fn cb_static_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(crate) fn cb_static_get(scope, args, mut rv) {
     let raw = args.data().int32_value(scope).unwrap_or(0);
     let Some((_reg, iface, member)) = resolve_member(raw) else {
         illegal_invocation(scope);
         return;
     };
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    match member.handler {
+match member.handler {
         MemberHandler::StaticGet(get_fn) | MemberHandler::StaticGetSet(get_fn, _) => {
             get_fn(scope, args.this(), iface, member, &mut rv);
         }
@@ -869,13 +844,9 @@ pub(crate) unsafe extern "C" fn cb_static_get(info: *const FunctionCallbackInfo)
         }
         _ => illegal_invocation(scope),
     }
-}
+});
 
-pub(crate) unsafe extern "C" fn cb_static_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(crate) fn cb_static_set(scope, args) {
     let raw = args.data().int32_value(scope).unwrap_or(0);
     let Some((_reg, iface, member)) = resolve_member(raw) else {
         illegal_invocation(scope);
@@ -884,20 +855,15 @@ pub(crate) unsafe extern "C" fn cb_static_set(info: *const FunctionCallbackInfo)
     if let MemberHandler::StaticGetSet(_, set_fn) = member.handler {
         set_fn(scope, args.this(), args.get(0), iface, member);
     }
-}
+});
 
-pub(crate) unsafe extern "C" fn cb_static_method(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(crate) fn cb_static_method(scope, args, mut rv) {
     let raw = args.data().int32_value(scope).unwrap_or(0);
     let Some((_reg, iface, member)) = resolve_member(raw) else {
         illegal_invocation(scope);
         return;
     };
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    match member.handler {
+match member.handler {
         MemberHandler::StaticMethod(method_fn) => {
             method_fn(scope, &args, iface, member, &mut rv);
         }
@@ -917,7 +883,7 @@ pub(crate) unsafe extern "C" fn cb_static_method(info: *const FunctionCallbackIn
             let dict = args.get(0);
             if dict.is_undefined() || dict.is_null() {
                 // empty dictionary -> defaults
-            } else if let Ok(d) = Local::<v8::Object>::try_from(dict) {
+            } else if let Some(d) = as_obj(dict) {
                 // WebIDL: dictionary members are read in lexicographic order.
                 let mut order: Vec<usize> = (0..dict_slots.len()).collect();
                 order.sort_by_key(|&i| dict_slots[i].name);
@@ -944,7 +910,7 @@ pub(crate) unsafe extern "C" fn cb_static_method(info: *const FunctionCallbackIn
             let Some(c) = global.get(scope, k.into()) else {
                 return;
             };
-            let Ok(c) = Local::<v8::Function>::try_from(c) else {
+            let Some(c) = as_fn(c) else {
                 return;
             };
             let argv: Vec<Local<v8::Value>> = vals.iter().map(|n| slot_to_js(scope, n)).collect();
@@ -962,13 +928,9 @@ pub(crate) unsafe extern "C" fn cb_static_method(info: *const FunctionCallbackIn
         }
         _ => illegal_invocation(scope),
     }
-}
+});
 
-pub(crate) unsafe extern "C" fn cb_stub_sync(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(crate) fn cb_stub_sync(scope, args, mut rv) {
     let raw = args.data().int32_value(scope).unwrap_or(0);
     let Some((_reg, iface, member)) = resolve_member(raw) else {
         illegal_invocation(scope);
@@ -979,18 +941,13 @@ pub(crate) unsafe extern "C" fn cb_stub_sync(info: *const FunctionCallbackInfo) 
         return;
     }
     if let MemberHandler::StubSync(ret) = member.handler {
-        let mut rv = ReturnValue::from_function_callback_info(info);
-        if let Some(v) = stub_value(scope, ret, iface.name, member_name_str(member)) {
+if let Some(v) = stub_value(scope, ret, iface.name, member_name_str(member)) {
             rv.set(v);
         }
     }
-}
+});
 
-pub(crate) unsafe extern "C" fn cb_stub_promise(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(crate) fn cb_stub_promise(scope, args, mut rv) {
     let raw = args.data().int32_value(scope).unwrap_or(0);
     let Some((_reg, iface, member)) = resolve_member(raw) else {
         illegal_invocation(scope);
@@ -1001,7 +958,6 @@ pub(crate) unsafe extern "C" fn cb_stub_promise(info: *const FunctionCallbackInf
         return;
     }
     if let MemberHandler::StubPromise(ret) = member.handler {
-        let mut rv = ReturnValue::from_function_callback_info(info);
-        emit_stub_promise(scope, ret, iface.name, member_name_str(member), &mut rv);
+emit_stub_promise(scope, ret, iface.name, member_name_str(member), &mut rv);
     }
-}
+});
