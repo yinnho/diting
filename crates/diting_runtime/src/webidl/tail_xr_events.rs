@@ -2,156 +2,142 @@
 //! `<camera>`/`<microphone>`/`<usermedia>`, unminted Chrome 157 XR/AI/Nav faces,
 //! and `CanvasPaintEvent`/`ElementGeometryUpdateEvent`/`ElementImage`.
 
+use super::blob_form_d1e::{call_method, get_prop, v8_str};
 use super::convert::{illegal_invocation as illegal, throw_type_error as fail};
-use super::finalize_window::{make_native_fn, wm_get, wm_set, RawCb};
+use super::finalize_window::{make_native_fn, wm_set, RawCb};
 use super::tail_chrome157::make_ctor;
 use super::tail_dom_canvas::{
-    alloc_patch_slot, def_method_if_missing, def_ro_if_missing, def_rw_if_missing,
-    install_on_handlers, new_wm, obj_create_proto, proto_of, read_patch_slot, seat_proto_order,
+    alloc_patch_slot, as_obj, cb_enter, check_brand, def_m_i32, def_method_if_missing,
+    def_ro_if_missing, def_rw_if_missing, ensure_to_string_tag, get_fn, get_obj,
+    install_ctor_proto, install_on_handlers, new_wm, obj_create_proto, proto_of, read_patch_slot,
+    reject_type_err, seat_proto_order, seat_proto_str,
 };
-use super::value_families::{is_instance_of_global, reflect_construct};
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
+use super::tail_transports::{def_brand_ro_const, def_wm_ro};
+use super::v8_util::{read_slot_obj, rejected_promise};
+use super::value_families::reflect_construct;
+use v8::{FunctionCallbackInfo, Local, PropertyAttribute};
 
-pub(crate) fn tail_xr_events_external_refs() -> [RawCb; 10] {
+pub(crate) fn tail_xr_events_external_refs() -> [RawCb; 6] {
     [
         cb_um_ctor,
         cb_um_has_instance,
-        cb_um_ro_null,
         cb_um_set_constraints,
         cb_unminted_illegal,
         cb_unminted_reject,
         cb_paint_event_ctor,
-        cb_paint_event_list_get,
-        cb_elem_img_ctor,
-        cb_elem_img_close,
     ]
 }
 
-// 5. <camera>, <microphone>, <usermedia>
-// ---------------------------------------------------------------------------
-
-const UM_NAMES: [&str; 3] = [
-    "HTMLCameraElement",
-    "HTMLMicrophoneElement",
-    "HTMLUserMediaElement",
+// (iface, tag, ro_nulls, on_handlers, seat_order)
+const UM_SPECS: &[(&str, &str, &str, &str, &str)] = &[
+    (
+        "HTMLCameraElement",
+        "camera",
+        "error track",
+        "cancel error track",
+        "error oncancel onerror ontrack track setConstraints constructor",
+    ),
+    (
+        "HTMLMicrophoneElement",
+        "microphone",
+        "error track",
+        "cancel error track",
+        "error oncancel onerror ontrack track setConstraints constructor",
+    ),
+    (
+        "HTMLUserMediaElement",
+        "usermedia",
+        "stream error",
+        "stream cancel error",
+        "onstream stream error oncancel onerror setConstraints constructor",
+    ),
 ];
-const UM_TAGS: [&str; 3] = ["camera", "microphone", "usermedia"];
 
+// Data: 0..=2 => UM_SPECS[idx] (checks `new`), 3 => ElementImage (always Illegal constructor)
 unsafe extern "C" fn cb_um_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+    cb_enter!(info => scope, args);
     let idx = args.data().int32_value(scope).unwrap_or(0) as usize;
-    let name = UM_NAMES.get(idx).copied().unwrap_or("HTMLCameraElement");
-    if !args.is_construct_call() {
+    if idx == 3 {
         fail(
             scope,
-            &format!(
-                "Failed to construct '{name}': Please use the 'new' operator, this DOM object constructor cannot be called as a function."
-            ),
+            "Failed to construct 'ElementImage': Illegal constructor",
         );
         return;
     }
-    fail(
-        scope,
-        &format!("Failed to construct '{name}': Illegal constructor"),
-    );
+    let name = UM_SPECS.get(idx).map_or("HTMLCameraElement", |s| s.0);
+    if !args.is_construct_call() {
+        fail(
+            scope,
+            &format!("Failed to construct '{name}': Please use the 'new' operator, this DOM object constructor cannot be called as a function."),
+        );
+    } else {
+        fail(
+            scope,
+            &format!("Failed to construct '{name}': Illegal constructor"),
+        );
+    }
 }
 
 unsafe extern "C" fn cb_um_has_instance(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let idx = args.data().int32_value(scope).unwrap_or(0) as usize;
-    let want_tag = UM_TAGS.get(idx).copied().unwrap_or("");
-    let mut matched = false;
-    if let Ok(obj) = Local::<v8::Object>::try_from(args.get(0)) {
-        let tk = v8::String::new(scope, "tagName").unwrap();
-        if let Some(tv) = obj.get(scope, tk.into()) {
-            if tv.is_string()
+    cb_enter!(info => scope, args, rv);
+    let want_tag = UM_SPECS
+        .get(args.data().int32_value(scope).unwrap_or(0) as usize)
+        .map_or("", |s| s.1);
+    let matched = as_obj(args.get(0)).is_some_and(|obj| {
+        let tag_ok = get_prop(scope, obj, "tagName").is_some_and(|tv| {
+            tv.is_string()
                 && tv
                     .to_rust_string_lossy(scope)
                     .eq_ignore_ascii_case(want_tag)
-            {
-                let nk = v8::String::new(scope, "namespaceURI").unwrap();
-                let ns_ok = match obj.get(scope, nk.into()) {
-                    None => true,
-                    Some(v) if v.is_undefined() => true,
-                    Some(v) => v.to_rust_string_lossy(scope) == "http://www.w3.org/1999/xhtml",
-                };
-                matched = ns_ok;
-            }
-        }
-    }
-    ReturnValue::from_function_callback_info(info).set(v8::Boolean::new(scope, matched).into());
-}
-
-unsafe extern "C" fn cb_um_ro_null(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let idx = args.data().int32_value(scope).unwrap_or(0) as usize;
-    let cn = UM_NAMES.get(idx).copied().unwrap_or("HTMLCameraElement");
-    let global = scope.get_current_context().global(scope);
-    if !is_instance_of_global(scope, global, args.this().into(), cn) {
-        illegal(scope);
-        return;
-    }
-    ReturnValue::from_function_callback_info(info).set(v8::null(scope).into());
+        });
+        let ns_ok = match get_prop(scope, obj, "namespaceURI") {
+            None => true,
+            Some(v) if v.is_undefined() => true,
+            Some(v) => v.to_rust_string_lossy(scope) == "http://www.w3.org/1999/xhtml",
+        };
+        tag_ok && ns_ok
+    });
+    rv.set(v8::Boolean::new(scope, matched).into());
 }
 
 unsafe extern "C" fn cb_um_set_constraints(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+    cb_enter!(info => scope, args);
     let idx = args.data().int32_value(scope).unwrap_or(0) as usize;
-    let cn = UM_NAMES.get(idx).copied().unwrap_or("HTMLCameraElement");
+    let cn = UM_SPECS.get(idx).map_or("HTMLCameraElement", |s| s.0);
     let global = scope.get_current_context().global(scope);
-    if !is_instance_of_global(scope, global, args.this().into(), cn) {
-        illegal(scope);
+    if !check_brand(scope, global, args.this().into(), cn) {
         return;
     }
     let c = args.get(0);
     let is_dict_ok = c.is_undefined() || c.is_null() || c.is_object();
-    if idx < 2 {
-        if !is_dict_ok {
-            fail(
-                scope,
-                &format!("Failed to execute 'setConstraints' on '{cn}': The provided value is not of type 'MediaTrackConstraintSet'."),
-            );
-        }
-        return;
-    }
     if !is_dict_ok {
+        let ty = if idx < 2 {
+            "MediaTrackConstraintSet"
+        } else {
+            "HTMLMediaStreamConstraints"
+        };
         fail(
             scope,
-            "Failed to execute 'setConstraints' on 'HTMLUserMediaElement': The provided value is not of type 'HTMLMediaStreamConstraints'.",
+            &format!("Failed to execute 'setConstraints' on '{cn}': The provided value is not of type '{ty}'."),
         );
         return;
     }
-    if let Ok(obj) = Local::<v8::Object>::try_from(c) {
-        for key in ["video", "audio"] {
-            let kk = v8::String::new(scope, key).unwrap();
-            if let Some(v) = obj.get(scope, kk.into()) {
-                if !v.is_undefined() && !v.is_null() && !v.is_object() {
-                    fail(
-                        scope,
-                        &format!("Failed to execute 'setConstraints' on 'HTMLUserMediaElement': Failed to read the '{key}' property from 'HTMLMediaStreamConstraints': The provided value is not of type 'MediaTrackConstraintSet'."),
-                    );
-                    return;
+    if idx >= 2 {
+        if let Some(obj) = as_obj(c) {
+            for key in ["video", "audio"] {
+                if let Some(v) = get_prop(scope, obj, key) {
+                    if !v.is_undefined() && !v.is_null() && !v.is_object() {
+                        fail(
+                            scope,
+                            &format!("Failed to execute 'setConstraints' on 'HTMLUserMediaElement': Failed to read the '{key}' property from 'HTMLMediaStreamConstraints': The provided value is not of type 'MediaTrackConstraintSet'."),
+                        );
+                        return;
+                    }
                 }
             }
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// 6. Unminted-brand faces (TimelineTriggerRange, XR*, LanguageModel, NavPrecommit)
-// ---------------------------------------------------------------------------
 
 unsafe extern "C" fn cb_unminted_illegal(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
@@ -160,37 +146,47 @@ unsafe extern "C" fn cb_unminted_illegal(info: *const FunctionCallbackInfo) {
 }
 
 unsafe extern "C" fn cb_unminted_reject(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Some(resolver) = v8::PromiseResolver::new(scope) else {
-        return;
-    };
-    let promise = resolver.get_promise(scope);
+    cb_enter!(info => scope, args, rv, global);
     let idx = args.data().int32_value(scope).unwrap_or(-1);
-    let global = scope.get_current_context().global(scope);
-    let msg_s = read_patch_slot(scope, global, idx)
+    let p = read_patch_slot(scope, global, idx)
         .and_then(|v| Local::<v8::String>::try_from(v).ok())
-        .unwrap_or_else(|| v8::String::new(scope, "Illegal invocation").unwrap());
-    let err = v8::Exception::type_error(scope, msg_s);
-    resolver.reject(scope, err);
-    ReturnValue::from_function_callback_info(info).set(promise.into());
+        .and_then(|ms| {
+            let err = v8::Exception::type_error(scope, ms);
+            rejected_promise(scope, err)
+        })
+        .or_else(|| reject_type_err(scope, "Illegal invocation"));
+    if let Some(p) = p {
+        rv.set(p);
+    }
 }
 
-// ---------------------------------------------------------------------------
-// 7. CanvasPaintEvent / ElementGeometryUpdateEvent / ElementImage
-// ---------------------------------------------------------------------------
+// Compact declarative specs: (iface, seat_plus_ctor, space-separated tagged members).
+// Prefix tags: r: ro, w: rw, m<len>: sync illegal method, p<len>: rejecting promise method.
+const UNMINTED_SPECS: &[(&str, bool, &str)] = &[
+    ("TimelineTriggerRange", true, "r:timeline r:activationRangeStart r:activationRangeEnd r:activeRangeStart r:activeRangeEnd"),
+    ("XRFrame", false, "r:detectedPlanes"),
+    ("XRLayerEvent", true, "r:layer"),
+    ("XRRenderState", false, "r:layers"),
+    ("XRSubImage", true, "r:viewport"),
+    ("XRSession", false, "r:maxRenderLayers p0:initiateRoomCapture"),
+    ("XRCubeLayer", true, "w:space w:orientation w:onredraw"),
+    ("XRQuadLayer", true, "w:space w:transform w:width w:height w:onredraw"),
+    ("XRCylinderLayer", true, "w:space w:transform w:radius w:centralAngle w:aspectRatio w:onredraw"),
+    ("XRPlane", true, "r:planeSpace r:polygon r:orientation r:lastChangedTime r:semanticLabel"),
+    ("XRPlaneSet", true, "r:size m0:entries m1:forEach m1:has m0:keys m0:values"),
+    ("XRProjectionLayer", true, "r:textureWidth r:textureHeight r:textureArrayLength r:ignoreDepthValues w:fixedFoveation w:deltaPose"),
+    ("XRCompositionLayer", true, "r:layout w:blendTextureSourceAlpha w:forceMonoPresentation w:opacity r:mipLevels r:needsRedraw m0:destroy"),
+    ("XREquirectLayer", true, "w:space w:transform w:radius w:centralHorizontalAngle w:upperVerticalAngle w:lowerVerticalAngle w:onredraw"),
+    ("XRWebGLBinding", false, "r:nativeProjectionScaleFactor r:usesDepthValues m1:createCubeLayer m1:createCylinderLayer m1:createEquirectLayer m0:createProjectionLayer m1:createQuadLayer m2:getSubImage m2:getViewSubImage"),
+    ("XRWebGLSubImage", true, "r:colorTexture r:depthStencilTexture r:motionVectorTexture r:imageIndex r:colorTextureWidth r:colorTextureHeight r:depthStencilTextureWidth r:depthStencilTextureHeight r:motionVectorTextureWidth r:motionVectorTextureHeight"),
+    ("LanguageModel", true, "r:contextUsage r:contextWindow w:oncontextoverflow p1:append p0:clone m0:destroy p1:measureContextUsage p1:prompt m1:promptStreaming"),
+    ("NavigationPrecommitController", false, "m1:addHandler"),
+];
 
 unsafe extern "C" fn cb_paint_event_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+    cb_enter!(info => scope, args, rv, global);
     let packed = args.data().int32_value(scope).unwrap_or(0);
-    let wm_slot = packed >> 1;
-    let is_geo = (packed & 1) != 0;
-    let name = if is_geo {
+    let name = if (packed & 1) != 0 {
         "ElementGeometryUpdateEvent"
     } else {
         "CanvasPaintEvent"
@@ -204,571 +200,122 @@ unsafe extern "C" fn cb_paint_event_ctor(info: *const FunctionCallbackInfo) {
     }
     let t_arg = args.get(0);
     let type_s = if t_arg.is_null_or_undefined() {
-        v8::String::new(scope, "null").unwrap()
+        v8_str(scope, "null")
     } else {
-        match t_arg.to_string(scope) {
-            Some(s) => s,
-            None => return,
-        }
+        let Some(s) = t_arg.to_string(scope) else {
+            return;
+        };
+        s
     };
-    let global = scope.get_current_context().global(scope);
-    let nt = args.new_target();
-    let Some(inst) = reflect_construct(scope, global, "Event", &[type_s.into()], nt) else {
+    let Some(inst) = reflect_construct(scope, global, "Event", &[type_s.into()], args.new_target())
+    else {
         return;
     };
-    if let Some(wm) =
-        read_patch_slot(scope, global, wm_slot).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Some(wm) = read_slot_obj(scope, global, packed >> 1) {
         let arr = v8::Array::new(scope, 0);
         wm_set(scope, wm, inst, arr.into());
     }
-    ReturnValue::from_function_callback_info(info).set(inst);
+    rv.set(inst);
 }
-
-unsafe extern "C" fn cb_paint_event_list_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
-    let global = scope.get_current_context().global(scope);
-    let Some(wm) =
-        read_patch_slot(scope, global, wm_slot).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
-        illegal(scope);
-        return;
-    };
-    let Some(v) = wm_get(scope, wm, args.this().into()) else {
-        illegal(scope);
-        return;
-    };
-    if v.is_undefined() {
-        illegal(scope);
-        return;
-    }
-    ReturnValue::from_function_callback_info(info).set(v);
-}
-
-unsafe extern "C" fn cb_elem_img_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    v8::callback_scope!(unsafe scope, info);
-    fail(
-        scope,
-        "Failed to construct 'ElementImage': Illegal constructor",
-    );
-}
-
-unsafe extern "C" fn cb_elem_img_close(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    v8::callback_scope!(unsafe scope, info);
-    illegal(scope);
-}
-
-// ---------------------------------------------------------------------------
-// Installer
-// ---------------------------------------------------------------------------
-
-struct UnmintedIface<'a> {
-    iface: &'a str,
-    ro: &'a [&'a str],
-    rw: &'a [&'a str],
-    methods: &'a [(&'a str, i32)],
-    rejects: &'a [(&'a str, i32)],
-    seat: &'a [&'a str],
-}
-
-const UNMINTED_SPECS: &[UnmintedIface<'static>] = &[
-    UnmintedIface {
-        iface: "TimelineTriggerRange",
-        ro: &[
-            "timeline",
-            "activationRangeStart",
-            "activationRangeEnd",
-            "activeRangeStart",
-            "activeRangeEnd",
-        ],
-        rw: &[],
-        methods: &[],
-        rejects: &[],
-        seat: &[
-            "timeline",
-            "activationRangeStart",
-            "activationRangeEnd",
-            "activeRangeStart",
-            "activeRangeEnd",
-            "constructor",
-        ],
-    },
-    UnmintedIface {
-        iface: "XRFrame",
-        ro: &["detectedPlanes"],
-        rw: &[],
-        methods: &[],
-        rejects: &[],
-        seat: &[],
-    },
-    UnmintedIface {
-        iface: "XRLayerEvent",
-        ro: &["layer"],
-        rw: &[],
-        methods: &[],
-        rejects: &[],
-        seat: &["layer", "constructor"],
-    },
-    UnmintedIface {
-        iface: "XRRenderState",
-        ro: &["layers"],
-        rw: &[],
-        methods: &[],
-        rejects: &[],
-        seat: &[],
-    },
-    UnmintedIface {
-        iface: "XRSubImage",
-        ro: &["viewport"],
-        rw: &[],
-        methods: &[],
-        rejects: &[],
-        seat: &["viewport", "constructor"],
-    },
-    UnmintedIface {
-        iface: "XRSession",
-        ro: &["maxRenderLayers"],
-        rw: &[],
-        methods: &[],
-        rejects: &[("initiateRoomCapture", 0)],
-        seat: &[],
-    },
-    UnmintedIface {
-        iface: "XRCubeLayer",
-        ro: &[],
-        rw: &["space", "orientation", "onredraw"],
-        methods: &[],
-        rejects: &[],
-        seat: &["space", "orientation", "onredraw", "constructor"],
-    },
-    UnmintedIface {
-        iface: "XRQuadLayer",
-        ro: &[],
-        rw: &["space", "transform", "width", "height", "onredraw"],
-        methods: &[],
-        rejects: &[],
-        seat: &[
-            "space",
-            "transform",
-            "width",
-            "height",
-            "onredraw",
-            "constructor",
-        ],
-    },
-    UnmintedIface {
-        iface: "XRCylinderLayer",
-        ro: &[],
-        rw: &[
-            "space",
-            "transform",
-            "radius",
-            "centralAngle",
-            "aspectRatio",
-            "onredraw",
-        ],
-        methods: &[],
-        rejects: &[],
-        seat: &[
-            "space",
-            "transform",
-            "radius",
-            "centralAngle",
-            "aspectRatio",
-            "onredraw",
-            "constructor",
-        ],
-    },
-    UnmintedIface {
-        iface: "XRPlane",
-        ro: &[
-            "planeSpace",
-            "polygon",
-            "orientation",
-            "lastChangedTime",
-            "semanticLabel",
-        ],
-        rw: &[],
-        methods: &[],
-        rejects: &[],
-        seat: &[
-            "planeSpace",
-            "polygon",
-            "orientation",
-            "lastChangedTime",
-            "semanticLabel",
-            "constructor",
-        ],
-    },
-    UnmintedIface {
-        iface: "XRPlaneSet",
-        ro: &["size"],
-        rw: &[],
-        methods: &[
-            ("entries", 0),
-            ("keys", 0),
-            ("values", 0),
-            ("forEach", 1),
-            ("has", 1),
-        ],
-        rejects: &[],
-        seat: &[
-            "size",
-            "entries",
-            "forEach",
-            "has",
-            "keys",
-            "values",
-            "constructor",
-        ],
-    },
-    UnmintedIface {
-        iface: "XRProjectionLayer",
-        ro: &[
-            "textureWidth",
-            "textureHeight",
-            "textureArrayLength",
-            "ignoreDepthValues",
-        ],
-        rw: &["fixedFoveation", "deltaPose"],
-        methods: &[],
-        rejects: &[],
-        seat: &[
-            "textureWidth",
-            "textureHeight",
-            "textureArrayLength",
-            "ignoreDepthValues",
-            "fixedFoveation",
-            "deltaPose",
-            "constructor",
-        ],
-    },
-    UnmintedIface {
-        iface: "XRCompositionLayer",
-        ro: &["layout", "mipLevels", "needsRedraw"],
-        rw: &[
-            "blendTextureSourceAlpha",
-            "forceMonoPresentation",
-            "opacity",
-        ],
-        methods: &[("destroy", 0)],
-        rejects: &[],
-        seat: &[
-            "layout",
-            "blendTextureSourceAlpha",
-            "forceMonoPresentation",
-            "opacity",
-            "mipLevels",
-            "needsRedraw",
-            "destroy",
-            "constructor",
-        ],
-    },
-    UnmintedIface {
-        iface: "XREquirectLayer",
-        ro: &[],
-        rw: &[
-            "space",
-            "transform",
-            "radius",
-            "centralHorizontalAngle",
-            "upperVerticalAngle",
-            "lowerVerticalAngle",
-            "onredraw",
-        ],
-        methods: &[],
-        rejects: &[],
-        seat: &[
-            "space",
-            "transform",
-            "radius",
-            "centralHorizontalAngle",
-            "upperVerticalAngle",
-            "lowerVerticalAngle",
-            "onredraw",
-            "constructor",
-        ],
-    },
-    UnmintedIface {
-        iface: "XRWebGLBinding",
-        ro: &["nativeProjectionScaleFactor", "usesDepthValues"],
-        rw: &[],
-        methods: &[
-            ("createCubeLayer", 1),
-            ("createCylinderLayer", 1),
-            ("createEquirectLayer", 1),
-            ("createProjectionLayer", 0),
-            ("createQuadLayer", 1),
-            ("getSubImage", 2),
-            ("getViewSubImage", 2),
-        ],
-        rejects: &[],
-        seat: &[],
-    },
-    UnmintedIface {
-        iface: "XRWebGLSubImage",
-        ro: &[
-            "colorTexture",
-            "depthStencilTexture",
-            "motionVectorTexture",
-            "imageIndex",
-            "colorTextureWidth",
-            "colorTextureHeight",
-            "depthStencilTextureWidth",
-            "depthStencilTextureHeight",
-            "motionVectorTextureWidth",
-            "motionVectorTextureHeight",
-        ],
-        rw: &[],
-        methods: &[],
-        rejects: &[],
-        seat: &[
-            "colorTexture",
-            "depthStencilTexture",
-            "motionVectorTexture",
-            "imageIndex",
-            "colorTextureWidth",
-            "colorTextureHeight",
-            "depthStencilTextureWidth",
-            "depthStencilTextureHeight",
-            "motionVectorTextureWidth",
-            "motionVectorTextureHeight",
-            "constructor",
-        ],
-    },
-    UnmintedIface {
-        iface: "LanguageModel",
-        ro: &["contextUsage", "contextWindow"],
-        rw: &["oncontextoverflow"],
-        methods: &[("destroy", 0), ("promptStreaming", 1)],
-        rejects: &[
-            ("append", 1),
-            ("clone", 0),
-            ("measureContextUsage", 1),
-            ("prompt", 1),
-        ],
-        seat: &[
-            "contextUsage",
-            "contextWindow",
-            "oncontextoverflow",
-            "append",
-            "clone",
-            "destroy",
-            "measureContextUsage",
-            "prompt",
-            "promptStreaming",
-            "constructor",
-        ],
-    },
-    UnmintedIface {
-        iface: "NavigationPrecommitController",
-        ro: &[],
-        rw: &[],
-        methods: &[("addHandler", 1)],
-        rejects: &[],
-        seat: &[],
-    },
-];
 
 pub(super) fn install_tail_xr_events(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<v8::Object>,
     shared_wm: Local<v8::Object>,
 ) {
-    // 5. <camera>, <microphone>, <usermedia>
-    {
-        let mk = v8::String::new(scope, "__diting_htmlTagMap").unwrap();
-        let hk = v8::String::new(scope, "HTMLElement").unwrap();
-        if let (Some(map), Some(he_ctor), Some(he_proto)) = (
-            global
-                .get(scope, mk.into())
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-            global
-                .get(scope, hk.into())
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
-            proto_of(scope, global, "HTMLElement"),
-        ) {
-            let set_k = v8::String::new(scope, "set").unwrap();
-            let map_set = map
-                .get(scope, set_k.into())
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok());
-            for (idx, (&name, &tag)) in UM_NAMES.iter().zip(UM_TAGS.iter()).enumerate() {
-                let d = v8::Integer::new(scope, idx as i32);
-                let Some(ctor) = make_ctor(scope, cb_um_ctor, name, 1, Some(d.into())) else {
-                    continue;
-                };
-                let Some(proto) = obj_create_proto(scope, he_proto) else {
-                    continue;
-                };
-                crate::dom_wrapper::attach_dom_allocator(scope, proto);
-                let ck = v8::String::new(scope, "constructor").unwrap();
-                let pk = v8::String::new(scope, "prototype").unwrap();
-                let _ = proto.define_own_property(
-                    scope,
-                    ck.into(),
-                    ctor.into(),
-                    PropertyAttribute::DONT_ENUM,
-                );
+    if let (Some(map), Some(he_ctor), Some(he_proto)) = (
+        get_obj(scope, global, "__diting_htmlTagMap"),
+        get_fn(scope, global, "HTMLElement"),
+        proto_of(scope, global, "HTMLElement"),
+    ) {
+        let nv: Local<v8::Value> = v8::null(scope).into();
+        for (idx, &(name, tag, ro_nulls, handlers, seat)) in UM_SPECS.iter().enumerate() {
+            let d = v8::Integer::new(scope, idx as i32);
+            let (Some(ctor), Some(proto)) = (
+                make_ctor(scope, cb_um_ctor, name, 1, Some(d.into())),
+                obj_create_proto(scope, he_proto),
+            ) else {
+                continue;
+            };
+            crate::dom_wrapper::attach_dom_allocator(scope, proto);
+            install_ctor_proto(scope, global, name, ctor, proto, he_ctor);
+            if let Some(hi) = make_native_fn(
+                scope,
+                cb_um_has_instance,
+                "[Symbol.hasInstance]",
+                1,
+                Some(d.into()),
+            ) {
+                let sym = v8::Symbol::get_has_instance(scope);
                 let _ = ctor.define_own_property(
                     scope,
-                    pk.into(),
-                    proto.into(),
-                    PropertyAttribute::READ_ONLY
-                        | PropertyAttribute::DONT_ENUM
-                        | PropertyAttribute::DONT_DELETE,
-                );
-                let _ = ctor.set_prototype(scope, he_ctor.into());
-                if let Some(hi) = make_native_fn(
-                    scope,
-                    cb_um_has_instance,
-                    "[Symbol.hasInstance]",
-                    1,
-                    Some(d.into()),
-                ) {
-                    let sym = v8::Symbol::get_has_instance(scope);
-                    let _ = ctor.define_own_property(
-                        scope,
-                        sym.into(),
-                        hi.into(),
-                        PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_ENUM,
-                    );
-                }
-                let tag_sym = v8::Symbol::get_to_string_tag(scope);
-                let tv = v8::String::new(scope, name).unwrap();
-                let _ = proto.define_own_property(
-                    scope,
-                    tag_sym.into(),
-                    tv.into(),
+                    sym.into(),
+                    hi.into(),
                     PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_ENUM,
                 );
-                let gk = v8::String::new(scope, name).unwrap();
-                let _ = global.define_own_property(
+            }
+            let ts = v8_str(scope, tag);
+            let _ = call_method(scope, map, "set", &[ts.into(), ctor.into()]);
+            for prop in ro_nulls.split_whitespace() {
+                def_brand_ro_const(scope, global, name, prop, nv);
+            }
+            let h_list: Vec<&str> = handlers.split_whitespace().collect();
+            install_on_handlers(scope, global, shared_wm, name, &h_list);
+            def_m_i32(
+                scope,
+                proto,
+                "setConstraints",
+                0,
+                cb_um_set_constraints,
+                idx as i32,
+            );
+            seat_proto_str(scope, proto, seat);
+        }
+    }
+
+    for &(iface, seat, members) in UNMINTED_SPECS {
+        let Some(p) = proto_of(scope, global, iface) else {
+            continue;
+        };
+        let mut seat_names: Vec<&str> = Vec::new();
+        for entry in members.split_whitespace() {
+            let Some((tag, name)) = entry.split_once(':') else {
+                continue;
+            };
+            seat_names.push(name);
+            match tag {
+                "r" => def_ro_if_missing(scope, p, name, cb_unminted_illegal, None),
+                "w" => def_rw_if_missing(
                     scope,
-                    gk.into(),
-                    ctor.into(),
-                    PropertyAttribute::DONT_ENUM,
-                );
-                if let Some(sf) = map_set {
-                    let ts = v8::String::new(scope, tag).unwrap();
-                    let _ = sf.call(scope, map.into(), &[ts.into(), ctor.into()]);
-                }
-                if idx < 2 {
-                    def_ro_if_missing(scope, proto, "error", cb_um_ro_null, Some(d.into()));
-                    def_ro_if_missing(scope, proto, "track", cb_um_ro_null, Some(d.into()));
-                    install_on_handlers(
-                        scope,
-                        global,
-                        shared_wm,
-                        name,
-                        &["cancel", "error", "track"],
-                    );
-                    def_method_if_missing(
-                        scope,
-                        proto,
-                        "setConstraints",
-                        0,
-                        cb_um_set_constraints,
-                        Some(d.into()),
-                    );
-                    seat_proto_order(
-                        scope,
-                        proto,
-                        &[
-                            "error",
-                            "oncancel",
-                            "onerror",
-                            "ontrack",
-                            "track",
-                            "setConstraints",
-                            "constructor",
-                        ],
-                    );
-                } else {
-                    def_ro_if_missing(scope, proto, "stream", cb_um_ro_null, Some(d.into()));
-                    def_ro_if_missing(scope, proto, "error", cb_um_ro_null, Some(d.into()));
-                    install_on_handlers(
-                        scope,
-                        global,
-                        shared_wm,
-                        name,
-                        &["stream", "cancel", "error"],
-                    );
-                    def_method_if_missing(
-                        scope,
-                        proto,
-                        "setConstraints",
-                        0,
-                        cb_um_set_constraints,
-                        Some(d.into()),
-                    );
-                    seat_proto_order(
-                        scope,
-                        proto,
-                        &[
-                            "onstream",
-                            "stream",
-                            "error",
-                            "oncancel",
-                            "onerror",
-                            "setConstraints",
-                            "constructor",
-                        ],
-                    );
+                    p,
+                    name,
+                    cb_unminted_illegal,
+                    cb_unminted_illegal,
+                    None,
+                ),
+                _ => {
+                    let len = tag[1..].parse::<i32>().unwrap_or(0);
+                    if tag.starts_with('m') {
+                        def_method_if_missing(scope, p, name, len, cb_unminted_illegal, None);
+                    } else if tag.starts_with('p') {
+                        let ms = v8_str(
+                            scope,
+                            &format!("Failed to execute '{name}' on '{iface}': Illegal invocation"),
+                        );
+                        let slot = alloc_patch_slot(scope, global, ms.into());
+                        def_m_i32(scope, p, name, len, cb_unminted_reject, slot);
+                    }
                 }
             }
         }
-    }
-
-    // 6. Unminted-brand faces
-    for spec in UNMINTED_SPECS {
-        let Some(p) = proto_of(scope, global, spec.iface) else {
-            continue;
-        };
-        for &name in spec.ro {
-            def_ro_if_missing(scope, p, name, cb_unminted_illegal, None);
-        }
-        for &name in spec.rw {
-            def_rw_if_missing(
-                scope,
-                p,
-                name,
-                cb_unminted_illegal,
-                cb_unminted_illegal,
-                None,
-            );
-        }
-        for &(name, len) in spec.methods {
-            def_method_if_missing(scope, p, name, len, cb_unminted_illegal, None);
-        }
-        for &(name, len) in spec.rejects {
-            let msg = format!(
-                "Failed to execute '{name}' on '{}': Illegal invocation",
-                spec.iface
-            );
-            let ms = v8::String::new(scope, &msg).unwrap();
-            let slot = alloc_patch_slot(scope, global, ms.into());
-            let data = v8::Integer::new(scope, slot);
-            def_method_if_missing(scope, p, name, len, cb_unminted_reject, Some(data.into()));
-        }
-        if !spec.seat.is_empty() {
-            seat_proto_order(scope, p, spec.seat);
+        if seat {
+            seat_names.push("constructor");
+            seat_proto_order(scope, p, &seat_names);
         }
     }
 
-    // 7. CanvasPaintEvent / ElementGeometryUpdateEvent / ElementImage
     if let (Some(ev_ctor), Some(ev_proto)) = (
-        {
-            let ek = v8::String::new(scope, "Event").unwrap();
-            global
-                .get(scope, ek.into())
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        },
+        get_fn(scope, global, "Event"),
         proto_of(scope, global, "Event"),
     ) {
         for (bit, name, member) in [
@@ -780,79 +327,30 @@ pub(super) fn install_tail_xr_events(
             };
             let wm_slot = alloc_patch_slot(scope, global, pe_wm.into());
             let ctor_d = v8::Integer::new(scope, (wm_slot << 1) | bit);
-            let Some(ctor) = make_ctor(scope, cb_paint_event_ctor, name, 1, Some(ctor_d.into()))
-            else {
+            let (Some(ctor), Some(proto)) = (
+                make_ctor(scope, cb_paint_event_ctor, name, 1, Some(ctor_d.into())),
+                obj_create_proto(scope, ev_proto),
+            ) else {
                 continue;
             };
-            let Some(proto) = obj_create_proto(scope, ev_proto) else {
-                continue;
-            };
-            let ck = v8::String::new(scope, "constructor").unwrap();
-            let pk = v8::String::new(scope, "prototype").unwrap();
-            let _ = proto.define_own_property(
-                scope,
-                ck.into(),
-                ctor.into(),
-                PropertyAttribute::DONT_ENUM,
-            );
-            let _ = ctor.define_own_property(
-                scope,
-                pk.into(),
-                proto.into(),
-                PropertyAttribute::READ_ONLY
-                    | PropertyAttribute::DONT_ENUM
-                    | PropertyAttribute::DONT_DELETE,
-            );
-            let _ = ctor.set_prototype(scope, ev_ctor.into());
-            let tag_sym = v8::Symbol::get_to_string_tag(scope);
-            let tv = v8::String::new(scope, name).unwrap();
-            let _ = proto.define_own_property(
-                scope,
-                tag_sym.into(),
-                tv.into(),
-                PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_ENUM,
-            );
-            let wsmi = v8::Integer::new(scope, wm_slot);
-            def_ro_if_missing(
-                scope,
-                proto,
-                member,
-                cb_paint_event_list_get,
-                Some(wsmi.into()),
-            );
-            let gk = v8::String::new(scope, name).unwrap();
-            let _ = global.define_own_property(
-                scope,
-                gk.into(),
-                ctor.into(),
-                PropertyAttribute::DONT_ENUM,
-            );
+            install_ctor_proto(scope, global, name, ctor, proto, ev_ctor);
+            def_wm_ro(scope, global, proto, member, pe_wm, None, None);
             seat_proto_order(scope, proto, &[member, "constructor"]);
         }
     }
-    if let Some(img_ctor) = make_ctor(scope, cb_elem_img_ctor, "ElementImage", 0, None) {
-        let pk = v8::String::new(scope, "prototype").unwrap();
-        if let Some(ip) = img_ctor
-            .get(scope, pk.into())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            let tag_sym = v8::Symbol::get_to_string_tag(scope);
-            let tv = v8::String::new(scope, "ElementImage").unwrap();
-            let _ = ip.define_own_property(
-                scope,
-                tag_sym.into(),
-                tv.into(),
-                PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_ENUM,
-            );
-            let gk = v8::String::new(scope, "ElementImage").unwrap();
+    let d3 = v8::Integer::new(scope, 3);
+    if let Some(img_ctor) = make_ctor(scope, cb_um_ctor, "ElementImage", 0, Some(d3.into())) {
+        if let Some(ip) = get_obj(scope, img_ctor.into(), "prototype") {
+            ensure_to_string_tag(scope, ip, "ElementImage");
+            let gk = v8_str(scope, "ElementImage");
             let _ = global.define_own_property(
                 scope,
                 gk.into(),
                 img_ctor.into(),
                 PropertyAttribute::DONT_ENUM,
             );
-            def_method_if_missing(scope, ip, "close", 0, cb_elem_img_close, None);
-            seat_proto_order(scope, ip, &["close", "constructor"]);
+            def_method_if_missing(scope, ip, "close", 0, cb_unminted_illegal, None);
+            seat_proto_str(scope, ip, "close constructor");
         }
     }
 }

@@ -1,239 +1,47 @@
 //! Native Rust implementation of `tail_members.js` canvas & range faces (Phase D1b):
 //! `HTMLCanvasElement`, `OffscreenCanvas`, `Path2D.roundRect`, `createValueRange`, and `OpaqueRange`.
 
+use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::convert::{
     illegal_invocation as illegal, throw_dom_exception, throw_type_error as fail,
 };
 use super::finalize_window::{wm_get, wm_set, RawCb};
 use super::tail_dom_canvas::{
-    alloc_patch_slot, check_obj, def_method_if_missing, def_rw_if_missing, install_on_handlers,
-    new_wm, obj_create_proto, proto_of, read_patch_slot, require_args, seat_after,
-    seat_proto_order,
+    alloc_patch_slot, as_obj, cb_enter, check_brand, check_obj, def_attr_rw, def_m_i32,
+    def_method_if_missing, get_fn, get_obj, install_on_handlers, new_global, new_wm,
+    obj_create_proto, proto_of, require_args, seat_after, seat_proto_str, to_number_or_fail,
 };
+use super::v8_util::read_slot_obj;
 use super::value_families::is_instance_of_global;
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::{FunctionCallbackInfo, Local};
 
-pub(crate) fn tail_canvas_range_external_refs() -> [RawCb; 11] {
+pub(crate) fn tail_canvas_range_external_refs() -> [RawCb; 4] {
     [
-        cb_canvas_capture_stream,
-        cb_canvas_transfer_offscreen,
+        cb_canvas_method,
         cb_path2d_round_rect,
-        cb_canvas_content_get,
-        cb_canvas_content_set,
-        cb_canvas_el_method,
-        cb_canvas_draw_el_image,
         cb_create_value_range,
-        cb_opaque_disconnect,
-        cb_opaque_gbcr,
-        cb_opaque_gcr,
+        cb_opaque_method,
     ]
 }
 
-unsafe extern "C" fn cb_canvas_capture_stream(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    if !check_obj(scope, args.this().into()) {
-        return;
-    }
-    let global = scope.get_current_context().global(scope);
-    let mk = v8::String::new(scope, "MediaStream").unwrap();
-    if let Some(mc) = global
-        .get(scope, mk.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
-        if let Some(inst) = mc.new_instance(scope, &[]) {
-            ReturnValue::from_function_callback_info(info).set(inst.into());
-        }
-    }
-}
-
-unsafe extern "C" fn cb_canvas_transfer_offscreen(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let this = args.this();
-    if !check_obj(scope, this.into()) {
-        return;
-    }
-    let ck = v8::String::new(scope, "_ctxType").unwrap();
-    if this
-        .get(scope, ck.into())
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(false)
-    {
-        throw_dom_exception(
-            scope,
-            "Failed to execute 'transferControlToOffscreen' on 'HTMLCanvasElement': Cannot transfer control from a canvas that has a rendering context.",
-            "InvalidStateError",
-        );
-        return;
-    }
-    let global = scope.get_current_context().global(scope);
-    let ok = v8::String::new(scope, "OffscreenCanvas").unwrap();
-    let wk = v8::String::new(scope, "width").unwrap();
-    let hk = v8::String::new(scope, "height").unwrap();
-    let w = this
-        .get(scope, wk.into())
-        .unwrap_or_else(|| v8::undefined(scope).into());
-    let h = this
-        .get(scope, hk.into())
-        .unwrap_or_else(|| v8::undefined(scope).into());
-    if let Some(oc) = global
-        .get(scope, ok.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
-        if let Some(inst) = oc.new_instance(scope, &[w, h]) {
-            ReturnValue::from_function_callback_info(info).set(inst.into());
-        }
-    }
-}
-
-unsafe extern "C" fn cb_path2d_round_rect(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let this = args.this();
-    if !check_obj(scope, this.into()) {
-        return;
-    }
-    if !require_args(scope, &args, 4, "roundRect", "Path2D") {
-        return;
-    }
-    let Some(x) = args.get(0).number_value(scope) else {
-        return;
-    };
-    let Some(y) = args.get(1).number_value(scope) else {
-        return;
-    };
-    let Some(w) = args.get(2).number_value(scope) else {
-        return;
-    };
-    let Some(h) = args.get(3).number_value(scope) else {
-        return;
-    };
-    let radii = args.get(4);
-    let raw_r = if radii.is_array() {
-        let arr = Local::<v8::Array>::try_from(radii).unwrap();
-        let n = arr
-            .get_index(scope, 0)
-            .and_then(|v| v.number_value(scope))
-            .unwrap_or(0.0);
-        if n.is_nan() {
-            0.0
-        } else {
-            n
-        }
-    } else if radii.is_number() {
-        radii.number_value(scope).unwrap_or(0.0)
-    } else if radii.is_object() {
-        let o = Local::<v8::Object>::try_from(radii).unwrap();
-        let xk = v8::String::new(scope, "x").unwrap();
-        let n = o
-            .get(scope, xk.into())
-            .and_then(|v| v.number_value(scope))
-            .unwrap_or(0.0);
-        if n.is_nan() {
-            0.0
-        } else {
-            n
-        }
-    } else {
-        0.0
-    };
-    let r = (w.abs() / 2.0).min(h.abs() / 2.0).min(raw_r).max(0.0);
-    let mk = v8::String::new(scope, "moveTo").unwrap();
-    let Some(move_to) = this
-        .get(scope, mk.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
-        return;
-    };
-    let lk = v8::String::new(scope, "lineTo").unwrap();
-    let Some(line_to) = this
-        .get(scope, lk.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
-        return;
-    };
-    let ak = v8::String::new(scope, "arcTo").unwrap();
-    let arc_to = this
-        .get(scope, ak.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok());
-    let ck = v8::String::new(scope, "closePath").unwrap();
-    let close_path = this
-        .get(scope, ck.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok());
-
-    fn n<'s>(sc: &mut v8::PinScope<'s, '_>, v: f64) -> Local<'s, v8::Value> {
-        v8::Number::new(sc, v).into()
-    }
-    let a1 = n(scope, x + r);
-    let a2 = n(scope, y);
-    let _ = move_to.call(scope, this.into(), &[a1, a2]);
-    let b1 = n(scope, x + w - r);
-    let b2 = n(scope, y);
-    let _ = line_to.call(scope, this.into(), &[b1, b2]);
-    if let Some(af) = arc_to {
-        let p = [
-            n(scope, x + w),
-            n(scope, y),
-            n(scope, x + w),
-            n(scope, y + r),
-            n(scope, r),
-        ];
-        let _ = af.call(scope, this.into(), &p);
-    }
-    let c1 = n(scope, x + w);
-    let c2 = n(scope, y + h - r);
-    let _ = line_to.call(scope, this.into(), &[c1, c2]);
-    if let Some(af) = arc_to {
-        let p = [
-            n(scope, x + w),
-            n(scope, y + h),
-            n(scope, x + w - r),
-            n(scope, y + h),
-            n(scope, r),
-        ];
-        let _ = af.call(scope, this.into(), &p);
-    }
-    let d1 = n(scope, x + r);
-    let d2 = n(scope, y + h);
-    let _ = line_to.call(scope, this.into(), &[d1, d2]);
-    if let Some(af) = arc_to {
-        let p = [
-            n(scope, x),
-            n(scope, y + h),
-            n(scope, x),
-            n(scope, y + h - r),
-            n(scope, r),
-        ];
-        let _ = af.call(scope, this.into(), &p);
-    }
-    let e1 = n(scope, x);
-    let e2 = n(scope, y + r);
-    let _ = line_to.call(scope, this.into(), &[e1, e2]);
-    if let Some(af) = arc_to {
-        let p = [
-            n(scope, x),
-            n(scope, y),
-            n(scope, x + r),
-            n(scope, y),
-            n(scope, r),
-        ];
-        let _ = af.call(scope, this.into(), &p);
-    }
-    if let Some(cf) = close_path {
-        let _ = cf.call(scope, this.into(), &[]);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 4. Chrome 157 element-image canvas face
-// ---------------------------------------------------------------------------
+// Action tags: 0=NoCache, 1=CheckElemOnly, 2=TransformMatrix, 3=Noop, 4=PrepareOnly, 5=OffscreenReject
+const CANVAS_EL_SPECS: &[(&str, &str, i32, bool, u8)] = &[
+    ("HTMLCanvasElement", "captureElementImage", 1, false, 0),
+    ("HTMLCanvasElement", "clearElementGeometry", 1, true, 1),
+    (
+        "HTMLCanvasElement",
+        "getElementImageDefaultSize",
+        1,
+        true,
+        0,
+    ),
+    ("HTMLCanvasElement", "getElementTransform", 1, false, 2),
+    ("HTMLCanvasElement", "requestPaint", 0, false, 3),
+    ("HTMLCanvasElement", "updateElementGeometry", 1, true, 4),
+    ("OffscreenCanvas", "clearElementGeometry", 1, true, 1),
+    ("OffscreenCanvas", "getElementImageDefaultSize", 1, true, 5),
+    ("OffscreenCanvas", "updateElementGeometry", 1, true, 1),
+];
 
 fn fail_el_type(scope: &mut v8::PinScope<'_, '_>, iface: &str, method: &str, union: bool) {
     let tail = if union {
@@ -255,63 +63,69 @@ fn fail_el_state(scope: &mut v8::PinScope<'_, '_>, iface: &str, method: &str, ms
     );
 }
 
-fn canvas_is_drawable(scope: &mut v8::PinScope<'_, '_>, canvas: Local<v8::Object>) -> bool {
-    let gk = v8::String::new(scope, "getAttribute").unwrap();
-    let Some(gf) = canvas
-        .get(scope, gk.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
-        return false;
-    };
-    let ck = v8::String::new(scope, "content").unwrap();
-    let Some(v) = gf.call(scope, canvas.into(), &[ck.into()]) else {
-        return false;
-    };
-    !v.is_null_or_undefined()
-        && v.to_rust_string_lossy(scope)
-            .eq_ignore_ascii_case("drawable")
-}
-
-fn elem_has_drawable(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>) -> bool {
-    let hk = v8::String::new(scope, "hasAttribute").unwrap();
-    let Some(hf) = el
-        .get(scope, hk.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
-        return false;
-    };
-    let dk = v8::String::new(scope, "drawable").unwrap();
-    hf.call(scope, el.into(), &[dk.into()])
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(false)
-}
-
 fn nearest_canvas<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     el: Local<v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    let pk = v8::String::new(scope, "parentNode").unwrap();
-    let lk = v8::String::new(scope, "localName").unwrap();
-    let tk = v8::String::new(scope, "tagName").unwrap();
-    let mut cur = el.get(scope, pk.into());
-    while let Some(v) = cur {
-        let Ok(node) = Local::<v8::Object>::try_from(v) else {
-            break;
-        };
-        let is_ln = node
-            .get(scope, lk.into())
-            .map(|x| x.is_string() && x.to_rust_string_lossy(scope) == "canvas")
-            .unwrap_or(false);
-        let is_tn = node
-            .get(scope, tk.into())
-            .map(|x| x.is_string() && x.to_rust_string_lossy(scope).eq_ignore_ascii_case("CANVAS"))
-            .unwrap_or(false);
+    let mut cur = get_obj(scope, el, "parentNode");
+    while let Some(node) = cur {
+        let is_ln = get_prop(scope, node, "localName")
+            .is_some_and(|x| x.is_string() && x.to_rust_string_lossy(scope) == "canvas");
+        let is_tn = get_prop(scope, node, "tagName").is_some_and(|x| {
+            x.is_string() && x.to_rust_string_lossy(scope).eq_ignore_ascii_case("CANVAS")
+        });
         if is_ln || is_tn {
             return Some(node);
         }
-        cur = node.get(scope, pk.into());
+        cur = get_obj(scope, node, "parentNode");
     }
     None
+}
+
+fn check_canvas_el_drawable(
+    scope: &mut v8::PinScope<'_, '_>,
+    iface: &str,
+    canvas: Local<v8::Object>,
+    el: Local<v8::Object>,
+    method: &str,
+    msg_name: &str,
+) -> bool {
+    let ck = v8_str(scope, "content");
+    let drawable = call_method(scope, canvas, "getAttribute", &[ck.into()]).is_some_and(|v| {
+        !v.is_null_or_undefined()
+            && v.to_rust_string_lossy(scope)
+                .eq_ignore_ascii_case("drawable")
+    });
+    if !drawable {
+        fail_el_state(
+            scope,
+            iface,
+            method,
+            &format!("{msg_name} requires the canvas to have the content=drawable attribute."),
+        );
+        return false;
+    }
+    let dk = v8_str(scope, "drawable");
+    if !call_method(scope, el, "hasAttribute", &[dk.into()]).is_some_and(|v| v.boolean_value(scope))
+    {
+        fail_el_state(
+            scope,
+            iface,
+            method,
+            &format!("Descendants passed to {msg_name} must have the 'drawable' attribute."),
+        );
+        return false;
+    }
+    if !nearest_canvas(scope, el).is_some_and(|nc| nc.strict_equals(canvas.into())) {
+        fail_el_state(
+            scope,
+            iface,
+            method,
+            "The element can only be drawn into its nearest ancestor <canvas>.",
+        );
+        return false;
+    }
+    true
 }
 
 fn prepare_canvas_el(
@@ -326,430 +140,244 @@ fn prepare_canvas_el(
         fail_el_type(scope, "HTMLCanvasElement", method, union);
         return false;
     }
-    if !canvas_is_drawable(scope, canvas) {
-        fail_el_state(
-            scope,
-            "HTMLCanvasElement",
-            method,
-            &format!("{method} requires the canvas to have the content=drawable attribute."),
-        );
-        return false;
-    }
-    let el = Local::<v8::Object>::try_from(el_val).unwrap();
-    if !elem_has_drawable(scope, el) {
-        fail_el_state(
-            scope,
-            "HTMLCanvasElement",
-            method,
-            &format!("Descendants passed to {method} must have the 'drawable' attribute."),
-        );
-        return false;
-    }
-    let same = nearest_canvas(scope, el)
-        .map(|nc| nc.strict_equals(canvas.into()))
-        .unwrap_or(false);
-    if !same {
-        fail_el_state(
-            scope,
-            "HTMLCanvasElement",
-            method,
-            "The element can only be drawn into its nearest ancestor <canvas>.",
-        );
-        return false;
-    }
-    true
+    check_canvas_el_drawable(
+        scope,
+        "HTMLCanvasElement",
+        canvas,
+        as_obj(el_val).unwrap(),
+        method,
+        method,
+    )
 }
 
-unsafe extern "C" fn cb_canvas_content_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let this = args.this();
-    if !check_obj(scope, this.into()) {
-        return;
-    }
-    let s = if canvas_is_drawable(scope, this) {
-        "drawable"
-    } else {
-        "fallback"
-    };
-    let out = v8::String::new(scope, s).unwrap();
-    ReturnValue::from_function_callback_info(info).set(out.into());
-}
-
-unsafe extern "C" fn cb_canvas_content_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let this = args.this();
-    if !check_obj(scope, this.into()) {
-        return;
-    }
-    let Some(sv) = args.get(0).to_string(scope) else {
-        return;
-    };
-    let sk = v8::String::new(scope, "setAttribute").unwrap();
-    let ck = v8::String::new(scope, "content").unwrap();
-    if let Some(sf) = this
-        .get(scope, sk.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
-        let _ = sf.call(scope, this.into(), &[ck.into(), sv.into()]);
-    }
-}
-
-// Kind codes for cb_canvas_el_method:
-// 0: HTMLCanvasElement.captureElementImage
-// 1: HTMLCanvasElement.clearElementGeometry
-// 2: HTMLCanvasElement.getElementImageDefaultSize
-// 3: HTMLCanvasElement.getElementTransform
-// 4: HTMLCanvasElement.requestPaint
-// 5: HTMLCanvasElement.updateElementGeometry
-// 6: OffscreenCanvas.clearElementGeometry
-// 7: OffscreenCanvas.getElementImageDefaultSize
-// 8: OffscreenCanvas.updateElementGeometry
-unsafe extern "C" fn cb_canvas_el_method(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+// 0..=8: CANVAS_EL_SPECS, 9: captureStream, 10: transferControlToOffscreen,
+// 11/12: CanvasRenderingContext2D / OffscreenCanvasRenderingContext2D drawElementImage
+unsafe extern "C" fn cb_canvas_method(info: *const FunctionCallbackInfo) {
+    cb_enter!(info => scope, args, rv, global);
     let this = args.this();
     if !check_obj(scope, this.into()) {
         return;
     }
     let kind = args.data().int32_value(scope).unwrap_or(-1);
-    let global = scope.get_current_context().global(scope);
     match kind {
-        0 => {
-            if !require_args(scope, &args, 1, "captureElementImage", "HTMLCanvasElement") {
+        0..=8 => {
+            let &(iface, method, _, union, action) = &CANVAS_EL_SPECS[kind as usize];
+            if action == 3 || !require_args(scope, &args, 1, method, iface) {
                 return;
             }
-            if prepare_canvas_el(
-                scope,
-                global,
-                this,
-                args.get(0),
-                "captureElementImage",
-                false,
-            ) {
-                fail_el_state(
-                    scope,
-                    "HTMLCanvasElement",
-                    "captureElementImage",
-                    "No cached paint record for element.",
-                );
-            }
-        }
-        1 => {
-            if !require_args(scope, &args, 1, "clearElementGeometry", "HTMLCanvasElement") {
-                return;
-            }
-            if !is_instance_of_global(scope, global, args.get(0), "Element") {
-                fail_el_type(scope, "HTMLCanvasElement", "clearElementGeometry", true);
-            }
-        }
-        2 => {
-            if !require_args(
-                scope,
-                &args,
-                1,
-                "getElementImageDefaultSize",
-                "HTMLCanvasElement",
-            ) {
-                return;
-            }
-            if prepare_canvas_el(
-                scope,
-                global,
-                this,
-                args.get(0),
-                "getElementImageDefaultSize",
-                true,
-            ) {
-                fail_el_state(
-                    scope,
-                    "HTMLCanvasElement",
-                    "getElementImageDefaultSize",
-                    "No cached paint record for element.",
-                );
-            }
-        }
-        3 => {
-            if !require_args(scope, &args, 1, "getElementTransform", "HTMLCanvasElement") {
-                return;
-            }
-            if prepare_canvas_el(
-                scope,
-                global,
-                this,
-                args.get(0),
-                "getElementTransform",
-                false,
-            ) {
-                let dk = v8::String::new(scope, "DOMMatrix").unwrap();
-                if let Some(dm) = global
-                    .get(scope, dk.into())
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                {
-                    if let Some(m) = dm.new_instance(scope, &[]) {
-                        ReturnValue::from_function_callback_info(info).set(m.into());
+            let el = args.get(0);
+            match action {
+                0 => {
+                    if prepare_canvas_el(scope, global, this, el, method, union) {
+                        fail_el_state(scope, iface, method, "No cached paint record for element.");
                     }
                 }
+                1 => {
+                    if !is_instance_of_global(scope, global, el, "Element") {
+                        fail_el_type(scope, iface, method, union);
+                    }
+                }
+                2 => {
+                    if prepare_canvas_el(scope, global, this, el, method, union) {
+                        if let Some(m) = new_global(scope, global, "DOMMatrix", &[]) {
+                            rv.set(m.into());
+                        }
+                    }
+                }
+                4 => {
+                    let _ = prepare_canvas_el(scope, global, this, el, method, union);
+                }
+                5 => {
+                    if !is_instance_of_global(scope, global, el, "Element") {
+                        fail_el_type(scope, iface, method, union);
+                    } else {
+                        fail_el_state(
+                            scope,
+                            iface,
+                            method,
+                            "Elements cannot be drawn into an OffscreenCanvas.",
+                        );
+                    }
+                }
+                _ => {}
             }
         }
-        4 => {}
-        5 => {
-            if !require_args(
+        9 => {
+            if let Some(inst) = new_global(scope, global, "MediaStream", &[]) {
+                rv.set(inst.into());
+            }
+        }
+        10 => {
+            if get_prop(scope, this, "_ctxType").is_some_and(|v| v.boolean_value(scope)) {
+                fail_el_state(
+                    scope,
+                    "HTMLCanvasElement",
+                    "transferControlToOffscreen",
+                    "Cannot transfer control from a canvas that has a rendering context.",
+                );
+                return;
+            }
+            let w = get_prop(scope, this, "width").unwrap_or_else(|| v8::undefined(scope).into());
+            let h = get_prop(scope, this, "height").unwrap_or_else(|| v8::undefined(scope).into());
+            if let Some(inst) = new_global(scope, global, "OffscreenCanvas", &[w, h]) {
+                rv.set(inst.into());
+            }
+        }
+        11 | 12 => {
+            let offscreen = kind == 12;
+            let iface = if offscreen {
+                "OffscreenCanvasRenderingContext2D"
+            } else {
+                "CanvasRenderingContext2D"
+            };
+            if !require_args(scope, &args, 3, "drawElementImage", iface) {
+                return;
+            }
+            let el_val = args.get(0);
+            if !is_instance_of_global(scope, global, el_val, "Element") {
+                fail_el_type(scope, iface, "drawElementImage", true);
+                return;
+            }
+            let prefix = format!("Failed to execute 'drawElementImage' on '{iface}'");
+            for i in 1..=2 {
+                if to_number_or_fail(scope, args.get(i), &prefix).is_none() {
+                    return;
+                }
+            }
+            if offscreen {
+                fail_el_state(
+                    scope,
+                    iface,
+                    "drawElementImage",
+                    "Elements cannot be drawn into an OffscreenCanvas.",
+                );
+                return;
+            }
+            let Some(canvas) = get_obj(scope, this, "canvas")
+                .filter(|&c| get_prop(scope, c, "getAttribute").is_some_and(|v| v.is_function()))
+            else {
+                illegal(scope);
+                return;
+            };
+            if check_canvas_el_drawable(
                 scope,
-                &args,
-                1,
-                "updateElementGeometry",
-                "HTMLCanvasElement",
+                iface,
+                canvas,
+                as_obj(el_val).unwrap(),
+                "drawElementImage",
+                "DrawElementImage",
             ) {
-                return;
-            }
-            let _ = prepare_canvas_el(
-                scope,
-                global,
-                this,
-                args.get(0),
-                "updateElementGeometry",
-                true,
-            );
-        }
-        6 => {
-            if !require_args(scope, &args, 1, "clearElementGeometry", "OffscreenCanvas") {
-                return;
-            }
-            if !is_instance_of_global(scope, global, args.get(0), "Element") {
-                fail_el_type(scope, "OffscreenCanvas", "clearElementGeometry", true);
-            }
-        }
-        7 => {
-            if !require_args(
-                scope,
-                &args,
-                1,
-                "getElementImageDefaultSize",
-                "OffscreenCanvas",
-            ) {
-                return;
-            }
-            if !is_instance_of_global(scope, global, args.get(0), "Element") {
-                fail_el_type(scope, "OffscreenCanvas", "getElementImageDefaultSize", true);
-                return;
-            }
-            fail_el_state(
-                scope,
-                "OffscreenCanvas",
-                "getElementImageDefaultSize",
-                "Elements cannot be drawn into an OffscreenCanvas.",
-            );
-        }
-        8 => {
-            if !require_args(scope, &args, 1, "updateElementGeometry", "OffscreenCanvas") {
-                return;
-            }
-            if !is_instance_of_global(scope, global, args.get(0), "Element") {
-                fail_el_type(scope, "OffscreenCanvas", "updateElementGeometry", true);
+                fail_el_state(
+                    scope,
+                    iface,
+                    "drawElementImage",
+                    "No cached paint record for element.",
+                );
             }
         }
         _ => {}
     }
 }
 
-unsafe extern "C" fn cb_canvas_draw_el_image(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let this = args.this();
-    if !check_obj(scope, this.into()) {
-        return;
-    }
-    let offscreen = args.data().int32_value(scope).unwrap_or(0) != 0;
-    let iface = if offscreen {
-        "OffscreenCanvasRenderingContext2D"
-    } else {
-        "CanvasRenderingContext2D"
-    };
-    if !require_args(scope, &args, 3, "drawElementImage", iface) {
-        return;
-    }
-    let global = scope.get_current_context().global(scope);
-    let el_val = args.get(0);
-    if !is_instance_of_global(scope, global, el_val, "Element") {
-        fail_el_type(scope, iface, "drawElementImage", true);
-        return;
-    }
-    for i in 1..=2 {
-        let v = args.get(i);
-        if v.is_symbol() {
-            fail(
-                scope,
-                &format!("Failed to execute 'drawElementImage' on '{iface}': Cannot convert a Symbol value to a number"),
-            );
-            return;
-        }
-        let err_msg = {
-            v8::tc_scope!(let tc, scope);
-            if v.number_value(tc).is_none() {
-                let msg = tc
-                    .exception()
-                    .and_then(|e| Local::<v8::Object>::try_from(e).ok())
-                    .and_then(|o| {
-                        let mk = v8::String::new(tc, "message").unwrap();
-                        o.get(tc, mk.into()).map(|m| m.to_rust_string_lossy(tc))
-                    })
-                    .unwrap_or_default();
-                tc.reset();
-                Some(msg)
-            } else {
-                None
-            }
-        };
-        if let Some(msg) = err_msg {
-            fail(
-                scope,
-                &format!("Failed to execute 'drawElementImage' on '{iface}': {msg}"),
-            );
-            return;
-        }
-    }
-    if offscreen {
-        fail_el_state(
-            scope,
-            iface,
-            "drawElementImage",
-            "Elements cannot be drawn into an OffscreenCanvas.",
-        );
-        return;
-    }
-    let ck = v8::String::new(scope, "canvas").unwrap();
-    let gk = v8::String::new(scope, "getAttribute").unwrap();
-    let Some(canvas) = this
-        .get(scope, ck.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
-        illegal(scope);
-        return;
-    };
-    if !canvas
-        .get(scope, gk.into())
-        .map(|v| v.is_function())
-        .unwrap_or(false)
-    {
-        illegal(scope);
-        return;
-    }
-    if !canvas_is_drawable(scope, canvas) {
-        fail_el_state(
-            scope,
-            iface,
-            "drawElementImage",
-            "DrawElementImage requires the canvas to have the content=drawable attribute.",
-        );
-        return;
-    }
-    let el = Local::<v8::Object>::try_from(el_val).unwrap();
-    if !elem_has_drawable(scope, el) {
-        fail_el_state(
-            scope,
-            iface,
-            "drawElementImage",
-            "Descendants passed to DrawElementImage must have the 'drawable' attribute.",
-        );
-        return;
-    }
-    let same = nearest_canvas(scope, el)
-        .map(|nc| nc.strict_equals(canvas.into()))
-        .unwrap_or(false);
-    if !same {
-        fail_el_state(
-            scope,
-            iface,
-            "drawElementImage",
-            "The element can only be drawn into its nearest ancestor <canvas>.",
-        );
-        return;
-    }
-    fail_el_state(
-        scope,
-        iface,
-        "drawElementImage",
-        "No cached paint record for element.",
-    );
+fn v8_num<'s>(sc: &mut v8::PinScope<'s, '_>, v: f64) -> Local<'s, v8::Value> {
+    v8::Number::new(sc, v).into()
 }
 
-// ---------------------------------------------------------------------------
-// 5. createValueRange & OpaqueRange
-// ---------------------------------------------------------------------------
+unsafe extern "C" fn cb_path2d_round_rect(info: *const FunctionCallbackInfo) {
+    cb_enter!(info => scope, args);
+    let this = args.this();
+    if !check_obj(scope, this.into()) || !require_args(scope, &args, 4, "roundRect", "Path2D") {
+        return;
+    }
+    let (Some(x), Some(y), Some(w), Some(h)) = (
+        args.get(0).number_value(scope),
+        args.get(1).number_value(scope),
+        args.get(2).number_value(scope),
+        args.get(3).number_value(scope),
+    ) else {
+        return;
+    };
+    let radii = args.get(4);
+    let raw_r = if radii.is_array() {
+        Local::<v8::Array>::try_from(radii)
+            .ok()
+            .and_then(|a| a.get_index(scope, 0))
+            .and_then(|v| v.number_value(scope))
+            .filter(|n| !n.is_nan())
+            .unwrap_or(0.0)
+    } else if radii.is_number() {
+        radii.number_value(scope).unwrap_or(0.0)
+    } else if let Some(o) = as_obj(radii) {
+        get_prop(scope, o, "x")
+            .and_then(|v| v.number_value(scope))
+            .filter(|n| !n.is_nan())
+            .unwrap_or(0.0)
+    } else {
+        0.0
+    };
+    let r = (w.abs() / 2.0).min(h.abs() / 2.0).min(raw_r).max(0.0);
+    let (Some(move_to), Some(line_to)) =
+        (get_fn(scope, this, "moveTo"), get_fn(scope, this, "lineTo"))
+    else {
+        return;
+    };
+    let (arc_to, close_path) = (
+        get_fn(scope, this, "arcTo"),
+        get_fn(scope, this, "closePath"),
+    );
+    let p0 = [v8_num(scope, x + r), v8_num(scope, y)];
+    let _ = move_to.call(scope, this.into(), &p0);
+    for (lx, ly, ax1, ay1, ax2, ay2) in [
+        (x + w - r, y, x + w, y, x + w, y + r),
+        (x + w, y + h - r, x + w, y + h, x + w - r, y + h),
+        (x + r, y + h, x, y + h, x, y + h - r),
+        (x, y + r, x, y, x + r, y),
+    ] {
+        let lp = [v8_num(scope, lx), v8_num(scope, ly)];
+        let _ = line_to.call(scope, this.into(), &lp);
+        if let Some(af) = arc_to {
+            let ap = [
+                v8_num(scope, ax1),
+                v8_num(scope, ay1),
+                v8_num(scope, ax2),
+                v8_num(scope, ay2),
+                v8_num(scope, r),
+            ];
+            let _ = af.call(scope, this.into(), &ap);
+        }
+    }
+    if let Some(cf) = close_path {
+        let _ = cf.call(scope, this.into(), &[]);
+    }
+}
 
 fn to_idl_long(scope: &mut v8::PinScope<'_, '_>, v: Local<v8::Value>, iface: &str) -> Option<i64> {
-    let parsed: Result<f64, String> = {
-        v8::tc_scope!(let tc, scope);
-        match v.number_value(tc) {
-            Some(n) => Ok(n),
-            None => {
-                let msg = tc
-                    .exception()
-                    .and_then(|e| Local::<v8::Object>::try_from(e).ok())
-                    .and_then(|o| {
-                        let mk = v8::String::new(tc, "message").unwrap();
-                        o.get(tc, mk.into()).map(|m| m.to_rust_string_lossy(tc))
-                    })
-                    .unwrap_or_default();
-                tc.reset();
-                Err(msg)
-            }
-        }
-    };
-    let n = match parsed {
-        Ok(n) => n,
-        Err(msg) => {
-            fail(
-                scope,
-                &format!("Failed to execute 'createValueRange' on '{iface}': {msg}"),
-            );
-            return None;
-        }
-    };
-    if !n.is_finite() || n == 0.0 {
-        return Some(0);
-    }
-    let t = n.trunc();
-    if t > 2_147_483_647.0 {
-        return Some(2_147_483_647);
-    }
-    if t < -2_147_483_648.0 {
-        return Some(-2_147_483_648);
-    }
-    Some(t as i64)
+    let n = to_number_or_fail(
+        scope,
+        v,
+        &format!("Failed to execute 'createValueRange' on '{iface}'"),
+    )?;
+    Some(if !n.is_finite() || n == 0.0 {
+        0
+    } else {
+        n.trunc().clamp(-2_147_483_648.0, 2_147_483_647.0) as i64
+    })
 }
 
 unsafe extern "C" fn cb_create_value_range(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+    cb_enter!(info => scope, args, rv, global);
     let cn = if args.data().int32_value(scope).unwrap_or(0) == 0 {
         "HTMLInputElement"
     } else {
         "HTMLTextAreaElement"
     };
-    let global = scope.get_current_context().global(scope);
     let this = args.this();
-    if !is_instance_of_global(scope, global, this.into(), cn) {
-        illegal(scope);
+    if !check_brand(scope, global, this.into(), cn)
+        || !require_args(scope, &args, 2, "createValueRange", cn)
+    {
         return;
     }
-    if !require_args(scope, &args, 2, "createValueRange", cn) {
-        return;
-    }
-    let vk = v8::String::new(scope, "value").unwrap();
-    let val_len = match this.get(scope, vk.into()) {
+    let val_len = match get_prop(scope, this, "value") {
         Some(v) if !v.is_null_or_undefined() => {
             let Some(vs) = v.to_string(scope) else {
                 return;
@@ -758,13 +386,13 @@ unsafe extern "C" fn cb_create_value_range(info: *const FunctionCallbackInfo) {
         }
         _ => 0,
     };
-    let Some(s) = to_idl_long(scope, args.get(0), cn) else {
+    let (Some(s), Some(mut e)) = (
+        to_idl_long(scope, args.get(0), cn),
+        to_idl_long(scope, args.get(1), cn),
+    ) else {
         return;
     };
-    let Some(mut e) = to_idl_long(scope, args.get(1), cn) else {
-        return;
-    };
-    if !(s >= 0 && e >= 0 && s <= val_len && e <= val_len) {
+    if s < 0 || e < 0 || s > val_len || e > val_len {
         throw_dom_exception(
             scope,
             &format!("Failed to execute 'createValueRange' on '{cn}': Start or end offset exceeds value length."),
@@ -775,111 +403,63 @@ unsafe extern "C" fn cb_create_value_range(info: *const FunctionCallbackInfo) {
     if e < s {
         e = s;
     }
-    let Some(or_proto) = proto_of(scope, global, "OpaqueRange") else {
+    let Some(r) = proto_of(scope, global, "OpaqueRange").and_then(|p| obj_create_proto(scope, p))
+    else {
         return;
     };
-    let Some(r) = obj_create_proto(scope, or_proto) else {
-        return;
-    };
-    let sok = v8::String::new(scope, "_so").unwrap();
-    let eok = v8::String::new(scope, "_eo").unwrap();
-    let sv = v8::Number::new(scope, s as f64);
-    let ev = v8::Number::new(scope, e as f64);
-    r.set(scope, sok.into(), sv.into());
-    r.set(scope, eok.into(), ev.into());
-    ReturnValue::from_function_callback_info(info).set(r.into());
+    let (sv, ev) = (
+        v8::Number::new(scope, s as f64),
+        v8::Number::new(scope, e as f64),
+    );
+    set_prop(scope, r, "_so", sv.into());
+    set_prop(scope, r, "_eo", ev.into());
+    rv.set(r.into());
 }
 
-unsafe extern "C" fn cb_opaque_disconnect(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+// Data = (dead_wm_slot << 2) | op: 0=disconnect, 1=getBoundingClientRect, 2=getClientRects
+unsafe extern "C" fn cb_opaque_method(info: *const FunctionCallbackInfo) {
+    cb_enter!(info => scope, args, rv, global);
     let this = args.this();
-    if !is_instance_of_global(scope, global, this.into(), "OpaqueRange") {
-        illegal(scope);
+    if !check_brand(scope, global, this.into(), "OpaqueRange") {
         return;
     }
-    let sok = v8::String::new(scope, "_so").unwrap();
-    let eok = v8::String::new(scope, "_eo").unwrap();
-    let z = v8::Integer::new(scope, 0);
-    this.set(scope, sok.into(), z.into());
-    this.set(scope, eok.into(), z.into());
-    let idx = args.data().int32_value(scope).unwrap_or(-1);
-    if let Some(wm) =
-        read_patch_slot(scope, global, idx).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        let tv = v8::Boolean::new(scope, true);
-        wm_set(scope, wm, this.into(), tv.into());
-    }
-}
-
-unsafe extern "C" fn cb_opaque_gbcr(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    if !is_instance_of_global(scope, global, args.this().into(), "OpaqueRange") {
-        illegal(scope);
-        return;
-    }
-    let dk = v8::String::new(scope, "DOMRect").unwrap();
-    if let Some(dc) = global
-        .get(scope, dk.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
-        if let Some(r) = dc.new_instance(scope, &[]) {
-            ReturnValue::from_function_callback_info(info).set(r.into());
-        }
-    }
-}
-
-unsafe extern "C" fn cb_opaque_gcr(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let this = args.this();
-    if !is_instance_of_global(scope, global, this.into(), "OpaqueRange") {
-        illegal(scope);
-        return;
-    }
-    let idx = args.data().int32_value(scope).unwrap_or(-1);
-    let is_dead = read_patch_slot(scope, global, idx)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|wm| wm_get(scope, wm, this.into()))
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(false);
-    let rects = if is_dead {
-        v8::Array::new(scope, 0)
-    } else {
-        let dk = v8::String::new(scope, "DOMRect").unwrap();
-        let arr = v8::Array::new(scope, 1);
-        if let Some(dc) = global
-            .get(scope, dk.into())
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        {
-            if let Some(r) = dc.new_instance(scope, &[]) {
-                arr.set_index(scope, 0, r.into());
+    let packed = args.data().int32_value(scope).unwrap_or(0);
+    let dslot = packed >> 2;
+    match packed & 3 {
+        0 => {
+            let z = v8::Integer::new(scope, 0);
+            set_prop(scope, this, "_so", z.into());
+            set_prop(scope, this, "_eo", z.into());
+            if let Some(wm) = read_slot_obj(scope, global, dslot) {
+                let tv = v8::Boolean::new(scope, true);
+                wm_set(scope, wm, this.into(), tv.into());
             }
         }
-        arr
-    };
-    let mk = v8::String::new(scope, "__diting_mkRectList").unwrap();
-    if let Some(mf) = global
-        .get(scope, mk.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
-        if let Some(res) = mf.call(scope, global.into(), &[rects.into()]) {
-            ReturnValue::from_function_callback_info(info).set(res);
+        1 => {
+            if let Some(r) = new_global(scope, global, "DOMRect", &[]) {
+                rv.set(r.into());
+            }
         }
+        2 => {
+            let is_dead = read_slot_obj(scope, global, dslot)
+                .and_then(|wm| wm_get(scope, wm, this.into()))
+                .is_some_and(|v| v.boolean_value(scope));
+            let rects = if is_dead {
+                v8::Array::new(scope, 0)
+            } else {
+                let arr = v8::Array::new(scope, 1);
+                if let Some(r) = new_global(scope, global, "DOMRect", &[]) {
+                    arr.set_index(scope, 0, r.into());
+                }
+                arr
+            };
+            if let Some(res) = call_global(scope, global, "__diting_mkRectList", &[rects.into()]) {
+                rv.set(res);
+            }
+        }
+        _ => {}
     }
 }
-
-// ---------------------------------------------------------------------------
 
 pub(super) fn install_tail_canvas_range(
     scope: &mut v8::PinScope<'_, '_>,
@@ -887,31 +467,16 @@ pub(super) fn install_tail_canvas_range(
     wm: Local<v8::Object>,
 ) {
     if let Some(cp) = proto_of(scope, global, "HTMLCanvasElement") {
-        def_method_if_missing(
-            scope,
-            cp,
-            "captureStream",
-            0,
-            cb_canvas_capture_stream,
-            None,
-        );
-        def_method_if_missing(
+        def_m_i32(scope, cp, "captureStream", 0, cb_canvas_method, 9);
+        def_m_i32(
             scope,
             cp,
             "transferControlToOffscreen",
             0,
-            cb_canvas_transfer_offscreen,
-            None,
+            cb_canvas_method,
+            10,
         );
-        // 5. Chrome 157 element-image canvas face
-        def_rw_if_missing(
-            scope,
-            cp,
-            "content",
-            cb_canvas_content_get,
-            cb_canvas_content_set,
-            None,
-        );
+        def_attr_rw(scope, global, cp, "content", "content", 2);
         install_on_handlers(
             scope,
             global,
@@ -919,107 +484,48 @@ pub(super) fn install_tail_canvas_range(
             "HTMLCanvasElement",
             &["paint", "elementgeometryupdate"],
         );
-        let canvas_methods: &[(&str, i32, i32)] = &[
-            ("captureElementImage", 1, 0),
-            ("clearElementGeometry", 1, 1),
-            ("getElementImageDefaultSize", 1, 2),
-            ("getElementTransform", 1, 3),
-            ("requestPaint", 0, 4),
-            ("updateElementGeometry", 1, 5),
-        ];
-        for &(name, len, kind) in canvas_methods {
-            let d = v8::Integer::new(scope, kind);
-            def_method_if_missing(scope, cp, name, len, cb_canvas_el_method, Some(d.into()));
+    }
+    for (i, &(iface, method, len, _, _)) in CANVAS_EL_SPECS.iter().enumerate() {
+        if let Some(p) = proto_of(scope, global, iface) {
+            def_m_i32(scope, p, method, len, cb_canvas_method, i as i32);
         }
     }
-    if let Some(ocp) = proto_of(scope, global, "OffscreenCanvas") {
-        for &(name, kind) in &[
-            ("clearElementGeometry", 6),
-            ("getElementImageDefaultSize", 7),
-            ("updateElementGeometry", 8),
-        ] {
-            let d = v8::Integer::new(scope, kind);
-            def_method_if_missing(scope, ocp, name, 1, cb_canvas_el_method, Some(d.into()));
+    for (cn, kind) in [
+        ("CanvasRenderingContext2D", 11),
+        ("OffscreenCanvasRenderingContext2D", 12),
+    ] {
+        if let Some(p) = proto_of(scope, global, cn) {
+            def_m_i32(scope, p, "drawElementImage", 3, cb_canvas_method, kind);
         }
-    }
-    if let Some(c2d) = proto_of(scope, global, "CanvasRenderingContext2D") {
-        let d = v8::Integer::new(scope, 0);
-        def_method_if_missing(
-            scope,
-            c2d,
-            "drawElementImage",
-            3,
-            cb_canvas_draw_el_image,
-            Some(d.into()),
-        );
-    }
-    if let Some(o2d) = proto_of(scope, global, "OffscreenCanvasRenderingContext2D") {
-        let d = v8::Integer::new(scope, 1);
-        def_method_if_missing(
-            scope,
-            o2d,
-            "drawElementImage",
-            3,
-            cb_canvas_draw_el_image,
-            Some(d.into()),
-        );
     }
     if let Some(p2d) = proto_of(scope, global, "Path2D") {
         def_method_if_missing(scope, p2d, "roundRect", 4, cb_path2d_round_rect, None);
     }
-
-    // 6. createValueRange (HTMLInputElement / HTMLTextAreaElement)
     if proto_of(scope, global, "OpaqueRange").is_some() {
         for (code, cn, anchor) in [
             (0, "HTMLInputElement", "webkitEntries"),
             (1, "HTMLTextAreaElement", "setSelectionRange"),
         ] {
             if let Some(p) = proto_of(scope, global, cn) {
-                let d = v8::Integer::new(scope, code);
-                def_method_if_missing(
-                    scope,
-                    p,
-                    "createValueRange",
-                    2,
-                    cb_create_value_range,
-                    Some(d.into()),
-                );
+                def_m_i32(scope, p, "createValueRange", 2, cb_create_value_range, code);
                 seat_after(scope, p, anchor, "createValueRange");
             }
         }
     }
-
-    // 7. OpaqueRange
     if let Some(orp) = proto_of(scope, global, "OpaqueRange") {
         if let Some(dead_wm) = new_wm(scope, global) {
             let dslot = alloc_patch_slot(scope, global, dead_wm.into());
-            let dsmi = v8::Integer::new(scope, dslot);
-            def_method_if_missing(
+            for (op, name) in [
+                (0, "disconnect"),
+                (1, "getBoundingClientRect"),
+                (2, "getClientRects"),
+            ] {
+                def_m_i32(scope, orp, name, 0, cb_opaque_method, (dslot << 2) | op);
+            }
+            seat_proto_str(
                 scope,
                 orp,
-                "disconnect",
-                0,
-                cb_opaque_disconnect,
-                Some(dsmi.into()),
-            );
-            def_method_if_missing(scope, orp, "getBoundingClientRect", 0, cb_opaque_gbcr, None);
-            def_method_if_missing(
-                scope,
-                orp,
-                "getClientRects",
-                0,
-                cb_opaque_gcr,
-                Some(dsmi.into()),
-            );
-            seat_proto_order(
-                scope,
-                orp,
-                &[
-                    "disconnect",
-                    "getBoundingClientRect",
-                    "getClientRects",
-                    "constructor",
-                ],
+                "disconnect getBoundingClientRect getClientRects constructor",
             );
         }
     }
