@@ -1146,11 +1146,7 @@ unsafe extern "C" fn cb_match_media(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    if args.length() < 1 {
-        throw_type_error(
-            scope,
-            "Failed to execute 'matchMedia' on 'Window': 1 argument required, but only 0 present.",
-        );
+    if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "Window", "matchMedia") {
         return;
     }
     let slot = args.data().int32_value(scope).unwrap_or(-1);
@@ -1246,4 +1242,5 @@ pub fn install_media_queries(scope: &mut v8::PinScope<'_, '_>, global: Local<'_,
     let f_mm = mk_fn(scope, cb_match_media, "matchMedia", 1, slot_v);
     let _ = call_global(scope, global, "__diting_markNative", &[f_mm.into()]);
     set_prop(scope, global, "matchMedia", f_mm.into());
+    super::finalize_ladders::mark_self_arity(scope, f_mm, "Window", "matchMedia", 1, false);
 }

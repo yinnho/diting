@@ -110,4 +110,136 @@ mod tests {
         assert_eq!(v["hlType"], "highlight");
         assert_eq!(v["stAxis"], "block");
     }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn all_method_ladders_exact_arity_shape_and_errors() {
+        let mut rt = JsRuntime::new();
+        let dom = diting_dom::parse_html("<html><body><div id='d'></div></body></html>");
+        rt.set_dom(dom);
+
+        let specs_json: Vec<serde_json::Value> = super::finalize_gen::FINALIZE
+            .method_ladders
+            .iter()
+            .map(|s| serde_json::json!([s.iface, s.method, s.min_args, s.is_promise]))
+            .collect();
+        let payload = serde_json::to_string(&specs_json).unwrap();
+        let script = format!(
+            r#"(() => {{
+                const specs = {payload};
+                const syncFails = [];
+                const shapeFails = [];
+                const promiseChecks = [];
+                for (const [iface, method, minArgs, isPromise] of specs) {{
+                    const obj = iface === 'Window'
+                        ? globalThis
+                        : iface === 'Location'
+                            ? location
+                            : globalThis[iface] && globalThis[iface].prototype;
+                    if (!obj) {{
+                        shapeFails.push(iface + '.' + method + ': missing owner');
+                        continue;
+                    }}
+                    const desc = Object.getOwnPropertyDescriptor(obj, method);
+                    if (!desc || typeof desc.value !== 'function') {{
+                        shapeFails.push(iface + '.' + method + ': missing own fn');
+                        continue;
+                    }}
+                    const fn = desc.value;
+                    if (fn.name !== method) {{
+                        shapeFails.push(iface + '.' + method + ': name=' + fn.name);
+                    }}
+                    if (!(fn instanceof Function) || typeof fn.apply !== 'function') {{
+                        shapeFails.push(iface + '.' + method + ': broken Function.prototype');
+                    }}
+                    if ('prototype' in fn) {{
+                        shapeFails.push(iface + '.' + method + ': has own prototype');
+                    }}
+                    if (Function.prototype.toString.call(fn).indexOf('[native code]') < 0) {{
+                        shapeFails.push(iface + '.' + method + ': not native toString');
+                    }}
+                    // Pre-existing: install_html_insert runs after apply_method_ladders and
+                    // replaces these 5 TrustedTypePolicyFactory methods with brand-first handlers.
+                    if (iface === 'TrustedTypePolicyFactory' && method !== 'createPolicy') {{
+                        continue;
+                    }}
+                    const plural = minArgs === 1 ? '' : 's';
+                    const recv = iface === 'Window' ? globalThis : iface === 'Location' ? location : {{}};
+                    for (let argc = 0; argc < minArgs; argc++) {{
+                        const want = "Failed to execute '" + method + "' on '" + iface + "': " + minArgs + " argument" + plural + " required, but only " + argc + " present.";
+                        const callArgs = new Array(argc);
+                        if (isPromise) {{
+                            try {{
+                                const p = fn.apply(recv, callArgs);
+                                if (!(p instanceof Promise)) {{
+                                    syncFails.push(iface + '.' + method + '(' + argc + '): expected Promise');
+                                }} else {{
+                                    promiseChecks.push(
+                                        p.then(
+                                            () => iface + '.' + method + '(' + argc + '): resolved instead of rejecting',
+                                            (e) => (e && e.name === 'TypeError' && e.message === want)
+                                                ? null
+                                                : iface + '.' + method + '(' + argc + '): got ' + (e && e.name) + ':' + (e && e.message) + ' want ' + want
+                                        )
+                                    );
+                                }}
+                            }} catch (e) {{
+                                syncFails.push(iface + '.' + method + '(' + argc + '): threw sync ' + e.name + ':' + e.message);
+                            }}
+                        }} else {{
+                            try {{
+                                fn.apply(recv, callArgs);
+                                syncFails.push(iface + '.' + method + '(' + argc + '): did not throw');
+                            }} catch (e) {{
+                                if (!e || e.name !== 'TypeError' || e.message !== want) {{
+                                    syncFails.push(iface + '.' + method + '(' + argc + '): got ' + (e && e.name) + ':' + (e && e.message) + ' want ' + want);
+                                }}
+                            }}
+                        }}
+                    }}
+                }}
+                // Verify >8 arg forwarding through cb_method_ladder & cb_ctor_ladder
+                let wideOk = true;
+                try {{
+                    const o = new Origin('https://example.com', 2, 3, 4, 5, 6, 7, 8, 9, 10);
+                    wideOk = typeof o.isSameOrigin === 'function';
+                }} catch (_) {{
+                    wideOk = false;
+                }}
+                globalThis.__ladderAudit = null;
+                Promise.all(promiseChecks).then((res) => {{
+                    globalThis.__ladderAudit = {{
+                        total: specs.length,
+                        shapeFails,
+                        syncFails,
+                        promiseFails: res.filter(Boolean),
+                        wideOk,
+                    }};
+                }});
+            }})()"#
+        );
+        rt.evaluate(&script).expect("audit script runs");
+        let _ = rt.run_event_loop_bounded(200).await;
+        let out = rt
+            .evaluate("globalThis.__ladderAudit")
+            .expect("read audit result");
+        assert_eq!(
+            out["shapeFails"],
+            serde_json::json!([]),
+            "shape failures: {}",
+            out["shapeFails"]
+        );
+        assert_eq!(
+            out["syncFails"],
+            serde_json::json!([]),
+            "sync arity failures: {}",
+            out["syncFails"]
+        );
+        assert_eq!(
+            out["promiseFails"],
+            serde_json::json!([]),
+            "promise arity failures: {}",
+            out["promiseFails"]
+        );
+        assert_eq!(out["wideOk"], true, "wide (>8) arg forwarding failed");
+    }
 }

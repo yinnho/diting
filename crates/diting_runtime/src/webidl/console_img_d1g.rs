@@ -944,6 +944,16 @@ unsafe extern "C" fn cb_create_image_bitmap(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let mut rv = ReturnValue::from_function_callback_info(info);
+    if !super::finalize_ladders::check_min_args_promise(
+        scope,
+        &mut rv,
+        args.length(),
+        1,
+        "Window",
+        "createImageBitmap",
+    ) {
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     let source = args.get(0);
 
@@ -1150,6 +1160,14 @@ pub fn install_image_bitmap(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
         if let Some(f) = make_native_fn(scope, cb_create_image_bitmap, "createImageBitmap", 1, None)
         {
             set_prop(scope, global, "createImageBitmap", f.into());
+            super::finalize_ladders::mark_self_arity(
+                scope,
+                f,
+                "Window",
+                "createImageBitmap",
+                1,
+                true,
+            );
         }
     }
 }

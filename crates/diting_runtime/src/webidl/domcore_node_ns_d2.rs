@@ -5,6 +5,7 @@ use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
 
 use super::blob_form_d1e::{call_method, get_prop, v8_str};
 use super::domcore_node_d2::{collect_array_like, nid_val};
+use super::finalize_ladders::check_min_args;
 
 pub(super) unsafe extern "C" fn cb_node_is_equal_node(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
@@ -12,6 +13,9 @@ pub(super) unsafe extern "C" fn cb_node_is_equal_node(info: *const FunctionCallb
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    if !check_min_args(scope, args.length(), 1, "Node", "isEqualNode") {
+        return;
+    }
     let Ok(other) = Local::<v8::Object>::try_from(args.get(0)) else {
         rv.set_bool(false);
         return;
@@ -157,6 +161,9 @@ pub(super) unsafe extern "C" fn cb_node_is_same_node(info: *const FunctionCallba
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    if !check_min_args(scope, args.length(), 1, "Node", "isSameNode") {
+        return;
+    }
     let Ok(other) = Local::<v8::Object>::try_from(args.get(0)) else {
         rv.set_bool(false);
         return;
@@ -193,6 +200,9 @@ pub(super) unsafe extern "C" fn cb_node_lookup_ns_uri(info: *const FunctionCallb
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    if !check_min_args(scope, args.length(), 1, "Node", "lookupNamespaceURI") {
+        return;
+    }
     let p_arg = args.get(0);
     let prefix = if p_arg.is_null_or_undefined() {
         None
@@ -285,6 +295,9 @@ pub(super) unsafe extern "C" fn cb_node_lookup_prefix(info: *const FunctionCallb
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    if !check_min_args(scope, args.length(), 1, "Node", "lookupPrefix") {
+        return;
+    }
     let ns_arg = args.get(0);
     if ns_arg.is_null_or_undefined() {
         rv.set_null();
@@ -361,6 +374,9 @@ pub(super) unsafe extern "C" fn cb_node_is_default_ns(info: *const FunctionCallb
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    if !check_min_args(scope, args.length(), 1, "Node", "isDefaultNamespace") {
+        return;
+    }
     let nl = v8::null(scope);
     let looked = call_method(scope, args.this(), "lookupNamespaceURI", &[nl.into()])
         .unwrap_or_else(|| nl.into());

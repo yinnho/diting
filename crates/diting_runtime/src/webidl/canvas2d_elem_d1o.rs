@@ -971,12 +971,13 @@ pub fn install_offscreen_canvas2d(scope: &mut v8::PinScope<'_, '_>, global: Loca
         return;
     };
     install_c2d_draw_methods(scope, global, p, false);
+    let off_flag = v8::Integer::new(scope, 1);
     for (name, len, cb) in [
         ("fillText", 3, cb_c2d_fill_text as RawCb),
         ("strokeText", 3, cb_c2d_stroke_text as RawCb),
         ("measureText", 1, cb_c2d_measure_text as RawCb),
     ] {
-        if let Some(f) = make_native_fn(scope, cb, name, len, None) {
+        if let Some(f) = make_native_fn(scope, cb, name, len, Some(off_flag.into())) {
             let k = v8_str(scope, name);
             let _ = p.define_own_property(scope, k.into(), f.into(), PropertyAttribute::DONT_ENUM);
         }
@@ -1077,6 +1078,16 @@ pub fn install_canvas2d(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::
             ("_parseColor", 1, cb_c2d_parse_color as RawCb),
         ] {
             if let Some(f) = make_native_fn(scope, cb, name, len, None) {
+                if name == "fillText" || name == "strokeText" {
+                    super::finalize_ladders::mark_self_arity(
+                        scope,
+                        f,
+                        "CanvasRenderingContext2D",
+                        name,
+                        3,
+                        false,
+                    );
+                }
                 let k = v8_str(scope, name);
                 let _ =
                     p.define_own_property(scope, k.into(), f.into(), PropertyAttribute::DONT_ENUM);

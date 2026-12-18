@@ -1445,3 +1445,27 @@ pub fn install_css_rules(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
     super::cssom_sheets_d1h::install_css_and_state_hooks(scope, global);
     super::anim_interp_d2::install_css_transition_support(scope, global);
 }
+
+pub(crate) fn check_css_sheet_arity(
+    scope: &mut v8::PinScope<'_, '_>,
+    rv: &mut ReturnValue<'_>,
+    argc: i32,
+    op: i32,
+) -> bool {
+    match op {
+        0 => super::finalize_ladders::check_min_args(scope, argc, 1, "CSSStyleSheet", "insertRule"),
+        1 => super::finalize_ladders::check_min_args(scope, argc, 1, "CSSStyleSheet", "deleteRule"),
+        2 => super::finalize_ladders::check_min_args_promise(
+            scope,
+            rv,
+            argc,
+            1,
+            "CSSStyleSheet",
+            "replace",
+        ),
+        3 => {
+            super::finalize_ladders::check_min_args(scope, argc, 1, "CSSStyleSheet", "replaceSync")
+        }
+        _ => true,
+    }
+}

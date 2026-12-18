@@ -1226,10 +1226,17 @@ pub(super) unsafe extern "C" fn cb_adopted_wrap_method(info: *const FunctionCall
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
+    let mut rv = ReturnValue::from_function_callback_info(info);
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(entry) = read_slot_obj(scope, global, slot) else {
         return;
     };
+    let op = get_prop(scope, entry, "op")
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(-1);
+    if !super::css_rules_sheet_d1m::check_css_sheet_arity(scope, &mut rv, args.length(), op) {
+        return;
+    }
     let Some(orig) =
         get_prop(scope, entry, "orig").and_then(|v| Local::<v8::Function>::try_from(v).ok())
     else {
@@ -1240,15 +1247,11 @@ pub(super) unsafe extern "C" fn cb_adopted_wrap_method(info: *const FunctionCall
     else {
         return;
     };
-    let mut call_args: Vec<Local<v8::Value>> = Vec::with_capacity(args.length() as usize);
-    for i in 0..args.length() {
-        call_args.push(args.get(i));
-    }
     let gen_before = get_prop(scope, state, "resyncGen")
         .and_then(|v| v.int32_value(scope))
         .unwrap_or(0);
     let this = args.this();
-    let Some(res) = orig.call(scope, this.into(), &call_args) else {
+    let Some(res) = super::finalize_ladders::call_forwarded(scope, orig, this.into(), &args) else {
         return;
     };
     let gen_after = get_prop(scope, state, "resyncGen")
@@ -1259,7 +1262,7 @@ pub(super) unsafe extern "C" fn cb_adopted_wrap_method(info: *const FunctionCall
     if gen_after == gen_before {
         adopted_resync_single_sheet(scope, global, state, this);
     }
-    ReturnValue::from_function_callback_info(info).set(res);
+    rv.set(res);
 }
 
 /// `ShadowRoot.prototype.styleSheets`: returns a `StyleSheetList` containing
@@ -1343,13 +1346,13 @@ pub fn install_adopted_sheets(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
         .and_then(|c| get_prop(scope, c, "prototype"))
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
-        for name in [
-            "insertRule",
-            "deleteRule",
-            "replace",
-            "replaceSync",
-            "addRule",
-            "removeRule",
+        for (name, op) in [
+            ("insertRule", 0),
+            ("deleteRule", 1),
+            ("replace", 2),
+            ("replaceSync", 3),
+            ("addRule", -1),
+            ("removeRule", -1),
         ] {
             let Some(orig) = get_prop(scope, cs_proto, name)
                 .and_then(|v| Local::<v8::Function>::try_from(v).ok())
@@ -1359,6 +1362,7 @@ pub fn install_adopted_sheets(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
             let entry = v8::Object::new(scope);
             set_prop(scope, entry, "orig", orig.into());
             set_prop(scope, entry, "state", state.into());
+            set_prop(scope, entry, "op", v8::Integer::new(scope, op).into());
             let eslot = alloc_patch_slot(scope, global, entry.into());
             let ev: Local<v8::Value> = v8::Integer::new(scope, eslot).into();
             let wrapped = mk_fn(scope, cb_adopted_wrap_method, name, 0, ev);
@@ -1367,6 +1371,16 @@ pub fn install_adopted_sheets(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
             d.set_configurable(true);
             let _ = cs_proto.define_property(scope, k.into(), &d);
             let _ = call_global(scope, global, "_markNative", &[wrapped.into()]);
+            if op >= 0 {
+                super::finalize_ladders::mark_self_arity(
+                    scope,
+                    wrapped,
+                    "CSSStyleSheet",
+                    name,
+                    1,
+                    op == 2,
+                );
+            }
         }
     }
 

@@ -846,6 +846,21 @@ pub(super) unsafe extern "C" fn cb_doc_or_sr_from_point(info: *const FunctionCal
     let mode = args.data().int32_value(scope).unwrap_or(0);
     let is_plural = (mode & 1) != 0;
     let is_sr = (mode & 2) != 0;
+    if is_sr
+        && !super::finalize_ladders::check_min_args(
+            scope,
+            args.length(),
+            2,
+            "ShadowRoot",
+            if is_plural {
+                "elementsFromPoint"
+            } else {
+                "elementFromPoint"
+            },
+        )
+    {
+        return;
+    }
     let this = args.this();
     let global = scope.get_current_context().global(scope);
     let fn_s = v8_str(

@@ -453,6 +453,15 @@ unsafe extern "C" fn cb_html_unsafe(info: *const FunctionCallbackInfo) {
     match args.data().int32_value(scope).unwrap_or(-1) {
         0 => {
             // Element.prototype.setHTMLUnsafe(html)
+            if !super::finalize_ladders::check_min_args(
+                scope,
+                args.length(),
+                1,
+                "Element",
+                "setHTMLUnsafe",
+            ) {
+                return;
+            }
             let a0 = args.get(0);
             let s = if a0.is_null_or_undefined() {
                 v8_str(scope, "")
@@ -1287,6 +1296,9 @@ pub(super) fn install_webrtc_tail(scope: &mut v8::PinScope<'_, '_>, global: Loca
             if let Some(f) = make_native_fn(scope, cb_html_unsafe, name, len, Some(ov.into())) {
                 let _ = call_global(scope, global, "_markNative", &[f.into()]);
                 set_prop(scope, ep, name, f.into());
+                if op == 0 {
+                    super::finalize_ladders::mark_self_arity(scope, f, "Element", name, 1, false);
+                }
             }
         }
     }

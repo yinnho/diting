@@ -990,6 +990,15 @@ unsafe extern "C" fn cb_doc_wrap(info: *const FunctionCallbackInfo) {
 
     match op {
         0 => {
+            if !super::finalize_ladders::check_min_args(
+                scope,
+                args.length(),
+                1,
+                "Document",
+                "createElement",
+            ) {
+                return;
+            }
             let t = args.get(0);
             let options = args.get(1);
             let chosen = if options.is_undefined() {
@@ -1039,6 +1048,15 @@ unsafe extern "C" fn cb_doc_wrap(info: *const FunctionCallbackInfo) {
             rv.set(el_v);
         }
         1 => {
+            if !super::finalize_ladders::check_min_args(
+                scope,
+                args.length(),
+                2,
+                "Document",
+                "createElementNS",
+            ) {
+                return;
+            }
             let ns = args.get(0);
             let t = args.get(1);
             let options = args.get(2);
@@ -1094,6 +1112,15 @@ unsafe extern "C" fn cb_doc_wrap(info: *const FunctionCallbackInfo) {
             rv.set(el_v);
         }
         2 => {
+            if !super::finalize_ladders::check_min_args(
+                scope,
+                args.length(),
+                1,
+                "Element",
+                "attachShadow",
+            ) {
+                return;
+            }
             let opts = args.get(0);
             let Some(chosen) = ce_option(
                 scope,
@@ -1207,12 +1234,28 @@ pub fn install_custom_elements(scope: &mut v8::PinScope<'_, '_>, global: Local<v
             let f = mk_fn(scope, cb_doc_wrap, "createElement", 1, pack_data(slot, 0));
             set_prop(scope, doc_proto, "createElement", f.into());
             let _ = call_global(scope, global, "__diting_markNative", &[f.into()]);
+            super::finalize_ladders::mark_self_arity(
+                scope,
+                f,
+                "Document",
+                "createElement",
+                1,
+                false,
+            );
         }
         if let Some(orig) = get_prop(scope, doc_proto, "createElementNS") {
             st.set_index(scope, ST_ORIG_NS, orig);
             let f = mk_fn(scope, cb_doc_wrap, "createElementNS", 2, pack_data(slot, 1));
             set_prop(scope, doc_proto, "createElementNS", f.into());
             let _ = call_global(scope, global, "__diting_markNative", &[f.into()]);
+            super::finalize_ladders::mark_self_arity(
+                scope,
+                f,
+                "Document",
+                "createElementNS",
+                2,
+                false,
+            );
         }
     }
     if let Some(el_proto) = get_prop(scope, global, "Element")
@@ -1225,6 +1268,7 @@ pub fn install_custom_elements(scope: &mut v8::PinScope<'_, '_>, global: Local<v
             let f = mk_fn(scope, cb_doc_wrap, "attachShadow", 1, pack_data(slot, 2));
             set_prop(scope, el_proto, "attachShadow", f.into());
             let _ = call_global(scope, global, "__diting_markNative", &[f.into()]);
+            super::finalize_ladders::mark_self_arity(scope, f, "Element", "attachShadow", 1, false);
         }
     }
 

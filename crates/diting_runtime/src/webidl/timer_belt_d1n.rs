@@ -594,6 +594,17 @@ unsafe extern "C" fn cb_tb_timer_api(info: *const FunctionCallbackInfo) {
         return;
     }
     let op = packed & 7;
+    if (op == 0 || op == 2)
+        && !super::finalize_ladders::check_min_args(
+            scope,
+            args.length(),
+            1,
+            "Window",
+            if op == 0 { "setTimeout" } else { "setInterval" },
+        )
+    {
+        return;
+    }
     let slot_v: Local<v8::Value> = v8::Integer::new(scope, packed >> 3).into();
     let Some(st) = st_arr(scope, slot_v) else {
         return;
@@ -727,18 +738,27 @@ unsafe extern "C" fn cb_tb_timer_api(info: *const FunctionCallbackInfo) {
     }
 }
 
-// 0=rAF, 1=cAF
+// 0=rAF, 1=cAF, 2=webkitRequestAnimationFrame
 unsafe extern "C" fn cb_tb_raf_caf(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    let op = args.data().int32_value(scope).unwrap_or(0);
+    let mth = match op {
+        0 => "requestAnimationFrame",
+        1 => "cancelAnimationFrame",
+        _ => "webkitRequestAnimationFrame",
+    };
+    if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "Window", mth) {
+        return;
+    }
     let global = scope.get_current_context().global(scope);
-    let name = if args.data().int32_value(scope).unwrap_or(0) == 0 {
-        "__diting_raf"
-    } else {
+    let name = if op == 1 {
         "__diting_caf"
+    } else {
+        "__diting_raf"
     };
     if let Some(r) = call_global(scope, global, name, &[args.get(0)]) {
         rv.set(r);
@@ -776,11 +796,8 @@ unsafe extern "C" fn cb_tb_queue_mt(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
-    if args.length() < 1 {
-        throw_type_error(
-            scope,
-            "Failed to execute 'queueMicrotask' on 'Window': 1 argument required, but only 0 present.",
-        );
+    if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "Window", "queueMicrotask")
+    {
         return;
     }
     let Ok(cb) = Local::<v8::Function>::try_from(args.get(0)) else {
@@ -1003,12 +1020,16 @@ pub fn install_timer_belt(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
         if let Some(f) = make_native_fn(scope, cb_tb_timer_api, name, len, Some(packed.into())) {
             set_prop(scope, global, name, f.into());
             let _ = call_global(scope, global, "__diting_markNative", &[f.into()]);
+            if op == 0 || op == 2 {
+                super::finalize_ladders::mark_self_arity(scope, f, "Window", name, 1, false);
+            }
         }
     }
 
     // rAF / webkitRequestAnimationFrame / cAF / queueMicrotask
     let d0 = v8::Integer::new(scope, 0);
     let d1 = v8::Integer::new(scope, 1);
+    let d2 = v8::Integer::new(scope, 2);
     if let Some(raf) = make_native_fn(
         scope,
         cb_tb_raf_caf,
@@ -1017,8 +1038,33 @@ pub fn install_timer_belt(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
         Some(d0.into()),
     ) {
         set_prop(scope, global, "requestAnimationFrame", raf.into());
-        set_prop(scope, global, "webkitRequestAnimationFrame", raf.into());
         let _ = call_global(scope, global, "__diting_markNative", &[raf.into()]);
+        super::finalize_ladders::mark_self_arity(
+            scope,
+            raf,
+            "Window",
+            "requestAnimationFrame",
+            1,
+            false,
+        );
+    }
+    if let Some(wraf) = make_native_fn(
+        scope,
+        cb_tb_raf_caf,
+        "webkitRequestAnimationFrame",
+        1,
+        Some(d2.into()),
+    ) {
+        set_prop(scope, global, "webkitRequestAnimationFrame", wraf.into());
+        let _ = call_global(scope, global, "__diting_markNative", &[wraf.into()]);
+        super::finalize_ladders::mark_self_arity(
+            scope,
+            wraf,
+            "Window",
+            "webkitRequestAnimationFrame",
+            1,
+            false,
+        );
     }
     if let Some(caf) = make_native_fn(
         scope,
@@ -1029,6 +1075,14 @@ pub fn install_timer_belt(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
     ) {
         set_prop(scope, global, "cancelAnimationFrame", caf.into());
         let _ = call_global(scope, global, "__diting_markNative", &[caf.into()]);
+        super::finalize_ladders::mark_self_arity(
+            scope,
+            caf,
+            "Window",
+            "cancelAnimationFrame",
+            1,
+            false,
+        );
     }
     let has_qm = get_prop(scope, global, "queueMicrotask")
         .map(|v| v.boolean_value(scope))
@@ -1036,6 +1090,14 @@ pub fn install_timer_belt(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
     if !has_qm {
         if let Some(qm) = make_native_fn(scope, cb_tb_queue_mt, "queueMicrotask", 1, None) {
             set_prop(scope, global, "queueMicrotask", qm.into());
+            super::finalize_ladders::mark_self_arity(
+                scope,
+                qm,
+                "Window",
+                "queueMicrotask",
+                1,
+                false,
+            );
         }
     }
     if let Some(qm) = get_prop(scope, global, "queueMicrotask") {

@@ -505,11 +505,43 @@ unsafe extern "C" fn cb_nav_method(info: *const FunctionCallbackInfo) {
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     let kind = args.data().int32_value(scope).unwrap_or(0);
+    let arity_spec: Option<(&str, i32, bool)> = match kind {
+        2 => Some(("sendBeacon", 1, false)),
+        6 => Some(("requestMediaKeySystemAccess", 2, true)),
+        7 => Some(("webkitGetUserMedia", 3, false)),
+        9 => Some(("registerProtocolHandler", 2, false)),
+        10 => Some(("vibrate", 1, false)),
+        11 => Some(("getUserMedia", 3, false)),
+        12 => Some(("unregisterProtocolHandler", 2, false)),
+        _ => None,
+    };
+    if let Some((m, min_args, is_promise)) = arity_spec {
+        if is_promise {
+            if !super::finalize_ladders::check_min_args_promise(
+                scope,
+                &mut rv,
+                args.length(),
+                min_args,
+                "Navigator",
+                m,
+            ) {
+                return;
+            }
+        } else if !super::finalize_ladders::check_min_args(
+            scope,
+            args.length(),
+            min_args,
+            "Navigator",
+            m,
+        ) {
+            return;
+        }
+    }
     let global = scope.get_current_context().global(scope);
 
     match kind {
         0 => rv.set(v8::Array::new(scope, 0).into()),
-        1 => rv.set(v8::Boolean::new(scope, false).into()),
+        1 | 10 => rv.set(v8::Boolean::new(scope, false).into()),
         2 => {
             let url_raw = args.get(0).to_rust_string_lossy(scope);
             let abs = {
@@ -588,7 +620,7 @@ unsafe extern "C" fn cb_nav_method(info: *const FunctionCallbackInfo) {
             }
             rv.set(v8::Boolean::new(scope, true).into());
         }
-        3 => {
+        3 | 11 => {
             let err =
                 new_dom_exception(scope, global, "Permission denied.", Some("NotAllowedError"));
             if let Some(p) = promise_reject(scope, global, err) {
@@ -976,26 +1008,36 @@ pub fn install_navigator_persona(scope: &mut v8::PinScope<'_, '_>, global: Local
     }
 
     // Install methods on Navigator.prototype
-    let methods: &[(&str, i32, i32)] = &[
-        ("getGamepads", 0, 0),
-        ("javaEnabled", 0, 1),
-        ("sendBeacon", 2, 2),
-        ("vibrate", 0, 1),
-        ("canShare", 0, 1),
-        ("share", 0, 3),
-        ("clearAppBadge", 0, 4),
-        ("getBattery", 0, 5),
-        ("getUserMedia", 0, 3),
-        ("requestMIDIAccess", 0, 3),
-        ("requestMediaKeySystemAccess", 0, 6),
-        ("setAppBadge", 0, 4),
-        ("webkitGetUserMedia", 2, 7),
-        ("getInstalledRelatedApps", 0, 8),
-        ("registerProtocolHandler", 0, 9),
-        ("unregisterProtocolHandler", 0, 9),
+    let methods: &[(&str, i32, i32, u8, bool)] = &[
+        ("getGamepads", 0, 0, 0, false),
+        ("javaEnabled", 0, 1, 0, false),
+        ("sendBeacon", 2, 2, 1, false),
+        ("vibrate", 0, 10, 1, false),
+        ("canShare", 0, 1, 0, false),
+        ("share", 0, 3, 0, false),
+        ("clearAppBadge", 0, 4, 0, false),
+        ("getBattery", 0, 5, 0, false),
+        ("getUserMedia", 0, 11, 3, false),
+        ("requestMIDIAccess", 0, 3, 0, false),
+        ("requestMediaKeySystemAccess", 0, 6, 2, true),
+        ("setAppBadge", 0, 4, 0, false),
+        ("webkitGetUserMedia", 2, 7, 3, false),
+        ("getInstalledRelatedApps", 0, 8, 0, false),
+        ("registerProtocolHandler", 0, 9, 2, false),
+        ("unregisterProtocolHandler", 0, 12, 2, false),
     ];
-    for &(m, arity, kind) in methods {
+    for &(m, arity, kind, min_args, is_promise) in methods {
         let f = mk_fn(scope, cb_nav_method, m, arity, kind);
+        if min_args > 0 {
+            super::finalize_ladders::mark_self_arity(
+                scope,
+                f,
+                "Navigator",
+                m,
+                min_args,
+                is_promise,
+            );
+        }
         let k = v8_str(scope, m);
         let mut desc = v8::PropertyDescriptor::new_from_value_writable(f.into(), true);
         desc.set_enumerable(true);

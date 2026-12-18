@@ -159,6 +159,10 @@ pub(super) unsafe extern "C" fn cb_el_get_attr(info: *const FunctionCallbackInfo
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "Element", "getAttribute")
+    {
+        return;
+    }
     let this = args.this();
     let n_arg = args.get(0);
     let global = scope.get_current_context().global(scope);
@@ -590,6 +594,10 @@ pub(super) unsafe extern "C" fn cb_el_set_attr(info: *const FunctionCallbackInfo
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    if !super::finalize_ladders::check_min_args(scope, args.length(), 2, "Element", "setAttribute")
+    {
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     set_element_attr_native(scope, global, args.this(), args.get(0), args.get(1));
 }
@@ -599,11 +607,12 @@ pub(super) unsafe extern "C" fn cb_el_set_attr_ns(info: *const FunctionCallbackI
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
-    if !super::value_families::require_args(
+    if !super::finalize_ladders::check_min_args(
         scope,
         args.length(),
         3,
-        "Failed to execute 'setAttributeNS' on 'Element'",
+        "Element",
+        "setAttributeNS",
     ) {
         return;
     }
@@ -941,6 +950,10 @@ pub(super) unsafe extern "C" fn cb_el_has_attr(info: *const FunctionCallbackInfo
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "Element", "hasAttribute")
+    {
+        return;
+    }
     let Some(v) = call_method(scope, args.this(), "getAttribute", &[args.get(0)]) else {
         return;
     };
@@ -1041,4 +1054,15 @@ pub(super) fn install_element_attrs(scope: &mut v8::PinScope<'_, '_>, ep: Local<
     svg_dmth(scope, ep, "hasAttribute", 1, cb_el_has_attr, None);
     svg_dmth(scope, ep, "hasAttributes", 0, cb_el_has_attrs, None);
     svg_dmth(scope, ep, "toggleAttribute", 1, cb_el_toggle_attr, None);
+    super::finalize_ladders::mark_proto_self_arity_batch(
+        scope,
+        ep,
+        "Element",
+        &[
+            ("getAttribute", 1, false),
+            ("setAttribute", 2, false),
+            ("setAttributeNS", 3, false),
+            ("hasAttribute", 1, false),
+        ],
+    );
 }

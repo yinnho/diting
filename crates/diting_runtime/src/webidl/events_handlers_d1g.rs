@@ -670,6 +670,15 @@ unsafe extern "C" fn cb_el_set_ptr_cap(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    if !super::finalize_ladders::check_min_args(
+        scope,
+        args.length(),
+        1,
+        "Element",
+        "setPointerCapture",
+    ) {
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(map) =
@@ -688,6 +697,15 @@ unsafe extern "C" fn cb_el_release_ptr_cap(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    if !super::finalize_ladders::check_min_args(
+        scope,
+        args.length(),
+        1,
+        "Element",
+        "releasePointerCapture",
+    ) {
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(map) =
@@ -710,6 +728,15 @@ unsafe extern "C" fn cb_el_has_ptr_cap(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let mut rv = ReturnValue::from_function_callback_info(info);
+    if !super::finalize_ladders::check_min_args(
+        scope,
+        args.length(),
+        1,
+        "Element",
+        "hasPointerCapture",
+    ) {
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let has = read_patch_slot(scope, global, slot)
@@ -1044,6 +1071,7 @@ pub fn install_pointer_touch(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
                 if let Some(f) = make_native_fn(scope, cb, name, 1, Some(smi.into())) {
                     set_prop(scope, el_proto, name, f.into());
                     mark_native(scope, global, f.into());
+                    super::finalize_ladders::mark_self_arity(scope, f, "Element", name, 1, false);
                 }
             }
         }

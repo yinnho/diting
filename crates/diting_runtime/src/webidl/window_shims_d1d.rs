@@ -799,6 +799,9 @@ unsafe extern "C" fn cb_loc_assign(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "Location", "assign") {
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     loc_go(scope, global, args.get(0), false, false);
 }
@@ -808,6 +811,9 @@ unsafe extern "C" fn cb_loc_replace(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "Location", "replace") {
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     loc_go(scope, global, args.get(0), true, false);
 }
@@ -949,10 +955,12 @@ pub fn install_location_nav(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
     if let Some(af) = make_native_fn(scope, cb_loc_assign, "assign", 1, None) {
         let k = v8::String::new(scope, "assign").unwrap();
         loc.set(scope, k.into(), af.into());
+        super::finalize_ladders::mark_self_arity(scope, af, "Location", "assign", 1, false);
     }
     if let Some(rf) = make_native_fn(scope, cb_loc_replace, "replace", 1, None) {
         let k = v8::String::new(scope, "replace").unwrap();
         loc.set(scope, k.into(), rf.into());
+        super::finalize_ladders::mark_self_arity(scope, rf, "Location", "replace", 1, false);
     }
     for (i, &name) in LOC_PARTS.iter().enumerate() {
         let g = existing_get(scope, &helpers, loc, name);
@@ -1216,6 +1224,9 @@ unsafe extern "C" fn cb_win_post_message(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "Window", "postMessage") {
+        return;
+    }
     let opt_or_origin = args.get(1);
     let Some(t) = super::iframe_nav_d1n::parse_target_origin_arg(scope, opt_or_origin) else {
         return;
@@ -1363,6 +1374,16 @@ pub fn install_window_misc(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
         if let Some(f) = make_native_fn(scope, cb, name, len, None) {
             let k = v8::String::new(scope, name).unwrap();
             global.set(scope, k.into(), f.into());
+            if name == "postMessage" {
+                super::finalize_ladders::mark_self_arity(
+                    scope,
+                    f,
+                    "Window",
+                    "postMessage",
+                    1,
+                    false,
+                );
+            }
         }
     }
 }

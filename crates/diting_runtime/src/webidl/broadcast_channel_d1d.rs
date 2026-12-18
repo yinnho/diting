@@ -549,6 +549,15 @@ pub(super) unsafe extern "C" fn cb_ro_observe(info: *const FunctionCallbackInfo)
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    if !super::finalize_ladders::check_min_args(
+        scope,
+        args.length(),
+        1,
+        "ResizeObserver",
+        "observe",
+    ) {
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     let this = args.this();
     if !is_instance_of_global(scope, global, this.into(), "ResizeObserver") {
@@ -556,13 +565,6 @@ pub(super) unsafe extern "C" fn cb_ro_observe(info: *const FunctionCallbackInfo)
         return;
     }
     const PRE: &str = "Failed to execute 'observe' on 'ResizeObserver'";
-    if args.length() < 1 {
-        throw_type_error(
-            scope,
-            &format!("{PRE}: 1 argument required, but only 0 present."),
-        );
-        return;
-    }
     let arg0 = args.get(0);
     if !is_instance_of_global(scope, global, arg0, "Element") {
         throw_type_error(
@@ -667,17 +669,19 @@ pub(super) unsafe extern "C" fn cb_ro_unobserve(info: *const FunctionCallbackInf
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    if !super::finalize_ladders::check_min_args(
+        scope,
+        args.length(),
+        1,
+        "ResizeObserver",
+        "unobserve",
+    ) {
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     let this = args.this();
     if !is_instance_of_global(scope, global, this.into(), "ResizeObserver") {
         illegal_invocation(scope);
-        return;
-    }
-    if args.length() < 1 {
-        throw_type_error(
-            scope,
-            "Failed to execute 'unobserve' on 'ResizeObserver': 1 argument required, but only 0 present.",
-        );
         return;
     }
     let el = args.get(0);
@@ -835,6 +839,16 @@ pub fn install_resize_observer(scope: &mut v8::PinScope<'_, '_>, global: Local<v
                     f.into(),
                     PropertyAttribute::DONT_ENUM,
                 );
+                if matches!(name, "observe" | "unobserve") {
+                    super::finalize_ladders::mark_self_arity(
+                        scope,
+                        f,
+                        "ResizeObserver",
+                        name,
+                        1,
+                        false,
+                    );
+                }
             }
         }
     }
@@ -1023,11 +1037,13 @@ pub(super) unsafe extern "C" fn cb_bc_post_message(info: *const FunctionCallback
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
-    if args.length() < 1 {
-        super::convert::throw_type_error(
-            scope,
-            "Failed to execute 'postMessage' on 'BroadcastChannel': 1 argument required, but only 0 present.",
-        );
+    if !super::finalize_ladders::check_min_args(
+        scope,
+        args.length(),
+        1,
+        "BroadcastChannel",
+        "postMessage",
+    ) {
         return;
     }
     let this = args.this();
@@ -1307,6 +1323,14 @@ pub fn install_broadcastchannel(scope: &mut v8::PinScope<'_, '_>, global: Local<
             let k = v8::String::new(scope, "postMessage").unwrap();
             let _ =
                 proto.define_own_property(scope, k.into(), f.into(), PropertyAttribute::DONT_ENUM);
+            super::finalize_ladders::mark_self_arity(
+                scope,
+                f,
+                "BroadcastChannel",
+                "postMessage",
+                1,
+                false,
+            );
         }
         if let Some(f) = make_native_fn(scope, cb_bc_fire, "_fire", 1, None) {
             let k = v8::String::new(scope, "_fire").unwrap();

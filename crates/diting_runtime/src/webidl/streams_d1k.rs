@@ -1066,6 +1066,29 @@ unsafe extern "C" fn cb_rs_method(info: *const FunctionCallbackInfo) {
     v8::callback_scope!(unsafe scope, info);
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let (slot, kind) = (packed >> 3, packed & 7);
+    if kind == 2
+        && !super::finalize_ladders::check_min_args_promise(
+            scope,
+            &mut rv,
+            args.length(),
+            1,
+            "ReadableStream",
+            "pipeTo",
+        )
+    {
+        return;
+    }
+    if kind == 3
+        && !super::finalize_ladders::check_min_args(
+            scope,
+            args.length(),
+            1,
+            "ReadableStream",
+            "pipeThrough",
+        )
+    {
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     let this = args.this();
     let Some(rec) = rs_rec(scope, global, slot, this) else {
@@ -1332,6 +1355,16 @@ pub fn install_streams(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::O
             let d: Local<v8::Value> = v8::Integer::new(scope, (slot << 3) | k).into();
             let f = mk_fn(scope, cb_rs_method, name, len, d);
             set_prop(scope, proto, name, f.into());
+            if k == 2 || k == 3 {
+                super::finalize_ladders::mark_self_arity(
+                    scope,
+                    f,
+                    "ReadableStream",
+                    name,
+                    1,
+                    k == 2,
+                );
+            }
             if k == 5 {
                 values_fn = Some(f);
             }

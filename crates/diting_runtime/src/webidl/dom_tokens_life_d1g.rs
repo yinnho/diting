@@ -393,6 +393,9 @@ unsafe extern "C" fn cb_dtl_item(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let mut rv = ReturnValue::from_function_callback_info(info);
+    if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "DOMTokenList", "item") {
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(st) = dtl_state(scope, global, wm_slot, args.this()) else {
@@ -400,9 +403,6 @@ unsafe extern "C" fn cb_dtl_item(info: *const FunctionCallbackInfo) {
         return;
     };
     let pre = "Failed to execute 'item' on 'DOMTokenList'";
-    if !super::value_families::require_args(scope, args.length(), 1, pre) {
-        return;
-    }
     let Some(idx_f) = super::convert::unsigned_long(scope, args.get(0), pre) else {
         return;
     };
@@ -421,6 +421,10 @@ unsafe extern "C" fn cb_dtl_contains(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let mut rv = ReturnValue::from_function_callback_info(info);
+    if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "DOMTokenList", "contains")
+    {
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(st) = dtl_state(scope, global, wm_slot, args.this()) else {
@@ -493,6 +497,9 @@ unsafe extern "C" fn cb_dtl_toggle(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let mut rv = ReturnValue::from_function_callback_info(info);
+    if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "DOMTokenList", "toggle") {
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(st) = dtl_state(scope, global, wm_slot, args.this()) else {
@@ -534,6 +541,10 @@ unsafe extern "C" fn cb_dtl_replace(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let mut rv = ReturnValue::from_function_callback_info(info);
+    if !super::finalize_ladders::check_min_args(scope, args.length(), 2, "DOMTokenList", "replace")
+    {
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(st) = dtl_state(scope, global, wm_slot, args.this()) else {
@@ -571,6 +582,10 @@ unsafe extern "C" fn cb_dtl_supports(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let mut rv = ReturnValue::from_function_callback_info(info);
+    if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "DOMTokenList", "supports")
+    {
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
     let sup = dtl_state(scope, global, wm_slot, args.this())
@@ -795,6 +810,18 @@ pub fn install_domtokenlist(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
         cb_dtl_supports,
         1,
         Some(wm_smi.into()),
+    );
+    super::finalize_ladders::mark_proto_self_arity_batch(
+        scope,
+        proto,
+        "DOMTokenList",
+        &[
+            ("item", 1, false),
+            ("contains", 1, false),
+            ("toggle", 1, false),
+            ("replace", 2, false),
+            ("supports", 1, false),
+        ],
     );
     if let Some(arr_proto) = get_prop(scope, global, "Array")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())

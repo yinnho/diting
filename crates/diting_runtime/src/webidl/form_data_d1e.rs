@@ -540,32 +540,18 @@ fn get_fd_array<'s>(
     Some(arr)
 }
 
-fn require_fd_args(scope: &mut v8::PinScope<'_, '_>, argc: i32, need: i32, meth: &str) -> bool {
-    if argc < need {
-        let s = if need > 1 { "s" } else { "" };
-        throw_type_error(
-            scope,
-            &format!(
-                "Failed to execute '{meth}' on 'FormData': {need} argument{s} required, but only {argc} present."
-            ),
-        );
-        return false;
-    }
-    true
-}
-
 pub(super) unsafe extern "C" fn cb_fd_append(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    if !super::finalize_ladders::check_min_args(scope, args.length(), 2, "FormData", "append") {
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     let Some(d) = get_fd_array(scope, args.this()) else {
         return;
     };
-    if !require_fd_args(scope, args.length(), 2, "append") {
-        return;
-    }
     let Some((k, _)) = to_usv_str(scope, args.get(0)) else {
         return;
     };
@@ -587,14 +573,14 @@ pub(super) unsafe extern "C" fn cb_fd_set(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    if !super::finalize_ladders::check_min_args(scope, args.length(), 2, "FormData", "set") {
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     let this = args.this();
     let Some(d) = get_fd_array(scope, this) else {
         return;
     };
-    if !require_fd_args(scope, args.length(), 2, "set") {
-        return;
-    }
     let Some((k, k_rs)) = to_usv_str(scope, args.get(0)) else {
         return;
     };
@@ -644,13 +630,13 @@ pub(super) unsafe extern "C" fn cb_fd_delete(info: *const FunctionCallbackInfo) 
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "FormData", "delete") {
+        return;
+    }
     let this = args.this();
     let Some(d) = get_fd_array(scope, this) else {
         return;
     };
-    if !require_fd_args(scope, args.length(), 1, "delete") {
-        return;
-    }
     let Some((_, k_rs)) = to_usv_str(scope, args.get(0)) else {
         return;
     };
@@ -680,10 +666,10 @@ pub(super) unsafe extern "C" fn cb_fd_get(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let mut rv = ReturnValue::from_function_callback_info(info);
-    let Some(d) = get_fd_array(scope, args.this()) else {
+    if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "FormData", "get") {
         return;
-    };
-    if !require_fd_args(scope, args.length(), 1, "get") {
+    }
+    let Some(d) = get_fd_array(scope, args.this()) else {
         return;
     };
     let Some((_, k_rs)) = to_usv_str(scope, args.get(0)) else {
@@ -710,10 +696,10 @@ pub(super) unsafe extern "C" fn cb_fd_get_all(info: *const FunctionCallbackInfo)
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let mut rv = ReturnValue::from_function_callback_info(info);
-    let Some(d) = get_fd_array(scope, args.this()) else {
+    if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "FormData", "getAll") {
         return;
-    };
-    if !require_fd_args(scope, args.length(), 1, "getAll") {
+    }
+    let Some(d) = get_fd_array(scope, args.this()) else {
         return;
     };
     let Some((_, k_rs)) = to_usv_str(scope, args.get(0)) else {
@@ -740,10 +726,10 @@ pub(super) unsafe extern "C" fn cb_fd_has(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let mut rv = ReturnValue::from_function_callback_info(info);
-    let Some(d) = get_fd_array(scope, args.this()) else {
+    if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "FormData", "has") {
         return;
-    };
-    if !require_fd_args(scope, args.length(), 1, "has") {
+    }
+    let Some(d) = get_fd_array(scope, args.this()) else {
         return;
     };
     let Some((_, k_rs)) = to_usv_str(scope, args.get(0)) else {
@@ -814,6 +800,9 @@ pub(super) unsafe extern "C" fn cb_fd_for_each(info: *const FunctionCallbackInfo
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "FormData", "forEach") {
+        return;
+    }
     let this = args.this();
     let Ok(cb) = Local::<v8::Function>::try_from(args.get(0)) else {
         throw_type_error(scope, "callback is not a function");
@@ -858,6 +847,20 @@ pub fn install_form_data(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
     define_method_on(scope, proto, "keys", cb_fd_keys, 0, None);
     define_method_on(scope, proto, "values", cb_fd_values, 0, None);
     define_method_on(scope, proto, "forEach", cb_fd_for_each, 2, None);
+    super::finalize_ladders::mark_proto_self_arity_batch(
+        scope,
+        proto,
+        "FormData",
+        &[
+            ("append", 2, false),
+            ("set", 2, false),
+            ("delete", 1, false),
+            ("get", 1, false),
+            ("getAll", 1, false),
+            ("has", 1, false),
+            ("forEach", 1, false),
+        ],
+    );
 
     if let Some(iter_fn) = make_native_fn(scope, cb_call_entries, "[Symbol.iterator]", 0, None) {
         let sym = v8::Symbol::get_iterator(scope);

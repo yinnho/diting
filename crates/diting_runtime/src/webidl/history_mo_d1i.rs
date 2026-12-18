@@ -593,19 +593,12 @@ unsafe extern "C" fn cb_hist_push_state(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    if !super::finalize_ladders::check_min_args(scope, args.length(), 2, "History", "pushState") {
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     if let Some(fh) = super::iframe_nav_d1n::frame_hist_state(scope, args.this()) {
         super::iframe_nav_d1n::exec_frame_hist_method(scope, global, args.this(), fh, 0, &args);
-        return;
-    }
-    if args.length() < 2 {
-        throw_type_error(
-            scope,
-            &format!(
-                "Failed to execute 'pushState' on 'History': 2 arguments required, but only {} present.",
-                args.length()
-            ),
-        );
         return;
     }
     let slot = args.data().int32_value(scope).unwrap_or(-1);
@@ -646,19 +639,13 @@ unsafe extern "C" fn cb_hist_replace_state(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    if !super::finalize_ladders::check_min_args(scope, args.length(), 2, "History", "replaceState")
+    {
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     if let Some(fh) = super::iframe_nav_d1n::frame_hist_state(scope, args.this()) {
         super::iframe_nav_d1n::exec_frame_hist_method(scope, global, args.this(), fh, 1, &args);
-        return;
-    }
-    if args.length() < 2 {
-        throw_type_error(
-            scope,
-            &format!(
-                "Failed to execute 'replaceState' on 'History': 2 arguments required, but only {} present.",
-                args.length()
-            ),
-        );
         return;
     }
     let slot = args.data().int32_value(scope).unwrap_or(-1);
@@ -877,6 +864,12 @@ pub fn install_history_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
         3,
         Some(slot_v),
     );
+    super::finalize_ladders::mark_proto_self_arity_batch(
+        scope,
+        history,
+        "History",
+        &[("pushState", 2, false), ("replaceState", 2, false)],
+    );
     define_method_on(scope, history, "go", cb_hist_go, 1, Some(slot_v));
     define_method_on(scope, history, "back", cb_hist_back, 0, None);
     define_method_on(scope, history, "forward", cb_hist_forward, 0, None);
@@ -950,6 +943,15 @@ unsafe extern "C" fn cb_mo_observe(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    if !super::finalize_ladders::check_min_args(
+        scope,
+        args.length(),
+        1,
+        "MutationObserver",
+        "observe",
+    ) {
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let target_v = args.get(0);
@@ -1403,6 +1405,14 @@ pub fn install_mutation_observer(scope: &mut v8::PinScope<'_, '_>, global: Local
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
         define_method_on(scope, proto, "observe", cb_mo_observe, 2, Some(slot_v));
+        super::finalize_ladders::mark_proto_self_arity(
+            scope,
+            proto,
+            "MutationObserver",
+            "observe",
+            1,
+            false,
+        );
         define_method_on(
             scope,
             proto,

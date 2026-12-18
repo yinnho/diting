@@ -14,7 +14,7 @@ pub(crate) use super::domcore_move_before_d2::perform_atomic_move_before;
 use super::domcore_move_before_d2::{
     is_host_including_inclusive_ancestor, notify_frag_insert, opt_dom_node_arg,
     pre_remove_for_move_or_insert, probe_pre_insert_nids, req_dom_node_arg, req_dom_node_arg_fast,
-    validate_fragment_for_doc,
+    req_insert_before_args, req_replace_child_args, validate_fragment_for_doc,
 };
 use super::domcore_node_d2::{
     dom_checked, elem_special_kind, has_proto_fast, is_input_elem_fast, is_native_shadow_root,
@@ -804,10 +804,7 @@ pub(super) unsafe extern "C" fn cb_node_replace_child(info: *const FunctionCallb
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
-    let Some(new_c) = req_dom_node_arg(scope, global, &args, 0, "Node", "replaceChild") else {
-        return;
-    };
-    let Some(old_c) = req_dom_node_arg(scope, global, &args, 1, "Node", "replaceChild") else {
+    let Some((new_c, old_c)) = req_replace_child_args(scope, global, &args) else {
         return;
     };
     let new_v: Local<v8::Value> = new_c.into();
@@ -993,11 +990,7 @@ pub(super) unsafe extern "C" fn cb_node_insert_before(info: *const FunctionCallb
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
-    let Some(n_o) = req_dom_node_arg(scope, global, &args, 0, "Node", "insertBefore") else {
-        return;
-    };
-    let Ok(ref_opt) = opt_dom_node_arg(scope, global, &args, 1, "Node", "insertBefore", true)
-    else {
+    let Some((n_o, ref_opt)) = req_insert_before_args(scope, global, &args) else {
         return;
     };
     let n_v: Local<v8::Value> = n_o.into();
@@ -1154,7 +1147,7 @@ pub(super) unsafe extern "C" fn cb_node_contains(info: *const FunctionCallbackIn
     v8::callback_scope!(unsafe scope, info);
     let this = args.this();
     let global = scope.get_current_context().global(scope);
-    let Ok(o_opt) = opt_dom_node_arg(scope, global, &args, 0, "Node", "contains", false) else {
+    let Ok(o_opt) = opt_dom_node_arg(scope, global, &args, 0, "Node", "contains", true) else {
         return;
     };
     let Some(o) = o_opt else {

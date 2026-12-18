@@ -1004,6 +1004,17 @@ unsafe extern "C" fn cb_mp_method(info: *const FunctionCallbackInfo) {
     v8::callback_scope!(unsafe scope, info);
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let (slot, kind) = (packed >> 2, packed & 3);
+    if kind == 0
+        && !super::finalize_ladders::check_min_args(
+            scope,
+            args.length(),
+            1,
+            "MessagePort",
+            "postMessage",
+        )
+    {
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     let this = args.this();
     let Some(rec) = mp_rec(scope, global, slot, this) else {
@@ -1295,6 +1306,9 @@ pub fn install_message_port(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, 
         let d: Local<v8::Value> = v8::Integer::new(scope, (slot << 2) | k).into();
         let f = mk_fn(scope, cb_mp_method, name, len, d);
         set_prop(scope, mp_proto, name, f.into());
+        if k == 0 {
+            super::finalize_ladders::mark_self_arity(scope, f, "MessagePort", name, 1, false);
+        }
     }
     if let Some(oc) =
         get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())

@@ -436,6 +436,9 @@ unsafe extern "C" fn cb_btoa(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "Window", "btoa") {
+        return;
+    }
     let Some(s) = args.get(0).to_string(scope) else {
         return;
     };
@@ -477,6 +480,9 @@ unsafe extern "C" fn cb_atob(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "Window", "atob") {
+        return;
+    }
     let Some(s) = args.get(0).to_string(scope) else {
         return;
     };
@@ -551,6 +557,7 @@ pub fn install_btoa_atob(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
         if !exists {
             if let Some(f) = make_native_fn(scope, cb, name, 1, None) {
                 global.set(scope, k.into(), f.into());
+                super::finalize_ladders::mark_self_arity(scope, f, "Window", name, 1, false);
             }
         }
     }
@@ -624,6 +631,15 @@ unsafe extern "C" fn cb_ric(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    if !super::finalize_ladders::check_min_args(
+        scope,
+        args.length(),
+        1,
+        "Window",
+        "requestIdleCallback",
+    ) {
+        return;
+    }
     let start = date_now(scope);
     let pair = v8::Array::new(scope, 2);
     pair.set_index(scope, 0, args.get(0));
@@ -650,6 +666,15 @@ unsafe extern "C" fn cb_cic(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    if !super::finalize_ladders::check_min_args(
+        scope,
+        args.length(),
+        1,
+        "Window",
+        "cancelIdleCallback",
+    ) {
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     let ctk = v8::String::new(scope, "clearTimeout").unwrap();
     if let Some(ct) = global
@@ -669,6 +694,14 @@ pub fn install_idle_callbacks(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
     {
         if let Some(f) = make_native_fn(scope, cb_ric, "requestIdleCallback", 1, None) {
             global.set(scope, rk.into(), f.into());
+            super::finalize_ladders::mark_self_arity(
+                scope,
+                f,
+                "Window",
+                "requestIdleCallback",
+                1,
+                false,
+            );
         }
     }
     let ck = v8::String::new(scope, "cancelIdleCallback").unwrap();
@@ -679,6 +712,14 @@ pub fn install_idle_callbacks(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
     {
         if let Some(f) = make_native_fn(scope, cb_cic, "cancelIdleCallback", 1, None) {
             global.set(scope, ck.into(), f.into());
+            super::finalize_ladders::mark_self_arity(
+                scope,
+                f,
+                "Window",
+                "cancelIdleCallback",
+                1,
+                false,
+            );
         }
     }
 }

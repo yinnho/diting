@@ -1077,21 +1077,20 @@ unsafe extern "C" fn cb_dp_parse(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    if !super::finalize_ladders::check_min_args(
+        scope,
+        args.length(),
+        2,
+        "DOMParser",
+        "parseFromString",
+    ) {
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     let pk_name = v8_str(scope, "diting::DOMParser");
     let pk = v8::Private::for_api(scope, Some(pk_name));
     if !args.this().has_private(scope, pk).unwrap_or(false) {
         throw_type_error(scope, "Illegal invocation");
-        return;
-    }
-    if args.length() < 2 {
-        throw_type_error(
-            scope,
-            &format!(
-                "Failed to execute 'parseFromString' on 'DOMParser': 2 arguments required, but only {} present.",
-                args.length()
-            ),
-        );
         return;
     }
 
@@ -1494,5 +1493,6 @@ pub fn install_domparser(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
         .unwrap();
     let pfn = make_native_fn(scope, cb_dp_parse, "parseFromString", 2, None).unwrap();
     set_prop(scope, proto, "parseFromString", pfn.into());
+    super::finalize_ladders::mark_self_arity(scope, pfn, "DOMParser", "parseFromString", 2, false);
     set_prop(scope, global, "DOMParser", ctor.into());
 }

@@ -654,6 +654,31 @@ unsafe extern "C" fn cb_p2d_method(info: *const FunctionCallbackInfo) {
     v8::callback_scope!(unsafe scope, info);
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let (slot, kind) = (packed >> 4, packed & 15);
+    const P2D_ARITY: [(&str, u8); 10] = [
+        ("moveTo", 2),
+        ("lineTo", 2),
+        ("closePath", 0),
+        ("rect", 4),
+        ("bezierCurveTo", 6),
+        ("quadraticCurveTo", 4),
+        ("arc", 5),
+        ("ellipse", 7),
+        ("arcTo", 5),
+        ("addPath", 1),
+    ];
+    if let Some(&(mname, min_args)) = P2D_ARITY.get(kind as usize) {
+        if min_args > 0
+            && !super::finalize_ladders::check_min_args(
+                scope,
+                args.length(),
+                i32::from(min_args),
+                "Path2D",
+                mname,
+            )
+        {
+            return;
+        }
+    }
     let global = scope.get_current_context().global(scope);
     let Some(st) = p2d_state(scope, global, slot, args.this()) else {
         return;
@@ -983,6 +1008,9 @@ pub fn install_path2d(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Ob
     for (name, len, kind) in methods {
         let d: Local<v8::Value> = v8::Integer::new(scope, (slot << 4) | kind).into();
         let f = mk_fn(scope, cb_p2d_method, name, len, d);
+        if len > 0 {
+            super::finalize_ladders::mark_self_arity(scope, f, "Path2D", name, len as u8, false);
+        }
         set_prop(scope, proto, name, f.into());
     }
     set_prop(scope, global, "Path2D", ctor.into());

@@ -105,6 +105,15 @@ unsafe extern "C" fn cb_frag_by_id(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    if !super::finalize_ladders::check_min_args(
+        scope,
+        args.length(),
+        1,
+        "DocumentFragment",
+        "getElementById",
+    ) {
+        return;
+    }
     let Some(ns) = args.get(0).to_string(scope) else {
         return;
     };
@@ -612,6 +621,15 @@ unsafe extern "C" fn cb_sr_set_html_unsafe(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    if !super::finalize_ladders::check_min_args(
+        scope,
+        args.length(),
+        1,
+        "ShadowRoot",
+        "setHTMLUnsafe",
+    ) {
+        return;
+    }
     set_sr_html_and_notify(scope, "set_html_unsafe", args.this(), args.get(0));
 }
 
@@ -844,13 +862,7 @@ pub fn install_domcore(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::O
         None,
         Some(dfn_slot),
     );
-    for prop in [
-        "querySelector",
-        "querySelectorAll",
-        "children",
-        "firstElementChild",
-        "lastElementChild",
-    ] {
+    for prop in ["children", "firstElementChild", "lastElementChild"] {
         let pk: Local<Name> = v8_str(scope, prop).into();
         if let Some(d_v) = ep.get_own_property_descriptor(scope, pk) {
             if let Some(obj_c) = get_prop(scope, global, "Object")
@@ -860,7 +872,34 @@ pub fn install_domcore(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::O
             }
         }
     }
+    let frag_tag = v8::Integer::new(scope, 2);
+    svg_dmth(
+        scope,
+        fp,
+        "querySelector",
+        1,
+        super::domcore_elem_query_d2::cb_el_query_selector,
+        Some(frag_tag.into()),
+    );
+    svg_dmth(
+        scope,
+        fp,
+        "querySelectorAll",
+        1,
+        super::domcore_elem_query_d2::cb_el_query_selector_all,
+        Some(frag_tag.into()),
+    );
     svg_dmth(scope, fp, "getElementById", 1, cb_frag_by_id, None);
+    super::finalize_ladders::mark_proto_self_arity_batch(
+        scope,
+        fp,
+        "DocumentFragment",
+        &[
+            ("querySelector", 1, false),
+            ("querySelectorAll", 1, false),
+            ("getElementById", 1, false),
+        ],
+    );
     svg_dmth(scope, fp, "cloneNode", 0, cb_frag_clone_node, None);
     set_prop(scope, global, "DocumentFragment", frag_ctor.into());
 
@@ -1007,6 +1046,14 @@ pub fn install_domcore(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::O
         );
         svg_dmth(scope, srp, "cloneNode", 0, cb_sr_clone_node, None);
         svg_dmth(scope, srp, "setHTMLUnsafe", 1, cb_sr_set_html_unsafe, None);
+        super::finalize_ladders::mark_proto_self_arity(
+            scope,
+            srp,
+            "ShadowRoot",
+            "setHTMLUnsafe",
+            1,
+            false,
+        );
         svg_dmth(scope, srp, "getHTML", 0, cb_sr_get_html, None);
 
         // adoptedStyleSheets (configurable: true, non-enumerable as in domcore.js:2247)

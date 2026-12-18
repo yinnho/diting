@@ -718,6 +718,15 @@ unsafe extern "C" fn cb_css_decl_set_property(info: *const FunctionCallbackInfo)
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    if !super::finalize_ladders::check_min_args(
+        scope,
+        args.length(),
+        2,
+        "CSSStyleDeclaration",
+        "setProperty",
+    ) {
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     let this = args.this();
     let Some(raw) = require_css_decl(scope, global, this) else {
@@ -979,6 +988,15 @@ unsafe extern "C" fn cb_css_decl_remove_property(info: *const FunctionCallbackIn
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    if !super::finalize_ladders::check_min_args(
+        scope,
+        args.length(),
+        1,
+        "CSSStyleDeclaration",
+        "removeProperty",
+    ) {
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     let this = args.this();
     let Some(raw) = require_css_decl(scope, global, this) else {
@@ -1183,6 +1201,15 @@ unsafe extern "C" fn cb_css_decl_get_property_value(info: *const FunctionCallbac
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    if !super::finalize_ladders::check_min_args(
+        scope,
+        args.length(),
+        1,
+        "CSSStyleDeclaration",
+        "getPropertyValue",
+    ) {
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     let this = args.this();
     let Some(raw_decl) = require_css_decl(scope, global, this) else {
@@ -1224,6 +1251,15 @@ unsafe extern "C" fn cb_css_decl_get_property_priority(info: *const FunctionCall
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    if !super::finalize_ladders::check_min_args(
+        scope,
+        args.length(),
+        1,
+        "CSSStyleDeclaration",
+        "getPropertyPriority",
+    ) {
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     let Some(raw) = require_css_decl(scope, global, args.this()) else {
         return;
@@ -1316,6 +1352,15 @@ unsafe extern "C" fn cb_css_decl_item(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    if !super::finalize_ladders::check_min_args(
+        scope,
+        args.length(),
+        1,
+        "CSSStyleDeclaration",
+        "item",
+    ) {
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     let this = args.this();
     let Some(raw) = require_css_decl(scope, global, this) else {
@@ -1399,6 +1444,18 @@ pub fn install_css_style_decl(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
         );
         def_acc_data(scope, proto, "length", cb_css_decl_length_get, None, None);
         define_method_on(scope, proto, "item", cb_css_decl_item, 1, None);
+        super::finalize_ladders::mark_proto_self_arity_batch(
+            scope,
+            proto,
+            "CSSStyleDeclaration",
+            &[
+                ("setProperty", 2, false),
+                ("removeProperty", 1, false),
+                ("getPropertyValue", 1, false),
+                ("getPropertyPriority", 1, false),
+                ("item", 1, false),
+            ],
+        );
         let _ = call_global(scope, global, "_markNativeProto", &[proto.into()]);
     }
 

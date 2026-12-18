@@ -622,6 +622,29 @@ unsafe extern "C" fn cb_selection_method(info: *const FunctionCallbackInfo) {
         .get_index(scope, 1)
         .and_then(|v| v.int32_value(scope))
         .unwrap_or(-1);
+    let arity_spec = match op {
+        3 => Some(("getRangeAt", 1)),
+        4 => Some(("addRange", 1)),
+        5 => Some(("removeRange", 1)),
+        8 => Some(("collapse", 1)),
+        9 => Some(("setPosition", 1)),
+        12 => Some(("extend", 1)),
+        13 => Some(("setBaseAndExtent", 4)),
+        14 => Some(("selectAllChildren", 1)),
+        15 => Some(("containsNode", 1)),
+        _ => None,
+    };
+    if let Some((mth, min_args)) = arity_spec {
+        if !super::finalize_ladders::check_min_args(
+            scope,
+            args.length(),
+            min_args,
+            "Selection",
+            mth,
+        ) {
+            return;
+        }
+    }
     if op >= 2 && !sel_chk(scope, global, this) {
         return;
     }
@@ -1419,6 +1442,16 @@ pub fn install_range_selection(scope: &mut v8::PinScope<'_, '_>, global: Local<v
                 let k = v8_str(scope, name);
                 let _ =
                     proto.define_own_property(scope, k.into(), f.into(), PropertyAttribute::NONE);
+                if matches!(op, 3..=5 | 8..=9 | 12..=15) {
+                    super::finalize_ladders::mark_self_arity(
+                        scope,
+                        f,
+                        "Selection",
+                        name,
+                        len as u8,
+                        false,
+                    );
+                }
             }
         }
         seal_iface(scope, ctor, proto);

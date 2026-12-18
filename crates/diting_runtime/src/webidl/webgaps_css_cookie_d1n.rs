@@ -195,6 +195,18 @@ unsafe extern "C" fn cb_hl_member(info: *const FunctionCallbackInfo) {
     let Some((st, op)) = read_op_arr(scope, args.data()) else {
         return;
     };
+    let arity_meth = match op {
+        0 => Some("add"),
+        1 => Some("has"),
+        2 => Some("delete"),
+        7 => Some("forEach"),
+        _ => None,
+    };
+    if let Some(m) = arity_meth {
+        if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "Highlight", m) {
+            return;
+        }
+    }
     let (Some(hbrand), Some(hls_wm), Some(hprio_wm)) = (
         st.get_index(scope, 1)
             .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
@@ -211,23 +223,8 @@ unsafe extern "C" fn cb_hl_member(info: *const FunctionCallbackInfo) {
         return;
     }
     let global = scope.get_current_context().global(scope);
-    let req_arg = |sc: &mut v8::PinScope<'_, '_>, m: &str| -> bool {
-        if args.length() < 1 {
-            throw_type_err(
-                sc,
-                &format!(
-                    "Failed to execute '{m}' on 'Highlight': 1 argument required, but only 0 present."
-                ),
-            );
-            return false;
-        }
-        true
-    };
     match op {
         0 => {
-            if !req_arg(scope, "add") {
-                return;
-            }
             if !is_abstract_range(scope, global, args.get(0)) {
                 throw_type_err(
                     scope,
@@ -240,9 +237,6 @@ unsafe extern "C" fn cb_hl_member(info: *const FunctionCallbackInfo) {
             rv.set(this_v);
         }
         1 => {
-            if !req_arg(scope, "has") {
-                return;
-            }
             if !is_abstract_range(scope, global, args.get(0)) {
                 throw_type_err(
                     scope,
@@ -255,9 +249,6 @@ unsafe extern "C" fn cb_hl_member(info: *const FunctionCallbackInfo) {
             rv.set(v8::Boolean::new(scope, has).into());
         }
         2 => {
-            if !req_arg(scope, "delete") {
-                return;
-            }
             if !is_abstract_range(scope, global, args.get(0)) {
                 throw_type_err(
                     scope,
@@ -284,9 +275,6 @@ unsafe extern "C" fn cb_hl_member(info: *const FunctionCallbackInfo) {
             }
         }
         7 => {
-            if !req_arg(scope, "forEach") {
-                return;
-            }
             let s = hset(scope, hls_wm, this_v);
             let cfg = v8::Array::new(scope, 3);
             cfg.set_index(scope, 0, args.get(0));
@@ -995,6 +983,16 @@ fn install_css_highlights_and_cookiestore(
                     let os = mk_op(scope, global, slot, op);
                     if let Some(f) = make_native_fn(scope, cb_hl_member, name, nreq, Some(os)) {
                         let _ = call_global(scope, global, "_markNative", &[f.into()]);
+                        if nreq > 0 {
+                            super::finalize_ladders::mark_self_arity(
+                                scope,
+                                f,
+                                "Highlight",
+                                name,
+                                nreq as u8,
+                                false,
+                            );
+                        }
                         set_prop(scope, hp, name, f.into());
                     }
                 }

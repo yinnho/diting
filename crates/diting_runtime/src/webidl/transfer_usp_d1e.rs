@@ -242,7 +242,19 @@ unsafe extern "C" fn cb_dt_items_get(info: *const FunctionCallbackInfo) {
     }
 }
 
-unsafe extern "C" fn cb_dt_set_drag_image(_info: *const FunctionCallbackInfo) {}
+unsafe extern "C" fn cb_dt_set_drag_image(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let _ = super::finalize_ladders::check_min_args(
+        scope,
+        args.length(),
+        3,
+        "DataTransfer",
+        "setDragImage",
+    );
+}
 
 pub fn install_data_transfer(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     if get_prop(scope, global, "DataTransfer").is_some_and(|v| v.boolean_value(scope)) {
@@ -272,6 +284,14 @@ pub fn install_data_transfer(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
     def_named_accessor(scope, proto, "files", Some(cb_dt_files_get), None);
     def_named_accessor(scope, proto, "items", Some(cb_dt_items_get), None);
     define_method_on(scope, proto, "setDragImage", cb_dt_set_drag_image, 0, None);
+    super::finalize_ladders::mark_proto_self_arity(
+        scope,
+        proto,
+        "DataTransfer",
+        "setDragImage",
+        3,
+        false,
+    );
     define_to_string_tag_getter(scope, global, proto, "DataTransfer");
     set_prop(scope, global, "DataTransfer", ctor.into());
 }
@@ -661,6 +681,15 @@ unsafe extern "C" fn cb_usp_append(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    if !super::finalize_ladders::check_min_args(
+        scope,
+        args.length(),
+        2,
+        "URLSearchParams",
+        "append",
+    ) {
+        return;
+    }
     let this = args.this();
     let Some(p) = get_usp_pairs_checked(scope, this) else {
         return;
@@ -684,6 +713,9 @@ unsafe extern "C" fn cb_usp_get(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let mut rv = ReturnValue::from_function_callback_info(info);
+    if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "URLSearchParams", "get") {
+        return;
+    }
     let Some(p) = get_usp_pairs_checked(scope, args.this()) else {
         return;
     };
@@ -718,6 +750,15 @@ unsafe extern "C" fn cb_usp_get_all(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let mut rv = ReturnValue::from_function_callback_info(info);
+    if !super::finalize_ladders::check_min_args(
+        scope,
+        args.length(),
+        1,
+        "URLSearchParams",
+        "getAll",
+    ) {
+        return;
+    }
     let Some(p) = get_usp_pairs_checked(scope, args.this()) else {
         return;
     };
@@ -751,6 +792,9 @@ unsafe extern "C" fn cb_usp_set(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    if !super::finalize_ladders::check_min_args(scope, args.length(), 2, "URLSearchParams", "set") {
+        return;
+    }
     let this = args.this();
     let Some(p) = get_usp_pairs_checked(scope, this) else {
         return;
@@ -800,6 +844,15 @@ unsafe extern "C" fn cb_usp_delete(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    if !super::finalize_ladders::check_min_args(
+        scope,
+        args.length(),
+        1,
+        "URLSearchParams",
+        "delete",
+    ) {
+        return;
+    }
     let this = args.this();
     let Some(p) = get_usp_pairs_checked(scope, this) else {
         return;
@@ -853,6 +906,9 @@ unsafe extern "C" fn cb_usp_has(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let mut rv = ReturnValue::from_function_callback_info(info);
+    if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "URLSearchParams", "has") {
+        return;
+    }
     let Some(p) = get_usp_pairs_checked(scope, args.this()) else {
         return;
     };
@@ -955,6 +1011,15 @@ unsafe extern "C" fn cb_usp_for_each(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    if !super::finalize_ladders::check_min_args(
+        scope,
+        args.length(),
+        1,
+        "URLSearchParams",
+        "forEach",
+    ) {
+        return;
+    }
     let this = args.this();
     if get_usp_pairs_checked(scope, this).is_none() {
         return;
@@ -1063,6 +1128,20 @@ pub fn install_url_search_params(scope: &mut v8::PinScope<'_, '_>, global: Local
     define_method_on(scope, proto, "entries", cb_usp_entries, 0, None);
     define_method_on(scope, proto, "keys", cb_usp_keys, 0, None);
     define_method_on(scope, proto, "values", cb_usp_values, 0, None);
+    super::finalize_ladders::mark_proto_self_arity_batch(
+        scope,
+        proto,
+        "URLSearchParams",
+        &[
+            ("append", 2, false),
+            ("get", 1, false),
+            ("getAll", 1, false),
+            ("set", 2, false),
+            ("delete", 1, false),
+            ("has", 1, false),
+            ("forEach", 1, false),
+        ],
+    );
 
     if let Some(entries_fn) = get_prop(scope, proto, "entries") {
         let sym = v8::Symbol::get_iterator(scope);

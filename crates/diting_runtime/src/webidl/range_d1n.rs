@@ -856,6 +856,11 @@ pub(super) fn install_range_and_static_range(
                 let k = v8_str(scope, name);
                 let _ =
                     proto.define_own_property(scope, k.into(), f.into(), PropertyAttribute::NONE);
+                if matches!(op, 0..=5 | 7..=12) {
+                    super::finalize_ladders::mark_self_arity(
+                        scope, f, "Range", name, len as u8, false,
+                    );
+                }
             }
         }
         for (k, v) in [

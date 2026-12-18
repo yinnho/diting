@@ -1423,5 +1423,14 @@ pub fn install_insertion_prep(scope: &mut v8::PinScope<'_, '_>, global: Local<'_
             cb_doc_or_sr_from_point,
             Some(m3.into()),
         );
+        super::finalize_ladders::mark_proto_self_arity_batch(
+            scope,
+            sp,
+            "ShadowRoot",
+            &[
+                ("elementFromPoint", 2, false),
+                ("elementsFromPoint", 2, false),
+            ],
+        );
     }
 }

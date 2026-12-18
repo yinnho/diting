@@ -1144,6 +1144,13 @@ unsafe extern "C" fn cb_ctrl_acc(info: *const FunctionCallbackInfo) {
     }
 }
 
+const CTRL_METHOD_IFACES: [&str; 4] = [
+    "HTMLInputElement",
+    "HTMLSelectElement",
+    "HTMLTextAreaElement",
+    "HTMLButtonElement",
+];
+
 unsafe extern "C" fn cb_ctrl_method(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -1151,7 +1158,18 @@ unsafe extern "C" fn cb_ctrl_method(info: *const FunctionCallbackInfo) {
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     let packed = args.data().int32_value(scope).unwrap_or(0);
-    let (slot, kind) = (packed >> 2, packed & 3);
+    let (slot, iface_idx, kind) = (packed >> 4, ((packed >> 2) & 3) as usize, packed & 3);
+    if kind == 2
+        && !super::finalize_ladders::check_min_args(
+            scope,
+            args.length(),
+            1,
+            CTRL_METHOD_IFACES[iface_idx],
+            "setCustomValidity",
+        )
+    {
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     let this = args.this();
     match kind {
@@ -1343,12 +1361,7 @@ pub fn install_form_validation(scope: &mut v8::PinScope<'_, '_>, global: Local<'
         let _ = call_global(sc, global, "_markNative", &[f.into()]);
     };
 
-    for cname in [
-        "HTMLInputElement",
-        "HTMLSelectElement",
-        "HTMLTextAreaElement",
-        "HTMLButtonElement",
-    ] {
+    for (iface_idx, cname) in CTRL_METHOD_IFACES.iter().enumerate() {
         let Some(proto) = get_prop(scope, global, cname)
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             .and_then(|c| get_prop(scope, c, "prototype"))
@@ -1369,8 +1382,12 @@ pub fn install_form_validation(scope: &mut v8::PinScope<'_, '_>, global: Local<'
             ("reportValidity", 0, 1),
             ("setCustomValidity", 1, 2),
         ] {
-            let d: Local<v8::Value> = v8::Integer::new(scope, (slot << 2) | k).into();
+            let d: Local<v8::Value> =
+                v8::Integer::new(scope, (slot << 4) | ((iface_idx as i32) << 2) | k).into();
             let f = mk_fn(scope, cb_ctrl_method, name, len, d);
+            if k == 2 {
+                super::finalize_ladders::mark_self_arity(scope, f, cname, name, 1, false);
+            }
             def_m(scope, proto, name, f);
         }
     }

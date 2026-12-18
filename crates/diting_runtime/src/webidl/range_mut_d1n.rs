@@ -703,6 +703,9 @@ unsafe extern "C" fn cb_range_insert_node(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "Range", "insertNode") {
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     let this = args.this();
     if !check_range_receiver(scope, global, this) {
@@ -827,6 +830,15 @@ unsafe extern "C" fn cb_range_surround_contents(info: *const FunctionCallbackInf
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    if !super::finalize_ladders::check_min_args(
+        scope,
+        args.length(),
+        1,
+        "Range",
+        "surroundContents",
+    ) {
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     let this = args.this();
     if !check_range_receiver(scope, global, this) {
@@ -916,6 +928,9 @@ pub(crate) fn install_range_mutations(
         if let Some(f) = make_native_fn(scope, cb, name, len, None) {
             let k: Local<Name> = v8_str(scope, name).into();
             let _ = rp.define_own_property(scope, k, f.into(), PropertyAttribute::NONE);
+            if len > 0 {
+                super::finalize_ladders::mark_self_arity(scope, f, "Range", name, len as u8, false);
+            }
         }
     }
 }

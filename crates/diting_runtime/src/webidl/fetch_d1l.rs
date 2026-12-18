@@ -684,6 +684,16 @@ unsafe extern "C" fn cb_fetch_entry(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    if !super::finalize_ladders::check_min_args_promise(
+        scope,
+        &mut rv,
+        args.length(),
+        1,
+        "Window",
+        "fetch",
+    ) {
+        return;
+    }
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     let this_v = args.this();
@@ -1153,6 +1163,7 @@ pub fn install_fetch(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Obj
     let f = mk_fn(scope, cb_fetch_entry, "fetch", 1, slot_v);
     let _ = call_global(scope, global, "_markNative", &[f.into()]);
     set_prop(scope, global, "fetch", f.into());
+    super::finalize_ladders::mark_self_arity(scope, f, "Window", "fetch", 1, true);
     install_hidden_val(scope, global, "__ditingFetchShim", f.into());
     let nv = v8::null(scope);
     install_hidden_val(scope, global, "_initiatorHint", nv.into());

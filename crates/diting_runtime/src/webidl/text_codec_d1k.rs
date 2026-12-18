@@ -244,19 +244,18 @@ unsafe extern "C" fn cb_te_encode_into(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    if !super::finalize_ladders::check_min_args(
+        scope,
+        args.length(),
+        2,
+        "TextEncoder",
+        "encodeInto",
+    ) {
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     if check_codec_brand(scope, global, args.this().into(), "TextEncoder").is_none() {
         throw_type_error(scope, "Illegal invocation");
-        return;
-    }
-    if args.length() < 2 {
-        throw_type_error(
-            scope,
-            &format!(
-                "Failed to execute 'encodeInto' on 'TextEncoder': 2 arguments required, but only {} present.",
-                args.length()
-            ),
-        );
         return;
     }
     let Some(units) = read_u16_units(scope, args.get(0)) else {
@@ -1070,6 +1069,14 @@ pub fn install_text_codec(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8
         let f_into = make_native_fn(scope, cb_te_encode_into, "encodeInto", 2, None).unwrap();
         set_prop(scope, proto, "encode", f_enc.into());
         set_prop(scope, proto, "encodeInto", f_into.into());
+        super::finalize_ladders::mark_self_arity(
+            scope,
+            f_into,
+            "TextEncoder",
+            "encodeInto",
+            2,
+            false,
+        );
         lock_proto(scope, ctor, proto);
         set_prop(scope, global, "TextEncoder", ctor.into());
     }

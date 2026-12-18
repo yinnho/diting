@@ -362,17 +362,23 @@ unsafe extern "C" fn cb_canvas_get_ctx(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    if !super::finalize_ladders::check_min_args(
+        scope,
+        args.length(),
+        1,
+        "HTMLCanvasElement",
+        "getContext",
+    ) {
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     let Some(f) = get_prop(scope, global, "__diting_canvasGetContext")
         .and_then(|v| Local::<v8::Function>::try_from(v).ok())
     else {
         return;
     };
-    let mut argv = Vec::with_capacity(args.length() as usize);
-    for i in 0..args.length() {
-        argv.push(args.get(i));
-    }
-    if let Some(res) = f.call(scope, args.this().into(), &argv) {
+    if let Some(res) = super::finalize_ladders::call_forwarded(scope, f, args.this().into(), &args)
+    {
         rv.set(res);
     }
 }
@@ -753,6 +759,14 @@ pub(crate) fn install_svg_and_canvas(
     // HTMLCanvasElement methods & width/height
     if let Some((_, cp)) = svg_proto(scope, global, "HTMLCanvasElement") {
         svg_dmth(scope, cp, "getContext", 1, cb_canvas_get_ctx, None);
+        super::finalize_ladders::mark_proto_self_arity(
+            scope,
+            cp,
+            "HTMLCanvasElement",
+            "getContext",
+            1,
+            false,
+        );
         svg_dmth(scope, cp, "toDataURL", 2, cb_canvas_to_data_url, None);
         svg_dmth(scope, cp, "toBlob", 3, cb_canvas_to_blob, None);
         let i0 = v8::Integer::new(scope, 0);

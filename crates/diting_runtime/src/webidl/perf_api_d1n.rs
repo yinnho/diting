@@ -611,6 +611,17 @@ unsafe extern "C" fn cb_perf_method(info: *const FunctionCallbackInfo) {
     let Some((st, op)) = read_op_st(scope, global, args.data()) else {
         return;
     };
+    let arity_mth = match op {
+        4 => Some("getEntriesByName"),
+        5 => Some("getEntriesByType"),
+        8 => Some("setResourceTimingBufferSize"),
+        _ => None,
+    };
+    if let Some(mth) = arity_mth {
+        if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "Performance", mth) {
+            return;
+        }
+    }
     let this = args.this();
     if !is_instance_of_global(scope, global, this.into(), "Performance") {
         throw_type_err(scope, "Illegal invocation");
@@ -999,6 +1010,16 @@ pub fn install_performance(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v
             if let Some(f) = make_native_fn(scope, cb_perf_method, name, len, Some(os)) {
                 let k = v8_str(scope, name);
                 let _ = proto.define_own_property(scope, k.into(), f.into(), attr);
+                if matches!(op, 4 | 5 | 8) {
+                    super::finalize_ladders::mark_self_arity(
+                        scope,
+                        f,
+                        "Performance",
+                        name,
+                        1,
+                        false,
+                    );
+                }
             }
         }
         seal_iface(scope, ctor, proto);

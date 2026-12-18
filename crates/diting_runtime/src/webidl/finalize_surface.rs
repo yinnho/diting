@@ -677,7 +677,7 @@ pub fn apply_global_surface(
                 }
             }
         }
-        if ok {
+        if ok && !cur.is_function() {
             if let Ok(obj) = Local::<v8::Object>::try_from(cur) {
                 v8::tc_scope!(let tc, scope);
                 let _ = obj.set_prototype(tc, c_proto.into());

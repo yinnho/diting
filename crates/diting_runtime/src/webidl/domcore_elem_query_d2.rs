@@ -488,22 +488,22 @@ fn check_elem_receiver(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8::Obj
     true
 }
 
-unsafe extern "C" fn cb_el_query_selector(info: *const FunctionCallbackInfo) {
+pub(crate) unsafe extern "C" fn cb_el_query_selector(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    let this = args.this();
-    if !check_parent_node_receiver(scope, this) {
+    let iface = if args.data().int32_value(scope) == Some(2) {
+        "DocumentFragment"
+    } else {
+        "Element"
+    };
+    if !super::finalize_ladders::check_min_args(scope, args.length(), 1, iface, "querySelector") {
         return;
     }
-    if args.length() < 1 {
-        throw_type_in_node_realm(
-            scope,
-            this,
-            "Failed to execute 'querySelector': 1 argument required, but only 0 present.",
-        );
+    let this = args.this();
+    if !check_parent_node_receiver(scope, this) {
         return;
     }
     let global = scope.get_current_context().global(scope);
@@ -513,22 +513,23 @@ unsafe extern "C" fn cb_el_query_selector(info: *const FunctionCallbackInfo) {
     }
 }
 
-unsafe extern "C" fn cb_el_query_selector_all(info: *const FunctionCallbackInfo) {
+pub(crate) unsafe extern "C" fn cb_el_query_selector_all(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    let this = args.this();
-    if !check_parent_node_receiver(scope, this) {
+    let iface = if args.data().int32_value(scope) == Some(2) {
+        "DocumentFragment"
+    } else {
+        "Element"
+    };
+    if !super::finalize_ladders::check_min_args(scope, args.length(), 1, iface, "querySelectorAll")
+    {
         return;
     }
-    if args.length() < 1 {
-        throw_type_in_node_realm(
-            scope,
-            this,
-            "Failed to execute 'querySelectorAll': 1 argument required, but only 0 present.",
-        );
+    let this = args.this();
+    if !check_parent_node_receiver(scope, this) {
         return;
     }
     let global = scope.get_current_context().global(scope);
@@ -544,6 +545,20 @@ pub(crate) unsafe extern "C" fn cb_el_by_tag_name(info: *const FunctionCallbackI
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    let iface = if args.data().int32_value(scope) == Some(1) {
+        "Document"
+    } else {
+        "Element"
+    };
+    if !super::finalize_ladders::check_min_args(
+        scope,
+        args.length(),
+        1,
+        iface,
+        "getElementsByTagName",
+    ) {
+        return;
+    }
     let Some(qn_js) = args.get(0).to_string(scope) else {
         return;
     };
@@ -566,6 +581,20 @@ pub(crate) unsafe extern "C" fn cb_el_by_tag_name_ns(info: *const FunctionCallba
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    let iface = if args.data().int32_value(scope) == Some(1) {
+        "Document"
+    } else {
+        "Element"
+    };
+    if !super::finalize_ladders::check_min_args(
+        scope,
+        args.length(),
+        2,
+        iface,
+        "getElementsByTagNameNS",
+    ) {
+        return;
+    }
     let ns_arg = args.get(0);
     let ns_v: Local<v8::Value> = if ns_arg.is_null_or_undefined() {
         v8::null(scope).into()
@@ -597,6 +626,20 @@ pub(crate) unsafe extern "C" fn cb_el_by_class_name(info: *const FunctionCallbac
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    let iface = if args.data().int32_value(scope) == Some(1) {
+        "Document"
+    } else {
+        "Element"
+    };
+    if !super::finalize_ladders::check_min_args(
+        scope,
+        args.length(),
+        1,
+        iface,
+        "getElementsByClassName",
+    ) {
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     if let Some(col) = call_global(
         scope,
@@ -614,6 +657,11 @@ pub(crate) unsafe fn el_matches_entry(info: *const FunctionCallbackInfo, mth: &s
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    if mth == "matches"
+        && !super::finalize_ladders::check_min_args(scope, args.length(), 1, "Element", "matches")
+    {
+        return;
+    }
     let this = args.this();
     if !check_elem_receiver(scope, this) {
         return;
@@ -718,16 +766,11 @@ unsafe extern "C" fn cb_el_closest(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    let this = args.this();
-    if !check_elem_receiver(scope, this) {
+    if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "Element", "closest") {
         return;
     }
-    if args.length() < 1 {
-        throw_type_in_node_realm(
-            scope,
-            this,
-            "Failed to execute 'closest' on 'Element': 1 argument required, but only 0 present.",
-        );
+    let this = args.this();
+    if !check_elem_receiver(scope, this) {
         return;
     }
     let s_arg = args.get(0);
@@ -841,6 +884,15 @@ unsafe extern "C" fn cb_el_insert_adj_html(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    if !super::finalize_ladders::check_min_args(
+        scope,
+        args.length(),
+        2,
+        "Element",
+        "insertAdjacentHTML",
+    ) {
+        return;
+    }
     let this = args.this();
     let this_nid = nid_val(scope, this);
     if !this_nid.is_number() {
@@ -1014,6 +1066,15 @@ unsafe extern "C" fn cb_el_insert_adj_elem(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    if !super::finalize_ladders::check_min_args(
+        scope,
+        args.length(),
+        2,
+        "Element",
+        "insertAdjacentElement",
+    ) {
+        return;
+    }
     let this = args.this();
     let Some(pos_raw_js) = args.get(0).to_string(scope) else {
         return;
@@ -1087,6 +1148,15 @@ unsafe extern "C" fn cb_el_insert_adj_text(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    if !super::finalize_ladders::check_min_args(
+        scope,
+        args.length(),
+        2,
+        "Element",
+        "insertAdjacentText",
+    ) {
+        return;
+    }
     let this = args.this();
     if !nid_val(scope, this).is_number() {
         svg_throw_type(scope, "Illegal invocation");
@@ -1375,5 +1445,22 @@ pub(crate) fn install_element_queries_and_aria(
         2,
         cb_el_insert_adj_text,
         None,
+    );
+    super::finalize_ladders::mark_proto_self_arity_batch(
+        scope,
+        ep,
+        "Element",
+        &[
+            ("querySelector", 1, false),
+            ("querySelectorAll", 1, false),
+            ("getElementsByTagName", 1, false),
+            ("getElementsByTagNameNS", 2, false),
+            ("getElementsByClassName", 1, false),
+            ("matches", 1, false),
+            ("closest", 1, false),
+            ("insertAdjacentHTML", 2, false),
+            ("insertAdjacentElement", 2, false),
+            ("insertAdjacentText", 2, false),
+        ],
     );
 }

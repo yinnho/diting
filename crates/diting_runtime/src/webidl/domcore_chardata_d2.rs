@@ -414,39 +414,24 @@ fn check_cd_offset(scope: &mut v8::PinScope<'_, '_>, off: usize, len: usize, mth
     true
 }
 
-fn check_cd_args(
-    scope: &mut v8::PinScope<'_, '_>,
-    args: &FunctionCallbackArguments<'_>,
-    min_args: i32,
-    iface: &str,
-    mth: &str,
-) -> bool {
-    if args.length() < min_args {
-        svg_throw_type(
-            scope,
-            &format!(
-                "Failed to execute '{mth}' on '{iface}': {min_args} argument{} required, but only {} present.",
-                if min_args == 1 { "" } else { "s" },
-                args.length()
-            ),
-        );
-        return false;
-    }
-    true
-}
-
 unsafe extern "C" fn cb_cd_substring_data(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    if !super::finalize_ladders::check_min_args(
+        scope,
+        args.length(),
+        2,
+        "CharacterData",
+        "substringData",
+    ) {
+        return;
+    }
     let Some(ds) = get_prop(scope, args.this(), "data").and_then(|v| v.to_string(scope)) else {
         return;
     };
-    if !check_cd_args(scope, &args, 2, "CharacterData", "substringData") {
-        return;
-    }
     let Some(off) = to_uint32_clamped(scope, args.get(0)) else {
         return;
     };
@@ -467,13 +452,19 @@ unsafe extern "C" fn cb_cd_append_data(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    if !super::finalize_ladders::check_min_args(
+        scope,
+        args.length(),
+        1,
+        "CharacterData",
+        "appendData",
+    ) {
+        return;
+    }
     let this = args.this();
     let Some(d0) = get_prop(scope, this, "data").and_then(|v| v.to_string(scope)) else {
         return;
     };
-    if !check_cd_args(scope, &args, 1, "CharacterData", "appendData") {
-        return;
-    }
     let Some(s) = args.get(0).to_string(scope) else {
         return;
     };
@@ -486,13 +477,19 @@ unsafe extern "C" fn cb_cd_insert_data(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    if !super::finalize_ladders::check_min_args(
+        scope,
+        args.length(),
+        2,
+        "CharacterData",
+        "insertData",
+    ) {
+        return;
+    }
     let this = args.this();
     let Some(ds) = get_prop(scope, this, "data").and_then(|v| v.to_string(scope)) else {
         return;
     };
-    if !check_cd_args(scope, &args, 2, "CharacterData", "insertData") {
-        return;
-    }
     let Some(off) = to_uint32_clamped(scope, args.get(0)) else {
         return;
     };
@@ -511,13 +508,19 @@ unsafe extern "C" fn cb_cd_delete_data(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    if !super::finalize_ladders::check_min_args(
+        scope,
+        args.length(),
+        2,
+        "CharacterData",
+        "deleteData",
+    ) {
+        return;
+    }
     let this = args.this();
     let Some(ds) = get_prop(scope, this, "data").and_then(|v| v.to_string(scope)) else {
         return;
     };
-    if !check_cd_args(scope, &args, 2, "CharacterData", "deleteData") {
-        return;
-    }
     let Some(off) = to_uint32_clamped(scope, args.get(0)) else {
         return;
     };
@@ -537,13 +540,19 @@ unsafe extern "C" fn cb_cd_replace_data(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    if !super::finalize_ladders::check_min_args(
+        scope,
+        args.length(),
+        3,
+        "CharacterData",
+        "replaceData",
+    ) {
+        return;
+    }
     let this = args.this();
     let Some(ds) = get_prop(scope, this, "data").and_then(|v| v.to_string(scope)) else {
         return;
     };
-    if !check_cd_args(scope, &args, 3, "CharacterData", "replaceData") {
-        return;
-    }
     let Some(off) = to_uint32_clamped(scope, args.get(0)) else {
         return;
     };
@@ -585,13 +594,13 @@ unsafe extern "C" fn cb_text_split_text(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "Text", "splitText") {
+        return;
+    }
     let this = args.this();
     let Some(ds) = get_prop(scope, this, "data").and_then(|v| v.to_string(scope)) else {
         return;
     };
-    if !check_cd_args(scope, &args, 1, "Text", "splitText") {
-        return;
-    }
     let Some(off) = to_uint32_clamped(scope, args.get(0)) else {
         return;
     };
@@ -915,6 +924,18 @@ pub(crate) fn install_node_tail_and_chardata(
         cb_node_is_default_ns,
         None,
     );
+    super::finalize_ladders::mark_proto_self_arity_batch(
+        scope,
+        np,
+        "Node",
+        &[
+            ("isEqualNode", 1, false),
+            ("isSameNode", 1, false),
+            ("lookupNamespaceURI", 1, false),
+            ("lookupPrefix", 1, false),
+            ("isDefaultNamespace", 1, false),
+        ],
+    );
 
     // CharacterData extends Node
     let cd_ns = v8_str(scope, "CharacterData");
@@ -942,6 +963,18 @@ pub(crate) fn install_node_tail_and_chardata(
     svg_dmth(scope, cdp, "insertData", 2, cb_cd_insert_data, None);
     svg_dmth(scope, cdp, "deleteData", 2, cb_cd_delete_data, None);
     svg_dmth(scope, cdp, "replaceData", 3, cb_cd_replace_data, None);
+    super::finalize_ladders::mark_proto_self_arity_batch(
+        scope,
+        cdp,
+        "CharacterData",
+        &[
+            ("substringData", 2, false),
+            ("appendData", 1, false),
+            ("insertData", 2, false),
+            ("deleteData", 2, false),
+            ("replaceData", 3, false),
+        ],
+    );
 
     // Text extends CharacterData
     let tx_ns = v8_str(scope, "Text");
@@ -984,6 +1017,7 @@ pub(crate) fn install_node_tail_and_chardata(
         Some(wt_flag.into()),
     );
     svg_dmth(scope, txp, "splitText", 1, cb_text_split_text, None);
+    super::finalize_ladders::mark_proto_self_arity(scope, txp, "Text", "splitText", 1, false);
     {
         let a = v8::Array::new(scope, 1);
         let z = v8::Integer::new(scope, 0);

@@ -1080,11 +1080,13 @@ pub(super) unsafe extern "C" fn cb_structured_clone(info: *const FunctionCallbac
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
-    if args.length() < 1 {
-        super::convert::throw_type_error(
-            scope,
-            "Failed to execute 'structuredClone': 1 argument required, but only 0 present.",
-        );
+    if !super::finalize_ladders::check_min_args(
+        scope,
+        args.length(),
+        1,
+        "Window",
+        "structuredClone",
+    ) {
         return;
     }
     let global = scope.get_current_context().global(scope);
@@ -1103,4 +1105,5 @@ pub fn install_structured_clone(scope: &mut v8::PinScope<'_, '_>, global: Local<
     let undef: Local<v8::Value> = v8::undefined(scope).into();
     let f = mk_fn(scope, cb_structured_clone, "structuredClone", 1, undef);
     set_prop(scope, global, "structuredClone", f.into());
+    super::finalize_ladders::mark_self_arity(scope, f, "Window", "structuredClone", 1, false);
 }

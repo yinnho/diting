@@ -1280,6 +1280,19 @@ pub(crate) fn install_node_and_chardata<'s>(
         cb_node_compare_doc_pos,
         None,
     );
+    super::finalize_ladders::mark_proto_self_arity_batch(
+        scope,
+        np,
+        "Node",
+        &[
+            ("appendChild", 1, false),
+            ("removeChild", 1, false),
+            ("replaceChild", 2, false),
+            ("insertBefore", 2, false),
+            ("contains", 1, false),
+            ("compareDocumentPosition", 1, false),
+        ],
+    );
     set_prop(scope, global, "Node", node_ctor.into());
     install_node_tail_and_chardata(scope, global, node_ctor, np);
     Some(node_ctor)

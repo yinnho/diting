@@ -704,6 +704,14 @@ unsafe extern "C" fn cb_nav_hist_wrap(info: *const FunctionCallbackInfo) {
     v8::callback_scope!(unsafe scope, info);
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let (slot, is_replace) = (packed >> 1, (packed & 1) != 0);
+    let hist_meth = if is_replace {
+        "replaceState"
+    } else {
+        "pushState"
+    };
+    if !super::finalize_ladders::check_min_args(scope, args.length(), 2, "History", hist_meth) {
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     let Some(state) = read_arr(scope, global, slot) else {
         return;
@@ -750,11 +758,8 @@ unsafe extern "C" fn cb_nav_hist_wrap(info: *const FunctionCallbackInfo) {
     else {
         return;
     };
-    let mut call_args = Vec::with_capacity(args.length() as usize);
-    for i in 0..args.length() {
-        call_args.push(args.get(i));
-    }
-    let Some(r) = orig.call(scope, args.this().into(), &call_args) else {
+    let Some(r) = super::finalize_ladders::call_forwarded(scope, orig, args.this().into(), &args)
+    else {
         return;
     };
     if let Some(from_entry) = from {
@@ -1069,9 +1074,11 @@ pub fn install_navigation(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8
         let d_push: Local<v8::Value> = v8::Integer::new(scope, slot << 1).into();
         let fp = def_method(scope, oc, tv, h, "pushState", cb_nav_hist_wrap, 0, d_push);
         let _ = call_global(scope, global, "_markNative", &[fp.into()]);
+        super::finalize_ladders::mark_self_arity(scope, fp, "History", "pushState", 2, false);
         let d_rep: Local<v8::Value> = v8::Integer::new(scope, (slot << 1) | 1).into();
         let fr = def_method(scope, oc, tv, h, "replaceState", cb_nav_hist_wrap, 0, d_rep);
         let _ = call_global(scope, global, "_markNative", &[fr.into()]);
+        super::finalize_ladders::mark_self_arity(scope, fr, "History", "replaceState", 2, false);
         super::history_mo_d1i::update_main_hist_nav_hooks(scope, h, fp, fr);
     }
 

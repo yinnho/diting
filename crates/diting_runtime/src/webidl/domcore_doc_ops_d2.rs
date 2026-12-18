@@ -364,6 +364,10 @@ unsafe extern "C" fn cb_doc_exec_command(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "Document", "execCommand")
+    {
+        return;
+    }
     let cmd_arg = args.get(0);
     let cmd = if cmd_arg.boolean_value(scope) {
         let Some(s) = cmd_arg.to_string(scope) else {
@@ -507,6 +511,9 @@ unsafe extern "C" fn cb_doc_import_node(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "Document", "importNode") {
+        return;
+    }
     let Ok(no) = Local::<v8::Object>::try_from(args.get(0)) else {
         rv.set_null();
         return;
@@ -739,11 +746,12 @@ unsafe extern "C" fn cb_doc_create_attr(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    if !super::value_families::require_args(
+    if !super::finalize_ladders::check_min_args(
         scope,
         args.length(),
         1,
-        "Failed to execute 'createAttribute' on 'Document'",
+        "Document",
+        "createAttribute",
     ) {
         return;
     }
@@ -789,11 +797,12 @@ unsafe extern "C" fn cb_doc_create_attr_ns(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    if !super::value_families::require_args(
+    if !super::finalize_ladders::check_min_args(
         scope,
         args.length(),
         2,
-        "Failed to execute 'createAttributeNS' on 'Document'",
+        "Document",
+        "createAttributeNS",
     ) {
         return;
     }
@@ -904,5 +913,16 @@ pub(crate) fn install_document_ops(scope: &mut v8::PinScope<'_, '_>, dp: Local<'
         2,
         cb_doc_create_attr_ns,
         None,
+    );
+    super::finalize_ladders::mark_proto_self_arity_batch(
+        scope,
+        dp,
+        "Document",
+        &[
+            ("execCommand", 1, false),
+            ("importNode", 1, false),
+            ("createAttribute", 1, false),
+            ("createAttributeNS", 2, false),
+        ],
     );
 }

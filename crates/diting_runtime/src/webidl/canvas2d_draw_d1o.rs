@@ -55,11 +55,43 @@ unsafe extern "C" fn cb_c2d_path_fwd(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    let raw_op = args.data().int32_value(scope).unwrap_or(-1);
+    let iface = if raw_op >= 0 && (raw_op & 32) != 0 {
+        "OffscreenCanvasRenderingContext2D"
+    } else {
+        "CanvasRenderingContext2D"
+    };
+    let op = if raw_op >= 0 { raw_op & 31 } else { -1 };
+    const PATH_ARITY: [(&str, u8); 10] = [
+        ("beginPath", 0),
+        ("moveTo", 2),
+        ("lineTo", 2),
+        ("closePath", 0),
+        ("bezierCurveTo", 6),
+        ("quadraticCurveTo", 4),
+        ("arc", 5),
+        ("arcTo", 5),
+        ("ellipse", 7),
+        ("rect", 4),
+    ];
+    let Some(&(mname, min_args)) = PATH_ARITY.get(op as usize) else {
+        return;
+    };
+    if min_args > 0
+        && !super::finalize_ladders::check_min_args(
+            scope,
+            args.length(),
+            i32::from(min_args),
+            iface,
+            mname,
+        )
+    {
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     let Some(st) = c2d_state(scope, global, args.this()) else {
         return;
     };
-    let op = args.data().int32_value(scope).unwrap_or(-1);
     if op == 0 {
         // beginPath()
         if let Some(ctor) =
@@ -71,30 +103,13 @@ unsafe extern "C" fn cb_c2d_path_fwd(info: *const FunctionCallbackInfo) {
         }
         return;
     }
-    let mname = match op {
-        1 => "moveTo",
-        2 => "lineTo",
-        3 => "closePath",
-        4 => "bezierCurveTo",
-        5 => "quadraticCurveTo",
-        6 => "arc",
-        7 => "arcTo",
-        8 => "ellipse",
-        9 => "rect",
-        _ => return,
-    };
     let Some(p2d) = ensure_p2d(scope, global, st) else {
         return;
     };
-    let n = args.length();
-    let mut argv = Vec::with_capacity(n as usize);
-    for i in 0..n {
-        argv.push(args.get(i));
-    }
     if let Some(f) =
         get_prop(scope, p2d, mname).and_then(|v| Local::<v8::Function>::try_from(v).ok())
     {
-        let _ = f.call(scope, p2d.into(), &argv);
+        let _ = super::finalize_ladders::call_forwarded(scope, f, p2d.into(), &args);
     }
 }
 
@@ -104,9 +119,51 @@ unsafe extern "C" fn cb_c2d_draw_op(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    let raw_op = args.data().int32_value(scope).unwrap_or(-1);
+    let iface = if raw_op >= 0 && (raw_op & 32) != 0 {
+        "OffscreenCanvasRenderingContext2D"
+    } else {
+        "CanvasRenderingContext2D"
+    };
+    let op = if raw_op >= 0 { raw_op & 31 } else { -1 };
+    const DRAW_ARITY: [(&str, u8); 21] = [
+        ("fillRect", 4),
+        ("clearRect", 4),
+        ("strokeRect", 4),
+        ("getImageData", 4),
+        ("putImageData", 3),
+        ("createImageData", 1),
+        ("drawImage", 3),
+        ("translate", 2),
+        ("scale", 2),
+        ("rotate", 1),
+        ("transform", 6),
+        ("setTransform", 0),
+        ("resetTransform", 0),
+        ("getTransform", 0),
+        ("fill", 0),
+        ("stroke", 0),
+        ("clip", 0),
+        ("isPointInPath", 2),
+        ("isPointInStroke", 2),
+        ("save", 0),
+        ("restore", 0),
+    ];
+    if let Some(&(mname, min_args)) = DRAW_ARITY.get(op as usize) {
+        if min_args > 0
+            && !super::finalize_ladders::check_min_args(
+                scope,
+                args.length(),
+                i32::from(min_args),
+                iface,
+                mname,
+            )
+        {
+            return;
+        }
+    }
     let global = scope.get_current_context().global(scope);
     let this = args.this();
-    let op = args.data().int32_value(scope).unwrap_or(-1);
 
     // createImageData(w, h) or createImageData(imagedata)
     if op == 5 {
@@ -1336,50 +1393,71 @@ pub(super) fn install_c2d_draw_methods(
         }
     }
 
-    for (name, len, op) in [
-        ("fillRect", 4, 0),
-        ("clearRect", 4, 1),
-        ("strokeRect", 4, 2),
-        ("getImageData", 4, 3),
-        ("putImageData", 3, 4),
-        ("createImageData", 2, 5),
-        ("drawImage", 9, 6),
-        ("translate", 2, 7),
-        ("scale", 2, 8),
-        ("rotate", 1, 9),
-        ("transform", 6, 10),
-        ("setTransform", 6, 11),
-        ("resetTransform", 0, 12),
-        ("getTransform", 0, 13),
-        ("fill", 2, 14),
-        ("stroke", 1, 15),
-        ("clip", 2, 16),
-        ("isPointInPath", 3, 17),
-        ("isPointInStroke", 2, 18),
-        ("save", 0, 19),
-        ("restore", 0, 20),
+    let flag = if include_internal { 0 } else { 32 };
+    for (name, len, min_args, op) in [
+        ("fillRect", 4, 4u8, 0),
+        ("clearRect", 4, 4, 1),
+        ("strokeRect", 4, 4, 2),
+        ("getImageData", 4, 4, 3),
+        ("putImageData", 3, 3, 4),
+        ("createImageData", 2, 1, 5),
+        ("drawImage", 9, 3, 6),
+        ("translate", 2, 2, 7),
+        ("scale", 2, 2, 8),
+        ("rotate", 1, 1, 9),
+        ("transform", 6, 6, 10),
+        ("setTransform", 6, 0, 11),
+        ("resetTransform", 0, 0, 12),
+        ("getTransform", 0, 0, 13),
+        ("fill", 2, 0, 14),
+        ("stroke", 1, 0, 15),
+        ("clip", 2, 0, 16),
+        ("isPointInPath", 3, 2, 17),
+        ("isPointInStroke", 2, 2, 18),
+        ("save", 0, 0, 19),
+        ("restore", 0, 0, 20),
     ] {
-        let ov = v8::Integer::new(scope, op);
+        let ov = v8::Integer::new(scope, op | flag);
         if let Some(f) = make_native_fn(scope, cb_c2d_draw_op, name, len, Some(ov.into())) {
+            if include_internal && min_args > 0 {
+                super::finalize_ladders::mark_self_arity(
+                    scope,
+                    f,
+                    "CanvasRenderingContext2D",
+                    name,
+                    min_args,
+                    false,
+                );
+            }
             let k = v8_str(scope, name);
             let _ = p.define_own_property(scope, k.into(), f.into(), PropertyAttribute::DONT_ENUM);
         }
     }
 
-    for (name, len, op) in [
-        ("beginPath", 0, 0),
-        ("moveTo", 2, 1),
-        ("lineTo", 2, 2),
-        ("closePath", 0, 3),
-        ("bezierCurveTo", 6, 4),
-        ("quadraticCurveTo", 4, 5),
-        ("arc", 6, 6),
-        ("arcTo", 5, 7),
-        ("ellipse", 8, 8),
-        ("rect", 4, 9),
+    for (name, len, min_args, op) in [
+        ("beginPath", 0, 0u8, 0),
+        ("moveTo", 2, 2, 1),
+        ("lineTo", 2, 2, 2),
+        ("closePath", 0, 0, 3),
+        ("bezierCurveTo", 6, 6, 4),
+        ("quadraticCurveTo", 4, 4, 5),
+        ("arc", 6, 5, 6),
+        ("arcTo", 5, 5, 7),
+        ("ellipse", 8, 7, 8),
+        ("rect", 4, 4, 9),
     ] {
-        let ov = v8::Integer::new(scope, op);
+        let ov = v8::Integer::new(scope, op | flag);
         if let Some(f) = make_native_fn(scope, cb_c2d_path_fwd, name, len, Some(ov.into())) {
+            if include_internal && min_args > 0 {
+                super::finalize_ladders::mark_self_arity(
+                    scope,
+                    f,
+                    "CanvasRenderingContext2D",
+                    name,
+                    min_args,
+                    false,
+                );
+            }
             let k = v8_str(scope, name);
             let _ = p.define_own_property(scope, k.into(), f.into(), PropertyAttribute::DONT_ENUM);
         }

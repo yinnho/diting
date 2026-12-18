@@ -567,6 +567,15 @@ pub(super) unsafe extern "C" fn cb_select_opt_acc(info: *const FunctionCallbackI
             }
         }
         1 => {
+            if !super::finalize_ladders::check_min_args(
+                scope,
+                args.length(),
+                1,
+                "HTMLSelectElement",
+                "add",
+            ) {
+                return;
+            }
             let item = args.get(0);
             let before = if args.length() >= 2 {
                 args.get(1)
@@ -1048,7 +1057,13 @@ pub(super) unsafe extern "C" fn cb_text_sel_acc(info: *const FunctionCallbackInf
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
     let this = args.this();
-    let op = args.data().int32_value(scope).unwrap_or(-1);
+    let raw_op = args.data().int32_value(scope).unwrap_or(-1);
+    let iface = if (raw_op & 16) != 0 {
+        "HTMLTextAreaElement"
+    } else {
+        "HTMLInputElement"
+    };
+    let op = if raw_op >= 0 { raw_op & 15 } else { -1 };
 
     match op {
         0 => {
@@ -1163,14 +1178,13 @@ pub(super) unsafe extern "C" fn cb_text_sel_acc(info: *const FunctionCallbackInf
         }
         6 => {
             // setSelectionRange(start, end, direction)
-            if args.length() < 2 {
-                throw_type_error(
-                    scope,
-                    &format!(
-                        "Failed to execute 'setSelectionRange' on 'HTMLInputElement': 2 arguments required, but only {} present.",
-                        args.length()
-                    ),
-                );
+            if !super::finalize_ladders::check_min_args(
+                scope,
+                args.length(),
+                2,
+                iface,
+                "setSelectionRange",
+            ) {
                 return;
             }
             if !is_text_entry(scope, global, this) {
@@ -1224,11 +1238,13 @@ pub(super) unsafe extern "C" fn cb_text_sel_acc(info: *const FunctionCallbackInf
         }
         7 => {
             // setRangeText(replacement, start, end, selectMode)
-            if args.length() < 1 {
-                throw_type_error(
-                    scope,
-                    "Failed to execute 'setRangeText' on 'HTMLInputElement': 1 argument required, but only 0 present.",
-                );
+            if !super::finalize_ladders::check_min_args(
+                scope,
+                args.length(),
+                1,
+                iface,
+                "setRangeText",
+            ) {
                 return;
             }
             if !is_text_entry(scope, global, this) {

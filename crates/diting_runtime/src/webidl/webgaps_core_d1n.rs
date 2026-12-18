@@ -739,6 +739,19 @@ unsafe extern "C" fn cb_query_cmd(info: *const FunctionCallbackInfo) {
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     let op = args.data().int32_value(scope).unwrap_or(-1);
+    let mth = match op {
+        0 => "queryCommandSupported",
+        1 => "queryCommandEnabled",
+        2 => "queryCommandState",
+        3 => "queryCommandIndeterm",
+        4 => "queryCommandValue",
+        _ => "",
+    };
+    if !mth.is_empty()
+        && !super::finalize_ladders::check_min_args(scope, args.length(), 1, "Document", mth)
+    {
+        return;
+    }
     let cmd = if args.get(0).boolean_value(scope) {
         args.get(0).to_rust_string_lossy(scope).to_ascii_lowercase()
     } else {
@@ -814,6 +827,15 @@ unsafe extern "C" fn cb_xml_serialize(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    if !super::finalize_ladders::check_min_args(
+        scope,
+        args.length(),
+        1,
+        "XMLSerializer",
+        "serializeToString",
+    ) {
+        return;
+    }
     let Some(orig) =
         read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Function>::try_from(v).ok())
     else {
@@ -882,6 +904,9 @@ unsafe extern "C" fn cb_waapi(info: *const FunctionCallbackInfo) {
         ) {
             rv.set(out);
         }
+        return;
+    }
+    if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "Element", "animate") {
         return;
     }
     let Some(pair) = read_patch_slot(scope, d).and_then(|v| Local::<v8::Array>::try_from(v).ok())
@@ -1070,6 +1095,7 @@ pub(super) fn install_webgaps_core(
                 let ov = v8::Integer::new(scope, op);
                 if let Some(f) = make_native_fn(scope, cb_query_cmd, name, len, Some(ov.into())) {
                     def_non_enum_fn(scope, global, dp, name, f, true);
+                    super::finalize_ladders::mark_self_arity(scope, f, "Document", name, 1, false);
                 }
             }
         }
@@ -1113,6 +1139,14 @@ pub(super) fn install_webgaps_core(
                 make_native_fn(scope, cb_xml_serialize, "serializeToString", 1, Some(slot))
             {
                 def_non_enum_fn(scope, global, xp, "serializeToString", wf, true);
+                super::finalize_ladders::mark_self_arity(
+                    scope,
+                    wf,
+                    "XMLSerializer",
+                    "serializeToString",
+                    1,
+                    false,
+                );
             }
         }
     }
@@ -1131,6 +1165,7 @@ pub(super) fn install_webgaps_core(
                 pair.set_index(scope, 1, af.into());
                 let _ = call_global(scope, global, "_markNative", &[af.into()]);
                 set_prop(scope, ep, "animate", af.into());
+                super::finalize_ladders::mark_self_arity(scope, af, "Element", "animate", 1, false);
             }
             let neg1 = v8::Integer::new(scope, -1);
             if let Some(ga) = make_native_fn(scope, cb_waapi, "getAnimations", 1, Some(neg1.into()))

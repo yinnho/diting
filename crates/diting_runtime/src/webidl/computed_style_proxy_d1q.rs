@@ -397,6 +397,15 @@ pub(super) unsafe extern "C" fn cb_get_computed_style(info: *const FunctionCallb
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    if !super::finalize_ladders::check_min_args(
+        scope,
+        args.length(),
+        1,
+        "Window",
+        "getComputedStyle",
+    ) {
+        return;
+    }
     let Ok(pseudo_opt) = normalize_pseudo_elt(scope, args.get(1)) else {
         return;
     };
@@ -474,6 +483,14 @@ pub fn install_computed_style(scope: &mut v8::PinScope<'_, '_>, global: Local<'_
 
     if let Some(fn_v) = make_native_fn(scope, cb_get_computed_style, "getComputedStyle", 1, None) {
         set_prop(scope, global, "getComputedStyle", fn_v.into());
+        super::finalize_ladders::mark_self_arity(
+            scope,
+            fn_v,
+            "Window",
+            "getComputedStyle",
+            1,
+            false,
+        );
     }
 }
 

@@ -861,11 +861,7 @@ unsafe extern "C" fn cb_fr_read_as(info: *const FunctionCallbackInfo) {
         2 => "readAsDataURL",
         _ => "readAsArrayBuffer",
     };
-    if args.length() < 1 {
-        throw_type_error(
-            scope,
-            &format!("Failed to execute '{meth}' on 'FileReader': 1 argument required, but only 0 present."),
-        );
+    if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "FileReader", meth) {
         return;
     }
     let blob_arg = args.get(0);
@@ -1007,6 +1003,7 @@ pub fn install_filereader(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
             let k = v8::String::new(scope, name).unwrap();
             let _ =
                 proto.define_own_property(scope, k.into(), f.into(), PropertyAttribute::DONT_ENUM);
+            super::finalize_ladders::mark_self_arity(scope, f, "FileReader", name, 1, false);
         }
     }
     if let Some(f) = make_native_fn(scope, cb_fr_abort, "abort", 0, None) {

@@ -20,6 +20,242 @@ pub(crate) fn ladder_external_refs() -> [RawCb; 2] {
     [cb_ctor_ladder, cb_method_ladder]
 }
 
+const SELF_ARITY_MAP_KEY: &str = "diting:selfArityMap";
+
+fn self_arity_map_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
+    let k = v8::String::new_from_one_byte(
+        scope,
+        SELF_ARITY_MAP_KEY.as_bytes(),
+        v8::NewStringType::Internalized,
+    )
+    .unwrap();
+    v8::Private::for_api(scope, Some(k))
+}
+
+fn self_arity_tag(iface: &str, method: &str, min_args: u8, is_promise: bool) -> String {
+    format!("{iface}:{method}:{min_args}:{}", u8::from(is_promise))
+}
+
+/// Fast inline WebIDL required-argument check matching Chrome 157's
+/// `cb_method_ladder` error wording. Zero heap or V8 handle allocations on the
+/// happy path (`argc >= min_args`). Returns `true` when enough arguments were
+/// supplied; otherwise throws a `TypeError` on `scope` and returns `false`.
+#[inline(always)]
+pub(crate) fn check_min_args(
+    scope: &mut v8::PinScope<'_, '_>,
+    argc: i32,
+    min_args: i32,
+    iface: &str,
+    method: &str,
+) -> bool {
+    if argc >= min_args {
+        return true;
+    }
+    throw_min_args_error(scope, argc, min_args, iface, method);
+    false
+}
+
+#[cold]
+#[inline(never)]
+fn throw_min_args_error(
+    scope: &mut v8::PinScope<'_, '_>,
+    argc: i32,
+    min_args: i32,
+    iface: &str,
+    method: &str,
+) {
+    let plural = if min_args > 1 { "s" } else { "" };
+    throw_type_error(
+        scope,
+        &format!(
+            "Failed to execute '{method}' on '{iface}': {min_args} argument{plural} required, but only {argc} present."
+        ),
+    );
+}
+
+/// Promise-returning variant of [`check_min_args`]: rejects with a Chrome 157
+/// `TypeError` promise in `rv` and returns `false` when `argc < min_args`.
+#[inline(always)]
+pub(crate) fn check_min_args_promise(
+    scope: &mut v8::PinScope<'_, '_>,
+    rv: &mut ReturnValue<'_>,
+    argc: i32,
+    min_args: i32,
+    iface: &str,
+    method: &str,
+) -> bool {
+    if argc >= min_args {
+        return true;
+    }
+    reject_min_args_error(scope, rv, argc, min_args, iface, method);
+    false
+}
+
+#[cold]
+#[inline(never)]
+fn reject_min_args_error(
+    scope: &mut v8::PinScope<'_, '_>,
+    rv: &mut ReturnValue<'_>,
+    argc: i32,
+    min_args: i32,
+    iface: &str,
+    method: &str,
+) {
+    let plural = if min_args > 1 { "s" } else { "" };
+    let msg = v8::String::new(
+        scope,
+        &format!(
+            "Failed to execute '{method}' on '{iface}': {min_args} argument{plural} required, but only {argc} present."
+        ),
+    )
+    .unwrap();
+    let err = v8::Exception::type_error(scope, msg);
+    if let Some(resolver) = v8::PromiseResolver::new(scope) {
+        let _ = resolver.reject(scope, err);
+        rv.set(resolver.get_promise(scope).into());
+    }
+}
+
+/// Mark a native function as enforcing its own Chrome 157 required-argument
+/// check for `(iface, method, min_args, is_promise)` so `apply_method_ladders`
+/// skips installing a `cb_method_ladder` double-trampoline around it.
+///
+/// The marker map lives in a bake-only `v8::Private` on `global` and is deleted
+/// at the end of `apply_method_ladders`. If a later pass replaces the property
+/// with a different `v8::Function`, the map lookup misses and
+/// `apply_method_ladders` safely wraps the replacement.
+pub(crate) fn mark_self_arity(
+    scope: &mut v8::PinScope<'_, '_>,
+    func: Local<'_, v8::Function>,
+    iface: &str,
+    method: &str,
+    min_args: u8,
+    is_promise: bool,
+) {
+    let global = scope.get_current_context().global(scope);
+    let pk = self_arity_map_key(scope);
+    let map = match global
+        .get_private(scope, pk)
+        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+    {
+        Some(m) => m,
+        None => {
+            let m = v8::Map::new(scope);
+            let _ = global.set_private(scope, pk, m.into());
+            m
+        }
+    };
+    let tag = self_arity_tag(iface, method, min_args, is_promise);
+    if let Some(existing) = map.get(scope, func.into()) {
+        if !existing.is_undefined() {
+            let matches_existing = Local::<v8::String>::try_from(existing)
+                .ok()
+                .is_some_and(|s| s.to_rust_string_lossy(scope) == tag);
+            if !matches_existing {
+                // Conflicting tags on a shared function object: poison entry so
+                // apply_method_ladders safely wraps both sites.
+                let _ = map.set(scope, func.into(), v8::null(scope).into());
+            }
+            return;
+        }
+    }
+    let tag_v = v8::String::new(scope, &tag).unwrap();
+    let _ = map.set(scope, func.into(), tag_v.into());
+}
+
+/// Mark an own method property on `obj` as enforcing its own Chrome 157 arity check.
+pub(crate) fn mark_proto_self_arity(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<'_, v8::Object>,
+    iface: &str,
+    method: &str,
+    min_args: u8,
+    is_promise: bool,
+) {
+    let k = v8::String::new(scope, method).unwrap();
+    if !obj.has_own_property(scope, k.into()).unwrap_or(false) {
+        return;
+    }
+    if let Some(func) = obj
+        .get(scope, k.into())
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    {
+        mark_self_arity(scope, func, iface, method, min_args, is_promise);
+    }
+}
+
+/// Batch helper for [`mark_proto_self_arity`] over `(method, min_args, is_promise)` entries.
+pub(crate) fn mark_proto_self_arity_batch(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<'_, v8::Object>,
+    iface: &str,
+    methods: &[(&str, u8, bool)],
+) {
+    for &(method, min_args, is_promise) in methods {
+        mark_proto_self_arity(scope, obj, iface, method, min_args, is_promise);
+    }
+}
+
+fn read_slot_string(
+    scope: &mut v8::PinScope<'_, '_>,
+    data: Local<'_, v8::Array>,
+    idx: u32,
+) -> String {
+    data.get_index(scope, idx)
+        .and_then(|v| Local::<v8::String>::try_from(v).ok())
+        .map(|s| s.to_rust_string_lossy(scope))
+        .unwrap_or_default()
+}
+
+pub(crate) fn call_forwarded<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    func: Local<'_, v8::Function>,
+    recv: Local<'_, v8::Value>,
+    args: &FunctionCallbackArguments<'s>,
+) -> Option<Local<'s, v8::Value>> {
+    let argc = args.length().max(0) as usize;
+    if argc == 0 {
+        return func.call(scope, recv, &[]);
+    }
+    if argc <= 8 {
+        let undef: Local<v8::Value> = v8::undefined(scope).into();
+        let mut stack = [undef; 8];
+        for (i, slot) in stack.iter_mut().take(argc).enumerate() {
+            *slot = args.get(i as i32);
+        }
+        return func.call(scope, recv, &stack[..argc]);
+    }
+    let mut argv: Vec<Local<v8::Value>> = Vec::with_capacity(argc);
+    for i in 0..argc {
+        argv.push(args.get(i as i32));
+    }
+    func.call(scope, recv, &argv)
+}
+
+fn new_instance_forwarded<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    ctor: Local<'_, v8::Function>,
+    args: &FunctionCallbackArguments<'s>,
+) -> Option<Local<'s, v8::Object>> {
+    let argc = args.length().max(0) as usize;
+    if argc == 0 {
+        return ctor.new_instance(scope, &[]);
+    }
+    if argc <= 8 {
+        let undef: Local<v8::Value> = v8::undefined(scope).into();
+        let mut stack = [undef; 8];
+        for (i, slot) in stack.iter_mut().take(argc).enumerate() {
+            *slot = args.get(i as i32);
+        }
+        return ctor.new_instance(scope, &stack[..argc]);
+    }
+    let mut argv: Vec<Local<v8::Value>> = Vec::with_capacity(argc);
+    for i in 0..argc {
+        argv.push(args.get(i as i32));
+    }
+    ctor.new_instance(scope, &argv)
+}
+
 /// Replaces `ctor_ladders.js`: wraps constructors with WebIDL argument/Illegal constructor checks.
 pub fn apply_ctor_ladders(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     const ARGS: &[(&str, i32)] = &[
@@ -300,14 +536,10 @@ unsafe extern "C" fn cb_ctor_ladder(info: *const FunctionCallbackInfo) {
         .get_index(scope, 2)
         .and_then(|v| v.int32_value(scope))
         .unwrap_or(0);
-    let name = data
-        .get_index(scope, 3)
-        .and_then(|v| Local::<v8::String>::try_from(v).ok())
-        .map(|s| s.to_rust_string_lossy(scope))
-        .unwrap_or_default();
 
     let argc = args.length();
     if !args.is_construct_call() {
+        let name = read_slot_string(scope, data, 3);
         throw_type_error(
             scope,
             &format!(
@@ -320,6 +552,7 @@ unsafe extern "C" fn cb_ctor_ladder(info: *const FunctionCallbackInfo) {
     match mode {
         0 => {
             if argc < min_args {
+                let name = read_slot_string(scope, data, 3);
                 let plural = if min_args > 1 { "s" } else { "" };
                 throw_type_error(
                     scope,
@@ -332,6 +565,7 @@ unsafe extern "C" fn cb_ctor_ladder(info: *const FunctionCallbackInfo) {
         }
         1 => {
             if argc == 0 {
+                let name = read_slot_string(scope, data, 3);
                 throw_type_error(
                     scope,
                     &format!("Failed to construct '{name}': Illegal constructor"),
@@ -345,6 +579,7 @@ unsafe extern "C" fn cb_ctor_ladder(info: *const FunctionCallbackInfo) {
             let mint = global.get(scope, mk.into());
             let ok = argc > 0 && mint.map(|m| args.get(0).strict_equals(m)).unwrap_or(false);
             if !ok {
+                let name = read_slot_string(scope, data, 3);
                 throw_type_error(
                     scope,
                     &format!("Failed to construct '{name}': Illegal constructor"),
@@ -366,11 +601,7 @@ unsafe extern "C" fn cb_ctor_ladder(info: *const FunctionCallbackInfo) {
         .get_index(scope, 4)
         .is_some_and(|w| nt.strict_equals(w))
     {
-        let mut argv: Vec<Local<v8::Value>> = Vec::with_capacity(argc as usize);
-        for i in 0..argc {
-            argv.push(args.get(i));
-        }
-        if let Some(res) = orig.new_instance(scope, &argv) {
+        if let Some(res) = new_instance_forwarded(scope, orig, &args) {
             rv.set(res.into());
         }
         return;
@@ -416,11 +647,16 @@ pub fn apply_method_ladders(
 
     let k_val = v8::String::new(scope, "value").unwrap();
     let k_len = v8::String::new(scope, "length").unwrap();
+    let k_proto = v8::String::new(scope, "prototype").unwrap();
     let k_writ = v8::String::new(scope, "writable").unwrap();
     let k_enum = v8::String::new(scope, "enumerable").unwrap();
     let k_conf = v8::String::new(scope, "configurable").unwrap();
     let v_true: Local<v8::Value> = v8::Boolean::new(scope, true).into();
     let v_false: Local<v8::Value> = v8::Boolean::new(scope, false).into();
+    let map_pk = self_arity_map_key(scope);
+    let self_arity_map = global
+        .get_private(scope, map_pk)
+        .and_then(|v| Local::<v8::Map>::try_from(v).ok());
 
     for spec in specs {
         let obj = match spec.iface {
@@ -445,6 +681,20 @@ pub fn apply_method_ladders(
         let Ok(orig_fn) = Local::<v8::Function>::try_from(orig_v) else {
             continue;
         };
+        if let Some(map) = self_arity_map {
+            let want_tag = self_arity_tag(spec.iface, spec.method, spec.min_args, spec.is_promise);
+            let marked = map
+                .get(scope, orig_fn.into())
+                .and_then(|v| Local::<v8::String>::try_from(v).ok())
+                .is_some_and(|s| s.to_rust_string_lossy(scope) == want_tag);
+            if marked
+                && !orig_fn
+                    .has_own_property(scope, k_proto.into())
+                    .unwrap_or(true)
+            {
+                continue;
+            }
+        }
         let orig_len = orig_fn
             .get(scope, k_len.into())
             .and_then(|v| v.int32_value(scope))
@@ -489,6 +739,9 @@ pub fn apply_method_ladders(
             .def
             .call(tc, h.object.into(), &[obj.into(), mk.into(), nd.into()]);
     }
+    if self_arity_map.is_some() {
+        let _ = global.delete_private(scope, map_pk);
+    }
 }
 
 unsafe extern "C" fn cb_method_ladder(info: *const FunctionCallbackInfo) {
@@ -503,58 +756,34 @@ unsafe extern "C" fn cb_method_ladder(info: *const FunctionCallbackInfo) {
     else {
         return;
     };
+    let min_args = data
+        .get_index(scope, 1)
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0);
+
+    let argc = args.length();
+    if argc < min_args {
+        let is_promise = data
+            .get_index(scope, 2)
+            .map(|v| v.boolean_value(scope))
+            .unwrap_or(false);
+        let iface = read_slot_string(scope, data, 3);
+        let method = read_slot_string(scope, data, 4);
+        if is_promise {
+            reject_min_args_error(scope, &mut rv, argc, min_args, &iface, &method);
+        } else {
+            throw_min_args_error(scope, argc, min_args, &iface, &method);
+        }
+        return;
+    }
+
     let Some(orig) = data
         .get_index(scope, 0)
         .and_then(|v| Local::<v8::Function>::try_from(v).ok())
     else {
         return;
     };
-    let min_args = data
-        .get_index(scope, 1)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
-    let is_promise = data
-        .get_index(scope, 2)
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(false);
-
-    let argc = args.length();
-    if argc < min_args {
-        let iface = data
-            .get_index(scope, 3)
-            .and_then(|v| Local::<v8::String>::try_from(v).ok())
-            .map(|s| s.to_rust_string_lossy(scope))
-            .unwrap_or_default();
-        let method = data
-            .get_index(scope, 4)
-            .and_then(|v| Local::<v8::String>::try_from(v).ok())
-            .map(|s| s.to_rust_string_lossy(scope))
-            .unwrap_or_default();
-        let plural = if min_args > 1 { "s" } else { "" };
-        let msg = v8::String::new(
-            scope,
-            &format!(
-                "Failed to execute '{method}' on '{iface}': {min_args} argument{plural} required, but only {argc} present."
-            ),
-        )
-        .unwrap();
-        let err = v8::Exception::type_error(scope, msg);
-        if is_promise {
-            if let Some(resolver) = v8::PromiseResolver::new(scope) {
-                let _ = resolver.reject(scope, err);
-                rv.set(resolver.get_promise(scope).into());
-            }
-        } else {
-            scope.throw_exception(err);
-        }
-        return;
-    }
-
-    let mut argv: Vec<Local<v8::Value>> = Vec::with_capacity(argc as usize);
-    for i in 0..argc {
-        argv.push(args.get(i));
-    }
-    if let Some(res) = orig.call(scope, args.this().into(), &argv) {
+    if let Some(res) = call_forwarded(scope, orig, args.this().into(), &args) {
         rv.set(res);
     }
 }

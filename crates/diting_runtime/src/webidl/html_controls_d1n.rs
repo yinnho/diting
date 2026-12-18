@@ -1014,6 +1014,7 @@ pub fn install_html_controls(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
         let k = v8_str(scope, "add");
         let _ = p_sel.define_own_property(scope, k.into(), f.into(), PropertyAttribute::NONE);
         let _ = call_global(scope, global, "__diting_markNative", &[f.into()]);
+        super::finalize_ladders::mark_self_arity(scope, f, "HTMLSelectElement", "add", 1, false);
     }
     let s19 = v8::Integer::new(scope, 19);
     if let Some(f) = make_native_fn(scope, cb_select_opt_acc, "remove", 0, Some(s19.into())) {
@@ -1097,14 +1098,17 @@ pub fn install_html_controls(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
     def_acc(scope, oc, p_pr, "labels", labels_g, None);
 
     // Text-entry selection APIs on HTMLInputElement & HTMLTextAreaElement
-    for proto in [p_in, p_ta] {
+    for (proto, iface, ta_flag) in [
+        (p_in, "HTMLInputElement", 0),
+        (p_ta, "HTMLTextAreaElement", 16),
+    ] {
         for (name, gop, sop) in [
             ("selectionStart", 0, 1),
             ("selectionEnd", 2, 3),
             ("selectionDirection", 4, 5),
         ] {
-            let gv = v8::Integer::new(scope, gop);
-            let sv = v8::Integer::new(scope, sop);
+            let gv = v8::Integer::new(scope, gop | ta_flag);
+            let sv = v8::Integer::new(scope, sop | ta_flag);
             let gn = format!("get {name}");
             let sn = format!("set {name}");
             if let (Some(gf), Some(sf)) = (
@@ -1119,12 +1123,17 @@ pub fn install_html_controls(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
             ("setRangeText", 1, 7),
             ("select", 0, 8),
         ] {
-            let dv = v8::Integer::new(scope, op);
+            let dv = v8::Integer::new(scope, op | ta_flag);
             if let Some(f) = make_native_fn(scope, cb_text_sel_acc, name, len, Some(dv.into())) {
                 let k = v8_str(scope, name);
                 let _ =
                     proto.define_own_property(scope, k.into(), f.into(), PropertyAttribute::NONE);
                 let _ = call_global(scope, global, "__diting_markNative", &[f.into()]);
+                if len > 0 {
+                    super::finalize_ladders::mark_self_arity(
+                        scope, f, iface, name, len as u8, false,
+                    );
+                }
             }
         }
     }

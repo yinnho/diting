@@ -1184,6 +1184,9 @@ unsafe extern "C" fn cb_ws_send(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "WebSocket", "send") {
+        return;
+    }
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     let Some(rec) = ws_rec(scope, global, slot, args.this()) else {
@@ -1207,13 +1210,6 @@ unsafe extern "C" fn cb_ws_send(info: *const FunctionCallbackInfo) {
             scope,
             "Failed to execute 'send' on 'WebSocket': WebSocket is already in CLOSING or CLOSED state.",
             "InvalidStateError",
-        );
-        return;
-    }
-    if args.length() < 1 {
-        throw_type_error(
-            scope,
-            "Failed to execute 'send' on 'WebSocket': 1 argument required, but only 0 present.",
         );
         return;
     }
@@ -1466,6 +1462,7 @@ pub fn install_websocket(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
     let f_send = mk_fn(scope, cb_ws_send, "send", 1, slot_v);
     set_prop(scope, proto, "close", f_close.into());
     set_prop(scope, proto, "send", f_send.into());
+    super::finalize_ladders::mark_self_arity(scope, f_send, "WebSocket", "send", 1, false);
     if let Some(et_ctor) =
         get_prop(scope, global, "EventTarget").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {

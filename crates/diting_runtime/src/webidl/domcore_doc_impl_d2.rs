@@ -36,6 +36,19 @@ pub(super) unsafe extern "C" fn cb_doc_create_leaf(info: *const FunctionCallback
         .get_index(scope, 0)
         .and_then(|v| v.int32_value(scope))
         .unwrap_or(0);
+    let req_spec = match mode {
+        0 => Some(("createTextNode", 1)),
+        1 => Some(("createComment", 1)),
+        2 => Some(("createCDATASection", 1)),
+        3 => Some(("createProcessingInstruction", 2)),
+        _ => None,
+    };
+    if let Some((mth, min_args)) = req_spec {
+        if !super::finalize_ladders::check_min_args(scope, args.length(), min_args, "Document", mth)
+        {
+            return;
+        }
+    }
     let global = scope.get_current_context().global(scope);
     let cache = get_prop(scope, global, "_cache").and_then(|v| Local::<v8::Map>::try_from(v).ok());
     let this_doc = args.this();
@@ -225,6 +238,10 @@ pub(super) unsafe extern "C" fn cb_doc_create_event(info: *const FunctionCallbac
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "Document", "createEvent")
+    {
+        return;
+    }
     let a0 = args.get(0);
     let ev_type = if a0.boolean_value(scope) {
         let Some(s) = a0.to_string(scope) else {
@@ -681,13 +698,14 @@ pub(crate) fn install_document<'s>(
         let iv = v8::Integer::new(scope, code);
         svg_dmth(scope, dp, m, arity, cb_doc_query_mth, Some(iv.into()));
     }
+    let doc_tag = v8::Integer::new(scope, 1);
     svg_dmth(
         scope,
         dp,
         "getElementsByTagName",
         1,
         cb_el_by_tag_name,
-        None,
+        Some(doc_tag.into()),
     );
     svg_dmth(
         scope,
@@ -695,7 +713,7 @@ pub(crate) fn install_document<'s>(
         "getElementsByTagNameNS",
         2,
         cb_el_by_tag_name_ns,
-        None,
+        Some(doc_tag.into()),
     );
     svg_dmth(
         scope,
@@ -703,7 +721,7 @@ pub(crate) fn install_document<'s>(
         "getElementsByClassName",
         1,
         cb_el_by_class_name,
-        None,
+        Some(doc_tag.into()),
     );
     svg_dmth(scope, dp, "createElement", 1, cb_doc_create_elem, None);
     svg_dmth(scope, dp, "createElementNS", 2, cb_doc_create_elem_ns, None);
@@ -722,6 +740,25 @@ pub(crate) fn install_document<'s>(
         svg_dmth(scope, dp, m, arity, cb_doc_create_leaf, Some(s));
     }
     svg_dmth(scope, dp, "createEvent", 1, cb_doc_create_event, None);
+    super::finalize_ladders::mark_proto_self_arity_batch(
+        scope,
+        dp,
+        "Document",
+        &[
+            ("getElementById", 1, false),
+            ("querySelector", 1, false),
+            ("querySelectorAll", 1, false),
+            ("getElementsByName", 1, false),
+            ("getElementsByTagName", 1, false),
+            ("getElementsByTagNameNS", 2, false),
+            ("getElementsByClassName", 1, false),
+            ("createTextNode", 1, false),
+            ("createComment", 1, false),
+            ("createCDATASection", 1, false),
+            ("createProcessingInstruction", 2, false),
+            ("createEvent", 1, false),
+        ],
+    );
     svg_dmth(scope, dp, "createRange", 0, cb_doc_create_range, None);
     svg_dmth(scope, dp, "getSelection", 0, cb_doc_get_selection, None);
 

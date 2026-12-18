@@ -272,6 +272,15 @@ unsafe extern "C" fn cb_canvas_to_blob(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    if !super::finalize_ladders::check_min_args(
+        scope,
+        args.length(),
+        1,
+        "HTMLCanvasElement",
+        "toBlob",
+    ) {
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     let this = args.this();
     {
@@ -318,11 +327,8 @@ unsafe extern "C" fn cb_canvas_to_blob(info: *const FunctionCallbackInfo) {
     if let Some(prev) =
         read_patch_slot(scope, global, slot).and_then(|v| Local::<v8::Function>::try_from(v).ok())
     {
-        let mut call_args: Vec<Local<v8::Value>> = Vec::with_capacity(args.length() as usize);
-        for i in 0..args.length() {
-            call_args.push(args.get(i));
-        }
-        if let Some(res) = prev.call(scope, this.into(), &call_args) {
+        if let Some(res) = super::finalize_ladders::call_forwarded(scope, prev, this.into(), &args)
+        {
             ReturnValue::from_function_callback_info(info).set(res);
         }
     }
@@ -346,6 +352,7 @@ pub fn install_canvas_face(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
         let s = alloc_patch_slot(scope, global, prev_blob);
         let sv: Local<v8::Value> = v8::Integer::new(scope, s).into();
         let f = mk_fn(scope, cb_canvas_to_blob, "toBlob", 3, sv);
+        super::finalize_ladders::mark_self_arity(scope, f, "HTMLCanvasElement", "toBlob", 1, false);
         set_prop(scope, proto, "toBlob", f.into());
     }
 }

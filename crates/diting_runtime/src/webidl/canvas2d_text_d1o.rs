@@ -782,6 +782,14 @@ pub(super) unsafe extern "C" fn cb_c2d_fill_text(info: *const FunctionCallbackIn
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    let iface = if args.data().int32_value(scope).unwrap_or(0) == 1 {
+        "OffscreenCanvasRenderingContext2D"
+    } else {
+        "CanvasRenderingContext2D"
+    };
+    if !super::finalize_ladders::check_min_args(scope, args.length(), 3, iface, "fillText") {
+        return;
+    }
     fill_text_impl(scope, &args);
 }
 
@@ -790,6 +798,14 @@ pub(super) unsafe extern "C" fn cb_c2d_stroke_text(info: *const FunctionCallback
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    let iface = if args.data().int32_value(scope).unwrap_or(0) == 1 {
+        "OffscreenCanvasRenderingContext2D"
+    } else {
+        "CanvasRenderingContext2D"
+    };
+    if !super::finalize_ladders::check_min_args(scope, args.length(), 3, iface, "strokeText") {
+        return;
+    }
     fill_text_impl(scope, &args);
 }
 

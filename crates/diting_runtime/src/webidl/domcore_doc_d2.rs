@@ -1017,6 +1017,16 @@ pub(super) unsafe extern "C" fn cb_doc_query_mth(info: *const FunctionCallbackIn
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    let mode = args.data().int32_value(scope).unwrap_or(0);
+    let mth = match mode {
+        0 => "getElementById",
+        1 => "querySelector",
+        2 => "querySelectorAll",
+        _ => "getElementsByName",
+    };
+    if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "Document", mth) {
+        return;
+    }
     let this = args.this();
     let global = scope.get_current_context().global(scope);
     let k_det = istr(scope, b"_detachedDoc");
@@ -1028,7 +1038,7 @@ pub(super) unsafe extern "C" fn cb_doc_query_mth(info: *const FunctionCallbackIn
     } else {
         v8::Integer::new(scope, -1).into()
     };
-    match args.data().int32_value(scope).unwrap_or(0) {
+    match mode {
         0 => {
             let Some(ns) = args.get(0).to_string(scope) else {
                 return;

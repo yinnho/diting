@@ -736,6 +736,15 @@ unsafe extern "C" fn cb_report_error_or_reorder(info: *const FunctionCallbackInf
     let mode = args.data().int32_value(scope).unwrap_or(0);
     let global = scope.get_current_context().global(scope);
     if mode == 0 {
+        if !super::finalize_ladders::check_min_args(
+            scope,
+            args.length(),
+            1,
+            "Window",
+            "reportError",
+        ) {
+            return;
+        }
         if let Some(con) =
             get_prop(scope, global, "console").and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
@@ -1033,6 +1042,14 @@ pub fn install_bootstrap(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
             Some(m0.into()),
         ) {
             set_prop(scope, global, "reportError", re_fn.into());
+            super::finalize_ladders::mark_self_arity(
+                scope,
+                re_fn,
+                "Window",
+                "reportError",
+                1,
+                false,
+            );
         }
     }
     if let Ok(ws_add_fn) = Local::<v8::Function>::try_from(ws_add) {

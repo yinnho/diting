@@ -357,6 +357,24 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
     let Some((wm, op)) = read_op_wm(scope, global, args.data()) else {
         return;
     };
+    let arity_spec = match op {
+        0 => Some(("open", 2)),
+        1 => Some(("setRequestHeader", 2)),
+        2 => Some(("getResponseHeader", 1)),
+        4 => Some(("overrideMimeType", 1)),
+        _ => None,
+    };
+    if let Some((mth, min_args)) = arity_spec {
+        if !super::finalize_ladders::check_min_args(
+            scope,
+            args.length(),
+            min_args,
+            "XMLHttpRequest",
+            mth,
+        ) {
+            return;
+        }
+    }
     let this = args.this();
     let Some(bag) = xhr_bag(scope, wm, this) else {
         super::convert::throw_type_error(scope, "Illegal invocation");
@@ -1086,6 +1104,16 @@ pub fn install_xhr(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Objec
                     proto.define_own_property(scope, k.into(), f.into(), PropertyAttribute::NONE);
                 if mark {
                     let _ = call_global(scope, global, "_markNative", &[f.into()]);
+                }
+                if matches!(op, 0 | 1 | 2 | 4) {
+                    super::finalize_ladders::mark_self_arity(
+                        scope,
+                        f,
+                        "XMLHttpRequest",
+                        name,
+                        len as u8,
+                        false,
+                    );
                 }
             }
         }

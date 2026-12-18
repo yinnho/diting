@@ -154,6 +154,34 @@ pub(crate) fn opt_dom_node_arg<'s>(
     Ok(Local::<v8::Object>::try_from(val).ok())
 }
 
+/// Validates `(newChild, oldChild)` for `Node.prototype.replaceChild` (min 2 args).
+pub(crate) fn req_replace_child_args<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    args: &FunctionCallbackArguments<'s>,
+) -> Option<(Local<'s, v8::Object>, Local<'s, v8::Object>)> {
+    if !super::finalize_ladders::check_min_args(scope, args.length(), 2, "Node", "replaceChild") {
+        return None;
+    }
+    let new_c = req_dom_node_arg(scope, global, args, 0, "Node", "replaceChild")?;
+    let old_c = req_dom_node_arg(scope, global, args, 1, "Node", "replaceChild")?;
+    Some((new_c, old_c))
+}
+
+/// Validates `(newNode, referenceNode)` for `Node.prototype.insertBefore` (min 2 args).
+pub(crate) fn req_insert_before_args<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    args: &FunctionCallbackArguments<'s>,
+) -> Option<(Local<'s, v8::Object>, Option<Local<'s, v8::Object>>)> {
+    if !super::finalize_ladders::check_min_args(scope, args.length(), 2, "Node", "insertBefore") {
+        return None;
+    }
+    let n_o = req_dom_node_arg(scope, global, args, 0, "Node", "insertBefore")?;
+    let ref_opt = opt_dom_node_arg(scope, global, args, 1, "Node", "insertBefore", true).ok()?;
+    Some((n_o, ref_opt))
+}
+
 /// Fast Rust `DomTree` probe for DOM §4.2.4 pre-insertion validation: returns
 /// `Some((is_host_including_inclusive_ancestor, node_type))` when both nodes
 /// have valid `DomTree` `_nid`s.
@@ -848,6 +876,9 @@ unsafe extern "C" fn cb_doc_adopt_node_v2(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "Document", "adoptNode") {
+        return;
+    }
     let this = args.this();
     let global = scope.get_current_context().global(scope);
     if get_prop(scope, this, "nodeType").and_then(|v| v.int32_value(scope)) != Some(9) {
@@ -1214,6 +1245,7 @@ pub(crate) fn install_domcore_overrides(
         if let Some(f) = make_native_fn(scope, cb_doc_adopt_node_v2, "adoptNode", 1, None) {
             let k: Local<Name> = v8_str(scope, "adoptNode").into();
             let _ = dp.define_own_property(scope, k, f.into(), PropertyAttribute::NONE);
+            super::finalize_ladders::mark_self_arity(scope, f, "Document", "adoptNode", 1, false);
         }
         let d1 = v8::Integer::new(scope, 1);
         if let Some(f) = make_native_fn(scope, cb_move_before_v2, "moveBefore", 2, Some(d1.into()))

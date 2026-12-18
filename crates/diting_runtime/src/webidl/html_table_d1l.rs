@@ -646,13 +646,7 @@ fn delete_table_row(
     } else {
         "HTMLTableSectionElement"
     };
-    if argc < 1 {
-        throw_type_error(
-            scope,
-            &format!(
-                "Failed to execute 'deleteRow' on '{owner}': 1 argument required, but only 0 present."
-            ),
-        );
+    if !super::finalize_ladders::check_min_args(scope, argc, 1, owner, "deleteRow") {
         return;
     }
     let Some(i32_idx) = idx_val.int32_value(scope) else {
@@ -1048,11 +1042,15 @@ unsafe extern "C" fn cb_row_method(info: *const FunctionCallbackInfo) {
     let kind = args.data().int32_value(scope).unwrap_or(0);
     let global = scope.get_current_context().global(scope);
     let this = args.this();
-    if kind == 1 && args.length() < 1 {
-        throw_type_error(
+    if kind == 1
+        && !super::finalize_ladders::check_min_args(
             scope,
-            "Failed to execute 'deleteCell' on 'HTMLTableRowElement': 1 argument required, but only 0 present.",
-        );
+            args.length(),
+            1,
+            "HTMLTableRowElement",
+            "deleteCell",
+        )
+    {
         return;
     }
     let index = if kind == 1 {
@@ -1357,6 +1355,16 @@ pub fn install_html_table(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8
         ] {
             let dv: Local<v8::Value> = v8::Integer::new(scope, k).into();
             let f = mk_fn(scope, cb_table_method, name, len, dv);
+            if k == 8 {
+                super::finalize_ladders::mark_self_arity(
+                    scope,
+                    f,
+                    "HTMLTableElement",
+                    name,
+                    1,
+                    false,
+                );
+            }
             def_ecw_val(scope, oc, tp, name, f.into());
         }
     }
@@ -1367,6 +1375,16 @@ pub fn install_html_table(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8
         for (name, k) in [("insertRow", 9), ("deleteRow", 10)] {
             let dv: Local<v8::Value> = v8::Integer::new(scope, k).into();
             let f = mk_fn(scope, cb_table_method, name, 1, dv);
+            if k == 10 {
+                super::finalize_ladders::mark_self_arity(
+                    scope,
+                    f,
+                    "HTMLTableSectionElement",
+                    name,
+                    1,
+                    false,
+                );
+            }
             def_ecw_val(scope, oc, sp, name, f.into());
         }
     }
@@ -1379,6 +1397,16 @@ pub fn install_html_table(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8
         for (name, k) in [("insertCell", 0), ("deleteCell", 1)] {
             let dv: Local<v8::Value> = v8::Integer::new(scope, k).into();
             let f = mk_fn(scope, cb_row_method, name, 1, dv);
+            if k == 1 {
+                super::finalize_ladders::mark_self_arity(
+                    scope,
+                    f,
+                    "HTMLTableRowElement",
+                    name,
+                    1,
+                    false,
+                );
+            }
             def_ecw_val(scope, oc, rp, name, f.into());
         }
     }

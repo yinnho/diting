@@ -334,6 +334,26 @@ pub(super) unsafe extern "C" fn cb_range_method(info: *const FunctionCallbackInf
     let global = scope.get_current_context().global(scope);
     let this = args.this();
     let op = args.data().int32_value(scope).unwrap_or(-1);
+    let arity_spec = match op {
+        0 => Some(("setStart", 2)),
+        1 => Some(("setEnd", 2)),
+        2 => Some(("setStartBefore", 1)),
+        3 => Some(("setStartAfter", 1)),
+        4 => Some(("setEndBefore", 1)),
+        5 => Some(("setEndAfter", 1)),
+        7 => Some(("selectNode", 1)),
+        8 => Some(("selectNodeContents", 1)),
+        9 => Some(("comparePoint", 2)),
+        10 => Some(("isPointInRange", 2)),
+        11 => Some(("compareBoundaryPoints", 2)),
+        12 => Some(("intersectsNode", 1)),
+        _ => None,
+    };
+    if let Some((mth, min_args)) = arity_spec {
+        if !super::finalize_ladders::check_min_args(scope, args.length(), min_args, "Range", mth) {
+            return;
+        }
+    }
 
     match op {
         0 => {

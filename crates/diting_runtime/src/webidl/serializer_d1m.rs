@@ -947,6 +947,14 @@ pub(super) fn restore_xml_serializer_method(
         );
     }
     let _ = call_global(scope, global, "__diting_markNative", &[ser_fn.into()]);
+    super::finalize_ladders::mark_self_arity(
+        scope,
+        ser_fn,
+        "XMLSerializer",
+        "serializeToString",
+        1,
+        false,
+    );
 }
 
 unsafe extern "C" fn cb_xml_serializer_ctor(info: *const FunctionCallbackInfo) {
@@ -964,6 +972,15 @@ unsafe extern "C" fn cb_xml_serialize_to_string(info: *const FunctionCallbackInf
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    if !super::finalize_ladders::check_min_args(
+        scope,
+        args.length(),
+        1,
+        "XMLSerializer",
+        "serializeToString",
+    ) {
+        return;
+    }
     let Ok(node) = Local::<v8::Object>::try_from(args.get(0)) else {
         rv.set(v8_str(scope, "").into());
         return;
@@ -1108,5 +1125,13 @@ pub fn install_serializer(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8
     }
     let _ = call_global(scope, global, "__diting_markNative", &[ctor.into()]);
     let _ = call_global(scope, global, "__diting_markNative", &[ser_fn.into()]);
+    super::finalize_ladders::mark_self_arity(
+        scope,
+        ser_fn,
+        "XMLSerializer",
+        "serializeToString",
+        1,
+        false,
+    );
     set_prop(scope, global, "XMLSerializer", ctor.into());
 }
