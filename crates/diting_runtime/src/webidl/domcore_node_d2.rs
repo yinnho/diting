@@ -2,6 +2,17 @@
 //! `removeChild`, `replaceChild`, `insertBefore`, `contains`, `hasChildNodes`,
 //! `cloneNode`, `compareDocumentPosition`), and `_nativeShadowRoots` WeakSet.
 
+mod hotpath;
+
+use hotpath::{
+    call_op_is_connected, foreign_doc_state, has_own_prop_bytes, resolve_foreign_owner_doc,
+    tag_node_getter, wrap_node_fast, FOREIGN_DOC_NONE,
+};
+pub(crate) use hotpath::{
+    exec_node_getter_fast, init_foreign_doc_state, main_doc_connected_fast, nl_tag_priv_key,
+    raise_foreign_doc_state, FOREIGN_DOC_DETACHED, FOREIGN_DOC_NATIVE,
+};
+
 use v8::{
     FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, PropertyDescriptor, ReturnValue,
 };
@@ -690,14 +701,14 @@ pub(crate) unsafe extern "C" fn cb_dom_nid_ctor(info: *const FunctionCallbackInf
 
 // ---------- Node accessors --------------------------------------------------
 
-unsafe extern "C" fn cb_node_type_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+#[inline]
+pub(super) fn node_type_get_impl(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<'_, v8::Object>,
+    rv: &mut ReturnValue<v8::Value>,
+) {
     let global = scope.get_current_context().global(scope);
-    let nid = nid_val(scope, args.this());
+    let nid = nid_val(scope, this);
     if let Some(ops) = ops_obj(scope, global) {
         if let Some(v) = call_method(scope, ops, "op_node_type", &[nid]) {
             rv.set(v);
@@ -705,13 +716,21 @@ unsafe extern "C" fn cb_node_type_get(info: *const FunctionCallbackInfo) {
     }
 }
 
-unsafe extern "C" fn cb_node_name_get(info: *const FunctionCallbackInfo) {
+unsafe extern "C" fn cb_node_type_get(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    let this = args.this();
+    node_type_get_impl(scope, args.this(), &mut rv);
+}
+
+#[inline]
+pub(super) fn node_name_get_impl(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<'_, v8::Object>,
+    rv: &mut ReturnValue<v8::Value>,
+) {
     let global = scope.get_current_context().global(scope);
     let nid = nid_val(scope, this);
     let Some(ops) = ops_obj(scope, global) else {
@@ -735,34 +754,29 @@ unsafe extern "C" fn cb_node_name_get(info: *const FunctionCallbackInfo) {
     rv.set(v);
 }
 
-fn resolve_foreign_owner_doc<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    start: Local<'_, v8::Object>,
-) -> Option<Local<'s, v8::Object>> {
-    let od_map = get_prop(scope, global, "__diting_ownerDocs")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    let mut cur = Some(start);
-    for _ in 0..256 {
-        let node = cur?;
-        if let Some(d) =
-            get_prop(scope, node, "_ownerDoc").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            return Some(d);
-        }
-        if let Some(m) = od_map {
-            if let Some(d) = call_method(scope, m, "get", &[node.into()])
-                .filter(|v| v.boolean_value(scope))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                return Some(d);
-            }
-        }
-        cur = get_prop(scope, node, "parentNode")
-            .filter(|v| v.is_object() && !v.is_null())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+unsafe extern "C" fn cb_node_name_get(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    node_name_get_impl(scope, args.this(), &mut rv);
+}
+
+#[inline]
+pub(super) fn node_owner_doc_get_impl(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<'_, v8::Object>,
+    rv: &mut ReturnValue<v8::Value>,
+) {
+    let global = scope.get_current_context().global(scope);
+    let hit = resolve_foreign_owner_doc(scope, global, this).map(Local::<v8::Value>::from);
+    if let Some(d) = hit.or_else(|| {
+        let dk = istr(scope, b"document");
+        global.get(scope, dk.into())
+    }) {
+        rv.set(d);
     }
-    None
 }
 
 unsafe extern "C" fn cb_node_owner_doc_get(info: *const FunctionCallbackInfo) {
@@ -771,11 +785,7 @@ unsafe extern "C" fn cb_node_owner_doc_get(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let hit = resolve_foreign_owner_doc(scope, global, args.this()).map(Local::<v8::Value>::from);
-    if let Some(d) = hit.or_else(|| get_prop(scope, global, "document")) {
-        rv.set(d);
-    }
+    node_owner_doc_get_impl(scope, args.this(), &mut rv);
 }
 
 fn is_foreign_doc_connected_v2(
@@ -807,23 +817,33 @@ fn is_foreign_doc_connected_v2(
     super::face_d1q::is_foreign_doc_connected(scope, global, start)
 }
 
-unsafe extern "C" fn cb_node_is_connected_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let nid = nid_val(scope, args.this());
+#[inline]
+pub(super) fn node_is_connected_get_impl(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<'_, v8::Object>,
+    rv: &mut ReturnValue<v8::Value>,
+) {
+    let nid = nid_val(scope, this);
     if !nid.is_number() {
         rv.set_bool(false);
         return;
     }
     let global = scope.get_current_context().global(scope);
     let ok = ops_obj(scope, global)
-        .and_then(|ops| call_method(scope, ops, "op_is_connected", &[nid]))
-        .is_some_and(|v| v.boolean_value(scope))
-        || is_foreign_doc_connected_v2(scope, global, args.this());
+        .and_then(|ops| call_op_is_connected(scope, ops, nid))
+        .unwrap_or(false)
+        || (foreign_doc_state(scope, global) != Some(FOREIGN_DOC_NONE)
+            && is_foreign_doc_connected_v2(scope, global, this));
     rv.set_bool(ok);
+}
+
+unsafe extern "C" fn cb_node_is_connected_get(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    node_is_connected_get_impl(scope, args.this(), &mut rv);
 }
 
 /// Compute the HTML §2.5.4 document base URL for a Document (including
@@ -978,13 +998,12 @@ unsafe extern "C" fn cb_node_base_uri_get(info: *const FunctionCallbackInfo) {
     }
 }
 
-pub(crate) unsafe extern "C" fn cb_node_text_content_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let this = args.this();
+#[inline]
+pub(super) fn node_text_content_get_impl(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<'_, v8::Object>,
+    rv: &mut ReturnValue<v8::Value>,
+) {
     let nt = get_prop(scope, this, "nodeType")
         .and_then(|v| v.int32_value(scope))
         .unwrap_or(0);
@@ -1006,6 +1025,15 @@ pub(crate) unsafe extern "C" fn cb_node_text_content_get(info: *const FunctionCa
         raw
     };
     rv.set(v);
+}
+
+pub(crate) unsafe extern "C" fn cb_node_text_content_get(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    node_text_content_get_impl(scope, args.this(), &mut rv);
 }
 
 unsafe extern "C" fn cb_node_text_content_set(info: *const FunctionCallbackInfo) {
@@ -1109,13 +1137,12 @@ unsafe extern "C" fn cb_node_text_content_set(info: *const FunctionCallbackInfo)
     }
 }
 
-unsafe extern "C" fn cb_node_value_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let this = args.this();
+#[inline]
+pub(super) fn node_value_get_impl(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<'_, v8::Object>,
+    rv: &mut ReturnValue<v8::Value>,
+) {
     let t = get_prop(scope, this, "nodeType")
         .and_then(|v| v.int32_value(scope))
         .unwrap_or(0);
@@ -1130,6 +1157,15 @@ unsafe extern "C" fn cb_node_value_get(info: *const FunctionCallbackInfo) {
     } else {
         rv.set_null();
     }
+}
+
+unsafe extern "C" fn cb_node_value_get(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    node_value_get_impl(scope, args.this(), &mut rv);
 }
 
 unsafe extern "C" fn cb_node_value_set(info: *const FunctionCallbackInfo) {
@@ -1156,14 +1192,17 @@ unsafe extern "C" fn cb_node_value_set(info: *const FunctionCallbackInfo) {
     }
 }
 
-unsafe extern "C" fn cb_node_parent_node_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let this = args.this();
-    if get_prop(scope, this, "_isIframeDocRoot").is_some_and(|v| v.boolean_value(scope)) {
+#[inline]
+pub(super) fn node_parent_node_get_impl(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<'_, v8::Object>,
+    rv: &mut ReturnValue<v8::Value>,
+) {
+    let global = scope.get_current_context().global(scope);
+    if foreign_doc_state(scope, global) != Some(FOREIGN_DOC_NONE)
+        && has_own_prop_bytes(scope, this, b"_isIframeDocRoot")
+        && get_prop(scope, this, "_isIframeDocRoot").is_some_and(|v| v.boolean_value(scope))
+    {
         if let Some(od) =
             get_prop(scope, this, "_ownerDoc").filter(|v| v.is_object() && !v.is_null())
         {
@@ -1176,25 +1215,33 @@ unsafe extern "C" fn cb_node_parent_node_get(info: *const FunctionCallbackInfo) 
         rv.set_null();
         return;
     }
-    let global = scope.get_current_context().global(scope);
     let p = ops_obj(scope, global)
         .and_then(|ops| call_method(scope, ops, "op_parent_node", &[nid]))
         .filter(|v| v.int32_value(scope).unwrap_or(-1) >= 0);
     if let Some(pn) = p {
-        rv.set(wrap_node(scope, global, pn));
+        rv.set(wrap_node_fast(scope, global, pn));
     } else {
         rv.set_null();
     }
 }
 
-unsafe extern "C" fn cb_node_parent_elem_get(info: *const FunctionCallbackInfo) {
+unsafe extern "C" fn cb_node_parent_node_get(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    if let Some(po) = get_prop(scope, args.this(), "parentNode")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    node_parent_node_get_impl(scope, args.this(), &mut rv);
+}
+
+#[inline]
+pub(super) fn node_parent_elem_get_impl(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<'_, v8::Object>,
+    rv: &mut ReturnValue<v8::Value>,
+) {
+    if let Some(po) =
+        get_prop(scope, this, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
         if get_prop(scope, po, "nodeType").and_then(|v| v.int32_value(scope)) == Some(1) {
             rv.set(po.into());
@@ -1204,32 +1251,50 @@ unsafe extern "C" fn cb_node_parent_elem_get(info: *const FunctionCallbackInfo) 
     rv.set_null();
 }
 
+unsafe extern "C" fn cb_node_parent_elem_get(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    node_parent_elem_get_impl(scope, args.this(), &mut rv);
+}
+
+#[inline]
+pub(super) fn node_child_nodes_get_impl(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<'_, v8::Object>,
+    rv: &mut ReturnValue<v8::Value>,
+) {
+    let global = scope.get_current_context().global(scope);
+    if let Some(nl) = super::live_collections::get_or_create_child_nodes(scope, global, this) {
+        rv.set(nl);
+    }
+}
+
 unsafe extern "C" fn cb_node_child_nodes_get(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    if let Some(nl) = super::live_collections::get_or_create_child_nodes(scope, global, args.this())
-    {
-        rv.set(nl);
-    }
+    node_child_nodes_get_impl(scope, args.this(), &mut rv);
 }
 
 // mode: 0 = firstChild, 1 = lastChild, 2 = nextSibling, 3 = previousSibling
-unsafe extern "C" fn cb_node_rel_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let nid = nid_val(scope, args.this());
+#[inline]
+pub(super) fn node_rel_get_impl(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<'_, v8::Object>,
+    mode: i32,
+    rv: &mut ReturnValue<v8::Value>,
+) {
+    let nid = nid_val(scope, this);
     if !nid.is_number() {
         rv.set_null();
         return;
     }
-    let op_name = match args.data().int32_value(scope).unwrap_or(0) {
+    let op_name = match mode {
         0 => "op_first_child",
         1 => "op_last_child",
         2 => "op_next_sibling",
@@ -1238,11 +1303,21 @@ unsafe extern "C" fn cb_node_rel_get(info: *const FunctionCallbackInfo) {
     let global = scope.get_current_context().global(scope);
     if let Some(ops) = ops_obj(scope, global) {
         if let Some(rn) = call_method(scope, ops, op_name, &[nid]) {
-            rv.set(wrap_node(scope, global, rn));
+            rv.set(wrap_node_fast(scope, global, rn));
             return;
         }
     }
     rv.set_null();
+}
+
+unsafe extern "C" fn cb_node_rel_get(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let mode = args.data().int32_value(scope).unwrap_or(0);
+    node_rel_get_impl(scope, args.this(), mode, &mut rv);
 }
 
 const NODE_CONSTS: [(&str, i32); 18] = [
@@ -1335,6 +1410,23 @@ pub(crate) fn install_node_and_chardata<'s>(
     {
         let iv = v8::Integer::new(scope, i as i32);
         svg_dacc(scope, np, rel, cb_node_rel_get, None, Some(iv.into()));
+    }
+    for (name, tag) in [
+        ("nodeType", 1),
+        ("nodeName", 2),
+        ("ownerDocument", 3),
+        ("isConnected", 4),
+        ("parentNode", 5),
+        ("parentElement", 6),
+        ("childNodes", 7),
+        ("firstChild", 8),
+        ("lastChild", 9),
+        ("nextSibling", 10),
+        ("previousSibling", 11),
+        ("textContent", 12),
+        ("nodeValue", 13),
+    ] {
+        tag_node_getter(scope, np, name, tag);
     }
     svg_dmth(scope, np, "appendChild", 1, cb_node_append_child, None);
     svg_dmth(scope, np, "removeChild", 1, cb_node_remove_child, None);

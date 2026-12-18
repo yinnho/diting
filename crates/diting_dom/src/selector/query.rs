@@ -3,34 +3,289 @@
 //! A bare `#id` uses the id index. Everything else parses a selector and
 //! walks descendants. The parser adapter stays in the parent module.
 
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use diting_selectors::context::QuirksMode;
 use diting_selectors::matching::{
     MatchingContext, MatchingForInvalidation, MatchingMode, NeedsSelectorFlags,
 };
-use diting_selectors::parser::ParseRelative;
+use diting_selectors::parser::{AncestorHashes, ParseRelative};
 use diting_selectors::{Element, SelectorList};
 
+use super::bloom::AncestorBloom;
+use super::rule_compile::{rightmost_key, selector_crosses_shadow, RuleKey};
 use super::{DitingSelector, DitingSelectorParser, DomElement};
 use crate::tree::{DomTree, NodeId};
 use diting_html5ever::ns;
 
-// querySelector / querySelectorAll re-parses the selector string;
-// for batch-heavy DOM access (agent scraping a table, framework
-// repeatedly polling for elements) the parse cost adds up to tens
-// of ms per page. Cap of 256 entries fits a typical page's distinct
-// selectors without unbounded memory growth.
-thread_local! {
-    static SELECTOR_CACHE: std::cell::RefCell<
-        std::collections::HashMap<String, std::sync::Arc<SelectorList<DitingSelector>>>,
-    > = std::cell::RefCell::new(std::collections::HashMap::with_capacity(64));
+/// Two-generation bounded cache for parsed selectors (`querySelector` /
+/// `matches` / `closest`). Rotating `active` into `warm` instead of calling
+/// `HashMap::clear()` prevents catastrophic 0%-hit-rate thrashing on pages
+/// whose distinct selector working set exceeds a single generation cap.
+struct SelectorCache {
+    active: HashMap<String, Arc<SelectorList<DitingSelector>>>,
+    warm: HashMap<String, Arc<SelectorList<DitingSelector>>>,
 }
-const SELECTOR_CACHE_CAP: usize = 1024;
+
+impl SelectorCache {
+    fn new() -> Self {
+        Self {
+            active: HashMap::with_capacity(64),
+            warm: HashMap::new(),
+        }
+    }
+
+    fn clear_and_shrink(&mut self) {
+        self.active.clear();
+        self.active.shrink_to_fit();
+        self.warm.clear();
+        self.warm.shrink_to_fit();
+    }
+
+    fn promote_from_warm(&mut self, selector: &str) -> Option<Arc<SelectorList<DitingSelector>>> {
+        let (k, v) = self.warm.remove_entry(selector)?;
+        if self.active.len() >= SELECTOR_CACHE_GEN_CAP {
+            std::mem::swap(&mut self.active, &mut self.warm);
+            self.active.clear();
+        }
+        let hit = Arc::clone(&v);
+        self.active.insert(k, v);
+        Some(hit)
+    }
+
+    fn insert(&mut self, selector: String, list: Arc<SelectorList<DitingSelector>>) {
+        if self.active.len() >= SELECTOR_CACHE_GEN_CAP {
+            std::mem::swap(&mut self.active, &mut self.warm);
+            self.active.clear();
+        }
+        self.active.insert(selector, list);
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, selector: &str) -> bool {
+        self.active.contains_key(selector) || self.warm.contains_key(selector)
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.active.is_empty() && self.warm.is_empty()
+    }
+}
+
+/// Rightmost-compound bucketed selector index for batch single-element rule
+/// matching (`DomTree::match_indexed_selectors`), built once per stylesheet
+/// key so repeated `getComputedStyle` calls never linearly scan or re-parse
+/// thousands of stylesheet selectors.
+struct IndexedRule {
+    list: SelectorList<DitingSelector>,
+    /// Precomputed ancestor bloom hashes per sub-selector (`None` for
+    /// shadow-crossing selectors like `:host`, `::slotted`, `::part`).
+    hashes: Vec<Option<AncestorHashes>>,
+}
+
+struct IndexedSelectorSet {
+    rules: Vec<Option<IndexedRule>>,
+    by_id: HashMap<String, Vec<u32>>,
+    by_class: HashMap<String, Vec<u32>>,
+    by_attr: HashMap<String, Vec<u32>>,
+    by_tag: HashMap<String, Vec<u32>>,
+    root_only: Vec<u32>,
+    unkeyed: Vec<u32>,
+    quirks: bool,
+}
+
+enum BucketKey<'a> {
+    Id(&'a str),
+    Class(&'a str),
+    Attr(Cow<'a, str>),
+    Tag(&'a str),
+    Root,
+}
+
+fn insert_bucket_u32(map: &mut HashMap<String, Vec<u32>>, key: &str, ri: u32) {
+    if let Some(v) = map.get_mut(key) {
+        if v.last() != Some(&ri) {
+            v.push(ri);
+        }
+    } else {
+        map.insert(key.to_string(), vec![ri]);
+    }
+}
+
+fn compact_buckets_u32(map: &mut HashMap<String, Vec<u32>>) {
+    for v in map.values_mut() {
+        v.dedup();
+        v.shrink_to_fit();
+    }
+    map.shrink_to_fit();
+}
+
+fn collect_selector_bucket_keys<'a>(
+    selector: &'a diting_selectors::parser::Selector<DitingSelector>,
+    out: &mut Vec<BucketKey<'a>>,
+    depth: u8,
+) -> bool {
+    if let Some(rk) = rightmost_key(selector) {
+        out.push(match rk {
+            RuleKey::Id(s) => BucketKey::Id(s),
+            RuleKey::Class(s) => BucketKey::Class(s),
+            RuleKey::Attr(s) => BucketKey::Attr(s),
+            RuleKey::Tag(s) => BucketKey::Tag(s),
+        });
+        return true;
+    }
+    let mut is_where_lists: Vec<&'a SelectorList<DitingSelector>> = Vec::new();
+    for comp in selector.iter() {
+        match comp {
+            diting_selectors::parser::Component::NonTSPseudoClass(super::PseudoClass::Root) => {
+                out.push(BucketKey::Root);
+                return true;
+            }
+            diting_selectors::parser::Component::Is(list)
+            | diting_selectors::parser::Component::Where(list)
+                if depth < 2 && !list.slice().is_empty() =>
+            {
+                is_where_lists.push(list);
+            }
+            _ => {}
+        }
+    }
+    for list in is_where_lists {
+        let mark = out.len();
+        let mut all_ok = true;
+        for sub in list.slice() {
+            if !collect_selector_bucket_keys(sub, out, depth + 1) {
+                all_ok = false;
+                break;
+            }
+        }
+        if all_ok && out.len() > mark {
+            return true;
+        }
+        out.truncate(mark);
+    }
+    false
+}
+
+impl IndexedSelectorSet {
+    fn build(rule_selectors: &[&str], quirks_mode: QuirksMode) -> Self {
+        let quirks = quirks_mode == QuirksMode::Quirks;
+        let mut rules = Vec::with_capacity(rule_selectors.len());
+        let mut by_id: HashMap<String, Vec<u32>> = HashMap::new();
+        let mut by_class: HashMap<String, Vec<u32>> = HashMap::new();
+        let mut by_attr: HashMap<String, Vec<u32>> = HashMap::new();
+        let mut by_tag: HashMap<String, Vec<u32>> = HashMap::new();
+        let mut root_only: Vec<u32> = Vec::new();
+        let mut unkeyed: Vec<u32> = Vec::new();
+
+        for (ri, &sel) in rule_selectors.iter().enumerate() {
+            let parsed_list = match parse_selector_uncached(sel) {
+                Ok(list) => Some(list),
+                Err(_) => match super::selector_pseudo::filter_dom_query_pseudo_elements(sel) {
+                    Some(Some(filtered)) => parse_selector_uncached(&filtered).ok(),
+                    _ => None,
+                },
+            };
+            let Some(list) = parsed_list else {
+                rules.push(None);
+                continue;
+            };
+            let ri_u32 = u32::try_from(ri).expect("indexed selector count exceeds u32::MAX");
+            {
+                let mut keys_buf: Vec<BucketKey<'_>> = Vec::new();
+                let mut all_keyed = !list.slice().is_empty();
+                for sub in list.slice() {
+                    if !collect_selector_bucket_keys(sub, &mut keys_buf, 0) {
+                        all_keyed = false;
+                        break;
+                    }
+                }
+                if !all_keyed || keys_buf.is_empty() {
+                    unkeyed.push(ri_u32);
+                } else {
+                    for key in &keys_buf {
+                        match key {
+                            BucketKey::Id(id) => {
+                                insert_bucket_u32(&mut by_id, id, ri_u32);
+                                if quirks && id.bytes().any(|b| b.is_ascii_uppercase()) {
+                                    insert_bucket_u32(&mut by_id, &id.to_ascii_lowercase(), ri_u32);
+                                }
+                            }
+                            BucketKey::Class(class) => {
+                                insert_bucket_u32(&mut by_class, class, ri_u32);
+                                if quirks && class.bytes().any(|b| b.is_ascii_uppercase()) {
+                                    insert_bucket_u32(
+                                        &mut by_class,
+                                        &class.to_ascii_lowercase(),
+                                        ri_u32,
+                                    );
+                                }
+                            }
+                            BucketKey::Attr(attr) => {
+                                insert_bucket_u32(&mut by_attr, attr.as_ref(), ri_u32);
+                            }
+                            BucketKey::Tag(tag) => {
+                                insert_bucket_u32(&mut by_tag, tag, ri_u32);
+                            }
+                            BucketKey::Root => {
+                                if root_only.last() != Some(&ri_u32) {
+                                    root_only.push(ri_u32);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let hashes = list
+                .slice()
+                .iter()
+                .map(|s| (!selector_crosses_shadow(s)).then(|| AncestorHashes::new(s, quirks_mode)))
+                .collect();
+            rules.push(Some(IndexedRule { list, hashes }));
+        }
+
+        compact_buckets_u32(&mut by_id);
+        compact_buckets_u32(&mut by_class);
+        compact_buckets_u32(&mut by_attr);
+        compact_buckets_u32(&mut by_tag);
+        root_only.shrink_to_fit();
+        unkeyed.shrink_to_fit();
+        rules.shrink_to_fit();
+        Self {
+            rules,
+            by_id,
+            by_class,
+            by_attr,
+            by_tag,
+            root_only,
+            unkeyed,
+            quirks,
+        }
+    }
+}
+
+type IndexedSelectorCacheEntry = ((u64, usize, bool), Arc<IndexedSelectorSet>);
+
+thread_local! {
+    static SELECTOR_CACHE: std::cell::RefCell<SelectorCache> =
+        std::cell::RefCell::new(SelectorCache::new());
+    static INDEXED_SELECTOR_CACHE: std::cell::RefCell<Vec<IndexedSelectorCacheEntry>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+/// Per-generation cap for `SELECTOR_CACHE` (total up to 2× across active + warm).
+const SELECTOR_CACHE_GEN_CAP: usize = 4096;
 const SELECTOR_CACHE_MAX_LEN: usize = 4096;
+const INDEXED_SELECTOR_CACHE_CAP: usize = 4;
 const MAX_SELECTOR_NESTING_DEPTH: usize = 64;
 
-/// Clear the current thread's parsed-selector cache and free its table buffer.
+/// Clear the current thread's parsed-selector caches and free their buffers.
 pub fn clear_thread_selector_cache() {
     SELECTOR_CACHE.with(|c| {
+        c.borrow_mut().clear_and_shrink();
+    });
+    INDEXED_SELECTOR_CACHE.with(|c| {
         let mut cache = c.borrow_mut();
         cache.clear();
         cache.shrink_to_fit();
@@ -102,24 +357,40 @@ fn parse_selector_uncached(selector: &str) -> Result<SelectorList<DitingSelector
 
 pub(crate) fn parse_selector_arc(
     selector: &str,
-) -> Result<std::sync::Arc<SelectorList<DitingSelector>>, String> {
+) -> Result<Arc<SelectorList<DitingSelector>>, String> {
+    enum Lookup {
+        Hit(Arc<SelectorList<DitingSelector>>),
+        WarmHit,
+        Miss,
+    }
     // Hot path: Arc bump only, no deep clone of the parsed SelectorList.
     if selector.len() <= SELECTOR_CACHE_MAX_LEN {
-        if let Some(cached) = SELECTOR_CACHE.with(|c| c.borrow().get(selector).cloned()) {
-            return Ok(cached);
+        let found = SELECTOR_CACHE.with(|c| {
+            let cache = c.borrow();
+            if let Some(hit) = cache.active.get(selector) {
+                Lookup::Hit(Arc::clone(hit))
+            } else if cache.warm.contains_key(selector) {
+                Lookup::WarmHit
+            } else {
+                Lookup::Miss
+            }
+        });
+        match found {
+            Lookup::Hit(cached) => return Ok(cached),
+            Lookup::WarmHit => {
+                if let Some(cached) =
+                    SELECTOR_CACHE.with(|c| c.borrow_mut().promote_from_warm(selector))
+                {
+                    return Ok(cached);
+                }
+            }
+            Lookup::Miss => {}
         }
     }
-    let cached = std::sync::Arc::new(parse_selector_uncached(selector)?);
+    let cached = Arc::new(parse_selector_uncached(selector)?);
     if selector.len() <= SELECTOR_CACHE_MAX_LEN {
         SELECTOR_CACHE.with(|c| {
-            let mut cache = c.borrow_mut();
-            // Crude eviction: if at cap, dump the whole table. A real LRU
-            // would be more memory-friendly but selectors are small and 256
-            // is comfortably above a single page's distinct-selector count.
-            if cache.len() >= SELECTOR_CACHE_CAP {
-                cache.clear();
-            }
-            cache.insert(selector.to_string(), cached.clone());
+            c.borrow_mut().insert(selector.to_string(), cached.clone());
         });
     }
     Ok(cached)
@@ -385,6 +656,191 @@ impl DomTree {
         ))
     }
 
+    /// Match one element against an indexed stylesheet rule list keyed by
+    /// `(cache_key, rule_count, quirks_mode)`, returning matching rule indices
+    /// in strictly ascending order.
+    ///
+    /// Semantically equivalent to filtering `(0..rule_count)` by
+    /// `should_test(i) && self.matches_selector(nid, selectors[i]).unwrap_or(false)`,
+    /// while compiling and bucketing selectors by rightmost compound key ONCE
+    /// per `(cache_key, rule_count, quirks_mode)` and probing only the
+    /// element's plausible buckets.
+    pub fn match_indexed_selectors<'a, F, P>(
+        &self,
+        nid: NodeId,
+        cache_key: u64,
+        rule_count: usize,
+        build_selectors: F,
+        mut should_test: P,
+    ) -> Vec<usize>
+    where
+        F: FnOnce() -> Vec<&'a str>,
+        P: FnMut(usize) -> bool,
+    {
+        if rule_count == 0 {
+            return Vec::new();
+        }
+        let quirks_mode = self.selector_quirks_mode();
+        let quirks = quirks_mode == QuirksMode::Quirks;
+        let idx_key = (cache_key, rule_count, quirks);
+        let cached_idx = INDEXED_SELECTOR_CACHE.with(|c| {
+            let cache = c.borrow();
+            cache
+                .iter()
+                .find(|(k, _)| *k == idx_key)
+                .map(|(_, v)| Arc::clone(v))
+        });
+        let index = match cached_idx {
+            Some(idx) => idx,
+            None => {
+                let selectors = build_selectors();
+                let built = Arc::new(IndexedSelectorSet::build(&selectors, quirks_mode));
+                INDEXED_SELECTOR_CACHE.with(|c| {
+                    let mut cache = c.borrow_mut();
+                    if let Some(pos) = cache.iter().position(|(k, _)| *k == idx_key) {
+                        cache.remove(pos);
+                    } else if cache.len() >= INDEXED_SELECTOR_CACHE_CAP {
+                        cache.remove(0);
+                    }
+                    cache.push((idx_key, Arc::clone(&built)));
+                });
+                built
+            }
+        };
+
+        let mut candidates: Vec<usize> = Vec::new();
+        let mut need_sort = false;
+        let raw_parent = self.with_node(nid, |n| {
+            let name = n.as_element()?;
+            if !index.unkeyed.is_empty() {
+                candidates.extend(index.unkeyed.iter().map(|&r| r as usize));
+            }
+            let mut probe = |bucket: &HashMap<String, Vec<u32>>, key: &str| {
+                if let Some(rules) = bucket.get(key) {
+                    if !rules.is_empty() {
+                        if !need_sort {
+                            if let Some(&last) = candidates.last() {
+                                if (rules[0] as usize) <= last {
+                                    need_sort = true;
+                                }
+                            }
+                        }
+                        candidates.extend(rules.iter().map(|&r| r as usize));
+                    }
+                }
+            };
+            let local = name.local.as_str();
+            if local.bytes().any(|b| b.is_ascii_uppercase()) {
+                probe(&index.by_tag, &local.to_ascii_lowercase());
+            } else {
+                probe(&index.by_tag, local);
+            }
+            if !index.by_attr.is_empty() {
+                if let Some(attrs) = n.attrs() {
+                    for attr in attrs {
+                        let aname = attr.name.local.as_str();
+                        if aname.bytes().any(|b| b.is_ascii_uppercase()) {
+                            probe(&index.by_attr, &aname.to_ascii_lowercase());
+                        } else {
+                            probe(&index.by_attr, aname);
+                        }
+                    }
+                }
+            }
+            if let Some(id) = n.get_attribute("id") {
+                probe(&index.by_id, id);
+                if index.quirks && id.bytes().any(|b| b.is_ascii_uppercase()) {
+                    probe(&index.by_id, &id.to_ascii_lowercase());
+                }
+            }
+            if let Some(class) = n.get_attribute("class") {
+                for c in class.split_ascii_whitespace() {
+                    probe(&index.by_class, c);
+                    if index.quirks && c.bytes().any(|b| b.is_ascii_uppercase()) {
+                        probe(&index.by_class, &c.to_ascii_lowercase());
+                    }
+                }
+            }
+            Some(n.parent)
+        });
+        let Some(Some(raw_parent)) = raw_parent else {
+            return Vec::new();
+        };
+        if !index.root_only.is_empty()
+            && raw_parent.is_some_and(|p| self.with_node(p, |pn| pn.is_document()).unwrap_or(false))
+        {
+            if !need_sort {
+                if let Some(&last) = candidates.last() {
+                    if (index.root_only[0] as usize) <= last {
+                        need_sort = true;
+                    }
+                }
+            }
+            candidates.extend(index.root_only.iter().map(|&r| r as usize));
+        }
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        if need_sort {
+            candidates.sort_unstable();
+            candidates.dedup();
+        }
+        candidates.retain(|&ri| should_test(ri));
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+
+        let mut caches = diting_selectors::context::SelectorCaches::default();
+        let anc_bloom = if candidates.len() >= 6 {
+            let parent_elem =
+                raw_parent.filter(|&p| self.with_node(p, |pn| pn.is_element()).unwrap_or(false));
+            let mut bloom = AncestorBloom::new();
+            bloom.sync_to_parent(self, parent_elem);
+            Some(bloom)
+        } else {
+            None
+        };
+        let use_bloom = anc_bloom.is_some();
+        let element = DomElement::new(self, nid);
+        let mut context = MatchingContext::new(
+            MatchingMode::Normal,
+            anc_bloom.as_ref().map(|b| b.filter()),
+            &mut caches,
+            quirks_mode,
+            NeedsSelectorFlags::No,
+            MatchingForInvalidation::No,
+        );
+        context.scope_element = Some(element.opaque());
+
+        let mut matched = Vec::new();
+        for ri in candidates {
+            let Some(rule) = index.rules.get(ri).and_then(|r| r.as_ref()) else {
+                continue;
+            };
+            let hit = if use_bloom {
+                rule.list
+                    .slice()
+                    .iter()
+                    .zip(rule.hashes.iter())
+                    .any(|(sel, anc)| {
+                        diting_selectors::matching::matches_selector(
+                            sel,
+                            0,
+                            anc.as_ref(),
+                            element,
+                            &mut context,
+                        )
+                    })
+            } else {
+                diting_selectors::matching::matches_selector_list(&rule.list, element, &mut context)
+            };
+            if hit {
+                matched.push(ri);
+            }
+        }
+        matched
+    }
+
     /// Element.closest(): the subject-or-ancestor selector walk with the
     /// selector parsed once. `:scope` stays bound to the closest() receiver
     /// while the candidate walk climbs — the per-candidate binding a
@@ -453,5 +909,127 @@ mod tests {
         let repopulated =
             SELECTOR_CACHE.with(|c| c.borrow().contains_key("div > p.cached-selector"));
         assert!(repopulated);
+    }
+
+    #[test]
+    fn selector_cache_two_generation_retains_warm_entries_past_gen_cap() {
+        clear_thread_selector_cache();
+        let sentinel = "div.gen-sentinel > span";
+        let first_arc = parse_selector_arc(sentinel).expect("sentinel parses");
+        // Fill past one full generation cap so `active` rotates into `warm`.
+        for i in 0..=SELECTOR_CACHE_GEN_CAP {
+            let sel = format!(".gen-fill-{i}");
+            let _ = parse_selector_arc(&sel).expect("filler parses");
+        }
+        // Sentinel must still be cached in `warm` and return the exact same Arc
+        // upon promotion back to `active`.
+        let second_arc = parse_selector_arc(sentinel).expect("sentinel warm hit");
+        assert!(
+            Arc::ptr_eq(&first_arc, &second_arc),
+            "two-generation selector cache must retain entries across generation boundary"
+        );
+        clear_thread_selector_cache();
+    }
+
+    #[test]
+    fn match_indexed_selectors_agrees_with_matches_selector_across_features() {
+        clear_thread_selector_cache();
+        let html = r#"<!doctype html><html class="root-cls"><head></head><body>
+            <div id="wrap" data-mode="dark" class="box Primary">
+                <span class="item a" data-k="1">x</span>
+                <p id="p1" class="item b">y</p>
+                <svg viewBox="0 0 10 10"><linearGradient id="lg1"></linearGradient></svg>
+            </div>
+            <span id="det" class="item a">d</span>
+        </body></html>"#;
+        let dom = crate::parse_html(html);
+        let det = dom.get_element_by_id("det").unwrap();
+        dom.detach(det);
+        let selectors = [
+            "div",
+            "#wrap",
+            ".box",
+            ".missing",
+            "[data-mode=\"dark\"]",
+            ":root",
+            ":root.root-cls",
+            ":where(.a, .b)",
+            ":is(span, p)",
+            ":is(.a, *)",
+            "div > span.a",
+            "#wrap p#p1",
+            ":not(.missing)",
+            ".item::before",
+            ".item::after, span.a",
+            ":scope",
+            ":scope.box",
+            "linearGradient",
+            "lineargradient",
+            "div[invalid",
+        ];
+        let mut nodes = dom.descendants(dom.document());
+        nodes.push(det);
+
+        let key = 0x1234_5678_9abc_def0;
+        for &nid in &nodes {
+            if !dom.with_node(nid, |n| n.is_element()).unwrap_or(false) {
+                continue;
+            }
+            let expected: Vec<usize> = selectors
+                .iter()
+                .enumerate()
+                .filter_map(|(i, sel)| dom.matches_selector(nid, sel).unwrap_or(false).then_some(i))
+                .collect();
+            let got = dom.match_indexed_selectors(
+                nid,
+                key,
+                selectors.len(),
+                || selectors.to_vec(),
+                |_| true,
+            );
+            assert_eq!(got, expected, "mismatch for node {:?}", nid);
+
+            // Verify `should_test` filter skips even-indexed rules identically.
+            let expected_odd: Vec<usize> = expected.into_iter().filter(|i| i % 2 == 1).collect();
+            let got_odd = dom.match_indexed_selectors(
+                nid,
+                key,
+                selectors.len(),
+                || panic!("cache must hit on second probe"),
+                |i| i % 2 == 1,
+            );
+            assert_eq!(
+                got_odd, expected_odd,
+                "filtered mismatch for node {:?}",
+                nid
+            );
+        }
+
+        // Quirks mode ASCII-case-insensitive class/id matching.
+        let quirks_dom = crate::parse_html(
+            "<html><body><div id='MainBox' class='PrimaryBtn'></div></body></html>",
+        );
+        let div = quirks_dom.query_selector("div").unwrap().unwrap();
+        let q_sels = ["#mainbox", ".primarybtn", "#MAINBOX", ".PRIMARYBTN"];
+        let q_expected: Vec<usize> = q_sels
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| {
+                quirks_dom
+                    .matches_selector(div, s)
+                    .unwrap_or(false)
+                    .then_some(i)
+            })
+            .collect();
+        let q_got = quirks_dom.match_indexed_selectors(
+            div,
+            key + 1,
+            q_sels.len(),
+            || q_sels.to_vec(),
+            |_| true,
+        );
+        assert_eq!(q_got, q_expected);
+        assert_eq!(q_got, vec![0, 1, 2, 3]);
+        clear_thread_selector_cache();
     }
 }

@@ -757,6 +757,7 @@ fn arm_mq_observer<'s>(
     let Some(mo) = mo_ctor.new_instance(tc, &[cb.into()]) else {
         return;
     };
+    super::history_mo_d1i::mo_mark_signal_only(tc, mo);
     let (opts, tv, filt) = (
         v8::Object::new(tc),
         v8::Boolean::new(tc, true),

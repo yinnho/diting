@@ -395,6 +395,11 @@ fn populate_iframe_doc_html(
         let tr = v8::Boolean::new(scope, true);
         set_prop(scope, root, "_isIframeDocRoot", tr.into());
         set_prop(scope, root, "_ownerDoc", this.into());
+        super::domcore_node_d2::raise_foreign_doc_state(
+            scope,
+            global,
+            super::domcore_node_d2::FOREIGN_DOC_DETACHED,
+        );
 
         for (attr_k, attr_v) in parse_open_tag_attrs(html, "html") {
             let k = v8_str(scope, &attr_k);
@@ -542,6 +547,11 @@ unsafe extern "C" fn cb_iframe_doc_ctor(info: *const FunctionCallbackInfo) {
         + 1;
     let cv = v8::Integer::new(scope, cnt);
     set_prop(scope, global, "__diting_iframeDocCount", cv.into());
+    super::domcore_node_d2::raise_foreign_doc_state(
+        scope,
+        global,
+        super::domcore_node_d2::FOREIGN_DOC_DETACHED,
+    );
     let is_xml = ct_s == "application/xml" || ct_s == "text/xml" || ct_s.ends_with("+xml");
     if !is_xml
         || !super::htmlelem_iframe_d2::populate_iframe_doc_xml(scope, global, this, &html, &ct_s)

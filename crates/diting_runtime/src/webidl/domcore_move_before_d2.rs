@@ -1185,6 +1185,11 @@ unsafe extern "C" fn cb_move_before_v2(info: *const FunctionCallbackInfo) {
         let tr = v8::Boolean::new(scope, true);
         set_prop(scope, node, "_isIframeDocRoot", tr.into());
         set_prop(scope, node, "_ownerDoc", this.into());
+        super::domcore_node_d2::raise_foreign_doc_state(
+            scope,
+            global,
+            super::domcore_node_d2::FOREIGN_DOC_DETACHED,
+        );
         return;
     }
     let _ = perform_atomic_move_before(scope, global, this, node, ref_opt);

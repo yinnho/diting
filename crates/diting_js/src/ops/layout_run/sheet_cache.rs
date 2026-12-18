@@ -1,0 +1,770 @@
+//! Document stylesheet collection and bounded per-sheet parse cache for
+//! `layout_run_all`.
+//!
+//! When a page holds multi-MB immutable `<link rel="stylesheet">` bundles and
+//! CSS-in-JS mutates a tiny `<style>` element, `JsState::sheet_parse_cache`
+//! misses on the combined key. Caching parsed results per large self-contained
+//! stylesheet piece avoids re-concatenating and re-parsing the unchanged
+//! external bundles while falling back to full concatenated parsing whenever
+//! cross-sheet `@layer`, `@property`, malformed boundaries, or group-nested
+//! `@keyframes` collisions could differ.
+
+#[cfg(feature = "screenshot")]
+use std::borrow::Cow;
+#[cfg(feature = "screenshot")]
+use std::cell::RefCell;
+#[cfg(feature = "screenshot")]
+use std::collections::HashMap;
+#[cfg(feature = "screenshot")]
+use std::hash::{Hash, Hasher};
+#[cfg(feature = "screenshot")]
+use std::sync::Arc;
+
+#[cfg(feature = "screenshot")]
+use diting_dom::{DomTree, NodeId};
+
+#[cfg(feature = "screenshot")]
+use super::super::state::{ParsedSheets, RegisteredPropEntry};
+
+#[cfg(feature = "screenshot")]
+const MIN_CACHEABLE_BYTES: usize = 1024;
+#[cfg(feature = "screenshot")]
+const MAX_CACHE_ENTRIES: usize = 24;
+#[cfg(feature = "screenshot")]
+const MAX_SINGLE_PIECE_RULES: usize = 25_000;
+#[cfg(feature = "screenshot")]
+const MAX_CACHE_TOTAL_RULES: usize = 30_000;
+
+#[cfg(feature = "screenshot")]
+pub(super) enum CssPiece<'a> {
+    Sheet {
+        body: Cow<'a, str>,
+        media: Option<String>,
+    },
+    Raw(&'a str),
+}
+
+#[cfg(feature = "screenshot")]
+impl CssPiece<'_> {
+    fn body(&self) -> &str {
+        match self {
+            CssPiece::Sheet { body, .. } => body.as_ref(),
+            CssPiece::Raw(s) => s,
+        }
+    }
+
+    fn media(&self) -> Option<&str> {
+        match self {
+            CssPiece::Sheet { media, .. } => media.as_deref(),
+            CssPiece::Raw(_) => None,
+        }
+    }
+}
+
+#[cfg(feature = "screenshot")]
+pub(super) fn push_sheet<'a>(
+    pieces: &mut Vec<CssPiece<'a>>,
+    css_bytes: &mut usize,
+    body: Cow<'a, str>,
+    media: Option<String>,
+) {
+    *css_bytes += body.len() + 1;
+    if let Some(ref mq) = media {
+        *css_bytes += mq.len() + 12;
+    }
+    pieces.push(CssPiece::Sheet { body, media });
+}
+
+/// Collect light-tree `<style>` and `<link>` elements in exact document
+/// pre-order via a single `DomReadView` borrow, avoiding full Stylo selector
+/// matching and per-node `RefCell` churn on every layout run.
+#[cfg(feature = "screenshot")]
+pub(super) fn collect_style_and_link_elements(dom: &DomTree) -> Vec<NodeId> {
+    let view = dom.read_view();
+    let cap = view.node_slot_count();
+    let mut out = Vec::new();
+    let mut stack = Vec::new();
+    let doc = view.document();
+    let mut c = view.get(doc).and_then(|n| n.last_child);
+    let mut steps = 0usize;
+    while let Some(cid) = c {
+        steps += 1;
+        if steps > cap {
+            break;
+        }
+        stack.push(cid);
+        c = view.get(cid).and_then(|n| n.prev_sibling);
+    }
+    let mut visited = 0usize;
+    while let Some(nid) = stack.pop() {
+        visited += 1;
+        if visited > cap {
+            break;
+        }
+        let Some(node) = view.get(nid) else {
+            continue;
+        };
+        if let Some(el) = node.as_element() {
+            if matches!(el.local.as_str(), "style" | "link") {
+                out.push(nid);
+            }
+        }
+        let mut child = node.last_child;
+        let mut sibs = 0usize;
+        while let Some(cid) = child {
+            sibs += 1;
+            if sibs > cap {
+                break;
+            }
+            stack.push(cid);
+            child = view.get(cid).and_then(|n| n.prev_sibling);
+        }
+    }
+    out
+}
+
+/// Hash the sheet slices in exact concatenated byte order so `sheet_parse_cache`
+/// hits without materializing a multi-MB joined string.
+#[cfg(feature = "screenshot")]
+pub(super) fn hash_css_pieces(pieces: &[CssPiece<'_>], css_bytes: usize) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for piece in pieces {
+        match piece {
+            CssPiece::Sheet { body, media } => {
+                if let Some(mq) = media {
+                    h.write(b"@media ");
+                    h.write(mq.as_bytes());
+                    h.write(b" {\n");
+                    h.write(body.as_bytes());
+                    h.write(b"\n}\n");
+                } else {
+                    h.write(body.as_bytes());
+                    h.write(b"\n");
+                }
+            }
+            CssPiece::Raw(s) => h.write(s.as_bytes()),
+        }
+    }
+    css_bytes.hash(&mut h);
+    h.finish()
+}
+
+#[cfg(feature = "screenshot")]
+#[derive(Clone, Copy, Debug)]
+struct PieceScan {
+    has_layer: bool,
+    has_property: bool,
+    has_group_at_rule: bool,
+    clean_end: bool,
+}
+
+#[cfg(feature = "screenshot")]
+fn starts_with_ci(bytes: &[u8], kw: &[u8]) -> bool {
+    bytes.len() >= kw.len() && bytes[..kw.len()].eq_ignore_ascii_case(kw)
+}
+
+#[cfg(feature = "screenshot")]
+fn media_prelude_is_clean(mq: &str) -> bool {
+    let b = mq.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        match b[i] {
+            b'{' | b'}' | b'"' | b'\'' | b'\\' => return false,
+            b'/' if b.get(i + 1) == Some(&b'*') => return false,
+            _ => {}
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg(feature = "screenshot")]
+fn scan_css_piece(body: &str, media: Option<&str>) -> PieceScan {
+    if let Some(mq) = media {
+        if !media_prelude_is_clean(mq) {
+            return PieceScan {
+                has_layer: false,
+                has_property: false,
+                has_group_at_rule: true,
+                clean_end: false,
+            };
+        }
+    }
+    let bytes = body.as_bytes();
+    let mut in_comment = false;
+    let mut in_quote: Option<u8> = None;
+    let mut block_depth = 0usize;
+    let mut has_dangling_top_text = false;
+    let mut has_layer = false;
+    let mut has_property = false;
+    let mut has_group_at_rule = media.is_some();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_comment {
+            if b == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                in_comment = false;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(q) = in_quote {
+            if b == b'\\' {
+                if i + 1 >= bytes.len() {
+                    return PieceScan {
+                        has_layer,
+                        has_property,
+                        has_group_at_rule,
+                        clean_end: false,
+                    };
+                }
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            in_comment = true;
+            i += 2;
+            continue;
+        }
+        if b == b'\\' {
+            if block_depth == 0 {
+                has_dangling_top_text = true;
+            }
+            if i + 1 >= bytes.len() {
+                return PieceScan {
+                    has_layer,
+                    has_property,
+                    has_group_at_rule,
+                    clean_end: false,
+                };
+            }
+            i += 2;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            in_quote = Some(b);
+            if block_depth == 0 {
+                has_dangling_top_text = true;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'{' => {
+                block_depth += 1;
+            }
+            b'}' => {
+                if block_depth == 0 {
+                    has_dangling_top_text = false;
+                } else {
+                    block_depth -= 1;
+                    if block_depth == 0 {
+                        has_dangling_top_text = false;
+                    }
+                }
+            }
+            b';' if block_depth == 0 => {
+                has_dangling_top_text = false;
+            }
+            b'@' => {
+                if block_depth == 0 {
+                    has_dangling_top_text = true;
+                }
+                let rest = &bytes[i + 1..];
+                if starts_with_ci(rest, b"layer") {
+                    has_layer = true;
+                    has_group_at_rule = true;
+                } else if starts_with_ci(rest, b"property") {
+                    has_property = true;
+                } else if starts_with_ci(rest, b"media")
+                    || starts_with_ci(rest, b"supports")
+                    || starts_with_ci(rest, b"scope")
+                {
+                    has_group_at_rule = true;
+                }
+            }
+            _ if block_depth == 0 && !b.is_ascii_whitespace() => {
+                has_dangling_top_text = true;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    PieceScan {
+        has_layer,
+        has_property,
+        has_group_at_rule,
+        clean_end: !in_comment && in_quote.is_none() && block_depth == 0 && !has_dangling_top_text,
+    }
+}
+
+#[cfg(feature = "screenshot")]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct PieceCacheKey {
+    h1: u64,
+    h2: u64,
+    body_len: usize,
+    media_len: usize,
+    env_hash: u64,
+}
+
+#[cfg(feature = "screenshot")]
+fn hash_piece_key(body: &str, media: Option<&str>, env_hash: u64) -> PieceCacheKey {
+    let mut h1 = std::collections::hash_map::DefaultHasher::new();
+    let mut h2 = super::Fnv1aHasher::default();
+    if let Some(mq) = media {
+        1u8.hash(&mut h1);
+        h1.write(mq.as_bytes());
+        h1.write_u8(0xff);
+        h2.write(&[1]);
+        h2.write(mq.as_bytes());
+        h2.write(&[0xff]);
+    } else {
+        0u8.hash(&mut h1);
+        h2.write(&[0]);
+    }
+    h1.write(body.as_bytes());
+    h2.write(body.as_bytes());
+    PieceCacheKey {
+        h1: h1.finish(),
+        h2: h2.finish(),
+        body_len: body.len(),
+        media_len: media.map_or(0, str::len),
+        env_hash,
+    }
+}
+
+#[cfg(feature = "screenshot")]
+struct CachedPiece {
+    scan: PieceScan,
+    rules: Vec<diting_css::ParsedRule>,
+    keyframes: diting_css::KeyframesMap,
+    containers: Vec<diting_css::ContainerRule>,
+    props_snap: diting_css::props::RegistrySnapshot,
+}
+
+#[cfg(feature = "screenshot")]
+#[derive(Default)]
+struct PieceCache {
+    entries: HashMap<PieceCacheKey, (u64, Arc<CachedPiece>)>,
+    tick: u64,
+    total_rules: usize,
+}
+
+#[cfg(feature = "screenshot")]
+impl PieceCache {
+    fn get(&mut self, key: &PieceCacheKey) -> Option<Arc<CachedPiece>> {
+        let entry = self.entries.get_mut(key)?;
+        self.tick = self.tick.wrapping_add(1);
+        entry.0 = self.tick;
+        Some(Arc::clone(&entry.1))
+    }
+
+    fn insert(&mut self, key: PieceCacheKey, piece: Arc<CachedPiece>) {
+        let n = piece.rules.len();
+        if n > MAX_SINGLE_PIECE_RULES {
+            return;
+        }
+        if let Some((_, old)) = self.entries.remove(&key) {
+            self.total_rules = self.total_rules.saturating_sub(old.rules.len());
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= MAX_CACHE_ENTRIES
+                || self.total_rules.saturating_add(n) > MAX_CACHE_TOTAL_RULES)
+        {
+            let oldest = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (t, _))| *t)
+                .map(|(k, _)| *k);
+            if let Some(evict_key) = oldest {
+                if let Some((_, evicted)) = self.entries.remove(&evict_key) {
+                    self.total_rules = self.total_rules.saturating_sub(evicted.rules.len());
+                }
+            } else {
+                break;
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.total_rules = self.total_rules.saturating_add(n);
+        self.entries.insert(key, (self.tick, piece));
+    }
+}
+
+#[cfg(feature = "screenshot")]
+thread_local! {
+    static PIECE_CACHE: RefCell<PieceCache> = RefCell::new(PieceCache::default());
+}
+
+/// Clear and shrink the calling thread's per-sheet CSS parse cache so idle or
+/// closed sessions return parsed rule storage promptly to the OS.
+#[cfg(feature = "screenshot")]
+pub(crate) fn clear_thread_piece_cache() {
+    PIECE_CACHE.with(|cell| {
+        if let Ok(mut cache) = cell.try_borrow_mut() {
+            cache.entries.clear();
+            cache.entries.shrink_to_fit();
+            cache.total_rules = 0;
+        }
+    });
+}
+
+#[cfg(all(test, feature = "screenshot"))]
+thread_local! {
+    pub(super) static LAST_PIECE_CACHE_STATS: std::cell::Cell<(usize, usize)> =
+        const { std::cell::Cell::new((0, 0)) };
+}
+
+#[cfg(feature = "screenshot")]
+fn parse_single_piece(
+    body: &str,
+    media: Option<&str>,
+    scan: PieceScan,
+    viewport: (f32, f32),
+    media_type: diting_css::CssMediaType,
+    media_overrides: &diting_css::MediaOverrides,
+) -> (
+    Vec<diting_css::ParsedRule>,
+    diting_css::KeyframesMap,
+    Vec<diting_css::ContainerRule>,
+    diting_css::props::RegistrySnapshot,
+) {
+    if body.trim().is_empty() {
+        return (
+            Vec::new(),
+            diting_css::KeyframesMap::new(),
+            Vec::new(),
+            diting_css::props::RegistrySnapshot::default(),
+        );
+    }
+    // Parse with empty JS registry so any `@property` rules inside the piece
+    // land unconditionally in its cached snapshot; `sync_js_entries` applies
+    // document JS overrides on top at assembly time.
+    diting_css::props::restore_snapshot(&diting_css::props::RegistrySnapshot::default());
+    diting_css::props::sync_js_entries(&[]);
+    let (rules, kf, containers) = if let Some(mq) = media {
+        let mut wrapped = String::with_capacity(body.len() + mq.len() + 12);
+        wrapped.push_str("@media ");
+        wrapped.push_str(mq);
+        wrapped.push_str(" {\n");
+        wrapped.push_str(body);
+        wrapped.push_str("\n}\n");
+        diting_css::parse_stylesheet_full(&wrapped, viewport, media_type, media_overrides)
+    } else {
+        diting_css::parse_stylesheet_full(body, viewport, media_type, media_overrides)
+    };
+    let snap = if scan.has_property {
+        diting_css::props::registry_snapshot()
+    } else {
+        diting_css::props::RegistrySnapshot::default()
+    };
+    (rules, kf, containers, snap)
+}
+
+#[cfg(feature = "screenshot")]
+fn parse_concatenated(
+    pieces: &[CssPiece<'_>],
+    css_bytes: usize,
+    viewport: (f32, f32),
+    media_type: diting_css::CssMediaType,
+    media_overrides: &diting_css::MediaOverrides,
+    reg_props_snap: &[RegisteredPropEntry],
+) -> ParsedSheets {
+    let mut css = String::with_capacity(css_bytes);
+    for piece in pieces {
+        match piece {
+            CssPiece::Sheet { body, media } => {
+                if let Some(mq) = media {
+                    css.push_str("@media ");
+                    css.push_str(mq);
+                    css.push_str(" {\n");
+                    css.push_str(body);
+                    css.push_str("\n}\n");
+                } else {
+                    css.push_str(body);
+                    css.push('\n');
+                }
+            }
+            CssPiece::Raw(s) => css.push_str(s),
+        }
+    }
+    diting_css::props::restore_snapshot(&diting_css::props::RegistrySnapshot::default());
+    diting_css::props::sync_js_entries(reg_props_snap);
+    let (r, kf, c) = diting_css::parse_stylesheet_full(&css, viewport, media_type, media_overrides);
+    let snap = diting_css::props::registry_snapshot();
+    Arc::new((r, kf, c, snap))
+}
+
+#[cfg(feature = "screenshot")]
+enum PiecePlan {
+    Cached(Arc<CachedPiece>),
+    Parse {
+        key: Option<PieceCacheKey>,
+        scan: PieceScan,
+    },
+}
+
+/// Parse collected stylesheet pieces, reusing cached per-sheet parses for large
+/// self-contained sheets whenever provably equivalent to concatenated parsing.
+#[cfg(feature = "screenshot")]
+pub(super) fn parse_css_pieces(
+    pieces: &[CssPiece<'_>],
+    css_bytes: usize,
+    viewport: (f32, f32),
+    media_type: diting_css::CssMediaType,
+    media_overrides: &diting_css::MediaOverrides,
+    env_sig: &str,
+    reg_props_snap: &[RegisteredPropEntry],
+) -> ParsedSheets {
+    #[cfg(test)]
+    LAST_PIECE_CACHE_STATS.with(|c| c.set((0, 0)));
+
+    if pieces.len() < 2 || !pieces.iter().any(|p| p.body().len() >= MIN_CACHEABLE_BYTES) {
+        return parse_concatenated(
+            pieces,
+            css_bytes,
+            viewport,
+            media_type,
+            media_overrides,
+            reg_props_snap,
+        );
+    }
+
+    let env_hash = {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        env_sig.hash(&mut h);
+        h.finish()
+    };
+
+    let mut plans: Vec<PiecePlan> = Vec::with_capacity(pieces.len());
+    let mut layer_pieces = 0usize;
+    let mut prop_pieces = 0usize;
+    let mut cache_hits = 0usize;
+    let mut cache_misses = 0usize;
+
+    for piece in pieces {
+        let body = piece.body();
+        let media = piece.media();
+        if body.len() >= MIN_CACHEABLE_BYTES {
+            let key = hash_piece_key(body, media, env_hash);
+            if let Some(hit) = PIECE_CACHE.with(|c| c.borrow_mut().get(&key)) {
+                if !hit.scan.clean_end {
+                    return parse_concatenated(
+                        pieces,
+                        css_bytes,
+                        viewport,
+                        media_type,
+                        media_overrides,
+                        reg_props_snap,
+                    );
+                }
+                if hit.scan.has_layer {
+                    layer_pieces += 1;
+                }
+                if hit.scan.has_property {
+                    prop_pieces += 1;
+                }
+                cache_hits += 1;
+                plans.push(PiecePlan::Cached(hit));
+                continue;
+            }
+            cache_misses += 1;
+            let scan = scan_css_piece(body, media);
+            if !scan.clean_end {
+                return parse_concatenated(
+                    pieces,
+                    css_bytes,
+                    viewport,
+                    media_type,
+                    media_overrides,
+                    reg_props_snap,
+                );
+            }
+            if scan.has_layer {
+                layer_pieces += 1;
+            }
+            if scan.has_property {
+                prop_pieces += 1;
+            }
+            plans.push(PiecePlan::Parse {
+                key: Some(key),
+                scan,
+            });
+        } else {
+            let scan = scan_css_piece(body, media);
+            if !scan.clean_end {
+                return parse_concatenated(
+                    pieces,
+                    css_bytes,
+                    viewport,
+                    media_type,
+                    media_overrides,
+                    reg_props_snap,
+                );
+            }
+            if scan.has_layer {
+                layer_pieces += 1;
+            }
+            if scan.has_property {
+                prop_pieces += 1;
+            }
+            plans.push(PiecePlan::Parse { key: None, scan });
+        }
+        if layer_pieces > 1 || prop_pieces > 1 {
+            return parse_concatenated(
+                pieces,
+                css_bytes,
+                viewport,
+                media_type,
+                media_overrides,
+                reg_props_snap,
+            );
+        }
+    }
+
+    enum ResolvedPiece {
+        Cached(Arc<CachedPiece>),
+        Owned {
+            scan: PieceScan,
+            rules: Vec<diting_css::ParsedRule>,
+            keyframes: diting_css::KeyframesMap,
+            containers: Vec<diting_css::ContainerRule>,
+            props_snap: diting_css::props::RegistrySnapshot,
+        },
+    }
+
+    let mut resolved: Vec<ResolvedPiece> = Vec::with_capacity(pieces.len());
+    let mut total_rules = 0usize;
+    let mut total_containers = 0usize;
+    for (piece, plan) in pieces.iter().zip(plans) {
+        match plan {
+            PiecePlan::Cached(cached) => {
+                total_rules += cached.rules.len();
+                total_containers += cached.containers.len();
+                resolved.push(ResolvedPiece::Cached(cached));
+            }
+            PiecePlan::Parse { key, scan } => {
+                let (rules, keyframes, containers, props_snap) = parse_single_piece(
+                    piece.body(),
+                    piece.media(),
+                    scan,
+                    viewport,
+                    media_type,
+                    media_overrides,
+                );
+                total_rules += rules.len();
+                total_containers += containers.len();
+                if let Some(cache_key) = key {
+                    let arc = Arc::new(CachedPiece {
+                        scan,
+                        rules,
+                        keyframes,
+                        containers,
+                        props_snap,
+                    });
+                    PIECE_CACHE.with(|c| c.borrow_mut().insert(cache_key, Arc::clone(&arc)));
+                    resolved.push(ResolvedPiece::Cached(arc));
+                } else {
+                    resolved.push(ResolvedPiece::Owned {
+                        scan,
+                        rules,
+                        keyframes,
+                        containers,
+                        props_snap,
+                    });
+                }
+            }
+        }
+    }
+
+    let mut all_rules = Vec::with_capacity(total_rules);
+    let mut all_keyframes = diting_css::KeyframesMap::new();
+    let mut all_containers = Vec::with_capacity(total_containers);
+    let mut prop_snap: Option<diting_css::props::RegistrySnapshot> = None;
+
+    for (piece, res) in pieces.iter().zip(resolved) {
+        let has_media_wrap = piece.media().is_some();
+        match res {
+            ResolvedPiece::Cached(c) => {
+                if !has_media_wrap
+                    && c.scan.has_group_at_rule
+                    && c.keyframes.keys().any(|k| all_keyframes.contains_key(k))
+                {
+                    return parse_concatenated(
+                        pieces,
+                        css_bytes,
+                        viewport,
+                        media_type,
+                        media_overrides,
+                        reg_props_snap,
+                    );
+                }
+                all_rules.extend(c.rules.iter().cloned());
+                all_containers.extend(c.containers.iter().cloned());
+                if has_media_wrap {
+                    for (k, v) in &c.keyframes {
+                        all_keyframes.entry(k.clone()).or_insert_with(|| v.clone());
+                    }
+                } else {
+                    for (k, v) in &c.keyframes {
+                        all_keyframes.insert(k.clone(), v.clone());
+                    }
+                }
+                if c.scan.has_property {
+                    prop_snap = Some(c.props_snap.clone());
+                }
+            }
+            ResolvedPiece::Owned {
+                scan,
+                rules,
+                keyframes,
+                containers,
+                props_snap,
+            } => {
+                if !has_media_wrap
+                    && scan.has_group_at_rule
+                    && keyframes.keys().any(|k| all_keyframes.contains_key(k))
+                {
+                    return parse_concatenated(
+                        pieces,
+                        css_bytes,
+                        viewport,
+                        media_type,
+                        media_overrides,
+                        reg_props_snap,
+                    );
+                }
+                all_rules.extend(rules);
+                all_containers.extend(containers);
+                if has_media_wrap {
+                    for (k, v) in keyframes {
+                        all_keyframes.entry(k).or_insert(v);
+                    }
+                } else {
+                    all_keyframes.extend(keyframes);
+                }
+                if scan.has_property {
+                    prop_snap = Some(props_snap);
+                }
+            }
+        }
+    }
+
+    diting_css::props::restore_snapshot(&prop_snap.unwrap_or_default());
+    diting_css::props::sync_js_entries(reg_props_snap);
+    let final_snap = diting_css::props::registry_snapshot();
+
+    #[cfg(test)]
+    LAST_PIECE_CACHE_STATS.with(|c| c.set((cache_hits, cache_misses)));
+    let _ = (cache_hits, cache_misses);
+
+    Arc::new((all_rules, all_keyframes, all_containers, final_snap))
+}

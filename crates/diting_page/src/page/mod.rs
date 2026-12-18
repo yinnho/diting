@@ -169,6 +169,20 @@ struct IdentityDefaults {
     language: (String, bool),
 }
 
+/// Trailing #66 busy-window anchor and consecutive deep-backlog exemption
+/// state. Reset to `None` on realm swap (`init_js`) and cool-down unfreeze.
+#[derive(Clone, Copy)]
+pub(super) struct BusyMark {
+    pub(super) start: tokio::time::Instant,
+    pub(super) active_ns: u64,
+    /// Consecutive busy windows exempted due to deep macrotask backlog or
+    /// in-flight fetches. Resets on any cool window, throttle engagement, or
+    /// realm swap so a runaway tab cannot self-exempt indefinitely.
+    pub(super) consecutive_exemptions: u8,
+    /// Cumulative wall-clock duration covered by those consecutive exemptions.
+    pub(super) exempt_elapsed: tokio::time::Duration,
+}
+
 pub struct Page {
     pub id: String,
     /// Upstream frame-realm identifier: one Page can host sub-frame realms
@@ -394,15 +408,17 @@ pub struct Page {
     /// first clean idle settle.
     storm_backoff_ms: u64,
     storm_hot_until: Option<tokio::time::Instant>,
-    /// #66 busy-storm accounting: (window start, `v8_active_ns` at window
-    /// start). Every idle-pump iteration diffs the runtime's cumulative
-    /// poll-execution time against this mark; when a trailing window of
-    /// `js_busy_limit_secs()` (default 30s) shows ≥40% of wall time spent
-    /// inside `poll_event_loop`, the realm froze. Such a burner never fires
-    /// a watchdog (every callback stays under budget) and never reports
-    /// idle (self-rescheduling driver), so the storm backoff above can't
-    /// see it — measured 45-48% of a core for as long as the session lives.
-    busy_mark: Option<(tokio::time::Instant, u64)>,
+    /// #66 busy-storm accounting: window anchor (`start`, `active_ns`) plus
+    /// consecutive deep-backlog exemption tracking. Every idle-pump iteration
+    /// diffs the runtime's cumulative poll-execution time against this mark;
+    /// when a trailing window of `js_busy_limit_secs()` (default 30s) shows
+    /// ≥40% of wall time spent inside `poll_event_loop`, the realm throttles
+    /// (after at most a bounded number of deep-backlog exemptions). Such a
+    /// burner never fires a watchdog (every callback stays under budget) and
+    /// never reports idle (self-rescheduling driver), so the storm backoff
+    /// above can't see it — measured 45-48% of a core for as long as the
+    /// session lives.
+    busy_mark: Option<BusyMark>,
     /// Set when the busy window tripped: the idle pump throttles to bounded
     /// 50ms bursts (≈25% duty) instead of free-running. Commands still run;
     /// a cool burst clears this without a document swap (#240), a session

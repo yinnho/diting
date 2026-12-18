@@ -78,13 +78,26 @@ fn is_negative_scroll_axis(
     el: Local<'_, v8::Object>,
     axis_x: bool,
 ) -> bool {
-    let (wm, is_rtl) = writing_mode_and_rtl(scope, global, el);
+    let Some(cs) = call_global(scope, global, "getComputedStyle", &[el.into()])
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return false;
+    };
+    let wm = cs_str(scope, cs, "writingMode");
     if axis_x {
-        matches!(wm.as_str(), "vertical-rl" | "sideways-rl") || (wm == "horizontal-tb" && is_rtl)
+        if matches!(wm.as_str(), "vertical-rl" | "sideways-rl") {
+            return true;
+        }
+        if wm.is_empty() || wm == "horizontal-tb" {
+            return cs_str(scope, cs, "direction") == "rtl";
+        }
+        false
     } else {
         match wm.as_str() {
-            "vertical-rl" | "vertical-lr" | "sideways-rl" => is_rtl,
-            "sideways-lr" => !is_rtl,
+            "vertical-rl" | "vertical-lr" | "sideways-rl" => {
+                cs_str(scope, cs, "direction") == "rtl"
+            }
+            "sideways-lr" => cs_str(scope, cs, "direction") != "rtl",
             _ => false,
         }
     }
@@ -201,6 +214,36 @@ pub(super) unsafe extern "C" fn cb_fire_scroll_timer(info: *const FunctionCallba
     }
 }
 
+fn resolve_scroll_target_and_vp<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    ops: Option<Local<'_, v8::Object>>,
+    el: Local<'s, v8::Object>,
+) -> (Local<'s, v8::Object>, bool, Local<'s, v8::Value>) {
+    let nid = nid_val(scope, el);
+    if nid.is_number() {
+        if let Some(o) = ops {
+            if let Some(raw) = call_method(scope, o, "op_raw_tag_name", &[nid])
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+            {
+                if !raw.eq_ignore_ascii_case("body") {
+                    let is_vp = raw.eq_ignore_ascii_case("html") && is_viewport_root(scope, el);
+                    return (el, is_vp, nid);
+                }
+            }
+        }
+    }
+    let t = root_scroller(scope, global, el);
+    let is_vp = is_viewport_root(scope, t);
+    let t_nid = if t.strict_equals(el.into()) {
+        nid
+    } else {
+        nid_val(scope, t)
+    };
+    (t, is_vp, t_nid)
+}
+
 // mode: 0 = scrollTop (y), 1 = scrollLeft (x)
 pub(super) unsafe extern "C" fn cb_el_scroll_pos_get(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
@@ -210,40 +253,50 @@ pub(super) unsafe extern "C" fn cb_el_scroll_pos_get(info: *const FunctionCallba
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
     let is_x = args.data().int32_value(scope).unwrap_or(0) != 0;
-    let t = root_scroller(scope, global, args.this());
-    if !is_viewport_root(scope, t) && has_no_layout_box(scope, global, t) {
+    let ops = ops_obj(scope, global);
+    let (t, is_vp, nid) = resolve_scroll_target_and_vp(scope, global, ops, args.this());
+    let pk = neg_scroll_key(scope, is_x);
+    let neg_v = t
+        .get_private(scope, pk)
+        .and_then(|v| v.number_value(scope))
+        .filter(|n| n.is_finite())
+        .unwrap_or(0.0);
+    let (pos_val_opt, pos_v) = if nid.is_null_or_undefined() {
+        (None, 0.0)
+    } else {
+        let op = if is_x {
+            "op_get_scroll_x"
+        } else {
+            "op_get_scroll_y"
+        };
+        let is_main_vp = is_vp && !is_iframe_doc_fast(scope, global, t);
+        let ir = v8::Boolean::new(scope, is_main_vp);
+        let raw = ops.and_then(|o| call_method(scope, o, op, &[nid, ir.into()]));
+        let num = raw
+            .and_then(|v| v.number_value(scope))
+            .filter(|n| n.is_finite())
+            .unwrap_or(0.0);
+        (raw, num)
+    };
+    // Unscrolled element on both positive and negative tracks always yields 0,
+    // regardless of display:none, disconnected state, or RTL/writing-mode.
+    if neg_v == 0.0 && pos_v == 0.0 {
+        rv.set(v8::Integer::new(scope, 0).into());
+        return;
+    }
+    if !is_vp && has_no_layout_box(scope, global, t) {
         rv.set(v8::Integer::new(scope, 0).into());
         return;
     }
     if is_negative_scroll_axis(scope, global, t, is_x) {
-        let pk = neg_scroll_key(scope, is_x);
-        let v = t
-            .get_private(scope, pk)
-            .and_then(|v| v.number_value(scope))
-            .filter(|n| n.is_finite())
-            .unwrap_or(0.0);
-        rv.set(v8::Number::new(scope, v).into());
+        rv.set(v8::Number::new(scope, neg_v).into());
         return;
     }
-    let nid = nid_val(scope, t);
-    if nid.is_null_or_undefined() {
-        rv.set(v8::Integer::new(scope, 0).into());
-        return;
-    }
-    let op = if is_x {
-        "op_get_scroll_x"
+    if let Some(v) = pos_val_opt {
+        rv.set(v);
     } else {
-        "op_get_scroll_y"
-    };
-    let is_main_vp = is_viewport_root(scope, t) && !is_iframe_doc_fast(scope, global, t);
-    let ir = v8::Boolean::new(scope, is_main_vp);
-    if let Some(ops) = ops_obj(scope, global) {
-        if let Some(v) = call_method(scope, ops, op, &[nid, ir.into()]) {
-            rv.set(v);
-            return;
-        }
+        rv.set(v8::Integer::new(scope, 0).into());
     }
-    rv.set(v8::Integer::new(scope, 0).into());
 }
 
 pub(super) unsafe extern "C" fn cb_el_scroll_pos_set(info: *const FunctionCallbackInfo) {

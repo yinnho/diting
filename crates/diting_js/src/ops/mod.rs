@@ -9,6 +9,8 @@ pub(crate) use fetch_ops::{
     IDLE_NON_CDP_JS_BODY_TOTAL_BYTE_LIMIT, NON_CDP_JS_BODY_ENTRY_LIMIT,
 };
 #[cfg(feature = "screenshot")]
+pub(crate) use layout_run::clear_thread_sheet_piece_cache;
+#[cfg(feature = "screenshot")]
 pub(crate) use layout_run::export_computed_styles_map;
 #[cfg(feature = "screenshot")]
 pub use layout_run::text_ink_extent;

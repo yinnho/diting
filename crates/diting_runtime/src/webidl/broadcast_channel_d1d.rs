@@ -9,6 +9,9 @@ use super::finalize_window::{
     alloc_patch_slot as alloc_win_slot, define_accessor as define_win_acc, make_native_fn,
     read_patch_slot as read_win_slot, wm_get, wm_set, RawCb,
 };
+use super::intersection_api::observer_cache::{
+    current_ro_stamp, is_node_in_other_doc, RoPassCache,
+};
 use super::tail_chrome157::make_ctor;
 use super::tail_dom_canvas::{alloc_patch_slot, new_wm, read_patch_slot};
 use super::value_families::{build_iface, is_instance_of_global, parse_optional_dict, seal_iface};
@@ -38,6 +41,37 @@ fn ro_ctx<'s>(
     global
         .get_private(scope, sym)
         .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+}
+
+fn ro_priv_key<'s>(scope: &mut v8::PinScope<'s, '_>, name: &str) -> Local<'s, v8::Private> {
+    let k = v8_str(scope, name);
+    v8::Private::for_api(scope, Some(k))
+}
+
+fn ro_get_last_stamp(scope: &mut v8::PinScope<'_, '_>, ro: Local<'_, v8::Object>) -> String {
+    let pk = ro_priv_key(scope, "diting.ro.lastStamp");
+    ro.get_private(scope, pk)
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default()
+}
+
+fn ro_set_last_stamp(scope: &mut v8::PinScope<'_, '_>, ro: Local<'_, v8::Object>, stamp: &str) {
+    let pk = ro_priv_key(scope, "diting.ro.lastStamp");
+    let sv = v8_str(scope, stamp);
+    let _ = ro.set_private(scope, pk, sv.into());
+}
+
+fn ro_has_iframe_target(scope: &mut v8::PinScope<'_, '_>, ro: Local<'_, v8::Object>) -> bool {
+    let pk = ro_priv_key(scope, "diting.ro.hasIframeTarget");
+    ro.get_private(scope, pk)
+        .is_some_and(|v| v.boolean_value(scope))
+}
+
+fn ro_set_iframe_target(scope: &mut v8::PinScope<'_, '_>, ro: Local<'_, v8::Object>, val: bool) {
+    let pk = ro_priv_key(scope, "diting.ro.hasIframeTarget");
+    let bv = v8::Boolean::new(scope, val);
+    let _ = ro.set_private(scope, pk, bv.into());
 }
 
 pub(super) unsafe extern "C" fn cb_roe_illegal_ctor(info: *const FunctionCallbackInfo) {
@@ -194,6 +228,7 @@ fn ensure_ro_mo_wired(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object
     let Some(mo) = mo_ctor.new_instance(tc, &[mo_cb.into()]) else {
         return;
     };
+    super::history_mo_d1i::mo_mark_signal_only(tc, mo);
     let opts = v8::Object::new(tc);
     let tr: Local<v8::Value> = v8::Boolean::new(tc, true).into();
     for k in ["attributes", "childList", "characterData", "subtree"] {
@@ -227,8 +262,19 @@ pub(super) unsafe extern "C" fn cb_ro_mo_cb(info: *const FunctionCallbackInfo) {
     if live.length() == 0 {
         return;
     }
-    ctx.set_index(scope, 6, v8::Boolean::new(scope, true).into());
     let global = scope.get_current_context().global(scope);
+    let last_clean = ctx
+        .get_index(scope, 7)
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    if !last_clean.is_empty() {
+        let cur = current_ro_stamp(scope, global);
+        if !cur.is_empty() && cur == last_clean {
+            return;
+        }
+    }
+    ctx.set_index(scope, 6, v8::Boolean::new(scope, true).into());
     if let Some(cb) = v8::Function::builder_raw(cb_ro_timer)
         .data(ctx.into())
         .constructor_behavior(v8::ConstructorBehavior::Throw)
@@ -277,9 +323,10 @@ fn ro_fire_batch(
     scope: &mut v8::PinScope<'_, '_>,
     this: Local<v8::Object>,
     targets: &[Local<v8::Object>],
-) {
+    pass_cache: &mut RoPassCache,
+) -> bool {
     if targets.is_empty() {
-        return;
+        return false;
     }
     let ck = v8_str(scope, "_connected");
     if !this
@@ -287,31 +334,31 @@ fn ro_fire_batch(
         .map(|v| v.boolean_value(scope))
         .unwrap_or(false)
     {
-        return;
+        return false;
     }
     let global = scope.get_current_context().global(scope);
     let Some(ctx) = ro_ctx(scope, global) else {
-        return;
+        return false;
     };
     let sent = get_prop(scope, this, "_sent").and_then(|v| Local::<v8::Object>::try_from(v).ok());
     let boxes = get_prop(scope, this, "_boxes").and_then(|v| Local::<v8::Object>::try_from(v).ok());
     let records = v8::Array::new(scope, 0);
     let mut count = 0u32;
     for &target in targets {
-        if let Some(entry) =
-            super::intersection_geom::build_resize_entry(scope, global, ctx, sent, boxes, target)
-        {
+        if let Some(entry) = super::intersection_geom::build_resize_entry(
+            scope, global, ctx, sent, boxes, target, pass_cache,
+        ) {
             records.set_index(scope, count, entry.into());
             count += 1;
         }
     }
     if count == 0 {
-        return;
+        return false;
     }
     let Some(cb) =
         get_prop(scope, this, "_callback").and_then(|v| Local::<v8::Function>::try_from(v).ok())
     else {
-        return;
+        return false;
     };
     v8::tc_scope!(let tc, scope);
     let _ = cb.call(tc, this.into(), &[records.into(), this.into()]);
@@ -326,6 +373,7 @@ fn ro_fire_batch(
             let _ = rf.call(tc, global.into(), &[exc]);
         }
     }
+    true
 }
 
 pub(super) unsafe extern "C" fn cb_ro_fire_for(info: *const FunctionCallbackInfo) {
@@ -348,7 +396,8 @@ pub(super) unsafe extern "C" fn cb_ro_fire_for(info: *const FunctionCallbackInfo
                 batch.push(el);
             }
         }
-        ro_fire_batch(scope, args.this(), &batch);
+        let mut pass_cache = RoPassCache::default();
+        let _ = ro_fire_batch(scope, args.this(), &batch, &mut pass_cache);
     }
 }
 
@@ -382,7 +431,18 @@ pub(super) unsafe extern "C" fn cb_ro_microtask(info: *const FunctionCallbackInf
             }
         }
     }
-    ro_fire_batch(scope, ro, &batch);
+    let global = scope.get_current_context().global(scope);
+    let all_targets = targets.size() == batch.len();
+    let stamp_before = if all_targets && !ro_has_iframe_target(scope, ro) {
+        current_ro_stamp(scope, global)
+    } else {
+        String::new()
+    };
+    let mut pass_cache = RoPassCache::default();
+    let fired = ro_fire_batch(scope, ro, &batch, &mut pass_cache);
+    if !stamp_before.is_empty() && (!fired || current_ro_stamp(scope, global) == stamp_before) {
+        ro_set_last_stamp(scope, ro, &stamp_before);
+    }
 }
 
 pub(super) unsafe extern "C" fn cb_ro_timer(info: *const FunctionCallbackInfo) {
@@ -400,6 +460,19 @@ pub(super) unsafe extern "C" fn cb_ro_timer(info: *const FunctionCallbackInfo) {
     else {
         return;
     };
+    if live.length() == 0 {
+        return;
+    }
+    let global = scope.get_current_context().global(scope);
+    let stamp_start = current_ro_stamp(scope, global);
+    let last_clean = ctx
+        .get_index(scope, 7)
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    if !stamp_start.is_empty() && last_clean == stamp_start {
+        return;
+    }
     let mut obs_list = Vec::with_capacity(live.length() as usize);
     for i in 0..live.length() {
         if let Some(ro) = live
@@ -409,7 +482,14 @@ pub(super) unsafe extern "C" fn cb_ro_timer(info: *const FunctionCallbackInfo) {
             obs_list.push(ro);
         }
     }
+    let mut pass_cache = RoPassCache::default();
+    let mut cur_stamp = stamp_start.clone();
+    let mut any_iframe = false;
+    let mut stamp_changed = false;
     for ro in obs_list {
+        if scope.is_execution_terminating() {
+            return;
+        }
         let connected = get_prop(scope, ro, "_connected").is_some_and(|v| v.boolean_value(scope));
         if !connected {
             continue;
@@ -422,6 +502,13 @@ pub(super) unsafe extern "C" fn cb_ro_timer(info: *const FunctionCallbackInfo) {
         if targets.size() == 0 {
             continue;
         }
+        let has_iframe = ro_has_iframe_target(scope, ro);
+        if has_iframe {
+            any_iframe = true;
+        }
+        if !has_iframe && !cur_stamp.is_empty() && ro_get_last_stamp(scope, ro) == cur_stamp {
+            continue;
+        }
         let arr = targets.as_array(scope);
         let mut batch = Vec::with_capacity(arr.length() as usize);
         for i in 0..arr.length() {
@@ -432,7 +519,28 @@ pub(super) unsafe extern "C" fn cb_ro_timer(info: *const FunctionCallbackInfo) {
                 batch.push(el);
             }
         }
-        ro_fire_batch(scope, ro, &batch);
+        let fired = ro_fire_batch(scope, ro, &batch, &mut pass_cache);
+        if !has_iframe && !cur_stamp.is_empty() {
+            ro_set_last_stamp(scope, ro, &cur_stamp);
+        }
+        if fired {
+            pass_cache.clear();
+            let next_stamp = current_ro_stamp(scope, global);
+            if next_stamp != stamp_start {
+                stamp_changed = true;
+            }
+            cur_stamp = next_stamp;
+        }
+    }
+    let clean_ok = !any_iframe
+        && !stamp_changed
+        && !stamp_start.is_empty()
+        && current_ro_stamp(scope, global) == stamp_start;
+    if clean_ok {
+        let sv = v8_str(scope, &stamp_start);
+        ctx.set_index(scope, 7, sv.into());
+    } else {
+        ctx.set_index(scope, 7, v8::String::empty(scope).into());
     }
 }
 
@@ -522,6 +630,13 @@ pub(super) unsafe extern "C" fn cb_ro_observe(info: *const FunctionCallbackInfo)
         get_prop(scope, this, "_pending").and_then(|v| Local::<v8::Set>::try_from(v).ok())
     {
         let _ = pending.add(scope, el.into());
+    }
+    ro_set_last_stamp(scope, this, "");
+    if let Some(ctx) = ro_ctx(scope, global) {
+        ctx.set_index(scope, 7, v8::String::empty(scope).into());
+    }
+    if is_node_in_other_doc(scope, global, el) {
+        ro_set_iframe_target(scope, this, true);
     }
     ensure_ro_live(scope, global, this);
     ensure_ro_mo_wired(scope, global);
@@ -621,6 +736,8 @@ pub(super) unsafe extern "C" fn cb_ro_disconnect(info: *const FunctionCallbackIn
             this.set(scope, k.into(), wm.into());
         }
     }
+    ro_set_last_stamp(scope, this, "");
+    ro_set_iframe_target(scope, this, false);
     remove_ro_live(scope, global, this);
 }
 
@@ -682,8 +799,8 @@ pub fn install_resize_observer(scope: &mut v8::PinScope<'_, '_>, global: Local<v
     }
     seal_iface(scope, s_ctor, sp);
 
-    // Context array: [ep, entry_wm, sp, size_wm, live_arr, mo_wm, raf_queued]
-    let ctx = v8::Array::new(scope, 7);
+    // Context array: [ep, entry_wm, sp, size_wm, live_arr, mo_wm, raf_queued, last_clean_stamp]
+    let ctx = v8::Array::new(scope, 8);
     ctx.set_index(scope, 0, ep.into());
     ctx.set_index(scope, 1, entry_wm.into());
     ctx.set_index(scope, 2, sp.into());
@@ -691,6 +808,7 @@ pub fn install_resize_observer(scope: &mut v8::PinScope<'_, '_>, global: Local<v
     ctx.set_index(scope, 4, v8::Array::new(scope, 0).into());
     ctx.set_index(scope, 5, mo_wm.into());
     ctx.set_index(scope, 6, v8::Boolean::new(scope, false).into());
+    ctx.set_index(scope, 7, v8::String::empty(scope).into());
     let ck = v8_str(scope, "__diting_ro_ctx");
     let sym = v8::Private::for_api(scope, Some(ck));
     let _ = global.set_private(scope, sym, ctx.into());

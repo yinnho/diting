@@ -656,6 +656,11 @@ unsafe extern "C" fn cb_iframe_win_ctor(info: *const FunctionCallbackInfo) {
     {
         if let Some(fresh_cer) = cer_ctor.new_instance(scope, &[]) {
             set_prop(scope, fresh_cer, "_ownerDoc", doc);
+            super::domcore_node_d2::raise_foreign_doc_state(
+                scope,
+                global,
+                super::domcore_node_d2::FOREIGN_DOC_DETACHED,
+            );
             set_prop(scope, this, "customElements", fresh_cer.into());
             if let Ok(dobj) = Local::<v8::Object>::try_from(doc) {
                 set_prop(scope, dobj, "_customElementRegistry", fresh_cer.into());

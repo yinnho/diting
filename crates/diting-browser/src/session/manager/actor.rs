@@ -396,6 +396,8 @@ pub(super) async fn run_session_actor_task(
                 let mut layout_idle_ms: u64 = 0;
                 #[cfg(feature = "screenshot")]
                 let mut layout_cache_seen_at: Option<std::time::Instant> = None;
+                #[cfg(feature = "screenshot")]
+                let mut layout_parse_idle_since: Option<std::time::Instant> = None;
                 // #70: the background-budget clock — time since the last
                 // command, and the timer level currently applied.
                 let background_after = diting::env_knobs::background_after_secs();
@@ -512,7 +514,11 @@ pub(super) async fn run_session_actor_task(
                                     layout_idle_ms = 0;
                                 }
                             }
+                            let realm_before_nav = actor.page.inner.realm_epoch;
                             actor.follow_page_navigation().await;
+                            if actor.page.inner.realm_epoch != realm_before_nav {
+                                timer_background = 0;
+                            }
                             // A document.write outside any command — a
                             // timer's, a promise's — is owed its events the
                             // same way; nobody's reply will carry them.
@@ -527,11 +533,10 @@ pub(super) async fn run_session_actor_task(
                             } else {
                                 drain_budget = drain_budget.saturating_sub(elapsed_ms.max(slice_ms));
                             }
-                            // #278 on-demand layout: release memoized layout/style/parse
-                            // caches whenever `has_layout_caches()` is true and the
-                            // session has been idle for >= 200ms with no in-flight async
-                            // work (with a 1s backstop against noisy non-layout intervals),
-                            // so background timer rebounds are automatically reclaimed.
+                            // #278 two-tier idle layout release: Tier 1 (200ms quiet / 1s
+                            // backstop) drops heavy per-run layout/geometry/style maps while
+                            // keeping CSS parse & DomTree match/style-memo caches warm across
+                            // active ~1s timers; Tier 2 (5s deep quiet) releases the rest.
                             #[cfg(feature = "screenshot")]
                             {
                                 let async_busy = actor.page.inner.has_pending_async_work();
@@ -541,23 +546,41 @@ pub(super) async fn run_session_actor_task(
                                     layout_idle_ms = 0;
                                 }
                                 if diting::env_knobs::layout_release() {
-                                    if actor.page.inner.has_layout_caches() {
+                                    let cmd_idle = last_command_at.elapsed();
+                                    if actor.page.inner.has_layout_run_caches() {
+                                        layout_parse_idle_since = None;
                                         let seen_at = *layout_cache_seen_at
                                             .get_or_insert_with(std::time::Instant::now);
                                         let quiet_ready = layout_idle_ms >= 200
-                                            && last_command_at.elapsed()
-                                                >= std::time::Duration::from_millis(200);
-                                        let noisy_backstop = last_command_at.elapsed()
+                                            && cmd_idle >= std::time::Duration::from_millis(200);
+                                        let noisy_backstop = cmd_idle
                                             >= std::time::Duration::from_millis(1000)
                                             && seen_at.elapsed()
                                                 >= std::time::Duration::from_millis(1000);
                                         if !async_busy && (quiet_ready || noisy_backstop) {
-                                            actor.page.inner.release_layout();
+                                            actor.page.inner.release_layout_run();
                                             crate::release_mem::release_to_os();
                                             layout_cache_seen_at = None;
+                                            layout_parse_idle_since = Some(std::time::Instant::now());
                                         }
                                     } else {
                                         layout_cache_seen_at = None;
+                                        let tier2_wait = std::time::Duration::from_secs(5);
+                                        if actor.page.inner.has_layout_parse_caches() {
+                                            let idle_since = *layout_parse_idle_since
+                                                .get_or_insert_with(std::time::Instant::now);
+                                            if !async_busy
+                                                && idle_since.elapsed() >= tier2_wait
+                                                && cmd_idle >= tier2_wait
+                                                && !actor.page.inner.has_recent_layout_solve(tier2_wait)
+                                            {
+                                                actor.page.inner.release_layout();
+                                                crate::release_mem::release_to_os();
+                                                layout_parse_idle_since = None;
+                                            }
+                                        } else {
+                                            layout_parse_idle_since = None;
+                                        }
                                     }
                                 }
                             }
@@ -582,7 +605,7 @@ pub(super) async fn run_session_actor_task(
                                 actor.page.band_frame_cache = None;
                                 crate::release_mem::release_to_os();
                             }
-                            if background_after > 0 {
+                            if background_after > 0 && actor.pending_awaits.is_empty() {
                                 let idle = last_command_at.elapsed().as_secs();
                                 let level = if idle >= 2 * background_after {
                                     2
@@ -752,6 +775,7 @@ pub(super) async fn run_session_actor_task(
                     {
                         layout_idle_ms = 0;
                         layout_cache_seen_at = None;
+                        layout_parse_idle_since = None;
                     }
                     last_command_at = std::time::Instant::now();
                     drain_budget = 1500;

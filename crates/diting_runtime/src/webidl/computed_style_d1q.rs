@@ -169,8 +169,12 @@ pub(super) fn is_empty_computed_style(
     if el.is_null_or_undefined() {
         return false;
     }
-    if get_prop(scope, eo, "_nid").is_none_or(|v| v.is_null_or_undefined()) {
+    let Some(nid) = get_prop(scope, eo, "_nid").filter(|v| !v.is_null_or_undefined()) else {
         return false;
+    };
+    let global = scope.get_current_context().global(scope);
+    if let Some(conn) = super::domcore_node_d2::main_doc_connected_fast(scope, global, nid) {
+        return !conn;
     }
     let doc_opt = get_prop(scope, eo, "ownerDocument")
         .filter(|v| v.is_object() && !v.is_null())
@@ -334,14 +338,19 @@ fn el_nid_and_arg2(
     if nid_i < 0 {
         return None;
     }
-    let vp_suffix = get_prop(scope, el_o, "ownerDocument")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .filter(|d| get_prop(scope, *d, "_iframeEl").is_some_and(|v| v.is_object()))
-        .and_then(|_| call_global(scope, global, "_ditingIframeViewport", &[el]))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|ivp| get_prop(scope, ivp, "arg"))
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope));
+    let vp_suffix =
+        if super::domcore_node_d2::main_doc_connected_fast(scope, global, nid_v).is_none() {
+            get_prop(scope, el_o, "ownerDocument")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .filter(|d| get_prop(scope, *d, "_iframeEl").is_some_and(|v| v.is_object()))
+                .and_then(|_| call_global(scope, global, "_ditingIframeViewport", &[el]))
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(|ivp| get_prop(scope, ivp, "arg"))
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+        } else {
+            None
+        };
     let arg2 = match (pseudo_name, vp_suffix) {
         (Some(p), Some(vp)) => format!("{p}|vp={vp}"),
         (None, Some(vp)) => format!("|vp={vp}"),
@@ -622,10 +631,10 @@ pub(super) fn lookup_prop(
     ctx: Local<'_, v8::Array>,
     raw_prop: &str,
 ) -> String {
-    let base = lookup_prop_base(scope, global, ctx, raw_prop);
     if is_empty_computed_style(scope, ctx) {
-        return base;
+        return String::new();
     }
+    let base = lookup_prop_base(scope, global, ctx, raw_prop);
     let el = ctx
         .get_index(scope, 0)
         .unwrap_or_else(|| v8::undefined(scope).into());
@@ -726,9 +735,6 @@ fn lookup_prop_base(
     ctx: Local<'_, v8::Array>,
     raw_prop: &str,
 ) -> String {
-    if is_empty_computed_style(scope, ctx) {
-        return String::new();
-    }
     let el = ctx
         .get_index(scope, 0)
         .unwrap_or_else(|| v8::undefined(scope).into());

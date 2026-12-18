@@ -54,6 +54,13 @@ pub fn register_thread_release_hook(hook: fn()) {
     let _ = THREAD_RELEASE_HOOK.set(hook);
 }
 
+/// Clear thread-local engine caches owned by `diting_js` (e.g. per-sheet CSS
+/// parse cache) on the calling thread.
+pub fn clear_thread_caches() {
+    #[cfg(feature = "screenshot")]
+    ops::clear_thread_sheet_piece_cache();
+}
+
 /// Clear thread-local engine caches on an exiting worker thread and invoke the
 /// registered allocator reclamation hook (if any) so abandoned thread heaps
 /// purge promptly back to the OS.
@@ -63,6 +70,7 @@ pub(crate) fn cleanup_worker_thread_exit() {
     diting_css::clear_thread_layer_table();
     #[cfg(feature = "screenshot")]
     diting_layout::clear_thread_text_caches();
+    clear_thread_caches();
     if let Some(hook) = THREAD_RELEASE_HOOK.get() {
         hook();
     }

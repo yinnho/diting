@@ -3,9 +3,19 @@
 //! burst rate limit. Split from navigate.rs (11f) when it crossed the
 //! god-file cap; behavior unchanged.
 
-use super::Page;
+use super::{BusyMark, Page};
 
 impl Page {
+    /// Maximum consecutive busy windows a realm with deep macrotask backlog or
+    /// in-flight fetches may be exempted before #66 engages the 25% duty
+    /// throttle. Covers legitimate multi-window SPA boots while guaranteeing a
+    /// runaway page (e.g. slow layout piling up timers past 20) cannot pin a
+    /// CPU core indefinitely.
+    const MAX_BUSY_EXEMPTIONS: u8 = 2;
+    /// Tighter cap for extreme continuous burn (≥90% duty): allow 1 grace
+    /// window for initial page load, then engage the 25% throttle on the next
+    /// consecutive ≥90% window so a 99% core burner never spins past ~2 windows.
+    const MAX_EXTREME_BUSY_EXEMPTIONS: u8 = 1;
     /// Default quiet grace parked after `settle_until_idle` reports quiescence
     /// with no in-flight fetches or pending async module/script/worker work.
     /// Short enough that post-RPC idle layout release fires in ~200ms rather
@@ -215,6 +225,43 @@ impl Page {
             .is_some_and(|js| js.with_state(|st| st.has_layout_caches()))
     }
 
+    /// Whether the live JS realm holds Tier 1 per-run layout/geometry/style/XPath
+    /// caches that [`Self::release_layout_run`] reclaims.
+    #[cfg(feature = "screenshot")]
+    pub fn has_layout_run_caches(&self) -> bool {
+        self.js
+            .as_ref()
+            .is_some_and(|js| js.with_state(|st| st.has_layout_run_caches()))
+    }
+
+    /// Whether the live JS realm holds Tier 2 stylesheet-parse caches that
+    /// [`Self::release_layout`] reclaims after deep quiet.
+    #[cfg(feature = "screenshot")]
+    pub fn has_layout_parse_caches(&self) -> bool {
+        self.js
+            .as_ref()
+            .is_some_and(|js| js.with_state(|st| st.has_layout_parse_caches()))
+    }
+
+    /// Whether a layout or style solve ran within `within`, even if a trailing
+    /// DOM mutation or Tier 1 release already dropped the per-run caches.
+    #[cfg(feature = "screenshot")]
+    pub fn has_recent_layout_solve(&self, within: std::time::Duration) -> bool {
+        self.js
+            .as_ref()
+            .is_some_and(|js| js.with_state(|st| st.has_recent_layout_solve(within)))
+    }
+
+    /// #278 Tier 1 layout release: drop heavy per-run geometry, paint, style,
+    /// and XPath caches (rev-quiet) while keeping CSS parse and `DomTree`
+    /// selector-match/style-memo caches warm across active ~1s timers.
+    #[cfg(feature = "screenshot")]
+    pub fn release_layout_run(&self) {
+        if let Some(js) = self.js.as_ref() {
+            js.with_state(|st| st.release_layout_run_quiet());
+        }
+    }
+
     /// Pure-Rust check for in-flight HTTP requests or async JS module/script/
     /// worker loads (zero V8 evaluation).
     pub fn has_pending_async_work(&self) -> bool {
@@ -241,15 +288,32 @@ impl Page {
         let Some(js) = &self.js else { return false };
         let now = tokio::time::Instant::now();
         let active = js.v8_active_ns();
-        let Some((t0, a0)) = self.busy_mark else {
-            self.busy_mark = Some((now, active));
+        self.eval_busy_window(limit_secs, now, active)
+    }
+
+    fn eval_busy_window(
+        &mut self,
+        limit_secs: u64,
+        now: tokio::time::Instant,
+        active: u64,
+    ) -> bool {
+        if limit_secs == 0 || self.js.is_none() {
+            return false;
+        }
+        let Some(mark) = self.busy_mark else {
+            self.busy_mark = Some(BusyMark {
+                start: now,
+                active_ns: active,
+                consecutive_exemptions: 0,
+                exempt_elapsed: tokio::time::Duration::ZERO,
+            });
             return false;
         };
-        let elapsed = now - t0;
+        let elapsed = now.saturating_duration_since(mark.start);
         if elapsed < tokio::time::Duration::from_secs(limit_secs) {
             return false;
         }
-        let gained = active.saturating_sub(a0);
+        let gained = active.saturating_sub(mark.active_ns);
         // 40%, not 80: an interval burner's in-engine duty tops out around
         // 46-60% (measured — each 40ms tick lands ~78ms apart once timer
         // dispatch latency is paid), so a peak-shaped threshold never fires
@@ -257,7 +321,12 @@ impl Page {
         // two-fifths of a 30s window inside poll_event_loop is half a core
         // burned for half a minute, which no legitimate idle page does.
         let hot = gained as u128 >= elapsed.as_nanos() * 2 / 5;
-        self.busy_mark = Some((now, active));
+        self.busy_mark = Some(BusyMark {
+            start: now,
+            active_ns: active,
+            consecutive_exemptions: 0,
+            exempt_elapsed: tokio::time::Duration::ZERO,
+        });
         // Duty % rides every freeze (and near-freeze) line: the threshold is
         // tuned against real page measurements, and this number is the only
         // way to see how close a legitimate heavy page came to the cliff.
@@ -277,15 +346,45 @@ impl Page {
             // stretch itself feeds the next window's duty — a metastable
             // amplifier. Real browsers never throttle a foreground page
             // that is still chewing through loading work; neither do we.
-            // A queue-flooding burner can evade, but the nesting clamp
-            // floors its re-feed at 4ms and the watchdog still bounds each
-            // task — the exemption costs at most one hot core, never a
-            // wedge.
+            //
+            // Cap consecutive exemptions: a slow-layout feedback loop (e.g.
+            // X.com 1.3s/task) causes timer callbacks to pile up past 20,
+            // making the witness stay true forever and pinning a core at 99%.
+            // Allow 1 grace window at ≥90% duty (2 windows at 40–89%) and
+            // bound cumulative exempted wall time, then engage the 25% throttle.
+            let max_exemptions = if duty_pct >= 90 {
+                Self::MAX_EXTREME_BUSY_EXEMPTIONS
+            } else {
+                Self::MAX_BUSY_EXEMPTIONS
+            };
+            let max_exempt_dur = tokio::time::Duration::from_secs(
+                limit_secs.saturating_mul(u64::from(max_exemptions)),
+            );
             if self.realm_has_deep_backlog() {
+                if mark.consecutive_exemptions < max_exemptions
+                    && mark.exempt_elapsed < max_exempt_dur
+                {
+                    let next_count = mark.consecutive_exemptions.saturating_add(1);
+                    let next_elapsed = mark.exempt_elapsed.saturating_add(elapsed);
+                    self.busy_mark = Some(BusyMark {
+                        start: now,
+                        active_ns: active,
+                        consecutive_exemptions: next_count,
+                        exempt_elapsed: next_elapsed,
+                    });
+                    tracing::warn!(
+                        "#66: {duty_pct}% duty but macrotask backlog is deep — real work, \
+                         not a burner; exempting ({next_count}/{max_exemptions}, {}s exempt)",
+                        next_elapsed.as_secs()
+                    );
+                    return false;
+                }
                 tracing::warn!(
-                    "#66: {duty_pct}% duty but macrotask backlog is deep — real work, not a burner; exempting"
+                    "#66: {duty_pct}% duty with deep backlog exceeded exemption cap \
+                     ({}/{max_exemptions}, {}s exempt) — engaging throttle",
+                    mark.consecutive_exemptions,
+                    mark.exempt_elapsed.as_secs()
                 );
-                return false;
             }
             if !self.busy_frozen {
                 // A fresh trip starts the probe meter empty: the first
@@ -404,6 +503,171 @@ mod tests {
         assert!(
             page.has_layout_caches(),
             "subsequent style/layout read must re-arm has_layout_caches"
+        );
+    }
+
+    #[cfg(feature = "screenshot")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn page_two_tier_layout_release_is_rev_quiet_and_rebuilds_identically() {
+        let mut page = super::super::tests::test_page();
+        page.set_layout_policy(diting_js::LayoutPolicy::OnDemand);
+        page.navigate(
+            "data:text/html,%3Cstyle%3E.card%7Bwidth%3A120px%3Bheight%3A48px%3Bcolor%3Argb(10%2C20%2C30)%7D%3C%2Fstyle%3E%3Cdiv%20id%3Dx%20class%3Dcard%3Ehi%3C%2Fdiv%3E",
+        )
+        .await
+        .unwrap();
+        page.release_layout();
+
+        let probe = "JSON.stringify(document.getElementById('x').getBoundingClientRect())";
+        let first = page.evaluate(probe);
+        let rev = page.layout_rev();
+        assert!(page.has_layout_run_caches());
+        assert!(page.has_layout_parse_caches());
+
+        // Tier 1 drops per-run geometry/style maps while keeping parse caches warm.
+        page.release_layout_run();
+        assert_eq!(page.layout_rev(), rev, "Tier 1 release must be rev-quiet");
+        assert!(!page.has_layout_run_caches());
+        assert!(page.has_layout_parse_caches());
+        assert!(page.has_layout_caches());
+        assert_eq!(page.evaluate(probe), first);
+        assert!(page.has_layout_run_caches());
+
+        // Tier 2 (full release) drops parse caches as well.
+        page.release_layout();
+        assert_eq!(page.layout_rev(), rev, "Tier 2 release must be rev-quiet");
+        assert!(!page.has_layout_run_caches());
+        assert!(!page.has_layout_parse_caches());
+        assert!(!page.has_layout_caches());
+        assert_eq!(page.evaluate(probe), first);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn busy_window_deep_backlog_exemption_caps_and_resets_on_cool_window() {
+        let mut page = super::super::tests::test_page();
+        page.navigate("about:blank").await.unwrap();
+        // Seed > 20 queued macrotasks so `realm_has_deep_backlog()` returns true
+        // against the live V8 realm without synthetic mocks.
+        let _ = page.evaluate(
+            "for (let i = 0; i < 400; i++) setTimeout(() => { const t = Date.now(); while (Date.now() - t < 1); }, 0);",
+        );
+        if let Some(js) = page.js.as_mut() {
+            let _ = js.run_event_loop_bounded(50).await;
+            assert!(
+                js.realm_macrotask_backlog() > 20,
+                "expected deep macrotask backlog > 20, got {}",
+                js.realm_macrotask_backlog()
+            );
+        }
+
+        let t0 = tokio::time::Instant::now();
+        let w = tokio::time::Duration::from_secs(30);
+        // Anchor window at t0.
+        assert!(!page.eval_busy_window(30, t0, 0));
+
+        // Window 1 (60% duty) -> exempted (1/2).
+        let t1 = t0 + w;
+        let a1 = 18_000_000_000u64;
+        assert!(!page.eval_busy_window(30, t1, a1));
+        assert!(!page.js_busy_frozen());
+        assert_eq!(page.busy_mark.unwrap().consecutive_exemptions, 1);
+
+        // Cool window (10% duty) -> resets consecutive exemptions to 0.
+        let t2 = t1 + w;
+        let a2 = a1 + 3_000_000_000;
+        assert!(!page.eval_busy_window(30, t2, a2));
+        assert!(!page.js_busy_frozen());
+        assert_eq!(page.busy_mark.unwrap().consecutive_exemptions, 0);
+
+        // Two consecutive moderate-hot windows (60% duty) -> exempted 1/2, 2/2.
+        let t3 = t2 + w;
+        let a3 = a2 + 18_000_000_000;
+        assert!(!page.eval_busy_window(30, t3, a3));
+        assert!(!page.js_busy_frozen());
+        assert_eq!(page.busy_mark.unwrap().consecutive_exemptions, 1);
+
+        let t4 = t3 + w;
+        let a4 = a3 + 18_000_000_000;
+        assert!(!page.eval_busy_window(30, t4, a4));
+        assert!(!page.js_busy_frozen());
+        assert_eq!(page.busy_mark.unwrap().consecutive_exemptions, 2);
+
+        // Third consecutive hot window -> cap exhausted, engages 25% throttle.
+        let t5 = t4 + w;
+        let a5 = a4 + 18_000_000_000;
+        assert!(page.eval_busy_window(30, t5, a5));
+        assert!(
+            page.js_busy_frozen(),
+            "third consecutive hot window with deep backlog must engage throttle"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn busy_window_extreme_90pct_burn_throttles_after_single_exemption() {
+        let mut page = super::super::tests::test_page();
+        page.navigate("about:blank").await.unwrap();
+        let _ = page.evaluate(
+            "for (let i = 0; i < 400; i++) setTimeout(() => { const t = Date.now(); while (Date.now() - t < 1); }, 0);",
+        );
+        if let Some(js) = page.js.as_mut() {
+            let _ = js.run_event_loop_bounded(50).await;
+            assert!(js.realm_macrotask_backlog() > 20);
+        }
+
+        let t0 = tokio::time::Instant::now();
+        let w = tokio::time::Duration::from_secs(37);
+        assert!(!page.eval_busy_window(30, t0, 0));
+
+        // Window 1: 99% duty over 37s (X.com / Taobao boot pattern) -> 1 grace exemption.
+        let t1 = t0 + w;
+        let a1 = 36_600_000_000u64;
+        assert!(!page.eval_busy_window(30, t1, a1));
+        assert!(!page.js_busy_frozen());
+        assert_eq!(page.busy_mark.unwrap().consecutive_exemptions, 1);
+
+        // Window 2: another 99% duty over 37s -> stops exempting and engages throttle.
+        let t2 = t1 + w;
+        let a2 = a1 + 36_600_000_000;
+        assert!(page.eval_busy_window(30, t2, a2));
+        assert!(
+            page.js_busy_frozen(),
+            "sustained >=90% burn must not self-exempt past one grace window"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn raf_throttles_under_background_budget_and_lifts_on_foreground() {
+        let mut page = super::super::tests::test_page();
+        page.navigate("about:blank").await.unwrap();
+        let _ = page.evaluate(
+            "window.__rafCount = 0; function __tick() { window.__rafCount++; requestAnimationFrame(__tick); } requestAnimationFrame(__tick);",
+        );
+        // Foreground: 60fps (~6+ frames in 250ms).
+        page.pump_event_loop_slice(250).await;
+        let fg_frames = page.evaluate("window.__rafCount").as_f64().unwrap_or(0.0);
+        assert!(
+            fg_frames >= 3.0,
+            "foreground rAF must run near 60fps, got {fg_frames} frames in 250ms"
+        );
+
+        // Background level 1: aligned to whole seconds (~0-1 frames in 400ms).
+        page.set_timer_background(1);
+        let _ = page.evaluate("window.__rafCount = 0;");
+        page.pump_event_loop_slice(400).await;
+        let bg_frames = page.evaluate("window.__rafCount").as_f64().unwrap_or(0.0);
+        assert!(
+            bg_frames <= 2.0,
+            "background level-1 rAF must align to 1Hz, got {bg_frames} frames in 400ms"
+        );
+
+        // Lifting back to foreground resumes ~60fps immediately.
+        page.set_timer_background(0);
+        let _ = page.evaluate("window.__rafCount = 0;");
+        page.pump_event_loop_slice(250).await;
+        let lifted_frames = page.evaluate("window.__rafCount").as_f64().unwrap_or(0.0);
+        assert!(
+            lifted_frames >= 3.0,
+            "foreground lift must resume rAF promptly, got {lifted_frames} frames in 250ms"
         );
     }
 }

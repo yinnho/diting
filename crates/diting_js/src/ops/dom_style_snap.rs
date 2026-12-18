@@ -4,8 +4,13 @@
 //! `perspective-origin`, shorthands, etc.).
 
 #[cfg(feature = "screenshot")]
-use std::collections::HashMap;
+mod unmodeled_var;
+
 #[cfg(feature = "screenshot")]
+use std::borrow::Cow;
+#[cfg(feature = "screenshot")]
+use std::collections::{HashMap, HashSet};
+#[cfg(all(test, feature = "screenshot"))]
 use std::sync::Arc;
 
 #[cfg(feature = "screenshot")]
@@ -14,394 +19,74 @@ use diting_ops::diting_op;
 use diting_runtime::state::OpState;
 
 #[cfg(feature = "screenshot")]
+use self::unmodeled_var::{cond_prop_bit, populate_unmodeled_var_props, push_json_kv};
+#[cfg(feature = "screenshot")]
 use super::cssom_value::{self, cb_inline_for, computed_style_value};
 #[cfg(feature = "screenshot")]
 use super::layout_run::{ensure_layout_run_needed, ensure_styles_needed};
-#[cfg(feature = "screenshot")]
+#[cfg(all(test, feature = "screenshot"))]
 use super::state::CachedUnmodeledVarRule;
 #[cfg(feature = "screenshot")]
 use super::{JsState, SharedState};
 
-#[cfg(feature = "screenshot")]
-fn contains_ascii_ci(haystack: &str, needle_lower: &[u8]) -> bool {
-    if needle_lower.is_empty() {
-        return true;
-    }
-    haystack
-        .as_bytes()
-        .windows(needle_lower.len())
-        .any(|w| w.eq_ignore_ascii_case(needle_lower))
+#[cfg(all(test, feature = "screenshot"))]
+fn cached_unmodeled_var_rules(gs: &JsState) -> Option<Arc<Vec<CachedUnmodeledVarRule>>> {
+    unmodeled_var::cached_unmodeled_var_rules_with_key(gs).map(|(_, arc)| arc)
 }
 
 #[cfg(feature = "screenshot")]
-fn contains_var_ci(s: &str) -> bool {
-    contains_ascii_ci(s, b"var(")
+fn cssom_ua_tag(dom: &DomTree, nid: NodeId) -> Option<&'static str> {
+    dom.with_node(nid, |n| {
+        let local = n.as_element()?.local.as_str();
+        Some(if local.eq_ignore_ascii_case("table") {
+            "table"
+        } else if local.eq_ignore_ascii_case("tr") {
+            "tr"
+        } else if local.eq_ignore_ascii_case("td") {
+            "td"
+        } else if local.eq_ignore_ascii_case("th") {
+            "th"
+        } else if local.eq_ignore_ascii_case("thead") {
+            "thead"
+        } else if local.eq_ignore_ascii_case("tbody") {
+            "tbody"
+        } else if local.eq_ignore_ascii_case("tfoot") {
+            "tfoot"
+        } else if local.eq_ignore_ascii_case("col") {
+            "col"
+        } else if local.eq_ignore_ascii_case("colgroup") {
+            "colgroup"
+        } else if local.eq_ignore_ascii_case("caption") {
+            "caption"
+        } else if local.eq_ignore_ascii_case("li") {
+            "li"
+        } else {
+            return None;
+        })
+    })
+    .flatten()
 }
 
 #[cfg(feature = "screenshot")]
-fn strip_important_tail(val: &str) -> (&str, bool) {
-    let t = val.trim_end();
-    if t.len() >= 10 && t[t.len() - 10..].eq_ignore_ascii_case("!important") {
-        (t[..t.len() - 10].trim_end(), true)
-    } else if let Some(bang) = t.rfind('!') {
-        if t[bang + 1..].trim().eq_ignore_ascii_case("important") {
-            return (t[..bang].trim_end(), true);
-        }
-        (val, false)
-    } else {
-        (val, false)
-    }
-}
-
-#[cfg(feature = "screenshot")]
-fn is_css_wide_keyword(v: &str) -> bool {
+#[inline]
+fn side_needs_cb(l: &Option<diting_css::Length>) -> bool {
     matches!(
-        v.trim().to_ascii_lowercase().as_str(),
-        "initial" | "inherit" | "unset" | "revert" | "revert-layer"
+        l,
+        Some(diting_css::Length::Percent(_) | diting_css::Length::Calc { .. })
     )
 }
 
 #[cfg(feature = "screenshot")]
-fn normalize_unmodeled_var_value(prop: &str, raw: &str) -> Option<String> {
-    let v = raw.trim();
-    if v.is_empty() || is_css_wide_keyword(v) {
-        return None;
-    }
-    match prop {
-        "background-attachment" => {
-            let parts: Vec<String> = v
-                .split(',')
-                .map(|p| p.trim().to_ascii_lowercase())
-                .collect();
-            if parts
-                .iter()
-                .all(|p| matches!(p.as_str(), "scroll" | "fixed" | "local"))
-            {
-                Some(parts.join(", "))
-            } else {
-                None
-            }
-        }
-        "background-repeat" => {
-            let low = v.to_ascii_lowercase();
-            let toks: Vec<&str> = low.split_whitespace().collect();
-            let ok = match toks.as_slice() {
-                ["repeat" | "no-repeat" | "repeat-x" | "repeat-y" | "space" | "round"] => true,
-                [a, b] => {
-                    matches!(*a, "repeat" | "no-repeat" | "space" | "round")
-                        && matches!(*b, "repeat" | "no-repeat" | "space" | "round")
-                }
-                _ => false,
-            };
-            ok.then(|| toks.join(" "))
-        }
-        "perspective-origin" => Some(v.to_string()),
-        _ => {
-            if diting_css::supports_declaration(prop, v) {
-                Some(v.to_string())
-            } else {
-                None
-            }
-        }
-    }
-}
-
-/// Apply `var()` substitution (and unmodeled-property resolution like
-/// `background-attachment` / `perspective-origin`) from matched stylesheet
-/// rules and inline `style` onto the computed-style JSON snapshot so
-/// `getComputedStyle` resolves `var()` for every CSS property and never
-/// leaks raw `"var(...)"`.
-#[cfg(feature = "screenshot")]
-fn is_valid_custom_name(name: &str) -> bool {
-    name.len() > 2
-        && name.starts_with("--")
-        && !name.bytes().any(|b| {
-            b.is_ascii_whitespace()
-                || matches!(
-                    b,
-                    b'{' | b'}' | b'[' | b']' | b'(' | b')' | b';' | b',' | b':' | b'!'
-                )
-        })
-}
-
-#[cfg(feature = "screenshot")]
-fn substitute_vars_unmodeled(
-    value: &str,
-    custom: &diting_css::CustomProps,
-    depth: usize,
-) -> Option<String> {
-    if depth > 12 {
-        return None;
-    }
-    if !contains_var_ci(value) {
-        return Some(value.to_string());
-    }
-    let mut out = String::with_capacity(value.len());
-    let mut rest = value;
-    loop {
-        let Some(start) = rest
-            .as_bytes()
-            .windows(4)
-            .position(|w| w.eq_ignore_ascii_case(b"var("))
-        else {
-            out.push_str(rest);
-            break;
-        };
-        let bytes = rest.as_bytes();
-        let mut stack = vec![b'('];
-        let mut quote: Option<u8> = None;
-        let mut comma_idx: Option<usize> = None;
-        let mut i = start + 4;
-        let mut end = None;
-        while i < bytes.len() {
-            let b = bytes[i];
-            if let Some(q) = quote {
-                if b == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
-                    continue;
-                }
-                if b == q {
-                    quote = None;
-                }
-                i += 1;
-                continue;
-            }
-            match b {
-                b'"' | b'\'' => {
-                    if comma_idx.is_none() && stack.len() == 1 {
-                        return None;
-                    }
-                    quote = Some(b);
-                }
-                b'(' | b'[' | b'{' => {
-                    if comma_idx.is_none() && stack.len() == 1 {
-                        return None;
-                    }
-                    stack.push(b);
-                }
-                b')' => {
-                    if stack.last() != Some(&b'(') {
-                        return None;
-                    }
-                    stack.pop();
-                    if stack.is_empty() {
-                        end = Some(i);
-                        break;
-                    }
-                }
-                b']' => {
-                    if stack.last() != Some(&b'[') {
-                        return None;
-                    }
-                    stack.pop();
-                }
-                b'}' => {
-                    if stack.last() != Some(&b'{') {
-                        return None;
-                    }
-                    stack.pop();
-                }
-                b',' if stack.len() == 1 && comma_idx.is_none() => comma_idx = Some(i),
-                b';' | b'!' if stack.len() == 1 => return None,
-                _ => {}
-            }
-            i += 1;
-        }
-        let (inner_end, next_off) = match end {
-            Some(p) => (p, p + 1),
-            None => {
-                if stack.iter().any(|&d| d == b'[' || d == b'{') {
-                    return None;
-                }
-                (bytes.len(), bytes.len())
-            }
-        };
-        let (name_raw, fb_raw) = match comma_idx {
-            Some(ci) => (&rest[start + 4..ci], Some(&rest[ci + 1..inner_end])),
-            None => (&rest[start + 4..inner_end], None),
-        };
-        let name = name_raw.trim();
-        if !is_valid_custom_name(name) {
-            return None;
-        }
-        let repl = match custom
-            .get(name)
-            .and_then(|v| substitute_vars_unmodeled(v, custom, depth + 1))
-        {
-            Some(r) => r,
-            None => {
-                let f = fb_raw?;
-                let ft = f.trim();
-                let f_eff = if ft.is_empty() && !f.is_empty() {
-                    " "
-                } else {
-                    ft
-                };
-                substitute_vars_unmodeled(f_eff, custom, depth + 1)?
-            }
-        };
-        out.push_str(&rest[..start]);
-        out.push_str(&repl);
-        if out.len() > 64 * 1024 {
-            return None;
-        }
-        rest = &rest[next_off..];
-    }
-    Some(out)
-}
-
-#[cfg(feature = "screenshot")]
-fn cached_unmodeled_var_rules(gs: &JsState) -> Option<Arc<Vec<CachedUnmodeledVarRule>>> {
-    let sheet_key = gs.sheet_parse_cache.borrow().as_ref().map(|(k, _)| *k)?;
-    if let Some(hit) = gs
-        .var_rules_cache
-        .borrow()
-        .as_ref()
-        .and_then(|(k, arc)| (*k == sheet_key).then(|| Arc::clone(arc)))
-    {
-        return Some(hit);
-    }
-    let built: Vec<CachedUnmodeledVarRule> = {
-        let guard = gs.sheet_parse_cache.borrow();
-        let (_, parsed) = guard.as_ref()?;
-        let mut out = Vec::new();
-        for r in &parsed.0 {
-            if !contains_var_ci(&r.declarations)
-                && !contains_ascii_ci(&r.declarations, b"background-attachment")
-                && !contains_ascii_ci(&r.declarations, b"perspective-origin")
-            {
-                continue;
-            }
-            let mut decls = Vec::new();
-            for (prop, raw_val) in diting_css::split_declarations(&r.declarations) {
-                if prop.starts_with("--") {
-                    continue;
-                }
-                let (val_no_imp, is_imp) = strip_important_tail(&raw_val);
-                if contains_var_ci(val_no_imp)
-                    || matches!(
-                        prop.as_str(),
-                        "background-attachment" | "perspective-origin"
-                    )
-                {
-                    decls.push((prop, val_no_imp.to_string(), is_imp));
-                }
-            }
-            if !decls.is_empty() {
-                out.push((r.selector.clone(), decls));
-            }
-        }
-        out
-    };
-    let arc = Arc::new(built);
-    *gs.var_rules_cache.borrow_mut() = Some((sheet_key, Arc::clone(&arc)));
-    Some(arc)
-}
-
-#[cfg(feature = "screenshot")]
-fn populate_unmodeled_var_props(
-    gs: &JsState,
-    dom: &DomTree,
-    nid: NodeId,
-    custom: &diting_css::CustomProps,
-    obj: &mut serde_json::Map<String, serde_json::Value>,
-) {
-    let mut normal_unmodeled: HashMap<String, String> = HashMap::new();
-    let mut important_unmodeled: HashMap<String, String> = HashMap::new();
-
-    // 1. Matched stylesheet rules from the per-sheet-epoch cached Arc (zero
-    //    cloning of rules or declarations across getComputedStyle calls).
-    //    Skip selector matching entirely when every declaration in the rule is
-    //    already populated in `obj` (modeled properties like `color`/`padding`
-    //    account for >95% of `var()` rules on modern SPAs).
-    if let Some(rules) = cached_unmodeled_var_rules(gs) {
-        for (sel, decls) in rules.iter() {
-            if decls.iter().all(|(prop, _, _)| obj.contains_key(prop)) {
-                continue;
-            }
-            if dom.matches_selector(nid, sel).unwrap_or(false) {
-                for (prop, val_no_imp, is_imp) in decls {
-                    if obj.contains_key(prop) {
-                        continue;
-                    }
-                    let dst = if *is_imp {
-                        &mut important_unmodeled
-                    } else {
-                        &mut normal_unmodeled
-                    };
-                    dst.insert(prop.clone(), val_no_imp.clone());
-                }
-            }
-        }
-    }
-
-    // 2. Inline `style` attribute on top of normal rules.
-    if let Some(inline) = dom
-        .with_node(nid, |n| n.get_attribute("style").map(str::to_string))
-        .flatten()
-    {
-        if contains_var_ci(&inline)
-            || contains_ascii_ci(&inline, b"background-attachment")
-            || contains_ascii_ci(&inline, b"perspective-origin")
-        {
-            for (prop, raw_val) in diting_css::split_declarations(&inline) {
-                if prop.starts_with("--") || obj.contains_key(&prop) {
-                    continue;
-                }
-                let (val_no_imp, is_imp) = strip_important_tail(&raw_val);
-                let interested = contains_var_ci(val_no_imp)
-                    || matches!(
-                        prop.as_str(),
-                        "background-attachment" | "perspective-origin"
-                    );
-                if !interested {
-                    continue;
-                }
-                let dst = if is_imp {
-                    &mut important_unmodeled
-                } else {
-                    &mut normal_unmodeled
-                };
-                dst.insert(prop, val_no_imp.to_string());
-            }
-        }
-    }
-
-    for (prop, val) in important_unmodeled {
-        normal_unmodeled.insert(prop, val);
-    }
-
-    if normal_unmodeled.is_empty() {
-        return;
-    }
-
-    let mut full_custom: Option<diting_css::CustomProps> = None;
-    for (prop, raw_val) in normal_unmodeled {
-        if obj.contains_key(&prop) {
-            continue;
-        }
-        let resolved = if contains_var_ci(&raw_val) {
-            let custom_ref = full_custom.get_or_insert_with(|| {
-                let missing = diting_css::props::missing_initials(custom);
-                if missing.is_empty() {
-                    custom.clone()
-                } else {
-                    let mut c = custom.clone();
-                    c.extend(missing);
-                    c
-                }
-            });
-            match substitute_vars_unmodeled(&raw_val, custom_ref, 0) {
-                Some(sub) => sub,
-                None => continue, // IACVT -> fall back to initial/inherited default
-            }
-        } else {
-            raw_val
-        };
-        if let Some(norm) = normalize_unmodeled_var_value(&prop, &resolved) {
-            obj.insert(prop, serde_json::Value::String(norm));
-        }
-    }
+#[inline]
+fn style_needs_cb_inline(s: &diting_css::ComputedStyle) -> bool {
+    side_needs_cb(&s.padding.top)
+        || side_needs_cb(&s.padding.right)
+        || side_needs_cb(&s.padding.bottom)
+        || side_needs_cb(&s.padding.left)
+        || side_needs_cb(&s.margin.top)
+        || side_needs_cb(&s.margin.right)
+        || side_needs_cb(&s.margin.bottom)
+        || side_needs_cb(&s.margin.left)
 }
 
 #[cfg(feature = "screenshot")]
@@ -459,46 +144,52 @@ fn resolve_custom_prop_value(
 }
 
 #[cfg(feature = "screenshot")]
-fn extract_custom_from_style(
+fn borrow_custom_and_font(
     s: &diting_css::ComputedStyle,
     pseudo_kind: u8,
+) -> (Option<&diting_css::CustomProps>, Option<f32>) {
+    match pseudo_kind {
+        1 => match s.pseudos.as_ref().and_then(|p| p.before.as_ref()) {
+            Some(ps) => (Some(&ps.custom), ps.font_size),
+            None => (None, None),
+        },
+        2 => match s.pseudos.as_ref().and_then(|p| p.after.as_ref()) {
+            Some(ps) => (Some(&ps.custom), ps.font_size),
+            None => (None, None),
+        },
+        0 => (Some(&s.custom), s.font_size),
+        _ => (None, None),
+    }
+}
+
+#[cfg(feature = "screenshot")]
+fn font_ctx_for(
+    s: &diting_css::ComputedStyle,
+    font_size: Option<f32>,
     viewport: (f32, f32),
-) -> (diting_css::CustomProps, diting_css::FontCtx) {
+) -> diting_css::FontCtx {
     let z = if s.zoom_accum.is_finite() && s.zoom_accum > 0.0 {
         s.zoom_accum
     } else {
         1.0
     };
     let inv_z = if (z - 1.0).abs() > 1e-6 { 1.0 / z } else { 1.0 };
-    let (custom, font_size) = match pseudo_kind {
-        1 => match s.pseudos.as_ref().and_then(|p| p.before.as_ref()) {
-            Some(ps) => (ps.custom.clone(), ps.font_size),
-            None => (diting_css::CustomProps::new(), None),
-        },
-        2 => match s.pseudos.as_ref().and_then(|p| p.after.as_ref()) {
-            Some(ps) => (ps.custom.clone(), ps.font_size),
-            None => (diting_css::CustomProps::new(), None),
-        },
-        0 => (s.custom.clone(), s.font_size),
-        _ => (diting_css::CustomProps::new(), None),
-    };
-    let fctx = diting_css::FontCtx {
+    diting_css::FontCtx {
         own: font_size.map_or(16.0, |fs| fs * inv_z),
         root: 16.0,
         viewport_w: viewport.0,
         viewport_h: viewport.1,
-    };
-    (custom, fctx)
+    }
 }
 
 #[cfg(feature = "screenshot")]
-fn resolve_custom_context(
+fn with_style_for_custom<R>(
     gs: &JsState,
     dom: &DomTree,
     nid: NodeId,
-    arg2: &str,
-) -> Option<(diting_css::CustomProps, diting_css::FontCtx, bool)> {
-    let (pseudo_kind, vp_override) = parse_pseudo_and_vp(arg2);
+    vp_override: Option<&str>,
+    f: impl FnOnce(&diting_css::ComputedStyle, (f32, f32), bool) -> R,
+) -> Option<R> {
     let (tree_root, is_iframe_node) = is_iframe_subtree(dom, nid, vp_override);
     if is_iframe_node {
         let (vw, vh) = vp_override
@@ -506,37 +197,29 @@ fn resolve_custom_context(
             .unwrap_or((300.0, 150.0));
         let run = super::layout_run::iframe_layout_run(gs, dom, tree_root, vw, vh);
         let style = run.2.get(&nid)?;
-        let (custom, fctx) = extract_custom_from_style(style, pseudo_kind, (vw, vh));
-        return Some((custom, fctx, true));
+        return Some(f(style, (vw, vh), true));
     }
     let epoch = dom.layout_epoch();
     ensure_styles_needed(gs, dom, epoch, Some(nid));
     let vp = gs.viewport;
-    let found = gs
-        .layout_cache
-        .borrow()
-        .as_ref()
-        .and_then(|(e, run)| {
-            (*e == epoch)
-                .then(|| {
-                    run.2
-                        .get(&nid)
-                        .map(|s| extract_custom_from_style(s, pseudo_kind, vp))
-                })
-                .flatten()
-        })
-        .or_else(|| {
-            gs.style_cache.borrow().as_ref().and_then(|(e, styles)| {
-                (*e == epoch)
-                    .then(|| {
-                        styles
-                            .get(&nid)
-                            .map(|s| extract_custom_from_style(s, pseudo_kind, vp))
-                    })
-                    .flatten()
-            })
-        })?;
-    Some((found.0, found.1, false))
+    let layout_guard = gs.layout_cache.borrow();
+    if let Some((e, run)) = layout_guard.as_ref() {
+        if *e == epoch {
+            if let Some(s) = run.2.get(&nid) {
+                return Some(f(s, vp, false));
+            }
+        }
+    }
+    drop(layout_guard);
+    let style_guard = gs.style_cache.borrow();
+    if let Some((e, styles)) = style_guard.as_ref() {
+        if *e == epoch {
+            if let Some(s) = styles.get(&nid) {
+                return Some(f(s, vp, false));
+            }
+        }
+    }
+    None
 }
 
 #[cfg(feature = "screenshot")]
@@ -544,46 +227,75 @@ fn enter_session_props(gs: &JsState, is_iframe_node: bool) -> diting_css::props:
     if is_iframe_node {
         return diting_css::props::PropsScopeGuard::enter(None, &[]);
     }
-    let sheet_snap = gs
-        .sheet_parse_cache
-        .borrow()
-        .as_ref()
-        .map(|(_, p)| p.3.clone());
-    let reg_props = gs.registered_props.borrow().clone();
-    diting_css::props::PropsScopeGuard::enter(sheet_snap.as_ref(), &reg_props)
+    let sheet_guard = gs.sheet_parse_cache.borrow();
+    let sheet_snap = sheet_guard.as_ref().map(|(_, p)| &p.3);
+    let reg_guard = gs.registered_props.borrow();
+    diting_css::props::PropsScopeGuard::enter(sheet_snap, &reg_guard)
+}
+
+#[cfg(feature = "screenshot")]
+fn custom_prop_lookup_parts(
+    gs: &JsState,
+    dom: &DomTree,
+    nid: NodeId,
+    pseudo_kind: u8,
+    vp_override: Option<&str>,
+    prop: &str,
+) -> String {
+    with_style_for_custom(gs, dom, nid, vp_override, |s, vp, is_iframe_node| {
+        let (custom, font_size) = borrow_custom_and_font(s, pseudo_kind);
+        if let Some(v) = custom.and_then(|c| c.get(prop)) {
+            return v.clone();
+        }
+        if is_iframe_node {
+            return String::new();
+        }
+        let fctx = font_ctx_for(s, font_size, vp);
+        let _guard = enter_session_props(gs, false);
+        diting_css::props::initial_with_fonts(prop, &fctx).unwrap_or_default()
+    })
+    .unwrap_or_default()
 }
 
 #[cfg(feature = "screenshot")]
 fn custom_prop_lookup(gs: &JsState, dom: &DomTree, nid: NodeId, arg2: &str, prop: &str) -> String {
-    let Some((custom, fctx, is_iframe_node)) = resolve_custom_context(gs, dom, nid, arg2) else {
-        return String::new();
-    };
-    if let Some(v) = custom.get(prop) {
-        return v.clone();
-    }
-    if is_iframe_node {
-        return String::new();
-    }
-    let _guard = enter_session_props(gs, false);
-    diting_css::props::initial_with_fonts(prop, &fctx).unwrap_or_default()
+    let (pseudo_kind, vp_override) = parse_pseudo_and_vp(arg2);
+    custom_prop_lookup_parts(gs, dom, nid, pseudo_kind, vp_override, prop)
 }
 
 #[cfg(feature = "screenshot")]
 fn custom_props_all_json(gs: &JsState, dom: &DomTree, nid: NodeId, arg2: &str) -> String {
-    let Some((custom, fctx, is_iframe_node)) = resolve_custom_context(gs, dom, nid, arg2) else {
-        return "{}".to_string();
-    };
-    let mut obj = serde_json::Map::new();
-    for (k, v) in custom.iter() {
-        obj.insert(k.clone(), serde_json::Value::String(v.clone()));
-    }
-    if !is_iframe_node {
-        let _guard = enter_session_props(gs, false);
-        for (k, v) in diting_css::props::missing_initials_with_fonts(&custom, &fctx) {
-            obj.insert(k, serde_json::Value::String(v));
+    let (pseudo_kind, vp_override) = parse_pseudo_and_vp(arg2);
+    with_style_for_custom(gs, dom, nid, vp_override, |s, vp, is_iframe_node| {
+        let (custom_opt, font_size) = borrow_custom_and_font(s, pseudo_kind);
+        let cap = custom_opt.map_or(32, |c| c.len() * 32 + 32);
+        let mut out = String::with_capacity(cap);
+        out.push('{');
+        let mut first = true;
+        if let Some(custom) = custom_opt {
+            for (k, v) in custom.iter() {
+                push_json_kv(&mut out, &mut first, k, v);
+            }
         }
-    }
-    serde_json::Value::Object(obj).to_string()
+        if !is_iframe_node {
+            let fctx = font_ctx_for(s, font_size, vp);
+            let _guard = enter_session_props(gs, false);
+            let empty_custom;
+            let custom_ref = match custom_opt {
+                Some(c) => c,
+                None => {
+                    empty_custom = diting_css::CustomProps::new();
+                    &empty_custom
+                }
+            };
+            for (k, v) in diting_css::props::missing_initials_with_fonts(custom_ref, &fctx) {
+                push_json_kv(&mut out, &mut first, &k, &v);
+            }
+        }
+        out.push('}');
+        out
+    })
+    .unwrap_or_else(|| "{}".to_string())
 }
 
 /// Fast single-property lookup for `getComputedStyle(el).getPropertyValue('--*')`
@@ -654,6 +366,332 @@ pub(super) fn op_dom_custom_props_all(
     }
 }
 
+#[cfg(feature = "screenshot")]
+struct LayoutInputs {
+    cb: Option<f32>,
+    cb_block: Option<f32>,
+    origin_box: Option<(f32, f32)>,
+    placed: Option<cssom_value::PlacedBox>,
+    sticky_port: (f32, f32),
+}
+
+#[cfg(feature = "screenshot")]
+#[allow(clippy::too_many_arguments)]
+fn compute_layout_inputs(
+    dom: &DomTree,
+    rects: &HashMap<NodeId, [f32; 4]>,
+    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+    local_geom: &HashMap<NodeId, ([f32; 4], [f32; 6])>,
+    nid: NodeId,
+    s: &diting_css::ComputedStyle,
+    pseudo_kind: u8,
+    vp: (f32, f32),
+) -> LayoutInputs {
+    use diting_css::PositionMode;
+    let target_ref = match pseudo_kind {
+        0 => Some(s),
+        1 => s.pseudos.as_ref().and_then(|p| p.before.as_ref()),
+        2 => s.pseudos.as_ref().and_then(|p| p.after.as_ref()),
+        _ => None,
+    };
+    let is_rel = pseudo_kind == 0 && s.position == Some(PositionMode::Relative);
+    let need_cb_inline = target_ref.is_some_and(style_needs_cb_inline)
+        || (is_rel && (side_needs_cb(&s.left) || side_needs_cb(&s.right)));
+    let cb = if need_cb_inline {
+        cb_inline_for(dom, rects, styles, nid, 8)
+    } else {
+        None
+    };
+    let cb_block = if is_rel && (side_needs_cb(&s.top) || side_needs_cb(&s.bottom)) {
+        cssom_value::content_block_for(dom, rects, styles, nid, 8)
+    } else {
+        None
+    };
+    let sticky_port = if pseudo_kind == 0 && s.position == Some(PositionMode::Sticky) {
+        super::layout_run::sticky_scrollport(dom, rects, styles, nid, vp)
+    } else {
+        vp
+    };
+    let origin_box = if pseudo_kind == 0 {
+        local_geom.get(&nid).map(|(b, _)| (b[2], b[3]))
+    } else {
+        None
+    };
+    let placed = if pseudo_kind == 0
+        && matches!(
+            s.position,
+            Some(PositionMode::Absolute | PositionMode::Fixed)
+        ) {
+        match (
+            local_geom.get(&nid).map(|(b, _)| *b),
+            cssom_value::cb_pad_box(dom, rects, styles, nid, vp),
+        ) {
+            (Some(border), Some(cb_box)) => Some(cssom_value::PlacedBox { border, cb: cb_box }),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    LayoutInputs {
+        cb,
+        cb_block,
+        origin_box,
+        placed,
+        sticky_port,
+    }
+}
+
+#[cfg(feature = "screenshot")]
+fn ensure_computed_style_caches(
+    gs: &JsState,
+    dom: &DomTree,
+    nid: NodeId,
+    epoch: u64,
+    style_only: bool,
+) {
+    let mut use_layout = !style_only;
+    if gs.layout_policy.uses_real_layout() {
+        let layout_fresh = gs
+            .layout_cache
+            .borrow()
+            .as_ref()
+            .is_some_and(|(e, _)| *e == epoch)
+            && !gs.layout_burst_borrowed.get();
+        if style_only && !layout_fresh {
+            ensure_styles_needed(gs, dom, epoch, Some(nid));
+            // `@container` rules can alter non-layout properties (`color`,
+            // `display`, ...) for descendants of a `container-type != normal`
+            // ancestor. Upgrade to layout ONLY when the parsed stylesheet
+            // actually has `@container` rules and `nid` has a container ancestor.
+            let has_containers = gs
+                .sheet_parse_cache
+                .borrow()
+                .as_ref()
+                .is_some_and(|(_, parsed)| !parsed.2.is_empty());
+            if has_containers {
+                let inside_container = {
+                    let guard = gs.style_cache.borrow();
+                    guard.as_ref().is_some_and(|(e, styles)| {
+                        if *e != epoch {
+                            return false;
+                        }
+                        let mut cur = super::layout_run::flat_parent(dom, nid);
+                        while let Some(anc) = cur {
+                            if styles.get(&anc).is_some_and(|cs| {
+                                cs.container_type != diting_css::ContainerType::Normal
+                            }) {
+                                return true;
+                            }
+                            cur = super::layout_run::flat_parent(dom, anc);
+                        }
+                        false
+                    })
+                };
+                if inside_container {
+                    use_layout = true;
+                }
+            }
+        }
+        if layout_fresh || use_layout {
+            ensure_layout_run_needed(gs, dom, epoch, Some(nid));
+        }
+    } else {
+        ensure_styles_needed(gs, dom, epoch, Some(nid));
+    }
+}
+
+#[cfg(feature = "screenshot")]
+fn select_target_style<'a>(
+    s: &'a diting_css::ComputedStyle,
+    pseudo_kind: u8,
+) -> (Cow<'a, diting_css::ComputedStyle>, f32, bool, f32) {
+    let z = if s.zoom_accum.is_finite() && s.zoom_accum > 0.0 {
+        s.zoom_accum
+    } else {
+        1.0
+    };
+    let has_zoom = (z - 1.0).abs() > 1e-6;
+    let inv_z = if has_zoom { 1.0 / z } else { 1.0 };
+    let mut target: Cow<'a, diting_css::ComputedStyle> = match pseudo_kind {
+        0 => Cow::Borrowed(s),
+        1 => match s.pseudos.as_ref().and_then(|p| p.before.as_ref()) {
+            Some(ps) => Cow::Borrowed(ps),
+            None => Cow::Owned(diting_css::ComputedStyle::default()),
+        },
+        2 => match s.pseudos.as_ref().and_then(|p| p.after.as_ref()) {
+            Some(ps) => Cow::Borrowed(ps),
+            None => Cow::Owned(diting_css::ComputedStyle::default()),
+        },
+        _ => Cow::Owned(diting_css::ComputedStyle::default()),
+    };
+    if has_zoom {
+        diting_css::scale_computed_px(target.to_mut(), inv_z);
+    }
+    (target, z, has_zoom, inv_z)
+}
+
+#[cfg(feature = "screenshot")]
+#[allow(clippy::too_many_arguments)]
+fn serialize_computed_style_snapshot(
+    gs: &JsState,
+    dom: &DomTree,
+    nid: NodeId,
+    s: &diting_css::ComputedStyle,
+    cssom_tag: Option<&'static str>,
+    pseudo_kind: u8,
+    is_iframe_node: bool,
+    epoch: u64,
+    viewport: (f32, f32),
+    inputs: LayoutInputs,
+) -> String {
+    let (target, z, has_zoom, inv_z) = select_target_style(s, pseudo_kind);
+    let tag = if pseudo_kind == 0 { cssom_tag } else { None };
+    let cb_uz = inputs.cb.map(|v| v * inv_z);
+    let cb_block_uz = inputs.cb_block.map(|v| v * inv_z);
+    let origin_box_uz = inputs.origin_box.map(|(w, h)| (w * inv_z, h * inv_z));
+    let placed_uz = inputs.placed.map(|p| cssom_value::PlacedBox {
+        border: [
+            p.border[0] * inv_z,
+            p.border[1] * inv_z,
+            p.border[2] * inv_z,
+            p.border[3] * inv_z,
+        ],
+        cb: [
+            p.cb[0] * inv_z,
+            p.cb[1] * inv_z,
+            p.cb[2] * inv_z,
+            p.cb[3] * inv_z,
+        ],
+    });
+    let sticky_port_uz = (inputs.sticky_port.0 * inv_z, inputs.sticky_port.1 * inv_z);
+
+    let used = (pseudo_kind == 0).then(|| {
+        cssom_value::used_geometry(
+            &target,
+            cb_uz,
+            cb_block_uz,
+            origin_box_uz,
+            placed_uz.as_ref(),
+            sticky_port_uz,
+        )
+    });
+    let grid_tracks = if pseudo_kind == 0 && target.display == Some(diting_css::Display::Grid) {
+        gs.geometry_cache
+            .borrow()
+            .as_ref()
+            .and_then(|(e, solved, _)| {
+                (*e == epoch)
+                    .then(|| solved.used_grid_templates(nid))
+                    .flatten()
+            })
+    } else {
+        None
+    };
+
+    let mut out = String::with_capacity(4096);
+    out.push('{');
+    let mut first = true;
+    let mut emitted_cond: u16 = 0;
+
+    for &prop in cssom_value::COMPUTED_STYLE_PROPS {
+        if pseudo_kind == 0 {
+            if prop == "transform-origin" {
+                if let Some(origin) = used.as_ref().and_then(|u| u.transform_origin.as_deref()) {
+                    push_json_kv(&mut out, &mut first, prop, origin);
+                    continue;
+                }
+            } else if prop == "grid-template-rows" {
+                if let Some((rows, _)) = grid_tracks.as_ref() {
+                    push_json_kv(&mut out, &mut first, prop, rows);
+                    continue;
+                }
+            } else if prop == "grid-template-columns" {
+                if let Some((_, cols)) = grid_tracks.as_ref() {
+                    push_json_kv(&mut out, &mut first, prop, cols);
+                    continue;
+                }
+            }
+        }
+        if let Some(v) = computed_style_value(&target, prop, tag, cb_uz) {
+            if let Some(bit) = cond_prop_bit(prop) {
+                emitted_cond |= bit;
+            }
+            push_json_kv(&mut out, &mut first, prop, &v);
+        }
+    }
+
+    if pseudo_kind == 0 && has_zoom {
+        push_json_kv(&mut out, &mut first, "_zoom_accum", &z.to_string());
+    }
+
+    if pseudo_kind == 0 {
+        if let Some(tr) = target.transition.as_ref() {
+            if tr.duration.max(0.0) + tr.delay > 0.0 {
+                let fctx = diting_css::FontCtx {
+                    own: target.font_size.unwrap_or(16.0),
+                    root: 16.0,
+                    viewport_w: viewport.0,
+                    viewport_h: viewport.1,
+                };
+                match tr.property.as_deref() {
+                    Some(p) if p.starts_with("--") => {
+                        let _props_guard = enter_session_props(gs, is_iframe_node);
+                        if let Some(v) =
+                            resolve_custom_prop_value(&target.custom, p, &fctx, is_iframe_node)
+                        {
+                            push_json_kv(&mut out, &mut first, p, &v);
+                        }
+                    }
+                    None => {
+                        let _props_guard = enter_session_props(gs, is_iframe_node);
+                        let mut emitted_tr: HashSet<String> = HashSet::new();
+                        for p in diting_css::props::registered_prop_names() {
+                            if p.starts_with("--") {
+                                if let Some(v) = resolve_custom_prop_value(
+                                    &target.custom,
+                                    &p,
+                                    &fctx,
+                                    is_iframe_node,
+                                ) {
+                                    if emitted_tr.insert(p.clone()) {
+                                        push_json_kv(&mut out, &mut first, &p, &v);
+                                    }
+                                }
+                            }
+                        }
+                        if tr.behavior_allow_discrete && target.custom.len() <= 64 {
+                            for (k, v) in target.custom.iter() {
+                                if !emitted_tr.contains(k.as_str()) {
+                                    push_json_kv(&mut out, &mut first, k, v);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(used) = used {
+            push_json_kv(&mut out, &mut first, "left", &used.left);
+            push_json_kv(&mut out, &mut first, "top", &used.top);
+            push_json_kv(&mut out, &mut first, "right", &used.right);
+            push_json_kv(&mut out, &mut first, "bottom", &used.bottom);
+        }
+        populate_unmodeled_var_props(
+            gs,
+            dom,
+            nid,
+            &target.custom,
+            is_iframe_node,
+            emitted_cond,
+            &mut out,
+            &mut first,
+        );
+    }
+    out.push('}');
+    out
+}
+
 /// Cascaded computed values for one element as a single JSON object.
 /// Omits bulk inherited `--*` custom properties (resolved lazily via
 /// `op_dom_custom_prop` / `op_dom_custom_props_all`).
@@ -665,287 +703,415 @@ pub(super) fn computed_style_snapshot_json(
     arg2: &str,
 ) -> String {
     let (pseudo_kind, vp_override, style_only) = parse_pseudo_vp_and_mode(arg2);
-    let cssom_tag = dom
-        .with_node(nid, |n| {
-            n.as_element()
-                .map(|e| e.local.as_str().to_ascii_lowercase())
-        })
-        .flatten();
+    let cssom_tag = if pseudo_kind == 0 {
+        cssom_ua_tag(dom, nid)
+    } else {
+        None
+    };
     let (tree_root, is_iframe_node) = is_iframe_subtree(dom, nid, vp_override);
     let epoch = dom.layout_epoch();
-    let (viewport, style_and_cb) = if is_iframe_node {
+    if is_iframe_node {
         let (vw, vh) = vp_override
             .map(super::layout_run::parse_iframe_viewport)
             .unwrap_or((300.0, 150.0));
         let run = super::layout_run::iframe_layout_run(gs, dom, tree_root, vw, vh);
         let (rects, _, styles, _, local_geom, _, _) = &*run;
-        let style = styles.get(&nid).cloned();
-        let cb = cb_inline_for(dom, rects, styles, nid, 8);
-        let cb_block = cssom_value::content_block_for(dom, rects, styles, nid, 8);
-        let sticky_port = super::layout_run::sticky_scrollport(dom, rects, styles, nid, (vw, vh));
-        let origin_box = local_geom.get(&nid).map(|(b, _)| (b[2], b[3]));
-        let placed = match (
-            local_geom.get(&nid).map(|(b, _)| *b),
-            cssom_value::cb_pad_box(dom, rects, styles, nid, (vw, vh)),
-        ) {
-            (Some(border), Some(cb_box)) => Some(cssom_value::PlacedBox { border, cb: cb_box }),
-            _ => None,
+        let Some(s) = styles.get(&nid) else {
+            return "null".into();
         };
-        (
+        let inputs = compute_layout_inputs(
+            dom,
+            rects,
+            styles,
+            local_geom,
+            nid,
+            s,
+            pseudo_kind,
             (vw, vh),
-            style.map(|s| (s, cb, cb_block, origin_box, placed, sticky_port)),
-        )
-    } else {
-        let vp = gs.viewport;
-        let mut use_layout = !style_only;
-        if gs.layout_policy.uses_real_layout() {
-            let layout_fresh = gs
-                .layout_cache
-                .borrow()
-                .as_ref()
-                .is_some_and(|(e, _)| *e == epoch)
-                && !gs.layout_burst_borrowed.get();
-            if style_only && !layout_fresh {
-                ensure_styles_needed(gs, dom, epoch, Some(nid));
-                // `@container` rules can alter non-layout properties (`color`,
-                // `display`, ...) for descendants of a `container-type != normal`
-                // ancestor. Upgrade to layout ONLY when the parsed stylesheet
-                // actually has `@container` rules and `nid` has a container ancestor.
-                let has_containers = gs
-                    .sheet_parse_cache
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|(_, parsed)| !parsed.2.is_empty());
-                if has_containers {
-                    let inside_container = {
-                        let guard = gs.style_cache.borrow();
-                        guard.as_ref().is_some_and(|(e, styles)| {
-                            if *e != epoch {
-                                return false;
-                            }
-                            let mut cur = super::layout_run::flat_parent(dom, nid);
-                            while let Some(anc) = cur {
-                                if styles.get(&anc).is_some_and(|cs| {
-                                    cs.container_type != diting_css::ContainerType::Normal
-                                }) {
-                                    return true;
-                                }
-                                cur = super::layout_run::flat_parent(dom, anc);
-                            }
-                            false
-                        })
-                    };
-                    if inside_container {
-                        use_layout = true;
-                    }
-                }
-            }
-            if layout_fresh || use_layout {
-                ensure_layout_run_needed(gs, dom, epoch, Some(nid));
-            }
-        } else {
-            ensure_styles_needed(gs, dom, epoch, Some(nid));
-        }
-        let res = if gs.layout_policy.uses_real_layout() {
-            gs.layout_cache
-                .borrow()
-                .as_ref()
-                .and_then(|(e, r)| {
-                    if *e != epoch {
-                        return None;
-                    }
-                    let (rects, _, styles, _, local_geom, _, _) = r;
-                    let style = styles.get(&nid).cloned();
-                    let cb = cb_inline_for(dom, rects, styles, nid, 8);
-                    let cb_block = cssom_value::content_block_for(dom, rects, styles, nid, 8);
-                    let sticky_port =
-                        super::layout_run::sticky_scrollport(dom, rects, styles, nid, vp);
-                    let origin_box = local_geom.get(&nid).map(|(b, _)| (b[2], b[3]));
-                    let placed = match (
-                        local_geom.get(&nid).map(|(b, _)| *b),
-                        cssom_value::cb_pad_box(dom, rects, styles, nid, vp),
-                    ) {
-                        (Some(border), Some(cb_box)) => {
-                            Some(cssom_value::PlacedBox { border, cb: cb_box })
-                        }
-                        _ => None,
-                    };
-                    style.map(|s| (s, cb, cb_block, origin_box, placed, sticky_port))
-                })
-                .or_else(|| {
-                    gs.style_cache.borrow().as_ref().and_then(|(e, styles)| {
-                        if *e != epoch {
-                            return None;
-                        }
-                        styles
-                            .get(&nid)
-                            .cloned()
-                            .map(|s| (s, None, None, None, None, vp))
-                    })
-                })
-        } else {
-            gs.style_cache.borrow().as_ref().and_then(|(e, styles)| {
-                if *e != epoch {
-                    return None;
-                }
-                styles
-                    .get(&nid)
-                    .cloned()
-                    .map(|s| (s, None, None, None, None, vp))
-            })
-        };
-        (vp, res)
-    };
-    match style_and_cb {
-        Some((s, cb, cb_block, origin_box, placed, sticky_port)) => {
-            let pseudo_style = match pseudo_kind {
-                1 => s.pseudos.as_ref().and_then(|p| p.before.as_ref()).cloned(),
-                2 => s.pseudos.as_ref().and_then(|p| p.after.as_ref()).cloned(),
-                _ => None,
-            };
-            let z = if s.zoom_accum.is_finite() && s.zoom_accum > 0.0 {
-                s.zoom_accum
-            } else {
-                1.0
-            };
-            let has_zoom = (z - 1.0).abs() > 1e-6;
-            let inv_z = if has_zoom { 1.0 / z } else { 1.0 };
-            let (mut target, tag) = match pseudo_style {
-                Some(ps) => (ps, None),
-                None if pseudo_kind == 0 => (s, cssom_tag),
-                None => (diting_css::ComputedStyle::default(), None),
-            };
-            if has_zoom {
-                diting_css::scale_computed_px(&mut target, inv_z);
-            }
-            let cb_uz = cb.map(|v| v * inv_z);
-            let cb_block_uz = cb_block.map(|v| v * inv_z);
-            let origin_box_uz = origin_box.map(|(w, h)| (w * inv_z, h * inv_z));
-            let placed_uz = placed.map(|p| cssom_value::PlacedBox {
-                border: [
-                    p.border[0] * inv_z,
-                    p.border[1] * inv_z,
-                    p.border[2] * inv_z,
-                    p.border[3] * inv_z,
-                ],
-                cb: [
-                    p.cb[0] * inv_z,
-                    p.cb[1] * inv_z,
-                    p.cb[2] * inv_z,
-                    p.cb[3] * inv_z,
-                ],
-            });
-            let sticky_port_uz = (sticky_port.0 * inv_z, sticky_port.1 * inv_z);
-            let mut obj =
-                serde_json::Map::with_capacity(cssom_value::COMPUTED_STYLE_PROPS.len() + 8);
-            for prop in cssom_value::COMPUTED_STYLE_PROPS {
-                if let Some(v) = computed_style_value(&target, prop, tag.as_deref(), cb_uz) {
-                    obj.insert((*prop).to_string(), serde_json::Value::String(v));
-                }
-            }
-            if pseudo_kind == 0 && has_zoom {
-                obj.insert(
-                    "_zoom_accum".to_string(),
-                    serde_json::Value::String(z.to_string()),
-                );
-            }
-            if pseudo_kind == 0 {
-                let _props_guard = enter_session_props(gs, is_iframe_node);
-                if let Some(tr) = target.transition.as_ref() {
-                    if tr.duration.max(0.0) + tr.delay > 0.0 {
-                        let fctx = diting_css::FontCtx {
-                            own: target.font_size.unwrap_or(16.0),
-                            root: 16.0,
-                            viewport_w: viewport.0,
-                            viewport_h: viewport.1,
-                        };
-                        match tr.property.as_deref() {
-                            Some(p) if p.starts_with("--") => {
-                                if let Some(v) = resolve_custom_prop_value(
-                                    &target.custom,
-                                    p,
-                                    &fctx,
-                                    is_iframe_node,
-                                ) {
-                                    obj.insert(p.to_string(), serde_json::Value::String(v));
-                                }
-                            }
-                            None => {
-                                for p in diting_css::props::registered_prop_names() {
-                                    if p.starts_with("--") {
-                                        if let Some(v) = resolve_custom_prop_value(
-                                            &target.custom,
-                                            &p,
-                                            &fctx,
-                                            is_iframe_node,
-                                        ) {
-                                            obj.insert(p, serde_json::Value::String(v));
-                                        }
-                                    }
-                                }
-                                if tr.behavior_allow_discrete && target.custom.len() <= 64 {
-                                    for (k, v) in target.custom.iter() {
-                                        obj.entry(k.clone()).or_insert_with(|| {
-                                            serde_json::Value::String(v.clone())
-                                        });
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                let used = cssom_value::used_geometry(
-                    &target,
-                    cb_uz,
-                    cb_block_uz,
-                    origin_box_uz,
-                    placed_uz.as_ref(),
-                    sticky_port_uz,
-                );
-                if let Some(origin) = used.transform_origin {
-                    obj.insert(
-                        "transform-origin".to_string(),
-                        serde_json::Value::String(origin),
+        );
+        return serialize_computed_style_snapshot(
+            gs,
+            dom,
+            nid,
+            s,
+            cssom_tag,
+            pseudo_kind,
+            true,
+            epoch,
+            (vw, vh),
+            inputs,
+        );
+    }
+
+    let vp = gs.viewport;
+    ensure_computed_style_caches(gs, dom, nid, epoch, style_only);
+    if gs.layout_policy.uses_real_layout() {
+        let guard = gs.layout_cache.borrow();
+        if let Some((e, r)) = guard.as_ref() {
+            if *e == epoch {
+                let (rects, _, styles, _, local_geom, _, _) = r;
+                if let Some(s) = styles.get(&nid) {
+                    let inputs = compute_layout_inputs(
+                        dom,
+                        rects,
+                        styles,
+                        local_geom,
+                        nid,
+                        s,
+                        pseudo_kind,
+                        vp,
+                    );
+                    return serialize_computed_style_snapshot(
+                        gs,
+                        dom,
+                        nid,
+                        s,
+                        cssom_tag,
+                        pseudo_kind,
+                        false,
+                        epoch,
+                        vp,
+                        inputs,
                     );
                 }
-                for (name, value) in [
-                    ("left", used.left),
-                    ("top", used.top),
-                    ("right", used.right),
-                    ("bottom", used.bottom),
-                ] {
-                    obj.insert(name.to_string(), serde_json::Value::String(value));
-                }
-                if target.display == Some(diting_css::Display::Grid) {
-                    let tracks = gs
-                        .geometry_cache
-                        .borrow()
-                        .as_ref()
-                        .and_then(|(e, solved, _)| {
-                            if *e == epoch {
-                                solved.used_grid_templates(nid)
-                            } else {
-                                None
-                            }
-                        });
-                    if let Some((rows, cols)) = tracks {
-                        obj.insert(
-                            "grid-template-rows".to_string(),
-                            serde_json::Value::String(rows),
-                        );
-                        obj.insert(
-                            "grid-template-columns".to_string(),
-                            serde_json::Value::String(cols),
-                        );
+            }
+        }
+        drop(guard);
+    }
+    let guard = gs.style_cache.borrow();
+    if let Some((e, styles)) = guard.as_ref() {
+        if *e == epoch {
+            if let Some(s) = styles.get(&nid) {
+                let inputs = LayoutInputs {
+                    cb: None,
+                    cb_block: None,
+                    origin_box: None,
+                    placed: None,
+                    sticky_port: vp,
+                };
+                return serialize_computed_style_snapshot(
+                    gs,
+                    dom,
+                    nid,
+                    s,
+                    cssom_tag,
+                    pseudo_kind,
+                    false,
+                    epoch,
+                    vp,
+                    inputs,
+                );
+            }
+        }
+    }
+    "null".into()
+}
+
+/// Parse `computed_style_prop` `arg2`:
+/// `"<prop>[|<pseudo>][|vp=<w>,<h>][|style_only]"`.
+#[cfg(feature = "screenshot")]
+fn parse_prop_arg2(arg2: &str) -> (&str, u8, Option<&str>, bool) {
+    let mut parts = arg2.split('|');
+    let prop = parts.next().unwrap_or("").trim();
+    let mut pseudo_kind = 0u8;
+    let mut vp_override = None;
+    let mut style_only = false;
+    for part in parts {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if p == "style_only" {
+            style_only = true;
+        } else if let Some(vp) = p.strip_prefix("vp=") {
+            vp_override = Some(vp);
+        } else {
+            pseudo_kind = match p.to_ascii_lowercase().as_str() {
+                "::before" | ":before" => 1,
+                "::after" | ":after" => 2,
+                _ => 3,
+            };
+        }
+    }
+    (prop, pseudo_kind, vp_override, style_only)
+}
+
+#[cfg(feature = "screenshot")]
+struct LayoutRefs<'a> {
+    rects: &'a HashMap<NodeId, [f32; 4]>,
+    styles: &'a HashMap<NodeId, diting_css::ComputedStyle>,
+    local_geom: &'a HashMap<NodeId, ([f32; 4], [f32; 6])>,
+}
+
+#[cfg(feature = "screenshot")]
+#[allow(clippy::too_many_arguments)]
+fn resolve_single_prop_from_style(
+    gs: &JsState,
+    dom: &DomTree,
+    nid: NodeId,
+    prop: &str,
+    s: &diting_css::ComputedStyle,
+    pseudo_kind: u8,
+    epoch: u64,
+    vp: (f32, f32),
+    layout_refs: Option<LayoutRefs<'_>>,
+) -> String {
+    use diting_css::PositionMode;
+    let (target, z, has_zoom, inv_z) = select_target_style(s, pseudo_kind);
+    if prop == "_zoom_accum" {
+        return if pseudo_kind == 0 && has_zoom {
+            z.to_string()
+        } else {
+            String::new()
+        };
+    }
+    if pseudo_kind == 0 {
+        if prop == "transform-origin" {
+            if let Some(lr) = &layout_refs {
+                if let Some(origin_box) = lr
+                    .local_geom
+                    .get(&nid)
+                    .map(|(b, _)| (b[2] * inv_z, b[3] * inv_z))
+                {
+                    let used = cssom_value::used_geometry(
+                        &target,
+                        None,
+                        None,
+                        Some(origin_box),
+                        None,
+                        (0.0, 0.0),
+                    );
+                    if let Some(origin) = used.transform_origin {
+                        return origin;
                     }
                 }
-                populate_unmodeled_var_props(gs, dom, nid, &target.custom, &mut obj);
             }
-            serde_json::Value::Object(obj).to_string()
+        } else if matches!(prop, "left" | "top" | "right" | "bottom") {
+            let (cb_uz, cb_block_uz, placed_uz, sticky_port_uz) = match &layout_refs {
+                Some(lr) => match s.position {
+                    Some(PositionMode::Relative) => {
+                        let cb = if side_needs_cb(&s.left) || side_needs_cb(&s.right) {
+                            cb_inline_for(dom, lr.rects, lr.styles, nid, 8).map(|v| v * inv_z)
+                        } else {
+                            None
+                        };
+                        let cb_block = if side_needs_cb(&s.top) || side_needs_cb(&s.bottom) {
+                            cssom_value::content_block_for(dom, lr.rects, lr.styles, nid, 8)
+                                .map(|v| v * inv_z)
+                        } else {
+                            None
+                        };
+                        (cb, cb_block, None, (vp.0 * inv_z, vp.1 * inv_z))
+                    }
+                    Some(PositionMode::Sticky) => {
+                        let sp =
+                            super::layout_run::sticky_scrollport(dom, lr.rects, lr.styles, nid, vp);
+                        (None, None, None, (sp.0 * inv_z, sp.1 * inv_z))
+                    }
+                    Some(PositionMode::Absolute | PositionMode::Fixed) => {
+                        let placed = match (
+                            lr.local_geom.get(&nid).map(|(b, _)| *b),
+                            cssom_value::cb_pad_box(dom, lr.rects, lr.styles, nid, vp),
+                        ) {
+                            (Some(border), Some(cb_box)) => Some(cssom_value::PlacedBox {
+                                border: [
+                                    border[0] * inv_z,
+                                    border[1] * inv_z,
+                                    border[2] * inv_z,
+                                    border[3] * inv_z,
+                                ],
+                                cb: [
+                                    cb_box[0] * inv_z,
+                                    cb_box[1] * inv_z,
+                                    cb_box[2] * inv_z,
+                                    cb_box[3] * inv_z,
+                                ],
+                            }),
+                            _ => None,
+                        };
+                        (None, None, placed, (vp.0 * inv_z, vp.1 * inv_z))
+                    }
+                    _ => (None, None, None, (vp.0 * inv_z, vp.1 * inv_z)),
+                },
+                None => (None, None, None, (vp.0 * inv_z, vp.1 * inv_z)),
+            };
+            let used = cssom_value::used_geometry(
+                &target,
+                cb_uz,
+                cb_block_uz,
+                None,
+                placed_uz.as_ref(),
+                sticky_port_uz,
+            );
+            return match prop {
+                "left" => used.left,
+                "top" => used.top,
+                "right" => used.right,
+                _ => used.bottom,
+            };
+        } else if matches!(prop, "grid-template-rows" | "grid-template-columns")
+            && target.display == Some(diting_css::Display::Grid)
+        {
+            if let Some((rows, cols)) =
+                gs.geometry_cache
+                    .borrow()
+                    .as_ref()
+                    .and_then(|(e, solved, _)| {
+                        (*e == epoch)
+                            .then(|| solved.used_grid_templates(nid))
+                            .flatten()
+                    })
+            {
+                return if prop == "grid-template-rows" {
+                    rows
+                } else {
+                    cols
+                };
+            }
         }
-        None => "null".into(),
     }
+
+    let is_cb_prop = matches!(
+        prop,
+        "padding-top"
+            | "padding-right"
+            | "padding-bottom"
+            | "padding-left"
+            | "padding-block-start"
+            | "padding-block-end"
+            | "padding-inline-start"
+            | "padding-inline-end"
+            | "margin-top"
+            | "margin-right"
+            | "margin-bottom"
+            | "margin-left"
+            | "margin-block-start"
+            | "margin-block-end"
+            | "margin-inline-start"
+            | "margin-inline-end"
+    );
+    let cb_uz = if is_cb_prop && style_needs_cb_inline(&target) {
+        layout_refs
+            .as_ref()
+            .and_then(|lr| cb_inline_for(dom, lr.rects, lr.styles, nid, 8))
+            .map(|v| v * inv_z)
+    } else {
+        None
+    };
+    let tag = if pseudo_kind == 0 && prop == "display" {
+        cssom_ua_tag(dom, nid)
+    } else {
+        None
+    };
+    computed_style_value(&target, prop, tag, cb_uz).unwrap_or_default()
+}
+
+/// Fast single-property computed-style lookup directly from `&ComputedStyle`
+/// without building the 200-property JSON snapshot or running
+/// `populate_unmodeled_var_props`.
+///
+/// Calling convention (`op_dom` command `"computed_style_prop"`):
+/// - `arg1`: decimal `NodeId` raw string (same as `"computed_style"`).
+/// - `arg2`: `"<prop_name>[|<pseudo>][|vp=<w>,<h>][|style_only]"`, e.g.
+///   `"display"`, `"display|style_only"`, `"color|::before|style_only"`,
+///   `"padding-top|vp=300,150"`, `"--brand|style_only"`.
+/// - Returns: resolved computed string for the modeled property (or `--*`
+///   custom property), or `""` when the node is missing or the property is
+///   unset/unmodeled in `ComputedStyle`.
+#[cfg(feature = "screenshot")]
+pub(super) fn computed_style_prop_str(
+    gs: &JsState,
+    dom: &DomTree,
+    nid: NodeId,
+    arg2: &str,
+) -> String {
+    let (prop_raw, pseudo_kind, vp_override, style_only) = parse_prop_arg2(arg2);
+    if prop_raw.is_empty() {
+        return String::new();
+    }
+    if prop_raw.starts_with("--") {
+        return custom_prop_lookup_parts(gs, dom, nid, pseudo_kind, vp_override, prop_raw);
+    }
+    let prop: Cow<'_, str> = if prop_raw.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(prop_raw.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(prop_raw)
+    };
+    let (tree_root, is_iframe_node) = is_iframe_subtree(dom, nid, vp_override);
+    let epoch = dom.layout_epoch();
+    if is_iframe_node {
+        let (vw, vh) = vp_override
+            .map(super::layout_run::parse_iframe_viewport)
+            .unwrap_or((300.0, 150.0));
+        let run = super::layout_run::iframe_layout_run(gs, dom, tree_root, vw, vh);
+        let (rects, _, styles, _, local_geom, _, _) = &*run;
+        let Some(s) = styles.get(&nid) else {
+            return String::new();
+        };
+        return resolve_single_prop_from_style(
+            gs,
+            dom,
+            nid,
+            &prop,
+            s,
+            pseudo_kind,
+            epoch,
+            (vw, vh),
+            Some(LayoutRefs {
+                rects,
+                styles,
+                local_geom,
+            }),
+        );
+    }
+
+    let vp = gs.viewport;
+    ensure_computed_style_caches(gs, dom, nid, epoch, style_only);
+    if gs.layout_policy.uses_real_layout() {
+        let guard = gs.layout_cache.borrow();
+        if let Some((e, r)) = guard.as_ref() {
+            if *e == epoch {
+                let (rects, _, styles, _, local_geom, _, _) = r;
+                if let Some(s) = styles.get(&nid) {
+                    return resolve_single_prop_from_style(
+                        gs,
+                        dom,
+                        nid,
+                        &prop,
+                        s,
+                        pseudo_kind,
+                        epoch,
+                        vp,
+                        Some(LayoutRefs {
+                            rects,
+                            styles,
+                            local_geom,
+                        }),
+                    );
+                }
+            }
+        }
+        drop(guard);
+    }
+    let guard = gs.style_cache.borrow();
+    if let Some((e, styles)) = guard.as_ref() {
+        if *e == epoch {
+            if let Some(s) = styles.get(&nid) {
+                return resolve_single_prop_from_style(
+                    gs,
+                    dom,
+                    nid,
+                    &prop,
+                    s,
+                    pseudo_kind,
+                    epoch,
+                    vp,
+                    None,
+                );
+            }
+        }
+    }
+    String::new()
 }
 
 /// Lightweight accumulated CSS `zoom` factor for one element (for
@@ -980,41 +1146,46 @@ pub(super) fn css_zoom_str(gs: &JsState, dom: &DomTree, nid: NodeId) -> String {
 /// `display` / `white-space` / `text-transform` for one element, as a small JSON object.
 #[cfg(feature = "screenshot")]
 pub(super) fn inner_text_style_json(gs: &JsState, dom: &DomTree, nid: NodeId) -> String {
-    let cssom_tag = dom
-        .with_node(nid, |n| {
-            n.as_element()
-                .map(|e| e.local.as_str().to_ascii_lowercase())
-        })
-        .flatten();
+    let cssom_tag = cssom_ua_tag(dom, nid);
     let epoch = dom.layout_epoch();
     ensure_styles_needed(gs, dom, epoch, Some(nid));
-    let style =
-        gs.layout_cache
-            .borrow()
-            .as_ref()
-            .and_then(|(e, run)| (*e == epoch).then(|| run.2.get(&nid).cloned()).flatten())
-            .or_else(|| {
-                gs.style_cache.borrow().as_ref().and_then(|(e, styles)| {
-                    (*e == epoch).then(|| styles.get(&nid).cloned()).flatten()
-                })
-            });
-    let Some(style) = style else {
-        return "null".into();
-    };
     let live_inline = gs.layout_burst_borrowed.get();
-    let mut obj = serde_json::Map::with_capacity(3);
-    for prop in ["display", "white-space", "text-transform"] {
-        if prop == "display" && live_inline {
-            if let Some(d) = super::mock_box::inline_display_override(dom, nid) {
-                obj.insert("display".to_string(), serde_json::Value::String(d));
-                continue;
+    let serialize = |style: &diting_css::ComputedStyle| -> String {
+        let mut out = String::with_capacity(96);
+        out.push('{');
+        let mut first = true;
+        for prop in ["display", "white-space", "text-transform"] {
+            if prop == "display" && live_inline {
+                if let Some(d) = super::mock_box::inline_display_override(dom, nid) {
+                    push_json_kv(&mut out, &mut first, "display", &d);
+                    continue;
+                }
+            }
+            if let Some(v) = computed_style_value(style, prop, cssom_tag, None) {
+                push_json_kv(&mut out, &mut first, prop, &v);
             }
         }
-        if let Some(v) = computed_style_value(&style, prop, cssom_tag.as_deref(), None) {
-            obj.insert((*prop).to_string(), serde_json::Value::String(v));
+        out.push('}');
+        out
+    };
+    let layout_guard = gs.layout_cache.borrow();
+    if let Some((e, run)) = layout_guard.as_ref() {
+        if *e == epoch {
+            if let Some(style) = run.2.get(&nid) {
+                return serialize(style);
+            }
         }
     }
-    serde_json::Value::Object(obj).to_string()
+    drop(layout_guard);
+    let style_guard = gs.style_cache.borrow();
+    if let Some((e, styles)) = style_guard.as_ref() {
+        if *e == epoch {
+            if let Some(style) = styles.get(&nid) {
+                return serialize(style);
+            }
+        }
+    }
+    "null".into()
 }
 
 #[cfg(all(test, feature = "screenshot"))]
@@ -1314,5 +1485,181 @@ mod tests {
             .evaluate("getComputedStyle(document.getElementById('inside')).color")
             .unwrap();
         assert_eq!(inside_color, "rgb(9, 8, 7)");
+    }
+
+    #[test]
+    fn emitted_prop_partition_covers_all_computed_style_props() {
+        let default_style = diting_css::ComputedStyle::default();
+        let mut seen = HashSet::new();
+        for &prop in cssom_value::COMPUTED_STYLE_PROPS {
+            assert!(
+                seen.insert(prop),
+                "duplicate property in COMPUTED_STYLE_PROPS: {prop}"
+            );
+            let always = unmodeled_var::is_always_emitted_prop(prop);
+            let cond = cond_prop_bit(prop).is_some();
+            assert!(
+                always ^ cond,
+                "property {prop} must be classified as either always-emitted or conditional (always={always}, cond={cond})"
+            );
+            if always {
+                assert!(
+                    computed_style_value(&default_style, prop, None, None).is_some(),
+                    "always-emitted property {prop} returned None for default ComputedStyle"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_json_escapes_special_chars_and_resolves_indexed_unmodeled_vars() {
+        let mut filler = String::new();
+        for i in 0..1600 {
+            filler.push_str(&format!(
+                ".primer-{i} {{ padding-top: var(--sp); background-attachment: var(--att); }}\n"
+            ));
+        }
+        let html = format!(
+            r#"<!doctype html><html><head><style>
+                :root {{ --sp: 8px; --att: fixed; --rep: no-repeat; --bg: rgb(12, 34, 56); }}
+                {filler}
+                #target::before {{ content: "a\"b\\c\nd"; }}
+                :where(#target, .alias) {{ background-attachment: var(--att); background-repeat: var(--rep); }}
+                #target {{ background-color: var(--bg); }}
+            </style></head><body><div id="target" style="perspective-origin: 25% 75%"></div></body></html>"#
+        );
+        let dom = diting_dom::parse_html(&html);
+        let nid = dom.query_selector("#target").unwrap().unwrap();
+        let gs = JsState::new();
+
+        let snap_raw = computed_style_snapshot_json(&gs, &dom, nid, "");
+        let snap: serde_json::Value = serde_json::from_str(&snap_raw).expect("valid JSON snapshot");
+        assert_eq!(snap["background-color"], "rgb(12, 34, 56)");
+        assert_eq!(snap["background-attachment"], "fixed");
+        assert_eq!(snap["background-repeat"], "no-repeat");
+        assert_eq!(snap["perspective-origin"], "25% 75%");
+
+        // Verify always-emitted padding-top rules were stripped out of var_rules_cache.
+        let rules = cached_unmodeled_var_rules(&gs).expect("var rules cached");
+        assert!(
+            rules
+                .iter()
+                .all(|(_, decls)| decls.iter().all(|(p, _, _)| p != "padding-top")),
+            "always-emitted modeled properties must be filtered out of var_rules_cache"
+        );
+
+        // Verify pseudo content string with quotes, backslashes, and control chars parses as valid JSON.
+        let before_raw = computed_style_snapshot_json(&gs, &dom, nid, "::before");
+        let before: serde_json::Value =
+            serde_json::from_str(&before_raw).expect("valid JSON pseudo snapshot");
+        assert!(
+            before["content"]
+                .as_str()
+                .is_some_and(|s| s.contains('a') && s.contains('d')),
+            "pseudo content serialized cleanly: {:?}",
+            before["content"]
+        );
+    }
+
+    #[test]
+    fn computed_style_prop_fast_path_matches_snapshot_and_handles_modes() {
+        let html = r#"<!doctype html><html><head><style>
+            :root { --accent: rgb(10, 20, 30); }
+            #wrap { width: 400px; }
+            #z { zoom: 2; }
+            #box {
+                display: flex;
+                position: relative;
+                left: 12px;
+                color: var(--accent);
+                padding-top: 10%;
+                width: 200px;
+                height: 100px;
+            }
+            #box::before { content: "hi"; color: rgb(4, 5, 6); }
+            #grid { display: grid; grid-template-columns: 100px 200px; width: 300px; }
+        </style></head><body style="margin:0">
+            <div id="wrap"><div id="box">hi</div></div>
+            <div id="z"><div id="zchild" style="font-size: 20px">z</div></div>
+            <div id="grid"><div>a</div><div>b</div></div>
+            <ul><li id="li1">item</li></ul>
+        </body></html>"#;
+        let dom = diting_dom::parse_html(html);
+        let box_id = dom.query_selector("#box").unwrap().unwrap();
+        let zchild = dom.query_selector("#zchild").unwrap().unwrap();
+        let grid_id = dom.query_selector("#grid").unwrap().unwrap();
+        let li_id = dom.query_selector("#li1").unwrap().unwrap();
+        let gs = JsState::new();
+
+        // style_only must not trigger Taffy solve.
+        assert_eq!(
+            computed_style_prop_str(&gs, &dom, box_id, "display|style_only"),
+            "flex"
+        );
+        assert_eq!(
+            computed_style_prop_str(&gs, &dom, box_id, "color|style_only"),
+            "rgb(10, 20, 30)"
+        );
+        assert_eq!(
+            computed_style_prop_str(&gs, &dom, li_id, "display|style_only"),
+            "list-item"
+        );
+        assert_eq!(
+            computed_style_prop_str(&gs, &dom, box_id, "--accent|style_only"),
+            "rgb(10, 20, 30)"
+        );
+        assert_eq!(
+            computed_style_prop_str(&gs, &dom, box_id, "content|::before|style_only"),
+            "\"hi\""
+        );
+        assert_eq!(
+            computed_style_prop_str(&gs, &dom, box_id, "color|::before|style_only"),
+            "rgb(4, 5, 6)"
+        );
+        // Unmodeled / unset property returns "".
+        assert_eq!(
+            computed_style_prop_str(&gs, &dom, box_id, "background-attachment|style_only"),
+            ""
+        );
+        assert_eq!(
+            computed_style_prop_str(&gs, &dom, box_id, "visibility|style_only"),
+            ""
+        );
+        assert_eq!(
+            gs.solves.get(),
+            0,
+            "style_only prop queries must skip layout solve"
+        );
+
+        // Zoomed element unzooms px values and exposes `_zoom_accum`.
+        assert_eq!(
+            computed_style_prop_str(&gs, &dom, zchild, "font-size|style_only"),
+            "20px"
+        );
+        assert_eq!(
+            computed_style_prop_str(&gs, &dom, zchild, "_zoom_accum|style_only"),
+            "2"
+        );
+        assert_eq!(
+            computed_style_prop_str(&gs, &dom, box_id, "_zoom_accum|style_only"),
+            ""
+        );
+
+        // Full-layout prop queries resolve used percentage padding, insets, transform-origin, and grid tracks.
+        assert_eq!(
+            computed_style_prop_str(&gs, &dom, box_id, "padding-top"),
+            "40px"
+        );
+        assert_eq!(computed_style_prop_str(&gs, &dom, box_id, "left"), "12px");
+        assert_eq!(computed_style_prop_str(&gs, &dom, box_id, "right"), "-12px");
+        assert_eq!(
+            computed_style_prop_str(&gs, &dom, box_id, "transform-origin"),
+            "100px 70px"
+        );
+        assert_eq!(
+            computed_style_prop_str(&gs, &dom, grid_id, "grid-template-columns"),
+            "100px 200px"
+        );
+        assert_eq!(gs.solves.get(), 1);
     }
 }

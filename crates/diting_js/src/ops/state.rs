@@ -912,24 +912,42 @@ impl JsState {
         *self.iframe_layout_cache.borrow_mut() = None;
     }
 
-    /// #278 on-demand layout: clear the same caches [`Self::drop_layout`]
-    /// clears, WITHOUT moving the invalidation rev. A release changes no
-    /// pixels — the next solve rebuilds byte-identical output from the
-    /// same DOM and viewport — so damage-signature consumers (the band
-    /// frame cache, #189) must keep hitting across it. Every
-    /// [`Self::drop_layout`] caller is a real content change; this one's
-    /// only caller is the session actor's command boundary.
+    /// #278 Tier 1 on-demand layout release: drop heavy per-run geometry,
+    /// paint, computed-style, and XPath caches WITHOUT moving `layout_rev`,
+    /// while keeping CSS parse (`sheet_parse_cache`, `var_rules_cache`,
+    /// `shadow_sheet_parse_cache`) and selector-match/style-memo caches on
+    /// `DomTree` warm. Prevents 1s background timers that read layout/style
+    /// from thrashing full CSS re-parses and selector-index rebuilds every
+    /// tick, while reclaiming the heavy per-run maps immediately after
+    /// commands.
     #[cfg(feature = "screenshot")]
-    pub fn release_layout_quiet(&self) {
+    pub fn release_layout_run_quiet(&self) {
         *self.layout_cache.borrow_mut() = None;
         self.layout_paint_ready.set(false);
         self.layout_text_ink_extent.set((0.0, 0.0));
-        self.last_layout_solve_at.set(None);
+        if let Some((t, _, _)) = self.last_layout_solve_at.get() {
+            self.last_layout_solve_at
+                .set(Some((t, std::time::Duration::ZERO, 0)));
+        }
         self.layout_burst_borrowed.set(false);
         *self.geometry_cache.borrow_mut() = None;
         *self.style_cache.borrow_mut() = None;
         *self.iframe_layout_cache.borrow_mut() = None;
         *self.sticky_shift_cache.borrow_mut() = None;
+        *self.xpath_snapshot_cache.borrow_mut() = None;
+    }
+
+    /// #278 Tier 2 (full) on-demand layout release: clear all per-run caches
+    /// via [`Self::release_layout_run_quiet`] plus parsed stylesheet caches
+    /// and `DomTree` idle match/style-memo caches, WITHOUT moving the
+    /// invalidation rev. A release changes no pixels — the next solve
+    /// rebuilds byte-identical output from the same DOM and viewport — so
+    /// damage-signature consumers (the band frame cache, #189) keep hitting
+    /// across it.
+    #[cfg(feature = "screenshot")]
+    pub fn release_layout_quiet(&self) {
+        self.release_layout_run_quiet();
+        self.last_layout_solve_at.set(None);
         *self.sheet_parse_cache.borrow_mut() = None;
         *self.var_rules_cache.borrow_mut() = None;
         {
@@ -937,25 +955,49 @@ impl JsState {
             shadow_cache.clear();
             shadow_cache.shrink_to_fit();
         }
-        *self.xpath_snapshot_cache.borrow_mut() = None;
         if let Some(dom) = self.dom.as_ref() {
             dom.clear_idle_caches();
         }
+        super::layout_run::clear_thread_sheet_piece_cache();
+    }
+
+    /// Whether any Tier 1 per-run layout, geometry, style, or XPath cache
+    /// currently holds heap data that [`Self::release_layout_run_quiet`] can
+    /// reclaim.
+    #[cfg(feature = "screenshot")]
+    pub fn has_layout_run_caches(&self) -> bool {
+        self.layout_cache.borrow().is_some()
+            || self.geometry_cache.borrow().is_some()
+            || self.style_cache.borrow().is_some()
+            || self.iframe_layout_cache.borrow().is_some()
+            || self.sticky_shift_cache.borrow().is_some()
+            || self.xpath_snapshot_cache.borrow().is_some()
+    }
+
+    /// Whether any Tier 2 stylesheet-parse cache currently holds heap data
+    /// that [`Self::release_layout_quiet`] can reclaim after deep quiet.
+    #[cfg(feature = "screenshot")]
+    pub fn has_layout_parse_caches(&self) -> bool {
+        self.sheet_parse_cache.borrow().is_some()
+            || self.var_rules_cache.borrow().is_some()
+            || !self.shadow_sheet_parse_cache.borrow().is_empty()
+    }
+
+    /// Whether a layout or style solve ran within `within`, even if a
+    /// subsequent DOM mutation or Tier 1 release already dropped the per-run
+    /// caches. Used by the session actor's Tier 2 deep-quiet guard.
+    #[cfg(feature = "screenshot")]
+    pub fn has_recent_layout_solve(&self, within: std::time::Duration) -> bool {
+        self.last_layout_solve_at
+            .get()
+            .is_some_and(|(t, _, _)| t.elapsed() < within)
     }
 
     /// Whether any memoized layout, style, parse, or XPath cache currently
     /// holds heap data that [`Self::release_layout_quiet`] can reclaim.
     #[cfg(feature = "screenshot")]
     pub fn has_layout_caches(&self) -> bool {
-        self.layout_cache.borrow().is_some()
-            || self.geometry_cache.borrow().is_some()
-            || self.style_cache.borrow().is_some()
-            || self.iframe_layout_cache.borrow().is_some()
-            || self.sticky_shift_cache.borrow().is_some()
-            || self.sheet_parse_cache.borrow().is_some()
-            || self.var_rules_cache.borrow().is_some()
-            || !self.shadow_sheet_parse_cache.borrow().is_empty()
-            || self.xpath_snapshot_cache.borrow().is_some()
+        self.has_layout_run_caches() || self.has_layout_parse_caches()
     }
 
     pub fn new() -> Self {
@@ -1148,5 +1190,80 @@ mod tests {
         assert_eq!(a.skip_connect_csp_depth.get(), 0);
         a.adjust_skip_connect_csp(false);
         assert_eq!(a.skip_connect_csp_depth.get(), 0);
+    }
+
+    #[cfg(feature = "screenshot")]
+    #[test]
+    fn two_tier_release_splits_run_and_parse_caches_quietly() {
+        let dom = diting_dom::parse_html(
+            "<html><head><style>.box{width:40px;color:red}</style></head>\
+             <body><div id='b' class='box'>hi</div></body></html>",
+        );
+        let mut gs = JsState {
+            layout_policy: crate::LayoutPolicy::OnDemand,
+            ..Default::default()
+        };
+        let b = dom.query_selector("#b").unwrap().unwrap();
+        let epoch = dom.layout_epoch();
+        gs.dom = Some(dom);
+
+        {
+            let dom = gs.dom.as_ref().unwrap();
+            crate::ops::layout_run::ensure_layout_run(&gs, dom, epoch);
+        }
+        assert!(gs.has_layout_run_caches());
+        assert!(gs.has_layout_parse_caches());
+        assert!(gs.has_layout_caches());
+        assert!(gs.has_recent_layout_solve(std::time::Duration::from_secs(5)));
+
+        let rev_before = gs.layout_rev.get();
+        gs.release_layout_run_quiet();
+        assert_eq!(
+            gs.layout_rev.get(),
+            rev_before,
+            "Tier 1 release must be rev-quiet"
+        );
+        assert!(
+            !gs.has_layout_run_caches(),
+            "Tier 1 must drop heavy per-run layout/geometry/style caches"
+        );
+        assert!(
+            gs.has_layout_parse_caches(),
+            "Tier 1 must keep stylesheet parse caches warm"
+        );
+        assert!(gs.has_layout_caches());
+        assert!(
+            gs.has_recent_layout_solve(std::time::Duration::from_secs(5)),
+            "Tier 1 must preserve last solve timestamp for Tier 2 deep-quiet guard"
+        );
+        // DomTree style_memo survives Tier 1 so repeat cascades stay warm.
+        {
+            let dom = gs.dom.as_ref().unwrap();
+            let memo = dom.take_style_memo();
+            assert!(
+                memo.is_some(),
+                "Tier 1 must preserve DomTree style_memo for active layout timers"
+            );
+            if let Some(m) = memo {
+                dom.set_style_memo(m);
+            }
+            // Re-query style with warm parse caches, then run full Tier 2 release.
+            crate::ops::layout_run::ensure_styles_needed(&gs, dom, epoch, Some(b));
+        }
+        assert!(gs.has_layout_run_caches());
+        gs.release_layout_quiet();
+        assert_eq!(
+            gs.layout_rev.get(),
+            rev_before,
+            "Tier 2 release must also be rev-quiet"
+        );
+        assert!(!gs.has_layout_run_caches());
+        assert!(!gs.has_layout_parse_caches());
+        assert!(!gs.has_layout_caches());
+        assert!(!gs.has_recent_layout_solve(std::time::Duration::from_secs(5)));
+        assert!(
+            gs.dom.as_ref().unwrap().take_style_memo().is_none(),
+            "Tier 2 must clear DomTree idle caches"
+        );
     }
 }

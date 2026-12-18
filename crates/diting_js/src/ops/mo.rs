@@ -56,6 +56,8 @@ pub(crate) struct MoRecord {
 pub(crate) struct MoObserver {
     targets: Vec<MoTarget>,
     queue: Vec<MoRecord>,
+    signal_only: bool,
+    dirty: bool,
 }
 
 pub(crate) struct MoRegistry {
@@ -136,7 +138,11 @@ pub(super) fn op_mo_observe(
     let shared = state.borrow::<SharedState>().clone();
     let st = shared.borrow();
     let mut reg = st.mo_registry.borrow_mut();
-    let attribute_filter = if let Some(rest) = filter.strip_prefix('\x01') {
+    let (signal_only, filter_body) = match filter.strip_prefix('\x02') {
+        Some(rest) => (true, rest),
+        None => (false, filter.as_str()),
+    };
+    let attribute_filter = if let Some(rest) = filter_body.strip_prefix('\x01') {
         if rest.is_empty() {
             Some(Vec::new())
         } else {
@@ -147,11 +153,11 @@ pub(super) fn op_mo_observe(
                     .collect(),
             )
         }
-    } else if filter.is_empty() {
+    } else if filter_body.is_empty() {
         None
     } else {
         Some(
-            filter
+            filter_body
                 .split(',')
                 .take(MAX_MO_FILTER_LEN)
                 .map(|s| s.to_string())
@@ -173,7 +179,13 @@ pub(super) fn op_mo_observe(
         .find(|(id, _)| *id == moid)
         .map(|(_, o)| o);
     let obs = match entry {
-        Some(o) => o,
+        Some(o) => {
+            o.signal_only = signal_only;
+            if signal_only {
+                o.queue.clear();
+            }
+            o
+        }
         None => {
             if reg.observers.len() >= MAX_MO_OBSERVERS {
                 return reg.observers.len() as i32;
@@ -183,6 +195,8 @@ pub(super) fn op_mo_observe(
                 MoObserver {
                     targets: Vec::new(),
                     queue: Vec::new(),
+                    signal_only,
+                    dirty: false,
                 },
             ));
             &mut reg.observers.last_mut().unwrap().1
@@ -231,8 +245,16 @@ pub(super) fn op_mo_notify(
     let shared = state.borrow::<SharedState>().clone();
     let st = shared.borrow();
     let target = NodeId::new(target);
-    let added = parse_csv_nids(&added);
-    let removed = parse_csv_nids(&removed);
+    let added = if added.is_empty() {
+        Vec::new()
+    } else {
+        parse_csv_nids(&added)
+    };
+    let removed = if removed.is_empty() {
+        Vec::new()
+    } else {
+        parse_csv_nids(&removed)
+    };
     let old = if has_old { Some(old_value) } else { None };
     let prev = (prev > 0).then(|| NodeId::new(prev as u32));
     let next = (next > 0).then(|| NodeId::new(next as u32));
@@ -320,6 +342,9 @@ pub(crate) fn mo_emit_with_ns(
     let mut matched_any = false;
     let seq = reg.seq.get();
     for (_, obs) in reg.observers.iter_mut() {
+        if obs.signal_only && obs.dirty {
+            continue;
+        }
         let mut matched_obs = false;
         let mut wants_old = false;
         let mut new_transients: Vec<MoTarget> = Vec::new();
@@ -346,7 +371,11 @@ pub(crate) fn mo_emit_with_ns(
             if !direct && !in_subtree {
                 continue;
             }
-            if kind_static == "childList" && !removed.is_empty() && t.options.subtree {
+            if !obs.signal_only
+                && kind_static == "childList"
+                && !removed.is_empty()
+                && t.options.subtree
+            {
                 for &rem in removed {
                     if !obs.targets.iter().any(|et| et.nid == rem)
                         && !new_transients.iter().any(|nt| nt.nid == rem)
@@ -375,6 +404,9 @@ pub(crate) fn mo_emit_with_ns(
                 continue;
             }
             matched_obs = true;
+            if obs.signal_only {
+                break;
+            }
             match kind_static {
                 "attributes" if t.options.attribute_old_value => wants_old = true,
                 "characterData" if t.options.character_data_old_value => wants_old = true,
@@ -389,7 +421,9 @@ pub(crate) fn mo_emit_with_ns(
         }
         if matched_obs {
             matched_any = true;
-            if obs.queue.len() < MAX_MO_QUEUE_PER_OBSERVER {
+            if obs.signal_only {
+                obs.dirty = true;
+            } else if obs.queue.len() < MAX_MO_QUEUE_PER_OBSERVER {
                 obs.queue.push(MoRecord {
                     seq,
                     kind: kind_static,
@@ -411,19 +445,23 @@ pub(crate) fn mo_emit_with_ns(
     matched_any
 }
 
-/// The microtask checkpoint drain: every observer's queue in registration
-/// order, as one JSON payload. JS builds the record objects (wrappers are
-/// author-facing) and invokes the callbacks.
-#[diting_op]
-#[string]
-pub(super) fn op_mo_flush_drain(state: &OpState) -> String {
-    let shared = state.borrow::<SharedState>().clone();
-    let st = shared.borrow();
-    let mut reg = st.mo_registry.borrow_mut();
+fn flush_drain_reg(reg: &mut MoRegistry) -> String {
     let mut out = String::from("[");
     let mut first = true;
     for (id, obs) in reg.observers.iter_mut() {
         obs.targets.retain(|t| !t.transient);
+        if obs.signal_only {
+            if !obs.dirty {
+                continue;
+            }
+            obs.dirty = false;
+            if !first {
+                out.push(',');
+            }
+            first = false;
+            out.push_str(&format!("{{\"m\":{id},\"s\":1}}"));
+            continue;
+        }
         if obs.queue.is_empty() {
             continue;
         }
@@ -446,16 +484,69 @@ pub(super) fn op_mo_flush_drain(state: &OpState) -> String {
     out
 }
 
+/// The microtask checkpoint drain: every observer's queue in registration
+/// order, as one JSON payload. JS builds the record objects (wrappers are
+/// author-facing) and invokes the callbacks.
+#[diting_op]
+#[string]
+pub(super) fn op_mo_flush_drain(state: &OpState) -> String {
+    let shared = state.borrow::<SharedState>().clone();
+    let st = shared.borrow();
+    let mut reg = st.mo_registry.borrow_mut();
+    flush_drain_reg(&mut reg)
+}
+
+/// Compact layout/scroll/viewport stamp for internal IO/RO recheck gating.
+/// Empty when layout is burst-borrowed or screenshot layout state is absent
+/// (callers treat empty as "always re-evaluate").
+fn observer_geom_stamp(st: &super::JsState) -> String {
+    #[cfg(feature = "screenshot")]
+    {
+        if st.layout_burst_borrowed.get() {
+            return String::new();
+        }
+        let (le, sg) = st
+            .dom
+            .as_ref()
+            .map(|d| (d.layout_epoch(), d.scroll_gen()))
+            .unwrap_or((0, 0));
+        let lr = st.layout_rev.get();
+        let (sx, sy) = st.scroll_offset;
+        let (vw, vh) = st.viewport;
+        format!(
+            "{le}:{lr}:{sg}:{}:{}:{}:{}",
+            sx.to_bits(),
+            sy.to_bits(),
+            vw.to_bits(),
+            vh.to_bits()
+        )
+    }
+    #[cfg(not(feature = "screenshot"))]
+    {
+        let _ = st;
+        String::new()
+    }
+}
+
 /// takeRecords: synchronous drain of one observer's queue.
+/// Reserved `moid == 0` returns the internal geometry stamp (observer ids
+/// start at 1, so author `takeRecords()` never passes 0).
 #[diting_op]
 #[string]
 pub(super) fn op_mo_take_records(state: &OpState, moid: u32) -> String {
     let shared = state.borrow::<SharedState>().clone();
     let st = shared.borrow();
+    if moid == 0 {
+        return observer_geom_stamp(&st);
+    }
     let mut reg = st.mo_registry.borrow_mut();
     let Some((_, obs)) = reg.observers.iter_mut().find(|(id, _)| *id == moid) else {
         return "[]".into();
     };
+    if obs.signal_only {
+        obs.dirty = false;
+        return "[]".into();
+    }
     let records = std::mem::take(&mut obs.queue);
     format!(
         "[{}]",
@@ -465,4 +556,178 @@ pub(super) fn op_mo_take_records(state: &OpState, moid: u32) -> String {
             .collect::<Vec<_>>()
             .join(",")
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signal_only_mo_coalesces_without_allocating_records() {
+        let dom = diting_dom::parse_html("<html><body><div id='a'></div></body></html>");
+        let root = dom.query_selector("html").unwrap().unwrap();
+        let div = dom.query_selector("#a").unwrap().unwrap();
+        let gs = super::super::JsState::new();
+
+        {
+            let mut reg = gs.mo_registry.borrow_mut();
+            reg.observers.push((
+                1,
+                MoObserver {
+                    targets: vec![MoTarget {
+                        nid: root,
+                        options: MoOptions {
+                            child_list: true,
+                            attributes: true,
+                            character_data: false,
+                            subtree: true,
+                            attribute_old_value: false,
+                            character_data_old_value: false,
+                            attribute_filter: None,
+                        },
+                        transient: false,
+                    }],
+                    queue: Vec::new(),
+                    signal_only: true,
+                    dirty: false,
+                },
+            ));
+            reg.observers.push((
+                2,
+                MoObserver {
+                    targets: vec![MoTarget {
+                        nid: root,
+                        options: MoOptions {
+                            child_list: false,
+                            attributes: true,
+                            character_data: false,
+                            subtree: true,
+                            attribute_old_value: false,
+                            character_data_old_value: false,
+                            attribute_filter: Some(vec!["style".to_string()]),
+                        },
+                        transient: false,
+                    }],
+                    queue: Vec::new(),
+                    signal_only: true,
+                    dirty: false,
+                },
+            ));
+        }
+
+        // First matching mutation sets signal-only #1 dirty (but not #2 because filter is "style").
+        assert!(mo_emit(
+            &gs,
+            &dom,
+            "attributes",
+            div,
+            &[],
+            &[],
+            Some("data-x"),
+            None,
+            None,
+            None
+        ));
+        // Second identical mutation: #1 is already dirty and #2 doesn't match -> returns false (skips arming!).
+        assert!(!mo_emit(
+            &gs,
+            &dom,
+            "attributes",
+            div,
+            &[],
+            &[],
+            Some("data-y"),
+            None,
+            None,
+            None
+        ));
+        {
+            let reg = gs.mo_registry.borrow();
+            assert!(reg.observers[0].1.dirty);
+            assert!(reg.observers[0].1.queue.is_empty());
+            assert!(!reg.observers[1].1.dirty);
+        }
+        // Matching style mutation dirties #2 without allocating records.
+        assert!(mo_emit(
+            &gs,
+            &dom,
+            "attributes",
+            div,
+            &[],
+            &[],
+            Some("style"),
+            None,
+            None,
+            None
+        ));
+        let drained = {
+            let mut reg = gs.mo_registry.borrow_mut();
+            flush_drain_reg(&mut reg)
+        };
+        assert_eq!(drained, r#"[{"m":1,"s":1},{"m":2,"s":1}]"#);
+        // Draining resets dirty flags so another drain is empty, and a fresh mutation fires again.
+        let drained2 = {
+            let mut reg = gs.mo_registry.borrow_mut();
+            flush_drain_reg(&mut reg)
+        };
+        assert_eq!(drained2, "[]");
+        assert!(mo_emit(
+            &gs,
+            &dom,
+            "childList",
+            div,
+            &[div],
+            &[],
+            None,
+            None,
+            None,
+            None
+        ));
+        let drained3 = {
+            let mut reg = gs.mo_registry.borrow_mut();
+            flush_drain_reg(&mut reg)
+        };
+        assert_eq!(drained3, r#"[{"m":1,"s":1}]"#);
+    }
+
+    #[cfg(feature = "screenshot")]
+    #[test]
+    fn observer_geom_stamp_tracks_layout_paint_scroll_and_burst() {
+        let dom = diting_dom::parse_html("<html><body><div id='a'></div></body></html>");
+        let div = dom.query_selector("#a").unwrap().unwrap();
+        let mut gs = super::super::JsState::new();
+        gs.dom = Some(dom);
+
+        let s0 = observer_geom_stamp(&gs);
+        assert!(!s0.is_empty());
+
+        // Detached node creation does not change layout_epoch / layout_rev / scroll_gen.
+        let detached = gs
+            .dom
+            .as_ref()
+            .unwrap()
+            .new_node(diting_dom::NodeData::Text {
+                contents: "x".into(),
+            });
+        assert_eq!(observer_geom_stamp(&gs), s0);
+
+        // Connected insertion bumps layout_epoch -> stamp changes.
+        gs.dom.as_ref().unwrap().append_child(div, detached);
+        let s1 = observer_geom_stamp(&gs);
+        assert_ne!(s1, s0);
+
+        // Paint-only / layout invalidation bumps layout_rev -> stamp changes.
+        gs.drop_paint_only();
+        let s2 = observer_geom_stamp(&gs);
+        assert_ne!(s2, s1);
+
+        // Element scroll bumps scroll_gen -> stamp changes.
+        gs.dom.as_ref().unwrap().set_node_scroll(div, 0.0, 42.0);
+        let s3 = observer_geom_stamp(&gs);
+        assert_ne!(s3, s2);
+
+        // Burst-borrowed layout returns empty stamp (disables skip).
+        gs.layout_burst_borrowed.set(true);
+        assert!(observer_geom_stamp(&gs).is_empty());
+    }
 }

@@ -371,11 +371,14 @@ fn compute_styles_impl(
         static P_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         static P_MISSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
-    T_CASCADE.with(|c| c.set(0));
-    T_PSEUDO.with(|c| c.set(0));
-    T_CHILDREN.with(|c| c.set(0));
-    P_HITS.with(|c| c.set(0));
-    P_MISSES.with(|c| c.set(0));
+    let styles_trace = std::env::var("DITING_LAYOUT_TRACE").is_ok();
+    if styles_trace {
+        T_CASCADE.with(|c| c.set(0));
+        T_PSEUDO.with(|c| c.set(0));
+        T_CHILDREN.with(|c| c.set(0));
+        P_HITS.with(|c| c.set(0));
+        P_MISSES.with(|c| c.set(0));
+    }
     struct EnteredNode {
         cs: Box<diting_css::ComputedStyle>,
         before_pseudo: Option<Box<diting_css::ComputedStyle>>,
@@ -406,43 +409,39 @@ fn compute_styles_impl(
         zoom_accum: f32,
         memo: &mut Option<style_memo::MemoRun>,
         parent_version: Option<u64>,
+        styles_trace: bool,
     ) -> Option<EnteredNode> {
         let tag = tree
-            .with_node(nid, |n| n.as_element().map(|e| e.local.to_string()))
+            .with_node(nid, |n| n.as_element().map(|e| e.local.clone()))
             .flatten()?;
-        let matched_idx: Vec<(usize, u32)> = node_rules
-            .get(nid.index())
-            .iter()
-            .copied()
-            .filter(|&(ri, _)| {
-                // The per-rule match sets were precomputed once (below); this
-                // used to scan the ENTIRE rule table per element — with real
-                // sheet sizes (tmall publish: 17,300 rules × 7,678 elements
-                // ≈ 133M hash probes, 9.9s of an 11.2s layout) the membership
-                // test alone was the cost (#109). The buckets below hand each
-                // element its matched rules in ascending rule order, so
-                // cascade order matches the old scan exactly.
-                // @container arms (index >= base) cascade only on elements
-                // the container plan gated through a passing container.
-                match gated {
-                    Some((base, gates)) => {
+        // Fast path when `@container` gating is inactive: borrow the precomputed
+        // rule bucket slice directly without allocating a per-element Vec.
+        let filtered_idx: Vec<(usize, u32)>;
+        let matched_idx: &[(usize, u32)] = match gated {
+            None => node_rules.get(nid.index()),
+            Some((base, gates)) => {
+                filtered_idx = node_rules
+                    .get(nid.index())
+                    .iter()
+                    .copied()
+                    .filter(|&(ri, _)| {
                         ri < base
                             || gates
                                 .get(&ri)
                                 .is_some_and(|v| v.binary_search(&nid.index()).is_ok())
-                    }
-                    None => true,
-                }
-            })
-            .collect();
+                    })
+                    .collect();
+                &filtered_idx
+            }
+        };
         let key = style_memo::ElemKey {
             nid,
-            tag: &tag,
-            matched: &matched_idx,
+            tag: tag.as_str(),
+            matched: matched_idx,
             parent_version,
             root_fs,
         };
-        let t_c = std::time::Instant::now();
+        let t_c = styles_trace.then(std::time::Instant::now);
         // A memo miss keeps one copy of the raw output for the record.
         let (mut cs, fresh) = match memo.as_ref().and_then(|m| m.lookup(tree, &key)) {
             Some(remembered) => (Box::new(remembered), None),
@@ -455,7 +454,7 @@ fn compute_styles_impl(
                     .with_node(nid, |n| n.get_attribute("style").map(|s| s.to_string()))
                     .flatten();
                 let raw = diting_css::cascade_element(
-                    &tag,
+                    tag.as_str(),
                     tree,
                     nid,
                     &matched,
@@ -470,7 +469,9 @@ fn compute_styles_impl(
                 }
             }
         };
-        T_CASCADE.with(|c| c.set(c.get() + t_c.elapsed().as_nanos() as u64));
+        if let Some(t_c) = t_c {
+            T_CASCADE.with(|c| c.set(c.get() + t_c.elapsed().as_nanos() as u64));
+        }
         // The memo holds raw cascade output; everything after it (animation
         // sample, counters, pseudos, zoom) re-runs each pass.
         if cs.animation.is_some() {
@@ -520,7 +521,7 @@ fn compute_styles_impl(
         // box order), so one-shot resolution would close quotes opened
         // before the children ever ran.
         let before_pseudo = if has_pseudo {
-            let t_p = std::time::Instant::now();
+            let t_p = styles_trace.then(std::time::Instant::now);
             let before = pseudo_styles(
                 tree,
                 rules,
@@ -536,8 +537,11 @@ fn compute_styles_impl(
                 0,
                 memo,
                 my_version.unwrap_or(style_memo::ROOT_PARENT),
+                styles_trace,
             );
-            T_PSEUDO.with(|c| c.set(c.get() + t_p.elapsed().as_nanos() as u64));
+            if let Some(t_p) = t_p {
+                T_PSEUDO.with(|c| c.set(c.get() + t_p.elapsed().as_nanos() as u64));
+            }
             before
         } else {
             None
@@ -560,7 +564,7 @@ fn compute_styles_impl(
         // no computed style either.
         let slot_consumed = tree.is_html_slot_element(nid)
             && tree.assigned_nodes(nid).is_some_and(|a| !a.is_empty());
-        let t_ch = std::time::Instant::now();
+        let t_ch = styles_trace.then(std::time::Instant::now);
         let walk: Vec<(NodeId, NodeId)> = if slot_consumed {
             Vec::new()
         } else {
@@ -581,7 +585,9 @@ fn compute_styles_impl(
             }
             w
         };
-        T_CHILDREN.with(|c| c.set(c.get() + t_ch.elapsed().as_nanos() as u64));
+        if let Some(t_ch) = t_ch {
+            T_CHILDREN.with(|c| c.set(c.get() + t_ch.elapsed().as_nanos() as u64));
+        }
         Some(EnteredNode {
             cs,
             before_pseudo,
@@ -625,9 +631,10 @@ fn compute_styles_impl(
         viewport: (f32, f32),
         z: f32,
         memo: &mut Option<style_memo::MemoRun>,
+        styles_trace: bool,
     ) {
         let after_pseudo = if has_pseudo {
-            let t_p = std::time::Instant::now();
+            let t_p = styles_trace.then(std::time::Instant::now);
             let after = pseudo_styles(
                 tree,
                 rules,
@@ -643,8 +650,11 @@ fn compute_styles_impl(
                 1,
                 memo,
                 my_version.unwrap_or(style_memo::ROOT_PARENT),
+                styles_trace,
             );
-            T_PSEUDO.with(|c| c.set(c.get() + t_p.elapsed().as_nanos() as u64));
+            if let Some(t_p) = t_p {
+                T_PSEUDO.with(|c| c.set(c.get() + t_p.elapsed().as_nanos() as u64));
+            }
             after
         } else {
             None
@@ -701,6 +711,7 @@ fn compute_styles_impl(
         zoom_accum: f32,
         memo: &mut Option<style_memo::MemoRun>,
         parent_version: Option<u64>,
+        styles_trace: bool,
     ) {
         const MAX_CASCADE_DEPTH: usize = 512;
         if depth > MAX_CASCADE_DEPTH {
@@ -732,6 +743,7 @@ fn compute_styles_impl(
             zoom_accum,
             memo,
             parent_version,
+            styles_trace,
         )
         else {
             return;
@@ -763,6 +775,7 @@ fn compute_styles_impl(
                     z,
                     memo,
                     my_version,
+                    styles_trace,
                 );
             } else {
                 // Slot-assigned nodes inherit from a style already pulled
@@ -791,6 +804,7 @@ fn compute_styles_impl(
                     z,
                     memo,
                     None,
+                    styles_trace,
                 );
             }
         }
@@ -812,6 +826,7 @@ fn compute_styles_impl(
             viewport,
             z,
             memo,
+            styles_trace,
         );
     }
     // Pseudo-element rules (::before/::after) for one host: the caller hands
@@ -835,6 +850,7 @@ fn compute_styles_impl(
         kind: usize,
         memo: &mut Option<style_memo::MemoRun>,
         host_version: u64,
+        styles_trace: bool,
     ) -> Option<Box<diting_css::ComputedStyle>> {
         if bucket.is_empty() {
             return None;
@@ -879,7 +895,9 @@ fn compute_styles_impl(
             if let Some(m) = memo.as_mut() {
                 m.pseudo_hits += 1;
             }
-            P_HITS.with(|c| c.set(c.get() + 1));
+            if styles_trace {
+                P_HITS.with(|c| c.set(c.get() + 1));
+            }
             return match cached {
                 style_memo::PseudoLookup::Style(style) => Some(style),
                 style_memo::PseudoLookup::NoContent => None,
@@ -888,7 +906,9 @@ fn compute_styles_impl(
         if let Some(m) = memo.as_mut() {
             m.pseudo_misses += 1;
         }
-        P_MISSES.with(|c| c.set(c.get() + 1));
+        if styles_trace {
+            P_MISSES.with(|c| c.set(c.get() + 1));
+        }
         let matched: Vec<(&diting_css::ParsedRule, u32)> = matched_idx
             .iter()
             .map(|&(ri, spec)| (&rules[ri], spec))
@@ -962,8 +982,7 @@ fn compute_styles_impl(
     // the WeChat numbers behind this) builds every rule's document match
     // set AND each selector's specificity in a single pass, both sorted
     // once for the binary searches in visit.
-    let styles_trace = std::env::var("DITING_LAYOUT_TRACE").is_ok();
-    let t_styles = std::time::Instant::now();
+    let t_styles = styles_trace.then(std::time::Instant::now);
     // Scope the match intermediates (`rule_selectors`, `normal_rows`,
     // `pseudo_rows`, `outer_sets`, `shadow_sets`) so they drop before `visit`
     // allocates `out` and updates `StyleMemo`.
@@ -991,7 +1010,7 @@ fn compute_styles_impl(
                 (None, Some(key)) => tree.rule_match_sets_incremental(&rule_selectors, key),
                 (None, None) => std::sync::Arc::new(tree.rule_match_sets(&rule_selectors)),
             };
-            t_match = t_styles.elapsed();
+            t_match = t_styles.map(|t| t.elapsed()).unwrap_or_default();
             matched_rule_sets_len = sets.hits.len();
             for (ri, _) in rules.iter().enumerate() {
                 if let Some(hits) = sets.hits.get(&ri) {
@@ -1043,7 +1062,7 @@ fn compute_styles_impl(
                     shadow_sets.push((s, e, sets));
                 }
             }
-            t_match = t_styles.elapsed();
+            t_match = t_styles.map(|t| t.elapsed()).unwrap_or_default();
             matched_rule_sets_len = outer_sets.hits.len()
                 + shadow_sets
                     .iter()
@@ -1148,7 +1167,7 @@ fn compute_styles_impl(
             t_match,
         )
     };
-    let t_buckets = t_styles.elapsed();
+    let t_buckets = t_styles.map(|t| t.elapsed()).unwrap_or_default();
 
     // The memo rides the document faces only: a within-run styles an orphan
     // subtree against a default root, and the plain uncached face
@@ -1164,7 +1183,9 @@ fn compute_styles_impl(
         (None, false, Some(_)) => true,
         (None, false, None) => false,
     } && std::env::var("DITING_STYLE_MEMO").as_deref() != Ok("0");
-    let mut memo = use_memo.then(|| style_memo::MemoRun::begin(tree, rules, viewport));
+    let memo_css_key = if gated.is_some() { None } else { css_key };
+    let mut memo =
+        use_memo.then(|| style_memo::MemoRun::begin(tree, rules, viewport, memo_css_key));
     let mut out = HashMap::new();
     let mut counters = CounterState::default();
     match within_root {
@@ -1190,6 +1211,7 @@ fn compute_styles_impl(
                     1.0,
                     &mut memo,
                     Some(style_memo::ROOT_PARENT),
+                    styles_trace,
                 );
             } else {
                 for child in tree.children(root) {
@@ -1213,6 +1235,7 @@ fn compute_styles_impl(
                         1.0,
                         &mut memo,
                         Some(style_memo::ROOT_PARENT),
+                        styles_trace,
                     );
                 }
             }
@@ -1239,6 +1262,7 @@ fn compute_styles_impl(
                     1.0,
                     &mut memo,
                     Some(style_memo::ROOT_PARENT),
+                    styles_trace,
                 );
             }
         }
@@ -1252,7 +1276,7 @@ fn compute_styles_impl(
     if let Some(m) = memo {
         m.finish(tree);
     }
-    if styles_trace {
+    if let Some(t_styles) = t_styles {
         let total_matched: usize = node_rules.entries.len();
         let (a_cascade, a_pseudo, a_children, p_hits, p_misses) = (
             T_CASCADE.with(|c| c.get()),

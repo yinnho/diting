@@ -11,6 +11,11 @@ use url::Url;
 #[cfg(feature = "screenshot")]
 use super::JsState;
 
+mod sheet_cache;
+
+#[cfg(feature = "screenshot")]
+pub(crate) use sheet_cache::clear_thread_piece_cache as clear_thread_sheet_piece_cache;
+
 /// Compact deterministic digest of the paint-stripped cascade (element count +
 /// two independent 64-bit hashes over sorted `(NodeId, layout_fields)`), stored
 /// beside `SolvedGeometry` in `JsState::geometry_cache` without cloning every
@@ -73,6 +78,9 @@ pub(crate) type LayoutRun = (
 #[cfg(feature = "screenshot")]
 pub(super) fn sheet_base_url(dom: &DomTree, doc_url: &str) -> Option<Url> {
     let doc = Url::parse(doc_url).ok()?;
+    if !dom.may_have_base() {
+        return Some(doc);
+    }
     let href = dom
         .query_selector_all("base")
         .ok()
@@ -171,46 +179,25 @@ pub(super) fn layout_run_all(
         "{:?}|{:?}|{:?}",
         gs.viewport, gs.media_type, gs.media_overrides
     );
-    let (css_key, light_css_key, css_bytes, shadow_groups, reg_props_snap, cached_or_css) = {
-        enum CssPiece<'a> {
-            Sheet {
-                body: std::borrow::Cow<'a, str>,
-                media: Option<String>,
-            },
-            Raw(&'a str),
-        }
-
-        fn push_sheet<'a>(
-            pieces: &mut Vec<CssPiece<'a>>,
-            css_bytes: &mut usize,
-            body: std::borrow::Cow<'a, str>,
-            media: Option<String>,
-        ) {
-            *css_bytes += body.len() + 1;
-            if let Some(ref mq) = media {
-                *css_bytes += mq.len() + 12;
-            }
-            pieces.push(CssPiece::Sheet { body, media });
-        }
-
+    let (css_key, light_css_key, css_bytes, shadow_groups, cache_hit, t_css, parsed) = {
         let ext = gs.ext_sheets.borrow();
         let ext_map: &HashMap<String, String> = &ext;
-        let mut pieces: Vec<CssPiece<'_>> = Vec::new();
+        let mut pieces: Vec<sheet_cache::CssPiece<'_>> = Vec::new();
         let mut css_bytes = 0usize;
 
-        // Sheets join in DOCUMENT order (a comma query returns exactly that):
-        // an earlier <link> loses equal-specificity ties to a later <style>,
-        // like Chrome's cascade. External sheet bodies come from the
-        // navigation-time fetch table (JsState::ext_sheets); a <link> whose
-        // fetch failed (or was blocked) contributes nothing, matching a
-        // browser that leaves the sheet empty rather than dropping the page's
-        // other styling.
+        // Sheets join in DOCUMENT order: an earlier <link> loses
+        // equal-specificity ties to a later <style>, like Chrome's cascade.
+        // External sheet bodies come from the navigation-time fetch table
+        // (JsState::ext_sheets); a <link> whose fetch failed (or was blocked)
+        // contributes nothing, matching a browser that leaves the sheet empty
+        // rather than dropping the page's other styling.
         //
         // Avoid eagerly concatenating multi-MB stylesheets on cache hits:
         // borrow external sheet slices directly from `ext_sheets`, hash the
-        // slices incrementally against `sheet_parse_cache`, and materialize
-        // the joined `String` only on a cache miss.
-        if let Ok(els) = dom.query_selector_all("style, link") {
+        // slices incrementally against `sheet_parse_cache`, and on a miss
+        // reuse per-sheet cached parses for unchanged large bundles.
+        let els = sheet_cache::collect_style_and_link_elements(dom);
+        if !els.is_empty() {
             let mut preferred_title: Option<String> = None;
             let mut doc_base: Option<Option<Url>> = None;
             for el in els {
@@ -253,7 +240,7 @@ pub(super) fn layout_run_all(
                         // A sheet edited through CSSOM (insertRule on style.sheet — how
                         // CSS-in-JS libraries style) overrides the element's text.
                         match edited {
-                            Some(ed) => push_sheet(
+                            Some(ed) => sheet_cache::push_sheet(
                                 &mut pieces,
                                 &mut css_bytes,
                                 std::borrow::Cow::Borrowed(ed),
@@ -267,7 +254,7 @@ pub(super) fn layout_run_all(
                                         || csp.allows_inline_style(&raw_css, nonce.as_deref())
                                 };
                                 if csp_ok {
-                                    push_sheet(
+                                    sheet_cache::push_sheet(
                                         &mut pieces,
                                         &mut css_bytes,
                                         std::borrow::Cow::Owned(raw_css),
@@ -305,7 +292,7 @@ pub(super) fn layout_run_all(
                             .get(&format!("\u{0}link:{}", el.raw()))
                             .and_then(|v| v.strip_prefix('\u{2}'))
                         {
-                            push_sheet(
+                            sheet_cache::push_sheet(
                                 &mut pieces,
                                 &mut css_bytes,
                                 std::borrow::Cow::Borrowed(edited),
@@ -325,7 +312,7 @@ pub(super) fn layout_run_all(
                         let abs = base.and_then(|b| b.join(&href).ok()).map(|u| u.to_string());
                         let Some(abs) = abs else { continue };
                         if let Some(body) = ext_map.get(&abs) {
-                            push_sheet(
+                            sheet_cache::push_sheet(
                                 &mut pieces,
                                 &mut css_bytes,
                                 std::borrow::Cow::Borrowed(body.as_str()),
@@ -340,7 +327,7 @@ pub(super) fn layout_run_all(
         let mut adopted_shadow_by_host: HashMap<u32, String> = HashMap::new();
         if let Some(adopted) = ext_map.get("\u{0}adopted") {
             css_bytes += adopted.len();
-            pieces.push(CssPiece::Raw(adopted.as_str()));
+            pieces.push(sheet_cache::CssPiece::Raw(adopted.as_str()));
         }
         for (k, v) in ext_map.iter() {
             if let Some(rest) = k.strip_prefix("\u{0}adopted_shadow:") {
@@ -355,29 +342,7 @@ pub(super) fn layout_run_all(
         let reg_props_snap = gs.registered_props.borrow().clone();
 
         // Hash the sheet slices once in exact concatenated byte order.
-        let css_content_hash = {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            for piece in &pieces {
-                match piece {
-                    CssPiece::Sheet { body, media } => {
-                        if let Some(mq) = media {
-                            h.write(b"@media ");
-                            h.write(mq.as_bytes());
-                            h.write(b" {\n");
-                            h.write(body.as_bytes());
-                            h.write(b"\n}\n");
-                        } else {
-                            h.write(body.as_bytes());
-                            h.write(b"\n");
-                        }
-                    }
-                    CssPiece::Raw(s) => h.write(s.as_bytes()),
-                }
-            }
-            css_bytes.hash(&mut h);
-            h.finish()
-        };
+        let css_content_hash = sheet_cache::hash_css_pieces(&pieces, css_bytes);
         // Identity of the collected css bytes PLUS everything else that shapes
         // the parsed rules (media emulation re-filters @media arms with the
         // bytes unchanged, viewport re-folds vw/vh): unchanged key + tracked
@@ -411,28 +376,28 @@ pub(super) fn layout_run_all(
                 None
             }
         };
-        let cached_or_css = match cached {
-            Some(parsed) => Ok(parsed),
+        let t_css = t0.elapsed();
+        let (cache_hit, parsed) = match cached {
+            Some(parsed) => {
+                diting_css::props::restore_snapshot(&parsed.3);
+                diting_css::props::sync_js_entries(&reg_props_snap);
+                (true, parsed)
+            }
             None => {
-                let mut css = String::with_capacity(css_bytes);
-                for piece in pieces {
-                    match piece {
-                        CssPiece::Sheet { body, media } => {
-                            if let Some(mq) = media {
-                                css.push_str("@media ");
-                                css.push_str(&mq);
-                                css.push_str(" {\n");
-                                css.push_str(&body);
-                                css.push_str("\n}\n");
-                            } else {
-                                css.push_str(&body);
-                                css.push('\n');
-                            }
-                        }
-                        CssPiece::Raw(s) => css.push_str(s),
-                    }
-                }
-                Err(css)
+                // Drop any stale parsed sheet & var-rules cache BEFORE parsing the
+                // replacement stylesheet so two multi-MB rule pools never coexist.
+                *gs.sheet_parse_cache.borrow_mut() = None;
+                *gs.var_rules_cache.borrow_mut() = None;
+                let parsed = sheet_cache::parse_css_pieces(
+                    &pieces,
+                    css_bytes,
+                    (viewport_width, viewport_height),
+                    gs.media_type,
+                    &gs.media_overrides,
+                    &env_sig,
+                    &reg_props_snap,
+                );
+                (false, parsed)
             }
         };
         (
@@ -440,34 +405,10 @@ pub(super) fn layout_run_all(
             light_css_key,
             css_bytes,
             shadow_groups,
-            reg_props_snap,
-            cached_or_css,
+            cache_hit,
+            t_css,
+            parsed,
         )
-    };
-    let t_css = t0.elapsed();
-    let cache_hit = cached_or_css.is_ok();
-    let parsed = match cached_or_css {
-        Ok(parsed) => {
-            diting_css::props::restore_snapshot(&parsed.3);
-            diting_css::props::sync_js_entries(&reg_props_snap);
-            parsed
-        }
-        Err(css) => {
-            // Drop any stale parsed sheet & var-rules cache BEFORE parsing the
-            // replacement stylesheet so two multi-MB rule pools never coexist.
-            *gs.sheet_parse_cache.borrow_mut() = None;
-            *gs.var_rules_cache.borrow_mut() = None;
-            diting_css::props::restore_snapshot(&diting_css::props::RegistrySnapshot::default());
-            diting_css::props::sync_js_entries(&reg_props_snap);
-            let (r, kf, c) = diting_css::parse_stylesheet_full(
-                &css,
-                (viewport_width, viewport_height),
-                gs.media_type,
-                &gs.media_overrides,
-            );
-            let snap = diting_css::props::registry_snapshot();
-            std::sync::Arc::new((r, kf, c, snap))
-        }
     };
     let base_rules_len = parsed.0.len();
     let mut lease = SheetRulesLease {
@@ -543,7 +484,7 @@ pub(super) fn layout_run_all(
             &shadow_ranges,
             None,
             (viewport_width, viewport_height),
-            Some(light_css_key),
+            Some(css_key),
         )
     };
     let mut cached_ident = None;
@@ -1669,6 +1610,124 @@ mod tests {
                 .get(&inner)
                 .and_then(|s| s.color),
             Some(diting_css::Color(9, 8, 7, 255))
+        );
+    }
+
+    #[test]
+    fn per_sheet_parse_cache_reuses_large_link_sheets_and_preserves_layer_fallback() {
+        // Build two >2KB external stylesheets: one using @layer + @property,
+        // one with plain rules + @media + @keyframes.
+        let mut ext_a = String::from(
+            "@property --accent { syntax: '<color>'; inherits: true; initial-value: rgb(11, 22, 33); }\n\
+             @layer base, theme;\n\
+             @layer base { .card { color: rgb(1, 1, 1); } }\n\
+             @layer theme { .card { color: var(--accent); } }\n",
+        );
+        for i in 0..80 {
+            ext_a.push_str(&format!(
+                ".ext-a-{i} {{ padding: {}px; margin: 1px; }}\n",
+                i % 7
+            ));
+        }
+        let mut ext_b = String::from(
+            "@keyframes pulse { from { opacity: 0.2; } to { opacity: 1; } }\n\
+             @media (min-width: 100px) { .wide { width: 200px; } }\n",
+        );
+        for i in 0..80 {
+            ext_b.push_str(&format!(".ext-b-{i} {{ border-width: {}px; }}\n", i % 5));
+        }
+        assert!(ext_a.len() > 2048 && ext_b.len() > 2048);
+
+        let dom = diting_dom::parse_html(
+            "<html><head>\
+             <link rel='stylesheet' href='https://example.test/a.css'>\
+             <link rel='stylesheet' href='https://example.test/b.css'>\
+             <style id='dyn'>.dyn { color: rgb(10, 20, 30); }</style>\
+             </head><body>\
+             <div id='c' class='card'>c</div>\
+             <div id='w' class='wide'>w</div>\
+             <div id='d' class='dyn'>d</div>\
+             </body></html>",
+        );
+        let gs = JsState {
+            layout_policy: crate::LayoutPolicy::OnDemand,
+            ..Default::default()
+        };
+        gs.document.set_url("https://example.test/");
+        {
+            let mut ext = gs.ext_sheets.borrow_mut();
+            ext.insert("https://example.test/a.css".to_string(), ext_a.clone());
+            ext.insert("https://example.test/b.css".to_string(), ext_b.clone());
+        }
+        let dyn_style = dom.get_element_by_id("dyn").unwrap();
+        let c_el = dom.get_element_by_id("c").unwrap();
+        let d_el = dom.get_element_by_id("d").unwrap();
+
+        // Run 1: cold parse populates per-sheet cache for both large <link> sheets.
+        let (run1, _) = layout_run_all(&gs, &dom, LayoutMode::StyleOnly);
+        assert_eq!(
+            run1.2[&c_el].color,
+            Some(diting_css::Color(11, 22, 33, 255))
+        );
+        assert_eq!(
+            run1.2[&d_el].color,
+            Some(diting_css::Color(10, 20, 30, 255))
+        );
+
+        // Run 2: CSS-in-JS edits the tiny <style> tag -> sheet_parse_cache misses,
+        // but BOTH large external <link> sheets hit the per-sheet parse cache.
+        gs.ext_sheets.borrow_mut().insert(
+            format!("\u{0}style:{}", dyn_style.raw()),
+            "\u{2}.dyn { color: rgb(40, 50, 60); }".to_string(),
+        );
+        let (run2, _) = layout_run_all(&gs, &dom, LayoutMode::StyleOnly);
+        assert_eq!(
+            sheet_cache::LAST_PIECE_CACHE_STATS.with(|c| c.get()),
+            (2, 0),
+            "both unchanged large <link> sheets must hit the per-sheet parse cache"
+        );
+        assert_eq!(
+            run2.2[&c_el].color,
+            Some(diting_css::Color(11, 22, 33, 255))
+        );
+        assert_eq!(
+            run2.2[&d_el].color,
+            Some(diting_css::Color(40, 50, 60, 255))
+        );
+
+        // Verify exact equivalence against concatenated parse_stylesheet_full.
+        let combined = format!("{ext_a}\n{ext_b}\n.dyn {{ color: rgb(40, 50, 60); }}\n");
+        let (expected_rules, expected_kf, expected_containers) = diting_css::parse_stylesheet_full(
+            &combined,
+            gs.viewport,
+            gs.media_type,
+            &gs.media_overrides,
+        );
+        {
+            let guard = gs.sheet_parse_cache.borrow();
+            let (_, parsed) = guard.as_ref().expect("sheet_parse_cache populated");
+            assert_eq!(parsed.0, expected_rules);
+            assert_eq!(parsed.1, expected_kf);
+            assert_eq!(parsed.2, expected_containers);
+        }
+
+        // Run 3: adding `@layer` to the second sheet triggers conservative fallback
+        // to concatenated parse so cross-sheet layer order stays exact (`base`
+        // loses to `theme` declared earlier in ext_a).
+        gs.ext_sheets.borrow_mut().insert(
+            format!("\u{0}style:{}", dyn_style.raw()),
+            "\u{2}@layer base { .card { color: rgb(200, 0, 0); } }".to_string(),
+        );
+        let (run3, _) = layout_run_all(&gs, &dom, LayoutMode::StyleOnly);
+        assert_eq!(
+            sheet_cache::LAST_PIECE_CACHE_STATS.with(|c| c.get()),
+            (0, 0),
+            "multi-sheet @layer must fall back to concatenated parsing"
+        );
+        assert_eq!(
+            run3.2[&c_el].color,
+            Some(diting_css::Color(11, 22, 33, 255)),
+            "@layer theme from ext_a must still beat later @layer base rule"
         );
     }
 }

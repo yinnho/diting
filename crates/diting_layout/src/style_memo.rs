@@ -52,6 +52,10 @@ struct StyleMemo {
 }
 
 struct FaceMemo {
+    /// Last `css_key` that populated or validated `rule_hashes` (when
+    /// supplied by the caller). Matching a non-None key plus `rules.len()`
+    /// and baked layer ranks skips re-hashing all `ParsedRule` strings.
+    css_key: Option<u64>,
     /// 128-bit per-rule fingerprints `(h1, h2)` — tracks rule-table identity
     /// and `insertRule` index remapping at 16 bytes/rule without cloning every
     /// `ParsedRule`'s selector and declaration strings.
@@ -62,6 +66,14 @@ struct FaceMemo {
     /// Sparse element-only map keyed by `NodeId::index() as u32` — skips
     /// text/comment/document slots and avoids dense power-of-2 Vec doubling.
     entries: HashMap<u32, Entry>,
+}
+
+fn layer_ranks_match(stored: &[u32], rules: &[ParsedRule]) -> bool {
+    stored.len() == rules.len()
+        && stored.iter().zip(rules).all(|(&rank, r)| {
+            let baked = if r.layer == 0 { u32::MAX } else { r.layer - 1 };
+            rank == baked
+        })
 }
 
 /// Deterministic 128-bit fingerprint of an element's attribute list using two
@@ -257,13 +269,17 @@ pub(crate) struct ElemKey<'a> {
 }
 
 impl MemoRun {
-    pub(crate) fn begin(tree: &DomTree, rules: &[ParsedRule], viewport: (f32, f32)) -> MemoRun {
+    pub(crate) fn begin(
+        tree: &DomTree,
+        rules: &[ParsedRule],
+        viewport: (f32, f32),
+        css_key: Option<u64>,
+    ) -> MemoRun {
         let mut memo = tree
             .take_style_memo()
             .and_then(|b| b.downcast::<StyleMemo>().ok())
             .map(|b| *b)
             .unwrap_or_default();
-        let layer_ranks = diting_css::rule_layer_ranks(rules);
         let registry = diting_css::props::registry_snapshot();
         let viewport = (viewport.0.to_bits(), viewport.1.to_bits());
         let mut run_gen = memo.run_gen.wrapping_add(1);
@@ -271,23 +287,34 @@ impl MemoRun {
             run_gen = 1;
         }
         let face = match memo.face.take() {
-            Some(f) if f.viewport == viewport && f.registry == registry => {
-                let same_rules = f.layer_ranks == layer_ranks
+            Some(mut f) if f.viewport == viewport && f.registry == registry => {
+                let ranks_match = layer_ranks_match(&f.layer_ranks, rules);
+                let fast_same = css_key.is_some()
+                    && f.css_key == css_key
                     && f.rule_hashes.len() == rules.len()
-                    && f.rule_hashes
-                        .iter()
-                        .zip(rules)
-                        .all(|(&fp, r)| fp == rule_fingerprint(r));
+                    && ranks_match;
+                let same_rules = fast_same
+                    || (ranks_match
+                        && f.rule_hashes.len() == rules.len()
+                        && f.rule_hashes
+                            .iter()
+                            .zip(rules)
+                            .all(|(&fp, r)| fp == rule_fingerprint(r)));
                 if same_rules {
+                    f.css_key = css_key;
                     f
                 } else {
                     let rule_hashes = rules.iter().map(rule_fingerprint).collect();
-                    f.remap(rule_hashes, layer_ranks)
+                    let layer_ranks = diting_css::rule_layer_ranks(rules);
+                    let mut remapped = f.remap(rule_hashes, layer_ranks);
+                    remapped.css_key = css_key;
+                    remapped
                 }
             }
             _ => FaceMemo {
+                css_key,
                 rule_hashes: rules.iter().map(rule_fingerprint).collect(),
-                layer_ranks,
+                layer_ranks: diting_css::rule_layer_ranks(rules),
                 registry,
                 viewport,
                 entries: HashMap::new(),
@@ -310,7 +337,18 @@ impl MemoRun {
     pub(crate) fn finish(mut self, tree: &DomTree) {
         let run_gen = self.run_gen;
         self.face.entries.retain(|_, e| e.last_seen == run_gen);
-        self.face.entries.shrink_to_fit();
+        // Only shrink after major DOM contractions so steady-state updates do
+        // not reallocate a multi-MB HashMap on every style run.
+        if self.face.entries.capacity()
+            > self
+                .face
+                .entries
+                .len()
+                .saturating_mul(4)
+                .saturating_add(256)
+        {
+            self.face.entries.shrink_to_fit();
+        }
         let mut memo = tree
             .take_style_memo()
             .and_then(|b| b.downcast::<StyleMemo>().ok())
@@ -730,7 +768,7 @@ mod tests {
         tree.set_style_memo(boxed);
 
         // Clearing both pseudo slots as uncacheable frees the outer Box back to None.
-        let mut run = MemoRun::begin(&tree, &rules, vp);
+        let mut run = MemoRun::begin(&tree, &rules, vp, Some(1));
         run.record_pseudo(deco, 0, &[], 0, None, false);
         run.record_pseudo(deco, 1, &[], 0, None, false);
         assert!(
@@ -902,5 +940,77 @@ mod tests {
             std::mem::size_of::<StyleMemo>()
         );
         tree.set_style_memo(boxed);
+    }
+
+    #[test]
+    fn css_key_fast_path_reuses_face_and_finish_avoids_churn_shrinking() {
+        let mut items = String::new();
+        for i in 0..40 {
+            items.push_str(&format!("<div id=\"n{i}\" class=\"a\">x</div>"));
+        }
+        let tree = parse_html(&format!("<html><body>{items}</body></html>"));
+        let vp = (800.0, 600.0);
+        let css = "@layer base { .a { color: rgb(1, 2, 3); } } .b { color: rgb(9, 8, 7); }";
+        let (rules, kf, _) =
+            parse_stylesheet_full(css, vp, CssMediaType::Screen, &Default::default());
+
+        let s1 = compute_styles_timed(&tree, &rules, &kf, None, &[], vp, Some(77));
+        {
+            let mut boxed = tree.take_style_memo().expect("memo stored");
+            let memo = boxed.downcast_mut::<StyleMemo>().expect("StyleMemo");
+            let face = memo.face.as_mut().expect("active face");
+            assert_eq!(face.css_key, Some(77));
+            // Reserve modest slack under the 4*len + 256 shrink threshold.
+            face.entries.reserve(180);
+            assert!(face.entries.capacity() >= 180);
+            tree.set_style_memo(boxed);
+        }
+
+        // Mutate one node and remove one node with the same css_key: fast path
+        // keeps existing hits, updates only the mutated node, prunes the
+        // removed node, and does not shrink `entries` while below 4*len + 256.
+        let n0 = tree.get_element_by_id("n0").unwrap();
+        let n1 = tree.get_element_by_id("n1").unwrap();
+        tree.set_attribute_noted(n0, "class", "b");
+        tree.remove(n1);
+        let s2 = compute_styles_timed(&tree, &rules, &kf, None, &[], vp, Some(77));
+        assert_eq!(s2[&n0].color, Some(diting_css::Color(9, 8, 7, 255)));
+        let (hits, misses) = last_stats(&tree);
+        assert!(
+            hits >= 38 && misses == 1,
+            "expected fast-path reuse: {hits}/{misses}"
+        );
+        assert_eq!(
+            s1[&tree.get_element_by_id("n2").unwrap()],
+            s2[&tree.get_element_by_id("n2").unwrap()]
+        );
+
+        {
+            let mut boxed = tree.take_style_memo().expect("memo stored");
+            let memo = boxed.downcast_mut::<StyleMemo>().expect("StyleMemo");
+            let face = memo.face.as_mut().expect("active face");
+            assert!(!face.entries.contains_key(&(n1.index() as u32)));
+            assert!(
+                face.entries.capacity() >= 180,
+                "steady-state removal below 4*len+256 must not trigger shrink_to_fit (cap={})",
+                face.entries.capacity()
+            );
+            // Excess slack above 4*len + 256 must still reclaim on finish.
+            face.entries.reserve(800);
+            assert!(face.entries.capacity() >= 800);
+            tree.set_style_memo(boxed);
+        }
+        let _ = compute_styles_timed(&tree, &rules, &kf, None, &[], vp, Some(77));
+        {
+            let boxed = tree.take_style_memo().expect("memo stored");
+            let memo = boxed.downcast_ref::<StyleMemo>().expect("StyleMemo");
+            let face = memo.face.as_ref().expect("active face");
+            assert!(
+                face.entries.capacity() < 200,
+                "major contraction above 4*len+256 must reclaim entries capacity (cap={})",
+                face.entries.capacity()
+            );
+            tree.set_style_memo(boxed);
+        }
     }
 }

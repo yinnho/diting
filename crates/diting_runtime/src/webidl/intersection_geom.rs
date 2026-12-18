@@ -246,27 +246,15 @@ pub(super) struct ClipBox {
     pub h: f64,
 }
 
-pub(super) fn elem_overflow_clip_box(
+pub(super) fn elem_overflow_clip_box_from_cs(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<v8::Object>,
     el: Local<v8::Object>,
+    cs: Local<v8::Object>,
 ) -> Option<ClipBox> {
-    let gcs_k = v8::String::new(scope, "getComputedStyle").unwrap();
-    let cs = global
-        .get(scope, gcs_k.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        .and_then(|f| f.call(scope, global.into(), &[el.into()]))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    let prop_str = |sc: &mut v8::PinScope<'_, '_>, k: &str| -> String {
-        let ks = v8::String::new(sc, k).unwrap();
-        cs.get(sc, ks.into())
-            .filter(|v| v.is_string())
-            .map(|v| v.to_rust_string_lossy(sc))
-            .unwrap_or_default()
-    };
-    let pos_fixed = prop_str(scope, "position") == "fixed";
-    let ox = prop_str(scope, "overflowX");
-    let oy = prop_str(scope, "overflowY");
+    let pos_fixed = cs_str(scope, cs, "position") == "fixed";
+    let ox = cs_str(scope, cs, "overflowX");
+    let oy = cs_str(scope, cs, "overflowY");
     let ox_clips = !ox.is_empty() && ox != "visible";
     let oy_clips = !oy.is_empty() && oy != "visible";
     let is_scroll_container = matches!(ox.as_str(), "hidden" | "scroll" | "auto" | "overlay")
@@ -460,6 +448,7 @@ pub(super) struct TargetGeom {
     pub overlaps: bool,
     pub ratio: f64,
     pub zero_root_bounds: bool,
+    pub used_iframe: bool,
 }
 
 pub(super) fn evaluate_target_intersection(
@@ -484,17 +473,14 @@ pub(super) fn evaluate_target_intersection(
             overlaps: false,
             ratio: 0.0,
             zero_root_bounds: true,
+            used_iframe: false,
         };
     }
 
-    let r_obj = call_method(scope, to, "getBoundingClientRect", &[])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .unwrap_or_else(|| make_rect_init(scope, 0.0, 0.0, 0.0, 0.0));
-    let (rx, ry, rw, rh) = rect_nums(scope, r_obj);
-
     if super::intersection_proj_d2::needs_iframe_projection(scope, global, root_ctx, to) {
+        let (rx, ry, rw, rh) = cache.bcr(scope, to);
         return super::intersection_proj_d2::evaluate_iframe_chain_projection(
-            scope, global, root_ctx, to, rx, ry, rw, rh,
+            scope, global, root_ctx, to, rx, ry, rw, rh, cache,
         );
     }
 
@@ -502,24 +488,26 @@ pub(super) fn evaluate_target_intersection(
         .root_el
         .is_none_or(|r| is_shadow_including_descendant(scope, to, r));
     let has_box = root_ctx.root_has_box && !cache.has_display_none_chain(scope, global, to);
-    if !in_root_tree || !has_box {
+    if !has_box {
         return TargetGeom {
             active: true,
-            rx: if has_box { rx } else { 0.0 },
-            ry: if has_box { ry } else { 0.0 },
-            rw: if has_box { rw } else { 0.0 },
-            rh: if has_box { rh } else { 0.0 },
+            rx: 0.0,
+            ry: 0.0,
+            rw: 0.0,
+            rh: 0.0,
             ix0: 0.0,
             iy0: 0.0,
             iw: 0.0,
             ih: 0.0,
             overlaps: false,
             ratio: 0.0,
-            zero_root_bounds: !has_box,
+            zero_root_bounds: true,
+            used_iframe: false,
         };
     }
 
-    if super::intersection_proj_d2::has_degenerate_3d_transform(scope, global, to) {
+    let (rx, ry, rw, rh) = cache.bcr(scope, to);
+    if !in_root_tree {
         return TargetGeom {
             active: true,
             rx,
@@ -533,6 +521,26 @@ pub(super) fn evaluate_target_intersection(
             overlaps: false,
             ratio: 0.0,
             zero_root_bounds: false,
+            used_iframe: false,
+        };
+    }
+
+    let tstyle = cache.eval_target_style(scope, global, to);
+    if tstyle.deg_3d {
+        return TargetGeom {
+            active: true,
+            rx,
+            ry,
+            rw,
+            rh,
+            ix0: 0.0,
+            iy0: 0.0,
+            iw: 0.0,
+            ih: 0.0,
+            overlaps: false,
+            ratio: 0.0,
+            zero_root_bounds: false,
+            used_iframe: false,
         };
     }
 
@@ -541,81 +549,36 @@ pub(super) fn evaluate_target_intersection(
     let mut ix1 = (rx + rw).min(root_ctx.clip_x1);
     let mut iy1 = (ry + rh).min(root_ctx.clip_y1);
 
-    if let Some((px0, py0, px1, py1)) =
-        super::intersection_proj_d2::elem_clip_path_bbox(scope, global, to, rx, ry, rw, rh)
-    {
-        ix0 = ix0.max(px0);
-        iy0 = iy0.max(py0);
-        ix1 = ix1.min(px1);
-        iy1 = iy1.min(py1);
+    if let Some(ref cp_raw) = tstyle.clip_path {
+        if let Some((px0, py0, px1, py1)) =
+            super::intersection_proj_d2::parse_clip_path_bbox(cp_raw, rx, ry, rw, rh)
+        {
+            ix0 = ix0.max(px0);
+            iy0 = iy0.max(py0);
+            ix1 = ix1.min(px1);
+            iy1 = iy1.min(py1);
+        }
     }
 
-    let target_fixed = elem_overflow_clip_box(scope, global, to).is_some_and(|c| c.pos_fixed);
-    if !target_fixed || root_ctx.root_el.is_some() {
-        let mut cur = flat_tree_parent(scope, to);
-        for _ in 0..4096 {
-            let Some(anc) = cur else {
-                break;
-            };
-            if root_ctx
-                .root_el
-                .is_some_and(|r| anc.strict_equals(r.into()))
-                || (root_ctx.root_el.is_none()
-                    && super::domcore_elem_box_d2::is_viewport_root(scope, anc))
-            {
-                break;
-            }
-            if scope.is_execution_terminating() {
-                break;
-            }
-            let (deg_3d, cb_opt, cp_bbox) = cache.eval_ancestor_clip(scope, global, anc);
-            if deg_3d {
-                ix1 = ix0 - 1.0;
-                break;
-            }
-            if let Some(cb) = cb_opt {
-                let (mut cx0, mut cy0, mut cx1, mut cy1) = (
-                    if cb.ox_clips { cb.x } else { f64::NEG_INFINITY },
-                    if cb.oy_clips { cb.y } else { f64::NEG_INFINITY },
-                    if cb.ox_clips {
-                        cb.x + cb.w
-                    } else {
-                        f64::INFINITY
-                    },
-                    if cb.oy_clips {
-                        cb.y + cb.h
-                    } else {
-                        f64::INFINITY
-                    },
-                );
-                if let Some((px0, py0, px1, py1)) = cp_bbox {
-                    cx0 = cx0.max(px0);
-                    cy0 = cy0.max(py0);
-                    cx1 = cx1.min(px1);
-                    cy1 = cy1.min(py1);
+    if !tstyle.pos_fixed || root_ctx.root_el.is_some() {
+        if let Some(first_anc) = flat_tree_parent(scope, to) {
+            match cache.eval_ancestor_chain_clip(
+                scope,
+                global,
+                first_anc,
+                root_ctx.root_el,
+                &root_ctx.scroll_margin,
+            ) {
+                None => {
+                    ix1 = ix0 - 1.0;
                 }
-                if cb.is_scroll_container {
-                    let (smt, smr, smb, sml) = parse_margin_px(&root_ctx.scroll_margin, cb.w, cb.h);
-                    if cx0.is_finite() {
-                        let (nx0, nx1) = snap_margin_collapse(cx0 - sml, cx1 + smr);
-                        cx0 = nx0;
-                        cx1 = nx1;
-                    }
-                    if cy0.is_finite() {
-                        let (ny0, ny1) = snap_margin_collapse(cy0 - smt, cy1 + smb);
-                        cy0 = ny0;
-                        cy1 = ny1;
-                    }
-                }
-                ix0 = ix0.max(cx0);
-                iy0 = iy0.max(cy0);
-                ix1 = ix1.min(cx1);
-                iy1 = iy1.min(cy1);
-                if cb.pos_fixed && root_ctx.root_el.is_none() {
-                    break;
+                Some((ax0, ay0, ax1, ay1)) => {
+                    ix0 = ix0.max(ax0);
+                    iy0 = iy0.max(ay0);
+                    ix1 = ix1.min(ax1);
+                    iy1 = iy1.min(ay1);
                 }
             }
-            cur = flat_tree_parent(scope, anc);
         }
     }
 
@@ -649,6 +612,7 @@ pub(super) fn evaluate_target_intersection(
         overlaps,
         ratio,
         zero_root_bounds: false,
+        used_iframe: false,
     }
 }
 
@@ -782,15 +746,16 @@ pub(super) fn build_root_clip_context<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     st: Local<'_, v8::Object>,
+    cache: &mut super::intersection_api::IoPassCache,
 ) -> RootClipContext<'s> {
-    let (vw, vh) = implicit_root_viewport(scope, global);
+    let (vw, vh) = cache.viewport(scope, global);
     let root_k = v8::String::new(scope, "root").unwrap();
     let root_el = st
         .get(scope, root_k.into())
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .filter(|o| is_instance_of_global(scope, global, (*o).into(), "Element"));
     let root_has_box = root_el.is_none_or(|el| {
-        is_target_in_active_document(scope, el) && !has_display_none_in_chain(scope, global, el)
+        is_target_in_active_document(scope, el) && !cache.has_display_none_chain(scope, global, el)
     });
     if !root_has_box {
         return RootClipContext {
@@ -807,7 +772,13 @@ pub(super) fn build_root_clip_context<'s>(
             scroll_margin: String::new(),
         };
     }
-    let root_cb = root_el.and_then(|el| elem_overflow_clip_box(scope, global, el));
+    let root_cs = root_el.and_then(|el| {
+        call_global(scope, global, "getComputedStyle", &[el.into()])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    });
+    let root_cb = root_el
+        .zip(root_cs)
+        .and_then(|(el, cs)| elem_overflow_clip_box_from_cs(scope, global, el, cs));
     let (rb_x, rb_y, rb_w, rb_h) = root_cb
         .map(|cb| (cb.x, cb.y, cb.w, cb.h))
         .unwrap_or((0.0, 0.0, vw, vh));
@@ -819,9 +790,9 @@ pub(super) fn build_root_clip_context<'s>(
     let (mt, mr, mb, ml) = parse_margin_px(&rm_str, rb_w, rb_h);
     let (mut rb_x0, mut rb_x1) = snap_margin_collapse(rb_x - ml, rb_x + rb_w + mr);
     let (mut rb_y0, mut rb_y1) = snap_margin_collapse(rb_y - mt, rb_y + rb_h + mb);
-    if let Some(el) = root_el {
-        if let Some((px0, py0, px1, py1)) = super::intersection_proj_d2::elem_clip_path_bbox(
-            scope, global, el, rb_x, rb_y, rb_w, rb_h,
+    if let Some(cs) = root_cs {
+        if let Some((px0, py0, px1, py1)) = super::intersection_proj_d2::elem_clip_path_bbox_from_cs(
+            scope, cs, rb_x, rb_y, rb_w, rb_h,
         ) {
             rb_x0 = rb_x0.max(px0 - ml);
             rb_x1 = rb_x1.min(px1 + mr);
@@ -998,24 +969,18 @@ fn is_replaced_inline_tag(tag_uc: &str) -> bool {
     )
 }
 
-pub(super) struct RoMetrics {
-    pub pad_l: f64,
-    pub pad_t: f64,
-    pub cw: f64,
-    pub ch: f64,
-    pub c_inl: f64,
-    pub c_blk: f64,
-    pub b_inl: f64,
-    pub b_blk: f64,
-    pub dp_inl: f64,
-    pub dp_blk: f64,
-}
+use super::intersection_api::observer_cache::{RoMetrics, RoPassCache};
 
 pub(super) fn measure_resize_target(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<v8::Object>,
     target: Local<v8::Object>,
+    cache: &mut RoPassCache,
 ) -> RoMetrics {
+    let target_nid = super::domcore_node_d2::nid_i32(scope, target);
+    if let Some(m) = target_nid.and_then(|id| cache.metrics.get(&id).copied()) {
+        return m;
+    }
     let zero = RoMetrics {
         pad_l: 0.0,
         pad_t: 0.0,
@@ -1029,13 +994,19 @@ pub(super) fn measure_resize_target(
         dp_blk: 0.0,
     };
     let connected = get_prop(scope, target, "isConnected").is_some_and(|v| v.boolean_value(scope));
-    if !connected || has_display_none_in_chain(scope, global, target) {
+    if !connected || cache.has_display_none_chain(scope, global, target) {
+        if let Some(id) = target_nid {
+            cache.metrics.insert(id, zero);
+        }
         return zero;
     }
     let cs = call_global(scope, global, "getComputedStyle", &[target.into()])
         .and_then(|v| Local::<v8::Object>::try_from(v).ok());
     let display = cs.map(|c| cs_str(scope, c, "display")).unwrap_or_default();
     if display == "none" || display == "contents" {
+        if let Some(id) = target_nid {
+            cache.metrics.insert(id, zero);
+        }
         return zero;
     }
     let wm = cs
@@ -1045,11 +1016,12 @@ pub(super) fn measure_resize_target(
         wm.as_str(),
         "vertical-rl" | "vertical-lr" | "sideways-rl" | "sideways-lr"
     );
-    let dpr = get_prop(scope, global, "devicePixelRatio")
-        .and_then(|v| v.number_value(scope))
-        .filter(|n| n.is_finite() && *n > 0.0)
-        .unwrap_or(1.0);
-    let zoom = accum_css_zoom(scope, global, target);
+    let dpr = cache.dpr(scope, global);
+    let zoom = if super::font_presence_d1l::is_iframe_doc_fast(scope, global, target) {
+        accum_css_zoom(scope, global, target)
+    } else {
+        super::domcore_elem_box_d2::query_node_css_zoom(scope, global, target)
+    };
     let ns = get_prop(scope, target, "namespaceURI")
         .filter(|v| v.is_string())
         .map(|v| v.to_rust_string_lossy(scope))
@@ -1076,7 +1048,7 @@ pub(super) fn measure_resize_target(
             .unwrap_or((0.0, 0.0));
         let (inl, blk) = if is_vert { (sh, sw) } else { (sw, sh) };
         let scale = dpr * zoom;
-        return RoMetrics {
+        let out = RoMetrics {
             pad_l: 0.0,
             pad_t: 0.0,
             cw: sw,
@@ -1088,8 +1060,15 @@ pub(super) fn measure_resize_target(
             dp_inl: (inl * scale).round(),
             dp_blk: (blk * scale).round(),
         };
+        if let Some(id) = target_nid {
+            cache.metrics.insert(id, out);
+        }
+        return out;
     }
     if display == "inline" && !is_replaced_inline_tag(&tag.to_ascii_uppercase()) {
+        if let Some(id) = target_nid {
+            cache.metrics.insert(id, zero);
+        }
         return zero;
     }
     let (raw_bw, raw_bh) = query_local_geom_full(scope, global, target)
@@ -1118,19 +1097,33 @@ pub(super) fn measure_resize_target(
                 cs_px(scope, c, "borderLeftWidth"),
             )
         });
-    let (sb_x, sb_y) = super::domcore_elem_box_d2::query_client_offset_geom(
-        scope, global, target, false,
-    )
-    .map_or((0.0, 0.0), |g| {
-        let inner_w = (bw - bl - br).max(0.0);
-        let inner_h = (bh - bt - bb).max(0.0);
-        let dx = inner_w - g[2];
-        let dy = inner_h - g[3];
-        (
-            if dx > 1.5 { dx } else { 0.0 },
-            if dy > 1.5 { dy } else { 0.0 },
-        )
+    let may_have_scrollbar = cs.is_none_or(|c| {
+        matches!(tag_lc.as_str(), "html" | "body" | "textarea" | "select")
+            || matches!(
+                cs_str(scope, c, "overflowX").as_str(),
+                "scroll" | "auto" | "hidden" | "overlay"
+            )
+            || matches!(
+                cs_str(scope, c, "overflowY").as_str(),
+                "scroll" | "auto" | "hidden" | "overlay"
+            )
     });
+    let (sb_x, sb_y) =
+        if may_have_scrollbar {
+            super::domcore_elem_box_d2::query_client_offset_geom(scope, global, target, false)
+                .map_or((0.0, 0.0), |g| {
+                    let inner_w = (bw - bl - br).max(0.0);
+                    let inner_h = (bh - bt - bb).max(0.0);
+                    let dx = inner_w - g[2];
+                    let dy = inner_h - g[3];
+                    (
+                        if dx > 1.5 { dx } else { 0.0 },
+                        if dy > 1.5 { dy } else { 0.0 },
+                    )
+                })
+        } else {
+            (0.0, 0.0)
+        };
     let cw = (bw - bl - br - pl - pr - sb_x).max(0.0);
     let ch = (bh - bt - bb - pt - pb - sb_y).max(0.0);
     let (c_inl, c_blk, b_inl, b_blk) = if is_vert {
@@ -1139,7 +1132,7 @@ pub(super) fn measure_resize_target(
         (cw, ch, bw, bh)
     };
     let scale = dpr * zoom;
-    RoMetrics {
+    let out = RoMetrics {
         pad_l: pl,
         pad_t: pt,
         cw,
@@ -1150,7 +1143,11 @@ pub(super) fn measure_resize_target(
         b_blk,
         dp_inl: (c_inl * scale).round(),
         dp_blk: (c_blk * scale).round(),
+    };
+    if let Some(id) = target_nid {
+        cache.metrics.insert(id, out);
     }
+    out
 }
 
 fn mk_frozen_ro_size<'s>(
@@ -1186,8 +1183,9 @@ pub(super) fn build_resize_entry<'s>(
     sent: Option<Local<v8::Object>>,
     boxes: Option<Local<v8::Object>>,
     target: Local<v8::Object>,
+    cache: &mut RoPassCache,
 ) -> Option<Local<'s, v8::Object>> {
-    let m = measure_resize_target(scope, global, target);
+    let m = measure_resize_target(scope, global, target, cache);
     let box_mode = boxes
         .and_then(|wm| wm_get(scope, wm, target.into()))
         .filter(|v| v.is_string())

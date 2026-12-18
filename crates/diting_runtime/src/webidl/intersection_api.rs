@@ -8,14 +8,19 @@ use super::finalize_window::{
     wm_set, RawCb,
 };
 use super::intersection_geom::{
-    build_root_clip_context, elem_overflow_clip_box, evaluate_target_intersection,
-    flat_tree_parent, make_rect_init, parse_io_init, ro_rect, ClipBox,
+    build_root_clip_context, evaluate_target_intersection, make_rect_init, parse_io_init, ro_rect,
 };
 use super::value_families::{
     build_iface, call_method, define_method_on, is_instance_of_global, object_create,
     parse_optional_dict, reflect_construct, require_args, require_new, seal_iface,
 };
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, ReturnValue};
+
+#[path = "observer_cache_d2.rs"]
+pub(super) mod observer_cache;
+pub(super) use observer_cache::{
+    box_reflect_rect, matched_box_reflect, svg_elem_vp_rect, IoPassCache,
+};
 
 pub(crate) fn intersection_external_refs() -> [RawCb; 12] {
     [
@@ -35,6 +40,7 @@ pub(crate) fn intersection_external_refs() -> [RawCb; 12] {
 }
 
 const MAX_FIRES: u32 = 256;
+const IO_FRAME_MS: f64 = 16.0;
 const IOE_PROPS: &[&str] = &[
     "time",
     "rootBounds",
@@ -58,87 +64,34 @@ const IO_PROPS: &[&str] = &[
 // Helpers
 // ---------------------------------------------------------------------------
 
-type AncestorClipEval = (bool, Option<ClipBox>, Option<(f64, f64, f64, f64)>);
-
-/// Per-observer-pass memoization for shared ancestor chains (valid while
-/// computing a batch of targets before any user JS callback mutates the DOM).
-#[derive(Default)]
-pub(super) struct IoPassCache {
-    display_none_chain: std::collections::HashMap<i32, bool>,
-    ancestors: std::collections::HashMap<i32, AncestorClipEval>,
-}
-
-impl IoPassCache {
-    pub(super) fn has_display_none_chain(
-        &mut self,
-        scope: &mut v8::PinScope<'_, '_>,
-        global: Local<'_, v8::Object>,
-        el: Local<'_, v8::Object>,
-    ) -> bool {
-        let mut visited = Vec::new();
-        let mut cur = Some(el);
-        let mut result = false;
-        for _ in 0..4096 {
-            let Some(node) = cur else {
-                break;
-            };
-            if scope.is_execution_terminating() {
-                return false;
-            }
-            if let Some(id) = super::domcore_node_d2::nid_i32(scope, node) {
-                if let Some(&cached) = self.display_none_chain.get(&id) {
-                    result = cached;
-                    break;
-                }
-                visited.push(id);
-            }
-            if super::font_presence_d1l::display_none_rust(scope, global, node) {
-                result = true;
-                break;
-            }
-            cur = flat_tree_parent(scope, node);
-        }
-        for id in visited {
-            self.display_none_chain.insert(id, result);
-        }
-        result
-    }
-
-    pub(super) fn eval_ancestor_clip(
-        &mut self,
-        scope: &mut v8::PinScope<'_, '_>,
-        global: Local<v8::Object>,
-        anc: Local<v8::Object>,
-    ) -> AncestorClipEval {
-        let anc_nid = super::domcore_node_d2::nid_i32(scope, anc);
-        if let Some(cached) = anc_nid.and_then(|id| self.ancestors.get(&id).copied()) {
-            return cached;
-        }
-        let deg = super::intersection_proj_d2::has_degenerate_3d_transform(scope, global, anc);
-        let (cb_opt, cp) = if deg {
-            (None, None)
-        } else if let Some(cb) = elem_overflow_clip_box(scope, global, anc) {
-            let cp = super::intersection_proj_d2::elem_clip_path_bbox(
-                scope, global, anc, cb.x, cb.y, cb.w, cb.h,
-            );
-            (Some(cb), cp)
-        } else {
-            (None, None)
-        };
-        let entry = (deg, cb_opt, cp);
-        if let Some(id) = anc_nid {
-            self.ancestors.insert(id, entry);
-        }
-        entry
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FireMode {
     Initial,
     ChangedOnly,
 }
 
+#[derive(Default)]
+struct FireOutcome {
+    fired_callback: bool,
+    deferred_by_delay: bool,
+    saw_iframe: bool,
+}
+
+fn st_str(scope: &mut v8::PinScope<'_, '_>, obj: Local<v8::Object>, key: &str) -> String {
+    let k = v8::String::new(scope, key).unwrap();
+    obj.get(scope, k.into())
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default()
+}
+
+fn set_st_str(scope: &mut v8::PinScope<'_, '_>, obj: Local<v8::Object>, key: &str, val: &str) {
+    let k = v8::String::new(scope, key).unwrap();
+    let v = v8::String::new(scope, val).unwrap();
+    let _ = obj.set(scope, k.into(), v.into());
+}
+
+#[allow(clippy::too_many_arguments)]
 fn fire_observer(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<v8::Object>,
@@ -147,7 +100,9 @@ fn fire_observer(
     st: Local<v8::Object>,
     targets: &[Local<v8::Value>],
     mode: FireMode,
-) {
+    pass_cache: &mut IoPassCache,
+) -> FireOutcome {
+    let mut outcome = FireOutcome::default();
     let is_initial = mode == FireMode::Initial;
     let ck = v8::String::new(scope, "connected").unwrap();
     if !st
@@ -155,7 +110,7 @@ fn fire_observer(
         .is_some_and(|v| v.boolean_value(scope))
         || targets.is_empty()
     {
-        return;
+        return outcome;
     }
     let fk = v8::String::new(scope, "fires").unwrap();
     let fires = st
@@ -163,7 +118,7 @@ fn fire_observer(
         .and_then(|v| v.uint32_value(scope))
         .unwrap_or(0);
     if !is_initial && fires >= MAX_FIRES {
-        return;
+        return outcome;
     }
     let (Some(ep), Some(eslots)) = (
         ctx_arr
@@ -173,17 +128,17 @@ fn fire_observer(
             .get_index(scope, 3)
             .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
     ) else {
-        return;
+        return outcome;
     };
     let sk = v8::String::new(scope, "sent").unwrap();
     let Some(sent_wm) = st
         .get(scope, sk.into())
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
     else {
-        return;
+        return outcome;
     };
 
-    let root_ctx = build_root_clip_context(scope, global, st);
+    let root_ctx = build_root_clip_context(scope, global, st, pass_cache);
 
     let mut thresholds: Vec<f64> = Vec::new();
     let thk = v8::String::new(scope, "thresholds").unwrap();
@@ -234,11 +189,10 @@ fn fire_observer(
         .get(scope, pend_k.into())
         .and_then(|v| Local::<v8::Set>::try_from(v).ok());
     let mut min_wait_ms: Option<f64> = None;
-    let mut pass_cache = IoPassCache::default();
 
     for &target in targets {
         if scope.is_execution_terminating() {
-            return;
+            return outcome;
         }
         let Ok(to) = Local::<v8::Object>::try_from(target) else {
             continue;
@@ -249,7 +203,10 @@ fn fire_observer(
         if is_initial && prev_key.is_some() {
             continue;
         }
-        let tg = evaluate_target_intersection(scope, global, &root_ctx, to, &mut pass_cache);
+        let tg = evaluate_target_intersection(scope, global, &root_ctx, to, pass_cache);
+        if tg.used_iframe {
+            outcome.saw_iframe = true;
+        }
         if !tg.active && prev_key.is_none() {
             // W3C IO §3.2.8 & issue #457: skip initial notification when the
             // target is disconnected or uses the implicit root in an inactive
@@ -361,6 +318,7 @@ fn fire_observer(
     }
 
     if let Some(wait_ms) = min_wait_ms {
+        outcome.deferred_by_delay = true;
         let bk = v8::String::new(scope, "burstScheduled").unwrap();
         let already = st
             .get(scope, bk.into())
@@ -389,7 +347,7 @@ fn fire_observer(
     }
 
     if rec_count == 0 {
-        return;
+        return outcome;
     }
     if !is_initial {
         let _ = st.set(
@@ -403,6 +361,7 @@ fn fire_observer(
         .get(scope, cbk.into())
         .and_then(|v| Local::<v8::Function>::try_from(v).ok())
     {
+        outcome.fired_callback = true;
         v8::tc_scope!(let tc, scope);
         if cb
             .call(tc, obs.into(), &[records.into(), obs.into()])
@@ -419,6 +378,7 @@ fn fire_observer(
             }
         }
     }
+    outcome
 }
 
 fn ensure_mo_wired(
@@ -472,6 +432,7 @@ fn ensure_mo_wired(
     let Some(mo) = mo_ctor.new_instance(tc, &[mo_cb.into()]) else {
         return;
     };
+    super::history_mo_d1i::mo_mark_signal_only(tc, mo);
     let opts = v8::Object::new(tc);
     let cl = v8::String::new(tc, "childList").unwrap();
     let at = v8::String::new(tc, "attributes").unwrap();
@@ -595,8 +556,11 @@ unsafe extern "C" fn cb_io_ctor(info: *const FunctionCallbackInfo) {
     for (i, &t) in thresholds.iter().enumerate() {
         ths_arr.set_index(scope, i as u32, v8::Number::new(scope, f64::from(t)).into());
     }
+    let root_in_other_doc = Local::<v8::Object>::try_from(root)
+        .ok()
+        .is_some_and(|ro| observer_cache::is_node_in_other_doc(scope, global, ro));
     let st = v8::Object::new(scope);
-    let pairs: [(&str, Local<v8::Value>); 15] = [
+    let pairs: [(&str, Local<v8::Value>); 17] = [
         ("callback", cb),
         ("root", root),
         (
@@ -621,6 +585,11 @@ unsafe extern "C" fn cb_io_ctor(info: *const FunctionCallbackInfo) {
         ("fires", v8::Integer::new(scope, 0).into()),
         ("sent", sent_wm.into()),
         ("lastTimes", last_times_wm.into()),
+        ("lastStamp", v8::String::empty(scope).into()),
+        (
+            "hasIframeTarget",
+            v8::Boolean::new(scope, root_in_other_doc).into(),
+        ),
     ];
     for (k, v) in pairs {
         let ks = v8::String::new(scope, k).unwrap();
@@ -805,7 +774,36 @@ unsafe extern "C" fn cb_io_fire_microtask(info: *const FunctionCallbackInfo) {
         return;
     }
     let global = scope.get_current_context().global(scope);
-    fire_observer(scope, global, ctx_arr, obs, st, &batch, FireMode::Initial);
+    let hit_k = v8::String::new(scope, "hasIframeTarget").unwrap();
+    let has_iframe = st
+        .get(scope, hit_k.into())
+        .is_some_and(|v| v.boolean_value(scope));
+    let all_targets = tset.size() == batch.len();
+    let stamp_before = if all_targets && !has_iframe {
+        observer_cache::current_io_stamp(scope, global)
+    } else {
+        String::new()
+    };
+    let mut pass_cache = IoPassCache::default();
+    let outcome = fire_observer(
+        scope,
+        global,
+        ctx_arr,
+        obs,
+        st,
+        &batch,
+        FireMode::Initial,
+        &mut pass_cache,
+    );
+    if outcome.saw_iframe {
+        let _ = st.set(scope, hit_k.into(), v8::Boolean::new(scope, true).into());
+    } else if !stamp_before.is_empty()
+        && !outcome.deferred_by_delay
+        && (!outcome.fired_callback
+            || observer_cache::current_io_stamp(scope, global) == stamp_before)
+    {
+        set_st_str(scope, st, "lastStamp", &stamp_before);
+    }
 }
 
 unsafe extern "C" fn cb_io_fire_burst(info: *const FunctionCallbackInfo) {
@@ -854,7 +852,8 @@ unsafe extern "C" fn cb_io_fire_burst(info: *const FunctionCallbackInfo) {
         }
     }
     let global = scope.get_current_context().global(scope);
-    fire_observer(
+    let mut pass_cache = IoPassCache::default();
+    let _ = fire_observer(
         scope,
         global,
         ctx_arr,
@@ -862,6 +861,7 @@ unsafe extern "C" fn cb_io_fire_burst(info: *const FunctionCallbackInfo) {
         st,
         &targets,
         FireMode::ChangedOnly,
+        &mut pass_cache,
     );
 }
 
@@ -888,7 +888,19 @@ unsafe extern "C" fn cb_io_refire_microtask(info: *const FunctionCallbackInfo) {
     ) else {
         return;
     };
+    if live_arr.length() == 0 {
+        return;
+    }
     let global = scope.get_current_context().global(scope);
+    let stamp_start = observer_cache::current_io_stamp(scope, global);
+    let last_clean = ctx_arr
+        .get_index(scope, 6)
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    if !stamp_start.is_empty() && last_clean == stamp_start {
+        return;
+    }
     let mut snapshot = Vec::with_capacity(live_arr.length() as usize);
     for i in 0..live_arr.length() {
         if let Some(obs) = live_arr
@@ -898,8 +910,17 @@ unsafe extern "C" fn cb_io_refire_microtask(info: *const FunctionCallbackInfo) {
             snapshot.push(obs);
         }
     }
+    let start_ms = observer_cache::perf_now_ms(scope, global);
     let ck = v8::String::new(scope, "connected").unwrap();
     let tk = v8::String::new(scope, "targets").unwrap();
+    let hit_k = v8::String::new(scope, "hasIframeTarget").unwrap();
+    let bk = v8::String::new(scope, "burstScheduled").unwrap();
+    let mut pass_cache = IoPassCache::default();
+    let mut cur_stamp = stamp_start.clone();
+    let mut any_evaluated = false;
+    let mut any_deferred = false;
+    let mut any_iframe = false;
+    let mut stamp_changed = false;
     for obs in snapshot {
         if scope.is_execution_terminating() {
             return;
@@ -921,17 +942,37 @@ unsafe extern "C" fn cb_io_refire_microtask(info: *const FunctionCallbackInfo) {
         else {
             continue;
         };
-        let tarr = tset.as_array(scope);
-        if tarr.length() == 0 {
+        if tset.size() == 0 {
             continue;
         }
+        let has_iframe = st
+            .get(scope, hit_k.into())
+            .is_some_and(|v| v.boolean_value(scope));
+        if has_iframe {
+            any_iframe = true;
+        }
+        let burst_sched = st
+            .get(scope, bk.into())
+            .is_some_and(|v| v.boolean_value(scope));
+        if burst_sched {
+            any_deferred = true;
+        }
+        if !has_iframe
+            && !burst_sched
+            && !cur_stamp.is_empty()
+            && st_str(scope, st, "lastStamp") == cur_stamp
+        {
+            continue;
+        }
+        let tarr = tset.as_array(scope);
         let mut targets = Vec::with_capacity(tarr.length() as usize);
         for i in 0..tarr.length() {
             if let Some(t) = tarr.get_index(scope, i) {
                 targets.push(t);
             }
         }
-        fire_observer(
+        any_evaluated = true;
+        let outcome = fire_observer(
             scope,
             global,
             ctx_arr,
@@ -939,7 +980,41 @@ unsafe extern "C" fn cb_io_refire_microtask(info: *const FunctionCallbackInfo) {
             st,
             &targets,
             FireMode::ChangedOnly,
+            &mut pass_cache,
         );
+        if outcome.saw_iframe {
+            any_iframe = true;
+            let _ = st.set(scope, hit_k.into(), v8::Boolean::new(scope, true).into());
+        }
+        if outcome.deferred_by_delay {
+            any_deferred = true;
+        }
+        if !has_iframe && !outcome.saw_iframe && !outcome.deferred_by_delay && !cur_stamp.is_empty()
+        {
+            set_st_str(scope, st, "lastStamp", &cur_stamp);
+        }
+        if outcome.fired_callback {
+            pass_cache.clear();
+            let next_stamp = observer_cache::current_io_stamp(scope, global);
+            if next_stamp != stamp_start {
+                stamp_changed = true;
+            }
+            cur_stamp = next_stamp;
+        }
+    }
+    if any_evaluated && start_ms > 0.0 {
+        ctx_arr.set_index(scope, 7, v8::Number::new(scope, start_ms).into());
+    }
+    let clean_ok = !any_iframe
+        && !any_deferred
+        && !stamp_changed
+        && !stamp_start.is_empty()
+        && observer_cache::current_io_stamp(scope, global) == stamp_start;
+    if clean_ok {
+        let sv = v8::String::new(scope, &stamp_start).unwrap();
+        ctx_arr.set_index(scope, 6, sv.into());
+    } else {
+        ctx_arr.set_index(scope, 6, v8::String::empty(scope).into());
     }
 }
 
@@ -972,6 +1047,18 @@ fn schedule_io_refire(scope: &mut v8::PinScope<'_, '_>, ctx_arr: Local<v8::Array
     {
         return;
     }
+    let global = scope.get_current_context().global(scope);
+    let last_clean = ctx_arr
+        .get_index(scope, 6)
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    if !last_clean.is_empty() {
+        let cur = observer_cache::current_io_stamp(scope, global);
+        if !cur.is_empty() && cur == last_clean {
+            return;
+        }
+    }
     ctx_arr.set_index(scope, 5, v8::Boolean::new(scope, true).into());
     let Some(cb) = v8::Function::builder_raw(cb_io_refire_microtask)
         .data(ctx_arr.into())
@@ -983,18 +1070,27 @@ fn schedule_io_refire(scope: &mut v8::PinScope<'_, '_>, ctx_arr: Local<v8::Array
     };
     // W3C IntersectionObserver §3.2 ("Update intersection observations steps"):
     // schedule mutation/scroll rechecks on a macrotask turn rather than inside
-    // the same microtask checkpoint. A microtask re-entry loop pinned
-    // `MicrotaskQueue::PerformCheckpoint` across dozens of SPA render mutations,
-    // starving Tokio's I/O reactor (`op_fetch_url`) and timeouts.
-    let global = scope.get_current_context().global(scope);
+    // the same microtask checkpoint, coalesced to at most once per 16ms frame
+    // during rapid load bursts while firing on the leading edge (0ms) after idle.
+    let now_ms = observer_cache::perf_now_ms(scope, global);
+    let last_ms = ctx_arr
+        .get_index(scope, 7)
+        .and_then(|v| v.number_value(scope))
+        .unwrap_or(0.0);
+    let elapsed = now_ms - last_ms;
+    let delay_ms = if last_ms > 0.0 && (0.0..IO_FRAME_MS).contains(&elapsed) {
+        (IO_FRAME_MS - elapsed).ceil().clamp(1.0, IO_FRAME_MS) as i32
+    } else {
+        0
+    };
     let stk = v8::String::new(scope, "setTimeout").unwrap();
     if let Some(st_fn) = global
         .get(scope, stk.into())
         .and_then(|v| Local::<v8::Function>::try_from(v).ok())
     {
-        let zero = v8::Integer::new(scope, 0);
+        let dv = v8::Integer::new(scope, delay_ms);
         if st_fn
-            .call(scope, global.into(), &[cb.into(), zero.into()])
+            .call(scope, global.into(), &[cb.into(), dv.into()])
             .is_some()
         {
             return;
@@ -1076,6 +1172,14 @@ unsafe extern "C" fn cb_io_observe(info: *const FunctionCallbackInfo) {
         return;
     }
     let _ = tset.add(scope, el);
+    set_st_str(scope, st, "lastStamp", "");
+    ctx_arr.set_index(scope, 6, v8::String::empty(scope).into());
+    if let Ok(el_obj) = Local::<v8::Object>::try_from(el) {
+        if observer_cache::is_node_in_other_doc(scope, global, el_obj) {
+            let hit_k = v8::String::new(scope, "hasIframeTarget").unwrap();
+            let _ = st.set(scope, hit_k.into(), v8::Boolean::new(scope, true).into());
+        }
+    }
     let pk = v8::String::new(scope, "pending").unwrap();
     if let Some(pset) = st
         .get(scope, pk.into())
@@ -1221,14 +1325,16 @@ pub fn install_intersection_api(scope: &mut v8::PinScope<'_, '_>, global: Local<
     }
     seal_iface(scope, e_ctor, ep);
 
-    // Shared context array: [slots_wm, live_arr, ep, eslots_wm, wired_wm, pending_bool]
-    let ctx_arr = v8::Array::new(scope, 6);
+    // Shared context array: [slots_wm, live_arr, ep, eslots_wm, wired_wm, pending_bool, last_clean_stamp, last_refire_ms]
+    let ctx_arr = v8::Array::new(scope, 8);
     ctx_arr.set_index(scope, 0, slots_wm.into());
     ctx_arr.set_index(scope, 1, v8::Array::new(scope, 0).into());
     ctx_arr.set_index(scope, 2, ep.into());
     ctx_arr.set_index(scope, 3, eslots_wm.into());
     ctx_arr.set_index(scope, 4, wired_wm.into());
     ctx_arr.set_index(scope, 5, v8::Boolean::new(scope, false).into());
+    ctx_arr.set_index(scope, 6, v8::String::empty(scope).into());
+    ctx_arr.set_index(scope, 7, v8::Number::new(scope, 0.0).into());
     let io_priv_k = v8::String::new(scope, "__diting_io_ctx").unwrap();
     let io_priv_sym = v8::Private::for_api(scope, Some(io_priv_k));
     let _ = global.set_private(scope, io_priv_sym, ctx_arr.into());
@@ -1270,193 +1376,4 @@ pub fn install_intersection_api(scope: &mut v8::PinScope<'_, '_>, global: Local<
         seal_iface(scope, ctor, ip);
     }
     super::geometry_utils_d2::install_geometry_utils(scope, global);
-}
-
-fn svg_attr_len(
-    scope: &mut v8::PinScope<'_, '_>,
-    el: Local<'_, v8::Object>,
-    name: &str,
-    basis: f64,
-) -> Option<f64> {
-    let k = v8::String::new(scope, name).unwrap();
-    let s = call_method(scope, el, "getAttribute", &[k.into()])
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope))?;
-    let t = s.trim();
-    if let Some(p) = t.strip_suffix('%') {
-        p.trim().parse::<f64>().ok().map(|v| basis * v / 100.0)
-    } else {
-        t.strip_suffix("px").unwrap_or(t).trim().parse::<f64>().ok()
-    }
-}
-
-pub(super) fn svg_elem_vp_rect(
-    scope: &mut v8::PinScope<'_, '_>,
-    el: Local<'_, v8::Object>,
-    tag: &str,
-) -> Option<(f64, f64, f64, f64)> {
-    let mut anc = Vec::new();
-    let mut cur = super::intersection_geom::flat_tree_parent(scope, el);
-    let mut root_box = None;
-    for _ in 0..32 {
-        let Some(p) = cur else { break };
-        let pt = super::blob_form_d1e::get_prop(scope, p, "localName")
-            .map(|v| v.to_rust_string_lossy(scope).to_ascii_lowercase())
-            .unwrap_or_default();
-        if pt == "svg" {
-            if let Some(ro) = call_method(scope, p, "getBoundingClientRect", &[])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                let (sx, sy, sw, sh) = super::intersection_geom::rect_nums(scope, ro);
-                if sw > 0.0 || sh > 0.0 {
-                    root_box = Some((sx, sy, sw, sh));
-                    break;
-                }
-            }
-            anc.push(p);
-        }
-        cur = super::intersection_geom::flat_tree_parent(scope, p);
-    }
-    let (mut bx, mut by, mut bw, mut bh) = root_box?;
-    for p in anc.into_iter().rev() {
-        bx += svg_attr_len(scope, p, "x", bw).unwrap_or(0.0);
-        by += svg_attr_len(scope, p, "y", bh).unwrap_or(0.0);
-        bw = svg_attr_len(scope, p, "width", bw).unwrap_or(bw);
-        bh = svg_attr_len(scope, p, "height", bh).unwrap_or(bh);
-    }
-    if tag == "circle" {
-        let cx = svg_attr_len(scope, el, "cx", bw).unwrap_or(0.0);
-        let cy = svg_attr_len(scope, el, "cy", bh).unwrap_or(0.0);
-        let r = svg_attr_len(scope, el, "r", bw).unwrap_or(0.0);
-        return (r > 0.0).then_some((bx + cx - r, by + cy - r, 2.0 * r, 2.0 * r));
-    }
-    let x = svg_attr_len(scope, el, "x", bw).unwrap_or(0.0);
-    let y = svg_attr_len(scope, el, "y", bh).unwrap_or(0.0);
-    let w = svg_attr_len(scope, el, "width", bw).unwrap_or(0.0);
-    let h = svg_attr_len(scope, el, "height", bh).unwrap_or(0.0);
-    if w > 0.0 || h > 0.0 {
-        return Some((bx + x, by + y, w.max(1.0), h.max(1.0)));
-    }
-    if matches!(tag, "g" | "text" | "tspan" | "path" | "polygon" | "svg") {
-        let qk = v8::String::new(
-            scope,
-            "rect,image,foreignObject,circle,ellipse,polygon,path",
-        )
-        .unwrap();
-        let first_w = call_method(scope, el, "querySelector", &[qk.into()])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .and_then(|ch| {
-                let cw = svg_attr_len(scope, ch, "width", bw).unwrap_or(0.0);
-                let chh = svg_attr_len(scope, ch, "height", bh).unwrap_or(0.0);
-                let cx = svg_attr_len(scope, ch, "x", bw).unwrap_or(0.0);
-                let cy = svg_attr_len(scope, ch, "y", bh).unwrap_or(0.0);
-                (cw > 0.0 || chh > 0.0).then_some((bx + cx, by + cy, cw.max(1.0), chh.max(1.0)))
-            });
-        return Some(first_w.unwrap_or((bx + x, by + y, bw.clamp(1.0, 10.0), bh.clamp(1.0, 10.0))));
-    }
-    None
-}
-
-pub(super) fn box_reflect_rect(
-    raw: &str,
-    base: (f64, f64, f64, f64),
-) -> Option<(f64, f64, f64, f64)> {
-    let mut parts = raw.split_whitespace();
-    let dir = parts.next()?.to_ascii_lowercase();
-    let off = parts
-        .next()
-        .and_then(|t| super::intersection_proj_d2::parse_len_pct(t, 0.0))
-        .unwrap_or(0.0);
-    let w = base.2 - base.0;
-    let h = base.3 - base.1;
-    if w <= 0.0 || h <= 0.0 {
-        return None;
-    }
-    match dir.as_str() {
-        "below" => Some((base.0, base.3 + off, base.2, base.3 + off + h)),
-        "above" => Some((base.0, base.1 - off - h, base.2, base.1 - off)),
-        "right" => Some((base.2 + off, base.1, base.2 + off + w, base.3)),
-        "left" => Some((base.0 - off - w, base.1, base.0 - off, base.3)),
-        _ => None,
-    }
-}
-
-pub(super) fn matched_box_reflect(
-    scope: &mut v8::PinScope<'_, '_>,
-    doc: Local<'_, v8::Object>,
-    el: Local<'_, v8::Object>,
-    cs: Local<'_, v8::Object>,
-) -> String {
-    let v = super::intersection_geom::cs_str(scope, cs, "-webkit-box-reflect");
-    if !v.is_empty() && v != "none" {
-        return v;
-    }
-    if let Some(st) = super::blob_form_d1e::get_prop(scope, el, "style")
-        .and_then(|x| Local::<v8::Object>::try_from(x).ok())
-    {
-        let pk = v8::String::new(scope, "-webkit-box-reflect").unwrap();
-        if let Some(sv) = call_method(scope, st, "getPropertyValue", &[pk.into()])
-            .filter(|x| x.is_string())
-            .map(|x| x.to_rust_string_lossy(scope))
-            .filter(|s| !s.is_empty() && s != "none")
-        {
-            return sv;
-        }
-    }
-    let Some(sheets) = super::blob_form_d1e::get_prop(scope, doc, "styleSheets")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
-        return String::new();
-    };
-    let slen = super::blob_form_d1e::get_prop(scope, sheets, "length")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0)
-        .min(32);
-    let pk = v8::String::new(scope, "-webkit-box-reflect").unwrap();
-    for si in 0..slen {
-        let Some(sh) = sheets
-            .get_index(scope, si)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
-            continue;
-        };
-        let Some(rules) = super::blob_form_d1e::get_prop(scope, sh, "cssRules")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
-            continue;
-        };
-        let rlen = super::blob_form_d1e::get_prop(scope, rules, "length")
-            .and_then(|v| v.uint32_value(scope))
-            .unwrap_or(0)
-            .min(128);
-        for ri in 0..rlen {
-            let Some(rule) = rules
-                .get_index(scope, ri)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
-                continue;
-            };
-            let Some(rst) = super::blob_form_d1e::get_prop(scope, rule, "style")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
-                continue;
-            };
-            let rv = call_method(scope, rst, "getPropertyValue", &[pk.into()])
-                .filter(|v| v.is_string())
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
-            if rv.is_empty() || rv == "none" {
-                continue;
-            }
-            if let Some(sel) = super::blob_form_d1e::get_prop(scope, rule, "selectorText")
-                .filter(|v| v.is_string())
-            {
-                v8::tc_scope!(let tc, scope);
-                if call_method(tc, el, "matches", &[sel]).is_some_and(|v| v.boolean_value(tc)) {
-                    return rv;
-                }
-            }
-        }
-    }
-    String::new()
 }

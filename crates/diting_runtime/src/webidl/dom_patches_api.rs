@@ -6,24 +6,28 @@
 //! - `platform/htmlifaces.impl.js` (20 `HTML*Element` mints + descriptor borrows)
 //! - `platform/cssnames.impl.js` (750 Chrome 157 camelCase CSS property names)
 
+mod nodelevel;
+
 use super::convert::throw_type_error;
 use super::finalize::{get_own_desc, get_proto, obj_helpers};
-use super::finalize_window::{
-    alloc_patch_slot, define_accessor, make_native_fn, new_weak_map, read_patch_slot, wm_get,
-    wm_set, RawCb,
+use super::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot, RawCb};
+use super::value_families::push_hide_list;
+use nodelevel::{
+    cb_nodelevel_get, cb_nodelevel_method, cb_nodelevel_set, cb_owner_docs_set,
+    install_owner_docs_hook_and_nodelevel,
 };
-use super::value_families::{define_method_on, push_hide_list};
 use v8::{
     FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, PropertyAttribute, ReturnValue,
 };
 
-pub(crate) fn dom_patches_external_refs() -> [RawCb; 5] {
+pub(crate) fn dom_patches_external_refs() -> [RawCb; 6] {
     [
         cb_ce_capture,
         cb_ce_attr_invoke,
         cb_nodelevel_get,
         cb_nodelevel_set,
         cb_nodelevel_method,
+        cb_owner_docs_set,
     ]
 }
 
@@ -184,173 +188,6 @@ unsafe extern "C" fn cb_ce_attr_invoke(info: *const FunctionCallbackInfo) {
         v8::tc_scope!(let tc, scope);
         let _ = acc.call(tc, el, &[name, old_val, new_val, ns_v]);
         return;
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 2. Node-level placement (nodelevel)
-// ---------------------------------------------------------------------------
-
-const NL_GETTERS: &[&str] = &[
-    "nodeType",
-    "nodeName",
-    "parentNode",
-    "parentElement",
-    "firstChild",
-    "lastChild",
-    "previousSibling",
-    "nextSibling",
-    "childNodes",
-    "ownerDocument",
-    "isConnected",
-];
-const NL_ACCESSORS: &[&str] = &["nodeValue", "textContent"];
-const NL_METHODS: &[&str] = &["cloneNode", "hasChildNodes"];
-const NL_SUBCLASSES: &[&str] = &[
-    "Text",
-    "Comment",
-    "CDATASection",
-    "ProcessingInstruction",
-    "Document",
-    "DocumentFragment",
-    "DocumentType",
-    "ShadowRoot",
-    "Attr",
-];
-
-/// Slot data layout for each lifted Node member: `[base_desc, map, cache_wm, node_proto]`.
-fn nl_find_desc<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    data: Local<'_, v8::Array>,
-    this: Local<'_, v8::Object>,
-) -> Option<Local<'s, v8::Object>> {
-    let base_desc = Local::<v8::Object>::try_from(data.get_index(scope, 0)?).ok()?;
-    let table = Local::<v8::Map>::try_from(data.get_index(scope, 1)?).ok()?;
-    let cache = Local::<v8::Object>::try_from(data.get_index(scope, 2)?).ok()?;
-    let np = data.get_index(scope, 3)?;
-
-    let Some(target) = super::dispatch::unwrap_platform_proxy(scope, this) else {
-        return Some(base_desc);
-    };
-    let Some(proto) = target.get_prototype(scope) else {
-        return Some(base_desc);
-    };
-    if !proto.is_object() || proto.is_null() {
-        return Some(base_desc);
-    }
-    if let Some(hit) = wm_get(scope, cache, proto) {
-        if !hit.is_undefined() {
-            return if hit.is_null() {
-                Some(base_desc)
-            } else {
-                Local::<v8::Object>::try_from(hit).ok()
-            };
-        }
-    }
-    let mut found: Option<Local<v8::Object>> = None;
-    let mut cur = Some(proto);
-    while let Some(p) = cur {
-        if p.is_null() || p.strict_equals(np) {
-            break;
-        }
-        if let Some(d) = table
-            .get(scope, p)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            found = Some(d);
-            break;
-        }
-        let Ok(po) = Local::<v8::Object>::try_from(p) else {
-            break;
-        };
-        cur = po.get_prototype(scope);
-    }
-    let cached_val: Local<v8::Value> = found
-        .map(Into::into)
-        .unwrap_or_else(|| v8::null(scope).into());
-    wm_set(scope, cache, proto, cached_val);
-    Some(found.unwrap_or(base_desc))
-}
-
-unsafe extern "C" fn cb_nodelevel_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(data) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
-        return;
-    };
-    let this = args.this();
-    let Some(desc) = nl_find_desc(scope, data, this) else {
-        return;
-    };
-    let gk = v8::String::new(scope, "get").unwrap();
-    if let Some(gf) = desc
-        .get(scope, gk.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
-        if let Some(res) = gf.call(scope, this.into(), &[]) {
-            rv.set(res);
-        }
-    }
-}
-
-unsafe extern "C" fn cb_nodelevel_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(data) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
-        return;
-    };
-    let this = args.this();
-    let Some(desc) = nl_find_desc(scope, data, this) else {
-        return;
-    };
-    let sk = v8::String::new(scope, "set").unwrap();
-    if let Some(sf) = desc
-        .get(scope, sk.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
-        let _ = sf.call(scope, this.into(), &[args.get(0)]);
-    }
-}
-
-unsafe extern "C" fn cb_nodelevel_method(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(data) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
-        return;
-    };
-    let this = args.this();
-    let Some(desc) = nl_find_desc(scope, data, this) else {
-        return;
-    };
-    let vk = v8::String::new(scope, "value").unwrap();
-    if let Some(mf) = desc
-        .get(scope, vk.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
-        let mut call_args = Vec::with_capacity(args.length() as usize);
-        for i in 0..args.length() {
-            call_args.push(args.get(i));
-        }
-        if let Some(res) = mf.call(scope, this.into(), &call_args) {
-            rv.set(res);
-        }
     }
 }
 
@@ -1174,73 +1011,8 @@ pub fn install_dom_patches_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v
         push_hide_list(scope, global, "__diting_ceAttrInvoke");
     }
 
-    // 2. nodelevel
-    if let Some((_, np)) = get_proto(scope, global, "Node") {
-        let all_names: Vec<(&str, u8)> = NL_GETTERS
-            .iter()
-            .map(|&n| (n, 0))
-            .chain(NL_ACCESSORS.iter().map(|&n| (n, 1)))
-            .chain(NL_METHODS.iter().map(|&n| (n, 2)))
-            .collect();
-        for (name, kind) in all_names {
-            let k: Local<Name> = v8::String::new(scope, name).unwrap().into();
-            let Some(base_desc) = get_own_desc(scope, &h, np, k) else {
-                continue;
-            };
-            let table = v8::Map::new(scope);
-            let Some(cache) = new_weak_map(scope, global) else {
-                continue;
-            };
-            for &sub in NL_SUBCLASSES {
-                let Some((_, sub_proto)) = get_proto(scope, global, sub) else {
-                    continue;
-                };
-                if let Some(d) = get_own_desc(scope, &h, sub_proto, k) {
-                    let _ = table.set(scope, sub_proto.into(), d.into());
-                    let _ = sub_proto.delete(scope, k.into());
-                }
-            }
-            let quad = v8::Array::new(scope, 4);
-            quad.set_index(scope, 0, base_desc.into());
-            quad.set_index(scope, 1, table.into());
-            quad.set_index(scope, 2, cache.into());
-            quad.set_index(scope, 3, np.into());
-            let slot = alloc_patch_slot(scope, global, quad.into());
-            match kind {
-                0 => {
-                    if let Some(gf) = make_native_fn(
-                        scope,
-                        cb_nodelevel_get,
-                        &format!("get {name}"),
-                        0,
-                        Some(slot),
-                    ) {
-                        define_accessor(scope, &h, np, k, Some(gf), None, true, true);
-                    }
-                }
-                1 => {
-                    let gf = make_native_fn(
-                        scope,
-                        cb_nodelevel_get,
-                        &format!("get {name}"),
-                        0,
-                        Some(slot),
-                    );
-                    let sf = make_native_fn(
-                        scope,
-                        cb_nodelevel_set,
-                        &format!("set {name}"),
-                        1,
-                        Some(slot),
-                    );
-                    define_accessor(scope, &h, np, k, gf, sf, true, true);
-                }
-                _ => {
-                    define_method_on(scope, np, name, 0, cb_nodelevel_method, Some(slot));
-                }
-            }
-        }
-    }
+    // 2. foreign-doc tracker hook & nodelevel
+    install_owner_docs_hook_and_nodelevel(scope, global, &h);
 
     // 3. htmlifaces
     let hik = v8::String::new(scope, "_htmlInterface").unwrap();

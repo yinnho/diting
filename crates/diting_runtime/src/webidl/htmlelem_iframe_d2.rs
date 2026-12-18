@@ -44,6 +44,11 @@ pub(super) fn populate_iframe_doc_xml(
     let tr = v8::Boolean::new(scope, true);
     set_prop(scope, root, "_isIframeDocRoot", tr.into());
     set_prop(scope, root, "_ownerDoc", this.into());
+    super::domcore_node_d2::raise_foreign_doc_state(
+        scope,
+        global,
+        super::domcore_node_d2::FOREIGN_DOC_DETACHED,
+    );
     set_prop(scope, this, "_root", root.into());
     if let Some(od) = get_prop(scope, global, "__diting_ownerDocs")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())

@@ -457,15 +457,16 @@ pub fn app_data_dir() -> Option<std::path::PathBuf> {
 /// while its memory benefit only covered the first ~1s of the realm's
 /// life — exactly what the idle shrink already reclaims.
 /// #70 `DITING_BACKGROUND_AFTER_SECS`: how long a session may go without a
-/// command before its timers get Chrome's hidden-tab budget (wake-ups
-/// aligned to 1s; twice that long and chained timers align to 1min). The
-/// next command lifts it. Default 300 (Chrome's own 5-minute step); 0 keeps
-/// every session at foreground speed forever.
+/// command before its timers (including `requestAnimationFrame`) get Chrome's
+/// hidden-tab budget (wake-ups aligned to 1s; twice that long and chained
+/// timers align to 1min). The next command lifts it immediately. Default 30
+/// (30s → 1Hz, 60s → 1/min for chained timers); 0 keeps every session at
+/// foreground speed forever.
 pub fn background_after_secs() -> u64 {
     std::env::var("DITING_BACKGROUND_AFTER_SECS")
         .ok()
         .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(300)
+        .unwrap_or(30)
 }
 
 pub fn realm_shrink() -> bool {
@@ -763,6 +764,21 @@ mod tests {
                 super::contexts_per_isolate(),
                 4,
                 "{bad:?} should fall back to default contexts_per_isolate"
+            );
+        }
+
+        let _r4 = EnvRestore::take("DITING_BACKGROUND_AFTER_SECS");
+        assert_eq!(super::background_after_secs(), 30);
+        std::env::set_var("DITING_BACKGROUND_AFTER_SECS", "0");
+        assert_eq!(super::background_after_secs(), 0);
+        std::env::set_var("DITING_BACKGROUND_AFTER_SECS", " 120 ");
+        assert_eq!(super::background_after_secs(), 120);
+        for bad in ["-1", "abc", ""] {
+            std::env::set_var("DITING_BACKGROUND_AFTER_SECS", bad);
+            assert_eq!(
+                super::background_after_secs(),
+                30,
+                "{bad:?} should fall back to default background_after_secs"
             );
         }
     }

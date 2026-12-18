@@ -58,6 +58,7 @@ pub fn clear_thread_caches() {
     diting_css::clear_thread_layer_table();
     #[cfg(feature = "screenshot")]
     diting_layout::clear_thread_text_caches();
+    diting_js::clear_thread_caches();
 }
 
 /// Flush dirty storage and drop idle process-global engine caches once no

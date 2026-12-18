@@ -905,95 +905,19 @@ pub fn install_history_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
 // 2. mutation_observer.js
 // ============================================================================
 
+pub(super) fn mo_mark_signal_only(scope: &mut v8::PinScope<'_, '_>, mo: Local<'_, v8::Object>) {
+    let pk = main_hist_priv_key(scope, "diting.mo.signalOnly");
+    let tr = v8::Boolean::new(scope, true);
+    let _ = mo.set_private(scope, pk, tr.into());
+}
+
 fn mo_build_records_impl<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     payloads: Local<'_, v8::Array>,
     cache: Local<'_, v8::Map>,
 ) -> Local<'s, v8::Array> {
-    let n = payloads.length();
-    let out = v8::Array::new(scope, n as i32);
-    for i in 0..n {
-        let Some(p) = payloads
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
-            continue;
-        };
-        let seq = get_prop(scope, p, "seq")
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
-        let old_v = get_prop(scope, p, "old").unwrap_or_else(|| v8::undefined(scope).into());
-        let old_key = if old_v.is_null() {
-            "\0".to_string()
-        } else {
-            old_v.to_rust_string_lossy(scope)
-        };
-        let key_v = v8_str(scope, &format!("{seq}|{old_key}"));
-        let rec = if let Some(hit) = cache.get(scope, key_v.into()).filter(|v| !v.is_undefined()) {
-            hit
-        } else {
-            let init = v8::Object::new(scope);
-            let ty = get_prop(scope, p, "type").unwrap_or_else(|| v8::undefined(scope).into());
-            set_prop(scope, init, "type", ty);
-            let tgt = get_prop(scope, p, "target")
-                .and_then(|nid| call_global(scope, global, "_wrap", &[nid]))
-                .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
-                .unwrap_or_else(|| v8::null(scope).into());
-            set_prop(scope, init, "target", tgt);
-
-            for (src_k, dst_k) in [("added", "addedNodes"), ("removed", "removedNodes")] {
-                let wrapped = v8::Array::new(scope, 0);
-                let mut wi = 0u32;
-                if let Some(arr) =
-                    get_prop(scope, p, src_k).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                {
-                    for ai in 0..arr.length() {
-                        if let Some(nid) = arr.get_index(scope, ai) {
-                            if let Some(w) = call_global(scope, global, "_wrap", &[nid]) {
-                                if !w.is_null_or_undefined() && w.boolean_value(scope) {
-                                    wrapped.set_index(scope, wi, w);
-                                    wi += 1;
-                                }
-                            }
-                        }
-                    }
-                }
-                let nl = call_global(scope, global, "__diting_mkNodeList", &[wrapped.into()])
-                    .unwrap_or(wrapped.into());
-                set_prop(scope, init, dst_k, nl);
-            }
-            let attr_v = get_prop(scope, p, "attr")
-                .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
-                .unwrap_or_else(|| v8::null(scope).into());
-            set_prop(scope, init, "attributeName", attr_v);
-            let ns_v = get_prop(scope, p, "ns")
-                .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
-                .unwrap_or_else(|| v8::null(scope).into());
-            set_prop(scope, init, "attributeNamespace", ns_v);
-            let old_out = if old_v.is_undefined() {
-                v8::null(scope).into()
-            } else {
-                old_v
-            };
-            set_prop(scope, init, "oldValue", old_out);
-
-            for (src_k, dst_k) in [("prev", "previousSibling"), ("next", "nextSibling")] {
-                let sib = get_prop(scope, p, src_k)
-                    .filter(|v| !v.is_null_or_undefined())
-                    .and_then(|nid| call_global(scope, global, "_wrap", &[nid]))
-                    .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
-                    .unwrap_or_else(|| v8::null(scope).into());
-                set_prop(scope, init, dst_k, sib);
-            }
-            let built = call_global(scope, global, "__diting_mkMutationRecord", &[init.into()])
-                .unwrap_or(init.into());
-            let _ = cache.set(scope, key_v.into(), built);
-            built
-        };
-        out.set_index(scope, i, rec);
-    }
-    out
+    super::intersection_api::observer_cache::mo_build_records_impl(scope, global, payloads, cache)
 }
 
 unsafe extern "C" fn cb_mo_ctor(info: *const FunctionCallbackInfo) {
@@ -1150,6 +1074,13 @@ unsafe extern "C" fn cb_mo_observe(info: *const FunctionCallbackInfo) {
     else {
         return;
     };
+    let signal_only =
+        super::intersection_api::observer_cache::mo_is_signal_only(scope, args.this());
+    let wire_filter = if signal_only {
+        format!("\x02{filter_str}")
+    } else {
+        filter_str
+    };
     if let Some(ops) =
         get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
@@ -1159,7 +1090,7 @@ unsafe extern "C" fn cb_mo_observe(info: *const FunctionCallbackInfo) {
         let b_st = v8::Boolean::new(scope, subtree);
         let b_ao = v8::Boolean::new(scope, aov);
         let b_co = v8::Boolean::new(scope, cdov);
-        let fs_v = v8_str(scope, &filter_str);
+        let fs_v = v8_str(scope, &wire_filter);
         if let Some(cnt) = call_method(
             scope,
             ops,
@@ -1181,6 +1112,12 @@ unsafe extern "C" fn cb_mo_observe(info: *const FunctionCallbackInfo) {
             {
                 let _ = by_id.set(scope, moid, args.this().into());
             }
+            super::intersection_api::observer_cache::mo_full_set_update(
+                scope,
+                global,
+                moid,
+                !signal_only,
+            );
             set_prop(scope, global, "__moCount", cnt);
         }
     }
@@ -1205,6 +1142,7 @@ unsafe extern "C" fn cb_mo_disconnect(info: *const FunctionCallbackInfo) {
     {
         let _ = by_id.delete(scope, moid);
     }
+    super::intersection_api::observer_cache::mo_full_set_update(scope, global, moid, false);
     if let Some(ops) =
         get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
@@ -1269,7 +1207,7 @@ unsafe extern "C" fn cb_mo_flush(info: *const FunctionCallbackInfo) {
     let Some(wm) = read_slot_obj(scope, global, slot) else {
         return;
     };
-    let shared_cache = v8::Map::new(scope);
+    let mut shared_cache: Option<Local<v8::Map>> = None;
     for i in 0..batches.length() {
         let Some(batch) = batches
             .get_index(scope, i)
@@ -1286,15 +1224,20 @@ unsafe extern "C" fn cb_mo_flush(info: *const FunctionCallbackInfo) {
         else {
             continue;
         };
-        let Some(r_arr) =
-            get_prop(scope, batch, "r").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        else {
-            continue;
+        let records = if get_prop(scope, batch, "s").is_some_and(|v| v.boolean_value(scope)) {
+            v8::Array::new(scope, 0)
+        } else {
+            let Some(r_arr) =
+                get_prop(scope, batch, "r").and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            else {
+                continue;
+            };
+            if r_arr.length() == 0 {
+                continue;
+            }
+            let cache = *shared_cache.get_or_insert_with(|| v8::Map::new(scope));
+            mo_build_records_impl(scope, global, r_arr, cache)
         };
-        if r_arr.length() == 0 {
-            continue;
-        }
-        let records = mo_build_records_impl(scope, global, r_arr, shared_cache);
         let cb_opt = wm_get(scope, wm, obs.into())
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             .and_then(|st| get_prop(scope, st, "callback"))
@@ -1367,39 +1310,48 @@ unsafe extern "C" fn cb_notify_mutation(info: *const FunctionCallbackInfo) {
     else {
         return;
     };
-    let join_arr = |scope: &mut v8::PinScope<'_, '_>, v: Local<'_, v8::Value>| -> String {
-        let Ok(arr) = Local::<v8::Array>::try_from(v) else {
-            return String::new();
+    let has_full = super::intersection_api::observer_cache::mo_has_full_observers(scope, global);
+    let (added_s, removed_s, has_old, old_s, prev_nid, next_nid) = if has_full {
+        let join_arr = |scope: &mut v8::PinScope<'_, '_>, v: Local<'_, v8::Value>| -> String {
+            let Ok(arr) = Local::<v8::Array>::try_from(v) else {
+                return String::new();
+            };
+            let len = arr.length().min(65_536);
+            let mut items: Vec<String> = Vec::with_capacity((len as usize).min(1_024));
+            for i in 0..len {
+                if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
+                    break;
+                }
+                if let Some(el) = arr.get_index(scope, i) {
+                    items.push(el.to_rust_string_lossy(scope));
+                }
+            }
+            items.join(",")
         };
-        let len = arr.length().min(65_536);
-        let mut items: Vec<String> = Vec::with_capacity((len as usize).min(1_024));
-        for i in 0..len {
-            if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
-                break;
-            }
-            if let Some(el) = arr.get_index(scope, i) {
-                items.push(el.to_rust_string_lossy(scope));
-            }
-        }
-        items.join(",")
+        let old_v = args.get(5);
+        let ho = !old_v.is_null_or_undefined();
+        let os = if ho {
+            old_v.to_rust_string_lossy(scope)
+        } else {
+            String::new()
+        };
+        (
+            join_arr(scope, args.get(2)),
+            join_arr(scope, args.get(3)),
+            ho,
+            os,
+            args.get(6).int32_value(scope).unwrap_or(0),
+            args.get(7).int32_value(scope).unwrap_or(0),
+        )
+    } else {
+        (String::new(), String::new(), false, String::new(), 0, 0)
     };
-    let added_s = join_arr(scope, args.get(2));
-    let removed_s = join_arr(scope, args.get(3));
     let attr_v = args.get(4);
     let attr_s = if attr_v.is_null_or_undefined() || !attr_v.boolean_value(scope) {
         String::new()
     } else {
         attr_v.to_rust_string_lossy(scope)
     };
-    let old_v = args.get(5);
-    let has_old = !old_v.is_null_or_undefined();
-    let old_s = if has_old {
-        old_v.to_rust_string_lossy(scope)
-    } else {
-        String::new()
-    };
-    let prev_nid = args.get(6).int32_value(scope).unwrap_or(0);
-    let next_nid = args.get(7).int32_value(scope).unwrap_or(0);
 
     let av = v8_str(scope, &added_s);
     let rv = v8_str(scope, &removed_s);

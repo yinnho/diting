@@ -403,13 +403,24 @@ impl DomTree {
         // onto the free list a second time — later handing the same NodeId to
         // two live nodes (aliasing). Double-remove and remove-after-remove are
         // reachable from the JS DOM API, so treat them as no-ops here.
-        // A free inside the incremental-match window makes slot-keyed hit
-        // vectors ambiguous (see MatchDirty::freed) — the next sync rebuilds.
-        inner.match_dirty.freed = true;
+        // Record every actually-freed node's slot in `match_dirty.purge_roots`
+        // so Pass 1 of incremental matching purges stale hits for the whole
+        // freed subtree (including owned shadow trees) without forcing a full
+        // stylesheet rebuild. Generation-checked probing in `match_index.rs`
+        // keeps same-window slot recycling exact.
         for id in nodes_to_remove {
             if matches!(inner.nodes.get(id.index()), Some(Some(_))) {
                 inner.nodes[id.index()] = None;
                 inner.live_nodes -= 1;
+                if inner.match_dirty.purge_roots.last() != Some(&id) {
+                    inner.match_dirty.purge_roots.push(id);
+                }
+                if inner.hovered_node == Some(id)
+                    || inner.focused_node == Some(id)
+                    || inner.active_node == Some(id)
+                {
+                    inner.match_dirty.state = true;
+                }
                 // free_list carries raw slots; the generation advance is what
                 // retires every outstanding reference to the freed node.
                 inner.free_list.push(id.index() as u32);

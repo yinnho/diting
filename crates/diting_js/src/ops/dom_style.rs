@@ -11,7 +11,9 @@ use super::cssom_value;
 use super::dom::parse_nid;
 use super::dom::DomCmd;
 #[cfg(feature = "screenshot")]
-use super::dom_style_snap::{computed_style_snapshot_json, css_zoom_str, inner_text_style_json};
+use super::dom_style_snap::{
+    computed_style_prop_str, computed_style_snapshot_json, css_zoom_str, inner_text_style_json,
+};
 #[cfg(feature = "screenshot")]
 pub(super) use super::hit_test::hit_test_point_impl;
 #[cfg(feature = "screenshot")]
@@ -1058,8 +1060,18 @@ pub(crate) fn dom_cmd_scroll_style(
             };
             computed_style_snapshot_json(gs, dom, nid, &arg2)
         }
+        #[cfg(feature = "screenshot")]
+        "computed_style_prop" => {
+            let nid = match parse_nid(&arg1) {
+                Some(id) => id,
+                None => return Ok(String::new()),
+            };
+            computed_style_prop_str(gs, dom, nid, &arg2)
+        }
         #[cfg(not(feature = "screenshot"))]
         "computed_style" => "null".into(),
+        #[cfg(not(feature = "screenshot"))]
+        "computed_style_prop" => String::new(),
         #[cfg(not(feature = "screenshot"))]
         "inner_text_style" => "null".into(),
         #[cfg(not(feature = "screenshot"))]

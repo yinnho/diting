@@ -9,9 +9,8 @@ use v8::Local;
 
 use super::blob_form_d1e::{call_global, get_prop};
 use super::intersection_geom::{
-    cs_px, cs_str, elem_overflow_clip_box, flat_tree_parent, has_display_none_in_chain,
-    parse_margin_px, query_local_geom_full, rect_nums, snap_margin_collapse, RootClipContext,
-    TargetGeom,
+    cs_px, cs_str, flat_tree_parent, parse_margin_px, query_local_geom_full, rect_nums,
+    snap_margin_collapse, RootClipContext, TargetGeom,
 };
 use super::value_families::call_method;
 
@@ -251,17 +250,14 @@ pub(super) fn parse_clip_path_bbox(
     None
 }
 
-pub(super) fn elem_clip_path_bbox(
+pub(super) fn elem_clip_path_bbox_from_cs(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<v8::Object>,
-    el: Local<v8::Object>,
+    cs: Local<v8::Object>,
     bx: f64,
     by: f64,
     bw: f64,
     bh: f64,
 ) -> Option<(f64, f64, f64, f64)> {
-    let cs = call_global(scope, global, "getComputedStyle", &[el.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
     let cp = cs_str(scope, cs, "clipPath");
     parse_clip_path_bbox(&cp, bx, by, bw, bh)
 }
@@ -561,17 +557,11 @@ fn parse_transform_origin_xy(raw: &str, bw: f64, bh: f64) -> (f64, f64) {
     (ox, oy)
 }
 
-/// True iff `el` has a singular/perpendicular 3D CSS transform (`rotateX(90deg)` etc.).
-pub(super) fn has_degenerate_3d_transform(
+/// True iff `cs` carries a singular/perpendicular 3D CSS transform (`rotateX(90deg)` etc.).
+pub(super) fn has_degenerate_3d_transform_from_cs(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<v8::Object>,
-    el: Local<v8::Object>,
+    cs: Local<v8::Object>,
 ) -> bool {
-    let Some(cs) = call_global(scope, global, "getComputedStyle", &[el.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
-        return false;
-    };
     let tf = cs_str(scope, cs, "transform");
     let Some(m) = parse_computed_transform_mat4(&tf) else {
         return false;
@@ -680,11 +670,13 @@ fn clip_ancestors_in_doc(
     stop_root: Option<Local<v8::Object>>,
     scroll_margin: &str,
     mut rect: (f64, f64, f64, f64),
+    cache: &mut super::intersection_api::IoPassCache,
 ) -> Option<(f64, f64, f64, f64)> {
-    let target_fixed = elem_overflow_clip_box(scope, global, start_el).is_some_and(|c| c.pos_fixed);
+    let target_fixed = cache.eval_target_style(scope, global, start_el).pos_fixed;
     if target_fixed && stop_root.is_none() {
         return Some(rect);
     }
+    let has_nonzero_sm = !scroll_margin.is_empty() && scroll_margin != "0px 0px 0px 0px";
     let mut cur = flat_tree_parent(scope, start_el);
     for _ in 0..4096 {
         let Some(anc) = cur else {
@@ -695,10 +687,11 @@ fn clip_ancestors_in_doc(
         {
             break;
         }
-        if has_degenerate_3d_transform(scope, global, anc) {
+        let (deg_3d, cb_opt, cp_bbox) = cache.eval_ancestor_clip(scope, global, anc);
+        if deg_3d {
             return None;
         }
-        if let Some(cb) = elem_overflow_clip_box(scope, global, anc) {
+        if let Some(cb) = cb_opt {
             let (mut cx0, mut cy0, mut cx1, mut cy1) = (
                 if cb.ox_clips { cb.x } else { f64::NEG_INFINITY },
                 if cb.oy_clips { cb.y } else { f64::NEG_INFINITY },
@@ -713,15 +706,13 @@ fn clip_ancestors_in_doc(
                     f64::INFINITY
                 },
             );
-            if let Some((px0, py0, px1, py1)) =
-                elem_clip_path_bbox(scope, global, anc, cb.x, cb.y, cb.w, cb.h)
-            {
+            if let Some((px0, py0, px1, py1)) = cp_bbox {
                 cx0 = cx0.max(px0);
                 cy0 = cy0.max(py0);
                 cx1 = cx1.min(px1);
                 cy1 = cy1.min(py1);
             }
-            if cb.is_scroll_container {
+            if cb.is_scroll_container && has_nonzero_sm {
                 let (smt, smr, smb, sml) = parse_margin_px(scroll_margin, cb.w, cb.h);
                 if cx0.is_finite() {
                     let (nx0, nx1) = snap_margin_collapse(cx0 - sml, cx1 + smr);
@@ -781,6 +772,7 @@ pub(super) fn evaluate_iframe_chain_projection(
     ry: f64,
     rw: f64,
     rh: f64,
+    cache: &mut super::intersection_api::IoPassCache,
 ) -> TargetGeom {
     let empty = TargetGeom {
         active: true,
@@ -795,11 +787,16 @@ pub(super) fn evaluate_iframe_chain_projection(
         overlaps: false,
         ratio: 0.0,
         zero_root_bounds: !root_ctx.root_has_box,
+        used_iframe: true,
     };
-    if !root_ctx.root_has_box
-        || has_display_none_in_chain(scope, global, to)
-        || has_degenerate_3d_transform(scope, global, to)
-    {
+    if !root_ctx.root_has_box || cache.has_display_none_chain(scope, global, to) {
+        return TargetGeom {
+            zero_root_bounds: true,
+            ..empty
+        };
+    }
+    let tstyle = cache.eval_target_style(scope, global, to);
+    if tstyle.deg_3d {
         return TargetGeom {
             zero_root_bounds: true,
             ..empty
@@ -814,13 +811,15 @@ pub(super) fn evaluate_iframe_chain_projection(
         });
 
     let mut rect = (rx, ry, rx + rw, ry + rh);
-    if let Some((px0, py0, px1, py1)) = elem_clip_path_bbox(scope, global, to, rx, ry, rw, rh) {
-        rect = (
-            rect.0.max(px0),
-            rect.1.max(py0),
-            rect.2.min(px1),
-            rect.3.min(py1),
-        );
+    if let Some(ref cp_raw) = tstyle.clip_path {
+        if let Some((px0, py0, px1, py1)) = parse_clip_path_bbox(cp_raw, rx, ry, rw, rh) {
+            rect = (
+                rect.0.max(px0),
+                rect.1.max(py0),
+                rect.2.min(px1),
+                rect.3.min(py1),
+            );
+        }
     }
 
     let mut cur_el = to;
@@ -849,6 +848,7 @@ pub(super) fn evaluate_iframe_chain_projection(
             stop_el,
             &root_ctx.scroll_margin,
             rect,
+            cache,
         ) else {
             return empty;
         };
@@ -878,12 +878,12 @@ pub(super) fn evaluate_iframe_chain_projection(
             return empty;
         }
         let conn = get_prop(scope, frame_el, "isConnected").is_some_and(|v| v.boolean_value(scope));
-        if !conn || has_display_none_in_chain(scope, global, frame_el) {
+        if !conn || cache.has_display_none_chain(scope, global, frame_el) {
             return empty;
         }
 
         let (fx, fy, fw, fh) = untransformed_frame_vp_box(scope, global, frame_el);
-        let (cb_l, cb_t, tf_str, to_str) =
+        let (cb_l, cb_t, tf_str, to_str, frame_cp) =
             call_global(scope, global, "getComputedStyle", &[frame_el.into()])
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                 .map(|cs| {
@@ -891,9 +891,10 @@ pub(super) fn evaluate_iframe_chain_projection(
                     let bt = cs_px(scope, cs, "borderTopWidth") + cs_px(scope, cs, "paddingTop");
                     let tf = cs_str(scope, cs, "transform");
                     let torig = cs_str(scope, cs, "transformOrigin");
-                    (bl, bt, tf, torig)
+                    let cp = elem_clip_path_bbox_from_cs(scope, cs, fx, fy, fw, fh);
+                    (bl, bt, tf, torig, cp)
                 })
-                .unwrap_or((0.0, 0.0, String::new(), String::new()));
+                .unwrap_or((0.0, 0.0, String::new(), String::new(), None));
 
         let local_in_frame = (rect.0 + cb_l, rect.1 + cb_t, rect.2 + cb_l, rect.3 + cb_t);
         if let Some(m) = parse_computed_transform_mat4(&tf_str) {
@@ -911,9 +912,7 @@ pub(super) fn evaluate_iframe_chain_projection(
             rect = (rect.0 + dx, rect.1 + dy, rect.2 + dx, rect.3 + dy);
         }
 
-        if let Some((px0, py0, px1, py1)) =
-            elem_clip_path_bbox(scope, global, frame_el, fx, fy, fw, fh)
-        {
+        if let Some((px0, py0, px1, py1)) = frame_cp {
             rect = (
                 rect.0.max(px0),
                 rect.1.max(py0),
@@ -989,6 +988,7 @@ pub(super) fn evaluate_iframe_chain_projection(
         overlaps,
         ratio,
         zero_root_bounds: false,
+        used_iframe: true,
     }
 }
 
