@@ -452,8 +452,8 @@ impl ModuleMap {
             };
 
         v8::tc_scope!(let tc, scope);
-        let mut source = v8::script_compiler::Source::new(source_str, Some(&origin));
-        let maybe_module = v8::script_compiler::compile_module(tc, &mut source);
+        let maybe_module =
+            crate::vm::code_cache::compile_module_cached(tc, code, source_str, &origin);
         if tc.has_caught() {
             assert!(maybe_module.is_none());
             if tc.has_terminated() || tc.is_execution_terminating() {

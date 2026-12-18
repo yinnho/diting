@@ -1338,3 +1338,136 @@ async fn own_enumerable_keys_match_chrome_truth() {
         bad.join("\n")
     );
 }
+
+#[test]
+fn snapshot_bakes_static_diting_init_before_runtime_init() {
+    super::super::ensure_embedder_initialized();
+    let shared = diting_runtime::vm::SharedIsolate::from_snapshot(super::super::SNAPSHOT)
+        .expect("snapshot revives");
+    let mut vm1 = diting_runtime::vm::Vm::new_in_shared_isolate(shared.clone());
+
+    // BEFORE `run_diting_init` runs on the restored context, all static work
+    // must ALREADY be baked into the snapshot.
+    let pre = vm1
+        .eval_string(
+            r#"JSON.stringify({
+                gopnPatched: globalThis.__diting_gopn_patched === true,
+                noDeno: typeof globalThis.Deno === 'undefined',
+                noBootstrap: typeof globalThis.__bootstrap === 'undefined',
+                objNullProto: Object.getPrototypeOf(globalThis.__diting_objects) === null,
+                objEmpty: Object.keys(globalThis.__diting_objects).length === 0,
+                oidZero: globalThis.__diting_oid === 0,
+                timingInstance: performance.timing instanceof PerformanceTiming,
+                timingOwnZero: Object.keys(performance.timing).length === 0,
+                winConfigurableBeforeFreeze: Object.getOwnPropertyDescriptor(window, 'window').configurable === true,
+                hidesInternalsPreInit: !Object.getOwnPropertyNames(globalThis).some(function(k) {
+                    return k.indexOf('diting') >= 0 || k === '_OPS';
+                }),
+                onloadDesc: Object.getOwnPropertyDescriptor(window, 'onload').get.name,
+                innerWidthDesc: Object.getOwnPropertyDescriptor(window, 'innerWidth').get.name,
+                suppressedIdx: Object.getOwnPropertyNames(globalThis).indexOf('SuppressedError'),
+                condBuiltinsLive: typeof SuppressedError === 'function'
+                    && typeof Float16Array === 'function'
+                    && typeof DisposableStack === 'function'
+                    && typeof AsyncDisposableStack === 'function'
+                    && typeof Temporal === 'object' && Temporal !== null
+                    && typeof WebAssembly === 'object' && WebAssembly !== null,
+            })"#,
+        )
+        .expect("pre-init probe runs");
+    let pv: serde_json::Value = serde_json::from_str(&pre).unwrap();
+    assert_eq!(
+        pv["gopnPatched"], true,
+        "snapshot must pre-bake __diting_gopn_patched"
+    );
+    assert_eq!(pv["noDeno"], true, "snapshot must pre-delete Deno");
+    assert_eq!(
+        pv["noBootstrap"], true,
+        "snapshot must pre-delete __bootstrap"
+    );
+    assert_eq!(
+        pv["objNullProto"], true,
+        "snapshot must pre-create null-proto __diting_objects"
+    );
+    assert_eq!(pv["objEmpty"], true, "__diting_objects starts empty");
+    assert_eq!(pv["oidZero"], true, "__diting_oid starts at 0");
+    assert_eq!(
+        pv["timingInstance"], true,
+        "performance.timing already has PerformanceTiming.prototype"
+    );
+    assert_eq!(
+        pv["timingOwnZero"], true,
+        "performance.timing already has zero own keys"
+    );
+    assert_eq!(
+        pv["winConfigurableBeforeFreeze"], true,
+        "window stays configurable in snapshot so Workers can delete it"
+    );
+    assert_eq!(
+        pv["hidesInternalsPreInit"], true,
+        "Object.getOwnPropertyNames already filters internal globals pre-init"
+    );
+    assert_eq!(pv["onloadDesc"], "get onload");
+    assert_eq!(pv["innerWidthDesc"], "get innerWidth");
+    assert_eq!(
+        pv["suppressedIdx"], 23,
+        "baked window order + anchor splice keeps SuppressedError at Chrome 157 index 23 without runtime reorder"
+    );
+    assert_eq!(
+        pv["condBuiltinsLive"], true,
+        "V8 InstallConditionalFeatures populates all 6 conditional builtins live"
+    );
+
+    // Mutate vm1's __diting_objects and run slim init on vm1 (Window mode: freeze = true).
+    vm1.eval_string("globalThis.__diting_objects['only_in_vm1'] = 1;")
+        .unwrap();
+    vm1.with_scope(|scope| {
+        let g = scope.get_current_context().global(scope);
+        diting_runtime::webidl::run_diting_init(scope, g, true);
+    });
+
+    let post = vm1
+        .eval_string(
+            r#"JSON.stringify({
+                initDeleted: typeof globalThis.__diting_init === 'undefined',
+                noSab: typeof globalThis.SharedArrayBuffer === 'undefined',
+                unforgeablesFrozen: ['window', 'document', 'location', 'top'].every(function(k) {
+                    return Object.getOwnPropertyDescriptor(window, k).configurable === false;
+                }),
+                timingInstance: performance.timing instanceof PerformanceTiming,
+                timingOwnZero: Object.keys(performance.timing).length === 0,
+                navStartPositive: performance.timing.navigationStart > 0,
+                loadAfterStart: performance.timing.loadEventEnd >= performance.timing.navigationStart,
+                memPositive: performance.memory.totalJSHeapSize > 0,
+            })"#,
+        )
+        .expect("post-init probe runs");
+    let qv: serde_json::Value = serde_json::from_str(&post).unwrap();
+    assert_eq!(qv["initDeleted"], true);
+    assert_eq!(qv["noSab"], true);
+    assert_eq!(qv["unforgeablesFrozen"], true);
+    assert_eq!(qv["timingInstance"], true);
+    assert_eq!(qv["timingOwnZero"], true);
+    assert_eq!(qv["navStartPositive"], true);
+    assert_eq!(qv["loadAfterStart"], true);
+    assert_eq!(qv["memPositive"], true);
+
+    // Sibling context in the same SharedIsolate gets a fresh isolated object store
+    // and can run worker-mode init (`freeze = false`) keeping window deletable.
+    let mut vm2 = diting_runtime::vm::Vm::new_in_shared_isolate(shared);
+    vm2.with_scope(|scope| {
+        let g = scope.get_current_context().global(scope);
+        diting_runtime::webidl::run_diting_init(scope, g, false);
+    });
+    let sib = vm2
+        .eval_string(
+            r#"JSON.stringify({
+                isolated: !('only_in_vm1' in globalThis.__diting_objects),
+                winStillConfigurable: Object.getOwnPropertyDescriptor(window, 'window').configurable === true,
+            })"#,
+        )
+        .unwrap();
+    let sv: serde_json::Value = serde_json::from_str(&sib).unwrap();
+    assert_eq!(sv["isolated"], true);
+    assert_eq!(sv["winStillConfigurable"], true);
+}

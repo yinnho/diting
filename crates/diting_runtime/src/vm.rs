@@ -27,10 +27,12 @@ use crate::settle::SettleQueue;
 use crate::snapshot::SnapshotError;
 
 mod bake;
+pub(crate) mod code_cache;
 mod entry;
 mod shared_isolate;
 use bake::install_faces;
 pub use bake::{create_snapshot, create_snapshot_with_hooks, SnapshotHook};
+pub use code_cache::{stats as code_cache_stats, CodeCacheStats};
 use entry::{
     deliver_batch, drive_side_es_modules_batch, eval_string_impl, execute_script_impl,
     module_error_to_eval, read_rejection_handler,

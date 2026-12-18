@@ -181,7 +181,8 @@ pub(super) fn try_eval_string_in_worker_mod_context<'s>(
             None,
         );
         v8::tc_scope!(let tc, wscope);
-        let compiled = v8::Script::compile(tc, src_s, Some(&origin));
+        let compiled =
+            crate::vm::code_cache::compile_classic_cached(tc, code, src_s, Some(&origin));
         if tc.has_caught() || compiled.is_none() {
             let ex = tc.exception();
             let msg = tc.message();

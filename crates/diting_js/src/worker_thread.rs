@@ -1038,7 +1038,7 @@ fn run_dedicated_worker_thread(
             module_loader.set_http_client(hc.clone());
         }
 
-        let op_state = vm.install_ops_under(our_decls(), &["Deno", "core", "ops"]);
+        let op_state = vm.install_ops_under(our_decls(), &["_OPS"]);
         {
             let mut ost = op_state.borrow_mut();
             ost.put(state_rc.clone());
@@ -1056,19 +1056,10 @@ fn run_dedicated_worker_thread(
         }
         vm.install_modules(module_loader);
 
-        if vm
-            .execute_script(
-                "<anonymous>",
-                "delete globalThis.__diting_reorder_window; delete globalThis.__diting_window_accessors; \
-                 globalThis.__diting_objects = Object.create(null); globalThis.__diting_oid = 0; globalThis.__diting_init();",
-            )
-            .is_err()
-        {
-            let _drop_guard = SerializedDropRuntime::new(vm);
-            ctrl.worker_busy.store(false, Ordering::SeqCst);
-            sup.parent_notify.notify_one();
-            return;
-        }
+        vm.with_scope(|scope| {
+            let g = scope.get_current_context().global(scope);
+            diting_runtime::webidl::run_diting_init(scope, g, false);
+        });
 
         if !spec.parent_is_secure_context {
             let _ = vm.execute_script(

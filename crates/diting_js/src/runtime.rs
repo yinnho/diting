@@ -459,7 +459,7 @@ impl JsRuntime {
         }
 
         let t_ops = std::time::Instant::now();
-        let op_state = runtime.install_ops_under(our_decls(), &["Deno", "core", "ops"]);
+        let op_state = runtime.install_ops_under(our_decls(), &["_OPS"]);
         {
             let mut ost = op_state.borrow_mut();
             ost.put(state_clone);
@@ -478,14 +478,9 @@ impl JsRuntime {
         let ops_ms = t_ops.elapsed().as_micros();
 
         let t_init = std::time::Instant::now();
-        runtime
-            .execute_script(
-                "<anonymous>",
-                "globalThis.__diting_objects = Object.create(null); globalThis.__diting_oid = 0; globalThis.__diting_init();",
-            )
-            .expect("init should not fail");
         runtime.with_scope(|scope| {
             let g = scope.get_current_context().global(scope);
+            diting_runtime::webidl::run_diting_init(scope, g, true);
             diting_runtime::webidl::install_wasm_compile_streaming(scope, g);
         });
         let init_ms = t_init.elapsed().as_micros();

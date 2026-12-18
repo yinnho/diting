@@ -301,6 +301,7 @@ fn main() {
         diting_runtime::webidl::apply_window_order(cs, global, fin.window_order, false);
         diting_runtime::webidl::install_reorder_window_fn(cs, global);
         diting_runtime::webidl::apply_native_final_sweep(cs, global);
+        diting_runtime::webidl::bake_diting_init_static(cs, global);
     })];
     diting_runtime::v8::V8::set_flags_from_string("--no-freeze-flags-after-init");
     let output =

@@ -585,17 +585,14 @@ pub fn install_fingerprint(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v
 // diting_init.js: __diting_init + enumeration-boundary hide belt
 // =========================================================================
 
-fn is_internal_name(
+fn is_internal_name_str(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     state: Local<'_, v8::Array>,
     val: Local<'_, v8::Value>,
+    s: &str,
 ) -> bool {
-    if !val.is_string() {
-        return false;
-    }
-    let s = val.to_rust_string_lossy(scope);
-    if EXTRA_HIDE.contains(&s.as_str()) {
+    if EXTRA_HIDE.contains(&s) {
         return true;
     }
     if s.contains("diting") || s.contains("Diting") || s == "__bootstrap" {
@@ -626,6 +623,85 @@ fn is_internal_name(
         }
     };
     hide_set.has(scope, val).unwrap_or(false)
+}
+
+fn cond_builtin_idx(s: &str) -> Option<usize> {
+    match s {
+        "SuppressedError" => Some(0),
+        "Float16Array" => Some(1),
+        "DisposableStack" => Some(2),
+        "AsyncDisposableStack" => Some(3),
+        "Temporal" => Some(4),
+        "WebAssembly" => Some(5),
+        _ => None,
+    }
+}
+
+fn cond_anchor_idx(s: &str) -> Option<u8> {
+    match s {
+        "URIError" => Some(0),
+        "Float64Array" => Some(1),
+        "WeakRef" => Some(2),
+        "webkitRequestAnimationFrame" => Some(3),
+        _ => None,
+    }
+}
+
+/// Filter internal engine names from `globalThis` keys and splice V8's 6
+/// post-deserialization `InstallConditionalFeatures` non-enumerable builtins
+/// (`SuppressedError`, `Float16Array`, `DisposableStack`,
+/// `AsyncDisposableStack`, `Temporal`, `WebAssembly`) after their Chrome 157
+/// anchors so exact Chrome 157 order holds without per-page `reorder_window`.
+fn filter_and_order_global_keys<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'s, v8::Object>,
+    state: Local<'s, v8::Array>,
+    names: Local<'s, v8::Array>,
+) -> Vec<Local<'s, v8::Value>> {
+    let len = names.length() as usize;
+    let mut cond_vals: [Option<Local<'s, v8::Value>>; 6] = [None; 6];
+    let mut str_items: Vec<(Local<'s, v8::Value>, Option<u8>)> = Vec::with_capacity(len);
+    let mut sym_items: Vec<Local<'s, v8::Value>> = Vec::new();
+    for i in 0..names.length() {
+        let Some(v) = names.get_index(scope, i) else {
+            continue;
+        };
+        if v.is_string() {
+            let s = v.to_rust_string_lossy(scope);
+            if is_internal_name_str(scope, global, state, v, &s) {
+                continue;
+            }
+            if let Some(ci) = cond_builtin_idx(&s) {
+                cond_vals[ci] = Some(v);
+                continue;
+            }
+            str_items.push((v, cond_anchor_idx(&s)));
+        } else {
+            sym_items.push(v);
+        }
+    }
+    let mut ordered = Vec::with_capacity(str_items.len() + sym_items.len() + 6);
+    for (v, anchor) in str_items {
+        ordered.push(v);
+        if let Some(a) = anchor {
+            let slots: &[usize] = match a {
+                0 => &[0],
+                1 => &[1],
+                2 => &[2, 3],
+                _ => &[4, 5],
+            };
+            for &ci in slots {
+                if let Some(cv) = cond_vals[ci].take() {
+                    ordered.push(cv);
+                }
+            }
+        }
+    }
+    for cv in cond_vals.into_iter().flatten() {
+        ordered.push(cv);
+    }
+    ordered.extend(sym_items);
+    ordered
 }
 
 fn is_on_priv_name(s: &str) -> bool {
@@ -727,19 +803,8 @@ fn hide_on<'s>(
     names: Local<'s, v8::Array>,
 ) -> Local<'s, v8::Array> {
     if target.strict_equals(global.into()) {
-        let len = names.length();
-        let out = v8::Array::new(scope, 0);
-        let mut oi = 0u32;
-        for i in 0..len {
-            let Some(v) = names.get_index(scope, i) else {
-                continue;
-            };
-            if !is_internal_name(scope, global, state, v) {
-                out.set_index(scope, oi, v);
-                oi += 1;
-            }
-        }
-        return out;
+        let ordered = filter_and_order_global_keys(scope, global, state, names);
+        return v8::Array::new_with_elements(scope, &ordered);
     }
     if target.is_null() || (!target.is_object() && !target.is_function()) {
         return names;
@@ -874,13 +939,21 @@ unsafe extern "C" fn cb_gopds_wrap(info: *const FunctionCallbackInfo) {
     };
     let nlen = all_names.length();
     if target.strict_equals(global.into()) {
-        for i in 0..nlen {
-            if let Some(k) = all_names.get_index(scope, i) {
-                if is_internal_name(scope, global, state, k) {
-                    all_obj.delete(scope, k);
-                }
+        let all_keys = state
+            .get_index(scope, 1)
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            .and_then(|ok| ok.call(scope, undef, &[all_obj.into()]))
+            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            .unwrap_or(all_names);
+        let ordered = filter_and_order_global_keys(scope, global, state, all_keys);
+        let out = v8::Object::new(scope);
+        for k in ordered {
+            if let (Ok(kn), Some(dv)) = (Local::<v8::Name>::try_from(k), all_obj.get(scope, k)) {
+                let _ = out.create_data_property(scope, kn, dv);
             }
         }
+        rv.set(out.into());
+        return;
     } else if (!target.is_null() && target.is_object()) || target.is_function() {
         if let Some(ws) = state
             .get_index(scope, 4)
@@ -978,10 +1051,290 @@ fn call_fp_rand(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>,
         .unwrap_or(0.5)
 }
 
-unsafe extern "C" fn cb_diting_init(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+const TIMING_KEYS: &[&str] = &[
+    "navigationStart",
+    "fetchStart",
+    "domainLookupStart",
+    "domainLookupEnd",
+    "connectStart",
+    "connectEnd",
+    "secureConnectionStart",
+    "requestStart",
+    "responseStart",
+    "responseEnd",
+    "domInteractive",
+    "domContentLoadedEventStart",
+    "domContentLoadedEventEnd",
+    "domComplete",
+    "loadEventStart",
+    "loadEventEnd",
+];
+
+fn set_or_install_hidden(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    name: &str,
+    val: Local<'_, v8::Value>,
+) {
+    let k = v8_str(scope, name);
+    if global.has_own_property(scope, k.into()).unwrap_or(false) {
+        set_prop(scope, global, name, val);
+    } else {
+        install_hidden_val(scope, global, name, val);
+    }
+}
+
+fn ensure_hidden_runtime_obj_store(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) {
+    let null_obj: Local<v8::Value> = get_prop(scope, global, "Object")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|oc| {
+            let nv: Local<v8::Value> = v8::null(scope).into();
+            call_method(scope, oc, "create", &[nv])
+        })
+        .unwrap_or_else(|| v8::Object::new(scope).into());
+    set_or_install_hidden(scope, global, "__diting_objects", null_obj);
+    let zero: Local<v8::Value> = v8::Integer::new(scope, 0).into();
+    set_or_install_hidden(scope, global, "__diting_oid", zero);
+    let null_v: Local<v8::Value> = v8::null(scope).into();
+    set_or_install_hidden(scope, global, "__virtualUrl", null_v);
+}
+
+fn hide_global_hide_list(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
+    if let (Some(list), Some(oc)) = (
+        get_prop(scope, global, "__diting_hide_list")
+            .and_then(|v| Local::<v8::Array>::try_from(v).ok()),
+        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+    ) {
+        let desc = v8::Object::new(scope);
+        let fl = v8::Boolean::new(scope, false);
+        set_prop(scope, desc, "enumerable", fl.into());
+        for i in 0..list.length() {
+            if let Some(k) = list.get_index(scope, i) {
+                v8::tc_scope!(let tc, scope);
+                let _ = call_method(tc, oc, "defineProperty", &[global.into(), k, desc.into()]);
+            }
+        }
+    }
+}
+
+fn delete_global_props(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    names: &[&str],
+) {
+    for name in names {
+        let k = v8_str(scope, name);
+        v8::tc_scope!(let tc, scope);
+        global.delete(tc, k.into());
+    }
+}
+
+fn install_enum_boundary_patch(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
+    if get_prop(scope, global, "__diting_gopn_patched").is_some_and(|v| v.boolean_value(scope)) {
+        return;
+    }
+    let (Some(oc), Some(refl)) = (
+        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        get_prop(scope, global, "Reflect").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+    ) else {
+        return;
+    };
+    let (Some(g), Some(ok), Some(k), Some(gd)) = (
+        get_prop(scope, oc, "getOwnPropertyNames")
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
+        get_prop(scope, refl, "ownKeys").and_then(|v| Local::<v8::Function>::try_from(v).ok()),
+        get_prop(scope, oc, "keys").and_then(|v| Local::<v8::Function>::try_from(v).ok()),
+        get_prop(scope, oc, "getOwnPropertyDescriptors")
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
+    ) else {
+        return;
+    };
+    let Some(ws) = get_prop(scope, global, "WeakSet")
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        .and_then(|c| c.new_instance(scope, &[]))
+    else {
+        return;
+    };
+
+    let undef: Local<v8::Value> = v8::undefined(scope).into();
+    if let Some(gnames) = g
+        .call(scope, undef, &[global.into()])
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    {
+        for i in 0..gnames.length() {
+            let Some(nv) = gnames.get_index(scope, i) else {
+                continue;
+            };
+            let ns = nv.to_rust_string_lossy(scope);
+            if !ns
+                .as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_uppercase())
+                || JS_BUILTINS.contains(&ns.as_str())
+            {
+                continue;
+            }
+            let desc = {
+                v8::tc_scope!(let tc, scope);
+                call_method(tc, oc, "getOwnPropertyDescriptor", &[global.into(), nv])
+            };
+            let Some(ctor) = desc
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(|d| get_prop(scope, d, "value"))
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            else {
+                continue;
+            };
+            if !ctor.is_function() {
+                continue;
+            }
+            let _ = call_method(scope, ws, "add", &[ctor.into()]);
+            if let Some(proto) = get_prop(scope, ctor, "prototype") {
+                if proto.is_object() && !proto.is_null() {
+                    let _ = call_method(scope, ws, "add", &[proto]);
+                }
+            }
+        }
+    }
+
+    let hide_set = v8::Set::new(scope);
+    if let Some(list) = get_prop(scope, global, "__diting_hide_list")
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    {
+        for i in 0..list.length() {
+            if let Some(item) = list.get_index(scope, i) {
+                let _ = hide_set.add(scope, item);
+            }
+        }
+    }
+
+    let state = v8::Array::new(scope, 6);
+    state.set_index(scope, 0, g.into());
+    state.set_index(scope, 1, ok.into());
+    state.set_index(scope, 2, k.into());
+    state.set_index(scope, 3, gd.into());
+    state.set_index(scope, 4, ws.into());
+    state.set_index(scope, 5, hide_set.into());
+    let slot = alloc_patch_slot(scope, global, state.into());
+
+    patch_enum_fn(
+        scope,
+        global,
+        oc,
+        "getOwnPropertyNames",
+        cb_gopn_wrap,
+        slot << 3,
+    );
+    patch_enum_fn(
+        scope,
+        global,
+        refl,
+        "ownKeys",
+        cb_gopn_wrap,
+        (slot << 3) | 1,
+    );
+    patch_enum_fn(scope, global, oc, "keys", cb_keys_wrap, slot);
+    patch_enum_fn(
+        scope,
+        global,
+        oc,
+        "getOwnPropertyDescriptors",
+        cb_gopds_wrap,
+        slot,
+    );
+    let tv = v8::Boolean::new(scope, true);
+    set_or_install_hidden(scope, global, "__diting_gopn_patched", tv.into());
+}
+
+fn freeze_window_unforgeables(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
+    let Some(oc) =
+        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let k_conf = v8_str(scope, "configurable");
+    let v_false: Local<v8::Value> = v8::Boolean::new(scope, false).into();
+    for name in ["window", "document", "location", "top"] {
+        let k = v8_str(scope, name);
+        let desc = {
+            v8::tc_scope!(let tc, scope);
+            call_method(
+                tc,
+                oc,
+                "getOwnPropertyDescriptor",
+                &[global.into(), k.into()],
+            )
+        };
+        let Some(d) = desc.and_then(|v| Local::<v8::Object>::try_from(v).ok()) else {
+            continue;
+        };
+        if d.get(scope, k_conf.into())
+            .is_some_and(|v| v.boolean_value(scope))
+        {
+            let _ = d.set(scope, k_conf.into(), v_false);
+            v8::tc_scope!(let tc, scope);
+            let _ = call_method(
+                tc,
+                oc,
+                "defineProperty",
+                &[global.into(), k.into(), d.into()],
+            );
+        }
+    }
+}
+
+/// Snapshot-bake all static, op-free work of `__diting_init` once at build time.
+pub fn bake_diting_init_static(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
+    let _ = call_global(scope, global, "_installWasmStreamingFallback", &[]);
+    let _ = call_global(scope, global, "__diting_installWindowOnHandlers", &[]);
+    let _ = call_global(scope, global, "__diting_installViewportAccessors", &[]);
+    ensure_hidden_runtime_obj_store(scope, global);
+
+    // Seed all 16 timing fields so `__diting_demote_own` bakes all 16 live
+    // readonly getters onto `PerformanceTiming.prototype` backed by `liftSlot`.
+    if let Some(perf) =
+        get_prop(scope, global, "performance").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        let target = call_global(scope, global, "__diting_liftSlot", &[perf.into()])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .unwrap_or(perf);
+        let timing = v8::Object::new(scope);
+        let zero: Local<v8::Value> = v8::Number::new(scope, 0.0).into();
+        for &k in TIMING_KEYS {
+            set_prop(scope, timing, k, zero);
+        }
+        set_prop(scope, target, "_timing", timing.into());
+    }
+
+    for name in ["__diting_demote_own", "__diting_window_accessors"] {
+        if get_prop(scope, global, name).is_some_and(|v| v.is_function()) {
+            v8::tc_scope!(let tc, scope);
+            let _ = call_global(tc, global, name, &[]);
+        }
+    }
+    hide_global_hide_list(scope, global);
+    delete_global_props(scope, global, &["Deno", "__bootstrap"]);
+
+    if get_prop(scope, global, "__diting_reorder_window").is_some_and(|v| v.is_function()) {
+        let fv = v8::Boolean::new(scope, false);
+        v8::tc_scope!(let tc, scope);
+        let _ = call_global(tc, global, "__diting_reorder_window", &[fv.into()]);
+    }
+    install_enum_boundary_patch(scope, global);
+}
+
+/// Slim per-page / per-worker runtime initialization (sub-millisecond on
+/// snapshot-baked realms; falls back to full static setup on bare realms).
+pub fn run_diting_init(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    freeze_unforgeables: bool,
+) {
+    let already_baked =
+        get_prop(scope, global, "__diting_gopn_patched").is_some_and(|v| v.boolean_value(scope));
 
     // 1. Re-seed fingerprint and clear cache
     let now = js_date_now(scope, global);
@@ -991,35 +1344,21 @@ unsafe extern "C" fn cb_diting_init(info: *const FunctionCallbackInfo) {
     let null_v = v8::null(scope);
     set_prop(scope, global, "_fpSeed", sv.into());
     set_prop(scope, global, "_fpCache", null_v.into());
-
-    // 2. Clear __virtualUrl, install fallbacks/accessors/persona
     set_prop(scope, global, "__virtualUrl", null_v.into());
+
+    // V8 installs `WebAssembly` post-deserialization via `InstallConditionalFeatures`.
     let _ = call_global(scope, global, "_installWasmStreamingFallback", &[]);
-    let _ = call_global(scope, global, "__diting_installWindowOnHandlers", &[]);
-    let _ = call_global(scope, global, "__diting_installViewportAccessors", &[]);
+
+    if !already_baked {
+        ensure_hidden_runtime_obj_store(scope, global);
+        let _ = call_global(scope, global, "__diting_installWindowOnHandlers", &[]);
+        let _ = call_global(scope, global, "__diting_installViewportAccessors", &[]);
+    }
+
+    // 2. Materialize dynamic hardware/screen/viewport persona (writes live ops)
     let _ = call_global(scope, global, "__diting_setPersona", &[]);
 
-    // 3. Per-realm performance._noise (stored in __diting_liftSlot for zero own keys)
-    if let Some(perf) =
-        get_prop(scope, global, "performance").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        let r_noise = js_math_random(scope, global) * 0.1;
-        let noise = v8::Number::new(scope, r_noise);
-        if let Some(ps) = call_global(scope, global, "__diting_liftSlot", &[perf.into()])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            set_prop(scope, ps, "_noise", noise.into());
-        }
-    }
-
-    // 4. Delete SharedArrayBuffer post-restore
-    {
-        let k = v8_str(scope, "SharedArrayBuffer");
-        v8::tc_scope!(let tc, scope);
-        global.delete(tc, k.into());
-    }
-
-    // 5. NavigationTiming & memory seeding (always <= Date.now() so performance.now() > 0)
+    // 3. Per-realm performance._noise, NavigationTiming, and memory seeding
     let t0 = js_date_now(scope, global) - (5.0 + (call_fp_rand(scope, global, 641) * 95.0).floor());
     let dcl = 60.0 + (call_fp_rand(scope, global, 642) * 540.0).floor();
     let load = dcl + 40.0 + (call_fp_rand(scope, global, 643) * 760.0).floor();
@@ -1029,198 +1368,114 @@ unsafe extern "C" fn cb_diting_init(info: *const FunctionCallbackInfo) {
         let target = call_global(scope, global, "__diting_liftSlot", &[perf.into()])
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             .unwrap_or(perf);
-        let to_num = t0 + call_fp_rand(scope, global, 644) * 0.9;
-        let to_v = v8::Number::new(scope, to_num);
+        let noise_n = js_math_random(scope, global) * 0.1;
+        let noise = v8::Number::new(scope, noise_n);
+        set_prop(scope, target, "_noise", noise.into());
+        let to_n = t0 + call_fp_rand(scope, global, 644) * 0.9;
+        let to_v = v8::Number::new(scope, to_n);
         set_prop(scope, target, "_timeOrigin", to_v.into());
-        let timing = v8::Object::new(scope);
-        let entries = [
-            ("navigationStart", t0),
-            ("fetchStart", t0 + 1.0),
-            ("domainLookupStart", t0 + 2.0),
-            ("domainLookupEnd", t0 + 12.0),
-            ("connectStart", t0 + 12.0),
-            ("connectEnd", t0 + 48.0),
-            ("secureConnectionStart", t0 + 18.0),
-            ("requestStart", t0 + 50.0),
-            ("responseStart", t0 + 85.0),
-            ("responseEnd", t0 + 130.0),
-            ("domInteractive", t0 + (dcl * 0.8).floor()),
-            ("domContentLoadedEventStart", t0 + dcl - 4.0),
-            ("domContentLoadedEventEnd", t0 + dcl),
-            ("domComplete", t0 + load),
-            ("loadEventStart", t0 + load),
-            ("loadEventEnd", t0 + load),
+
+        let vals = [
+            t0,
+            t0 + 1.0,
+            t0 + 2.0,
+            t0 + 12.0,
+            t0 + 12.0,
+            t0 + 48.0,
+            t0 + 18.0,
+            t0 + 50.0,
+            t0 + 85.0,
+            t0 + 130.0,
+            t0 + (dcl * 0.8).floor(),
+            t0 + dcl - 4.0,
+            t0 + dcl,
+            t0 + load,
+            t0 + load,
+            t0 + load,
         ];
-        for (k, v) in entries {
+        let baked_timing_slot = if already_baked {
+            get_prop(scope, target, "_timing")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(|t_obj| {
+                    call_global(scope, global, "__diting_liftSlot", &[t_obj.into()])
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                })
+        } else {
+            None
+        };
+        let timing_dst = baked_timing_slot.unwrap_or_else(|| {
+            let t = v8::Object::new(scope);
+            set_prop(scope, target, "_timing", t.into());
+            t
+        });
+        for (&k, v) in TIMING_KEYS.iter().zip(vals) {
             let nv = v8::Number::new(scope, v);
-            set_prop(scope, timing, k, nv.into());
+            set_prop(scope, timing_dst, k, nv.into());
         }
-        set_prop(scope, target, "_timing", timing.into());
+
         if get_prop(scope, perf, "_resetDerived").is_some_and(|v| v.is_function()) {
             let _ = call_method(scope, perf, "_resetDerived", &[]);
         }
-        let mem = v8::Object::new(scope);
+
         let lim = v8::Number::new(scope, 2172649472.0);
         let tot_n = 15000000.0 + (call_fp_rand(scope, global, 620) * 85000000.0).floor();
         let tot = v8::Number::new(scope, tot_n);
         let used_n = 8000000.0 + (call_fp_rand(scope, global, 621) * 42000000.0).floor();
         let used = v8::Number::new(scope, used_n);
+        let mem = get_prop(scope, target, "_memory")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .unwrap_or_else(|| {
+                let m = v8::Object::new(scope);
+                set_prop(scope, target, "_memory", m.into());
+                m
+            });
         set_prop(scope, mem, "jsHeapSizeLimit", lim.into());
         set_prop(scope, mem, "totalJSHeapSize", tot.into());
         set_prop(scope, mem, "usedJSHeapSize", used.into());
-        set_prop(scope, target, "_memory", mem.into());
     }
 
-    // 6. Hide __diting_hide_list enumerable:false
-    if let (Some(list), Some(oc)) = (
-        get_prop(scope, global, "__diting_hide_list")
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok()),
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-    ) {
-        let desc = v8::Object::new(scope);
-        let fl = v8::Boolean::new(scope, false);
-        set_prop(scope, desc, "enumerable", fl.into());
-        let len = list.length();
-        for i in 0..len {
-            if let Some(k) = list.get_index(scope, i) {
+    // 4. V8 re-exposes SharedArrayBuffer on snapshot restore; delete cheaply per realm.
+    let sab_k = v8_str(scope, "SharedArrayBuffer");
+    if global
+        .has_own_property(scope, sab_k.into())
+        .unwrap_or(false)
+    {
+        v8::tc_scope!(let tc, scope);
+        global.delete(tc, sab_k.into());
+    }
+
+    // 5. Fallback for non-snapshot realms; baked Window realms only freeze 4 unforgeables.
+    if !already_baked {
+        hide_global_hide_list(scope, global);
+        delete_global_props(scope, global, &["Deno", "__bootstrap"]);
+        install_enum_boundary_patch(scope, global);
+        for name in ["__diting_demote_own", "__diting_window_accessors"] {
+            if get_prop(scope, global, name).is_some_and(|v| v.is_function()) {
                 v8::tc_scope!(let tc, scope);
-                let _ = call_method(tc, oc, "defineProperty", &[global.into(), k, desc.into()]);
+                let _ = call_global(tc, global, name, &[]);
             }
         }
-    }
-
-    // 7. Delete Deno / __bootstrap
-    for name in ["Deno", "__bootstrap"] {
-        let k = v8_str(scope, name);
-        v8::tc_scope!(let tc, scope);
-        global.delete(tc, k.into());
-    }
-
-    // 8. Patch Object.getOwnPropertyNames / Reflect.ownKeys / Object.keys / Object.getOwnPropertyDescriptors
-    let already =
-        get_prop(scope, global, "__diting_gopn_patched").is_some_and(|v| v.boolean_value(scope));
-    if !already {
-        if let (Some(oc), Some(refl)) = (
-            get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-            get_prop(scope, global, "Reflect").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        ) {
-            let orig_gopn = get_prop(scope, oc, "getOwnPropertyNames")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok());
-            let orig_own_keys = get_prop(scope, refl, "ownKeys")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok());
-            let orig_keys =
-                get_prop(scope, oc, "keys").and_then(|v| Local::<v8::Function>::try_from(v).ok());
-            let orig_gopds = get_prop(scope, oc, "getOwnPropertyDescriptors")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok());
-            if let (Some(g), Some(ok), Some(k), Some(gd)) =
-                (orig_gopn, orig_own_keys, orig_keys, orig_gopds)
-            {
-                let ws_ctor = get_prop(scope, global, "WeakSet")
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok());
-                if let Some(ws) = ws_ctor.and_then(|c| c.new_instance(scope, &[])) {
-                    let undef: Local<v8::Value> = v8::undefined(scope).into();
-                    if let Some(gnames) = g
-                        .call(scope, undef, &[global.into()])
-                        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                    {
-                        let glen = gnames.length();
-                        for i in 0..glen {
-                            let Some(nv) = gnames.get_index(scope, i) else {
-                                continue;
-                            };
-                            let ns = nv.to_rust_string_lossy(scope);
-                            if !ns
-                                .as_bytes()
-                                .first()
-                                .is_some_and(|b| b.is_ascii_uppercase())
-                                || JS_BUILTINS.contains(&ns.as_str())
-                            {
-                                continue;
-                            }
-                            let desc = {
-                                v8::tc_scope!(let tc, scope);
-                                call_method(
-                                    tc,
-                                    oc,
-                                    "getOwnPropertyDescriptor",
-                                    &[global.into(), nv],
-                                )
-                            };
-                            let Some(ctor) = desc
-                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                                .and_then(|d| get_prop(scope, d, "value"))
-                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                            else {
-                                continue;
-                            };
-                            if !ctor.is_function() {
-                                continue;
-                            }
-                            let _ = call_method(scope, ws, "add", &[ctor.into()]);
-                            if let Some(proto) = get_prop(scope, ctor, "prototype") {
-                                if proto.is_object() && !proto.is_null() {
-                                    let _ = call_method(scope, ws, "add", &[proto]);
-                                }
-                            }
-                        }
-                    }
-
-                    let state = v8::Array::new(scope, 6);
-                    state.set_index(scope, 0, g.into());
-                    state.set_index(scope, 1, ok.into());
-                    state.set_index(scope, 2, k.into());
-                    state.set_index(scope, 3, gd.into());
-                    state.set_index(scope, 4, ws.into());
-                    let nv = v8::null(scope);
-                    state.set_index(scope, 5, nv.into());
-                    let slot = alloc_patch_slot(scope, global, state.into());
-
-                    patch_enum_fn(
-                        scope,
-                        global,
-                        oc,
-                        "getOwnPropertyNames",
-                        cb_gopn_wrap,
-                        slot << 3,
-                    );
-                    patch_enum_fn(
-                        scope,
-                        global,
-                        refl,
-                        "ownKeys",
-                        cb_gopn_wrap,
-                        (slot << 3) | 1,
-                    );
-                    patch_enum_fn(scope, global, oc, "keys", cb_keys_wrap, slot);
-                    patch_enum_fn(
-                        scope,
-                        global,
-                        oc,
-                        "getOwnPropertyDescriptors",
-                        cb_gopds_wrap,
-                        slot,
-                    );
-                    let tv = v8::Boolean::new(scope, true);
-                    set_prop(scope, global, "__diting_gopn_patched", tv.into());
-                }
-            }
-        }
-    }
-
-    // 9. Post-init finalize hooks + self-delete
-    for name in ["__diting_demote_own", "__diting_window_accessors"] {
-        if get_prop(scope, global, name).is_some_and(|v| v.is_function()) {
+        if get_prop(scope, global, "__diting_reorder_window").is_some_and(|v| v.is_function()) {
+            let fv = v8::Boolean::new(scope, freeze_unforgeables);
             v8::tc_scope!(let tc, scope);
-            let _ = call_global(tc, global, name, &[]);
+            let _ = call_global(tc, global, "__diting_reorder_window", &[fv.into()]);
         }
+    } else if freeze_unforgeables {
+        freeze_window_unforgeables(scope, global);
     }
-    if get_prop(scope, global, "__diting_reorder_window").is_some_and(|v| v.is_function()) {
-        let tv = v8::Boolean::new(scope, true);
-        v8::tc_scope!(let tc, scope);
-        let _ = call_global(tc, global, "__diting_reorder_window", &[tv.into()]);
-    }
+
     let init_k = v8_str(scope, "__diting_init");
     global.delete(scope, init_k.into());
+}
+
+unsafe extern "C" fn cb_diting_init(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    let freeze = args.length() == 0 || !args.get(0).is_false();
+    run_diting_init(scope, global, freeze);
 }
 
 pub fn install_diting_init(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {

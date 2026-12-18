@@ -607,7 +607,12 @@ unsafe extern "C" fn cb_threaded_import_scripts(info: *const FunctionCallbackInf
         );
         let (muted_failed, err_to_throw): (bool, Option<Local<v8::Value>>) = {
             v8::tc_scope!(let tc, scope);
-            let compiled = v8::Script::compile(tc, code_v8, Some(&origin));
+            let compiled = crate::vm::code_cache::compile_classic_cached(
+                tc,
+                &code_src,
+                code_v8,
+                Some(&origin),
+            );
             if let Some(script) = compiled {
                 let _ = script.run(tc);
             }
@@ -1205,7 +1210,7 @@ pub fn eval_dedicated_classic_top_level(
     );
     let compiled = {
         v8::tc_scope!(let tc, scope);
-        let s = v8::Script::compile(tc, code_v8, Some(&origin));
+        let s = crate::vm::code_cache::compile_classic_cached(tc, source, code_v8, Some(&origin));
         if s.is_none() || tc.has_caught() {
             if !tc.has_terminated() {
                 if let Some(ex) = tc.exception() {
@@ -1395,7 +1400,8 @@ pub fn start_dedicated_worker_cdp_eval(
 
     v8::tc_scope!(let tc, scope);
     let src_v8 = v8_str(tc, runner_src);
-    let Some(script) = v8::Script::compile(tc, src_v8, None) else {
+    let Some(script) = crate::vm::code_cache::compile_classic_cached(tc, runner_src, src_v8, None)
+    else {
         tc.reset();
         return Err("Failed to compile CDP worker runner".to_string());
     };

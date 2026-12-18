@@ -160,7 +160,9 @@ pub(super) fn eval_string_impl(
     v8::scope_with_context!(cs, isolate, context);
     v8::tc_scope!(let tc, cs);
     let src = v8::String::new(tc, source).expect("script source fits");
-    let value = match v8::Script::compile(tc, src, None).and_then(|script| script.run(tc)) {
+    let value = match super::code_cache::compile_classic_cached(tc, source, src, None)
+        .and_then(|script| script.run(tc))
+    {
         Some(v) => v,
         None if tc.has_terminated() => return Err(LoopError::Terminated),
         None => {
@@ -214,7 +216,9 @@ pub(super) fn execute_script_impl(
         false,
         None,
     );
-    let value = match v8::Script::compile(tc, src, Some(&origin)).and_then(|s| s.run(tc)) {
+    let value = match super::code_cache::compile_classic_cached(tc, source, src, Some(&origin))
+        .and_then(|s| s.run(tc))
+    {
         Some(v) => v,
         None if tc.has_terminated() => return Err(LoopError::Terminated),
         None => {

@@ -147,7 +147,9 @@ fn global_eval_code(
                 false,
                 None,
             );
-            if let Some(compiled) = v8::Script::compile(tc, code_str, Some(&origin)) {
+            if let Some(compiled) =
+                crate::vm::code_cache::compile_classic_v8_str_cached(tc, code_str, Some(&origin))
+            {
                 let _ = compiled.run(tc);
             }
         }
