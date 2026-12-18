@@ -31,20 +31,29 @@ diting mcp                         # → built-in MCP JSON-RPC 2.0 stdio server 
 Existing "browser automation" was built for humans or one-shot scraping. Agents need five things at once — **see, read, find, act, remember** — and they need them cheap:
 
 - **5.4× – 7.6× faster** to agent-usable text than headless Chrome (internal benchmark, same 20 pages, same network: p50 532 ms vs 4,053 ms on a good network; 2,192 ms vs 11,854 ms on a slow network)
-- **7.0 MB cold-start physical footprint (12.9 MB RSS, 12 threads) and +4.3–5.6 MB marginal per concurrent V8 session (`v0.16.1`)**: with V8 pointer compression (`v8_enable_pointer_compression`), `mimalloc v3`, sparse CSS/style storage, and `1 Isolate → N Contexts` pooling (`DITING_CONTEXTS_PER_ISOLATE=4` default / `8` high-density), **10 concurrent V8 sessions fit in 76.3 MB (`K=4`) / 64.0 MB (`K=8`)** physical footprint (`+5.58 MB` / `+4.30 MB` per added session), a heavy GitHub SPA runs at **~55 MB** (-74.5%), and closing all 10 sessions reclaims back to **19.4–21.0 MB** — versus Chrome's ~2 GB **per page**
+- **7.1–7.2 MB cold-start physical footprint (11.8–11.9 MB RSS, 12 threads) and +3.74–5.00 MB marginal per concurrent V8 session (`main` `6953162b`)**: with V8 pointer compression (`v8_enable_pointer_compression`), `mimalloc` (`v2+override` on macOS / `v3` on Linux & Windows), empty-pseudo & lazy-paint layout elision, single-thread watchdog scheduler, and `1 Isolate → N Contexts` pooling (`DITING_CONTEXTS_PER_ISOLATE=4` default / `8` high-density), **10 concurrent V8 sessions fit in 67.5 MB (`K=4`) / 56.2 MB (`K=8`)** physical footprint (`+5.00 MB` / `+3.74 MB` per added session), closing all 10 reclaims back to **14.9–15.3 MB (-92.7%)**, and a full 3,077-node GitHub SPA loads at **84.9 MB** (Peak `111.8 MB`) and reclaims flat to **22.8–25.0 MB** across 4 sequential heavy SPAs (vs. Lightpanda 1.0.9's **51.1–60.3 MB** post-close and Chrome's ~2 GB **per page**)
 - **Real-web heavy SPA stability, fast DCL navigation & pure-Rust video metadata (`v0.16.2`)**: eliminates `IntersectionObserver` microtask livelock and `var()` selector thrash on heavy SPAs (**3×–10× faster** on `bilibili.com`/`qq.com`/`163.com`/`zhihu.com` with 0 watchdog hangs), adds `wait_until` (`domcontentloaded` / `load` / `networkidle`) to session & flow navigation, unifies `DITING_PROXY` + standard `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` routing, types `/fetch` transport errors as HTTP `502`/`504` (`error_kind`), and parses MP4/MOV/WebM container metadata natively in Rust for `HTMLVideoElement`/`HTMLAudioElement` (`blob:`/`data:`/`<source>`, `TimeRanges`, and `seeking`/`seeked`)
 - **92.0% fewer model context tokens** than CDP Screenshot + DOM loops across multi-step extraction, form, XHR, WebMCP, and flow tasks
 - **Zero hard failures** where Chrome's dump-DOM produced nothing
 
-| Memory Footprint (`v0.16.1`, macOS `vmmap` PhysFP / RSS, release binary, `DITING_EPHEMERAL=1`) | Before (`v0.16.0`) | `v0.16.1` (`K=4` default) | `v0.16.1` (`K=8` high-density) | Delta |
+| Memory Footprint (`main` `6953162b`, macOS `vmmap` PhysFP / RSS, release binary, `DITING_EPHEMERAL=1`) | Before (`v0.16.0`) | `main` (`K=4` default) | `main` (`K=8` high-density) | Delta |
 | --- | ---: | ---: | ---: | --- |
-| **Cold start (0 sessions)** | 32.5 MB (58.3 MB RSS) | **7.0 MB** (12.9 MB RSS, 12T) | **7.0 MB** (12.9 MB RSS, 12T) | **-78.5% PhysFP** |
-| **3 concurrent V8 sessions** | 47.5 MB (20T, post-Batch 1) | **33.7 MB** (18T) | **33.4 MB** (18T) | **-29.1% / -29.7%** |
-| **5 concurrent V8 sessions** | 70.5 MB (22T, post-Batch 1) | **49.7 MB** (18T) | **41.9 MB** (18T) | **-29.5% / -40.6%** |
-| **10 concurrent V8 sessions** | 125.0 MB (164.1 MB RSS, 26T) | **76.3 MB** (113.9 MB RSS, 19T) | **64.0 MB** (102.4 MB RSS, 18T) | **-39.0% / -48.8%** |
-| **Marginal cost per session (1 → 10)** | +11.0 MB / session | **+5.58 MB / session** | **+4.30 MB / session** | **2.0× – 2.6× denser** |
-| **Heavy GitHub SPA** | ~218 MB | **~55 MB** | **~55 MB** | **-74.5%** |
-| **After closing all 10 sessions** | 203.9 MB (`v0.16.0`) | **21.0 MB** | **19.4 MB** | **-90.5%** |
+| **Cold start (0 sessions)** | 32.5 MB (58.3 MB RSS) | **7.2 MB** (11.9 MB RSS, 12T) | **7.1 MB** (11.8 MB RSS, 12T) | **-78.0% PhysFP** |
+| **3 concurrent V8 sessions** | 47.5 MB (20T, post-Batch 1) | **29.3 MB** (18T) | **29.3 MB** (18T) | **-38.3%** |
+| **5 concurrent V8 sessions** | 70.5 MB (22T, post-Batch 1) | **42.9 MB** (19T) | **33.3 MB** (18T) | **-39.1% / -52.8%** |
+| **10 concurrent V8 sessions** | 125.0 MB (164.1 MB RSS, 26T) | **67.5 MB** (117.9 MB RSS, 20T) | **56.2 MB** (104.6 MB RSS, 19T) | **-46.0% / -55.0%** |
+| **Marginal cost per session (1 → 10)** | +11.0 MB / session | **+5.00 MB / session** | **+3.74 MB / session** | **2.2× – 2.9× denser** |
+| **After closing all 10 sessions** | 203.9 MB (`v0.16.0`) | **14.9 MB** (16T) | **15.3 MB** (16T) | **-92.7% / -92.5%** |
+| **Full Heavy GitHub SPA (3,077–3,186 nodes)** | ~218 MB (`201.2 MB` pre-M1–M4) | **84.9 MB** → **23.7 MB** closed (Peak 111.8 MB) | **90.3 MB** → **22.8 MB** closed (Peak 116.3 MB) | **-61.1% live / -57.8% vs `v0.16.2`** |
+
+*Real-SPA self-test vs. Lightpanda `1.0.9` (same Apple Silicon host & network, sequential `open → load → close`, macOS `vmmap` PhysFP; note Lightpanda has no CSS/layout/paint/screenshot engine and allows 1 BrowserContext, while Diting runs full CSS/layout/CPU-paint + 10 isolated contexts):*
+
+| Real-Web Heavy SPA (sequential, `K=4`) | Diting `main` (`6953162b`) Live / Time / DOM | Diting Closed PhysFP | Lightpanda `1.0.9` Live / Time / DOM | Lightpanda Closed PhysFP |
+| --- | ---: | ---: | ---: | ---: |
+| `github.com/yinnho/diting` | **84.9 MB** · 12.65s · 3,077 nodes | **23.7 MB** | 60.3 MB · 4.36s · 3,059 nodes | 38.7 MB |
+| `bilibili.com` | **75.8 MB** · **2.78s** · **1,443 nodes** | **23.6 MB** | 63.5 MB · 10.12s (`3.6×` slower) · 624 nodes | 57.6 MB |
+| `zhihu.com` | **117.6 MB** · **3.35s** · 236 nodes | **24.8 MB** | 94.4 MB · 5.80s (`1.7×` slower) · 229 nodes | 60.3 MB |
+| `juejin.cn` | **81.2 MB** · **2.52s** · **605 nodes** | **25.0 MB** | 52.9 MB · 13.23s (`5.3×` slower) · 8 nodes (blank) | 51.1 MB |
 
 *Set `DITING_CONTEXTS_PER_ISOLATE=1` to force strict 1:1 Isolate-per-session isolation, or `8` for higher multi-tab density; each pooled context retains an isolated `globalThis`, `document`, storage, and explicit `v8::MicrotaskQueue`.*
 

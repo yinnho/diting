@@ -4,10 +4,10 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Diting v0.16.2 — Self-Hosted Firecrawl &amp; Playwright Alternative in One Rust + V8 Binary (Zero Chromium)</title>
-<meta name="description" content="Diting v0.16.2 is an open-source information engine built for AI agents: 7.0 MB cold physical footprint (12.9 MB RSS, -78.5%), 1-Isolate-to-N-Contexts pooling (+4.3–5.6 MB/session), 3x–10x faster heavy SPA navigation with 0 watchdog hangs, pure-Rust MP4/WebM video metadata, 81.20% upstream WPT Tier-A (WebCryptoAPI 100%), drop-in Firecrawl v1/v2 API, citation Markdown &amp; RAG chunks, 15-tool built-in MCP stdio, native WebMCP, CDP/Playwright, and 21-engine search — one Rust + V8 binary, zero Chromium.">
+<meta name="description" content="Diting v0.16.2 is an open-source information engine built for AI agents: 7.1–7.2 MB cold physical footprint (11.8–11.9 MB RSS, -78.0%), 1-Isolate-to-N-Contexts pooling (+3.74–5.00 MB/session, 10 tabs in 56.2–67.5 MB), 84.9 MB full GitHub SPA reclaiming flat to 22.8–25.0 MB across 4 SPAs, 3x–10x faster heavy SPA navigation with 0 watchdog hangs, pure-Rust MP4/WebM video metadata, 81.20% upstream WPT Tier-A (WebCryptoAPI 100%), drop-in Firecrawl v1/v2 API, citation Markdown &amp; RAG chunks, 15-tool built-in MCP stdio, native WebMCP, CDP/Playwright, and 21-engine search — one Rust + V8 binary, zero Chromium.">
 <meta name="keywords" content="firecrawl alternative, playwright alternative, information engine for AI agents, agent browser, headless web engine, HTTP API, CDP, WebMCP, MCP server, html to markdown, web scraping, screenshot without Chromium, stealth TLS fingerprint, Rust V8, WPT">
 <meta property="og:title" content="Diting v0.16.2 — Self-Hosted Firecrawl &amp; Playwright Alternative for AI Agents">
-<meta property="og:description" content="One Rust + V8 binary, zero Chromium. 7.0 MB cold physical footprint (12.9 MB RSS, -78.5%), 10 concurrent V8 sessions in 64.0–76.3 MB, ~55 MB heavy GitHub SPA (-74.5%), 81.20% across 47 upstream WPT Tier-A suites (WebCryptoAPI 100%), Firecrawl v1/v2 API, 15-tool built-in MCP stdio, and native WebMCP.">
+<meta property="og:description" content="One Rust + V8 binary, zero Chromium. 7.1–7.2 MB cold physical footprint (11.8–11.9 MB RSS, -78.0%), 10 concurrent V8 sessions in 56.2–67.5 MB (+3.74 MB/tab), 84.9 MB full GitHub SPA reclaiming to 22.8–25.0 MB across 4 SPAs, 81.20% across 47 upstream WPT Tier-A suites (WebCryptoAPI 100%), Firecrawl v1/v2 API, 15-tool built-in MCP stdio, and native WebMCP.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://diting.aginx.net/en.html">
 <link rel="canonical" href="https://diting.aginx.net/en.html">
@@ -28,7 +28,7 @@
   "softwareVersion": "0.16.2",
   "applicationCategory": "DeveloperApplication",
   "operatingSystem": "macOS, Linux, Windows",
-  "description": "Open-source information engine built for AI agents: 7.0 MB cold physical footprint (12.9 MB RSS), 1-Isolate-to-N-Contexts V8 pooling, live page extraction, multi-Isolate preemptible Workers, CPU screenshots, 21-engine meta-search, 0-token flows, Firecrawl v1/v2 API, 15-tool built-in MCP stdio, native WebMCP, and HTTP + CDP protocol faces in one Rust binary with zero Chromium.",
+  "description": "Open-source information engine built for AI agents: 7.1–7.2 MB cold physical footprint (11.8–11.9 MB RSS), 1-Isolate-to-N-Contexts V8 pooling (+3.74–5.00 MB/session), live page extraction, multi-Isolate preemptible Workers, CPU screenshots, 21-engine meta-search, 0-token flows, Firecrawl v1/v2 API, 15-tool built-in MCP stdio, native WebMCP, and HTTP + CDP protocol faces in one Rust binary with zero Chromium.",
   "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
   "license": "https://www.apache.org/licenses/LICENSE-2.0",
   "url": "https://diting.aginx.net/"
@@ -237,9 +237,9 @@ footer a { color: var(--accent); }
 
 <header class="hero">
   <div class="container">
-    <span class="badge">v0.16.2 Released · 7.0 MB Cold Footprint · 1→N V8 Pooling · 3×–10× Faster Heavy SPAs · 81.20% WPT Tier-A · 15-Tool MCP</span>
+    <span class="badge">v0.16.2+ · 7.1 MB Cold Footprint · 1→N V8 Pooling (+3.74 MB/tab) · Flat 23–25 MB SPA Reclaim · 81.20% WPT Tier-A · 15-Tool MCP</span>
     <h1>The Information Engine for Agents.<br><span class="accent">See, read, find, act, remember.</span></h1>
-    <p class="sub">One local Rust + V8 binary with 7.0 MB cold physical footprint, 1-Isolate-to-N-Contexts pooling (+4.3–5.6 MB/session), drop-in Firecrawl v1/v2 API, citation Markdown &amp; RAG chunks, 15-tool built-in <code>diting mcp</code>, multi-Isolate Workers, 21-engine meta-search, native WebMCP, and CDP/Playwright — zero Chromium, zero Docker.</p>
+    <p class="sub">One local Rust + V8 binary with 7.1–7.2 MB cold physical footprint, 1-Isolate-to-N-Contexts pooling (+3.74–5.00 MB/session), drop-in Firecrawl v1/v2 API, citation Markdown &amp; RAG chunks, 15-tool built-in <code>diting mcp</code>, multi-Isolate Workers, 21-engine meta-search, native WebMCP, and CDP/Playwright — zero Chromium, zero Docker.</p>
     <p class="tagline">Engine-first, local/self-hosted, Apache-2.0 open source.</p>
 
     <div class="install-box">
@@ -252,8 +252,8 @@ footer a { color: var(--accent); }
     </div>
 
     <div class="stats">
-      <div><b>7.0 MB</b> cold footprint (12.9 MB RSS · -78.5%)</div>
-      <div><b>+4.3 MB</b> per V8 session (10 tabs in 64.0 MB, K=8)</div>
+      <div><b>7.1 MB</b> cold footprint (11.8 MB RSS · -78.0%)</div>
+      <div><b>+3.74 MB</b> per V8 session (10 tabs in 56.2 MB, K=8)</div>
       <div><b>81.20%</b> 47-suite upstream WPT (WebCryptoAPI 100%)</div>
       <div><b>-92.0%</b> agent context tokens · 0 Chromium</div>
     </div>
@@ -267,9 +267,9 @@ footer a { color: var(--accent); }
 
     <div class="bench-grid">
       <div class="bench-card">
-        <div class="k">v0.16.1 Memory &amp; 1→N V8 Pooling</div>
-        <div class="v green">7.0 MB Cold</div>
-        <p><strong>12.9 MB RSS</strong> (12T, <strong>-78.5%</strong> PhysFP vs. v0.16.0). <strong>10 concurrent V8 sessions</strong> fit in <strong>76.3 MB</strong> (<code>K=4</code>) / <strong>64.0 MB</strong> (<code>K=8</code>, +4.30 MB/session); heavy GitHub SPA runs at <strong>~55 MB</strong> (-74.5%).</p>
+        <div class="k">Memory &amp; 1→N V8 Pooling (<code>main</code> <code>6953162b</code>)</div>
+        <div class="v green">7.1 MB Cold</div>
+        <p><strong>11.8–11.9 MB RSS</strong> (12T, <strong>-78.0%</strong> PhysFP vs. v0.16.0). <strong>10 concurrent V8 sessions</strong> fit in <strong>67.5 MB</strong> (<code>K=4</code>) / <strong>56.2 MB</strong> (<code>K=8</code>, +3.74 MB/session); full 3,077-node GitHub SPA loads at <strong>84.9 MB</strong> and reclaims flat to <strong>22.8–25.0 MB</strong> across 4 SPAs.</p>
       </div>
       <div class="bench-card">
         <div class="k">Upstream WPT Tier-A (47 Suites)</div>
@@ -289,15 +289,15 @@ footer a { color: var(--accent); }
     </div>
 
     <div class="mem-table-wrap">
-      <div class="mem-table-caption">Memory Footprint (<code>v0.16.1</code>, macOS <code>vmmap</code> PhysFP / RSS, release binary, <code>DITING_EPHEMERAL=1</code>)</div>
+      <div class="mem-table-caption">Memory Footprint (<code>main</code> <code>6953162b</code>, macOS <code>vmmap</code> PhysFP / RSS, release binary, <code>DITING_EPHEMERAL=1</code>)</div>
       <div class="table-scroll">
         <table class="tiers-table">
           <thead>
             <tr>
               <th>Scenario</th>
               <th class="num">Before (v0.16.0)</th>
-              <th class="num">v0.16.1 (K=4 default)</th>
-              <th class="num">v0.16.1 (K=8 high-density)</th>
+              <th class="num">main (K=4 default)</th>
+              <th class="num">main (K=8 high-density)</th>
               <th class="num">Delta</th>
             </tr>
           </thead>
@@ -305,56 +305,56 @@ footer a { color: var(--accent); }
             <tr>
               <td class="tier-name">Cold start (0 sessions)</td>
               <td class="num">32.5 MB (58.3 MB RSS)</td>
-              <td class="num"><strong>7.0 MB</strong> (12.9 MB RSS, 12T)</td>
-              <td class="num"><strong>7.0 MB</strong> (12.9 MB RSS, 12T)</td>
-              <td class="num tier-now">-78.5% PhysFP</td>
+              <td class="num"><strong>7.2 MB</strong> (11.9 MB RSS, 12T)</td>
+              <td class="num"><strong>7.1 MB</strong> (11.8 MB RSS, 12T)</td>
+              <td class="num tier-now">-78.0% PhysFP</td>
             </tr>
             <tr>
               <td class="tier-name">3 concurrent V8 sessions</td>
               <td class="num">47.5 MB (20T, post-Batch 1)</td>
-              <td class="num"><strong>33.7 MB</strong> (18T)</td>
-              <td class="num"><strong>33.4 MB</strong> (18T)</td>
-              <td class="num tier-now">-29.1% / -29.7%</td>
+              <td class="num"><strong>29.3 MB</strong> (18T)</td>
+              <td class="num"><strong>29.3 MB</strong> (18T)</td>
+              <td class="num tier-now">-38.3%</td>
             </tr>
             <tr>
               <td class="tier-name">5 concurrent V8 sessions</td>
               <td class="num">70.5 MB (22T, post-Batch 1)</td>
-              <td class="num"><strong>49.7 MB</strong> (18T)</td>
-              <td class="num"><strong>41.9 MB</strong> (18T)</td>
-              <td class="num tier-now">-29.5% / -40.6%</td>
+              <td class="num"><strong>42.9 MB</strong> (19T)</td>
+              <td class="num"><strong>33.3 MB</strong> (18T)</td>
+              <td class="num tier-now">-39.1% / -52.8%</td>
             </tr>
             <tr>
               <td class="tier-name">10 concurrent V8 sessions</td>
               <td class="num">125.0 MB (164.1 MB RSS, 26T)</td>
-              <td class="num"><strong>76.3 MB</strong> (113.9 MB RSS, 19T)</td>
-              <td class="num"><strong>64.0 MB</strong> (102.4 MB RSS, 18T)</td>
-              <td class="num tier-now">-39.0% / -48.8%</td>
+              <td class="num"><strong>67.5 MB</strong> (117.9 MB RSS, 20T)</td>
+              <td class="num"><strong>56.2 MB</strong> (104.6 MB RSS, 19T)</td>
+              <td class="num tier-now">-46.0% / -55.0%</td>
             </tr>
             <tr>
               <td class="tier-name">Marginal cost per session (1 → 10)</td>
               <td class="num">+11.0 MB / session</td>
-              <td class="num"><strong>+5.58 MB / session</strong></td>
-              <td class="num"><strong>+4.30 MB / session</strong></td>
-              <td class="num tier-now">2.0× – 2.6× denser</td>
-            </tr>
-            <tr>
-              <td class="tier-name">Heavy GitHub SPA</td>
-              <td class="num">~218 MB</td>
-              <td class="num"><strong>~55 MB</strong></td>
-              <td class="num"><strong>~55 MB</strong></td>
-              <td class="num tier-now">-74.5%</td>
+              <td class="num"><strong>+5.00 MB / session</strong></td>
+              <td class="num"><strong>+3.74 MB / session</strong></td>
+              <td class="num tier-now">2.2× – 2.9× denser</td>
             </tr>
             <tr>
               <td class="tier-name">After closing all 10 sessions</td>
               <td class="num">203.9 MB (v0.16.0)</td>
-              <td class="num"><strong>21.0 MB</strong></td>
-              <td class="num"><strong>19.4 MB</strong></td>
-              <td class="num tier-now">-90.5%</td>
+              <td class="num"><strong>14.9 MB</strong> (16T)</td>
+              <td class="num"><strong>15.3 MB</strong> (16T)</td>
+              <td class="num tier-now">-92.7% / -92.5%</td>
+            </tr>
+            <tr>
+              <td class="tier-name">Full Heavy GitHub SPA (3,077–3,186 nodes)</td>
+              <td class="num">~218 MB (201.2 MB pre-M1–M4)</td>
+              <td class="num"><strong>84.9 MB</strong> → <strong>23.7 MB</strong> closed (Peak 111.8 MB)</td>
+              <td class="num"><strong>90.3 MB</strong> → <strong>22.8 MB</strong> closed (Peak 116.3 MB)</td>
+              <td class="num tier-now">-61.1% live / -57.8% vs v0.16.2</td>
             </tr>
           </tbody>
         </table>
       </div>
-      <p class="mem-table-note">Set <code>DITING_CONTEXTS_PER_ISOLATE=1</code> for strict 1:1 Isolate-per-session isolation, or <code>8</code> for higher multi-tab density; each pooled context retains an isolated <code>globalThis</code>, <code>document</code>, storage, and explicit <code>v8::MicrotaskQueue</code>.</p>
+      <p class="mem-table-note">Set <code>DITING_CONTEXTS_PER_ISOLATE=1</code> for strict 1:1 Isolate-per-session isolation, or <code>8</code> for higher multi-tab density; each pooled context retains an isolated <code>globalThis</code>, <code>document</code>, storage, and explicit <code>v8::MicrotaskQueue</code>. Across 4 sequential real-web SPAs (<code>github</code>, <code>bilibili</code>, <code>zhihu</code>, <code>juejin</code>), Diting's post-close PhysFP stays flat at <strong>23.6–25.0 MB</strong> (vs. Lightpanda 1.0.9's <strong>51.1–60.3 MB</strong>, while loading CN SPAs <strong>1.7×–5.3× faster</strong> with full CSS/layout/screenshot support).</p>
     </div>
 
     <div class="chart-grid">
@@ -386,7 +386,7 @@ footer a { color: var(--accent); }
       <div class="pain-card">
         <div class="h">Chromium burns ~2 GB/tab and slows cold starts</div>
         <p>Spinning up Chromium + Docker for every agent task turns web access into your biggest infrastructure bottleneck.</p>
-        <div class="fix">→ 1 Rust binary · 7.0 MB cold footprint (12.9 MB RSS) · +4.3–5.6 MB/V8 session · 0.00% idle CPU · 5.4×–7.6× faster to text (self-test)</div>
+        <div class="fix">→ 1 Rust binary · 7.1–7.2 MB cold footprint (11.8–11.9 MB RSS) · +3.74–5.00 MB/V8 session · 0.00% idle CPU · 5.4×–7.6× faster to text (self-test)</div>
       </div>
       <div class="pain-card">
         <div class="h">Screenshot + DOM loops waste 90% of context tokens</div>
@@ -462,8 +462,8 @@ footer a { color: var(--accent); }
     <p class="section-desc">Built like a real web engine where correctness matters, without dragging in a 400 MB desktop browser runtime.</p>
     <div class="wb-grid">
       <div class="wb-card">
-        <h3>⚡ 7.0 MB Cold Start, 1→N V8 Pooling &amp; 1.8× Faster DOM</h3>
-        <p>V8 pointer compression, <code>mimalloc v3</code>, sparse <code>StyleMemo</code>/<code>CustomProps</code>, and <code>1 Isolate → N Contexts</code> pooling (<code>DITING_CONTEXTS_PER_ISOLATE=4</code> default / <code>8</code> high-density) cut cold footprint <strong>-78.5%</strong>, heavy GitHub SPA memory <strong>-74.5%</strong> (~55 MB), and leaf DOM mutation cycles <strong>-45%</strong>.</p>
+        <h3>⚡ 7.1 MB Cold Start, 1→N V8 Pooling &amp; 1.8× Faster DOM</h3>
+        <p>V8 pointer compression, <code>mimalloc</code> (<code>v2+override</code> on macOS / <code>v3</code> on Linux &amp; Windows), empty-pseudo &amp; lazy-paint layout elision, single-thread watchdog scheduler, and <code>1 Isolate → N Contexts</code> pooling (<code>DITING_CONTEXTS_PER_ISOLATE=4</code> default / <code>8</code> high-density) cut cold footprint <strong>-78.0%</strong>, 10-session memory to <strong>56.2–67.5 MB</strong>, full 3,077-node GitHub SPA to <strong>84.9 MB</strong> (reclaiming flat to <strong>22.8–25.0 MB</strong> across 4 SPAs), and leaf DOM mutation cycles <strong>-45%</strong>.</p>
       </div>
       <div class="wb-card">
         <h3>🔥 Drop-in Firecrawl v1/v2 &amp; Citation Markdown</h3>
@@ -479,8 +479,8 @@ footer a { color: var(--accent); }
       </div>
     </div>
     <div class="perf-row">
-      <div class="perf"><b>7.0 MB</b><span>cold PhysFP (12.9 MB RSS)</span></div>
-      <div class="perf"><b>~55 MB</b><span>heavy GitHub SPA (-74.5%)</span></div>
+      <div class="perf"><b>7.1 MB</b><span>cold PhysFP (11.8 MB RSS)</span></div>
+      <div class="perf"><b>84.9 → 23.7 MB</b><span>full GitHub SPA live / closed</span></div>
       <div class="perf"><b>0.00%</b><span>idle CPU (0–1 sessions)</span></div>
       <div class="perf"><b>12.3 ms</b><span>WebMainBench p50 / page</span></div>
       <div class="perf"><b>65 rounds</b><span>security hardening</span></div>
@@ -585,10 +585,11 @@ function copyInstall() {
   const tools = [
     {
       name: 'get_diting_summary',
-      description: 'Return Diting v0.16.2 verified benchmarks (7.0 MB cold PhysFP / 12.9 MB RSS, 1-Isolate-to-N-Contexts pooling at +4.30–5.58 MB/session, ~55 MB heavy GitHub SPA, 3x–10x faster heavy SPA navigation with 0 watchdog hangs, pure-Rust MP4/WebM video metadata, 47-suite upstream WPT Tier-A 81.20%, WebCryptoAPI 100%, Firecrawl v1/v2, 15-tool MCP stdio, -92.0% agent context tokens) and links.',
+      description: 'Return Diting v0.16.2 / main (6953162b) verified benchmarks (7.1–7.2 MB cold PhysFP / 11.8–11.9 MB RSS, 1-Isolate-to-N-Contexts pooling at +3.74–5.00 MB/session, 10 tabs in 56.2–67.5 MB, 84.9 MB full GitHub SPA reclaiming flat to 22.8–25.0 MB across 4 SPAs, 3x–10x faster heavy SPA navigation with 0 watchdog hangs, pure-Rust MP4/WebM video metadata, 47-suite upstream WPT Tier-A 81.20%, WebCryptoAPI 100%, Firecrawl v1/v2, 15-tool MCP stdio, -92.0% agent context tokens) and links.',
       inputSchema: { type: 'object', properties: {} },
       execute: async () => ({
         version: 'v0.16.2',
+        memory_bench_commit: '6953162b',
         license: 'Apache-2.0',
         repo: 'https://github.com/yinnho/diting',
         scorecard: 'https://diting.aginx.net/wpt.html',
@@ -597,12 +598,13 @@ function copyInstall() {
         webmcp_demo_tokens: '470 vs 3551 (-86.8%)',
         firecrawl_compat: '/v1/scrape, /v1/search, /v1/map, /v2/*',
         mcp_stdio: 'diting mcp (15 tools, zero Node.js)',
-        cold_phys_footprint_mb: 7.0,
-        cold_rss_mb: 12.9,
-        ten_v8_sessions_phys_mb: '76.3 (K=4 default) / 64.0 (K=8 high-density)',
-        marginal_per_session_mb: '+5.58 (K=4) / +4.30 (K=8)',
-        heavy_github_spa_mb: 55,
-        post_close_10_sessions_mb: '21.0 (K=4) / 19.4 (K=8)',
+        cold_phys_footprint_mb: '7.2 (K=4) / 7.1 (K=8)',
+        cold_rss_mb: '11.9 (K=4) / 11.8 (K=8)',
+        ten_v8_sessions_phys_mb: '67.5 (K=4 default) / 56.2 (K=8 high-density)',
+        marginal_per_session_mb: '+5.00 (K=4) / +3.74 (K=8)',
+        heavy_github_spa_mb: '84.9 live (3077 nodes, peak 111.8) / 23.7 closed (K=4); 90.3 live / 22.8 closed (K=8)',
+        post_close_10_sessions_mb: '14.9 (K=4) / 15.3 (K=8)',
+        four_spa_post_close_mb: '23.7 -> 23.6 -> 24.8 -> 25.0 (vs Lightpanda 1.0.9: 38.7 -> 57.6 -> 60.3 -> 51.1)',
       }),
     },
     {
