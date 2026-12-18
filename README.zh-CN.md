@@ -35,12 +35,12 @@ diting mcp                         # → 内置 MCP JSON-RPC 2.0 stdio 服务（
 现有的"浏览器自动化"是给人调试或一次性抓取用的。agent 需要的是五件事一体——**看、读、搜、操作、记忆**——而且要便宜：
 
 - 出可用文本比 headless Chrome **快 5.4× ～ 7.6×**（同 20 页同网络自测：好网络 p50 532 ms vs 4,053 ms；弱网络 p50 2,192 ms vs 11,854 ms）
-- **冷启动物理内存仅 7.1–7.2 MB（11.8–11.9 MB RSS、12 线程），并发单会话边际增量压至 +3.74～5.00 MB（`main` `6953162b`）**：通过 V8 指针压缩（`v8_enable_pointer_compression`）、`mimalloc`（macOS 启用 `v2+override`、Linux/Windows 为 `v3`）、空伪元素与懒绘制布局裁剪、单线程 Watchdog 调度器与 `1 Isolate → N Contexts` 池化（`DITING_CONTEXTS_PER_ISOLATE` 默认 `4`，高密度可设 `8`），**10 路并发 V8 会话整进程仅 67.5 MB（`K=4`）/ 56.2 MB（`K=8`）**（单会话边际 `+5.00 MB` / `+3.74 MB`），全关 10 会话回落至 **14.9–15.3 MB（-92.7%）**；完整 3,077 节点重型 GitHub SPA 加载占 **84.9 MB**（峰值 `111.8 MB`），连续 4 个重型 SPA 关闭后稳定平直在 **22.8–25.0 MB**（对比 Lightpanda 1.0.9 关闭后残留 **51.1–60.3 MB**，Chrome 为**每页** ~2 GB）
+- **冷启动物理内存仅 7.1–7.2 MB（11.8–11.9 MB RSS、12 线程），并发单会话边际增量压至 +3.74～5.00 MB（`v0.16.3`）**：通过 V8 指针压缩（`v8_enable_pointer_compression`）、`mimalloc`（macOS 启用 `v2+override`、Linux/Windows 为 `v3`）、空伪元素与懒绘制布局裁剪、单线程 Watchdog 调度器与 `1 Isolate → N Contexts` 池化（`DITING_CONTEXTS_PER_ISOLATE` 默认 `4`，高密度可设 `8`），**10 路并发 V8 会话整进程仅 67.5 MB（`K=4`）/ 56.2 MB（`K=8`）**（单会话边际 `+5.00 MB` / `+3.74 MB`），全关 10 会话回落至 **14.9–15.3 MB（-92.7%）**；完整 3,077 节点重型 GitHub SPA 加载占 **84.9 MB**（峰值 `111.8 MB`），连续 4 个重型 SPA 关闭后稳定平直在 **22.8–25.0 MB**（对比 Lightpanda 1.0.9 关闭后残留 **51.1–60.3 MB**，Chrome 为**每页** ~2 GB）
 - **重型公网 SPA 提速 3×–10×、零 Watchdog 卡死与纯 Rust 视频元数据（`v0.16.2`）**：根治 `IntersectionObserver` 微任务活锁与 `var()` 选择器空转（B 站/腾讯网/网易/知乎 0 次 watchdog 挂死、导航快 3×–10×），会话与 Flow 导航支持 `wait_until`（`domcontentloaded` / `load` / `networkidle`），统一 `DITING_PROXY` 与标准 `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` 路由，`/fetch` 传输失败返回标准 HTTP `502`/`504`（含 `error_kind`），并用零依赖纯 Rust 解析 MP4/MOV/WebM 容器头直供 `HTMLVideoElement`/`HTMLAudioElement`（支持 `blob:`/`data:`/`<source>`、`TimeRanges` 与 `seeking`/`seeked`）
 - 相比传统「CDP 截图 + DOM 快照循环」，多步交互任务**节省 92.0% 模型上下文 Token**
 - Chrome 的 dump-DOM 有 5/40 次连 DOM 都出不来，我们 **0 次硬失败**
 
-| 内存占用实测（`main` `6953162b`，macOS `vmmap` PhysFP / RSS，release 二进制，`DITING_EPHEMERAL=1`） | 优化前（`v0.16.0`） | `main`（`K=4` 默认） | `main`（`K=8` 高密度） | 降幅 |
+| 内存占用实测（`v0.16.3`，macOS `vmmap` PhysFP / RSS，release 二进制，`DITING_EPHEMERAL=1`） | 优化前（`v0.16.0`） | `v0.16.3`（`K=4` 默认） | `v0.16.3`（`K=8` 高密度） | 降幅 |
 | --- | ---: | ---: | ---: | --- |
 | **冷启动空载（0 session）** | 32.5 MB（58.3 MB RSS） | **7.2 MB**（11.9 MB RSS，12T） | **7.1 MB**（11.8 MB RSS，12T） | **-78.0% PhysFP** |
 | **3 并发 V8 会话** | 47.5 MB（20T，Batch 1） | **29.3 MB**（18T） | **29.3 MB**（18T） | **-38.3%** |
@@ -52,7 +52,7 @@ diting mcp                         # → 内置 MCP JSON-RPC 2.0 stdio 服务（
 
 *同机同网 4 个真实重型 SPA 连续实测对比 Lightpanda `1.0.9`（顺序 `open → load → close`，macOS `vmmap` PhysFP；口径说明：Lightpanda 无 CSS/布局/字体/纯 CPU 截图引擎且仅支持单 BrowserContext，Diting 含完整 CSS/布局/截图引擎并验证 10 路隔离上下文）：*
 
-| 真实重型 SPA（连续测试，`K=4`） | Diting `main` (`6953162b`) 加载 / 耗时 / DOM | Diting 关闭后 PhysFP | Lightpanda `1.0.9` 加载 / 耗时 / DOM | Lightpanda 关闭后 PhysFP |
+| 真实重型 SPA（连续测试，`K=4`） | Diting `v0.16.3` 加载 / 耗时 / DOM | Diting 关闭后 PhysFP | Lightpanda `1.0.9` 加载 / 耗时 / DOM | Lightpanda 关闭后 PhysFP |
 | --- | ---: | ---: | ---: | ---: |
 | `github.com/yinnho/diting` | **84.9 MB** · 12.65s · 3,077 节点 | **23.7 MB** | 60.3 MB · 4.36s · 3,059 节点 | 38.7 MB |
 | `bilibili.com` | **75.8 MB** · **2.78s** · **1,443 节点** | **23.6 MB** | 63.5 MB · 10.12s（慢 `3.6×`） · 624 节点 | 57.6 MB |
