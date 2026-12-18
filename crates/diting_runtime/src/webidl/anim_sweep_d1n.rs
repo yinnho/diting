@@ -91,8 +91,8 @@ fn drain_sweep_slice(
     // Check once per batch whether CSS animations can exist anywhere in the
     // document before touching thousands of inserted elements.
     if !animation_css_gate(scope, global, state)
-        || (anim_candidate_selector(scope, global, state, false).as_deref() == Some("")
-            && !doc_has_inline_style(scope, global))
+        || (!doc_has_inline_style(scope, global)
+            && anim_candidate_selector(scope, global, state, false).as_deref() == Some(""))
     {
         reset_anim_work_when_impossible(scope, global, state, work);
         return;
@@ -278,9 +278,9 @@ pub(super) unsafe extern "C" fn cb_anim_microtask_drain(info: *const FunctionCal
             let no_tracked = st_map(scope, state, ST_TRANS_TRACKED).is_none_or(|m| m.size() == 0);
             let trans_impossible = no_tracked
                 && (!animation_css_gate(scope, global, state)
-                    || (anim_candidate_selector(scope, global, state, true).as_deref()
-                        == Some("")
-                        && !doc_has_inline_style(scope, global)));
+                    || (!doc_has_inline_style(scope, global)
+                        && anim_candidate_selector(scope, global, state, true).as_deref()
+                            == Some("")));
             if trans_impossible {
                 tp.clear();
             } else {

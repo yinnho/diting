@@ -731,4 +731,250 @@ impl DomHost for JsDomHost {
         let gs = self.shared.borrow();
         super::mo::observer_geom_stamp(&gs)
     }
+
+    fn stylesheet_epoch(&self) -> u64 {
+        let gs = self.shared.borrow();
+        let Some(dom) = &gs.dom else {
+            return 0;
+        };
+        // Pack (tree_slot: 21 bits, non-zero) | (ext_len: 12 bits) | (dom_ep: 20 bits)
+        // into 53 bits so every value is exact in IEEE-754 f64 (V8 Number),
+        // replacing the DomTree via set_dom() yields a distinct epoch, and
+        // async external stylesheet loads into ext_sheets invalidate cleanly.
+        let tree_slot = (dom.tree_id().wrapping_sub(1) % 0x001f_ffff) + 1;
+        let ext_len = (gs.ext_sheets.borrow().len() as u64) & 0x0fff;
+        let dom_ep = dom.stylesheet_epoch() & 0x000f_ffff;
+        (tree_slot << 32) | (ext_len << 20) | dom_ep
+    }
+
+    fn has_inline_style(&self) -> bool {
+        let gs = self.shared.borrow();
+        gs.dom
+            .as_ref()
+            .is_some_and(diting_dom::DomTree::has_inline_style)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::JsRuntime;
+
+    #[test]
+    fn js_dom_host_stylesheet_epoch_distinguishes_trees_and_ext_sheets() {
+        let state = std::rc::Rc::new(std::cell::RefCell::new(super::super::JsState::new()));
+        let host = JsDomHost::new(state.clone());
+        assert_eq!(host.stylesheet_epoch(), 0);
+        assert!(!host.has_inline_style());
+
+        let dom1 = diting_dom::parse_html("<html><body><div id='a'></div></body></html>");
+        state.borrow_mut().dom = Some(dom1);
+        let ep1 = host.stylesheet_epoch();
+        assert_ne!(ep1, 0);
+        assert!(!host.has_inline_style());
+
+        // Adding an external stylesheet entry bumps stylesheet_epoch.
+        state.borrow().ext_sheets.borrow_mut().insert(
+            "https://example.com/a.css".to_string(),
+            ".a{color:red}".to_string(),
+        );
+        let ep_ext = host.stylesheet_epoch();
+        assert_ne!(ep_ext, ep1);
+
+        // Replacing the DomTree with a fresh tree yields a distinct stylesheet_epoch.
+        let dom2 =
+            diting_dom::parse_html("<html><body><div style='color:blue'>hi</div></body></html>");
+        state.borrow_mut().dom = Some(dom2);
+        let ep2 = host.stylesheet_epoch();
+        assert_ne!(ep2, ep1);
+        assert_ne!(ep2, ep_ext);
+        assert!(host.has_inline_style());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn anim_sweep_skips_dom_scans_on_normal_mutations_and_handles_dynamic_sheets() {
+        let mut rt = JsRuntime::new();
+        rt.set_dom(diting_dom::parse_html(
+            "<html><head><style>.plain { color: red; }</style></head><body><div id='root'></div></body></html>",
+        ));
+        rt.set_url("http://example.com/anim-cache");
+
+        // 1. Warm the candidate selector once, then spy on document.querySelector /
+        //    document.querySelectorAll across 30 separate microtask mutations: ZERO
+        //    style/link/[style] scans should occur.
+        let script = r#"async () => {
+            const root = document.getElementById('root');
+            const seed = document.createElement('div');
+            root.appendChild(seed);
+            await Promise.resolve();
+            await new Promise(r => setTimeout(r, 10));
+
+            let qsStyleCalls = 0;
+            let qsaStyleCalls = 0;
+            const origQs = document.querySelector.bind(document);
+            const origQsa = document.querySelectorAll.bind(document);
+            document.querySelector = function(sel) {
+                if (String(sel).includes('style')) qsStyleCalls++;
+                return origQs(sel);
+            };
+            document.querySelectorAll = function(sel) {
+                if (String(sel).includes('style')) qsaStyleCalls++;
+                return origQsa(sel);
+            };
+
+            for (let i = 0; i < 30; i++) {
+                const el = document.createElement('div');
+                el.className = 'item-' + i;
+                el.textContent = 'row ' + i;
+                root.appendChild(el);
+                await Promise.resolve();
+            }
+            await new Promise(r => setTimeout(r, 15));
+
+            // Restoring original query methods before dynamic stylesheet checks.
+            document.querySelector = origQs;
+            document.querySelectorAll = origQsa;
+            return { qsStyleCalls, qsaStyleCalls };
+        }"#;
+        let res = rt
+            .call_function_on_remote(script, None, &[], true, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            res.value.unwrap(),
+            serde_json::json!({ "qsStyleCalls": 0, "qsaStyleCalls": 0 }),
+            "normal DOM mutations must trigger ZERO stylesheet / [style] scans"
+        );
+    }
+
+    #[cfg(feature = "screenshot")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn anim_sweep_reacts_to_dynamic_style_text_cssom_adopted_inline_and_removal() {
+        let mut rt = JsRuntime::new();
+        rt.set_dom(diting_dom::parse_html(
+            "<html><head></head><body></body></html>",
+        ));
+        rt.set_url("http://example.com/anim-dynamic");
+
+        let script = r#"async () => {
+            const wait = (ms) => new Promise(r => setTimeout(r, ms));
+            const starts = [];
+            const cancels = [];
+            const trans = [];
+            document.body.addEventListener('animationstart', (e) => starts.push(e.animationName));
+            document.body.addEventListener('animationcancel', (e) => cancels.push(e.animationName));
+            document.body.addEventListener('transitionend', (e) => trans.push(e.propertyName));
+
+            // 1. Start with NO stylesheets and NO inline styles: gate is false.
+            const plain = document.createElement('div');
+            plain.className = 'dyn1';
+            document.body.appendChild(plain);
+            await wait(25);
+
+            // 2. Dynamically insert <style>: gate flips false -> true and .dyn1 starts!
+            const st = document.createElement('style');
+            st.textContent = '@keyframes k1{from{opacity:0}to{opacity:1}} .dyn1{animation:k1 30ms linear}';
+            document.head.appendChild(st);
+            await wait(60);
+
+            // 3. Edit style.textContent in place to define a new animation class.
+            st.textContent = '@keyframes k2{from{opacity:0}to{opacity:1}} .dyn2{animation:k2 30ms linear}';
+            const el2 = document.createElement('div');
+            el2.className = 'dyn2';
+            document.body.appendChild(el2);
+            await wait(60);
+
+            // 3b. Edit style.firstChild.data in place (same text node mutated via characterData).
+            st.firstChild.data = '@keyframes k2b{from{opacity:0}to{opacity:1}} .dyn2b{animation:k2b 30ms linear}';
+            const el2b = document.createElement('div');
+            el2b.className = 'dyn2b';
+            document.body.appendChild(el2b);
+            await wait(60);
+
+            // 4. style.appendChild(Text) adds a new rule.
+            st.appendChild(document.createTextNode(' @keyframes k3{from{opacity:0}to{opacity:1}} .dyn3{animation:k3 30ms linear}'));
+            const el3 = document.createElement('div');
+            el3.className = 'dyn3';
+            document.body.appendChild(el3);
+            await wait(60);
+
+            // 5. CSSOM sheet.insertRule + sheet.deleteRule.
+            const idx = st.sheet.insertRule('.dyn4{animation:k3 30ms linear}', st.sheet.cssRules.length);
+            const el4 = document.createElement('div');
+            el4.className = 'dyn4';
+            document.body.appendChild(el4);
+            await wait(60);
+            st.sheet.deleteRule(idx);
+            const el4b = document.createElement('div');
+            el4b.className = 'dyn4';
+            document.body.appendChild(el4b);
+            await wait(40);
+
+            // 6. Remove <style> while a long animation is active -> cancels it!
+            st.textContent = '@keyframes klong{from{opacity:0}to{opacity:1}} .klong{animation:klong 500ms linear}';
+            const elLong = document.createElement('div');
+            elLong.className = 'klong';
+            document.body.appendChild(elLong);
+            await wait(30);
+            st.remove();
+            // Trigger a microtask sweep after removing the last stylesheet.
+            const nudge = document.createElement('span');
+            document.body.appendChild(nudge);
+            await wait(40);
+
+            // 7. document.adoptedStyleSheets = [sheetA], swap to pre-built [sheetB] (same rule count!), then [].
+            const adoptedA = new CSSStyleSheet();
+            adoptedA.replaceSync('@keyframes kadA{from{opacity:0}to{opacity:1}} .kadA{animation:kadA 30ms linear}');
+            const adoptedB = new CSSStyleSheet();
+            adoptedB.replaceSync('@keyframes kadB{from{opacity:0}to{opacity:1}} .kadB{animation:kadB 30ms linear}');
+            document.adoptedStyleSheets = [adoptedA];
+            const elAdA = document.createElement('div');
+            elAdA.className = 'kadA';
+            document.body.appendChild(elAdA);
+            await wait(60);
+            document.adoptedStyleSheets = [adoptedB];
+            const elAdB = document.createElement('div');
+            elAdB.className = 'kadB';
+            document.body.appendChild(elAdB);
+            await wait(60);
+            document.adoptedStyleSheets = [];
+            const elAd2 = document.createElement('div');
+            elAd2.className = 'kadB';
+            document.body.appendChild(elAd2);
+            await wait(40);
+
+            // 8. Inline el.style.animation and el.style.transition on a document with no stylesheets.
+            const elInline = document.createElement('div');
+            document.body.appendChild(elInline);
+            await wait(20);
+            elInline.style.animation = 'kinline 30ms linear';
+            elInline.style.transition = 'opacity 40ms linear';
+            elInline.style.opacity = '1';
+            await wait(20);
+            elInline.style.opacity = '0';
+            await wait(100);
+
+            return { starts, cancels, trans };
+        }"#;
+        let res = rt
+            .call_function_on_remote(script, None, &[], true, true)
+            .await
+            .unwrap();
+        let v = res.value.unwrap();
+        assert_eq!(
+            v["starts"],
+            serde_json::json!(["k1", "k2", "k2b", "k3", "k3", "klong", "kadA", "kadB", "kinline"]),
+            "all dynamic stylesheet, characterData, CSSOM, adoptedStyleSheets swap, and inline animation starts must fire: {v}"
+        );
+        assert_eq!(
+            v["cancels"],
+            serde_json::json!(["klong"]),
+            "removing all stylesheets must cancel active animations: {v}"
+        );
+        assert_eq!(
+            v["trans"],
+            serde_json::json!(["opacity"]),
+            "inline el.style.transition must fire transitionend without stylesheets: {v}"
+        );
+    }
 }

@@ -2,6 +2,9 @@ use diting_html5ever::{LocalName, Namespace, QualName};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_DOM_TREE_ID: AtomicU64 = AtomicU64::new(1);
 
 use super::selector::{MatchCacheBox, MatchDirty};
 
@@ -359,6 +362,20 @@ pub(crate) struct DomTreeInner {
     /// oriented), this one exists for caches whose inputs are the document
     /// CONTENT itself, e.g. the xpath snapshot cache in diting_js.
     mutate_gen: u64,
+    /// Process-unique monotonic identifier for this `DomTree` instance so
+    /// host-side caches distinguish `set_dom(new_tree)` even when both trees
+    /// share the same `stylesheet_epoch_gen`.
+    tree_id: u64,
+    /// Monotonic counter bumped whenever connected stylesheet structure or
+    /// content may have changed (`<style>`/`<link>` attach, detach, attribute
+    /// write, or text/child edits inside `<style>`). Normal `div`/`span`/text
+    /// mutations leave this unchanged.
+    pub(crate) stylesheet_epoch_gen: u64,
+    /// Exact count of live connected elements (document light tree + connected
+    /// shadow trees) carrying a null-namespace `style` attribute.
+    pub(crate) inline_style_count: usize,
+    /// Exact count of live connected `<style>` and `<link>` elements.
+    pub(crate) stylesheet_elem_count: usize,
     /// Sticky: set the first time ANY `<base>` element is allocated, never
     /// cleared. While false no `<base href>` can exist, so the document
     /// base URL is the document URL and callers skip the O(N) `base[href]`
@@ -391,6 +408,7 @@ mod fragment;
 mod id_index;
 mod mutate;
 mod shadow;
+mod style_epoch;
 mod text;
 mod walk;
 pub use shadow::{
@@ -441,6 +459,10 @@ impl DomTree {
                 epoch_gen: 0,
                 layout_epoch_gen: 0,
                 mutate_gen: 0,
+                tree_id: NEXT_DOM_TREE_ID.fetch_add(1, Ordering::Relaxed),
+                stylesheet_epoch_gen: 0,
+                inline_style_count: 0,
+                stylesheet_elem_count: 0,
                 base_ever: false,
                 match_dirty: MatchDirty::default(),
                 match_cache: None,
@@ -471,6 +493,32 @@ impl DomTree {
     /// allocations (`new Image()`, off-DOM builders) leave this unchanged.
     pub fn layout_epoch(&self) -> u64 {
         self.inner.borrow().layout_epoch_gen
+    }
+
+    /// Process-unique identifier of this `DomTree` instance.
+    pub fn tree_id(&self) -> u64 {
+        self.inner.borrow().tree_id
+    }
+
+    /// Connected-document stylesheet epoch: bumps whenever a `<style>` or
+    /// `<link>` element (or subtree containing one) is attached/detached in the
+    /// connected tree (including shadow roots), any attribute on a connected
+    /// `<style>`/`<link>` changes, or text/children inside a connected `<style>`
+    /// change. Normal `div`/`span`/text edits leave this unchanged.
+    pub fn stylesheet_epoch(&self) -> u64 {
+        self.inner.borrow().stylesheet_epoch_gen
+    }
+
+    /// True iff any connected element (in the document light tree or any
+    /// connected shadow tree) currently has a null-namespace `style` attribute.
+    /// O(1) maintained counter — replaces full-tree `[style]` scans.
+    pub fn has_inline_style(&self) -> bool {
+        self.inner.borrow().inline_style_count > 0
+    }
+
+    /// Exact count of connected elements with a null-namespace `style` attribute.
+    pub fn inline_style_count(&self) -> usize {
+        self.inner.borrow().inline_style_count
     }
 
     pub(crate) fn is_connected_inner(inner: &DomTreeInner, node: NodeId) -> bool {
@@ -615,7 +663,45 @@ impl DomTree {
         if inner.generations.get(id.index()).copied() != Some(id.generation()) {
             return None;
         }
-        inner.nodes.get_mut(id.index())?.as_mut().map(f)
+        let (was_style_attr, was_ss_elem, was_text) = {
+            let node = inner.nodes.get(id.index())?.as_ref()?;
+            (
+                style_epoch::node_has_inline_style(node),
+                style_epoch::is_stylesheet_element(node),
+                node.is_text(),
+            )
+        };
+        let out = inner.nodes.get_mut(id.index())?.as_mut().map(f)?;
+        let (now_style_attr, now_ss_elem, now_text) = {
+            let node = inner.nodes.get(id.index())?.as_ref()?;
+            (
+                style_epoch::node_has_inline_style(node),
+                style_epoch::is_stylesheet_element(node),
+                node.is_text(),
+            )
+        };
+        let style_attr_changed = was_style_attr != now_style_attr;
+        let ss_elem_touched = was_ss_elem || now_ss_elem;
+        let text_may_affect_style = (was_text || now_text) && inner.stylesheet_elem_count > 0;
+        if style_attr_changed || ss_elem_touched || text_may_affect_style {
+            let anc = style_epoch::ancestor_info_inner(&inner, id);
+            if anc.connected {
+                if !was_style_attr && now_style_attr {
+                    inner.inline_style_count += 1;
+                } else if was_style_attr && !now_style_attr {
+                    inner.inline_style_count = inner.inline_style_count.saturating_sub(1);
+                }
+                if !was_ss_elem && now_ss_elem {
+                    inner.stylesheet_elem_count += 1;
+                } else if was_ss_elem && !now_ss_elem {
+                    inner.stylesheet_elem_count = inner.stylesheet_elem_count.saturating_sub(1);
+                }
+                if ss_elem_touched || ((was_text || now_text) && anc.inside_style) {
+                    inner.stylesheet_epoch_gen = inner.stylesheet_epoch_gen.wrapping_add(1);
+                }
+            }
+        }
+        Some(out)
     }
 
     pub fn len(&self) -> usize {

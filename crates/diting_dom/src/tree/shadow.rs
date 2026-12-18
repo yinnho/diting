@@ -193,8 +193,10 @@ impl DomTree {
         };
         inner.shadow_roots.insert(root, info);
         inner.shadow_roots_by_host.insert(host, root);
-        if Self::is_connected_inner(&inner, host) {
+        let anc = super::style_epoch::ancestor_info_inner(&inner, host);
+        if anc.connected {
             inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+            super::style_epoch::on_connected_subtree_attached(&mut inner, root, anc.inside_style);
         }
         Ok(())
     }

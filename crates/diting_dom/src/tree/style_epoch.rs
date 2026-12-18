@@ -1,0 +1,538 @@
+//! O(1)-maintained connected stylesheet epoch and inline-style tracking.
+//!
+//! `stylesheet_epoch_gen` bumps conservatively whenever connected stylesheet
+//! structure or content may have changed (`<style>`/`<link>` attach, detach,
+//! attribute write, or text/child edits inside `<style>`), while normal
+//! `div`/`span`/text mutations leave it unchanged.
+//!
+//! `inline_style_count` tracks the exact number of live connected elements
+//! (document light tree + connected shadow trees) carrying an unprefixed,
+//! null-namespace `style` attribute, replacing full-tree `[style]` scans with
+//! an O(1) read.
+
+use super::{DomTreeInner, Node, NodeId};
+
+#[inline]
+pub(crate) fn is_style_element(node: &Node) -> bool {
+    node.as_element()
+        .is_some_and(|name| name.local.as_str().eq_ignore_ascii_case("style"))
+}
+
+#[inline]
+pub(crate) fn is_stylesheet_element(node: &Node) -> bool {
+    node.as_element().is_some_and(|name| {
+        let local = name.local.as_str();
+        local.eq_ignore_ascii_case("style") || local.eq_ignore_ascii_case("link")
+    })
+}
+
+/// True iff `node` is an element with a null-namespace `style` attribute
+/// (matching CSS `[style]` and standard HTML/SVG inline styles).
+#[inline]
+pub(crate) fn node_has_inline_style(node: &Node) -> bool {
+    node.attrs().is_some_and(|attrs| {
+        attrs
+            .iter()
+            .any(|a| a.name.ns.is_empty() && a.name.local.as_str() == "style")
+    })
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AncestorInfo {
+    pub(crate) connected: bool,
+    pub(crate) inside_style: bool,
+}
+
+/// Single ancestor walk from `node` up to the root (crossing `ShadowRoot -> host`
+/// edges). Reports both whether `node` is connected to `inner.document` and
+/// whether `node` itself or any ancestor is a `<style>` element.
+pub(crate) fn ancestor_info_inner(inner: &DomTreeInner, node: NodeId) -> AncestorInfo {
+    let doc = inner.document;
+    let mut current = node;
+    let mut inside_style = false;
+    for _ in 0..=inner.nodes.len() {
+        if current == doc {
+            return AncestorInfo {
+                connected: true,
+                inside_style,
+            };
+        }
+        let Some(current_node) = inner.nodes.get(current.index()).and_then(|n| n.as_ref()) else {
+            return AncestorInfo {
+                connected: false,
+                inside_style,
+            };
+        };
+        if is_style_element(current_node) {
+            inside_style = true;
+        }
+        if let Some(parent) = current_node.parent {
+            current = parent;
+        } else if let Some(root) = inner.shadow_roots.get(&current) {
+            current = root.host;
+        } else {
+            return AncestorInfo {
+                connected: false,
+                inside_style,
+            };
+        }
+    }
+    AncestorInfo {
+        connected: false,
+        inside_style,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SubtreeStyleStats {
+    pub(crate) inline_style_count: usize,
+    pub(crate) stylesheet_elem_count: usize,
+}
+
+/// Count inline-`style` elements and `<style>`/`<link>` elements in `root`'s
+/// subtree (including owned shadow trees, excluding inert `<template>` contents).
+/// Uses a zero-allocation O(1) fast path for leaf nodes without shadow roots.
+pub(crate) fn subtree_style_stats(inner: &DomTreeInner, root: NodeId) -> SubtreeStyleStats {
+    let Some(root_node) = inner.nodes.get(root.index()).and_then(|n| n.as_ref()) else {
+        return SubtreeStyleStats::default();
+    };
+    let has_shadow = !inner.shadow_roots_by_host.is_empty();
+    let root_sr = if has_shadow {
+        inner.shadow_roots_by_host.get(&root).copied()
+    } else {
+        None
+    };
+    if root_node.first_child.is_none() && root_sr.is_none() {
+        return SubtreeStyleStats {
+            inline_style_count: usize::from(node_has_inline_style(root_node)),
+            stylesheet_elem_count: usize::from(is_stylesheet_element(root_node)),
+        };
+    }
+
+    let mut inline_style_count = 0usize;
+    let mut stylesheet_elem_count = 0usize;
+    let max_steps = inner.nodes.len().saturating_add(16);
+    let mut steps = 0usize;
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        steps += 1;
+        if steps > max_steps {
+            break;
+        }
+        let Some(node) = inner.nodes.get(id.index()).and_then(|n| n.as_ref()) else {
+            continue;
+        };
+        if node_has_inline_style(node) {
+            inline_style_count += 1;
+        }
+        if is_stylesheet_element(node) {
+            stylesheet_elem_count += 1;
+        }
+        if has_shadow {
+            if let Some(&sr) = inner.shadow_roots_by_host.get(&id) {
+                stack.push(sr);
+            }
+        }
+        let mut child = node.first_child;
+        let mut kid_steps = 0usize;
+        while let Some(cid) = child {
+            kid_steps += 1;
+            if kid_steps > inner.nodes.len() {
+                break;
+            }
+            stack.push(cid);
+            child = inner
+                .nodes
+                .get(cid.index())
+                .and_then(|n| n.as_ref())
+                .and_then(|n| n.next_sibling);
+        }
+    }
+    SubtreeStyleStats {
+        inline_style_count,
+        stylesheet_elem_count,
+    }
+}
+
+#[inline]
+pub(crate) fn on_connected_subtree_attached(
+    inner: &mut DomTreeInner,
+    root: NodeId,
+    parent_inside_style: bool,
+) {
+    let stats = subtree_style_stats(inner, root);
+    inner.inline_style_count += stats.inline_style_count;
+    inner.stylesheet_elem_count += stats.stylesheet_elem_count;
+    if parent_inside_style || stats.stylesheet_elem_count > 0 {
+        inner.stylesheet_epoch_gen = inner.stylesheet_epoch_gen.wrapping_add(1);
+    }
+}
+
+#[inline]
+pub(crate) fn on_connected_subtree_detached(
+    inner: &mut DomTreeInner,
+    root: NodeId,
+    parent_inside_style: bool,
+) {
+    let stats = subtree_style_stats(inner, root);
+    inner.inline_style_count = inner
+        .inline_style_count
+        .saturating_sub(stats.inline_style_count);
+    inner.stylesheet_elem_count = inner
+        .stylesheet_elem_count
+        .saturating_sub(stats.stylesheet_elem_count);
+    if parent_inside_style || stats.stylesheet_elem_count > 0 {
+        inner.stylesheet_epoch_gen = inner.stylesheet_epoch_gen.wrapping_add(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use diting_html5ever::{local_name, ns, LocalName, QualName};
+
+    use crate::tree::Attribute;
+    use crate::{parse_html, DomTree, NodeData, NodeId, ShadowRootMode};
+
+    fn make_elem(tree: &DomTree, tag: &str, attrs: Vec<(&str, &str)>) -> NodeId {
+        let converted = attrs
+            .into_iter()
+            .map(|(k, v)| Attribute {
+                name: QualName::new(None, ns!(), LocalName::from(k)),
+                value: v.to_string(),
+            })
+            .collect();
+        tree.new_node(NodeData::Element {
+            name: QualName::new(None, ns!(html), LocalName::from(tag)),
+            attrs: converted,
+            template_contents: None,
+            mathml_annotation_xml_integration_point: false,
+            live_value: None,
+            live_checked: None,
+            live_indeterminate: false,
+        })
+    }
+
+    fn make_text(tree: &DomTree, text: &str) -> NodeId {
+        tree.new_node(NodeData::Text {
+            contents: text.to_string(),
+        })
+    }
+
+    #[test]
+    fn normal_div_span_text_mutations_do_not_bump_stylesheet_epoch() {
+        let tree = parse_html(
+            "<html><head><style>.a{color:red}</style></head><body><div id='root'>hi</div></body></html>",
+        );
+        let root = tree.get_element_by_id("root").unwrap();
+        let e0 = tree.stylesheet_epoch();
+
+        // Append/insert/detach ordinary elements and text nodes.
+        let span = make_elem(&tree, "span", vec![("class", "badge")]);
+        let txt = make_text(&tree, "hello");
+        tree.append_child(span, txt);
+        tree.append_child(root, span);
+        assert_eq!(tree.stylesheet_epoch(), e0);
+
+        let p = make_elem(&tree, "p", vec![("style", "color:blue")]);
+        tree.insert_before(span, p);
+        assert_eq!(tree.stylesheet_epoch(), e0);
+
+        // Attribute writes on non-stylesheet elements.
+        tree.set_attribute_noted(span, "class", "badge active");
+        tree.set_attribute_noted(span, "style", "opacity: 0.5");
+        assert_eq!(tree.stylesheet_epoch(), e0);
+
+        // Text edits inside ordinary elements (even when a <style> exists elsewhere).
+        tree.append_text(span, " world");
+        tree.with_node_mut(txt, |n| {
+            if let NodeData::Text { contents } = &mut n.data {
+                *contents = "updated".to_string();
+            }
+        });
+        tree.note_text_change(txt);
+        assert_eq!(tree.stylesheet_epoch(), e0);
+
+        // Removing ordinary elements leaves stylesheet_epoch unchanged.
+        tree.remove_child(span);
+        tree.remove(p);
+        assert_eq!(tree.stylesheet_epoch(), e0);
+    }
+
+    #[test]
+    fn stylesheet_mutations_bump_stylesheet_epoch() {
+        let tree = parse_html("<html><head></head><body><div id='host'></div></body></html>");
+        let head = tree.query_selector("head").unwrap().unwrap();
+        let body = tree.query_selector("body").unwrap().unwrap();
+        let e0 = tree.stylesheet_epoch();
+
+        // Detached <style> creation & text edit do NOT bump connected epoch.
+        let style = make_elem(&tree, "style", vec![]);
+        let stxt = make_text(&tree, ".a { color: red; }");
+        tree.append_child(style, stxt);
+        assert_eq!(tree.stylesheet_epoch(), e0);
+
+        // Appending <style> to connected tree bumps epoch.
+        tree.append_child(head, style);
+        let e1 = tree.stylesheet_epoch();
+        assert!(e1 > e0);
+
+        // Editing text inside connected <style> via with_node_mut (same byte length too!).
+        tree.with_node_mut(stxt, |n| {
+            if let NodeData::Text { contents } = &mut n.data {
+                *contents = ".a { color: tan; }".to_string();
+            }
+        });
+        let e2 = tree.stylesheet_epoch();
+        assert!(e2 > e1);
+
+        // Appending text via append_text into connected <style> bumps epoch.
+        tree.append_text(style, " .b { opacity: 0; }");
+        let e3 = tree.stylesheet_epoch();
+        assert!(e3 > e2);
+
+        // Appending a new text child into connected <style> bumps epoch.
+        let stxt2 = make_text(&tree, " .c { opacity: 1; }");
+        tree.append_child(style, stxt2);
+        let e4 = tree.stylesheet_epoch();
+        assert!(e4 > e3);
+
+        // Removing text child from connected <style> bumps epoch.
+        tree.remove_child(stxt2);
+        let e5 = tree.stylesheet_epoch();
+        assert!(e5 > e4);
+
+        // Attribute write on connected <style> bumps epoch.
+        tree.set_attribute_noted(style, "media", "screen");
+        let e6 = tree.stylesheet_epoch();
+        assert!(e6 > e5);
+
+        // Removing connected <style> bumps epoch.
+        tree.remove_child(style);
+        let e7 = tree.stylesheet_epoch();
+        assert!(e7 > e6);
+
+        // Adding <link> and editing href/rel bumps epoch.
+        let link = make_elem(
+            &tree,
+            "link",
+            vec![("rel", "stylesheet"), ("href", "/a.css")],
+        );
+        tree.append_child(head, link);
+        let e8 = tree.stylesheet_epoch();
+        assert!(e8 > e7);
+
+        tree.set_attribute_noted(link, "href", "/b.css");
+        let e9 = tree.stylesheet_epoch();
+        assert!(e9 > e8);
+
+        tree.set_attribute_noted(link, "rel", "preload");
+        let e10 = tree.stylesheet_epoch();
+        assert!(e10 > e9);
+
+        // Removing <link> bumps epoch.
+        tree.detach(link);
+        let e11 = tree.stylesheet_epoch();
+        assert!(e11 > e10);
+
+        // Inserting a subtree containing a nested <style> bumps epoch.
+        let wrapper = make_elem(&tree, "div", vec![]);
+        let inner = make_elem(&tree, "section", vec![]);
+        let nested_style = make_elem(&tree, "style", vec![]);
+        tree.append_child(inner, nested_style);
+        tree.append_child(wrapper, inner);
+        assert_eq!(tree.stylesheet_epoch(), e11); // still detached
+
+        tree.append_child(body, wrapper);
+        let e12 = tree.stylesheet_epoch();
+        assert!(e12 > e11);
+
+        // Removing the wrapper subtree containing <style> bumps epoch.
+        tree.remove_child(wrapper);
+        let e13 = tree.stylesheet_epoch();
+        assert!(e13 > e12);
+
+        // Shadow root containing <style> bumps epoch when inserted into connected host.
+        let host = tree.get_element_by_id("host").unwrap();
+        let sr = tree.attach_shadow_root(host, ShadowRootMode::Open).unwrap();
+        let sr_style = make_elem(&tree, "style", vec![]);
+        tree.append_child(sr, sr_style);
+        let e14 = tree.stylesheet_epoch();
+        assert!(e14 > e13);
+    }
+
+    #[test]
+    fn has_inline_style_is_exact_across_all_mutation_paths() {
+        // 1. parse_html without and with inline styles.
+        let clean = parse_html("<html><body><div id='a'><span>hi</span></div></body></html>");
+        assert!(!clean.has_inline_style());
+        assert_eq!(clean.inline_style_count(), 0);
+
+        let parsed = parse_html(
+            "<html><body><div id='a' style='color:red'><span id='b' style='opacity:1'>x</span></div></body></html>",
+        );
+        assert!(parsed.has_inline_style());
+        assert_eq!(parsed.inline_style_count(), 2);
+
+        let a = parsed.get_element_by_id("a").unwrap();
+        let b = parsed.get_element_by_id("b").unwrap();
+
+        // 2. Updating an existing style attribute does NOT double-count.
+        parsed.set_attribute_noted(a, "style", "color:blue");
+        assert_eq!(parsed.inline_style_count(), 2);
+
+        // 3. Removing style attribute via with_node_mut decrements exact count.
+        parsed.with_node_mut(b, |n| {
+            if let NodeData::Element { attrs, .. } = &mut n.data {
+                attrs.retain(|at| !at.qualified_name_eq("style"));
+            }
+        });
+        assert!(parsed.has_inline_style());
+        assert_eq!(parsed.inline_style_count(), 1);
+
+        // Removing an already-absent style attribute does NOT underflow.
+        parsed.with_node_mut(b, |n| {
+            if let NodeData::Element { attrs, .. } = &mut n.data {
+                attrs.retain(|at| !at.qualified_name_eq("style"));
+            }
+        });
+        assert!(parsed.has_inline_style());
+        assert_eq!(parsed.inline_style_count(), 1);
+
+        // 4. Detaching the last styled element drops count to 0; re-attaching restores 1.
+        let body = parsed.query_selector("body").unwrap().unwrap();
+        parsed.detach(a);
+        assert!(!parsed.has_inline_style());
+        assert_eq!(parsed.inline_style_count(), 0);
+
+        // Modifying style on a detached element does NOT affect connected count.
+        parsed.set_attribute_noted(b, "style", "margin:0");
+        assert!(!parsed.has_inline_style());
+        assert_eq!(parsed.inline_style_count(), 0);
+
+        // Re-attaching subtree with 2 styled elements restores count = 2.
+        parsed.append_child(body, a);
+        assert!(parsed.has_inline_style());
+        assert_eq!(parsed.inline_style_count(), 2);
+
+        // 5. clone_node (detached) does not inflate connected count until attached.
+        let cloned = parsed.clone_node(a, true).unwrap();
+        assert_eq!(parsed.inline_style_count(), 2);
+        parsed.insert_before(a, cloned);
+        assert_eq!(parsed.inline_style_count(), 4);
+        parsed.remove(cloned);
+        assert_eq!(parsed.inline_style_count(), 2);
+        parsed.remove_child(a);
+        assert!(!parsed.has_inline_style());
+        assert_eq!(parsed.inline_style_count(), 0);
+
+        // 6. set_attribute_ns: null namespace counts, non-empty namespace does NOT.
+        let plain = make_elem(&parsed, "div", vec![]);
+        parsed.append_child(body, plain);
+        assert!(!parsed.has_inline_style());
+
+        parsed.set_attribute_ns_noted(plain, "http://example.com/ns", "x:style", "color:red");
+        assert!(!parsed.has_inline_style());
+        assert_eq!(parsed.inline_style_count(), 0);
+
+        parsed.set_attribute_ns_noted(plain, "http://example.com/ns", "style", "color:red");
+        assert!(!parsed.has_inline_style());
+        assert_eq!(parsed.inline_style_count(), 0);
+
+        parsed.set_attribute_ns_noted(plain, "", "style", "animation: spin 1s");
+        assert!(parsed.has_inline_style());
+        assert_eq!(parsed.inline_style_count(), 1);
+
+        // Removing the namespaced attr leaves the null-ns style attr intact.
+        parsed.with_node_mut(plain, |n| {
+            n.remove_attribute_ns("http://example.com/ns", "style");
+        });
+        assert!(parsed.has_inline_style());
+        assert_eq!(parsed.inline_style_count(), 1);
+
+        // Removing the null-ns style attr drops count back to 0.
+        parsed.with_node_mut(plain, |n| {
+            n.remove_attribute_ns("", "style");
+        });
+        assert!(!parsed.has_inline_style());
+        assert_eq!(parsed.inline_style_count(), 0);
+
+        // 7. Inert <template> contents do NOT count; declarative shadow root DOES count.
+        let tpl = parse_html(
+            "<html><body><template><div style='color:red'>inert</div></template></body></html>",
+        );
+        assert!(!tpl.has_inline_style());
+        assert_eq!(tpl.inline_style_count(), 0);
+
+        let dsd = parse_html(
+            "<html><body><div id='h'><template shadowrootmode='open'><span style='color:red'>hi</span></template></div></body></html>",
+        );
+        assert!(dsd.has_inline_style());
+        assert_eq!(dsd.inline_style_count(), 1);
+        let h = dsd.get_element_by_id("h").unwrap();
+        dsd.detach(h);
+        assert!(!dsd.has_inline_style());
+        assert_eq!(dsd.inline_style_count(), 0);
+        // Re-attaching the shadow host restores the shadow child's inline style count.
+        let dsd_body = dsd.query_selector("body").unwrap().unwrap();
+        dsd.append_child(dsd_body, h);
+        assert!(dsd.has_inline_style());
+        assert_eq!(dsd.inline_style_count(), 1);
+
+        // Ensure local_name! import stays used for template sanity check.
+        let _ = local_name!("style");
+    }
+
+    #[test]
+    fn import_xml_and_direct_shadow_root_removal_stay_exact() {
+        // 1. import_children_from (innerHTML path) updates both inline_style_count and stylesheet_epoch.
+        let tree = parse_html("<html><body><div id='slot'></div></body></html>");
+        let slot = tree.get_element_by_id("slot").unwrap();
+        let e0 = tree.stylesheet_epoch();
+        assert!(!tree.has_inline_style());
+
+        let frag = crate::parse_fragment(
+            "<style>.x{opacity:0}</style><span style='color:green'>ok</span>",
+        );
+        tree.import_children_from(slot, &frag, frag.fragment_root());
+        let e1 = tree.stylesheet_epoch();
+        assert!(e1 > e0, "importing a fragment with <style> bumps epoch");
+        assert!(tree.has_inline_style());
+        assert_eq!(tree.inline_style_count(), 1);
+
+        // Clearing children (replaceChildren / innerHTML = '') resets exact count and bumps epoch.
+        for child in tree.children(slot) {
+            tree.detach(child);
+        }
+        assert!(tree.stylesheet_epoch() > e1);
+        assert!(!tree.has_inline_style());
+        assert_eq!(tree.inline_style_count(), 0);
+
+        // 2. XML documents also track inline styles and <style> elements.
+        let xml = crate::parse_xml(
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><style>rect{fill:red}</style><rect style="opacity:0.5"/></svg>"#,
+        );
+        assert!(xml.has_inline_style());
+        assert_eq!(xml.inline_style_count(), 1);
+        assert!(xml.stylesheet_epoch() > 0);
+
+        // 3. Direct removal of a connected shadow root decrements counts and bumps epoch.
+        let host_tree = parse_html("<html><body><div id='h'></div></body></html>");
+        let host = host_tree.get_element_by_id("h").unwrap();
+        let sr = host_tree
+            .attach_shadow_root(host, ShadowRootMode::Open)
+            .unwrap();
+        let s_el = make_elem(&host_tree, "style", vec![]);
+        let styled = make_elem(&host_tree, "span", vec![("style", "color:red")]);
+        host_tree.append_child(sr, s_el);
+        host_tree.append_child(sr, styled);
+        let before_rm = host_tree.stylesheet_epoch();
+        assert_eq!(host_tree.inline_style_count(), 1);
+        host_tree.remove(sr);
+        assert_eq!(host_tree.inline_style_count(), 0);
+        assert!(!host_tree.has_inline_style());
+        assert!(host_tree.stylesheet_epoch() > before_rm);
+
+        // 4. Separate DomTree instances get distinct tree_ids.
+        assert_ne!(tree.tree_id(), host_tree.tree_id());
+    }
+}

@@ -55,7 +55,12 @@ pub(super) const ST_TRANS_TRACKED: u32 = 29;
 pub(super) const ST_DRAIN_SWEEP_FN: u32 = 30;
 pub(super) const ST_OVERFLOW_FN: u32 = 31;
 pub(super) const ST_MICROTASK_DRAIN_FN: u32 = 32;
-const ST_LEN: i32 = 33;
+pub(super) const ST_ANIM_SEL_SHEET_EPOCH: u32 = 33;
+pub(super) const ST_ANIM_SEL_CSSOM_GEN: u32 = 34;
+pub(super) const ST_ANIM_SEL_ADOPTED_SIG: u32 = 35;
+pub(super) const ST_ANIM_CSS_SHEET_EPOCH: u32 = 36;
+pub(super) const ST_ANIM_CSS_HAS_SHEET: u32 = 37;
+const ST_LEN: i32 = 38;
 
 const ANIM_EPOCH_CAP: i32 = 512;
 pub(super) const ANIM_SWEEP_SLICE_MS: f64 = 40.0;
@@ -1004,6 +1009,12 @@ pub fn install_animation_lifecycle(
     state.set_index(scope, ST_ANIM_DRAINING_DEFERRED, f.into());
     state.set_index(scope, ST_TRANS_PENDING, s4.into());
     state.set_index(scope, ST_TRANS_TRACKED, m2.into());
+    let neg1_i = v8::Integer::new(scope, -1);
+    state.set_index(scope, ST_ANIM_SEL_SHEET_EPOCH, neg1.into());
+    state.set_index(scope, ST_ANIM_SEL_CSSOM_GEN, neg1_i.into());
+    state.set_index(scope, ST_ANIM_SEL_ADOPTED_SIG, neg1.into());
+    state.set_index(scope, ST_ANIM_CSS_SHEET_EPOCH, neg1.into());
+    state.set_index(scope, ST_ANIM_CSS_HAS_SHEET, f.into());
     super::domcore_node_d2::cache_anim_state(scope, global, state);
 
     let slot = alloc_patch_slot(scope, global, state.into());

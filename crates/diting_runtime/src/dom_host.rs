@@ -105,6 +105,8 @@ pub trait DomHost {
     fn layout_rect(&self, nid: i32) -> Option<[f64; 4]>;
     fn css_zoom(&self, nid: i32) -> f64;
     fn observer_geom_stamp(&self) -> String;
+    fn stylesheet_epoch(&self) -> u64;
+    fn has_inline_style(&self) -> bool;
 }
 
 /// Shared trait-object handle stored on each realm's `RealmSlots` and mirrored
