@@ -20,8 +20,8 @@ use super::domcore_elem_scroll_d2::{
 use super::domcore_node_d2::{nid_i32, ops_obj};
 use super::finalize_window::{alloc_patch_slot, RawCb};
 use super::font_presence_d1l::{
-    display_none_rust, font_box_wh, has_element_child_fast, inline_px_rust, is_iframe_doc_fast,
-    parse_rect4_str,
+    clean_f32_coord, clean_rect4, display_none_rust, font_box_wh, has_element_child_fast,
+    inline_px_rust, is_iframe_doc_fast, parse_f64_array_str, parse_rect4_str,
 };
 use super::svg_values_d1q::{svg_dacc, svg_dmth};
 
@@ -60,6 +60,13 @@ pub(super) fn query_node_css_zoom(
     let Some(nid) = nid_i32(scope, el) else {
         return 1.0;
     };
+    if let Some(z) = crate::dom_host::with_dom_host(scope, |h| h.css_zoom(nid)) {
+        return if z.is_finite() && z > 0.0 {
+            clean_f32_coord(z)
+        } else {
+            1.0
+        };
+    }
     v8::tc_scope!(let tc, scope);
     let cmd = v8_str(tc, "css_zoom");
     let a1 = v8_str(tc, &nid.to_string());
@@ -108,6 +115,16 @@ pub(super) fn is_viewport_root(
     scope: &mut v8::PinScope<'_, '_>,
     el: Local<'_, v8::Object>,
 ) -> bool {
+    if let Some(nid) = nid_i32(scope, el) {
+        if let Some(is_candidate) = crate::dom_host::with_dom_host(scope, |h| {
+            let tag = h.raw_tag_name(nid);
+            tag.eq_ignore_ascii_case("html") || tag.eq_ignore_ascii_case("body")
+        }) {
+            if !is_candidate {
+                return false;
+            }
+        }
+    }
     get_prop(scope, el, "tagName")
         .and_then(|v| v.to_string(scope))
         .is_some_and(|s| matches!(s.to_rust_string_lossy(scope).as_str(), "HTML" | "BODY"))
@@ -118,6 +135,11 @@ pub(super) fn is_node_viewport_fixed(
     global: Local<'_, v8::Object>,
     nid: i32,
 ) -> bool {
+    if let Some(fixed) = crate::dom_host::with_dom_host(scope, |h| {
+        h.dom_raw("is_viewport_fixed", &nid.to_string(), "") == "1"
+    }) {
+        return fixed;
+    }
     v8::tc_scope!(let tc, scope);
     let cmd = v8_str(tc, "is_viewport_fixed");
     let a1 = v8_str(tc, &nid.to_string());
@@ -136,8 +158,19 @@ pub(super) fn root_scroll_xy(
         .and_then(|doc| get_prop(scope, doc, "documentElement"))
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .and_then(|root| get_prop(scope, root, "_nid"))
-        .filter(|v| !v.is_null_or_undefined())
-        .unwrap_or_else(|| v8::Integer::new(scope, 0).into());
+        .filter(|v| !v.is_null_or_undefined());
+    let rnid_i = rnid.and_then(|v| v.int32_value(scope)).unwrap_or(0);
+    if let Some((sx, sy)) = crate::dom_host::with_dom_host(scope, |h| {
+        let x = h.scroll_x(rnid_i, true);
+        let y = h.scroll_y(rnid_i, true);
+        (
+            if x.is_nan() { 0.0 } else { x },
+            if y.is_nan() { 0.0 } else { y },
+        )
+    }) {
+        return (sx, sy);
+    }
+    let rnid = rnid.unwrap_or_else(|| v8::Integer::new(scope, 0).into());
     if let Some(ops) = ops_obj(scope, global) {
         let bt = v8::Boolean::new(scope, true);
         let sx = call_method(scope, ops, "op_get_scroll_x", &[rnid, bt.into()])
@@ -180,6 +213,11 @@ pub(super) fn query_client_offset_geom(
         }
         op_arg.push('@');
         op_arg.push_str(&ivp_s);
+    }
+    if let Some(raw) = crate::dom_host::with_dom_host(scope, |h| {
+        h.dom_raw("client_offset_geom", &nid.to_string(), &op_arg)
+    }) {
+        return parse_f64_array_str(&raw, true);
     }
     v8::tc_scope!(let tc, scope);
     let cmd = v8_str(tc, "client_offset_geom");
@@ -520,6 +558,9 @@ fn query_layout_rect_fast(
     global: Local<'_, v8::Object>,
     nid: i32,
 ) -> Option<(f64, f64, f64, f64)> {
+    if let Some(rect_opt) = crate::dom_host::with_dom_host(scope, |h| h.layout_rect(nid)) {
+        return rect_opt.map(clean_rect4);
+    }
     v8::tc_scope!(let tc, scope);
     let cmd = v8_str(tc, "layout_rect");
     let a1 = v8_str(tc, &nid.to_string());
@@ -904,9 +945,10 @@ unsafe extern "C" fn cb_el_gbcr(info: *const FunctionCallbackInfo) {
 
     // html/body report the window rect — unless the viewport reserves
     // classic scrollbar/gutter room, which shrinks (and offsets) their boxes.
-    let reserved = is_viewport_root(scope, this)
+    let is_vp_root = is_viewport_root(scope, this);
+    let reserved = is_vp_root
         && viewport_reserve(scope, global, this).is_some_and(|r| r[2..].iter().any(|v| *v > 0.0));
-    if is_viewport_root(scope, this) && !reserved {
+    if is_vp_root && !reserved {
         let ww = win_dim(scope, global, true);
         let wh = win_dim(scope, global, false);
         let (sx, sy) = root_scroll_xy(scope, global);
@@ -921,9 +963,30 @@ unsafe extern "C" fn cb_el_gbcr(info: *const FunctionCallbackInfo) {
     // 2. Real layout rect (document-space -> viewport-relative by subtracting root scroll,
     // except for viewport-fixed subtrees which remain anchored to the viewport).
     if let Some(nid) = nid_opt {
-        if let Some((mut x, mut y, w, h)) = query_layout_rect_fast(scope, global, nid) {
-            if !is_node_viewport_fixed(scope, global, nid) {
-                let (sx, sy) = root_scroll_xy(scope, global);
+        if let Some(rect_opt) = crate::dom_host::with_dom_host(scope, |h| {
+            let (mut x, mut y, w, bh) = clean_rect4(h.layout_rect(nid)?);
+            let (sx, sy) = (h.scroll_x(0, true), h.scroll_y(0, true));
+            let (sx, sy) = (
+                if sx.is_nan() { 0.0 } else { sx },
+                if sy.is_nan() { 0.0 } else { sy },
+            );
+            if (sx != 0.0 || sy != 0.0)
+                && h.dom_raw("is_viewport_fixed", &nid.to_string(), "") != "1"
+            {
+                x -= sx;
+                y -= sy;
+            }
+            Some((x, y, w, bh))
+        }) {
+            if let Some((x, y, w, h)) = rect_opt {
+                if let Some(r) = new_dom_rect(scope, global, x, y, w, h) {
+                    rv.set(r.into());
+                }
+                return;
+            }
+        } else if let Some((mut x, mut y, w, h)) = query_layout_rect_fast(scope, global, nid) {
+            let (sx, sy) = root_scroll_xy(scope, global);
+            if (sx != 0.0 || sy != 0.0) && !is_node_viewport_fixed(scope, global, nid) {
                 x -= sx;
                 y -= sy;
             }

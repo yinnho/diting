@@ -69,36 +69,252 @@ pub(crate) fn dom_wrap_sel_d1h_external_refs() -> [RawCb; 9] {
 // ============================================================================
 
 use super::v8_util::read_slot_obj;
+use crate::dom_host::{with_dom_host, DomWrapMeta};
 
-fn element_class_for_impl<'s>(
+#[inline]
+fn istr<'s>(scope: &mut v8::PinScope<'s, '_>, bytes: &[u8]) -> Local<'s, v8::String> {
+    v8::String::new_from_one_byte(scope, bytes, v8::NewStringType::Internalized).unwrap()
+}
+
+#[inline]
+fn istr_or_v8<'s>(scope: &mut v8::PinScope<'s, '_>, s: &str) -> Local<'s, v8::String> {
+    if s.is_ascii() {
+        istr(scope, s.as_bytes())
+    } else {
+        v8_str(scope, s)
+    }
+}
+
+#[inline]
+fn get_key<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    obj: Local<'_, v8::Object>,
+    bytes: &[u8],
+) -> Option<Local<'s, v8::Value>> {
+    let k = istr(scope, bytes);
+    obj.get(scope, k.into())
+}
+
+#[inline]
+fn wrap_state_priv_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
+    let k = istr(scope, b"diting::wrapState");
+    v8::Private::for_api(scope, Some(k))
+}
+
+#[inline]
+fn cached_doc_priv_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
+    let k = istr(scope, b"diting::cachedDoc");
+    v8::Private::for_api(scope, Some(k))
+}
+
+#[inline]
+pub(crate) fn cached_main_document<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Value>> {
+    let pk = cached_doc_priv_key(scope);
+    global
+        .get_private(scope, pk)
+        .filter(|v| v.is_object() && !v.is_null())
+}
+
+#[inline]
+pub(crate) fn is_main_document_fast(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    doc: Local<'_, v8::Object>,
+) -> bool {
+    if let Some(cached) = cached_main_document(scope, global) {
+        if cached.strict_equals(doc.into()) {
+            return true;
+        }
+    }
+    get_key(scope, global, b"document").is_some_and(|d| d.strict_equals(doc.into()))
+}
+
+#[inline]
+fn cache_map_from_state<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    state: Option<Local<'_, v8::Object>>,
+) -> Option<Local<'s, v8::Map>> {
+    if let Some(st) = state {
+        if let Some(m) =
+            get_key(scope, st, b"cache").and_then(|v| Local::<v8::Map>::try_from(v).ok())
+        {
+            return Some(m);
+        }
+    }
+    get_key(scope, global, b"_cacheRef").and_then(|v| Local::<v8::Map>::try_from(v).ok())
+}
+
+/// Direct C++ `_cacheRef` lookup matching `_cacheLive` (`dom_tokens_life_d1g.rs`),
+/// avoiding the `v8::Function::Call` trampoline and skipping `WeakRef` checks on
+/// direct live wrappers (own `_nid`, non-proxy).
+#[inline]
+pub(crate) fn cache_live_in_map<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    cache: Local<'_, v8::Map>,
+    nid: Local<'_, v8::Value>,
+) -> Option<Local<'s, v8::Value>> {
+    let e = cache.get(scope, nid)?;
+    if e.is_undefined() {
+        return None;
+    }
+    let Ok(eo) = Local::<v8::Object>::try_from(e) else {
+        return Some(e);
+    };
+    if !eo.is_proxy() {
+        let k_nid = istr(scope, b"_nid");
+        if eo.has_own_property(scope, k_nid.into()) == Some(true) {
+            return Some(e);
+        }
+        let is_wr_k = istr(scope, b"diting:iswr");
+        let is_wr_priv = v8::Private::for_api(scope, Some(is_wr_k));
+        let is_wr = eo.has_private(scope, is_wr_priv).unwrap_or(false)
+            || super::value_families::is_instance_of_global(scope, global, e, "WeakRef");
+        if is_wr {
+            let dk = istr(scope, b"deref");
+            if let Some(dfn) = eo
+                .get(scope, dk.into())
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            {
+                if let Some(w) = dfn.call(scope, eo.into(), &[]) {
+                    if !w.is_undefined() {
+                        return Some(w);
+                    }
+                }
+            }
+            let _ = cache.delete(scope, nid);
+            return None;
+        }
+        return Some(e);
+    }
+    if super::value_families::is_instance_of_global(scope, global, e, "WeakRef") {
+        let dk = istr(scope, b"deref");
+        if let Some(dfn) = eo
+            .get(scope, dk.into())
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        {
+            if let Some(w) = dfn.call(scope, eo.into(), &[]) {
+                if !w.is_undefined() {
+                    return Some(w);
+                }
+            }
+        }
+        let _ = cache.delete(scope, nid);
+        return None;
+    }
+    Some(e)
+}
+
+#[inline]
+fn cache_live_fast<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    state: Option<Local<'_, v8::Object>>,
+    nid: Local<'_, v8::Value>,
+) -> Option<Local<'s, v8::Value>> {
+    let cache = cache_map_from_state(scope, global, state)?;
+    cache_live_in_map(scope, global, cache, nid)
+}
+
+#[inline]
+fn call_wrap_birth<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    nid: Local<'_, v8::Value>,
+    n: Local<'s, v8::Value>,
+) -> Local<'s, v8::Value> {
+    if let Some(f) =
+        get_key(scope, global, b"_wrapBirth").and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    {
+        if let Some(res) = f.call(scope, global.into(), &[nid, n]) {
+            return res;
+        }
+    }
+    n
+}
+
+#[inline]
+fn html_elem_fallback_ctor<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+) -> Local<'s, v8::Value> {
+    get_key(scope, global, b"__diting_domNative")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|dn| get_key(scope, dn, b"HTMLElement"))
+        .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
+        .or_else(|| get_key(scope, global, b"Element"))
+        .unwrap_or_else(|| v8::undefined(scope).into())
+}
+
+#[inline]
+fn resolve_html_ctor_for_tag<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     state: Local<'_, v8::Object>,
-    nid: Local<'s, v8::Value>,
+    ln: &str,
+    lnv: Local<'_, v8::Value>,
+    allow_unknown_upper: bool,
 ) -> Local<'s, v8::Value> {
-    let ops = get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    let tag_val = ops.and_then(|o| call_method(scope, o, "op_raw_tag_name", &[nid]));
-    let ns_s = ops
-        .and_then(|o| call_method(scope, o, "op_namespace_uri", &[nid]))
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    let dom_native = get_prop(scope, global, "__diting_domNative")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    let elem_fallback =
-        get_prop(scope, global, "Element").unwrap_or_else(|| v8::undefined(scope).into());
-    let html_elem_fallback = dom_native
-        .and_then(|dn| get_prop(scope, dn, "HTMLElement"))
+    if ln != "form" {
+        if let Some(html_map) =
+            get_key(scope, state, b"htmlTags").and_then(|v| Local::<v8::Map>::try_from(v).ok())
+        {
+            if let Some(c) = html_map
+                .get(scope, lnv)
+                .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
+            {
+                return c;
+            }
+        }
+    } else if let Some(hf) = get_key(scope, global, b"__diting_domNative")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|dn| get_key(scope, dn, b"HTMLFormElement"))
         .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
-        .unwrap_or(elem_fallback);
+    {
+        return hf;
+    }
+    if allow_unknown_upper && ln.bytes().any(|b| b.is_ascii_uppercase()) {
+        if let Some(unk) = get_key(scope, global, b"HTMLUnknownElement")
+            .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
+        {
+            return unk;
+        }
+    }
+    html_elem_fallback_ctor(scope, global)
+}
 
-    if ns_s == "http://www.w3.org/2000/svg" {
-        if let Some(tv) = tag_val.filter(|v| v.is_string()) {
-            let raw = tv.to_rust_string_lossy(scope);
-            let ln = raw.split_once(':').map(|(_, r)| r).unwrap_or(&raw);
-            let lnv = v8_str(scope, ln);
+fn element_class_for_meta<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    state: Local<'_, v8::Object>,
+    meta: &DomWrapMeta,
+) -> Local<'s, v8::Value> {
+    if meta.is_html_ns {
+        if !meta.raw_tag.is_empty() {
+            let ln = meta
+                .raw_tag
+                .split_once(':')
+                .map(|(_, r)| r)
+                .unwrap_or(&meta.raw_tag);
+            let lnv = istr_or_v8(scope, ln);
+            return resolve_html_ctor_for_tag(scope, global, state, ln, lnv.into(), false);
+        }
+        return html_elem_fallback_ctor(scope, global);
+    }
+    if meta.is_svg_ns {
+        if !meta.raw_tag.is_empty() {
+            let ln = meta
+                .raw_tag
+                .split_once(':')
+                .map(|(_, r)| r)
+                .unwrap_or(&meta.raw_tag);
+            let lnv = istr_or_v8(scope, ln);
             if let Some(svg_map) =
-                get_prop(scope, state, "svgTags").and_then(|v| Local::<v8::Map>::try_from(v).ok())
+                get_key(scope, state, b"svgTags").and_then(|v| Local::<v8::Map>::try_from(v).ok())
             {
                 if let Some(c) = svg_map
                     .get(scope, lnv.into())
@@ -108,49 +324,55 @@ fn element_class_for_impl<'s>(
                 }
             }
         }
-        return dom_native
-            .and_then(|dn| get_prop(scope, dn, "SVGElement"))
+        return get_key(scope, global, b"__diting_domNative")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(|dn| get_key(scope, dn, b"SVGElement"))
             .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
-            .unwrap_or(elem_fallback);
+            .or_else(|| get_key(scope, global, b"Element"))
+            .unwrap_or_else(|| v8::undefined(scope).into());
     }
-    if ns_s == "http://www.w3.org/1998/Math/MathML" {
-        if let Some(mfn) = get_prop(scope, global, "__diting_mathElementClass")
+    if meta.is_mathml_ns {
+        if let Some(mfn) = get_key(scope, global, b"__diting_mathElementClass")
             .and_then(|v| Local::<v8::Function>::try_from(v).ok())
         {
             if let Some(res) = mfn.call(scope, global.into(), &[]) {
                 return res;
             }
         }
-        return elem_fallback;
     }
-    if ns_s != "http://www.w3.org/1999/xhtml" {
-        return elem_fallback;
-    }
+    get_key(scope, global, b"Element").unwrap_or_else(|| v8::undefined(scope).into())
+}
 
-    if let Some(tv) = tag_val.filter(|v| v.is_string()) {
-        let raw = tv.to_rust_string_lossy(scope);
-        let ln = raw.split_once(':').map(|(_, r)| r).unwrap_or(&raw);
-        if ln == "form" {
-            if let Some(hf) = dom_native
-                .and_then(|dn| get_prop(scope, dn, "HTMLFormElement"))
-                .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
-            {
-                return hf;
-            }
-        }
-        let lnv = v8_str(scope, ln);
-        if let Some(html_map) =
-            get_prop(scope, state, "htmlTags").and_then(|v| Local::<v8::Map>::try_from(v).ok())
-        {
-            if let Some(c) = html_map
-                .get(scope, lnv.into())
-                .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
-            {
-                return c;
-            }
+fn element_class_for_impl<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    state: Local<'_, v8::Object>,
+    nid: Local<'s, v8::Value>,
+) -> Local<'s, v8::Value> {
+    if let Some(nid_i32) = nid.int32_value(scope).filter(|&n| n >= 0) {
+        if let Some(meta) = with_dom_host(scope, |h| h.wrap_meta(nid_i32)) {
+            return element_class_for_meta(scope, global, state, &meta);
         }
     }
-    html_elem_fallback
+    let ops = get_key(scope, global, b"_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let tag_val = ops.and_then(|o| call_method(scope, o, "op_raw_tag_name", &[nid]));
+    let ns_s = ops
+        .and_then(|o| call_method(scope, o, "op_namespace_uri", &[nid]))
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let raw_tag = tag_val
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let meta = DomWrapMeta {
+        node_type: 1,
+        is_html_ns: ns_s == "http://www.w3.org/1999/xhtml",
+        is_svg_ns: ns_s == "http://www.w3.org/2000/svg",
+        is_mathml_ns: ns_s == "http://www.w3.org/1998/Math/MathML",
+        raw_tag,
+    };
+    element_class_for_meta(scope, global, state, &meta)
 }
 
 fn is_invalid_nid(scope: &mut v8::PinScope<'_, '_>, v: Local<'_, v8::Value>) -> bool {
@@ -163,6 +385,17 @@ fn is_invalid_nid(scope: &mut v8::PinScope<'_, '_>, v: Local<'_, v8::Value>) -> 
     }
 }
 
+fn attach_mathml_a_rellist(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) {
+    super::svg_values_d1q::svg_dacc(
+        scope,
+        el,
+        "relList",
+        super::htmlelem_svg_canvas_d2::cb_svg_a_rellist_get,
+        None,
+        None,
+    );
+}
+
 fn maybe_attach_mathml_a_rellist(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -170,7 +403,7 @@ fn maybe_attach_mathml_a_rellist(
     nid: Local<'_, v8::Value>,
 ) {
     let Some(ops) =
-        get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        get_key(scope, global, b"_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     else {
         return;
     };
@@ -187,14 +420,7 @@ fn maybe_attach_mathml_a_rellist(
         .unwrap_or_default();
     let ln = tag_s.split_once(':').map(|(_, r)| r).unwrap_or(&tag_s);
     if ln == "a" {
-        super::svg_values_d1q::svg_dacc(
-            scope,
-            el,
-            "relList",
-            super::htmlelem_svg_canvas_d2::cb_svg_a_rellist_get,
-            None,
-            None,
-        );
+        attach_mathml_a_rellist(scope, el);
     }
 }
 
@@ -204,13 +430,13 @@ fn maybe_proxy_form<'s>(
     ctor: Local<'s, v8::Value>,
     el: Local<'s, v8::Object>,
 ) -> Local<'s, v8::Value> {
-    let is_form = get_prop(scope, global, "__diting_domNative")
+    let is_form = get_key(scope, global, b"__diting_domNative")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|dn| get_prop(scope, dn, "HTMLFormElement"))
+        .and_then(|dn| get_key(scope, dn, b"HTMLFormElement"))
         .map(|hf| hf.strict_equals(ctor))
         .unwrap_or(false);
     if is_form {
-        if let Some(handler) = get_prop(scope, global, "_formNamedProxy")
+        if let Some(handler) = get_key(scope, global, b"_formNamedProxy")
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
             if let Some(p) = super::dispatch::new_platform_proxy(scope, el, handler) {
@@ -218,11 +444,11 @@ fn maybe_proxy_form<'s>(
             }
         }
     }
-    let is_select = get_prop(scope, global, "HTMLSelectElement")
+    let is_select = get_key(scope, global, b"HTMLSelectElement")
         .map(|hs| hs.strict_equals(ctor))
         .unwrap_or(false);
     if is_select {
-        if let Some(handler) = get_prop(scope, global, "_selectIndexedProxy")
+        if let Some(handler) = get_key(scope, global, b"_selectIndexedProxy")
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
             if let Some(p) = super::dispatch::new_platform_proxy(scope, el, handler) {
@@ -231,6 +457,33 @@ fn maybe_proxy_form<'s>(
         }
     }
     el.into()
+}
+
+fn wrap_elem_from_meta<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    state: Local<'_, v8::Object>,
+    nid: Local<'s, v8::Value>,
+    meta: &DomWrapMeta,
+) -> Option<Local<'s, v8::Value>> {
+    let mint =
+        get_key(scope, global, b"__diting_ctorMint").unwrap_or_else(|| v8::undefined(scope).into());
+    let ctor_v = element_class_for_meta(scope, global, state, meta);
+    let ctor = Local::<v8::Function>::try_from(ctor_v).ok()?;
+    let el = ctor.new_instance(scope, &[mint, nid])?;
+    let ln = meta
+        .raw_tag
+        .split_once(':')
+        .map(|(_, r)| r)
+        .unwrap_or(&meta.raw_tag);
+    if meta.is_mathml_ns && ln == "a" {
+        attach_mathml_a_rellist(scope, el);
+    }
+    if meta.is_html_ns && (ln == "form" || ln == "select") {
+        Some(maybe_proxy_form(scope, global, ctor_v, el))
+    } else {
+        Some(el.into())
+    }
 }
 
 fn wrap_impl<'s>(
@@ -242,34 +495,45 @@ fn wrap_impl<'s>(
     if is_invalid_nid(scope, nid) {
         return v8::null(scope).into();
     }
-    if let Some(hit) = call_global(scope, global, "_cacheLive", &[nid]) {
-        if !hit.is_null_or_undefined() && hit.boolean_value(scope) {
-            return hit;
-        }
+    if let Some(hit) = cache_live_fast(scope, global, Some(state), nid) {
+        return hit;
     }
-    let ops = get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    let t = ops
-        .and_then(|o| call_method(scope, o, "op_node_type", &[nid]))
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
+    let nid_i32_opt = nid.int32_value(scope).filter(|&n| n >= 0);
+    let meta_opt = nid_i32_opt.and_then(|id| with_dom_host(scope, |h| h.wrap_meta(id)));
+    let ops = if meta_opt.is_none() {
+        get_key(scope, global, b"_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    } else {
+        None
+    };
+    let t = match &meta_opt {
+        Some(m) => m.node_type,
+        None => ops
+            .and_then(|o| call_method(scope, o, "op_node_type", &[nid]))
+            .and_then(|v| v.int32_value(scope))
+            .unwrap_or(0),
+    };
     let node_val: Option<Local<'s, v8::Value>> = match t {
         1 => {
-            let mint = get_prop(scope, global, "__diting_ctorMint")
-                .unwrap_or_else(|| v8::undefined(scope).into());
-            let ctor_v = element_class_for_impl(scope, global, state, nid);
-            if let Ok(ctor) = Local::<v8::Function>::try_from(ctor_v) {
-                ctor.new_instance(scope, &[mint, nid]).map(|el| {
-                    maybe_attach_mathml_a_rellist(scope, global, el, nid);
-                    maybe_proxy_form(scope, global, ctor_v, el)
-                })
+            if let Some(meta) = &meta_opt {
+                wrap_elem_from_meta(scope, global, state, nid, meta)
             } else {
-                None
+                let mint = get_key(scope, global, b"__diting_ctorMint")
+                    .unwrap_or_else(|| v8::undefined(scope).into());
+                let ctor_v = element_class_for_impl(scope, global, state, nid);
+                if let Ok(ctor) = Local::<v8::Function>::try_from(ctor_v) {
+                    ctor.new_instance(scope, &[mint, nid]).map(|el| {
+                        maybe_attach_mathml_a_rellist(scope, global, el, nid);
+                        maybe_proxy_form(scope, global, ctor_v, el)
+                    })
+                } else {
+                    None
+                }
             }
         }
         3 => {
-            let mint = get_prop(scope, global, "__diting_ctorMint")
+            let mint = get_key(scope, global, b"__diting_ctorMint")
                 .unwrap_or_else(|| v8::undefined(scope).into());
-            let is_cdata = get_prop(scope, global, "__diting_cdataNids")
+            let is_cdata = get_key(scope, global, b"__diting_cdataNids")
                 .and_then(|v| Local::<v8::Set>::try_from(v).ok())
                 .and_then(|s| s.has(scope, nid))
                 .unwrap_or(false);
@@ -284,54 +548,92 @@ fn wrap_impl<'s>(
             }
         }
         8 => {
-            let mint = get_prop(scope, global, "__diting_ctorMint")
+            let mint = get_key(scope, global, b"__diting_ctorMint")
                 .unwrap_or_else(|| v8::undefined(scope).into());
             intrinsic_dom_ctor(scope, global, 0, "Comment")
                 .and_then(|c| c.new_instance(scope, &[mint, nid]))
                 .map(Into::into)
         }
         9 => {
-            let mint = get_prop(scope, global, "__diting_ctorMint")
+            let mint = get_key(scope, global, b"__diting_ctorMint")
                 .unwrap_or_else(|| v8::undefined(scope).into());
             intrinsic_dom_ctor(scope, global, 5, "HTMLDocument")
                 .and_then(|c| c.new_instance(scope, &[mint, nid]))
                 .map(Into::into)
         }
         7 => {
-            let mint = get_prop(scope, global, "__diting_ctorMint")
+            let mint = get_key(scope, global, b"__diting_ctorMint")
                 .unwrap_or_else(|| v8::undefined(scope).into());
-            let nm = ops
-                .and_then(|o| call_method(scope, o, "op_node_name", &[nid]))
-                .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
-                .unwrap_or_else(|| v8_str(scope, "").into());
+            let nm: Local<v8::Value> = if let Some(id) = nid_i32_opt {
+                if let Some(s) = with_dom_host(scope, |h| h.node_name(id)) {
+                    v8_str(scope, &s).into()
+                } else {
+                    let ops_f = ops.or_else(|| {
+                        get_key(scope, global, b"_OPS")
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    });
+                    ops_f
+                        .and_then(|o| call_method(scope, o, "op_node_name", &[nid]))
+                        .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
+                        .unwrap_or_else(|| v8_str(scope, "").into())
+                }
+            } else {
+                ops.and_then(|o| call_method(scope, o, "op_node_name", &[nid]))
+                    .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
+                    .unwrap_or_else(|| v8_str(scope, "").into())
+            };
             intrinsic_dom_ctor(scope, global, 2, "ProcessingInstruction")
                 .and_then(|c| c.new_instance(scope, &[mint, nid, nm]))
                 .map(Into::into)
         }
         11 => {
-            let host_s = ops
-                .and_then(|o| {
-                    let cmd = v8_str(scope, "shadow_host_of");
-                    let ns = nid.to_string(scope).unwrap_or_else(|| v8_str(scope, "-1"));
-                    let emp = v8_str(scope, "");
-                    call_method(scope, o, "op_dom", &[cmd.into(), ns.into(), emp.into()])
+            let host_s = nid_i32_opt
+                .and_then(|id| {
+                    let id_s = id.to_string();
+                    with_dom_host(scope, |h| h.dom_raw("shadow_host_of", &id_s, ""))
                 })
-                .and_then(|v| v.to_string(scope))
-                .map(|s| s.to_rust_string_lossy(scope))
-                .unwrap_or_else(|| "-1".to_string());
+                .unwrap_or_else(|| {
+                    let ops_f = ops.or_else(|| {
+                        get_key(scope, global, b"_OPS")
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    });
+                    ops_f
+                        .and_then(|o| {
+                            let cmd = v8_str(scope, "shadow_host_of");
+                            let ns = nid.to_string(scope).unwrap_or_else(|| v8_str(scope, "-1"));
+                            let emp = v8_str(scope, "");
+                            call_method(scope, o, "op_dom", &[cmd.into(), ns.into(), emp.into()])
+                        })
+                        .and_then(|v| v.to_string(scope))
+                        .map(|s| s.to_rust_string_lossy(scope))
+                        .unwrap_or_else(|| "-1".to_string())
+                });
             if let Some(host_nid) = host_s.parse::<i32>().ok().filter(|&n| n >= 0) {
                 let host_v = v8::Integer::new(scope, host_nid);
                 let host_obj = wrap_impl(scope, global, state, host_v.into());
-                let info_s = ops
-                    .and_then(|o| {
-                        let cmd = v8_str(scope, "shadow_root_of");
-                        let hs = v8_str(scope, &host_nid.to_string());
-                        let emp = v8_str(scope, "");
-                        call_method(scope, o, "op_dom", &[cmd.into(), hs.into(), emp.into()])
-                    })
-                    .and_then(|v| v.to_string(scope))
-                    .map(|s| s.to_rust_string_lossy(scope))
-                    .unwrap_or_default();
+                let host_nid_s = host_nid.to_string();
+                let info_s = with_dom_host(scope, |h| h.dom_raw("shadow_root_of", &host_nid_s, ""))
+                    .unwrap_or_else(|| {
+                        let ops_f = ops.or_else(|| {
+                            get_key(scope, global, b"_OPS")
+                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        });
+                        ops_f
+                            .and_then(|o| {
+                                let cmd = v8_str(scope, "shadow_root_of");
+                                let hs = v8_str(scope, &host_nid_s);
+                                let emp = v8_str(scope, "");
+                                call_method(
+                                    scope,
+                                    o,
+                                    "op_dom",
+                                    &[cmd.into(), hs.into(), emp.into()],
+                                )
+                            })
+                            .and_then(|v| v.to_string(scope))
+                            .map(|s| s.to_rust_string_lossy(scope))
+                            .unwrap_or_default()
+                    });
                 let mut fields = info_s.split('|');
                 let _ = fields.next();
                 let mode_str = fields.next().unwrap_or("open");
@@ -345,7 +647,7 @@ fn wrap_impl<'s>(
                     super::domcore_elem_query_d2::SR_CTOR_SLOT_KEY,
                 )
                 .and_then(|sv| super::finalize_window::read_patch_slot(scope, sv))
-                .or_else(|| get_prop(scope, global, "ShadowRoot"))
+                .or_else(|| get_key(scope, global, b"ShadowRoot"))
                 .and_then(|v| Local::<v8::Function>::try_from(v).ok());
                 sr_ctor.and_then(|ctor| {
                     let opts = v8::Object::new(scope);
@@ -371,7 +673,7 @@ fn wrap_impl<'s>(
                     Some(sr_obj.into())
                 })
             } else {
-                let mint = get_prop(scope, global, "__diting_ctorMint")
+                let mint = get_key(scope, global, b"__diting_ctorMint")
                     .unwrap_or_else(|| v8::undefined(scope).into());
                 intrinsic_dom_ctor(scope, global, 3, "DocumentFragment")
                     .and_then(|c| c.new_instance(scope, &[mint, nid]))
@@ -379,7 +681,10 @@ fn wrap_impl<'s>(
             }
         }
         10 => {
-            let info_s = ops
+            let ops_f = ops.or_else(|| {
+                get_key(scope, global, b"_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            });
+            let info_s = ops_f
                 .and_then(|o| call_method(scope, o, "op_doctype_info", &[nid]))
                 .filter(|v| v.is_string())
                 .map(|v| v.to_rust_string_lossy(scope))
@@ -388,15 +693,15 @@ fn wrap_impl<'s>(
             let nm = v8_str(scope, parts.next().unwrap_or(""));
             let pub_s = v8_str(scope, parts.next().unwrap_or(""));
             let sys_s = v8_str(scope, parts.next().unwrap_or(""));
-            get_prop(scope, global, "__diting_dtCtorSlot")
+            get_key(scope, global, b"__diting_dtCtorSlot")
                 .and_then(|sv| super::finalize_window::read_patch_slot(scope, sv))
-                .or_else(|| get_prop(scope, global, "DocumentType"))
+                .or_else(|| get_key(scope, global, b"DocumentType"))
                 .and_then(|v| Local::<v8::Function>::try_from(v).ok())
                 .and_then(|c| c.new_instance(scope, &[nid, nm.into(), pub_s.into(), sys_s.into()]))
                 .map(Into::into)
         }
         _ => {
-            let mint = get_prop(scope, global, "__diting_ctorMint")
+            let mint = get_key(scope, global, b"__diting_ctorMint")
                 .unwrap_or_else(|| v8::undefined(scope).into());
             intrinsic_dom_ctor(scope, global, 6, "Node")
                 .and_then(|c| c.new_instance(scope, &[mint, nid]))
@@ -407,7 +712,84 @@ fn wrap_impl<'s>(
         Some(v) => v,
         None => return v8::undefined(scope).into(),
     };
-    call_global(scope, global, "_wrapBirth", &[nid, n]).unwrap_or(n)
+    call_wrap_birth(scope, global, nid, n)
+}
+
+fn wrap_new_html_elem_with_state<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    state: Local<'_, v8::Object>,
+    nid: Local<'s, v8::Value>,
+    lower_tag: &str,
+    lower_v: Local<'s, v8::Value>,
+) -> Option<Local<'s, v8::Value>> {
+    let ctor_v = resolve_html_ctor_for_tag(scope, global, state, lower_tag, lower_v, true);
+    let ctor = Local::<v8::Function>::try_from(ctor_v).ok()?;
+    let mint =
+        get_key(scope, global, b"__diting_ctorMint").unwrap_or_else(|| v8::undefined(scope).into());
+    let el = ctor.new_instance(scope, &[mint, nid])?;
+    let n = if lower_tag == "form" || lower_tag == "select" {
+        maybe_proxy_form(scope, global, ctor_v, el)
+    } else {
+        el.into()
+    };
+    Some(call_wrap_birth(scope, global, nid, n))
+}
+
+/// Direct Rust entry point to wrap an existing node ID without crossing V8's
+/// `_wrap` / `_wrapEl` function callback trampoline.
+#[inline]
+pub(crate) fn wrap_nid_fast<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    nid_i32: i32,
+) -> Local<'s, v8::Value> {
+    if nid_i32 < 0 {
+        return v8::null(scope).into();
+    }
+    let nid_v: Local<v8::Value> = v8::Integer::new(scope, nid_i32).into();
+    let ws_pk = wrap_state_priv_key(scope);
+    if let Some(state) = global
+        .get_private(scope, ws_pk)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        return wrap_impl(scope, global, state, nid_v);
+    }
+    call_global(scope, global, "_wrap", &[nid_v]).unwrap_or_else(|| v8::null(scope).into())
+}
+
+/// Direct Rust entry point for brand-new HTML elements (`document.createElement`
+/// / `createElementNS(HTML_NS, ...)`), skipping `_cacheLive`, `_OPS`, and V8's
+/// `_wrapEl` callback hop.
+#[inline]
+pub(crate) fn wrap_new_html_elem_direct<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    nid_i32: i32,
+    lower_tag: &str,
+    lower_v: Local<'s, v8::String>,
+) -> Local<'s, v8::Value> {
+    if nid_i32 < 0 {
+        return v8::null(scope).into();
+    }
+    let nid_v: Local<v8::Value> = v8::Integer::new(scope, nid_i32).into();
+    let ws_pk = wrap_state_priv_key(scope);
+    if let Some(state) = global
+        .get_private(scope, ws_pk)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        return wrap_new_html_elem_with_state(
+            scope,
+            global,
+            state,
+            nid_v,
+            lower_tag,
+            lower_v.into(),
+        )
+        .unwrap_or_else(|| v8::null(scope).into());
+    }
+    call_global(scope, global, "_wrapEl", &[nid_v, lower_v.into()])
+        .unwrap_or_else(|| v8::null(scope).into())
 }
 
 pub(super) fn intrinsic_dom_ctor<'s>(
@@ -416,7 +798,7 @@ pub(super) fn intrinsic_dom_ctor<'s>(
     leaf_idx: u32,
     fallback_name: &str,
 ) -> Option<Local<'s, v8::Function>> {
-    get_prop(scope, global, "__diting_domLeafCtors")
+    get_key(scope, global, b"__diting_domLeafCtors")
         .and_then(|sv| super::finalize_window::read_patch_slot(scope, sv))
         .and_then(|v| Local::<v8::Array>::try_from(v).ok())
         .and_then(|a| a.get_index(scope, leaf_idx))
@@ -473,62 +855,41 @@ unsafe extern "C" fn cb_wrap_el(info: *const FunctionCallbackInfo) {
     // Fast path for brand-new HTML elements (`document.createElement`): the
     // caller passes the already-lowercased HTML tag name as arg 1, skipping
     // `_cacheLive` (guaranteed miss) and `op_tag_name` (redundant bridge hop).
-    let (ctor_v, maybe_form) = if args.length() >= 2 && args.get(1).is_string() {
+    if args.length() >= 2 && args.get(1).is_string() {
         let lower_v = args.get(1);
         let lower_s = lower_v.to_rust_string_lossy(scope);
-        let c = if lower_s == "form" {
-            get_prop(scope, global, "__diting_domNative")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .and_then(|dn| get_prop(scope, dn, "HTMLFormElement"))
-                .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
-        } else {
-            get_prop(scope, state, "htmlTags")
-                .and_then(|v| Local::<v8::Map>::try_from(v).ok())
-                .and_then(|m| m.get(scope, lower_v))
-                .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
+        if let Some(res) =
+            wrap_new_html_elem_with_state(scope, global, state, nid, &lower_s, lower_v)
+        {
+            ReturnValue::from_function_callback_info(info).set(res);
         }
-        .unwrap_or_else(|| {
-            if lower_s.bytes().any(|b| b.is_ascii_uppercase()) {
-                if let Some(unk) = get_prop(scope, global, "HTMLUnknownElement")
-                    .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
-                {
-                    return unk;
-                }
+        return;
+    }
+    if let Some(hit) = cache_live_fast(scope, global, Some(state), nid) {
+        ReturnValue::from_function_callback_info(info).set(hit);
+        return;
+    }
+    if let Some(nid_i32) = nid.int32_value(scope).filter(|&n| n >= 0) {
+        if let Some(meta) = with_dom_host(scope, |h| h.wrap_meta(nid_i32)) {
+            if let Some(n) = wrap_elem_from_meta(scope, global, state, nid, &meta) {
+                let res = call_wrap_birth(scope, global, nid, n);
+                ReturnValue::from_function_callback_info(info).set(res);
             }
-            get_prop(scope, global, "__diting_domNative")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .and_then(|dn| get_prop(scope, dn, "HTMLElement"))
-                .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
-                .or_else(|| get_prop(scope, global, "Element"))
-                .unwrap_or_else(|| v8::undefined(scope).into())
-        });
-        (c, lower_s == "form" || lower_s == "select")
-    } else {
-        if let Some(hit) = call_global(scope, global, "_cacheLive", &[nid]) {
-            if !hit.is_null_or_undefined() && hit.boolean_value(scope) {
-                ReturnValue::from_function_callback_info(info).set(hit);
-                return;
-            }
+            return;
         }
-        (element_class_for_impl(scope, global, state, nid), true)
-    };
+    }
+    let ctor_v = element_class_for_impl(scope, global, state, nid);
     let Ok(ctor) = Local::<v8::Function>::try_from(ctor_v) else {
         return;
     };
     let mint =
-        get_prop(scope, global, "__diting_ctorMint").unwrap_or_else(|| v8::undefined(scope).into());
+        get_key(scope, global, b"__diting_ctorMint").unwrap_or_else(|| v8::undefined(scope).into());
     let Some(el) = ctor.new_instance(scope, &[mint, nid]) else {
         return;
     };
-    if maybe_form {
-        maybe_attach_mathml_a_rellist(scope, global, el, nid);
-    }
-    let n = if maybe_form {
-        maybe_proxy_form(scope, global, ctor_v, el)
-    } else {
-        el.into()
-    };
-    let res = call_global(scope, global, "_wrapBirth", &[nid, n]).unwrap_or(n);
+    maybe_attach_mathml_a_rellist(scope, global, el, nid);
+    let n = maybe_proxy_form(scope, global, ctor_v, el);
+    let res = call_wrap_birth(scope, global, nid, n);
     ReturnValue::from_function_callback_info(info).set(res);
 }
 
@@ -543,7 +904,7 @@ unsafe extern "C" fn cb_doc_get(info: *const FunctionCallbackInfo) {
         ReturnValue::from_function_callback_info(info).set(v8::null(scope).into());
         return;
     };
-    if let Some(doc) = get_prop(scope, state, "doc") {
+    if let Some(doc) = get_key(scope, state, b"doc") {
         if !doc.is_null_or_undefined() && doc.boolean_value(scope) {
             ReturnValue::from_function_callback_info(info).set(doc);
             return;
@@ -568,6 +929,8 @@ unsafe extern "C" fn cb_doc_get(info: *const FunctionCallbackInfo) {
                     None
                 } else {
                     set_prop(tc, state, "doc", doc_v);
+                    let cd_pk = cached_doc_priv_key(tc);
+                    let _ = global.set_private(tc, cd_pk, doc_v);
                     if let Ok(doc_obj) = Local::<v8::Object>::try_from(doc_v) {
                         // [LegacyUnforgeable] own location accessor
                         let loc_k = v8_str(tc, "location");
@@ -638,7 +1001,10 @@ unsafe extern "C" fn cb_doc_set(info: *const FunctionCallbackInfo) {
     let global = scope.get_current_context().global(scope);
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     if let Some(state) = read_slot_obj(scope, global, slot) {
-        set_prop(scope, state, "doc", args.get(0));
+        let v = args.get(0);
+        set_prop(scope, state, "doc", v);
+        let cd_pk = cached_doc_priv_key(scope);
+        let _ = global.set_private(scope, cd_pk, v);
     }
 }
 
@@ -650,8 +1016,11 @@ pub fn install_domwrap(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Objec
     let state = v8::Object::new(scope);
     set_prop(scope, state, "htmlTags", html_tags.into());
     set_prop(scope, state, "svgTags", svg_tags.into());
+    set_prop(scope, state, "cache", cache.into());
     let null_v = v8::null(scope);
     set_prop(scope, state, "doc", null_v.into());
+    let ws_pk = wrap_state_priv_key(scope);
+    let _ = global.set_private(scope, ws_pk, state.into());
     let slot = alloc_patch_slot(scope, global, state.into());
     let slot_v: Local<v8::Value> = v8::Integer::new(scope, slot).into();
 

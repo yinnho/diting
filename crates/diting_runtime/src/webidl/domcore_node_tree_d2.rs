@@ -9,6 +9,7 @@
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, v8_str};
+use super::dom_wrap_sel_d1h::wrap_nid_fast;
 pub(crate) use super::domcore_move_before_d2::perform_atomic_move_before;
 use super::domcore_move_before_d2::{
     is_host_including_inclusive_ancestor, notify_frag_insert, opt_dom_node_arg,
@@ -18,8 +19,9 @@ use super::domcore_move_before_d2::{
 use super::domcore_node_d2::{
     dom_checked, elem_special_kind, has_proto_fast, is_input_elem_fast, is_native_shadow_root,
     is_script_elem_fast, is_style_elem_fast, maybe_mark_parser_script_started_before_mutation,
-    nid_val, notify_element_children_changed, ops_obj, sr_slot_arr, throw_dom_in_node_realm,
-    wrap_node, ELEM_KIND_INPUT, ELEM_KIND_OTHER, ELEM_KIND_SCRIPT, ELEM_KIND_STYLE,
+    nid_i32, nid_val, notify_element_children_changed, ops_obj, sr_slot_arr,
+    throw_dom_in_node_realm, wrap_node, ELEM_KIND_INPUT, ELEM_KIND_OTHER, ELEM_KIND_SCRIPT,
+    ELEM_KIND_STYLE,
 };
 use super::domcore_scan_d2::{
     ce_ever_fast, post_insert_scan_reactions_ex, post_remove_scan_reactions_ex, scan_bits_of,
@@ -27,6 +29,65 @@ use super::domcore_scan_d2::{
 pub(super) use super::domcore_scan_d2::{
     run_post_scan_csp_and_prefetch, run_pre_script_exec_hooks, scan_has_bit, sync_doc_base_uri,
 };
+use crate::dom_host::with_dom_host;
+
+#[inline]
+fn host_walk_up(h: &dyn crate::dom_host::DomHost, mut cur: i32, stop: i32) -> i32 {
+    for _ in 0..65_536 {
+        if cur == stop {
+            return cur;
+        }
+        let p = h.parent_node(cur);
+        if p < 0 || p == cur {
+            break;
+        }
+        cur = p;
+    }
+    cur
+}
+
+#[inline]
+fn node_type_fast(scope: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>) -> i32 {
+    if let Some(id) = nid_i32(scope, obj).filter(|&n| n >= 0) {
+        if let Some(t) = with_dom_host(scope, |h| h.node_type(id)).filter(|&t| t > 0) {
+            return t;
+        }
+    }
+    get_prop(scope, obj, "nodeType")
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0)
+}
+
+#[inline]
+fn parent_nid_fast(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    cnid: Local<'_, v8::Value>,
+) -> Option<i32> {
+    if let Some(id) = cnid.int32_value(scope) {
+        if let Some(pid) = with_dom_host(scope, |h| h.parent_node(id)) {
+            return Some(pid);
+        }
+    }
+    ops_obj(scope, global)
+        .and_then(|ops| call_method(scope, ops, "op_parent_node", &[cnid]))
+        .and_then(|v| v.int32_value(scope))
+}
+
+#[inline]
+fn parent_obj_for_range<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    nid: Local<'_, v8::Value>,
+    node: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    if nid.is_int32() {
+        let pid = parent_nid_fast(scope, global, nid).filter(|&p| p >= 0)?;
+        Local::<v8::Object>::try_from(wrap_nid_fast(scope, global, pid)).ok()
+    } else {
+        get_prop(scope, node, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    }
+}
 
 fn is_unwrappable_fragment(
     scope: &mut v8::PinScope<'_, '_>,
@@ -74,9 +135,7 @@ fn check_can_have_children(
     if parent_is_elem {
         return true;
     }
-    let nt = get_prop(scope, parent, "nodeType")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
+    let nt = node_type_fast(scope, parent);
     if !matches!(nt, 1 | 9 | 11) {
         throw_dom_in_node_realm(
             scope,
@@ -102,11 +161,7 @@ fn check_is_child(
     let cnid = nid_val(scope, child);
     let same = if pnid.is_int32() && cnid.is_int32() {
         let p_i = pnid.int32_value(scope).unwrap_or(-1);
-        p_i >= 0
-            && ops_obj(scope, global)
-                .and_then(|ops| call_method(scope, ops, "op_parent_node", &[cnid]))
-                .and_then(|v| v.int32_value(scope))
-                == Some(p_i)
+        p_i >= 0 && parent_nid_fast(scope, global, cnid) == Some(p_i)
     } else {
         match get_prop(scope, child, "parentNode") {
             Some(p) if p.is_object() => {
@@ -167,9 +222,7 @@ pub(crate) fn check_pre_insert_valid(
     }
     let nt = match probe {
         Some((_, t)) if t != 0 => t as i32,
-        _ => get_prop(scope, node, "nodeType")
-            .and_then(|v| v.int32_value(scope))
-            .unwrap_or(0),
+        _ => node_type_fast(scope, node),
     };
     // Step 4: Reject Document (9), Attr (2), or unknown node types.
     if !matches!(nt, 1 | 3 | 4 | 7 | 8 | 10 | 11) {
@@ -195,9 +248,7 @@ pub(crate) fn check_pre_insert_valid(
         }
         return true;
     }
-    let pt = get_prop(scope, parent, "nodeType")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
+    let pt = node_type_fast(scope, parent);
     if pt != 9 {
         if nt == 10 {
             throw_dom_in_node_realm(
@@ -380,19 +431,7 @@ fn append_child_single(
     }
     let cnid = nid_val(scope, c);
     if super::selection_text_d1n::has_live_ranges(scope, global) {
-        let old_p_opt = if cnid.is_int32() {
-            ops_obj(scope, global)
-                .and_then(|ops| call_method(scope, ops, "op_parent_node", &[cnid]))
-                .and_then(|v| v.int32_value(scope))
-                .filter(|&pid| pid >= 0)
-                .and_then(|pid| {
-                    let pv = v8::Integer::new(scope, pid);
-                    Local::<v8::Object>::try_from(wrap_node(scope, global, pv.into())).ok()
-                })
-        } else {
-            get_prop(scope, c, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        };
-        if let Some(old_p) = old_p_opt {
+        if let Some(old_p) = parent_obj_for_range(scope, global, cnid, c) {
             super::selection_text_d1n::adjust_ranges_for_pre_remove(scope, global, old_p, c, None);
         }
     }
@@ -741,9 +780,11 @@ pub(super) unsafe extern "C" fn cb_node_remove_child(info: *const FunctionCallba
         {
             for i in 0..y_arr.length() {
                 if let Some(nid_v) = y_arr.get_index(scope, i) {
-                    if let Ok(st_el) =
-                        Local::<v8::Object>::try_from(wrap_node(scope, global, nid_v))
-                    {
+                    let w = nid_v
+                        .int32_value(scope)
+                        .map(|id| wrap_nid_fast(scope, global, id))
+                        .unwrap_or_else(|| wrap_node(scope, global, nid_v));
+                    if let Ok(st_el) = Local::<v8::Object>::try_from(w) {
                         super::cssom_sheets_d1h::detach_style_sheet_obj(scope, global, st_el);
                     }
                 }
@@ -833,18 +874,7 @@ pub(super) unsafe extern "C" fn cb_node_replace_child(info: *const FunctionCallb
     let onid = nid_val(scope, old_c);
     super::treewalker_api::pre_remove_node_iterators(scope, global, old_c);
     if super::selection_text_d1n::has_live_ranges(scope, global) {
-        let old_p_opt = if nnid.is_int32() {
-            ops_obj(scope, global)
-                .and_then(|ops| call_method(scope, ops, "op_parent_node", &[nnid]))
-                .and_then(|v| v.int32_value(scope))
-                .filter(|&pid| pid >= 0)
-                .and_then(|pid| {
-                    let pv = v8::Integer::new(scope, pid);
-                    Local::<v8::Object>::try_from(wrap_node(scope, global, pv.into())).ok()
-                })
-        } else {
-            get_prop(scope, new_c, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        };
+        let old_p_opt = parent_obj_for_range(scope, global, nnid, new_c);
         let mut target_idx = super::range_d1n::rng_node_index(scope, global, old_c);
         if let Some(old_p) = old_p_opt {
             let old_idx = super::range_d1n::rng_node_index(scope, global, new_c);
@@ -1057,19 +1087,8 @@ pub(super) unsafe extern "C" fn cb_node_insert_before(info: *const FunctionCallb
     let nnid = nid_val(scope, n_o);
     let rnid = nid_val(scope, ref_o);
     if super::selection_text_d1n::has_live_ranges(scope, global) {
-        let old_p_opt = if nnid.is_int32() {
-            ops_obj(scope, global)
-                .and_then(|ops| call_method(scope, ops, "op_parent_node", &[nnid]))
-                .and_then(|v| v.int32_value(scope))
-                .filter(|&pid| pid >= 0)
-                .and_then(|pid| {
-                    let pv = v8::Integer::new(scope, pid);
-                    Local::<v8::Object>::try_from(wrap_node(scope, global, pv.into())).ok()
-                })
-        } else {
-            get_prop(scope, n_o, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        };
-        let this_has_ranges = super::domcore_node_d2::nid_i32(scope, this).is_some_and(|pid| {
+        let old_p_opt = parent_obj_for_range(scope, global, nnid, n_o);
+        let this_has_ranges = nid_i32(scope, this).is_some_and(|pid| {
             super::selection_text_d1n::has_live_ranges_for_nid(scope, global, pid)
         });
         if old_p_opt.is_some() || this_has_ranges {
@@ -1164,6 +1183,15 @@ pub(super) unsafe extern "C" fn cb_node_contains(info: *const FunctionCallbackIn
     }
     let a1 = nid_val(scope, this);
     let a2 = nid_val(scope, o);
+    if let (Some(n1), Some(n2)) = (
+        a1.int32_value(scope).filter(|&n| n >= 0),
+        a2.int32_value(scope).filter(|&n| n >= 0),
+    ) {
+        if let Some(found) = with_dom_host(scope, |h| host_walk_up(h, n2, n1) == n1) {
+            rv.set_bool(found);
+            return;
+        }
+    }
     let Some(res) = dom_checked(scope, global, "contains", a1, Some(a2)) else {
         return;
     };
@@ -1181,6 +1209,12 @@ pub(super) unsafe extern "C" fn cb_node_has_child_nodes(info: *const FunctionCal
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
     let a1 = nid_val(scope, args.this());
+    if let Some(nid) = a1.int32_value(scope).filter(|&n| n >= 0) {
+        if let Some(has) = with_dom_host(scope, |h| h.first_child(nid) >= 0) {
+            rv.set_bool(has);
+            return;
+        }
+    }
     let Some(res) = dom_checked(scope, global, "has_child_nodes", a1, None) else {
         return;
     };
@@ -1226,8 +1260,12 @@ pub(super) unsafe extern "C" fn cb_node_clone_node(info: *const FunctionCallback
             return;
         };
         let cn_num = cn_s.number_value(scope).unwrap_or(f64::NAN);
-        let nv = v8::Number::new(scope, cn_num);
-        let c = wrap_node(scope, global, nv.into());
+        let c = if cn_num.is_finite() && cn_num >= 0.0 && cn_num <= i32::MAX as f64 {
+            wrap_nid_fast(scope, global, cn_num as i32)
+        } else {
+            let nv = v8::Number::new(scope, cn_num);
+            wrap_node(scope, global, nv.into())
+        };
         if c.boolean_value(scope) {
             if let Ok(dst_o) = Local::<v8::Object>::try_from(c) {
                 if is_script_elem_fast(scope, global, this) {
@@ -1338,6 +1376,23 @@ pub(super) unsafe extern "C" fn cb_node_clone_node(info: *const FunctionCallback
     rv.set(root_o.into());
 }
 
+fn node_root_f64<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    nv: Local<'s, v8::Value>,
+) -> Option<f64> {
+    if let Some(id) = nv.int32_value(scope).filter(|&x| x >= 0) {
+        if let Some(r) = with_dom_host(scope, |h| host_walk_up(h, id, -1) as f64) {
+            return Some(r);
+        }
+    }
+    Some(
+        dom_checked(scope, global, "node_root", nv, None)?
+            .number_value(scope)
+            .unwrap_or(f64::NAN),
+    )
+}
+
 pub(super) unsafe extern "C" fn cb_node_compare_doc_pos(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -1357,14 +1412,12 @@ pub(super) unsafe extern "C" fn cb_node_compare_doc_pos(info: *const FunctionCal
         rv.set(v8::Integer::new(scope, 0).into());
         return;
     }
-    let Some(r1_v) = dom_checked(scope, global, "node_root", n1, None) else {
+    let (Some(r1), Some(r2)) = (
+        node_root_f64(scope, global, n1),
+        node_root_f64(scope, global, n2),
+    ) else {
         return;
     };
-    let Some(r2_v) = dom_checked(scope, global, "node_root", n2, None) else {
-        return;
-    };
-    let r1 = r1_v.number_value(scope).unwrap_or(f64::NAN);
-    let r2 = r2_v.number_value(scope).unwrap_or(f64::NAN);
     if r1 != r2 {
         let f1 = n1.number_value(scope).unwrap_or(0.0);
         let f2 = n2.number_value(scope).unwrap_or(0.0);

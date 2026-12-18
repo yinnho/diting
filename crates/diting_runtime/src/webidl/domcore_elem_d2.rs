@@ -16,7 +16,10 @@ pub(crate) use super::domcore_elem_attr_d2::{
 };
 use super::domcore_elem_ext_d2::install_element_ext;
 use super::domcore_elem_query_d2::install_element_queries_and_aria;
-use super::domcore_node_d2::{cache_element_proto, cb_dom_nid_ctor, nid_val, ops_obj, wrap_elem};
+use super::domcore_node_d2::{
+    cache_element_proto, cb_dom_nid_ctor, elem_tag_name_fast, istr, nid_i32, nid_val, ops_obj,
+    v8_text_str, wrap_elem_fast_i32,
+};
 use super::finalize_window::{alloc_patch_slot, RawCb};
 use super::htmlelem_core_d2::{build_elem_sub_ctor, def_own_hidden};
 use super::svg_values_d1q::svg_dacc;
@@ -62,6 +65,14 @@ unsafe extern "C" fn cb_el_tag_name_get(info: *const FunctionCallbackInfo) {
     v8::callback_scope!(unsafe scope, info);
     let this = args.this();
     let global = scope.get_current_context().global(scope);
+    if let Some(tag) = elem_tag_name_fast(scope, global, this) {
+        rv.set(if tag.is_empty() {
+            v8::String::empty(scope).into()
+        } else {
+            v8_str(scope, &tag).into()
+        });
+        return;
+    }
     let nid = nid_val(scope, this);
     let Some(ops) = ops_obj(scope, global) else {
         return;
@@ -71,7 +82,7 @@ unsafe extern "C" fn cb_el_tag_name_get(info: *const FunctionCallbackInfo) {
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
     if raw_s.is_empty() {
-        rv.set(v8_str(scope, "").into());
+        rv.set(v8::String::empty(scope).into());
         return;
     }
     let ns_is_html = get_prop(scope, this, "namespaceURI")
@@ -96,28 +107,39 @@ unsafe extern "C" fn cb_el_local_name_get(info: *const FunctionCallbackInfo) {
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     let this = args.this();
-    let lk_s = v8_str(scope, "diting::elLname");
+    let lk_s = istr(scope, b"diting::elLname");
     let ln_pk = v8::Private::for_api(scope, Some(lk_s));
     if let Some(cached) = this
         .get_private(scope, ln_pk)
         .filter(|v| v.is_string())
-        .or_else(|| get_prop(scope, this, "_lname").filter(|v| v.is_string()))
+        .or_else(|| {
+            let k = istr(scope, b"_lname");
+            this.get(scope, k.into()).filter(|v| v.is_string())
+        })
     {
         rv.set(cached);
         return;
     }
-    let global = scope.get_current_context().global(scope);
-    let nid = nid_val(scope, this);
-    let raw = ops_obj(scope, global)
-        .and_then(|ops| call_method(scope, ops, "op_raw_tag_name", &[nid]))
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let raw = nid_i32(scope, this)
+        .and_then(|nid| crate::dom_host::with_dom_host(scope, |h| h.raw_tag_name(nid)))
+        .unwrap_or_else(|| {
+            let global = scope.get_current_context().global(scope);
+            let nid = nid_val(scope, this);
+            ops_obj(scope, global)
+                .and_then(|ops| call_method(scope, ops, "op_raw_tag_name", &[nid]))
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default()
+        });
     let ln = match raw.split_once(':') {
         Some((_, right)) => right,
         None => raw.as_str(),
     };
-    let lnv = v8_str(scope, ln);
+    let lnv = if ln.is_empty() {
+        v8::String::empty(scope)
+    } else {
+        v8_str(scope, ln)
+    };
     if !ln.is_empty() {
         let _ = this.set_private(scope, ln_pk, lnv.into());
     }
@@ -130,10 +152,20 @@ unsafe extern "C" fn cb_el_id_get(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    let ak = v8_str(scope, "id");
-    let v = call_method(scope, args.this(), "getAttribute", &[ak.into()])
+    let this = args.this();
+    if let Some(nid) = nid_i32(scope, this) {
+        if let Some(attr) = crate::dom_host::with_dom_host(scope, |h| h.get_attribute(nid, "id")) {
+            rv.set(match attr {
+                Some(s) => v8_text_str(scope, &s).into(),
+                None => v8::String::empty(scope).into(),
+            });
+            return;
+        }
+    }
+    let ak = istr(scope, b"id");
+    let v = call_method(scope, this, "getAttribute", &[ak.into()])
         .filter(|x| x.boolean_value(scope))
-        .unwrap_or_else(|| v8_str(scope, "").into());
+        .unwrap_or_else(|| v8::String::empty(scope).into());
     rv.set(v);
 }
 
@@ -142,12 +174,14 @@ unsafe extern "C" fn cb_el_id_set(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
-    let ak = v8_str(scope, "id");
-    let _ = call_method(
+    let ak = istr(scope, b"id");
+    let global = scope.get_current_context().global(scope);
+    super::domcore_elem_attr_d2::set_element_attr_native(
         scope,
+        global,
         args.this(),
-        "setAttribute",
-        &[ak.into(), args.get(0)],
+        ak.into(),
+        args.get(0),
     );
 }
 
@@ -157,10 +191,21 @@ unsafe extern "C" fn cb_el_class_name_get(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    let ak = v8_str(scope, "class");
-    let v = call_method(scope, args.this(), "getAttribute", &[ak.into()])
+    let this = args.this();
+    if let Some(nid) = nid_i32(scope, this) {
+        if let Some(attr) = crate::dom_host::with_dom_host(scope, |h| h.get_attribute(nid, "class"))
+        {
+            rv.set(match attr {
+                Some(s) => v8_text_str(scope, &s).into(),
+                None => v8::String::empty(scope).into(),
+            });
+            return;
+        }
+    }
+    let ak = istr(scope, b"class");
+    let v = call_method(scope, this, "getAttribute", &[ak.into()])
         .filter(|x| x.boolean_value(scope))
-        .unwrap_or_else(|| v8_str(scope, "").into());
+        .unwrap_or_else(|| v8::String::empty(scope).into());
     rv.set(v);
 }
 
@@ -169,7 +214,7 @@ unsafe extern "C" fn cb_el_class_name_set(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
-    let ak = v8_str(scope, "class");
+    let ak = istr(scope, b"class");
     let global = scope.get_current_context().global(scope);
     super::domcore_elem_attr_d2::set_element_attr_native(
         scope,
@@ -187,14 +232,26 @@ unsafe extern "C" fn cb_el_ns_uri_get(info: *const FunctionCallbackInfo) {
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     let this = args.this();
-    let empty_s = v8_str(scope, "");
-    if let Some(ns_own) = get_prop(scope, this, "_ns").filter(|v| !v.is_undefined()) {
-        if ns_own.strict_equals(empty_s.into()) {
+    let ns_k = istr(scope, b"_ns");
+    if let Some(ns_own) = this.get(scope, ns_k.into()).filter(|v| !v.is_undefined()) {
+        if ns_own.is_string()
+            && Local::<v8::String>::try_from(ns_own).is_ok_and(|s| s.length() == 0)
+        {
             rv.set_null();
         } else {
             rv.set(ns_own);
         }
         return;
+    }
+    if let Some(nid) = nid_i32(scope, this) {
+        if let Some(ns_opt) = crate::dom_host::with_dom_host(scope, |h| h.namespace_uri(nid)) {
+            match ns_opt {
+                Some(s) if s.is_empty() => rv.set_null(),
+                Some(s) => rv.set(v8_str(scope, &s).into()),
+                None => rv.set(istr(scope, b"http://www.w3.org/1999/xhtml").into()),
+            }
+            return;
+        }
     }
     let global = scope.get_current_context().global(scope);
     let nid = nid_val(scope, this);
@@ -202,14 +259,14 @@ unsafe extern "C" fn cb_el_ns_uri_get(info: *const FunctionCallbackInfo) {
         .and_then(|ops| call_method(scope, ops, "op_namespace_uri", &[nid]))
         .filter(|v| v.is_string())
     {
-        if ns_v.strict_equals(empty_s.into()) {
+        if Local::<v8::String>::try_from(ns_v).is_ok_and(|s| s.length() == 0) {
             rv.set_null();
         } else {
             rv.set(ns_v);
         }
         return;
     }
-    rv.set(v8_str(scope, "http://www.w3.org/1999/xhtml").into());
+    rv.set(istr(scope, b"http://www.w3.org/1999/xhtml").into());
 }
 
 pub(crate) fn get_element_inner_html_native<'s>(
@@ -342,9 +399,16 @@ pub(crate) fn set_element_html_native_with_cmd(
     let Some(ops) = ops_obj(scope, global) else {
         return;
     };
-    let is_tpl = call_method(scope, ops, "op_tag_name", &[nid])
-        .and_then(|v| v.to_string(scope))
-        .is_some_and(|s| s.to_rust_string_lossy(scope) == "TEMPLATE");
+    let is_tpl = nid
+        .int32_value(scope)
+        .and_then(|ni| {
+            crate::dom_host::with_dom_host(scope, |h| h.tag_name_for_doc(ni, true) == "TEMPLATE")
+        })
+        .unwrap_or_else(|| {
+            call_method(scope, ops, "op_tag_name", &[nid])
+                .and_then(|v| v.to_string(scope))
+                .is_some_and(|s| s.to_rust_string_lossy(scope) == "TEMPLATE")
+        });
     if is_tpl {
         if let Some(cnt) =
             get_prop(scope, this, "content").and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -568,19 +632,27 @@ unsafe extern "C" fn cb_el_inner_text_get(info: *const FunctionCallbackInfo) {
             let nid = nid_val(tc, this);
             if !nid.is_null_or_undefined() {
                 let ni = nid.int32_value(tc).unwrap_or(0);
-                let cmd = v8_str(tc, "inner_text");
-                let a1 = v8_str(tc, &ni.to_string());
-                let a2 = v8_str(tc, "");
-                if let Some(nat) =
-                    call_global(tc, global, "_domRaw", &[cmd.into(), a1.into(), a2.into()])
-                        .filter(|v| v.boolean_value(tc))
-                        .and_then(|v| v.to_string(tc))
-                {
-                    let ns = nat.to_rust_string_lossy(tc);
-                    if !ns.is_empty() && ns != "null" {
-                        if let Some(parsed) = v8::json::parse(tc, nat) {
-                            return Some(parsed);
-                        }
+                let ni_s = ni.to_string();
+                let nat_opt = match crate::dom_host::with_dom_host(tc, |h| {
+                    h.dom_raw("inner_text", &ni_s, "")
+                }) {
+                    Some(ns) => (!ns.is_empty() && ns != "null").then(|| v8_text_str(tc, &ns)),
+                    None => {
+                        let cmd = v8_str(tc, "inner_text");
+                        let a1 = v8_str(tc, &ni_s);
+                        let a2 = v8::String::empty(tc);
+                        call_global(tc, global, "_domRaw", &[cmd.into(), a1.into(), a2.into()])
+                            .filter(|v| v.boolean_value(tc))
+                            .and_then(|v| v.to_string(tc))
+                            .filter(|s| {
+                                let ns = s.to_rust_string_lossy(tc);
+                                !ns.is_empty() && ns != "null"
+                            })
+                    }
+                };
+                if let Some(nat) = nat_opt {
+                    if let Some(parsed) = v8::json::parse(tc, nat) {
+                        return Some(parsed);
                     }
                 }
             }
@@ -792,6 +864,86 @@ pub(crate) fn elem_nav_op(
     if nid.is_null_or_undefined() {
         return None;
     }
+    if let Some(nid_i) = nid.is_number().then(|| nid.int32_value(scope)).flatten() {
+        if let Some(res) = crate::dom_host::with_dom_host(scope, |h| {
+            let default = if matches!(mode, 0 | 3) { 0 } else { -1 };
+            if nid_i < 0 {
+                return default;
+            }
+            const CAP: usize = 1_000_000;
+            match mode {
+                0 => {
+                    let mut cnt = 0i32;
+                    let mut c = h.first_child(nid_i);
+                    for _ in 0..CAP {
+                        if c < 0 {
+                            break;
+                        }
+                        if h.node_type(c) == 1 {
+                            cnt += 1;
+                        }
+                        c = h.next_sibling(c);
+                    }
+                    cnt
+                }
+                1 | 3 => {
+                    let mut c = h.first_child(nid_i);
+                    for _ in 0..CAP {
+                        if c < 0 {
+                            break;
+                        }
+                        if h.node_type(c) == 1 {
+                            return if mode == 3 { 1 } else { c };
+                        }
+                        c = h.next_sibling(c);
+                    }
+                    default
+                }
+                2 => {
+                    let mut c = h.last_child(nid_i);
+                    for _ in 0..CAP {
+                        if c < 0 {
+                            break;
+                        }
+                        if h.node_type(c) == 1 {
+                            return c;
+                        }
+                        c = h.prev_sibling(c);
+                    }
+                    -1
+                }
+                4 => {
+                    let mut c = h.next_sibling(nid_i);
+                    for _ in 0..CAP {
+                        if c < 0 {
+                            break;
+                        }
+                        if h.node_type(c) == 1 {
+                            return c;
+                        }
+                        c = h.next_sibling(c);
+                    }
+                    -1
+                }
+                5 => {
+                    let mut c = h.prev_sibling(nid_i);
+                    for _ in 0..CAP {
+                        if c < 0 {
+                            break;
+                        }
+                        if h.node_type(c) == 1 {
+                            return c;
+                        }
+                        c = h.prev_sibling(c);
+                    }
+                    -1
+                }
+                _ => default,
+            }
+        }) {
+            return Some(res);
+        }
+    }
     let ops = ops_obj(scope, global)?;
     let mv = v8::Integer::new(scope, mode);
     call_method(scope, ops, "op_element_nav", &[nid, mv.into()])?.int32_value(scope)
@@ -831,8 +983,7 @@ pub(crate) unsafe extern "C" fn cb_el_first_last_elem_get(info: *const FunctionC
     let mode = if last { 2 } else { 1 };
     if let Some(child_id) = elem_nav_op(scope, global, args.this(), mode) {
         if child_id >= 0 {
-            let id_v = v8::Integer::new(scope, child_id);
-            let w = wrap_elem(scope, global, id_v.into());
+            let w = wrap_elem_fast_i32(scope, global, child_id);
             if w.boolean_value(scope) {
                 rv.set(w);
                 return;
@@ -879,8 +1030,7 @@ unsafe extern "C" fn cb_el_sib_elem_get(info: *const FunctionCallbackInfo) {
     let mode = if prev { 5 } else { 4 };
     if let Some(sib_id) = elem_nav_op(scope, global, args.this(), mode) {
         if sib_id >= 0 {
-            let id_v = v8::Integer::new(scope, sib_id);
-            let w = wrap_elem(scope, global, id_v.into());
+            let w = wrap_elem_fast_i32(scope, global, sib_id);
             if w.boolean_value(scope) {
                 rv.set(w);
                 return;

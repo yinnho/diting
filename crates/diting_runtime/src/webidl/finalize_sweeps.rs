@@ -426,7 +426,8 @@ unsafe extern "C" fn cb_win_doc_get(info: *const FunctionCallbackInfo) {
     let Some(hide) = data.get_index(scope, 1) else {
         return;
     };
-    let dk = v8::String::new(scope, "document").unwrap();
+    let dk =
+        v8::String::new_from_one_byte(scope, b"document", v8::NewStringType::Internalized).unwrap();
     if let Some(v) = slot.get(scope, dk.into()) {
         if v.strict_equals(hide) {
             rv.set_undefined();
@@ -437,11 +438,15 @@ unsafe extern "C" fn cb_win_doc_get(info: *const FunctionCallbackInfo) {
             return;
         }
     }
+    let global = scope.get_current_context().global(scope);
+    if let Some(cached) = super::dom_wrap_sel_d1h::cached_main_document(scope, global) {
+        rv.set(cached);
+        return;
+    }
     if let Some(orig) = data
         .get_index(scope, 2)
         .and_then(|v| Local::<v8::Function>::try_from(v).ok())
     {
-        let global = scope.get_current_context().global(scope);
         if let Some(res) = orig.call(scope, global.into(), &[]) {
             rv.set(res);
         }

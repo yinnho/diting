@@ -217,20 +217,23 @@ pub(super) unsafe extern "C" fn cb_fire_scroll_timer(info: *const FunctionCallba
 fn resolve_scroll_target_and_vp<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
-    ops: Option<Local<'_, v8::Object>>,
     el: Local<'s, v8::Object>,
 ) -> (Local<'s, v8::Object>, bool, Local<'s, v8::Value>) {
     let nid = nid_val(scope, el);
     if nid.is_number() {
-        if let Some(o) = ops {
-            if let Some(raw) = call_method(scope, o, "op_raw_tag_name", &[nid])
-                .filter(|v| v.is_string())
-                .map(|v| v.to_rust_string_lossy(scope))
-            {
-                if !raw.eq_ignore_ascii_case("body") {
-                    let is_vp = raw.eq_ignore_ascii_case("html") && is_viewport_root(scope, el);
-                    return (el, is_vp, nid);
-                }
+        let raw_opt = nid
+            .int32_value(scope)
+            .and_then(|ni| crate::dom_host::with_dom_host(scope, |h| h.raw_tag_name(ni)))
+            .or_else(|| {
+                ops_obj(scope, global)
+                    .and_then(|o| call_method(scope, o, "op_raw_tag_name", &[nid]))
+                    .filter(|v| v.is_string())
+                    .map(|v| v.to_rust_string_lossy(scope))
+            });
+        if let Some(raw) = raw_opt {
+            if !raw.eq_ignore_ascii_case("body") {
+                let is_vp = raw.eq_ignore_ascii_case("html") && is_viewport_root(scope, el);
+                return (el, is_vp, nid);
             }
         }
     }
@@ -253,8 +256,7 @@ pub(super) unsafe extern "C" fn cb_el_scroll_pos_get(info: *const FunctionCallba
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
     let is_x = args.data().int32_value(scope).unwrap_or(0) != 0;
-    let ops = ops_obj(scope, global);
-    let (t, is_vp, nid) = resolve_scroll_target_and_vp(scope, global, ops, args.this());
+    let (t, is_vp, nid) = resolve_scroll_target_and_vp(scope, global, args.this());
     let pk = neg_scroll_key(scope, is_x);
     let neg_v = t
         .get_private(scope, pk)
@@ -264,38 +266,51 @@ pub(super) unsafe extern "C" fn cb_el_scroll_pos_get(info: *const FunctionCallba
     let (pos_val_opt, pos_v) = if nid.is_null_or_undefined() {
         (None, 0.0)
     } else {
-        let op = if is_x {
-            "op_get_scroll_x"
-        } else {
-            "op_get_scroll_y"
-        };
         let is_main_vp = is_vp && !is_iframe_doc_fast(scope, global, t);
-        let ir = v8::Boolean::new(scope, is_main_vp);
-        let raw = ops.and_then(|o| call_method(scope, o, op, &[nid, ir.into()]));
-        let num = raw
-            .and_then(|v| v.number_value(scope))
-            .filter(|n| n.is_finite())
-            .unwrap_or(0.0);
-        (raw, num)
+        if let Some(n) = nid.int32_value(scope).and_then(|ni| {
+            crate::dom_host::with_dom_host(scope, |h| {
+                if is_x {
+                    h.scroll_x(ni, is_main_vp)
+                } else {
+                    h.scroll_y(ni, is_main_vp)
+                }
+            })
+        }) {
+            (None, if n.is_finite() { n } else { 0.0 })
+        } else {
+            let op = if is_x {
+                "op_get_scroll_x"
+            } else {
+                "op_get_scroll_y"
+            };
+            let ir = v8::Boolean::new(scope, is_main_vp);
+            let raw =
+                ops_obj(scope, global).and_then(|o| call_method(scope, o, op, &[nid, ir.into()]));
+            let num = raw
+                .and_then(|v| v.number_value(scope))
+                .filter(|n| n.is_finite())
+                .unwrap_or(0.0);
+            (raw, num)
+        }
     };
     // Unscrolled element on both positive and negative tracks always yields 0,
     // regardless of display:none, disconnected state, or RTL/writing-mode.
     if neg_v == 0.0 && pos_v == 0.0 {
-        rv.set(v8::Integer::new(scope, 0).into());
+        rv.set_int32(0);
         return;
     }
     if !is_vp && has_no_layout_box(scope, global, t) {
-        rv.set(v8::Integer::new(scope, 0).into());
+        rv.set_int32(0);
         return;
     }
     if is_negative_scroll_axis(scope, global, t, is_x) {
-        rv.set(v8::Number::new(scope, neg_v).into());
+        rv.set_double(neg_v);
         return;
     }
     if let Some(v) = pos_val_opt {
         rv.set(v);
     } else {
-        rv.set(v8::Integer::new(scope, 0).into());
+        rv.set_double(pos_v);
     }
 }
 

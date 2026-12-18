@@ -299,6 +299,12 @@ fn raw_style_attr_fast(
     el: Local<'_, v8::Object>,
 ) -> Option<String> {
     if let Some(nid_v) = get_prop(scope, el, "_nid").filter(|v| !v.is_null_or_undefined()) {
+        if let Some(attr_opt) = nid_v
+            .int32_value(scope)
+            .and_then(|id| crate::dom_host::with_dom_host(scope, |h| h.get_attribute(id, "style")))
+        {
+            return attr_opt.filter(|s| !s.is_empty());
+        }
         if let Some(ops) = ops_obj(scope, global) {
             let sk = v8_str(scope, "style");
             let v = call_method(scope, ops, "op_get_attribute", &[nid_v, sk.into()])?;
@@ -317,6 +323,56 @@ fn raw_style_attr_fast(
     call_method(scope, el, "getAttribute", &[sk.into()])
         .filter(|v| v.boolean_value(scope))
         .map(|v| v.to_rust_string_lossy(scope))
+}
+
+/// Normalize an `f32`-origin layout/zoom coordinate widened to `f64` back to
+/// its shortest decimal `f64` (matching `f32::Display` + `parse::<f64>()` so
+/// e.g. `52.6f32` surfaces as `52.6` rather than `52.599998474121094`), with
+/// an O(1) zero-allocation fast path for exact integer / 1/64-px coordinates.
+#[inline]
+pub(super) fn clean_f32_coord(v: f64) -> f64 {
+    if !v.is_finite() || v == 0.0 {
+        return 0.0;
+    }
+    if v.abs() < 262_144.0 && (v * 64.0).fract() == 0.0 {
+        return v;
+    }
+    use std::io::Write;
+    let mut buf = [0u8; 32];
+    let mut cur = std::io::Cursor::new(&mut buf[..]);
+    if write!(cur, "{}", v as f32).is_ok() {
+        let n = cur.position() as usize;
+        if let Ok(s) = std::str::from_utf8(&buf[..n]) {
+            if let Ok(parsed) = s.parse::<f64>() {
+                return parsed;
+            }
+        }
+    }
+    v
+}
+
+#[inline]
+pub(super) fn clean_rect4(r: [f64; 4]) -> (f64, f64, f64, f64) {
+    (
+        clean_f32_coord(r[0]),
+        clean_f32_coord(r[1]),
+        clean_f32_coord(r[2]),
+        clean_f32_coord(r[3]),
+    )
+}
+
+pub(super) fn parse_f64_array_str<const N: usize>(raw: &str, exact_len: bool) -> Option<[f64; N]> {
+    let inner = raw.trim().strip_prefix('[')?.strip_suffix(']')?;
+    let mut parts = inner.split(',');
+    let mut out = [0.0f64; N];
+    for dst in &mut out {
+        let v = parts.next()?.trim().parse::<f64>().ok()?;
+        if !v.is_finite() {
+            return None;
+        }
+        *dst = v;
+    }
+    (!exact_len || parts.next().is_none()).then_some(out)
 }
 
 pub(super) fn parse_rect4_str(raw: &str) -> Option<(f64, f64, f64, f64)> {
@@ -498,12 +554,17 @@ fn iframe_doc_impl<'s>(
         return None;
     }
     if let Some(nid) = get_prop(scope, el, "_nid").filter(|v| !v.is_null_or_undefined()) {
-        if let Some(ops) = fp_ops(scope, global, slot) {
-            if call_method(scope, ops, "op_is_connected", &[nid])
-                .is_some_and(|v| v.boolean_value(scope))
-            {
-                return None;
-            }
+        let is_conn = match nid
+            .int32_value(scope)
+            .and_then(|id| crate::dom_host::with_dom_host(scope, |h| h.is_connected(id)))
+        {
+            Some(c) => c,
+            None => fp_ops(scope, global, slot)
+                .and_then(|ops| call_method(scope, ops, "op_is_connected", &[nid]))
+                .is_some_and(|v| v.boolean_value(scope)),
+        };
+        if is_conn {
+            return None;
         }
     }
     let mut cur = Some(el);
@@ -575,47 +636,49 @@ fn iframe_viewport_wh<'s>(
             {
                 let nid = nid_v.int32_value(scope).unwrap_or(0);
                 v8::tc_scope!(let tc, scope);
-                if let Some(arr) =
-                    dom_raw_parse_arr(tc, global, "layout_rect", &nid.to_string(), "")
-                {
-                    if arr.length() == 4 {
-                        let a2 = arr
-                            .get_index(tc, 2)
-                            .and_then(|v| v.number_value(tc))
-                            .unwrap_or(0.0);
-                        let a3 = arr
-                            .get_index(tc, 3)
-                            .and_then(|v| v.number_value(tc))
-                            .unwrap_or(0.0);
-                        if a2 > 0.0 && a3 > 0.0 {
-                            if let Some(cs) =
-                                call_global(tc, global, "getComputedStyle", &[ifr.into()])
-                                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                            {
-                                let px_of = |sc: &mut v8::PinScope<'_, '_>, k: &str| {
-                                    let s = get_prop(sc, cs, k)
-                                        .map(|v| v.to_rust_string_lossy(sc))
-                                        .unwrap_or_default();
-                                    let n = parse_js_float_prefix(&s);
-                                    if n.is_finite() {
-                                        n
-                                    } else {
-                                        0.0
-                                    }
-                                };
-                                let w = a2
-                                    - px_of(tc, "borderLeftWidth")
-                                    - px_of(tc, "borderRightWidth")
-                                    - px_of(tc, "paddingLeft")
-                                    - px_of(tc, "paddingRight");
-                                let h = a3
-                                    - px_of(tc, "borderTopWidth")
-                                    - px_of(tc, "borderBottomWidth")
-                                    - px_of(tc, "paddingTop")
-                                    - px_of(tc, "paddingBottom");
-                                if w > 0.0 && h > 0.0 {
-                                    return (w, h);
+                let wh_opt = match crate::dom_host::with_dom_host(tc, |h| h.layout_rect(nid)) {
+                    Some(opt) => opt.map(|r| (clean_f32_coord(r[2]), clean_f32_coord(r[3]))),
+                    None => dom_raw_parse_arr(tc, global, "layout_rect", &nid.to_string(), "")
+                        .filter(|arr| arr.length() == 4)
+                        .map(|arr| {
+                            (
+                                arr.get_index(tc, 2)
+                                    .and_then(|v| v.number_value(tc))
+                                    .unwrap_or(0.0),
+                                arr.get_index(tc, 3)
+                                    .and_then(|v| v.number_value(tc))
+                                    .unwrap_or(0.0),
+                            )
+                        }),
+                };
+                if let Some((a2, a3)) = wh_opt {
+                    if a2 > 0.0 && a3 > 0.0 {
+                        if let Some(cs) = call_global(tc, global, "getComputedStyle", &[ifr.into()])
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        {
+                            let px_of = |sc: &mut v8::PinScope<'_, '_>, k: &str| {
+                                let s = get_prop(sc, cs, k)
+                                    .map(|v| v.to_rust_string_lossy(sc))
+                                    .unwrap_or_default();
+                                let n = parse_js_float_prefix(&s);
+                                if n.is_finite() {
+                                    n
+                                } else {
+                                    0.0
                                 }
+                            };
+                            let w = a2
+                                - px_of(tc, "borderLeftWidth")
+                                - px_of(tc, "borderRightWidth")
+                                - px_of(tc, "paddingLeft")
+                                - px_of(tc, "paddingRight");
+                            let h = a3
+                                - px_of(tc, "borderTopWidth")
+                                - px_of(tc, "borderBottomWidth")
+                                - px_of(tc, "paddingTop")
+                                - px_of(tc, "paddingBottom");
+                            if w > 0.0 && h > 0.0 {
+                                return (w, h);
                             }
                         }
                     }
@@ -659,28 +722,52 @@ fn layout_box_impl<'s>(
     let nid_v = get_prop(tc, el, "_nid").filter(|v| !v.is_null_or_undefined())?;
     let nid = nid_v.int32_value(tc).unwrap_or(0);
     let idoc = iframe_doc_impl(tc, global, slot, el);
-    let arr = if idoc.is_some() {
+    let (a0, a1, a2, a3) = if idoc.is_none() {
+        if let Some(rect_opt) = crate::dom_host::with_dom_host(tc, |h| h.layout_rect(nid)) {
+            let r = rect_opt?;
+            if !r[0].is_finite() {
+                return None;
+            }
+            clean_rect4(r)
+        } else {
+            let arr = dom_raw_parse_arr(tc, global, "layout_rect", &nid.to_string(), "")?;
+            if arr.length() != 4 {
+                return None;
+            }
+            let a0 = arr.get_index(tc, 0)?.number_value(tc)?;
+            if !a0.is_finite() {
+                return None;
+            }
+            (
+                a0,
+                arr.get_index(tc, 1)?.number_value(tc)?,
+                arr.get_index(tc, 2)?.number_value(tc)?,
+                arr.get_index(tc, 3)?.number_value(tc)?,
+            )
+        }
+    } else {
         let (w, h) = iframe_viewport_wh(tc, global, slot, el);
-        dom_raw_parse_arr(
+        let arr = dom_raw_parse_arr(
             tc,
             global,
             "iframe_layout_rect",
             &nid.to_string(),
             &format!("{w},{h}"),
+        )?;
+        if arr.length() != 4 {
+            return None;
+        }
+        let a0 = arr.get_index(tc, 0)?.number_value(tc)?;
+        if !a0.is_finite() {
+            return None;
+        }
+        (
+            a0,
+            arr.get_index(tc, 1)?.number_value(tc)?,
+            arr.get_index(tc, 2)?.number_value(tc)?,
+            arr.get_index(tc, 3)?.number_value(tc)?,
         )
-    } else {
-        dom_raw_parse_arr(tc, global, "layout_rect", &nid.to_string(), "")
-    }?;
-    if arr.length() != 4 {
-        return None;
-    }
-    let a0 = arr.get_index(tc, 0)?.number_value(tc)?;
-    if !a0.is_finite() {
-        return None;
-    }
-    let a1 = arr.get_index(tc, 1)?.number_value(tc)?;
-    let a2 = arr.get_index(tc, 2)?.number_value(tc)?;
-    let a3 = arr.get_index(tc, 3)?.number_value(tc)?;
+    };
     let out = v8::Object::new(tc);
     let x = v8::Number::new(tc, a0);
     let y = v8::Number::new(tc, a1);
@@ -782,12 +869,17 @@ pub(super) fn is_iframe_doc_fast(
         return false;
     }
     if let Some(nid) = get_prop(scope, el, "_nid").filter(|v| !v.is_null_or_undefined()) {
-        if let Some(ops) = ops_obj(scope, global) {
-            if call_method(scope, ops, "op_is_connected", &[nid])
-                .is_some_and(|v| v.boolean_value(scope))
-            {
-                return false;
-            }
+        let is_conn = match nid
+            .int32_value(scope)
+            .and_then(|id| crate::dom_host::with_dom_host(scope, |h| h.is_connected(id)))
+        {
+            Some(c) => c,
+            None => ops_obj(scope, global)
+                .and_then(|ops| call_method(scope, ops, "op_is_connected", &[nid]))
+                .is_some_and(|v| v.boolean_value(scope)),
+        };
+        if is_conn {
+            return false;
         }
     }
     let mut cur = Some(el);
@@ -923,8 +1015,17 @@ pub(super) fn display_none_rust(
         return false;
     };
     let nid = nid_v.int32_value(tc).unwrap_or(0);
-    // Use the lightweight 3-property `inner_text_style` read without V8 JSON
-    // parsing (Rust emits compact JSON `{"display":"...","white-space":...}` or `"null"`).
+    if let Some(disp) =
+        crate::dom_host::with_dom_host(tc, |h| h.computed_style_prop(nid, "display|style_only"))
+    {
+        return if !disp.is_empty() {
+            disp == "none"
+        } else {
+            inline_style_display_is_none(tc, global, el)
+        };
+    }
+    // Fallback when no DomHost is installed: lightweight 3-property
+    // `inner_text_style` read without V8 JSON parsing.
     let op_s = v8_str(tc, "inner_text_style");
     let s1 = v8_str(tc, &nid.to_string());
     let s2 = v8_str(tc, "");
@@ -992,14 +1093,26 @@ unsafe extern "C" fn cb_offset_parent(info: *const FunctionCallbackInfo) {
         rv.set_null();
         return;
     }
+    let read_disp_pos = |sc: &mut v8::PinScope<'_, '_>, nid: i32| -> Option<(String, String)> {
+        if let Some((d, p)) = crate::dom_host::with_dom_host(sc, |h| {
+            (
+                h.computed_style_prop(nid, "display|style_only"),
+                h.computed_style_prop(nid, "position|style_only"),
+            )
+        }) {
+            return (!d.is_empty() || !p.is_empty()).then_some((d, p));
+        }
+        let st = dom_raw_parse_obj(sc, global, "computed_style", &nid.to_string())?;
+        let d = get_prop(sc, st, "display")
+            .map(|v| v.to_rust_string_lossy(sc))
+            .unwrap_or_default();
+        let p = get_prop(sc, st, "position")
+            .map(|v| v.to_rust_string_lossy(sc))
+            .unwrap_or_default();
+        Some((d, p))
+    };
     let self_nid = nid_v.int32_value(tc).unwrap_or(0);
-    if let Some(st) = dom_raw_parse_obj(tc, global, "computed_style", &self_nid.to_string()) {
-        let disp = get_prop(tc, st, "display")
-            .map(|v| v.to_rust_string_lossy(tc))
-            .unwrap_or_default();
-        let pos = get_prop(tc, st, "position")
-            .map(|v| v.to_rust_string_lossy(tc))
-            .unwrap_or_default();
+    if let Some((disp, pos)) = read_disp_pos(tc, self_nid) {
         if disp == "none" || pos == "fixed" {
             rv.set_null();
             return;
@@ -1019,12 +1132,10 @@ unsafe extern "C" fn cb_offset_parent(info: *const FunctionCallbackInfo) {
         let pnid = get_prop(tc, p, "_nid")
             .and_then(|v| v.int32_value(tc))
             .unwrap_or(0);
-        let st = dom_raw_parse_obj(tc, global, "computed_style", &pnid.to_string());
-        if let Some(s) = st {
-            if get_prop(tc, s, "display").is_some_and(|v| v.to_rust_string_lossy(tc) == "none") {
-                rv.set_null();
-                return;
-            }
+        let dp = read_disp_pos(tc, pnid);
+        if dp.as_ref().is_some_and(|(d, _)| d == "none") {
+            rv.set_null();
+            return;
         }
         let pt = get_prop(tc, p, "tagName")
             .map(|v| v.to_rust_string_lossy(tc).to_ascii_uppercase())
@@ -1033,14 +1144,12 @@ unsafe extern "C" fn cb_offset_parent(info: *const FunctionCallbackInfo) {
             rv.set(p.into());
             return;
         }
-        if let Some(s) = st {
-            if get_prop(tc, s, "position")
-                .filter(|v| v.boolean_value(tc))
-                .is_some_and(|v| v.to_rust_string_lossy(tc) != "static")
-            {
-                rv.set(p.into());
-                return;
-            }
+        if dp
+            .as_ref()
+            .is_some_and(|(_, pos)| !pos.is_empty() && pos != "static")
+        {
+            rv.set(p.into());
+            return;
         }
         cur = get_prop(tc, p, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok());
     }

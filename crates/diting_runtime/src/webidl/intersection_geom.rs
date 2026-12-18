@@ -368,6 +368,11 @@ pub(super) fn is_target_in_active_document(
     scope: &mut v8::PinScope<'_, '_>,
     el: Local<'_, v8::Object>,
 ) -> bool {
+    if let Some(nid) = super::domcore_node_d2::nid_i32(scope, el) {
+        if crate::dom_host::with_dom_host(scope, |h| h.is_connected(nid)) == Some(true) {
+            return true;
+        }
+    }
     let conn_k = v8::String::new(scope, "isConnected").unwrap();
     let is_conn = el
         .get(scope, conn_k.into())
@@ -889,6 +894,11 @@ pub(super) fn query_local_geom_full(
     el: Local<v8::Object>,
 ) -> Option<[f64; 10]> {
     let nid = super::domcore_node_d2::nid_i32(scope, el)?;
+    if let Some(raw) =
+        crate::dom_host::with_dom_host(scope, |h| h.dom_raw("local_geom", &nid.to_string(), ""))
+    {
+        return super::font_presence_d1l::parse_f64_array_str(&raw, false);
+    }
     v8::tc_scope!(let tc, scope);
     let cmd = v8_str(tc, "local_geom");
     let a1 = v8_str(tc, &nid.to_string());
@@ -993,7 +1003,12 @@ pub(super) fn measure_resize_target(
         dp_inl: 0.0,
         dp_blk: 0.0,
     };
-    let connected = get_prop(scope, target, "isConnected").is_some_and(|v| v.boolean_value(scope));
+    let connected = target_nid
+        .and_then(|id| crate::dom_host::with_dom_host(scope, |h| h.is_connected(id)))
+        .filter(|&c| c)
+        .unwrap_or_else(|| {
+            get_prop(scope, target, "isConnected").is_some_and(|v| v.boolean_value(scope))
+        });
     if !connected || cache.has_display_none_chain(scope, global, target) {
         if let Some(id) = target_nid {
             cache.metrics.insert(id, zero);

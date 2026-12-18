@@ -171,6 +171,9 @@ pub(crate) fn mo_has_full_observers(
 // ---------------------------------------------------------------------------
 
 fn raw_geom_stamp(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> String {
+    if let Some(stamp) = crate::dom_host::with_dom_host(scope, |h| h.observer_geom_stamp()) {
+        return stamp;
+    }
     get_prop(scope, global, "_OPS")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .and_then(|ops| {
@@ -241,6 +244,11 @@ pub(crate) fn is_node_in_other_doc(
     global: Local<'_, v8::Object>,
     node: Local<'_, v8::Object>,
 ) -> bool {
+    if let Some(nid) = nid_i32(scope, node) {
+        if crate::dom_host::with_dom_host(scope, |h| h.is_connected(nid)) == Some(true) {
+            return false;
+        }
+    }
     let Some(main_doc) = get_prop(scope, global, "document") else {
         return false;
     };
@@ -278,32 +286,90 @@ pub(crate) struct TargetStyleEval {
     pub clip_path: Option<String>,
 }
 
+fn has_live_waapi_animations(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) -> bool {
+    let k = priv_key(scope, "diting:anim_ctx");
+    global
+        .get_private(scope, k)
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        .and_then(|actx| actx.get_index(scope, 5))
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        .is_some_and(|live| live.length() > 0)
+}
+
+fn is_definitely_non_degenerate_transform(tf: &str) -> bool {
+    let t = tf.trim();
+    if t.eq_ignore_ascii_case("none") {
+        return true;
+    }
+    let Some(inner) = t.strip_prefix("matrix(").and_then(|s| s.strip_suffix(')')) else {
+        return false;
+    };
+    let mut parts = inner.split(',');
+    let (Some(a), Some(b), Some(c), Some(d), Some(tx), Some(ty)) = (
+        parts.next().and_then(|s| s.trim().parse::<f64>().ok()),
+        parts.next().and_then(|s| s.trim().parse::<f64>().ok()),
+        parts.next().and_then(|s| s.trim().parse::<f64>().ok()),
+        parts.next().and_then(|s| s.trim().parse::<f64>().ok()),
+        parts.next().and_then(|s| s.trim().parse::<f64>().ok()),
+        parts.next().and_then(|s| s.trim().parse::<f64>().ok()),
+    ) else {
+        return false;
+    };
+    parts.next().is_none()
+        && [a, b, c, d, tx, ty].iter().all(|v| v.is_finite())
+        && (a * d - b * c).abs() > 1e-4
+}
+
 /// Evaluate one ancestor element's degenerate-3D / overflow-clip / clip-path
-/// state using a SINGLE `getComputedStyle(anc)` call, skipping
-/// `getBoundingClientRect()` completely when `!ox_clips && !oy_clips` and there
-/// is no `clip-path`.
+/// state using a direct `DomHost::io_style_props` read (falling back to a
+/// single `getComputedStyle(anc)` call for detached/iframe/3D/animated nodes),
+/// skipping `getBoundingClientRect()` completely when `!ox_clips && !oy_clips`
+/// and there is no `clip-path`.
 pub(crate) fn eval_ancestor_clip_uncached(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     anc: Local<'_, v8::Object>,
     bcr_cache: Option<&mut HashMap<i32, Rect4>>,
 ) -> AncestorClipEval {
-    let Some(cs) = call_global(scope, global, "getComputedStyle", &[anc.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
-        return (false, None, None);
+    let anc_nid = nid_i32(scope, anc);
+    let io_props = if !has_live_waapi_animations(scope, global) {
+        anc_nid.and_then(|id| {
+            crate::dom_host::with_dom_host(scope, |h| h.io_style_props(id)).flatten()
+        })
+    } else {
+        None
     };
-    if has_degenerate_3d_transform_from_cs(scope, cs) {
-        return (true, None, None);
-    }
-    let pos_fixed = cs_str(scope, cs, "position") == "fixed";
-    let ox = cs_str(scope, cs, "overflowX");
-    let oy = cs_str(scope, cs, "overflowY");
+    let (pos_fixed, ox, oy, cp_raw) = match io_props {
+        Some(p) if is_definitely_non_degenerate_transform(&p.transform) => (
+            p.position == "fixed",
+            p.overflow_x,
+            p.overflow_y,
+            p.clip_path,
+        ),
+        _ => {
+            let Some(cs) = call_global(scope, global, "getComputedStyle", &[anc.into()])
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            else {
+                return (false, None, None);
+            };
+            if has_degenerate_3d_transform_from_cs(scope, cs) {
+                return (true, None, None);
+            }
+            (
+                cs_str(scope, cs, "position") == "fixed",
+                cs_str(scope, cs, "overflowX"),
+                cs_str(scope, cs, "overflowY"),
+                cs_str(scope, cs, "clipPath"),
+            )
+        }
+    };
     let ox_clips = !ox.is_empty() && ox != "visible";
     let oy_clips = !oy.is_empty() && oy != "visible";
     let is_scroll_container = matches!(ox.as_str(), "hidden" | "scroll" | "auto" | "overlay")
         || matches!(oy.as_str(), "hidden" | "scroll" | "auto" | "overlay");
-    let cp_raw = cs_str(scope, cs, "clipPath");
     let cp_trimmed = cp_raw.trim();
     let has_clip_path = !cp_trimmed.is_empty() && !cp_trimmed.eq_ignore_ascii_case("none");
 
@@ -324,7 +390,6 @@ pub(crate) fn eval_ancestor_clip_uncached(
         );
     }
 
-    let anc_nid = nid_i32(scope, anc);
     let cached_bcr = anc_nid.and_then(|id| bcr_cache.as_deref().and_then(|m| m.get(&id).copied()));
     let (bx, by, bw, bh) = match cached_bcr {
         Some(r) => r,
@@ -497,34 +562,55 @@ impl IoPassCache {
         if let Some(cached) = id_opt.and_then(|id| self.target_styles.get(&id)) {
             return cached.clone();
         }
-        let eval = match call_global(scope, global, "getComputedStyle", &[to.into()])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            None => TargetStyleEval {
-                deg_3d: false,
-                pos_fixed: false,
-                clip_path: None,
-            },
-            Some(cs) => {
-                if has_degenerate_3d_transform_from_cs(scope, cs) {
-                    TargetStyleEval {
-                        deg_3d: true,
-                        pos_fixed: false,
-                        clip_path: None,
-                    }
-                } else {
-                    let pos_fixed = cs_str(scope, cs, "position") == "fixed";
-                    let cp = cs_str(scope, cs, "clipPath");
-                    let trimmed = cp.trim();
-                    let clip_path = (!trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("none"))
-                        .then_some(cp);
-                    TargetStyleEval {
-                        deg_3d: false,
-                        pos_fixed,
-                        clip_path,
-                    }
+        let io_props = if !has_live_waapi_animations(scope, global) {
+            id_opt.and_then(|id| {
+                crate::dom_host::with_dom_host(scope, |h| h.io_style_props(id)).flatten()
+            })
+        } else {
+            None
+        };
+        let eval = match io_props {
+            Some(p) if is_definitely_non_degenerate_transform(&p.transform) => {
+                let pos_fixed = p.position == "fixed";
+                let trimmed = p.clip_path.trim();
+                let clip_path = (!trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("none"))
+                    .then_some(p.clip_path);
+                TargetStyleEval {
+                    deg_3d: false,
+                    pos_fixed,
+                    clip_path,
                 }
             }
+            _ => match call_global(scope, global, "getComputedStyle", &[to.into()])
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                None => TargetStyleEval {
+                    deg_3d: false,
+                    pos_fixed: false,
+                    clip_path: None,
+                },
+                Some(cs) => {
+                    if has_degenerate_3d_transform_from_cs(scope, cs) {
+                        TargetStyleEval {
+                            deg_3d: true,
+                            pos_fixed: false,
+                            clip_path: None,
+                        }
+                    } else {
+                        let pos_fixed = cs_str(scope, cs, "position") == "fixed";
+                        let cp = cs_str(scope, cs, "clipPath");
+                        let trimmed = cp.trim();
+                        let clip_path = (!trimmed.is_empty()
+                            && !trimmed.eq_ignore_ascii_case("none"))
+                        .then_some(cp);
+                        TargetStyleEval {
+                            deg_3d: false,
+                            pos_fixed,
+                            clip_path,
+                        }
+                    }
+                }
+            },
         };
         if let Some(id) = id_opt {
             self.target_styles.insert(id, eval.clone());

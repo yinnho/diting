@@ -4,13 +4,16 @@
 
 mod hotpath;
 
-use hotpath::{
-    call_op_is_connected, foreign_doc_state, has_own_prop_bytes, resolve_foreign_owner_doc,
-    tag_node_getter, wrap_node_fast, FOREIGN_DOC_NONE,
-};
 pub(crate) use hotpath::{
-    exec_node_getter_fast, init_foreign_doc_state, main_doc_connected_fast, nl_tag_priv_key,
-    raise_foreign_doc_state, FOREIGN_DOC_DETACHED, FOREIGN_DOC_NATIVE,
+    elem_tag_name_fast, exec_node_getter_fast, exec_node_method_fast, init_foreign_doc_state,
+    main_doc_connected_fast, nl_tag_priv_key, raise_foreign_doc_state, v8_text_str,
+    wrap_elem_fast_i32, FOREIGN_DOC_DETACHED, FOREIGN_DOC_NATIVE,
+};
+use hotpath::{
+    host_or_prop_node_type, node_child_nodes_get_impl, node_is_connected_get_impl,
+    node_name_get_impl, node_owner_doc_get_impl, node_parent_elem_get_impl,
+    node_parent_node_get_impl, node_rel_get_impl, node_text_content_get_impl, node_type_get_impl,
+    node_value_get_impl, resolve_foreign_owner_doc, tag_node_getter, tag_node_method,
 };
 
 use v8::{
@@ -532,10 +535,11 @@ pub(crate) fn mark_native_shadow_root(
 // ---------- Shared DOM op helpers -------------------------------------------
 
 #[inline]
-fn istr<'s>(scope: &mut v8::PinScope<'s, '_>, bytes: &[u8]) -> Local<'s, v8::String> {
+pub(crate) fn istr<'s>(scope: &mut v8::PinScope<'s, '_>, bytes: &[u8]) -> Local<'s, v8::String> {
     v8::String::new_from_one_byte(scope, bytes, v8::NewStringType::Internalized).unwrap()
 }
 
+#[inline]
 pub(crate) fn ops_obj<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
@@ -546,6 +550,7 @@ pub(crate) fn ops_obj<'s>(
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
 }
 
+#[inline]
 pub(crate) fn nid_val<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     obj: Local<'_, v8::Object>,
@@ -555,6 +560,7 @@ pub(crate) fn nid_val<'s>(
         .unwrap_or_else(|| v8::undefined(scope).into())
 }
 
+#[inline]
 pub(crate) fn nid_i32(scope: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>) -> Option<i32> {
     let k = istr(scope, b"_nid");
     obj.get(scope, k.into())
@@ -653,24 +659,37 @@ pub(crate) unsafe extern "C" fn cb_dom_nid_ctor(info: *const FunctionCallbackInf
         let nid = if is_minted {
             args.get(1)
         } else {
-            let data_s = if args.length() == 0 || args.get(0).is_undefined() {
-                v8_str(scope, "")
+            let data_str = if args.length() == 0 || args.get(0).is_undefined() {
+                String::new()
             } else {
                 let Some(s) = args.get(0).to_string(scope) else {
                     return;
                 };
-                s
+                s.to_rust_string_lossy(scope)
             };
-            let op_name = if nm == "Text" {
-                "op_create_text_node"
+            let new_nid: Local<v8::Value> = if let Some(nid_i) =
+                crate::dom_host::with_dom_host(scope, |h| {
+                    if nm == "Text" {
+                        h.create_text_node(&data_str)
+                    } else {
+                        h.create_comment_node(&data_str)
+                    }
+                }) {
+                v8::Integer::new(scope, nid_i).into()
             } else {
-                "op_create_comment_node"
-            };
-            let Some(ops) = ops_obj(scope, global) else {
-                return;
-            };
-            let Some(new_nid) = call_method(scope, ops, op_name, &[data_s.into()]) else {
-                return;
+                let op_name = if nm == "Text" {
+                    "op_create_text_node"
+                } else {
+                    "op_create_comment_node"
+                };
+                let Some(ops) = ops_obj(scope, global) else {
+                    return;
+                };
+                let data_s = v8_text_str(scope, &data_str);
+                let Some(n) = call_method(scope, ops, op_name, &[data_s.into()]) else {
+                    return;
+                };
+                n
             };
             if let Some(cache) =
                 get_prop(scope, global, "_cache").and_then(|v| Local::<v8::Map>::try_from(v).ok())
@@ -701,57 +720,14 @@ pub(crate) unsafe extern "C" fn cb_dom_nid_ctor(info: *const FunctionCallbackInf
 
 // ---------- Node accessors --------------------------------------------------
 
-#[inline]
-pub(super) fn node_type_get_impl(
-    scope: &mut v8::PinScope<'_, '_>,
-    this: Local<'_, v8::Object>,
-    rv: &mut ReturnValue<v8::Value>,
-) {
-    let global = scope.get_current_context().global(scope);
-    let nid = nid_val(scope, this);
-    if let Some(ops) = ops_obj(scope, global) {
-        if let Some(v) = call_method(scope, ops, "op_node_type", &[nid]) {
-            rv.set(v);
-        }
-    }
-}
-
 unsafe extern "C" fn cb_node_type_get(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    node_type_get_impl(scope, args.this(), &mut rv);
-}
-
-#[inline]
-pub(super) fn node_name_get_impl(
-    scope: &mut v8::PinScope<'_, '_>,
-    this: Local<'_, v8::Object>,
-    rv: &mut ReturnValue<v8::Value>,
-) {
     let global = scope.get_current_context().global(scope);
-    let nid = nid_val(scope, this);
-    let Some(ops) = ops_obj(scope, global) else {
-        return;
-    };
-    if call_method(scope, ops, "op_node_type", &[nid]).and_then(|v| v.int32_value(scope)) == Some(1)
-    {
-        if let Some(tn) = get_prop(scope, this, "tagName").filter(|v| v.is_string()) {
-            rv.set(tn);
-            return;
-        }
-    }
-    let Some(raw) = call_method(scope, ops, "op_node_name", &[nid]) else {
-        return;
-    };
-    let v = if raw.boolean_value(scope) {
-        raw
-    } else {
-        v8_str(scope, "").into()
-    };
-    rv.set(v);
+    node_type_get_impl(scope, global, args.this(), &mut rv);
 }
 
 unsafe extern "C" fn cb_node_name_get(info: *const FunctionCallbackInfo) {
@@ -760,23 +736,8 @@ unsafe extern "C" fn cb_node_name_get(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    node_name_get_impl(scope, args.this(), &mut rv);
-}
-
-#[inline]
-pub(super) fn node_owner_doc_get_impl(
-    scope: &mut v8::PinScope<'_, '_>,
-    this: Local<'_, v8::Object>,
-    rv: &mut ReturnValue<v8::Value>,
-) {
     let global = scope.get_current_context().global(scope);
-    let hit = resolve_foreign_owner_doc(scope, global, this).map(Local::<v8::Value>::from);
-    if let Some(d) = hit.or_else(|| {
-        let dk = istr(scope, b"document");
-        global.get(scope, dk.into())
-    }) {
-        rv.set(d);
-    }
+    node_name_get_impl(scope, global, args.this(), &mut rv);
 }
 
 unsafe extern "C" fn cb_node_owner_doc_get(info: *const FunctionCallbackInfo) {
@@ -785,7 +746,8 @@ unsafe extern "C" fn cb_node_owner_doc_get(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    node_owner_doc_get_impl(scope, args.this(), &mut rv);
+    let global = scope.get_current_context().global(scope);
+    node_owner_doc_get_impl(scope, global, args.this(), &mut rv);
 }
 
 fn is_foreign_doc_connected_v2(
@@ -817,33 +779,14 @@ fn is_foreign_doc_connected_v2(
     super::face_d1q::is_foreign_doc_connected(scope, global, start)
 }
 
-#[inline]
-pub(super) fn node_is_connected_get_impl(
-    scope: &mut v8::PinScope<'_, '_>,
-    this: Local<'_, v8::Object>,
-    rv: &mut ReturnValue<v8::Value>,
-) {
-    let nid = nid_val(scope, this);
-    if !nid.is_number() {
-        rv.set_bool(false);
-        return;
-    }
-    let global = scope.get_current_context().global(scope);
-    let ok = ops_obj(scope, global)
-        .and_then(|ops| call_op_is_connected(scope, ops, nid))
-        .unwrap_or(false)
-        || (foreign_doc_state(scope, global) != Some(FOREIGN_DOC_NONE)
-            && is_foreign_doc_connected_v2(scope, global, this));
-    rv.set_bool(ok);
-}
-
 unsafe extern "C" fn cb_node_is_connected_get(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    node_is_connected_get_impl(scope, args.this(), &mut rv);
+    let global = scope.get_current_context().global(scope);
+    node_is_connected_get_impl(scope, global, args.this(), &mut rv);
 }
 
 /// Compute the HTML §2.5.4 document base URL for a Document (including
@@ -998,42 +941,14 @@ unsafe extern "C" fn cb_node_base_uri_get(info: *const FunctionCallbackInfo) {
     }
 }
 
-#[inline]
-pub(super) fn node_text_content_get_impl(
-    scope: &mut v8::PinScope<'_, '_>,
-    this: Local<'_, v8::Object>,
-    rv: &mut ReturnValue<v8::Value>,
-) {
-    let nt = get_prop(scope, this, "nodeType")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
-    if nt == 9 || nt == 10 {
-        rv.set_null();
-        return;
-    }
-    let global = scope.get_current_context().global(scope);
-    let nid = nid_val(scope, this);
-    let Some(ops) = ops_obj(scope, global) else {
-        return;
-    };
-    let Some(raw) = call_method(scope, ops, "op_text_content", &[nid]) else {
-        return;
-    };
-    let v = if raw.is_null_or_undefined() {
-        v8_str(scope, "").into()
-    } else {
-        raw
-    };
-    rv.set(v);
-}
-
 pub(crate) unsafe extern "C" fn cb_node_text_content_get(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    node_text_content_get_impl(scope, args.this(), &mut rv);
+    let global = scope.get_current_context().global(scope);
+    node_text_content_get_impl(scope, global, args.this(), &mut rv);
 }
 
 unsafe extern "C" fn cb_node_text_content_set(info: *const FunctionCallbackInfo) {
@@ -1043,17 +958,13 @@ unsafe extern "C" fn cb_node_text_content_set(info: *const FunctionCallbackInfo)
     v8::callback_scope!(unsafe scope, info);
     let this = args.this();
     let val = args.get(0);
-    let t = get_prop(scope, this, "nodeType")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
+    let t = host_or_prop_node_type(scope, this);
     let global = scope.get_current_context().global(scope);
-    let Some(ops) = ops_obj(scope, global) else {
-        return;
-    };
     let nid = nid_val(scope, this);
+    let nid_i_opt = nid.is_number().then(|| nid.int32_value(scope)).flatten();
     if matches!(t, 3 | 4 | 7 | 8) {
         let sv = if val.is_null_or_undefined() {
-            v8_str(scope, "")
+            v8::String::empty(scope)
         } else {
             let Some(s) = val.to_string(scope) else {
                 return;
@@ -1069,23 +980,52 @@ unsafe extern "C" fn cb_node_text_content_set(info: *const FunctionCallbackInfo)
     if t == 1 {
         maybe_mark_parser_script_started_before_mutation(scope, global, this);
     }
-    if t == 1 && !get_prop(scope, global, "__moCount").is_some_and(|v| v.boolean_value(scope)) {
-        let sv = if val.is_null_or_undefined() {
-            v8_str(scope, "")
+    let mo_k = istr(scope, b"__moCount");
+    let has_mo = global
+        .get(scope, mo_k.into())
+        .is_some_and(|v| v.boolean_value(scope));
+    if t == 1 && !has_mo {
+        let fast_sv = if val.is_null_or_undefined() {
+            None
         } else {
             let Some(s) = val.to_string(scope) else {
                 return;
             };
-            s
+            Some(s)
         };
-        if call_method(scope, ops, "op_set_element_text_fast", &[nid, sv.into()])
-            .is_some_and(|r| r.boolean_value(scope))
-        {
+        let fast_ok = if let Some(nid_i) = nid_i_opt {
+            let text_s = fast_sv
+                .map(|s| s.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            match crate::dom_host::with_dom_host(scope, |h| h.set_element_text_fast(nid_i, &text_s))
+            {
+                Some(ok) => ok,
+                None => {
+                    let sv = fast_sv.unwrap_or_else(|| v8::String::empty(scope));
+                    ops_obj(scope, global)
+                        .and_then(|ops| {
+                            call_method(scope, ops, "op_set_element_text_fast", &[nid, sv.into()])
+                        })
+                        .is_some_and(|r| r.boolean_value(scope))
+                }
+            }
+        } else {
+            let sv = fast_sv.unwrap_or_else(|| v8::String::empty(scope));
+            ops_obj(scope, global)
+                .and_then(|ops| {
+                    call_method(scope, ops, "op_set_element_text_fast", &[nid, sv.into()])
+                })
+                .is_some_and(|r| r.boolean_value(scope))
+        };
+        if fast_ok {
             bump_mutation_epoch(scope, global);
             notify_element_children_changed(scope, global, this);
             return;
         }
     }
+    let Some(ops) = ops_obj(scope, global) else {
+        return;
+    };
     let old_children = call_method(scope, ops, "op_child_nodes", &[nid])
         .and_then(|v| Local::<v8::Array>::try_from(v).ok())
         .unwrap_or_else(|| v8::Array::new(scope, 0));
@@ -1105,17 +1045,23 @@ unsafe extern "C" fn cb_node_text_content_set(info: *const FunctionCallbackInfo)
         let Some(sv) = val.to_string(scope) else {
             return;
         };
-        if !sv.to_rust_string_lossy(scope).is_empty() {
-            if let Some(tn) = call_method(scope, ops, "op_create_text_node", &[sv.into()]) {
+        let s_rust = sv.to_rust_string_lossy(scope);
+        if !s_rust.is_empty() {
+            let tn = crate::dom_host::with_dom_host(scope, |h| h.create_text_node(&s_rust))
+                .map(|id| Local::<v8::Value>::from(v8::Integer::new(scope, id)))
+                .or_else(|| call_method(scope, ops, "op_create_text_node", &[sv.into()]));
+            if let Some(tn) = tn {
                 let _ = call_global(scope, global, "_scanAppend", &[nid, tn, bt.into()]);
                 added.set_index(scope, 0, tn);
             }
         }
     }
-    if get_prop(scope, global, "__moCount").is_some_and(|v| v.boolean_value(scope))
+    if global
+        .get(scope, mo_k.into())
+        .is_some_and(|v| v.boolean_value(scope))
         && (added.length() > 0 || old_children.length() > 0)
     {
-        let cl = v8_str(scope, "childList");
+        let cl = istr(scope, b"childList");
         let _ = call_global(
             scope,
             global,
@@ -1137,35 +1083,14 @@ unsafe extern "C" fn cb_node_text_content_set(info: *const FunctionCallbackInfo)
     }
 }
 
-#[inline]
-pub(super) fn node_value_get_impl(
-    scope: &mut v8::PinScope<'_, '_>,
-    this: Local<'_, v8::Object>,
-    rv: &mut ReturnValue<v8::Value>,
-) {
-    let t = get_prop(scope, this, "nodeType")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
-    if matches!(t, 3 | 4 | 7 | 8) {
-        let global = scope.get_current_context().global(scope);
-        let nid = nid_val(scope, this);
-        let v = ops_obj(scope, global)
-            .and_then(|ops| call_method(scope, ops, "op_text_content", &[nid]))
-            .filter(|x| !x.is_null_or_undefined())
-            .unwrap_or_else(|| v8_str(scope, "").into());
-        rv.set(v);
-    } else {
-        rv.set_null();
-    }
-}
-
 unsafe extern "C" fn cb_node_value_get(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    node_value_get_impl(scope, args.this(), &mut rv);
+    let global = scope.get_current_context().global(scope);
+    node_value_get_impl(scope, global, args.this(), &mut rv);
 }
 
 unsafe extern "C" fn cb_node_value_set(info: *const FunctionCallbackInfo) {
@@ -1174,14 +1099,12 @@ unsafe extern "C" fn cb_node_value_set(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let this = args.this();
-    let t = get_prop(scope, this, "nodeType")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
+    let t = host_or_prop_node_type(scope, this);
     if matches!(t, 3 | 4 | 7 | 8) {
         let global = scope.get_current_context().global(scope);
         let val = args.get(0);
         let sv = if val.is_null_or_undefined() {
-            v8_str(scope, "")
+            v8::String::empty(scope)
         } else {
             let Some(s) = val.to_string(scope) else {
                 return;
@@ -1192,63 +1115,14 @@ unsafe extern "C" fn cb_node_value_set(info: *const FunctionCallbackInfo) {
     }
 }
 
-#[inline]
-pub(super) fn node_parent_node_get_impl(
-    scope: &mut v8::PinScope<'_, '_>,
-    this: Local<'_, v8::Object>,
-    rv: &mut ReturnValue<v8::Value>,
-) {
-    let global = scope.get_current_context().global(scope);
-    if foreign_doc_state(scope, global) != Some(FOREIGN_DOC_NONE)
-        && has_own_prop_bytes(scope, this, b"_isIframeDocRoot")
-        && get_prop(scope, this, "_isIframeDocRoot").is_some_and(|v| v.boolean_value(scope))
-    {
-        if let Some(od) =
-            get_prop(scope, this, "_ownerDoc").filter(|v| v.is_object() && !v.is_null())
-        {
-            rv.set(od);
-            return;
-        }
-    }
-    let nid = nid_val(scope, this);
-    if !nid.is_number() {
-        rv.set_null();
-        return;
-    }
-    let p = ops_obj(scope, global)
-        .and_then(|ops| call_method(scope, ops, "op_parent_node", &[nid]))
-        .filter(|v| v.int32_value(scope).unwrap_or(-1) >= 0);
-    if let Some(pn) = p {
-        rv.set(wrap_node_fast(scope, global, pn));
-    } else {
-        rv.set_null();
-    }
-}
-
 unsafe extern "C" fn cb_node_parent_node_get(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    node_parent_node_get_impl(scope, args.this(), &mut rv);
-}
-
-#[inline]
-pub(super) fn node_parent_elem_get_impl(
-    scope: &mut v8::PinScope<'_, '_>,
-    this: Local<'_, v8::Object>,
-    rv: &mut ReturnValue<v8::Value>,
-) {
-    if let Some(po) =
-        get_prop(scope, this, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        if get_prop(scope, po, "nodeType").and_then(|v| v.int32_value(scope)) == Some(1) {
-            rv.set(po.into());
-            return;
-        }
-    }
-    rv.set_null();
+    let global = scope.get_current_context().global(scope);
+    node_parent_node_get_impl(scope, global, args.this(), &mut rv);
 }
 
 unsafe extern "C" fn cb_node_parent_elem_get(info: *const FunctionCallbackInfo) {
@@ -1257,19 +1131,8 @@ unsafe extern "C" fn cb_node_parent_elem_get(info: *const FunctionCallbackInfo) 
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    node_parent_elem_get_impl(scope, args.this(), &mut rv);
-}
-
-#[inline]
-pub(super) fn node_child_nodes_get_impl(
-    scope: &mut v8::PinScope<'_, '_>,
-    this: Local<'_, v8::Object>,
-    rv: &mut ReturnValue<v8::Value>,
-) {
     let global = scope.get_current_context().global(scope);
-    if let Some(nl) = super::live_collections::get_or_create_child_nodes(scope, global, this) {
-        rv.set(nl);
-    }
+    node_parent_elem_get_impl(scope, global, args.this(), &mut rv);
 }
 
 unsafe extern "C" fn cb_node_child_nodes_get(info: *const FunctionCallbackInfo) {
@@ -1278,36 +1141,8 @@ unsafe extern "C" fn cb_node_child_nodes_get(info: *const FunctionCallbackInfo) 
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    node_child_nodes_get_impl(scope, args.this(), &mut rv);
-}
-
-// mode: 0 = firstChild, 1 = lastChild, 2 = nextSibling, 3 = previousSibling
-#[inline]
-pub(super) fn node_rel_get_impl(
-    scope: &mut v8::PinScope<'_, '_>,
-    this: Local<'_, v8::Object>,
-    mode: i32,
-    rv: &mut ReturnValue<v8::Value>,
-) {
-    let nid = nid_val(scope, this);
-    if !nid.is_number() {
-        rv.set_null();
-        return;
-    }
-    let op_name = match mode {
-        0 => "op_first_child",
-        1 => "op_last_child",
-        2 => "op_next_sibling",
-        _ => "op_prev_sibling",
-    };
     let global = scope.get_current_context().global(scope);
-    if let Some(ops) = ops_obj(scope, global) {
-        if let Some(rn) = call_method(scope, ops, op_name, &[nid]) {
-            rv.set(wrap_node_fast(scope, global, rn));
-            return;
-        }
-    }
-    rv.set_null();
+    node_child_nodes_get_impl(scope, global, args.this(), &mut rv);
 }
 
 unsafe extern "C" fn cb_node_rel_get(info: *const FunctionCallbackInfo) {
@@ -1316,8 +1151,9 @@ unsafe extern "C" fn cb_node_rel_get(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
     let mode = args.data().int32_value(scope).unwrap_or(0);
-    node_rel_get_impl(scope, args.this(), mode, &mut rv);
+    node_rel_get_impl(scope, global, args.this(), mode, &mut rv);
 }
 
 const NODE_CONSTS: [(&str, i32); 18] = [
@@ -1434,6 +1270,7 @@ pub(crate) fn install_node_and_chardata<'s>(
     svg_dmth(scope, np, "insertBefore", 2, cb_node_insert_before, None);
     svg_dmth(scope, np, "contains", 1, cb_node_contains, None);
     svg_dmth(scope, np, "hasChildNodes", 0, cb_node_has_child_nodes, None);
+    tag_node_method(scope, np, "hasChildNodes", 14);
     svg_dmth(scope, np, "cloneNode", 0, cb_node_clone_node, None);
     svg_dmth(
         scope,

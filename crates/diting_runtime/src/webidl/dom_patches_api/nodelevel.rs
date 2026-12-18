@@ -152,6 +152,22 @@ fn nl_resolve_entry_slow<'s>(
 }
 
 #[inline]
+fn read_nl_slot<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    idx_val: Local<'_, v8::Value>,
+) -> Option<Local<'s, v8::Array>> {
+    if !idx_val.is_int32() {
+        return Local::<v8::Array>::try_from(Local::new(scope, idx_val)).ok();
+    }
+    let idx = idx_val.uint32_value(scope)?;
+    let k = dp_istr(scope, b"__diting_patch_slots");
+    let arr = Local::<v8::Array>::try_from(global.get(scope, k.into())?).ok()?;
+    arr.get_index(scope, idx)
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+}
+
+#[inline]
 fn nl_resolve_entry<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     data: Local<'_, v8::Array>,
@@ -168,7 +184,7 @@ fn nl_resolve_entry<'s>(
     let Some(proto) = target.get_prototype(scope) else {
         return data.get_index(scope, 0);
     };
-    if !proto.is_object() || proto.is_null() {
+    if !proto.is_object() {
         return data.get_index(scope, 0);
     }
     let fast_cache = Local::<v8::Map>::try_from(data.get_index(scope, 2)?).ok()?;
@@ -187,9 +203,8 @@ pub(super) unsafe extern "C" fn cb_nodelevel_get(info: *const FunctionCallbackIn
     let mut rv = ReturnValue::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
 
-    let Some(data) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let global = scope.get_current_context().global(scope);
+    let Some(data) = read_nl_slot(scope, global, args.data()) else {
         return;
     };
     let this = args.this();
@@ -198,7 +213,7 @@ pub(super) unsafe extern "C" fn cb_nodelevel_get(info: *const FunctionCallbackIn
     };
     if entry.is_int32() {
         if let Some(tag) = entry.int32_value(scope) {
-            super::super::domcore_node_d2::exec_node_getter_fast(scope, this, tag, &mut rv);
+            super::super::domcore_node_d2::exec_node_getter_fast(scope, global, this, tag, &mut rv);
         }
         return;
     }
@@ -215,9 +230,8 @@ pub(super) unsafe extern "C" fn cb_nodelevel_set(info: *const FunctionCallbackIn
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
 
-    let Some(data) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let global = scope.get_current_context().global(scope);
+    let Some(data) = read_nl_slot(scope, global, args.data()) else {
         return;
     };
     let this = args.this();
@@ -236,15 +250,20 @@ pub(super) unsafe extern "C" fn cb_nodelevel_method(info: *const FunctionCallbac
     let mut rv = ReturnValue::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
 
-    let Some(data) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let global = scope.get_current_context().global(scope);
+    let Some(data) = read_nl_slot(scope, global, args.data()) else {
         return;
     };
     let this = args.this();
     let Some(entry) = nl_resolve_entry(scope, data, this) else {
         return;
     };
+    if entry.is_int32() {
+        if let Some(tag) = entry.int32_value(scope) {
+            super::super::domcore_node_d2::exec_node_method_fast(scope, global, this, tag, &mut rv);
+        }
+        return;
+    }
     if let Ok(mf) = Local::<v8::Function>::try_from(entry) {
         let len = args.length();
         let res = match len {
@@ -344,7 +363,7 @@ pub(super) fn install_owner_docs_hook_and_nodelevel(
         .chain(NL_METHODS.iter().map(|&n| (n, 2)))
         .collect();
     for (name, kind) in all_names {
-        let k: Local<Name> = v8::String::new(scope, name).unwrap().into();
+        let k: Local<Name> = dp_istr(scope, name.as_bytes()).into();
         let Some(base_desc) = get_own_desc(scope, h, np, k) else {
             continue;
         };
@@ -372,7 +391,7 @@ pub(super) fn install_owner_docs_hook_and_nodelevel(
         if primary_table.size() == 0 {
             continue;
         }
-        let base_primary = nl_extract_entry(scope, base_desc, primary_field, kind != 2);
+        let base_primary = nl_extract_entry(scope, base_desc, primary_field, true);
         let Some(slot) = nl_build_slot(scope, global, base_primary, primary_table, np) else {
             continue;
         };
