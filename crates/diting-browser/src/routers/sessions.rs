@@ -1191,12 +1191,12 @@ pub(crate) async fn session_wait_handler(
     axum::extract::Path(id): axum::extract::Path<String>,
     Json(req): Json<SessionWaitRequest>,
 ) -> Result<impl IntoResponse, AppError> {
-    let out = session::send_command(&id, |reply| session::SessionCommand::Wait {
-        selector: req.selector.clone(),
-        predicate: req.predicate.clone(),
-        timeout_ms: req.timeout_ms.clamp(1, 120_000),
-        reply,
-    })
+    let out = session::wait_cooperative(
+        &id,
+        req.selector.clone(),
+        req.predicate.clone(),
+        req.timeout_ms,
+    )
     .await
     .map_err(session_err)?;
     let body: serde_json::Value =

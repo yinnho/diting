@@ -860,15 +860,8 @@ pub async fn login(
             if needs.is_empty() {
                 let timeout = timeout_ms.clamp(1_000, 120_000);
                 let pred = pred.to_string();
-                if let Ok(payload) = crate::session::send_command(&sid, |reply| {
-                    crate::session::SessionCommand::Wait {
-                        selector: None,
-                        predicate: Some(pred),
-                        timeout_ms: timeout,
-                        reply,
-                    }
-                })
-                .await
+                if let Ok(payload) =
+                    crate::session::wait_cooperative(&sid, None, Some(pred), timeout).await
                 {
                     let elapsed_ms = serde_json::from_str::<serde_json::Value>(&payload)
                         .ok()

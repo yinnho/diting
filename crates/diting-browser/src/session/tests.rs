@@ -2633,6 +2633,78 @@ async fn wait_selector_matches_async_inserted_element() {
     assert!(mgr.close_and_wait(&sid).await);
 }
 
+/// A long blocking `wait_cooperative` (e.g. a login flow waiting up to 180s for
+/// a QR scan) must yield the session actor between short slices so concurrent
+/// `/session/:id/qr` eval probes return in milliseconds instead of hanging for
+/// the full wait duration.
+#[tokio::test]
+async fn wait_cooperative_does_not_starve_concurrent_eval() {
+    let sid = {
+        let mut mgr = crate::session::SESSIONS.lock().await;
+        mgr.create(
+            Some("about:blank"),
+            false,
+            vec![],
+            None,
+            None,
+            None,
+            false,
+            false,
+            None,
+        )
+    };
+    // Warm up isolate initialization before timing concurrent eval latency.
+    let _ = crate::session::send_command(&sid, |reply| SessionCommand::Eval {
+        script: "0".to_string(),
+        timeout_ms: Some(5_000),
+        reply,
+    })
+    .await
+    .expect("warm up session");
+
+    let sid_wait = sid.clone();
+    let wait_task = tokio::spawn(async move {
+        crate::session::wait_cooperative(
+            &sid_wait,
+            None,
+            Some("window.__never_arrives === true".to_string()),
+            4_000,
+        )
+        .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+
+    for _ in 0..3 {
+        let t0 = std::time::Instant::now();
+        let val = crate::session::send_command(&sid, |reply| SessionCommand::Eval {
+            script: "1 + 1".to_string(),
+            timeout_ms: Some(5_000),
+            reply,
+        })
+        .await
+        .expect("concurrent eval during cooperative wait");
+        assert_eq!(val, serde_json::json!(2));
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(1_500),
+            "concurrent eval starved behind wait: {:?}",
+            t0.elapsed()
+        );
+    }
+
+    // Satisfy the predicate so the background wait terminates promptly.
+    let _ = crate::session::send_command(&sid, |reply| SessionCommand::Eval {
+        script: "window.__never_arrives = true".to_string(),
+        timeout_ms: Some(5_000),
+        reply,
+    })
+    .await
+    .expect("set predicate true");
+    let out = wait_task.await.unwrap().expect("wait matched");
+    let v: serde_json::Value = serde_json::from_str(&out).expect("wait JSON");
+    assert_eq!(v["matched"], serde_json::json!(true));
+    assert!(crate::session::close_session_and_wait(&sid).await);
+}
+
 /// The failure mode from real usage: a session idled out and the login
 /// state in localStorage was gone. Export from session A, restore into
 /// session B — keys/values with quotes and CJK must survive the trip.

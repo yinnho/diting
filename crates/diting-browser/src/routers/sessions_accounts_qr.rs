@@ -362,6 +362,24 @@ fn allowed_qr_mime(mime: &str) -> Option<&'static str> {
     }
 }
 
+/// Sniff the true raster image MIME type from decoded magic bytes.
+/// Sites like WeChat Shop (`store.weixin.qq.com`) serve JPEG bytes (`/9j/...`)
+/// inside a `data:image/png;base64,...` URI; emitting the real MIME type keeps
+/// responses valid under `X-Content-Type-Options: nosniff`.
+fn sniff_qr_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
 /// Cap encoded QR data-URI payload before base64 decoding (8 MiB b64 ≈ 6 MiB raw).
 const MAX_QR_BASE64_BYTES: usize = 8 * 1024 * 1024;
 
@@ -412,10 +430,11 @@ pub(crate) async fn session_qr_handler(
         }
         .map_err(|e| AppError::Internal(format!("QR decode: {e}")))?
     };
+    let content_type = sniff_qr_mime(&bytes).unwrap_or(mime);
     Ok((
         StatusCode::OK,
         [
-            (axum::http::header::CONTENT_TYPE, mime),
+            (axum::http::header::CONTENT_TYPE, content_type),
             (axum::http::header::CACHE_CONTROL, "no-store"),
             (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
             (
@@ -503,5 +522,25 @@ mod tests {
         assert_eq!(allowed_qr_mime("image/svg+xml; charset=utf-8"), None);
         assert_eq!(allowed_qr_mime("text/html"), None);
         assert_eq!(allowed_qr_mime("application/javascript"), None);
+    }
+
+    #[test]
+    fn qr_mime_sniffs_jpeg_bytes_inside_mislabeled_png_data_uri() {
+        // WeChat Shop serves JPEG bytes (`/9j/...`) under `data:image/png;base64,`.
+        // Sniffing magic bytes ensures `Content-Type` matches `nosniff`.
+        assert_eq!(
+            sniff_qr_mime(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]),
+            Some("image/jpeg")
+        );
+        assert_eq!(
+            sniff_qr_mime(b"\x89PNG\r\n\x1a\n\x00\x00"),
+            Some("image/png")
+        );
+        assert_eq!(sniff_qr_mime(b"GIF89a\x01\x00"), Some("image/gif"));
+        assert_eq!(
+            sniff_qr_mime(b"RIFF\x24\x00\x00\x00WEBP"),
+            Some("image/webp")
+        );
+        assert_eq!(sniff_qr_mime(b"<svg></svg>"), None);
     }
 }

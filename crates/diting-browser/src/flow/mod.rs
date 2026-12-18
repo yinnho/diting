@@ -23,7 +23,8 @@ use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 
 use crate::session::{
-    send_command, ScrollDirection, SessionCommand, SessionError, SessionManager, SESSIONS,
+    send_command, wait_cooperative, ScrollDirection, SessionCommand, SessionError, SessionManager,
+    SESSIONS,
 };
 use tokio::sync::oneshot;
 
@@ -441,7 +442,7 @@ async fn exec_step(
                 return Err("wait: pass selector or predicate".into());
             }
             let text = mgr
-                .send(sid, |reply| C::Wait { selector, predicate, timeout_ms, reply })
+                .wait_cooperative(sid, selector, predicate, timeout_ms)
                 .await
                 .map_err(|e| e.to_string())?;
             serde_json::from_str(&text).map_err(|e| e.to_string())
@@ -948,6 +949,21 @@ impl FlowSessions<'_> {
             return m.send(session_id, make_cmd).await;
         }
         send_command(session_id, make_cmd).await
+    }
+
+    async fn wait_cooperative(
+        &mut self,
+        session_id: &str,
+        selector: Option<String>,
+        predicate: Option<String>,
+        timeout_ms: u64,
+    ) -> Result<String, SessionError> {
+        if let Some(m) = self.0.as_mut() {
+            return m
+                .wait_cooperative(session_id, selector, predicate, timeout_ms)
+                .await;
+        }
+        wait_cooperative(session_id, selector, predicate, timeout_ms).await
     }
 
     async fn close(&mut self, session_id: &str) {
