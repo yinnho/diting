@@ -3,7 +3,7 @@
 
 use v8::{self, Local};
 
-use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
+use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
 use super::dom_wrap_sel_d1h::mk_fn;
 use super::nav_core_d1j::{
     cb_nav_runtime_helper, nav_current_entry, nav_entry_change, nav_loc_href, nav_state_for_global,
@@ -38,11 +38,10 @@ pub(super) fn nav_entry_visible(
 
 pub(super) fn hist_read_seed_urls(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
 ) -> Vec<String> {
     v8::tc_scope!(let tc, scope);
-    let k = v8_str(tc, "history_urls");
-    let val = call_global(tc, global, "_domParse", &[k.into()]);
+    let val = super::v8_util::dom_parse_v8(tc, "history_urls", "", "");
     let mut out = Vec::new();
     if let Some(v) = val.filter(|v| !v.is_null_or_undefined()) {
         let arr_opt = as_arr(v).or_else(|| {
@@ -171,9 +170,8 @@ pub(super) fn nav_ensure_activation<'s>(
     let mut from_index: i32 = -1;
     {
         v8::tc_scope!(let tc, scope);
-        let k = v8_str(tc, "nav_activation");
-        if let Some(v) =
-            call_global(tc, global, "_domParse", &[k.into()]).filter(|v| !v.is_null_or_undefined())
+        if let Some(v) = super::v8_util::dom_parse_v8(tc, "nav_activation", "", "")
+            .filter(|v| !v.is_null_or_undefined())
         {
             let parsed_opt = as_obj(v).or_else(|| {
                 v.is_string()

@@ -619,18 +619,9 @@ fn cdp_set_persona_impl(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::
     set_prop(scope, global, "__vpH", sh80_v.into());
     set_prop(scope, global, "__vpOW", sw_v.into());
     set_prop(scope, global, "__vpOH", sh_v.into());
-    {
-        v8::tc_scope!(let tc, scope);
-        let cmd = v8_str(tc, "set_viewport");
-        let s1_str = sw_v.to_rust_string_lossy(tc);
-        let s2_str = sh80_v.to_rust_string_lossy(tc);
-        let s1 = v8_str(tc, &s1_str);
-        let s2 = v8_str(tc, &s2_str);
-        let _ = call_global(tc, global, "_domRaw", &[cmd.into(), s1.into(), s2.into()]);
-        if tc.has_caught() {
-            tc.reset();
-        }
-    }
+    let s1_str = sw_v.to_rust_string_lossy(scope);
+    let s2_str = sh80_v.to_rust_string_lossy(scope);
+    let _ = super::v8_util::dom_raw_call(scope, "set_viewport", &s1_str, &s2_str);
     let plat = call_global(scope, global, "_fpPlatform", &[])
         .unwrap_or_else(|| v8::undefined(scope).into());
     let cur_hw = get_prop(scope, global, "__diting_hw");
@@ -721,18 +712,9 @@ webidl_cb!(fn cb_cdp_emulation_dispatch(scope, global, args) {
                 "__diting_navSet",
                 &[mtp_k.into(), mtp_v.into()],
             );
-            {
-                v8::tc_scope!(let tc, scope);
-                let cmd = v8_str(tc, "set_viewport");
-                let s1_str = w.to_rust_string_lossy(tc);
-                let s2_str = h.to_rust_string_lossy(tc);
-                let s1 = v8_str(tc, &s1_str);
-                let s2 = v8_str(tc, &s2_str);
-                let _ = call_global(tc, global, "_domRaw", &[cmd.into(), s1.into(), s2.into()]);
-                if tc.has_caught() {
-                    tc.reset();
-                }
-            }
+            let s1_str = w.to_rust_string_lossy(scope);
+            let s2_str = h.to_rust_string_lossy(scope);
+            let _ = super::v8_util::dom_raw_call(scope, "set_viewport", &s1_str, &s2_str);
             cdp_dispatch_resize_and_mq_flush(scope, global);
         }
         1 => {
@@ -840,14 +822,20 @@ webidl_cb!(fn cb_cdp_emulation_dispatch(scope, global, args) {
             };
             let mt_v = v8_str(scope, mt_str);
             set_prop(scope, global, "__diting_mq_media_type", mt_v.into());
-            {
+            let fj_str = if fj.is_null_or_undefined() {
+                String::new()
+            } else {
                 v8::tc_scope!(let tc, scope);
-                let cmd = v8_str(tc, "set_media_env");
-                let _ = call_global(tc, global, "_domRaw", &[cmd.into(), fj, mt_v.into()]);
+                let s = fj
+                    .to_string(tc)
+                    .map(|s| s.to_rust_string_lossy(tc))
+                    .unwrap_or_default();
                 if tc.has_caught() {
                     tc.reset();
                 }
-            }
+                s
+            };
+            let _ = super::v8_util::dom_raw_call(scope, "set_media_env", &fj_str, mt_str);
             let _ = call_global(scope, global, "__diting_mqRecompute", &[]);
             v8::tc_scope!(let tc, scope);
             let _ = call_global(tc, global, "__diting_mqFlush", &[]);

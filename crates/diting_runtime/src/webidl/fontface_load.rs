@@ -1,7 +1,7 @@
 //! Native `FontFace` async loader and `FontFaceSet` sync helpers (replaces
 //! `FONT_HELPERS_JS` `v8::Script::compile` in `fontface_api.rs`).
 
-use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
+use super::blob_form_d1e::{get_prop, set_prop, v8_str};
 use super::convert::new_dom_exception;
 use super::finalize_window::{make_native_fn, wm_get, RawCb};
 use super::fontface_api::call_font_validate;
@@ -162,16 +162,10 @@ pub(super) fn sync_ffs_native(
     let doc_nid = get_prop(tc, ffs_st, "doc")
         .map(|d| doc_nid_of_doc(tc, d))
         .unwrap_or(0);
-    let global = tc.get_current_context().global(tc);
     if let Some(json_s) = v8::json::stringify(tc, out.into()) {
-        let cmd = istr(tc, b"font_sync");
-        let nid_s = v8_str(tc, &doc_nid.to_string());
-        let _ = call_global(
-            tc,
-            global,
-            "_domRaw",
-            &[cmd.into(), nid_s.into(), json_s.into()],
-        );
+        let nid_s = doc_nid.to_string();
+        let payload = json_s.to_rust_string_lossy(tc);
+        let _ = super::v8_util::dom_raw_call(tc, "font_sync", &nid_s, &payload);
     }
     if tc.has_caught() {
         tc.reset();

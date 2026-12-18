@@ -107,21 +107,6 @@ pub(crate) fn live_children_of<'s>(
                     }
                 }
             }
-            return out;
-        }
-        let nid_v: Local<v8::Value> = v8::Integer::new(scope, nid_i).into();
-        if let Some(ids) = ops_obj(scope, global)
-            .and_then(|ops| call_method(scope, ops, "op_child_nodes", &[nid_v]))
-            .and_then(as_arr)
-        {
-            for i in 0..ids.length() {
-                if let Some(id_v) = ids.get_index(scope, i) {
-                    let w = wrap_node(scope, global, id_v);
-                    if w.boolean_value(scope) {
-                        out.push(w);
-                    }
-                }
-            }
         }
         return out;
     }
@@ -215,14 +200,7 @@ pub(crate) fn live_cache_stamp(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) -> Option<(f64, f64, i32)> {
-    let dom_ep = if let Some(ep) = with_dom_host_ref(scope, |h| h.dom_mutation_epoch()) {
-        ep as f64
-    } else {
-        let ops = ops_obj(scope, global)?;
-        call_method(scope, ops, "op_dom_mutation_epoch", &[])
-            .and_then(|v| v.number_value(scope))
-            .filter(|n| !n.is_nan())?
-    };
+    let dom_ep = with_dom_host_ref(scope, |h| h.dom_mutation_epoch())? as f64;
     let js_ep = super::bootstrap_d2::current_mutation_epoch(scope, global);
     let ceil = prop_i32(scope, global, "__parserScriptCeiling").unwrap_or(-1);
     Some((dom_ep, js_ep, ceil))
@@ -1011,29 +989,27 @@ pub(crate) fn collect_descendant_elements_sel<'s>(
     let mut out = Vec::new();
     let has_js_root = prop_i32(scope, root, "nodeType") == Some(9)
         && get_prop(scope, root, "_root").is_some_and(|v| !v.is_undefined());
-    if nid.is_number() && !has_js_root {
-        if let Some(ops) = ops_obj(scope, global) {
-            let sel = v8_str(scope, selector);
-            if let Some(raw_ids) =
-                call_method(scope, ops, "op_query_selector_all", &[nid, sel.into()])
+    if let Some(root_nid) = nid.is_number().then(|| nid.int32_value(scope)).flatten() {
+        if !has_js_root {
+            if let Some(Ok(ids)) =
+                with_dom_host_ref(scope, |h| h.query_selector_all(root_nid, selector))
             {
-                let raw_arr: Local<v8::Value> = if raw_ids.boolean_value(scope) {
-                    raw_ids
-                } else {
-                    v8::Array::new(scope, 0).into()
-                };
-                let vis = call_global(scope, global, "_parserVisibleIds", &[raw_arr])
-                    .and_then(as_arr)
-                    .unwrap_or_else(|| v8::Array::new(scope, 0));
-                for i in 0..vis.length() {
+                let filter = super::domcore_elem_query_d2::parser_script_filter(scope, global);
+                for id in ids {
                     if scope.is_execution_terminating() {
                         return Vec::new();
                     }
-                    if let Some(iv) = vis.get_index(scope, i) {
-                        let w = wrap_elem(scope, global, iv);
-                        if let Some(eo) = as_obj(w) {
-                            out.push(eo);
+                    let iv: Local<v8::Value> = v8::Integer::new(scope, id).into();
+                    if let Some((ceil, map_v)) = filter {
+                        if super::domcore_elem_query_d2::parser_map_idx(scope, map_v, iv)
+                            .is_some_and(|idx| idx > ceil)
+                        {
+                            continue;
                         }
+                    }
+                    let w = wrap_elem(scope, global, iv);
+                    if let Some(eo) = as_obj(w) {
+                        out.push(eo);
                     }
                 }
                 return out;

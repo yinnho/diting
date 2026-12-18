@@ -75,20 +75,20 @@ fn call_dom_walk<'s>(
             _ => iframe_root,
         }
     };
-    let dk = istr(scope, b"_dom");
-    let wk = istr(scope, b"_wrap");
-    let dom_fn = as_fn(global.get(scope, dk.into())?)?;
-    let wrap_fn = as_fn(global.get(scope, wk.into())?)?;
     let rnid = effective_root.get(scope, nk.into())?;
     let cnid = cur.get(scope, nk.into())?;
     if !rnid.is_number() || !cnid.is_number() {
         return None;
     }
-    let op_v: Local<v8::Value> = v8::String::new(scope, op).unwrap().into();
-    let raw = dom_fn.call(scope, global.into(), &[op_v, rnid, cnid])?;
-    let num = raw.number_value(scope)?;
-    let num_v: Local<v8::Value> = v8::Number::new(scope, num).into();
-    let wrapped = wrap_fn.call(scope, global.into(), &[num_v])?;
+    let rnid_s = rnid.to_string(scope)?.to_rust_string_lossy(scope);
+    let cnid_s = cnid.to_string(scope)?.to_rust_string_lossy(scope);
+    let raw = super::v8_util::dom_raw_call(scope, op, &rnid_s, &cnid_s)?;
+    let num: i32 = raw.trim().parse().ok()?;
+    if num < 0 {
+        return None;
+    }
+    let num_v: Local<v8::Value> = v8::Integer::new(scope, num).into();
+    let wrapped = super::domcore_node_d2::wrap_node(scope, global, num_v);
     as_obj(wrapped)
 }
 

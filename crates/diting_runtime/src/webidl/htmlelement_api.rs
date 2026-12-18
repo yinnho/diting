@@ -222,17 +222,9 @@ webidl_cb!(pub(super) fn cb_const_get(scope, args, mut rv) {
             }
             super::domcore_node_d2::nid_i32(scope, args.this())
                 .and_then(|nid| {
-                    let ops = super::domcore_node_d2::ops_obj(scope, global)?;
-                    let cmd = super::blob_form_d1e::v8_str(scope, "assigned_slot_open");
-                    let ns = super::blob_form_d1e::v8_str(scope, &nid.to_string());
-                    let emp = super::blob_form_d1e::v8_str(scope, "");
-                    let raw = super::blob_form_d1e::call_method(
-                        scope,
-                        ops,
-                        "op_dom",
-                        &[cmd.into(), ns.into(), emp.into()],
-                    )?;
-                    let slot_nid = raw.to_rust_string_lossy(scope).parse::<i32>().ok()?;
+                    let ns = nid.to_string();
+                    let raw = super::v8_util::dom_raw_call(scope, "assigned_slot_open", &ns, "")?;
+                    let slot_nid = raw.parse::<i32>().ok()?;
                     if slot_nid < 0 {
                         return None;
                     }
@@ -1112,58 +1104,36 @@ fn replace_html_child_outer_html(
     el: Local<'_, v8::Object>,
     html_js: Local<'_, v8::String>,
 ) {
-    let Some(ops) = super::domcore_node_d2::ops_obj(scope, global) else {
+    let Some(ref_id) = super::domcore_node_d2::nid_i32(scope, el) else {
         return;
     };
-    let this_nid = super::domcore_node_d2::nid_val(scope, el);
-    let Some(ref_id) = this_nid.int32_value(scope) else {
-        return;
-    };
-    let parent_nid_i32 = call_m(scope, ops, "op_parent_node", &[this_nid])
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
+    let parent_nid_i32 =
+        crate::dom_host::with_dom_host_ref(scope, |h| h.parent_node(ref_id)).unwrap_or(-1);
     if parent_nid_i32 < 0 {
         return;
     }
-    let tv = istr(scope, b"html");
-    let xhtml_ns = istr(scope, b"http://www.w3.org/1999/xhtml");
-    let Some(eid) = call_m(
-        scope,
-        ops,
-        "op_create_element",
-        &[tv.into(), xhtml_ns.into()],
-    )
-    .and_then(|v| v.int32_value(scope))
+    let Some(eid) = crate::dom_host::with_dom_host_ref(scope, |h| {
+        h.create_element("html", "http://www.w3.org/1999/xhtml")
+    })
     .filter(|&id| id >= 0) else {
         return;
     };
-    let holder_nid_v: Local<v8::Value> = v8::Integer::new(scope, eid).into();
-    let sih = istr(scope, b"set_inner_html");
-    if super::blob_form_d1e::call_global(
-        scope,
-        global,
-        "_dom",
-        &[sih.into(), holder_nid_v, html_js.into()],
-    )
-    .is_none()
-    {
+    let html_s = html_js.to_rust_string_lossy(scope);
+    if super::v8_util::dom_raw_call(scope, "set_inner_html", &eid.to_string(), &html_s).is_none() {
         return;
     }
-    if let Some(child_ids_arr) =
-        call_m(scope, ops, "op_child_nodes", &[holder_nid_v]).and_then(as_arr)
-    {
+    if let Some(child_ids) = crate::dom_host::with_dom_host_ref(scope, |h| h.child_nids(eid)) {
         let p_nid_v: Local<v8::Value> = v8::Integer::new(scope, parent_nid_i32).into();
-        for i in 0..child_ids_arr.length() {
-            if let Some(cid) = child_ids_arr.get_index(scope, i) {
-                if !super::domcore_elem_query_d2::insert_adj_node_native(
-                    scope,
-                    global,
-                    p_nid_v,
-                    Some(ref_id),
-                    cid,
-                ) {
-                    return;
-                }
+        for cid in child_ids {
+            let cid_v: Local<v8::Value> = v8::Integer::new(scope, cid).into();
+            if !super::domcore_elem_query_d2::insert_adj_node_native(
+                scope,
+                global,
+                p_nid_v,
+                Some(ref_id),
+                cid_v,
+            ) {
+                return;
             }
         }
     }

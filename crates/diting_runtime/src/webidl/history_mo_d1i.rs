@@ -176,31 +176,14 @@ fn hist_ensure_seed(
         return;
     }
     set_prop_bool(scope, hst, "seeded", true);
-    let (p, t) = {
-        v8::tc_scope!(let tc, scope);
-        let kp = v8_str(tc, "history_pos");
-        let kt = v8_str(tc, "history_total");
-        let raw_p = call_global(tc, global, "_domParse", &[kp.into()])
-            .filter(|v| !v.is_null_or_undefined())
-            .map(|v| v.to_rust_string_lossy(tc))
-            .unwrap_or_default();
-        let raw_t = call_global(tc, global, "_domParse", &[kt.into()])
-            .filter(|v| !v.is_null_or_undefined())
-            .map(|v| v.to_rust_string_lossy(tc))
-            .unwrap_or_default();
-        if tc.has_caught() {
-            tc.reset();
-            (0usize, 1usize)
-        } else {
-            let p_val = raw_p.trim().parse::<isize>().unwrap_or(0).max(0) as usize;
-            let t_val = raw_t
-                .trim()
-                .parse::<isize>()
-                .unwrap_or(1)
-                .max((p_val + 1) as isize) as usize;
-            (p_val, t_val)
-        }
-    };
+    let raw_p = super::v8_util::dom_raw_call(scope, "history_pos", "", "").unwrap_or_default();
+    let raw_t = super::v8_util::dom_raw_call(scope, "history_total", "", "").unwrap_or_default();
+    let p = raw_p.trim().parse::<isize>().unwrap_or(0).max(0) as usize;
+    let t = raw_t
+        .trim()
+        .parse::<isize>()
+        .unwrap_or(1)
+        .max((p + 1) as isize) as usize;
     let Some(stack) = prop_arr(scope, hst, "stack") else {
         return;
     };
@@ -354,10 +337,7 @@ fn hist_sync_css_target(
         .map(|v| v.to_rust_string_lossy(tc))
     {
         let stripped = hash.strip_prefix('#').unwrap_or(&hash);
-        let cmd = v8_str(tc, "set_css_target");
-        let sv = v8_str(tc, stripped);
-        let empty = v8_str(tc, "");
-        let _ = call_global(tc, global, "_dom", &[cmd.into(), sv.into(), empty.into()]);
+        let _ = super::v8_util::dom_raw_call(tc, "set_css_target", stripped, "");
     }
     if tc.has_caught() {
         tc.reset();

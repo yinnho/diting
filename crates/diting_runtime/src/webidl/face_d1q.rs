@@ -35,7 +35,7 @@ fn face_ever(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) ->
 
 pub(crate) fn dom_cmd_nid(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
     cmd: &str,
     arg2: &str,
@@ -47,10 +47,8 @@ pub(crate) fn dom_cmd_nid(
     if nid < 0 {
         return;
     }
-    let c = v8_str(scope, cmd);
-    let a1 = v8_str(scope, &nid.to_string());
-    let a2 = v8_str(scope, arg2);
-    let _ = call_global(scope, global, "_dom", &[c.into(), a1.into(), a2.into()]);
+    let nid_s = nid.to_string();
+    let _ = super::v8_util::dom_raw_call(scope, cmd, &nid_s, arg2);
 }
 
 pub(crate) fn face_mark_if_needed(

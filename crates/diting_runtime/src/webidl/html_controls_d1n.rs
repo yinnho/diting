@@ -27,8 +27,8 @@ pub(crate) fn html_controls_d1n_external_refs() -> [RawCb; 8] {
 }
 
 use super::v8_util::{
-    as_obj, idx_obj, parse_array_index as parse_select_idx, prop_f64, prop_fn, prop_obj,
-    prop_str_lossy, prop_u32, set_prop_f64, set_prop_str, webidl_cb,
+    as_obj, idx_obj, parse_array_index as parse_select_idx, prop_fn, prop_obj, prop_str_lossy,
+    prop_u32, set_prop_str, webidl_cb,
 };
 
 webidl_cb!(fn cb_select_px_get(scope, args, mut rv) {
@@ -96,8 +96,7 @@ pub(super) fn input_type(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Obj
 }
 
 fn bump_mutation_epoch(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
-    let cur = prop_f64(scope, global, "_ditingMutationEpoch").unwrap_or(0.0);
-    set_prop_f64(scope, global, "_ditingMutationEpoch", cur + 1.0);
+    super::bootstrap_d2::bump_mutation_epoch(scope, global);
 }
 
 pub(super) fn ops_obj<'s>(

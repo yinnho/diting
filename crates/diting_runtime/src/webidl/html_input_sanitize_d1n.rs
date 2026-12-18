@@ -453,11 +453,11 @@ pub(super) fn resolve_control_form_owner<'s>(
     // Only honor the `form` content attribute when `ctrl` is connected!
     // When disconnected, ignore the `form` attribute and associate with the
     // nearest ancestor `<form>` element.
-    let is_connected = if let (Some(ops), Some(nid)) = (
-        ops_obj(scope, global),
-        get_prop(scope, ctrl, "_nid").filter(|v| v.is_number()),
-    ) {
-        call_method(scope, ops, "op_is_connected", &[nid]).is_some_and(|v| v.boolean_value(scope))
+    let is_connected = if let Some(nid) = get_prop(scope, ctrl, "_nid")
+        .filter(|v| v.is_number())
+        .and_then(|v| v.int32_value(scope))
+    {
+        crate::dom_host::with_dom_host_ref(scope, |h| h.is_connected(nid)).unwrap_or(false)
     } else {
         prop_bool(scope, ctrl, "isConnected")
     };
@@ -477,21 +477,17 @@ pub(super) fn resolve_control_form_owner<'s>(
             return v8::null(scope).into();
         };
         let is_html_form = |sc: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>| -> bool {
-            // Query via `_OPS` using `_nid` so we NEVER invoke `HTMLFormElement` Proxy
+            // Query via `DomHost` using `_nid` so we NEVER invoke `HTMLFormElement` Proxy
             // named-property traps (which call `form.elements` -> `resolve_control_form_owner`!).
-            if let (Some(ops), Some(enid)) = (
-                ops_obj(sc, global),
-                get_prop(sc, el, "_nid").filter(|v| v.is_number()),
-            ) {
-                let ns_ok = call_method(sc, ops, "op_namespace_uri", &[enid])
-                    .filter(|v| v.is_string())
-                    .is_some_and(|v| v.to_rust_string_lossy(sc) == "http://www.w3.org/1999/xhtml");
-                if !ns_ok {
-                    return false;
-                }
-                if let Some(tag_v) = call_method(sc, ops, "op_tag_name", &[enid]) {
-                    return tag_v.to_rust_string_lossy(sc).eq_ignore_ascii_case("form");
-                }
+            if let Some(enid) = get_prop(sc, el, "_nid")
+                .filter(|v| v.is_number())
+                .and_then(|v| v.int32_value(sc))
+            {
+                return crate::dom_host::with_dom_host_ref(sc, |h| {
+                    h.namespace_uri(enid).as_deref() == Some("http://www.w3.org/1999/xhtml")
+                        && h.raw_tag_name(enid).eq_ignore_ascii_case("form")
+                })
+                .unwrap_or(false);
             }
             false
         };

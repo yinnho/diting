@@ -9,7 +9,7 @@
 use v8::Local;
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, v8_str};
-use super::domcore_node_d2::{nid_val, ops_obj, sr_slot_arr};
+use super::domcore_node_d2::{nid_val, sr_slot_arr};
 use super::v8_util::{as_arr, as_obj, istr, prop_bool, prop_fn, prop_obj};
 
 #[inline]
@@ -104,15 +104,12 @@ pub(super) fn run_post_scan_csp_and_prefetch(
 }
 
 pub(super) fn sync_doc_base_uri(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
-    if let (Some(ops), Some(doc_base)) = (
-        ops_obj(scope, global),
-        prop_obj(scope, global, "document")
-            .and_then(|d| get_prop(scope, d, "baseURI"))
-            .filter(|v| v.is_string()),
-    ) {
-        let cmd = v8_str(scope, "script_ctx_sync_doc_base");
-        let em = v8_str(scope, "");
-        let _ = call_method(scope, ops, "op_dom", &[cmd.into(), doc_base, em.into()]);
+    if let Some(doc_base) = prop_obj(scope, global, "document")
+        .and_then(|d| get_prop(scope, d, "baseURI"))
+        .filter(|v| v.is_string())
+    {
+        let base_s = doc_base.to_rust_string_lossy(scope);
+        let _ = super::v8_util::dom_raw_call(scope, "script_ctx_sync_doc_base", &base_s, "");
     }
 }
 

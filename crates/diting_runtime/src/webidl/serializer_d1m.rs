@@ -117,15 +117,13 @@ webidl_cb!(fn cb_xml_build_tree(scope, args, mut rv) {
                 rv.set_null();
                 return;
             };
-            let data = v8_str(tc, &s[i + 9..i + 9 + e]);
-            let Some(nid) = call_method(tc, ops, "op_create_text_node", &[data.into()]) else {
+            let Some(nid_i) =
+                crate::dom_host::with_dom_host_ref(tc, |h| h.create_text_node(&s[i + 9..i + 9 + e]))
+            else {
                 rv.set_null();
                 return;
             };
-            let Some(nid_i) = nid.int32_value(tc) else {
-                rv.set_null();
-                return;
-            };
+            let nid: Local<v8::Value> = v8::Integer::new(tc, nid_i).into();
             let Some(cdata) = super::dom_wrap_sel_d1h::mint_cdata(tc, global, nid_i) else {
                 rv.set_null();
                 return;
@@ -152,16 +150,15 @@ webidl_cb!(fn cb_xml_build_tree(scope, args, mut rv) {
                 None => (body, ""),
             };
             if let (Some(&parent), false) = (stack.last(), target.is_empty()) {
-                let dv = v8_str(tc, pi_data);
-                if let Some(pid) = call_method(tc, ops, "op_create_text_node", &[dv.into()]) {
-                    if let Some(pid_i) = pid.int32_value(tc) {
-                        let tv = v8_str(tc, target);
-                        if let Some(pin) =
-                            super::dom_wrap_sel_d1h::mint_pi(tc, global, pid_i, tv.into())
-                        {
-                            crate::dom_wrapper::wrapper_insert_strong(tc, pid_i, pin);
-                            let _ = call_method(tc, parent, "appendChild", &[pin.into()]);
-                        }
+                if let Some(pid_i) =
+                    crate::dom_host::with_dom_host_ref(tc, |h| h.create_text_node(pi_data))
+                {
+                    let tv = v8_str(tc, target);
+                    if let Some(pin) =
+                        super::dom_wrap_sel_d1h::mint_pi(tc, global, pid_i, tv.into())
+                    {
+                        crate::dom_wrapper::wrapper_insert_strong(tc, pid_i, pin);
+                        let _ = call_method(tc, parent, "appendChild", &[pin.into()]);
                     }
                 }
             }
@@ -281,13 +278,14 @@ webidl_cb!(fn cb_xml_build_tree(scope, args, mut rv) {
                 }
             }
             let ns = ns_scope.ns_for(qname);
-            let qv = v8_str(tc, qname);
             let nsv = v8_str(tc, &ns);
-            let Some(nid) = call_method(tc, ops, "op_create_element", &[qv.into(), nsv.into()])
+            let Some(nid_i) =
+                crate::dom_host::with_dom_host_ref(tc, |h| h.create_element(qname, &ns))
             else {
                 rv.set_null();
                 return;
             };
+            let nid: Local<v8::Value> = v8::Integer::new(tc, nid_i).into();
             let Some(el) = call_global(tc, global, "_wrapEl", &[nid]).and_then(as_obj) else {
                 rv.set_null();
                 return;

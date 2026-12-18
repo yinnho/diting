@@ -240,11 +240,8 @@ fn rust_resources<'s>(
         if let Some(s) = from_op {
             s
         } else {
-            let cmd = v8_str(tc, "resource_timings");
-            let emp = v8_str(tc, "");
-            call_global(tc, global, "_domRaw", &[cmd.into(), emp.into(), emp.into()])
-                .filter(|v| v.boolean_value(tc))
-                .map(|v| v.to_rust_string_lossy(tc))
+            super::v8_util::dom_raw_call(tc, "resource_timings", "", "")
+                .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "[]".to_string())
         }
     };
@@ -758,10 +755,7 @@ webidl_cb!(fn cb_perf_method(scope, global, args, mut rv) {
             // clearResourceTimings()
             let empty = v8::Array::new(scope, 0);
             set_prop(scope, ps, "_resources", empty.into());
-            v8::tc_scope!(let tc, scope);
-            let cmd = v8_str(tc, "resource_timings_clear");
-            let emp = v8_str(tc, "");
-            let _ = call_global(tc, global, "_domRaw", &[cmd.into(), emp.into(), emp.into()]);
+            let _ = super::v8_util::dom_raw_call(scope, "resource_timings_clear", "", "");
         }
         10 => {
             // _recordResource(o)

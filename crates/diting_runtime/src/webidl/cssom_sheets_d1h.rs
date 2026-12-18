@@ -69,8 +69,8 @@ webidl_cb!(fn cb_ext_sheets_map_set(scope, global, args) {
 
 pub(super) use super::v8_util::read_slot_obj;
 use super::v8_util::{
-    as_arr, as_fn, as_obj, as_str, idx_i32, idx_obj, prop_arr, prop_bool, prop_f64, prop_fn,
-    prop_i32, prop_obj, prop_set, prop_str, set_prop_bool, set_prop_f64, set_prop_str, webidl_cb,
+    as_arr, as_fn, as_obj, as_str, idx_i32, idx_obj, prop_arr, prop_bool, prop_fn, prop_i32,
+    prop_obj, prop_set, prop_str, set_prop_bool, set_prop_str, webidl_cb,
 };
 
 // ============================================================================
@@ -203,11 +203,8 @@ pub(crate) fn detach_style_sheet_obj(
     let undef = v8::undefined(scope);
     set_prop(scope, el, "_sheetObj", undef.into());
     if let Some(nid) = prop_i32(scope, el, "_nid") {
-        v8::tc_scope!(let tc, scope);
-        let cmd = v8_str(tc, "ext_sheet_put");
-        let k = v8_str(tc, &format!("\u{0}style:{nid}"));
-        let e = v8_str(tc, "");
-        let _ = call_global(tc, global, "_domRaw", &[cmd.into(), k.into(), e.into()]);
+        let k = format!("\u{0}style:{nid}");
+        let _ = super::v8_util::dom_raw_call(scope, "ext_sheet_put", &k, "");
     }
 }
 
@@ -227,11 +224,8 @@ pub(super) fn detach_link_sheet_obj(
     let undef = v8::undefined(scope);
     set_prop(scope, el, "_sheetObj", undef.into());
     if let Some(nid) = prop_i32(scope, el, "_nid") {
-        v8::tc_scope!(let tc, scope);
-        let cmd = v8_str(tc, "ext_sheet_put");
-        let k = v8_str(tc, &format!("\u{0}link:{nid}"));
-        let e = v8_str(tc, "");
-        let _ = call_global(tc, global, "_domRaw", &[cmd.into(), k.into(), e.into()]);
+        let k = format!("\u{0}link:{nid}");
+        let _ = super::v8_util::dom_raw_call(scope, "ext_sheet_put", &k, "");
     }
 }
 
@@ -478,7 +472,7 @@ webidl_cb!(pub(crate) fn cb_css_stylesheet_ctor(scope, global, args) {
 
 fn ext_sheet_bodies_impl<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     state: Local<'_, v8::Object>,
 ) -> Local<'s, v8::Object> {
     if let Some(cached) = prop_obj(scope, state, "extMap") {
@@ -486,23 +480,15 @@ fn ext_sheet_bodies_impl<'s>(
     }
     let map_obj = {
         v8::tc_scope!(let tc, scope);
-        let c = v8_str(tc, "ext_sheets");
-        let e = v8_str(tc, "");
-        let raw = call_global(tc, global, "_domRaw", &[c.into(), e.into(), e.into()]);
+        let parsed = super::v8_util::dom_raw_v8(tc, "ext_sheets", "", "")
+            .and_then(as_str)
+            .and_then(|s| v8::json::parse(tc, s))
+            .and_then(as_obj);
         if tc.has_caught() {
             tc.reset();
             v8::Object::new(tc)
         } else {
-            let parsed = raw
-                .and_then(as_str)
-                .and_then(|s| v8::json::parse(tc, s))
-                .and_then(as_obj);
-            if tc.has_caught() {
-                tc.reset();
-                v8::Object::new(tc)
-            } else {
-                parsed.unwrap_or_else(|| v8::Object::new(tc))
-            }
+            parsed.unwrap_or_else(|| v8::Object::new(tc))
         }
     };
     set_prop(scope, state, "extMap", map_obj.into());
@@ -651,12 +637,9 @@ webidl_cb!(fn cb_element_sheet(scope, global, args, mut rv) {
                     .filter(|v| !v.is_null_or_undefined())
                     .is_some_and(|nid_v| {
                         let nid_s = nid_v.to_rust_string_lossy(scope);
-                        v8::tc_scope!(let tc, scope);
-                        let c = v8_str(tc, "has_ext_sheet");
-                        let k = v8_str(tc, &format!("\0style:{nid_s}"));
-                        let e = v8_str(tc, "");
-                        call_global(tc, global, "_domRaw", &[c.into(), k.into(), e.into()])
-                            .is_some_and(|v| v.to_rust_string_lossy(tc) == "true")
+                        let k = format!("\0style:{nid_s}");
+                        super::v8_util::dom_raw_call(scope, "has_ext_sheet", &k, "")
+                            .is_some_and(|s| s == "true")
                     });
                 if active {
                     rv.set(existing.into());
@@ -782,12 +765,9 @@ webidl_cb!(fn cb_element_sheet(scope, global, args, mut rv) {
                     .filter(|v| !v.is_null_or_undefined())
                     .is_some_and(|nid_v| {
                         let nid_s = nid_v.to_rust_string_lossy(scope);
-                        v8::tc_scope!(let tc, scope);
-                        let c = v8_str(tc, "has_ext_sheet");
-                        let k = v8_str(tc, &format!("\0link:{nid_s}"));
-                        let e = v8_str(tc, "");
-                        call_global(tc, global, "_domRaw", &[c.into(), k.into(), e.into()])
-                            .is_some_and(|v| v.to_rust_string_lossy(tc) == "true")
+                        let k = format!("\0link:{nid_s}");
+                        super::v8_util::dom_raw_call(scope, "has_ext_sheet", &k, "")
+                            .is_some_and(|s| s == "true")
                     });
                 if active {
                     rv.set(existing.into());
@@ -1023,10 +1003,7 @@ pub(super) fn call_dom_state_op<'s>(
             | "op_set_active_node"
             | "op_set_user_interacted"
     ) {
-        let cur = prop_f64(scope, global, "_ditingMutationEpoch")
-            .filter(|n| n.is_finite())
-            .unwrap_or(0.0);
-        set_prop_f64(scope, global, "_ditingMutationEpoch", cur + 1.0);
+        super::bootstrap_d2::bump_mutation_epoch(scope, global);
     }
     res
 }

@@ -92,17 +92,9 @@ match tag {
             }
             let out = super::domcore_node_d2::nid_i32(scope, this)
                 .and_then(|nid| {
-                    let ops = super::domcore_node_d2::ops_obj(scope, global)?;
-                    let cmd = super::blob_form_d1e::v8_str(scope, "assigned_slot_open");
-                    let ns = super::blob_form_d1e::v8_str(scope, &nid.to_string());
-                    let emp = super::blob_form_d1e::v8_str(scope, "");
-                    let raw = super::blob_form_d1e::call_method(
-                        scope,
-                        ops,
-                        "op_dom",
-                        &[cmd.into(), ns.into(), emp.into()],
-                    )?;
-                    let slot_nid = raw.to_rust_string_lossy(scope).parse::<i32>().ok()?;
+                    let ns = nid.to_string();
+                    let raw = super::v8_util::dom_raw_call(scope, "assigned_slot_open", &ns, "")?;
+                    let slot_nid = raw.parse::<i32>().ok()?;
                     if slot_nid < 0 {
                         return None;
                     }

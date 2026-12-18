@@ -176,7 +176,7 @@ pub(super) fn mutation_epoch(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) -> f64 {
-    prop_f64(scope, global, "_ditingMutationEpoch").unwrap_or(0.0)
+    super::bootstrap_d2::current_mutation_epoch(scope, global)
 }
 
 pub(super) use super::v8_util::date_now;
@@ -775,20 +775,16 @@ pub(super) fn animation_check_in(
                     .unwrap_or(1)
                     != 0;
                 if has_elem_child {
-                    for sel in ["[class]", "[style]"] {
-                        let sv = v8_str(tc, sel);
-                        if let Some(ids) =
-                            call_method(tc, ops, "op_query_selector_all", &[rnid, sv.into()])
-                                .and_then(as_arr)
-                        {
-                            let ilen = ids.length();
-                            for i in 0..ilen {
-                                if wlen >= 128 {
-                                    break;
-                                }
-                                if let Some(idv) = ids.get_index(tc, i) {
-                                    let num = idv.number_value(tc).unwrap_or(0.0);
-                                    let nv = v8::Number::new(tc, num);
+                    if let Some(rnid_i) = rnid.int32_value(tc) {
+                        for sel in ["[class]", "[style]"] {
+                            if let Some(Ok(ids)) = crate::dom_host::with_dom_host_ref(tc, |h| {
+                                h.query_selector_all(rnid_i, sel)
+                            }) {
+                                for id in ids {
+                                    if wlen >= 128 {
+                                        break;
+                                    }
+                                    let nv = v8::Integer::new(tc, id);
                                     if let Some(el) =
                                         call_global(tc, global, "_wrapEl", &[nv.into()])
                                     {
@@ -799,9 +795,9 @@ pub(super) fn animation_check_in(
                                     }
                                 }
                             }
-                        }
-                        if wlen >= 128 {
-                            break;
+                            if wlen >= 128 {
+                                break;
+                            }
                         }
                     }
                 }

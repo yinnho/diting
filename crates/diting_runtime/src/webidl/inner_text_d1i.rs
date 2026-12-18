@@ -4,13 +4,13 @@
 
 use v8::{self, Local};
 
-use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
+use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
 use super::dom_shims_d1c::install_hidden_val;
 use super::dom_wrap_sel_d1h::mk_fn;
 use super::finalize_window::RawCb;
 use super::v8_util::{
-    as_obj, as_str, idx_obj, prop_bool, prop_fn, prop_i32, prop_obj, prop_str, prop_str_lossy,
-    prop_u32, set_prop_bool, set_prop_str, webidl_cb,
+    as_obj, idx_obj, prop_bool, prop_fn, prop_i32, prop_obj, prop_str, prop_str_lossy, prop_u32,
+    set_prop_bool, set_prop_str, webidl_cb,
 };
 
 pub(crate) fn inner_text_d1i_external_refs() -> [RawCb; 3] {
@@ -154,26 +154,18 @@ fn collapse_html_spaces(s: &str) -> String {
 
 fn it_cascade_impl<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
     v8::tc_scope!(let tc, scope);
     let nid = get_prop(tc, el, "_nid").filter(|v| !v.is_null_or_undefined())?;
     let nid_i = nid.int32_value(tc).unwrap_or(0);
-    let cmd = v8_str(tc, "inner_text_style");
-    let ns = v8_str(tc, &nid_i.to_string());
-    let empty = v8_str(tc, "");
-    let raw = call_global(
-        tc,
-        global,
-        "_domRaw",
-        &[cmd.into(), ns.into(), empty.into()],
-    )
-    .and_then(as_str)?;
-    let raw_s = raw.to_rust_string_lossy(tc);
+    let ns = nid_i.to_string();
+    let raw_s = super::v8_util::dom_raw_call(tc, "inner_text_style", &ns, "")?;
     if raw_s.is_empty() || raw_s == "null" {
         return None;
     }
+    let raw = v8_str(tc, &raw_s);
     let parsed = v8::json::parse(tc, raw).and_then(as_obj);
     if tc.has_caught() {
         tc.reset();

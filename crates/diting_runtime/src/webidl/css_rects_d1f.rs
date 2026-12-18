@@ -25,7 +25,7 @@ pub(crate) fn css_rects_d1f_external_refs() -> [RawCb; 5] {
 
 use super::v8_util::{
     as_arr, as_fn, as_map, as_obj, idx_f64, mark_native_val as mark_native, prop_bool, prop_f64,
-    prop_i32, prop_obj, prop_to_str, prop_u32, set_prop_f64, webidl_cb,
+    prop_i32, prop_obj, prop_to_str, prop_u32, webidl_cb,
 };
 
 // ============================================================================
@@ -449,8 +449,7 @@ webidl_cb!(fn cb_css_register_property(scope, global, args) {
             );
         }
     }
-    let cur_ep = prop_f64(scope, global, "_ditingMutationEpoch").unwrap_or(0.0);
-    set_prop_f64(scope, global, "_ditingMutationEpoch", cur_ep + 1.0);
+    super::bootstrap_d2::bump_mutation_epoch(scope, global);
 });
 
 pub fn install_css_register(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
@@ -498,20 +497,8 @@ fn get_scroll_xy(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>
         .filter(|v| !v.is_null_or_undefined())
         .and_then(|v| v.int32_value(scope))
         .unwrap_or(0);
-    if let Some(ops_v) = get_prop(scope, global, "_OPS") {
-        if let Some(ops) = as_obj(ops_v) {
-            let nid_v = v8::Integer::new(scope, nid);
-            let t = v8::Boolean::new(scope, true);
-            let sx = call_method(scope, ops, "op_get_scroll_x", &[nid_v.into(), t.into()])
-                .and_then(|v| v.number_value(scope))
-                .unwrap_or(0.0);
-            let sy = call_method(scope, ops, "op_get_scroll_y", &[nid_v.into(), t.into()])
-                .and_then(|v| v.number_value(scope))
-                .unwrap_or(0.0);
-            return (sx, sy);
-        }
-    }
-    (0.0, 0.0)
+    crate::dom_host::with_dom_host_ref(scope, |h| (h.scroll_x(nid, true), h.scroll_y(nid, true)))
+        .unwrap_or((0.0, 0.0))
 }
 
 fn make_rect<'s>(
@@ -553,37 +540,24 @@ fn make_rect<'s>(
 
 fn ask_rects(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     cmd: &str,
     nid: Local<'_, v8::Value>,
     arg: &str,
 ) -> Option<Vec<[f64; 4]>> {
     v8::tc_scope!(let tc, scope);
-    let cmd_v = v8_str(tc, cmd);
-    let nid_s = nid.to_string(tc)?;
-    let arg_v = v8_str(tc, arg);
-    let raw = call_global(
-        tc,
-        global,
-        "_domRaw",
-        &[cmd_v.into(), nid_s.into(), arg_v.into()],
-    );
+    let nid_s = nid.to_string(tc)?.to_rust_string_lossy(tc);
+    let raw = super::v8_util::dom_raw_call(tc, cmd, &nid_s, arg)?;
+    if raw.is_empty() {
+        return None;
+    }
+    let s = v8_str(tc, &raw);
+    let parsed = v8::json::parse(tc, s);
     if tc.has_caught() {
         tc.reset();
         return None;
     }
-    let raw = raw?;
-    let val = if raw.is_string() {
-        let s = raw.to_string(tc)?;
-        let parsed = v8::json::parse(tc, s);
-        if tc.has_caught() {
-            tc.reset();
-            return None;
-        }
-        parsed?
-    } else {
-        raw
-    };
+    let val = parsed?;
     if let Some(arr) = as_arr(val) {
         let mut out = Vec::with_capacity(arr.length() as usize);
         for i in 0..arr.length() {

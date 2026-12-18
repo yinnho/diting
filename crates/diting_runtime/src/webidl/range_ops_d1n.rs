@@ -1,7 +1,7 @@
 //! Range mutation, comparison, and extraction operations split out of
 //! `range_d1n.rs` (Phase D1n-1).
 
-use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
+use super::blob_form_d1e::{get_prop, set_prop, v8_str};
 use super::convert::{
     dom_string, req_iface, req_node_arg, req_node_off_arg, throw_dom_exception, unsigned_short,
 };
@@ -730,19 +730,17 @@ webidl_cb!(pub(super) fn cb_range_method(scope, global, args, mut rv) {
                 let ctx_nid = ctx_el
                     .and_then(|el| get_prop(scope, el, "_nid"))
                     .and_then(|v| v.int32_value(scope));
-                let target_arg: Local<v8::Value> = if let Some(cnid) = ctx_nid {
+                let target_s = if let Some(cnid) = ctx_nid {
                     let fnid = nid.to_rust_string_lossy(scope);
-                    v8_str(scope, &format!("{fnid}:{cnid}")).into()
+                    format!("{fnid}:{cnid}")
                 } else {
-                    nid
+                    nid.to_rust_string_lossy(scope)
                 };
-                let op_s = v8_str(scope, "set_contextual_fragment");
-                let html_s = v8_str(scope, &html);
-                let _ = call_global(
+                let _ = super::v8_util::dom_raw_call(
                     scope,
-                    global,
-                    "_dom",
-                    &[op_s.into(), target_arg, html_s.into()],
+                    "set_contextual_fragment",
+                    &target_s,
+                    &html,
                 );
             }
             rv.set(frag.into());

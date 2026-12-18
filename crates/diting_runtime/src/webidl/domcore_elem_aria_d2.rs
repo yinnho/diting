@@ -223,24 +223,15 @@ webidl_cb!(pub(super) fn cb_attach_shadow(scope, args, mut rv) {
         return;
     };
     {
-        let cmd = v8_str(scope, "set_shadow_flags");
-        let rn_s = v8_str(scope, &rn.to_string());
-        let fl_s = v8_str(
-            scope,
-            &format!(
-                "{}|{}|{}|{}",
-                u8::from(del_f),
-                u8::from(clon),
-                u8::from(ser),
-                u8::from(man)
-            ),
+        let rn_s = rn.to_string();
+        let fl_s = format!(
+            "{}|{}|{}|{}",
+            u8::from(del_f),
+            u8::from(clon),
+            u8::from(ser),
+            u8::from(man)
         );
-        let _ = call_method(
-            scope,
-            ops,
-            "op_dom",
-            &[cmd.into(), rn_s.into(), fl_s.into()],
-        );
+        let _ = super::v8_util::dom_raw_call(scope, "set_shadow_flags", &rn_s, &fl_s);
     }
     crate::dom_wrapper::wrapper_insert_strong(scope, rn, shadow);
     let main_doc = get_prop(scope, global, "document");
@@ -263,18 +254,11 @@ webidl_cb!(pub(super) fn cb_shadow_root_get(scope, args, mut rv) {
         .filter(|v| v.boolean_value(scope))
         .and_then(as_obj);
     if sr_opt.is_none() {
-        let Some(ops) = ops_obj(scope, global) else {
-            rv.set_null();
-            return;
-        };
-        let cmd = v8_str(scope, "shadow_root_of");
         let ns = nid_val(scope, this)
             .to_string(scope)
-            .unwrap_or_else(|| v8_str(scope, "undefined"));
-        let emp = v8_str(scope, "");
-        let got = call_method(scope, ops, "op_dom", &[cmd.into(), ns.into(), emp.into()])
-            .and_then(|v| v.to_string(scope))
             .map(|s| s.to_rust_string_lossy(scope))
+            .unwrap_or_else(|| "undefined".to_string());
+        let got = super::v8_util::dom_raw_call(scope, "shadow_root_of", &ns, "")
             .unwrap_or_else(|| "-1".to_string());
         if got == "-1" {
             rv.set_null();

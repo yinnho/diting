@@ -288,11 +288,8 @@ pub(super) fn mark_link_explicitly_enabled(
         let _ = call_method(scope, ws, "add", &[el.into()]);
     }
     if let Some(nid) = prop_i32(scope, el, "_nid") {
-        v8::tc_scope!(let tc, scope);
-        let cmd = v8_str(tc, "ext_sheet_put");
-        let k = v8_str(tc, &format!("\u{0}link_en:{nid}"));
-        let v = v8_str(tc, "1");
-        let _ = call_global(tc, global, "_domRaw", &[cmd.into(), k.into(), v.into()]);
+        let k = format!("\u{0}link_en:{nid}");
+        let _ = super::v8_util::dom_raw_call(scope, "ext_sheet_put", &k, "1");
     }
 }
 
@@ -308,15 +305,12 @@ pub(super) fn is_link_explicitly_enabled(
 
 pub(super) fn unclaim_link_nid(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
 ) {
     if let Some(nid) = prop_i32(scope, el, "_nid") {
-        v8::tc_scope!(let tc, scope);
-        let cmd = v8_str(tc, "ext_sheet_put");
-        let k = v8_str(tc, &format!("\u{0}link_unclaim:{nid}"));
-        let e = v8_str(tc, "");
-        let _ = call_global(tc, global, "_domRaw", &[cmd.into(), k.into(), e.into()]);
+        let k = format!("\u{0}link_unclaim:{nid}");
+        let _ = super::v8_util::dom_raw_call(scope, "ext_sheet_put", &k, "");
     }
 }
 

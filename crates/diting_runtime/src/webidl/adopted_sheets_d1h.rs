@@ -218,7 +218,7 @@ fn adopted_update_owner_host_attr<'s>(
 
 fn adopted_put_shadow_host_text(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     last_shadow_map: Local<'_, v8::Map>,
     hnid: u32,
     s_text: &str,
@@ -236,14 +236,8 @@ fn adopted_put_shadow_host_text(
             let tv = v8_str(scope, s_text);
             let _ = last_shadow_map.set(scope, hk.into(), tv.into());
         }
-        v8::tc_scope!(let tc, scope);
-        let c = v8_str(tc, "ext_sheet_put");
-        let k = v8_str(tc, &format!("\0adopted_shadow:{hnid}"));
-        let tv_tc = v8_str(tc, s_text);
-        let _ = call_global(tc, global, "_domRaw", &[c.into(), k.into(), tv_tc.into()]);
-        if tc.has_caught() {
-            tc.reset();
-        }
+        let key = format!("\0adopted_shadow:{hnid}");
+        let _ = super::v8_util::dom_raw_call(scope, "ext_sheet_put", &key, s_text);
     }
 }
 
@@ -381,7 +375,7 @@ fn adopted_update_sheet_owners<'s>(
 /// one `:host` sheet pay O(1) string conversions.
 fn adopted_sync_global(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     state: Local<'_, v8::Object>,
 ) {
     let Some(owners_set) = prop_set(scope, state, "owners") else {
@@ -458,13 +452,7 @@ fn adopted_sync_global(
     }
     let tv = v8_str(scope, &text);
     set_prop(scope, state, "lastText", tv.into());
-    v8::tc_scope!(let tc, scope);
-    let c = v8_str(tc, "ext_sheet_put");
-    let k = v8_str(tc, "\0adopted");
-    let _ = call_global(tc, global, "_domRaw", &[c.into(), k.into(), tv.into()]);
-    if tc.has_caught() {
-        tc.reset();
-    }
+    let _ = super::v8_util::dom_raw_call(scope, "ext_sheet_put", "\0adopted", &text);
 }
 
 fn adopted_sync<'s>(
@@ -1000,14 +988,12 @@ pub(super) unsafe extern "C" fn cb_adopted_set(info: *const FunctionCallbackInfo
                         }
                         let tv = v8_str(scope, &next_text);
                         set_prop(scope, state, "lastText", tv.into());
-                        v8::tc_scope!(let tc, scope);
-                        let c = v8_str(tc, "ext_sheet_put");
-                        let k = v8_str(tc, "\0adopted");
-                        let _ =
-                            call_global(tc, global, "_domRaw", &[c.into(), k.into(), tv.into()]);
-                        if tc.has_caught() {
-                            tc.reset();
-                        }
+                        let _ = super::v8_util::dom_raw_call(
+                            scope,
+                            "ext_sheet_put",
+                            "\0adopted",
+                            &next_text,
+                        );
                     }
                     ReturnValue::from_function_callback_info(info).set(list);
                     return;

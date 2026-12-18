@@ -55,25 +55,9 @@ unsafe extern "C" fn cb_d1c_unused(_info: *const v8::FunctionCallbackInfo) {}
 
 webidl_cb!(fn cb_cookie_gate(scope, args) {
     let setting = args.get(0).boolean_value(scope);
-    let global = scope.get_current_context().global(scope);
-    let ok = {
-        v8::tc_scope!(let tc, scope);
-        let dpk = istr(tc, b"_domParse");
-        let cmd = istr(tc, b"document_url");
-        let raw_url = global
-            .get(tc, dpk.into())
-            .and_then(as_fn)
-            .and_then(|f| f.call(tc, global.into(), &[cmd.into()]))
-            .filter(|v| v.is_string())
-            .map(|v| v.to_rust_string_lossy(tc));
-        if tc.has_caught() {
-            tc.reset();
-        }
-        raw_url
-            .and_then(|u| url::Url::parse(&u).ok())
-            .map(|u| matches!(u.scheme(), "http" | "https"))
-            .unwrap_or(false)
-    };
+    let ok = crate::dom_host::with_dom_host_ref(scope, |h| h.document_url())
+        .and_then(|u| url::Url::parse(&u).ok())
+        .is_some_and(|u| matches!(u.scheme(), "http" | "https"));
     if !ok {
         let action = if setting {
             "set the 'cookie' property on 'Document'"

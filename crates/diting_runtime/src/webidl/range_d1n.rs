@@ -1,14 +1,14 @@
 //! Native WebIDL `Range` and `StaticRange` implementation (Phase D1n-1).
 //! Replaces the Range/StaticRange half of `crates/diting_js/js/range_selection.js`.
 
-use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
+use super::blob_form_d1e::{get_prop, set_prop, v8_str};
 use super::convert::throw_dom_exception;
 use super::dom_shims_d1c::install_hidden_val;
 use super::finalize_window::{make_native_fn, new_weak_map, RawCb};
 use super::range_ops_d1n::cb_range_method;
 use super::v8_util::{
-    as_arr, as_obj, idx_obj, prop_bool, prop_fn, prop_i32, prop_obj, prop_str, prop_str_lossy,
-    prop_u32, webidl_cb,
+    as_arr, as_obj, idx_obj, prop_bool, prop_i32, prop_obj, prop_str, prop_str_lossy, prop_u32,
+    webidl_cb,
 };
 use super::value_families::{build_iface, call_method, seal_iface};
 use std::collections::HashSet;
@@ -54,20 +54,16 @@ pub(super) fn rng_node_length(scope: &mut v8::PinScope<'_, '_>, n: Local<'_, v8:
 
 fn call_op_dom_i32(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     cmd: &str,
     a: i64,
     b: &str,
 ) -> Option<i64> {
-    let ops = super::domcore_node_d2::ops_obj(scope, global)?;
-    let op_fn = prop_fn(scope, ops, "op_dom")?;
-    let c = v8_str(scope, cmd);
-    let av = v8_str(scope, &a.to_string());
-    let bv = v8_str(scope, b);
-    op_fn
-        .call(scope, ops.into(), &[c.into(), av.into(), bv.into()])
-        .map(|v| v.to_rust_string_lossy(scope))
-        .and_then(|s| s.trim().parse::<i64>().ok())
+    let a_s = a.to_string();
+    super::v8_util::dom_raw_call(scope, cmd, &a_s, b)?
+        .trim()
+        .parse::<i64>()
+        .ok()
 }
 
 pub(super) fn rng_node_index(
@@ -130,13 +126,7 @@ pub(super) fn rng_root_nid(
     if nid < 0 {
         return None;
     }
-    if let Some(r) = call_op_dom_i32(scope, global, "node_root", nid, "") {
-        return Some(r);
-    }
-    let nid_v = get_prop(scope, n, "_nid").filter(|v| v.is_number())?;
-    let op = v8_str(scope, "node_root");
-    let r = call_global(scope, global, "_dom", &[op.into(), nid_v])?;
-    r.number_value(scope).map(|x| x as i64)
+    call_op_dom_i32(scope, global, "node_root", nid, "")
 }
 
 pub(super) fn rng_ancestor_nids(
@@ -155,46 +145,29 @@ pub(super) fn rng_ancestor_nids(
     set
 }
 
-fn nid_chain(
-    scope: &mut v8::PinScope<'_, '_>,
-    ops: Local<'_, v8::Object>,
-    pn_fn: Local<'_, v8::Function>,
-    start: i32,
-) -> Vec<i32> {
+fn nid_chain_host(h: &dyn crate::dom_host::DomHost, start: i32) -> Vec<i32> {
     let mut chain = Vec::with_capacity(16);
     let mut cur = start;
     for _ in 0..4096 {
         chain.push(cur);
-        let nv: Local<v8::Value> = v8::Integer::new(scope, cur).into();
-        let Some(pid) = pn_fn
-            .call(scope, ops.into(), &[nv])
-            .filter(|v| v.is_number())
-            .and_then(|v| v.int32_value(scope))
-            .filter(|&id| id >= 0 && id != cur)
-        else {
+        let pid = h.parent_node(cur);
+        if pid < 0 || pid == cur {
             break;
-        };
+        }
         cur = pid;
     }
     chain
 }
 
-fn child_index_in_ops(
-    scope: &mut v8::PinScope<'_, '_>,
-    ops: Local<'_, v8::Object>,
-    cn_fn: Local<'_, v8::Function>,
+fn child_index_host(
+    h: &dyn crate::dom_host::DomHost,
     parent_nid: i32,
     child_nid: i32,
 ) -> Option<u32> {
-    let pv: Local<v8::Value> = v8::Integer::new(scope, parent_nid).into();
-    let arr = cn_fn.call(scope, ops.into(), &[pv]).and_then(as_arr)?;
-    let len = arr.length();
-    (0..len).find(|&i| {
-        arr.get_index(scope, i)
-            .filter(|v| v.is_number())
-            .and_then(|v| v.int32_value(scope))
-            == Some(child_nid)
-    })
+    h.child_nids(parent_nid)
+        .iter()
+        .position(|&cid| cid == child_nid)
+        .map(|i| i as u32)
 }
 
 /// Compares two boundary points `(na, oa)` and `(nb, ob)` within the same tree.
@@ -219,64 +192,51 @@ pub(super) fn rng_cmp_same_tree(
     let nid_a = node_nid(scope, na) as i32;
     let nid_b = node_nid(scope, nb) as i32;
     if nid_a >= 0 && nid_b >= 0 && nid_a != nid_b {
-        if let Some(ops) = super::domcore_node_d2::ops_obj(scope, global) {
-            if let (Some(pn_fn), Some(cn_fn)) = (
-                prop_fn(scope, ops, "op_parent_node"),
-                prop_fn(scope, ops, "op_child_nodes"),
-            ) {
-                let ca = nid_chain(scope, ops, pn_fn, nid_a);
-                let cb = nid_chain(scope, ops, pn_fn, nid_b);
-                if ca.last() != cb.last() {
-                    return None;
-                }
-                let mut ia = ca.len();
-                let mut ib = cb.len();
-                while ia > 0 && ib > 0 && ca[ia - 1] == cb[ib - 1] {
-                    ia -= 1;
-                    ib -= 1;
-                }
-                if ia == 0 && ib == 0 {
-                    return Some(if oa < ob {
-                        -1
-                    } else if oa > ob {
-                        1
-                    } else {
-                        0
-                    });
-                }
-                if ia == 0 {
-                    let child_b = cb[ib - 1];
-                    let idx = child_index_in_ops(scope, ops, cn_fn, nid_a, child_b).unwrap_or(0);
-                    return Some(if idx < oa { 1 } else { -1 });
-                }
-                if ib == 0 {
-                    let child_a = ca[ia - 1];
-                    let idx = child_index_in_ops(scope, ops, cn_fn, nid_b, child_a).unwrap_or(0);
-                    return Some(if idx < ob { -1 } else { 1 });
-                }
-                let lca = ca[ia];
-                let child_a = ca[ia - 1];
-                let child_b = cb[ib - 1];
-                let pv: Local<v8::Value> = v8::Integer::new(scope, lca).into();
-                if let Some(arr) = cn_fn.call(scope, ops.into(), &[pv]).and_then(as_arr) {
-                    let len = arr.length();
-                    for i in 0..len {
-                        if let Some(cid) = arr
-                            .get_index(scope, i)
-                            .filter(|v| v.is_number())
-                            .and_then(|v| v.int32_value(scope))
-                        {
-                            if cid == child_a {
-                                return Some(-1);
-                            }
-                            if cid == child_b {
-                                return Some(1);
-                            }
-                        }
-                    }
-                }
-                return Some(0);
+        if let Some(res) = crate::dom_host::with_dom_host_ref(scope, |h| {
+            let ca = nid_chain_host(h, nid_a);
+            let cb = nid_chain_host(h, nid_b);
+            if ca.last() != cb.last() {
+                return None;
             }
+            let mut ia = ca.len();
+            let mut ib = cb.len();
+            while ia > 0 && ib > 0 && ca[ia - 1] == cb[ib - 1] {
+                ia -= 1;
+                ib -= 1;
+            }
+            if ia == 0 && ib == 0 {
+                return Some(if oa < ob {
+                    -1
+                } else if oa > ob {
+                    1
+                } else {
+                    0
+                });
+            }
+            if ia == 0 {
+                let child_b = cb[ib - 1];
+                let idx = child_index_host(h, nid_a, child_b).unwrap_or(0);
+                return Some(if idx < oa { 1 } else { -1 });
+            }
+            if ib == 0 {
+                let child_a = ca[ia - 1];
+                let idx = child_index_host(h, nid_b, child_a).unwrap_or(0);
+                return Some(if idx < ob { -1 } else { 1 });
+            }
+            let lca = ca[ia];
+            let child_a = ca[ia - 1];
+            let child_b = cb[ib - 1];
+            for cid in h.child_nids(lca) {
+                if cid == child_a {
+                    return Some(-1);
+                }
+                if cid == child_b {
+                    return Some(1);
+                }
+            }
+            Some(0)
+        }) {
+            return res;
         }
     }
     if !super::selection_text_d1n::same_tree_root(scope, global, na, nb) {
@@ -303,10 +263,21 @@ pub(super) fn rng_order(
     let Some(nb) = get_prop(scope, b, "_nid") else {
         return 0;
     };
-    let op = v8_str(scope, "compare_order");
-    call_global(scope, global, "_dom", &[op.into(), na, nb])
-        .and_then(|v| v.number_value(scope))
-        .map(|x| x as i32)
+    if !super::bootstrap_d2::check_dom_numeric_arg_val(scope, na)
+        || !super::bootstrap_d2::check_dom_numeric_arg_val(scope, nb)
+    {
+        return 0;
+    }
+    let na_s = na
+        .to_string(scope)
+        .map(|s| s.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let nb_s = nb
+        .to_string(scope)
+        .map(|s| s.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    super::v8_util::dom_raw_call(scope, "compare_order", &na_s, &nb_s)
+        .and_then(|s| s.trim().parse::<i32>().ok())
         .unwrap_or(0)
 }
 

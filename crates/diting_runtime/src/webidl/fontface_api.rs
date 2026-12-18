@@ -3,7 +3,6 @@
 #[path = "fontface_match.rs"]
 pub(super) mod match_css;
 
-use super::blob_form_d1e::call_global;
 use super::convert::{
     dom_string, fail, illegal_invocation, new_dom_exception, throw_dom_exception,
 };
@@ -138,21 +137,12 @@ pub(super) fn call_sync_ffs(
 
 pub(super) fn call_font_validate(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     id: u64,
     payload: &str,
 ) -> bool {
-    v8::tc_scope!(let tc, scope);
-    let cmd = istr(tc, b"font_validate");
-    let a1 = v8::String::new(tc, &id.to_string()).unwrap();
-    let a2 = v8::String::new(tc, payload).unwrap();
-    let res = call_global(tc, global, "_domRaw", &[cmd.into(), a1.into(), a2.into()])
-        .map(|v| v.to_rust_string_lossy(tc))
-        .unwrap_or_default();
-    if tc.has_caught() {
-        tc.reset();
-    }
-    res == "ok"
+    let id_s = id.to_string();
+    super::v8_util::dom_raw_call(scope, "font_validate", &id_s, payload).is_some_and(|s| s == "ok")
 }
 
 fn current_base_url(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> String {

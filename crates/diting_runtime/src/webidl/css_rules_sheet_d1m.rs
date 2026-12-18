@@ -330,17 +330,13 @@ webidl_cb!(pub(super) fn cb_sheet_method(scope, args, mut rv) {
                         } else {
                             String::new()
                         };
-                        v8::tc_scope!(let tc, scope);
-                        let a0 = v8_str(tc, "ext_sheet_put");
                         let key = if tag == "style" {
                             format!("\u{0000}style:{nid_s}")
                         } else {
                             format!("\u{0000}link:{nid_s}")
                         };
-                        let a1 = v8_str(tc, &key);
-                        let a2 = v8_str(tc, &payload);
                         let _ =
-                            call_global(tc, global, "_domRaw", &[a0.into(), a1.into(), a2.into()]);
+                            super::v8_util::dom_raw_call(scope, "ext_sheet_put", &key, &payload);
                     }
                 }
             }

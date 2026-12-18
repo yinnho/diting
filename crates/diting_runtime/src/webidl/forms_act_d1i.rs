@@ -36,7 +36,7 @@ const LABELABLE_SELECTOR: &str =
 use super::v8_util::{
     as_fn, as_obj, as_str, idx_arr, idx_bool, idx_obj, prop_arr, prop_bool, prop_f64, prop_fn,
     prop_i32, prop_obj, prop_str, prop_to_str, prop_u32, read_slot_obj, set_prop_bool,
-    set_prop_f64, set_prop_str, webidl_cb,
+    set_prop_str, webidl_cb,
 };
 
 pub(crate) fn elem_attr(
@@ -354,11 +354,8 @@ webidl_cb!(fn cb_fire_blur_family(scope, global, args) {
         return;
     };
     if let Some(nid) = get_prop(scope, el, "_nid").filter(|v| !v.is_undefined()) {
-        let cmd = v8_str(scope, "set_focused");
         let ns_s = nid.to_rust_string_lossy(scope);
-        let ns = v8_str(scope, &ns_s);
-        let z = v8_str(scope, "0");
-        let _ = call_global(scope, global, "_domRaw", &[cmd.into(), ns.into(), z.into()]);
+        let _ = super::v8_util::dom_raw_call(scope, "set_focused", &ns_s, "0");
     }
     let rel: Local<v8::Value> = if args.length() >= 2 && !args.get(1).is_undefined() {
         args.get(1)
@@ -1096,8 +1093,7 @@ webidl_cb!(
                 set_prop_str(scope, f, "defaultValue", &dv);
             }
         }
-        let cur_ep = prop_f64(scope, global, "_ditingMutationEpoch").unwrap_or(0.0);
-        set_prop_f64(scope, global, "_ditingMutationEpoch", cur_ep + 1.0);
+        super::bootstrap_d2::bump_mutation_epoch(scope, global);
     }
 );
 

@@ -192,11 +192,8 @@ fn finish_empty_iframe_load(
 
 fn page_origin_str(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> String {
     v8::tc_scope!(let tc, scope);
-    let cmd = v8_str(tc, "document_url");
-    let raw = call_global(tc, global, "_domParse", &[cmd.into()])
-        .filter(|v| v.boolean_value(tc))
-        .and_then(|v| v.to_string(tc))
-        .map(|s| s.to_rust_string_lossy(tc))
+    let raw = crate::dom_host::with_dom_host_ref(tc, |h| h.document_url())
+        .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "about:blank".to_string());
     let Some(url_ctor) = prop_fn(tc, global, "URL") else {
         return String::new();

@@ -17,18 +17,12 @@ use super::v8_util::{
 
 fn dom_raw_str(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     cmd: &str,
     a: &str,
     b: &str,
 ) -> Option<String> {
-    let vc = v8_str(scope, cmd);
-    let va = v8_str(scope, a);
-    let vb = v8_str(scope, b);
-    v8::tc_scope!(let tc, scope);
-    call_global(tc, global, "_domRaw", &[vc.into(), va.into(), vb.into()])
-        .filter(|v| !v.is_null_or_undefined())
-        .map(|v| v.to_rust_string_lossy(tc))
+    super::v8_util::dom_raw_call(scope, cmd, a, b)
 }
 
 fn paint_ranks(
@@ -394,9 +388,7 @@ webidl_cb!(pub(super) fn cb_hit_candidates(scope, args, mut rv) {
     };
     let gx = x + sx;
     let gy = y + sy;
-    let epoch = call_global(scope, global, "_ditingEpochNow", &[])
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0);
+    let epoch = super::bootstrap_d2::current_mutation_epoch(scope, global);
 
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let cache_arr = read_slot_arr(scope, global, slot);

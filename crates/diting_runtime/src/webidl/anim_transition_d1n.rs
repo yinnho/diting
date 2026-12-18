@@ -368,10 +368,13 @@ pub(super) fn transition_check_one(
                 let ok = {
                     v8::tc_scope!(let tc, scope);
                     if let Some(json) = v8::json::stringify(tc, payload.into()) {
-                        let cmd = v8_str(tc, "add_css_transition");
-                        let nsv = v8_str(tc, &nid_str);
-                        let _ =
-                            call_global(tc, global, "_dom", &[cmd.into(), nsv.into(), json.into()]);
+                        let json_s = json.to_rust_string_lossy(tc);
+                        let _ = super::v8_util::dom_raw_call(
+                            tc,
+                            "add_css_transition",
+                            &nid_str,
+                            &json_s,
+                        );
                         !tc.has_caught()
                     } else {
                         false

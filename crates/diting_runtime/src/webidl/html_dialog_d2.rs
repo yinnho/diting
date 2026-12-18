@@ -585,11 +585,8 @@ fn clear_focus_without_blur(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, 
     set_prop(scope, global, "__diting_focused", nl.into());
     if let Some(el) = prev {
         if let Some(nid) = get_prop(scope, el, "_nid").filter(|v| !v.is_undefined()) {
-            let cmd = v8_str(scope, "set_focused");
             let ns_s = nid.to_rust_string_lossy(scope);
-            let ns = v8_str(scope, &ns_s);
-            let z = v8_str(scope, "0");
-            let _ = call_global(scope, global, "_domRaw", &[cmd.into(), ns.into(), z.into()]);
+            let _ = super::v8_util::dom_raw_call(scope, "set_focused", &ns_s, "0");
         }
     }
 }

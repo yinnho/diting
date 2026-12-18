@@ -1,6 +1,5 @@
 //! Native WebIDL `FontFaceSet` & `Document.prototype.fonts` (Phase C3b).
 
-use super::blob_form_d1e::call_global;
 use super::convert::{
     dom_string, fail, illegal_invocation, new_dom_exception, throw_dom_exception,
 };
@@ -130,10 +129,8 @@ fn refresh_css_faces(
 
     let rules_json = {
         v8::tc_scope!(let tc, scope);
-        let cmd = istr(tc, b"font_css_rules");
-        let a1 = v8::String::new(tc, &doc_nid.to_string()).unwrap();
-        let a2 = istr(tc, b"");
-        let raw = call_global(tc, global, "_domRaw", &[cmd.into(), a1.into(), a2.into()])
+        let a1 = doc_nid.to_string();
+        let raw = super::v8_util::dom_raw_v8(tc, "font_css_rules", &a1, "")
             .and_then(as_str)
             .and_then(|s| v8::json::parse(tc, s))
             .and_then(as_arr);

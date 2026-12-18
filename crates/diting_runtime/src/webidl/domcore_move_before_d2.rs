@@ -432,10 +432,9 @@ pub(crate) fn pre_remove_for_move_or_insert(
     if !super::selection_text_d1n::has_live_ranges(scope, global) {
         return;
     }
-    let old_p_opt = if cnid.is_int32() {
-        ops_obj(scope, global)
-            .and_then(|ops| call_method(scope, ops, "op_parent_node", &[cnid]))
-            .and_then(|v| v.int32_value(scope))
+    let old_p_opt = if let Some(cnid_i) = cnid.is_int32().then(|| cnid.int32_value(scope)).flatten()
+    {
+        crate::dom_host::with_dom_host_ref(scope, |h| h.parent_node(cnid_i))
             .filter(|&pid| pid >= 0)
             .and_then(|pid| {
                 let pv = v8::Integer::new(scope, pid);

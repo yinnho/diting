@@ -807,29 +807,143 @@ pub(crate) fn define_hidden_live_accessor<'s>(
     }
 }
 
-/// Call `_domRaw(op, a1, a2)`, parse any JSON string result, and return as `v8::Array`.
+#[inline]
+fn is_dom_mutation_cmd(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "set_inner_html"
+            | "set_html_unsafe"
+            | "set_contextual_fragment"
+            | "document_write_reset"
+            | "ext_sheet_put"
+            | "set_media_env"
+            | "set_viewport"
+            | "set_focused"
+            | "set_hover"
+            | "set_active"
+            | "set_css_target"
+    )
+}
+
+#[inline]
+fn is_dom_str_a1_cmd(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "create_document_fragment"
+            | "create_document"
+            | "document_node_id"
+            | "document_title"
+            | "set_document_title"
+            | "document_referrer"
+            | "document_url"
+            | "document_base_url"
+            | "document_encoding"
+            | "document_content_type"
+            | "document_referrer_policy"
+            | "history_pos"
+            | "history_total"
+            | "nav_activation"
+            | "history_urls"
+            | "document_element"
+            | "document_doctype"
+            | "named_lookup"
+            | "named_prime"
+            | "ce_query"
+            | "ce_registry_alloc"
+            | "shadow_including_elements"
+            | "document_write"
+            | "document_write_reset"
+            | "set_contextual_fragment"
+            | "set_css_target"
+            | "add_css_transition"
+    )
+}
+
+#[inline]
+fn is_valid_dom_numeric_arg(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    let trimmed = s.trim();
+    trimmed.is_empty() || trimmed.parse::<f64>().is_ok_and(|n| !n.is_nan())
+}
+
+/// Call `DomHost::dom_raw(cmd, a1, a2)` directly in Rust (zero `globalThis._domRaw`
+/// lookup or V8 trampoline), bumping the mutation epoch for mutating commands.
+pub(super) fn dom_raw_call(
+    scope: &mut v8::PinScope<'_, '_>,
+    cmd: &str,
+    a1: &str,
+    a2: &str,
+) -> Option<String> {
+    crate::dom_host::with_dom_host(scope, |h| {
+        if is_dom_mutation_cmd(cmd) {
+            h.bump_mutation_epoch();
+        }
+        h.dom_raw(cmd, a1, a2)
+    })
+}
+
+/// Call `DomHost::dom_raw(cmd, a1, a2)` directly and return the result as a V8 string.
+pub(super) fn dom_raw_v8<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    cmd: &str,
+    a1: &str,
+    a2: &str,
+) -> Option<Local<'s, v8::Value>> {
+    let raw = dom_raw_call(scope, cmd, a1, a2)?;
+    Some(v8_str(scope, &raw).into())
+}
+
+/// Call `DomHost::dom_raw(cmd, a1, a2)` directly (enforcing `_dom` argument
+/// rules) and JSON-parse the string result via `v8::json::parse`, swallowing
+/// invalid-arg / parse failures just like `cb_dom_parse`.
+pub(super) fn dom_parse_v8<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    cmd: &str,
+    a1: &str,
+    a2: &str,
+) -> Option<Local<'s, v8::Value>> {
+    if !is_dom_str_a1_cmd(cmd) && !is_valid_dom_numeric_arg(a1) {
+        return None;
+    }
+    if cmd == "compare_order" && !is_valid_dom_numeric_arg(a2) {
+        return None;
+    }
+    let raw = dom_raw_call(scope, cmd, a1, a2)?;
+    if raw.is_empty() {
+        return None;
+    }
+    v8::tc_scope!(let tc, scope);
+    let raw_v8 = v8_str(tc, &raw);
+    let parsed = v8::json::parse(tc, raw_v8);
+    if tc.has_caught() {
+        tc.reset();
+        return None;
+    }
+    parsed
+}
+
+/// Call `DomHost::dom_raw(op, a1, a2)`, parse the JSON string result, and return as `v8::Array`.
 pub(crate) fn dom_raw_parse_arr<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     op: &str,
     a1: &str,
     a2: &str,
 ) -> Option<Local<'s, v8::Array>> {
-    let op_s = v8_str(scope, op);
-    let s1 = v8_str(scope, a1);
-    let s2 = v8_str(scope, a2);
-    let raw = call_global(
-        scope,
-        global,
-        "_domRaw",
-        &[op_s.into(), s1.into(), s2.into()],
-    )?;
-    let val = if let Some(s) = as_str(raw) {
-        v8::json::parse(scope, s)?
-    } else {
-        raw
-    };
-    as_arr(val)
+    let raw = dom_raw_call(scope, op, a1, a2)?;
+    if raw.is_empty() {
+        return None;
+    }
+    v8::tc_scope!(let tc, scope);
+    let s = v8_str(tc, &raw);
+    let val = v8::json::parse(tc, s);
+    if tc.has_caught() {
+        tc.reset();
+        return None;
+    }
+    val.and_then(as_arr)
 }
 
 /// Copy bytes out of a V8 `ArrayBufferView` or `ArrayBuffer`, safely respecting

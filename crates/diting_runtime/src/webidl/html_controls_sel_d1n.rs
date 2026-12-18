@@ -7,7 +7,7 @@ use super::finalize_window::RawCb;
 use super::html_controls_d1n::ops_obj;
 use super::v8_util::{
     as_fn, as_obj, idx_obj, prop_bool, prop_i32, prop_obj, prop_str, prop_str_lossy, prop_u32,
-    set_prop_bool, set_prop_i32, set_prop_str, webidl_cb,
+    set_prop_bool, set_prop_str, webidl_cb,
 };
 use super::value_families::call_method;
 use v8::Local;
@@ -203,8 +203,7 @@ pub(crate) fn eval_select_selected_options<'s>(
 }
 
 fn bump_select_epoch(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
-    let cur = prop_i32(scope, global, "_ditingMutationEpoch").unwrap_or(0);
-    set_prop_i32(scope, global, "_ditingMutationEpoch", cur.wrapping_add(1));
+    super::bootstrap_d2::bump_mutation_epoch(scope, global);
 }
 
 pub(crate) fn sync_option_selected_attr(

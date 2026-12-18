@@ -28,7 +28,7 @@ fn istr<'s>(scope: &mut v8::PinScope<'s, '_>, bytes: &[u8]) -> Local<'s, v8::Str
 }
 
 #[inline]
-fn parser_script_filter<'s>(
+pub(super) fn parser_script_filter<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
 ) -> Option<(f64, Local<'s, v8::Value>)> {
@@ -44,7 +44,7 @@ fn parser_script_filter<'s>(
 }
 
 #[inline]
-fn parser_map_idx(
+pub(super) fn parser_map_idx(
     scope: &mut v8::PinScope<'_, '_>,
     map_v: Local<'_, v8::Value>,
     key: Local<'_, v8::Value>,
@@ -848,16 +848,9 @@ unsafe extern "C" fn cb_el_insert_adj_html(info: *const FunctionCallbackInfo) {
     .filter(|&id| id >= 0) else {
         return;
     };
-    let holder_nid_v: Local<v8::Value> = v8::Integer::new(scope, holder_nid_i).into();
-    let sih = v8_str(scope, "set_inner_html");
-    if call_global(
-        scope,
-        global,
-        "_dom",
-        &[sih.into(), holder_nid_v, html_js.into()],
-    )
-    .is_none()
-    {
+    let holder_nid_s = holder_nid_i.to_string();
+    let html_s = html_js.to_rust_string_lossy(scope);
+    if super::v8_util::dom_raw_call(scope, "set_inner_html", &holder_nid_s, &html_s).is_none() {
         return;
     }
     let child_i32s = with_dom_host(scope, |h| {

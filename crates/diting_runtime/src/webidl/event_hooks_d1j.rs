@@ -239,12 +239,8 @@ fn shadow_host_of_obj<'s>(
         }
     }
     let nid = super::domcore_node_d2::nid_i32(scope, obj)?;
-    let ops = super::domcore_node_d2::ops_obj(scope, global)?;
-    let cmd = v8_str(scope, "shadow_host_of");
-    let ns = v8_str(scope, &nid.to_string());
-    let emp = v8_str(scope, "");
-    let host_nid = call_method(scope, ops, "op_dom", &[cmd.into(), ns.into(), emp.into()])?
-        .to_rust_string_lossy(scope)
+    let ns = nid.to_string();
+    let host_nid = super::v8_util::dom_raw_call(scope, "shadow_host_of", &ns, "")?
         .parse::<i32>()
         .ok()?;
     if host_nid < 0 {
@@ -567,21 +563,16 @@ webidl_cb!(fn cb_eh_parent(scope, args, mut rv) {
     if let Some(nid) = super::domcore_node_d2::nid_i32(scope, tobj) {
         let nt = prop_i32(scope, tobj, "nodeType").unwrap_or(0);
         if nt == 1 || nt == 3 {
-            if let Some(ops) = super::domcore_node_d2::ops_obj(scope, global) {
-                let cmd = v8_str(scope, "assigned_slot");
-                let ns = v8_str(scope, &nid.to_string());
-                let emp = v8_str(scope, "");
-                if let Some(slot_nid) =
-                    call_method(scope, ops, "op_dom", &[cmd.into(), ns.into(), emp.into()])
-                        .and_then(|v| v.to_rust_string_lossy(scope).parse::<i32>().ok())
-                        .filter(|&id| id >= 0)
-                {
-                    let sv = v8::Integer::new(scope, slot_nid);
-                    let slot_obj = super::domcore_node_d2::wrap_node(scope, global, sv.into());
-                    if !slot_obj.is_null_or_undefined() && slot_obj.boolean_value(scope) {
-                        rv.set(slot_obj);
-                        return;
-                    }
+            let ns = nid.to_string();
+            if let Some(slot_nid) = super::v8_util::dom_raw_call(scope, "assigned_slot", &ns, "")
+                .and_then(|s| s.parse::<i32>().ok())
+                .filter(|&id| id >= 0)
+            {
+                let sv = v8::Integer::new(scope, slot_nid);
+                let slot_obj = super::domcore_node_d2::wrap_node(scope, global, sv.into());
+                if !slot_obj.is_null_or_undefined() && slot_obj.boolean_value(scope) {
+                    rv.set(slot_obj);
+                    return;
                 }
             }
         }
@@ -855,17 +846,15 @@ webidl_cb!(fn cb_eh_origin(scope, args) {
         .or_else(|| get_prop(scope, global, "pageYOffset").filter(|v| v.boolean_value(scope)))
         .and_then(|v| v.number_value(scope))
         .unwrap_or(0.0);
-    let cmd = v8_str(scope, "event_offset");
-    let ns = v8_str(scope, &nid.to_string());
-    let pt = v8_str(scope, &format!("{},{}", cx + sx, cy + sy));
-    v8::tc_scope!(let tc, scope);
-    let Some(raw) = call_global(tc, global, "_domRaw", &[cmd.into(), ns.into(), pt.into()]) else {
+    let ns = nid.to_string();
+    let pt = format!("{},{}", cx + sx, cy + sy);
+    let Some(raw_s) = super::v8_util::dom_raw_call(scope, "event_offset", &ns, &pt) else {
         return;
     };
-    let raw_s = raw.to_rust_string_lossy(tc);
     if raw_s.is_empty() || raw_s == "null" {
         return;
     }
+    v8::tc_scope!(let tc, scope);
     let rs = v8_str(tc, &raw_s);
     let Some(pair) = v8::json::parse(tc, rs).and_then(as_arr) else {
         return;

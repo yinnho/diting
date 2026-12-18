@@ -6,8 +6,8 @@ use super::range_d1n::{
     node_nid, rng_ancestor_nids, rng_cmp, rng_node_length, rng_root_nid, rng_same,
 };
 use super::v8_util::{
-    as_arr, as_map, as_obj, as_set, idx_fn, idx_i32, idx_map, idx_obj, istr, prop_bool, prop_fn,
-    prop_i32, prop_obj, prop_str_lossy, prop_u32,
+    as_arr, as_map, as_obj, as_set, idx_fn, idx_map, idx_obj, istr, prop_bool, prop_i32, prop_obj,
+    prop_str_lossy, prop_u32,
 };
 use super::value_families::call_method;
 use v8::Local;
@@ -922,38 +922,30 @@ fn live_ranges_for_nid<'s>(
 
 fn collect_subtree_nids(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     node: Local<'_, v8::Object>,
     out: &mut Vec<i32>,
 ) {
     let Some(root_nid) = super::domcore_node_d2::nid_i32(scope, node).filter(|&id| id >= 0) else {
         return;
     };
-    let Some(ops) = super::domcore_node_d2::ops_obj(scope, global) else {
-        out.push(root_nid);
-        return;
-    };
-    let Some(cn_fn) = prop_fn(scope, ops, "op_child_nodes") else {
-        out.push(root_nid);
-        return;
-    };
-    let mut stack = vec![root_nid];
-    while let Some(nid) = stack.pop() {
-        if out.len() >= 16_384 || scope.is_execution_terminating() {
-            break;
-        }
-        out.push(nid);
-        let nv: Local<v8::Value> = v8::Integer::new(scope, nid).into();
-        if let Some(arr) = cn_fn.call(scope, ops.into(), &[nv]).and_then(as_arr) {
-            let len = arr.length().min(16_384);
-            for i in (0..len).rev() {
-                if let Some(cid) = idx_i32(scope, arr, i) {
-                    if cid >= 0 {
-                        stack.push(cid);
-                    }
+    let ran = crate::dom_host::with_dom_host_ref(scope, |h| {
+        let mut stack = vec![root_nid];
+        while let Some(nid) = stack.pop() {
+            if out.len() >= 16_384 {
+                break;
+            }
+            out.push(nid);
+            let kids = h.child_nids(nid);
+            for &cid in kids.iter().take(16_384).rev() {
+                if cid >= 0 {
+                    stack.push(cid);
                 }
             }
         }
+    });
+    if ran.is_none() {
+        out.push(root_nid);
     }
 }
 
@@ -996,17 +988,11 @@ pub(crate) fn adjust_ranges_for_pre_remove(
             if super::range_ops_d1n::is_shadow_including_descendant(scope, focused, child) {
                 let nl: Local<v8::Value> = v8::null(scope).into();
                 set_prop(scope, global, "__diting_focused", nl);
-                let cmd = v8_str(scope, "set_focused");
                 let ns = super::domcore_node_d2::nid_val(scope, focused)
                     .to_string(scope)
-                    .unwrap_or_else(|| v8_str(scope, "0"));
-                let s0 = v8_str(scope, "0");
-                let _ = call_global(
-                    scope,
-                    global,
-                    "_domRaw",
-                    &[cmd.into(), ns.into(), s0.into()],
-                );
+                    .map(|s| s.to_rust_string_lossy(scope))
+                    .unwrap_or_else(|| "0".to_string());
+                let _ = super::v8_util::dom_raw_call(scope, "set_focused", &ns, "0");
             }
         }
         if super::events_handlers_d1g::has_active_pointer_captures(scope, global) {

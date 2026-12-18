@@ -82,10 +82,16 @@ fn assign_template_content_owner(
 webidl_cb!(pub(super) fn cb_template_content_get(scope, args, mut rv) {
     let this = args.this();
     let global = scope.get_current_context().global(scope);
-    let cmd = v8_str(scope, "template_contents");
     let nid_in = crate::dom_wrapper::dom_node_nid_val(scope, this);
-    let nid_opt = call_global(scope, global, "_dom", &[cmd.into(), nid_in])
-        .and_then(|v| v.number_value(scope))
+    if !super::bootstrap_d2::check_dom_numeric_arg_val(scope, nid_in) {
+        return;
+    }
+    let ns = nid_in
+        .to_string(scope)
+        .map(|s| s.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let nid_opt = super::v8_util::dom_raw_call(scope, "template_contents", &ns, "")
+        .and_then(|s| s.trim().parse::<f64>().ok())
         .filter(|n| !n.is_nan() && *n >= 0.0);
     if let Some(nid_f) = nid_opt {
         let nid_i = nid_f as i32;
@@ -150,9 +156,10 @@ fn slot_walk_depth<'s>(
         return;
     }
     let _ = seen.add(scope, el.into());
-    let cmd = v8_str(scope, "assigned_nodes");
-    let nid = crate::dom_wrapper::dom_node_nid_val(scope, el);
-    let raw = call_global(scope, global, "_domParse", &[cmd.into(), nid]);
+    let raw = crate::dom_wrapper::dom_node_nid(scope, el).and_then(|nid| {
+        let ns = nid.to_string();
+        super::v8_util::dom_parse_v8(scope, "assigned_nodes", &ns, "")
+    });
     let mut kid_nids: Vec<Local<v8::Value>> = Vec::new();
     match raw {
         None => {}
@@ -254,19 +261,14 @@ webidl_cb!(pub(super) fn cb_slot_assigned_elements(scope, args, mut rv) {
             };
             nids.push(nid.to_string());
         }
-        let Some(slot_nid) = crate::dom_wrapper::dom_node_nid(scope, this)
-            .map(|n| v8::Integer::new(scope, n).into())
-        else {
+        let Some(slot_nid) = crate::dom_wrapper::dom_node_nid(scope, this) else {
             return;
         };
-        let cmd = v8_str(scope, "assign_manual_slot");
-        let csv = v8_str(scope, &nids.join(","));
-        if let Some(changed) = call_global(
-            scope,
-            global,
-            "_domParse",
-            &[cmd.into(), slot_nid, csv.into()],
-        ) {
+        let slot_s = slot_nid.to_string();
+        let csv = nids.join(",");
+        if let Some(changed) =
+            super::v8_util::dom_parse_v8(scope, "assign_manual_slot", &slot_s, &csv)
+        {
             super::domcore_sub_d2::enqueue_slotchange_nids(scope, global, changed);
         }
         return;

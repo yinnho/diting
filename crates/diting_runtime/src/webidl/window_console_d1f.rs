@@ -137,15 +137,9 @@ fn current_url_str(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Objec
             }
         }
     }
-    let cmd = v8_str(scope, "document_url");
-    if let Some(du) = call_global(scope, global, "_domParse", &[cmd.into()]) {
-        if du.boolean_value(scope) {
-            if let Some(s) = du.to_string(scope) {
-                return s.to_rust_string_lossy(scope);
-            }
-        }
-    }
-    "about:blank".to_string()
+    crate::dom_host::with_dom_host_ref(scope, |h| h.document_url())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "about:blank".to_string())
 }
 
 fn loc_parts_url<'s>(

@@ -698,32 +698,27 @@ webidl_cb!(fn cb_dp_doc_method(scope, global, args, mut rv) {
                 );
                 return;
             }
-            if let Some(ops) = prop_obj(scope, global, "_OPS") {
-                let sv = v8_str(scope, &s);
-                if let Some(nid) = call_method(scope, ops, "op_create_text_node", &[sv.into()]) {
-                    if let Some(nid_i) = nid.int32_value(scope) {
-                        if let Some(cd) = super::dom_wrap_sel_d1h::mint_cdata(scope, global, nid_i)
-                        {
-                            let cset = prop_set(scope, global, "__diting_cdataNids")
-                                .unwrap_or_else(|| {
-                                    let s = v8::Set::new(scope);
-                                    super::dom_shims_d1c::install_hidden_val(
-                                        scope,
-                                        global,
-                                        "__diting_cdataNids",
-                                        s.into(),
-                                    );
-                                    s
-                                });
-                            let _ = cset.add(scope, nid);
-                            crate::dom_wrapper::wrapper_insert_strong(scope, nid_i, cd);
-                            if let Some(od) = prop_obj(scope, global, "__diting_ownerDocs") {
-                                let _ =
-                                    call_method(scope, od, "set", &[cd.into(), args.this().into()]);
-                            }
-                            rv.set(cd.into());
-                        }
+            if let Some(nid_i) =
+                crate::dom_host::with_dom_host_ref(scope, |h| h.create_text_node(&s))
+            {
+                if let Some(cd) = super::dom_wrap_sel_d1h::mint_cdata(scope, global, nid_i) {
+                    let cset = prop_set(scope, global, "__diting_cdataNids").unwrap_or_else(|| {
+                        let s = v8::Set::new(scope);
+                        super::dom_shims_d1c::install_hidden_val(
+                            scope,
+                            global,
+                            "__diting_cdataNids",
+                            s.into(),
+                        );
+                        s
+                    });
+                    let nid_v: Local<v8::Value> = v8::Integer::new(scope, nid_i).into();
+                    let _ = cset.add(scope, nid_v);
+                    crate::dom_wrapper::wrapper_insert_strong(scope, nid_i, cd);
+                    if let Some(od) = prop_obj(scope, global, "__diting_ownerDocs") {
+                        let _ = call_method(scope, od, "set", &[cd.into(), args.this().into()]);
                     }
+                    rv.set(cd.into());
                 }
             }
         }
@@ -1019,19 +1014,12 @@ webidl_cb!(fn cb_dp_parse(scope, args, mut rv) {
         && !call_global(scope, global, "_xmlWellFormed", &[html_v.into()])
             .is_some_and(|v| v.boolean_value(scope));
 
-    let Some(ops) = prop_obj(scope, global, "_OPS") else {
+    let Some(root_nid_i) = crate::dom_host::with_dom_host_ref(scope, |h| {
+        h.create_element("html", "http://www.w3.org/1999/xhtml")
+    }) else {
         return;
     };
-    let xhtml_ns = v8_str(scope, "http://www.w3.org/1999/xhtml");
-    let html_tag = v8_str(scope, "html");
-    let Some(root_nid_v) = call_method(
-        scope,
-        ops,
-        "op_create_element",
-        &[html_tag.into(), xhtml_ns.into()],
-    ) else {
-        return;
-    };
+    let root_nid_v: Local<v8::Value> = v8::Integer::new(scope, root_nid_i).into();
     let Some(mut root) = as_obj(super::domcore_node_d2::wrap_elem(scope, global, root_nid_v))
     else {
         return;
@@ -1064,33 +1052,22 @@ webidl_cb!(fn cb_dp_parse(scope, args, mut rv) {
             }
         }
     } else if xml_err_bad || is_xml {
-        let pe_ns = v8_str(
-            scope,
-            "http://www.mozilla.org/newlayout/xml/parsererror.xml",
-        );
+        let pe_ns_str = "http://www.mozilla.org/newlayout/xml/parsererror.xml";
+        let pe_ns = v8_str(scope, pe_ns_str);
         let pe_tag = v8_str(scope, "parsererror");
-        let xmlns_k = v8_str(scope, "xmlns");
-        let emp_ns = v8_str(scope, "");
-        if let Some(pe_nid_v) = call_method(
-            scope,
-            ops,
-            "op_create_element",
-            &[pe_tag.into(), pe_ns.into()],
-        ) {
-            let _ = call_method(
-                scope,
-                ops,
-                "op_set_attribute",
-                &[pe_nid_v, xmlns_k.into(), pe_ns.into(), emp_ns.into()],
-            );
-            let err_txt = xml_err
-                .and_then(|e| get_prop(scope, e, "error"))
-                .filter(|v| !v.is_null_or_undefined())
-                .map(|v| v.to_rust_string_lossy(scope))
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "error while parsing XML".to_string());
-            let ev = v8_str(scope, &err_txt);
-            let _ = call_method(scope, ops, "op_set_text_content", &[pe_nid_v, ev.into()]);
+        let err_txt = xml_err
+            .and_then(|e| get_prop(scope, e, "error"))
+            .filter(|v| !v.is_null_or_undefined())
+            .map(|v| v.to_rust_string_lossy(scope))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "error while parsing XML".to_string());
+        if let Some(pe_nid_i) = crate::dom_host::with_dom_host_ref(scope, |h| {
+            let id = h.create_element("parsererror", pe_ns_str);
+            let _ = h.set_attribute(id, "xmlns", pe_ns_str, "");
+            let _ = h.set_text_content(id, &err_txt);
+            id
+        }) {
+            let pe_nid_v: Local<v8::Value> = v8::Integer::new(scope, pe_nid_i).into();
             if let Some(pe_el) = as_obj(super::domcore_node_d2::wrap_elem(scope, global, pe_nid_v))
             {
                 set_prop(scope, pe_el, "_ns", pe_ns.into());
@@ -1100,22 +1077,15 @@ webidl_cb!(fn cb_dp_parse(scope, args, mut rv) {
         }
     } else {
         let allow_dsd = prop_bool(scope, global, "__diting_parseHtmlUnsafe");
-        let cmd = v8_str(
-            scope,
-            if allow_dsd {
-                "parse_detached_html_unsafe"
-            } else {
-                "parse_detached_html"
-            },
-        );
+        let cmd = if allow_dsd {
+            "parse_detached_html_unsafe"
+        } else {
+            "parse_detached_html"
+        };
+        let root_nid_s = root_nid_i.to_string();
         let meta_v = {
             v8::tc_scope!(let tc, scope);
-            let meta_v = call_global(
-                tc,
-                global,
-                "_domParse",
-                &[cmd.into(), root_nid_v, html_v.into()],
-            );
+            let meta_v = super::v8_util::dom_parse_v8(tc, cmd, &root_nid_s, &html);
             if !tc.can_continue() {
                 return;
             }
@@ -1148,10 +1118,9 @@ webidl_cb!(fn cb_dp_parse(scope, args, mut rv) {
         }
     }
 
-    let cd_cmd = v8_str(scope, "create_document");
-    let doc_nid = call_global(scope, global, "_dom", &[cd_cmd.into()])
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0) as i32;
+    let doc_nid = super::v8_util::dom_raw_call(scope, "create_document", "", "")
+        .and_then(|s| s.trim().parse::<i32>().ok())
+        .unwrap_or(0);
     let doc_node = if is_xml {
         super::dom_wrap_sel_d1h::mint_doc(scope, global, doc_nid)
     } else {

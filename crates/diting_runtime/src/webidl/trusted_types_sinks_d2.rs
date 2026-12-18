@@ -6,7 +6,7 @@ pub(super) mod ext;
 
 use super::blob_form_d1e::{get_prop, set_prop, v8_str};
 use super::convert::throw_type_error;
-use super::domcore_node_d2::{nid_val, ops_obj};
+use super::domcore_node_d2::nid_val;
 use super::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot, RawCb};
 use super::html_insert_d1l::{read_tt_kind, read_tt_val_v8_str};
 use super::trusted_types_d2::{
@@ -461,13 +461,14 @@ webidl_cb!(fn cb_nonce_get_wrap(scope, args, mut rv) {
         rv.set(orig_v);
         return;
     }
-    let global = scope.get_current_context().global(scope);
-    if let Some(ops) = ops_obj(scope, global) {
-        let nid = nid_val(scope, this);
-        let nk = v8_str(scope, "nonce");
-        if let Some(raw) = call_method(scope, ops, "op_get_attribute", &[nid, nk.into()])
-            .filter(|v| v.is_string() && !v.to_rust_string_lossy(scope).is_empty())
+    if let Some(nid_i) = nid_val(scope, this).int32_value(scope) {
+        if let Some(raw_s) = crate::dom_host::with_dom_host_ref(scope, |h| {
+            h.get_attribute(nid_i, "nonce")
+        })
+        .flatten()
+        .filter(|s| !s.is_empty())
         {
+            let raw: Local<v8::Value> = v8_str(scope, &raw_s).into();
             set_crypto_nonce_slot(scope, this, raw);
             rv.set(raw);
             return;
@@ -503,13 +504,14 @@ webidl_cb!(fn cb_clone_node_nonce_wrap(scope, args, mut rv) {
         if let Some(n) = get_crypto_nonce_slot(scope, this) {
             set_crypto_nonce_slot(scope, cloned_obj, n.into());
         } else if prop_i32(scope, this, "nodeType") == Some(1) {
-            let global = scope.get_current_context().global(scope);
-            if let Some(ops) = ops_obj(scope, global) {
-                let nid = nid_val(scope, this);
-                let nk = v8_str(scope, "nonce");
-                if let Some(raw) = call_method(scope, ops, "op_get_attribute", &[nid, nk.into()])
-                    .filter(|v| v.is_string() && !v.to_rust_string_lossy(scope).is_empty())
+            if let Some(nid_i) = nid_val(scope, this).int32_value(scope) {
+                if let Some(raw_s) = crate::dom_host::with_dom_host_ref(scope, |h| {
+                    h.get_attribute(nid_i, "nonce")
+                })
+                .flatten()
+                .filter(|s| !s.is_empty())
                 {
+                    let raw: Local<v8::Value> = v8_str(scope, &raw_s).into();
                     set_crypto_nonce_slot(scope, cloned_obj, raw);
                 }
             }

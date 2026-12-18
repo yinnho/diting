@@ -50,33 +50,20 @@ webidl_cb!(fn cb_decode_data_script_url(scope, args, mut rv) {
 
 fn push_script_ctx(
     scope: &mut v8::PinScope<'_, '_>,
-    ops: Local<'_, v8::Object>,
+    _ops: Local<'_, v8::Object>,
     base_url: &str,
     nonce: &str,
     referrer: Option<&str>,
 ) {
-    let op_push = v8_str(scope, "script_ctx_push");
-    let bv = v8_str(scope, base_url);
-    let nv = v8_str(scope, nonce);
-    let _ = call_method(
-        scope,
-        ops,
-        "op_dom",
-        &[op_push.into(), bv.into(), nv.into()],
-    );
+    let _ = super::v8_util::dom_raw_call(scope, "script_ctx_push", base_url, nonce);
     if let Some(rf) = referrer.filter(|r| !r.is_empty()) {
-        let op_reg = v8_str(scope, "script_ctx_reg");
-        let rv = v8_str(scope, rf);
         let payload = format!("{base_url}\x00{nonce}");
-        let pv = v8_str(scope, &payload);
-        let _ = call_method(scope, ops, "op_dom", &[op_reg.into(), rv.into(), pv.into()]);
+        let _ = super::v8_util::dom_raw_call(scope, "script_ctx_reg", rf, &payload);
     }
 }
 
-fn pop_script_ctx(scope: &mut v8::PinScope<'_, '_>, ops: Local<'_, v8::Object>) {
-    let op_pop = v8_str(scope, "script_ctx_pop");
-    let em = v8_str(scope, "");
-    let _ = call_method(scope, ops, "op_dom", &[op_pop.into(), em.into(), em.into()]);
+fn pop_script_ctx(scope: &mut v8::PinScope<'_, '_>, _ops: Local<'_, v8::Object>) {
+    let _ = super::v8_util::dom_raw_call(scope, "script_ctx_pop", "", "");
 }
 
 fn doc_base_url_for_script(

@@ -70,10 +70,8 @@ fn page_origin(
             return loc_orig;
         }
     }
-    let k = v8_str(scope, "document_url");
-    let du = call_global(scope, global, "_domParse", &[k.into()])
-        .filter(|v| v.boolean_value(scope))
-        .map(|v| v.to_rust_string_lossy(scope))
+    let du = crate::dom_host::with_dom_host_ref(scope, |h| h.document_url())
+        .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "about:blank".to_string());
     parse_url_obj(scope, global, &du, None)
         .and_then(|u| get_prop(scope, u, "origin"))
