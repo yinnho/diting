@@ -1,5 +1,6 @@
 //! 通用 WebIDL 面拍：members/stack/surface snapshot/svg/xpath
 use super::common::setup_runtime;
+use crate::runtime::EvalInput;
 
 /// `svg.viewBox` must reflect as an animated rect on the fit-to-viewbox
 /// SVG elements — the archify viewer's export path reads
@@ -1083,10 +1084,24 @@ async fn htmlreflect_members_match_chrome_truth() {
     ];
     let mut rt = setup_runtime("<html><body></body></html>");
     let probe = include_str!("../../../../../tools/webplatform/chrome/htmlreflect-probe.js");
-    let result = rt
-        .call_function_on_remote(&format!("() => ({})", probe), None, &[], true, true)
+    // Full reflection probe across every HTML interface takes ~8–10.5s under
+    // unoptimized debug CI load; give it a 30s budget so the 10s default
+    // watchdog does not flake on slower runners.
+    let outcome = rt
+        .evaluate_remote_outcome(
+            &format!("(() => ({}))()", probe),
+            true,
+            true,
+            30_000,
+            None,
+            EvalInput::Forgiving,
+        )
         .await
         .unwrap();
+    if let Some(exc) = outcome.exception {
+        panic!("htmlreflect probe threw: {exc:?}");
+    }
+    let result = outcome.info;
     let engine: serde_json::Value =
         serde_json::from_str(result.value.unwrap().as_str().unwrap()).unwrap();
     let truth: serde_json::Value = serde_json::from_str(include_str!(
