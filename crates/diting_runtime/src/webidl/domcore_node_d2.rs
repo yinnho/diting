@@ -5,23 +5,26 @@
 mod hotpath;
 
 pub(crate) use hotpath::{
-    elem_tag_name_fast, exec_node_getter_fast, exec_node_method_fast, init_foreign_doc_state,
-    main_doc_connected_fast, nl_tag_priv_key, raise_foreign_doc_state, v8_text_str,
-    wrap_elem_fast_i32, FOREIGN_DOC_DETACHED, FOREIGN_DOC_NATIVE,
+    elem_tag_name_v8_fast, exec_node_getter_fast, exec_node_getter_fast_lazy,
+    exec_node_method_fast, foreign_doc_state, init_foreign_doc_state, main_doc_connected_fast,
+    nl_tag_priv_key, raise_foreign_doc_state, v8_text_str, wrap_elem_fast_i32,
+    FOREIGN_DOC_DETACHED, FOREIGN_DOC_NATIVE, FOREIGN_DOC_NONE,
 };
 use hotpath::{
     host_or_prop_node_type, node_child_nodes_get_impl, node_is_connected_get_impl,
-    node_name_get_impl, node_owner_doc_get_impl, node_parent_elem_get_impl,
-    node_parent_node_get_impl, node_rel_get_impl, node_text_content_get_impl, node_type_get_impl,
-    node_value_get_impl, resolve_foreign_owner_doc, tag_node_getter, tag_node_method,
+    node_name_get_impl_lazy, node_owner_doc_get_impl, node_parent_elem_get_impl_lazy,
+    node_parent_node_get_impl_lazy, node_rel_get_impl_lazy, node_text_content_get_impl_lazy,
+    node_type_get_impl, node_value_get_impl_lazy, resolve_foreign_owner_doc, tag_node_getter,
+    tag_node_method, tag_node_setter,
 };
+
+use std::mem::MaybeUninit;
 
 use v8::{
     FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, PropertyDescriptor, ReturnValue,
 };
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
-use super::bootstrap_d2::bump_mutation_epoch;
 use super::dom_shims_d1c::install_hidden_val;
 use super::domcore_chardata_d2::install_node_tail_and_chardata;
 pub(crate) use super::domcore_node_tree_d2::collect_array_like;
@@ -260,6 +263,11 @@ pub(crate) fn is_element_proto_fast(
     global: Local<'_, v8::Object>,
     obj: Local<'_, v8::Object>,
 ) -> bool {
+    if crate::dom_wrapper::dom_node_brand(scope, obj)
+        .is_some_and(|b| (b & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0)
+    {
+        return true;
+    }
     let Some(ep) = sr_slot_arr(scope, global)
         .and_then(|arr| arr.get_index(scope, 3))
         .filter(|v| v.is_object())
@@ -309,6 +317,17 @@ pub(crate) fn elem_special_kind(
     sr_arr: Option<Local<'_, v8::Array>>,
     obj: Local<'_, v8::Object>,
 ) -> u8 {
+    if let Some(brand) = crate::dom_wrapper::dom_node_brand(scope, obj) {
+        let tag_id = crate::dom_wrapper::dom_brand_tag_id(brand);
+        if tag_id != 0 {
+            return match tag_id {
+                crate::dom_wrapper::HTML_TAG_SCRIPT => ELEM_KIND_SCRIPT,
+                crate::dom_wrapper::HTML_TAG_STYLE => ELEM_KIND_STYLE,
+                crate::dom_wrapper::HTML_TAG_INPUT => ELEM_KIND_INPUT,
+                _ => ELEM_KIND_OTHER,
+            };
+        }
+    }
     let Some(arr) = sr_arr.or_else(|| sr_slot_arr(scope, global)) else {
         return ELEM_KIND_OTHER;
     };
@@ -352,6 +371,12 @@ pub(crate) fn is_style_elem_fast(
     global: Local<'_, v8::Object>,
     obj: Local<'_, v8::Object>,
 ) -> bool {
+    if let Some(brand) = crate::dom_wrapper::dom_node_brand(scope, obj) {
+        let tag_id = crate::dom_wrapper::dom_brand_tag_id(brand);
+        if tag_id != 0 {
+            return tag_id == crate::dom_wrapper::HTML_TAG_STYLE;
+        }
+    }
     let Some(arr) = sr_slot_arr(scope, global) else {
         return false;
     };
@@ -372,6 +397,12 @@ pub(crate) fn is_input_elem_fast(
     global: Local<'_, v8::Object>,
     obj: Local<'_, v8::Object>,
 ) -> bool {
+    if let Some(brand) = crate::dom_wrapper::dom_node_brand(scope, obj) {
+        let tag_id = crate::dom_wrapper::dom_brand_tag_id(brand);
+        if tag_id != 0 {
+            return tag_id == crate::dom_wrapper::HTML_TAG_INPUT;
+        }
+    }
     let Some(arr) = sr_slot_arr(scope, global) else {
         return false;
     };
@@ -392,6 +423,12 @@ pub(crate) fn is_script_elem_fast(
     global: Local<'_, v8::Object>,
     obj: Local<'_, v8::Object>,
 ) -> bool {
+    if let Some(brand) = crate::dom_wrapper::dom_node_brand(scope, obj) {
+        let tag_id = crate::dom_wrapper::dom_brand_tag_id(brand);
+        if tag_id != 0 {
+            return tag_id == crate::dom_wrapper::HTML_TAG_SCRIPT;
+        }
+    }
     let Some(arr) = sr_slot_arr(scope, global) else {
         return false;
     };
@@ -648,19 +685,20 @@ pub(crate) unsafe extern "C" fn cb_dom_nid_ctor(info: *const FunctionCallbackInf
     }
     if nm == "Text" || nm == "Comment" {
         let this = args.this();
-        let data_str = if args.length() == 0 || args.get(0).is_undefined() {
-            String::new()
+        let mut buf = [MaybeUninit::<u8>::uninit(); 256];
+        let data_cow = if args.length() == 0 || args.get(0).is_undefined() {
+            std::borrow::Cow::Borrowed("")
         } else {
             let Some(s) = args.get(0).to_string(scope) else {
                 return;
             };
-            s.to_rust_string_lossy(scope)
+            s.to_rust_cow_lossy(scope, &mut buf)
         };
-        let Some(nid_i) = crate::dom_host::with_dom_host(scope, |h| {
+        let Some(nid_i) = crate::dom_host::with_dom_host_ref(scope, |h| {
             if nm == "Text" {
-                h.create_text_node(&data_str)
+                h.create_text_node(&data_cow)
             } else {
-                h.create_comment_node(&data_str)
+                h.create_comment_node(&data_cow)
             }
         }) else {
             return;
@@ -688,8 +726,7 @@ unsafe extern "C" fn cb_node_type_get(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    node_type_get_impl(scope, global, args.this(), &mut rv);
+    node_type_get_impl(scope, args.this(), &mut rv);
 }
 
 unsafe extern "C" fn cb_node_name_get(info: *const FunctionCallbackInfo) {
@@ -698,8 +735,7 @@ unsafe extern "C" fn cb_node_name_get(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    node_name_get_impl(scope, global, args.this(), &mut rv);
+    node_name_get_impl_lazy(scope, args.this(), None, &mut rv);
 }
 
 unsafe extern "C" fn cb_node_owner_doc_get(info: *const FunctionCallbackInfo) {
@@ -909,22 +945,32 @@ pub(crate) unsafe extern "C" fn cb_node_text_content_get(info: *const FunctionCa
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    node_text_content_get_impl(scope, global, args.this(), &mut rv);
+    node_text_content_get_impl_lazy(scope, args.this(), None, &mut rv);
 }
 
-unsafe extern "C" fn cb_node_text_content_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let this = args.this();
-    let val = args.get(0);
-    let t = host_or_prop_node_type(scope, this);
-    let global = scope.get_current_context().global(scope);
-    let nid = nid_val(scope, this);
-    let nid_i_opt = nid.is_number().then(|| nid.int32_value(scope)).flatten();
+pub(crate) fn node_text_content_set_impl(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<'_, v8::Object>,
+    val: Local<'_, v8::Value>,
+) {
+    let (nid_i_opt, t, tag_id) =
+        if let Some((nid_i, brand)) = crate::dom_wrapper::dom_node_nid_and_brand(scope, this) {
+            let nt = crate::dom_wrapper::dom_brand_to_node_type(brand);
+            let nt = if nt != 0 {
+                nt
+            } else {
+                host_or_prop_node_type(scope, this)
+            };
+            (Some(nid_i), nt, crate::dom_wrapper::dom_brand_tag_id(brand))
+        } else {
+            (
+                nid_i32(scope, this),
+                host_or_prop_node_type(scope, this),
+                0u8,
+            )
+        };
     if matches!(t, 3 | 4 | 7 | 8) {
+        let global = scope.get_current_context().global(scope);
         let sv = if val.is_null_or_undefined() {
             v8::String::empty(scope)
         } else {
@@ -939,35 +985,46 @@ unsafe extern "C" fn cb_node_text_content_set(info: *const FunctionCallbackInfo)
     if t != 1 && t != 11 {
         return;
     }
-    if t == 1 {
-        maybe_mark_parser_script_started_before_mutation(scope, global, this);
-    }
-    let mo_k = istr(scope, b"__moCount");
-    let has_mo = global
-        .get(scope, mo_k.into())
-        .is_some_and(|v| v.boolean_value(scope));
-    if t == 1 && !has_mo {
-        let fast_sv = if val.is_null_or_undefined() {
-            None
-        } else {
-            let Some(s) = val.to_string(scope) else {
-                return;
-            };
-            Some(s)
-        };
-        let fast_ok = nid_i_opt.is_some_and(|nid_i| {
-            let text_s = fast_sv
-                .map(|s| s.to_rust_string_lossy(scope))
-                .unwrap_or_default();
-            crate::dom_host::with_dom_host(scope, |h| h.set_element_text_fast(nid_i, &text_s))
-                .unwrap_or(false)
-        });
-        if fast_ok {
-            bump_mutation_epoch(scope, global);
-            notify_element_children_changed(scope, global, this);
+    let val_sv = if val.is_null_or_undefined() {
+        None
+    } else {
+        let Some(s) = val.to_string(scope) else {
             return;
+        };
+        Some(s)
+    };
+    if t == 1 {
+        if tag_id == 0 || tag_id == crate::dom_wrapper::HTML_TAG_SCRIPT {
+            let global = scope.get_current_context().global(scope);
+            maybe_mark_parser_script_started_before_mutation(scope, global, this);
+        }
+        if let Some(nid_i) = nid_i_opt {
+            let mut text_buf = [MaybeUninit::<u8>::uninit(); 256];
+            let text_cow = match val_sv {
+                Some(s) => s.to_rust_cow_lossy(scope, &mut text_buf),
+                None => std::borrow::Cow::Borrowed(""),
+            };
+            let fast_ok = crate::dom_host::with_dom_host_ref(scope, |h| {
+                h.set_element_text_fast(nid_i, &text_cow)
+            })
+            .unwrap_or(false);
+            if fast_ok {
+                if tag_id == 0
+                    || tag_id == crate::dom_wrapper::HTML_TAG_SCRIPT
+                    || tag_id == crate::dom_wrapper::HTML_TAG_STYLE
+                {
+                    let global = scope.get_current_context().global(scope);
+                    notify_element_children_changed(scope, global, this);
+                }
+                return;
+            }
         }
     }
+    let global = scope.get_current_context().global(scope);
+    let nid = match nid_i_opt {
+        Some(i) => v8::Integer::new(scope, i).into(),
+        None => nid_val(scope, this),
+    };
     let Some(ops) = ops_obj(scope, global) else {
         return;
     };
@@ -986,13 +1043,12 @@ unsafe extern "C" fn cb_node_text_content_set(info: *const FunctionCallbackInfo)
         removed.push((c, scan_ok));
     }
     let added = v8::Array::new(scope, 0);
-    if !val.is_null_or_undefined() {
-        let Some(sv) = val.to_string(scope) else {
-            return;
-        };
-        let s_rust = sv.to_rust_string_lossy(scope);
-        if !s_rust.is_empty() {
-            if let Some(id) = crate::dom_host::with_dom_host(scope, |h| h.create_text_node(&s_rust))
+    if let Some(sv) = val_sv {
+        let mut s_buf = [MaybeUninit::<u8>::uninit(); 256];
+        let s_cow = sv.to_rust_cow_lossy(scope, &mut s_buf);
+        if !s_cow.is_empty() {
+            if let Some(id) =
+                crate::dom_host::with_dom_host_ref(scope, |h| h.create_text_node(&s_cow))
             {
                 let tn: Local<v8::Value> = v8::Integer::new(scope, id).into();
                 let _ = call_global(scope, global, "_scanAppend", &[nid, tn, bt.into()]);
@@ -1000,6 +1056,7 @@ unsafe extern "C" fn cb_node_text_content_set(info: *const FunctionCallbackInfo)
             }
         }
     }
+    let mo_k = istr(scope, b"__moCount");
     if global
         .get(scope, mo_k.into())
         .is_some_and(|v| v.boolean_value(scope))
@@ -1027,26 +1084,31 @@ unsafe extern "C" fn cb_node_text_content_set(info: *const FunctionCallbackInfo)
     }
 }
 
+unsafe extern "C" fn cb_node_text_content_set(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    node_text_content_set_impl(scope, args.this(), args.get(0));
+}
+
 unsafe extern "C" fn cb_node_value_get(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    node_value_get_impl(scope, global, args.this(), &mut rv);
+    node_value_get_impl_lazy(scope, args.this(), None, &mut rv);
 }
 
-unsafe extern "C" fn cb_node_value_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let this = args.this();
+pub(crate) fn node_value_set_impl(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<'_, v8::Object>,
+    val: Local<'_, v8::Value>,
+) {
     let t = host_or_prop_node_type(scope, this);
     if matches!(t, 3 | 4 | 7 | 8) {
         let global = scope.get_current_context().global(scope);
-        let val = args.get(0);
         let sv = if val.is_null_or_undefined() {
             v8::String::empty(scope)
         } else {
@@ -1059,14 +1121,21 @@ unsafe extern "C" fn cb_node_value_set(info: *const FunctionCallbackInfo) {
     }
 }
 
+unsafe extern "C" fn cb_node_value_set(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    node_value_set_impl(scope, args.this(), args.get(0));
+}
+
 unsafe extern "C" fn cb_node_parent_node_get(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    node_parent_node_get_impl(scope, global, args.this(), &mut rv);
+    node_parent_node_get_impl_lazy(scope, args.this(), &mut rv);
 }
 
 unsafe extern "C" fn cb_node_parent_elem_get(info: *const FunctionCallbackInfo) {
@@ -1075,8 +1144,7 @@ unsafe extern "C" fn cb_node_parent_elem_get(info: *const FunctionCallbackInfo) 
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    node_parent_elem_get_impl(scope, global, args.this(), &mut rv);
+    node_parent_elem_get_impl_lazy(scope, args.this(), &mut rv);
 }
 
 unsafe extern "C" fn cb_node_child_nodes_get(info: *const FunctionCallbackInfo) {
@@ -1095,9 +1163,8 @@ unsafe extern "C" fn cb_node_rel_get(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
     let mode = args.data().int32_value(scope).unwrap_or(0);
-    node_rel_get_impl(scope, global, args.this(), mode, &mut rv);
+    node_rel_get_impl_lazy(scope, args.this(), mode, &mut rv);
 }
 
 const NODE_CONSTS: [(&str, i32); 18] = [
@@ -1209,6 +1276,8 @@ pub(crate) fn install_node_and_chardata<'s>(
     ] {
         tag_node_getter(scope, np, name, tag);
     }
+    tag_node_setter(scope, np, "textContent", 15);
+    tag_node_setter(scope, np, "nodeValue", 16);
     svg_dmth(scope, np, "appendChild", 1, cb_node_append_child, None);
     svg_dmth(scope, np, "removeChild", 1, cb_node_remove_child, None);
     svg_dmth(scope, np, "replaceChild", 2, cb_node_replace_child, None);

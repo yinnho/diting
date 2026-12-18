@@ -405,12 +405,12 @@ pub(super) fn set_attribute_shared(
     ns: &str,
 ) -> super::dom_cmds::SetAttrWrite {
     let nid = NodeId::new(nid.max(0) as u32);
-    #[cfg(feature = "screenshot")]
-    set_attr_layout_triage(gs, nid, name, value, ns);
     let gsr = gs.borrow();
     let Some(dom) = &gsr.dom else {
         return super::dom_cmds::SetAttrWrite::default();
     };
+    #[cfg(feature = "screenshot")]
+    set_attr_layout_triage_ref(&gsr, dom, nid, name, value, ns);
     let ns_opt = if ns.is_empty() { None } else { Some(ns) };
     super::dom_cmds::set_attribute_impl(&gsr, dom, nid, name, value, ns_opt)
 }
@@ -438,18 +438,18 @@ pub(super) fn remove_attribute_shared(
     ns: &str,
 ) -> super::dom_cmds::SetAttrWrite {
     let nid = NodeId::new(nid.max(0) as u32);
+    let gsr = gs.borrow();
+    let Some(dom) = &gsr.dom else {
+        return super::dom_cmds::SetAttrWrite::default();
+    };
     #[cfg(feature = "screenshot")]
     {
-        let gsr = gs.borrow();
-        let connected = gsr.dom.as_ref().is_some_and(|d| d.is_connected(nid));
-        if !connected {
+        if !dom.is_connected(nid) {
             gsr.drop_iframe_layout();
         } else {
             let present = has_ns
-                || gsr
-                    .dom
-                    .as_ref()
-                    .and_then(|d| d.with_node(nid, |n| n.get_attribute(name).is_some()))
+                || dom
+                    .with_node(nid, |n| n.get_attribute(name).is_some())
                     .unwrap_or(false);
             if present {
                 let inert = {
@@ -466,10 +466,6 @@ pub(super) fn remove_attribute_shared(
             }
         }
     }
-    let gsr = gs.borrow();
-    let Some(dom) = &gsr.dom else {
-        return super::dom_cmds::SetAttrWrite::default();
-    };
     let ns_opt = if ns.is_empty() { None } else { Some(ns) };
     super::dom_cmds::remove_attribute_impl(&gsr, dom, nid, name, has_ns, ns_opt)
 }
@@ -950,32 +946,39 @@ pub(super) fn op_dom_inner(gs_rc: &SharedState, cmd: String, arg1: String, arg2:
 /// node. The value here is the clean typed argument — the legacy packed
 /// wire's trailing NUL-namespace tail never corrupts the style compare.
 #[cfg(feature = "screenshot")]
-pub(super) fn set_attr_layout_triage(
-    gs: &SharedState,
+fn set_attr_layout_triage_ref(
+    gsr: &super::state::JsState,
+    dom: &diting_dom::DomTree,
     nid: NodeId,
     name: &str,
     value: &str,
     ns: &str,
 ) {
-    let gsr = gs.borrow();
-    let connected = gsr.dom.as_ref().is_some_and(|d| d.is_connected(nid));
-    if !connected {
+    if !dom.is_connected(nid) {
         gsr.drop_iframe_layout();
         return;
     }
-    let old = if ns.is_empty() {
-        gsr.dom
-            .as_ref()
-            .and_then(|d| d.with_node(nid, |n| n.get_attribute(name).map(str::to_string)))
-            .flatten()
+    let is_style = name.eq_ignore_ascii_case("style");
+    let paint_only = if ns.is_empty() {
+        let (unchanged, po) = dom
+            .with_node(nid, |n| {
+                let old = n.get_attribute(name);
+                if old == Some(value) {
+                    (true, false)
+                } else if is_style {
+                    (false, style_write_is_paint_only(old, Some(value)))
+                } else {
+                    (false, false)
+                }
+            })
+            .unwrap_or((false, false));
+        if unchanged {
+            return;
+        }
+        po
     } else {
-        None
+        is_style && style_write_is_paint_only(None, Some(value))
     };
-    if ns.is_empty() && old.as_deref() == Some(value) {
-        return;
-    }
-    let paint_only = name.eq_ignore_ascii_case("style")
-        && style_write_is_paint_only(old.as_deref(), Some(value));
     let inert = {
         let names = gsr.attr_selector_names.borrow();
         attr_write_is_layout_inert(name, names.as_ref())

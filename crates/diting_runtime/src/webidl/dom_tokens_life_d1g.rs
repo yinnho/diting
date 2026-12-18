@@ -15,9 +15,9 @@ use super::tail_chrome157::make_ctor;
 use super::tail_dom_canvas::{
     alloc_patch_slot, define_accessor, define_method_on, new_wm, read_patch_slot,
 };
-use crate::dom_host::{with_dom_host, DomScanPayload};
+use crate::dom_host::{with_dom_host_ref, DomScanPayload};
 use crate::dom_wrapper::{
-    drain_pending_gc, wrapper_demote_nids, wrapper_get, wrapper_promote_nids,
+    drain_pending_gc, wrapper_demote_nids, wrapper_get_fast, wrapper_promote_nids,
 };
 
 pub(crate) fn dom_tokens_life_d1g_external_refs() -> [RawCb; 21] {
@@ -865,7 +865,7 @@ unsafe extern "C" fn cb_cache_live(info: *const FunctionCallbackInfo) {
     v8::callback_scope!(unsafe scope, info);
     let mut rv = ReturnValue::from_function_callback_info(info);
     if let Some(nid) = args.get(0).int32_value(scope) {
-        if let Some(w) = wrapper_get(scope, nid) {
+        if let Some(w) = wrapper_get_fast(scope, nid) {
             rv.set(w.into());
             return;
         }
@@ -890,28 +890,12 @@ fn scan_nid_array<'s>(
     arr.into()
 }
 
-fn encode_dom_scan_payload<'s>(
+pub(crate) fn encode_dom_scan_payload<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     p: &DomScanPayload,
     kind: i32,
 ) -> Local<'s, v8::Value> {
-    let bits: i32 = (p.conn as i32)
-        | ((p.moved_conn as i32) << 1)
-        | ((p.mo as i32) << 2)
-        | ((!p.s.is_empty() as i32) << 3)
-        | ((!p.l.is_empty() as i32) << 4)
-        | ((!p.y.is_empty() as i32) << 5)
-        | ((!p.f.is_empty() as i32) << 6)
-        | ((!p.ce.is_empty() as i32) << 7)
-        | ((!p.dce.is_empty() as i32) << 8)
-        | ((!p.nd.is_empty() as i32) << 9)
-        | (((p.e.len() > 1) as i32) << 10)
-        | ((p.select_parent as i32) << 11)
-        | ((p.has_base as i32) << 12)
-        | ((p.has_dialog as i32) << 13)
-        | ((p.has_link as i32) << 14)
-        | ((p.has_details as i32) << 15)
-        | ((p.has_csp as i32) << 16);
+    let bits = p.bits();
 
     if kind != 3 {
         if bits == 0 && p.e.is_empty() {
@@ -1007,6 +991,44 @@ fn encode_dom_scan_payload<'s>(
     v8::Object::with_prototype_and_properties(scope, null_p, &names, &vals).into()
 }
 
+/// Pure-Rust DOM mutation scan crossing: returns `Some(Some(payload))` on
+/// success, `Some(None)` when `scan_remove` fails expected-parent validation,
+/// or `None` when `DomHost` is unavailable. Avoids allocating any V8
+/// `DomScanPayload` object unless the caller actually needs JS reactions.
+#[inline]
+pub(crate) fn run_scan_op_native(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    kind: i32,
+    n0: i32,
+    n1: i32,
+    batch: bool,
+    hint_node: Option<(i32, Local<'_, v8::Object>)>,
+) -> Option<Option<DomScanPayload>> {
+    let payload_opt = with_dom_host_ref(scope, |h| match kind {
+        0 => Some(Some(h.scan_append(n0, n1, batch))),
+        1 => Some(Some(h.scan_insert_before(n0, n1, batch))),
+        2 => Some(h.scan_remove(n0, n1, batch)),
+        3 => Some(Some(h.scan_subtree(n0))),
+        _ => None,
+    })??;
+    let Some(payload) = payload_opt else {
+        return Some(None);
+    };
+    if !payload.a.is_empty() {
+        match kind {
+            0 | 1 => wrapper_promote_nids(scope, &payload.a, hint_node),
+            2 => wrapper_demote_nids(scope, &payload.a),
+            _ => {}
+        }
+    }
+    if kind != 3 && !payload.sc.is_empty() {
+        super::domcore_sub_d2::enqueue_slotchange_i32s(scope, global, &payload.sc);
+    }
+    drain_pending_gc(scope);
+    Some(Some(payload))
+}
+
 pub(crate) fn run_scan_op<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
@@ -1025,28 +1047,10 @@ pub(crate) fn run_scan_op<'s>(
     } else {
         -1
     };
-    let payload_opt = with_dom_host(scope, |h| match kind {
-        0 => Some(Some(h.scan_append(n0, n1, batch))),
-        1 => Some(Some(h.scan_insert_before(n0, n1, batch))),
-        2 => Some(h.scan_remove(n0, n1, batch)),
-        3 => Some(Some(h.scan_subtree(n0))),
-        _ => None,
-    })??;
+    let payload_opt = run_scan_op_native(scope, global, kind, n0, n1, batch, hint_node)?;
     let Some(payload) = payload_opt else {
         return Some(v8::Integer::new(scope, -1).into());
     };
-    if kind != 3 {
-        super::bootstrap_d2::bump_mutation_epoch(scope, global);
-    }
-    match kind {
-        0 | 1 => wrapper_promote_nids(scope, &payload.a, hint_node),
-        2 => wrapper_demote_nids(scope, &payload.a),
-        _ => {}
-    }
-    if kind != 3 && !payload.sc.is_empty() {
-        super::domcore_sub_d2::enqueue_slotchange_i32s(scope, global, &payload.sc);
-    }
-    drain_pending_gc(scope);
     Some(encode_dom_scan_payload(scope, &payload, kind))
 }
 
@@ -1054,4 +1058,92 @@ pub fn install_wrap_lifetime(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
     if let Some(f) = make_native_fn(scope, cb_cache_live, "_cacheLive", 1, None) {
         install_hidden_val(scope, global, "_cacheLive", f.into());
     }
+}
+
+/// Zero-`global` / zero-`sr_slot_arr` fast path for `frag.appendChild(div)`
+/// (and appending plain leaf/text-only nodes into any detached plain Element
+/// or DocumentFragment). Falls back (`false`) before mutating on any complex
+/// case (connected tree, MO, shadow roots, foreign docs, special elements,
+/// non-leaf subtrees, or live ranges when reparenting).
+#[inline]
+pub(crate) fn try_append_child_detached_fast(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<'_, v8::Object>,
+    child: Local<'_, v8::Object>,
+) -> bool {
+    use crate::dom_wrapper::{
+        cached_realm_doc_flags, dom_brand_tag_id, dom_node_nid_and_brand, DOM_BRAND_COMMENT,
+        DOM_BRAND_ELEMENT, DOM_BRAND_FRAGMENT, DOM_BRAND_SHADOW_ROOT, DOM_BRAND_TEXT,
+        HTML_TAG_FORM, HTML_TAG_INPUT, HTML_TAG_SCRIPT, HTML_TAG_SELECT, HTML_TAG_STYLE,
+        HTML_TAG_TEMPLATE,
+    };
+    let Some((pnid, pbrand)) = dom_node_nid_and_brand(scope, this) else {
+        return false;
+    };
+    let Some((cnid, cbrand)) = dom_node_nid_and_brand(scope, child) else {
+        return false;
+    };
+    if pnid < 0 || cnid < 0 || pnid == cnid {
+        return false;
+    }
+    if (pbrand & (DOM_BRAND_ELEMENT | DOM_BRAND_FRAGMENT)) == 0
+        || (pbrand & DOM_BRAND_SHADOW_ROOT) != 0
+    {
+        return false;
+    }
+    if (pbrand & DOM_BRAND_ELEMENT) != 0 {
+        let ptag = dom_brand_tag_id(pbrand);
+        if ptag == 0
+            || matches!(
+                ptag,
+                HTML_TAG_SCRIPT | HTML_TAG_STYLE | HTML_TAG_SELECT | HTML_TAG_TEMPLATE
+            )
+        {
+            return false;
+        }
+    }
+    if (cbrand & DOM_BRAND_ELEMENT) != 0 {
+        let ctag = dom_brand_tag_id(cbrand);
+        // Exclude form-associated / fieldset / legend / script / style / template
+        // elements so FACE sync and special-element hooks are guaranteed no-ops.
+        if ctag == 0
+            || matches!(
+                ctag,
+                HTML_TAG_INPUT
+                    | 10 /* button */
+                    | HTML_TAG_FORM
+                    | HTML_TAG_SELECT
+                    | 15 /* textarea */
+                    | HTML_TAG_SCRIPT
+                    | HTML_TAG_STYLE
+                    | HTML_TAG_TEMPLATE
+                    | 80 /* fieldset */
+                    | 81 /* legend */
+                    | 82 /* output */
+                    | 83 /* object */
+            )
+        {
+            return false;
+        }
+    } else if (cbrand & (DOM_BRAND_TEXT | DOM_BRAND_COMMENT)) == 0 {
+        return false;
+    }
+    if !matches!(cached_realm_doc_flags(scope), Some((0, _))) {
+        return false;
+    }
+    if with_dom_host_ref(scope, |h| h.append_child_detached_fast(pnid, cnid, false)) == Some(true) {
+        drain_pending_gc(scope);
+        return true;
+    }
+    // If `child` was already in another detached fragment/element, allow the
+    // fast detached reparent when no live Range exists in this realm.
+    let global = scope.get_current_context().global(scope);
+    if !super::selection_text_d1n::has_live_ranges(scope, global)
+        && with_dom_host_ref(scope, |h| h.append_child_detached_fast(pnid, cnid, true))
+            == Some(true)
+    {
+        drain_pending_gc(scope);
+        return true;
+    }
+    false
 }

@@ -135,6 +135,45 @@ impl RealmSlots {
         self.clear_non_context_tables();
     }
 
+    /// Zero-`Rc`-clone fast borrow of the active realm's `DomWrapperTable` for
+    /// short, non-reentrant leaf operations (never re-entering JS or tearing
+    /// down a realm).
+    #[inline]
+    pub(crate) fn with_active_dom_wrappers_addr<R>(
+        addr: usize,
+        f: impl FnOnce(&RefCell<DomWrapperTable>) -> R,
+    ) -> Option<R> {
+        ACTIVE_DOM_WRAPPERS.with(|cell| {
+            let guard = cell.borrow();
+            let (cached_addr, tbl) = guard.as_ref()?;
+            (*cached_addr == addr).then(|| f(tbl))
+        })
+    }
+
+    #[inline]
+    pub(crate) fn with_active_dom_wrappers_ref<R>(
+        scope: &v8::Isolate,
+        f: impl FnOnce(&RefCell<DomWrapperTable>) -> R,
+    ) -> Option<R> {
+        let addr = scope as *const v8::Isolate as usize;
+        Self::with_active_dom_wrappers_addr(addr, f)
+    }
+
+    /// Zero-`Rc`-clone fast borrow of the active realm's `DomHost` for short,
+    /// non-reentrant leaf queries/mutations (never invoking JS or re-entering V8).
+    #[inline]
+    pub(crate) fn with_active_dom_host_ref<R>(
+        scope: &v8::Isolate,
+        f: impl FnOnce(&dyn crate::dom_host::DomHost) -> R,
+    ) -> Option<R> {
+        let addr = scope as *const v8::Isolate as usize;
+        ACTIVE_DOM_HOST.with(|cell| {
+            let guard = cell.borrow();
+            let (cached_addr, host) = guard.as_ref()?;
+            (*cached_addr == addr).then(|| f(host.as_ref()))
+        })
+    }
+
     fn clear_non_context_tables(&self) {
         self.rejections.borrow_mut().clear();
         self.dom_wrappers.borrow_mut().clear();

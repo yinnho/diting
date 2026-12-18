@@ -2,15 +2,24 @@
 //! and `DOMImplementation`.
 
 use std::borrow::Cow;
+use std::mem::MaybeUninit;
 
 use v8::{
     FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, PropertyDescriptor, ReturnValue,
 };
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
-use super::dom_wrap_sel_d1h::{is_main_document_fast, wrap_new_html_elem_direct, wrap_nid_fast};
+use super::dom_wrap_sel_d1h::{
+    is_main_document_fast, wrap_new_html_elem_direct, wrap_new_html_elem_direct_ex, wrap_nid_fast,
+};
 pub(crate) use super::domcore_doc_impl_d2::install_document;
-use crate::dom_host::with_dom_host;
+use crate::dom_host::with_dom_host_ref;
+use crate::dom_wrapper::{
+    cached_main_doc_create_fast, dom_brand_with_tag, dom_node_nid_unwrapped, known_html_tag_id,
+    set_cached_main_doc_info, set_cached_main_doc_is_html, wrapper_insert_strong,
+    DOM_BRAND_ELEMENT, DOM_BRAND_HTML, DOM_BRAND_MAGIC, DOM_BRAND_NODE, HTML_TAG_FORM,
+    HTML_TAG_SELECT, HTML_TAG_TEMPLATE,
+};
 
 #[inline]
 fn istr<'s>(scope: &mut v8::PinScope<'s, '_>, bytes: &[u8]) -> Local<'s, v8::String> {
@@ -181,7 +190,7 @@ fn doc_content_type_str(
         .get(scope, k_det.into())
         .is_some_and(|v| v.boolean_value(scope));
     let url = if !is_det {
-        with_dom_host(scope, |h| h.document_url()).unwrap_or_default()
+        with_dom_host_ref(scope, |h| h.document_url()).unwrap_or_default()
     } else {
         get_prop(scope, this, "URL")
             .filter(|v| v.boolean_value(scope))
@@ -428,7 +437,7 @@ pub(super) unsafe extern "C" fn cb_doc_get(info: *const FunctionCallbackInfo) {
                 rv.set_null();
                 return;
             }
-            if let Some(s) = with_dom_host(scope, |h| h.dom_raw("document_element", "", "")) {
+            if let Some(s) = with_dom_host_ref(scope, |h| h.dom_raw("document_element", "", "")) {
                 if let Ok(nid) = s.parse::<i32>() {
                     rv.set(wrap_nid_fast(scope, global, nid));
                     return;
@@ -529,12 +538,12 @@ pub(super) unsafe extern "C" fn cb_doc_get(info: *const FunctionCallbackInfo) {
                 rv.set(u);
                 return;
             }
-            let u = with_dom_host(scope, |h| h.document_url()).unwrap_or_default();
+            let u = with_dom_host_ref(scope, |h| h.document_url()).unwrap_or_default();
             rv.set(v8_str(scope, &u).into());
         }
         10 => {
             if !is_detached {
-                if let Some(u) = with_dom_host(scope, |h| h.document_url()) {
+                if let Some(u) = with_dom_host_ref(scope, |h| h.document_url()) {
                     rv.set(v8_str(scope, &u).into());
                     return;
                 }
@@ -608,7 +617,7 @@ pub(super) unsafe extern "C" fn cb_doc_get(info: *const FunctionCallbackInfo) {
             }
             let is_html = doc_content_type_str(scope, global, this) == "text/html";
             let quirks =
-                is_html && with_dom_host(scope, |h| h.document_is_quirks()).unwrap_or(false);
+                is_html && with_dom_host_ref(scope, |h| h.document_is_quirks()).unwrap_or(false);
             rv.set(v8_str(scope, if quirks { "BackCompat" } else { "CSS1Compat" }).into());
         }
         19 => {
@@ -1021,7 +1030,7 @@ pub(super) unsafe extern "C" fn cb_doc_query_mth(info: *const FunctionCallbackIn
                 }
                 return;
             }
-            if let Some(found_nid) = with_dom_host(scope, |h| h.get_element_by_id(&id_str)) {
+            if let Some(found_nid) = with_dom_host_ref(scope, |h| h.get_element_by_id(&id_str)) {
                 rv.set(wrap_nid_fast(scope, global, found_nid));
             } else {
                 rv.set_null();
@@ -1079,6 +1088,12 @@ fn doc_html_flags(
             .get_private(scope, pk)
             .and_then(|v| v.int32_value(scope))
         {
+            if let Some(dn) = dom_node_nid_unwrapped(scope, doc).filter(|&n| n >= 0) {
+                if with_dom_host_ref(scope, |_| ()).is_some() {
+                    set_cached_main_doc_info(scope, dn, code as i8);
+                    set_cached_main_doc_is_html(scope, code == 0);
+                }
+            }
             return match code {
                 0 => (true, true),
                 1 => (false, true),
@@ -1095,6 +1110,12 @@ fn doc_html_flags(
         };
         let cv = v8::Integer::new(scope, code);
         let _ = doc.set_private(scope, pk, cv.into());
+        if let Some(dn) = dom_node_nid_unwrapped(scope, doc).filter(|&n| n >= 0) {
+            if with_dom_host_ref(scope, |_| ()).is_some() {
+                set_cached_main_doc_info(scope, dn, code as i8);
+                set_cached_main_doc_is_html(scope, code == 0);
+            }
+        }
         return (code == 0, code <= 1);
     }
     let ct = doc_content_type_str(scope, global, doc);
@@ -1146,8 +1167,38 @@ pub(super) unsafe extern "C" fn cb_doc_create_elem(info: *const FunctionCallback
     let Some(ts) = args.get(0).to_string(scope) else {
         return;
     };
-    let raw = ts.to_rust_string_lossy(scope);
-    if !super::dom_names::is_valid_element_name(&raw) {
+    let mut raw_buf = [MaybeUninit::<u8>::uninit(); 256];
+    let raw = ts.to_rust_cow_lossy(scope, &mut raw_buf);
+    let fast_tag_id = known_html_tag_id(&raw);
+    if fast_tag_id != 0 {
+        // Known lowercase ASCII HTML tag: guaranteed valid element name and no prefix.
+        if !matches!(
+            fast_tag_id,
+            HTML_TAG_TEMPLATE | HTML_TAG_FORM | HTML_TAG_SELECT
+        ) {
+            if let Some(doc_nid) = dom_node_nid_unwrapped(scope, this) {
+                if let Some((_, true, Some(alloc_fn))) =
+                    cached_main_doc_create_fast(scope, doc_nid, fast_tag_id)
+                {
+                    if let Some(nid_i32) =
+                        with_dom_host_ref(scope, |h| h.create_element(&raw, HTML_NS))
+                    {
+                        let nid_v: Local<v8::Value> = v8::Integer::new(scope, nid_i32).into();
+                        let brand_flags =
+                            dom_brand_with_tag(DOM_BRAND_ELEMENT | DOM_BRAND_HTML, fast_tag_id);
+                        let brand_v: Local<v8::Value> =
+                            v8::Integer::new(scope, DOM_BRAND_MAGIC | DOM_BRAND_NODE | brand_flags)
+                                .into();
+                        if let Some(el) = alloc_fn.new_instance(scope, &[nid_v, brand_v]) {
+                            wrapper_insert_strong(scope, nid_i32, el);
+                            rv.set(el.into());
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    } else if !super::dom_names::is_valid_element_name(&raw) {
         throw_dom_in_node_realm(
             scope,
             this,
@@ -1159,17 +1210,19 @@ pub(super) unsafe extern "C" fn cb_doc_create_elem(info: *const FunctionCallback
     let global = scope.get_current_context().global(scope);
     let is_main = is_main_document_fast(scope, global, this);
     let (is_html_doc, use_html_ns) = doc_html_flags(scope, global, this, is_main);
-    let (tag_str, lv, is_template) = if is_html_doc && raw.bytes().any(|b| b.is_ascii_uppercase()) {
-        let lower = raw.to_ascii_lowercase();
-        let is_tpl = lower == "template";
-        let lv = v8_str(scope, &lower);
-        (Cow::Owned(lower), lv, is_tpl)
-    } else {
-        let is_tpl = use_html_ns && raw == "template";
-        (Cow::Borrowed(raw.as_str()), ts, is_tpl)
-    };
+    let (tag_str, lv, is_template) =
+        if fast_tag_id == 0 && is_html_doc && raw.bytes().any(|b| b.is_ascii_uppercase()) {
+            let lower = raw.to_ascii_lowercase();
+            let is_tpl = lower == "template";
+            let lv = v8_str(scope, &lower);
+            (Cow::Owned(lower), lv, is_tpl)
+        } else {
+            let is_tpl =
+                use_html_ns && (fast_tag_id == HTML_TAG_TEMPLATE || raw.as_ref() == "template");
+            (Cow::Borrowed(raw.as_ref()), ts, is_tpl)
+        };
     let ns_str = if use_html_ns { HTML_NS } else { "" };
-    let Some(nid_i32) = with_dom_host(scope, |h| h.create_element(&tag_str, ns_str)) else {
+    let Some(nid_i32) = with_dom_host_ref(scope, |h| h.create_element(&tag_str, ns_str)) else {
         return;
     };
     let el_v = if use_html_ns {
@@ -1177,7 +1230,7 @@ pub(super) unsafe extern "C" fn cb_doc_create_elem(info: *const FunctionCallback
     } else {
         wrap_nid_fast(scope, global, nid_i32)
     };
-    if tag_str.contains(':') {
+    if fast_tag_id == 0 && tag_str.contains(':') {
         if let Ok(el_o) = Local::<v8::Object>::try_from(el_v) {
             let pk_s = istr(scope, b"diting::elPfx");
             let pfx_pk = v8::Private::for_api(scope, Some(pk_s));
@@ -1225,15 +1278,16 @@ pub(super) unsafe extern "C" fn cb_doc_create_elem_ns(info: *const FunctionCallb
     } else {
         v8_str(scope, &lname)
     };
-    let Some(nid_i32) = with_dom_host(scope, |h| h.create_element(&name_rust, ns_str)) else {
+    let Some(nid_i32) = with_dom_host_ref(scope, |h| h.create_element(&name_rust, ns_str)) else {
         return;
     };
+    let has_prefix = pfx_opt.is_some() || name_rust.contains(':');
     let el_v = if is_html_ns {
-        wrap_new_html_elem_direct(scope, global, nid_i32, &lname, lnv)
+        wrap_new_html_elem_direct_ex(scope, global, nid_i32, &lname, lnv, has_prefix)
     } else {
         wrap_nid_fast(scope, global, nid_i32)
     };
-    if pfx_opt.is_some() || name_rust.contains(':') {
+    if has_prefix {
         if let Ok(el_o) = Local::<v8::Object>::try_from(el_v) {
             let pk_s = istr(scope, b"diting::elPfx");
             let pfx_pk = v8::Private::for_api(scope, Some(pk_s));

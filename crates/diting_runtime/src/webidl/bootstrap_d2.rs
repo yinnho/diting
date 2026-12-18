@@ -74,22 +74,28 @@ pub(crate) fn current_mutation_epoch(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) -> f64 {
+    let host_ep =
+        crate::dom_host::with_dom_host_ref(scope, |h| h.mutation_epoch()).unwrap_or(0) as f64;
     if let Some(st) = get_bs_state(scope, global) {
         if let Some(n) = st
             .get_index(scope, 1)
             .and_then(|v| v.number_value(scope))
             .filter(|n| !n.is_nan())
         {
-            return n;
+            return n + host_ep;
         }
     }
-    get_prop(scope, global, "_ditingMutationEpoch")
+    let fallback = get_prop(scope, global, "_ditingMutationEpoch")
         .and_then(|v| v.number_value(scope))
         .filter(|n| !n.is_nan())
-        .unwrap_or(0.0)
+        .unwrap_or(0.0);
+    fallback
 }
 
 pub(crate) fn bump_mutation_epoch(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
+    if crate::dom_host::with_dom_host_ref(scope, |h| h.bump_mutation_epoch()).is_some() {
+        return;
+    }
     if let Some(st) = get_bs_state(scope, global) {
         let cur = st
             .get_index(scope, 1)
@@ -114,15 +120,21 @@ unsafe extern "C" fn cb_epoch_now(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    let host_ep = crate::dom_host::with_dom_host_ref(scope, |h| h.mutation_epoch());
     if let Some(st) =
         read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
     {
         if let Some(ev) = st.get_index(scope, 1) {
+            if let (Some(h), Some(base)) = (host_ep, ev.number_value(scope).filter(|n| !n.is_nan()))
+            {
+                rv.set(v8::Number::new(scope, base + h as f64).into());
+                return;
+            }
             rv.set(ev);
             return;
         }
     }
-    rv.set(v8::Integer::new(scope, 0).into());
+    rv.set(v8::Number::new(scope, host_ep.unwrap_or(0) as f64).into());
 }
 
 unsafe extern "C" fn cb_epoch_get(info: *const FunctionCallbackInfo) {
@@ -137,7 +149,18 @@ unsafe extern "C" fn cb_epoch_set(info: *const FunctionCallbackInfo) {
     if let Some(st) =
         read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
     {
-        st.set_index(scope, 1, args.get(0));
+        let val = args.get(0);
+        if val.is_number() {
+            if let (Some(h), Some(want)) = (
+                crate::dom_host::with_dom_host_ref(scope, |h| h.mutation_epoch()),
+                val.number_value(scope),
+            ) {
+                let adj = v8::Number::new(scope, want - h as f64);
+                st.set_index(scope, 1, adj.into());
+                return;
+            }
+        }
+        st.set_index(scope, 1, val);
     }
 }
 
@@ -152,7 +175,9 @@ fn dom_raw_exec<'s>(
     if let Some(mut_set) = get_prop(scope, global, "_DOM_MUTATION_COMMANDS")
         .and_then(|v| Local::<v8::Set>::try_from(v).ok())
     {
-        if mut_set.has(scope, cmd).unwrap_or(false) {
+        if mut_set.has(scope, cmd).unwrap_or(false)
+            && crate::dom_host::with_dom_host_ref(scope, |h| h.bump_mutation_epoch()).is_none()
+        {
             let cur = st
                 .get_index(scope, 1)
                 .and_then(|v| v.number_value(scope))
@@ -173,7 +198,7 @@ fn dom_raw_exec<'s>(
         a2.to_string(scope)?.to_rust_string_lossy(scope)
     };
     let cmd_s = cmd.to_string(scope)?.to_rust_string_lossy(scope);
-    let out = crate::dom_host::with_dom_host(scope, |h| h.dom_raw(&cmd_s, &s1, &s2))?;
+    let out = crate::dom_host::with_dom_host_ref(scope, |h| h.dom_raw(&cmd_s, &s1, &s2))?;
     Some(v8_str(scope, &out).into())
 }
 

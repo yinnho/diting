@@ -69,12 +69,15 @@ pub(crate) fn dom_wrap_sel_d1h_external_refs() -> [RawCb; 9] {
 // ============================================================================
 
 use super::v8_util::read_slot_obj;
-use crate::dom_host::{with_dom_host, DomWrapMeta};
+use crate::dom_host::{with_dom_host_ref, DomWrapMeta};
 use crate::dom_wrapper::{
-    alloc_dom_node_from_ctor, dom_node_nid_val, wrapper_birth, wrapper_get, wrapper_insert_strong,
-    DOM_BRAND_CDATA, DOM_BRAND_COMMENT, DOM_BRAND_DOCTYPE, DOM_BRAND_DOCUMENT, DOM_BRAND_ELEMENT,
-    DOM_BRAND_FRAGMENT, DOM_BRAND_HTML, DOM_BRAND_MATHML, DOM_BRAND_PI, DOM_BRAND_SHADOW_ROOT,
-    DOM_BRAND_SVG, DOM_BRAND_TEXT,
+    alloc_dom_node_from_ctor, cached_html_tag_alloc, dom_brand_with_tag, dom_node_nid_val,
+    get_or_attach_dom_allocator, known_html_tag_id, reset_cached_main_doc_info,
+    store_html_tag_alloc, wrapper_birth, wrapper_get_fast, wrapper_insert_strong, DOM_BRAND_CDATA,
+    DOM_BRAND_COMMENT, DOM_BRAND_DOCTYPE, DOM_BRAND_DOCUMENT, DOM_BRAND_ELEMENT,
+    DOM_BRAND_FRAGMENT, DOM_BRAND_HTML, DOM_BRAND_MAGIC, DOM_BRAND_MATHML, DOM_BRAND_NODE,
+    DOM_BRAND_PI, DOM_BRAND_SHADOW_ROOT, DOM_BRAND_SVG, DOM_BRAND_TEXT, HTML_TAG_FORM,
+    HTML_TAG_SELECT,
 };
 
 #[inline]
@@ -406,7 +409,7 @@ fn element_class_for_impl<'s>(
     nid: Local<'s, v8::Value>,
 ) -> Local<'s, v8::Value> {
     if let Some(nid_i32) = nid.int32_value(scope).filter(|&n| n >= 0) {
-        if let Some(meta) = with_dom_host(scope, |h| h.wrap_meta(nid_i32)) {
+        if let Some(meta) = with_dom_host_ref(scope, |h| h.wrap_meta(nid_i32)) {
             return element_class_for_meta(scope, global, state, &meta);
         }
     }
@@ -471,6 +474,26 @@ fn maybe_proxy_form<'s>(
     el.into()
 }
 
+#[inline]
+fn alloc_html_elem_with_tag<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    ctor_obj: Local<'_, v8::Object>,
+    nid_i32: i32,
+    tag_id: u8,
+) -> Option<Local<'s, v8::Object>> {
+    let brand = dom_brand_with_tag(DOM_BRAND_ELEMENT | DOM_BRAND_HTML, tag_id);
+    let pk = istr(scope, b"prototype");
+    let proto = ctor_obj
+        .get(scope, pk.into())
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let alloc_fn = get_or_attach_dom_allocator(scope, proto)?;
+    store_html_tag_alloc(scope, tag_id, alloc_fn);
+    let nid_v: Local<v8::Value> = v8::Integer::new(scope, nid_i32).into();
+    let brand_v: Local<v8::Value> =
+        v8::Integer::new(scope, DOM_BRAND_MAGIC | DOM_BRAND_NODE | brand).into();
+    alloc_fn.new_instance(scope, &[nid_v, brand_v])
+}
+
 fn wrap_elem_from_meta<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
@@ -478,11 +501,38 @@ fn wrap_elem_from_meta<'s>(
     nid_i32: i32,
     meta: &DomWrapMeta,
 ) -> Option<Local<'s, v8::Object>> {
+    if meta.is_html_ns {
+        let tag_id = if !meta.raw_tag.contains(':') {
+            known_html_tag_id(&meta.raw_tag)
+        } else {
+            0
+        };
+        if tag_id != 0 && tag_id != HTML_TAG_FORM && tag_id != HTML_TAG_SELECT {
+            if let Some(alloc_fn) = cached_html_tag_alloc(scope, tag_id) {
+                let brand = dom_brand_with_tag(DOM_BRAND_ELEMENT | DOM_BRAND_HTML, tag_id);
+                let nid_v: Local<v8::Value> = v8::Integer::new(scope, nid_i32).into();
+                let brand_v: Local<v8::Value> =
+                    v8::Integer::new(scope, DOM_BRAND_MAGIC | DOM_BRAND_NODE | brand).into();
+                return alloc_fn.new_instance(scope, &[nid_v, brand_v]);
+            }
+        }
+        let ctor_v = element_class_for_meta(scope, global, state, meta);
+        let ctor_obj = Local::<v8::Object>::try_from(ctor_v).ok()?;
+        let el = alloc_html_elem_with_tag(scope, ctor_obj, nid_i32, tag_id)?;
+        let ln = meta
+            .raw_tag
+            .split_once(':')
+            .map(|(_, r)| r)
+            .unwrap_or(&meta.raw_tag);
+        if ln == "form" || ln == "select" {
+            let proxied = maybe_proxy_form(scope, global, ctor_v, el);
+            return Local::<v8::Object>::try_from(proxied).ok();
+        }
+        return Some(el);
+    }
     let ctor_v = element_class_for_meta(scope, global, state, meta);
     let ctor_obj = Local::<v8::Object>::try_from(ctor_v).ok()?;
-    let brand = if meta.is_html_ns {
-        DOM_BRAND_ELEMENT | DOM_BRAND_HTML
-    } else if meta.is_svg_ns {
+    let brand = if meta.is_svg_ns {
         DOM_BRAND_ELEMENT | DOM_BRAND_SVG
     } else if meta.is_mathml_ns {
         DOM_BRAND_ELEMENT | DOM_BRAND_MATHML
@@ -498,12 +548,7 @@ fn wrap_elem_from_meta<'s>(
     if meta.is_mathml_ns && ln == "a" {
         attach_mathml_a_rellist(scope, el);
     }
-    if meta.is_html_ns && (ln == "form" || ln == "select") {
-        let proxied = maybe_proxy_form(scope, global, ctor_v, el);
-        Local::<v8::Object>::try_from(proxied).ok()
-    } else {
-        Some(el)
-    }
+    Some(el)
 }
 
 fn wrap_impl<'s>(
@@ -518,10 +563,10 @@ fn wrap_impl<'s>(
     let Some(nid_i32) = nid.int32_value(scope).filter(|&n| n >= 0) else {
         return v8::null(scope).into();
     };
-    if let Some(hit) = wrapper_get(scope, nid_i32) {
+    if let Some(hit) = wrapper_get_fast(scope, nid_i32) {
         return hit.into();
     }
-    let Some(meta) = with_dom_host(scope, |h| h.wrap_meta(nid_i32)) else {
+    let Some(meta) = with_dom_host_ref(scope, |h| h.wrap_meta(nid_i32)) else {
         return v8::undefined(scope).into();
     };
     let node_obj: Option<Local<'s, v8::Object>> = match meta.node_type {
@@ -540,20 +585,21 @@ fn wrap_impl<'s>(
         8 => mint_comment(scope, global, nid_i32),
         9 => mint_html_doc(scope, global, nid_i32),
         7 => {
-            let nm = with_dom_host(scope, |h| h.node_name(nid_i32)).unwrap_or_default();
+            let nm = with_dom_host_ref(scope, |h| h.node_name(nid_i32)).unwrap_or_default();
             let nm_v = v8_str(scope, &nm);
             mint_pi(scope, global, nid_i32, nm_v.into())
         }
         11 => {
             let id_s = nid_i32.to_string();
-            let host_s = with_dom_host(scope, |h| h.dom_raw("shadow_host_of", &id_s, ""))
+            let host_s = with_dom_host_ref(scope, |h| h.dom_raw("shadow_host_of", &id_s, ""))
                 .unwrap_or_else(|| "-1".to_string());
             if let Some(host_nid) = host_s.parse::<i32>().ok().filter(|&n| n >= 0) {
                 let host_v = v8::Integer::new(scope, host_nid);
                 let host_obj = wrap_impl(scope, global, state, host_v.into());
                 let host_nid_s = host_nid.to_string();
-                let info_s = with_dom_host(scope, |h| h.dom_raw("shadow_root_of", &host_nid_s, ""))
-                    .unwrap_or_default();
+                let info_s =
+                    with_dom_host_ref(scope, |h| h.dom_raw("shadow_root_of", &host_nid_s, ""))
+                        .unwrap_or_default();
                 let mut fields = info_s.split('|');
                 let _ = fields.next();
                 let is_closed = fields.next() == Some("closed");
@@ -614,11 +660,27 @@ fn wrap_new_html_elem_with_state<'s>(
     nid_i32: i32,
     lower_tag: &str,
     lower_v: Local<'s, v8::Value>,
+    has_prefix: bool,
 ) -> Option<Local<'s, v8::Value>> {
+    let tag_id = if !has_prefix {
+        known_html_tag_id(lower_tag)
+    } else {
+        0
+    };
+    if tag_id != 0 && tag_id != HTML_TAG_FORM && tag_id != HTML_TAG_SELECT {
+        if let Some(alloc_fn) = cached_html_tag_alloc(scope, tag_id) {
+            let brand = dom_brand_with_tag(DOM_BRAND_ELEMENT | DOM_BRAND_HTML, tag_id);
+            let nid_v: Local<v8::Value> = v8::Integer::new(scope, nid_i32).into();
+            let brand_v: Local<v8::Value> =
+                v8::Integer::new(scope, DOM_BRAND_MAGIC | DOM_BRAND_NODE | brand).into();
+            let el = alloc_fn.new_instance(scope, &[nid_v, brand_v])?;
+            wrapper_insert_strong(scope, nid_i32, el);
+            return Some(el.into());
+        }
+    }
     let ctor_v = resolve_html_ctor_for_tag(scope, global, state, lower_tag, lower_v, true);
     let ctor_obj = Local::<v8::Object>::try_from(ctor_v).ok()?;
-    let el =
-        alloc_dom_node_from_ctor(scope, ctor_obj, nid_i32, DOM_BRAND_ELEMENT | DOM_BRAND_HTML)?;
+    let el = alloc_html_elem_with_tag(scope, ctor_obj, nid_i32, tag_id)?;
     let n_obj = if lower_tag == "form" || lower_tag == "select" {
         let proxied = maybe_proxy_form(scope, global, ctor_v, el);
         Local::<v8::Object>::try_from(proxied).unwrap_or(el)
@@ -640,7 +702,7 @@ pub(crate) fn wrap_nid_fast<'s>(
     if nid_i32 < 0 {
         return v8::null(scope).into();
     }
-    if let Some(hit) = wrapper_get(scope, nid_i32) {
+    if let Some(hit) = wrapper_get_fast(scope, nid_i32) {
         return hit.into();
     }
     let nid_v: Local<v8::Value> = v8::Integer::new(scope, nid_i32).into();
@@ -658,15 +720,33 @@ pub(crate) fn wrap_nid_fast<'s>(
 /// / `createElementNS(HTML_NS, ...)`), skipping cache lookup, `_OPS`, and V8's
 /// `_wrapEl` callback hop.
 #[inline]
-pub(crate) fn wrap_new_html_elem_direct<'s>(
+pub(crate) fn wrap_new_html_elem_direct_ex<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     nid_i32: i32,
     lower_tag: &str,
     lower_v: Local<'s, v8::String>,
+    has_prefix: bool,
 ) -> Local<'s, v8::Value> {
     if nid_i32 < 0 {
         return v8::null(scope).into();
+    }
+    let tag_id = if !has_prefix {
+        known_html_tag_id(lower_tag)
+    } else {
+        0
+    };
+    if tag_id != 0 && tag_id != HTML_TAG_FORM && tag_id != HTML_TAG_SELECT {
+        if let Some(alloc_fn) = cached_html_tag_alloc(scope, tag_id) {
+            let brand = dom_brand_with_tag(DOM_BRAND_ELEMENT | DOM_BRAND_HTML, tag_id);
+            let nid_v: Local<v8::Value> = v8::Integer::new(scope, nid_i32).into();
+            let brand_v: Local<v8::Value> =
+                v8::Integer::new(scope, DOM_BRAND_MAGIC | DOM_BRAND_NODE | brand).into();
+            if let Some(el) = alloc_fn.new_instance(scope, &[nid_v, brand_v]) {
+                wrapper_insert_strong(scope, nid_i32, el);
+                return el.into();
+            }
+        }
     }
     let ws_pk = wrap_state_priv_key(scope);
     if let Some(state) = global
@@ -680,12 +760,31 @@ pub(crate) fn wrap_new_html_elem_direct<'s>(
             nid_i32,
             lower_tag,
             lower_v.into(),
+            has_prefix,
         )
         .unwrap_or_else(|| v8::null(scope).into());
     }
     let nid_v: Local<v8::Value> = v8::Integer::new(scope, nid_i32).into();
     call_global(scope, global, "_wrapEl", &[nid_v, lower_v.into()])
         .unwrap_or_else(|| v8::null(scope).into())
+}
+
+#[inline]
+pub(crate) fn wrap_new_html_elem_direct<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    nid_i32: i32,
+    lower_tag: &str,
+    lower_v: Local<'s, v8::String>,
+) -> Local<'s, v8::Value> {
+    wrap_new_html_elem_direct_ex(
+        scope,
+        global,
+        nid_i32,
+        lower_tag,
+        lower_v,
+        lower_tag.contains(':'),
+    )
 }
 
 pub(super) fn intrinsic_dom_ctor<'s>(
@@ -758,18 +857,19 @@ unsafe extern "C" fn cb_wrap_el(info: *const FunctionCallbackInfo) {
     if args.length() >= 2 && args.get(1).is_string() {
         let lower_v = args.get(1);
         let lower_s = lower_v.to_rust_string_lossy(scope);
+        let has_pfx = lower_s.contains(':');
         if let Some(res) =
-            wrap_new_html_elem_with_state(scope, global, state, nid_i32, &lower_s, lower_v)
+            wrap_new_html_elem_with_state(scope, global, state, nid_i32, &lower_s, lower_v, has_pfx)
         {
             ReturnValue::from_function_callback_info(info).set(res);
         }
         return;
     }
-    if let Some(hit) = wrapper_get(scope, nid_i32) {
+    if let Some(hit) = wrapper_get_fast(scope, nid_i32) {
         ReturnValue::from_function_callback_info(info).set(hit.into());
         return;
     }
-    if let Some(meta) = with_dom_host(scope, |h| h.wrap_meta(nid_i32)) {
+    if let Some(meta) = with_dom_host_ref(scope, |h| h.wrap_meta(nid_i32)) {
         if let Some(n) = wrap_elem_from_meta(scope, global, state, nid_i32, &meta) {
             wrapper_birth(scope, nid_i32, n);
             ReturnValue::from_function_callback_info(info).set(n.into());
@@ -889,6 +989,7 @@ unsafe extern "C" fn cb_doc_set(info: *const FunctionCallbackInfo) {
         set_prop(scope, state, "doc", v);
         let cd_pk = cached_doc_priv_key(scope);
         let _ = global.set_private(scope, cd_pk, v);
+        reset_cached_main_doc_info(scope);
     }
 }
 

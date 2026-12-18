@@ -12,16 +12,16 @@ use super::blob_form_d1e::{call_global, call_method, get_prop, v8_str};
 use super::dom_wrap_sel_d1h::wrap_nid_fast;
 pub(crate) use super::domcore_move_before_d2::perform_atomic_move_before;
 use super::domcore_move_before_d2::{
-    is_host_including_inclusive_ancestor, notify_frag_insert, opt_dom_node_arg,
-    pre_remove_for_move_or_insert, probe_pre_insert_nids, req_dom_node_arg, req_dom_node_arg_fast,
-    req_insert_before_args, req_replace_child_args, validate_fragment_for_doc,
+    finish_single_insert_native, is_host_including_inclusive_ancestor, notify_frag_insert,
+    opt_dom_node_arg, pre_remove_for_move_or_insert, probe_pre_insert_nids, req_dom_node_arg,
+    req_dom_node_arg_fast, req_insert_before_args, req_replace_child_args,
+    try_append_fragment_bulk, validate_fragment_for_doc,
 };
 use super::domcore_node_d2::{
-    dom_checked, elem_special_kind, has_proto_fast, is_input_elem_fast, is_native_shadow_root,
-    is_script_elem_fast, is_style_elem_fast, maybe_mark_parser_script_started_before_mutation,
-    nid_i32, nid_val, notify_element_children_changed, ops_obj, sr_slot_arr,
-    throw_dom_in_node_realm, wrap_node, ELEM_KIND_INPUT, ELEM_KIND_OTHER, ELEM_KIND_SCRIPT,
-    ELEM_KIND_STYLE,
+    dom_checked, elem_special_kind, has_proto_fast, is_native_shadow_root, is_script_elem_fast,
+    is_style_elem_fast, maybe_mark_parser_script_started_before_mutation, nid_i32, nid_val,
+    notify_element_children_changed, ops_obj, sr_slot_arr, throw_dom_in_node_realm, wrap_node,
+    ELEM_KIND_OTHER, ELEM_KIND_SCRIPT, ELEM_KIND_STYLE,
 };
 use super::domcore_scan_d2::{
     ce_ever_fast, post_insert_scan_reactions_ex, post_remove_scan_reactions_ex, scan_bits_of,
@@ -29,7 +29,11 @@ use super::domcore_scan_d2::{
 pub(super) use super::domcore_scan_d2::{
     run_post_scan_csp_and_prefetch, run_pre_script_exec_hooks, scan_has_bit, sync_doc_base_uri,
 };
-use crate::dom_host::with_dom_host;
+use crate::dom_host::with_dom_host_ref;
+use crate::dom_wrapper::{
+    cached_realm_doc_flags, dom_brand_to_node_type, dom_node_brand, dom_node_nid_and_brand,
+    DOM_BRAND_ELEMENT, DOM_BRAND_FRAGMENT, DOM_BRAND_SHADOW_ROOT,
+};
 
 #[inline]
 fn host_walk_up(h: &dyn crate::dom_host::DomHost, mut cur: i32, stop: i32) -> i32 {
@@ -48,8 +52,14 @@ fn host_walk_up(h: &dyn crate::dom_host::DomHost, mut cur: i32, stop: i32) -> i3
 
 #[inline]
 fn node_type_fast(scope: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>) -> i32 {
+    if let Some(brand) = dom_node_brand(scope, obj) {
+        let t = dom_brand_to_node_type(brand);
+        if t > 0 {
+            return t;
+        }
+    }
     if let Some(id) = nid_i32(scope, obj).filter(|&n| n >= 0) {
-        if let Some(t) = with_dom_host(scope, |h| h.node_type(id)).filter(|&t| t > 0) {
+        if let Some(t) = with_dom_host_ref(scope, |h| h.node_type(id)).filter(|&t| t > 0) {
             return t;
         }
     }
@@ -61,7 +71,7 @@ fn node_type_fast(scope: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>) 
 #[inline]
 fn parent_nid_fast(scope: &mut v8::PinScope<'_, '_>, cnid: Local<'_, v8::Value>) -> Option<i32> {
     let id = cnid.int32_value(scope)?;
-    with_dom_host(scope, |h| h.parent_node(id))
+    with_dom_host_ref(scope, |h| h.parent_node(id))
 }
 
 #[inline]
@@ -85,7 +95,13 @@ fn is_unwrappable_fragment(
     node: Local<'_, v8::Object>,
     is_elem: bool,
 ) -> bool {
-    if is_elem || is_native_shadow_root(scope, global, node.into()) {
+    if is_elem {
+        return false;
+    }
+    if let Some(b) = dom_node_brand(scope, node) {
+        return (b & DOM_BRAND_FRAGMENT) != 0 && (b & DOM_BRAND_SHADOW_ROOT) == 0;
+    }
+    if is_native_shadow_root(scope, global, node.into()) {
         return false;
     }
     get_prop(scope, node, "nodeType").and_then(|v| v.int32_value(scope)) == Some(11)
@@ -366,6 +382,9 @@ fn note_cross_doc_move_before_reparent(
     parent: Local<'_, v8::Object>,
     child: Local<'_, v8::Object>,
 ) {
+    if matches!(cached_realm_doc_flags(scope), Some((0, _))) {
+        return;
+    }
     let k_fd = istr(scope, b"__diting_hasForeignDoc");
     let k_ic = istr(scope, b"__diting_iframeDocCount");
     let has_multi_doc = global.get(scope, k_fd.into()).is_some_and(|v| v.is_true())
@@ -434,36 +453,27 @@ fn append_child_single(
         maybe_mark_parser_script_started_before_mutation(scope, global, this);
     }
     note_cross_doc_move_before_reparent(scope, global, this, c);
-    let hint = cnid.int32_value(scope).map(|id| (id, c));
-    let Some(scan_v) =
-        super::dom_tokens_life_d1g::run_scan_op(scope, global, 0, pnid, cnid, is_batch, hint)
-    else {
+    let Some(pnid_i) = pnid.int32_value(scope) else {
         return false;
     };
-    let c_v: Local<v8::Value> = c.into();
+    let Some(cnid_i) = cnid.int32_value(scope) else {
+        return false;
+    };
+    let Some(Some(payload)) = super::dom_tokens_life_d1g::run_scan_op_native(
+        scope,
+        global,
+        0,
+        pnid_i,
+        cnid_i,
+        is_batch,
+        Some((cnid_i, c)),
+    ) else {
+        return false;
+    };
     if this_kind == ELEM_KIND_SCRIPT || this_kind == ELEM_KIND_STYLE {
         notify_element_children_changed(scope, global, this);
     }
-    let bits = Local::<v8::Object>::try_from(scan_v)
-        .ok()
-        .and_then(|o| scan_bits_of(scope, o))
-        .unwrap_or(0);
-    if (bits & 0x008) != 0 {
-        run_pre_script_exec_hooks(scope, global, this, c, scan_v);
-    }
-    post_insert_scan_reactions_ex(scope, global, sr_arr, c_v, scan_v, c_is_elem);
-    if c_is_elem && elem_special_kind(scope, global, sr_arr, c) == ELEM_KIND_INPUT {
-        super::forms_act_d1i::enforce_radio_group_exclusivity(scope, c);
-    }
-    if (bits & 0x001) != 0 && (bits & 0x10010) != 0 {
-        run_post_scan_csp_and_prefetch(scope, global, c_v, scan_v);
-    }
-    if (bits & 0x800) != 0 {
-        super::html_controls_sel_d1n::maybe_ask_select_reset(scope, global, this, Some(c));
-    }
-    if (bits & 0x1000) != 0 {
-        sync_doc_base_uri(scope, global);
-    }
+    finish_single_insert_native(scope, global, sr_arr, this, c, c_is_elem, &payload, 0);
     true
 }
 
@@ -473,6 +483,15 @@ pub(super) unsafe extern "C" fn cb_node_append_child(info: *const FunctionCallba
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    let this = args.this();
+    if args.length() >= 1 {
+        if let Ok(c_fast) = Local::<v8::Object>::try_from(args.get(0)) {
+            if super::dom_tokens_life_d1g::try_append_child_detached_fast(scope, this, c_fast) {
+                rv.set(c_fast.into());
+                return;
+            }
+        }
+    }
     let global = scope.get_current_context().global(scope);
     let sr_arr = sr_slot_arr(scope, global);
     let ep = sr_arr
@@ -483,13 +502,19 @@ pub(super) unsafe extern "C" fn cb_node_append_child(info: *const FunctionCallba
         None => return,
     };
     let c_v: Local<v8::Value> = c.into();
-    let this = args.this();
     let batch = args.get(1);
-    let this_is_elem = ep.is_some_and(|p| has_proto_fast(scope, this, p));
+    let p_nb = dom_node_nid_and_brand(scope, this);
+    let this_is_elem = match p_nb {
+        Some((_, b)) => (b & DOM_BRAND_ELEMENT) != 0,
+        None => ep.is_some_and(|p| has_proto_fast(scope, this, p)),
+    };
     if !check_can_have_children(scope, this, this_is_elem, "appendChild") {
         return;
     }
-    let pnid = nid_val(scope, this);
+    let pnid: Local<v8::Value> = match p_nb {
+        Some((id, _)) => v8::Integer::new(scope, id).into(),
+        None => nid_val(scope, this),
+    };
     if !pnid.is_number() && is_iframe_doc_obj(scope, this) {
         if !check_pre_insert_valid(
             scope,
@@ -554,6 +579,12 @@ pub(super) unsafe extern "C" fn cb_node_append_child(info: *const FunctionCallba
         }
     }
     if is_unwrappable_fragment(scope, global, c, c_is_elem) {
+        if let (Some((p_id, p_b)), Some((c_id, c_b))) = (p_nb, dom_node_nid_and_brand(scope, c)) {
+            if try_append_fragment_bulk(scope, global, sr_arr, this, p_id, p_b, c_id, c_b) {
+                rv.set(c_v);
+                return;
+            }
+        }
         if !check_pre_insert_valid(
             scope,
             global,
@@ -1104,28 +1135,25 @@ pub(super) unsafe extern "C" fn cb_node_insert_before(info: *const FunctionCallb
         maybe_mark_parser_script_started_before_mutation(scope, global, this);
     }
     note_cross_doc_move_before_reparent(scope, global, this, n_o);
-    let hint = nnid.int32_value(scope).map(|id| (id, n_o));
+    let (Some(nnid_i), Some(rnid_i)) = (nnid.int32_value(scope), rnid.int32_value(scope)) else {
+        return;
+    };
     let is_batch = batch.boolean_value(scope);
-    let Some(scan_v) =
-        super::dom_tokens_life_d1g::run_scan_op(scope, global, 1, nnid, rnid, is_batch, hint)
-    else {
+    let Some(Some(payload)) = super::dom_tokens_life_d1g::run_scan_op_native(
+        scope,
+        global,
+        1,
+        nnid_i,
+        rnid_i,
+        is_batch,
+        Some((nnid_i, n_o)),
+    ) else {
         return;
     };
     if this_is_elem {
         notify_element_children_changed(scope, global, this);
     }
-    run_pre_script_exec_hooks(scope, global, this, n_o, scan_v);
-    post_insert_scan_reactions_ex(scope, global, sr_arr, n_v, scan_v, n_is_elem);
-    if n_is_elem && is_input_elem_fast(scope, global, n_o) {
-        super::forms_act_d1i::enforce_radio_group_exclusivity(scope, n_o);
-    }
-    run_post_scan_csp_and_prefetch(scope, global, n_v, scan_v);
-    if scan_has_bit(scope, scan_v, 0x800) {
-        super::html_controls_sel_d1n::maybe_ask_select_reset(scope, global, this, Some(n_o));
-    }
-    if scan_has_bit(scope, scan_v, 0x1000) {
-        sync_doc_base_uri(scope, global);
-    }
+    finish_single_insert_native(scope, global, sr_arr, this, n_o, n_is_elem, &payload, 1);
     rv.set(n_v);
 }
 
@@ -1170,7 +1198,7 @@ pub(super) unsafe extern "C" fn cb_node_contains(info: *const FunctionCallbackIn
         a1.int32_value(scope).filter(|&n| n >= 0),
         a2.int32_value(scope).filter(|&n| n >= 0),
     ) {
-        let found = with_dom_host(scope, |h| host_walk_up(h, n2, n1) == n1).unwrap_or(false);
+        let found = with_dom_host_ref(scope, |h| host_walk_up(h, n2, n1) == n1).unwrap_or(false);
         rv.set_bool(found);
         return;
     }
@@ -1188,7 +1216,7 @@ pub(super) unsafe extern "C" fn cb_node_has_child_nodes(info: *const FunctionCal
     v8::callback_scope!(unsafe scope, info);
     let a1 = nid_val(scope, args.this());
     if let Some(nid) = a1.int32_value(scope).filter(|&n| n >= 0) {
-        let has = with_dom_host(scope, |h| h.first_child(nid) >= 0).unwrap_or(false);
+        let has = with_dom_host_ref(scope, |h| h.first_child(nid) >= 0).unwrap_or(false);
         rv.set_bool(has);
         return;
     }
@@ -1352,7 +1380,7 @@ pub(super) unsafe extern "C" fn cb_node_clone_node(info: *const FunctionCallback
 
 fn node_root_f64<'s>(scope: &mut v8::PinScope<'s, '_>, nv: Local<'s, v8::Value>) -> Option<f64> {
     if let Some(id) = nv.int32_value(scope).filter(|&x| x >= 0) {
-        if let Some(r) = with_dom_host(scope, |h| host_walk_up(h, id, -1) as f64) {
+        if let Some(r) = with_dom_host_ref(scope, |h| host_walk_up(h, id, -1) as f64) {
             return Some(r);
         }
     }

@@ -7,13 +7,21 @@ use v8::{
 };
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
-use super::domcore_node_d2::{has_proto_fast, is_native_shadow_root, nid_val, ops_obj, wrap_node};
+use super::domcore_node_d2::{
+    foreign_doc_state, has_proto_fast, is_native_shadow_root, nid_val, ops_obj, wrap_node,
+    FOREIGN_DOC_NONE,
+};
 use super::domcore_node_tree_d2::collect_array_like;
 use super::finalize_window::{make_native_fn, RawCb};
 use super::svg_values_d1q::{svg_throw_dom, svg_throw_type};
 use super::v8_util::{
     as_arr, as_map, as_obj, prop_bool, prop_fn, prop_i32, prop_obj, prop_str_lossy, set_prop_bool,
     webidl_cb,
+};
+use crate::dom_host::{with_dom_host_ref, DomScanPayload};
+use crate::dom_wrapper::{
+    dom_node_brand, dom_node_nid, drain_pending_gc, wrapper_promote_nids, DOM_BRAND_ELEMENT,
+    DOM_BRAND_FRAGMENT, DOM_BRAND_SHADOW_ROOT,
 };
 
 pub(crate) fn domcore_move_before_external_refs() -> [RawCb; 3] {
@@ -93,9 +101,9 @@ pub(crate) fn req_dom_node_arg<'s>(
     as_obj(val)
 }
 
-/// Fast variant of [`req_dom_node_arg`] when the caller already holds the
-/// cached `Element.prototype` (`sr_arr[3]`): elements match in one prototype
-/// walk without `global.get("Node")`, returning `(node, is_element)`.
+/// Fast variant of [`req_dom_node_arg`]: checks the native `InternalField(1)`
+/// DOM brand first (~2ns, zero prototype walk or `global.get("Node")`), falling
+/// back to `Element.prototype` and full cross-realm `is_dom_node`.
 pub(crate) fn req_dom_node_arg_fast<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
@@ -105,6 +113,9 @@ pub(crate) fn req_dom_node_arg_fast<'s>(
 ) -> Option<(Local<'s, v8::Object>, bool)> {
     if args.length() >= 1 {
         if let Some(obj) = as_obj(args.get(0)) {
+            if let Some(brand) = dom_node_brand(scope, obj) {
+                return Some((obj, (brand & DOM_BRAND_ELEMENT) != 0));
+            }
             if ep.is_some_and(|p| has_proto_fast(scope, obj, p)) {
                 return Some((obj, true));
             }
@@ -194,12 +205,11 @@ pub(crate) fn probe_pre_insert_nids(
     if parent.strict_equals(node.into()) {
         return Some((true, 0));
     }
-    let p = nid_val(scope, parent)
-        .int32_value(scope)
-        .filter(|&i| i >= 0)?;
-    let n = nid_val(scope, node)
-        .int32_value(scope)
-        .filter(|&i| i >= 0)?;
+    let p = dom_node_nid(scope, parent).filter(|&i| i >= 0)?;
+    let n = dom_node_nid(scope, node).filter(|&i| i >= 0)?;
+    if let Some(res) = with_dom_host_ref(scope, |h| h.probe_pre_insert(p, n)).flatten() {
+        return Some(res);
+    }
     super::reflect::probe_dom_pre_insert(scope, p as u32, n as u32)
 }
 
@@ -216,15 +226,13 @@ pub(crate) fn is_host_including_inclusive_ancestor(
     }
     let nnid = nid_val(scope, node);
     if let Some(n_i) = nnid.int32_value(scope).filter(|&i| i >= 0) {
-        if let Some(p_i) = nid_val(scope, parent)
-            .int32_value(scope)
-            .filter(|&i| i >= 0)
-        {
+        if let Some(p_i) = dom_node_nid(scope, parent).filter(|&i| i >= 0) {
             if p_i == n_i {
                 return true;
             }
-            if let Some((is_anc, _)) =
-                super::reflect::probe_dom_pre_insert(scope, p_i as u32, n_i as u32)
+            if let Some((is_anc, _)) = with_dom_host_ref(scope, |h| h.probe_pre_insert(p_i, n_i))
+                .flatten()
+                .or_else(|| super::reflect::probe_dom_pre_insert(scope, p_i as u32, n_i as u32))
             {
                 return is_anc;
             }
@@ -1322,5 +1330,124 @@ pub(super) fn finish_fragment_insert_reactions<'s>(
     }
     if need_base_sync {
         sync_doc_base_uri(scope, global);
+    }
+}
+
+/// Bulk-append all plain children of a native `DocumentFragment` (`cnid`) into
+/// a native `Element` or `DocumentFragment` (`pnid`) in one Rust pass,
+/// returning `true` when handled and `false` to fall back to the general loop.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_append_fragment_bulk(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    sr_arr: Option<Local<'_, v8::Array>>,
+    this: Local<'_, v8::Object>,
+    pnid: i32,
+    pbrand: i32,
+    cnid: i32,
+    cbrand: i32,
+) -> bool {
+    if pnid < 0 || cnid < 0 {
+        return false;
+    }
+    if (pbrand & (DOM_BRAND_ELEMENT | DOM_BRAND_FRAGMENT)) == 0
+        || (cbrand & DOM_BRAND_FRAGMENT) == 0
+        || (cbrand & DOM_BRAND_SHADOW_ROOT) != 0
+    {
+        return false;
+    }
+    if foreign_doc_state(scope, global) != Some(FOREIGN_DOC_NONE)
+        || super::selection_text_d1n::has_live_ranges(scope, global)
+    {
+        return false;
+    }
+    let Some(res) = with_dom_host_ref(scope, |h| h.append_fragment_bulk(pnid, cnid)).flatten()
+    else {
+        return false;
+    };
+    if !res.moved_any {
+        return true;
+    }
+    if !res.promote_nids.is_empty() {
+        wrapper_promote_nids(scope, &res.promote_nids, None);
+    }
+    if !res.nd.is_empty() {
+        let arr = v8::Array::new(scope, res.nd.len() as i32);
+        for (i, name) in res.nd.iter().enumerate() {
+            let s = v8_str(scope, name);
+            arr.set_index(scope, i as u32, s.into());
+        }
+        let _ = call_global(scope, global, "_namedDelta", &[arr.into()]);
+    }
+    if res.conn {
+        let anim_st = sr_arr.and_then(|a| a.get_index(scope, 4)).and_then(as_arr);
+        let this_is_elem = (pbrand & DOM_BRAND_ELEMENT) != 0;
+        super::anim_lifecycle_d1n::schedule_anim_insert_direct(
+            scope,
+            global,
+            anim_st,
+            this.into(),
+            this_is_elem,
+        );
+    }
+    super::face_d1q::sync_face_after_dom_mutation(scope, global, this.into());
+    drain_pending_gc(scope);
+    true
+}
+
+/// Consume a pure-Rust [`DomScanPayload`] after `appendChild` / `insertBefore`
+/// without allocating a V8 `DomScanPayload` object on the 99% plain-node path.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn finish_single_insert_native(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    sr_arr: Option<Local<'_, v8::Array>>,
+    this: Local<'_, v8::Object>,
+    c: Local<'_, v8::Object>,
+    c_is_elem: bool,
+    payload: &DomScanPayload,
+    kind: i32,
+) {
+    let c_v: Local<v8::Value> = c.into();
+    if !payload.has_post_reactions()
+        && (payload.conn || foreign_doc_state(scope, global) == Some(FOREIGN_DOC_NONE))
+    {
+        if payload.conn {
+            let anim_st = sr_arr.and_then(|a| a.get_index(scope, 4)).and_then(as_arr);
+            super::anim_lifecycle_d1n::schedule_anim_insert_direct(
+                scope, global, anim_st, c_v, c_is_elem,
+            );
+        }
+        super::face_d1q::sync_face_after_dom_mutation(scope, global, c_v);
+        if c_is_elem
+            && super::domcore_node_d2::elem_special_kind(scope, global, sr_arr, c)
+                == super::domcore_node_d2::ELEM_KIND_INPUT
+        {
+            super::forms_act_d1i::enforce_radio_group_exclusivity(scope, c);
+        }
+        return;
+    }
+    let scan_v = super::dom_tokens_life_d1g::encode_dom_scan_payload(scope, payload, kind);
+    let bits = payload.bits();
+    if (bits & 0x008) != 0 {
+        super::domcore_node_tree_d2::run_pre_script_exec_hooks(scope, global, this, c, scan_v);
+    }
+    super::domcore_scan_d2::post_insert_scan_reactions_ex(
+        scope, global, sr_arr, c_v, scan_v, c_is_elem,
+    );
+    if c_is_elem
+        && super::domcore_node_d2::elem_special_kind(scope, global, sr_arr, c)
+            == super::domcore_node_d2::ELEM_KIND_INPUT
+    {
+        super::forms_act_d1i::enforce_radio_group_exclusivity(scope, c);
+    }
+    if (bits & 0x001) != 0 && (bits & 0x10010) != 0 {
+        super::domcore_node_tree_d2::run_post_scan_csp_and_prefetch(scope, global, c_v, scan_v);
+    }
+    if (bits & 0x800) != 0 {
+        super::html_controls_sel_d1n::maybe_ask_select_reset(scope, global, this, Some(c));
+    }
+    if (bits & 0x1000) != 0 {
+        super::domcore_node_tree_d2::sync_doc_base_uri(scope, global);
     }
 }

@@ -142,7 +142,7 @@ fn read_nl_slot<'s>(
     if !idx_val.is_int32() {
         return as_arr(Local::new(scope, idx_val));
     }
-    let idx = idx_val.uint32_value(scope)?;
+    let idx = (idx_val.int32_value(scope)? & 0xF_FFFF) as u32;
     let k = dp_istr(scope, b"__diting_patch_slots");
     let arr = as_arr(global.get(scope, k.into())?)?;
     idx_arr(scope, arr, idx)
@@ -177,11 +177,33 @@ fn nl_resolve_entry<'s>(
     nl_resolve_entry_slow(scope, data, fast_cache, proto)
 }
 
-webidl_cb!(pub(super) fn cb_nodelevel_get(scope, global, args, mut rv) {
-    let Some(data) = read_nl_slot(scope, global, args.data()) else {
+webidl_cb!(pub(super) fn cb_nodelevel_get(scope, args, mut rv) {
+    let this = args.this();
+    let data_v = args.data();
+    if data_v.is_int32() {
+        if let Some(packed) = data_v.int32_value(scope) {
+            let tag = packed >> 20;
+            if tag > 0 {
+                if let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand(scope, this)
+                {
+                    if (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 {
+                        if tag == 1 {
+                            rv.set_int32(1);
+                            return;
+                        }
+                        super::super::domcore_node_d2::exec_node_getter_fast_lazy(
+                            scope, this, nid, brand, tag, &mut rv,
+                        );
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    let global = scope.get_current_context().global(scope);
+    let Some(data) = read_nl_slot(scope, global, data_v) else {
         return;
     };
-    let this = args.this();
     let Some(entry) = nl_resolve_entry(scope, data, this) else {
         return;
     };
@@ -198,24 +220,78 @@ webidl_cb!(pub(super) fn cb_nodelevel_get(scope, global, args, mut rv) {
     }
 });
 
-webidl_cb!(pub(super) fn cb_nodelevel_set(scope, global, args) {
-    let Some(data) = read_nl_slot(scope, global, args.data()) else {
+webidl_cb!(pub(super) fn cb_nodelevel_set(scope, args) {
+    let this = args.this();
+    let data_v = args.data();
+    if data_v.is_int32() {
+        if let Some(packed) = data_v.int32_value(scope) {
+            let tag = packed >> 20;
+            if tag > 0 {
+                if let Some(brand) = crate::dom_wrapper::dom_node_brand(scope, this) {
+                    if (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 {
+                        if tag == 15 {
+                            super::super::domcore_node_d2::node_text_content_set_impl(
+                                scope,
+                                this,
+                                args.get(0),
+                            );
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    let global = scope.get_current_context().global(scope);
+    let Some(data) = read_nl_slot(scope, global, data_v) else {
         return;
     };
-    let this = args.this();
     let Some(entry) = nl_resolve_entry(scope, data, this) else {
         return;
     };
+    if entry.is_int32() {
+        match entry.int32_value(scope) {
+            Some(15) => {
+                super::super::domcore_node_d2::node_text_content_set_impl(
+                    scope,
+                    this,
+                    args.get(0),
+                );
+            }
+            Some(16) => {
+                super::super::domcore_node_d2::node_value_set_impl(scope, this, args.get(0));
+            }
+            _ => {}
+        }
+        return;
+    }
     if let Some(sf) = as_fn(entry) {
         let _ = sf.call(scope, this.into(), &[args.get(0)]);
     }
 });
 
-webidl_cb!(pub(super) fn cb_nodelevel_method(scope, global, args, mut rv) {
-    let Some(data) = read_nl_slot(scope, global, args.data()) else {
+webidl_cb!(pub(super) fn cb_nodelevel_method(scope, args, mut rv) {
+    let this = args.this();
+    let data_v = args.data();
+    if data_v.is_int32() {
+        if let Some(packed) = data_v.int32_value(scope) {
+            let tag = packed >> 20;
+            if tag == 14
+                && crate::dom_wrapper::dom_node_brand(scope, this)
+                    .is_some_and(|b| (b & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0)
+            {
+                let global = scope.get_current_context().global(scope);
+                super::super::domcore_node_d2::exec_node_method_fast(
+                    scope, global, this, tag, &mut rv,
+                );
+                return;
+            }
+        }
+    }
+    let global = scope.get_current_context().global(scope);
+    let Some(data) = read_nl_slot(scope, global, data_v) else {
         return;
     };
-    let this = args.this();
     let Some(entry) = nl_resolve_entry(scope, data, this) else {
         return;
     };
@@ -281,7 +357,17 @@ fn nl_build_slot<'s>(
     arr.set_index(scope, 2, fast_cache.into());
     arr.set_index(scope, 3, np.into());
     arr.set_index(scope, 4, overflow_wm.into());
-    Some(alloc_patch_slot(scope, global, arr.into()))
+    let slot = alloc_patch_slot(scope, global, arr.into());
+    if base_entry.is_int32() {
+        if let (Some(tag), Some(slot_idx)) =
+            (base_entry.int32_value(scope), slot.int32_value(scope))
+        {
+            if (1..=31).contains(&tag) && (0..=0xF_FFFF).contains(&slot_idx) {
+                return Some(v8::Integer::new(scope, (tag << 20) | slot_idx).into());
+            }
+        }
+    }
+    Some(slot)
 }
 
 pub(super) fn install_owner_docs_hook_and_nodelevel(
@@ -363,7 +449,7 @@ pub(super) fn install_owner_docs_hook_and_nodelevel(
                 }
             }
             1 => {
-                let base_set = nl_extract_entry(scope, base_desc, b"set", false);
+                let base_set = nl_extract_entry(scope, base_desc, b"set", true);
                 let Some(set_slot) =
                     setter_table.and_then(|st| nl_build_slot(scope, global, base_set, st, np))
                 else {

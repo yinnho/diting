@@ -19,7 +19,7 @@ use v8::{
     PropertyDescriptor, ReturnValue,
 };
 
-use crate::dom_host::{with_dom_host, DomHost};
+use crate::dom_host::{with_dom_host_ref, DomHost};
 use crate::webidl::dispatch::unwrap_platform_proxy;
 
 type RawCb = unsafe extern "C" fn(*const FunctionCallbackInfo);
@@ -44,6 +44,193 @@ pub const DOM_BRAND_DOCTYPE: i32 = 1 << 10;
 pub const DOM_BRAND_PI: i32 = 1 << 11;
 pub const DOM_BRAND_CDATA: i32 = 1 << 12;
 pub const DOM_BRAND_ATTR: i32 = 1 << 13;
+
+/// Bits `14..=21` of `InternalField(1)` pack a `KNOWN_HTML_TAG_ID` (`1..=111`,
+/// `0` = unknown/non-HTML/prefixed) for zero-`DomHost` `tagName`, `nodeName`,
+/// `localName`, and special-tag (`<script>`/`<style>`/`<input>`) checks.
+pub const DOM_TAG_ID_SHIFT: i32 = 14;
+pub const DOM_TAG_ID_MASK: i32 = 0xFF << DOM_TAG_ID_SHIFT;
+
+pub(crate) const HTML_TAG_INPUT: u8 = 9;
+pub(crate) const HTML_TAG_FORM: u8 = 11;
+pub(crate) const HTML_TAG_SELECT: u8 = 12;
+pub(crate) const HTML_TAG_SCRIPT: u8 = 17;
+pub(crate) const HTML_TAG_STYLE: u8 = 18;
+pub(crate) const HTML_TAG_TEMPLATE: u8 = 26;
+
+macro_rules! define_known_html_tags {
+    ($(($id:expr, $lo:literal, $up:literal)),* $(,)?) => {
+        const KNOWN_HTML_TAGS: &[(&str, &str)] = &[$(($lo, $up)),*];
+
+        /// Map an exact lowercase ASCII HTML element local name (no prefix) to its
+        /// 1-based `KNOWN_HTML_TAG_ID` (`0` if unknown / uppercase / prefixed).
+        #[inline]
+        pub(crate) fn known_html_tag_id(lower: &str) -> u8 {
+            match lower {
+                $($lo => $id,)*
+                _ => 0,
+            }
+        }
+    };
+}
+
+define_known_html_tags!(
+    (1, "div", "DIV"),
+    (2, "span", "SPAN"),
+    (3, "p", "P"),
+    (4, "a", "A"),
+    (5, "li", "LI"),
+    (6, "ul", "UL"),
+    (7, "ol", "OL"),
+    (8, "img", "IMG"),
+    (9, "input", "INPUT"),
+    (10, "button", "BUTTON"),
+    (11, "form", "FORM"),
+    (12, "select", "SELECT"),
+    (13, "option", "OPTION"),
+    (14, "optgroup", "OPTGROUP"),
+    (15, "textarea", "TEXTAREA"),
+    (16, "label", "LABEL"),
+    (17, "script", "SCRIPT"),
+    (18, "style", "STYLE"),
+    (19, "link", "LINK"),
+    (20, "meta", "META"),
+    (21, "head", "HEAD"),
+    (22, "body", "BODY"),
+    (23, "html", "HTML"),
+    (24, "title", "TITLE"),
+    (25, "base", "BASE"),
+    (26, "template", "TEMPLATE"),
+    (27, "slot", "SLOT"),
+    (28, "iframe", "IFRAME"),
+    (29, "frame", "FRAME"),
+    (30, "dialog", "DIALOG"),
+    (31, "details", "DETAILS"),
+    (32, "video", "VIDEO"),
+    (33, "audio", "AUDIO"),
+    (34, "source", "SOURCE"),
+    (35, "track", "TRACK"),
+    (36, "canvas", "CANVAS"),
+    (37, "area", "AREA"),
+    (38, "table", "TABLE"),
+    (39, "tr", "TR"),
+    (40, "td", "TD"),
+    (41, "th", "TH"),
+    (42, "tbody", "TBODY"),
+    (43, "thead", "THEAD"),
+    (44, "tfoot", "TFOOT"),
+    (45, "caption", "CAPTION"),
+    (46, "col", "COL"),
+    (47, "colgroup", "COLGROUP"),
+    (48, "section", "SECTION"),
+    (49, "header", "HEADER"),
+    (50, "footer", "FOOTER"),
+    (51, "nav", "NAV"),
+    (52, "main", "MAIN"),
+    (53, "article", "ARTICLE"),
+    (54, "aside", "ASIDE"),
+    (55, "h1", "H1"),
+    (56, "h2", "H2"),
+    (57, "h3", "H3"),
+    (58, "h4", "H4"),
+    (59, "h5", "H5"),
+    (60, "h6", "H6"),
+    (61, "br", "BR"),
+    (62, "hr", "HR"),
+    (63, "strong", "STRONG"),
+    (64, "em", "EM"),
+    (65, "b", "B"),
+    (66, "i", "I"),
+    (67, "u", "U"),
+    (68, "s", "S"),
+    (69, "small", "SMALL"),
+    (70, "sub", "SUB"),
+    (71, "sup", "SUP"),
+    (72, "pre", "PRE"),
+    (73, "code", "CODE"),
+    (74, "blockquote", "BLOCKQUOTE"),
+    (75, "figure", "FIGURE"),
+    (76, "figcaption", "FIGCAPTION"),
+    (77, "dl", "DL"),
+    (78, "dt", "DT"),
+    (79, "dd", "DD"),
+    (80, "fieldset", "FIELDSET"),
+    (81, "legend", "LEGEND"),
+    (82, "output", "OUTPUT"),
+    (83, "object", "OBJECT"),
+    (84, "embed", "EMBED"),
+    (85, "picture", "PICTURE"),
+    (86, "summary", "SUMMARY"),
+    (87, "time", "TIME"),
+    (88, "mark", "MARK"),
+    (89, "progress", "PROGRESS"),
+    (90, "meter", "METER"),
+    (91, "datalist", "DATALIST"),
+    (92, "map", "MAP"),
+    (93, "noscript", "NOSCRIPT"),
+    (94, "ins", "INS"),
+    (95, "del", "DEL"),
+    (96, "abbr", "ABBR"),
+    (97, "cite", "CITE"),
+    (98, "dfn", "DFN"),
+    (99, "kbd", "KBD"),
+    (100, "q", "Q"),
+    (101, "samp", "SAMP"),
+    (102, "var", "VAR"),
+    (103, "wbr", "WBR"),
+    (104, "bdi", "BDI"),
+    (105, "bdo", "BDO"),
+    (106, "data", "DATA"),
+    (107, "address", "ADDRESS"),
+    (108, "hgroup", "HGROUP"),
+    (109, "search", "SEARCH"),
+    (110, "menu", "MENU"),
+    (111, "frameset", "FRAMESET"),
+);
+
+#[inline]
+pub(crate) fn html_tag_pair(tag_id: u8) -> Option<(&'static str, &'static str)> {
+    (tag_id > 0)
+        .then(|| KNOWN_HTML_TAGS.get((tag_id - 1) as usize).copied())
+        .flatten()
+}
+
+#[inline]
+pub(crate) fn dom_brand_with_tag(brand: i32, tag_id: u8) -> i32 {
+    (brand & !DOM_TAG_ID_MASK) | ((i32::from(tag_id)) << DOM_TAG_ID_SHIFT)
+}
+
+#[inline]
+pub(crate) fn dom_brand_tag_id(brand: i32) -> u8 {
+    ((brand >> DOM_TAG_ID_SHIFT) & 0xFF) as u8
+}
+
+/// Derive DOM `Node.nodeType` directly from `InternalField(1)` brand flags
+/// without touching `DomHost` or `DomTree`. Returns `0` for untyped nodes.
+#[inline]
+pub(crate) fn dom_brand_to_node_type(brand: i32) -> i32 {
+    if (brand & DOM_BRAND_ELEMENT) != 0 {
+        1
+    } else if (brand & DOM_BRAND_CDATA) != 0 {
+        4
+    } else if (brand & DOM_BRAND_TEXT) != 0 {
+        3
+    } else if (brand & DOM_BRAND_COMMENT) != 0 {
+        8
+    } else if (brand & DOM_BRAND_DOCUMENT) != 0 {
+        9
+    } else if (brand & DOM_BRAND_DOCTYPE) != 0 {
+        10
+    } else if (brand & (DOM_BRAND_FRAGMENT | DOM_BRAND_SHADOW_ROOT)) != 0 {
+        11
+    } else if (brand & DOM_BRAND_PI) != 0 {
+        7
+    } else if (brand & DOM_BRAND_ATTR) != 0 {
+        2
+    } else {
+        0
+    }
+}
 
 /// Dense vector cap (`1 << 20` = 1,048,576 slots). Nodes beyond this slot index
 /// or with negative nids fall back to `overflow: HashMap<i32, WrapperSlot>`.
@@ -136,21 +323,57 @@ pub fn dom_node_brand_unwrapped(
     ((b & DOM_BRAND_MAGIC_MASK) == DOM_BRAND_MAGIC).then_some(b & !DOM_BRAND_MAGIC_MASK)
 }
 
+/// Read `(nid, brand)` in a single pass over internal fields 1 and 0 from an
+/// unwrapped native DOM wrapper (eliminates the duplicate `InternalField(1)`
+/// read of calling `is_dom_wrapper_unwrapped` + `dom_node_nid_unwrapped`).
+#[inline]
+pub(crate) fn dom_node_nid_and_brand_unwrapped(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<'_, v8::Object>,
+) -> Option<(i32, i32)> {
+    let brand = dom_node_brand_unwrapped(scope, obj)?;
+    let raw = obj.get_internal_field(scope, 0)?;
+    let val: Local<v8::Value> = raw.try_into().ok()?;
+    if !val.is_int32() {
+        return None;
+    }
+    Some((val.int32_value(scope)?, brand))
+}
+
+/// Read `InternalField(1)` brand flags from any native DOM wrapper (handling
+/// platform proxies like `<form>` / `<select>`).
+#[inline]
+pub(crate) fn dom_node_brand(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<'_, v8::Object>,
+) -> Option<i32> {
+    if !obj.is_proxy() {
+        dom_node_brand_unwrapped(scope, obj)
+    } else {
+        unwrap_platform_proxy(scope, obj).and_then(|t| dom_node_brand_unwrapped(scope, t))
+    }
+}
+
+/// Read `(nid, brand)` from any native DOM wrapper (handling platform proxies).
+#[inline]
+pub(crate) fn dom_node_nid_and_brand(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<'_, v8::Object>,
+) -> Option<(i32, i32)> {
+    if !obj.is_proxy() {
+        dom_node_nid_and_brand_unwrapped(scope, obj)
+    } else {
+        unwrap_platform_proxy(scope, obj).and_then(|t| dom_node_nid_and_brand_unwrapped(scope, t))
+    }
+}
+
 /// Read `InternalField(0)` (`nid`) from an unwrapped native DOM wrapper.
 #[inline]
 pub fn dom_node_nid_unwrapped(
     scope: &mut v8::PinScope<'_, '_>,
     obj: Local<'_, v8::Object>,
 ) -> Option<i32> {
-    if !is_dom_wrapper_unwrapped(scope, obj) {
-        return None;
-    }
-    let raw = obj.get_internal_field(scope, 0)?;
-    let val: Local<v8::Value> = raw.try_into().ok()?;
-    if !val.is_int32() {
-        return None;
-    }
-    val.int32_value(scope)
+    dom_node_nid_and_brand_unwrapped(scope, obj).map(|(nid, _)| nid)
 }
 
 /// Fast path to read a DOM node's `nid` (`i32`):
@@ -160,12 +383,17 @@ pub fn dom_node_nid_unwrapped(
 #[inline]
 pub fn dom_node_nid(scope: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>) -> Option<i32> {
     if !obj.is_proxy() {
-        if is_dom_wrapper_unwrapped(scope, obj) {
-            return dom_node_nid_unwrapped(scope, obj);
+        if let Some(brand) = dom_node_brand_unwrapped(scope, obj) {
+            let _ = brand;
+            let raw = obj.get_internal_field(scope, 0)?;
+            let val: Local<v8::Value> = raw.try_into().ok()?;
+            return val.is_int32().then(|| val.int32_value(scope)).flatten();
         }
     } else if let Some(target) = unwrap_platform_proxy(scope, obj) {
-        if is_dom_wrapper_unwrapped(scope, target) {
-            return dom_node_nid_unwrapped(scope, target);
+        if dom_node_brand_unwrapped(scope, target).is_some() {
+            let raw = target.get_internal_field(scope, 0)?;
+            let val: Local<v8::Value> = raw.try_into().ok()?;
+            return val.is_int32().then(|| val.int32_value(scope)).flatten();
         }
     }
     let k = istr(scope, b"_nid");
@@ -180,18 +408,22 @@ pub fn dom_node_nid_val<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     obj: Local<'_, v8::Object>,
 ) -> Local<'s, v8::Value> {
-    if !obj.is_proxy() {
-        if is_dom_wrapper_unwrapped(scope, obj) {
-            return dom_node_nid_unwrapped(scope, obj)
-                .map(|n| v8::Integer::new(scope, n).into())
-                .unwrap_or_else(|| v8::undefined(scope).into());
+    let native = if !obj.is_proxy() {
+        dom_node_brand_unwrapped(scope, obj)
+            .is_some()
+            .then_some(obj)
+    } else {
+        unwrap_platform_proxy(scope, obj).filter(|t| dom_node_brand_unwrapped(scope, *t).is_some())
+    };
+    if let Some(target) = native {
+        if let Some(raw) = target.get_internal_field(scope, 0) {
+            if let Ok(val) = Local::<v8::Value>::try_from(raw) {
+                if val.is_int32() {
+                    return val;
+                }
+            }
         }
-    } else if let Some(target) = unwrap_platform_proxy(scope, obj) {
-        if is_dom_wrapper_unwrapped(scope, target) {
-            return dom_node_nid_unwrapped(scope, target)
-                .map(|n| v8::Integer::new(scope, n).into())
-                .unwrap_or_else(|| v8::undefined(scope).into());
-        }
+        return v8::undefined(scope).into();
     }
     let k = istr(scope, b"_nid");
     obj.get(scope, k.into())
@@ -459,6 +691,23 @@ pub(crate) struct DomWrapperTable {
     dense: Vec<Option<(i32, WrapperSlot)>>,
     overflow: HashMap<i32, WrapperSlot>,
     pending_gc: Rc<RefCell<Vec<i32>>>,
+    /// Per-realm cached internalized V8 strings for `KNOWN_HTML_TAGS` uppercase
+    /// (`tagName`/`nodeName`) and lowercase (`localName`), indexed by `tag_id - 1`.
+    upper_tag_strings: Vec<Option<v8::Global<v8::String>>>,
+    lower_tag_strings: Vec<Option<v8::Global<v8::String>>>,
+    /// Per-realm cached private 2-internal-field allocator functions for plain
+    /// (non-proxied) HTML tags, indexed by `tag_id - 1`.
+    html_tag_allocs: Vec<Option<v8::Global<v8::Function>>>,
+    /// Per-realm cached native `NodeList` allocator (with V8 indexed handler).
+    live_nl_alloc: Option<v8::Global<v8::Function>>,
+    /// Per-realm mirror of `foreign_doc_state` (`-1` = uninitialized, `0..=2`).
+    foreign_doc_state: i8,
+    /// Per-realm mirror of `main_doc_is_html` (`-1` = unset, `0` = false, `1` = true).
+    main_doc_is_html: i8,
+    /// Cached main `document` nid (`-1` = unset) and content-type kind (`-1` = unset,
+    /// `0` = text/html, `1` = xhtml, `2` = xml) for zero-global `createElement`.
+    main_doc_nid: i32,
+    main_doc_ct_kind: i8,
 }
 
 impl Default for DomWrapperTable {
@@ -473,6 +722,14 @@ impl DomWrapperTable {
             dense: Vec::new(),
             overflow: HashMap::new(),
             pending_gc: Rc::new(RefCell::new(Vec::new())),
+            upper_tag_strings: Vec::new(),
+            lower_tag_strings: Vec::new(),
+            html_tag_allocs: Vec::new(),
+            live_nl_alloc: None,
+            foreign_doc_state: -1,
+            main_doc_is_html: -1,
+            main_doc_nid: -1,
+            main_doc_ct_kind: -1,
         }
     }
 
@@ -772,6 +1029,14 @@ impl DomWrapperTable {
     pub(crate) fn clear(&mut self) {
         self.dense.clear();
         self.overflow.clear();
+        self.upper_tag_strings.clear();
+        self.lower_tag_strings.clear();
+        self.html_tag_allocs.clear();
+        self.live_nl_alloc = None;
+        self.foreign_doc_state = -1;
+        self.main_doc_is_html = -1;
+        self.main_doc_nid = -1;
+        self.main_doc_ct_kind = -1;
         if let Ok(mut q) = self.pending_gc.try_borrow_mut() {
             q.clear();
         }
@@ -779,13 +1044,54 @@ impl DomWrapperTable {
 }
 
 // ============================================================================
-// Realm-scoped fast helpers (TLS mirror + Context slot fallback)
+// Realm-scoped fast helpers (zero-Rc-clone TLS mirror + Context slot fallback)
 // ============================================================================
+
+#[inline]
+fn with_wrappers_ref<R>(
+    scope: &v8::PinScope<'_, '_>,
+    f: impl FnOnce(&RefCell<DomWrapperTable>) -> R,
+) -> Option<R> {
+    let mut f_opt = Some(f);
+    if let Some(res) = crate::vm::RealmSlots::with_active_dom_wrappers_ref(scope, |tbl| {
+        (f_opt.take().unwrap())(tbl)
+    }) {
+        return Some(res);
+    }
+    let slots = crate::vm::realm_slots_from_scope(scope)?;
+    Some((f_opt.take().unwrap())(&slots.dom_wrappers))
+}
+
+#[inline]
+fn with_wrappers_ref_mut<'s, 'i, R>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    f: impl FnOnce(&mut v8::PinScope<'s, 'i>, &RefCell<DomWrapperTable>) -> R,
+) -> Option<R> {
+    let addr = (&*scope as &v8::Isolate) as *const v8::Isolate as usize;
+    let mut f_opt = Some(f);
+    if let Some(res) = crate::vm::RealmSlots::with_active_dom_wrappers_addr(addr, |tbl| {
+        (f_opt.take().unwrap())(scope, tbl)
+    }) {
+        return Some(res);
+    }
+    let slots = crate::vm::realm_slots_from_scope(scope)?;
+    Some((f_opt.take().unwrap())(scope, &slots.dom_wrappers))
+}
 
 #[inline]
 fn resolve_wrappers(scope: &v8::PinScope<'_, '_>) -> Option<Rc<RefCell<DomWrapperTable>>> {
     crate::vm::active_dom_wrappers_fast(scope)
         .or_else(|| crate::vm::realm_slots_from_scope(scope).map(|s| s.dom_wrappers.clone()))
+}
+
+/// Zero-`Rc`-clone lookup of a live DOM wrapper for `nid` in the active realm's
+/// `DomWrapperTable`.
+#[inline]
+pub(crate) fn wrapper_get_fast<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    nid: i32,
+) -> Option<Local<'s, v8::Object>> {
+    with_wrappers_ref_mut(scope, |scope, tbl| tbl.borrow_mut().get(scope, nid)).flatten()
 }
 
 /// Look up a live DOM wrapper for `nid` in the active realm's `DomWrapperTable`.
@@ -794,9 +1100,182 @@ pub(crate) fn wrapper_get<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     nid: i32,
 ) -> Option<Local<'s, v8::Object>> {
-    let table = resolve_wrappers(scope)?;
-    let res = table.borrow_mut().get(scope, nid);
-    res
+    wrapper_get_fast(scope, nid)
+}
+
+/// Look up (or lazily intern & cache) the static V8 string for a known HTML
+/// `tag_id` (`upper = true` for `tagName`/`nodeName`, `false` for `localName`).
+#[inline]
+pub(crate) fn cached_html_tag_str<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    tag_id: u8,
+    upper: bool,
+) -> Option<Local<'s, v8::String>> {
+    let (lower_s, upper_s) = html_tag_pair(tag_id)?;
+    let idx = (tag_id - 1) as usize;
+    let cached = with_wrappers_ref_mut(scope, |scope, tbl| {
+        let mut t = tbl.borrow_mut();
+        let vec = if upper {
+            &mut t.upper_tag_strings
+        } else {
+            &mut t.lower_tag_strings
+        };
+        if let Some(Some(g)) = vec.get(idx) {
+            return Local::new(scope, g);
+        }
+        let bytes = if upper {
+            upper_s.as_bytes()
+        } else {
+            lower_s.as_bytes()
+        };
+        let s = istr(scope, bytes);
+        if vec.len() <= idx {
+            vec.resize_with(KNOWN_HTML_TAGS.len(), || None);
+        }
+        vec[idx] = Some(v8::Global::new(scope, s));
+        s
+    });
+    Some(cached.unwrap_or_else(|| {
+        let bytes = if upper {
+            upper_s.as_bytes()
+        } else {
+            lower_s.as_bytes()
+        };
+        istr(scope, bytes)
+    }))
+}
+
+#[inline]
+pub(crate) fn cached_html_tag_alloc<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    tag_id: u8,
+) -> Option<Local<'s, v8::Function>> {
+    if tag_id == 0 {
+        return None;
+    }
+    let idx = (tag_id - 1) as usize;
+    with_wrappers_ref(scope, |tbl| {
+        tbl.borrow()
+            .html_tag_allocs
+            .get(idx)
+            .and_then(|o| o.as_ref())
+            .map(|g| Local::new(scope, g))
+    })
+    .flatten()
+}
+
+#[inline]
+pub(crate) fn store_html_tag_alloc(
+    scope: &mut v8::PinScope<'_, '_>,
+    tag_id: u8,
+    alloc_fn: Local<'_, v8::Function>,
+) {
+    if tag_id == 0 || tag_id == HTML_TAG_FORM || tag_id == HTML_TAG_SELECT {
+        return;
+    }
+    let idx = (tag_id - 1) as usize;
+    let _ = with_wrappers_ref(scope, |tbl| {
+        let mut t = tbl.borrow_mut();
+        if t.html_tag_allocs.len() <= idx {
+            t.html_tag_allocs
+                .resize_with(KNOWN_HTML_TAGS.len(), || None);
+        }
+        t.html_tag_allocs[idx] = Some(v8::Global::new(scope, alloc_fn));
+    });
+}
+
+#[inline]
+pub(crate) fn cached_live_nl_alloc<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+) -> Option<Local<'s, v8::Function>> {
+    with_wrappers_ref(scope, |tbl| {
+        tbl.borrow()
+            .live_nl_alloc
+            .as_ref()
+            .map(|g| Local::new(scope, g))
+    })
+    .flatten()
+}
+
+#[inline]
+pub(crate) fn store_live_nl_alloc(
+    scope: &mut v8::PinScope<'_, '_>,
+    alloc_fn: Local<'_, v8::Function>,
+) {
+    let _ = with_wrappers_ref(scope, |tbl| {
+        tbl.borrow_mut().live_nl_alloc = Some(v8::Global::new(scope, alloc_fn));
+    });
+}
+
+#[inline]
+pub(crate) fn cached_realm_doc_flags(scope: &v8::PinScope<'_, '_>) -> Option<(i8, i8)> {
+    with_wrappers_ref(scope, |tbl| {
+        let t = tbl.borrow();
+        (t.foreign_doc_state, t.main_doc_is_html)
+    })
+}
+
+#[inline]
+pub(crate) fn set_cached_foreign_doc_state(scope: &v8::PinScope<'_, '_>, level: i32) {
+    let _ = with_wrappers_ref(scope, |tbl| {
+        let mut t = tbl.borrow_mut();
+        if (level as i8) > t.foreign_doc_state {
+            t.foreign_doc_state = level as i8;
+        }
+    });
+}
+
+#[inline]
+pub(crate) fn set_cached_main_doc_is_html(scope: &v8::PinScope<'_, '_>, is_html: bool) {
+    let _ = with_wrappers_ref(scope, |tbl| {
+        tbl.borrow_mut().main_doc_is_html = i8::from(is_html);
+    });
+}
+
+/// Fast single-borrow lookup for `document.createElement(knownTag)` on the main
+/// document: returns `Some((is_html_doc, use_html_ns, cached_alloc))` when
+/// `doc_nid` matches the cached main document.
+#[inline]
+pub(crate) fn cached_main_doc_create_fast<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    doc_nid: i32,
+    tag_id: u8,
+) -> Option<(bool, bool, Option<Local<'s, v8::Function>>)> {
+    with_wrappers_ref(scope, |tbl| {
+        let t = tbl.borrow();
+        if t.main_doc_nid != doc_nid || t.main_doc_ct_kind < 0 {
+            return None;
+        }
+        let alloc = if tag_id > 0 && tag_id != HTML_TAG_FORM && tag_id != HTML_TAG_SELECT {
+            t.html_tag_allocs
+                .get((tag_id - 1) as usize)
+                .and_then(|o| o.as_ref())
+                .map(|g| Local::new(scope, g))
+        } else {
+            None
+        };
+        Some((t.main_doc_ct_kind == 0, t.main_doc_ct_kind <= 1, alloc))
+    })
+    .flatten()
+}
+
+#[inline]
+pub(crate) fn set_cached_main_doc_info(scope: &v8::PinScope<'_, '_>, doc_nid: i32, ct_kind: i8) {
+    let _ = with_wrappers_ref(scope, |tbl| {
+        let mut t = tbl.borrow_mut();
+        t.main_doc_nid = doc_nid;
+        t.main_doc_ct_kind = ct_kind;
+    });
+}
+
+#[inline]
+pub(crate) fn reset_cached_main_doc_info(scope: &v8::PinScope<'_, '_>) {
+    let _ = with_wrappers_ref(scope, |tbl| {
+        let mut t = tbl.borrow_mut();
+        t.main_doc_nid = -1;
+        t.main_doc_ct_kind = -1;
+        t.main_doc_is_html = -1;
+    });
 }
 
 /// Register a newly minted wrapper in `DomWrapperTable`.
@@ -818,7 +1297,7 @@ pub(crate) fn wrapper_birth(
     if should_drain {
         drain_pending_gc(scope);
     }
-    let ancestor_is_weak = with_dom_host(scope, |host| {
+    let ancestor_is_weak = with_dom_host_ref(scope, |host| {
         if host.is_connected(nid) {
             return false;
         }
@@ -850,14 +1329,21 @@ pub(crate) fn wrapper_insert_strong(
     nid: i32,
     obj: Local<'_, v8::Object>,
 ) {
-    let Some(table) = resolve_wrappers(scope) else {
-        return;
-    };
-    let should_drain = table.borrow().has_pending_gc();
-    if should_drain {
+    let need_drain = with_wrappers_ref_mut(scope, |scope, tbl| {
+        let mut t = tbl.borrow_mut();
+        if t.has_pending_gc() {
+            true
+        } else {
+            t.insert_strong(scope, nid, obj);
+            false
+        }
+    });
+    if need_drain == Some(true) {
         drain_pending_gc(scope);
+        let _ = with_wrappers_ref_mut(scope, |scope, tbl| {
+            tbl.borrow_mut().insert_strong(scope, nid, obj);
+        });
     }
-    table.borrow_mut().insert_strong(scope, nid, obj);
 }
 
 #[inline]
@@ -869,9 +1355,9 @@ pub(crate) fn wrapper_promote_nids(
     if nids.is_empty() {
         return;
     }
-    if let Some(table) = resolve_wrappers(scope) {
-        table.borrow_mut().promote_nids(scope, nids, hint);
-    }
+    let _ = with_wrappers_ref_mut(scope, |scope, tbl| {
+        tbl.borrow_mut().promote_nids(scope, nids, hint);
+    });
 }
 
 #[inline]
@@ -879,9 +1365,9 @@ pub(crate) fn wrapper_demote_nids(scope: &mut v8::PinScope<'_, '_>, nids: &[i32]
     if nids.is_empty() {
         return;
     }
-    if let Some(table) = resolve_wrappers(scope) {
-        table.borrow_mut().demote_nids(scope, nids);
-    }
+    let _ = with_wrappers_ref_mut(scope, |scope, tbl| {
+        tbl.borrow_mut().demote_nids(scope, nids);
+    });
 }
 
 /// Drain any `nid`s whose `v8::Weak` guaranteed finalizer fired, walking to
@@ -891,6 +1377,9 @@ pub(crate) fn wrapper_demote_nids(scope: &mut v8::PinScope<'_, '_>, nids: &[i32]
 /// Zero V8 allocations and zero JS calls. Safe on `SharedIsolate` because it
 /// resolves the CURRENT context's own `RealmSlots` directly.
 pub(crate) fn drain_pending_gc(scope: &v8::PinScope<'_, '_>) {
+    if with_wrappers_ref(scope, |tbl| tbl.borrow().has_pending_gc()) == Some(false) {
+        return;
+    }
     let Some(slots) = scope
         .get_current_context()
         .get_slot::<crate::vm::RealmSlots>()
@@ -988,11 +1477,27 @@ mod tests {
         fn child_count(&self, _: i32) -> i32 {
             0
         }
+        fn child_nids(&self, _: i32) -> Vec<i32> {
+            Vec::new()
+        }
         fn scroll_x(&self, _: i32, _: bool) -> f64 {
             0.0
         }
         fn scroll_y(&self, _: i32, _: bool) -> f64 {
             0.0
+        }
+        fn mutation_epoch(&self) -> u64 {
+            0
+        }
+        fn bump_mutation_epoch(&self) {}
+        fn dom_mutation_epoch(&self) -> u64 {
+            0
+        }
+        fn has_mutation_observers(&self) -> bool {
+            false
+        }
+        fn probe_pre_insert(&self, _: i32, _: i32) -> Option<(bool, u8)> {
+            None
         }
         fn raw_tag_name(&self, _: i32) -> String {
             "div".into()
@@ -1078,6 +1583,13 @@ mod tests {
         }
         fn scan_subtree(&self, _: i32) -> DomScanPayload {
             DomScanPayload::default()
+        }
+        fn append_fragment_bulk(
+            &self,
+            _: i32,
+            _: i32,
+        ) -> Option<crate::dom_host::DomBulkInsertResult> {
+            None
         }
         fn matches_selector(&self, _: i32, _: &str) -> Result<bool, String> {
             Ok(false)

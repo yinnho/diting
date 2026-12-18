@@ -193,14 +193,19 @@ fn append_scan_impl(
     child: NodeId,
     batch: bool,
 ) -> ScanPayload {
-    let moved_conn = shadow_conn(dom, child);
-    let parent_conn = shadow_conn(dom, parent);
-    let deep_scan = parent_conn || mo_watching(gs) || custom_elements_active(gs);
+    let has_shadow_roots = dom.read_view().has_shadow_roots();
+    let (moved_conn, parent_conn) = if has_shadow_roots {
+        (shadow_conn(dom, child), shadow_conn(dom, parent))
+    } else {
+        (dom.is_connected(child), dom.is_connected(parent))
+    };
+    let watching = mo_watching(gs);
+    let deep_scan = parent_conn || watching || custom_elements_active(gs);
     let mv = move_removal_context(dom, child);
     // Named registry (Phase 1): strip the moving subtree's membership
     // pre-mutation, re-evaluate post-mutation — moves, reparenting
     // into shadow trees and plain inserts all fall out of the pair.
-    let mut nd = {
+    let mut nd = if (mv.is_some() && moved_conn) || parent_conn {
         let mut reg = gs.named_reg.borrow_mut();
         reg.ensure_primed(dom);
         if mv.is_some() && moved_conn {
@@ -208,32 +213,63 @@ fn append_scan_impl(
         } else {
             super::named_reg::NamedDelta::default()
         }
+    } else {
+        super::named_reg::NamedDelta::default()
     };
-    let mut slot_roots = vec![parent, child];
-    if let Some((old_p, _, _)) = mv {
-        slot_roots.push(old_p);
-    }
-    let slot_before = snapshot_affected_shadow_slots(dom, &slot_roots);
+    let slot_before = if has_shadow_roots {
+        let mut slot_roots = vec![parent, child];
+        if let Some((old_p, _, _)) = mv {
+            slot_roots.push(old_p);
+        }
+        snapshot_affected_shadow_slots(dom, &slot_roots)
+    } else {
+        Vec::new()
+    };
     dom.append_child(parent, child);
-    let sc = diff_shadow_slots(dom, slot_before, &[parent, child]);
-    super::dom_cmds::invalidate_style_elem_cssom(gs, dom, parent);
+    let sc = if has_shadow_roots {
+        diff_shadow_slots(dom, slot_before, &[parent, child])
+    } else {
+        Vec::new()
+    };
+    let (parent_is_style, select_parent) = dom
+        .with_node(parent, |n| {
+            n.as_element().map_or((false, false), |el| {
+                let l = el.local.as_str();
+                (l == "style", matches!(l, "select" | "optgroup"))
+            })
+        })
+        .unwrap_or((false, false));
+    if parent_is_style {
+        super::dom_cmds::invalidate_style_elem_cssom(gs, dom, parent);
+    }
     if parent_conn {
         nd.merge(gs.named_reg.borrow_mut().register_subtree(dom, child));
         if !moved_conn {
             register_connected_meta_csp(gs, dom, parent, child);
         }
     }
-    let mo = !batch && mo_emit_insertion(gs, dom, parent, child, mv);
+    let mo = !batch && watching && mo_emit_insertion(gs, dom, parent, child, mv);
     let mut payload = if deep_scan {
         scan_insertion(dom, parent, child, moved_conn, &nd, &gs.ce_state.borrow())
     } else {
         let mut p = detached_scan_payload(moved_conn, &nd);
-        p.has_details = subtree_has_details(dom, child);
+        let (child_has_kids, child_is_details, child_is_base) = dom
+            .with_node(child, |n| {
+                let has_kids = n.first_child.is_some();
+                let (det, base) = n.as_element().map_or((false, false), |el| {
+                    let l = el.local.as_str();
+                    (l == "details", l == "base")
+                });
+                (has_kids, det, base)
+            })
+            .unwrap_or((false, false, false));
+        p.has_details = child_is_details || (child_has_kids && subtree_has_details(dom, child));
+        p.has_base = child_is_base;
         p
     };
     payload.mo = mo;
     payload.sc = sc;
-    payload.select_parent = is_select_or_optgroup(dom, parent);
+    payload.select_parent = select_parent;
     if !payload.has_base {
         payload.has_base = is_base_el(dom, child);
     }
@@ -471,4 +507,289 @@ pub(super) fn scan_subtree_shared(shared: &SharedState, nid: i32) -> ScanPayload
             &ce_states,
         )
     }))
+}
+
+/// Bulk-append all children of a plain `DocumentFragment` into a native
+/// `DomTree` Element or DocumentFragment in one tight Rust pass.
+///
+/// Returns `None` (BEFORE mutating anything!) whenever any complex subsystem
+/// (MutationObserver, Shadow DOM, CSP, `<select>`/`<script>`/`<style>` parent,
+/// or any `<script>`/`<link>`/`<style>`/`<iframe>`/`<frame>`/`<base>`/`<details>`/
+/// `<input>`/custom-element/invalid descendant) is involved so the caller falls
+/// back to the full general fragment loop with 100% identical semantics.
+pub(super) fn append_fragment_bulk_shared(
+    shared: &SharedState,
+    parent: i32,
+    frag: i32,
+) -> Option<diting_runtime::dom_host::DomBulkInsertResult> {
+    if parent < 0 || frag < 0 || parent == frag {
+        return None;
+    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let gs = shared.borrow();
+        let dom = gs.dom.as_ref()?;
+        if mo_watching(&gs) {
+            return None;
+        }
+        let parent_id = NodeId::new(parent as u32);
+        let frag_id = NodeId::new(frag as u32);
+
+        let (parent_conn, kids, promote_nids, has_named) = {
+            let view = dom.read_view();
+            if view.has_shadow_roots() {
+                return None;
+            }
+            let pnode = view.get(parent_id)?;
+            match &pnode.data {
+                NodeData::Element { name, .. } => {
+                    if matches!(
+                        name.local.as_str(),
+                        "select" | "optgroup" | "script" | "style"
+                    ) {
+                        return None;
+                    }
+                }
+                NodeData::DocumentFragment => {}
+                _ => return None,
+            }
+            let fnode = view.get(frag_id)?;
+            if !matches!(fnode.data, NodeData::DocumentFragment) {
+                return None;
+            }
+            let parent_conn = view.is_connected(parent_id);
+            if parent_conn && !gs.csp.borrow().is_empty() {
+                return None;
+            }
+            let ce_active = custom_elements_active(&gs);
+            let cap = view.node_slot_count();
+            // Collect parent's ancestor chain once (usually depth <= 16) for O(1)
+            // hierarchy cycle checks against frag and every moved child.
+            let mut parent_ancestors = Vec::with_capacity(16);
+            let mut anc = Some(parent_id);
+            let mut anc_steps = 0usize;
+            while let Some(a) = anc {
+                if a == frag_id {
+                    return None;
+                }
+                parent_ancestors.push(a);
+                anc_steps += 1;
+                if anc_steps > cap {
+                    return None;
+                }
+                anc = view.get(a).and_then(|n| n.parent);
+            }
+            let Some(first_kid) = fnode.first_child else {
+                return Some(diting_runtime::dom_host::DomBulkInsertResult {
+                    conn: parent_conn,
+                    promote_nids: Vec::new(),
+                    nd: Vec::new(),
+                    moved_any: false,
+                });
+            };
+            let mut kids = Vec::new();
+            let mut promote_nids = Vec::new();
+            let mut stack = Vec::new();
+            let mut has_named = false;
+            let mut cur_kid = Some(first_kid);
+            let mut total_visited = 0usize;
+            while let Some(kid) = cur_kid {
+                let knode = view.get(kid)?;
+                match &knode.data {
+                    NodeData::Element { .. }
+                    | NodeData::Text { .. }
+                    | NodeData::Comment { .. }
+                    | NodeData::ProcessingInstruction { .. } => {}
+                    _ => return None,
+                }
+                if parent_ancestors.contains(&kid) {
+                    return None;
+                }
+                kids.push(kid);
+                // Preorder walk of `kid`'s subtree to validate & gather promote list.
+                stack.push(kid);
+                while let Some(nid) = stack.pop() {
+                    total_visited += 1;
+                    if total_visited > cap {
+                        return None;
+                    }
+                    let node = view.get(nid)?;
+                    if parent_conn {
+                        promote_nids.push(nid.raw() as i32);
+                    }
+                    if let NodeData::Element { name, attrs, .. } = &node.data {
+                        let local = name.local.as_str();
+                        if matches!(
+                            local,
+                            "script"
+                                | "link"
+                                | "style"
+                                | "iframe"
+                                | "frame"
+                                | "base"
+                                | "details"
+                                | "input"
+                        ) || local.contains('-')
+                        {
+                            return None;
+                        }
+                        if ce_active && attrs.iter().any(|a| a.name.local.as_str() == "is") {
+                            return None;
+                        }
+                        if parent_conn && !has_named {
+                            for a in attrs {
+                                let an = a.name.local.as_str();
+                                if (an == "id" || an == "name") && !a.value.is_empty() {
+                                    has_named = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    // Push children in reverse so stack pops in preorder.
+                    if let Some(last) = node.last_child {
+                        let mut c = Some(last);
+                        let mut c_steps = 0usize;
+                        while let Some(cid) = c {
+                            stack.push(cid);
+                            c_steps += 1;
+                            if c_steps > cap {
+                                return None;
+                            }
+                            c = view.get(cid).and_then(|n| n.prev_sibling);
+                        }
+                    }
+                }
+                cur_kid = knode.next_sibling;
+            }
+            (parent_conn, kids, promote_nids, has_named)
+        };
+
+        #[cfg(feature = "screenshot")]
+        if parent_conn {
+            gs.drop_layout();
+        } else {
+            gs.drop_iframe_layout();
+        }
+        for &k in &kids {
+            dom.append_child(parent_id, k);
+        }
+        let nd_touched = if parent_conn && has_named {
+            let mut reg = gs.named_reg.borrow_mut();
+            reg.ensure_primed(dom);
+            let mut nd = super::named_reg::NamedDelta::default();
+            for &k in &kids {
+                nd.merge(reg.register_subtree(dom, k));
+            }
+            nd.touched
+        } else {
+            Vec::new()
+        };
+        Some(diting_runtime::dom_host::DomBulkInsertResult {
+            conn: parent_conn,
+            promote_nids,
+            nd: nd_touched,
+            moved_any: true,
+        })
+    }))
+    .unwrap_or(None)
+}
+
+/// Ultra-fast single-borrow path for appending a plain detached child node
+/// (element with 0 element descendants, text, or comment) into a detached
+/// `DocumentFragment` or plain `Element`. Returns `false` BEFORE mutating on
+/// any edge case (MO active, shadow roots, connected tree, special parent tag,
+/// element descendants, or non-detached old parent).
+pub(super) fn append_child_detached_fast_shared(
+    shared: &SharedState,
+    parent: i32,
+    child: i32,
+    allow_reparent: bool,
+) -> bool {
+    if parent < 0 || child < 0 || parent == child {
+        return false;
+    }
+    let gs = shared.borrow();
+    let Some(dom) = gs.dom.as_ref() else {
+        return false;
+    };
+    if mo_watching(&gs) {
+        return false;
+    }
+    let parent_id = NodeId::new(parent as u32);
+    let child_id = NodeId::new(child as u32);
+    {
+        let view = dom.read_view();
+        if view.has_shadow_roots() {
+            return false;
+        }
+        let Some(pnode) = view.get(parent_id) else {
+            return false;
+        };
+        match &pnode.data {
+            NodeData::DocumentFragment => {}
+            NodeData::Element { name, .. } => {
+                if matches!(
+                    name.local.as_str(),
+                    "select" | "optgroup" | "script" | "style"
+                ) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        if view.is_connected(parent_id) {
+            return false;
+        }
+        let Some(cnode) = view.get(child_id) else {
+            return false;
+        };
+        match &cnode.data {
+            NodeData::Element { .. } | NodeData::Text { .. } | NodeData::Comment { .. } => {}
+            _ => return false,
+        }
+        if let Some(old_p) = cnode.parent {
+            if !allow_reparent || view.is_connected(old_p) {
+                return false;
+            }
+            let Some(op_node) = view.get(old_p) else {
+                return false;
+            };
+            match &op_node.data {
+                NodeData::DocumentFragment => {}
+                NodeData::Element { name, .. } => {
+                    if matches!(
+                        name.local.as_str(),
+                        "select" | "optgroup" | "script" | "style"
+                    ) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        // Ensure child has NO Element/Fragment descendants (0 children or only
+        // Text/Comment leaves): guarantees O(1) acyclicity against `parent`
+        // and zero special-element reactions.
+        if let Some(first_c) = cnode.first_child {
+            let mut cur = Some(first_c);
+            let mut hops = 0usize;
+            while let Some(cid) = cur {
+                hops += 1;
+                if hops > 64 {
+                    return false;
+                }
+                let Some(cn) = view.get(cid) else {
+                    return false;
+                };
+                if !matches!(cn.data, NodeData::Text { .. } | NodeData::Comment { .. }) {
+                    return false;
+                }
+                cur = cn.next_sibling;
+            }
+        }
+    }
+    dom.append_child(parent_id, child_id);
+    #[cfg(feature = "screenshot")]
+    gs.drop_iframe_layout();
+    true
 }

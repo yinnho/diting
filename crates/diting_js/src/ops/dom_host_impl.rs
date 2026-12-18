@@ -3,21 +3,27 @@
 //! directly into Rust DOM / style / layout logic without traversing
 //! `global._OPS` + `v8::Function::Call`.
 
+use std::cell::Cell;
+
 use diting_dom::{NodeData, NodeId};
 use diting_runtime::dom_host::{
-    DomAttrRow, DomAttrWrite, DomCeAttrRecord, DomHost, DomIoStyleProps, DomScanPayload,
-    DomWrapMeta,
+    DomAttrRow, DomAttrWrite, DomBulkInsertResult, DomCeAttrRecord, DomHost, DomIoStyleProps,
+    DomScanPayload, DomWrapMeta,
 };
 
 use super::SharedState;
 
 pub(crate) struct JsDomHost {
     shared: SharedState,
+    js_mutation_epoch: Cell<u64>,
 }
 
 impl JsDomHost {
     pub(crate) fn new(shared: SharedState) -> Self {
-        Self { shared }
+        Self {
+            shared,
+            js_mutation_epoch: Cell::new(0),
+        }
     }
 
     #[inline]
@@ -125,6 +131,7 @@ fn convert_attr_write(w: super::dom_cmds::SetAttrWrite) -> DomAttrWrite {
         }),
         sh: w.sh,
         mo: w.mo,
+        sc: w.sc.unwrap_or_default(),
         conn: w.conn,
     }
 }
@@ -176,7 +183,37 @@ impl DomHost for JsDomHost {
     }
 
     fn child_count(&self, nid: i32) -> i32 {
-        self.with_nid_or(nid, 0, |_, dom, id| dom.children(id).len() as i32)
+        self.with_nid_or(nid, 0, |_, dom, id| {
+            let view = dom.read_view();
+            let cap = view.node_slot_count();
+            let mut count = 0i32;
+            let mut cur = view.get(id).and_then(|n| n.first_child);
+            while let Some(cid) = cur {
+                count += 1;
+                if count as usize > cap {
+                    break;
+                }
+                cur = view.get(cid).and_then(|n| n.next_sibling);
+            }
+            count
+        })
+    }
+
+    fn child_nids(&self, nid: i32) -> Vec<i32> {
+        self.with_nid_or(nid, Vec::new(), |_, dom, id| {
+            let view = dom.read_view();
+            let cap = view.node_slot_count();
+            let mut out = Vec::new();
+            let mut cur = view.get(id).and_then(|n| n.first_child);
+            while let Some(cid) = cur {
+                out.push(cid.raw() as i32);
+                if out.len() > cap {
+                    break;
+                }
+                cur = view.get(cid).and_then(|n| n.next_sibling);
+            }
+            out
+        })
     }
 
     fn scroll_x(&self, nid: i32, is_root: bool) -> f64 {
@@ -185,6 +222,70 @@ impl DomHost for JsDomHost {
 
     fn scroll_y(&self, nid: i32, is_root: bool) -> f64 {
         super::dom::get_scroll_axis_shared(&self.shared, nid, is_root, true)
+    }
+
+    fn mutation_epoch(&self) -> u64 {
+        self.js_mutation_epoch.get()
+    }
+
+    fn bump_mutation_epoch(&self) {
+        self.js_mutation_epoch
+            .set(self.js_mutation_epoch.get().wrapping_add(1));
+    }
+
+    fn dom_mutation_epoch(&self) -> u64 {
+        self.with_dom_or(0, |_, dom| dom.mutation_epoch())
+    }
+
+    fn has_mutation_observers(&self) -> bool {
+        super::dom_cmds_scan::mo_watching(&self.shared.borrow())
+    }
+
+    fn probe_pre_insert(&self, parent: i32, node: i32) -> Option<(bool, u8)> {
+        if parent < 0 || node < 0 {
+            return None;
+        }
+        let gs = self.shared.borrow();
+        let dom = gs.dom.as_ref()?;
+        let p = NodeId::new(parent as u32);
+        let n = NodeId::new(node as u32);
+        let view = dom.read_view();
+        view.get(p)?;
+        let n_node = view.get(n)?;
+        let node_type = match &n_node.data {
+            NodeData::Element { .. } => 1u8,
+            NodeData::Text { .. } => 3,
+            NodeData::ProcessingInstruction { .. } => 7,
+            NodeData::Comment { .. } => 8,
+            NodeData::Document => 9,
+            NodeData::Doctype { .. } => 10,
+            NodeData::DocumentFragment => 11,
+        };
+        let is_ancestor = if p == n {
+            true
+        } else if !view.has_shadow_roots() {
+            // Fast non-shadow upward walk without a second RefCell borrow.
+            let cap = view.node_slot_count();
+            let mut cur = view.get(p).and_then(|pn| pn.parent);
+            let mut steps = 0usize;
+            let mut found = false;
+            while let Some(id) = cur {
+                if id == n {
+                    found = true;
+                    break;
+                }
+                steps += 1;
+                if steps > cap {
+                    break;
+                }
+                cur = view.get(id).and_then(|x| x.parent);
+            }
+            found
+        } else {
+            drop(view);
+            dom.is_host_including_inclusive_ancestor(p, n)
+        };
+        Some((is_ancestor, node_type))
     }
 
     fn raw_tag_name(&self, nid: i32) -> String {
@@ -381,6 +482,7 @@ impl DomHost for JsDomHost {
     }
 
     fn set_attribute(&self, nid: i32, name: &str, value: &str, ns: &str) -> DomAttrWrite {
+        self.bump_mutation_epoch();
         convert_attr_write(super::dom::set_attribute_shared(
             &self.shared,
             nid,
@@ -391,6 +493,7 @@ impl DomHost for JsDomHost {
     }
 
     fn remove_attribute(&self, nid: i32, name: &str, has_ns: bool, ns: &str) -> DomAttrWrite {
+        self.bump_mutation_epoch();
         convert_attr_write(super::dom::remove_attribute_shared(
             &self.shared,
             nid,
@@ -401,18 +504,78 @@ impl DomHost for JsDomHost {
     }
 
     fn set_text_content(&self, nid: i32, text: &str) -> bool {
+        self.bump_mutation_epoch();
         super::dom::set_text_content_shared(&self.shared, nid, text)
     }
 
     fn set_element_text_fast(&self, nid: i32, text: &str) -> bool {
-        self.with_dom_or(false, |gs, dom| {
-            super::dom_cmds::set_element_text_fast_impl(
-                gs,
-                dom,
-                NodeId::new(nid.max(0) as u32),
-                text,
-            )
-        })
+        if nid < 0 {
+            return false;
+        }
+        let ok = self.with_dom_or(false, |gs, dom| {
+            if super::dom_cmds_scan::mo_watching(gs) {
+                return false;
+            }
+            let id = NodeId::new(nid as u32);
+            // Zero-Vec fast path for 0-child or 1-Text-child plain elements.
+            let quick = {
+                let view = dom.read_view();
+                if view.has_shadow_roots() {
+                    return false;
+                }
+                let Some(n) = view.get(id) else {
+                    return false;
+                };
+                match &n.data {
+                    NodeData::Element { name, .. } => {
+                        let local = name.local.as_str();
+                        if local == "style" || local == "script" {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                }
+                match (n.first_child, n.last_child) {
+                    (None, _) => Some(None),
+                    (Some(fc), Some(lc)) if fc == lc => {
+                        let is_text = view
+                            .get(fc)
+                            .is_some_and(|c| matches!(c.data, NodeData::Text { .. }));
+                        if is_text {
+                            Some(Some(fc))
+                        } else {
+                            return false;
+                        }
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(old_text_opt) = quick {
+                if let Some(old_cid) = old_text_opt {
+                    dom.detach(old_cid);
+                }
+                if !text.is_empty() {
+                    let tn = dom.new_node(NodeData::Text {
+                        contents: text.to_string(),
+                    });
+                    dom.append_child(id, tn);
+                }
+                #[cfg(feature = "screenshot")]
+                {
+                    if dom.is_connected(id) {
+                        gs.drop_layout();
+                    } else {
+                        gs.drop_iframe_layout();
+                    }
+                }
+                return true;
+            }
+            super::dom_cmds::set_element_text_fast_impl(gs, dom, id, text)
+        });
+        if ok {
+            self.bump_mutation_epoch();
+        }
+        ok
     }
 
     fn dom_raw(&self, cmd: &str, arg1: &str, arg2: &str) -> String {
@@ -438,6 +601,7 @@ impl DomHost for JsDomHost {
     }
 
     fn scan_append(&self, parent: i32, child: i32, batch: bool) -> DomScanPayload {
+        self.bump_mutation_epoch();
         convert_scan_payload(super::dom_cmds_scan::scan_append_shared(
             &self.shared,
             parent,
@@ -447,6 +611,7 @@ impl DomHost for JsDomHost {
     }
 
     fn scan_insert_before(&self, new_node: i32, ref_node: i32, batch: bool) -> DomScanPayload {
+        self.bump_mutation_epoch();
         convert_scan_payload(super::dom_cmds_scan::scan_insert_before_shared(
             &self.shared,
             new_node,
@@ -456,12 +621,38 @@ impl DomHost for JsDomHost {
     }
 
     fn scan_remove(&self, child: i32, expected_parent: i32, batch: bool) -> Option<DomScanPayload> {
-        super::dom_cmds_scan::scan_remove_shared(&self.shared, child, expected_parent, batch)
-            .map(convert_scan_payload)
+        let res =
+            super::dom_cmds_scan::scan_remove_shared(&self.shared, child, expected_parent, batch)
+                .map(convert_scan_payload);
+        if res.is_some() {
+            self.bump_mutation_epoch();
+        }
+        res
     }
 
     fn scan_subtree(&self, nid: i32) -> DomScanPayload {
         convert_scan_payload(super::dom_cmds_scan::scan_subtree_shared(&self.shared, nid))
+    }
+
+    fn append_fragment_bulk(&self, parent: i32, frag: i32) -> Option<DomBulkInsertResult> {
+        let res = super::dom_cmds_scan::append_fragment_bulk_shared(&self.shared, parent, frag)?;
+        if res.moved_any {
+            self.bump_mutation_epoch();
+        }
+        Some(res)
+    }
+
+    fn append_child_detached_fast(&self, parent: i32, child: i32, allow_reparent: bool) -> bool {
+        let ok = super::dom_cmds_scan::append_child_detached_fast_shared(
+            &self.shared,
+            parent,
+            child,
+            allow_reparent,
+        );
+        if ok {
+            self.bump_mutation_epoch();
+        }
+        ok
     }
 
     fn matches_selector(&self, nid: i32, selector: &str) -> Result<bool, String> {
@@ -931,5 +1122,337 @@ mod tests {
             serde_json::json!(["opacity"]),
             "inline el.style.transition must fire transitionend without stylesheets: {v}"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn wave5a_native_nodelist_and_bulk_fragment_contracts() {
+        let mut rt = JsRuntime::new();
+        rt.set_dom(diting_dom::parse_html(
+            "<!doctype html><html><body><div id='root'></div><label for='i1'>L</label><input id='i1' name='n1'></body></html>",
+        ));
+        rt.set_url("https://example.com/");
+        let script = r#"async () => {
+            'use strict';
+            const root = document.getElementById('root');
+            const nl = root.childNodes;
+            const sameIdentity = (root.childNodes === nl);
+            const isInst = nl instanceof NodeList;
+            const tagStr = Object.prototype.toString.call(nl);
+
+            // Empty NodeList checks
+            const emptyLen = nl.length;
+            const emptyIn0 = 0 in nl;
+            const emptyKeys = Object.keys(nl);
+
+            // Bulk append 200 divs (including one with id for named-access delta)
+            const frag = document.createDocumentFragment();
+            for (let i = 0; i < 200; i++) {
+                const d = document.createElement('div');
+                d.className = 'c' + i;
+                d.setAttribute('data-i', String(i));
+                d.textContent = 't' + i;
+                if (i === 5) d.id = 'bulkHit5';
+                frag.appendChild(d);
+            }
+            const retFrag = root.appendChild(frag);
+            const fragEmptyAfter = frag.childNodes.length === 0;
+            const lenAfter = nl.length;
+            const namedHit = document.getElementById('bulkHit5') === nl[5] && window.bulkHit5 === nl[5];
+
+            // Indexed access, item(), in, Object.keys, GOPD, iterators
+            const item0Match = nl.item(0) === nl[0] && nl[0].textContent === 't0';
+            const itemOob = nl.item(999) === null && nl[999] === undefined;
+            const in0 = 0 in nl;
+            const in200 = 200 in nl;
+            const keysLen = Object.keys(nl).length;
+            const d0 = Object.getOwnPropertyDescriptor(nl, '0');
+            const d0Ok = d0 && d0.value === nl[0] && d0.writable === false && d0.enumerable === true && d0.configurable === true;
+            const dOob = Object.getOwnPropertyDescriptor(nl, '999') === undefined;
+            let forOfCount = 0;
+            for (const x of nl) { if (x.nodeType === 1) forOfCount++; }
+            let forEachCount = 0;
+            nl.forEach((x, idx) => { if (x === nl[idx]) forEachCount++; });
+            const keysIter = [...nl.keys()].length;
+            const valsIter = [...nl.values()].length;
+            const entsIter = [...nl.entries()][1][0] === 1 && [...nl.entries()][1][1] === nl[1];
+
+            // Strict mode mutation rejections + Reflect false returns
+            let setThrew = false;
+            try { nl[0] = document.createElement('span'); } catch (e) { setThrew = e instanceof TypeError; }
+            let defThrew = false;
+            try { Object.defineProperty(nl, '0', { value: 1 }); } catch (e) { defThrew = e instanceof TypeError; }
+            let delThrew = false;
+            try { delete nl[0]; } catch (e) { delThrew = e instanceof TypeError; }
+            const reflSet = Reflect.set(nl, 0, 1);
+            const reflDef = Reflect.defineProperty(nl, 0, { value: 1 });
+            const reflDel = Reflect.deleteProperty(nl, 0);
+
+            // Live labels & getElementsByName NodeLists
+            const i1 = document.getElementById('i1');
+            const labelsOk = i1.labels instanceof NodeList && i1.labels.length === 1 && i1.labels[0].tagName === 'LABEL';
+            const byName = document.getElementsByName('n1');
+            const byNameOk = byName instanceof NodeList && byName.length === 1 && byName[0] === i1;
+
+            // Tag/nodeType fast paths across HTML, prefixed HTML NS, SVG, Text, Comment, XML doc
+            const div0 = nl[0];
+            const prefHtml = document.createElementNS('http://www.w3.org/1999/xhtml', 'x:div');
+            const svgEl = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+            const txt = document.createTextNode('hi');
+            const cmt = document.createComment('c');
+            const xmlDoc = document.implementation.createDocument(null, 'root', null);
+            const xmlDiv = xmlDoc.createElementNS('http://www.w3.org/1999/xhtml', 'div');
+            const tagsOk = div0.tagName === 'DIV' && div0.nodeName === 'DIV' && div0.localName === 'div' && div0.nodeType === 1
+                && prefHtml.tagName === 'X:DIV' && prefHtml.localName === 'div'
+                && svgEl.tagName === 'svg' && svgEl.nodeType === 1
+                && txt.nodeType === 3 && txt.nodeName === '#text'
+                && cmt.nodeType === 8 && cmt.nodeName === '#comment'
+                && xmlDiv.tagName === 'div' && xmlDiv.localName === 'div';
+
+            // MutationObserver bail-out on fragment bulk insert
+            const moAdded = [];
+            const mo = new MutationObserver(recs => {
+                for (const r of recs) moAdded.push(r.addedNodes.length);
+            });
+            mo.observe(root, { childList: true });
+            const f2 = document.createDocumentFragment();
+            f2.appendChild(document.createElement('span'));
+            f2.appendChild(document.createElement('p'));
+            root.appendChild(f2);
+            await Promise.resolve();
+            mo.disconnect();
+
+            // Script bail-out on fragment bulk insert
+            window.__fragScriptRan = 0;
+            const f3 = document.createDocumentFragment();
+            const sc = document.createElement('script');
+            sc.textContent = 'window.__fragScriptRan = 42;';
+            f3.appendChild(sc);
+            root.appendChild(f3);
+
+            // Hierarchy cycle check on fragment bulk insert
+            let cycleThrew = false;
+            try {
+                const f4 = document.createDocumentFragment();
+                const outer = document.createElement('div');
+                const inner = document.createElement('div');
+                outer.appendChild(inner);
+                f4.appendChild(outer);
+                inner.appendChild(f4);
+            } catch (e) {
+                cycleThrew = e.name === 'HierarchyRequestError';
+            }
+
+            // Text nodeValue setter still works through nodelevel fast path
+            txt.nodeValue = 'updated';
+            div0.nodeValue = 'ignored';
+
+            return {
+                sameIdentity, isInst, tagStr, emptyLen, emptyIn0, emptyKeysLen: emptyKeys.length,
+                retFragEq: retFrag === frag, fragEmptyAfter, lenAfter, namedHit,
+                item0Match, itemOob, in0, in200, keysLen, d0Ok, dOob,
+                forOfCount, forEachCount, keysIter, valsIter, entsIter,
+                setThrew, defThrew, delThrew, reflSet, reflDef, reflDel,
+                labelsOk, byNameOk, tagsOk, moAdded,
+                fragScriptRan: window.__fragScriptRan, cycleThrew,
+                txtVal: txt.nodeValue, div0Val: div0.nodeValue,
+            };
+        }"#;
+        let res = rt
+            .call_function_on_remote(script, None, &[], true, true)
+            .await
+            .unwrap();
+        let v = res.value.unwrap();
+        assert_eq!(v["sameIdentity"], true, "{v}");
+        assert_eq!(v["isInst"], true, "{v}");
+        assert_eq!(v["tagStr"], "[object NodeList]", "{v}");
+        assert_eq!(v["emptyLen"], 0, "{v}");
+        assert_eq!(v["emptyIn0"], false, "{v}");
+        assert_eq!(v["emptyKeysLen"], 0, "{v}");
+        assert_eq!(v["retFragEq"], true, "{v}");
+        assert_eq!(v["fragEmptyAfter"], true, "{v}");
+        assert_eq!(v["lenAfter"], 200, "{v}");
+        assert_eq!(v["namedHit"], true, "{v}");
+        assert_eq!(v["item0Match"], true, "{v}");
+        assert_eq!(v["itemOob"], true, "{v}");
+        assert_eq!(v["in0"], true, "{v}");
+        assert_eq!(v["in200"], false, "{v}");
+        assert_eq!(v["keysLen"], 200, "{v}");
+        assert_eq!(v["d0Ok"], true, "{v}");
+        assert_eq!(v["dOob"], true, "{v}");
+        assert_eq!(v["forOfCount"], 200, "{v}");
+        assert_eq!(v["forEachCount"], 200, "{v}");
+        assert_eq!(v["keysIter"], 200, "{v}");
+        assert_eq!(v["valsIter"], 200, "{v}");
+        assert_eq!(v["entsIter"], true, "{v}");
+        assert_eq!(v["setThrew"], true, "{v}");
+        assert_eq!(v["defThrew"], true, "{v}");
+        assert_eq!(v["delThrew"], true, "{v}");
+        assert_eq!(v["reflSet"], false, "{v}");
+        assert_eq!(v["reflDef"], false, "{v}");
+        assert_eq!(v["reflDel"], false, "{v}");
+        assert_eq!(v["labelsOk"], true, "{v}");
+        assert_eq!(v["byNameOk"], true, "{v}");
+        assert_eq!(v["tagsOk"], true, "{v}");
+        assert_eq!(v["moAdded"], serde_json::json!([2]), "{v}");
+        assert_eq!(v["fragScriptRan"], 42, "{v}");
+        assert_eq!(v["cycleThrew"], true, "{v}");
+        assert_eq!(v["txtVal"], "updated", "{v}");
+        assert_eq!(v["div0Val"], serde_json::Value::Null, "{v}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore]
+    async fn wave5a_dom_hotpath_microbench() {
+        let mut rt = JsRuntime::new();
+        rt.set_dom(diting_dom::parse_html(
+            "<!doctype html><html><body><div id='root'></div></body></html>",
+        ));
+        rt.set_url("https://example.com/");
+        let script = r#"() => {
+            function bench(rounds, fn) {
+                const samples = [];
+                for (let r = 0; r < rounds; r++) {
+                    const t0 = performance.now();
+                    fn();
+                    samples.push(performance.now() - t0);
+                }
+                samples.sort((a, b) => a - b);
+                return Number(samples[Math.floor(samples.length / 2)].toFixed(3));
+            }
+            const root = document.getElementById('root');
+            const N = 1500;
+            let divs = [];
+            let frag;
+
+            // Warmup
+            for (let w = 0; w < 2; w++) {
+                root.textContent = '';
+                frag = document.createDocumentFragment();
+                for (let i = 0; i < 200; i++) {
+                    const d = document.createElement('div');
+                    d.className = 'card';
+                    d.setAttribute('data-id', String(i));
+                    d.textContent = 'item ' + i;
+                    frag.appendChild(d);
+                }
+                root.appendChild(frag);
+            }
+
+            const createElement_1500 = bench(7, () => {
+                divs = new Array(N);
+                for (let i = 0; i < N; i++) divs[i] = document.createElement('div');
+            });
+            const className_1500 = bench(7, () => {
+                for (let i = 0; i < N; i++) divs[i].className = 'card item-' + i;
+            });
+            const setAttribute_1500 = bench(7, () => {
+                for (let i = 0; i < N; i++) divs[i].setAttribute('data-id', String(i));
+            });
+            const textContent_1500 = bench(7, () => {
+                for (let i = 0; i < N; i++) divs[i].textContent = 'item ' + i;
+            });
+            const frag_append_samples = [];
+            for (let r = 0; r < 7; r++) {
+                const ds = new Array(N);
+                for (let i = 0; i < N; i++) {
+                    const d = document.createElement('div');
+                    d.textContent = 'item ' + i;
+                    ds[i] = d;
+                }
+                const f = document.createDocumentFragment();
+                const t0 = performance.now();
+                for (let i = 0; i < N; i++) f.appendChild(ds[i]);
+                frag_append_samples.push(performance.now() - t0);
+            }
+            frag_append_samples.sort((a, b) => a - b);
+            const frag_append_1500 = Number(frag_append_samples[3].toFixed(3));
+            const root_appendFrag = bench(7, () => {
+                root.textContent = '';
+                frag = document.createDocumentFragment();
+                for (let i = 0; i < N; i++) {
+                    const d = document.createElement('div');
+                    frag.appendChild(d);
+                }
+                const t0 = performance.now();
+                root.appendChild(frag);
+                return performance.now() - t0;
+            });
+            // Measure root_appendFrag net directly:
+            const root_appendFrag_samples = [];
+            for (let r = 0; r < 7; r++) {
+                root.textContent = '';
+                const f = document.createDocumentFragment();
+                for (let i = 0; i < N; i++) {
+                    const d = document.createElement('div');
+                    d.className = 'card';
+                    d.textContent = 'item ' + i;
+                    f.appendChild(d);
+                }
+                const t0 = performance.now();
+                root.appendChild(f);
+                root_appendFrag_samples.push(performance.now() - t0);
+            }
+            root_appendFrag_samples.sort((a, b) => a - b);
+            const root_appendFrag_net = Number(root_appendFrag_samples[3].toFixed(3));
+
+            // Fresh nodes for first-access childNodes_len_1500 + warm childNodes_len_1500
+            const cn_first_samples = [];
+            for (let r = 0; r < 7; r++) {
+                const ds = new Array(N);
+                for (let i = 0; i < N; i++) {
+                    const d = document.createElement('div');
+                    d.textContent = 'x';
+                    ds[i] = d;
+                }
+                let s = 0;
+                const t0 = performance.now();
+                for (let i = 0; i < N; i++) s += ds[i].childNodes.length;
+                cn_first_samples.push(performance.now() - t0);
+                if (s !== N) throw new Error('bad s');
+            }
+            cn_first_samples.sort((a, b) => a - b);
+            const childNodes_len_1500 = Number(cn_first_samples[3].toFixed(3));
+
+            const kids = [];
+            for (let c = root.firstChild; c; c = c.nextSibling) kids.push(c);
+            const nextSibling_7500 = bench(7, () => {
+                let n = 0;
+                for (let k = 0; k < 5; k++) {
+                    for (let c = root.firstChild; c; c = c.nextSibling) n++;
+                }
+                if (n !== 7500) throw new Error('bad ns ' + n);
+            });
+            const nodeType_7500 = bench(7, () => {
+                let s = 0;
+                for (let k = 0; k < 5; k++) {
+                    for (let i = 0; i < N; i++) s += kids[i].nodeType;
+                }
+                if (s !== 7500) throw new Error('bad nt');
+            });
+            const tagName_7500 = bench(7, () => {
+                let s = 0;
+                for (let k = 0; k < 5; k++) {
+                    for (let i = 0; i < N; i++) s += kids[i].tagName.length;
+                }
+                if (s !== 22500) throw new Error('bad tn');
+            });
+            return {
+                childNodes_len_1500,
+                root_appendFrag_net,
+                frag_append_1500,
+                className_1500,
+                textContent_1500,
+                setAttribute_1500,
+                createElement_1500,
+                nextSibling_7500,
+                nodeType_7500,
+                tagName_7500,
+            };
+        }"#;
+        let res = rt
+            .call_function_on_remote(script, None, &[], true, false)
+            .await
+            .unwrap();
+        println!("WAVE5A_BENCH={}", res.value.unwrap());
     }
 }
