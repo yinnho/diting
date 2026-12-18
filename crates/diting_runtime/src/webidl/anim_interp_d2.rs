@@ -238,35 +238,18 @@ fn lookup_reg_meta(
     if !prop.starts_with("--") {
         return None;
     }
-    if let Some(ops) =
-        get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some((syntax, inherits, initial)) =
+        crate::dom_host::with_dom_host_ref(scope, |h| h.registered_prop_info(prop)).flatten()
     {
-        v8::tc_scope!(let tc, scope);
-        let p_js = v8_str(tc, prop);
-        if let Some(raw) = call_method(tc, ops, "op_registered_prop_info", &[p_js.into()])
-            .and_then(|v| Local::<v8::String>::try_from(v).ok())
-        {
-            let txt = raw.to_rust_string_lossy(tc);
-            if !txt.is_empty() {
-                if let Some(parsed) =
-                    v8::json::parse(tc, raw).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
-                    let syntax = get_prop(tc, parsed, "syntax")
-                        .map(|v| v.to_rust_string_lossy(tc))
-                        .unwrap_or_else(|| "*".to_string());
-                    let inherits =
-                        get_prop(tc, parsed, "inherits").is_some_and(|v| v.boolean_value(tc));
-                    let initial = get_prop(tc, parsed, "initial")
-                        .map(|v| v.to_rust_string_lossy(tc))
-                        .unwrap_or_default();
-                    return Some(RegMeta {
-                        syntax,
-                        inherits,
-                        initial,
-                    });
-                }
-            }
-        }
+        return Some(RegMeta {
+            syntax: if syntax.is_empty() {
+                "*".to_string()
+            } else {
+                syntax
+            },
+            inherits,
+            initial,
+        });
     }
     // Fallback to JS-side CSS.registerProperty map.
     let k = priv_key(scope, "diting:css_reg_map");
@@ -293,24 +276,10 @@ fn list_registered_props(
     global: Local<'_, v8::Object>,
 ) -> Vec<String> {
     let mut out = Vec::new();
-    if let Some(ops) =
-        get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        v8::tc_scope!(let tc, scope);
-        if let Some(raw) = call_method(tc, ops, "op_registered_prop_names", &[])
-            .and_then(|v| Local::<v8::String>::try_from(v).ok())
-        {
-            if let Some(arr) =
-                v8::json::parse(tc, raw).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            {
-                for i in 0..arr.length() {
-                    if let Some(v) = arr.get_index(tc, i) {
-                        let s = v.to_rust_string_lossy(tc);
-                        if !out.contains(&s) {
-                            out.push(s);
-                        }
-                    }
-                }
+    if let Some(names) = crate::dom_host::with_dom_host_ref(scope, |h| h.registered_prop_names()) {
+        for s in names {
+            if !out.contains(&s) {
+                out.push(s);
             }
         }
     }

@@ -18,9 +18,9 @@ use super::domcore_move_before_d2::{
     try_append_fragment_bulk, validate_fragment_for_doc,
 };
 use super::domcore_node_d2::{
-    dom_checked, elem_special_kind, has_proto_fast, is_native_shadow_root, is_script_elem_fast,
+    elem_special_kind, has_proto_fast, is_native_shadow_root, is_script_elem_fast,
     is_style_elem_fast, maybe_mark_parser_script_started_before_mutation, nid_i32, nid_val,
-    notify_element_children_changed, ops_obj, sr_slot_arr, throw_dom_in_node_realm, wrap_node,
+    notify_element_children_changed, sr_slot_arr, throw_dom_in_node_realm, wrap_node,
     ELEM_KIND_OTHER, ELEM_KIND_SCRIPT, ELEM_KIND_STYLE,
 };
 use super::domcore_scan_d2::{
@@ -483,6 +483,15 @@ pub(super) unsafe extern "C" fn cb_node_append_child(info: *const FunctionCallba
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    node_append_child_direct(scope, &args, &mut rv);
+}
+
+#[inline]
+pub(crate) fn node_append_child_direct<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: &FunctionCallbackArguments<'s>,
+    rv: &mut ReturnValue<v8::Value>,
+) {
     let this = args.this();
     if args.length() >= 1 {
         if let Ok(c_fast) = Local::<v8::Object>::try_from(args.get(0)) {
@@ -497,7 +506,7 @@ pub(super) unsafe extern "C" fn cb_node_append_child(info: *const FunctionCallba
     let ep = sr_arr
         .and_then(|a| a.get_index(scope, 3))
         .filter(|v| v.is_object());
-    let (c, c_is_elem) = match req_dom_node_arg_fast(scope, global, &args, ep, "appendChild") {
+    let (c, c_is_elem) = match req_dom_node_arg_fast(scope, global, args, ep, "appendChild") {
         Some(v) => v,
         None => return,
     };
@@ -1010,8 +1019,17 @@ pub(super) unsafe extern "C" fn cb_node_insert_before(info: *const FunctionCallb
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    node_insert_before_direct(scope, &args, &mut rv);
+}
+
+#[inline]
+pub(crate) fn node_insert_before_direct<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: &FunctionCallbackArguments<'s>,
+    rv: &mut ReturnValue<v8::Value>,
+) {
     let global = scope.get_current_context().global(scope);
-    let Some((n_o, ref_opt)) = req_insert_before_args(scope, global, &args) else {
+    let Some((n_o, ref_opt)) = req_insert_before_args(scope, global, args) else {
         return;
     };
     let n_v: Local<v8::Value> = n_o.into();
@@ -1257,17 +1275,14 @@ pub(super) unsafe extern "C" fn cb_node_clone_node(info: *const FunctionCallback
     }
     if t == 1 {
         let a1 = nid_val(scope, this);
-        let dv = v8_str(scope, if deep { "true" } else { "false" });
-        let Some(cn_s) = dom_checked(scope, global, "clone_node", a1, Some(dv.into())) else {
+        if !super::bootstrap_d2::check_dom_numeric_arg_val(scope, a1) {
+            return;
+        }
+        let nid_i = a1.int32_value(scope).unwrap_or(-1);
+        let Some(cn_nid) = with_dom_host_ref(scope, |h| h.clone_node(nid_i, deep)) else {
             return;
         };
-        let cn_num = cn_s.number_value(scope).unwrap_or(f64::NAN);
-        let c = if cn_num.is_finite() && cn_num >= 0.0 && cn_num <= i32::MAX as f64 {
-            wrap_nid_fast(scope, global, cn_num as i32)
-        } else {
-            let nv = v8::Number::new(scope, cn_num);
-            wrap_node(scope, global, nv.into())
-        };
+        let c = wrap_nid_fast(scope, global, cn_nid);
         if c.boolean_value(scope) {
             if let Ok(dst_o) = Local::<v8::Object>::try_from(c) {
                 if is_script_elem_fast(scope, global, this) {
@@ -1282,9 +1297,8 @@ pub(super) unsafe extern "C" fn cb_node_clone_node(info: *const FunctionCallback
                             "_ditingScriptStarted",
                             tr.into(),
                         );
-                        if let Some(ops) = ops_obj(scope, global) {
-                            let dnid = nid_val(scope, dst_o);
-                            let _ = call_method(scope, ops, "op_script_mark_started", &[dnid]);
+                        if let Some(dnid_i) = nid_i32(scope, dst_o) {
+                            let _ = with_dom_host_ref(scope, |h| h.mark_script_started(dnid_i));
                         }
                     }
                 }
@@ -1380,7 +1394,7 @@ pub(super) unsafe extern "C" fn cb_node_clone_node(info: *const FunctionCallback
 
 fn node_root_f64<'s>(scope: &mut v8::PinScope<'s, '_>, nv: Local<'s, v8::Value>) -> Option<f64> {
     if let Some(id) = nv.int32_value(scope).filter(|&x| x >= 0) {
-        if let Some(r) = with_dom_host_ref(scope, |h| host_walk_up(h, id, -1) as f64) {
+        if let Some(r) = with_dom_host_ref(scope, |h| h.node_root(id) as f64) {
             return Some(r);
         }
     }
@@ -1430,11 +1444,17 @@ pub(super) unsafe extern "C" fn cb_node_compare_doc_pos(info: *const FunctionCal
         rv.set(v8::Integer::new(scope, 8 | 2).into());
         return;
     }
-    let Some(ord_v) = dom_checked(scope, global, "compare_order", n1, Some(n2)) else {
+    if !super::bootstrap_d2::check_dom_numeric_arg_val(scope, n1)
+        || !super::bootstrap_d2::check_dom_numeric_arg_val(scope, n2)
+    {
+        return;
+    }
+    let i1 = n1.int32_value(scope).unwrap_or(0);
+    let i2 = n2.int32_value(scope).unwrap_or(0);
+    let Some(ord) = with_dom_host_ref(scope, |h| h.compare_order(i1, i2)) else {
         return;
     };
-    let ord = ord_v.number_value(scope).unwrap_or(0.0);
-    rv.set(v8::Integer::new(scope, if ord < 0.0 { 4 } else { 2 }).into());
+    rv.set(v8::Integer::new(scope, if ord < 0 { 4 } else { 2 }).into());
 }
 
 fn preserve_cdata_wrappers_in_clone(

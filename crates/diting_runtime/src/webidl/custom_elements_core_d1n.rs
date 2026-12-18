@@ -58,9 +58,7 @@ pub(super) fn get_slot<'s>(
 pub(super) use super::v8_util::mk_i32_fn as mk_fn;
 
 pub(super) use super::blob_form_d1e::call_method;
-use super::v8_util::{
-    as_arr, as_obj, idx_arr, idx_bool, idx_obj, prop_bool, prop_f64, prop_i32, prop_obj,
-};
+use super::v8_util::{as_arr, as_obj, idx_obj, prop_bool, prop_f64, prop_i32, prop_obj};
 
 pub(super) fn get_state<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -149,48 +147,32 @@ pub(super) fn is_instance_of(
 
 pub(crate) fn ce_get(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<v8::Object>,
+    _global: Local<v8::Object>,
     nid: i64,
 ) -> (bool, bool) {
-    let cmd = v8_str(scope, "ce_query");
-    let ns = v8_str(scope, &nid.to_string());
-    if let Some(r) = call_global(scope, global, "_domParse", &[cmd.into(), ns.into()]) {
-        if let Some(outer) = as_arr(r) {
-            if let Some(inner_v) = outer.get_index(scope, 0) {
-                if let Some(inner) = as_arr(inner_v) {
-                    let up = idx_bool(scope, inner, 0);
-                    let conn = idx_bool(scope, inner, 1);
-                    return (up, conn);
-                }
-            }
-        }
-    }
-    (false, false)
+    let Ok(nid_i) = i32::try_from(nid) else {
+        return (false, false);
+    };
+    crate::dom_host::with_dom_host_ref(scope, |h| {
+        let (up, conn, _) = h.ce_query(nid_i);
+        (up, conn)
+    })
+    .unwrap_or((false, false))
 }
 
 pub(super) fn ce_set(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<v8::Object>,
+    _global: Local<v8::Object>,
     nid: i64,
     up: bool,
     conn: bool,
     rid: Option<i64>,
 ) {
-    let mut payload = format!(
-        "{}\0{}",
-        if up { "1" } else { "0" },
-        if conn { "1" } else { "0" }
-    );
-    if let Some(r) = rid {
-        if r != 0 {
-            payload.push('\0');
-            payload.push_str(&r.to_string());
-        }
-    }
-    let cmd = v8_str(scope, "ce_mark");
-    let nv = v8::Number::new(scope, nid as f64);
-    let pv = v8_str(scope, &payload);
-    let _ = call_global(scope, global, "_dom", &[cmd.into(), nv.into(), pv.into()]);
+    let Ok(nid_i) = i32::try_from(nid) else {
+        return;
+    };
+    let rid_u = rid.and_then(|r| u32::try_from(r).ok()).filter(|&r| r != 0);
+    let _ = crate::dom_host::with_dom_host_ref(scope, |h| h.ce_mark(nid_i, up, conn, rid_u));
 }
 
 pub(super) fn ce_registry_id(
@@ -204,10 +186,8 @@ pub(super) fn ce_registry_id(
             return existing.number_value(scope).unwrap_or(0.0) as i64;
         }
     }
-    let cmd = v8_str(scope, "ce_registry_alloc");
-    let rid = call_global(scope, global, "_dom", &[cmd.into()])
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0) as i64;
+    let rid = crate::dom_host::with_dom_host_ref(scope, |h| i64::from(h.ce_registry_alloc()))
+        .unwrap_or(0);
     let rv = v8::Number::new(scope, rid as f64);
     let key = v8_str(scope, "_ceRid");
     let _ = call_global(scope, global, "__def", &[reg.into(), key.into(), rv.into()]);
@@ -292,10 +272,10 @@ pub(super) fn ce_get_binding<'s>(
     if !binds_ever {
         return fallback_ce;
     }
-    let cmd = v8_str(scope, "ce_bind_query");
-    let r = call_global(scope, global, "_dom", &[cmd.into(), nid_v])
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(-1.0) as i64;
+    let r = nid_v
+        .int32_value(scope)
+        .and_then(|ni| crate::dom_host::with_dom_host_ref(scope, |h| h.ce_bind_query(ni)))
+        .unwrap_or(-1);
     if r < 0 {
         return fallback_ce;
     }
@@ -332,16 +312,17 @@ pub(super) fn ce_bind(
         let t = v8::Boolean::new(scope, true);
         st.set_index(scope, ST_BINDS_EVER, t.into());
     }
-    let rid_str = if reg.is_null_or_undefined() {
-        "0".to_string()
+    crate::dom_wrapper::set_cached_ce_binds_ever(scope);
+    let rid_u32 = if reg.is_null_or_undefined() {
+        0u32
     } else if let Some(robj) = as_obj(reg) {
-        ce_registry_id(scope, global, slot, robj).to_string()
+        u32::try_from(ce_registry_id(scope, global, slot, robj)).unwrap_or(0)
     } else {
-        "0".to_string()
+        0u32
     };
-    let cmd = v8_str(scope, "ce_bind");
-    let rv = v8_str(scope, &rid_str);
-    let _ = call_global(scope, global, "_dom", &[cmd.into(), nid_v, rv.into()]);
+    if let Some(nid_i) = nid_v.int32_value(scope) {
+        let _ = crate::dom_host::with_dom_host_ref(scope, |h| h.ce_bind(nid_i, rid_u32));
+    }
 }
 
 pub(super) fn upgrade_element(
@@ -400,36 +381,26 @@ pub(super) fn upgrade_element(
         return;
     }
 
-    let cmd = v8_str(tc, "ce_upgrade_attrs");
-    let ns = v8_str(tc, &nid.to_string());
-    if let Some(ua_v) = call_global(tc, global, "_domParse", &[cmd.into(), ns.into()]) {
-        if let Some(ua_arr) = as_arr(ua_v) {
-            for i in 0..ua_arr.length() {
-                if let Some(row) = idx_arr(tc, ua_arr, i) {
-                    let a0 = row
-                        .get_index(tc, 0)
-                        .unwrap_or_else(|| v8::undefined(tc).into());
-                    let a1 = row
-                        .get_index(tc, 1)
-                        .unwrap_or_else(|| v8::undefined(tc).into());
-                    let a2 = row
-                        .get_index(tc, 2)
-                        .unwrap_or_else(|| v8::undefined(tc).into());
-                    let a3 = row
-                        .get_index(tc, 3)
-                        .unwrap_or_else(|| v8::undefined(tc).into());
-                    if get_prop(tc, global, "__diting_ceAttrInvoke")
-                        .map(|v| v.is_function())
-                        .unwrap_or(false)
-                    {
-                        let _ = call_global(
-                            tc,
-                            global,
-                            "__diting_ceAttrInvoke",
-                            &[el.into(), a0, a1, a2, a3],
-                        );
-                    }
-                }
+    if let Ok(nid_i) = i32::try_from(nid) {
+        let attrs = crate::dom_host::with_dom_host_ref(tc, |h| h.ce_upgrade_attrs(nid_i))
+            .unwrap_or_default();
+        if !attrs.is_empty()
+            && get_prop(tc, global, "__diting_ceAttrInvoke")
+                .map(|v| v.is_function())
+                .unwrap_or(false)
+        {
+            let nl: Local<v8::Value> = v8::null(tc).into();
+            for (local, val, ns) in attrs {
+                let a0: Local<v8::Value> = v8_str(tc, &local).into();
+                let a2: Local<v8::Value> = v8_str(tc, &val).into();
+                let a3: Local<v8::Value> =
+                    ns.as_deref().map(|s| v8_str(tc, s).into()).unwrap_or(nl);
+                let _ = call_global(
+                    tc,
+                    global,
+                    "__diting_ceAttrInvoke",
+                    &[el.into(), a0, nl, a2, a3],
+                );
             }
         }
     }

@@ -3,7 +3,7 @@
 
 use v8::Local;
 
-use super::super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
+use super::super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
 use super::super::bootstrap_d2::current_mutation_epoch;
 use super::rendered_own_prop;
 
@@ -131,36 +131,20 @@ pub(super) fn call_custom_op(
 ) -> Option<String> {
     let (nid, arg2) = el_nid_and_arg2(scope, global, el, pseudo_name)?;
     if op_name == "op_dom_custom_prop" {
-        if let Some(p) = extra {
-            if p.starts_with("--") && !p.contains('|') && p.trim() == p {
-                let prop_arg2 = build_prop_arg2(p, &arg2, true);
-                if let Some(val) = crate::dom_host::with_dom_host(scope, |h| {
-                    h.computed_style_prop(nid as i32, &prop_arg2)
-                }) {
-                    return Some(val);
-                }
+        let p = extra?;
+        if p.starts_with("--") && !p.contains('|') && p.trim() == p {
+            let prop_arg2 = build_prop_arg2(p, &arg2, true);
+            if let Some(val) = crate::dom_host::with_dom_host(scope, |h| {
+                h.computed_style_prop(nid as i32, &prop_arg2)
+            }) {
+                return Some(val);
             }
         }
+        return crate::dom_host::with_dom_host(scope, |h| {
+            h.dom_custom_prop_for(nid as i32, &arg2, p)
+        });
     }
-    let ops =
-        get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    v8::tc_scope!(let tc, scope);
-    let nv: Local<v8::Value> = v8::Integer::new_from_unsigned(tc, nid).into();
-    let av: Local<v8::Value> = v8_str(tc, &arg2).into();
-    let res = match extra {
-        Some(p) => {
-            let pv: Local<v8::Value> = v8_str(tc, p).into();
-            call_method(tc, ops, op_name, &[nv, av, pv])
-        }
-        None => call_method(tc, ops, op_name, &[nv, av]),
-    }
-    .and_then(|v| Local::<v8::String>::try_from(v).ok())
-    .map(|s| s.to_rust_string_lossy(tc));
-    if tc.has_caught() {
-        tc.reset();
-        return None;
-    }
-    res
+    None
 }
 
 fn hydrate_all_custom_props(
@@ -181,36 +165,25 @@ fn hydrate_all_custom_props(
     };
     let t = v8::Boolean::new(scope, true);
     set_prop(scope, snapshot, "customAll", t.into());
-    let Some(raw) = call_custom_op(
-        scope,
-        global,
-        el,
-        pseudo_name,
-        "op_dom_custom_props_all",
-        None,
-    ) else {
+    let Some((nid, arg2)) = el_nid_and_arg2(scope, global, el, pseudo_name) else {
         return;
     };
-    if raw.is_empty() || raw == "{}" {
+    let Some(entries) =
+        crate::dom_host::with_dom_host(scope, |h| h.dom_custom_props_all_for(nid as i32, &arg2))
+    else {
+        return;
+    };
+    if entries.is_empty() {
         return;
     }
     v8::tc_scope!(let tc, scope);
-    let raw_js = v8_str(tc, &raw);
-    if let Some(all_obj) =
-        v8::json::parse(tc, raw_js).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        if let Some(keys) = all_obj.get_own_property_names(tc, Default::default()) {
-            for i in 0..keys.length() {
-                if !tc.can_continue() {
-                    break;
-                }
-                if let Some(k) = keys.get_index(tc, i) {
-                    if let Some(v) = all_obj.get(tc, k) {
-                        let _ = rend.set(tc, k, v);
-                    }
-                }
-            }
+    for (k, v) in entries {
+        if !tc.can_continue() {
+            break;
         }
+        let ks = v8_str(tc, &k);
+        let vs = v8_str(tc, &v);
+        let _ = rend.set(tc, ks.into(), vs.into());
     }
     if tc.has_caught() && tc.can_continue() {
         tc.reset();

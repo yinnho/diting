@@ -5,10 +5,10 @@
 
 use std::cell::Cell;
 
-use diting_dom::{NodeData, NodeId};
+use diting_dom::{NodeData, NodeId, ShadowRootMode};
 use diting_runtime::dom_host::{
-    DomAttrRow, DomAttrWrite, DomBulkInsertResult, DomCeAttrRecord, DomHost, DomIoStyleProps,
-    DomScanPayload, DomWrapMeta,
+    DomAttrRow, DomAttrWrite, DomBulkInsertResult, DomCeAttrRecord, DomHost, DomHtmlWrite,
+    DomIoStyleProps, DomNamedBatchItem, DomScanPayload, DomShadowRootMeta, DomWrapMeta,
 };
 
 use super::SharedState;
@@ -76,6 +76,18 @@ impl JsDomHost {
         f: impl FnOnce(&diting_dom::tree::Node) -> Option<NodeId>,
     ) -> i32 {
         self.with_node_or(nid, -1, |n| f(n).map_or(-1, |id| id.raw() as i32))
+    }
+
+    #[inline]
+    fn drop_layout_for_nid(gs: &super::JsState, dom: &diting_dom::DomTree, id: NodeId) {
+        #[cfg(feature = "screenshot")]
+        if dom.is_connected(id) {
+            gs.drop_layout();
+        } else {
+            gs.drop_iframe_layout();
+        }
+        #[cfg(not(feature = "screenshot"))]
+        let _ = (gs, dom, id);
     }
 }
 
@@ -899,6 +911,564 @@ impl DomHost for JsDomHost {
             None
         }
     }
+
+    // --- Typed Shadow / Tree / Subtree / Order queries (Wave 5C-1) ---
+    fn shadow_root_of(&self, nid: i32) -> i32 {
+        self.with_nid_or(nid, -1, |_, dom, id| {
+            dom.shadow_root(id).map_or(-1, |r| r.raw() as i32)
+        })
+    }
+
+    fn shadow_root_meta(&self, host_nid: i32) -> Option<DomShadowRootMeta> {
+        self.with_nid_or(host_nid, None, |_, dom, id| {
+            let root = dom.shadow_root(id)?;
+            let is_closed = matches!(
+                dom.shadow_root_info(root).map(|i| i.mode),
+                Some(ShadowRootMode::Closed)
+            );
+            let flags = dom.shadow_root_flags(root);
+            Some(DomShadowRootMeta {
+                root_nid: root.raw() as i32,
+                is_closed,
+                delegates_focus: flags.delegates_focus,
+                clonable: flags.clonable,
+                serializable: flags.serializable,
+                manual_slots: flags.manual_slots,
+            })
+        })
+    }
+
+    fn shadow_host_of(&self, nid: i32) -> i32 {
+        self.with_nid_or(nid, -1, |_, dom, id| {
+            dom.shadow_root_info(id).map_or(-1, |i| i.host.raw() as i32)
+        })
+    }
+
+    fn tree_scope_root(&self, nid: i32) -> i32 {
+        self.with_nid_or(nid, -1, |_, dom, id| {
+            dom.tree_scope_root(id).map_or(-1, |r| r.raw() as i32)
+        })
+    }
+
+    fn shadow_including_root(&self, nid: i32) -> i32 {
+        self.with_nid_or(nid, -1, |_, dom, id| {
+            dom.shadow_including_root(id).map_or(-1, |r| r.raw() as i32)
+        })
+    }
+
+    fn shadow_including_elements(&self, root_nid: i32, filter: &str) -> Vec<i32> {
+        self.with_dom_or(Vec::new(), |_, dom| {
+            let root = if root_nid < 0 {
+                dom.document()
+            } else {
+                NodeId::new(root_nid as u32)
+            };
+            super::dom_scan::shadow_including_elements_filtered(dom, root, filter)
+                .into_iter()
+                .map(|id| id.raw() as i32)
+                .collect()
+        })
+    }
+
+    fn node_root(&self, nid: i32) -> i32 {
+        self.with_nid_or(nid, nid.max(0), |_, dom, mut cur| {
+            while let Some(p) = dom.get_node(cur).and_then(|x| x.parent) {
+                cur = p;
+            }
+            cur.raw() as i32
+        })
+    }
+
+    fn compare_order(&self, a: i32, b: i32) -> i32 {
+        self.with_dom_or(0, |_, dom| {
+            let na = NodeId::new(a.max(0) as u32);
+            let nb = NodeId::new(b.max(0) as u32);
+            super::node_order::compare_node_order(dom, na, nb)
+        })
+    }
+
+    fn next_in_subtree(&self, nid: i32, root: i32) -> i32 {
+        if nid < 0 || root < 0 {
+            return -1;
+        }
+        self.with_dom_or(-1, |_, dom| {
+            dom.next_in_subtree(NodeId::new(root as u32), NodeId::new(nid as u32))
+                .map_or(-1, |id| id.raw() as i32)
+        })
+    }
+
+    fn prev_in_subtree(&self, nid: i32, root: i32) -> i32 {
+        if nid < 0 || root < 0 {
+            return -1;
+        }
+        self.with_dom_or(-1, |_, dom| {
+            dom.prev_in_subtree(NodeId::new(root as u32), NodeId::new(nid as u32))
+                .map_or(-1, |id| id.raw() as i32)
+        })
+    }
+
+    fn next_after_subtree(&self, nid: i32, root: i32) -> i32 {
+        if nid < 0 || root < 0 {
+            return -1;
+        }
+        self.with_dom_or(-1, |_, dom| {
+            dom.next_after_subtree(NodeId::new(root as u32), NodeId::new(nid as u32))
+                .map_or(-1, |id| id.raw() as i32)
+        })
+    }
+
+    fn element_children(&self, nid: i32) -> Vec<i32> {
+        self.with_nid_or(nid, Vec::new(), |_, dom, id| {
+            dom.children(id)
+                .into_iter()
+                .filter(|cid| dom.get_node(*cid).is_some_and(|n| n.is_element()))
+                .map(|cid| cid.raw() as i32)
+                .collect()
+        })
+    }
+
+    fn element_nav(&self, nid: i32, kind: i32) -> i32 {
+        let default = if matches!(kind, 0 | 3) { 0 } else { -1 };
+        self.with_nid_or(nid, default, |_, dom, id| match kind {
+            0 => dom.child_element_count(id) as i32,
+            1 => dom.first_element_child(id).map_or(-1, |n| n.raw() as i32),
+            2 => dom.last_element_child(id).map_or(-1, |n| n.raw() as i32),
+            3 => i32::from(dom.has_element_child(id)),
+            4 => dom.next_element_sibling(id).map_or(-1, |n| n.raw() as i32),
+            5 => dom.prev_element_sibling(id).map_or(-1, |n| n.raw() as i32),
+            _ => default,
+        })
+    }
+
+    // --- Typed Attributes / Cloning / Template / Doctype / HTML ---
+    fn attribute_names(&self, nid: i32) -> Vec<String> {
+        self.with_node_or(nid, Vec::new(), |n| {
+            n.attrs()
+                .map(|a| {
+                    a.iter()
+                        .map(
+                            |x| match x.name.prefix.as_deref().filter(|p| !p.is_empty()) {
+                                Some(prefix) => format!("{prefix}:{}", x.name.local.as_str()),
+                                None => x.name.local.as_str().to_string(),
+                            },
+                        )
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+    }
+
+    fn clone_node(&self, nid: i32, deep: bool) -> i32 {
+        self.with_nid_or(nid, -1, |gs, dom, source| {
+            match dom.clone_node(source, deep) {
+                Some(cloned) => {
+                    super::script_start::propagate_script_start_state(
+                        dom,
+                        source,
+                        cloned,
+                        &gs.already_started_scripts,
+                    );
+                    cloned.raw() as i32
+                }
+                None => -1,
+            }
+        })
+    }
+
+    fn template_contents(&self, nid: i32) -> i32 {
+        self.with_nid_or(nid, -1, |_, dom, id| {
+            dom.template_contents(id).map_or(-1, |c| c.raw() as i32)
+        })
+    }
+
+    fn doctype_info(&self, nid: i32) -> Option<(String, String, String)> {
+        self.with_node_or(nid, None, |n| match &n.data {
+            NodeData::Doctype {
+                name,
+                public_id,
+                system_id,
+            } => Some((name.clone(), public_id.clone(), system_id.clone())),
+            _ => None,
+        })
+    }
+
+    fn inner_html(&self, nid: i32) -> String {
+        self.with_nid_or(nid, String::new(), |_, dom, id| dom.inner_html(id))
+    }
+
+    fn outer_html(&self, nid: i32) -> String {
+        self.with_nid_or(nid, String::new(), |_, dom, id| dom.outer_html(id))
+    }
+
+    fn get_html(
+        &self,
+        nid: i32,
+        serializable_shadow_roots: bool,
+        shadow_root_nids: &[i32],
+    ) -> String {
+        self.with_nid_or(nid, String::new(), |_, dom, id| {
+            let explicit: Vec<NodeId> = shadow_root_nids
+                .iter()
+                .filter(|&&n| n >= 0)
+                .map(|&n| NodeId::new(n as u32))
+                .collect();
+            dom.get_html(id, serializable_shadow_roots, &explicit)
+        })
+    }
+
+    fn set_inner_html(&self, nid: i32, html: &str, allow_dsd: bool) -> DomHtmlWrite {
+        if nid < 0 {
+            return DomHtmlWrite::default();
+        }
+        let target = NodeId::new(nid as u32);
+        let out = self.with_dom_or(DomHtmlWrite::default(), |gs, dom| {
+            Self::drop_layout_for_nid(gs, dom, target);
+            let (nd, sc) =
+                super::dom_cmds::set_inner_html_impl(gs, dom, target, html, allow_dsd, None);
+            DomHtmlWrite { nd, sc }
+        });
+        self.bump_mutation_epoch();
+        out
+    }
+
+    // --- Typed Document metadata / Write stream / Script / State ---
+    fn create_document(&self) -> i32 {
+        self.with_dom_or(-1, |_, dom| dom.new_node(NodeData::Document).raw() as i32)
+    }
+
+    fn document_node_id(&self) -> i32 {
+        self.with_dom_or(-1, |_, dom| dom.document().raw() as i32)
+    }
+
+    fn document_element(&self) -> i32 {
+        self.with_dom_or(-1, |_, dom| {
+            for cid in dom.children(dom.document()) {
+                if let Some(n) = dom.get_node(cid) {
+                    if n.as_element()
+                        .is_some_and(|name| name.local.as_str() == "html")
+                    {
+                        return cid.raw() as i32;
+                    }
+                }
+            }
+            -1
+        })
+    }
+
+    fn document_referrer(&self) -> String {
+        self.shared.borrow().document.referrer()
+    }
+
+    fn document_base_url(&self) -> String {
+        let gs = self.shared.borrow();
+        match &gs.dom {
+            Some(dom) => super::dom_cmds::document_base_url_impl(&gs, dom),
+            None => gs.document.url(),
+        }
+    }
+
+    fn document_encoding(&self) -> String {
+        self.shared.borrow().document.encoding()
+    }
+
+    fn document_content_type(&self) -> String {
+        self.shared.borrow().document.content_type()
+    }
+
+    fn set_document_title(&self, title: &str) {
+        self.shared.borrow().document.set_title(title);
+    }
+
+    fn document_write(&self, html: &str) -> Vec<(i32, i32)> {
+        self.with_dom_or(Vec::new(), |gs, dom| {
+            gs.pending_write_nav.set(true);
+            let mut slot = gs.write_stream.borrow_mut();
+            let stream = slot.get_or_insert_with(crate::write_stream::DocumentWriteStream::new);
+            stream
+                .write(html, dom)
+                .iter()
+                .map(|p| {
+                    (
+                        p.parent.map_or(0, |id| id.raw() as i32),
+                        p.node.raw() as i32,
+                    )
+                })
+                .collect()
+        })
+    }
+
+    fn document_write_reset(&self) {
+        {
+            let gs = self.shared.borrow();
+            #[cfg(feature = "screenshot")]
+            gs.drop_layout();
+            gs.pending_write_nav.set(true);
+            *gs.write_stream.borrow_mut() = None;
+        }
+        self.bump_mutation_epoch();
+    }
+
+    fn current_script_nid(&self) -> i32 {
+        let gs = self.shared.borrow();
+        let slot = *gs.current_script.borrow();
+        slot as i32
+    }
+
+    fn mark_script_started(&self, nid: i32) -> bool {
+        self.with_nid_or(nid, false, |gs, dom, id| {
+            if !super::script_start::node_is_script(dom, id) {
+                return false;
+            }
+            gs.already_started_scripts.borrow_mut().insert(id);
+            true
+        })
+    }
+
+    // --- Typed Named Access ---
+    fn named_lookup(&self, name: &str) -> Vec<i32> {
+        self.with_dom_or(Vec::new(), |gs, dom| {
+            let mut reg = gs.named_reg.borrow_mut();
+            reg.ensure_primed(dom);
+            reg.lookup(dom, name, false)
+                .into_iter()
+                .map(|(n, _)| n.raw() as i32)
+                .collect()
+        })
+    }
+
+    fn named_lookup_ex(&self, name: &str, doc: bool) -> Vec<(i32, bool)> {
+        self.with_dom_or(Vec::new(), |gs, dom| {
+            let mut reg = gs.named_reg.borrow_mut();
+            reg.ensure_primed(dom);
+            reg.lookup(dom, name, doc)
+                .into_iter()
+                .map(|(n, via)| (n.raw() as i32, via == "name"))
+                .collect()
+        })
+    }
+
+    fn named_prime(&self) -> (Vec<String>, Vec<String>) {
+        self.with_dom_or((Vec::new(), Vec::new()), |gs, dom| {
+            let mut reg = gs.named_reg.borrow_mut();
+            reg.ensure_primed(dom);
+            (reg.all_window_names(dom), reg.all_document_names(dom))
+        })
+    }
+
+    fn named_resolve_batch(&self, names: &[String]) -> Vec<DomNamedBatchItem> {
+        self.with_dom_or(Vec::new(), |gs, dom| {
+            let mut reg = gs.named_reg.borrow_mut();
+            reg.ensure_primed(dom);
+            names
+                .iter()
+                .map(|name| {
+                    let has_window = !reg.lookup(dom, name, false).is_empty();
+                    let doc_matches = reg
+                        .lookup(dom, name, true)
+                        .into_iter()
+                        .map(|(nid, via)| (nid.raw() as i32, via == "name"))
+                        .collect();
+                    DomNamedBatchItem {
+                        has_window,
+                        doc_matches,
+                    }
+                })
+                .collect()
+        })
+    }
+
+    // --- Typed Live / Popover / Focus state ---
+    fn set_live_value(&self, nid: i32, value: &str) {
+        self.with_nid_or(nid, (), |gs, dom, id| {
+            Self::drop_layout_for_nid(gs, dom, id);
+            dom.with_node_mut(id, |n| n.set_live_value(value.to_string()));
+            dom.note_live_change();
+        });
+    }
+
+    fn set_popover_open(&self, nid: i32, open: bool) {
+        self.with_nid_or(nid, (), |gs, dom, id| {
+            Self::drop_layout_for_nid(gs, dom, id);
+            dom.set_popover_open(id, open);
+            dom.note_live_change();
+        });
+    }
+
+    fn focus_state(&self) -> (i32, bool, bool) {
+        self.with_dom_or((-1, false, true), |_, dom| {
+            let focused = dom.focused_node();
+            let fid = focused.map_or(-1, |n| n.index() as i32);
+            let vis = focused.is_some_and(|n| dom.is_focus_visible(n));
+            (fid, vis, dom.last_input_was_keyboard())
+        })
+    }
+
+    fn set_focus_visible(&self, nid: i32, focused: bool, visible: bool, was_kbd: i32) {
+        let explicit_false = was_kbd == -2;
+        let wk_opt = (was_kbd >= 0).then_some(was_kbd != 0);
+        self.with_dom_or((), |gs, dom| {
+            if nid < 0 && focused {
+                if let Some(wk) = wk_opt {
+                    if wk {
+                        if let Some(cur) = dom.focused_node() {
+                            if !dom.is_focus_visible(cur) {
+                                Self::drop_layout_for_nid(gs, dom, cur);
+                                dom.set_focus_visible(Some(cur), true, Some(true));
+                                return;
+                            }
+                        }
+                    }
+                    dom.set_last_input_was_keyboard(wk);
+                }
+                return;
+            }
+            let target = if focused && nid >= 0 {
+                let id = NodeId::new(nid as u32);
+                if !dom.has_node(id) {
+                    return;
+                }
+                Some(id)
+            } else {
+                None
+            };
+            match target {
+                Some(id) => Self::drop_layout_for_nid(gs, dom, id),
+                None => {
+                    #[cfg(feature = "screenshot")]
+                    gs.drop_layout();
+                }
+            }
+            dom.set_focus_visible_ex(target, visible, wk_opt, explicit_false);
+        });
+    }
+
+    // --- Typed Custom Elements state ---
+    fn ce_registry_alloc(&self) -> u32 {
+        let gs = self.shared.borrow();
+        let id = gs.ce_next_registry.get();
+        gs.ce_next_registry.set(id + 1);
+        id
+    }
+
+    fn ce_define_observed(&self, rid: u32, name: &str, observed: &[String]) {
+        let gs = self.shared.borrow();
+        gs.ce_observed
+            .borrow_mut()
+            .entry(rid)
+            .or_default()
+            .insert(name.to_string(), observed.to_vec());
+    }
+
+    fn ce_query(&self, nid: i32) -> (bool, bool, u32) {
+        if nid < 0 {
+            return (false, false, 0);
+        }
+        let gs = self.shared.borrow();
+        let st = gs
+            .ce_state
+            .borrow()
+            .get(&NodeId::new(nid as u32))
+            .copied()
+            .unwrap_or_default();
+        (st.upgraded, st.connected, st.registry)
+    }
+
+    fn ce_mark(&self, nid: i32, upgraded: bool, connected: bool, rid: Option<u32>) {
+        self.with_nid_or(nid, (), |gs, dom, id| {
+            dom.set_custom_element_defined(id, upgraded);
+            let mut states = gs.ce_state.borrow_mut();
+            if !upgraded && !connected {
+                states.remove(&id);
+            } else {
+                let old = states.get(&id).copied().unwrap_or_default();
+                states.insert(
+                    id,
+                    super::state::CeNodeState {
+                        upgraded,
+                        connected,
+                        registry: rid.unwrap_or(old.registry),
+                    },
+                );
+            }
+        });
+    }
+
+    fn ce_bind(&self, nid: i32, rid: u32) {
+        if nid < 0 {
+            return;
+        }
+        let gs = self.shared.borrow();
+        gs.ce_node_reg
+            .borrow_mut()
+            .insert(NodeId::new(nid as u32), rid);
+    }
+
+    fn ce_bind_query(&self, nid: i32) -> i64 {
+        if nid < 0 {
+            return -1;
+        }
+        let gs = self.shared.borrow();
+        let out = gs
+            .ce_node_reg
+            .borrow()
+            .get(&NodeId::new(nid as u32))
+            .copied()
+            .map_or(-1, i64::from);
+        out
+    }
+
+    fn ce_upgrade_attrs(&self, nid: i32) -> Vec<(String, String, Option<String>)> {
+        self.with_nid_or(nid, Vec::new(), |gs, dom, id| {
+            super::dom_cmds::ce_upgrade_attrs_impl(gs, dom, id)
+        })
+    }
+
+    // --- Typed CSS custom & registered properties ---
+    fn dom_custom_prop(&self, nid: i32, name: &str) -> String {
+        self.dom_custom_prop_for(nid, "", name)
+    }
+
+    fn dom_custom_props_all(&self, nid: i32) -> Vec<(String, String)> {
+        self.dom_custom_props_all_for(nid, "")
+    }
+
+    fn dom_custom_prop_for(&self, nid: i32, arg2: &str, name: &str) -> String {
+        #[cfg(feature = "screenshot")]
+        {
+            self.with_nid_or(nid, String::new(), |gs, dom, id| {
+                super::dom_style::dom_custom_prop_for_impl(gs, dom, id, arg2, name)
+            })
+        }
+        #[cfg(not(feature = "screenshot"))]
+        {
+            let _ = (nid, arg2, name);
+            String::new()
+        }
+    }
+
+    fn dom_custom_props_all_for(&self, nid: i32, arg2: &str) -> Vec<(String, String)> {
+        #[cfg(feature = "screenshot")]
+        {
+            self.with_nid_or(nid, Vec::new(), |gs, dom, id| {
+                super::dom_style::dom_custom_props_all_for_impl(gs, dom, id, arg2)
+            })
+        }
+        #[cfg(not(feature = "screenshot"))]
+        {
+            let _ = (nid, arg2);
+            Vec::new()
+        }
+    }
+
+    fn registered_prop_info(&self, name: &str) -> Option<(String, bool, String)> {
+        let gs = self.shared.borrow();
+        super::dom_style::registered_prop_info_impl(&gs, name)
+    }
+
+    fn registered_prop_names(&self) -> Vec<String> {
+        let gs = self.shared.borrow();
+        super::dom_style::registered_prop_names_impl(&gs)
+    }
 }
 
 #[cfg(test)]
@@ -948,7 +1518,8 @@ mod tests {
         // 1. Warm the candidate selector once, then spy on document.querySelector /
         //    document.querySelectorAll across 30 separate microtask mutations: ZERO
         //    style/link/[style] scans should occur.
-        let script = r#"async () => {
+        let script = r#"
+        async () => {
             const root = document.getElementById('root');
             const seed = document.createElement('div');
             root.appendChild(seed);
@@ -1002,7 +1573,8 @@ mod tests {
         ));
         rt.set_url("http://example.com/anim-dynamic");
 
-        let script = r#"async () => {
+        let script = r#"
+        async () => {
             const wait = (ms) => new Promise(r => setTimeout(r, ms));
             const starts = [];
             const cancels = [];
@@ -1131,7 +1703,8 @@ mod tests {
             "<!doctype html><html><body><div id='root'></div><label for='i1'>L</label><input id='i1' name='n1'></body></html>",
         ));
         rt.set_url("https://example.com/");
-        let script = r#"async () => {
+        let script = r#"
+        async () => {
             'use strict';
             const root = document.getElementById('root');
             const nl = root.childNodes;
@@ -1308,7 +1881,8 @@ mod tests {
             "<!doctype html><html><body><div id='root'></div></body></html>",
         ));
         rt.set_url("https://example.com/");
-        let script = r#"() => {
+        let script = r#"
+        () => {
             function bench(rounds, fn) {
                 const samples = [];
                 for (let r = 0; r < rounds; r++) {

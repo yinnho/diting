@@ -17,7 +17,7 @@ pub(crate) use super::domcore_elem_attr_d2::{
 use super::domcore_elem_ext_d2::install_element_ext;
 use super::domcore_elem_query_d2::install_element_queries_and_aria;
 use super::domcore_node_d2::{
-    cache_element_proto, cb_dom_nid_ctor, elem_tag_name_v8_fast, istr, nid_i32, nid_val, ops_obj,
+    cache_element_proto, cb_dom_nid_ctor, elem_tag_name_v8_fast, istr, nid_i32, nid_val,
     v8_text_str, wrap_elem_fast_i32,
 };
 use super::finalize_window::{alloc_patch_slot, RawCb};
@@ -253,21 +253,15 @@ unsafe extern "C" fn cb_el_ns_uri_get(info: *const FunctionCallbackInfo) {
 
 pub(crate) fn get_element_inner_html_native<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     this: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Value>> {
-    let nid = nid_val(scope, this);
-    if !nid.is_number() {
+    let Some(nid_i) = nid_i32(scope, this) else {
         super::convert::illegal_invocation(scope);
         return None;
-    }
-    let cmd = v8_str(scope, "inner_html");
-    let res = call_global(scope, global, "_domParse", &[cmd.into(), nid])?;
-    if res.is_null_or_undefined() {
-        Some(v8_str(scope, "").into())
-    } else {
-        Some(res)
-    }
+    };
+    let s = crate::dom_host::with_dom_host_ref(scope, |h| h.inner_html(nid_i))?;
+    Some(v8_str(scope, &s).into())
 }
 
 pub(crate) fn get_node_html_with_options_native<'s>(
@@ -276,13 +270,12 @@ pub(crate) fn get_node_html_with_options_native<'s>(
     this: Local<'_, v8::Object>,
     opts_val: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Value>> {
-    let nid = nid_val(scope, this);
-    if !nid.is_number() {
+    let Some(nid_i) = nid_i32(scope, this) else {
         super::convert::illegal_invocation(scope);
         return None;
-    }
+    };
     let mut serializable = false;
-    let mut explicit_nids = Vec::new();
+    let mut explicit_nids: Vec<i32> = Vec::new();
     if !opts_val.is_null_or_undefined() {
         let Ok(opts_obj) = Local::<v8::Object>::try_from(opts_val) else {
             super::convert::throw_type_error(
@@ -325,24 +318,17 @@ pub(crate) fn get_node_html_with_options_native<'s>(
                 if let Some(rn) = Local::<v8::Object>::try_from(item)
                     .ok()
                     .and_then(|o| crate::dom_wrapper::dom_node_nid(scope, o))
-                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|&n| n >= 0)
                 {
-                    explicit_nids.push(rn.to_string());
+                    explicit_nids.push(rn);
                 }
             }
         }
     }
-    let cmd = v8_str(scope, "get_html");
-    let arg2 = v8_str(
-        scope,
-        &format!("{}|{}", u8::from(serializable), explicit_nids.join(",")),
-    );
-    let res = call_global(scope, global, "_domParse", &[cmd.into(), nid, arg2.into()])?;
-    if res.is_null_or_undefined() {
-        Some(v8_str(scope, "").into())
-    } else {
-        Some(res)
-    }
+    let s = crate::dom_host::with_dom_host_ref(scope, |h| {
+        h.get_html(nid_i, serializable, &explicit_nids)
+    })?;
+    Some(v8_str(scope, &s).into())
 }
 
 unsafe extern "C" fn cb_el_inner_html_get(info: *const FunctionCallbackInfo) {
@@ -366,6 +352,15 @@ pub(crate) fn set_element_inner_html_native(
     set_element_html_native_with_cmd(scope, global, this, html_s, "set_inner_html");
 }
 
+fn nids_to_v8_array<'s>(scope: &mut v8::PinScope<'s, '_>, ids: &[i32]) -> Local<'s, v8::Array> {
+    let arr = v8::Array::new(scope, ids.len() as i32);
+    for (i, &id) in ids.iter().enumerate() {
+        let nv: Local<v8::Value> = v8::Integer::new(scope, id).into();
+        arr.set_index(scope, i as u32, nv);
+    }
+    arr
+}
+
 pub(crate) fn set_element_html_native_with_cmd(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -373,37 +368,34 @@ pub(crate) fn set_element_html_native_with_cmd(
     html_s: Local<'_, v8::String>,
     cmd_name: &str,
 ) {
-    let nid = nid_val(scope, this);
-    if !nid.is_number() {
+    let Some(nid_i) = nid_i32(scope, this) else {
         super::convert::illegal_invocation(scope);
         return;
-    }
-    let Some(ops) = ops_obj(scope, global) else {
-        return;
     };
-    let is_tpl = nid
-        .int32_value(scope)
-        .and_then(|ni| {
-            crate::dom_host::with_dom_host_ref(scope, |h| {
-                h.tag_name_for_doc(ni, true) == "TEMPLATE"
-            })
-        })
-        .unwrap_or(false);
+    let nid: Local<v8::Value> = v8::Integer::new(scope, nid_i).into();
+    let allow_dsd = cmd_name == "set_html_unsafe";
+    let html_rust = html_s.to_rust_string_lossy(scope);
+    let is_tpl = crate::dom_host::with_dom_host_ref(scope, |h| {
+        h.tag_name_for_doc(nid_i, true) == "TEMPLATE"
+    })
+    .unwrap_or(false);
     if is_tpl {
         if let Some(cnt) =
             get_prop(scope, this, "content").and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
-            let cnid = nid_val(scope, cnt);
-            let cmd = v8_str(scope, cmd_name);
-            let _ = call_global(scope, global, "_dom", &[cmd.into(), cnid, html_s.into()]);
+            if let Some(cnid_i) = nid_i32(scope, cnt) {
+                let _ = crate::dom_host::with_dom_host_ref(scope, |h| {
+                    h.set_inner_html(cnid_i, &html_rust, allow_dsd)
+                });
+            }
         }
         return;
     }
     let has_mo = get_prop(scope, global, "__moCount").is_some_and(|v| v.boolean_value(scope));
     let old_children = if has_mo {
-        call_method(scope, ops, "op_child_nodes", &[nid])
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            .unwrap_or_else(|| v8::Array::new(scope, 0))
+        let ids =
+            crate::dom_host::with_dom_host_ref(scope, |h| h.child_nids(nid_i)).unwrap_or_default();
+        nids_to_v8_array(scope, &ids)
     } else {
         v8::Array::new(scope, 0)
     };
@@ -422,22 +414,21 @@ pub(crate) fn set_element_html_native_with_cmd(
         None
     };
 
-    let cmd = v8_str(scope, cmd_name);
-    let Some(ndr_v) = call_global(
-        scope,
-        global,
-        "_domParse",
-        &[cmd.into(), nid, html_s.into()],
-    ) else {
+    let Some(hw) = crate::dom_host::with_dom_host_ref(scope, |h| {
+        h.set_inner_html(nid_i, &html_rust, allow_dsd)
+    }) else {
         return;
     };
-    if let Ok(ndr) = Local::<v8::Object>::try_from(ndr_v) {
-        if let Some(nd) = get_prop(scope, ndr, "nd").filter(|v| v.is_array()) {
-            let _ = call_global(scope, global, "_namedDelta", &[nd]);
+    if !hw.nd.is_empty() {
+        let arr = v8::Array::new(scope, hw.nd.len() as i32);
+        for (i, n) in hw.nd.iter().enumerate() {
+            let s = v8_str(scope, n);
+            arr.set_index(scope, i as u32, s.into());
         }
-        if let Some(sc) = get_prop(scope, ndr, "sc").filter(|v| v.is_array()) {
-            super::domcore_sub_d2::enqueue_slotchange_nids(scope, global, sc);
-        }
+        let _ = call_global(scope, global, "_namedDelta", &[arr.into()]);
+    }
+    if !hw.sc.is_empty() {
+        super::domcore_sub_d2::enqueue_slotchange_i32s(scope, global, &hw.sc);
     }
     if let Some(ps) = pre_scan {
         if let Some(e_arr) =
@@ -542,9 +533,9 @@ pub(crate) fn set_element_html_native_with_cmd(
         );
     }
     if get_prop(scope, global, "__moCount").is_some_and(|v| v.boolean_value(scope)) {
-        let new_children = call_method(scope, ops, "op_child_nodes", &[nid])
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            .unwrap_or_else(|| v8::Array::new(scope, 0));
+        let new_ids =
+            crate::dom_host::with_dom_host_ref(scope, |h| h.child_nids(nid_i)).unwrap_or_default();
+        let new_children = nids_to_v8_array(scope, &new_ids);
         let cl = v8_str(scope, "childList");
         let _ = call_global(
             scope,
@@ -585,17 +576,12 @@ unsafe extern "C" fn cb_el_outer_html_get(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let cmd = v8_str(scope, "outer_html");
-    let nid = nid_val(scope, args.this());
-    let Some(res) = call_global(scope, global, "_domParse", &[cmd.into(), nid]) else {
+    let Some(nid_i) = nid_i32(scope, args.this()) else {
+        super::convert::illegal_invocation(scope);
         return;
     };
-    if res.is_null_or_undefined() {
-        rv.set(v8_str(scope, "").into());
-    } else {
-        rv.set(res);
-    }
+    let s = crate::dom_host::with_dom_host_ref(scope, |h| h.outer_html(nid_i)).unwrap_or_default();
+    rv.set(v8_str(scope, &s).into());
 }
 
 unsafe extern "C" fn cb_el_inner_text_get(info: *const FunctionCallbackInfo) {
@@ -828,82 +814,7 @@ pub(crate) fn elem_nav_op(
     mode: i32,
 ) -> Option<i32> {
     let nid_i = nid_i32(scope, el)?;
-    crate::dom_host::with_dom_host_ref(scope, |h| {
-        let default = if matches!(mode, 0 | 3) { 0 } else { -1 };
-        if nid_i < 0 {
-            return default;
-        }
-        const CAP: usize = 1_000_000;
-        match mode {
-            0 => {
-                let mut cnt = 0i32;
-                let mut c = h.first_child(nid_i);
-                for _ in 0..CAP {
-                    if c < 0 {
-                        break;
-                    }
-                    if h.node_type(c) == 1 {
-                        cnt += 1;
-                    }
-                    c = h.next_sibling(c);
-                }
-                cnt
-            }
-            1 | 3 => {
-                let mut c = h.first_child(nid_i);
-                for _ in 0..CAP {
-                    if c < 0 {
-                        break;
-                    }
-                    if h.node_type(c) == 1 {
-                        return if mode == 3 { 1 } else { c };
-                    }
-                    c = h.next_sibling(c);
-                }
-                default
-            }
-            2 => {
-                let mut c = h.last_child(nid_i);
-                for _ in 0..CAP {
-                    if c < 0 {
-                        break;
-                    }
-                    if h.node_type(c) == 1 {
-                        return c;
-                    }
-                    c = h.prev_sibling(c);
-                }
-                -1
-            }
-            4 => {
-                let mut c = h.next_sibling(nid_i);
-                for _ in 0..CAP {
-                    if c < 0 {
-                        break;
-                    }
-                    if h.node_type(c) == 1 {
-                        return c;
-                    }
-                    c = h.next_sibling(c);
-                }
-                -1
-            }
-            5 => {
-                let mut c = h.prev_sibling(nid_i);
-                for _ in 0..CAP {
-                    if c < 0 {
-                        break;
-                    }
-                    if h.node_type(c) == 1 {
-                        return c;
-                    }
-                    c = h.prev_sibling(c);
-                }
-                -1
-            }
-            _ => default,
-        }
-    })
+    crate::dom_host::with_dom_host_ref(scope, |h| h.element_nav(nid_i, mode))
 }
 
 unsafe extern "C" fn cb_el_child_elem_count_get(info: *const FunctionCallbackInfo) {

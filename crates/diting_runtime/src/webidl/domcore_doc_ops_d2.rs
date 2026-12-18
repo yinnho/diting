@@ -7,14 +7,14 @@ use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, ReturnVal
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::crypto_keys_d1p::set_bool;
-use super::domcore_node_d2::{dom_checked, nid_val, ops_obj, wrap_node};
+use super::domcore_node_d2::{nid_val, wrap_node};
 use super::finalize_window::RawCb;
 use super::htmlelem_core_d2::def_own_hidden;
 use super::svg_values_d1q::{svg_dmth, svg_throw_dom};
 use super::v8_util::{
-    as_arr, as_obj, idx_arr, idx_f64, prop_bool, prop_f64, prop_fn, prop_i32, prop_obj,
-    set_prop_str, webidl_cb,
+    as_arr, as_obj, prop_bool, prop_f64, prop_fn, prop_i32, prop_obj, set_prop_str, webidl_cb,
 };
+use crate::dom_host::with_dom_host_ref;
 
 pub(crate) fn domcore_doc_ops_external_refs() -> [RawCb; 13] {
     [
@@ -109,37 +109,19 @@ webidl_cb!(fn cb_doc_write(scope, global, args) {
     let Some(body) = prop_obj(scope, this, "body") else {
         return;
     };
-    let Some(ops) = ops_obj(scope, global) else {
-        return;
-    };
-    let cur_script = call_method(scope, ops, "op_current_script_get", &[])
-        .filter(|v| v.boolean_value(scope))
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0);
-    if cur_script == 0.0
+    let cur_script = with_dom_host_ref(scope, |h| h.current_script_nid()).unwrap_or(0);
+    if cur_script == 0
         && !prop_bool(scope, this, "_writeStreamOpen")
         && call_method(scope, this, "open", &[]).is_none()
     {
         return;
     }
-    let cmd = v8_str(scope, "document_write");
-    let emp = v8_str(scope, "");
-    let hv = v8_str(scope, &html);
-    let placements = call_global(
-        scope,
-        global,
-        "_domParse",
-        &[cmd.into(), emp.into(), hv.into()],
-    )
-    .and_then(as_arr)
-    .unwrap_or_else(|| v8::Array::new(scope, 0));
+    let placements = with_dom_host_ref(scope, |h| h.document_write(&html)).unwrap_or_default();
 
-    let script_nid = call_method(scope, ops, "op_current_script_get", &[])
-        .filter(|v| v.boolean_value(scope))
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0);
+    let script_nid_i = with_dom_host_ref(scope, |h| h.current_script_nid()).unwrap_or(0);
+    let script_nid = script_nid_i as f64;
     let mut after_opt: Option<Local<v8::Object>> = None;
-    if script_nid != 0.0 {
+    if script_nid_i != 0 {
         let same_scr = prop_f64(scope, this, "_writeAnchorScript").is_some_and(|n| n == script_nid);
         let anchor_nid = if same_scr {
             get_prop(scope, this, "_writeAnchorNid")
@@ -165,13 +147,8 @@ webidl_cb!(fn cb_doc_write(scope, global, args) {
         }
     }
 
-    for i in 0..placements.length() {
-        let Some(pair) = idx_arr(scope, placements, i) else {
-            continue;
-        };
-        let p_nid = idx_f64(scope, pair, 0).unwrap_or(0.0);
-        let n_nid = idx_f64(scope, pair, 1).unwrap_or(f64::NAN);
-        let nnv = v8::Number::new(scope, n_nid);
+    for (p_nid, n_nid) in placements {
+        let nnv = v8::Integer::new(scope, n_nid);
         let node_v = wrap_node(scope, global, nnv.into());
         let Some(node_o) = as_obj(node_v) else {
             continue;
@@ -179,8 +156,8 @@ webidl_cb!(fn cb_doc_write(scope, global, args) {
         if !node_v.boolean_value(scope) {
             continue;
         }
-        if p_nid != 0.0 && !p_nid.is_nan() {
-            let pnv = v8::Number::new(scope, p_nid);
+        if p_nid != 0 {
+            let pnv = v8::Integer::new(scope, p_nid);
             if let Some(po) = as_obj(wrap_node(scope, global, pnv.into())) {
                 if po.boolean_value(scope) {
                     let _ = call_method(scope, po, "appendChild", &[node_o.into()]);
@@ -290,9 +267,9 @@ webidl_cb!(fn cb_doc_open(scope, args, mut rv) {
         }
     }
     let global = scope.get_current_context().global(scope);
-    if dom_checked(scope, global, "document_write_reset", emp.into(), None).is_none() {
+    let Some(()) = with_dom_host_ref(scope, |h| h.document_write_reset()) else {
         return;
-    }
+    };
     let null_v: Local<v8::Value> = v8::null(scope).into();
     let fresh_fi = v8::Object::with_prototype_and_properties(scope, null_v, &[], &[]);
     let fik: Local<Name> = v8_str(scope, "_fileInputs").into();

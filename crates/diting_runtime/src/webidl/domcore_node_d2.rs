@@ -480,10 +480,7 @@ pub(crate) fn maybe_mark_parser_script_started_before_mutation(
     if had_src || had_text {
         let tr = v8::Boolean::new(scope, true);
         set_prop(scope, el, "_ditingScriptStarted", tr.into());
-        if let Some(ops) = ops_obj(scope, global) {
-            let nv = v8::Integer::new(scope, nid);
-            let _ = call_method(scope, ops, "op_script_mark_started", &[nv.into()]);
-        }
+        let _ = crate::dom_host::with_dom_host_ref(scope, |h| h.mark_script_started(nid));
     }
 }
 
@@ -921,16 +918,17 @@ unsafe extern "C" fn cb_node_base_uri_get(info: *const FunctionCallbackInfo) {
             }
         }
     }
-    let cmd = v8_str(tc, "document_base_url");
-    let v = call_global(tc, global, "_domParse", &[cmd.into()])
-        .filter(|x| x.boolean_value(tc))
-        .or_else(|| {
-            get_prop(tc, global, "document")
-                .and_then(|d| Local::<v8::Object>::try_from(d).ok())
-                .and_then(|doc| get_prop(tc, doc, "URL"))
-                .filter(|x| x.boolean_value(tc))
-        })
-        .unwrap_or_else(|| v8_str(tc, "").into());
+    let base =
+        crate::dom_host::with_dom_host_ref(tc, |h| h.document_base_url()).filter(|s| !s.is_empty());
+    let v = if let Some(s) = base {
+        v8_str(tc, &s).into()
+    } else {
+        get_prop(tc, global, "document")
+            .and_then(|d| Local::<v8::Object>::try_from(d).ok())
+            .and_then(|doc| get_prop(tc, doc, "URL"))
+            .filter(|x| x.boolean_value(tc))
+            .unwrap_or_else(|| v8_str(tc, "").into())
+    };
     if tc.has_caught() {
         tc.reset();
         rv.set(v8_str(tc, "").into());
@@ -1021,22 +1019,21 @@ pub(crate) fn node_text_content_set_impl(
         }
     }
     let global = scope.get_current_context().global(scope);
-    let nid = match nid_i_opt {
+    let nid_i = nid_i_opt.or_else(|| nid_val(scope, this).int32_value(scope));
+    let nid: Local<v8::Value> = match nid_i {
         Some(i) => v8::Integer::new(scope, i).into(),
         None => nid_val(scope, this),
     };
-    let Some(ops) = ops_obj(scope, global) else {
-        return;
-    };
-    let old_children = call_method(scope, ops, "op_child_nodes", &[nid])
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        .unwrap_or_else(|| v8::Array::new(scope, 0));
+    let old_nids = nid_i
+        .and_then(|i| crate::dom_host::with_dom_host_ref(scope, |h| h.child_nids(i)))
+        .unwrap_or_default();
+    let old_children = v8::Array::new(scope, old_nids.len() as i32);
     let bt = v8::Boolean::new(scope, true);
-    let mut removed: Vec<(Local<v8::Value>, Option<Local<v8::Object>>)> = Vec::new();
-    for i in 0..old_children.length() {
-        let Some(c) = old_children.get_index(scope, i) else {
-            continue;
-        };
+    let mut removed: Vec<(Local<v8::Value>, Option<Local<v8::Object>>)> =
+        Vec::with_capacity(old_nids.len());
+    for (idx, cid) in old_nids.into_iter().enumerate() {
+        let c: Local<v8::Value> = v8::Integer::new(scope, cid).into();
+        old_children.set_index(scope, idx as u32, c);
         let scan_ok = call_global(scope, global, "_scanRemove", &[c, bt.into()])
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             .filter(|o| get_prop(scope, *o, "e").is_some_and(|e| e.is_array()));

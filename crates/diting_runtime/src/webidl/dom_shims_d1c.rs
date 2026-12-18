@@ -349,17 +349,12 @@ webidl_cb!(fn cb_mirror_select_label(scope, args) {
     };
     let global = scope.get_current_context().global(scope);
     bump_mutation_epoch(scope, global);
-    let ok = istr(scope, b"_OPS");
-    let fk = istr(scope, b"op_set_live_value");
-    let nk = istr(scope, b"_nid");
-    if let Some(ops) = global.get(scope, ok.into()).and_then(as_obj) {
-        if let Some(f) = ops.get(scope, fk.into()).and_then(as_fn) {
-            let nid = sel
-                .get(scope, nk.into())
-                .unwrap_or_else(|| v8::undefined(scope).into());
-            let ls = v8::String::new(scope, &label).unwrap();
-            let _ = f.call(scope, ops.into(), &[nid, ls.into()]);
-        }
+    let nid_i = crate::dom_wrapper::dom_node_nid_unwrapped(scope, sel).or_else(|| {
+        let nk = istr(scope, b"_nid");
+        sel.get(scope, nk.into()).and_then(|v| v.int32_value(scope))
+    });
+    if let Some(nid_i) = nid_i {
+        let _ = crate::dom_host::with_dom_host_ref(scope, |h| h.set_live_value(nid_i, &label));
     }
 });
 
@@ -533,14 +528,7 @@ webidl_cb!(fn cb_hover_active_bridge(scope, args) {
     let Some((nid, flag)) = call_pair else {
         return;
     };
-    let global = scope.get_current_context().global(scope);
-    let rk = istr(scope, b"__diting_domRaw");
-    if let Some(rf) = global.get(scope, rk.into()).and_then(as_fn) {
-        let c = v8::String::new(scope, cmd).unwrap();
-        let n = v8::String::new(scope, &nid).unwrap();
-        let f = v8::String::new(scope, flag).unwrap();
-        let _ = rf.call(scope, global.into(), &[c.into(), n.into(), f.into()]);
-    }
+    let _ = super::bootstrap_d2::dom_raw_direct(scope, cmd, &nid, flag);
 });
 
 pub fn install_hover_bridges(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {

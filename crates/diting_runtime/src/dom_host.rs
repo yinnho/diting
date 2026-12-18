@@ -165,6 +165,31 @@ pub struct DomBulkInsertResult {
     pub moved_any: bool,
 }
 
+/// Shadow root metadata returned directly by [`DomHost::shadow_root_meta`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DomShadowRootMeta {
+    pub root_nid: i32,
+    pub is_closed: bool,
+    pub delegates_focus: bool,
+    pub clonable: bool,
+    pub serializable: bool,
+    pub manual_slots: bool,
+}
+
+/// Typed outcome of `set_inner_html` / `set_html_unsafe` without JSON.
+#[derive(Clone, Debug, Default)]
+pub struct DomHtmlWrite {
+    pub nd: Vec<String>,
+    pub sc: Vec<i32>,
+}
+
+/// One name's resolved Window + Document named-access lookup result.
+#[derive(Clone, Debug, Default)]
+pub struct DomNamedBatchItem {
+    pub has_window: bool,
+    pub doc_matches: Vec<(i32, bool)>,
+}
+
 /// Direct Rust-side DOM & layout host installed on each browser realm.
 pub trait DomHost {
     // --- Pure integer / bool tree & state queries ---
@@ -243,6 +268,79 @@ pub trait DomHost {
     fn append_child_detached_fast(&self, _parent: i32, _child: i32, _allow_reparent: bool) -> bool {
         false
     }
+
+    // --- Typed Shadow / Tree / Subtree / Order queries (Wave 5C-1) ---
+    fn shadow_root_of(&self, nid: i32) -> i32;
+    fn shadow_root_meta(&self, host_nid: i32) -> Option<DomShadowRootMeta>;
+    fn shadow_host_of(&self, nid: i32) -> i32;
+    fn tree_scope_root(&self, nid: i32) -> i32;
+    fn shadow_including_root(&self, nid: i32) -> i32;
+    fn shadow_including_elements(&self, root_nid: i32, filter: &str) -> Vec<i32>;
+    fn node_root(&self, nid: i32) -> i32;
+    fn compare_order(&self, a: i32, b: i32) -> i32;
+    fn next_in_subtree(&self, nid: i32, root: i32) -> i32;
+    fn prev_in_subtree(&self, nid: i32, root: i32) -> i32;
+    fn next_after_subtree(&self, nid: i32, root: i32) -> i32;
+    fn element_children(&self, nid: i32) -> Vec<i32>;
+    fn element_nav(&self, nid: i32, kind: i32) -> i32;
+
+    // --- Typed Attributes / Cloning / Template / Doctype / HTML ---
+    fn attribute_names(&self, nid: i32) -> Vec<String>;
+    fn clone_node(&self, nid: i32, deep: bool) -> i32;
+    fn template_contents(&self, nid: i32) -> i32;
+    fn doctype_info(&self, nid: i32) -> Option<(String, String, String)>;
+    fn inner_html(&self, nid: i32) -> String;
+    fn outer_html(&self, nid: i32) -> String;
+    fn get_html(
+        &self,
+        nid: i32,
+        serializable_shadow_roots: bool,
+        shadow_root_nids: &[i32],
+    ) -> String;
+    fn set_inner_html(&self, nid: i32, html: &str, allow_dsd: bool) -> DomHtmlWrite;
+
+    // --- Typed Document metadata / Write stream / Script / State ---
+    fn create_document(&self) -> i32;
+    fn document_node_id(&self) -> i32;
+    fn document_element(&self) -> i32;
+    fn document_referrer(&self) -> String;
+    fn document_base_url(&self) -> String;
+    fn document_encoding(&self) -> String;
+    fn document_content_type(&self) -> String;
+    fn set_document_title(&self, title: &str);
+    fn document_write(&self, html: &str) -> Vec<(i32, i32)>;
+    fn document_write_reset(&self);
+    fn current_script_nid(&self) -> i32;
+    fn mark_script_started(&self, nid: i32) -> bool;
+
+    // --- Typed Named Access ---
+    fn named_lookup(&self, name: &str) -> Vec<i32>;
+    fn named_lookup_ex(&self, name: &str, doc: bool) -> Vec<(i32, bool)>;
+    fn named_prime(&self) -> (Vec<String>, Vec<String>);
+    fn named_resolve_batch(&self, names: &[String]) -> Vec<DomNamedBatchItem>;
+
+    // --- Typed Live / Popover / Focus / Selection state ---
+    fn set_live_value(&self, nid: i32, value: &str);
+    fn set_popover_open(&self, nid: i32, open: bool);
+    fn focus_state(&self) -> (i32, bool, bool);
+    fn set_focus_visible(&self, nid: i32, focused: bool, visible: bool, was_kbd: i32);
+
+    // --- Typed Custom Elements state ---
+    fn ce_registry_alloc(&self) -> u32;
+    fn ce_define_observed(&self, rid: u32, name: &str, observed: &[String]);
+    fn ce_query(&self, nid: i32) -> (bool, bool, u32);
+    fn ce_mark(&self, nid: i32, upgraded: bool, connected: bool, rid: Option<u32>);
+    fn ce_bind(&self, nid: i32, rid: u32);
+    fn ce_bind_query(&self, nid: i32) -> i64;
+    fn ce_upgrade_attrs(&self, nid: i32) -> Vec<(String, String, Option<String>)>;
+
+    // --- Typed CSS custom & registered properties ---
+    fn dom_custom_prop(&self, nid: i32, name: &str) -> String;
+    fn dom_custom_props_all(&self, nid: i32) -> Vec<(String, String)>;
+    fn dom_custom_prop_for(&self, nid: i32, arg2: &str, name: &str) -> String;
+    fn dom_custom_props_all_for(&self, nid: i32, arg2: &str) -> Vec<(String, String)>;
+    fn registered_prop_info(&self, name: &str) -> Option<(String, bool, String)>;
+    fn registered_prop_names(&self) -> Vec<String>;
 }
 
 /// Shared trait-object handle stored on each realm's `RealmSlots` and mirrored

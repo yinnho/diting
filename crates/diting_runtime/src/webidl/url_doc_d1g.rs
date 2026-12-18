@@ -689,11 +689,7 @@ fn ensure_doc_encoding(
                 return (enc, is_utf8);
             }
         }
-        let cmd = v8_str(scope, "document_encoding");
-        let enc = call_global(scope, global, "_domParse", &[cmd.into()])
-            .filter(|v| v.is_string())
-            .and_then(|v| v.to_string(scope))
-            .map(|s| s.to_rust_string_lossy(scope))
+        let enc = crate::dom_host::with_dom_host_ref(scope, |h| h.document_encoding())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "UTF-8".to_string());
         let is_utf8 = enc.eq_ignore_ascii_case("utf-8");
@@ -714,21 +710,17 @@ fn is_special_scheme(proto: &str) -> bool {
     )
 }
 
-fn doc_base_str(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> String {
-    let c1 = v8_str(scope, "document_base_url");
-    if let Some(v) = call_global(scope, global, "_domParse", &[c1.into()]) {
-        if v.boolean_value(scope) {
-            if let Some(s) = v.to_string(scope) {
-                return s.to_rust_string_lossy(scope);
-            }
+fn doc_base_str(scope: &mut v8::PinScope<'_, '_>, _global: Local<'_, v8::Object>) -> String {
+    if let Some(s) = crate::dom_host::with_dom_host_ref(scope, |h| {
+        let base = h.document_base_url();
+        if !base.is_empty() {
+            base
+        } else {
+            h.document_url()
         }
-    }
-    let c2 = v8_str(scope, "document_url");
-    if let Some(v) = call_global(scope, global, "_domParse", &[c2.into()]) {
-        if v.boolean_value(scope) {
-            if let Some(s) = v.to_string(scope) {
-                return s.to_rust_string_lossy(scope);
-            }
+    }) {
+        if !s.is_empty() {
+            return s;
         }
     }
     "about:blank".to_string()
@@ -875,10 +867,9 @@ webidl_cb!(fn cb_doc_content_type(scope, global, args, mut rv) {
                 return;
             }
         }
-        let cmd = v8_str(scope, "document_content_type");
-        let ct = call_global(scope, global, "_domParse", &[cmd.into()])
-            .filter(|v| v.is_string())
-            .unwrap_or_else(|| v8_str(scope, "").into());
+        let ct_s =
+            crate::dom_host::with_dom_host_ref(scope, |h| h.document_content_type()).unwrap_or_default();
+        let ct: Local<v8::Value> = v8_str(scope, &ct_s).into();
         set_prop(scope, cache, "ct", ct);
         rv.set(ct);
         return;

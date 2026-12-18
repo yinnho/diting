@@ -32,35 +32,25 @@ pub(crate) fn named_access_d1l_external_refs() -> [RawCb; 8] {
 // 3: _namedPrimed Boolean
 
 use super::v8_util::{
-    as_arr, as_map, as_obj, idx_arr, idx_bool, idx_f64, idx_i32, idx_map, idx_obj, idx_set,
-    prop_arr, prop_i32, prop_obj, read_slot_arr as na_state, set_prop_bool, webidl_cb,
+    as_arr, as_map, as_obj, idx_bool, idx_i32, idx_map, idx_obj, idx_set, prop_i32, prop_obj,
+    read_slot_arr as na_state, set_prop_bool, webidl_cb,
 };
+use crate::dom_host::with_dom_host_ref;
 
-fn named_query<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    name: Local<'s, v8::Value>,
+fn named_query(
+    scope: &mut v8::PinScope<'_, '_>,
+    name: Local<'_, v8::Value>,
     doc: bool,
-) -> Option<Local<'s, v8::Object>> {
-    let op = v8_str(scope, "named_lookup");
-    let flag = v8_str(scope, if doc { "doc" } else { "" });
-    v8::tc_scope!(let tc, scope);
-    let r =
-        call_global(tc, global, "_domParse", &[op.into(), name, flag.into()]).and_then(as_obj)?;
-    let m = prop_arr(tc, r, "m")?;
-    if m.length() > 0 {
-        Some(r)
-    } else {
-        None
-    }
+) -> Vec<(i32, bool)> {
+    let name_s = name.to_rust_string_lossy(scope);
+    with_dom_host_ref(scope, |h| h.named_lookup_ex(&name_s, doc)).unwrap_or_default()
 }
 
 fn named_unbox<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     el: Local<'s, v8::Object>,
-    via: Option<Local<'_, v8::Value>>,
+    is_name: bool,
 ) -> Local<'s, v8::Value> {
-    let is_name = via.is_some_and(|v| v.to_rust_string_lossy(scope) == "name");
     let is_iframe = is_name
         && get_prop(scope, el, "tagName")
             .is_some_and(|v| v.to_rust_string_lossy(scope) == "IFRAME");
@@ -81,20 +71,13 @@ fn build_live_fresh<'s>(
 ) -> Option<Local<'s, v8::Object>> {
     let els = v8::Array::new(scope, 0);
     let mut out_idx = 0u32;
-    if let Some(r) = named_query(scope, global, name, doc) {
-        if let Some(m) = prop_arr(scope, r, "m") {
-            for i in 0..m.length() {
-                if let Some(nid_v) = m.get_index(scope, i) {
-                    let nid = nid_v.number_value(scope).unwrap_or(f64::NAN);
-                    let nv = v8::Number::new(scope, nid);
-                    if let Some(el) = call_global(scope, global, "_wrapEl", &[nv.into()])
-                        .filter(|v| v.boolean_value(scope))
-                    {
-                        els.set_index(scope, out_idx, el);
-                        out_idx += 1;
-                    }
-                }
-            }
+    for (nid, _) in named_query(scope, name, doc) {
+        let nv = v8::Integer::new(scope, nid);
+        if let Some(el) =
+            call_global(scope, global, "_wrapEl", &[nv.into()]).filter(|v| v.boolean_value(scope))
+        {
+            els.set_index(scope, out_idx, el);
+            out_idx += 1;
         }
     }
     call_global(scope, global, "__diting_mkCollection", &[els.into()]).and_then(as_obj)
@@ -238,17 +221,14 @@ webidl_cb!(fn cb_gate_gopd(scope, args, mut rv) {
 webidl_cb!(fn cb_named_get(scope, args, mut rv) {
     let name = args.data();
     let global = scope.get_current_context().global(scope);
-    let Some(r) = named_query(scope, global, name, false) else {
+    let matches = named_query(scope, name, false);
+    if matches.is_empty() {
         rv.set_undefined();
         return;
-    };
-    let Some(m) = prop_arr(scope, r, "m") else {
-        rv.set_undefined();
-        return;
-    };
-    if m.length() == 1 {
-        let nid = idx_f64(scope, m, 0).unwrap_or(f64::NAN);
-        let nv = v8::Number::new(scope, nid);
+    }
+    if matches.len() == 1 {
+        let (nid, is_name) = matches[0];
+        let nv = v8::Integer::new(scope, nid);
         let Some(el) = call_global(scope, global, "_wrapEl", &[nv.into()])
             .filter(|v| v.boolean_value(scope))
             .and_then(as_obj)
@@ -256,8 +236,7 @@ webidl_cb!(fn cb_named_get(scope, args, mut rv) {
             rv.set_undefined();
             return;
         };
-        let via = prop_arr(scope, r, "via").and_then(|a| a.get_index(scope, 0));
-        let out = named_unbox(scope, el, via);
+        let out = named_unbox(scope, el, is_name);
         rv.set(out);
     } else if let Some(col) = named_live_collection(scope, global, name, false) {
         rv.set(col);
@@ -368,8 +347,7 @@ fn doc_stamp_resolved<'s>(
     global: Local<'_, v8::Object>,
     st: Local<'_, v8::Array>,
     name: Local<'s, v8::Value>,
-    m: Local<'_, v8::Array>,
-    via: Option<Local<'_, v8::Array>>,
+    matches: &[(i32, bool)],
 ) {
     let Some(doc) = prop_obj(scope, global, "document") else {
         return;
@@ -381,7 +359,7 @@ fn doc_stamp_resolved<'s>(
         return;
     };
     let ours = installed.has(scope, name).unwrap_or(false);
-    if m.length() == 0 {
+    if matches.is_empty() {
         if ours {
             let _ = installed.delete(scope, name);
             v8::tc_scope!(let tc, scope);
@@ -389,17 +367,16 @@ fn doc_stamp_resolved<'s>(
         }
         return;
     }
-    let value: Local<v8::Value> = if m.length() == 1 {
-        let nid = idx_f64(scope, m, 0).unwrap_or(f64::NAN);
-        let nv = v8::Number::new(scope, nid);
+    let value: Local<v8::Value> = if matches.len() == 1 {
+        let (nid, is_name) = matches[0];
+        let nv = v8::Integer::new(scope, nid);
         let Some(el) = call_global(scope, global, "_wrapEl", &[nv.into()])
             .filter(|v| v.boolean_value(scope))
             .and_then(as_obj)
         else {
             return;
         };
-        let v0 = via.and_then(|a| a.get_index(scope, 0));
-        named_unbox(scope, el, v0)
+        named_unbox(scope, el, is_name)
     } else {
         let Some(col) = named_live_collection(scope, global, name, true) else {
             return;
@@ -441,8 +418,8 @@ fn named_sync_batch(
     names: Local<'_, v8::Array>,
 ) {
     let mut seen = std::collections::HashSet::new();
-    let clean = v8::Array::new(scope, 0);
-    let mut ci = 0u32;
+    let mut clean_vals: Vec<Local<'_, v8::Value>> = Vec::new();
+    let mut clean_names: Vec<String> = Vec::new();
     for i in 0..names.length() {
         let Some(nv) = names.get_index(scope, i) else {
             continue;
@@ -451,43 +428,25 @@ fn named_sync_batch(
             continue;
         }
         let s = nv.to_rust_string_lossy(scope);
-        if s.is_empty() || s.bytes().all(|b| b.is_ascii_digit()) || !seen.insert(s) {
+        if s.is_empty() || s.bytes().all(|b| b.is_ascii_digit()) || !seen.insert(s.clone()) {
             continue;
         }
-        clean.set_index(scope, ci, nv);
-        ci += 1;
+        clean_vals.push(nv);
+        clean_names.push(s);
     }
-    if ci == 0 {
+    if clean_names.is_empty() {
         return;
     }
-    let Some(json_str) = v8::json::stringify(scope, clean.into()) else {
+    let Some(res) = with_dom_host_ref(scope, |h| h.named_resolve_batch(&clean_names)) else {
         return;
     };
-    let Some(ops) = idx_obj(scope, st, 4) else {
-        return;
-    };
-    let Some(res) =
-        call_method(scope, ops, "op_named_resolve_batch", &[json_str.into()]).and_then(as_arr)
-    else {
-        return;
-    };
-    let empty_arr = v8::Array::new(scope, 0);
-    for i in 0..ci {
-        let Some(name_v) = clean.get_index(scope, i) else {
-            continue;
-        };
-        let Some(r) = idx_arr(scope, res, i) else {
-            continue;
-        };
-        let w_len = idx_arr(scope, r, 0).map(|a| a.length()).unwrap_or(0);
-        if w_len > 0 {
+    for (name_v, item) in clean_vals.into_iter().zip(res) {
+        if item.has_window {
             named_install(scope, global, st, name_v);
         } else {
             named_uninstall(scope, st, name_v);
         }
-        let d_m = idx_arr(scope, r, 2).unwrap_or(empty_arr);
-        let d_via = idx_arr(scope, r, 3);
-        doc_stamp_resolved(scope, global, st, name_v, d_m, d_via);
+        doc_stamp_resolved(scope, global, st, name_v, &item.doc_matches);
     }
 }
 
@@ -523,28 +482,13 @@ webidl_cb!(fn cb_named_boot(scope, args) {
     let tv = v8::Boolean::new(scope, true);
     st.set_index(scope, 3, tv.into());
     v8::tc_scope!(let tc, scope);
-    let op = v8_str(tc, "named_prime");
-    let Some(r) = call_global(tc, global, "_domParse", &[op.into()]).and_then(as_obj) else {
+    let Some((w, d)) = with_dom_host_ref(tc, |h| h.named_prime()) else {
         return;
     };
-    let Some(w) = prop_arr(tc, r, "w") else {
-        return;
-    };
-    let all = v8::Array::new(tc, 0);
-    let mut ai = 0u32;
-    for i in 0..w.length() {
-        if let Some(v) = w.get_index(tc, i) {
-            all.set_index(tc, ai, v);
-            ai += 1;
-        }
-    }
-    if let Some(d) = prop_arr(tc, r, "d") {
-        for i in 0..d.length() {
-            if let Some(v) = d.get_index(tc, i) {
-                all.set_index(tc, ai, v);
-                ai += 1;
-            }
-        }
+    let all = v8::Array::new(tc, (w.len() + d.len()) as i32);
+    for (ai, name) in w.into_iter().chain(d).enumerate() {
+        let v = v8_str(tc, &name);
+        all.set_index(tc, ai as u32, v.into());
     }
     named_sync_batch(tc, global, st, all);
 });

@@ -37,7 +37,7 @@ use super::domcore_doc_impl_d2::{
 };
 use super::domcore_elem_query_d2::{query_selector_all_on, query_selector_on};
 use super::domcore_node_d2::{
-    dom_checked, nid_val, ops_obj, throw_dom_in_node_realm, throw_type_in_node_realm, wrap_elem,
+    nid_val, ops_obj, throw_dom_in_node_realm, throw_type_in_node_realm, wrap_elem,
 };
 use super::finalize_window::{make_native_fn, RawCb};
 use super::htmlelem_core_d2::def_own_hidden;
@@ -76,11 +76,9 @@ pub(super) unsafe extern "C" fn cb_document_ctor(info: *const FunctionCallbackIn
     }
     let global = scope.get_current_context().global(scope);
     let this = args.this();
-    let emp = v8_str(scope, "");
-    let Some(ns) = dom_checked(scope, global, "create_document", emp.into(), None) else {
+    let Some(nid_i) = with_dom_host_ref(scope, |h| h.create_document()) else {
         return;
     };
-    let nid_i = ns.number_value(scope).map(|n| n as i32).unwrap_or(-1);
     crate::dom_wrapper::write_dom_fields(
         scope,
         this,
@@ -437,11 +435,9 @@ pub(super) unsafe extern "C" fn cb_doc_get(info: *const FunctionCallbackInfo) {
                 rv.set_null();
                 return;
             }
-            if let Some(s) = with_dom_host_ref(scope, |h| h.dom_raw("document_element", "", "")) {
-                if let Ok(nid) = s.parse::<i32>() {
-                    rv.set(wrap_nid_fast(scope, global, nid));
-                    return;
-                }
+            if let Some(nid) = with_dom_host_ref(scope, |h| h.document_element()) {
+                rv.set(wrap_nid_fast(scope, global, nid));
+                return;
             }
             rv.set_null();
         }
@@ -566,11 +562,8 @@ pub(super) unsafe extern "C" fn cb_doc_get(info: *const FunctionCallbackInfo) {
                 rv.set(v8_str(scope, "").into());
                 return;
             }
-            let cmd = v8_str(scope, "document_referrer");
-            let v = call_global(scope, global, "_domParse", &[cmd.into()])
-                .filter(|x| !x.is_null_or_undefined())
-                .unwrap_or_else(|| v8_str(scope, "").into());
-            rv.set(v);
+            let r = with_dom_host_ref(scope, |h| h.document_referrer()).unwrap_or_default();
+            rv.set(v8_str(scope, &r).into());
         }
         13 => {
             if let Some(ov) = get_prop(scope, this, "_domainOverride").filter(|v| !v.is_undefined())
@@ -650,12 +643,9 @@ pub(super) unsafe extern "C" fn cb_doc_get(info: *const FunctionCallbackInfo) {
                 rv.set_null();
                 return;
             }
-            let nid_opt = ops_obj(scope, global)
-                .and_then(|ops| call_method(scope, ops, "op_current_script_get", &[]))
-                .filter(|v| v.boolean_value(scope))
-                .and_then(|v| v.number_value(scope));
-            if let Some(n) = nid_opt {
-                let nv = v8::Number::new(scope, n);
+            let nid = with_dom_host_ref(scope, |h| h.current_script_nid()).unwrap_or(0);
+            if nid > 0 {
+                let nv = v8::Integer::new(scope, nid);
                 rv.set(wrap_elem(scope, global, nv.into()));
             } else {
                 rv.set_null();
@@ -835,7 +825,8 @@ pub(super) unsafe extern "C" fn cb_doc_set(info: *const FunctionCallbackInfo) {
                 }
             }
             if !is_detached {
-                let _ = dom_checked(scope, global, "set_document_title", vs.into(), None);
+                let title_s = vs.to_rust_string_lossy(scope);
+                let _ = with_dom_host_ref(scope, |h| h.set_document_title(&title_s));
             }
         }
         1 => {
@@ -1157,19 +1148,14 @@ fn finish_created_elem(
     }
 }
 
-pub(super) unsafe extern "C" fn cb_doc_create_elem(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let this = args.this();
-    let Some(ts) = args.get(0).to_string(scope) else {
-        return;
-    };
-    let mut raw_buf = [MaybeUninit::<u8>::uninit(); 256];
-    let raw = ts.to_rust_cow_lossy(scope, &mut raw_buf);
-    let fast_tag_id = known_html_tag_id(&raw);
+#[inline]
+pub(crate) fn doc_create_elem_with_str<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    this: Local<'_, v8::Object>,
+    ts: Local<'s, v8::String>,
+    raw: &str,
+) -> Option<Local<'s, v8::Value>> {
+    let fast_tag_id = known_html_tag_id(raw);
     if fast_tag_id != 0 {
         // Known lowercase ASCII HTML tag: guaranteed valid element name and no prefix.
         if !matches!(
@@ -1181,7 +1167,7 @@ pub(super) unsafe extern "C" fn cb_doc_create_elem(info: *const FunctionCallback
                     cached_main_doc_create_fast(scope, doc_nid, fast_tag_id)
                 {
                     if let Some(nid_i32) =
-                        with_dom_host_ref(scope, |h| h.create_element(&raw, HTML_NS))
+                        with_dom_host_ref(scope, |h| h.create_element(raw, HTML_NS))
                     {
                         let nid_v: Local<v8::Value> = v8::Integer::new(scope, nid_i32).into();
                         let brand_flags =
@@ -1191,21 +1177,20 @@ pub(super) unsafe extern "C" fn cb_doc_create_elem(info: *const FunctionCallback
                                 .into();
                         if let Some(el) = alloc_fn.new_instance(scope, &[nid_v, brand_v]) {
                             wrapper_insert_strong(scope, nid_i32, el);
-                            rv.set(el.into());
-                            return;
+                            return Some(el.into());
                         }
                     }
                 }
             }
         }
-    } else if !super::dom_names::is_valid_element_name(&raw) {
+    } else if !super::dom_names::is_valid_element_name(raw) {
         throw_dom_in_node_realm(
             scope,
             this,
             &format!("Failed to execute 'createElement' on 'Document': The tag name provided ('{raw}') is not a valid name."),
             "InvalidCharacterError",
         );
-        return;
+        return None;
     }
     let global = scope.get_current_context().global(scope);
     let is_main = is_main_document_fast(scope, global, this);
@@ -1217,14 +1202,11 @@ pub(super) unsafe extern "C" fn cb_doc_create_elem(info: *const FunctionCallback
             let lv = v8_str(scope, &lower);
             (Cow::Owned(lower), lv, is_tpl)
         } else {
-            let is_tpl =
-                use_html_ns && (fast_tag_id == HTML_TAG_TEMPLATE || raw.as_ref() == "template");
-            (Cow::Borrowed(raw.as_ref()), ts, is_tpl)
+            let is_tpl = use_html_ns && (fast_tag_id == HTML_TAG_TEMPLATE || raw == "template");
+            (Cow::Borrowed(raw), ts, is_tpl)
         };
     let ns_str = if use_html_ns { HTML_NS } else { "" };
-    let Some(nid_i32) = with_dom_host_ref(scope, |h| h.create_element(&tag_str, ns_str)) else {
-        return;
-    };
+    let nid_i32 = with_dom_host_ref(scope, |h| h.create_element(&tag_str, ns_str))?;
     let el_v = if use_html_ns {
         wrap_new_html_elem_direct(scope, global, nid_i32, &tag_str, lv)
     } else {
@@ -1242,34 +1224,48 @@ pub(super) unsafe extern "C" fn cb_doc_create_elem(info: *const FunctionCallback
         }
     }
     finish_created_elem(scope, global, this, el_v, is_main, is_template);
-    rv.set(el_v);
+    Some(el_v)
 }
 
-pub(super) unsafe extern "C" fn cb_doc_create_elem_ns(info: *const FunctionCallbackInfo) {
+#[inline]
+pub(crate) fn doc_create_elem_direct<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    this: Local<'_, v8::Object>,
+    tag_arg: Local<'_, v8::Value>,
+) -> Option<Local<'s, v8::Value>> {
+    let ts = tag_arg.to_string(scope)?;
+    let mut raw_buf = [MaybeUninit::<u8>::uninit(); 256];
+    let raw = ts.to_rust_cow_lossy(scope, &mut raw_buf);
+    doc_create_elem_with_str(scope, this, ts, &raw)
+}
+
+pub(super) unsafe extern "C" fn cb_doc_create_elem(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    let ns_arg = args.get(0);
+    if let Some(el_v) = doc_create_elem_direct(scope, args.this(), args.get(0)) {
+        rv.set(el_v);
+    }
+}
+
+pub(crate) fn doc_create_elem_ns_direct<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    this: Local<'_, v8::Object>,
+    ns_arg: Local<'_, v8::Value>,
+    tag_arg: Local<'_, v8::Value>,
+) -> Option<Local<'s, v8::Value>> {
     let ns_opt = if ns_arg.is_null_or_undefined() {
         None
     } else {
-        let Some(s) = ns_arg.to_string(scope) else {
-            return;
-        };
+        let s = ns_arg.to_string(scope)?;
         Some(s.to_rust_string_lossy(scope))
     };
-    let Some(ts) = args.get(1).to_string(scope) else {
-        return;
-    };
-    let this = args.this();
+    let ts = tag_arg.to_string(scope)?;
     let name_rust = ts.to_rust_string_lossy(scope);
-    let Some((norm_ns, pfx_opt, lname)) =
-        super::dom_names::validate_and_extract_element_for(scope, Some(this), ns_opt, &name_rust)
-    else {
-        return;
-    };
+    let (norm_ns, pfx_opt, lname) =
+        super::dom_names::validate_and_extract_element_for(scope, Some(this), ns_opt, &name_rust)?;
     let ns_str = norm_ns.as_deref().unwrap_or("");
     let is_html_ns = norm_ns.as_deref() == Some(HTML_NS);
     let global = scope.get_current_context().global(scope);
@@ -1278,9 +1274,7 @@ pub(super) unsafe extern "C" fn cb_doc_create_elem_ns(info: *const FunctionCallb
     } else {
         v8_str(scope, &lname)
     };
-    let Some(nid_i32) = with_dom_host_ref(scope, |h| h.create_element(&name_rust, ns_str)) else {
-        return;
-    };
+    let nid_i32 = with_dom_host_ref(scope, |h| h.create_element(&name_rust, ns_str))?;
     let has_prefix = pfx_opt.is_some() || name_rust.contains(':');
     let el_v = if is_html_ns {
         wrap_new_html_elem_direct_ex(scope, global, nid_i32, &lname, lnv, has_prefix)
@@ -1312,7 +1306,18 @@ pub(super) unsafe extern "C" fn cb_doc_create_elem_ns(info: *const FunctionCallb
         is_main,
         is_html_ns && lname == "template",
     );
-    rv.set(el_v);
+    Some(el_v)
+}
+
+pub(super) unsafe extern "C" fn cb_doc_create_elem_ns(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    if let Some(el_v) = doc_create_elem_ns_direct(scope, args.this(), args.get(0), args.get(1)) {
+        rv.set(el_v);
+    }
 }
 
 pub(super) fn get_or_create_doc_implementation<'s>(

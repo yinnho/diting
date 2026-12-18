@@ -4,7 +4,7 @@ use diting_dom::{DomTree, NodeData, NodeId, ShadowRootMode};
 
 use super::dom::{parse_nid, DomCmd};
 use super::node_order::{compare_node_order, node_child_index};
-use super::script_start::{mark_script_subtree_started, propagate_script_start_state};
+use super::script_start::mark_script_subtree_started;
 use super::state::CeNodeState;
 use super::JsState;
 
@@ -178,69 +178,40 @@ fn ce_attr_reaction_impl(
 /// insertion record — but the remove half happens inside the mutation op,
 /// invisible to JS, so the data must be captured before it. None when the
 /// node is parentless (a fresh insert, not a move).
-/// `op_dom` family: document-level reads: ids, title/url/referrer, base url, doctype.
+pub(crate) fn document_base_url_impl(gs: &JsState, dom: &DomTree) -> String {
+    let base = if dom.may_have_base() {
+        dom.query_selector("base[href]")
+            .ok()
+            .flatten()
+            .and_then(|nid| {
+                dom.get_node(nid)
+                    .and_then(|n| n.get_attribute("href").map(|v| v.to_string()))
+            })
+    } else {
+        None
+    };
+    let doc_url = gs.document.url();
+    let folded = base.and_then(|href| {
+        let doc = url::Url::parse(&doc_url).ok()?;
+        let u = doc.join(&href).ok()?;
+        gs.csp
+            .borrow()
+            .allows_base_uri(Some(&doc), &u)
+            .then(|| u.to_string())
+    });
+    folded.unwrap_or(doc_url)
+}
+
+/// `op_dom` family: document-level reads (remaining callers in non-5C-1 modules).
 pub(crate) fn dom_cmd_document(
     gs: &JsState,
-    dom: &DomTree,
+    _dom: &DomTree,
     cmd: &str,
     arg1: String,
     arg2: String,
 ) -> DomCmd {
     Ok(match cmd {
-        "document_node_id" => dom.document().raw().to_string(),
-        "document_referrer" => {
-            serde_json::to_string(&gs.document.referrer()).unwrap_or("\"\"".into())
-        }
         "document_url" => serde_json::to_string(&gs.document.url()).unwrap_or("\"\"".into()),
-        // Document BASE url (HTML §document-base-url): the document URL with
-        // the first <base href> folded in. This is what relative URL
-        // resolution (anchor/area href, form action, iframe src, fetch) must
-        // resolve against — upstream obscura #658. document.URL and origin
-        // checks stay on the plain "document_url".
-        "document_base_url" => {
-            // `may_have_base` is the O(1) negative: no <base> was ever
-            // allocated, so skip the full-tree `base[href]` scan.
-            let base = if dom.may_have_base() {
-                dom.query_selector("base[href]")
-                    .ok()
-                    .flatten()
-                    .and_then(|nid| {
-                        dom.get_node(nid)
-                            .and_then(|n| n.get_attribute("href").map(|v| v.to_string()))
-                    })
-            } else {
-                None
-            };
-            let doc_url = gs.document.url();
-            let folded = base.and_then(|href| {
-                let doc = url::Url::parse(&doc_url).ok()?;
-                let u = doc.join(&href).ok()?;
-                gs.csp
-                    .borrow()
-                    .allows_base_uri(Some(&doc), &u)
-                    .then(|| u.to_string())
-            });
-            serde_json::to_string(&folded.unwrap_or(doc_url)).unwrap_or("\"\"".into())
-        }
-        "document_encoding" => {
-            serde_json::to_string(&gs.document.encoding()).unwrap_or("\"UTF-8\"".into())
-        }
-        "document_content_type" => {
-            serde_json::to_string(&gs.document.content_type()).unwrap_or("\"\"".into())
-        }
-        "document_element" => {
-            for cid in dom.children(dom.document()) {
-                if let Some(n) = dom.get_node(cid) {
-                    if n.as_element()
-                        .map(|name| name.local.as_str() == "html")
-                        .unwrap_or(false)
-                    {
-                        return Ok(cid.raw().to_string());
-                    }
-                }
-            }
-            "-1".into()
-        }
         _ => return Err((arg1, arg2)),
     })
 }
@@ -359,19 +330,6 @@ pub(crate) fn dom_cmd_tree(
             hosts.sort();
             serde_json::to_string(&hosts).unwrap_or_else(|_| "[]".to_string())
         }
-        "shadow_including_elements" => {
-            let root = arg1
-                .parse::<u32>()
-                .ok()
-                .map(NodeId::new)
-                .unwrap_or_else(|| dom.document());
-            let elems: Vec<u32> =
-                super::dom_scan::shadow_including_elements_filtered(dom, root, &arg2)
-                    .into_iter()
-                    .map(|id| id.raw())
-                    .collect();
-            serde_json::to_string(&elems).unwrap_or_else(|_| "[]".to_string())
-        }
         "assigned_slot" => {
             let nid = arg1.parse::<u32>().unwrap_or(0);
             dom.assigned_slot(NodeId::new(nid))
@@ -418,33 +376,6 @@ pub(crate) fn dom_cmd_attr_state(
     arg2: String,
 ) -> DomCmd {
     Ok(match cmd {
-        "attribute_names" => {
-            let nid = arg1.parse::<u32>().unwrap_or(0);
-            let names: Vec<String> = dom
-                .get_node(NodeId::new(nid))
-                .map(|n| {
-                    n.attrs()
-                        .map(|a| {
-                            a.iter()
-                                .map(
-                                    |x| match x.name.prefix.as_deref().filter(|p| !p.is_empty()) {
-                                        // A namespaced attribute enumerates under
-                                        // its qualified name (prefix:local); a
-                                        // plain one carries the full name in local
-                                        // already.
-                                        Some(prefix) => {
-                                            format!("{}:{}", prefix, x.name.local.as_str())
-                                        }
-                                        None => x.name.local.as_str().to_string(),
-                                    },
-                                )
-                                .collect()
-                        })
-                        .unwrap_or_default()
-                })
-                .unwrap_or_default();
-            serde_json::to_string(&names).unwrap_or("[]".into())
-        }
         // Focus mirror (blitz#839): the bootstrap's focus()/blur() keep the
         // JS-side __diting_focused global for activeElement, and this op
         // mirrors the same fact into the tree so :focus/:focus-within/
@@ -524,6 +455,92 @@ pub(crate) fn dom_cmd_attr_state(
     })
 }
 
+pub(crate) fn set_inner_html_impl(
+    gs: &JsState,
+    dom: &DomTree,
+    target: NodeId,
+    html: &str,
+    allow_dsd: bool,
+    contextual_ctx: Option<Option<NodeId>>,
+) -> (Vec<String>, Vec<i32>) {
+    let is_contextual = contextual_ctx.is_some();
+    let children = dom.children(target);
+    let mut nd = {
+        let mut reg = gs.named_reg.borrow_mut();
+        reg.ensure_primed(dom);
+        let mut d = super::named_reg::NamedDelta::default();
+        for child in &children {
+            d.merge(reg.unregister_subtree(dom, *child));
+        }
+        d
+    };
+    let slot_before = super::dom_scan::snapshot_affected_shadow_slots(dom, &[target]);
+    for child in children {
+        dom.detach(child);
+    }
+    invalidate_style_elem_cssom(gs, dom, target);
+    let is_html_elem = !is_contextual
+        && dom
+            .with_node(target, |node| match &node.data {
+                NodeData::Element { name, .. } => {
+                    name.local.as_str().eq_ignore_ascii_case("html")
+                        && &*name.ns == "http://www.w3.org/1999/xhtml"
+                }
+                _ => false,
+            })
+            .unwrap_or(false);
+    if !html.is_empty() || is_html_elem {
+        let fragment = if let Some(ctx_nid) = contextual_ctx {
+            let ctx_name = ctx_nid.and_then(|cid| {
+                dom.with_node(cid, |node| match &node.data {
+                    NodeData::Element { name, .. }
+                        if !name.local.as_str().eq_ignore_ascii_case("html") =>
+                    {
+                        Some(name.clone())
+                    }
+                    _ => None,
+                })
+                .flatten()
+            });
+            match ctx_name {
+                Some(name) => diting_dom::parse_fragment_without_dsd_with_context(html, name),
+                None => diting_dom::parse_fragment_without_dsd(html),
+            }
+        } else {
+            let target_context = dom.with_node(target, |node| match &node.data {
+                NodeData::Element { name, .. } => Some(Ok(name.clone())),
+                NodeData::DocumentFragment => Some(Err(())),
+                _ => None,
+            });
+            match (target_context.flatten(), allow_dsd) {
+                (Some(Ok(name)), true) => diting_dom::parse_fragment_with_context(html, name),
+                (Some(Ok(name)), false) => {
+                    diting_dom::parse_fragment_without_dsd_with_context(html, name)
+                }
+                (Some(Err(())), true) => diting_dom::parse_template_fragment(html),
+                (Some(Err(())), false) => diting_dom::parse_template_fragment_without_dsd(html),
+                (None, true) => diting_dom::parse_fragment(html),
+                (None, false) => diting_dom::parse_fragment_without_dsd(html),
+            }
+        };
+        let import_root = fragment.fragment_root();
+        dom.import_children_from(target, &fragment, import_root);
+        if !allow_dsd && !is_contextual {
+            for child in dom.children(target) {
+                mark_script_subtree_started(gs, child);
+            }
+        }
+    }
+    {
+        let mut reg = gs.named_reg.borrow_mut();
+        for child in dom.children(target) {
+            nd.merge(reg.register_subtree(dom, child));
+        }
+    }
+    let sc = super::dom_scan::diff_shadow_slots(dom, slot_before, &[target]);
+    (nd.touched, sc)
+}
+
 /// `op_dom` family: serialization and tree mutation (innerHTML, append/insert/remove, document.write).
 pub(crate) fn dom_cmd_mutate(
     gs: &JsState,
@@ -533,43 +550,6 @@ pub(crate) fn dom_cmd_mutate(
     arg2: String,
 ) -> DomCmd {
     Ok(match cmd {
-        "inner_html" => {
-            let nid = arg1.parse::<u32>().unwrap_or(0);
-            serde_json::to_string(&dom.inner_html(NodeId::new(nid))).unwrap_or("\"\"".into())
-        }
-        "get_html" => {
-            let nid = arg1.parse::<u32>().unwrap_or(0);
-            let (ser_s, roots_s) = arg2.split_once('|').unwrap_or((&arg2, ""));
-            let serializable = ser_s == "1";
-            let explicit: Vec<NodeId> = roots_s
-                .split(',')
-                .filter_map(|p| p.trim().parse::<u32>().ok())
-                .map(NodeId::new)
-                .collect();
-            serde_json::to_string(&dom.get_html(NodeId::new(nid), serializable, &explicit))
-                .unwrap_or("\"\"".into())
-        }
-        "outer_html" => {
-            let nid = arg1.parse::<u32>().unwrap_or(0);
-            serde_json::to_string(&dom.outer_html(NodeId::new(nid))).unwrap_or("\"\"".into())
-        }
-        // Insertion with the bookkeeping scan folded into the same crossing:
-        // one preorder walk in Rust categorizes everything the JS insertion
-        // pipeline used to pay a scoped querySelectorAll per family for
-        // (scripts/links/styles/iframes/named bearers), plus the
-        // shadow-including connectivity verdict the sub-preps re-walked the
-        // parent chain per call for. Leaf subtrees scan in nanoseconds, so
-        // the element_children probe gates the JS side used to need are
-        // unnecessary here — the walk itself is the fast path.
-        // Removal mirror of the insertion scan: everything the JS removal
-        // pipeline walked the subtree for, in the same crossing as the
-        // detach. `e` is every element nid (preorder) — custom-element
-        // disconnect and the animation/transition cancels iterate lists,
-        // not tree edges; `n` carries named bearers WITH their raw attr
-        // values so the untrack side computes exact registry names without
-        // a single getAttribute round-trip. The subtree's internal edges
-        // survive detachment, so scanning after the remove sees the same
-        // shape the legacy pre-removal walk did.
         "set_inner_html" | "set_html_unsafe" | "set_contextual_fragment" => {
             let allow_dsd = cmd == "set_html_unsafe";
             let is_contextual = cmd == "set_contextual_fragment";
@@ -583,98 +563,13 @@ pub(crate) fn dom_cmd_mutate(
                 Some(id) => id,
                 None => return Ok("false".into()),
             };
-            let children = dom.children(target);
-            let mut nd = {
-                let mut reg = gs.named_reg.borrow_mut();
-                reg.ensure_primed(dom);
-                let mut d = super::named_reg::NamedDelta::default();
-                for child in &children {
-                    d.merge(reg.unregister_subtree(dom, *child));
-                }
-                d
-            };
-            let slot_before = super::dom_scan::snapshot_affected_shadow_slots(dom, &[target]);
-            for child in children {
-                dom.detach(child);
-            }
-            invalidate_style_elem_cssom(gs, dom, target);
-            let is_html_elem = !is_contextual
-                && dom
-                    .with_node(target, |node| match &node.data {
-                        NodeData::Element { name, .. } => {
-                            name.local.as_str().eq_ignore_ascii_case("html")
-                                && &*name.ns == "http://www.w3.org/1999/xhtml"
-                        }
-                        _ => false,
-                    })
-                    .unwrap_or(false);
-            if !arg2.is_empty() || is_html_elem {
-                let fragment = if is_contextual {
-                    let ctx_name = ctx_s.and_then(parse_nid).and_then(|cid| {
-                        dom.with_node(cid, |node| match &node.data {
-                            NodeData::Element { name, .. }
-                                if !name.local.as_str().eq_ignore_ascii_case("html") =>
-                            {
-                                Some(name.clone())
-                            }
-                            _ => None,
-                        })
-                        .flatten()
-                    });
-                    match ctx_name {
-                        Some(name) => {
-                            diting_dom::parse_fragment_without_dsd_with_context(&arg2, name)
-                        }
-                        None => diting_dom::parse_fragment_without_dsd(&arg2),
-                    }
-                } else {
-                    let target_context = dom.with_node(target, |node| match &node.data {
-                        NodeData::Element { name, .. } => Some(Ok(name.clone())),
-                        NodeData::DocumentFragment => Some(Err(())),
-                        _ => None,
-                    });
-                    match (target_context.flatten(), allow_dsd) {
-                        (Some(Ok(name)), true) => {
-                            diting_dom::parse_fragment_with_context(&arg2, name)
-                        }
-                        (Some(Ok(name)), false) => {
-                            diting_dom::parse_fragment_without_dsd_with_context(&arg2, name)
-                        }
-                        (Some(Err(())), true) => diting_dom::parse_template_fragment(&arg2),
-                        (Some(Err(())), false) => {
-                            diting_dom::parse_template_fragment_without_dsd(&arg2)
-                        }
-                        (None, true) => diting_dom::parse_fragment(&arg2),
-                        (None, false) => diting_dom::parse_fragment_without_dsd(&arg2),
-                    }
-                };
-                let import_root = fragment.fragment_root();
-                dom.import_children_from(target, &fragment, import_root);
-                if !allow_dsd && !is_contextual {
-                    // innerHTML-created scripts are inert per spec — mark them
-                    // started so a later move/clone never executes them.
-                    // Range.createContextualFragment explicitly unsets "already
-                    // started" per DOM Parsing §createContextualFragment step 5.
-                    for child in dom.children(target) {
-                        mark_script_subtree_started(gs, child);
-                    }
-                }
-            }
-            {
-                let mut reg = gs.named_reg.borrow_mut();
-                for child in dom.children(target) {
-                    nd.merge(reg.register_subtree(dom, child));
-                }
-            }
-            let sc = super::dom_scan::diff_shadow_slots(dom, slot_before, &[target]);
+            let contextual_ctx = is_contextual.then(|| ctx_s.and_then(parse_nid));
+            let (nd, sc) = set_inner_html_impl(gs, dom, target, &arg2, allow_dsd, contextual_ctx);
             if nd.is_empty() && sc.is_empty() {
                 "true".into()
             } else {
-                serde_json::to_string(&serde_json::json!({
-                    "nd": nd.touched,
-                    "sc": sc,
-                }))
-                .unwrap_or_else(|_| "true".into())
+                serde_json::to_string(&serde_json::json!({ "nd": nd, "sc": sc }))
+                    .unwrap_or_else(|_| "true".into())
             }
         }
         "parse_detached_html" | "parse_detached_html_unsafe" => {
@@ -727,37 +622,6 @@ pub(crate) fn dom_cmd_mutate(
                 "quirks": parsed.is_quirks(),
             }))
             .unwrap_or("null".into())
-        }
-        // document.write() feeds the document's input stream, so the calls
-        // share one parser and one tokenizer state. Returns the nodes that
-        // became complete with this call as [[parent, node], …], parents
-        // before children; a `parent` of 0 means the node belongs at the
-        // insertion point, which the JS caller knows. Nothing is inserted
-        // here: insertion must go through Node.appendChild on the JS side,
-        // which also reports the mutation and runs written scripts.
-        "document_write" => {
-            gs.pending_write_nav.set(true);
-            let mut slot = gs.write_stream.borrow_mut();
-            let stream = slot.get_or_insert_with(crate::write_stream::DocumentWriteStream::new);
-            let pairs: Vec<[i32; 2]> = stream
-                .write(&arg2, dom)
-                .iter()
-                .map(|placement| {
-                    [
-                        placement.parent.map_or(0, |id| id.raw() as i32),
-                        placement.node.raw() as i32,
-                    ]
-                })
-                .collect();
-            serde_json::to_string(&pairs).unwrap_or("[]".into())
-        }
-        // document.open() discards what the input stream holds and starts a
-        // new document. Same load signal as document.write: setContent can
-        // open and then write an empty string.
-        "document_write_reset" => {
-            gs.pending_write_nav.set(true);
-            *gs.write_stream.borrow_mut() = None;
-            "true".into()
         }
         _ => return Err((arg1, arg2)),
     })
@@ -1022,20 +886,6 @@ pub(crate) fn dom_cmd_create(
         // is a Document), unlike fragments. The CE adopt-document
         // semantics keyed off this distinction.
         "create_document" => dom.new_node(NodeData::Document).raw().to_string(),
-        "clone_node" => {
-            let nid = match arg1.parse::<u32>() {
-                Ok(n) => n,
-                Err(_) => return Ok("-1".into()),
-            };
-            let source = NodeId::new(nid);
-            match dom.clone_node(source, arg2 == "true") {
-                Some(cloned) => {
-                    propagate_script_start_state(dom, source, cloned, &gs.already_started_scripts);
-                    cloned.raw().to_string()
-                }
-                None => "-1".into(),
-            }
-        }
         "template_contents" => {
             let nid = arg1.parse::<u32>().unwrap_or(0);
             dom.template_contents(NodeId::new(nid))
@@ -1048,79 +898,6 @@ pub(crate) fn dom_cmd_create(
         "node_index" => {
             let nid = arg1.parse::<u32>().unwrap_or(0);
             node_child_index(dom, NodeId::new(nid)).to_string()
-        }
-        // Document (preorder) tree order of two nodes: -1 if a precedes b, 1 if
-        // a follows b, 0 if equal. Used by the Range boundary-point algorithms.
-        // Phase 1 named-access resolution: the registry (ops/named_reg.rs)
-        // is the single owner. Response: m = tree-ordered bearer nids,
-        // via = per-match id|name (iframe-by-name unboxes to the
-        // WindowProxy JS-side; id matches stay elements). Empty object =
-        // unknown name. Second arg "doc" selects the document registry.
-        "named_lookup" => {
-            let mut reg = gs.named_reg.borrow_mut();
-            reg.ensure_primed(dom);
-            let matches = reg.lookup(dom, &arg1, arg2.trim() == "doc");
-            if matches.is_empty() {
-                return Ok("{}".into());
-            }
-            let nids: Vec<i32> = matches.iter().map(|(n, _)| n.raw() as i32).collect();
-            let vias: Vec<&str> = matches.iter().map(|(_, v)| *v).collect();
-            serde_json::to_string(&serde_json::json!({ "m": nids, "via": vias }))
-                .unwrap_or("{}".into())
-        }
-        // Boot-time getter install list: every window-registry name present
-        // right now. Parser-built trees never produce deltas, so the JS
-        // layer primes its getters from this once per document.
-        "named_prime" => {
-            let mut reg = gs.named_reg.borrow_mut();
-            reg.ensure_primed(dom);
-            serde_json::to_string(&serde_json::json!({
-                "w": reg.all_window_names(dom),
-                "d": reg.all_document_names(dom),
-            }))
-            .unwrap_or("{}".into())
-        }
-        "ce_registry_alloc" => {
-            let id = gs.ce_next_registry.get();
-            gs.ce_next_registry.set(id + 1);
-            id.to_string()
-        }
-        "ce_define_observed" => {
-            if let Ok(rid) = arg1.trim().parse::<u32>() {
-                let mut parts = arg2.split('\0');
-                if let Some(name) = parts.next() {
-                    let observed: Vec<String> = parts
-                        .filter(|v| !v.is_empty())
-                        .map(str::to_string)
-                        .collect();
-                    gs.ce_observed
-                        .borrow_mut()
-                        .entry(rid)
-                        .or_default()
-                        .insert(name.to_string(), observed);
-                }
-            }
-            "true".into()
-        }
-        // Phase 2 刀1: custom-element state channel. ce_query takes a
-        // comma-separated nid list and returns [[upgraded, connected, registry], …]
-        // positionally — scan-driven reaction paths batch-read state in one
-        // crossing instead of per-element expando lookups. ce_mark writes
-        // one nid's state: arg2 is "up\0conn" as 0/1 flags plus an optional
-        // registry id; absent means preserve the upgrading registry already
-        // recorded for the node.
-        "ce_query" => {
-            let states = gs.ce_state.borrow();
-            let out: Vec<serde_json::Value> = arg1
-                .split(',')
-                .filter(|s| !s.is_empty())
-                .map(|s| {
-                    let nid = NodeId::new(s.trim().parse::<u32>().unwrap_or(u32::MAX));
-                    let st = states.get(&nid).copied().unwrap_or_default();
-                    serde_json::json!([st.upgraded, st.connected, st.registry])
-                })
-                .collect();
-            serde_json::to_string(&out).unwrap_or("[]".into())
         }
         "ce_mark" => {
             if let Some(nid) = parse_nid(&arg1) {
@@ -1176,74 +953,6 @@ pub(crate) fn dom_cmd_create(
             }
             "true".into()
         }
-        // Node -> registry association (Phase 2 刀4). ce_bind writes:
-        // arg2 is the registry id, or "0" for an explicit null binding.
-        // ce_bind_query reads: -1 absent (inherit the window registry),
-        // 0 explicit null, positive = the bound registry id. Absence is
-        // the default so the map stays empty on ordinary pages.
-        "ce_bind" => {
-            if let Some(nid) = parse_nid(&arg1) {
-                if let Ok(rid) = arg2.trim().parse::<u32>() {
-                    gs.ce_node_reg.borrow_mut().insert(nid, rid);
-                }
-            }
-            "true".into()
-        }
-        "ce_bind_query" => {
-            let out = parse_nid(&arg1)
-                .and_then(|nid| gs.ce_node_reg.borrow().get(&nid).copied())
-                .map(|rid| rid as i64)
-                .unwrap_or(-1);
-            out.to_string()
-        }
-        // Upgrade-time attribute reactions, enumerated lazily at drain
-        // time: one [localName, null, value, namespace] per observed
-        // attribute currently present, in attribute-list order. The
-        // enumeration must happen after the author constructor ran —
-        // constructor code can add or remove attributes — so the scan
-        // cannot carry it; Rust still owns the hit test against the
-        // upgrading registry's captured observed list plus the exact
-        // values, and JS only invokes the callbacks in order.
-        "ce_upgrade_attrs" => {
-            let out = parse_nid(&arg1).and_then(|nid| {
-                let st = gs.ce_state.borrow().get(&nid).copied()?;
-                if !st.upgraded || st.registry == 0 {
-                    return None;
-                }
-                dom.with_node(nid, |node| {
-                    if let NodeData::Element { name, attrs, .. } = &node.data {
-                        gs.ce_observed
-                            .borrow()
-                            .get(&st.registry)
-                            .and_then(|defs| defs.get(name.local.as_str()))
-                            .cloned()
-                            .map(|list| {
-                                attrs
-                                    .iter()
-                                    .filter(|at| list.iter().any(|o| o == at.name.local.as_str()))
-                                    .map(|at| {
-                                        let ns = at.name.ns.as_str();
-                                        serde_json::json!([
-                                            at.name.local.as_str(),
-                                            serde_json::Value::Null,
-                                            at.value,
-                                            if ns.is_empty() {
-                                                serde_json::Value::Null
-                                            } else {
-                                                serde_json::Value::String(ns.to_string())
-                                            },
-                                        ])
-                                    })
-                                    .collect::<Vec<_>>()
-                            })
-                    } else {
-                        None
-                    }
-                })
-                .flatten()
-            });
-            serde_json::to_string(&out.unwrap_or_default()).unwrap_or("[]".into())
-        }
         // Node removal recycles nothing by itself, but detached subtrees
         // lose the connection half of every CE state they hold — the scan
         // consumer drives those transitions through ce_mark.
@@ -1280,4 +989,45 @@ pub(crate) fn dom_cmd_create(
         }
         _ => return Err((arg1, arg2)),
     })
+}
+
+pub(crate) fn ce_upgrade_attrs_impl(
+    gs: &JsState,
+    dom: &DomTree,
+    nid: NodeId,
+) -> Vec<(String, String, Option<String>)> {
+    let Some(st) = gs.ce_state.borrow().get(&nid).copied() else {
+        return Vec::new();
+    };
+    if !st.upgraded || st.registry == 0 {
+        return Vec::new();
+    }
+    dom.with_node(nid, |node| {
+        if let NodeData::Element { name, attrs, .. } = &node.data {
+            let obs = gs
+                .ce_observed
+                .borrow()
+                .get(&st.registry)
+                .and_then(|defs| defs.get(name.local.as_str()))
+                .cloned();
+            obs.map(|list| {
+                attrs
+                    .iter()
+                    .filter(|at| list.iter().any(|o| o == at.name.local.as_str()))
+                    .map(|at| {
+                        let ns = at.name.ns.as_str();
+                        (
+                            at.name.local.as_str().to_string(),
+                            at.value.clone(),
+                            (!ns.is_empty()).then(|| ns.to_string()),
+                        )
+                    })
+                    .collect()
+            })
+        } else {
+            None
+        }
+    })
+    .flatten()
+    .unwrap_or_default()
 }

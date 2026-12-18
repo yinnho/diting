@@ -11,13 +11,13 @@ use v8::{
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::dom_shims_d1c::install_hidden_val;
+use super::dom_wrap_sel_d1h::wrap_nid_fast;
 use super::domcore_chardata_d2::{cb_const_int_get, cb_const_str_get};
 use super::domcore_doc_d2::install_document;
 use super::domcore_elem_d2::install_element;
 use super::domcore_elem_query_d2::SR_CTOR_SLOT_KEY;
 use super::domcore_node_d2::{
-    cb_dom_nid_ctor, dom_checked, install_node_and_chardata, is_native_shadow_root, nid_val,
-    wrap_node,
+    cb_dom_nid_ctor, install_node_and_chardata, is_native_shadow_root, nid_i32, nid_val,
 };
 use super::finalize_window::{
     alloc_patch_slot, make_native_fn, new_weak_map, read_patch_slot, wm_get, wm_set, RawCb,
@@ -26,6 +26,7 @@ use super::htmlelem_core_d2::{
     build_elem_sub_ctor, def_own_hidden, new_target_name, push_hide_list,
 };
 use super::svg_values_d1q::{svg_dacc, svg_dmth, svg_proto, svg_throw_dom, svg_throw_type};
+use crate::dom_host::with_dom_host_ref;
 
 pub(crate) fn domcore_sub_external_refs() -> [RawCb; 21] {
     [
@@ -163,12 +164,13 @@ unsafe extern "C" fn cb_frag_clone_node(info: *const FunctionCallbackInfo) {
     let global = scope.get_current_context().global(scope);
     let a1 = nid_val(scope, this);
     if !a1.is_null_or_undefined() {
-        let dv = v8_str(scope, if deep { "true" } else { "false" });
-        if let Some(cn_s) = dom_checked(scope, global, "clone_node", a1, Some(dv.into())) {
-            let cn_num = cn_s.number_value(scope).unwrap_or(f64::NAN);
-            if cn_num.is_finite() && cn_num >= 0.0 {
-                let nv = v8::Number::new(scope, cn_num);
-                let c = wrap_node(scope, global, nv.into());
+        if !super::bootstrap_d2::check_dom_numeric_arg_val(scope, a1) {
+            return;
+        }
+        let nid_i = a1.int32_value(scope).unwrap_or(-1);
+        if let Some(cn_nid) = with_dom_host_ref(scope, |h| h.clone_node(nid_i, deep)) {
+            if cn_nid >= 0 {
+                let c = wrap_nid_fast(scope, global, cn_nid);
                 if deep && c.boolean_value(scope) {
                     let bf = v8::Boolean::new(scope, false);
                     let _ =
@@ -359,17 +361,12 @@ unsafe extern "C" fn cb_sr_get(info: *const FunctionCallbackInfo) {
             }
         }
         2 => {
-            let global = scope.get_current_context().global(scope);
-            let cmd = v8_str(scope, "inner_html");
-            let nid = nid_val(scope, this);
-            let Some(res) = call_global(scope, global, "_domParse", &[cmd.into(), nid]) else {
+            let Some(nid_i) = nid_i32(scope, this) else {
+                super::convert::illegal_invocation(scope);
                 return;
             };
-            if res.is_null_or_undefined() {
-                rv.set(v8_str(scope, "").into());
-            } else {
-                rv.set(res);
-            }
+            let s = with_dom_host_ref(scope, |h| h.inner_html(nid_i)).unwrap_or_default();
+            rv.set(v8_str(scope, &s).into());
         }
         3 => {
             if let Some(v) = get_prop(scope, this, "_delegatesFocus") {
@@ -550,16 +547,16 @@ fn set_sr_html_and_notify(
         s
     };
     let global = scope.get_current_context().global(scope);
-    let nid = nid_val(scope, this);
-    let cmd = v8_str(scope, cmd_name);
-    if let Some(ndr_v) = call_global(scope, global, "_domParse", &[cmd.into(), nid, sv.into()]) {
-        if let Ok(ndr) = Local::<v8::Object>::try_from(ndr_v) {
-            if let Some(sc) = get_prop(scope, ndr, "sc").filter(|v| v.is_array()) {
-                enqueue_slotchange_nids(scope, global, sc);
+    if let Some(nid_i) = nid_i32(scope, this) {
+        let allow_dsd = cmd_name == "set_html_unsafe";
+        let sv_rust = sv.to_rust_string_lossy(scope);
+        if let Some(hw) = with_dom_host_ref(scope, |h| h.set_inner_html(nid_i, &sv_rust, allow_dsd))
+        {
+            if !hw.sc.is_empty() {
+                enqueue_slotchange_i32s(scope, global, &hw.sc);
             }
         }
     }
-    super::bootstrap_d2::bump_mutation_epoch(scope, global);
     super::dom_shims_d1d::on_details_inserted_subtree(scope, global, this, true);
 }
 

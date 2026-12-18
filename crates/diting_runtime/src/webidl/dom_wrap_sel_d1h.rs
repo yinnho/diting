@@ -590,25 +590,23 @@ fn wrap_impl<'s>(
             mint_pi(scope, global, nid_i32, nm_v.into())
         }
         11 => {
-            let id_s = nid_i32.to_string();
-            let host_s = with_dom_host_ref(scope, |h| h.dom_raw("shadow_host_of", &id_s, ""))
-                .unwrap_or_else(|| "-1".to_string());
-            if let Some(host_nid) = host_s.parse::<i32>().ok().filter(|&n| n >= 0) {
+            let host_nid = with_dom_host_ref(scope, |h| h.shadow_host_of(nid_i32)).unwrap_or(-1);
+            if host_nid >= 0 {
                 let host_v = v8::Integer::new(scope, host_nid);
                 let host_obj = wrap_impl(scope, global, state, host_v.into());
-                let host_nid_s = host_nid.to_string();
-                let info_s =
-                    with_dom_host_ref(scope, |h| h.dom_raw("shadow_root_of", &host_nid_s, ""))
-                        .unwrap_or_default();
-                let mut fields = info_s.split('|');
-                let _ = fields.next();
-                let is_closed = fields.next() == Some("closed");
-                let del_f = fields.next() == Some("1");
-                let clon = fields.next() == Some("1");
-                let ser = fields.next() == Some("1");
-                let is_manual = fields.next() == Some("manual");
+                let meta = with_dom_host_ref(scope, |h| h.shadow_root_meta(host_nid))
+                    .flatten()
+                    .unwrap_or_default();
                 mint_shadow_root(
-                    scope, global, nid_i32, host_obj, is_closed, is_manual, del_f, clon, ser,
+                    scope,
+                    global,
+                    nid_i32,
+                    host_obj,
+                    meta.is_closed,
+                    meta.manual_slots,
+                    meta.delegates_focus,
+                    meta.clonable,
+                    meta.serializable,
                 )
                 .inspect(|sr_obj| {
                     if let Ok(ho) = Local::<v8::Object>::try_from(host_obj) {
@@ -625,16 +623,12 @@ fn wrap_impl<'s>(
             }
         }
         10 => {
-            let info_s = get_key(scope, global, b"_OPS")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .and_then(|o| call_method(scope, o, "op_doctype_info", &[nid]))
-                .filter(|v| v.is_string())
-                .map(|v| v.to_rust_string_lossy(scope))
+            let (nm_s, pub_raw, sys_raw) = with_dom_host_ref(scope, |h| h.doctype_info(nid_i32))
+                .flatten()
                 .unwrap_or_default();
-            let mut parts = info_s.splitn(3, '\x1f');
-            let nm = v8_str(scope, parts.next().unwrap_or(""));
-            let pub_s = v8_str(scope, parts.next().unwrap_or(""));
-            let sys_s = v8_str(scope, parts.next().unwrap_or(""));
+            let nm = v8_str(scope, &nm_s);
+            let pub_s = v8_str(scope, &pub_raw);
+            let sys_s = v8_str(scope, &sys_raw);
             mint_doctype(
                 scope,
                 global,
@@ -896,80 +890,73 @@ unsafe extern "C" fn cb_doc_get(info: *const FunctionCallbackInfo) {
     }
     let doc_res: Option<Local<v8::Value>> = {
         v8::tc_scope!(let tc, scope);
-        let cmd = v8_str(tc, "document_node_id");
-        let raw = call_global(tc, global, "_dom", &[cmd.into()]);
-        if tc.has_caught() {
-            tc.reset();
+        let nid = with_dom_host_ref(tc, |h| h.document_node_id()).unwrap_or(-1);
+        if nid < 0 {
             None
         } else {
-            let nid = raw.and_then(|v| v.number_value(tc)).unwrap_or(f64::NAN);
-            if nid.is_nan() || nid < 0.0 {
+            let nid_v = v8::Integer::new(tc, nid);
+            let doc_v = wrap_impl(tc, global, state, nid_v.into());
+            if tc.has_caught() {
+                tc.reset();
                 None
             } else {
-                let nid_v = v8::Number::new(tc, nid);
-                let doc_v = wrap_impl(tc, global, state, nid_v.into());
-                if tc.has_caught() {
-                    tc.reset();
-                    None
-                } else {
-                    set_prop(tc, state, "doc", doc_v);
-                    let cd_pk = cached_doc_priv_key(tc);
-                    let _ = global.set_private(tc, cd_pk, doc_v);
-                    if let Ok(doc_obj) = Local::<v8::Object>::try_from(doc_v) {
-                        // [LegacyUnforgeable] own location accessor
-                        let loc_k = v8_str(tc, "location");
-                        let has_own = doc_obj.has_own_property(tc, loc_k.into()).unwrap_or(false);
-                        if !has_own {
-                            let ld = get_prop(tc, global, "__diting_docLocDesc")
+                set_prop(tc, state, "doc", doc_v);
+                let cd_pk = cached_doc_priv_key(tc);
+                let _ = global.set_private(tc, cd_pk, doc_v);
+                if let Ok(doc_obj) = Local::<v8::Object>::try_from(doc_v) {
+                    // [LegacyUnforgeable] own location accessor
+                    let loc_k = v8_str(tc, "location");
+                    let has_own = doc_obj.has_own_property(tc, loc_k.into()).unwrap_or(false);
+                    if !has_own {
+                        let ld = get_prop(tc, global, "__diting_docLocDesc")
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                            .or_else(|| {
+                                let obj_ctor = get_prop(tc, global, "Object")
+                                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+                                let doc_proto = get_prop(tc, global, "Document")
+                                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                                    .and_then(|d| get_prop(tc, d, "prototype"))?;
+                                call_method(
+                                    tc,
+                                    obj_ctor,
+                                    "getOwnPropertyDescriptor",
+                                    &[doc_proto, loc_k.into()],
+                                )
                                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                                .or_else(|| {
-                                    let obj_ctor = get_prop(tc, global, "Object")
-                                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-                                    let doc_proto = get_prop(tc, global, "Document")
-                                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                                        .and_then(|d| get_prop(tc, d, "prototype"))?;
-                                    call_method(
-                                        tc,
-                                        obj_ctor,
-                                        "getOwnPropertyDescriptor",
-                                        &[doc_proto, loc_k.into()],
-                                    )
-                                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                                });
-                            if let Some(desc_obj) = ld {
-                                if let Some(obj_ctor) = get_prop(tc, global, "Object")
-                                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                                {
-                                    let def = v8::Object::new(tc);
-                                    if let Some(g) = get_prop(tc, desc_obj, "get") {
-                                        set_prop(tc, def, "get", g);
-                                    }
-                                    if let Some(s) = get_prop(tc, desc_obj, "set") {
-                                        set_prop(tc, def, "set", s);
-                                    }
-                                    let tr = v8::Boolean::new(tc, true);
-                                    let fl = v8::Boolean::new(tc, false);
-                                    set_prop(tc, def, "enumerable", tr.into());
-                                    set_prop(tc, def, "configurable", fl.into());
-                                    let _ = call_method(
-                                        tc,
-                                        obj_ctor,
-                                        "defineProperty",
-                                        &[doc_obj.into(), loc_k.into(), def.into()],
-                                    );
+                            });
+                        if let Some(desc_obj) = ld {
+                            if let Some(obj_ctor) = get_prop(tc, global, "Object")
+                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                            {
+                                let def = v8::Object::new(tc);
+                                if let Some(g) = get_prop(tc, desc_obj, "get") {
+                                    set_prop(tc, def, "get", g);
                                 }
-                            }
-                            if tc.has_caught() {
-                                tc.reset();
+                                if let Some(s) = get_prop(tc, desc_obj, "set") {
+                                    set_prop(tc, def, "set", s);
+                                }
+                                let tr = v8::Boolean::new(tc, true);
+                                let fl = v8::Boolean::new(tc, false);
+                                set_prop(tc, def, "enumerable", tr.into());
+                                set_prop(tc, def, "configurable", fl.into());
+                                let _ = call_method(
+                                    tc,
+                                    obj_ctor,
+                                    "defineProperty",
+                                    &[doc_obj.into(), loc_k.into(), def.into()],
+                                );
                             }
                         }
+                        if tc.has_caught() {
+                            tc.reset();
+                        }
                     }
-                    let _ = call_global(tc, global, "_namedBoot", &[]);
-                    if tc.has_caught() {
-                        tc.reset();
-                    }
-                    Some(doc_v)
                 }
+                let _ = call_global(tc, global, "_namedBoot", &[]);
+                if tc.has_caught() {
+                    tc.reset();
+                }
+                Some(doc_v)
             }
         }
     };
@@ -1228,9 +1215,9 @@ unsafe extern "C" fn cb_ns_mirror_selection(info: *const FunctionCallbackInfo) {
         .filter(|v| !v.is_null_or_undefined())
         .map(|v| v.to_rust_string_lossy(tc))
         .unwrap_or_else(|| "0".to_string());
-    let cmd = v8_str(tc, "set_selection");
-    let val = v8_str(tc, &format!("{s},{e}"));
-    let _ = call_global(tc, global, "_domRaw", &[cmd.into(), nid, val.into()]);
+    let nid_s = nid.to_rust_string_lossy(tc);
+    let val_s = format!("{s},{e}");
+    let _ = super::bootstrap_d2::dom_raw_direct(tc, "set_selection", &nid_s, &val_s);
     if tc.has_caught() {
         tc.reset();
     }

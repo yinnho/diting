@@ -7,7 +7,7 @@ use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str}
 use super::crypto_keys_d1p::{set_bool, set_str};
 use super::domcore_elem_box_d2::install_element_box_and_mutators;
 use super::domcore_elem_query_d2::install_element_aria_and_shadow;
-use super::domcore_node_d2::{nid_val, ops_obj};
+use super::domcore_node_d2::{nid_i32, nid_val};
 use super::finalize_window::{
     alloc_patch_slot, make_native_fn, new_weak_map, read_patch_slot, wm_get, wm_set, RawCb,
 };
@@ -18,6 +18,7 @@ use super::v8_util::{
     as_arr, as_map, as_obj, idx_bool, idx_obj, idx_u32, prop_bool, prop_fn, prop_i32, prop_obj,
     prop_str_lossy, prop_u32, webidl_cb,
 };
+use crate::dom_host::with_dom_host_ref;
 
 pub(crate) fn domcore_elem_ext_external_refs() -> [RawCb; 17] {
     [
@@ -164,30 +165,12 @@ webidl_cb!(fn cb_el_focus(scope, args) {
         None
     };
     let prev_state: (i32, bool, bool) =
-        super::cssom_sheets_d1h::call_dom_state_op(scope, global, "op_get_focus_state", &[])
-            .filter(|v| v.is_string())
-            .map(|v| {
-                let s = v.to_rust_string_lossy(scope);
-                let mut it = s.split(',');
-                let fid = it.next().and_then(|x| x.parse::<i32>().ok()).unwrap_or(-1);
-                let vis = it.next().and_then(|x| x.parse::<i32>().ok()).unwrap_or(0) != 0;
-                let kbd = it.next().and_then(|x| x.parse::<i32>().ok()).unwrap_or(1) != 0;
-                (fid, vis, kbd)
-            })
-            .unwrap_or((-1, false, true));
+        with_dom_host_ref(scope, |h| h.focus_state()).unwrap_or((-1, false, true));
 
     if get_prop(scope, global, "__diting_focused").is_some_and(|v| v.strict_equals(this.into())) {
         if let (Some(fv), Some(nid)) = (explicit_fv, prop_i32(scope, this, "_nid")) {
-            let nv = v8::Integer::new(scope, nid);
-            let tr = v8::Boolean::new(scope, true);
-            let vv = v8::Boolean::new(scope, fv);
-            let wk = v8::Integer::new(scope, if !fv { -2 } else { -1 });
-            let _ = super::cssom_sheets_d1h::call_dom_state_op(
-                scope,
-                global,
-                "op_set_focus_visible",
-                &[nv.into(), tr.into(), vv.into(), wk.into()],
-            );
+            let wk = if !fv { -2 } else { -1 };
+            let _ = with_dom_host_ref(scope, |h| h.set_focus_visible(nid, true, fv, wk));
         }
         return;
     }
@@ -198,17 +181,11 @@ webidl_cb!(fn cb_el_focus(scope, args) {
     }
     set_prop(scope, global, "__diting_focused", this.into());
     set_prop(scope, global, "__diting_click_target", this.into());
-    let cmd = v8_str(scope, "set_focused");
-    let ns = nid_val(scope, this)
+    let nid_s = nid_val(scope, this)
         .to_string(scope)
-        .unwrap_or_else(|| v8_str(scope, "undefined"));
-    let s1 = v8_str(scope, "1");
-    let _ = call_global(
-        scope,
-        global,
-        "_domRaw",
-        &[cmd.into(), ns.into(), s1.into()],
-    );
+        .map(|s| s.to_rust_string_lossy(scope))
+        .unwrap_or_else(|| "undefined".to_string());
+    let _ = super::bootstrap_d2::dom_raw_direct(scope, "set_focused", &nid_s, "1");
     // Set `:focus-visible` state BEFORE synchronously dispatching `focus` and
     // `focusin` so event listeners reading `getComputedStyle(el)` or
     // `el.matches(":focus-visible")` observe the updated state immediately.
@@ -223,16 +200,8 @@ webidl_cb!(fn cb_el_focus(scope, args) {
                 }
             }
         };
-        let nv = v8::Integer::new(scope, nid);
-        let tr = v8::Boolean::new(scope, true);
-        let vv = v8::Boolean::new(scope, visible);
-        let wk = v8::Integer::new(scope, if explicit_fv == Some(false) { -2 } else { -1 });
-        let _ = super::cssom_sheets_d1h::call_dom_state_op(
-            scope,
-            global,
-            "op_set_focus_visible",
-            &[nv.into(), tr.into(), vv.into(), wk.into()],
-        );
+        let wk = if explicit_fv == Some(false) { -2 } else { -1 };
+        let _ = with_dom_host_ref(scope, |h| h.set_focus_visible(nid, true, visible, wk));
     }
 
     if call_global(scope, global, "_ns_isTextEntry", &[this.into()])
@@ -302,7 +271,7 @@ webidl_cb!(fn cb_el_blur(scope, args) {
 
 fn popover_attr_value<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Value>> {
     let pk = v8_str(scope, "popover");
@@ -310,20 +279,13 @@ fn popover_attr_value<'s>(
     if !v.is_null() {
         return Some(v);
     }
-    let cmd = v8_str(scope, "attribute_names");
-    let nid = nid_val(scope, el);
-    if let Some(names) =
-        call_global(scope, global, "_domParse", &[cmd.into(), nid]).and_then(as_arr)
-    {
-        for i in 0..names.length() {
-            if let Some(nv) = names.get_index(scope, i).and_then(|x| x.to_string(scope)) {
-                if nv
-                    .to_rust_string_lossy(scope)
-                    .eq_ignore_ascii_case("popover")
-                {
-                    let hit = call_method(scope, el, "getAttribute", &[nv.into()])?;
-                    return if hit.is_null() { None } else { Some(hit) };
-                }
+    if let Some(nid_i) = nid_i32(scope, el) {
+        let names = with_dom_host_ref(scope, |h| h.attribute_names(nid_i)).unwrap_or_default();
+        for name in names {
+            if name.eq_ignore_ascii_case("popover") {
+                let nv = v8_str(scope, &name);
+                let hit = call_method(scope, el, "getAttribute", &[nv.into()])?;
+                return if hit.is_null() { None } else { Some(hit) };
             }
         }
     }
@@ -332,7 +294,7 @@ fn popover_attr_value<'s>(
 
 fn popover_remove_attr(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
 ) {
     let pk = v8_str(scope, "popover");
@@ -340,20 +302,13 @@ fn popover_remove_attr(
         let _ = call_method(scope, el, "removeAttribute", &[pk.into()]);
         return;
     }
-    let cmd = v8_str(scope, "attribute_names");
-    let nid = nid_val(scope, el);
-    if let Some(names) =
-        call_global(scope, global, "_domParse", &[cmd.into(), nid]).and_then(as_arr)
-    {
-        for i in 0..names.length() {
-            if let Some(nv) = names.get_index(scope, i).and_then(|x| x.to_string(scope)) {
-                if nv
-                    .to_rust_string_lossy(scope)
-                    .eq_ignore_ascii_case("popover")
-                {
-                    let _ = call_method(scope, el, "removeAttribute", &[nv.into()]);
-                    return;
-                }
+    if let Some(nid_i) = nid_i32(scope, el) {
+        let names = with_dom_host_ref(scope, |h| h.attribute_names(nid_i)).unwrap_or_default();
+        for name in names {
+            if name.eq_ignore_ascii_case("popover") {
+                let nv = v8_str(scope, &name);
+                let _ = call_method(scope, el, "removeAttribute", &[nv.into()]);
+                return;
             }
         }
     }
@@ -470,12 +425,8 @@ fn sync_popover_open(
     el: Local<'_, v8::Object>,
     open: bool,
 ) {
-    let nid = nid_val(scope, el);
-    if nid.is_number() {
-        if let Some(ops) = ops_obj(scope, global) {
-            let bv = v8::Boolean::new(scope, open);
-            let _ = call_method(scope, ops, "op_set_popover_open", &[nid, bv.into()]);
-        }
+    if let Some(nid_i) = nid_i32(scope, el) {
+        let _ = with_dom_host_ref(scope, |h| h.set_popover_open(nid_i, open));
     }
     super::bootstrap_d2::bump_mutation_epoch(scope, global);
 }
@@ -831,21 +782,14 @@ webidl_cb!(fn cb_ds_px_del(scope, args, mut rv) {
 webidl_cb!(fn cb_ds_px_keys(scope, args, mut rv) {
     let out = v8::Array::new(scope, 0);
     if let Some(el) = ds_elem(scope, args.data(), args.get(0)) {
-        let global = scope.get_current_context().global(scope);
-        let cmd = v8_str(scope, "attribute_names");
-        let nid = nid_val(scope, el);
-        if let Some(names) =
-            call_global(scope, global, "_domParse", &[cmd.into(), nid]).and_then(as_arr)
-        {
+        if let Some(nid_i) = nid_i32(scope, el) {
+            let names = with_dom_host_ref(scope, |h| h.attribute_names(nid_i)).unwrap_or_default();
             let mut oi = 0u32;
-            for i in 0..names.length() {
-                if let Some(ns) = names.get_index(scope, i).and_then(|v| v.to_string(scope)) {
-                    let s = ns.to_rust_string_lossy(scope);
-                    if s.starts_with("data-") {
-                        let cv = v8_str(scope, &data_attr_to_camel(&s));
-                        out.set_index(scope, oi, cv.into());
-                        oi += 1;
-                    }
+            for s in names {
+                if s.starts_with("data-") {
+                    let cv = v8_str(scope, &data_attr_to_camel(&s));
+                    out.set_index(scope, oi, cv.into());
+                    oi += 1;
                 }
             }
         }

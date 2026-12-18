@@ -268,19 +268,6 @@ pub(super) fn op_create_doctype(
     .raw() as i32
 }
 
-#[diting_op]
-#[string]
-pub(super) fn op_doctype_info(state: &OpState, nid: i32) -> String {
-    tree_node(state, nid, String::new, |_, n| match &n.data {
-        NodeData::Doctype {
-            name,
-            public_id,
-            system_id,
-        } => format!("{name}\x1f{public_id}\x1f{system_id}"),
-        _ => String::new(),
-    })
-}
-
 /// setAttribute in one typed crossing (Phase 5 刀11): the mutation-storm
 /// workload's hottest write (classList add/remove and style writes all
 /// funnel through here — 4 ops per mutation-loop iteration in the census).
@@ -413,21 +400,6 @@ pub(super) fn set_attribute_shared(
     set_attr_layout_triage_ref(&gsr, dom, nid, name, value, ns);
     let ns_opt = if ns.is_empty() { None } else { Some(ns) };
     super::dom_cmds::set_attribute_impl(&gsr, dom, nid, name, value, ns_opt)
-}
-
-#[diting_op]
-#[object]
-pub(super) fn op_remove_attribute(
-    state: &OpState,
-    nid: i32,
-    #[string] name: String,
-    has_ns: bool,
-    #[string] ns: String,
-) -> Result<SetAttrOutcome, deno_error::JsErrorBox> {
-    let gs = state.borrow::<SharedState>().clone();
-    Ok(SetAttrOutcome(remove_attribute_shared(
-        &gs, nid, &name, has_ns, &ns,
-    )))
 }
 
 pub(super) fn remove_attribute_shared(
@@ -597,11 +569,6 @@ pub(super) fn op_set_live_indeterminate(state: &OpState, nid: i32, indeterminate
     mutate_live_node(state, nid, |dom, id| {
         dom.with_node_mut(id, |n| n.set_live_indeterminate(indeterminate));
     });
-}
-
-#[diting_op]
-pub(super) fn op_set_popover_open(state: &OpState, nid: i32, open: bool) {
-    mutate_live_node(state, nid, |dom, id| dom.set_popover_open(id, open));
 }
 
 pub(super) fn get_scroll_axis_shared(
@@ -889,10 +856,6 @@ pub(super) fn op_dom_inner(gs_rc: &SharedState, cmd: String, arg1: String, arg2:
     if cmd == "font_table" {
         return crate::font_tables::lookup(&arg1, &arg2);
     }
-    if cmd == "set_document_title" {
-        gs_rc.borrow().document.set_title(&arg1);
-        return "null".into();
-    }
     #[cfg(feature = "screenshot")]
     drop_layout_on_write(gs_rc, &cmd, &arg1, &arg2);
     let (arg1, arg2) = match dom_cmd_mut_state(gs_rc, &cmd, arg1, arg2) {
@@ -1013,10 +976,7 @@ pub(super) fn drop_layout_on_write(gs: &SharedState, cmd: &str, arg1: &str, _arg
         }
         return;
     }
-    if matches!(
-        cmd,
-        "set_focused" | "set_selection" | "document_write_reset"
-    ) {
+    if matches!(cmd, "set_focused" | "set_selection") {
         gs.borrow().drop_layout();
     }
 }

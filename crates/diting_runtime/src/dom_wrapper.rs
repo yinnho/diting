@@ -56,7 +56,10 @@ pub(crate) const HTML_TAG_FORM: u8 = 11;
 pub(crate) const HTML_TAG_SELECT: u8 = 12;
 pub(crate) const HTML_TAG_SCRIPT: u8 = 17;
 pub(crate) const HTML_TAG_STYLE: u8 = 18;
+pub(crate) const HTML_TAG_LINK: u8 = 19;
+pub(crate) const HTML_TAG_HEAD: u8 = 21;
 pub(crate) const HTML_TAG_TEMPLATE: u8 = 26;
+pub(crate) const HTML_TAG_IFRAME: u8 = 28;
 
 macro_rules! define_known_html_tags {
     ($(($id:expr, $lo:literal, $up:literal)),* $(,)?) => {
@@ -708,6 +711,9 @@ pub(crate) struct DomWrapperTable {
     /// `0` = text/html, `1` = xhtml, `2` = xml) for zero-global `createElement`.
     main_doc_nid: i32,
     main_doc_ct_kind: i8,
+    /// Per-realm mirror of `ST_BINDS_EVER` (true once any scoped custom-element
+    /// registry binding has been registered in this realm).
+    ce_binds_ever: bool,
 }
 
 impl Default for DomWrapperTable {
@@ -730,6 +736,7 @@ impl DomWrapperTable {
             main_doc_is_html: -1,
             main_doc_nid: -1,
             main_doc_ct_kind: -1,
+            ce_binds_ever: false,
         }
     }
 
@@ -1037,6 +1044,7 @@ impl DomWrapperTable {
         self.main_doc_is_html = -1;
         self.main_doc_nid = -1;
         self.main_doc_ct_kind = -1;
+        self.ce_binds_ever = false;
         if let Ok(mut q) = self.pending_gc.try_borrow_mut() {
             q.clear();
         }
@@ -1275,6 +1283,18 @@ pub(crate) fn reset_cached_main_doc_info(scope: &v8::PinScope<'_, '_>) {
         t.main_doc_nid = -1;
         t.main_doc_ct_kind = -1;
         t.main_doc_is_html = -1;
+    });
+}
+
+#[inline]
+pub(crate) fn cached_ce_binds_ever_fast(scope: &v8::PinScope<'_, '_>) -> Option<bool> {
+    with_wrappers_ref(scope, |tbl| tbl.borrow().ce_binds_ever)
+}
+
+#[inline]
+pub(crate) fn set_cached_ce_binds_ever(scope: &v8::PinScope<'_, '_>) {
+    let _ = with_wrappers_ref(scope, |tbl| {
+        tbl.borrow_mut().ce_binds_ever = true;
     });
 }
 
@@ -1641,6 +1661,156 @@ mod tests {
         }
         fn anim_candidate_selectors(&self) -> Option<(String, String)> {
             None
+        }
+        fn shadow_root_of(&self, _: i32) -> i32 {
+            -1
+        }
+        fn shadow_root_meta(&self, _: i32) -> Option<crate::dom_host::DomShadowRootMeta> {
+            None
+        }
+        fn shadow_host_of(&self, _: i32) -> i32 {
+            -1
+        }
+        fn tree_scope_root(&self, _: i32) -> i32 {
+            -1
+        }
+        fn shadow_including_root(&self, _: i32) -> i32 {
+            -1
+        }
+        fn shadow_including_elements(&self, _: i32, _: &str) -> Vec<i32> {
+            Vec::new()
+        }
+        fn node_root(&self, nid: i32) -> i32 {
+            nid
+        }
+        fn compare_order(&self, _: i32, _: i32) -> i32 {
+            0
+        }
+        fn next_in_subtree(&self, _: i32, _: i32) -> i32 {
+            -1
+        }
+        fn prev_in_subtree(&self, _: i32, _: i32) -> i32 {
+            -1
+        }
+        fn next_after_subtree(&self, _: i32, _: i32) -> i32 {
+            -1
+        }
+        fn element_children(&self, _: i32) -> Vec<i32> {
+            Vec::new()
+        }
+        fn element_nav(&self, _: i32, kind: i32) -> i32 {
+            if matches!(kind, 0 | 3) {
+                0
+            } else {
+                -1
+            }
+        }
+        fn attribute_names(&self, _: i32) -> Vec<String> {
+            Vec::new()
+        }
+        fn clone_node(&self, _: i32, _: bool) -> i32 {
+            -1
+        }
+        fn template_contents(&self, _: i32) -> i32 {
+            -1
+        }
+        fn doctype_info(&self, _: i32) -> Option<(String, String, String)> {
+            None
+        }
+        fn inner_html(&self, _: i32) -> String {
+            String::new()
+        }
+        fn outer_html(&self, _: i32) -> String {
+            String::new()
+        }
+        fn get_html(&self, _: i32, _: bool, _: &[i32]) -> String {
+            String::new()
+        }
+        fn set_inner_html(&self, _: i32, _: &str, _: bool) -> crate::dom_host::DomHtmlWrite {
+            crate::dom_host::DomHtmlWrite::default()
+        }
+        fn create_document(&self) -> i32 {
+            -1
+        }
+        fn document_node_id(&self) -> i32 {
+            0
+        }
+        fn document_element(&self) -> i32 {
+            -1
+        }
+        fn document_referrer(&self) -> String {
+            String::new()
+        }
+        fn document_base_url(&self) -> String {
+            String::new()
+        }
+        fn document_encoding(&self) -> String {
+            "UTF-8".into()
+        }
+        fn document_content_type(&self) -> String {
+            String::new()
+        }
+        fn set_document_title(&self, _: &str) {}
+        fn document_write(&self, _: &str) -> Vec<(i32, i32)> {
+            Vec::new()
+        }
+        fn document_write_reset(&self) {}
+        fn current_script_nid(&self) -> i32 {
+            0
+        }
+        fn mark_script_started(&self, _: i32) -> bool {
+            false
+        }
+        fn named_lookup(&self, _: &str) -> Vec<i32> {
+            Vec::new()
+        }
+        fn named_lookup_ex(&self, _: &str, _: bool) -> Vec<(i32, bool)> {
+            Vec::new()
+        }
+        fn named_prime(&self) -> (Vec<String>, Vec<String>) {
+            (Vec::new(), Vec::new())
+        }
+        fn named_resolve_batch(&self, _: &[String]) -> Vec<crate::dom_host::DomNamedBatchItem> {
+            Vec::new()
+        }
+        fn set_live_value(&self, _: i32, _: &str) {}
+        fn set_popover_open(&self, _: i32, _: bool) {}
+        fn focus_state(&self) -> (i32, bool, bool) {
+            (-1, false, true)
+        }
+        fn set_focus_visible(&self, _: i32, _: bool, _: bool, _: i32) {}
+        fn ce_registry_alloc(&self) -> u32 {
+            1
+        }
+        fn ce_define_observed(&self, _: u32, _: &str, _: &[String]) {}
+        fn ce_query(&self, _: i32) -> (bool, bool, u32) {
+            (false, false, 0)
+        }
+        fn ce_mark(&self, _: i32, _: bool, _: bool, _: Option<u32>) {}
+        fn ce_bind(&self, _: i32, _: u32) {}
+        fn ce_bind_query(&self, _: i32) -> i64 {
+            -1
+        }
+        fn ce_upgrade_attrs(&self, _: i32) -> Vec<(String, String, Option<String>)> {
+            Vec::new()
+        }
+        fn dom_custom_prop(&self, _: i32, _: &str) -> String {
+            String::new()
+        }
+        fn dom_custom_props_all(&self, _: i32) -> Vec<(String, String)> {
+            Vec::new()
+        }
+        fn dom_custom_prop_for(&self, _: i32, _: &str, _: &str) -> String {
+            String::new()
+        }
+        fn dom_custom_props_all_for(&self, _: i32, _: &str) -> Vec<(String, String)> {
+            Vec::new()
+        }
+        fn registered_prop_info(&self, _: &str) -> Option<(String, bool, String)> {
+            None
+        }
+        fn registered_prop_names(&self) -> Vec<String> {
+            Vec::new()
         }
     }
 

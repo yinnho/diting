@@ -9,9 +9,8 @@ use std::mem::MaybeUninit;
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, v8_str};
-use super::bootstrap_d2::bump_mutation_epoch;
 use super::domcore_elem_ext_d2::popover_type_maybe_changed;
-use super::domcore_node_d2::{nid_i32, nid_val, ops_obj, v8_text_str};
+use super::domcore_node_d2::{nid_i32, nid_val, v8_text_str};
 use super::svg_values_d1q::svg_dmth;
 use crate::dom_host::{with_dom_host_ref, DomAttrWrite};
 use crate::dom_wrapper::{dom_node_nid_and_brand, DOM_BRAND_HTML};
@@ -245,54 +244,6 @@ pub(super) fn finish_class_name_write(
     }
 }
 
-fn handle_attr_op_result(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    this: Local<'_, v8::Object>,
-    ar_v: Local<'_, v8::Value>,
-    check_nd: bool,
-) -> Option<Local<'static, v8::Object>> {
-    let Ok(ar) = Local::<v8::Object>::try_from(ar_v) else {
-        return None;
-    };
-    if check_nd {
-        if let Some(nd) = get_prop(scope, ar, "nd").filter(|v| v.is_array()) {
-            let _ = call_global(scope, global, "_namedDelta", &[nd]);
-        }
-    }
-    if let Some(ce) = get_prop(scope, ar, "ce").and_then(|v| Local::<v8::Array>::try_from(v).ok()) {
-        let u = v8::undefined(scope);
-        let a1 = ce.get_index(scope, 1).unwrap_or_else(|| u.into());
-        let a2 = ce.get_index(scope, 2).unwrap_or_else(|| u.into());
-        let a3 = ce.get_index(scope, 3).unwrap_or_else(|| u.into());
-        let a4 = ce.get_index(scope, 4).unwrap_or_else(|| u.into());
-        let _ = call_global(
-            scope,
-            global,
-            "__diting_ceAttrInvoke",
-            &[this.into(), a1, a2, a3, a4],
-        );
-    }
-    if get_prop(scope, ar, "mo").is_some_and(|v| v.boolean_value(scope)) {
-        let _ = call_global(scope, global, "__moArm", &[]);
-    }
-    if let Some(sc) = get_prop(scope, ar, "sc").filter(|v| v.is_array()) {
-        super::domcore_sub_d2::enqueue_slotchange_nids(scope, global, sc);
-    }
-    None
-}
-
-#[inline]
-fn attr_result_connected(scope: &mut v8::PinScope<'_, '_>, ar_v: Local<'_, v8::Value>) -> bool {
-    if ar_v.is_boolean() {
-        return ar_v.boolean_value(scope);
-    }
-    if let Ok(ar) = Local::<v8::Object>::try_from(ar_v) {
-        return get_prop(scope, ar, "c").is_some_and(|v| v.boolean_value(scope));
-    }
-    false
-}
-
 #[inline]
 fn is_special_set_attr(n_str: &str) -> bool {
     match n_str.as_bytes().first().copied() {
@@ -403,7 +354,7 @@ fn set_element_attr_impl(
         None => (nid_i32(scope, this).filter(|&n| n >= 0), false),
     };
     let mut name_buf = [MaybeUninit::<u8>::uninit(); 128];
-    let Some((n_v_opt, n_str)) = normalize_html_attr_name_cow(
+    let Some((_, n_str)) = normalize_html_attr_name_cow(
         scope,
         global_opt,
         this,
@@ -419,57 +370,27 @@ fn set_element_attr_impl(
         let Some(val_s) = val_arg.to_string(scope) else {
             return;
         };
-        if let Some(nid) = nid_opt {
-            let mut val_buf = [MaybeUninit::<u8>::uninit(); 256];
-            let val_cow = val_s.to_rust_cow_lossy(scope, &mut val_buf);
-            if let Some(w) = with_dom_host_ref(scope, |h| h.set_attribute(nid, n_s, &val_cow, "")) {
-                if !w.has_reactions() && !w.sh {
-                    return;
-                }
-                let global = resolve_elem_global_opt(scope, global_opt, this);
-                if w.has_reactions() {
-                    handle_dom_attr_write(scope, global, this, &w, true);
-                }
-                if w.sh {
-                    let _ = call_global(
-                        scope,
-                        global,
-                        "__prepareInsertedStylesheetLink",
-                        &[this.into()],
-                    );
-                }
+        let Some(nid) = nid_opt else {
+            return;
+        };
+        let mut val_buf = [MaybeUninit::<u8>::uninit(); 256];
+        let val_cow = val_s.to_rust_cow_lossy(scope, &mut val_buf);
+        if let Some(w) = with_dom_host_ref(scope, |h| h.set_attribute(nid, n_s, &val_cow, "")) {
+            if !w.has_reactions() && !w.sh {
                 return;
             }
-        }
-        // Fallback when DomHost is unavailable.
-        let global = resolve_elem_global_opt(scope, global_opt, this);
-        bump_mutation_epoch(scope, global);
-        let Some(ops) = ops_obj(scope, global) else {
-            return;
-        };
-        let nid = nid_val(scope, this);
-        let n_v = n_v_opt.unwrap_or_else(|| v8_str(scope, n_s));
-        let emp = v8::String::empty(scope);
-        let Some(ar_v) = call_method(
-            scope,
-            ops,
-            "op_set_attribute",
-            &[nid, n_v.into(), val_s.into(), emp.into()],
-        ) else {
-            return;
-        };
-        handle_attr_op_result(scope, global, this, ar_v, true);
-        if Local::<v8::Object>::try_from(ar_v)
-            .ok()
-            .and_then(|ar| get_prop(scope, ar, "sh"))
-            .is_some_and(|v| v.boolean_value(scope))
-        {
-            let _ = call_global(
-                scope,
-                global,
-                "__prepareInsertedStylesheetLink",
-                &[this.into()],
-            );
+            let global = resolve_elem_global_opt(scope, global_opt, this);
+            if w.has_reactions() {
+                handle_dom_attr_write(scope, global, this, &w, true);
+            }
+            if w.sh {
+                let _ = call_global(
+                    scope,
+                    global,
+                    "__prepareInsertedStylesheetLink",
+                    &[this.into()],
+                );
+            }
         }
         return;
     }
@@ -530,39 +451,17 @@ fn set_element_attr_impl(
         && nid_opt
             .and_then(|nid| with_dom_host_ref(scope, |h| h.get_attribute(nid, "open").is_some()))
             .unwrap_or(false);
-    let host_write = nid_opt.and_then(|nid| {
+    let Some(w) = nid_opt.and_then(|nid| {
         let mut val_buf = [MaybeUninit::<u8>::uninit(); 256];
         let dom_val_str = dom_val_s.to_rust_cow_lossy(scope, &mut val_buf);
         with_dom_host_ref(scope, |h| h.set_attribute(nid, n_s, &dom_val_str, ""))
-    });
-    let (is_sh, is_conn) = if let Some(w) = host_write {
-        if w.has_reactions() {
-            handle_dom_attr_write(scope, global, this, &w, true);
-        }
-        (w.sh, w.conn)
-    } else {
-        bump_mutation_epoch(scope, global);
-        let Some(ops) = ops_obj(scope, global) else {
-            return;
-        };
-        let nid = nid_val(scope, this);
-        let n_v = n_v_opt.unwrap_or_else(|| v8_str(scope, n_s));
-        let emp = v8::String::empty(scope);
-        let Some(ar_v) = call_method(
-            scope,
-            ops,
-            "op_set_attribute",
-            &[nid, n_v.into(), dom_val_s.into(), emp.into()],
-        ) else {
-            return;
-        };
-        handle_attr_op_result(scope, global, this, ar_v, true);
-        let sh = Local::<v8::Object>::try_from(ar_v)
-            .ok()
-            .and_then(|ar| get_prop(scope, ar, "sh"))
-            .is_some_and(|v| v.boolean_value(scope));
-        (sh, attr_result_connected(scope, ar_v))
+    }) else {
+        return;
     };
+    if w.has_reactions() {
+        handle_dom_attr_write(scope, global, this, &w, true);
+    }
+    let (is_sh, is_conn) = (w.sh, w.conn);
     if n_s == "open" || n_s == "name" {
         super::dom_shims_d1d::on_details_attr_changed(
             scope,
@@ -752,7 +651,6 @@ pub(super) unsafe extern "C" fn cb_el_set_attr_ns(info: *const FunctionCallbackI
     else {
         return;
     };
-    let ns_s = v8_str(scope, norm_ns.as_deref().unwrap_or(""));
     let global = scope.get_current_context().global(scope);
     let local_lower = local_name.to_ascii_lowercase();
     let v_s = if super::trusted_types_d2::is_skip_attr_tt_check() {
@@ -775,33 +673,17 @@ pub(super) unsafe extern "C" fn cb_el_set_attr_ns(info: *const FunctionCallbackI
     };
     let ns_str = norm_ns.as_deref().unwrap_or("");
     let nid_opt = nid_i32(scope, this).filter(|&n| n >= 0);
-    let host_write = nid_opt.and_then(|nid| {
+    let Some(w) = nid_opt.and_then(|nid| {
         let mut v_buf = [MaybeUninit::<u8>::uninit(); 256];
         let v_rust = v_s.to_rust_cow_lossy(scope, &mut v_buf);
         with_dom_host_ref(scope, |h| h.set_attribute(nid, &qn_rust, &v_rust, ns_str))
-    });
-    let is_conn = if let Some(w) = host_write {
-        if w.has_reactions() {
-            handle_dom_attr_write(scope, global, this, &w, false);
-        }
-        w.conn
-    } else {
-        bump_mutation_epoch(scope, global);
-        let Some(ops) = ops_obj(scope, global) else {
-            return;
-        };
-        let nid = nid_val(scope, this);
-        let Some(ar_v) = call_method(
-            scope,
-            ops,
-            "op_set_attribute",
-            &[nid, n_s.into(), v_s.into(), ns_s.into()],
-        ) else {
-            return;
-        };
-        handle_attr_op_result(scope, global, this, ar_v, false);
-        attr_result_connected(scope, ar_v)
+    }) else {
+        return;
     };
+    if w.has_reactions() {
+        handle_dom_attr_write(scope, global, this, &w, false);
+    }
+    let is_conn = w.conn;
     let ln = qn_rust.to_ascii_lowercase();
     if ns_arg.is_null_or_undefined() && ln.starts_with("on") {
         super::domcore_elem_query_d2::invalidate_inline_handler(scope, global, this, &ln, true);
@@ -844,7 +726,7 @@ pub(crate) fn remove_element_attr_native(
         None => (nid_i32(scope, this).filter(|&n| n >= 0), false),
     };
     let mut name_buf = [MaybeUninit::<u8>::uninit(); 128];
-    let Some((n_v_opt, n_str)) = normalize_html_attr_name_cow(
+    let Some((_, n_str)) = normalize_html_attr_name_cow(
         scope,
         Some(global),
         this,
@@ -874,33 +756,15 @@ pub(crate) fn remove_element_attr_native(
         && nid_opt
             .and_then(|nid| with_dom_host_ref(scope, |h| h.get_attribute(nid, n_s).is_some()))
             .unwrap_or(false);
-    let host_write = nid_opt
-        .and_then(|nid| with_dom_host_ref(scope, |h| h.remove_attribute(nid, n_s, false, "")));
-    let is_conn = if let Some(w) = host_write {
-        if w.has_reactions() {
-            handle_dom_attr_write(scope, global, this, &w, true);
-        }
-        w.conn
-    } else {
-        bump_mutation_epoch(scope, global);
-        let Some(ops) = ops_obj(scope, global) else {
-            return;
-        };
-        let nid = nid_val(scope, this);
-        let n_v = n_v_opt.unwrap_or_else(|| v8_str(scope, n_s));
-        let bf = v8::Boolean::new(scope, false);
-        let emp = v8::String::empty(scope);
-        let Some(ar_v) = call_method(
-            scope,
-            ops,
-            "op_remove_attribute",
-            &[nid, n_v.into(), bf.into(), emp.into()],
-        ) else {
-            return;
-        };
-        handle_attr_op_result(scope, global, this, ar_v, true);
-        attr_result_connected(scope, ar_v)
+    let Some(w) = nid_opt
+        .and_then(|nid| with_dom_host_ref(scope, |h| h.remove_attribute(nid, n_s, false, "")))
+    else {
+        return;
     };
+    if w.has_reactions() {
+        handle_dom_attr_write(scope, global, this, &w, true);
+    }
+    let is_conn = w.conn;
     if n_s == "open" {
         super::html_dialog_d2::on_dialog_open_attr_removed(scope, global, this);
         super::dom_shims_d1d::on_details_attr_changed(
@@ -1025,17 +889,17 @@ pub(super) unsafe extern "C" fn cb_el_get_attr_names(info: *const FunctionCallba
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let cmd = v8_str(scope, "attribute_names");
-    let nid = nid_val(scope, args.this());
-    let Some(res) = call_global(scope, global, "_domParse", &[cmd.into(), nid]) else {
+    let Some(nid_i) = nid_i32(scope, args.this()) else {
+        super::convert::illegal_invocation(scope);
         return;
     };
-    if res.boolean_value(scope) {
-        rv.set(res);
-    } else {
-        rv.set(v8::Array::new(scope, 0).into());
+    let names = with_dom_host_ref(scope, |h| h.attribute_names(nid_i)).unwrap_or_default();
+    let out = v8::Array::new(scope, names.len() as i32);
+    for (i, n) in names.iter().enumerate() {
+        let s = v8_str(scope, n);
+        out.set_index(scope, i as u32, s.into());
     }
+    rv.set(out.into());
 }
 
 pub(super) unsafe extern "C" fn cb_el_has_attr(info: *const FunctionCallbackInfo) {

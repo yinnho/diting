@@ -164,6 +164,62 @@ unsafe extern "C" fn cb_epoch_set(info: *const FunctionCallbackInfo) {
     }
 }
 
+fn is_dom_mutation_cmd(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "set_inner_html"
+            | "set_html_unsafe"
+            | "set_contextual_fragment"
+            | "document_write_reset"
+            | "ext_sheet_put"
+            | "set_media_env"
+            | "set_viewport"
+            | "set_focused"
+            | "set_hover"
+            | "set_active"
+            | "set_css_target"
+    )
+}
+
+/// Direct Rust-to-Rust `DomHost::dom_raw` entry point for cold `op_dom`
+/// sub-commands, bumping the mutation epoch when `cmd` mutates layout/DOM
+/// state — zero V8 `global._domRaw` lookup or `Function::call`.
+pub(crate) fn dom_raw_direct(
+    scope: &mut v8::PinScope<'_, '_>,
+    cmd: &str,
+    a1: &str,
+    a2: &str,
+) -> Option<String> {
+    let mut_cmd = is_dom_mutation_cmd(cmd);
+    crate::dom_host::with_dom_host_ref(scope, |h| {
+        if mut_cmd {
+            h.bump_mutation_epoch();
+        }
+        h.dom_raw(cmd, a1, a2)
+    })
+}
+
+/// Direct Rust-to-Rust JSON-parsed `DomHost::dom_raw` helper — replaces
+/// `call_global(..., "_domParse", ...)` for any remaining cold JSON commands.
+#[allow(dead_code)]
+pub(crate) fn dom_parse_direct<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    cmd: &str,
+    a1: &str,
+    a2: &str,
+) -> Option<Local<'s, v8::Value>> {
+    let raw = dom_raw_direct(scope, cmd, a1, a2)?;
+    let s = v8_str(scope, &raw);
+    v8::tc_scope!(let tc, scope);
+    match v8::json::parse(tc, s) {
+        Some(v) => Some(v),
+        None => {
+            tc.reset();
+            None
+        }
+    }
+}
+
 fn dom_raw_exec<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
