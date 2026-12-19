@@ -5,14 +5,15 @@ use super::blob_form_d1e::{get_prop, set_prop, v8_str};
 use super::convert::{
     dom_string, req_iface, req_node_arg, req_node_off_arg, throw_dom_exception, unsigned_short,
 };
-use super::finalize_window::wm_get;
 use super::range_d1n::{
     common_ancestor, latch_range_realm_from_doc, node_type, register_live_range_node,
     rng_check_offset, rng_cmp, rng_cmp_same_tree, rng_node_index, rng_node_length, rng_order,
     rng_root_nid, rng_same, slice_utf16, walk_range_text,
 };
+use super::selection_d1n::PRIV_SEL_RAW;
 use super::v8_util::{
-    as_arr, as_obj, idx_obj, prop_bool, prop_fn, prop_obj, prop_str_lossy, prop_u32, webidl_cb,
+    as_arr, as_obj, idx_obj, priv_get, prop_bool, prop_fn, prop_obj, prop_str_lossy, prop_u32,
+    webidl_cb,
 };
 use super::value_families::{call_method, require_args};
 use v8::Local;
@@ -653,10 +654,9 @@ pub(super) fn is_in_flattened_tree(
 pub(super) fn sel_cross_tree_range<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
-    sel_raw: Local<'_, v8::Object>,
     self_obj: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    let raw = wm_get(scope, sel_raw, self_obj.into()).and_then(as_arr)?;
+    let raw = priv_get(scope, self_obj, PRIV_SEL_RAW).and_then(as_arr)?;
     let b = idx_obj(scope, raw, 0)?;
     let bo = raw.get_index(scope, 1)?;
     let x = idx_obj(scope, raw, 2)?;

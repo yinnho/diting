@@ -8,8 +8,8 @@ use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str}
 use super::clone_worker_d1h::structured_clone_with_transfer_ports;
 use super::dom_shims_d1c::install_hidden_val;
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_ctor, mk_fn};
-use super::finalize_window::{make_native_fn, wm_get, wm_set};
-use super::tail_dom_canvas::{alloc_patch_slot, new_wm};
+use super::finalize_window::make_native_fn;
+use super::tail_dom_canvas::alloc_patch_slot;
 
 crate::webidl::v8_util::ext_refs!(=>
     cb_mp_ctor, cb_mp_on_get, cb_mp_on_set, cb_mp_method, cb_mc_ctor, cb_mp_default_deliver,
@@ -20,7 +20,7 @@ crate::webidl::v8_util::ext_refs!(=>
 const STALL_MS: f64 = 5000.0;
 
 // Shared state slot layout (Array len 5):
-// 0: port_state WeakMap (MessagePort -> Array[deliver, onmessage, onmessageerror, other, started, closed, queue, pending, inflight, inflightT, incWin, neutered])
+// 0: unused (MessagePort state migrated to PRIV_MP_REC)
 // 1: port_reg Set (live MessagePort instances)
 // 2: sweep_armed (Boolean)
 // 3: orig_recover (Function | Null)
@@ -42,20 +42,19 @@ fn mp_slot_of(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -
 
 use super::v8_util::{
     as_arr, as_obj, as_set, idx_arr, idx_bool, idx_f64, idx_fn, idx_i32, idx_obj, idx_set,
-    idx_str_lossy, prop_f64, prop_fn, prop_i32, prop_obj, read_slot_arr as mp_state, set_prop_bool,
-    set_prop_f64, set_prop_i32, set_prop_str, webidl_cb,
+    idx_str_lossy, priv_get, priv_set, prop_f64, prop_fn, prop_i32, prop_obj,
+    read_slot_arr as mp_state, set_prop_bool, set_prop_f64, set_prop_i32, set_prop_str, webidl_cb,
 };
+
+const PRIV_MP_REC: &[u8] = b"diting#mp_rec";
 
 fn mp_rec<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    slot: i32,
+    _global: Local<'_, v8::Object>,
+    _slot: i32,
     port: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Array>> {
-    let wm = mp_state(scope, global, slot)?
-        .get_index(scope, 0)
-        .and_then(as_obj)?;
-    wm_get(scope, wm, port.into()).and_then(as_arr)
+    priv_get(scope, port, PRIV_MP_REC).and_then(as_arr)
 }
 
 pub(crate) fn is_port_neutered(
@@ -709,8 +708,8 @@ webidl_cb!(fn cb_mp_ctor(scope, args, mut rv) {
     rec.set_index(scope, 10, inc);
     rec.set_index(scope, 11, fv.into());
     rec.set_index(scope, 12, nv.into());
-    if let Some(wm) = st.and_then(|s| s.get_index(scope, 0)).and_then(as_obj) {
-        wm_set(scope, wm, args.this().into(), rec.into());
+    if st.is_some() {
+        priv_set(scope, args.this(), PRIV_MP_REC, rec.into());
     }
     set_prop(scope, args.this(), "_pending", p.into());
     rv.set(args.this().into());
@@ -1046,14 +1045,13 @@ webidl_cb!(fn cb_mp_recover_wrap(scope, args, mut rv) {
 
 pub fn install_message_port(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     let state = v8::Array::new(scope, 5);
-    let wm = new_wm(scope, global).unwrap();
     let reg = v8::Set::new(scope);
     let fv = v8::Boolean::new(scope, false);
     let orig_rec = get_prop(scope, global, "__diting_mt_recover_termination")
         .filter(|v| v.is_function())
         .unwrap_or_else(|| v8::null(scope).into());
     let mint = v8::Object::new(scope);
-    state.set_index(scope, 0, wm.into());
+    state.set_index(scope, 0, v8::null(scope).into());
     state.set_index(scope, 1, reg.into());
     state.set_index(scope, 2, fv.into());
     state.set_index(scope, 3, orig_rec);

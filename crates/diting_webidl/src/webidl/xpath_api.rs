@@ -4,11 +4,15 @@
 
 use super::convert::{dom_string, fail, illegal_invocation, new_dom_exception, unsigned_long};
 use super::finalize::obj_helpers;
-use super::finalize_window::{
-    alloc_patch_slot, define_accessor, make_native_fn, new_weak_map, read_patch_slot, wm_get,
-    wm_set,
+use super::finalize_window::{alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot};
+use super::v8_util::{
+    as_arr, as_obj, idx_arr, idx_i32, istr, priv_get_obj, priv_get_val, priv_get_val_obj, priv_set,
+    webidl_cb,
 };
-use super::v8_util::{as_arr, as_obj, idx_arr, idx_i32, istr, webidl_cb};
+
+pub(super) const PRIV_XPATH_RES: &[u8] = b"diting#xpath_res";
+const PRIV_XPATH_EXPR: &[u8] = b"diting#xpath_expr";
+const PRIV_XPATH_EVAL: &[u8] = b"diting#xpath_eval";
 use super::value_families::{
     build_iface, define_method_on, is_instance_of_global, object_create, require_args, require_new,
     seal_iface,
@@ -38,16 +42,11 @@ const XPATH_CONSTS: &[(&str, i32)] = &[
 
 fn rslot<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    ctx: Local<'_, v8::Array>,
+    _ctx: Local<'_, v8::Array>,
     this: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
-    if this.is_object() {
-        if let Some(o) = ctx_obj(scope, ctx, 1)
-            .and_then(|wm| wm_get(scope, wm, this))
-            .and_then(as_obj)
-        {
-            return Some(o);
-        }
+    if let Some(o) = priv_get_val_obj(scope, this, PRIV_XPATH_RES) {
+        return Some(o);
     }
     illegal_invocation(scope);
     None
@@ -144,8 +143,7 @@ fn do_create_expression<'s>(
         rk.into(),
         resolver.unwrap_or_else(|| v8::null(scope).into()),
     );
-    let expr_wm = ctx_obj(scope, ctx, 2)?;
-    wm_set(scope, expr_wm, e.into(), slot.into());
+    priv_set(scope, e, PRIV_XPATH_EXPR, slot.into());
     Some(e.into())
 }
 
@@ -200,13 +198,8 @@ webidl_cb!(fn cb_xpath_eval_ctor(scope, args) {
     if !require_new(scope, &args, "Failed to construct 'XPathEvaluator'") {
         return;
     }
-    if let Some(wm) = read_patch_slot(scope, args.data())
-        .and_then(as_arr)
-        .and_then(|ctx| ctx_obj(scope, ctx, 3))
-    {
-        let tv: Local<v8::Value> = v8::Boolean::new(scope, true).into();
-        wm_set(scope, wm, args.this().into(), tv);
-    }
+    let tv: Local<v8::Value> = v8::Boolean::new(scope, true).into();
+    priv_set(scope, args.this(), PRIV_XPATH_EVAL, tv);
 });
 
 webidl_cb!(
@@ -398,14 +391,7 @@ webidl_cb!(fn cb_xpath_expr_evaluate(scope, args, mut rv) {
     let Some(ctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
-    let this_v: Local<v8::Value> = args.this().into();
-    let Some(s) = this_v
-        .is_object()
-        .then(|| ctx_obj(scope, ctx, 2))
-        .flatten()
-        .and_then(|wm| wm_get(scope, wm, this_v))
-        .and_then(as_obj)
-    else {
+    let Some(s) = priv_get_obj(scope, args.this(), PRIV_XPATH_EXPR) else {
         illegal_invocation(scope);
         return;
     };
@@ -510,11 +496,7 @@ webidl_cb!(
             return;
         }
         let this_v: Local<v8::Value> = args.this().into();
-        let branded = this_v.is_object()
-            && ctx_obj(scope, ctx, 3)
-                .and_then(|wm| wm_get(scope, wm, this_v))
-                .map(|v| v.is_true())
-                .unwrap_or(false);
+        let branded = priv_get_val(scope, this_v, PRIV_XPATH_EVAL).is_some_and(|v| v.is_true());
         if !branded {
             illegal_invocation(scope);
             return;
@@ -537,13 +519,6 @@ webidl_cb!(
 
 pub fn install_xpath_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let Some(h) = obj_helpers(scope, global) else {
-        return;
-    };
-    let (Some(res_wm), Some(expr_wm), Some(eval_wm)) = (
-        new_weak_map(scope, global),
-        new_weak_map(scope, global),
-        new_weak_map(scope, global),
-    ) else {
         return;
     };
 
@@ -581,9 +556,9 @@ pub fn install_xpath_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
 
     let ctx = v8::Array::new(scope, 7);
     ctx.set_index(scope, 0, state.into());
-    ctx.set_index(scope, 1, res_wm.into());
-    ctx.set_index(scope, 2, expr_wm.into());
-    ctx.set_index(scope, 3, eval_wm.into());
+    ctx.set_index(scope, 1, v8::null(scope).into());
+    ctx.set_index(scope, 2, v8::null(scope).into());
+    ctx.set_index(scope, 3, v8::null(scope).into());
     ctx.set_index(scope, 4, rp.into());
     ctx.set_index(scope, 5, xep.into());
     ctx.set_index(scope, 6, noop.into());

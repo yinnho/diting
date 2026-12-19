@@ -7,14 +7,12 @@ use super::audio_ctx_d1n::{
 };
 use super::audio_nodes_d1n::{
     cb_ab_acc, cb_ab_ctor, cb_ab_method, cb_an_connect, ctx_bag, def_acc_on, def_non_enum,
-    make_audio_node, ST_AB_BAG, ST_CTX_BAG, ST_OAC_EV_BUF,
+    make_audio_node,
 };
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
 use super::convert::{throw_dom_exception, throw_type_error};
-use super::finalize_window::{alloc_patch_slot, make_native_fn, new_weak_map, read_patch_slot};
-use super::v8_util::{
-    as_arr, as_obj, idx_i32, prop_bool, prop_fn, prop_obj, prop_u32, set_prop_i32, webidl_cb,
-};
+use super::finalize_window::make_native_fn;
+use super::v8_util::{as_obj, prop_bool, prop_fn, prop_obj, prop_u32, set_prop_i32, webidl_cb};
 use super::value_families::{
     build_iface, build_sub_iface, call_method, object_create, reflect_construct, seal_iface,
 };
@@ -28,8 +26,8 @@ webidl_cb!(pub(super) fn cb_ac_ctor(scope, global, args, mut rv) {
     let Some(this) = as_obj(self_v) else {
         return;
     };
-    init_base_audio_ctx(scope, global, args.data(), this);
-    if let Some(b) = ctx_bag(scope, args.data(), this.into()) {
+    init_base_audio_ctx(scope, global, this);
+    if let Some(b) = ctx_bag(scope, this.into()) {
         if let Some(opt) = as_obj(args.get(0)) {
             if let Some(sr) = get_prop(scope, opt, "sampleRate") {
                 if sr.boolean_value(scope) {
@@ -49,44 +47,38 @@ webidl_cb!(pub(super) fn cb_ac_ctor(scope, global, args, mut rv) {
     rv.set(this.into());
 });
 
-// AudioContext accessors & methods: [slot, op]
+// AudioContext accessors & methods: op
 // 0=baseLatency, 1=outputLatency, 2=get onerror, 3=set onerror,
 // 4=close, 5=createMediaElementSource, 6=createMediaStreamDestination,
 // 7=createMediaStreamSource, 8=getOutputTimestamp, 9=resume, 10=suspend
 webidl_cb!(pub(super) fn cb_ac_acc_method(scope, global, args, mut rv) {
     let this = args.this();
-    let Some(cfg) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let Some(slot_v) = cfg.get_index(scope, 0) else {
-        return;
-    };
-    let op = idx_i32(scope, cfg, 1).unwrap_or(-1);
+    let op = args.data().int32_value(scope).unwrap_or(-1);
 
     match op {
         0 => {
-            if let Some(b) = ctx_bag(scope, slot_v, this.into()) {
+            if let Some(b) = ctx_bag(scope, this.into()) {
                 if let Some(v) = get_prop(scope, b, "baseLatency") {
                     rv.set(v);
                 }
             }
         }
         1 => {
-            if let Some(b) = ctx_bag(scope, slot_v, this.into()) {
+            if let Some(b) = ctx_bag(scope, this.into()) {
                 if let Some(v) = get_prop(scope, b, "outputLatency") {
                     rv.set(v);
                 }
             }
         }
         2 => {
-            if let Some(b) = ctx_bag(scope, slot_v, this.into()) {
+            if let Some(b) = ctx_bag(scope, this.into()) {
                 if let Some(v) = get_prop(scope, b, "onerror") {
                     rv.set(v);
                 }
             }
         }
         3 => {
-            if let Some(b) = ctx_bag(scope, slot_v, this.into()) {
+            if let Some(b) = ctx_bag(scope, this.into()) {
                 set_prop(scope, b, "onerror", args.get(0));
             }
         }
@@ -96,7 +88,7 @@ webidl_cb!(pub(super) fn cb_ac_acc_method(scope, global, args, mut rv) {
                 9 => "running",
                 _ => "suspended",
             };
-            ctx_set_state(scope, global, slot_v, this, st);
+            ctx_set_state(scope, global, this, st);
             if let Some(pc) = prop_obj(scope, global, "Promise") {
                 if let Some(pr) = call_method(scope, pc, "resolve", &[]) {
                     rv.set(pr);
@@ -121,7 +113,6 @@ webidl_cb!(pub(super) fn cb_ac_acc_method(scope, global, args, mut rv) {
             if let Some(n) = make_audio_node(
                 scope,
                 global,
-                slot_v,
                 this.into(),
                 Some("MediaElementAudioSourceNode"),
                 &[("mediaElement", el)],
@@ -146,7 +137,6 @@ webidl_cb!(pub(super) fn cb_ac_acc_method(scope, global, args, mut rv) {
                     if let Some(n) = make_audio_node(
                         scope,
                         global,
-                        slot_v,
                         this.into(),
                         Some("MediaStreamAudioDestinationNode"),
                         &[("stream", stream.into())],
@@ -174,7 +164,6 @@ webidl_cb!(pub(super) fn cb_ac_acc_method(scope, global, args, mut rv) {
             if let Some(n) = make_audio_node(
                 scope,
                 global,
-                slot_v,
                 this.into(),
                 Some("MediaStreamAudioSourceNode"),
                 &[("mediaStream", s)],
@@ -195,16 +184,10 @@ webidl_cb!(pub(super) fn cb_ac_acc_method(scope, global, args, mut rv) {
     }
 });
 
-// OfflineAudioContext ctor + methods: [slot, op]
+// OfflineAudioContext ctor + methods: op
 // 0=ctor, 1=get oncomplete, 2=set oncomplete, 3=get length, 4=resume, 5=startRendering, 6=suspend
 webidl_cb!(pub(super) fn cb_oac_ctor_method(scope, global, args, mut rv) {
-    let Some(cfg) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let Some(slot_v) = cfg.get_index(scope, 0) else {
-        return;
-    };
-    let op = idx_i32(scope, cfg, 1).unwrap_or(-1);
+    let op = args.data().int32_value(scope).unwrap_or(-1);
 
     match op {
         0 => {
@@ -216,7 +199,7 @@ webidl_cb!(pub(super) fn cb_oac_ctor_method(scope, global, args, mut rv) {
             let Some(this) = as_obj(self_v) else {
                 return;
             };
-            init_base_audio_ctx(scope, global, slot_v, this);
+            init_base_audio_ctx(scope, global, this);
             let pre = "Failed to construct 'OfflineAudioContext': ";
             if args.length() == 0 {
                 throw_type_error(
@@ -339,7 +322,7 @@ webidl_cb!(pub(super) fn cb_oac_ctor_method(scope, global, args, mut rv) {
                 );
                 return;
             }
-            if let Some(b) = ctx_bag(scope, slot_v, this.into()) {
+            if let Some(b) = ctx_bag(scope, this.into()) {
                 let cnv = v8::Number::new(scope, cn);
                 let lnv = v8::Number::new(scope, ln);
                 let rnv = v8::Number::new(scope, rn);
@@ -352,26 +335,26 @@ webidl_cb!(pub(super) fn cb_oac_ctor_method(scope, global, args, mut rv) {
             rv.set(this.into());
         }
         1 => {
-            if let Some(b) = ctx_bag(scope, slot_v, args.this().into()) {
+            if let Some(b) = ctx_bag(scope, args.this().into()) {
                 if let Some(v) = get_prop(scope, b, "oncomplete") {
                     rv.set(v);
                 }
             }
         }
         2 => {
-            if let Some(b) = ctx_bag(scope, slot_v, args.this().into()) {
+            if let Some(b) = ctx_bag(scope, args.this().into()) {
                 set_prop(scope, b, "oncomplete", args.get(0));
             }
         }
         3 => {
-            if let Some(b) = ctx_bag(scope, slot_v, args.this().into()) {
+            if let Some(b) = ctx_bag(scope, args.this().into()) {
                 if let Some(v) = get_prop(scope, b, "length") {
                     rv.set(v);
                 }
             }
         }
         4 => {
-            ctx_set_state(scope, global, slot_v, args.this(), "running");
+            ctx_set_state(scope, global, args.this(), "running");
             if let Some(pc) = prop_obj(scope, global, "Promise") {
                 if let Some(pr) = call_method(scope, pc, "resolve", &[]) {
                     rv.set(pr);
@@ -381,7 +364,7 @@ webidl_cb!(pub(super) fn cb_oac_ctor_method(scope, global, args, mut rv) {
         5 => {
             // startRendering()
             let this = args.this();
-            let Some(b) = ctx_bag(scope, slot_v, this.into()) else {
+            let Some(b) = ctx_bag(scope, this.into()) else {
                 return;
             };
             let nc = get_prop(scope, b, "numberOfChannels")
@@ -486,12 +469,11 @@ webidl_cb!(pub(super) fn cb_oac_ctor_method(scope, global, args, mut rv) {
                     }
                 }
             }
-            let mcfg = v8::Array::new(scope, 4);
+            let mcfg = v8::Array::new(scope, 3);
             let k1 = v8::Integer::new(scope, 1);
             mcfg.set_index(scope, 0, k1.into());
-            mcfg.set_index(scope, 1, slot_v);
-            mcfg.set_index(scope, 2, this.into());
-            mcfg.set_index(scope, 3, buf_v);
+            mcfg.set_index(scope, 1, this.into());
+            mcfg.set_index(scope, 2, buf_v);
             if let Some(cb) = make_native_fn(scope, cb_ctx_statechange_mt, "", 0, Some(mcfg.into()))
             {
                 if let Some(pc) = prop_obj(scope, global, "Promise") {
@@ -530,47 +512,25 @@ webidl_cb!(pub(super) fn cb_oac_ctor_method(scope, global, args, mut rv) {
     }
 });
 
-fn mk_op_slot<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
+pub(crate) fn install_audio_contexts(
+    scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
-    slot: Local<'_, v8::Value>,
-    op: i32,
-) -> Local<'s, v8::Value> {
-    let a = v8::Array::new(scope, 2);
-    a.set_index(scope, 0, slot);
-    let ov = v8::Integer::new(scope, op);
-    a.set_index(scope, 1, ov.into());
-    alloc_patch_slot(scope, global, a.into())
-}
-
-pub(crate) fn install_audio_contexts<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-) -> Option<Local<'s, v8::Value>> {
-    let state = v8::Array::new(scope, 4);
-    for idx in [ST_AB_BAG, ST_CTX_BAG, ST_OAC_EV_BUF] {
-        let wm = new_weak_map(scope, global)?;
-        state.set_index(scope, idx, wm.into());
-    }
-    let slot = alloc_patch_slot(scope, global, state.into());
-
-    if let Some(cf) = make_native_fn(scope, cb_an_connect, "connect", 1, Some(slot)) {
+) {
+    if let Some(cf) = make_native_fn(scope, cb_an_connect, "connect", 1, None) {
         let k = v8_str(scope, "__diting_anConnect");
         let _ =
             global.define_own_property(scope, k.into(), cf.into(), PropertyAttribute::DONT_ENUM);
     }
 
     // AudioBuffer
-    if let Some((ctor, proto)) =
-        build_iface(scope, global, "AudioBuffer", 1, cb_ab_ctor, Some(slot))
-    {
+    if let Some((ctor, proto)) = build_iface(scope, global, "AudioBuffer", 1, cb_ab_ctor, None) {
         for (name, op) in [
             ("length", 0),
             ("duration", 1),
             ("sampleRate", 2),
             ("numberOfChannels", 3),
         ] {
-            let os = mk_op_slot(scope, global, slot, op);
+            let os: Local<v8::Value> = v8::Integer::new(scope, op).into();
             let gn = format!("get {name}");
             if let Some(gf) = make_native_fn(scope, cb_ab_acc, &gn, 0, Some(os)) {
                 def_acc_on(scope, global, proto, name, gf, None);
@@ -581,7 +541,7 @@ pub(crate) fn install_audio_contexts<'s>(
             ("copyToChannel", 2, 1),
             ("getChannelData", 1, 2),
         ] {
-            let os = mk_op_slot(scope, global, slot, op);
+            let os: Local<v8::Value> = v8::Integer::new(scope, op).into();
             if let Some(f) = make_native_fn(scope, cb_ab_method, name, len, Some(os)) {
                 let k = v8_str(scope, name);
                 let _ =
@@ -601,7 +561,7 @@ pub(crate) fn install_audio_contexts<'s>(
         0,
         "EventTarget",
         cb_bac_ctor,
-        Some(slot),
+        None,
     ) {
         for (name, gop, sop) in [
             ("destination", 0, None),
@@ -611,11 +571,11 @@ pub(crate) fn install_audio_contexts<'s>(
             ("state", 4, None),
             ("onstatechange", 5, Some(6)),
         ] {
-            let gos = mk_op_slot(scope, global, slot, gop);
+            let gos: Local<v8::Value> = v8::Integer::new(scope, gop).into();
             let gn = format!("get {name}");
             if let Some(gf) = make_native_fn(scope, cb_bac_acc, &gn, 0, Some(gos)) {
                 let sf = sop.and_then(|so| {
-                    let sos = mk_op_slot(scope, global, slot, so);
+                    let sos: Local<v8::Value> = v8::Integer::new(scope, so).into();
                     let sn = format!("set {name}");
                     make_native_fn(scope, cb_bac_acc, &sn, 1, Some(sos))
                 });
@@ -644,7 +604,7 @@ pub(crate) fn install_audio_contexts<'s>(
             ("decodeAudioData", 1, 18),
         ];
         for (name, len, op) in methods {
-            let os = mk_op_slot(scope, global, slot, op);
+            let os: Local<v8::Value> = v8::Integer::new(scope, op).into();
             if let Some(f) = make_native_fn(scope, cb_bac_method, name, len, Some(os)) {
                 let k = v8_str(scope, name);
                 let _ =
@@ -664,18 +624,18 @@ pub(crate) fn install_audio_contexts<'s>(
         0,
         "BaseAudioContext",
         cb_ac_ctor,
-        Some(slot),
+        None,
     ) {
         for (name, gop, sop) in [
             ("baseLatency", 0, None),
             ("outputLatency", 1, None),
             ("onerror", 2, Some(3)),
         ] {
-            let gos = mk_op_slot(scope, global, slot, gop);
+            let gos: Local<v8::Value> = v8::Integer::new(scope, gop).into();
             let gn = format!("get {name}");
             if let Some(gf) = make_native_fn(scope, cb_ac_acc_method, &gn, 0, Some(gos)) {
                 let sf = sop.and_then(|so| {
-                    let sos = mk_op_slot(scope, global, slot, so);
+                    let sos: Local<v8::Value> = v8::Integer::new(scope, so).into();
                     let sn = format!("set {name}");
                     make_native_fn(scope, cb_ac_acc_method, &sn, 1, Some(sos))
                 });
@@ -691,7 +651,7 @@ pub(crate) fn install_audio_contexts<'s>(
             ("resume", 0, 9),
             ("suspend", 0, 10),
         ] {
-            let os = mk_op_slot(scope, global, slot, op);
+            let os: Local<v8::Value> = v8::Integer::new(scope, op).into();
             if let Some(f) = make_native_fn(scope, cb_ac_acc_method, name, len, Some(os)) {
                 let k = v8_str(scope, name);
                 let _ =
@@ -704,7 +664,7 @@ pub(crate) fn install_audio_contexts<'s>(
     }
 
     // OfflineAudioContext extends BaseAudioContext
-    let oac_ctor_slot = mk_op_slot(scope, global, slot, 0);
+    let oac_ctor_op: Local<v8::Value> = v8::Integer::new(scope, 0).into();
     if let Some((ctor, proto)) = build_sub_iface(
         scope,
         global,
@@ -712,17 +672,17 @@ pub(crate) fn install_audio_contexts<'s>(
         1,
         "BaseAudioContext",
         cb_oac_ctor_method,
-        Some(oac_ctor_slot),
+        Some(oac_ctor_op),
     ) {
-        let g1 = mk_op_slot(scope, global, slot, 1);
-        let s2 = mk_op_slot(scope, global, slot, 2);
+        let g1: Local<v8::Value> = v8::Integer::new(scope, 1).into();
+        let s2: Local<v8::Value> = v8::Integer::new(scope, 2).into();
         if let (Some(gf), Some(sf)) = (
             make_native_fn(scope, cb_oac_ctor_method, "get oncomplete", 0, Some(g1)),
             make_native_fn(scope, cb_oac_ctor_method, "set oncomplete", 1, Some(s2)),
         ) {
             def_acc_on(scope, global, proto, "oncomplete", gf, Some(sf));
         }
-        let g3 = mk_op_slot(scope, global, slot, 3);
+        let g3: Local<v8::Value> = v8::Integer::new(scope, 3).into();
         if let Some(gf) = make_native_fn(scope, cb_oac_ctor_method, "get length", 0, Some(g3)) {
             def_acc_on(scope, global, proto, "length", gf, None);
         }
@@ -731,7 +691,7 @@ pub(crate) fn install_audio_contexts<'s>(
             ("startRendering", 0, 5),
             ("suspend", 1, 6),
         ] {
-            let os = mk_op_slot(scope, global, slot, op);
+            let os: Local<v8::Value> = v8::Integer::new(scope, op).into();
             if let Some(f) = make_native_fn(scope, cb_oac_ctor_method, name, len, Some(os)) {
                 let k = v8_str(scope, name);
                 let _ =
@@ -742,6 +702,4 @@ pub(crate) fn install_audio_contexts<'s>(
         let _ = call_global(scope, global, "_markNative", &[ctor.into()]);
         let _ = call_global(scope, global, "_markNativeProto", &[proto.into()]);
     }
-
-    Some(slot)
 }

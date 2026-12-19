@@ -4,8 +4,7 @@
 use super::convert::{dom_string, fail, illegal_invocation};
 use super::finalize::{get_proto, obj_helpers};
 use super::finalize_window::{
-    alloc_patch_slot, define_accessor, make_native_fn, new_weak_map, read_patch_slot, wm_get,
-    wm_set, RawCb,
+    alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, RawCb,
 };
 use super::value_families::{
     build_iface, call_method, define_method_on, is_instance_of_global, object_create, require_args,
@@ -45,8 +44,11 @@ fn doc_body<'s>(
 }
 
 use super::v8_util::{
-    as_arr, as_fn, as_obj, idx_arr, idx_obj, idx_u32, istr, reflect_call, webidl_cb,
+    as_arr, as_fn, as_obj, idx_arr, idx_obj, idx_u32, istr, priv_get, priv_set, reflect_call,
+    webidl_cb,
 };
+
+const PRIV_CARET_POS: &[u8] = b"diting#caret_pos";
 
 fn fresh_live_collection<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -365,16 +367,8 @@ webidl_cb!(fn cb_dm_noop_method(scope, args) {
 });
 
 webidl_cb!(fn cb_dm_caret_slot_get(scope, args, mut rv) {
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(wm) = idx_obj(scope, data, 0) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let idx = idx_u32(scope, data, 1).unwrap_or(0);
-    let Some(pair) = wm_get(scope, wm, args.this().into()).and_then(as_arr) else {
+    let idx = args.data().uint32_value(scope).unwrap_or(0);
+    let Some(pair) = priv_get(scope, args.this(), PRIV_CARET_POS).and_then(as_arr) else {
         illegal_invocation(scope);
         return;
     };
@@ -384,11 +378,7 @@ webidl_cb!(fn cb_dm_caret_slot_get(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_dm_caret_rect(scope, args, mut rv) {
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(pair) = wm_get(scope, wm, args.this().into()).and_then(as_arr) else {
+    let Some(pair) = priv_get(scope, args.this(), PRIV_CARET_POS).and_then(as_arr) else {
         illegal_invocation(scope);
         return;
     };
@@ -446,17 +436,14 @@ webidl_cb!(fn cb_dm_caret_from_point(scope, args, mut rv) {
         rv.set(v8::null(scope).into());
         return;
     }
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let (Some(cp), Some(wm)) = (idx_obj(scope, data, 0), idx_obj(scope, data, 1)) else {
+    let Some(cp) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
         return;
     };
     if let Some(c) = object_create(scope, cp) {
         let pair = v8::Array::new(scope, 2);
         pair.set_index(scope, 0, el);
         pair.set_index(scope, 1, v8::Integer::new(scope, 0).into());
-        wm_set(scope, wm, c.into(), pair.into());
+        priv_set(scope, c, PRIV_CARET_POS, pair.into());
         rv.set(c.into());
     }
 });
@@ -666,56 +653,40 @@ pub fn install_docmisc_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
     );
 
     // CaretPosition + caretPositionFromPoint
-    if let Some(cps) = new_weak_map(scope, global) {
-        let zero: Local<v8::Value> = v8::Integer::new(scope, 0).into();
-        if let Some((ctor, cp)) = build_iface(
-            scope,
-            global,
-            "CaretPosition",
-            0,
-            cb_dm_illegal_ctor,
-            Some(zero),
-        ) {
-            for (i, m) in ["offsetNode", "offset"].iter().enumerate() {
-                let p = v8::Array::new(scope, 2);
-                p.set_index(scope, 0, cps.into());
-                p.set_index(scope, 1, v8::Integer::new(scope, i as i32).into());
-                let sl = alloc_patch_slot(scope, global, p.into());
-                if let Some(gf) = make_native_fn(
-                    scope,
-                    cb_dm_caret_slot_get,
-                    &format!("get {m}"),
-                    0,
-                    Some(sl),
-                ) {
-                    let fk: Local<Name> = v8::String::new(scope, m).unwrap().into();
-                    define_accessor(scope, &h, cp, fk, Some(gf), None, true, true);
-                }
-            }
-            let cps_slot = alloc_patch_slot(scope, global, cps.into());
-            define_method_on(
+    let zero: Local<v8::Value> = v8::Integer::new(scope, 0).into();
+    if let Some((ctor, cp)) = build_iface(
+        scope,
+        global,
+        "CaretPosition",
+        0,
+        cb_dm_illegal_ctor,
+        Some(zero),
+    ) {
+        for (i, m) in ["offsetNode", "offset"].iter().enumerate() {
+            let iv: Local<v8::Value> = v8::Integer::new(scope, i as i32).into();
+            if let Some(gf) = make_native_fn(
                 scope,
-                cp,
-                "getClientRect",
+                cb_dm_caret_slot_get,
+                &format!("get {m}"),
                 0,
-                cb_dm_caret_rect,
-                Some(cps_slot),
-            );
-            seal_iface(scope, ctor, cp);
-
-            let pair = v8::Array::new(scope, 2);
-            pair.set_index(scope, 0, cp.into());
-            pair.set_index(scope, 1, cps.into());
-            let pslot = alloc_patch_slot(scope, global, pair.into());
-            define_method_on(
-                scope,
-                doc_proto,
-                "caretPositionFromPoint",
-                2,
-                cb_dm_caret_from_point,
-                Some(pslot),
-            );
+                Some(iv),
+            ) {
+                let fk: Local<Name> = v8::String::new(scope, m).unwrap().into();
+                define_accessor(scope, &h, cp, fk, Some(gf), None, true, true);
+            }
         }
+        define_method_on(scope, cp, "getClientRect", 0, cb_dm_caret_rect, None);
+        seal_iface(scope, ctor, cp);
+
+        let pslot = alloc_patch_slot(scope, global, cp.into());
+        define_method_on(
+            scope,
+            doc_proto,
+            "caretPositionFromPoint",
+            2,
+            cb_dm_caret_from_point,
+            Some(pslot),
+        );
     }
 
     define_method_on(scope, doc_proto, "clear", 0, cb_dm_noop_method, None);

@@ -2,37 +2,22 @@
 //! Split partner of `audio_ctx_d1n.rs` and `audio_speech_d1n.rs`.
 
 use super::blob_form_d1e::{get_prop, set_prop, v8_str};
-use super::finalize_window::{make_native_fn, read_patch_slot, wm_get, wm_set};
+use super::finalize_window::make_native_fn;
 use super::v8_util::{
-    as_arr, as_obj, idx_i32, priv_set, prop_arr, prop_f64, prop_fn, prop_obj, prop_u32, webidl_cb,
+    as_obj, priv_get_obj, priv_get_val_obj, priv_set, priv_set_val, prop_arr, prop_f64, prop_fn,
+    prop_obj, prop_u32, webidl_cb,
 };
 use super::value_families::{call_method, object_create, reflect_construct};
 use v8::{Local, PropertyAttribute};
 
 pub(super) const PRIV_AN_STATE: &[u8] = b"diting#an_state";
-
-// Shared Audio state array indices (stored in patch slot):
-// 0: unused (AudioNode state migrated to PRIV_AN_STATE)
-// 1: _abBag (WeakMap)
-// 2: _ctxBagMap (WeakMap)
-// 3: _oacEvBuf (WeakMap)
-pub(super) const ST_AB_BAG: u32 = 1;
-pub(super) const ST_CTX_BAG: u32 = 2;
-pub(super) const ST_OAC_EV_BUF: u32 = 3;
+const PRIV_AB_BAG: &[u8] = b"diting#ab_bag";
+const PRIV_AUDIO_CTX_BAG: &[u8] = b"diting#audio_ctx_bag";
+pub(super) const PRIV_OAC_EV_BUF: &[u8] = b"diting#oac_ev_buf";
 
 crate::webidl::v8_util::ext_refs!(=>
     cb_audio_param_fn, cb_an_connect, cb_ab_ctor, cb_ab_acc, cb_ab_method,
 );
-
-pub(super) fn st_wm<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    slot_val: Local<'_, v8::Value>,
-    idx: u32,
-) -> Option<Local<'s, v8::Object>> {
-    let arr = as_arr(read_patch_slot(scope, slot_val)?)?;
-    let v = arr.get_index(scope, idx)?;
-    as_obj(v)
-}
 
 pub(super) fn def_non_enum(
     scope: &mut v8::PinScope<'_, '_>,
@@ -164,24 +149,19 @@ pub(super) fn make_audio_listener<'s>(
 
 pub(super) fn ctx_bag<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    slot_val: Local<'_, v8::Value>,
     ctx: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
-    let wm = st_wm(scope, slot_val, ST_CTX_BAG)?;
-    if let Some(existing) = wm_get(scope, wm, ctx) {
-        if let Some(obj) = as_obj(existing) {
-            return Some(obj);
-        }
+    if let Some(existing) = priv_get_val_obj(scope, ctx, PRIV_AUDIO_CTX_BAG) {
+        return Some(existing);
     }
     let b = v8::Object::new(scope);
-    wm_set(scope, wm, ctx, b.into());
+    priv_set_val(scope, ctx, PRIV_AUDIO_CTX_BAG, b.into());
     Some(b)
 }
 
 pub(super) fn make_audio_node<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
-    slot_val: Local<'_, v8::Value>,
     ctx: Local<'_, v8::Value>,
     ctor_name: Option<&str>,
     extra: &[(&str, Local<'_, v8::Value>)],
@@ -236,7 +216,6 @@ pub(super) fn make_audio_node<'s>(
             set_prop(scope, o, k, v);
         }
     }
-    let _ = slot_val;
     priv_set(scope, o, PRIV_AN_STATE, st.into());
     Some(o)
 }
@@ -248,7 +227,7 @@ webidl_cb!(pub(super) fn cb_an_connect(scope, args, mut rv) {
         v8::tc_scope!(let tc, scope);
         if let Some(ctx) = get_prop(tc, this, "context") {
             if ctx.boolean_value(tc) {
-                if let Some(b) = ctx_bag(tc, args.data(), ctx) {
+                if let Some(b) = ctx_bag(tc, ctx) {
                     let tr = v8::Boolean::new(tc, true);
                     set_prop(tc, b, "__graph", tr.into());
                     let nodes = match prop_arr(tc, b, "__nodes") {
@@ -352,25 +331,14 @@ webidl_cb!(pub(super) fn cb_ab_ctor(scope, global, args, mut rv) {
     set_prop(scope, bag, "ch", chs.into());
     set_prop(scope, bag, "len", lv.into());
     set_prop(scope, bag, "sr", srv.into());
-    if let Some(wm) = st_wm(scope, args.data(), ST_AB_BAG) {
-        wm_set(scope, wm, this.into(), bag.into());
-    }
+    priv_set(scope, this, PRIV_AB_BAG, bag.into());
     rv.set(this.into());
 });
 
-// AudioBuffer getters: [slot, op] (0=length, 1=duration, 2=sampleRate, 3=numberOfChannels)
+// AudioBuffer getters: op (0=length, 1=duration, 2=sampleRate, 3=numberOfChannels)
 webidl_cb!(pub(super) fn cb_ab_acc(scope, args, mut rv) {
-    let Some(cfg) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let Some(slot_v) = cfg.get_index(scope, 0) else {
-        return;
-    };
-    let op = idx_i32(scope, cfg, 1).unwrap_or(-1);
-    let Some(wm) = st_wm(scope, slot_v, ST_AB_BAG) else {
-        return;
-    };
-    let Some(b) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
+    let op = args.data().int32_value(scope).unwrap_or(-1);
+    let Some(b) = priv_get_obj(scope, args.this(), PRIV_AB_BAG) else {
         return;
     };
     match op {
@@ -397,16 +365,10 @@ webidl_cb!(pub(super) fn cb_ab_acc(scope, args, mut rv) {
     }
 });
 
-// AudioBuffer methods: [slot, op] (0=copyFromChannel, 1=copyToChannel, 2=getChannelData)
+// AudioBuffer methods: op (0=copyFromChannel, 1=copyToChannel, 2=getChannelData)
 webidl_cb!(pub(super) fn cb_ab_method(scope, global, args, mut rv) {
     let this = args.this();
-    let Some(cfg) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let Some(slot_v) = cfg.get_index(scope, 0) else {
-        return;
-    };
-    let op = idx_i32(scope, cfg, 1).unwrap_or(-1);
+    let op = args.data().int32_value(scope).unwrap_or(-1);
     match op {
         0 => {
             let Some(dest) = as_obj(args.get(0)) else {
@@ -501,10 +463,7 @@ webidl_cb!(pub(super) fn cb_ab_method(scope, global, args, mut rv) {
             }
         }
         2 => {
-            let Some(wm) = st_wm(scope, slot_v, ST_AB_BAG) else {
-                return;
-            };
-            let Some(b) = wm_get(scope, wm, this.into()).and_then(as_obj) else {
+            let Some(b) = priv_get_obj(scope, this, PRIV_AB_BAG) else {
                 return;
             };
             let Some(chs) = prop_arr(scope, b, "ch") else {

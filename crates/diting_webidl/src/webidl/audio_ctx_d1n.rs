@@ -7,7 +7,7 @@ use super::audio_ctx_live_d1n::{cb_ac_acc_method, cb_ac_ctor, cb_oac_ctor_method
 use super::audio_nodes_d1n::{ctx_bag, make_audio_listener, make_audio_node, make_audio_param};
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
 use super::convert::throw_type_error;
-use super::finalize_window::{make_native_fn, read_patch_slot};
+use super::finalize_window::make_native_fn;
 use super::v8_util::{
     as_arr, as_obj, idx_i32, idx_obj, prop_fn, prop_obj, prop_str_lossy, prop_u32, set_prop_str,
     webidl_cb,
@@ -40,16 +40,13 @@ webidl_cb!(pub(super) fn cb_ctx_statechange_mt(scope, global, args, mut rv) {
             tc.reset();
         }
     } else {
-        let Some(slot_v) = cfg.get_index(scope, 1) else {
+        let Some(ctx) = idx_obj(scope, cfg, 1) else {
             return;
         };
-        let Some(ctx) = idx_obj(scope, cfg, 2) else {
+        let Some(buf) = cfg.get_index(scope, 2) else {
             return;
         };
-        let Some(buf) = cfg.get_index(scope, 3) else {
-            return;
-        };
-        ctx_set_state(scope, global, slot_v, ctx, "closed");
+        ctx_set_state(scope, global, ctx, "closed");
         if let Some(oace) = prop_fn(scope, global, "OfflineAudioCompletionEvent") {
             let init = v8::Object::new(scope);
             set_prop(scope, init, "renderedBuffer", buf);
@@ -69,11 +66,10 @@ webidl_cb!(pub(super) fn cb_ctx_statechange_mt(scope, global, args, mut rv) {
 pub(super) fn ctx_set_state(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
-    slot_val: Local<'_, v8::Value>,
     ctx: Local<'_, v8::Object>,
     state: &str,
 ) {
-    let Some(b) = ctx_bag(scope, slot_val, ctx.into()) else {
+    let Some(b) = ctx_bag(scope, ctx.into()) else {
         return;
     };
     let cur = prop_str_lossy(scope, b, "state").unwrap_or_default();
@@ -110,10 +106,9 @@ pub(super) fn fp_num(
 pub(super) fn init_base_audio_ctx(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
-    slot_val: Local<'_, v8::Value>,
     this: Local<'_, v8::Object>,
 ) {
-    let Some(b) = ctx_bag(scope, slot_val, this.into()) else {
+    let Some(b) = ctx_bag(scope, this.into()) else {
         return;
     };
     let sr_k = v8_str(scope, "audioSampleRate");
@@ -132,7 +127,6 @@ pub(super) fn init_base_audio_ctx(
     if let Some(dest) = make_audio_node(
         scope,
         global,
-        slot_val,
         this.into(),
         Some("AudioDestinationNode"),
         &[
@@ -166,21 +160,15 @@ webidl_cb!(pub(super) fn cb_bac_ctor(scope, global, args, mut rv) {
     let Some(this) = as_obj(self_v) else {
         return;
     };
-    init_base_audio_ctx(scope, global, args.data(), this);
+    init_base_audio_ctx(scope, global, this);
     rv.set(this.into());
 });
 
-// BaseAudioContext accessors: [slot, op]
+// BaseAudioContext accessors: op
 // 0=destination, 1=sampleRate, 2=currentTime, 3=listener, 4=state, 5=get onstatechange, 6=set onstatechange
 webidl_cb!(pub(super) fn cb_bac_acc(scope, args, mut rv) {
-    let Some(cfg) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let Some(slot_v) = cfg.get_index(scope, 0) else {
-        return;
-    };
-    let op = idx_i32(scope, cfg, 1).unwrap_or(-1);
-    let Some(b) = ctx_bag(scope, slot_v, args.this().into()) else {
+    let op = args.data().int32_value(scope).unwrap_or(-1);
+    let Some(b) = ctx_bag(scope, args.this().into()) else {
         return;
     };
     if op == 6 {
@@ -267,7 +255,7 @@ webidl_cb!(fn cb_analyser_method(scope, global, args) {
     }
 });
 
-// BaseAudioContext factory methods: [slot, op]
+// BaseAudioContext factory methods: op
 // 0=createAnalyser, 1=createBiquadFilter, 2=createBuffer, 3=createBufferSource,
 // 4=createChannelMerger, 5=createChannelSplitter, 6=createConstantSource,
 // 7=createConvolver, 8=createDelay, 9=createDynamicsCompressor, 10=createGain,
@@ -275,13 +263,7 @@ webidl_cb!(fn cb_analyser_method(scope, global, args) {
 // 15=createScriptProcessor, 16=createStereoPanner, 17=createWaveShaper, 18=decodeAudioData
 webidl_cb!(pub(super) fn cb_bac_method(scope, global, args, mut rv) {
     let this = args.this();
-    let Some(cfg) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let Some(slot_v) = cfg.get_index(scope, 0) else {
-        return;
-    };
-    let op = idx_i32(scope, cfg, 1).unwrap_or(-1);
+    let op = args.data().int32_value(scope).unwrap_or(-1);
 
     match op {
         0 => {
@@ -329,7 +311,6 @@ webidl_cb!(pub(super) fn cb_bac_method(scope, global, args, mut rv) {
             if let Some(n) = make_audio_node(
                 scope,
                 global,
-                slot_v,
                 this.into(),
                 Some("AnalyserNode"),
                 &[
@@ -382,7 +363,6 @@ webidl_cb!(pub(super) fn cb_bac_method(scope, global, args, mut rv) {
             if let Some(n) = make_audio_node(
                 scope,
                 global,
-                slot_v,
                 this.into(),
                 Some("AudioBufferSourceNode"),
                 &[
@@ -411,7 +391,6 @@ webidl_cb!(pub(super) fn cb_bac_method(scope, global, args, mut rv) {
             if let Some(n) = make_audio_node(
                 scope,
                 global,
-                slot_v,
                 this.into(),
                 Some("ChannelMergerNode"),
                 &[
@@ -433,7 +412,6 @@ webidl_cb!(pub(super) fn cb_bac_method(scope, global, args, mut rv) {
             if let Some(n) = make_audio_node(
                 scope,
                 global,
-                slot_v,
                 this.into(),
                 Some("ChannelSplitterNode"),
                 &[
@@ -452,7 +430,6 @@ webidl_cb!(pub(super) fn cb_bac_method(scope, global, args, mut rv) {
             if let Some(n) = make_audio_node(
                 scope,
                 global,
-                slot_v,
                 this.into(),
                 Some("ConstantSourceNode"),
                 &[
@@ -471,7 +448,6 @@ webidl_cb!(pub(super) fn cb_bac_method(scope, global, args, mut rv) {
             if let Some(n) = make_audio_node(
                 scope,
                 global,
-                slot_v,
                 this.into(),
                 Some("ConvolverNode"),
                 &[("buffer", nl.into()), ("normalize", tr.into())],
@@ -484,7 +460,6 @@ webidl_cb!(pub(super) fn cb_bac_method(scope, global, args, mut rv) {
             if let Some(n) = make_audio_node(
                 scope,
                 global,
-                slot_v,
                 this.into(),
                 Some("DelayNode"),
                 &[("delayTime", dt.into())],
@@ -505,7 +480,6 @@ webidl_cb!(pub(super) fn cb_bac_method(scope, global, args, mut rv) {
             if let Some(n) = make_audio_node(
                 scope,
                 global,
-                slot_v,
                 this.into(),
                 Some("DynamicsCompressorNode"),
                 &[
@@ -525,7 +499,6 @@ webidl_cb!(pub(super) fn cb_bac_method(scope, global, args, mut rv) {
             if let Some(n) = make_audio_node(
                 scope,
                 global,
-                slot_v,
                 this.into(),
                 Some("GainNode"),
                 &[("gain", g.into())],
@@ -553,7 +526,6 @@ webidl_cb!(pub(super) fn cb_bac_method(scope, global, args, mut rv) {
             if let Some(n) = make_audio_node(
                 scope,
                 global,
-                slot_v,
                 this.into(),
                 Some("OscillatorNode"),
                 &[
@@ -586,7 +558,6 @@ webidl_cb!(pub(super) fn cb_bac_method(scope, global, args, mut rv) {
             if let Some(n) = make_audio_node(
                 scope,
                 global,
-                slot_v,
                 this.into(),
                 Some("PannerNode"),
                 &[
@@ -626,7 +597,6 @@ webidl_cb!(pub(super) fn cb_bac_method(scope, global, args, mut rv) {
             if let Some(n) = make_audio_node(
                 scope,
                 global,
-                slot_v,
                 this.into(),
                 Some("ScriptProcessorNode"),
                 &[("onaudioprocess", nl.into()), ("bufferSize", bs.into())],
@@ -639,7 +609,6 @@ webidl_cb!(pub(super) fn cb_bac_method(scope, global, args, mut rv) {
             if let Some(n) = make_audio_node(
                 scope,
                 global,
-                slot_v,
                 this.into(),
                 Some("StereoPannerNode"),
                 &[("pan", p.into())],
@@ -653,7 +622,6 @@ webidl_cb!(pub(super) fn cb_bac_method(scope, global, args, mut rv) {
             if let Some(n) = make_audio_node(
                 scope,
                 global,
-                slot_v,
                 this.into(),
                 Some("WaveShaperNode"),
                 &[("curve", nl.into()), ("oversample", os.into())],

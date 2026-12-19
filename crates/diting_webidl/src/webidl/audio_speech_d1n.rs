@@ -3,10 +3,10 @@
 //! Replaces the second half of `crates/diting_js/js/audio.js` (together with `audio_ctx_d1n.rs`).
 
 use super::audio_ctx_d1n::install_audio_contexts;
-use super::audio_nodes_d1n::{def_acc_on, make_audio_node, make_audio_param, st_wm, ST_OAC_EV_BUF};
+use super::audio_nodes_d1n::{def_acc_on, make_audio_node, make_audio_param, PRIV_OAC_EV_BUF};
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
 use super::convert::{throw_dom_exception, throw_type_error};
-use super::finalize_window::{make_native_fn, wm_get, wm_set};
+use super::finalize_window::make_native_fn;
 use super::value_families::{
     build_sub_iface, call_method, is_instance_of_global, reflect_construct, seal_iface,
 };
@@ -217,29 +217,19 @@ webidl_cb!(fn cb_oac_ev_ctor(scope, global, args, mut rv) {
             }
         }
     }
-    if let (Some(wm), Some(rb)) = (
-        st_wm(scope, args.data(), ST_OAC_EV_BUF),
-        get_prop(scope, d, "renderedBuffer"),
-    ) {
-        wm_set(scope, wm, ev_v, rb);
+    if let Some(rb) = get_prop(scope, d, "renderedBuffer") {
+        priv_set_val(scope, ev_v, PRIV_OAC_EV_BUF, rb);
     }
     rv.set(ev_v);
 });
 
 webidl_cb!(fn cb_oac_ev_rendered_buf(scope, args, mut rv) {
     let this_v: Local<v8::Value> = args.this().into();
-    let Some(wm) = st_wm(scope, args.data(), ST_OAC_EV_BUF) else {
-        throw_type_error(scope, "Illegal invocation");
-        return;
-    };
-    let has = call_method(scope, wm, "has", &[this_v])
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(false);
-    if !has {
+    if !priv_has_val(scope, this_v, PRIV_OAC_EV_BUF) {
         throw_type_error(scope, "Illegal invocation");
         return;
     }
-    if let Some(v) = wm_get(scope, wm, this_v) {
+    if let Some(v) = priv_get_val(scope, this_v, PRIV_OAC_EV_BUF) {
         rv.set(v);
     }
 });
@@ -269,7 +259,6 @@ webidl_cb!(fn cb_biquad_ctor(scope, global, args, mut rv) {
     if let Some(o) = make_audio_node(
         scope,
         global,
-        args.data(),
         ctx,
         Some("BiquadFilterNode"),
         &[
@@ -367,7 +356,6 @@ webidl_cb!(fn cb_iir_ctor(scope, global, args, mut rv) {
     if let Some(n) = make_audio_node(
         scope,
         global,
-        args.data(),
         ctx,
         Some("IIRFilterNode"),
         &[("feedforward", ff.into()), ("feedback", fb.into())],
@@ -385,8 +373,9 @@ fn speech_lift<'s>(
 }
 
 use super::v8_util::{
-    as_arr, as_obj, date_now as now_ms, idx_f64, idx_i32, idx_obj, idx_str_lossy, prop_arr,
-    prop_bool, prop_f64, prop_fn, prop_obj, set_prop_bool, set_prop_f64, set_prop_str, webidl_cb,
+    as_arr, as_obj, date_now as now_ms, idx_f64, idx_i32, idx_obj, idx_str_lossy, priv_get_val,
+    priv_has_val, priv_set_val, prop_arr, prop_bool, prop_f64, prop_fn, prop_obj, set_prop_bool,
+    set_prop_f64, set_prop_str, webidl_cb,
 };
 
 fn speech_fire(
@@ -783,9 +772,7 @@ webidl_cb!(fn cb_speech_method(scope, global, args, mut rv) {
 });
 
 pub fn install_audio_and_speech(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    let Some(slot) = install_audio_contexts(scope, global) else {
-        return;
-    };
+    install_audio_contexts(scope, global);
 
     // OfflineAudioCompletionEvent extends Event
     if let Some((ctor, proto)) = build_sub_iface(
@@ -795,15 +782,11 @@ pub fn install_audio_and_speech(scope: &mut v8::PinScope<'_, '_>, global: Local<
         2,
         "Event",
         cb_oac_ev_ctor,
-        Some(slot),
+        None,
     ) {
-        if let Some(gf) = make_native_fn(
-            scope,
-            cb_oac_ev_rendered_buf,
-            "get renderedBuffer",
-            0,
-            Some(slot),
-        ) {
+        if let Some(gf) =
+            make_native_fn(scope, cb_oac_ev_rendered_buf, "get renderedBuffer", 0, None)
+        {
             def_acc_on(scope, global, proto, "renderedBuffer", gf, None);
         }
         seal_iface(scope, ctor, proto);
@@ -819,7 +802,7 @@ pub fn install_audio_and_speech(scope: &mut v8::PinScope<'_, '_>, global: Local<
         1,
         "AudioNode",
         cb_biquad_ctor,
-        Some(slot),
+        None,
     ) {
         seal_iface(scope, ctor, proto);
     }
@@ -832,7 +815,7 @@ pub fn install_audio_and_speech(scope: &mut v8::PinScope<'_, '_>, global: Local<
         2,
         "AudioNode",
         cb_iir_ctor,
-        Some(slot),
+        None,
     ) {
         if let Some(f) = make_native_fn(
             scope,

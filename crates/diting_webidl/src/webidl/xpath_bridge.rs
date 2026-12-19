@@ -2,12 +2,12 @@
 //! MutationObserver version tracking (Phase C3c-2).
 
 use super::convert::{new_dom_exception, throw_type_error};
-use super::finalize_window::wm_set;
+use super::v8_util::{as_arr, as_fn, as_map, as_obj, idx_obj, istr, priv_set};
 use super::value_families::{call_method, object_create};
+use super::xpath_api::PRIV_XPATH_RES;
 use v8::Local;
 
 pub(crate) use super::v8_util::ctx_obj;
-use super::v8_util::{as_arr, as_fn, as_map, as_obj, idx_obj, istr};
 
 pub(crate) fn is_iter(t: i32) -> bool {
     t == 4 || t == 5
@@ -429,8 +429,7 @@ fn make_result<'s>(
             set_f(scope, "version", v8::Integer::new(scope, ver).into());
         }
     }
-    let res_wm = ctx_obj(scope, ctx, 1)?;
-    wm_set(scope, res_wm, r.into(), s.into());
+    priv_set(scope, r, PRIV_XPATH_RES, s.into());
     Some(r.into())
 }
 

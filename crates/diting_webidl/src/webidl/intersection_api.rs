@@ -3,10 +3,7 @@
 
 use super::convert::{fail, illegal_invocation};
 use super::finalize::obj_helpers;
-use super::finalize_window::{
-    alloc_patch_slot, define_accessor, make_native_fn, new_weak_map, read_patch_slot, wm_get,
-    wm_set,
-};
+use super::finalize_window::{alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot};
 use super::intersection_geom::{
     build_root_clip_context, evaluate_target_intersection, make_rect_init, parse_io_init, ro_rect,
 };
@@ -19,7 +16,8 @@ use v8::{Local, Name};
 #[path = "observer_cache_d2.rs"]
 pub(super) mod observer_cache;
 use super::v8_util::{
-    as_arr, as_fn, as_obj, as_set, idx_arr, idx_bool, idx_f64, idx_obj, idx_str, istr, webidl_cb,
+    as_arr, as_fn, as_map, as_obj, as_set, idx_arr, idx_bool, idx_f64, idx_obj, idx_str, istr,
+    webidl_cb,
 };
 pub(super) use observer_cache::{
     box_reflect_rect, matched_box_reflect, svg_elem_vp_rect, IoPassCache,
@@ -140,14 +138,14 @@ fn fire_observer(
         return outcome;
     };
     let sk = istr(scope, b"sent");
-    let Some(sent_wm) = st.get(scope, sk.into()).and_then(as_obj) else {
+    let Some(sent_map) = st.get(scope, sk.into()).and_then(as_map) else {
         return outcome;
     };
 
     if is_initial
         && targets
             .iter()
-            .all(|&target| wm_get(scope, sent_wm, target).is_some_and(|v| v.is_string()))
+            .all(|&target| sent_map.get(scope, target).is_some_and(|v| v.is_string()))
     {
         return outcome;
     }
@@ -189,7 +187,7 @@ fn fire_observer(
         .filter(|n| n.is_finite() && *n > 0.0)
         .unwrap_or(0.0);
     let ltk = istr(scope, b"lastTimes");
-    let last_times_wm = st.get(scope, ltk.into()).and_then(as_obj);
+    let last_times_map = st.get(scope, ltk.into()).and_then(as_map);
     let pend_k = istr(scope, b"pending");
     let pend_set = st.get(scope, pend_k.into()).and_then(as_set);
     let mut min_wait_ms: Option<f64> = None;
@@ -201,7 +199,8 @@ fn fire_observer(
         let Some(to) = as_obj(target) else {
             continue;
         };
-        let prev_key = wm_get(scope, sent_wm, target)
+        let prev_key = sent_map
+            .get(scope, target)
             .filter(|v| v.is_string())
             .map(|v| v.to_rust_string_lossy(scope));
         if is_initial && prev_key.is_some() {
@@ -257,9 +256,10 @@ fn fire_observer(
             continue;
         }
         if !is_initial && delay_ms > 0.0 && prev_key.is_some() {
-            if let Some(lt_wm) = last_times_wm {
-                if let Some(prev_t) =
-                    wm_get(scope, lt_wm, target).and_then(|v| v.number_value(scope))
+            if let Some(lt_map) = last_times_map {
+                if let Some(prev_t) = lt_map
+                    .get(scope, target)
+                    .and_then(|v| v.number_value(scope))
                 {
                     let elapsed = now_ms - prev_t;
                     if elapsed < delay_ms {
@@ -271,9 +271,9 @@ fn fire_observer(
             }
         }
         let kv: Local<v8::Value> = v8::String::new(scope, &key_str).unwrap().into();
-        wm_set(scope, sent_wm, target, kv);
-        if let Some(lt_wm) = last_times_wm {
-            wm_set(scope, lt_wm, target, now_time);
+        let _ = sent_map.set(scope, target, kv);
+        if let Some(lt_map) = last_times_map {
+            let _ = lt_map.set(scope, target, now_time);
         }
         if let Some(ps) = pend_set {
             let _ = ps.delete(scope, target);
@@ -491,12 +491,8 @@ webidl_cb!(fn cb_io_ctor(scope, args, mut rv) {
     let Some(self_v) = reflect_construct(scope, global, "Object", &[], args.new_target()) else {
         return;
     };
-    let Some(sent_wm) = new_weak_map(scope, global) else {
-        return;
-    };
-    let Some(last_times_wm) = new_weak_map(scope, global) else {
-        return;
-    };
+    let sent_map = v8::Map::new(scope);
+    let last_times_map = v8::Map::new(scope);
     let ths_arr = v8::Array::new(scope, thresholds.len() as i32);
     for (i, &t) in thresholds.iter().enumerate() {
         ths_arr.set_index(scope, i as u32, v8::Number::new(scope, f64::from(t)).into());
@@ -527,8 +523,8 @@ webidl_cb!(fn cb_io_ctor(scope, args, mut rv) {
         ("burstScheduled", v8::Boolean::new(scope, false).into()),
         ("connected", v8::Boolean::new(scope, true).into()),
         ("fires", v8::Integer::new(scope, 0).into()),
-        ("sent", sent_wm.into()),
-        ("lastTimes", last_times_wm.into()),
+        ("sent", sent_map.into()),
+        ("lastTimes", last_times_map.into()),
         ("lastStamp", v8::String::empty(scope).into()),
         (
             "hasIframeTarget",
@@ -604,6 +600,14 @@ webidl_cb!(fn cb_io_disconnect(scope, args) {
     let pk = istr(scope, b"pending");
     if let Some(pset) = st.get(scope, pk.into()).and_then(as_set) {
         pset.clear();
+    }
+    let sk = istr(scope, b"sent");
+    if let Some(sent_map) = st.get(scope, sk.into()).and_then(as_map) {
+        sent_map.clear();
+    }
+    let ltk = istr(scope, b"lastTimes");
+    if let Some(lt_map) = st.get(scope, ltk.into()).and_then(as_map) {
+        lt_map.clear();
     }
     let qk = istr(scope, b"queued");
     let _ = st.set(scope, qk.into(), v8::Boolean::new(scope, false).into());
@@ -1050,8 +1054,12 @@ webidl_cb!(fn cb_io_unobserve(scope, args) {
         let _ = pset.delete(scope, el);
     }
     let sk = istr(scope, b"sent");
-    if let Some(sent_wm) = st.get(scope, sk.into()).and_then(as_obj) {
-        let _ = call_method(scope, sent_wm, "delete", &[el]);
+    if let Some(sent_map) = st.get(scope, sk.into()).and_then(as_map) {
+        let _ = sent_map.delete(scope, el);
+    }
+    let ltk = istr(scope, b"lastTimes");
+    if let Some(lt_map) = st.get(scope, ltk.into()).and_then(as_map) {
+        let _ = lt_map.delete(scope, el);
     }
 });
 

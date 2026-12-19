@@ -4,9 +4,7 @@
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
 use super::convert::{throw_dom_exception, throw_type_error};
 use super::dom_shims_d1c::install_hidden_val;
-use super::finalize_window::{
-    alloc_patch_slot, make_native_fn, new_weak_map, read_patch_slot, wm_set,
-};
+use super::finalize_window::make_native_fn;
 use super::range_d1n::{
     install_range_and_static_range, rng_check_offset, rng_cmp, rng_node_length, rng_root_nid,
     shadow_including_cmp,
@@ -19,9 +17,11 @@ use super::range_ops_d1n::{
 };
 use super::selection_text_d1n::{is_text_node, node_type, sel_plain_text};
 use super::v8_util::{
-    as_arr, as_obj, idx_i32, idx_obj, idx_u32, prop_bool, prop_fn, prop_obj, prop_str_lossy,
+    as_arr, as_obj, idx_obj, idx_u32, priv_set, prop_bool, prop_fn, prop_obj, prop_str_lossy,
     prop_u32, set_prop_bool, set_prop_str, webidl_cb,
 };
+
+pub(super) const PRIV_SEL_RAW: &[u8] = b"diting#sel_raw";
 use super::value_families::{build_iface, call_method, is_instance_of_global, seal_iface};
 use v8::{Local, PropertyAttribute};
 
@@ -322,7 +322,6 @@ pub(super) fn sel_has_composed_or_shadow(
 fn sel_set_range(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
-    sel_raw: Option<Local<'_, v8::Object>>,
     this: Local<'_, v8::Object>,
     r: Local<'_, v8::Value>,
     dir: &str,
@@ -348,9 +347,7 @@ fn sel_set_range(
     clear_sel_composed(scope, this);
     let vpk = sel_vis_k_priv(scope);
     let _ = this.set_private(scope, vpk, v8::null(scope).into());
-    if let Some(wm) = sel_raw {
-        let _ = call_method(scope, wm, "delete", &[this.into()]);
-    }
+    priv_set(scope, this, PRIV_SEL_RAW, v8::undefined(scope).into());
     let next_key = sel_range_key(scope, this);
     if prev_key != next_key {
         schedule_selectionchange(scope, global, this);
@@ -546,18 +543,14 @@ webidl_cb!(fn cb_selection_getter(scope, global, args, mut rv) {
     }
 });
 
-// Methods data: [sel_raw_slot, op_int]
+// Methods data: op_int
 // 0: _setRange, 1: _inDoc, 2: getComposedRanges, 3: getRangeAt, 4: addRange,
 // 5: removeRange, 6: removeAllRanges, 7: empty, 8: collapse, 9: setPosition,
 // 10: collapseToStart, 11: collapseToEnd, 12: extend, 13: setBaseAndExtent,
 // 14: selectAllChildren, 15: containsNode, 16: deleteFromDocument, 17: toString, 18: modify
 webidl_cb!(fn cb_selection_method(scope, global, args, mut rv) {
     let this = args.this();
-    let Some(cfg) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let sel_raw = idx_obj(scope, cfg, 0);
-    let op = idx_i32(scope, cfg, 1).unwrap_or(-1);
+    let op = args.data().int32_value(scope).unwrap_or(-1);
     let arity_spec = match op {
         3 => Some(("getRangeAt", 1)),
         4 => Some(("addRange", 1)),
@@ -588,7 +581,7 @@ webidl_cb!(fn cb_selection_method(scope, global, args, mut rv) {
     match op {
         0 => {
             let dir = args.get(1).to_rust_string_lossy(scope);
-            sel_set_range(scope, global, sel_raw, this, args.get(0), &dir);
+            sel_set_range(scope, global, this, args.get(0), &dir);
         }
         1 => {
             let ok = sel_in_doc(scope, this, args.get(0));
@@ -721,7 +714,7 @@ webidl_cb!(fn cb_selection_method(scope, global, args, mut rv) {
             if !sel_in_doc(scope, this, sc) || !sel_in_doc(scope, this, ec) {
                 return;
             }
-            sel_set_range(scope, global, sel_raw, this, r.into(), "none");
+            sel_set_range(scope, global, this, r.into(), "none");
         }
         5 => {
             // removeRange(range)
@@ -740,7 +733,7 @@ webidl_cb!(fn cb_selection_method(scope, global, args, mut rv) {
             let cur = get_prop(scope, this, "_range");
             if cur.map(|c| c.strict_equals(r_val)).unwrap_or(false) {
                 let nl = v8::null(scope);
-                sel_set_range(scope, global, sel_raw, this, nl.into(), "none");
+                sel_set_range(scope, global, this, nl.into(), "none");
             } else {
                 throw_dom_exception(scope, "The range was not found.", "NotFoundError");
             }
@@ -748,7 +741,7 @@ webidl_cb!(fn cb_selection_method(scope, global, args, mut rv) {
         6 | 7 => {
             // removeAllRanges / empty
             let nl = v8::null(scope);
-            sel_set_range(scope, global, sel_raw, this, nl.into(), "none");
+            sel_set_range(scope, global, this, nl.into(), "none");
         }
         8 | 9 => {
             // collapse / setPosition
@@ -780,7 +773,7 @@ webidl_cb!(fn cb_selection_method(scope, global, args, mut rv) {
             };
             let Some(node) = node_opt else {
                 let nl = v8::null(scope);
-                sel_set_range(scope, global, sel_raw, this, nl.into(), "none");
+                sel_set_range(scope, global, this, nl.into(), "none");
                 return;
             };
             if node_type(scope, node) == 10 {
@@ -806,7 +799,7 @@ webidl_cb!(fn cb_selection_method(scope, global, args, mut rv) {
             let ov = v8::Integer::new_from_unsigned(scope, offset);
             let _ = call_method(scope, r, "setStart", &[node.into(), ov.into()]);
             let _ = call_method(scope, r, "setEnd", &[node.into(), ov.into()]);
-            sel_set_range(scope, global, sel_raw, this, r.into(), "none");
+            sel_set_range(scope, global, this, r.into(), "none");
             focus_editing_host_for(scope, this, node);
         }
         10 | 11 => {
@@ -833,7 +826,7 @@ webidl_cb!(fn cb_selection_method(scope, global, args, mut rv) {
             if let (Some(c), Some(o)) = (get_prop(scope, cur, ck), get_prop(scope, cur, ok)) {
                 let _ = call_method(scope, r, "setStart", &[c, o]);
                 let _ = call_method(scope, r, "setEnd", &[c, o]);
-                sel_set_range(scope, global, sel_raw, this, r.into(), "none");
+                sel_set_range(scope, global, this, r.into(), "none");
             }
         }
         12 => {
@@ -886,17 +879,17 @@ webidl_cb!(fn cb_selection_method(scope, global, args, mut rv) {
             if rng_root_nid(scope, global, node) != rng_root_nid(scope, global, an) {
                 let _ = call_method(scope, r, "setStart", &[node.into(), ov.into()]);
                 let _ = call_method(scope, r, "setEnd", &[node.into(), ov.into()]);
-                sel_set_range(scope, global, sel_raw, this, r.into(), "forwards");
+                sel_set_range(scope, global, this, r.into(), "forwards");
                 return;
             }
             if rng_cmp(scope, global, an, ao, node, offset) <= 0 {
                 let _ = call_method(scope, r, "setStart", &[an_v, ao_v]);
                 let _ = call_method(scope, r, "setEnd", &[node.into(), ov.into()]);
-                sel_set_range(scope, global, sel_raw, this, r.into(), "forwards");
+                sel_set_range(scope, global, this, r.into(), "forwards");
             } else {
                 let _ = call_method(scope, r, "setStart", &[node.into(), ov.into()]);
                 let _ = call_method(scope, r, "setEnd", &[an_v, ao_v]);
-                sel_set_range(scope, global, sel_raw, this, r.into(), "backwards");
+                sel_set_range(scope, global, this, r.into(), "backwards");
             }
         }
         13 => {
@@ -932,7 +925,7 @@ webidl_cb!(fn cb_selection_method(scope, global, args, mut rv) {
             }
             if !sel_in_doc(scope, this, an_v) || !sel_in_doc(scope, this, fn_v) {
                 let nl = v8::null(scope);
-                sel_set_range(scope, global, sel_raw, this, nl.into(), "none");
+                sel_set_range(scope, global, this, nl.into(), "none");
                 return;
             }
             let Some(rc) = prop_fn(scope, global, "Range") else {
@@ -956,17 +949,15 @@ webidl_cb!(fn cb_selection_method(scope, global, args, mut rv) {
             };
             let _ = call_method(scope, r, "setStart", &[sn_v, so_v.into()]);
             let _ = call_method(scope, r, "setEnd", &[en_v, eo_v.into()]);
-            sel_set_range(scope, global, sel_raw, this, r.into(), dir);
+            sel_set_range(scope, global, this, r.into(), dir);
             if cross_tree {
                 set_sel_composed(scope, this, sn, so, en, eo);
-                if let Some(wm) = sel_raw {
-                    let raw = v8::Array::new(scope, 4);
-                    raw.set_index(scope, 0, an_v);
-                    raw.set_index(scope, 1, ao_v.into());
-                    raw.set_index(scope, 2, fn_v);
-                    raw.set_index(scope, 3, fo_v.into());
-                    wm_set(scope, wm, this.into(), raw.into());
-                }
+                let raw = v8::Array::new(scope, 4);
+                raw.set_index(scope, 0, an_v);
+                raw.set_index(scope, 1, ao_v.into());
+                raw.set_index(scope, 2, fn_v);
+                raw.set_index(scope, 3, fo_v.into());
+                priv_set(scope, this, PRIV_SEL_RAW, raw.into());
             }
         }
         14 => {
@@ -1001,7 +992,7 @@ webidl_cb!(fn cb_selection_method(scope, global, args, mut rv) {
             let lv = v8::Integer::new_from_unsigned(scope, len);
             let _ = call_method(scope, r, "setStart", &[node_v, z.into()]);
             let _ = call_method(scope, r, "setEnd", &[node_v, lv.into()]);
-            sel_set_range(scope, global, sel_raw, this, r.into(), "forwards");
+            sel_set_range(scope, global, this, r.into(), "forwards");
         }
         15 => {
             // containsNode(node, allowPartial)
@@ -1095,9 +1086,7 @@ webidl_cb!(fn cb_selection_method(scope, global, args, mut rv) {
                 rv.set(v8_str(scope, "").into());
                 return;
             };
-            let target = sel_raw
-                .and_then(|wm| sel_cross_tree_range(scope, global, wm, this))
-                .unwrap_or(r);
+            let target = sel_cross_tree_range(scope, global, this).unwrap_or(r);
             let s = sel_plain_text(scope, global, target);
             rv.set(v8_str(scope, &s).into());
         }
@@ -1238,10 +1227,6 @@ pub fn install_range_selection(scope: &mut v8::PinScope<'_, '_>, global: Local<v
     install_range_and_static_range(scope, global);
     super::range_mut_d1n::install_range_mutations(scope, global);
 
-    let Some(sel_raw) = new_weak_map(scope, global) else {
-        return;
-    };
-
     if let Some((ctor, proto)) = build_iface(scope, global, "Selection", 0, cb_selection_ctor, None)
     {
         for (name, op) in [
@@ -1284,12 +1269,9 @@ pub fn install_range_selection(scope: &mut v8::PinScope<'_, '_>, global: Local<v
             ("modify", 0, 18),
         ];
         for (name, len, op) in methods {
-            let cfg = v8::Array::new(scope, 2);
-            cfg.set_index(scope, 0, sel_raw.into());
             let ov = v8::Integer::new(scope, op);
-            cfg.set_index(scope, 1, ov.into());
-            let slot = alloc_patch_slot(scope, global, cfg.into());
-            if let Some(f) = make_native_fn(scope, cb_selection_method, name, len, Some(slot)) {
+            if let Some(f) = make_native_fn(scope, cb_selection_method, name, len, Some(ov.into()))
+            {
                 let k = v8_str(scope, name);
                 let _ =
                     proto.define_own_property(scope, k.into(), f.into(), PropertyAttribute::NONE);

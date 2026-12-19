@@ -3,16 +3,21 @@
 
 use super::audio_nodes_d1n::def_acc_on;
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
-use super::finalize_window::{make_native_fn, wm_get, wm_set};
+use super::finalize_window::make_native_fn;
 use super::perf_entries_d1n::{
     get_dropped_count, is_window_global, mk_op, object_create_proto, read_op_st, read_st,
-    throw_illegal_ctor, throw_type_err, RESERVED_TIMING_ATTRS, ST_POEL_WM, ST_PO_KICK_FN,
-    ST_PO_LIVE, ST_PO_SCHED, ST_PO_WM, ST_PST_WM, ST_SUPPORTED_TYPES, SUPPORTED_ENTRY_TYPES,
+    throw_illegal_ctor, throw_type_err, RESERVED_TIMING_ATTRS, ST_PO_KICK_FN, ST_PO_LIVE,
+    ST_PO_SCHED, ST_SUPPORTED_TYPES, SUPPORTED_ENTRY_TYPES,
 };
 use super::v8_util::{
-    as_arr, as_obj, idx_arr, idx_bool, idx_obj, prop_arr, prop_bool, prop_f64, prop_fn, prop_obj,
-    prop_set, prop_str_lossy, set_prop_bool, set_prop_i32, set_prop_str, webidl_cb,
+    as_arr, as_obj, idx_arr, idx_bool, idx_obj, priv_get, priv_get_obj, priv_get_val_obj, priv_set,
+    prop_arr, prop_bool, prop_f64, prop_fn, prop_obj, prop_set, prop_str_lossy, set_prop_bool,
+    set_prop_i32, set_prop_str, webidl_cb,
 };
+
+const PRIV_POEL_ENTRIES: &[u8] = b"diting#poel_entries";
+const PRIV_PO_REC: &[u8] = b"diting#po_rec";
+const PRIV_PST_BAG: &[u8] = b"diting#pst_bag";
 use super::value_families::{build_iface, seal_iface};
 use v8::{Local, PropertyAttribute};
 
@@ -24,13 +29,11 @@ crate::webidl::v8_util::ext_refs!(=>
 fn mint_poel<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
-    st: Local<'_, v8::Array>,
+    _st: Local<'_, v8::Array>,
     entries: Local<'_, v8::Array>,
 ) -> Option<Local<'s, v8::Object>> {
     let obj = object_create_proto(scope, global, "PerformanceObserverEntryList")?;
-    if let Some(wm) = idx_obj(scope, st, ST_POEL_WM) {
-        wm_set(scope, wm, obj.into(), entries.into());
-    }
+    priv_set(scope, obj, PRIV_POEL_ENTRIES, entries.into());
     Some(obj)
 }
 
@@ -62,8 +65,7 @@ pub(super) fn po_emit(
     st: Local<'_, v8::Array>,
     entry: Local<'_, v8::Object>,
 ) {
-    let (Some(live), Some(po_wm)) = (idx_arr(scope, st, ST_PO_LIVE), idx_obj(scope, st, ST_PO_WM))
-    else {
+    let Some(live) = idx_arr(scope, st, ST_PO_LIVE) else {
         return;
     };
     let len = live.length();
@@ -78,7 +80,7 @@ pub(super) fn po_emit(
         let Some(obs) = live.get_index(scope, i) else {
             continue;
         };
-        let Some(rec) = wm_get(scope, po_wm, obs).and_then(as_obj) else {
+        let Some(rec) = priv_get_val_obj(scope, obs, PRIV_PO_REC) else {
             continue;
         };
         let Some(types) = prop_set(scope, rec, "types") else {
@@ -104,8 +106,7 @@ webidl_cb!(fn cb_po_kick(scope, global, args) {
     };
     let f = v8::Boolean::new(scope, false);
     st.set_index(scope, ST_PO_SCHED, f.into());
-    let (Some(live), Some(po_wm)) = (idx_arr(scope, st, ST_PO_LIVE), idx_obj(scope, st, ST_PO_WM))
-    else {
+    let Some(live) = idx_arr(scope, st, ST_PO_LIVE) else {
         return;
     };
     let snap = call_method(scope, live.into(), "slice", &[])
@@ -115,7 +116,7 @@ webidl_cb!(fn cb_po_kick(scope, global, args) {
         let Some(obs) = snap.get_index(scope, i) else {
             continue;
         };
-        let Some(rec) = wm_get(scope, po_wm, obs).and_then(as_obj) else {
+        let Some(rec) = priv_get_val_obj(scope, obs, PRIV_PO_REC) else {
             continue;
         };
         let Some(q) = prop_arr(scope, rec, "queue") else {
@@ -168,22 +169,20 @@ webidl_cb!(fn cb_po_kick(scope, global, args) {
 pub(super) fn mint_server_timing<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
-    st: Local<'_, v8::Array>,
+    _st: Local<'_, v8::Array>,
     name: &str,
     duration: f64,
     description: &str,
 ) -> Option<Local<'s, v8::Object>> {
     let obj = object_create_proto(scope, global, "PerformanceServerTiming")?;
-    if let Some(wm) = idx_obj(scope, st, ST_PST_WM) {
-        let bag = v8::Object::new(scope);
-        let nv = v8_str(scope, name);
-        let dv = v8::Number::new(scope, duration);
-        let descv = v8_str(scope, description);
-        set_prop(scope, bag, "name", nv.into());
-        set_prop(scope, bag, "duration", dv.into());
-        set_prop(scope, bag, "description", descv.into());
-        wm_set(scope, wm, obj.into(), bag.into());
-    }
+    let bag = v8::Object::new(scope);
+    let nv = v8_str(scope, name);
+    let dv = v8::Number::new(scope, duration);
+    let descv = v8_str(scope, description);
+    set_prop(scope, bag, "name", nv.into());
+    set_prop(scope, bag, "duration", dv.into());
+    set_prop(scope, bag, "description", descv.into());
+    priv_set(scope, obj, PRIV_PST_BAG, bag.into());
     Some(obj)
 }
 
@@ -198,15 +197,9 @@ webidl_cb!(fn cb_pst_ctor(scope, args) {
     throw_illegal_ctor(scope, &args, "PerformanceServerTiming");
 });
 
-webidl_cb!(fn cb_pst_acc(scope, global, args, mut rv) {
-    let Some((st, op)) = read_op_st(scope, global, args.data()) else {
-        throw_type_err(scope, "Illegal invocation");
-        return;
-    };
-    let Some(bag) = idx_obj(scope, st, ST_PST_WM)
-        .and_then(|wm| wm_get(scope, wm, args.this().into()))
-        .and_then(as_obj)
-    else {
+webidl_cb!(fn cb_pst_acc(scope, args, mut rv) {
+    let op = args.data().int32_value(scope).unwrap_or(-1);
+    let Some(bag) = priv_get_obj(scope, args.this(), PRIV_PST_BAG) else {
         throw_type_err(scope, "Illegal invocation");
         return;
     };
@@ -275,14 +268,9 @@ webidl_cb!(fn cb_poel_ctor(scope, args) {
     throw_illegal_ctor(scope, &args, "PerformanceObserverEntryList");
 });
 
-webidl_cb!(fn cb_poel_method(scope, global, args, mut rv) {
-    let Some((st, op)) = read_op_st(scope, global, args.data()) else {
-        return;
-    };
-    let Some(entries) = idx_obj(scope, st, ST_POEL_WM)
-        .and_then(|wm| wm_get(scope, wm, args.this().into()))
-        .and_then(as_arr)
-    else {
+webidl_cb!(fn cb_poel_method(scope, args, mut rv) {
+    let op = args.data().int32_value(scope).unwrap_or(-1);
+    let Some(entries) = priv_get(scope, args.this(), PRIV_POEL_ENTRIES).and_then(as_arr) else {
         throw_type_err(scope, "Illegal invocation");
         return;
     };
@@ -390,9 +378,6 @@ webidl_cb!(fn cb_po_ctor_method(scope, global, args, mut rv) {
     let Some((st, op)) = read_op_st(scope, global, args.data()) else {
         return;
     };
-    let Some(po_wm) = idx_obj(scope, st, ST_PO_WM) else {
-        return;
-    };
     let this = args.this();
     match op {
         0 => {
@@ -418,11 +403,11 @@ webidl_cb!(fn cb_po_ctor_method(scope, global, args, mut rv) {
             set_prop(scope, rec, "queue", q.into());
             set_prop_str(scope, rec, "obsType", "undefined");
             set_prop_bool(scope, rec, "reqDropped", true);
-            wm_set(scope, po_wm, this.into(), rec.into());
+            priv_set(scope, this, PRIV_PO_REC, rec.into());
         }
         1 => {
             // observe(options)
-            let Some(rec) = wm_get(scope, po_wm, this.into()).and_then(as_obj) else {
+            let Some(rec) = priv_get_obj(scope, this, PRIV_PO_REC) else {
                 throw_type_err(scope, "Illegal invocation");
                 return;
             };
@@ -584,7 +569,7 @@ webidl_cb!(fn cb_po_ctor_method(scope, global, args, mut rv) {
         }
         2 => {
             // disconnect()
-            let Some(rec) = wm_get(scope, po_wm, this.into()).and_then(as_obj) else {
+            let Some(rec) = priv_get_obj(scope, this, PRIV_PO_REC) else {
                 throw_type_err(scope, "Illegal invocation");
                 return;
             };
@@ -610,7 +595,7 @@ webidl_cb!(fn cb_po_ctor_method(scope, global, args, mut rv) {
         }
         3 => {
             // takeRecords()
-            let Some(rec) = wm_get(scope, po_wm, this.into()).and_then(as_obj) else {
+            let Some(rec) = priv_get_obj(scope, this, PRIV_PO_REC) else {
                 throw_type_err(scope, "Illegal invocation");
                 return;
             };
@@ -646,14 +631,14 @@ pub(super) fn install_perf_observers<'s>(
         None,
     ) {
         for (name, op) in [("name", 0), ("duration", 1), ("description", 2)] {
-            let os = mk_op(scope, global, slot, op);
+            let ov: Local<v8::Value> = v8::Integer::new(scope, op).into();
             let gn = format!("get {name}");
-            if let Some(gf) = make_native_fn(scope, cb_pst_acc, &gn, 0, Some(os)) {
+            if let Some(gf) = make_native_fn(scope, cb_pst_acc, &gn, 0, Some(ov)) {
                 def_acc_on(scope, global, proto, name, gf, None);
             }
         }
-        let os3 = mk_op(scope, global, slot, 3);
-        if let Some(tj) = make_native_fn(scope, cb_pst_acc, "toJSON", 0, Some(os3)) {
+        let ov3: Local<v8::Value> = v8::Integer::new(scope, 3).into();
+        if let Some(tj) = make_native_fn(scope, cb_pst_acc, "toJSON", 0, Some(ov3)) {
             let k = v8_str(scope, "toJSON");
             let _ = proto.define_own_property(scope, k.into(), tj.into(), PropertyAttribute::NONE);
         }
@@ -700,8 +685,8 @@ pub(super) fn install_perf_observers<'s>(
             ("getEntriesByType", 1, 1),
             ("getEntriesByName", 1, 2),
         ] {
-            let os = mk_op(scope, global, slot, op);
-            if let Some(f) = make_native_fn(scope, cb_poel_method, name, len, Some(os)) {
+            let ov: Local<v8::Value> = v8::Integer::new(scope, op).into();
+            if let Some(f) = make_native_fn(scope, cb_poel_method, name, len, Some(ov)) {
                 let k = v8_str(scope, name);
                 let _ =
                     proto.define_own_property(scope, k.into(), f.into(), PropertyAttribute::NONE);

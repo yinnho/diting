@@ -3,11 +3,8 @@
 
 use super::convert::{fail, illegal_invocation, unsigned_long};
 use super::finalize::{get_proto, obj_helpers};
-use super::finalize_window::{
-    alloc_patch_slot, define_accessor, make_native_fn, new_weak_map, read_patch_slot, wm_get,
-    wm_set,
-};
-use super::v8_util::{as_arr, as_fn, as_obj, idx_i32, idx_obj, idx_u32, istr, webidl_cb};
+use super::finalize_window::{alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot};
+use super::v8_util::{as_arr, as_fn, as_obj, istr, priv_get_obj, priv_set, webidl_cb};
 use super::value_families::{
     build_iface, define_method_on, is_instance_of_global, object_create, require_args, seal_iface,
 };
@@ -20,6 +17,8 @@ crate::webidl::v8_util::ext_refs!(=>
 );
 
 const SHOW_ALL: u32 = 0xFFFF_FFFF;
+const PRIV_TW_STATE: &[u8] = b"diting#tw_state";
+const PRIV_NI_STATE: &[u8] = b"diting#ni_state";
 
 fn to_ushort(n: f64) -> u16 {
     if !n.is_finite() || n == 0.0 {
@@ -180,20 +179,12 @@ const NI_PROPS: &[&str] = &[
 ];
 
 webidl_cb!(fn cb_tw_prop_get(scope, args, mut rv) {
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(wm) = idx_obj(scope, data, 0) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let idx = idx_u32(scope, data, 1).unwrap_or(0) as usize;
+    let idx = args.data().uint32_value(scope).unwrap_or(0) as usize;
     let Some(&prop) = TW_PROPS.get(idx) else {
         illegal_invocation(scope);
         return;
     };
-    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
+    let Some(st) = priv_get_obj(scope, args.this(), PRIV_TW_STATE) else {
         illegal_invocation(scope);
         return;
     };
@@ -204,11 +195,7 @@ webidl_cb!(fn cb_tw_prop_get(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_tw_current_set(scope, args) {
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
+    let Some(st) = priv_get_obj(scope, args.this(), PRIV_TW_STATE) else {
         illegal_invocation(scope);
         return;
     };
@@ -227,11 +214,7 @@ webidl_cb!(fn cb_tw_current_set(scope, args) {
 });
 
 webidl_cb!(fn cb_tw_parent_node(scope, args, mut rv) {
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
+    let Some(st) = priv_get_obj(scope, args.this(), PRIV_TW_STATE) else {
         illegal_invocation(scope);
         return;
     };
@@ -267,21 +250,13 @@ webidl_cb!(fn cb_tw_parent_node(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_tw_traverse_children(scope, args, mut rv) {
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(wm) = idx_obj(scope, data, 0) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let is_first = idx_i32(scope, data, 1).unwrap_or(0) == 0;
+    let is_first = args.data().int32_value(scope).unwrap_or(0) == 0;
     let (edge, step) = if is_first {
         ("firstChild", "nextSibling")
     } else {
         ("lastChild", "previousSibling")
     };
-    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
+    let Some(st) = priv_get_obj(scope, args.this(), PRIV_TW_STATE) else {
         illegal_invocation(scope);
         return;
     };
@@ -333,21 +308,13 @@ webidl_cb!(fn cb_tw_traverse_children(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_tw_traverse_siblings(scope, args, mut rv) {
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(wm) = idx_obj(scope, data, 0) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let is_next = idx_i32(scope, data, 1).unwrap_or(0) == 1;
+    let is_next = args.data().int32_value(scope).unwrap_or(0) == 1;
     let (edge, step) = if is_next {
         ("firstChild", "nextSibling")
     } else {
         ("lastChild", "previousSibling")
     };
-    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
+    let Some(st) = priv_get_obj(scope, args.this(), PRIV_TW_STATE) else {
         illegal_invocation(scope);
         return;
     };
@@ -411,11 +378,7 @@ webidl_cb!(fn cb_tw_traverse_siblings(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_tw_prev_node(scope, args, mut rv) {
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
+    let Some(st) = priv_get_obj(scope, args.this(), PRIV_TW_STATE) else {
         illegal_invocation(scope);
         return;
     };
@@ -489,11 +452,7 @@ webidl_cb!(fn cb_tw_prev_node(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_tw_next_node(scope, args, mut rv) {
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
+    let Some(st) = priv_get_obj(scope, args.this(), PRIV_TW_STATE) else {
         illegal_invocation(scope);
         return;
     };
@@ -536,20 +495,12 @@ webidl_cb!(fn cb_tw_next_node(scope, args, mut rv) {
 // ---------------------------------------------------------------------------
 
 webidl_cb!(fn cb_ni_prop_get(scope, args, mut rv) {
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(wm) = idx_obj(scope, data, 0) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let idx = idx_u32(scope, data, 1).unwrap_or(0) as usize;
+    let idx = args.data().uint32_value(scope).unwrap_or(0) as usize;
     let Some(&prop) = NI_PROPS.get(idx) else {
         illegal_invocation(scope);
         return;
     };
-    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
+    let Some(st) = priv_get_obj(scope, args.this(), PRIV_NI_STATE) else {
         illegal_invocation(scope);
         return;
     };
@@ -560,29 +511,14 @@ webidl_cb!(fn cb_ni_prop_get(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_ni_detach(scope, args) {
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        illegal_invocation(scope);
-        return;
-    };
-    if wm_get(scope, wm, args.this().into())
-        .and_then(as_obj)
-        .is_none()
-    {
+    if priv_get_obj(scope, args.this(), PRIV_NI_STATE).is_none() {
         illegal_invocation(scope);
     }
 });
 
 webidl_cb!(fn cb_ni_traverse(scope, args, mut rv) {
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(wm) = idx_obj(scope, data, 0) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let forward = idx_i32(scope, data, 1).unwrap_or(0) == 1;
-    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
+    let forward = args.data().int32_value(scope).unwrap_or(0) == 1;
+    let Some(st) = priv_get_obj(scope, args.this(), PRIV_NI_STATE) else {
         illegal_invocation(scope);
         return;
     };
@@ -689,10 +625,7 @@ webidl_cb!(fn cb_doc_create_tw(scope, args, mut rv) {
     let Some((root, wts, filter)) = parse_create_args(scope, &args, "createTreeWalker") else {
         return;
     };
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let (Some(tp), Some(wm)) = (idx_obj(scope, data, 0), idx_obj(scope, data, 1)) else {
+    let Some(tp) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
         return;
     };
     let Some(w) = object_create(scope, tp) else {
@@ -712,7 +645,7 @@ webidl_cb!(fn cb_doc_create_tw(scope, args, mut rv) {
         let ks = v8::String::new(scope, k).unwrap();
         let _ = st.set(scope, ks.into(), v);
     }
-    wm_set(scope, wm, w.into(), st.into());
+    priv_set(scope, w, PRIV_TW_STATE, st.into());
     rv.set(w.into());
 });
 
@@ -720,10 +653,7 @@ webidl_cb!(fn cb_doc_create_ni(scope, args, mut rv) {
     let Some((root, wts, filter)) = parse_create_args(scope, &args, "createNodeIterator") else {
         return;
     };
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let (Some(np), Some(wm)) = (idx_obj(scope, data, 0), idx_obj(scope, data, 1)) else {
+    let Some(np) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
         return;
     };
     let Some(it) = object_create(scope, np) else {
@@ -747,7 +677,7 @@ webidl_cb!(fn cb_doc_create_ni(scope, args, mut rv) {
         let ks = v8::String::new(scope, k).unwrap();
         let _ = st.set(scope, ks.into(), v);
     }
-    wm_set(scope, wm, it.into(), st.into());
+    priv_set(scope, it, PRIV_NI_STATE, st.into());
     // Register live NodeIterator state via WeakRef for WHATWG DOM §6.1 pre-removing steps.
     let global = scope.get_current_context().global(scope);
     let list_k = v8::String::new_from_one_byte(
@@ -963,10 +893,6 @@ pub fn install_treewalker_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
     let Some(h) = obj_helpers(scope, global) else {
         return;
     };
-    let (Some(walkers), Some(iters)) = (new_weak_map(scope, global), new_weak_map(scope, global))
-    else {
-        return;
-    };
 
     // --- TreeWalker ---
     let zero: Local<v8::Value> = v8::Integer::new(scope, 0).into();
@@ -979,38 +905,28 @@ pub fn install_treewalker_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
         Some(zero),
     )
     .map(|(ctor_obj, tp)| {
-        let wslot = alloc_patch_slot(scope, global, walkers.into());
         for (i, &prop) in TW_PROPS.iter().enumerate() {
-            let pair = v8::Array::new(scope, 2);
-            pair.set_index(scope, 0, walkers.into());
-            pair.set_index(scope, 1, v8::Integer::new(scope, i as i32).into());
-            let slot = alloc_patch_slot(scope, global, pair.into());
-            let gf = make_native_fn(scope, cb_tw_prop_get, &format!("get {prop}"), 0, Some(slot));
+            let iv: Local<v8::Value> = v8::Integer::new(scope, i as i32).into();
+            let gf = make_native_fn(scope, cb_tw_prop_get, &format!("get {prop}"), 0, Some(iv));
             let sf = if prop == "currentNode" {
-                make_native_fn(scope, cb_tw_current_set, "set currentNode", 1, Some(wslot))
+                make_native_fn(scope, cb_tw_current_set, "set currentNode", 1, None)
             } else {
                 None
             };
             let fk: Local<Name> = v8::String::new(scope, prop).unwrap().into();
             define_accessor(scope, &h, tp, fk, gf, sf, true, true);
         }
-        define_method_on(scope, tp, "parentNode", 0, cb_tw_parent_node, Some(wslot));
+        define_method_on(scope, tp, "parentNode", 0, cb_tw_parent_node, None);
         for (name, flag) in [("firstChild", 0), ("lastChild", 1)] {
-            let p = v8::Array::new(scope, 2);
-            p.set_index(scope, 0, walkers.into());
-            p.set_index(scope, 1, v8::Integer::new(scope, flag).into());
-            let sl = alloc_patch_slot(scope, global, p.into());
-            define_method_on(scope, tp, name, 0, cb_tw_traverse_children, Some(sl));
+            let fv: Local<v8::Value> = v8::Integer::new(scope, flag).into();
+            define_method_on(scope, tp, name, 0, cb_tw_traverse_children, Some(fv));
         }
         for (name, flag) in [("previousSibling", 0), ("nextSibling", 1)] {
-            let p = v8::Array::new(scope, 2);
-            p.set_index(scope, 0, walkers.into());
-            p.set_index(scope, 1, v8::Integer::new(scope, flag).into());
-            let sl = alloc_patch_slot(scope, global, p.into());
-            define_method_on(scope, tp, name, 0, cb_tw_traverse_siblings, Some(sl));
+            let fv: Local<v8::Value> = v8::Integer::new(scope, flag).into();
+            define_method_on(scope, tp, name, 0, cb_tw_traverse_siblings, Some(fv));
         }
-        define_method_on(scope, tp, "previousNode", 0, cb_tw_prev_node, Some(wslot));
-        define_method_on(scope, tp, "nextNode", 0, cb_tw_next_node, Some(wslot));
+        define_method_on(scope, tp, "previousNode", 0, cb_tw_prev_node, None);
+        define_method_on(scope, tp, "nextNode", 0, cb_tw_next_node, None);
         seal_iface(scope, ctor_obj, tp);
         tp
     });
@@ -1026,26 +942,19 @@ pub fn install_treewalker_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
         Some(one),
     )
     .map(|(ctor_obj, np)| {
-        let islot = alloc_patch_slot(scope, global, iters.into());
         for (i, &prop) in NI_PROPS.iter().enumerate() {
-            let pair = v8::Array::new(scope, 2);
-            pair.set_index(scope, 0, iters.into());
-            pair.set_index(scope, 1, v8::Integer::new(scope, i as i32).into());
-            let slot = alloc_patch_slot(scope, global, pair.into());
+            let iv: Local<v8::Value> = v8::Integer::new(scope, i as i32).into();
             if let Some(gf) =
-                make_native_fn(scope, cb_ni_prop_get, &format!("get {prop}"), 0, Some(slot))
+                make_native_fn(scope, cb_ni_prop_get, &format!("get {prop}"), 0, Some(iv))
             {
                 let fk: Local<Name> = v8::String::new(scope, prop).unwrap().into();
                 define_accessor(scope, &h, np, fk, Some(gf), None, true, true);
             }
         }
-        define_method_on(scope, np, "detach", 0, cb_ni_detach, Some(islot));
+        define_method_on(scope, np, "detach", 0, cb_ni_detach, None);
         for (name, flag) in [("nextNode", 1), ("previousNode", 0)] {
-            let p = v8::Array::new(scope, 2);
-            p.set_index(scope, 0, iters.into());
-            p.set_index(scope, 1, v8::Integer::new(scope, flag).into());
-            let sl = alloc_patch_slot(scope, global, p.into());
-            define_method_on(scope, np, name, 0, cb_ni_traverse, Some(sl));
+            let fv: Local<v8::Value> = v8::Integer::new(scope, flag).into();
+            define_method_on(scope, np, name, 0, cb_ni_traverse, Some(fv));
         }
         seal_iface(scope, ctor_obj, np);
         np
@@ -1054,10 +963,7 @@ pub fn install_treewalker_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
     // --- Document factories ---
     if let Some((_, doc_proto)) = get_proto(scope, global, "Document") {
         if let Some(tp) = tw_proto {
-            let pair = v8::Array::new(scope, 2);
-            pair.set_index(scope, 0, tp.into());
-            pair.set_index(scope, 1, walkers.into());
-            let slot = alloc_patch_slot(scope, global, pair.into());
+            let slot = alloc_patch_slot(scope, global, tp.into());
             define_method_on(
                 scope,
                 doc_proto,
@@ -1068,10 +974,7 @@ pub fn install_treewalker_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
             );
         }
         if let Some(np) = ni_proto {
-            let pair = v8::Array::new(scope, 2);
-            pair.set_index(scope, 0, np.into());
-            pair.set_index(scope, 1, iters.into());
-            let slot = alloc_patch_slot(scope, global, pair.into());
+            let slot = alloc_patch_slot(scope, global, np.into());
             define_method_on(
                 scope,
                 doc_proto,

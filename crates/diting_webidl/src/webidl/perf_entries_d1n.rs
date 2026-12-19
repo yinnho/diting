@@ -1,25 +1,22 @@
 //! Phase D1n-3a: Native PerformanceEntry hierarchy, EventCounts, and PerformanceObserver
 //! (`performance.js` part 1).
 //!
-//! All per-instance state is stored in WeakMaps in `__diting_patch_slots` so instances have
+//! All per-instance state is stored in `v8::Private` slots so instances have
 //! zero own properties (`Object.getOwnPropertyNames(entry) === []`) without relying on
 //! `INTERNAL_NAMES` hiding.
 
 use super::audio_nodes_d1n::def_acc_on;
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
-use super::finalize_window::{
-    alloc_patch_slot, make_native_fn, new_weak_map, read_patch_slot, wm_get, wm_set,
-};
+use super::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot};
 use super::v8_util::{
-    as_arr, as_obj, idx_obj, prop_arr, prop_bool, prop_f64, prop_i32, prop_obj, prop_str, prop_u32,
-    set_prop_f64, set_prop_str, webidl_cb,
+    as_arr, as_obj, idx_obj, priv_get_val_obj, priv_set, prop_arr, prop_bool, prop_f64, prop_i32,
+    prop_obj, prop_str, prop_u32, set_prop_f64, set_prop_str, webidl_cb,
 };
 use super::value_families::{build_iface, build_sub_iface, seal_iface};
 use v8::{FunctionCallbackArguments, Local, PropertyAttribute};
 
-pub(super) const ST_ENTRY_WM: u32 = 0;
-pub(super) const ST_POEL_WM: u32 = 1;
-pub(super) const ST_PO_WM: u32 = 2;
+const PRIV_PERF_ENTRY_BAG: &[u8] = b"diting#perf_entry_bag";
+
 pub(super) const ST_PO_LIVE: u32 = 3;
 pub(super) const ST_PO_SCHED: u32 = 4;
 pub(super) const ST_PO_KICK_FN: u32 = 5;
@@ -29,7 +26,6 @@ pub(super) const ST_PERF_NOISE: u32 = 8;
 pub(super) const ST_PERF_INIT: u32 = 9;
 pub(super) const ST_SUPPORTED_TYPES: u32 = 10;
 pub(super) const ST_DROPPED_MAP: u32 = 11;
-pub(super) const ST_PST_WM: u32 = 12;
 pub(super) const ST_LEN: i32 = 13;
 
 pub(super) const RESERVED_TIMING_ATTRS: [&str; 21] = [
@@ -207,26 +203,18 @@ pub(super) fn throw_illegal_ctor(
     );
 }
 
-fn entry_wm<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    st: Local<'_, v8::Array>,
-) -> Option<Local<'s, v8::Object>> {
-    idx_obj(scope, st, ST_ENTRY_WM)
-}
-
 fn entry_bag<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    st: Local<'_, v8::Array>,
+    _st: Local<'_, v8::Array>,
     this: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
-    let wm = entry_wm(scope, st)?;
-    wm_get(scope, wm, this).and_then(as_obj)
+    priv_get_val_obj(scope, this, PRIV_PERF_ENTRY_BAG)
 }
 
 #[allow(clippy::too_many_arguments)] // internal PerformanceEntry bag initializer across 5 subclasses
 fn store_entry_bag(
     scope: &mut v8::PinScope<'_, '_>,
-    st: Local<'_, v8::Array>,
+    _st: Local<'_, v8::Array>,
     obj: Local<'_, v8::Object>,
     name: Local<'_, v8::Value>,
     entry_type: &str,
@@ -235,9 +223,6 @@ fn store_entry_bag(
     detail: Option<Local<'_, v8::Value>>,
     prt: Option<Local<'_, v8::Object>>,
 ) {
-    let Some(wm) = entry_wm(scope, st) else {
-        return;
-    };
     let bag = v8::Object::new(scope);
     set_prop(scope, bag, "name", name);
     set_prop_str(scope, bag, "entryType", entry_type);
@@ -248,7 +233,7 @@ fn store_entry_bag(
     if let Some(rec) = prt {
         set_prop(scope, bag, "prt", rec.into());
     }
-    wm_set(scope, wm, obj.into(), bag.into());
+    priv_set(scope, obj, PRIV_PERF_ENTRY_BAG, bag.into());
 }
 
 pub(super) fn object_create_proto<'s>(
@@ -1022,10 +1007,6 @@ pub(super) fn install_perf_entries<'s>(
     global: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Value>> {
     let st = v8::Array::new(scope, ST_LEN);
-    for idx in [ST_ENTRY_WM, ST_POEL_WM, ST_PO_WM, ST_PST_WM] {
-        let wm = new_weak_map(scope, global)?;
-        st.set_index(scope, idx, wm.into());
-    }
     let live = v8::Array::new(scope, 0);
     st.set_index(scope, ST_PO_LIVE, live.into());
     let f = v8::Boolean::new(scope, false);
