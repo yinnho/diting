@@ -6057,3 +6057,211 @@ async fn snapshot_live_forms_password_redaction_visibility_filtering_and_stale_r
 
     assert!(mgr.close_and_wait(&sid).await);
 }
+
+/// Wave 14: surviving snapshots advance `SESSION_COUNTER` past their highest
+/// numeric ID so restarts never recycle or renumber existing `s_<N>` windows.
+#[tokio::test]
+async fn counter_watermark_prevents_renumbering_after_restart() {
+    let shared: SharedSnapshots = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let now = crate::now_secs() as i64;
+    let base = SESSION_COUNTER.load(Ordering::Relaxed).max(100) + 50_000;
+    let keep_id = format!("s_{base}");
+    shared.lock().unwrap().insert(
+        keep_id.clone(),
+        (
+            serde_json::json!({
+                "version": 1,
+                "url": "about:blank",
+                "cookies": [],
+                "local_storage": {},
+                "session_storage": {},
+                "viewport": null,
+                "dialog": {"policy": "dismiss", "prompt_text": null},
+                "use_proxy": false,
+                "keepalive": true,
+                "persistent": false,
+                "ttl_secs": 480
+            })
+            .to_string(),
+            now,
+        ),
+    );
+
+    let mut mgr = manager_on(shared.clone());
+    {
+        let _env = crate::session::manager::RESTORE_SESSIONS_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert_eq!(mgr.restore_all(), 1);
+    }
+    assert!(
+        mgr.dormant.contains_key(&keep_id),
+        "restored session must keep its exact ID {keep_id}"
+    );
+    let fresh = mgr.create(
+        Some("about:blank"),
+        false,
+        vec![],
+        None,
+        None,
+        None,
+        false,
+        false,
+        None,
+    );
+    let fresh_num: u64 = fresh
+        .strip_prefix("s_")
+        .and_then(|s| s.parse().ok())
+        .expect("fresh s_<N> id");
+    assert!(
+        fresh_num > base,
+        "new session {fresh} must strictly exceed restored watermark {base}"
+    );
+    assert!(mgr.close_and_wait(&fresh).await);
+    assert!(mgr.close_and_wait(&keep_id).await);
+}
+
+/// Wave 14: non-persistent live sessions write debounced incremental snapshots
+/// so a `kill -9` / upgrade crash (no `flush_for_shutdown`) still preserves
+/// their exact IDs and login cookies across restart, while idle expiry still
+/// drops the snapshot with no zombie revival.
+#[tokio::test]
+async fn non_persistent_session_survives_hard_kill_without_shutdown_flush() {
+    let _net = crate::server::test_util::net_env_guard();
+    let (port, _hits) = crate::server::test_util::recording_server(&[(
+        "GET /shop",
+        "<html><body><p>shop</p></body></html>",
+    )]);
+    let url = format!("http://127.0.0.1:{port}/shop");
+    let shared: SharedSnapshots = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+
+    let mut mgr = manager_on(shared.clone());
+    let sid = mgr.create(
+        Some(&url),
+        false,
+        vec!["shop_tok=hardkill_ok".to_string()],
+        None,
+        None,
+        None,
+        /* keepalive */ false,
+        /* persistent */ false,
+        None,
+    );
+    mgr.send(&sid, |reply| SessionCommand::Eval {
+        script: "1 + 1".to_string(),
+        timeout_ms: None,
+        reply,
+    })
+    .await
+    .unwrap();
+
+    // Debounced snapshot must already be persisted WITHOUT calling flush_for_shutdown().
+    assert!(
+        shared.lock().unwrap().contains_key(&sid),
+        "non-persistent session must have an incremental crash-recovery snapshot"
+    );
+    let snap: Value = {
+        let m = shared.lock().unwrap();
+        serde_json::from_str(&m[&sid].0).unwrap()
+    };
+    assert_eq!(snap["persistent"], serde_json::json!(false));
+
+    // Simulate hard kill + restart onto a fresh manager sharing the same store.
+    let mut mgr2 = manager_on(shared.clone());
+    {
+        let _env = crate::session::manager::RESTORE_SESSIONS_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert_eq!(mgr2.restore_all(), 1);
+    }
+    let cookies = mgr2
+        .send(&sid, |reply| SessionCommand::Cookies { reply })
+        .await
+        .unwrap();
+    let cookies: Value = serde_json::from_str(&cookies).unwrap();
+    assert!(
+        cookies["cookies"].as_array().unwrap().iter().any(|c| c
+            .as_str()
+            .is_some_and(|s| s.starts_with("shop_tok=hardkill_ok;"))),
+        "login cookie must survive hard kill without flush_for_shutdown: {cookies}"
+    );
+
+    // Non-persistent contract preserved: idle expiry drops the snapshot cleanly.
+    mgr2.sessions.get_mut(&sid).unwrap().last_active = Instant::now() - Duration::from_secs(481);
+    mgr2.evict_expired();
+    assert!(
+        !shared.lock().unwrap().contains_key(&sid),
+        "expired non-persistent session must drop its incremental snapshot"
+    );
+    assert!(mgr.close_and_wait(&sid).await);
+}
+
+/// Wave 14: multi-session soak test verifying flat latency, zero zombie/timeout
+/// failures, and clean session/snapshot reclamation across repeated waves.
+#[tokio::test]
+async fn multi_session_soak_flat_latency_and_bounded_state() {
+    let _net = crate::server::test_util::net_env_guard();
+    let (port, _hits) = crate::server::test_util::recording_server(&[(
+        "GET /soak",
+        "<html><body><div id='v'>0</div><script>window.__n = 42;</script></body></html>",
+    )]);
+    let url = format!("http://127.0.0.1:{port}/soak");
+    let shared: SharedSnapshots = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let mut mgr = manager_on(shared.clone());
+
+    const WAVES: usize = 4;
+    const SESSIONS_PER_WAVE: usize = 4;
+    let mut wave_ms: Vec<u128> = Vec::with_capacity(WAVES);
+
+    for wave in 0..WAVES {
+        let t0 = Instant::now();
+        let mut ids = Vec::with_capacity(SESSIONS_PER_WAVE);
+        for idx in 0..SESSIONS_PER_WAVE {
+            let sid = mgr.create(
+                Some(&url),
+                false,
+                vec![format!("soak_w{wave}_i{idx}=ok")],
+                None,
+                None,
+                None,
+                false,
+                false,
+                None,
+            );
+            ids.push(sid);
+        }
+        for (idx, sid) in ids.iter().enumerate() {
+            let res = mgr
+                .send(sid, |reply| SessionCommand::Eval {
+                    script: format!(
+                        "document.getElementById('v').textContent = '{wave}-{idx}'; window.__n + {idx}"
+                    ),
+                    timeout_ms: Some(10_000),
+                    reply,
+                })
+                .await
+                .unwrap_or_else(|e| panic!("wave {wave} session {sid} eval failed: {e:?}"));
+            assert_eq!(res, serde_json::json!(42 + idx));
+        }
+        for sid in &ids {
+            assert!(
+                mgr.close_and_wait(sid).await,
+                "wave {wave} session {sid} failed to ack close"
+            );
+        }
+        assert_eq!(mgr.session_count(), 0, "wave {wave} leaked live sessions");
+        assert!(
+            shared.lock().unwrap().is_empty(),
+            "wave {wave} leaked snapshots after explicit close"
+        );
+        wave_ms.push(t0.elapsed().as_millis());
+    }
+
+    // Wave 4 must not show runaway degradation vs wave 1 (generous 4x ceiling
+    // to tolerate debug-build / CI runner jitter while catching O(N^2) leaks).
+    let baseline = wave_ms[0].max(250);
+    assert!(
+        wave_ms[WAVES - 1] <= baseline * 4,
+        "soak latency degraded sharply across waves: {wave_ms:?} ms"
+    );
+}

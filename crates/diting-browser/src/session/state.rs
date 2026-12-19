@@ -18,6 +18,19 @@ use super::commands::{SessionCommand, SessionEvent};
 /// Monotonic counter for unique session IDs within a process.
 pub(super) static SESSION_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+/// Parse the numeric suffix of a standard `s_<N>` session ID.
+pub(super) fn parse_session_num(id: &str) -> Option<u64> {
+    id.strip_prefix("s_")?.parse::<u64>().ok()
+}
+
+/// Monotonically advance `SESSION_COUNTER` to at least `min_next` so fresh IDs
+/// stay strictly above previously allocated / restored IDs across restarts.
+pub(super) fn advance_session_counter_to(min_next: u64) {
+    if min_next > 1 {
+        SESSION_COUNTER.fetch_max(min_next, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 /// Default maximum idle time before a session is evicted. Overridable per
 /// session at create time (ttl_secs, clamped 60..3600) — a long workflow
 /// shouldn't lose its login state to the idle reaper mid-run.
@@ -372,6 +385,12 @@ pub(super) struct BrowserSession {
     /// The session thread's id — the key of the engine's zombie verdict
     /// (`diting::diting_js::runtime::is_zombie_thread`).
     pub(super) thread: std::thread::ThreadId,
+    /// Last time a snapshot was captured for this session (drives debounced
+    /// incremental crash-recovery snapshots for non-persistent sessions).
+    pub(super) last_snapshot_at: Option<Instant>,
+    /// True for CDP browser-context sessions using custom isolated jars/caches
+    /// (ephemeral tabs that must not leak into `session_snapshots`).
+    pub(super) cdp_context: bool,
 }
 
 impl BrowserSession {
@@ -474,6 +493,25 @@ impl SnapshotStore {
                 ids.sort();
                 ids
             }
+        }
+    }
+
+    pub(super) fn load_counter_watermark(&self) -> u64 {
+        match self {
+            SnapshotStore::Global => crate::store::load_session_counter_watermark(),
+            SnapshotStore::Memory(m) => m
+                .lock()
+                .expect("snapshot map poisoned")
+                .keys()
+                .filter_map(|id| parse_session_num(id))
+                .max()
+                .map_or(1, |n| n.saturating_add(1)),
+        }
+    }
+
+    pub(super) fn bump_counter_watermark(&self, next: u64) {
+        if let SnapshotStore::Global = self {
+            crate::store::bump_session_counter_watermark(next);
         }
     }
 }

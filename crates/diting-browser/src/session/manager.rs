@@ -12,8 +12,8 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::commands::{SessionCommand, SessionListEntry};
 use super::state::{
-    BrowserSession, DormantSession, NavFrameShared, SessionError, SnapshotStore, SESSION_COUNTER,
-    SESSION_TIMEOUT, SNAPSHOT_MAX_AGE_SECS,
+    advance_session_counter_to, parse_session_num, BrowserSession, DormantSession, NavFrameShared,
+    SessionError, SnapshotStore, SESSION_COUNTER, SESSION_TIMEOUT, SNAPSHOT_MAX_AGE_SECS,
 };
 
 // Session manager
@@ -387,11 +387,49 @@ where
 
 impl SessionManager {
     pub fn new() -> Self {
-        SessionManager {
+        let mgr = SessionManager {
             sessions: HashMap::new(),
             snapshots: SnapshotStore::Global,
             dormant: HashMap::new(),
+        };
+        mgr.sync_counter_from_store();
+        mgr
+    }
+
+    /// Advance the process-wide `SESSION_COUNTER` past both the persisted
+    /// SQLite watermark and every surviving `s_<N>` snapshot so process
+    /// restarts/upgrades never recycle or renumber session IDs.
+    pub(super) fn sync_counter_from_store(&self) {
+        let wm = self.snapshots.load_counter_watermark();
+        let max_snap = self
+            .snapshots
+            .ids()
+            .iter()
+            .filter_map(|id| parse_session_num(id))
+            .max()
+            .unwrap_or(0);
+        let floor = wm.max(max_snap.saturating_add(1));
+        advance_session_counter_to(floor);
+        if floor > wm && floor > 1 {
+            self.snapshots.bump_counter_watermark(floor);
         }
+    }
+
+    fn allocate_session_id(&self) -> String {
+        // A snapshot with the same id may survive from a previous process —
+        // a fresh session must never squat on a revivable id.
+        let (n, id) = loop {
+            let n = SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let id = format!("s_{n}");
+            if !self.sessions.contains_key(&id)
+                && !self.dormant.contains_key(&id)
+                && self.snapshots.load(&id).is_none()
+            {
+                break (n, id);
+            }
+        };
+        self.snapshots.bump_counter_watermark(n.saturating_add(1));
+        id
     }
 
     /// Create a new browser session. Returns the session ID. `pin_viewport`
@@ -418,17 +456,7 @@ impl SessionManager {
         persistent: bool,
         account: Option<(String, String)>,
     ) -> String {
-        // A snapshot with the same id may survive from a previous process —
-        // a fresh session must never squat on a revivable id.
-        let session_id = loop {
-            let id = format!("s_{}", SESSION_COUNTER.fetch_add(1, Ordering::Relaxed));
-            if !self.sessions.contains_key(&id)
-                && !self.dormant.contains_key(&id)
-                && self.snapshots.load(&id).is_none()
-            {
-                break id;
-            }
-        };
+        let session_id = self.allocate_session_id();
         self.spawn_session(
             &session_id,
             start_url,
@@ -475,15 +503,7 @@ impl SessionManager {
         storage_partition: Option<String>,
         proxy_url: Option<String>,
     ) -> String {
-        let session_id = loop {
-            let id = format!("s_{}", SESSION_COUNTER.fetch_add(1, Ordering::Relaxed));
-            if !self.sessions.contains_key(&id)
-                && !self.dormant.contains_key(&id)
-                && self.snapshots.load(&id).is_none()
-            {
-                break id;
-            }
-        };
+        let session_id = self.allocate_session_id();
         self.spawn_session(
             &session_id,
             start_url,
@@ -561,6 +581,8 @@ impl SessionManager {
         // the flag down and an empty frame.
         let nav_shared = std::sync::Arc::new(NavFrameShared::default());
 
+        let cdp_context =
+            cookie_jar.is_some() || http_cache.is_some() || storage_partition.is_some();
         let launch = pool::SessionLaunch {
             session_id: session_id.to_string(),
             start_url: start_url.map(str::to_string),
@@ -589,6 +611,8 @@ impl SessionManager {
                 account,
                 nav_frame: nav_shared,
                 thread,
+                last_snapshot_at: None,
+                cdp_context,
             },
         );
         // Fire-and-forget viewport pin: it queues ahead of anything the
@@ -1144,6 +1168,8 @@ mod evict_idle_tests {
             account: None,
             nav_frame: std::sync::Arc::new(NavFrameShared::default()),
             thread: std::thread::current().id(),
+            last_snapshot_at: None,
+            cdp_context: false,
         };
         (session, cmd_rx)
     }

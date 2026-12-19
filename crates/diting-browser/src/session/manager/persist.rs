@@ -19,6 +19,11 @@ use super::SessionManager;
 
 const MAX_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DORMANT_SESSIONS: usize = 256;
+/// Minimum interval between crash-recovery snapshots for non-persistent live
+/// sessions. First working command snapshots immediately so a `kill -9` or
+/// upgrade crash never drops a fresh login, while tight eval loops pay zero
+/// extra snapshot RPCs inside the debounce window.
+const NON_PERSISTENT_SNAPSHOT_DEBOUNCE: Duration = Duration::from_secs(5);
 
 fn storage_matches_cookie_origin(cookies: &Value, storage: &Value) -> bool {
     let cookie_origin = cookies["url"].as_str().and_then(crate::account::url_origin);
@@ -42,8 +47,9 @@ impl SessionManager {
         // #88: a shutdown flush snapshots non-persistent sessions too. The
         // flag rides along so revival restores the session the operator
         // had — a plain ttl session must not come back immortal.
-        if let Some(s) = self.sessions.get(session_id) {
+        if let Some(s) = self.sessions.get_mut(session_id) {
             state["persistent"] = serde_json::json!(s.persistent);
+            s.last_snapshot_at = Some(std::time::Instant::now());
         }
         self.snapshots.save(session_id, &state.to_string());
     }
@@ -305,6 +311,9 @@ impl SessionManager {
     /// `DITING_COOKIE_STORE_DIR` isolation; use the env when the store
     /// must stay shared. Lazy revive-on-first-touch is unchanged.
     pub(crate) fn restore_all(&mut self) -> usize {
+        // Always sync the monotonic ID counter past surviving snapshots +
+        // persisted watermark, even when eager restore is disabled.
+        self.sync_counter_from_store();
         match eager_restore_mode() {
             EagerRestoreMode::Off => {
                 tracing::info!(
@@ -565,18 +574,30 @@ impl SessionManager {
     /// state writes back to the account store, a persistent anonymous one
     /// snapshots to its session-id slot.
     pub(super) async fn persist_after_success(&mut self, session_id: &str) {
-        match self
-            .sessions
-            .get(session_id)
-            .map(|s| (s.account.clone(), s.persistent))
-        {
-            Some((Some((owner, name)), _)) => {
+        let plan = self.sessions.get_mut(session_id).and_then(|s| {
+            if let Some(acct) = s.account.clone() {
+                return Some(Ok(acct));
+            }
+            if s.cdp_context {
+                return None;
+            }
+            if s.persistent
+                || s.last_snapshot_at
+                    .is_none_or(|t| t.elapsed() >= NON_PERSISTENT_SNAPSHOT_DEBOUNCE)
+            {
+                s.last_snapshot_at = Some(std::time::Instant::now());
+                return Some(Err(()));
+            }
+            None
+        });
+        match plan {
+            Some(Ok((owner, name))) => {
                 self.capture_account(&owner, &name, session_id).await;
             }
-            Some((None, true)) => {
+            Some(Err(())) => {
                 self.capture_snapshot(session_id).await;
             }
-            _ => {}
+            None => {}
         }
     }
 }
@@ -600,10 +621,20 @@ async fn raw_send_detached<T>(
 /// stalled session never blocks unrelated sessions.
 pub(super) async fn persist_after_success_unlocked(session_id: &str) {
     let meta = {
-        let mgr = super::SESSIONS.lock().await;
-        mgr.sessions.get(session_id).and_then(|s| {
-            if s.account.is_none() && !s.persistent {
-                return None;
+        let mut mgr = super::SESSIONS.lock().await;
+        mgr.sessions.get_mut(session_id).and_then(|s| {
+            if s.account.is_none() {
+                if s.cdp_context || !crate::store::is_enabled() {
+                    return None;
+                }
+                if !s.persistent
+                    && !s
+                        .last_snapshot_at
+                        .is_none_or(|t| t.elapsed() >= NON_PERSISTENT_SNAPSHOT_DEBOUNCE)
+                {
+                    return None;
+                }
+                s.last_snapshot_at = Some(std::time::Instant::now());
             }
             Some((
                 s.account.clone(),
@@ -717,8 +748,8 @@ pub(super) async fn persist_after_success_unlocked(session_id: &str) {
                 tracing::debug!("account save failed for {name}: {e}");
             }
         }
-        None if persistent => {
-            state["persistent"] = serde_json::json!(true);
+        None => {
+            state["persistent"] = serde_json::json!(persistent);
             let serialized = state.to_string();
             if serialized.len() > MAX_SNAPSHOT_BYTES {
                 return;
@@ -757,7 +788,6 @@ pub(super) async fn persist_after_success_unlocked(session_id: &str) {
                 .await;
             }
         }
-        None => {}
     }
 }
 

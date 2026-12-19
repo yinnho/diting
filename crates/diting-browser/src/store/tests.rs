@@ -338,3 +338,25 @@ fn round64_ephemeral_memory_store_creates_no_disk_file() {
         );
     }
 }
+
+#[test]
+fn session_counter_watermark_is_monotonic_across_reopens() {
+    let dir = std::env::temp_dir().join(format!("agx-wm-test-{}", uuid::Uuid::new_v4()));
+    let path = dir.join("cache.db");
+    {
+        let st = Store::open(&path).expect("open store");
+        assert_eq!(st.load_session_counter_watermark().unwrap(), 1);
+        st.bump_session_counter_watermark(42).unwrap();
+        assert_eq!(st.load_session_counter_watermark().unwrap(), 42);
+        // A lower bump must never move the watermark backwards.
+        st.bump_session_counter_watermark(7).unwrap();
+        assert_eq!(st.load_session_counter_watermark().unwrap(), 42);
+        st.bump_session_counter_watermark(99).unwrap();
+    }
+    // Reopening from disk preserves the high-water mark across restarts.
+    {
+        let st = Store::open(&path).expect("reopen store");
+        assert_eq!(st.load_session_counter_watermark().unwrap(), 99);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

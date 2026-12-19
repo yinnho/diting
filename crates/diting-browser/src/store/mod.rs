@@ -314,6 +314,10 @@ impl Store {
                  record TEXT NOT NULL,
                  updated_at INTEGER NOT NULL,
                  PRIMARY KEY (owner, name)
+             );
+             CREATE TABLE IF NOT EXISTS kv_meta (
+                 key TEXT PRIMARY KEY,
+                 value TEXT NOT NULL
              );",
         )
         .map_err(|e| e.to_string())?;
@@ -613,6 +617,32 @@ impl Store {
         Ok(ids)
     }
 
+    fn load_session_counter_watermark(&self) -> Result<u64, String> {
+        self.conn
+            .query_row(
+                "SELECT value FROM kv_meta WHERE key='session_counter'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .map(|v| v.parse::<u64>().unwrap_or(1).max(1))
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(1),
+                e => Err(e.to_string()),
+            })
+    }
+
+    fn bump_session_counter_watermark(&self, next: u64) -> Result<(), String> {
+        let next = next.max(1) as i64;
+        self.conn
+            .execute(
+                "INSERT INTO kv_meta (key, value) VALUES ('session_counter', CAST(?1 AS TEXT))
+                 ON CONFLICT(key) DO UPDATE SET value = CAST(MAX(CAST(value AS INTEGER), ?1) AS TEXT)",
+                params![next],
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
     // Named login identities (account.rs). Keyed (owner, name) from day one —
     // hosted multi-caller deployments keep callers' accounts separate the
     // same way the cache rows are scoped. Records hold login cookies and live
@@ -871,6 +901,17 @@ pub fn purge_session_snapshots(max_age_secs: i64) {
 /// disabled (startup restore then revives nothing, the pre-#88 behavior).
 pub fn list_session_snapshot_ids() -> Vec<String> {
     with_store(|st| st.list_session_snapshot_ids()).unwrap_or_default()
+}
+
+/// Highest next-session-number watermark persisted across restarts (defaults to 1).
+pub fn load_session_counter_watermark() -> u64 {
+    with_store(|st| st.load_session_counter_watermark()).unwrap_or(1)
+}
+
+/// Monotonically raise the persisted next-session-number watermark so restarts
+/// never recycle or renumber `s_<N>` IDs.
+pub fn bump_session_counter_watermark(next: u64) {
+    let _ = with_store(|st| st.bump_session_counter_watermark(next));
 }
 
 // ---------------------------------------------------------------------------
