@@ -160,29 +160,19 @@ impl Drop for SheetRulesLease<'_> {
 }
 
 /// Run the diting style + layout pipeline over the live DOM tree.
-/// - `StyleOnly`: cascades styles without solving Taffy boxes or paint items.
-/// - `GeometryOnly`: cascades + solves Taffy + collects rects/paint_order/
-///   local_geom + bare-text ink extent WITHOUT building `Vec<PaintItem>` or
-///   compiling SVGs.
-/// - `WithPaint`: full geometry + `Vec<PaintItem>` + sticky/scroller spans
-///   (used by `/screenshot` / `band.rs` / `text_geom`).
+/// When `precomputed_styles` is provided (from a fresh same-epoch `style_cache`
+/// hit), pass-1 style computation is skipped on non-shadow documents.
 #[cfg(feature = "screenshot")]
 pub(super) fn layout_run_all(
     gs: &JsState,
     dom: &DomTree,
     mode: LayoutMode,
+    precomputed_styles: Option<HashMap<NodeId, diting_css::ComputedStyle>>,
 ) -> (LayoutRun, (f32, f32)) {
     let solve = mode != LayoutMode::StyleOnly;
     let collect_paint = mode == LayoutMode::WithPaint;
-    // Debug knob (DITING_LAYOUT_TRACE=1): phase timings for a full
-    // layout run. The interrupt-sampler evidence on the WeChat article pages
-    // shows multi-second stretches with no V8 stack check — candidates are
-    // the Rust phases below, each re-done from scratch on every epoch bump.
     let trace = std::env::var("DITING_LAYOUT_TRACE").is_ok();
     let t0 = std::time::Instant::now();
-    // Same viewport the persona publishes to window.innerWidth/innerHeight,
-    // so geometry agrees with what scripts read off `window` (and the ICB
-    // has a definite size for fixed-box inset resolution — obscura#675).
     let (viewport_width, viewport_height) = gs.viewport;
     let env_sig = sheet_cache::env_signature(gs);
     let (css_key, light_css_key, font_hint_key, css_bytes, shadow_groups, cache_hit, t_css, parsed) = {
@@ -293,16 +283,20 @@ pub(super) fn layout_run_all(
 
     let mut shadow_ranges: Vec<(usize, usize, Vec<NodeId>)> = Vec::new();
     let mut styles_map = if shadow_groups.is_empty() {
-        let parsed_ref = lease.parsed.as_ref().expect("lease holds parsed sheets");
-        diting_layout::compute_styles_timed(
-            dom,
-            &parsed_ref.0,
-            &parsed_ref.1,
-            gs.css_time,
-            &gs.css_transitions.borrow(),
-            (viewport_width, viewport_height),
-            Some(css_key),
-        )
+        if let Some(pre) = precomputed_styles {
+            pre
+        } else {
+            let parsed_ref = lease.parsed.as_ref().expect("lease holds parsed sheets");
+            diting_layout::compute_styles_timed(
+                dom,
+                &parsed_ref.0,
+                &parsed_ref.1,
+                gs.css_time,
+                &gs.css_transitions.borrow(),
+                (viewport_width, viewport_height),
+                Some(css_key),
+            )
+        }
     } else {
         shadow_ranges.reserve(shadow_groups.len());
         let inner = std::sync::Arc::make_mut(lease.parsed.as_mut().expect("lease holds sheets"));
@@ -829,7 +823,7 @@ pub(crate) fn ensure_styles_needed(
         clear_layout_cache_slot(gs);
     }
     let solve_start = std::time::Instant::now();
-    let (run, _) = layout_run_all(gs, dom, LayoutMode::StyleOnly);
+    let (run, _) = layout_run_all(gs, dom, LayoutMode::StyleOnly, None);
     let (cooldown, burst_count) = compute_burst_cooldown(prev, solve_start, solve_start.elapsed());
     if !real_layout {
         gs.mock_cascade_done.set(true);
@@ -867,7 +861,11 @@ pub(crate) fn ensure_layout_run_needed(
             }
         }
         clear_layout_cache_slot(gs);
-        *gs.style_cache.borrow_mut() = None;
+        let pre_styles = gs
+            .style_cache
+            .borrow_mut()
+            .take()
+            .and_then(|(e, s)| (e == epoch && !gs.layout_burst_borrowed.get()).then_some(s));
         if gs
             .geometry_cache
             .borrow()
@@ -877,7 +875,7 @@ pub(crate) fn ensure_layout_run_needed(
             *gs.geometry_cache.borrow_mut() = None;
         }
         let solve_start = std::time::Instant::now();
-        let (run, ink) = layout_run_all(gs, dom, LayoutMode::GeometryOnly);
+        let (run, ink) = layout_run_all(gs, dom, LayoutMode::GeometryOnly, pre_styles);
         let (cooldown, burst_count) =
             compute_burst_cooldown(prev, solve_start, solve_start.elapsed());
         gs.layout_burst_borrowed.set(false);
@@ -960,13 +958,16 @@ pub(crate) fn ensure_paint_layout_run(gs: &JsState, dom: &DomTree, epoch: u64) {
             return;
         }
     }
-    // Full paint-enabled solve + collect; drop stale caches first.
     clear_layout_cache_slot(gs);
-    *gs.style_cache.borrow_mut() = None;
+    let pre_styles = gs
+        .style_cache
+        .borrow_mut()
+        .take()
+        .and_then(|(e, s)| (e == epoch && !gs.layout_burst_borrowed.get()).then_some(s));
     if !geom_fresh {
         *gs.geometry_cache.borrow_mut() = None;
     }
-    let (run, ink) = layout_run_all(gs, dom, LayoutMode::WithPaint);
+    let (run, ink) = layout_run_all(gs, dom, LayoutMode::WithPaint, pre_styles);
     gs.layout_burst_borrowed.set(false);
     *gs.layout_cache.borrow_mut() = Some((epoch, run));
     gs.layout_paint_ready.set(true);
@@ -1261,7 +1262,7 @@ pub(crate) fn export_computed_styles_map<R>(
     if !layout_already_fresh {
         *gs.style_cache.borrow_mut() = None;
     }
-    let (mut run, _) = layout_run_all(gs, dom, LayoutMode::StyleOnly);
+    let (mut run, _) = layout_run_all(gs, dom, LayoutMode::StyleOnly, None);
     let mut hover_revealed = gs
         .sheet_parse_cache
         .borrow()
@@ -1553,7 +1554,7 @@ mod tests {
         let d_el = dom.get_element_by_id("d").unwrap();
 
         // Run 1: cold parse populates per-sheet cache for both large <link> sheets.
-        let (run1, _) = layout_run_all(&gs, &dom, LayoutMode::StyleOnly);
+        let (run1, _) = layout_run_all(&gs, &dom, LayoutMode::StyleOnly, None);
         assert_eq!(
             run1.2[&c_el].color,
             Some(diting_css::Color(11, 22, 33, 255))
@@ -1569,7 +1570,7 @@ mod tests {
             format!("\u{0}style:{}", dyn_style.raw()),
             "\u{2}.dyn { color: rgb(40, 50, 60); }".to_string(),
         );
-        let (run2, _) = layout_run_all(&gs, &dom, LayoutMode::StyleOnly);
+        let (run2, _) = layout_run_all(&gs, &dom, LayoutMode::StyleOnly, None);
         assert_eq!(
             sheet_cache::LAST_PIECE_CACHE_STATS.with(|c| c.get()),
             (2, 0),
@@ -1607,7 +1608,7 @@ mod tests {
             format!("\u{0}style:{}", dyn_style.raw()),
             "\u{2}@layer base { .card { color: rgb(200, 0, 0); } }".to_string(),
         );
-        let (run3, _) = layout_run_all(&gs, &dom, LayoutMode::StyleOnly);
+        let (run3, _) = layout_run_all(&gs, &dom, LayoutMode::StyleOnly, None);
         assert_eq!(
             sheet_cache::LAST_PIECE_CACHE_STATS.with(|c| c.get()),
             (0, 0),

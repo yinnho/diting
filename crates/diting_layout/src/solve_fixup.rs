@@ -216,14 +216,18 @@ pub(crate) fn reparent_out_of_flow(
     icb_node: diting_taffy::tree::NodeId,
     root: Option<NodeId>,
 ) {
+    let has_oof = node_map.values().any(|dom_id| {
+        styles.get(dom_id).is_some_and(|s| {
+            matches!(
+                s.position,
+                Some(PositionMode::Absolute) | Some(PositionMode::Fixed)
+            )
+        })
+    });
+    if !has_oof {
+        return;
+    }
     // Absolute/fixed reparent pass (upstream's containing-block fix-up):
-    // taffy resolves an absolute child against its DIRECT taffy parent, so
-    // move each out-of-flow box to its CSS containing block — the nearest
-    // ancestor with position != static OR a non-none transform (CSS
-    // Transforms §: a transformed ancestor is a containing block for both
-    // absolute and fixed descendants). Fixed with no such ancestor —
-    // positioned ancestors don't pin it — resolves to the root = the
-    // initial containing block stand-in.
     {
         let dom_of: HashMap<NodeId, diting_taffy::tree::NodeId> =
             node_map.iter().map(|(k, v)| (*v, *k)).collect();
@@ -281,41 +285,46 @@ pub(crate) fn reparent_out_of_flow(
                 }
             })
             .collect();
+        if reparents.is_empty() {
+            return;
+        }
         // Append order must be DOCUMENT order: node_map is a HashMap, and
         // add_child appends — iterating it directly scrambles sibling order
         // after reparenting (paint order then diverges from both blitz and
         // the DOM). Sort the reparented nodes by their pre-order rank.
-        let mut rank: HashMap<NodeId, usize> = HashMap::new();
-        const MAX_FIXUP_WALK_DEPTH: usize = 512;
-        fn preorder(
-            tree: &DomTree,
-            id: NodeId,
-            rank: &mut HashMap<NodeId, usize>,
-            ctr: &mut usize,
-            depth: usize,
-        ) {
-            if depth >= MAX_FIXUP_WALK_DEPTH {
-                return;
+        if reparents.len() > 1 {
+            let mut rank: HashMap<NodeId, usize> = HashMap::new();
+            const MAX_FIXUP_WALK_DEPTH: usize = 512;
+            fn preorder(
+                tree: &DomTree,
+                id: NodeId,
+                rank: &mut HashMap<NodeId, usize>,
+                ctr: &mut usize,
+                depth: usize,
+            ) {
+                if depth >= MAX_FIXUP_WALK_DEPTH {
+                    return;
+                }
+                rank.insert(id, *ctr);
+                *ctr += 1;
+                for child in render_children(tree, id) {
+                    preorder(tree, child, rank, ctr, depth + 1);
+                }
             }
-            rank.insert(id, *ctr);
-            *ctr += 1;
-            for child in render_children(tree, id) {
-                preorder(tree, child, rank, ctr, depth + 1);
+            {
+                let mut ctr = 0usize;
+                if let Some(root_id) = root {
+                    preorder(tree, root_id, &mut rank, &mut ctr, 0);
+                }
             }
+            reparents.sort_by_key(|(taffy_nid, _)| {
+                node_map
+                    .get(taffy_nid)
+                    .and_then(|d| rank.get(d))
+                    .copied()
+                    .unwrap_or(usize::MAX)
+            });
         }
-        {
-            let mut ctr = 0usize;
-            if let Some(root_id) = root {
-                preorder(tree, root_id, &mut rank, &mut ctr, 0);
-            }
-        }
-        reparents.sort_by_key(|(taffy_nid, _)| {
-            node_map
-                .get(taffy_nid)
-                .and_then(|d| rank.get(d))
-                .copied()
-                .unwrap_or(usize::MAX)
-        });
         for (node, target) in reparents {
             if let Some(old) = taffy_tree.parent(node) {
                 let _ = taffy_tree.remove_child(old, node);
@@ -335,17 +344,14 @@ pub(crate) fn continue_floats(
     node_map: &HashMap<diting_taffy::tree::NodeId, NodeId>,
     icb_node: diting_taffy::tree::NodeId,
     available: Size<AvailableSpace>,
-) -> Result<(), SolveAborted> {
-    // --- float continuation (batch 8g) -----------------------------------
-    // A float excludes in-flow content not only among its DIRECT siblings:
-    // blocks further down the DOM (later siblings of its parent, and of
-    // grand-parents, up to the nearest block formatting context) must also
-    // shorten their lines where they intersect the float's band. The tree
-    // build can't know those rectangles yet, so — like upstream
-    // apply_float_continuations — this runs after a first layout: collect
-    // every float's real band, narrow the intersecting LATER blocks by
-    // clamping their max-width (left float: shrink the right side; right
-    // float: push the left edge past the float), then lay out again.
+) -> Result<bool, SolveAborted> {
+    if !node_map
+        .values()
+        .any(|dom_id| styles.get(dom_id).is_some_and(|s| s.float_side.is_some()))
+    {
+        return Ok(false);
+    }
+    let mut changed = false;
     {
         let dom_of: HashMap<NodeId, diting_taffy::tree::NodeId> =
             node_map.iter().map(|(k, v)| (*v, *k)).collect();
@@ -392,7 +398,6 @@ pub(crate) fn continue_floats(
             }
         }
         if !bands.is_empty() {
-            let mut changed = false;
             for (float_dom, fnode, fr) in &bands {
                 let side = styles
                     .get(float_dom)
@@ -570,14 +575,7 @@ pub(crate) fn continue_floats(
             }
         }
     }
-    // calc() repair pass (obscura#767 family): a mixed percent+px calc on
-    // width/min/max rode in as a percent-only placeholder (taffy has no
-    // "percent + px" Dimension shape). Now that the layout has settled,
-    // resolve each placeholder exactly ONCE against its containing block's
-    // content-box width — CSS never re-samples a resolved value against a
-    // re-sampled basis, so this single deterministic pass replaces the
-    // value instead of feeding it back through another percent resolution.
-    Ok(())
+    Ok(changed)
 }
 
 fn re_solve_taffy(
@@ -714,7 +712,8 @@ pub(crate) fn repair_box_sizes(
     icb_node: diting_taffy::tree::NodeId,
     available: Size<AvailableSpace>,
     repaired: &mut HashMap<diting_taffy::tree::NodeId, f32>,
-) -> Result<(), SolveAborted> {
+) -> Result<bool, SolveAborted> {
+    let mut did_repair = false;
     // #245 repair pass: content-box px sizes + percent padding. The
     // style-map carry-over (to_taffy_style) only adds px-VALUED padding —
     // percent padding has no containing block to resolve against at
@@ -821,9 +820,10 @@ pub(crate) fn repair_box_sizes(
                 bust_subtree_cache(icb_node, taffy_tree);
             }
             re_solve_taffy(taffy_tree, fonts, icb_node, available)?;
+            did_repair = true;
         }
     }
-    Ok(())
+    Ok(did_repair)
 }
 
 /// #315 intrinsic repair of `layout_solve_rooted` (moved out verbatim):
@@ -836,7 +836,15 @@ pub(crate) fn repair_wrap_host_intrinsics(
     node_map: &HashMap<diting_taffy::tree::NodeId, NodeId>,
     icb_node: diting_taffy::tree::NodeId,
     available: Size<AvailableSpace>,
-) -> Result<(), SolveAborted> {
+) -> Result<bool, SolveAborted> {
+    if !float_flow::wrap_all()
+        && !node_map
+            .values()
+            .any(|d| styles.get(d).is_some_and(|s| s.float_side.is_some()))
+    {
+        return Ok(false);
+    }
+    let mut did_repair = false;
     // --- #315 intrinsic repair: content-sized wrap hosts --------------------
     // A floated, abs/fixed, or auto-width flex/grid-ITEM wrap host sizes
     // shrink-to-fit, but taffy's intrinsic takes the MAX over block
@@ -1168,7 +1176,8 @@ pub(crate) fn repair_wrap_host_intrinsics(
                 bust_subtree_cache(icb_node, taffy_tree);
             }
             re_solve_taffy(taffy_tree, fonts, icb_node, available)?;
+            did_repair = true;
         }
     }
-    Ok(())
+    Ok(did_repair)
 }

@@ -163,7 +163,9 @@ pub(crate) enum RunOwner<'a> {
 
 struct ChildKind {
     is_text: bool,
-    tag: String,
+    is_br: bool,
+    is_replaced: bool,
+    is_q: bool,
     display: Option<CssDisplay>,
     inline_level: bool,
     out_of_flow: bool,
@@ -174,18 +176,26 @@ fn classify_child(
     child: NodeId,
     styles: &HashMap<NodeId, ComputedStyle>,
 ) -> ChildKind {
-    let is_text = tree.with_node(child, |n| n.is_text()).unwrap_or(false);
-    let tag = tree
-        .with_node(child, |n| n.as_element().map(|e| e.local.to_string()))
-        .flatten()
-        .unwrap_or_default();
-    let display = styles.get(&child).and_then(|s| s.display).or(if is_text {
+    let (is_text, is_br, is_replaced, is_q) = tree
+        .with_node(child, |n| {
+            if n.is_text() {
+                (true, false, false, false)
+            } else if let Some(e) = n.as_element() {
+                let s = e.local.as_str();
+                (false, s == "br", is_replaced_tag(s), s == "q")
+            } else {
+                (false, false, false, false)
+            }
+        })
+        .unwrap_or((false, false, false, false));
+    let style = styles.get(&child);
+    let display = style.and_then(|s| s.display).or(if is_text {
         Some(CssDisplay::Inline)
     } else {
         Some(CssDisplay::Block)
     });
     let inline_level = matches!(display, Some(CssDisplay::Inline));
-    let out_of_flow = styles.get(&child).is_some_and(|s| {
+    let out_of_flow = style.is_some_and(|s| {
         matches!(
             s.position,
             Some(PositionMode::Absolute) | Some(PositionMode::Fixed)
@@ -193,7 +203,9 @@ fn classify_child(
     });
     ChildKind {
         is_text,
-        tag,
+        is_br,
+        is_replaced,
+        is_q,
         display,
         inline_level,
         out_of_flow,
@@ -216,47 +228,87 @@ pub(crate) fn flush_run_into(
     if run.is_empty() {
         return;
     }
-    let segs = std::mem::take(run);
+    let mut segs = std::mem::take(run);
     let pending = text_src::drain_pending(run_frame);
     let mut pending_it = pending.iter().copied();
-    // All-text run → one measured leaf (adjacent DOM text nodes
-    // concatenate, which is also how CSS joins them). A run that is
-    // ONLY formatting whitespace generates no box at all (CSS white-
-    // space processing: it would otherwise sit between two blocks and
-    // physically separate their adjoining margins, breaking collapse).
-    let seg_lens: Vec<u32> = segs
-        .iter()
-        .filter_map(|s| match s {
-            RunSeg::Text(t, ..) => Some(t.chars().count() as u32),
-            _ => None,
-        })
-        .collect();
     if segs.iter().all(|s| matches!(s, RunSeg::Text(..))) {
-        let text = segs
-            .iter()
-            .map(|s| match s {
-                RunSeg::Text(t, ..) => t.as_str(),
-                _ => "",
-            })
-            .collect::<String>();
+        let (
+            seg_lens,
+            text,
+            fs,
+            bold,
+            color,
+            lh,
+            deco,
+            vs,
+            mono,
+            wsp,
+            sc,
+            han,
+            run_ws,
+            preserves_ws,
+        ) = if segs.len() == 1 {
+            let RunSeg::Text(t, fs, bold, color, lh, deco, vs, mono, wsp, w, sc, han) =
+                segs.pop().unwrap()
+            else {
+                unreachable!()
+            };
+            let len = t.chars().count() as u32;
+            let pres = w.preserves_spaces() || w.preserves_newlines();
+            (
+                vec![len],
+                t,
+                fs,
+                bold,
+                color,
+                lh,
+                deco,
+                vs,
+                mono,
+                wsp,
+                sc,
+                han,
+                w,
+                pres,
+            )
+        } else {
+            let seg_lens: Vec<u32> = segs
+                .iter()
+                .filter_map(|s| match s {
+                    RunSeg::Text(t, ..) => Some(t.chars().count() as u32),
+                    _ => None,
+                })
+                .collect();
+            let text = segs
+                .iter()
+                .map(|s| match s {
+                    RunSeg::Text(t, ..) => t.as_str(),
+                    _ => "",
+                })
+                .collect::<String>();
+            let RunSeg::Text(_, fs, bold, color, lh, deco, vs, mono, wsp, _, sc, han) = &segs[0]
+            else {
+                unreachable!()
+            };
+            let run_ws = segs.iter().fold(WhiteSpace::Normal, |acc, s| match s {
+                RunSeg::Text(.., w, _, _) if ws_rank(*w) > ws_rank(acc) => *w,
+                _ => acc,
+            });
+            let pres = segs.iter().any(|s| {
+                    matches!(s, RunSeg::Text(.., w, _, _) if w.preserves_spaces() || w.preserves_newlines())
+                });
+            (
+                seg_lens, text, *fs, *bold, *color, *lh, *deco, *vs, *mono, *wsp, *sc, *han,
+                run_ws, pres,
+            )
+        };
         let has_break_marker =
             matches!(owner, RunOwner::Element { .. }) && text.contains('\u{2028}');
-        if text.trim().is_empty()
-            && !has_break_marker
-            && !segs.iter().any(|s| matches!(s, RunSeg::Text(.., w, _, _) if w.preserves_spaces() || w.preserves_newlines()))
-        {
+        if text.trim().is_empty() && !has_break_marker && !preserves_ws {
             return;
         }
-        let RunSeg::Text(_, fs, bold, color, lh, deco, vs, mono, wsp, _, sc, han) = &segs[0] else {
-            unreachable!()
-        };
-        // white-space inherits, so the preserve-wins winner across
-        // segments rides the whole run (the "any nowrap pins the run"
-        // precedent, ranked across the family).
-        let run_ws = segs.iter().fold(WhiteSpace::Normal, |acc, s| match s {
-            RunSeg::Text(.., w, _, _) if ws_rank(*w) > ws_rank(acc) => *w,
-            _ => acc,
-        });
+        let (fs, bold, color, lh, deco, vs, mono, wsp, sc, han) =
+            (&fs, &bold, &color, &lh, &deco, &vs, &mono, &wsp, &sc, &han);
         let (run_ellipsis, run_clamp, run_align, atomic) = match owner {
             RunOwner::Element { id, style, .. } => {
                 // text-overflow / line-clamp act on the OWNING block (#271/#275);
@@ -467,7 +519,9 @@ pub(crate) fn build_flow_children(
     for &child in child_ids {
         let ChildKind {
             is_text,
-            tag: child_tag,
+            is_br,
+            is_replaced,
+            is_q,
             display: child_display,
             inline_level,
             out_of_flow,
@@ -475,7 +529,7 @@ pub(crate) fn build_flow_children(
         if !is_text && child_display == Some(CssDisplay::None) {
             continue;
         } // hidden: no box, must not cut the run
-        if child_tag == "br" && !out_of_flow {
+        if is_br && !out_of_flow {
             // #275: inside an armed clamp the br folds into the run as a U+2028 marker.
             if owner_id.is_some_and(|id| styles.get(&id).is_some_and(|s| s.clamp_lines().is_some()))
             {
@@ -533,7 +587,7 @@ pub(crate) fn build_flow_children(
             }
             continue;
         }
-        if !is_text && is_replaced_tag(&child_tag) {
+        if !is_text && is_replaced {
             let inline_atom = inline_level || child_display == Some(CssDisplay::InlineBlock);
             let floated = wrap_v2
                 && styles
@@ -648,15 +702,17 @@ pub(crate) fn build_flow_children(
             if let Some(sub) = sub {
                 let mut sub_children: Vec<_> =
                     taffy_tree.children(sub).unwrap_or_default().to_vec();
-                wrap_q_quotes(
-                    tree,
-                    child,
-                    &child_tag,
-                    styles,
-                    fonts,
-                    taffy_tree,
-                    &mut sub_children,
-                );
+                if is_q {
+                    wrap_q_quotes(
+                        tree,
+                        child,
+                        "q",
+                        styles,
+                        fonts,
+                        taffy_tree,
+                        &mut sub_children,
+                    );
+                }
                 // #313: a pre* inline among OTHER content beside a float explodes at hard breaks.
                 let explode = owner_id.is_some()
                     && (float_host || float_flow::in_env())
@@ -878,35 +934,29 @@ fn build_element_inner(
     // surfaced as body text at the top-left). A coverage gap now renders
     // hidden: a blank box beats leaked CSS text. The author-override path
     // (an explicit display present in the map) is untouched.
-    let style = {
-        let s = styles.get(&id)?;
-        s.clone()
-    };
-    if style.display == Some(CssDisplay::None) {
+    let raw_style = styles.get(&id)?;
+    if raw_style.display == Some(CssDisplay::None) {
         return None;
     }
-    // #186 block-in-inline: an inline with an in-flow block-level child is
-    // blockified whole (§9.2.1.1's anonymous split, approximated at element
-    // granularity) so the block child fills the container width as a BFC
-    // sibling instead of becoming a shrink-to-fit row item. The parent-side
-    // attach decisions consult the same predicate so this element is NOT
-    // flattened into a run.
-    let style = if style.display == Some(CssDisplay::Inline)
+    let style: std::borrow::Cow<'_, ComputedStyle> = if raw_style.display
+        == Some(CssDisplay::Inline)
         && blockifies_for_block_child(tree, id, styles)
     {
-        let mut blockified = style;
+        let mut blockified = raw_style.clone();
         blockified.display = Some(CssDisplay::Block);
-        blockified
+        std::borrow::Cow::Owned(blockified)
     } else {
-        style
+        std::borrow::Cow::Borrowed(raw_style)
     };
-    let tag = tree
-        .with_node(id, |n| n.as_element().map(|e| e.local.to_string()))
-        .flatten()
-        .unwrap_or_default();
+    let is_replaced = tree
+        .with_node(id, |n| {
+            n.as_element()
+                .is_some_and(|e| is_replaced_tag(e.local.as_str()))
+        })
+        .unwrap_or(false);
     // Reached directly (root, or a replaced element someone recursed into):
     // replaced boxes own no layout children.
-    if is_replaced_tag(&tag) {
+    if is_replaced {
         return build_replaced_leaf(tree, id, styles, images, taffy_tree, node_map, 0.0);
     }
 
@@ -1065,7 +1115,11 @@ fn build_element_inner(
     // only the parent knows it (see fix_flex_basis_carry).
     fix_flex_basis_carry(taffy_tree, &style, styles, node_map, &direct);
 
-    let mut taffy_style = to_taffy_style(&style, pct_height_resolves(tree, styles, id));
+    let pct_h = matches!(
+        style.height,
+        Some(diting_css::Length::Percent(_) | diting_css::Length::Calc { .. })
+    ) && pct_height_resolves(tree, styles, id);
+    let mut taffy_style = to_taffy_style(&style, pct_h);
     crate::scrollbars::apply(tree, styles, id, &style, &mut taffy_style);
     // #313: the wrap path keeps the host a plain block container — taffy
     // floats only exist in its block algorithm, and the flex-column promote
@@ -1134,15 +1188,17 @@ pub(crate) fn build_normal_sibling(
 ) {
     let ChildKind {
         is_text,
-        tag: child_tag,
+        is_replaced,
+        is_q,
         display: child_display,
         inline_level,
         out_of_flow,
+        ..
     } = classify_child(tree, child, styles);
     if !is_text && child_display == Some(CssDisplay::None) {
         return;
     } // hidden: no box, must not cut the run
-    if !is_text && is_replaced_tag(&child_tag) {
+    if !is_text && is_replaced {
         // A replaced element whose display resolves to any inline flavor
         // (UA-sheet inline-block for form controls included) is an inline
         // atom: it joins the text run instead of becoming a block sibling.
@@ -1271,15 +1327,17 @@ pub(crate) fn build_normal_sibling(
             if let Some(sub) = sub {
                 let mut sub_children: Vec<_> =
                     taffy_tree.children(sub).unwrap_or_default().to_vec();
-                wrap_q_quotes(
-                    tree,
-                    child,
-                    &child_tag,
-                    styles,
-                    fonts,
-                    taffy_tree,
-                    &mut sub_children,
-                );
+                if is_q {
+                    wrap_q_quotes(
+                        tree,
+                        child,
+                        "q",
+                        styles,
+                        fonts,
+                        taffy_tree,
+                        &mut sub_children,
+                    );
+                }
                 leaves.extend(sub_children.clone());
                 // Flattening removes the sub's taffy node (invalidating its
                 // SlotMap key) — drop the stale node_map entry with it.

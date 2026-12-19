@@ -129,42 +129,40 @@ fn eligible(
     ) {
         return false;
     }
-    let tag = tree
+    enum TagClass {
+        Body,
+        Disallowed,
+        Other,
+    }
+    let cls = tree
         .with_node(id, |n| {
-            n.as_element()
-                .map(|e| e.local.to_ascii_lowercase().to_string())
+            let e = n.as_element()?;
+            let s = e.local.as_str();
+            if s.eq_ignore_ascii_case("body") {
+                Some(TagClass::Body)
+            } else if [
+                "html", "img", "video", "audio", "canvas", "iframe", "embed", "object", "svg",
+                "input", "textarea", "select", "button", "details", "table", "tr", "td", "th",
+                "math",
+            ]
+            .iter()
+            .any(|t| s.eq_ignore_ascii_case(t))
+            {
+                Some(TagClass::Disallowed)
+            } else {
+                Some(TagClass::Other)
+            }
         })
         .flatten();
-    // A body whose overflow went to the viewport is not itself a scroller.
-    if tag.as_deref() == Some("body")
-        && crate::layout_collect::body_overflow_propagates(tree, styles, id, |x| has_box(styles, x))
-    {
-        return false;
+    match cls {
+        Some(TagClass::Body) => {
+            !crate::layout_collect::body_overflow_propagates(tree, styles, id, |x| {
+                has_box(styles, x)
+            })
+        }
+        Some(TagClass::Other) => true,
+        Some(TagClass::Disallowed) | None => false,
     }
-    !matches!(
-        tag.as_deref(),
-        None | Some(
-            "html"
-                | "img"
-                | "video"
-                | "audio"
-                | "canvas"
-                | "iframe"
-                | "embed"
-                | "object"
-                | "svg"
-                | "input"
-                | "textarea"
-                | "select"
-                | "button"
-                | "details"
-                | "table"
-                | "tr"
-                | "td"
-                | "th"
-                | "math"
-        )
-    )
 }
 
 /// The reservation for one box. `forced` carries the auto axes known to
@@ -246,10 +244,13 @@ fn plan_for(
     id: NodeId,
     style: &ComputedStyle,
 ) -> Option<UsedScrollbar> {
+    let (ox, oy) = style.resolved_overflow();
+    if ox == Overflow::Visible && oy == Overflow::Visible && style.scrollbar_gutter.is_none() {
+        return None;
+    }
     if !eligible(tree, styles, id, style) {
         return None;
     }
-    let (ox, oy) = style.resolved_overflow();
     plan_axes(style, ox, oy, forced_for(id), true)
 }
 
@@ -388,6 +389,19 @@ fn measure(
     ext
 }
 
+/// Outcome of [`detect`]: whether any element or viewport scrollbar was newly forced.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct DetectOutcome {
+    pub(crate) elem_changed: bool,
+    pub(crate) viewport_changed: bool,
+}
+
+impl DetectOutcome {
+    pub(crate) fn any(self) -> bool {
+        self.elem_changed || self.viewport_changed
+    }
+}
+
 /// Measure every `overflow: auto` candidate and the viewport against the
 /// solved tree; record the axes that now need a bar. Returns whether
 /// anything new was forced (the caller re-solves when it did).
@@ -396,12 +410,12 @@ pub(crate) fn detect(
     tree: &DomTree,
     styles: &HashMap<NodeId, ComputedStyle>,
     root: NodeId,
-) -> bool {
+) -> DetectOutcome {
     if HIDDEN.with(|h| h.get()) {
-        return false;
+        return DetectOutcome::default();
     }
     const EPS: f32 = 0.01;
-    let mut changed = false;
+    let mut out = DetectOutcome::default();
     let none = [None, None];
     let mut adds: Vec<(NodeId, Axes)> = Vec::new();
     for (&t, &d) in &solved.node_map {
@@ -454,7 +468,7 @@ pub(crate) fn detect(
         let mut f = f.borrow_mut();
         for (d, axes) in adds {
             f.elems.insert(d, axes);
-            changed = true;
+            out.elem_changed = true;
         }
     });
     // Viewport.
@@ -487,12 +501,12 @@ pub(crate) fn detect(
                 if new.0 || new.1 {
                     FORCED
                         .with(|f| f.borrow_mut().viewport = (forced.0 || new.0, forced.1 || new.1));
-                    changed = true;
+                    out.viewport_changed = true;
                 }
             }
         }
     }
-    changed
+    out
 }
 
 fn has_box(styles: &HashMap<NodeId, ComputedStyle>, id: NodeId) -> bool {

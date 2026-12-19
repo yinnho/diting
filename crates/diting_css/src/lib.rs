@@ -64,7 +64,9 @@ pub use animation::{KeyframeStop, Keyframes, KeyframesMap};
 pub use apply_decl::{apply_declarations, apply_declarations_with, scale_computed_px};
 #[cfg(test)]
 use apply_decl::{apply_one, css_wide_copy_field};
-pub use cascade::{cascade_element, rule_layer_ranks, SHADOW_ENCAPSULATED_SPEC_BIT};
+pub use cascade::{
+    cascade_element, cascade_element_indexed, rule_layer_ranks, SHADOW_ENCAPSULATED_SPEC_BIT,
+};
 pub use computed::{ComputedStyle, CounterOps};
 pub use custom_props::{CustomProps, CustomPropsIter, CustomPropsValues};
 pub use font_face::{

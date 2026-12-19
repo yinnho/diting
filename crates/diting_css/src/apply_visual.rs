@@ -566,7 +566,7 @@ pub(crate) fn apply_font_image(
                 if let Some(px) = p.size_px {
                     style.font_size = Some(px);
                 }
-                style.font_family = Some(p.family);
+                style.font_family = Some(std::sync::Arc::from(p.family));
                 // font-variant-caps is modeled now, so the shorthand reset
                 // covers it too: `font: 20px serif` after small-caps drops
                 // the caps like Chrome; `font: small-caps 20px serif` sets it.
@@ -684,7 +684,7 @@ pub(crate) fn apply_font_image(
         }
         // Same posture as background-image: the author's stack, verbatim.
         "font-family" => {
-            style.font_family = Some(v.to_string());
+            style.font_family = Some(std::sync::Arc::from(v));
             true
         }
         "background-color" => color::parse_color_with_scheme(v, scheme_dark_of(style))

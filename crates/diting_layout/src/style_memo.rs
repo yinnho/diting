@@ -76,31 +76,41 @@ fn layer_ranks_match(stored: &[u32], rules: &[ParsedRule]) -> bool {
         })
 }
 
-/// Deterministic 128-bit fingerprint of an element's attribute list using two
-/// domain-separated `DefaultHasher` lanes over length-delimited
-/// `(ns, prefix, local, value)` tuples in slice order.
+/// Deterministic 128-bit fingerprint of an element's attribute list using
+/// SipHash-1-3 + FNV-1a over length-delimited `(ns, prefix, local, value)`
+/// tuples in slice order.
 fn attrs_fingerprint(attrs: &[Attribute]) -> (u64, u64) {
+    if attrs.is_empty() {
+        return (0, 0);
+    }
     use std::hash::{Hash, Hasher};
 
     let mut h1 = std::collections::hash_map::DefaultHasher::new();
-    let mut h2 = std::collections::hash_map::DefaultHasher::new();
     0x6174_7472_5f6c_6131u64.hash(&mut h1);
-    0x6174_7472_5f6c_6132u64.hash(&mut h2);
     (attrs.len() as u64).hash(&mut h1);
-    (attrs.len() as u64).hash(&mut h2);
+
+    let mut h2: u64 = 0xcbf2_9ce4_8422_2325 ^ (attrs.len() as u64);
+    let mix = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
     for attr in attrs {
         let ns = attr.name.ns.as_str();
         let prefix = attr.name.prefix.as_deref().unwrap_or("");
         let local = attr.name.local.as_str();
         let value = attr.value.as_str();
         for s in [ns, prefix, local, value] {
-            (s.len() as u64).hash(&mut h1);
-            h1.write(s.as_bytes());
-            (s.len() as u64).hash(&mut h2);
-            h2.write(s.as_bytes());
+            let b = s.as_bytes();
+            (b.len() as u64).hash(&mut h1);
+            h1.write(b);
+            h2 ^= b.len() as u64;
+            h2 = h2.wrapping_mul(0x0000_0100_0000_01b3);
+            mix(&mut h2, b);
         }
     }
-    (h1.finish(), h2.finish())
+    (h1.finish(), h2)
 }
 
 fn pack_matched(matched: &[(usize, u32)]) -> Box<[(u32, u32)]> {
@@ -317,7 +327,7 @@ impl MemoRun {
                 layer_ranks: diting_css::rule_layer_ranks(rules),
                 registry,
                 viewport,
-                entries: HashMap::new(),
+                entries: HashMap::with_capacity(tree.node_slot_count() / 2 + 16),
             },
         };
         let run = MemoRun {

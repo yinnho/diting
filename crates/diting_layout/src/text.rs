@@ -66,6 +66,9 @@ pub struct PdfGlyph {
     pub unicode: String,
 }
 
+type AsciiMasks = ([u64; 2], [u64; 2], Option<[u64; 2]>);
+type AdvanceCache = HashMap<(u64, u32, u8), HashMap<Box<str>, f32>>;
+
 /// A regular/bold face pair loaded from raw TTF/OTF bytes.
 ///
 /// Deliberately minimal: one family, two weights, index-0 face. Weight
@@ -94,6 +97,9 @@ pub struct FontBook {
     fingerprint: u64,
     /// swash cache identity of each face, made once (see `font_ref`).
     keys: std::sync::OnceLock<Vec<(usize, usize, u32, diting_swash::CacheKey)>>,
+    /// 128-bit ASCII coverage bitmasks `[regular, bold, mono]` computed once
+    /// so pure-ASCII runs bypass `segments()` cmap walks and heap Vecs.
+    ascii_caps: std::sync::OnceLock<AsciiMasks>,
 }
 
 /// Hash a book's whole face set into the cache identity (see
@@ -123,7 +129,15 @@ thread_local! {
     /// [regular, bold], keyed by book fingerprint — the same identity
     /// contract as the raster cache (#16).
     static NORMAL_LH_RATIOS: RefCell<HashMap<u64, [f32; 2]>> = RefCell::new(HashMap::new());
+    /// Bounded thread-local shaped-advance cache for short repeated tokens
+    /// (UI labels, spaces, CJK glyphs, digits), bucketed by
+    /// `(book_fingerprint, font_size_bits, flags)` so lookups take `&str`
+    /// with zero allocation.
+    static ADVANCE_CACHE: RefCell<AdvanceCache> = RefCell::new(HashMap::new());
 }
+
+const ADVANCE_CACHE_BUCKET_MAX: usize = 512;
+const ADVANCE_CACHE_BUCKETS_MAX: usize = 32;
 
 /// Reset thread-local text shaping, outline scaling, web-font, line-height
 /// ratio, text-source, grid-track expression, and scrollbar scratch caches on
@@ -135,6 +149,11 @@ pub fn clear_thread_text_caches() {
     });
     NORMAL_LH_RATIOS.with(|memo| {
         let mut m = memo.borrow_mut();
+        m.clear();
+        m.shrink_to_fit();
+    });
+    ADVANCE_CACHE.with(|cache| {
+        let mut m = cache.borrow_mut();
         m.clear();
         m.shrink_to_fit();
     });
@@ -165,6 +184,7 @@ impl FontBook {
             fallback_slots: Vec::new(),
             fingerprint,
             keys: std::sync::OnceLock::new(),
+            ascii_caps: std::sync::OnceLock::new(),
         })
     }
 
@@ -195,6 +215,7 @@ impl FontBook {
             &self.fallbacks,
         );
         self.keys = std::sync::OnceLock::new();
+        self.ascii_caps = std::sync::OnceLock::new();
         self
     }
 
@@ -215,7 +236,59 @@ impl FontBook {
             self.mono.as_deref(),
             &self.fallbacks,
         );
+        self.keys = std::sync::OnceLock::new();
+        self.ascii_caps = std::sync::OnceLock::new();
         self
+    }
+
+    fn ascii_masks(&self) -> &AsciiMasks {
+        self.ascii_caps.get_or_init(|| {
+            let build = |bytes: &[u8]| -> [u64; 2] {
+                let mut mask = [0u64; 2];
+                if let Some(font) = self.font_ref(bytes) {
+                    let cmap = font.charmap();
+                    for b in 0u8..128u8 {
+                        if cmap.map(b as char) != 0 {
+                            mask[(b >> 6) as usize] |= 1u64 << (b & 63);
+                        }
+                    }
+                }
+                mask
+            };
+            (
+                build(&self.regular),
+                build(&self.bold),
+                self.mono.as_deref().map(build),
+            )
+        })
+    }
+
+    #[inline]
+    fn ascii_single_face(&self, text: &str, bold: bool, mono: bool) -> Option<&[u8]> {
+        if !text.is_ascii() {
+            return None;
+        }
+        let (reg_m, bold_m, mono_m) = self.ascii_masks();
+        if mono {
+            if let Some(mm) = mono_m {
+                if text
+                    .as_bytes()
+                    .iter()
+                    .all(|&b| (mm[(b >> 6) as usize] & (1u64 << (b & 63))) != 0)
+                {
+                    return self.mono.as_deref();
+                }
+            }
+        }
+        let pm = if bold { bold_m } else { reg_m };
+        if text
+            .as_bytes()
+            .iter()
+            .all(|&b| (pm[(b >> 6) as usize] & (1u64 << (b & 63))) != 0)
+        {
+            return Some(self.face(bold));
+        }
+        None
     }
 
     /// Whether any fallback face is loaded (the rasterizers' color-layer
@@ -415,22 +488,61 @@ impl FontBook {
         // icon glyphs ~1000+ — every select arrow on the Tmall publish page
         // blew its 1px table-cell trick out to 2178 px. Same guard in
         // `pdf_shape` and `blit_line`.
-        if font_size <= 0.0 {
+        if font_size <= 0.0 || text.is_empty() {
             return 0.0;
         }
         if let Some(w) = crate::web_fonts::try_advance_width(text, font_size) {
             return w;
         }
+        let cacheable = text.len() <= 64 && !crate::web_fonts::has_active_web_fonts();
+        let flags: u8 =
+            u8::from(bold) | (u8::from(mono) << 1) | (han.map_or(0, |h| (h as u8 + 1) << 2));
+        let fs_bits = font_size.to_bits();
+        if cacheable {
+            if let Some(hit) = ADVANCE_CACHE.with(|c| {
+                c.borrow()
+                    .get(&(self.fingerprint, fs_bits, flags))
+                    .and_then(|bucket| bucket.get(text))
+                    .copied()
+            }) {
+                return hit;
+            }
+        }
         let mut total = 0.0f32;
-        for (sel, seg) in self.segments(text, bold, mono, han) {
-            let bytes = self.face_bytes(sel, bold);
-            let Some(font) = self.font_ref(bytes) else {
-                continue;
-            };
-            SHAPE_CTX.with_borrow_mut(|ctx| {
-                let mut shaper = ctx.builder(font).size(font_size).build();
-                shaper.add_str(seg);
-                shaper.shape_with(|cluster| total += cluster.advance());
+        if let Some(bytes) = self.ascii_single_face(text, bold, mono) {
+            if let Some(font) = self.font_ref(bytes) {
+                SHAPE_CTX.with_borrow_mut(|ctx| {
+                    let mut shaper = ctx.builder(font).size(font_size).build();
+                    shaper.add_str(text);
+                    shaper.shape_with(|cluster| total += cluster.advance());
+                });
+            }
+        } else {
+            for (sel, seg) in self.segments(text, bold, mono, han) {
+                let bytes = self.face_bytes(sel, bold);
+                let Some(font) = self.font_ref(bytes) else {
+                    continue;
+                };
+                SHAPE_CTX.with_borrow_mut(|ctx| {
+                    let mut shaper = ctx.builder(font).size(font_size).build();
+                    shaper.add_str(seg);
+                    shaper.shape_with(|cluster| total += cluster.advance());
+                });
+            }
+        }
+        if cacheable {
+            ADVANCE_CACHE.with(|c| {
+                let mut outer = c.borrow_mut();
+                if outer.len() >= ADVANCE_CACHE_BUCKETS_MAX
+                    && !outer.contains_key(&(self.fingerprint, fs_bits, flags))
+                {
+                    outer.clear();
+                }
+                let bucket = outer.entry((self.fingerprint, fs_bits, flags)).or_default();
+                if bucket.len() >= ADVANCE_CACHE_BUCKET_MAX {
+                    bucket.clear();
+                }
+                bucket.insert(Box::from(text), total);
             });
         }
         total

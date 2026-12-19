@@ -368,13 +368,18 @@ fn compute_styles_impl(
         P_HITS.with(|c| c.set(0));
         P_MISSES.with(|c| c.set(0));
     }
+    enum ChildWalk {
+        Direct(Vec<NodeId>),
+        Slotted(Vec<(NodeId, NodeId)>),
+    }
+
     struct EnteredNode {
         cs: Box<diting_css::ComputedStyle>,
         before_pseudo: Option<Box<diting_css::ComputedStyle>>,
         my_version: Option<u64>,
         z: f32,
         child_root_fs: f32,
-        walk: Vec<(NodeId, NodeId)>,
+        walk: ChildWalk,
     }
 
     #[inline(never)]
@@ -386,6 +391,7 @@ fn compute_styles_impl(
         node_pseudo: &[RuleBuckets; 2],
         pseudo_content_rule: &[bool],
         has_pseudo: bool,
+        has_shadows: bool,
         keyframes: &diting_css::KeyframesMap,
         css_time: Option<f64>,
         nid: NodeId,
@@ -435,18 +441,15 @@ fn compute_styles_impl(
         let (mut cs, fresh) = match memo.as_ref().and_then(|m| m.lookup(tree, &key)) {
             Some(remembered) => (Box::new(remembered), None),
             None => {
-                let matched: Vec<(&diting_css::ParsedRule, u32)> = matched_idx
-                    .iter()
-                    .map(|&(ri, spec)| (&rules[ri], spec))
-                    .collect();
                 let inline = tree
                     .with_node(nid, |n| n.get_attribute("style").map(|s| s.to_string()))
                     .flatten();
-                let raw = diting_css::cascade_element(
+                let raw = diting_css::cascade_element_indexed(
                     tag.as_str(),
                     tree,
                     nid,
-                    &matched,
+                    rules,
+                    matched_idx,
                     parent,
                     inline.as_deref(),
                     root_fs,
@@ -551,28 +554,41 @@ fn compute_styles_impl(
         // enumerates the fallback children against it. Unassigned light
         // children of a host are never visited — they render nothing, so
         // no computed style either.
-        let slot_consumed = tree.is_html_slot_element(nid)
+        let slot_consumed = has_shadows
+            && tree.is_html_slot_element(nid)
             && tree.assigned_nodes(nid).is_some_and(|a| !a.is_empty());
         let t_ch = styles_trace.then(std::time::Instant::now);
-        let walk: Vec<(NodeId, NodeId)> = if slot_consumed {
-            Vec::new()
+        let walk: ChildWalk = if slot_consumed {
+            ChildWalk::Direct(Vec::new())
         } else {
-            let raw: Vec<NodeId> = match tree.shadow_root(nid) {
-                Some(root) => tree.children(root),
-                None => tree.children(nid),
+            let raw: Vec<NodeId> = if has_shadows {
+                match tree.shadow_root(nid) {
+                    Some(root) => tree.children(root),
+                    None => tree.children(nid),
+                }
+            } else {
+                tree.children(nid)
             };
-            let mut w = Vec::with_capacity(raw.len());
-            for child in raw {
-                w.push((child, nid));
-                if tree.is_html_slot_element(child) {
-                    if let Some(assigned) = tree.assigned_nodes(child) {
-                        for node in assigned {
-                            w.push((node, child));
+            if !has_shadows
+                || !raw.iter().any(|&child| {
+                    tree.is_html_slot_element(child) && tree.assigned_nodes(child).is_some()
+                })
+            {
+                ChildWalk::Direct(raw)
+            } else {
+                let mut w = Vec::with_capacity(raw.len());
+                for child in raw {
+                    w.push((child, nid));
+                    if tree.is_html_slot_element(child) {
+                        if let Some(assigned) = tree.assigned_nodes(child) {
+                            for node in assigned {
+                                w.push((node, child));
+                            }
                         }
                     }
                 }
+                ChildWalk::Slotted(w)
             }
-            w
         };
         if let Some(t_ch) = t_ch {
             T_CHILDREN.with(|c| c.set(c.get() + t_ch.elapsed().as_nanos() as u64));
@@ -687,6 +703,7 @@ fn compute_styles_impl(
         node_pseudo: &[RuleBuckets; 2],
         pseudo_content_rule: &[bool],
         has_pseudo: bool,
+        has_shadows: bool,
         keyframes: &diting_css::KeyframesMap,
         css_time: Option<f64>,
         nid: NodeId,
@@ -720,6 +737,7 @@ fn compute_styles_impl(
             node_pseudo,
             pseudo_content_rule,
             has_pseudo,
+            has_shadows,
             keyframes,
             css_time,
             nid,
@@ -737,64 +755,87 @@ fn compute_styles_impl(
         else {
             return;
         };
-        // The common branch hands each child a borrow of THIS element's
-        // style — a full ComputedStyle clone per child (7678 per pass on the
-        // publish page) was pure overhead when cs outlives the whole loop
-        // (#109). Only slot-assigned nodes need a parent outside this frame,
-        // and those clone out of `out` as before.
-        for (child, inherit_from) in walk {
-            if inherit_from == nid {
-                visit(
-                    tree,
-                    rules,
-                    node_rules,
-                    node_pseudo,
-                    pseudo_content_rule,
-                    has_pseudo,
-                    keyframes,
-                    css_time,
-                    child,
-                    Some(&cs),
-                    child_root_fs,
-                    out,
-                    counters,
-                    depth + 1,
-                    gated,
-                    viewport,
-                    z,
-                    memo,
-                    my_version,
-                    styles_trace,
-                );
-            } else {
-                // Slot-assigned nodes inherit from a style already pulled
-                // from `out` — scaled, if that slot sits inside a zoom
-                // subtree (#120: em folding against the scaled font size
-                // double-counts the factor there; zoom+slots hasn't shipped
-                // together in the wild yet).
-                let slot_parent = slot_parent_style(out, inherit_from, &cs);
-                visit(
-                    tree,
-                    rules,
-                    node_rules,
-                    node_pseudo,
-                    pseudo_content_rule,
-                    has_pseudo,
-                    keyframes,
-                    css_time,
-                    child,
-                    Some(&slot_parent),
-                    child_root_fs,
-                    out,
-                    counters,
-                    depth + 1,
-                    gated,
-                    viewport,
-                    z,
-                    memo,
-                    None,
-                    styles_trace,
-                );
+        match walk {
+            ChildWalk::Direct(children) => {
+                for child in children {
+                    visit(
+                        tree,
+                        rules,
+                        node_rules,
+                        node_pseudo,
+                        pseudo_content_rule,
+                        has_pseudo,
+                        has_shadows,
+                        keyframes,
+                        css_time,
+                        child,
+                        Some(&cs),
+                        child_root_fs,
+                        out,
+                        counters,
+                        depth + 1,
+                        gated,
+                        viewport,
+                        z,
+                        memo,
+                        my_version,
+                        styles_trace,
+                    );
+                }
+            }
+            ChildWalk::Slotted(pairs) => {
+                for (child, inherit_from) in pairs {
+                    if inherit_from == nid {
+                        visit(
+                            tree,
+                            rules,
+                            node_rules,
+                            node_pseudo,
+                            pseudo_content_rule,
+                            has_pseudo,
+                            has_shadows,
+                            keyframes,
+                            css_time,
+                            child,
+                            Some(&cs),
+                            child_root_fs,
+                            out,
+                            counters,
+                            depth + 1,
+                            gated,
+                            viewport,
+                            z,
+                            memo,
+                            my_version,
+                            styles_trace,
+                        );
+                    } else {
+                        let slot_parent = slot_parent_style(out, inherit_from, &cs);
+                        visit(
+                            tree,
+                            rules,
+                            node_rules,
+                            node_pseudo,
+                            pseudo_content_rule,
+                            has_pseudo,
+                            has_shadows,
+                            keyframes,
+                            css_time,
+                            child,
+                            Some(&slot_parent),
+                            child_root_fs,
+                            out,
+                            counters,
+                            depth + 1,
+                            gated,
+                            viewport,
+                            z,
+                            memo,
+                            None,
+                            styles_trace,
+                        );
+                    }
+                }
             }
         }
         cascade_leave(
@@ -898,18 +939,15 @@ fn compute_styles_impl(
         if styles_trace {
             P_MISSES.with(|c| c.set(c.get() + 1));
         }
-        let matched: Vec<(&diting_css::ParsedRule, u32)> = matched_idx
-            .iter()
-            .map(|&(ri, spec)| (&rules[ri], spec))
-            .collect();
         // Tag "span": the UA sheet's inline display and none of the
         // tag-gated UA branches (their attribute reads fire only on
         // a/td/th/tr hosts).
-        let mut p = diting_css::cascade_element(
+        let mut p = diting_css::cascade_element_indexed(
             "span",
             tree,
             nid,
-            &matched,
+            rules,
+            matched_idx,
             Some(host),
             None,
             root_fs,
@@ -1173,9 +1211,14 @@ fn compute_styles_impl(
         (None, false, None) => false,
     } && std::env::var("DITING_STYLE_MEMO").as_deref() != Ok("0");
     let memo_css_key = if gated.is_some() { None } else { css_key };
+    let has_shadows = !tree.shadow_roots().is_empty();
     let mut memo =
         use_memo.then(|| style_memo::MemoRun::begin(tree, rules, viewport, memo_css_key));
-    let mut out = HashMap::new();
+    let mut out = HashMap::with_capacity(if within_root.is_some() {
+        64
+    } else {
+        tree.node_slot_count() / 2 + 16
+    });
     let mut counters = CounterState::default();
     match within_root {
         Some(root) => {
@@ -1187,6 +1230,7 @@ fn compute_styles_impl(
                     &node_pseudo,
                     &pseudo_content_rule,
                     has_pseudo,
+                    has_shadows,
                     keyframes,
                     css_time,
                     root,
@@ -1211,6 +1255,7 @@ fn compute_styles_impl(
                         &node_pseudo,
                         &pseudo_content_rule,
                         has_pseudo,
+                        has_shadows,
                         keyframes,
                         css_time,
                         child,
@@ -1238,6 +1283,7 @@ fn compute_styles_impl(
                     &node_pseudo,
                     &pseudo_content_rule,
                     has_pseudo,
+                    has_shadows,
                     keyframes,
                     css_time,
                     child,

@@ -130,6 +130,7 @@ pub(crate) struct Ctx<'a> {
     pub(crate) collapsed_edges: &'a HashMap<NodeId, [bool; 4]>,
     pub(crate) viewport_width: f32,
     pub(crate) collect_paint: bool,
+    pub(crate) record_abs_by_node: bool,
 }
 
 /// What the walk accumulates (geometry maps, paint items, spans).
@@ -280,15 +281,17 @@ fn collect_depth(
             ),
         );
     }
-    out.abs_by_node.insert(
-        node,
-        xf.map_rect(Rect {
-            x: abs.0,
-            y: abs.1,
-            width: layout.size.width,
-            height: layout.size.height - strut_pad,
-        }),
-    );
+    if cx.record_abs_by_node {
+        out.abs_by_node.insert(
+            node,
+            xf.map_rect(Rect {
+                x: abs.0,
+                y: abs.1,
+                width: layout.size.width,
+                height: layout.size.height - strut_pad,
+            }),
+        );
+    }
     let mut clips = false;
     let mut xf_bracket = false;
     let mut blend_bracket = false;

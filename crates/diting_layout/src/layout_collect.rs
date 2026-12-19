@@ -157,6 +157,7 @@ fn run_collect_pass(
         collapsed_edges: &solved.collapsed_edges,
         viewport_width,
         collect_paint,
+        record_abs_by_node: collect_paint || !solved.flattened.is_empty(),
     };
     let mut out = collect::Out {
         rects,
@@ -203,9 +204,10 @@ pub fn layout_collect_geometry(
     HashMap<NodeId, (Rect, [f32; 6])>,
     (f32, f32),
 ) {
-    let mut rects = HashMap::new();
-    let mut paint_order: Vec<NodeId> = Vec::new();
-    let mut local_geom: HashMap<NodeId, (Rect, [f32; 6])> = HashMap::new();
+    let cap = solved.node_map.len();
+    let mut rects = HashMap::with_capacity(cap);
+    let mut paint_order: Vec<NodeId> = Vec::with_capacity(cap);
+    let mut local_geom: HashMap<NodeId, (Rect, [f32; 6])> = HashMap::with_capacity(cap);
     let Some(icb_node) = solved.icb_node else {
         return (rects, paint_order, local_geom, (0.0, 0.0));
     };

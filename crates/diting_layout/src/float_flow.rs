@@ -122,6 +122,11 @@ pub(crate) fn run_style() -> Style {
     }
 }
 
+pub(crate) fn wrap_all() -> bool {
+    static WRAP_ALL: OnceLock<bool> = OnceLock::new();
+    *WRAP_ALL.get_or_init(|| std::env::var("DITING_FLOAT_WRAP_ALL").is_ok())
+}
+
 pub(crate) fn eligible(
     tree: &DomTree,
     styles: &HashMap<NodeId, ComputedStyle>,
@@ -134,8 +139,11 @@ pub(crate) fn eligible(
     }
     // #313 damage-experiment posture: every float container takes the wrap
     // path. Diagnostic only — probe the next face before eating it.
-    if std::env::var("DITING_FLOAT_WRAP_ALL").is_ok() {
+    if wrap_all() {
         return true;
+    }
+    if child_ids.is_empty() {
+        return false;
     }
     let block = matches!(
         container.display.unwrap_or(CssDisplay::Block),

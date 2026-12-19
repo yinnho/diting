@@ -34,12 +34,61 @@ use crate::ParsedRule;
 pub const SHADOW_ENCAPSULATED_SPEC_BIT: u32 = 1 << 31;
 
 /// One candidate: a compiled rule's pre-parsed declarations plus cascade rank.
+#[derive(Clone, Copy)]
 struct CascadeCandidate<'a> {
     block: &'a ParsedDeclBlock,
     specificity: u32,
     source_order: usize,
     layer_rank: u32,
     encap_rank: i8,
+}
+
+// Intentionally stack-inline for the 95%+ case (<=8 matched rules) to avoid
+// a per-element heap allocation; boxing the inline array would defeat it.
+#[allow(clippy::large_enum_variant)]
+enum CandidateBuf<'a> {
+    Empty,
+    Inline([CascadeCandidate<'a>; 8], usize),
+    Heap(Vec<CascadeCandidate<'a>>),
+}
+
+impl<'a> CandidateBuf<'a> {
+    fn from_iter<I>(iter: I) -> Self
+    where
+        I: ExactSizeIterator<Item = CascadeCandidate<'a>>,
+    {
+        let len = iter.len();
+        if len == 0 {
+            return Self::Empty;
+        }
+        if len <= 8 {
+            let mut it = iter;
+            let first = it.next().expect("non-empty iterator");
+            let mut arr = [first; 8];
+            for (slot, item) in arr[1..len].iter_mut().zip(it) {
+                *slot = item;
+            }
+            Self::Inline(arr, len)
+        } else {
+            Self::Heap(iter.collect())
+        }
+    }
+
+    fn as_slice(&self) -> &[CascadeCandidate<'a>] {
+        match self {
+            Self::Empty => &[],
+            Self::Inline(arr, len) => &arr[..*len],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [CascadeCandidate<'a>] {
+        match self {
+            Self::Empty => &mut [],
+            Self::Inline(arr, len) => &mut arr[..*len],
+            Self::Heap(v) => v.as_mut_slice(),
+        }
+    }
 }
 
 /// Compute the style for one element: UA defaults ← author rules (specificity,
@@ -137,12 +186,205 @@ pub fn cascade_element(
     root_font_size: f32,
     viewport: (f32, f32),
 ) -> ComputedStyle {
-    let is_html_ns = tree
+    let candidates = CandidateBuf::from_iter(matched_rules.iter().enumerate().map(
+        |(order, (rule, spec))| CascadeCandidate {
+            block: rule.decl_block(),
+            specificity: *spec & !SHADOW_ENCAPSULATED_SPEC_BIT,
+            source_order: order,
+            layer_rank: layers::baked_rank(rule.layer),
+            encap_rank: if (*spec & SHADOW_ENCAPSULATED_SPEC_BIT) != 0 {
+                -1
+            } else {
+                0
+            },
+        },
+    ));
+    cascade_element_with_candidates(
+        tag,
+        tree,
+        node_id,
+        candidates,
+        parent,
+        inline_css,
+        root_font_size,
+        viewport,
+    )
+}
+
+/// Zero-allocation-wrapper variant of [`cascade_element`] that indexes
+/// directly into `rules` via `(rule_index, specificity)` pairs.
+#[allow(clippy::too_many_arguments)]
+pub fn cascade_element_indexed(
+    tag: &str,
+    tree: &diting_dom::tree::DomTree,
+    node_id: diting_dom::tree::NodeId,
+    rules: &[ParsedRule],
+    matched_idx: &[(usize, u32)],
+    parent: Option<&ComputedStyle>,
+    inline_css: Option<&str>,
+    root_font_size: f32,
+    viewport: (f32, f32),
+) -> ComputedStyle {
+    let candidates =
+        CandidateBuf::from_iter(matched_idx.iter().enumerate().map(|(order, &(ri, spec))| {
+            let rule = &rules[ri];
+            CascadeCandidate {
+                block: rule.decl_block(),
+                specificity: spec & !SHADOW_ENCAPSULATED_SPEC_BIT,
+                source_order: order,
+                layer_rank: layers::baked_rank(rule.layer),
+                encap_rank: if (spec & SHADOW_ENCAPSULATED_SPEC_BIT) != 0 {
+                    -1
+                } else {
+                    0
+                },
+            }
+        }));
+    cascade_element_with_candidates(
+        tag,
+        tree,
+        node_id,
+        candidates,
+        parent,
+        inline_css,
+        root_font_size,
+        viewport,
+    )
+}
+
+#[derive(Default)]
+struct NodeCascadeHints {
+    is_html_ns: bool,
+    has_open_attr: bool,
+    has_popover_attr: bool,
+    hidden_presentational: bool,
+    hidden_until_found: bool,
+    is_input_hidden: bool,
+    is_input_tel: bool,
+    has_controls_attr: bool,
+    linked_anchor: bool,
+    lang: Option<std::sync::Arc<str>>,
+    dir: Option<TextDirection>,
+    dir_auto: bool,
+    has_dir_attr: bool,
+    td_height: Option<f32>,
+    td_width: Option<f32>,
+    td_valign: Option<VerticalAlign>,
+    td_nowrap: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cascade_element_with_candidates(
+    tag: &str,
+    tree: &diting_dom::tree::DomTree,
+    node_id: diting_dom::tree::NodeId,
+    mut candidate_buf: CandidateBuf<'_>,
+    parent: Option<&ComputedStyle>,
+    inline_css: Option<&str>,
+    root_font_size: f32,
+    viewport: (f32, f32),
+) -> ComputedStyle {
+    let is_dialog = tag.eq_ignore_ascii_case("dialog");
+    let is_input = tag.eq_ignore_ascii_case("input");
+    let is_audio = tag.eq_ignore_ascii_case("audio");
+    let is_anchor = tag == "a";
+    let is_td_th = matches!(tag, "td" | "th");
+    let is_td_th_tr = is_td_th || tag == "tr";
+
+    // Single RefCell borrow + single attribute slice scan for all UA / HTML
+    // presentational hints on this element (replaces 5–9 separate borrows).
+    let hints = tree
         .with_node(node_id, |n| {
-            n.as_element()
-                .is_none_or(|e| &*e.ns == "http://www.w3.org/1999/xhtml")
+            let mut h = NodeCascadeHints {
+                is_html_ns: n
+                    .as_element()
+                    .is_none_or(|e| &*e.ns == "http://www.w3.org/1999/xhtml"),
+                ..Default::default()
+            };
+            if let Some(attrs) = n.attrs() {
+                let mut xml_lang: Option<&str> = None;
+                let mut html_lang: Option<&str> = None;
+                for attr in attrs {
+                    let local = attr.name.local.as_str();
+                    let val = attr.value.as_str();
+                    match local {
+                        "hidden" => {
+                            if val.trim().eq_ignore_ascii_case("until-found") {
+                                h.hidden_until_found = true;
+                            } else {
+                                h.hidden_presentational = true;
+                            }
+                        }
+                        "open" => h.has_open_attr = true,
+                        "popover" => h.has_popover_attr = true,
+                        "type" if is_input => {
+                            let t = val.trim();
+                            if t.eq_ignore_ascii_case("hidden") {
+                                h.is_input_hidden = true;
+                            } else if t.eq_ignore_ascii_case("tel") {
+                                h.is_input_tel = true;
+                            }
+                        }
+                        "controls" if is_audio => h.has_controls_attr = true,
+                        "href" if is_anchor => h.linked_anchor = true,
+                        "lang" => {
+                            if attr.name.prefix.as_deref() == Some("xml") {
+                                if xml_lang.is_none() {
+                                    xml_lang = Some(val);
+                                }
+                            } else if html_lang.is_none() {
+                                html_lang = Some(val);
+                            }
+                        }
+                        "xml:lang" => {
+                            if xml_lang.is_none() {
+                                xml_lang = Some(val);
+                            }
+                        }
+                        "dir" => {
+                            h.has_dir_attr = true;
+                            let d = val.trim();
+                            if d.eq_ignore_ascii_case("ltr") {
+                                h.dir = Some(TextDirection::Ltr);
+                                h.dir_auto = false;
+                            } else if d.eq_ignore_ascii_case("rtl") {
+                                h.dir = Some(TextDirection::Rtl);
+                                h.dir_auto = false;
+                            } else if d.eq_ignore_ascii_case("auto") {
+                                h.dir = None;
+                                h.dir_auto = true;
+                            }
+                        }
+                        "height" if is_td_th_tr && h.td_height.is_none() => {
+                            h.td_height = val.trim().css_f32();
+                        }
+                        "width" if is_td_th && h.td_width.is_none() => {
+                            h.td_width = val.trim().css_f32();
+                        }
+                        "valign" if is_td_th && h.td_valign.is_none() => {
+                            let v = val.trim();
+                            if v.eq_ignore_ascii_case("top") {
+                                h.td_valign = Some(VerticalAlign::Top);
+                            } else if v.eq_ignore_ascii_case("bottom") {
+                                h.td_valign = Some(VerticalAlign::Bottom);
+                            }
+                        }
+                        "nowrap" if is_td_th => h.td_nowrap = true,
+                        _ => {}
+                    }
+                }
+                if let Some(l) = html_lang.or(xml_lang) {
+                    h.lang = Some(std::sync::Arc::<str>::from(l));
+                }
+            }
+            h
         })
-        .unwrap_or(true);
+        .unwrap_or(NodeCascadeHints {
+            is_html_ns: true,
+            ..Default::default()
+        });
+
+    let is_html_ns = hints.is_html_ns;
     let init_disp = if tag == "noscript" && !is_html_ns {
         Display::Inline
     } else {
@@ -156,47 +398,18 @@ pub fn cascade_element(
         list_style_type: ua_list_style(tag),
         ..Default::default()
     };
-    // HTML UA & presentational hints:
-    // - `dialog:not([open]), [popover]:not(:popover-open):not(dialog[open]) { display: none }`
-    // - `[hidden]:not([hidden="until-found" i]) { display: none }`
-    // - `[hidden="until-found" i] { content-visibility: hidden }`
-    // Seeded before author rules so author `display` / `content-visibility` can override.
-    let is_dialog = tag.eq_ignore_ascii_case("dialog");
-    let is_input = tag.eq_ignore_ascii_case("input");
-    let is_audio = tag.eq_ignore_ascii_case("audio");
-    let (
-        has_open_attr,
-        has_popover_attr,
-        hidden_presentational,
-        hidden_until_found,
-        is_input_hidden,
-        has_controls_attr,
-    ) = tree
-        .with_node(node_id, |n| {
-            let hidden = n.get_attribute("hidden");
-            let until_found = hidden.is_some_and(|v| v.trim().eq_ignore_ascii_case("until-found"));
-            let input_hidden = is_input
-                && n.get_attribute("type")
-                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("hidden"));
-            (
-                n.get_attribute("open").is_some(),
-                n.get_attribute("popover").is_some(),
-                hidden.is_some() && !until_found,
-                until_found,
-                input_hidden,
-                is_audio && n.get_attribute("controls").is_some(),
-            )
-        })
-        .unwrap_or((false, false, false, false, false, false));
-    let closed_dialog = is_dialog && !has_open_attr;
-    let closed_popover =
-        has_popover_attr && !(is_dialog && has_open_attr) && !tree.is_popover_open(node_id);
-    if closed_dialog || closed_popover || hidden_presentational {
+    let closed_dialog = is_dialog && !hints.has_open_attr;
+    let closed_popover = hints.has_popover_attr
+        && !(is_dialog && hints.has_open_attr)
+        && !tree.is_popover_open(node_id);
+    if closed_dialog || closed_popover || hints.hidden_presentational {
         style.display = Some(Display::None);
     }
-    if hidden_until_found {
+    if hints.hidden_until_found {
         style.content_visibility = Some(crate::style_kw::ContentVisibility::Hidden);
     }
+    let is_input_hidden = hints.is_input_hidden;
+    let has_controls_attr = hints.has_controls_attr;
     if let Some((px, line)) = ua_border(tag) {
         style.border_width.top = Some(Length::Px(px));
         style.border_width.right = Some(Length::Px(px));
@@ -224,39 +437,20 @@ pub fn cascade_element(
         // flips descendants' light-dark() branches.
         style.scheme_dark_hint = scheme_dark_of(parent);
         style.font_size = parent.font_size;
-        // font-family inherits like the spec: the closest ancestor that
-        // names a stack wins. `or` is enough because a child without its
-        // own declaration carries None here.
+        // font-family inherits like the spec: O(1) Arc refcount bump.
         style.font_family = parent.font_family.clone();
         style.font_weight = style.font_weight.or(parent.font_weight);
         style.font_style = style.font_style.or(parent.font_style);
         style.font_stretch = style.font_stretch.or(parent.font_stretch);
-        // `.or` (not overwrite): the element's own UA declaration beats an
-        // inherited value — a th stays centered inside a text-align:right
-        // ancestor, matching every browser UA sheet.
         style.text_align = style.text_align.or(parent.text_align);
-        // direction inherits the same way (#188-3): an ancestor's rtl
-        // flows down until an element declares its own.
         style.direction = style.direction.or(parent.direction);
-        // scrollbar-color inherits (css-scrollbars-1).
         style.scrollbar_color = style.scrollbar_color.or(parent.scrollbar_color);
-        // text-align-last inherits (css-text-3); no UA sheet declares it,
-        // so a plain `.or` is the whole rule (#214).
         style.text_align_last = style.text_align_last.or(parent.text_align_last);
-        // list-style-type inherits, with the element's own UA declaration
-        // beating the inherited value — a nested <ol> stays decimal inside
-        // a disc <ul>.
         style.list_style_type = style.list_style_type.or(parent.list_style_type);
-        // Number keeps its multiplier for descendants (spec computed value);
-        // Px inherits as absolute px — both copy straight through.
         style.line_height = parent.line_height;
-        // Same inherited posture as text_align above: the element's own UA
-        // declaration beats an inherited value, author rules below re-declare.
         style.word_spacing = style.word_spacing.or(parent.word_spacing);
-        // white-space and text-transform inherit; the element's own declaration wins.
         style.white_space = style.white_space.or(parent.white_space);
         style.text_transform = style.text_transform.or(parent.text_transform);
-        // font-variant-caps inherits (small-caps synthesis flows down).
         style.font_variant_caps = style.font_variant_caps.or(parent.font_variant_caps);
         style.font_variant_alternates = style
             .font_variant_alternates
@@ -266,125 +460,62 @@ pub fn cascade_element(
         style.overflow_wrap = style.overflow_wrap.or(parent.overflow_wrap);
         style.white_space_collapse = style.white_space_collapse.or(parent.white_space_collapse);
         style.writing_mode = style.writing_mode.or(parent.writing_mode);
-        // `quotes` inherits so a pseudo's open-quote picks up an ancestor's
-        // declared pairs.
         style.quotes = style.quotes.or(parent.quotes.clone());
-        // text-shadow inherits the whole layer list (blitz#271 family) —
-        // like color, author rules below re-declare per element.
         style.text_shadow = parent.text_shadow.clone();
-        // zoom inherits computed (Chrome semantics, #120): a wrapper's
-        // zoom covers every descendant until one declares its own.
         style.zoom = parent.zoom;
-        // Custom properties inherit computed (already-substituted-where-
-        // possible) values; author rules below may re-declare per element.
         style.custom = props::inherit_custom(&parent.custom);
-        // lang inherits computed (the nearest ancestor's attribute, #139);
-        // the element's own attribute read below overrides.
         style.lang = parent.lang.clone();
         style.visibility = parent.visibility;
         style.pointer_events_none = parent.pointer_events_none;
     }
-    // #139 (Han unification): the element's own lang/xml:lang attribute
-    // wins over the inherited one; neither present keeps the parent's
-    // language. Attribute-driven, never declared by author rules.
-    if let Some(own) = tree
-        .with_node(node_id, |n| {
-            n.get_attribute("lang")
-                .or_else(|| n.get_attribute("xml:lang"))
-                .map(std::sync::Arc::<str>::from)
-        })
-        .flatten()
-    {
+    if let Some(own) = hints.lang {
         style.lang = Some(own);
     }
-    // UA per-tag family/colors AFTER inherited defaults (an element's own
-    // UA declaration beats an inherited value — same posture as text_align
-    // above) and BEFORE author rules (author declarations override). mark is
-    // yellow-on-black in every browser UA sheet; code/kbd/samp/tt are
-    // monospace (obscura#936 table).
     if tag == "mark" {
         style.background_color = Some(Color(255, 255, 0, 255));
         style.color = Some(Color(0, 0, 0, 255));
     }
     if let Some(family) = ua_font_family(tag) {
-        style.font_family = Some(family.to_string());
+        style.font_family = Some(std::sync::Arc::from(family));
     }
-    // UA line-height for form controls: `normal`, not inherited (Chromium
-    // html.css; blitz#940 family). The form paint centers a control's run
-    // as (h − lh)/2 inside its ~22px box, so an inherited body
-    // { line-height: 3 } would push the label out of the field. Author
-    // declarations below re-declare like every other slot here.
     if matches!(tag, "input" | "button" | "select" | "textarea") {
         style.line_height = Some(LineHeightSpec::Normal);
     }
-    // UA decorations ride the same slot. The link rule is `a:-webkit-any-link`
-    // upstream — an <a> without href is a named anchor and stays plain.
-    let linked_anchor = tag == "a"
-        && tree
-            .with_node(node_id, |n| n.get_attribute("href").is_some())
-            .unwrap_or(false);
+    let linked_anchor = hints.linked_anchor;
     if let Some(d) = ua_text_decoration(tag) {
         if !(tag == "a" && !linked_anchor) {
             style.text_decoration_line = Some(d);
         }
     }
-    // UA link color (Chromium html.css `a:-webkit-any-link { color:
-    // -webkit-link }` = rgb(0,0,238)). Same href gate as the underline;
-    // author declarations below override. :visited purple stays untracked —
-    // we keep no per-link visit history, and upstream limits :visited
-    // styling to this same property anyway.
     if linked_anchor {
         style.color = Some(Color(0, 0, 238, 255));
     }
-    // UA `:focus-visible { outline: auto; }`: author rules below override.
     if let Some(st) = crate::ua::ua_focus_visible_outline(tree.is_focus_visible(node_id)) {
         style.outline_style = Some(st);
     }
-    // HTML §15.3.5 bidi rendering: `input[type="tel" i]:dir(ltr) { direction: ltr; }`.
-    if tag == "input" {
-        let is_tel = tree
-            .with_node(node_id, |n| {
-                n.get_attribute("type")
-                    .is_some_and(|t| t.eq_ignore_ascii_case("tel"))
-            })
-            .unwrap_or(false);
-        if is_tel && !diting_dom::selector::resolved_dir_rtl(tree, node_id) {
-            style.direction = Some(crate::TextDirection::Ltr);
-        }
+    if tag == "input"
+        && hints.is_input_tel
+        && !diting_dom::selector::resolved_dir_rtl(tree, node_id)
+    {
+        style.direction = Some(crate::TextDirection::Ltr);
     }
-    // UA baseline shifts (Chromium html.css: `sub { vertical-align: sub }`,
-    // `sup { vertical-align: super }`); font-size: smaller already rides the
-    // ua_font_size table. Author declarations below override.
     match tag {
         "sub" => style.vertical_align = Some(VerticalAlign::Sub),
         "sup" => style.vertical_align = Some(VerticalAlign::Super),
         _ => {}
     }
-    // UA white-space (the preformatted group). Runs after inheritance, so a
-    // plain `<pre>` inherits normal, then the UA default fills None — author
-    // declarations still win.
     if let Some(ws) = ua_white_space(tag) {
         style.white_space = style.white_space.or(Some(ws));
     }
 
     // Author rules: sort by (encap_rank, layer_rank, specificity, source order)
     // ascending, apply in order so later/higher-specificity wins per property.
-    let mut candidates: Vec<CascadeCandidate> = matched_rules
-        .iter()
-        .enumerate()
-        .map(|(order, (rule, spec))| CascadeCandidate {
-            block: rule.decl_block(),
-            specificity: *spec & !SHADOW_ENCAPSULATED_SPEC_BIT,
-            source_order: order,
-            layer_rank: layers::baked_rank(rule.layer),
-            encap_rank: if (*spec & SHADOW_ENCAPSULATED_SPEC_BIT) != 0 {
-                -1
-            } else {
-                0
-            },
-        })
-        .collect();
-    candidates.sort_by_key(|c| (c.encap_rank, c.layer_rank, c.specificity, c.source_order));
+    if candidate_buf.as_slice().len() > 1 {
+        candidate_buf
+            .as_mut_slice()
+            .sort_by_key(|c| (c.encap_rank, c.layer_rank, c.specificity, c.source_order));
+    }
+    let candidates: &[CascadeCandidate<'_>] = candidate_buf.as_slice();
     // Parse inline style ONCE for the whole cascade (shared by font-size,
     // custom-property, normal, !important, and revert passes).
     let inline_block: Option<ParsedDeclBlock> = inline_css
@@ -426,7 +557,7 @@ pub fn cascade_element(
     let has_revert_any = candidates.iter().any(|c| c.block.has_revert())
         || inline_block.as_ref().is_some_and(|b| b.has_revert());
     if !has_revert_any {
-        for candidate in &candidates {
+        for candidate in candidates {
             if candidate.block.has_font_size() {
                 let (d, inherit) = last_font_size_decl(candidate.block);
                 if d.is_some() || inherit {
@@ -446,7 +577,7 @@ pub fn cascade_element(
         }
     } else {
         let (d, inherit) =
-            resolve_font_size_with_revert(&candidates, &important_order, inline_block.as_ref());
+            resolve_font_size_with_revert(candidates, &important_order, inline_block.as_ref());
         fs_decl = d;
         fs_inherit = inherit;
     }
@@ -519,93 +650,23 @@ pub fn cascade_element(
         }
     }
 
-    // Presentational attribute hint (blitz#507): the `height` attribute on
-    // td/th/tr is a px height per the HTML spec (bare number). It slots
-    // below every author declaration — the author candidates below apply
-    // after this and win unconditionally — but fills the slot an author
-    // rule never touched. HTML-email bar charts are bare
-    // `<td height="55">` columns; without this they collapse to 0.
-    if matches!(tag, "td" | "th" | "tr") {
-        let attr_h = tree
-            .with_node(node_id, |n| {
-                n.get_attribute("height").and_then(|v| v.trim().css_f32())
-            })
-            .flatten();
-        if let Some(h) = attr_h {
-            style.height = Some(Length::Px(h));
-        }
+    // Presentational attribute hints (td/th/tr height/width/valign/nowrap + dir)
+    // collected in the single upfront `tree.with_node` scan above.
+    if let Some(h) = hints.td_height {
+        style.height = Some(Length::Px(h));
     }
-    // The `width` attribute, td/th arm of the same hint family: a px width
-    // (bare number) slotted below every author declaration. Fixed table
-    // layout and the auto column maxima both read it off the computed
-    // style, so a bare `<td width="80">` pins its column with no CSS.
-    if matches!(tag, "td" | "th") {
-        let attr_w = tree
-            .with_node(node_id, |n| {
-                n.get_attribute("width").and_then(|v| v.trim().css_f32())
-            })
-            .flatten();
-        if let Some(w) = attr_w {
-            style.width = Some(Length::Px(w));
-        }
+    if let Some(w) = hints.td_width {
+        style.width = Some(Length::Px(w));
     }
-    // valign attribute (blitz#508), same hint slot: fills vertical_align
-    // below every author declaration, so `td { vertical-align: top }`
-    // outranks valign="middle" like in a real browser. middle (and unknown
-    // values) stay None — the alignment site's UA default is middle anyway.
-    if matches!(tag, "td" | "th") {
-        let attr_va = tree
-            .with_node(node_id, |n| {
-                n.get_attribute("valign")
-                    .map(|v| v.trim().to_ascii_lowercase())
-            })
-            .flatten()
-            .and_then(|v| match v.as_str() {
-                "top" => Some(VerticalAlign::Top),
-                "bottom" => Some(VerticalAlign::Bottom),
-                _ => None,
-            });
-        if attr_va.is_some() {
-            style.vertical_align = attr_va;
-        }
+    if hints.td_valign.is_some() {
+        style.vertical_align = hints.td_valign;
     }
-    // nowrap attribute (blitz#931), same hint slot: td[nowrap]/th[nowrap]
-    // reads as white-space: nowrap — presence-based, matching the UA rule
-    // `td[nowrap] { white-space: nowrap }`. Author CSS outranks it like
-    // every hint here: the declarations below apply after and win.
-    if matches!(tag, "td" | "th") {
-        let attr_nw = tree
-            .with_node(node_id, |n| n.get_attribute("nowrap").is_some())
-            .unwrap_or(false);
-        if attr_nw {
-            style.white_space = Some(WhiteSpace::Nowrap);
-        }
+    if hints.td_nowrap {
+        style.white_space = Some(WhiteSpace::Nowrap);
     }
-    // dir attribute (#188-3, blitz#981), global-attribute arm of the hint
-    // family: the content attribute maps to the direction property (HTML
-    // "the dir attribute"), slotting below every author declaration like
-    // the hints above — `dir="rtl"` loses to an author `direction: ltr`.
-    // `auto` resolves by the HTML first-strong rule: the control's value
-    // for input/textarea, else the element's text content.
-    if let Some(dir) = tree
-        .with_node(node_id, |n| {
-            n.get_attribute("dir")
-                .map(|v| v.trim().to_ascii_lowercase())
-        })
-        .flatten()
-    {
-        let resolved = match dir.as_str() {
-            "ltr" => Some(TextDirection::Ltr),
-            "rtl" => Some(TextDirection::Rtl),
-            "auto" => {
-                Some(first_strong_direction(tree, node_id, tag).unwrap_or(TextDirection::Ltr))
-            }
-            _ => None,
-        };
-        if resolved.is_some() {
-            style.direction = resolved;
-        }
-    } else if tag == "bdi" && is_html_ns {
+    if let Some(d) = hints.dir {
+        style.direction = Some(d);
+    } else if hints.dir_auto || (!hints.has_dir_attr && tag == "bdi" && is_html_ns) {
         style.direction =
             Some(first_strong_direction(tree, node_id, tag).unwrap_or(TextDirection::Ltr));
     }
@@ -614,7 +675,7 @@ pub fn cascade_element(
     // empty-whitespace `--x: ;` values and layer-aware `revert`/`revert-layer`),
     // then resolve var() dependencies, syntax validation, and computed-value
     // normalization before normal properties read style.custom.
-    let raw_custom = collect_cascaded_custom(&candidates, &important_order, inline_block.as_ref());
+    let raw_custom = collect_cascaded_custom(candidates, &important_order, inline_block.as_ref());
     if !raw_custom.is_empty() {
         super::vars::resolve_custom_properties_layered(&mut style, &raw_custom, &fonts, parent);
     }
@@ -635,14 +696,14 @@ pub fn cascade_element(
     if needs_revert_pass {
         apply_author_decls_with_revert(
             &mut style,
-            &candidates,
+            candidates,
             &important_order,
             inline_block.as_ref(),
             &fonts,
             parent,
         );
     } else {
-        for candidate in &candidates {
+        for candidate in candidates {
             if candidate.block.has_normal_decl() {
                 super::apply_decl::apply_parsed_decls_no_custom(
                     &mut style,

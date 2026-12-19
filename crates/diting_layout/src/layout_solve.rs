@@ -802,7 +802,7 @@ pub fn layout_solve_rooted_with_cache(
     let mut vp = root.map_or_else(diting_css::UsedScrollbar::default, |r| {
         crate::scrollbars::viewport_plan(tree, styles, r)
     });
-    let mut solved = solve_pass(
+    let (mut solved, mut can_fast_vp) = solve_pass(
         tree,
         styles,
         fonts,
@@ -816,14 +816,53 @@ pub fn layout_solve_rooted_with_cache(
         decode_mode,
     );
     let Some(root_id) = root else {
+        solved.taffy_tree.drop_caches();
         return solved;
     };
+    let available = Size {
+        width: AvailableSpace::Definite(viewport_width),
+        height: AvailableSpace::MaxContent,
+    };
     for _ in 0..4 {
-        if solved.icb_node.is_none() || !crate::scrollbars::detect(&solved, tree, styles, root_id) {
+        let Some(icb_node) = solved.icb_node else {
+            break;
+        };
+        let outcome = crate::scrollbars::detect(&solved, tree, styles, root_id);
+        if !outcome.any() {
             break;
         }
         vp = crate::scrollbars::viewport_plan(tree, styles, root_id);
-        solved = solve_pass(
+        if !outcome.elem_changed && can_fast_vp {
+            if let Ok(mut icb_style) = solved.taffy_tree.style(icb_node).cloned() {
+                icb_style.border = diting_taffy::geometry::Rect {
+                    left: diting_taffy::style::LengthPercentage::length(vp.left),
+                    right: diting_taffy::style::LengthPercentage::length(vp.right),
+                    top: diting_taffy::style::LengthPercentage::length(vp.top),
+                    bottom: diting_taffy::style::LengthPercentage::length(vp.bottom),
+                };
+                let _ = solved.taffy_tree.set_style(icb_node, icb_style);
+                float_lines::reset();
+                let re_ok = solved
+                    .taffy_tree
+                    .compute_layout_with_block_measure(
+                        icb_node,
+                        available,
+                        |inputs, id, ctx, style, block| {
+                            float_lines::measure_node(fonts, inputs, id, ctx, style, block)
+                        },
+                    )
+                    .is_ok();
+                if re_ok {
+                    solved.baseline_shifts =
+                        compute_baseline_shifts(&solved.taffy_tree, &solved.run_wrappers, fonts);
+                    solved.float_lines = float_lines::take_slots();
+                    continue;
+                }
+            }
+            solved = SolvedGeometry::aborted();
+            break;
+        }
+        let next = solve_pass(
             tree,
             styles,
             fonts,
@@ -836,9 +875,12 @@ pub fn layout_solve_rooted_with_cache(
             cache,
             decode_mode,
         );
+        solved = next.0;
+        can_fast_vp = next.1;
     }
     if solved.icb_node.is_some() {
         solved.used_scrollbars = crate::scrollbars::finalize(&solved, tree, styles, root_id);
+        solved.taffy_tree.drop_caches();
     }
     crate::scrollbars::reset();
     solved
@@ -857,12 +899,13 @@ fn solve_pass(
     vp: diting_css::UsedScrollbar,
     image_cache: &PersistentImageCache,
     decode_mode: ImageDecodeMode,
-) -> SolvedGeometry {
+) -> (SolvedGeometry, bool) {
     text_src::reset();
     float_lines::reset();
     crate::style_map::reset_track_exprs();
     let mut taffy_tree = TaffyTree::new();
-    let mut node_map: HashMap<diting_taffy::tree::NodeId, NodeId> = HashMap::new();
+    let mut node_map: HashMap<diting_taffy::tree::NodeId, NodeId> =
+        HashMap::with_capacity(styles.len());
 
     // Image pre-pass backed by the persistent realm cache:
     // - `DimensionsOnly` (`GeometryOnly` layouts): reads only headers (0 RGBA8
@@ -878,28 +921,53 @@ fn solve_pass(
         out: &mut Vec<(NodeId, String)>,
         viewport_width: f32,
         base_url: Option<&str>,
+        has_shadows: bool,
         depth: usize,
     ) {
         if depth >= MAX_SOLVE_WALK_DEPTH {
             return;
         }
-        let is_img = tree
-            .with_node(id, |n| n.as_element().map(|e| e.local.as_str() == "img"))
-            .flatten()
-            .unwrap_or(false);
+        let (is_img, first_child) = tree
+            .with_node(id, |n| {
+                (
+                    n.as_element().is_some_and(|e| e.local.as_str() == "img"),
+                    n.first_child,
+                )
+            })
+            .unwrap_or((false, None));
         if is_img {
             if let Some(src) = resolve_img_source(tree, id, viewport_width, base_url) {
                 out.push((id, src));
             }
         }
-        for child in render_children(tree, id) {
-            collect_img_nodes(tree, child, out, viewport_width, base_url, depth + 1);
+        if !has_shadows {
+            let mut cur = first_child;
+            while let Some(child) = cur {
+                let next = tree.with_node(child, |n| n.next_sibling).flatten();
+                collect_img_nodes(tree, child, out, viewport_width, base_url, false, depth + 1);
+                cur = next;
+            }
+        } else {
+            for child in render_children(tree, id) {
+                collect_img_nodes(tree, child, out, viewport_width, base_url, true, depth + 1);
+            }
         }
     }
     let images_dims_only = decode_mode == ImageDecodeMode::DimensionsOnly;
+    let has_shadows = !tree.shadow_roots().is_empty();
+    let mut had_imgs = false;
     if let Some(root_id) = &root {
-        collect_img_nodes(tree, *root_id, &mut img_srcs, viewport_width, base_url, 0);
-        if !img_srcs.is_empty() {
+        collect_img_nodes(
+            tree,
+            *root_id,
+            &mut img_srcs,
+            viewport_width,
+            base_url,
+            has_shadows,
+            0,
+        );
+        had_imgs = !img_srcs.is_empty();
+        if had_imgs {
             if images_dims_only {
                 for (id, src) in &img_srcs {
                     if let Some((w, h)) = image_cache.resolve_dimensions(src, network_bytes) {
@@ -938,7 +1006,7 @@ fn solve_pass(
     // places the lifted absolute cells over their spanned band.
     let mut table_meta = TableBuildMeta::default();
     let Some(root_id) = root else {
-        return SolvedGeometry::aborted();
+        return (SolvedGeometry::aborted(), false);
     };
     let Some(root_node) = build_element(
         tree,
@@ -952,7 +1020,7 @@ fn solve_pass(
         &mut run_wrappers,
         &mut table_meta,
     ) else {
-        return SolvedGeometry::aborted();
+        return (SolvedGeometry::aborted(), false);
     };
     // CSS 2.1 §8.3.1 / §10.6.7: the root element establishes a block
     // formatting context, so descendant margins never collapse through `<html>`
@@ -1029,10 +1097,10 @@ fn solve_pass(
         },
     );
     if measured.is_err() {
-        return SolvedGeometry::aborted();
+        return (SolvedGeometry::aborted(), false);
     }
 
-    if continue_floats(
+    let Ok(floats_changed) = continue_floats(
         tree,
         styles,
         fonts,
@@ -1040,11 +1108,9 @@ fn solve_pass(
         &node_map,
         icb_node,
         available,
-    )
-    .is_err()
-    {
-        return SolvedGeometry::aborted();
-    }
+    ) else {
+        return (SolvedGeometry::aborted(), false);
+    };
     let Ok(mut repaired) = repair_calc_widths(
         styles,
         fonts,
@@ -1053,9 +1119,10 @@ fn solve_pass(
         icb_node,
         available,
     ) else {
-        return SolvedGeometry::aborted();
+        return (SolvedGeometry::aborted(), false);
     };
-    if repair_box_sizes(
+    let calc_repaired = !repaired.is_empty();
+    let Ok(box_repaired) = repair_box_sizes(
         styles,
         fonts,
         &mut taffy_tree,
@@ -1063,12 +1130,10 @@ fn solve_pass(
         icb_node,
         available,
         &mut repaired,
-    )
-    .is_err()
-    {
-        return SolvedGeometry::aborted();
-    }
-    if repair_wrap_host_intrinsics(
+    ) else {
+        return (SolvedGeometry::aborted(), false);
+    };
+    let Ok(wrap_repaired) = repair_wrap_host_intrinsics(
         tree,
         styles,
         fonts,
@@ -1076,38 +1141,41 @@ fn solve_pass(
         &node_map,
         icb_node,
         available,
-    )
-    .is_err()
-    {
-        return SolvedGeometry::aborted();
-    }
+    ) else {
+        return (SolvedGeometry::aborted(), false);
+    };
     if place_table_spans(fonts, &mut taffy_tree, icb_node, available, &table_meta).is_err() {
-        return SolvedGeometry::aborted();
+        return (SolvedGeometry::aborted(), false);
     }
-    // Both trees round to the pixel grid inside compute_layout (taffy's
-    // use_rounding defaults on; blitz rounds via the same path), so the
-    // rect comparisons assume integer edges on both sides.
-
+    let has_table_spans = !table_meta.span_jobs.is_empty();
+    let can_fast_vp = static_pos.is_empty()
+        && !had_imgs
+        && !floats_changed
+        && !calc_repaired
+        && !box_repaired
+        && !wrap_repaired
+        && !has_table_spans;
     // Baseline alignment of inline runs (blitz#750 family): per-line shifts
     // computed against the FINAL layout, applied during the collect walk.
     let baseline_shifts = compute_baseline_shifts(&taffy_tree, &run_wrappers, fonts);
-    // Layout is final: the result caches only cost memory from here on.
-    taffy_tree.drop_caches();
 
-    SolvedGeometry {
-        taffy_tree,
-        node_map,
-        images,
-        img_srcs,
-        images_dims_only,
-        static_pos,
-        baseline_shifts,
-        run_wrappers,
-        collapsed_edges: table_meta.collapsed_edges,
-        flattened,
-        icb_node: Some(icb_node),
-        text_src: text_src::take(),
-        float_lines: float_lines::take_slots(),
-        used_scrollbars: HashMap::new(),
-    }
+    (
+        SolvedGeometry {
+            taffy_tree,
+            node_map,
+            images,
+            img_srcs,
+            images_dims_only,
+            static_pos,
+            baseline_shifts,
+            run_wrappers,
+            collapsed_edges: table_meta.collapsed_edges,
+            flattened,
+            icb_node: Some(icb_node),
+            text_src: text_src::take(),
+            float_lines: float_lines::take_slots(),
+            used_scrollbars: HashMap::new(),
+        },
+        can_fast_vp,
+    )
 }

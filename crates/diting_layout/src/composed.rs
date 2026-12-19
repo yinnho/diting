@@ -25,6 +25,9 @@ fn render_children_depth(tree: &DomTree, id: NodeId, depth: usize) -> Vec<NodeId
         Some(root) => tree.children(root),
         None => tree.children(id),
     };
+    if raw.is_empty() || !raw.iter().any(|&c| tree.is_html_slot_element(c)) {
+        return raw;
+    }
     let mut out = Vec::with_capacity(raw.len());
     for child in raw {
         if tree.is_html_slot_element(child) {
@@ -45,6 +48,9 @@ pub fn shadow_scoped_style_roots(
     tree: &diting_dom::DomTree,
     adopted_by_host: &std::collections::HashMap<u32, String>,
 ) -> Vec<(String, Vec<diting_dom::NodeId>)> {
+    if tree.shadow_roots().is_empty() {
+        return Vec::new();
+    }
     fn collect_into(
         tree: &diting_dom::DomTree,
         id: diting_dom::NodeId,

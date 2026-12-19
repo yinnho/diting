@@ -718,7 +718,7 @@ fn computed_color_spacing(
         // already matches) and `none` for the initial/unset.
         "clip-path" => Some(s.clip_path.clone().unwrap_or_else(|| "none".into())),
         // Same posture as background-image: the author's stack, verbatim.
-        "font-family" => s.font_family.clone(),
+        "font-family" => s.font_family.as_deref().map(str::to_string),
         // Padding/margin longhands: Chrome reports the used px — percentage
         // and calc sides resolve against the containing-block inline size
         // the op supplies (#242); without geometry the declared spelling

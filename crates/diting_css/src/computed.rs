@@ -461,7 +461,7 @@ pub struct ComputedStyle {
     /// the default stack, so there is no parsed form — the field exists so
     /// the CSSOM reports the author's stack (inherited, like the spec) and
     /// downstream exporters can name real typefaces.
-    pub font_family: Option<String>,
+    pub font_family: Option<Arc<str>>,
     /// `border-collapse` (table layout): collapse = adjacent cell borders
     /// merge (we realize this as zero cell gaps), separate = the HTML
     /// default 2px `border-spacing`. `None` = not declared (separate).
