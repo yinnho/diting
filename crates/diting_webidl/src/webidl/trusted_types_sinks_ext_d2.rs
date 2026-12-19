@@ -1,6 +1,6 @@
 //! Extended W3C Trusted Types sink wrappers: `HTMLScriptElement` vs `Node`/
 //! `HTMLElement` trustworthiness drop, `Window.trustedTypes` brand check,
-//! `NamedNodeMap` owner WeakMap, `setAttributeNS` case sensitivity,
+//! `NamedNodeMap` owner private slot, `setAttributeNS` case sensitivity,
 //! `TrustedTypePolicy` `DOMString` coercion, `Document.{open,write,writeln}`,
 //! and dynamic `<meta http-equiv="Content-Security-Policy">` enforcement.
 
@@ -15,8 +15,7 @@ use crate::webidl::convert::{illegal_invocation, new_dom_exception, throw_type_e
 use crate::webidl::csp_report_d2::{check_element_csp, flush_csp_violations_with_target};
 use crate::webidl::domcore_node_d2::ops_obj;
 use crate::webidl::finalize_window::{
-    alloc_patch_slot, make_native_fn, new_weak_map, read_patch_slot, wm_get, wm_set, RawCb,
-    SyncCFunction, SyncCFunctionInfo,
+    alloc_patch_slot, make_native_fn, read_patch_slot, RawCb, SyncCFunction, SyncCFunctionInfo,
 };
 use crate::webidl::html_insert_d1l::{read_tt_kind, read_tt_val_v8_str};
 use crate::webidl::trusted_types_d2::{
@@ -27,13 +26,14 @@ use crate::webidl::trusted_types_d2::{
     PRIV_SCRIPT_TEXT,
 };
 use crate::webidl::v8_util::{
-    as_arr, as_fn, as_obj, as_set, idx_bool, idx_fn, idx_obj, promise_reject as reject_promise,
-    prop_bool, prop_fn, prop_obj, prop_str, prop_u32, set_prop_bool, webidl_cb,
+    as_arr, as_fn, as_obj, as_set, idx_bool, idx_fn, idx_obj, priv_get_obj, priv_set,
+    promise_reject as reject_promise, prop_bool, prop_fn, prop_obj, prop_str, prop_u32,
+    set_prop_bool, webidl_cb,
 };
 use crate::webidl::worker_d1m::call_method;
 use v8::Local;
 
-const PRIV_NNM_OWNER_WM: &str = "diting#tt_nnm_owner_wm";
+const PRIV_NNM_OWNER: &[u8] = b"diting#tt_nnm_owner";
 const PRIV_META_CSP_APPLIED: &str = "diting#meta_csp_applied";
 const PRIV_CACHED_HEAD: &str = "diting#tt_cached_head";
 const PRIV_IFRAME_TT_FACTORY: &str = "diting#iframe_tt_factory";
@@ -120,29 +120,16 @@ pub(super) fn scan_head_meta_csp(
     }
 }
 
-pub(super) fn ensure_nnm_owner_wm<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-) -> Option<Local<'s, v8::Object>> {
-    let pk = priv_key(scope, PRIV_NNM_OWNER_WM);
-    if global.has_private(scope, pk) == Some(true) {
-        if let Some(wm) = global.get_private(scope, pk).and_then(as_obj) {
-            return Some(wm);
-        }
-    }
-    let wm = new_weak_map(scope, global)?;
-    let _ = global.set_private(scope, pk, wm.into());
-    Some(wm)
-}
-
 pub(super) fn lookup_nnm_owner<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     nnm: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    ensure_nnm_owner_wm(scope, global)
-        .and_then(|wm| wm_get(scope, wm, nnm.into()))
-        .and_then(as_obj)
+    let target = Local::<v8::Proxy>::try_from(nnm)
+        .ok()
+        .and_then(|p| as_obj(p.get_target(scope)))
+        .unwrap_or(nnm);
+    priv_get_obj(scope, target, PRIV_NNM_OWNER)
 }
 
 /// Ensure `HTMLScriptElement.prototype` owns `textContent` and `innerText`
@@ -485,11 +472,12 @@ webidl_cb!(fn cb_tt_attrs_get_wrap(scope, args, mut rv) {
     let Some(nnm) = orig.call(scope, this.into(), &[]) else {
         return;
     };
-    if nnm.is_object() {
-        let global = scope.get_current_context().global(scope);
-        if let Some(wm) = ensure_nnm_owner_wm(scope, global) {
-            wm_set(scope, wm, nnm, this.into());
-        }
+    if let Some(nnm_obj) = as_obj(nnm) {
+        let target = Local::<v8::Proxy>::try_from(nnm_obj)
+            .ok()
+            .and_then(|p| as_obj(p.get_target(scope)))
+            .unwrap_or(nnm_obj);
+        priv_set(scope, target, PRIV_NNM_OWNER, this.into());
     }
     rv.set(nnm);
 });

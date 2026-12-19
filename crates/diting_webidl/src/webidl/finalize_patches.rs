@@ -3,12 +3,11 @@
 //! - `internal_names.js`, `hide_priv.js`, `lift_own.js`, `demote_own.js`
 
 use super::finalize::{get_own_desc, get_proto, is_configurable, obj_helpers, own_prop_names};
-use super::finalize_window::{
-    alloc_patch_slot, cb_const_getter, define_accessor, make_native_fn, new_weak_map,
-    read_patch_slot, wm_get, wm_set,
-};
-use super::v8_util::{as_arr, as_fn, as_obj, idx_obj, istr, webidl_cb};
+use super::finalize_window::{cb_const_getter, define_accessor, make_native_fn};
+use super::v8_util::{as_arr, as_fn, as_obj, istr, priv_get_obj, priv_set, webidl_cb};
 use v8::{Local, Name, PropertyAttribute};
+
+const PRIV_LIFT_RW: &[u8] = b"diting#liftRw";
 
 #[derive(Clone, Copy)]
 pub struct PropListSpec {
@@ -77,7 +76,7 @@ webidl_cb!(fn cb_hide_priv_set(scope, args) {
     let _ = this.define_own_property(tc, name, val, PropertyAttribute::DONT_ENUM);
 });
 
-/// Replaces `lift_own.js`: installs prototype accessors over WeakMap slots for RW and RO props.
+/// Replaces `lift_own.js`: installs prototype accessors over `v8::Private` slots for RW and RO props.
 pub fn apply_lift_own(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<v8::Object>,
@@ -91,23 +90,16 @@ pub fn apply_lift_own(
         let Some((_, proto)) = get_proto(scope, global, spec.iface) else {
             continue;
         };
-        let Some(wm) = new_weak_map(scope, global) else {
-            continue;
-        };
         for &name in spec.props {
             let k_str = v8::String::new(scope, name).unwrap();
             let k: Local<Name> = k_str.into();
             if proto.has_own_property(scope, k).unwrap_or(true) {
                 continue;
             }
-            let pair = v8::Array::new(scope, 2);
-            pair.set_index(scope, 0, wm.into());
-            pair.set_index(scope, 1, k_str.into());
-            let slot_idx = alloc_patch_slot(scope, global, pair.into());
             let gname = format!("get {name}");
             let sname = format!("set {name}");
-            let get = make_native_fn(scope, cb_lift_rw_get, &gname, 0, Some(slot_idx));
-            let set = make_native_fn(scope, cb_lift_rw_set, &sname, 1, Some(slot_idx));
+            let get = make_native_fn(scope, cb_lift_rw_get, &gname, 0, Some(k_str.into()));
+            let set = make_native_fn(scope, cb_lift_rw_set, &sname, 1, Some(k_str.into()));
             if get.is_some() && set.is_some() {
                 define_accessor(scope, &h, proto, k, get, set, true, true);
             }
@@ -133,16 +125,8 @@ pub fn apply_lift_own(
 }
 
 webidl_cb!(fn cb_lift_rw_get(scope, args, mut rv) {
-    let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let Some(wm) = idx_obj(scope, pair, 0) else {
-        return;
-    };
-    let Some(key) = pair.get_index(scope, 1) else {
-        return;
-    };
-    let Some(slot) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
+    let key = args.data();
+    let Some(slot) = priv_get_obj(scope, args.this(), PRIV_LIFT_RW) else {
         rv.set_undefined();
         return;
     };
@@ -154,22 +138,14 @@ webidl_cb!(fn cb_lift_rw_get(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_lift_rw_set(scope, args) {
-    let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let Some(wm) = idx_obj(scope, pair, 0) else {
-        return;
-    };
-    let Some(key) = pair.get_index(scope, 1) else {
-        return;
-    };
+    let key = args.data();
     let this = args.this();
-    let slot = match wm_get(scope, wm, this.into()).and_then(as_obj) {
+    let slot = match priv_get_obj(scope, this, PRIV_LIFT_RW) {
         Some(s) => s,
         None => {
             let null_v: Local<v8::Value> = v8::null(scope).into();
             let s = v8::Object::with_prototype_and_properties(scope, null_v, &[], &[]);
-            wm_set(scope, wm, this.into(), s.into());
+            priv_set(scope, this, PRIV_LIFT_RW, s.into());
             s
         }
     };

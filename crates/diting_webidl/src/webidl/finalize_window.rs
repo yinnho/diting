@@ -7,8 +7,12 @@ use super::convert::throw_type_error;
 use super::finalize::{
     get_own_desc, get_proto, is_configurable, obj_helpers, own_prop_names, ObjHelpers,
 };
-use super::v8_util::{as_arr, as_fn, as_obj, as_str, idx_bool, istr, webidl_cb};
+use super::v8_util::{
+    as_arr, as_fn, as_obj, as_str, idx_bool, istr, priv_get, priv_set, webidl_cb,
+};
 use v8::{FunctionCallbackInfo, Local, Name, PropertyAttribute};
+
+const PRIV_NATIVE_GIVEN: &[u8] = b"diting#nativeGiven";
 
 pub(super) type RawCb = unsafe extern "C" fn(*const FunctionCallbackInfo);
 
@@ -191,40 +195,6 @@ pub(super) fn push_fast_cfunc_refs(refs: &mut Vec<RawCb>, cf: &'static SyncCFunc
         >(
             cfunc.type_info() as *const v8::fast_api::CFunctionInfo
         ));
-    }
-}
-
-pub(super) fn new_weak_map<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-) -> Option<Local<'s, v8::Object>> {
-    let k =
-        v8::String::new_from_one_byte(scope, b"WeakMap", v8::NewStringType::Internalized).unwrap();
-    let ctor = as_fn(global.get(scope, k.into())?)?;
-    ctor.new_instance(scope, &[])
-}
-
-pub(super) fn wm_get<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    wm: Local<'_, v8::Object>,
-    key: Local<'_, v8::Value>,
-) -> Option<Local<'s, v8::Value>> {
-    let gk = v8::String::new_from_one_byte(scope, b"get", v8::NewStringType::Internalized).unwrap();
-    let gfn = as_fn(wm.get(scope, gk.into())?)?;
-    v8::tc_scope!(let tc, scope);
-    gfn.call(tc, wm.into(), &[key])
-}
-
-pub(super) fn wm_set(
-    scope: &mut v8::PinScope<'_, '_>,
-    wm: Local<'_, v8::Object>,
-    key: Local<'_, v8::Value>,
-    val: Local<'_, v8::Value>,
-) {
-    let sk = v8::String::new_from_one_byte(scope, b"set", v8::NewStringType::Internalized).unwrap();
-    if let Some(sfn) = wm.get(scope, sk.into()).and_then(as_fn) {
-        v8::tc_scope!(let tc, scope);
-        let _ = sfn.call(tc, wm.into(), &[key, val]);
     }
 }
 
@@ -653,14 +623,13 @@ fn apply_accessor_face<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     h: &ObjHelpers<'_>,
-    given: Local<'_, v8::Object>,
     mut f: Local<'s, v8::Function>,
     want: &str,
     len: i32,
     can_swap: bool,
 ) -> Local<'s, v8::Function> {
     let want_s = v8::String::new(scope, want).unwrap();
-    if let Some(had) = wm_get(scope, given, f.into()) {
+    if let Some(had) = priv_get(scope, f.into(), PRIV_NATIVE_GIVEN) {
         if !had.is_undefined() {
             if had.strict_equals(want_s.into()) || !can_swap {
                 return f;
@@ -697,15 +666,11 @@ fn apply_accessor_face<'s>(
             .call(tc, h.object.into(), &[f.into(), k_len.into(), ld.into()]);
     }
     mark_native(scope, global, f);
-    wm_set(scope, given, f.into(), want_s.into());
+    priv_set(scope, f.into(), PRIV_NATIVE_GIVEN, want_s.into());
     f
 }
 
-fn run_window_accessors(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<v8::Object>,
-    given: Local<v8::Object>,
-) {
+fn run_window_accessors(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     const REPLACEABLE: &[&str] = &[
         "navigation",
         "locationbar",
@@ -770,12 +735,10 @@ fn run_window_accessors(
             set_fn = make_native_fn(scope, cb_win_replaceable_set, &sname, 1, Some(slot_idx));
         }
 
-        let nget = orig_get.map(|f| {
-            apply_accessor_face(scope, global, &h, given, f, &format!("get {n}"), 0, conf)
-        });
-        let nset = set_fn.map(|f| {
-            apply_accessor_face(scope, global, &h, given, f, &format!("set {n}"), 1, conf)
-        });
+        let nget = orig_get
+            .map(|f| apply_accessor_face(scope, global, &h, f, &format!("get {n}"), 0, conf));
+        let nset =
+            set_fn.map(|f| apply_accessor_face(scope, global, &h, f, &format!("set {n}"), 1, conf));
 
         let get_changed = match (nget, orig_get) {
             (Some(a), Some(b)) => !a.strict_equals(b.into()),
@@ -793,12 +756,9 @@ fn run_window_accessors(
     }
 }
 
-webidl_cb!(fn cb_window_accessors(scope, args) {
-    let Some(given) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        return;
-    };
+webidl_cb!(fn cb_window_accessors(scope, _args) {
     let global = scope.get_current_context().global(scope);
-    run_window_accessors(scope, global, given);
+    run_window_accessors(scope, global);
 });
 
 webidl_cb!(fn cb_win_acc_forward(scope, args, mut rv) {
@@ -841,17 +801,13 @@ pub fn install_and_run_window_accessors(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<v8::Object>,
 ) {
-    let Some(given) = new_weak_map(scope, global) else {
-        return;
-    };
-    run_window_accessors(scope, global, given);
-    let slot_idx = alloc_patch_slot(scope, global, given.into());
+    run_window_accessors(scope, global);
     if let Some(f) = make_native_fn(
         scope,
         cb_window_accessors,
         "__diting_window_accessors",
         0,
-        Some(slot_idx),
+        None,
     ) {
         let k = istr(scope, b"__diting_window_accessors");
         let _ = global.define_own_property(scope, k.into(), f.into(), PropertyAttribute::DONT_ENUM);

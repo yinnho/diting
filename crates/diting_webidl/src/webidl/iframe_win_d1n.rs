@@ -3,20 +3,20 @@
 
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
 use super::dom_shims_d1c::install_hidden_val;
-use super::finalize_window::{
-    alloc_patch_slot, make_native_fn, new_weak_map, read_patch_slot, wm_get, wm_set,
-};
+use super::finalize_window::{make_native_fn, read_patch_slot};
 use super::iframe_doc_d1n::install_iframe_doc_and_xo;
 use super::iframe_nav_d1n::{make_frame_history, make_frame_location};
 use super::iframe_win_native_d1n::{
     cb_aria_qsa, install_iframe_globals_native, make_iframe_doc_ctor_proxy, wrap_iframe_fn_native,
 };
 use super::v8_util::{
-    as_arr, as_obj, idx_fn, idx_i32, idx_obj, idx_str_lossy, prop_arr, prop_fn, prop_obj,
+    as_arr, as_obj, idx_fn, idx_i32, idx_obj, priv_get_obj, priv_set, prop_arr, prop_fn, prop_obj,
     set_prop_bool, set_prop_i32, set_prop_str, webidl_cb,
 };
 use super::value_families::{build_iface, call_method, seal_iface};
 use v8::{Local, PropertyAttribute};
+
+const PRIV_FRAME_ON: &[u8] = b"diting#frameOn";
 
 crate::webidl::v8_util::ext_refs!(=>
     cb_iframe_win_ctor, cb_iframe_win_vp, cb_iframe_win_eval, cb_iframe_win_function,
@@ -161,17 +161,10 @@ webidl_cb!(fn cb_iframe_win_forced_get(scope, global, args, mut rv) {
     rv.set(v8::Integer::new(scope, 0).into());
 });
 
-// data: [frame_on_wm, prop_name]
+// data: prop_name (V8 String)
 webidl_cb!(fn cb_iframe_win_on_get(scope, args, mut rv) {
-    let Some(cfg) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let Some(wm) = idx_obj(scope, cfg, 0) else {
-        rv.set(v8::null(scope).into());
-        return;
-    };
-    let k = idx_str_lossy(scope, cfg, 1).unwrap_or_default();
-    if let Some(m) = wm_get(scope, wm, args.this().into()).and_then(as_obj) {
+    let k = args.data().to_rust_string_lossy(scope);
+    if let Some(m) = priv_get_obj(scope, args.this(), PRIV_FRAME_ON) {
         if let Some(v) = get_prop(scope, m, &k) {
             if !v.is_undefined() {
                 rv.set(v);
@@ -183,18 +176,12 @@ webidl_cb!(fn cb_iframe_win_on_get(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_iframe_win_on_set(scope, args) {
-    let Some(cfg) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let Some(wm) = idx_obj(scope, cfg, 0) else {
-        return;
-    };
-    let k = idx_str_lossy(scope, cfg, 1).unwrap_or_default();
-    let m = match wm_get(scope, wm, args.this().into()).and_then(as_obj) {
+    let k = args.data().to_rust_string_lossy(scope);
+    let m = match priv_get_obj(scope, args.this(), PRIV_FRAME_ON) {
         Some(obj) => obj,
         None => {
             let obj = v8::Object::new(scope);
-            wm_set(scope, wm, args.this().into(), obj.into());
+            priv_set(scope, args.this(), PRIV_FRAME_ON, obj.into());
             obj
         }
     };
@@ -210,13 +197,8 @@ webidl_cb!(fn cb_iframe_win_on_set(scope, args) {
     set_prop(scope, m, &k, stored);
 });
 
-// cb_iframe_win_ctor data: [frame_on_wm, eval_helper_fn]
 webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
     let this = args.this();
-    let Some(state) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let frame_on_wm = idx_obj(scope, state, 0);
 
     let doc = args.get(0);
     let url = args.get(1);
@@ -521,41 +503,24 @@ webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
                     };
                     let vk = v8_str(scope, "value");
                     if ks.starts_with("on") && !md.has(scope, vk.into()).unwrap_or(false) {
-                        if let Some(wm) = frame_on_wm {
-                            let ocfg = v8::Array::new(scope, 2);
-                            ocfg.set_index(scope, 0, wm.into());
-                            ocfg.set_index(scope, 1, kv);
-                            let gn = format!("get {ks}");
-                            let sn = format!("set {ks}");
-                            if let (Some(gf), Some(sf)) = (
-                                make_native_fn(
-                                    scope,
-                                    cb_iframe_win_on_get,
-                                    &gn,
-                                    0,
-                                    Some(ocfg.into()),
-                                ),
-                                make_native_fn(
-                                    scope,
-                                    cb_iframe_win_on_set,
-                                    &sn,
-                                    1,
-                                    Some(ocfg.into()),
-                                ),
-                            ) {
-                                let _ = call_global(scope, global, "_markNative", &[gf.into()]);
-                                let _ = call_global(scope, global, "_markNative", &[sf.into()]);
-                                let nd = v8::Object::new(scope);
-                                set_prop(scope, nd, "get", gf.into());
-                                set_prop(scope, nd, "set", sf.into());
-                                if let Some(en) = get_prop(scope, md, "enumerable") {
-                                    set_prop(scope, nd, "enumerable", en);
-                                }
-                                if let Some(cf) = get_prop(scope, md, "configurable") {
-                                    set_prop(scope, nd, "configurable", cf);
-                                }
-                                desc_opt = Some(nd);
+                        let gn = format!("get {ks}");
+                        let sn = format!("set {ks}");
+                        if let (Some(gf), Some(sf)) = (
+                            make_native_fn(scope, cb_iframe_win_on_get, &gn, 0, Some(kv)),
+                            make_native_fn(scope, cb_iframe_win_on_set, &sn, 1, Some(kv)),
+                        ) {
+                            let _ = call_global(scope, global, "_markNative", &[gf.into()]);
+                            let _ = call_global(scope, global, "_markNative", &[sf.into()]);
+                            let nd = v8::Object::new(scope);
+                            set_prop(scope, nd, "get", gf.into());
+                            set_prop(scope, nd, "set", sf.into());
+                            if let Some(en) = get_prop(scope, md, "enumerable") {
+                                set_prop(scope, nd, "enumerable", en);
                             }
+                            if let Some(cf) = get_prop(scope, md, "configurable") {
+                                set_prop(scope, nd, "configurable", cf);
+                            }
+                            desc_opt = Some(nd);
                         }
                     } else if let Some(val_fn) =
                         get_prop(scope, md, "value").and_then(|v| Local::<v8::Function>::try_from(v).ok())
@@ -957,22 +922,10 @@ pub fn install_iframe_realm(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
     let Some((doc_ctor, doc_proto)) = install_iframe_doc_and_xo(scope, global) else {
         return;
     };
-    let Some(frame_on_wm) = new_weak_map(scope, global) else {
-        return;
-    };
 
-    let state = v8::Array::new(scope, 1);
-    state.set_index(scope, 0, frame_on_wm.into());
-    let slot = alloc_patch_slot(scope, global, state.into());
-
-    if let Some((win_ctor, win_proto)) = build_iface(
-        scope,
-        global,
-        "_IframeWindow",
-        3,
-        cb_iframe_win_ctor,
-        Some(slot),
-    ) {
+    if let Some((win_ctor, win_proto)) =
+        build_iface(scope, global, "_IframeWindow", 3, cb_iframe_win_ctor, None)
+    {
         let wname = v8_str(scope, "_IframeWindow");
         let _ = global.delete(scope, wname.into());
 

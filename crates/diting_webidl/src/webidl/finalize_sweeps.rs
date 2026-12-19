@@ -5,12 +5,16 @@
 //! carries only Smi indices (into `globalThis.__diting_patch_slots`) or primitives.
 
 use super::finalize::{get_own_desc, get_proto, is_configurable, obj_helpers, own_prop_names};
-use super::finalize_window::{
-    alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, wm_get, wm_set,
+use super::finalize_window::{alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot};
+use super::v8_util::{
+    as_arr, as_fn, as_obj, as_str, idx_bool, idx_fn, idx_obj, istr, priv_get, priv_get_obj,
+    priv_set, webidl_cb,
 };
-use super::v8_util::{as_arr, as_fn, as_obj, as_str, idx_bool, idx_fn, idx_obj, istr, webidl_cb};
 use std::collections::HashSet;
 use v8::{Local, Name, PropertyAttribute};
+
+const PRIV_DOC_ALL: &[u8] = b"diting#docAll";
+const PRIV_ALL_DOC: &[u8] = b"diting#allDoc";
 
 crate::webidl::v8_util::ext_refs!(=>
     cb_win_slot_get, cb_win_slot_set, cb_win_doc_get, cb_install_all,
@@ -303,13 +307,10 @@ fn all_doc_of<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     this: Local<'_, v8::Value>,
-    data: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
-    if let Some(arr) = read_patch_slot(scope, data).and_then(as_arr) {
-        if let Some(wm) = idx_obj(scope, arr, 2) {
-            if let Some(doc) = wm_get(scope, wm, this).and_then(as_obj) {
-                return Some(doc);
-            }
+    if let Some(o) = as_obj(this) {
+        if let Some(doc) = priv_get_obj(scope, o, PRIV_ALL_DOC) {
+            return Some(doc);
         }
     }
     let dk = istr(scope, b"document");
@@ -379,23 +380,19 @@ webidl_cb!(fn cb_doc_all_get(scope, global, args, mut rv) {
         }
         return;
     }
-    if let Some(doc_all_wm) = idx_obj(scope, st, 3) {
-        if let Some(cached) = wm_get(scope, doc_all_wm, this.into()).filter(|v| !v.is_undefined()) {
-            rv.set(cached);
-            return;
-        }
-        if let Some(factory) = idx_fn(scope, st, 1) {
-            if let Some(new_all) = factory.call(scope, global.into(), &[]).and_then(as_obj) {
-                if let Some(proto) = st.get_index(scope, 4) {
-                    let _ = new_all.set_prototype(scope, proto);
-                }
-                wm_set(scope, doc_all_wm, this.into(), new_all.into());
-                if let Some(all_doc_wm) = idx_obj(scope, st, 2) {
-                    wm_set(scope, all_doc_wm, new_all.into(), this.into());
-                }
-                rv.set(new_all.into());
-                return;
+    if let Some(cached) = priv_get(scope, this, PRIV_DOC_ALL).filter(|v| !v.is_undefined()) {
+        rv.set(cached);
+        return;
+    }
+    if let Some(factory) = idx_fn(scope, st, 1) {
+        if let Some(new_all) = factory.call(scope, global.into(), &[]).and_then(as_obj) {
+            if let Some(proto) = st.get_index(scope, 2) {
+                let _ = new_all.set_prototype(scope, proto);
             }
+            priv_set(scope, this, PRIV_DOC_ALL, new_all.into());
+            priv_set(scope, new_all, PRIV_ALL_DOC, this.into());
+            rv.set(new_all.into());
+            return;
         }
     }
     if let Some(u_obj) = st.get_index(scope, 0) {
@@ -404,7 +401,7 @@ webidl_cb!(fn cb_doc_all_get(scope, global, args, mut rv) {
 });
 
 webidl_cb!(fn cb_all_length_get(scope, global, args, mut rv) {
-    if let Some(doc) = all_doc_of(scope, global, args.this().into(), args.data()) {
+    if let Some(doc) = all_doc_of(scope, global, args.this().into()) {
         if let Some(list) = get_all_elements(scope, doc) {
             let lk = istr(scope, b"length");
             if let Some(val) = list.get(scope, lk.into()) {
@@ -426,7 +423,7 @@ webidl_cb!(fn cb_all_item(scope, args, mut rv) {
     };
     let s = name_s.to_rust_string_lossy(scope);
     let global = scope.get_current_context().global(scope);
-    if let Some(doc) = all_doc_of(scope, global, args.this().into(), args.data()) {
+    if let Some(doc) = all_doc_of(scope, global, args.this().into()) {
         if let Some(idx) = parse_array_index_prop_name(&s) {
             if let Some(list) = get_all_elements(scope, doc) {
                 if let Some(val) = list.get_index(scope, idx) {
@@ -460,7 +457,7 @@ webidl_cb!(fn cb_all_named_item(scope, args, mut rv) {
         return;
     };
     let global = scope.get_current_context().global(scope);
-    if let Some(doc) = all_doc_of(scope, global, args.this().into(), args.data()) {
+    if let Some(doc) = all_doc_of(scope, global, args.this().into()) {
         if let Some(hit) = all_named_lookup(scope, doc, n_str) {
             rv.set(hit);
             return;
@@ -491,31 +488,21 @@ webidl_cb!(fn cb_install_all(scope, global, args) {
             };
             (u, mk_fn.into())
         };
-    let st = v8::Array::new(scope, 5);
+    let st = v8::Array::new(scope, 3);
     st.set_index(scope, 0, u_obj.into());
     st.set_index(scope, 1, factory_val);
-    let wk = istr(scope, b"WeakMap");
-    if let Some(wm_ctor) = global.get(scope, wk.into()).and_then(as_fn) {
-        if let (Some(all_doc_wm), Some(doc_all_wm)) = (
-            wm_ctor.new_instance(scope, &[]),
-            wm_ctor.new_instance(scope, &[]),
-        ) {
-            st.set_index(scope, 2, all_doc_wm.into());
-            st.set_index(scope, 3, doc_all_wm.into());
-        }
-    }
-    st.set_index(scope, 4, p.into());
+    st.set_index(scope, 2, p.into());
     let slot_idx = alloc_patch_slot(scope, global, st.into());
 
-    if let Some(lg) = make_native_fn(scope, cb_all_length_get, "get length", 0, Some(slot_idx)) {
+    if let Some(lg) = make_native_fn(scope, cb_all_length_get, "get length", 0, None) {
         let lk: Local<Name> = istr(scope, b"length").into();
         define_accessor(scope, &h, p, lk, Some(lg), None, true, true);
     }
-    if let Some(item_fn) = make_native_fn(scope, cb_all_item, "item", 0, Some(slot_idx)) {
+    if let Some(item_fn) = make_native_fn(scope, cb_all_item, "item", 0, None) {
         let ik: Local<Name> = istr(scope, b"item").into();
         let _ = p.define_own_property(scope, ik, item_fn.into(), PropertyAttribute::NONE);
     }
-    if let Some(ni_fn) = make_native_fn(scope, cb_all_named_item, "namedItem", 1, Some(slot_idx)) {
+    if let Some(ni_fn) = make_native_fn(scope, cb_all_named_item, "namedItem", 1, None) {
         let nk: Local<Name> = istr(scope, b"namedItem").into();
         let _ = p.define_own_property(scope, nk, ni_fn.into(), PropertyAttribute::NONE);
     }

@@ -16,7 +16,7 @@ use v8::{self, Local, Name, PropertyAttribute, PropertyDescriptor};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::convert::throw_type_error;
-use super::finalize_window::{make_native_fn, wm_get, wm_set, RawCb};
+use super::finalize_window::{make_native_fn, RawCb};
 use super::v8_util::{
     as_arr, as_fn, as_obj, cb_noop, cb_ret_data, get_proto, idx_arr, idx_bool, idx_fn, idx_i32,
     idx_obj, prop_bool, prop_fn, prop_obj, webidl_cb,
@@ -547,6 +547,33 @@ fn find_proto_desc<'s>(
         cur = po.get_prototype(scope);
     }
     None
+}
+
+// Whitelisted WeakMap helpers strictly for cross-world bidirectional weak
+// membrane mapping (keyed by arbitrary author JS objects/Proxies across
+// isolated worlds).
+fn wm_get<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    wm: Local<'_, v8::Object>,
+    key: Local<'_, v8::Value>,
+) -> Option<Local<'s, v8::Value>> {
+    let gk = super::v8_util::istr(scope, b"get");
+    let gfn = as_fn(wm.get(scope, gk.into())?)?;
+    v8::tc_scope!(let tc, scope);
+    gfn.call(tc, wm.into(), &[key])
+}
+
+fn wm_set(
+    scope: &mut v8::PinScope<'_, '_>,
+    wm: Local<'_, v8::Object>,
+    key: Local<'_, v8::Value>,
+    val: Local<'_, v8::Value>,
+) {
+    let sk = super::v8_util::istr(scope, b"set");
+    if let Some(sfn) = wm.get(scope, sk.into()).and_then(as_fn) {
+        v8::tc_scope!(let tc, scope);
+        let _ = sfn.call(tc, wm.into(), &[key, val]);
+    }
 }
 
 fn unwrap_val<'s>(

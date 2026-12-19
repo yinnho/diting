@@ -24,8 +24,8 @@ crate::webidl::v8_util::ext_refs!(=>
 );
 
 use super::v8_util::{
-    as_arr, as_fn, as_obj, idx_obj, mark_native_val as mark_native, prop_arr, prop_bool, prop_fn,
-    prop_obj, read_slot_obj, set_prop_bool, webidl_cb,
+    as_arr, as_fn, as_obj, idx_obj, mark_native_val as mark_native, priv_get_obj, prop_arr,
+    prop_bool, prop_fn, prop_obj, read_slot_obj, set_prop_bool, webidl_cb,
 };
 
 // ============================================================================
@@ -164,11 +164,18 @@ webidl_cb!(fn cb_as_signal_abort(scope, global, args) {
 
 fn realm_win_of<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     obj: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    let wm = prop_obj(scope, global, "__diting_fnRealmWin")?;
-    call_method(scope, wm, "get", &[obj.into()]).and_then(as_obj)
+    let target = Local::<v8::Proxy>::try_from(obj)
+        .ok()
+        .and_then(|p| as_obj(p.get_target(scope)))
+        .unwrap_or(obj);
+    priv_get_obj(
+        scope,
+        target,
+        super::iframe_win_native_d1n::PRIV_FN_REALM_WIN,
+    )
 }
 
 fn new_realm_dom_exception<'s>(

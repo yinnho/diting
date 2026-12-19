@@ -6,18 +6,21 @@
 
 use super::blob_form_d1e::{get_prop, set_prop, v8_str};
 use super::dom_shims_d1c::install_hidden_val;
-use super::finalize_window::{make_native_fn, new_weak_map, read_patch_slot, wm_get, wm_set};
+use super::finalize_window::{make_native_fn, read_patch_slot};
 use super::iframe_doc_d1n::def_own_val;
 use super::iframe_nav_d1n::{
     find_named_child_frame, frame_el_of_win, is_ascii_digits, is_same_origin_frame, is_xo_allowed,
     throw_xo_sec_err,
 };
 use super::v8_util::{
-    as_arr, as_fn, as_obj, idx_arr, idx_bool, idx_i32, idx_obj, prop_bool, prop_fn, prop_obj,
-    set_prop_bool, webidl_cb,
+    as_arr, as_fn, as_obj, idx_arr, idx_bool, idx_i32, idx_obj, priv_get_obj, priv_set, prop_bool,
+    prop_fn, prop_obj, set_prop_bool, webidl_cb,
 };
 use super::value_families::call_method;
 use v8::Local;
+
+const PRIV_WIN_PROXY_EL: &[u8] = b"diting#winProxyEl";
+const PRIV_IFRAME_SCOPE: &[u8] = b"diting#iframeScope";
 
 fn live_win_from_holder<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -56,11 +59,14 @@ fn holder_is_same_origin(
 
 pub(super) fn unwrap_window_proxy_el<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     proxy: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    let wm = prop_obj(scope, global, "__diting_winProxyElWm")?;
-    call_method(scope, wm, "get", &[proxy.into()]).and_then(as_obj)
+    let target = Local::<v8::Proxy>::try_from(proxy)
+        .ok()
+        .and_then(|p| as_obj(p.get_target(scope)))
+        .unwrap_or(proxy);
+    priv_get_obj(scope, target, PRIV_WIN_PROXY_EL)
 }
 
 fn should_bind_window_proxy_method(prop: &str) -> bool {
@@ -438,17 +444,7 @@ pub(super) fn ensure_xo_window_proxy<'s>(
     holder.set_index(scope, 0, proxy.into());
     if let Some(el) = el {
         def_own_val(scope, global, el, "_iframeWinProxy", proxy.into());
-        let wm = match prop_obj(scope, global, "__diting_winProxyElWm") {
-            Some(m) => Some(m),
-            None => prop_fn(scope, global, "WeakMap")
-                .and_then(|c| c.new_instance(scope, &[]))
-                .inspect(|m| {
-                    def_own_val(scope, global, global, "__diting_winProxyElWm", (*m).into());
-                }),
-        };
-        if let Some(wm) = wm {
-            let _ = call_method(scope, wm, "set", &[proxy.into(), el.into()]);
-        }
+        priv_set(scope, dummy_target, PRIV_WIN_PROXY_EL, el.into());
     }
     Some(proxy.into())
 }
@@ -496,21 +492,13 @@ fn get_or_create_iframe_scope_proxy<'s>(
     global: Local<'_, v8::Object>,
     win: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    let wm = match prop_obj(scope, global, "__diting_iframeScopeWm") {
-        Some(m) => m,
-        None => {
-            let m = new_weak_map(scope, global)?;
-            install_hidden_val(scope, global, "__diting_iframeScopeWm", m.into());
-            m
-        }
-    };
-    if let Some(existing) = wm_get(scope, wm, win.into()).and_then(as_obj) {
+    if let Some(existing) = priv_get_obj(scope, win, PRIV_IFRAME_SCOPE) {
         return Some(existing);
     }
     let win_et = event_target_for_iframe_win(scope, global, win);
     let proxy =
         super::iframe_win_native_d1n::make_iframe_scope_proxy_native(scope, global, win, win_et)?;
-    wm_set(scope, wm, win.into(), proxy.into());
+    priv_set(scope, win, PRIV_IFRAME_SCOPE, proxy.into());
     Some(proxy)
 }
 

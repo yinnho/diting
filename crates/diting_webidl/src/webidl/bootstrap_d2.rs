@@ -4,7 +4,7 @@
 //! - `_OPS` (captured `Deno.core.ops`), `_ditingMutationEpoch`, `_ditingEpochNow`,
 //!   `_domRaw` / `__diting_domRaw`, `_dom`
 //! - Tamper-proof `Function.prototype.toString` (`_markNative` / `__diting_markNative` /
-//!   `_markNativeProto`) backed by snapshot-captured `WeakSet` & `WeakMap` methods
+//!   `_markNativeProto`) backed by `v8::Private` slots (zero JS `WeakSet`/`WeakMap`)
 //! - `__def`, `__hideOwn` (using unpatched `Object.getOwnPropertyNames`),
 //!   `__acc`, `__accRo`, `__diting_accPrivs`, `_domDeferred` / `__diting_domDeferred`
 //! - `Window` + `Window[Symbol.hasInstance]`, `reportError`, `__ditingReorderProto`,
@@ -19,7 +19,7 @@ use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str}
 use super::dom_shims_d1c::install_hidden_val;
 use super::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot};
 use super::svg_values_d1q::svg_throw_type;
-use super::v8_util::webidl_cb;
+use super::v8_util::{priv_get, priv_set, webidl_cb};
 
 crate::webidl::v8_util::ext_refs!(=>
     cb_scrollbar_hit, cb_iframe_host_geom, cb_is_scroll_container, cb_fn_to_string,
@@ -29,22 +29,32 @@ crate::webidl::v8_util::ext_refs!(=>
 );
 
 // `bs_state` Array layout in `__diting_patch_slots`:
-// 0: _OPS (Object)
-// 1: _ditingMutationEpoch (Number)
-// 2: _nativeFns (WeakSet)
-// 3: WeakSet.prototype.has (Function)
-// 4: WeakSet.prototype.add (Function)
-// 5: _nativeAliases (WeakMap)
-// 6: WeakMap.prototype.has (Function)
-// 7: WeakMap.prototype.get (Function)
-// 8: WeakMap.prototype.set (Function)
-// 9: _origToString (Function.prototype.toString)
-// 10: _getProto (Object.getPrototypeOf)
-// 11: _functionToString (our installed Function.prototype.toString)
-// 12: __gopnRaw (unpatched Object.getOwnPropertyNames)
-// 13: __accPrivs (Set)
+// 0: _origToString (Function.prototype.toString)
+// 1: _getProto (Object.getPrototypeOf)
+// 2: _functionToString (our installed Function.prototype.toString)
+// 3: __gopnRaw (unpatched Object.getOwnPropertyNames)
 
-const BS_SLOT_KEY: &str = "__diting_bs_slot";
+const PRIV_NATIVE_FN: &[u8] = b"diting#nativeFn";
+const PRIV_NATIVE_ALIAS: &[u8] = b"diting#nativeAlias";
+
+pub(crate) fn mark_native_direct(
+    scope: &mut v8::PinScope<'_, '_>,
+    fn_v: Local<'_, v8::Value>,
+    orig_v: Option<Local<'_, v8::Value>>,
+) {
+    if !fn_v.is_function() {
+        return;
+    }
+    let Ok(fo) = Local::<v8::Object>::try_from(fn_v) else {
+        return;
+    };
+    if let Some(ov) = orig_v.filter(|v| v.is_function()) {
+        priv_set(scope, fo, PRIV_NATIVE_ALIAS, ov);
+    } else {
+        let t = v8::Boolean::new(scope, true);
+        priv_set(scope, fo, PRIV_NATIVE_FN, t.into());
+    }
+}
 
 pub(crate) fn current_mutation_epoch(
     scope: &mut v8::PinScope<'_, '_>,
@@ -177,42 +187,22 @@ webidl_cb!(fn cb_fn_to_string(scope, args, mut rv) {
     };
     let this: Local<v8::Value> = args.this().into();
 
-    // 1. _nativeAliasHas(this) -> _origToString.call(_nativeAliasGet(this))
-    if let (Some(wm), Some(wm_has), Some(wm_get), Some(orig_ts)) = (
-        st.get_index(scope, 5),
-        st.get_index(scope, 6)
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
-        st.get_index(scope, 7)
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
-        st.get_index(scope, 9)
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
-    ) {
-        if wm_has
-            .call(scope, wm, &[this])
-            .is_some_and(|v| v.boolean_value(scope))
-        {
-            if let Some(target) = wm_get.call(scope, wm, &[this]) {
+    if let Ok(this_o) = Local::<v8::Object>::try_from(this) {
+        // 1. _nativeAlias -> _origToString.call(target)
+        if let Some(target) = priv_get(scope, this_o, PRIV_NATIVE_ALIAS) {
+            if let Some(orig_ts) = st
+                .get_index(scope, 0)
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            {
                 if let Some(s) = orig_ts.call(scope, target, &[]) {
                     rv.set(s);
                 }
             }
             return;
         }
-    }
-
-    // 2. _nativeFnHas(this) -> `function ${this.name || ''}() { [native code] }`
-    if let (Some(ws), Some(ws_has)) = (
-        st.get_index(scope, 2),
-        st.get_index(scope, 3)
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
-    ) {
-        if ws_has
-            .call(scope, ws, &[this])
-            .is_some_and(|v| v.boolean_value(scope))
-        {
-            let fname = Local::<v8::Object>::try_from(this)
-                .ok()
-                .and_then(|o| get_prop(scope, o, "name"))
+        // 2. _nativeFn -> `function ${this.name || ''}() { [native code] }`
+        if priv_get(scope, this_o, PRIV_NATIVE_FN).is_some() {
+            let fname = get_prop(scope, this_o, "name")
                 .filter(|v| v.boolean_value(scope))
                 .and_then(|v| v.to_string(scope))
                 .map(|s| s.to_rust_string_lossy(scope))
@@ -225,7 +215,7 @@ webidl_cb!(fn cb_fn_to_string(scope, args, mut rv) {
 
     // 3. _origToString.call(this) with stack-frame normalization on throw
     let Some(orig_ts) = st
-        .get_index(scope, 9)
+        .get_index(scope, 0)
         .and_then(|v| Local::<v8::Function>::try_from(v).ok())
     else {
         return;
@@ -258,9 +248,9 @@ webidl_cb!(fn cb_fn_to_string(scope, args, mut rv) {
                 }
                 if lines.len() > 1 && (this.is_object() || this.is_function()) && !this.is_null() {
                     if let (Some(gp), Some(self_ts)) = (
-                        st.get_index(tc, 10)
+                        st.get_index(tc, 1)
                             .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
-                        st.get_index(tc, 11),
+                        st.get_index(tc, 2),
                     ) {
                         let undef = v8::undefined(tc);
                         if gp
@@ -282,28 +272,12 @@ webidl_cb!(fn cb_fn_to_string(scope, args, mut rv) {
 
 webidl_cb!(fn cb_mark_native(scope, args, mut rv) {
     let fn_v = args.get(0);
-    let orig_v = args.get(1);
-    if fn_v.is_function() {
-        if let Some(st) =
-            read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        {
-            if orig_v.is_function() {
-                if let (Some(wm), Some(wm_set)) = (
-                    st.get_index(scope, 5),
-                    st.get_index(scope, 8)
-                        .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
-                ) {
-                    let _ = wm_set.call(scope, wm, &[fn_v, orig_v]);
-                }
-            } else if let (Some(ws), Some(ws_add)) = (
-                st.get_index(scope, 2),
-                st.get_index(scope, 4)
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
-            ) {
-                let _ = ws_add.call(scope, ws, &[fn_v]);
-            }
-        }
-    }
+    let orig_v = if args.length() >= 2 {
+        Some(args.get(1))
+    } else {
+        None
+    };
+    mark_native_direct(scope, fn_v, orig_v);
     rv.set(fn_v);
 });
 
@@ -320,13 +294,10 @@ webidl_cb!(fn cb_mark_native_proto(scope, args) {
     else {
         return;
     };
-    let (Some(ws), Some(ws_add), Some(gopn)) = (
-        st.get_index(scope, 2),
-        st.get_index(scope, 4)
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
-        st.get_index(scope, 12)
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
-    ) else {
+    let Some(gopn) = st
+        .get_index(scope, 3)
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    else {
         return;
     };
     let undef = v8::undefined(scope);
@@ -357,7 +328,7 @@ webidl_cb!(fn cb_mark_native_proto(scope, args) {
         };
         for field in ["value", "get", "set"] {
             if let Some(fv) = get_prop(scope, d, field).filter(|v| v.is_function()) {
-                let _ = ws_add.call(scope, ws, &[fv]);
+                mark_native_direct(scope, fv, None);
             }
         }
     }
@@ -421,9 +392,7 @@ webidl_cb!(fn cb_hide_own_fn(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_acc_get(scope, args, mut rv) {
-    let Some(priv_k) = read_patch_slot(scope, args.data()) else {
-        return;
-    };
+    let priv_k = args.data();
     if let Some(slot_o) = super::v8_util::priv_get_obj(
         scope,
         args.this(),
@@ -436,9 +405,7 @@ webidl_cb!(fn cb_acc_get(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_acc_set(scope, args) {
-    let Some(priv_k) = read_patch_slot(scope, args.data()) else {
-        return;
-    };
+    let priv_k = args.data();
     let global = scope.get_current_context().global(scope);
     let this = args.this();
     let val = args.get(0);
@@ -483,10 +450,9 @@ webidl_cb!(fn cb_acc_fn(scope, args) {
         if let Some(ps) = privs_set {
             let _ = ps.add(scope, priv_s.into());
         }
-        let pslot = alloc_patch_slot(scope, global, priv_s.into());
         let (Some(gf), Some(sf)) = (
-            make_native_fn(scope, cb_acc_get, "get", 0, Some(pslot)),
-            make_native_fn(scope, cb_acc_set, "set", 1, Some(pslot)),
+            make_native_fn(scope, cb_acc_get, "get", 0, Some(priv_s.into())),
+            make_native_fn(scope, cb_acc_set, "set", 1, Some(priv_s.into())),
         ) else {
             continue;
         };
@@ -499,9 +465,7 @@ webidl_cb!(fn cb_acc_fn(scope, args) {
 });
 
 webidl_cb!(fn cb_acc_ro_get(scope, args, mut rv) {
-    let Some(priv_k) = read_patch_slot(scope, args.data()) else {
-        return;
-    };
+    let priv_k = args.data();
     if let Some(val) = args.this().get(scope, priv_k) {
         rv.set(val);
     }
@@ -531,8 +495,7 @@ webidl_cb!(fn cb_acc_ro_fn(scope, args) {
         if let Some(ps) = privs_set {
             let _ = ps.add(scope, priv_s.into());
         }
-        let pslot = alloc_patch_slot(scope, global, priv_s.into());
-        let Some(gf) = make_native_fn(scope, cb_acc_ro_get, "get", 0, Some(pslot)) else {
+        let Some(gf) = make_native_fn(scope, cb_acc_ro_get, "get", 0, Some(priv_s.into())) else {
             continue;
         };
         let undef = v8::undefined(scope);
@@ -674,27 +637,6 @@ webidl_cb!(fn cb_report_error_or_reorder(scope, args) {
 pub fn install_bootstrap(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     let ops: Local<v8::Value> = v8::Object::new(scope).into();
 
-    let ws_ctor = get_prop(scope, global, "WeakSet")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        .unwrap();
-    let ws = ws_ctor.new_instance(scope, &[]).unwrap();
-    let ws_proto = get_prop(scope, ws_ctor.into(), "prototype")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .unwrap();
-    let ws_has = get_prop(scope, ws_proto, "has").unwrap();
-    let ws_add = get_prop(scope, ws_proto, "add").unwrap();
-
-    let wm_ctor = get_prop(scope, global, "WeakMap")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        .unwrap();
-    let wm = wm_ctor.new_instance(scope, &[]).unwrap();
-    let wm_proto = get_prop(scope, wm_ctor.into(), "prototype")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .unwrap();
-    let wm_has = get_prop(scope, wm_proto, "has").unwrap();
-    let wm_get = get_prop(scope, wm_proto, "get").unwrap();
-    let wm_set = get_prop(scope, wm_proto, "set").unwrap();
-
     let fn_ctor = get_prop(scope, global, "Function")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .unwrap();
@@ -711,24 +653,12 @@ pub fn install_bootstrap(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
 
     let acc_privs = v8::Set::new(scope);
 
-    let st = v8::Array::new(scope, 14);
-    st.set_index(scope, 0, ops);
-    let z = v8::Integer::new(scope, 0);
-    st.set_index(scope, 1, z.into());
-    st.set_index(scope, 2, ws.into());
-    st.set_index(scope, 3, ws_has);
-    st.set_index(scope, 4, ws_add);
-    st.set_index(scope, 5, wm.into());
-    st.set_index(scope, 6, wm_has);
-    st.set_index(scope, 7, wm_get);
-    st.set_index(scope, 8, wm_set);
-    st.set_index(scope, 9, orig_ts);
-    st.set_index(scope, 10, get_proto_fn);
-    st.set_index(scope, 12, gopn_raw);
-    st.set_index(scope, 13, acc_privs.into());
+    let st = v8::Array::new(scope, 4);
+    st.set_index(scope, 0, orig_ts);
+    st.set_index(scope, 1, get_proto_fn);
+    st.set_index(scope, 3, gopn_raw);
 
     let slot = alloc_patch_slot(scope, global, st.into());
-    install_hidden_val(scope, global, BS_SLOT_KEY, slot);
 
     // Function.prototype.toString (non-constructible, length 0, name "toString", no prototype)
     if let Some(ts_fn) = v8::Function::builder_raw(cb_fn_to_string)
@@ -739,10 +669,8 @@ pub fn install_bootstrap(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
     {
         let ts_name = v8_str(scope, "toString");
         ts_fn.set_name(ts_name);
-        st.set_index(scope, 11, ts_fn.into());
-        if let Ok(ws_add_fn) = Local::<v8::Function>::try_from(ws_add) {
-            let _ = ws_add_fn.call(scope, ws.into(), &[ts_fn.into()]);
-        }
+        st.set_index(scope, 2, ts_fn.into());
+        mark_native_direct(scope, ts_fn.into(), None);
         let mut tsd = PropertyDescriptor::new_from_value_writable(ts_fn.into(), true);
         tsd.set_enumerable(false);
         tsd.set_configurable(true);
@@ -752,7 +680,6 @@ pub fn install_bootstrap(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
 
     // _markNative / __diting_markNative & _markNativeProto
     if let Some(mn) = v8::Function::builder_raw(cb_mark_native)
-        .data(slot)
         .length(2)
         .constructor_behavior(v8::ConstructorBehavior::Throw)
         .build(scope)
@@ -868,11 +795,9 @@ pub fn install_bootstrap(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
             set_prop(scope, global, "reportError", re_fn.into());
         }
     }
-    if let Ok(ws_add_fn) = Local::<v8::Function>::try_from(ws_add) {
-        for fn_name in ["structuredClone", "reportError"] {
-            if let Some(f) = get_prop(scope, global, fn_name).filter(|v| v.is_function()) {
-                let _ = ws_add_fn.call(scope, ws.into(), &[f]);
-            }
+    for fn_name in ["structuredClone", "reportError"] {
+        if let Some(f) = get_prop(scope, global, fn_name).filter(|v| v.is_function()) {
+            mark_native_direct(scope, f, None);
         }
     }
 

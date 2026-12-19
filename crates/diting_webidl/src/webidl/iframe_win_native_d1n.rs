@@ -4,12 +4,14 @@
 
 use super::blob_form_d1e::{get_prop, set_prop, v8_str};
 use super::dom_wrap_sel_d1h::{mk_ctor, mk_fn};
-use super::finalize_window::{new_weak_map, wm_set};
 use super::v8_util::{
-    as_arr, as_fn, as_obj, idx_arr, idx_fn, idx_obj, prop_bool, prop_fn, prop_obj, webidl_cb,
+    as_arr, as_fn, as_obj, idx_arr, idx_fn, idx_obj, priv_set, prop_bool, prop_fn, prop_obj,
+    webidl_cb,
 };
 use super::value_families::call_method;
 use v8::{Local, PropertyAttribute};
+
+pub(super) const PRIV_FN_REALM_WIN: &[u8] = b"diting#fnRealmWin";
 
 webidl_cb!(
     fn cb_shadow_noop() {}
@@ -219,25 +221,7 @@ pub(super) fn wrap_iframe_fn_native<'s>(
     let proxy = v8::Proxy::new(scope, shadow, traps)?;
     let _ = pack.set_index(scope, 3, proxy.into());
 
-    let wm_opt = prop_obj(scope, host_global, "__diting_fnRealmWin").or_else(|| {
-        let m = new_weak_map(scope, host_global)?;
-        v8::tc_scope!(let tc, scope);
-        let wk = v8_str(tc, "__diting_fnRealmWin");
-        let _ =
-            host_global.define_own_property(tc, wk.into(), m.into(), PropertyAttribute::DONT_ENUM);
-        if tc.has_caught() {
-            tc.reset();
-        }
-        Some(m)
-    });
-    if let Some(wm) = wm_opt {
-        v8::tc_scope!(let tc, scope);
-        wm_set(tc, wm, proxy.into(), win.into());
-        wm_set(tc, wm, shadow.into(), win.into());
-        if tc.has_caught() {
-            tc.reset();
-        }
-    }
+    priv_set(scope, shadow, PRIV_FN_REALM_WIN, win.into());
     Some(proxy.into())
 }
 

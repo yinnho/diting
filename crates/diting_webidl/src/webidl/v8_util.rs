@@ -610,13 +610,13 @@ pub(crate) fn read_slot_obj<'s>(
     get_slot(scope, global, slot).and_then(as_obj)
 }
 
-/// Mark a JS value as native via `__diting_markNative(val)`.
+/// Mark a JS value as native via `v8::Private` (zero JS call overhead).
 pub(crate) fn mark_native_val(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     val: Local<'_, v8::Value>,
 ) {
-    let _ = call_global(scope, global, "__diting_markNative", &[val]);
+    super::bootstrap_d2::mark_native_direct(scope, val, None);
 }
 
 /// Build a native V8 function carrying an `i32` data tag.
