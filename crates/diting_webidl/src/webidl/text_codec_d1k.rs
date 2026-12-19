@@ -8,8 +8,7 @@ use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str}
 use super::convert::throw_type_error;
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_ctor, mk_fn};
 use super::fetch_helpers_d1j::{read_bytes_from_val, vec_to_u8_array};
-use super::finalize_window::{make_native_fn, wm_get, wm_set};
-use super::tail_dom_canvas::{alloc_patch_slot, new_wm};
+use super::finalize_window::make_native_fn;
 
 crate::webidl::v8_util::ext_refs!(=>
     cb_te_ctor, cb_te_encoding, cb_te_encode, cb_te_encode_into, cb_td_ctor, cb_td_decode,
@@ -127,9 +126,12 @@ fn u16_to_v8_str<'s>(scope: &mut v8::PinScope<'s, '_>, units: &[u16]) -> Local<'
 }
 
 use super::v8_util::{
-    as_arr, as_obj, idx_arr, idx_bool, idx_obj, idx_u32, prop_bool, prop_fn, prop_obj, prop_str,
-    prop_str_lossy, prop_u32, read_slot_obj as read_wm, set_prop_bool, set_prop_str, webidl_cb,
+    as_arr, as_obj, idx_arr, idx_bool, idx_obj, idx_u32, priv_get, priv_get_obj, priv_set,
+    prop_bool, prop_fn, prop_obj, prop_str, prop_str_lossy, prop_u32, set_prop_bool, set_prop_str,
+    webidl_cb,
 };
+
+const PRIV_TEXT_DECODER: &[u8] = b"diting#text_decoder";
 
 // =========================================================================
 // TextEncoder
@@ -137,14 +139,10 @@ use super::v8_util::{
 
 fn read_lift_slot<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     this: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
-    if !this.is_object() {
-        return None;
-    }
-    let wm = prop_obj(scope, global, "__diting_liftSlots")?;
-    wm_get(scope, wm, this).and_then(as_obj)
+    as_obj(this).and_then(|o| priv_get_obj(scope, o, super::runtime_shims::PRIV_LIFT_SLOT))
 }
 
 fn check_codec_brand<'s>(
@@ -314,7 +312,7 @@ webidl_cb!(fn cb_te_encode_into(scope, args, mut rv) {
 });
 
 // =========================================================================
-// TextDecoder (WeakMap slot -> Array [pending Uint8Array, bomChecked bool])
+// TextDecoder (Private slot -> Array [decoder_id, active bool])
 // =========================================================================
 
 webidl_cb!(fn cb_td_ctor(scope, args, mut rv) {
@@ -326,7 +324,6 @@ webidl_cb!(fn cb_td_ctor(scope, args, mut rv) {
         );
         return;
     }
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     let label = args.get(0);
     let name = if label.is_undefined() {
@@ -394,12 +391,10 @@ webidl_cb!(fn cb_td_ctor(scope, args, mut rv) {
         set_prop(scope, ds, "fatal", fv.into());
         set_prop(scope, ds, "ignoreBOM", ibv.into());
     }
-    let _ = slot;
     rv.set(this.into());
 });
 
 webidl_cb!(fn cb_td_decode(scope, args, mut rv) {
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     let this = args.this();
     let Some(lift_slot) = check_codec_brand(scope, global, this.into(), "TextDecoder") else {
@@ -438,10 +433,7 @@ webidl_cb!(fn cb_td_decode(scope, args, mut rv) {
         return;
     };
 
-    let wm_opt = read_wm(scope, global, slot);
-    let st = wm_opt
-        .and_then(|wm| wm_get(scope, wm, this.into()))
-        .and_then(as_arr);
+    let st = priv_get(scope, this, PRIV_TEXT_DECODER).and_then(as_arr);
     let has_active_stream = st
         .and_then(|s| s.get_index(scope, 1))
         .is_some_and(|v| v.boolean_value(scope));
@@ -491,7 +483,7 @@ webidl_cb!(fn cb_td_decode(scope, args, mut rv) {
         let (st_arr, dec_id) = if let Some(s) = st {
             let id = idx_u32(scope, s, 0).unwrap_or(1);
             (Some(s), id)
-        } else if let Some(wm) = wm_opt {
+        } else {
             let next_id = prop_u32(scope, global, "__diting_tdSeq")
                 .unwrap_or(0)
                 .wrapping_add(1)
@@ -502,10 +494,8 @@ webidl_cb!(fn cb_td_decode(scope, args, mut rv) {
             let fl = v8::Boolean::new(scope, false);
             s.set_index(scope, 0, id_v.into());
             s.set_index(scope, 1, fl.into());
-            wm_set(scope, wm, this.into(), s.into());
+            priv_set(scope, this, PRIV_TEXT_DECODER, s.into());
             (Some(s), next_id)
-        } else {
-            (None, 0)
         };
         let id_v = v8::Integer::new_from_unsigned(scope, dec_id);
         let sv = v8::Boolean::new(scope, stream);
@@ -961,16 +951,13 @@ pub fn install_text_codec(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8
     }
 
     if get_prop(scope, global, "TextDecoder").is_none_or(|v| v.is_undefined()) {
-        let wm = new_wm(scope, global).unwrap();
-        let slot = alloc_patch_slot(scope, global, wm.into());
-        let sv: Local<v8::Value> = v8::Integer::new(scope, slot).into();
-        let ctor = mk_ctor(scope, cb_td_ctor, "TextDecoder", 2, sv);
+        let ctor = mk_ctor(scope, cb_td_ctor, "TextDecoder", 2, undef);
         let proto = prop_obj(scope, ctor.into(), "prototype").unwrap();
         for prop in ["encoding", "fatal", "ignoreBOM"] {
             let tag = v8_str(scope, &format!("TextDecoder:{prop}"));
             def_acc_data(scope, proto, prop, cb_te_encoding, None, Some(tag.into()));
         }
-        let f_dec = mk_fn(scope, cb_td_decode, "decode", 2, sv);
+        let f_dec = mk_fn(scope, cb_td_decode, "decode", 2, undef);
         set_prop(scope, proto, "decode", f_dec.into());
         lock_proto(scope, ctor, proto);
         set_prop(scope, global, "TextDecoder", ctor.into());

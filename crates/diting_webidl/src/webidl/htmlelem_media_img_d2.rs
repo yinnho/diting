@@ -16,8 +16,8 @@ use super::htmlelem_core_d2::{def_own_hidden, install_htmlelem_core};
 use super::htmlelem_img_win_d2::{
     cb_attach_img_state_fn, cb_audio_ctor, cb_body_win_inline_fn, cb_body_win_on_get,
     cb_body_win_on_set, cb_image_ctor, cb_img_fetch_err, cb_img_fetch_ok, cb_img_fetch_start,
-    cb_img_st_load, cb_img_timer_data_blob, cb_install_win_on_handlers, cb_plain_win_on_get,
-    install_image_audio_and_body_win,
+    cb_img_st_load, cb_img_state_lookup, cb_img_timer_data_blob, cb_install_win_on_handlers,
+    cb_plain_win_on_get, install_image_audio_and_body_win,
 };
 use super::htmlelem_svg_canvas_d2::install_svg_and_canvas;
 use super::svg_values_d1q::{
@@ -31,7 +31,7 @@ crate::webidl::v8_util::ext_refs!(=>
     cb_media_play_pause_timer, cb_attach_img_state_fn, cb_img_st_load, cb_img_timer_data_blob,
     cb_img_fetch_start, cb_img_fetch_ok, cb_img_fetch_err, cb_image_ctor, cb_audio_ctor,
     cb_body_win_inline_fn, cb_body_win_on_get, cb_body_win_on_set, cb_plain_win_on_get,
-    cb_install_win_on_handlers, cb_media_seek_timer,
+    cb_install_win_on_handlers, cb_media_seek_timer, cb_img_state_lookup,
 );
 
 pub(super) use super::fetch_helpers_d1j::encode_base64 as base64_encode_u8;

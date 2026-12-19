@@ -4,11 +4,12 @@
 
 use super::audio_nodes_d1n::def_acc_on;
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
-use super::finalize_window::{
-    alloc_patch_slot, make_native_fn, new_weak_map, read_patch_slot, wm_get, wm_set,
-};
+use super::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot};
+use super::v8_util::{priv_get, priv_get_obj, priv_set};
 use super::value_families::{build_iface, seal_iface};
 use v8::{Local, PropertyAttribute};
+
+const PRIV_SSU_STATE: &[u8] = b"diting#ssu_state";
 
 crate::webidl::v8_util::ext_refs!(=>
     cb_ms_ctor, cb_ms_active_get, cb_ms_method, cb_mst_member, cb_html_unsafe, cb_ssu_ctor,
@@ -524,9 +525,6 @@ webidl_cb!(fn cb_ssu_ctor(scope, args, mut rv) {
         );
         return;
     }
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        return;
-    };
     let global = scope.get_current_context().global(scope);
     let (Some(refl), Some(et)) = (
         prop_obj(scope, global, "Reflect"),
@@ -567,19 +565,13 @@ webidl_cb!(fn cb_ssu_ctor(scope, args, mut rv) {
     set_prop(scope, st, "pitch", one.into());
     let h = v8::Object::new(scope);
     set_prop(scope, st, "h", h.into());
-    wm_set(scope, wm, self_obj.into(), st.into());
+    priv_set(scope, self_obj, PRIV_SSU_STATE, st.into());
     rv.set(self_obj.into());
 });
 
 webidl_cb!(fn cb_ssu_acc(scope, args, mut rv) {
-    let Some((arr, op)) = read_op_arr(scope, args.data()) else {
-        return;
-    };
-    let Some(wm) = idx_obj(scope, arr, 0) else {
-        return;
-    };
-    let this_v: Local<v8::Value> = args.this().into();
-    let Some(st) = wm_get(scope, wm, this_v).and_then(as_obj) else {
+    let op = args.data().int32_value(scope).unwrap_or(-1);
+    let Some(st) = priv_get_obj(scope, args.this(), PRIV_SSU_STATE) else {
         throw_type_err(scope, "Illegal invocation");
         return;
     };
@@ -686,15 +678,9 @@ webidl_cb!(fn cb_ssu_acc(scope, args, mut rv) {
 
 webidl_cb!(fn cb_is_utterance(scope, args, mut rv) {
     let v = args.get(0);
-    if v.is_null_or_undefined() || (!v.is_object() && !v.is_function()) {
-        rv.set(v8::Boolean::new(scope, false).into());
-        return;
-    }
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        rv.set(v8::Boolean::new(scope, false).into());
-        return;
-    };
-    let ok = call_method(scope, wm, "has", &[v]).is_some_and(|r| r.boolean_value(scope));
+    let ok = !v.is_null_or_undefined()
+        && (v.is_object() || v.is_function())
+        && as_obj(v).is_some_and(|o| priv_get(scope, o, PRIV_SSU_STATE).is_some());
     rv.set(v8::Boolean::new(scope, ok).into());
 });
 
@@ -1186,17 +1172,11 @@ pub(super) fn install_webrtc_tail(scope: &mut v8::PinScope<'_, '_>, global: Loca
     }
 
     // 2. SpeechSynthesisUtterance
-    if let (Some(wm), Some(et_proto), Some(oc)) = (
-        new_weak_map(scope, global),
+    if let (Some(et_proto), Some(oc)) = (
         prop_obj(scope, global, "EventTarget").and_then(|c| get_prop(scope, c, "prototype")),
         prop_obj(scope, global, "Object"),
     ) {
-        let wm_slot = alloc_patch_slot(scope, global, wm.into());
-        let st_arr = v8::Array::new(scope, 1);
-        st_arr.set_index(scope, 0, wm.into());
-        let arr_slot = alloc_patch_slot(scope, global, st_arr.into());
         if let Some(ctor) = v8::Function::builder_raw(cb_ssu_ctor)
-            .data(wm_slot)
             .length(0)
             .build(scope)
         {
@@ -1240,8 +1220,8 @@ pub(super) fn install_webrtc_tail(scope: &mut v8::PinScope<'_, '_>, global: Loca
                     pairs.push((name, 20 + (i as i32) * 2, 21 + (i as i32) * 2));
                 }
                 for (name, gop, sop) in pairs {
-                    let gos = mk_op(scope, global, arr_slot, gop);
-                    let sos = mk_op(scope, global, arr_slot, sop);
+                    let gos: Local<v8::Value> = v8::Integer::new(scope, gop).into();
+                    let sos: Local<v8::Value> = v8::Integer::new(scope, sop).into();
                     let gn = format!("get {name}");
                     let sn = format!("set {name}");
                     if let (Some(gf), Some(sf)) = (
@@ -1261,13 +1241,7 @@ pub(super) fn install_webrtc_tail(scope: &mut v8::PinScope<'_, '_>, global: Loca
             }
             set_prop(scope, global, "SpeechSynthesisUtterance", ctor.into());
         }
-        if let Some(iu) = make_native_fn(
-            scope,
-            cb_is_utterance,
-            "__diting_isUtterance",
-            1,
-            Some(wm_slot),
-        ) {
+        if let Some(iu) = make_native_fn(scope, cb_is_utterance, "__diting_isUtterance", 1, None) {
             let k = v8_str(scope, "__diting_isUtterance");
             let _ = global.define_own_property(
                 scope,

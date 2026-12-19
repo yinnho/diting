@@ -8,7 +8,7 @@ use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str}
 use super::dom_wrap_sel_d1h::mk_fn as mk_val_fn;
 use super::finalize_window::{
     alloc_patch_slot as raw_alloc_patch_slot, make_native_fn,
-    read_patch_slot as raw_read_patch_slot, wm_get, RawCb,
+    read_patch_slot as raw_read_patch_slot, RawCb,
 };
 
 /// Declare a V8 native function callback (`unsafe extern "C" fn`) without repeating
@@ -591,14 +591,6 @@ pub(crate) fn ctx_obj<'s>(
     idx_obj(scope, ctx, idx)
 }
 
-/// Construct a fresh `new WeakMap()` from `global`.
-pub(crate) fn new_wm<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-) -> Option<Local<'s, v8::Object>> {
-    prop_fn(scope, global, "WeakMap")?.new_instance(scope, &[])
-}
-
 /// Fetch `global[name].prototype` as a `v8::Object`.
 pub(crate) fn get_proto<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -677,16 +669,6 @@ pub(crate) const fn unpack_slot(packed: i32) -> i32 {
 #[inline]
 pub(crate) const fn unpack_op(packed: i32) -> i32 {
     packed & 0xFF
-}
-
-/// Read an object value from a JS `WeakMap`.
-#[inline]
-pub(crate) fn wm_get_obj<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    wm: Local<'_, v8::Object>,
-    key: Local<'_, v8::Value>,
-) -> Option<Local<'s, v8::Object>> {
-    wm_get(scope, wm, key).and_then(as_obj)
 }
 
 /// Wrap `global[ctor_name].prototype[method_name]` with a native callback receiving

@@ -219,11 +219,7 @@ webidl_cb!(fn cb_paint_event_get(scope, args, mut rv) {
     rv.set(val);
 });
 
-pub(super) fn install_tail_xr_events(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<v8::Object>,
-    shared_wm: Local<v8::Object>,
-) {
+pub(super) fn install_tail_xr_events(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     if let (Some(map), Some(he_ctor), Some(he_proto)) = (
         get_obj(scope, global, "__diting_htmlTagMap"),
         get_fn(scope, global, "HTMLElement"),
@@ -261,7 +257,7 @@ pub(super) fn install_tail_xr_events(
                 def_brand_ro_const(scope, global, name, prop, nv);
             }
             let h_list: Vec<&str> = handlers.split_whitespace().collect();
-            install_on_handlers(scope, global, shared_wm, name, &h_list);
+            install_on_handlers(scope, global, name, &h_list);
             def_m_i32(
                 scope,
                 proto,

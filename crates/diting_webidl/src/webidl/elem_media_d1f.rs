@@ -11,11 +11,11 @@ use super::blob_form_d1e::{
 };
 use super::convert::{new_dom_exception, throw_type_error};
 use super::finalize::obj_helpers;
-use super::finalize_window::{make_native_fn, wm_get, wm_set, RawCb};
+use super::finalize_window::{make_native_fn, RawCb};
 use super::htmlelement_api::get_own_desc;
 use super::tail_chrome157::make_ctor;
 use super::tail_dom_canvas::{
-    alloc_patch_slot, define_accessor, define_method_on, new_wm, proto_of, read_patch_slot,
+    alloc_patch_slot, define_accessor, define_method_on, proto_of, read_patch_slot,
 };
 
 crate::webidl::v8_util::ext_refs!(=>
@@ -27,9 +27,11 @@ crate::webidl::v8_util::ext_refs!(=>
 );
 
 use super::v8_util::{
-    as_fn, as_obj, mark_native_val as mark_native, prop_bool, prop_fn, prop_obj, prop_to_str,
-    prop_u32, read_slot_obj, set_prop_bool, webidl_cb,
+    as_fn, as_obj, mark_native_val as mark_native, priv_get_obj, priv_set, prop_bool, prop_fn,
+    prop_obj, prop_to_str, prop_u32, set_prop_bool, webidl_cb,
 };
+
+const PRIV_ELEM_INTERNALS: &[u8] = b"diting#elem_internals";
 
 // ============================================================================
 // 1. element_internals.js
@@ -95,13 +97,11 @@ const ARIA_REF_NAMES: &[&str] = &[
 
 fn ei_state<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    wm_slot: i32,
+    _global: Local<'_, v8::Object>,
+    _wm_slot: i32,
     this: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    let wm = read_slot_obj(scope, global, wm_slot)?;
-    let v = wm_get(scope, wm, this.into())?;
-    as_obj(v)
+    priv_get_obj(scope, this, PRIV_ELEM_INTERNALS)
 }
 
 webidl_cb!(fn cb_ei_ctor(scope, args, mut rv) {
@@ -114,7 +114,6 @@ webidl_cb!(fn cb_ei_ctor(scope, args, mut rv) {
     }
     let global = scope.get_current_context().global(scope);
     let this = args.this();
-    let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
     let st = v8::Object::new(scope);
     let tv = v8::Boolean::new(scope, true);
     let flags = v8::Object::new(scope);
@@ -140,9 +139,7 @@ webidl_cb!(fn cb_ei_ctor(scope, args, mut rv) {
     if let Some(el) = as_obj(args.get(0)) {
         super::htmlelem_core_d2::def_own_hidden(scope, el, "_internals", this.into());
     }
-    if let Some(wm) = read_slot_obj(scope, global, wm_slot) {
-        wm_set(scope, wm, this.into(), st.into());
-    }
+    priv_set(scope, this, PRIV_ELEM_INTERNALS, st.into());
     rv.set(this.into());
 });
 
@@ -512,53 +509,20 @@ webidl_cb!(fn cb_ei_aria_ref_set(scope, args) {
 });
 
 pub fn install_element_internals(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    let Some(wm) = new_wm(scope, global) else {
-        return;
-    };
-    let wm_slot = alloc_patch_slot(scope, global, wm.into());
-    let wm_smi = v8::Integer::new(scope, wm_slot);
-
-    let Some(ctor) = make_ctor(
-        scope,
-        cb_ei_ctor,
-        "ElementInternals",
-        1,
-        Some(wm_smi.into()),
-    ) else {
+    let Some(ctor) = make_ctor(scope, cb_ei_ctor, "ElementInternals", 1, None) else {
         return;
     };
     let proto = prop_obj(scope, ctor.into(), "prototype").unwrap();
-    define_method_on(
-        scope,
-        proto,
-        "setFormValue",
-        cb_ei_set_form_value,
-        2,
-        Some(wm_smi.into()),
-    );
-    define_method_on(
-        scope,
-        proto,
-        "setValidity",
-        cb_ei_set_validity,
-        3,
-        Some(wm_smi.into()),
-    );
-    define_method_on(
-        scope,
-        proto,
-        "checkValidity",
-        cb_ei_check_validity,
-        0,
-        Some(wm_smi.into()),
-    );
+    define_method_on(scope, proto, "setFormValue", cb_ei_set_form_value, 2, None);
+    define_method_on(scope, proto, "setValidity", cb_ei_set_validity, 3, None);
+    define_method_on(scope, proto, "checkValidity", cb_ei_check_validity, 0, None);
     define_method_on(
         scope,
         proto,
         "reportValidity",
         cb_ei_check_validity,
         0,
-        Some(wm_smi.into()),
+        None,
     );
     for (name, cb) in [
         ("validity", cb_ei_validity_get as RawCb),
@@ -570,14 +534,13 @@ pub fn install_element_internals(scope: &mut v8::PinScope<'_, '_>, global: Local
         ("states", cb_ei_states_get as RawCb),
     ] {
         let gn = format!("get {name}");
-        let g = make_native_fn(scope, cb, &gn, 0, Some(wm_smi.into()));
+        let g = make_native_fn(scope, cb, &gn, 0, None);
         let k: Local<Name> = v8_str(scope, name).into();
         define_accessor(scope, proto, k, g, None);
     }
 
     for (idx, &name) in ARIA_STR_NAMES.iter().enumerate() {
-        let packed = (wm_slot << 8) | (idx as i32);
-        let d = v8::Integer::new(scope, packed);
+        let d = v8::Integer::new(scope, idx as i32);
         let gn = format!("get {name}");
         let sn = format!("set {name}");
         let g = make_native_fn(scope, cb_ei_aria_str_get, &gn, 0, Some(d.into()));
@@ -586,8 +549,7 @@ pub fn install_element_internals(scope: &mut v8::PinScope<'_, '_>, global: Local
         define_accessor(scope, proto, k, g, s);
     }
     for (idx, &name) in ARIA_REF_NAMES.iter().enumerate() {
-        let packed = (wm_slot << 8) | (idx as i32);
-        let d = v8::Integer::new(scope, packed);
+        let d = v8::Integer::new(scope, idx as i32);
         let gn = format!("get {name}");
         let sn = format!("set {name}");
         let g = make_native_fn(scope, cb_ei_aria_ref_get, &gn, 0, Some(d.into()));

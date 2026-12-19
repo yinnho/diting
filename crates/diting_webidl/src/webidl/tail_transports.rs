@@ -1,31 +1,35 @@
 //! Native Rust implementation of `tail_members.js` statics & transports (Phase D1b):
 //! `HTMLScriptElement.supports`, `BluetoothUUID`, `IdentityProvider`, `MediaSource`,
 //! `RestrictionTarget`, WebRTC/WebTransport/GPU/ViewTransition/XHR, `AudioPlaybackStats`,
-//! plus shared branded constant & WeakMap getter callbacks.
+//! plus shared branded constant & private-slot getter callbacks.
 
 use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
 use super::convert::{
     illegal_invocation as illegal, new_dom_exception, throw_dom_exception, throw_type_error as fail,
 };
-use super::finalize_window::{wm_get, wm_set, RawCb};
+use super::finalize_window::{make_native_fn, RawCb};
 use super::htmlelement_api::has_own;
 use super::tail_dom_canvas::{
-    alloc_pair_slot, alloc_patch_slot, alloc_tuple_slot, as_obj, check_brand, check_obj, def_m_i32,
-    def_ro_const_unchecked, def_ro_i32, define_method_on, ensure_to_string_tag, get_fn,
-    install_ro_const, new_wm, obj_create_proto, proto_of, reject_type_err, require_args,
-    seat_ctor_last, wm_get_obj,
+    alloc_pair_slot, check_brand, check_obj, def_m_i32, def_ro_const_unchecked, def_ro_i32,
+    define_accessor, define_method_on, ensure_to_string_tag, get_fn, install_ro_const,
+    obj_create_proto, proto_of, reject_type_err, require_args, seat_ctor_last,
 };
 use super::tail_media_css::def_slot_lazy;
-use super::v8_util::{ctx_obj, read_slot_arr, read_slot_obj, rejected_promise, webidl_cb};
+use super::v8_util::{
+    priv_get, priv_get_obj, priv_set, read_slot_arr, rejected_promise, webidl_cb,
+};
 use super::value_families::is_instance_of_global;
-use v8::Local;
+use v8::{Local, Name};
+
+const PRIV_APS_SLOTS: &[u8] = b"diting#aps_slots";
+const PRIV_APS_CTX: &[u8] = b"diting#aps_ctx";
 
 crate::webidl::v8_util::ext_refs!(=>
-    cb_brand_ro_const, cb_wm_get, cb_bt_uuid, cb_tail_static, cb_transport_misc, cb_aps_op,
+    cb_brand_ro_const, cb_priv_ro_get, cb_bt_uuid, cb_tail_static, cb_transport_misc, cb_aps_op,
 );
 
 // ---------------------------------------------------------------------------
-// Shared branded constant & WeakMap slot getters (used across tail_*.rs)
+// Shared branded constant & private slot getters (used across tail_*.rs)
 // ---------------------------------------------------------------------------
 
 pub(super) fn def_brand_ro_const(
@@ -57,25 +61,20 @@ pub(super) fn def_brand_method_const(
     }
 }
 
-pub(super) fn def_wm_ro(
+pub(super) fn def_priv_ro(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<v8::Object>,
     proto: Local<v8::Object>,
     name: &str,
-    wm: Local<v8::Object>,
-    key: Option<&str>,
+    priv_name: &str,
+    key: &str,
     brand: Option<&str>,
 ) {
-    let kv: Local<v8::Value> = match key {
-        Some(k) => v8_str(scope, k).into(),
-        None => v8::null(scope).into(),
-    };
-    let bv: Local<v8::Value> = match brand {
-        Some(b) => v8_str(scope, b).into(),
-        None => v8::null(scope).into(),
-    };
-    let slot = alloc_tuple_slot(scope, global, &[wm.into(), kv, bv]);
-    def_ro_i32(scope, proto, name, cb_wm_get, slot);
+    let tag = format!("{priv_name}\0{key}\0{}", brand.unwrap_or(""));
+    let tv: Local<v8::Value> = v8_str(scope, &tag).into();
+    if let Some(g) = make_native_fn(scope, cb_priv_ro_get, &format!("get {name}"), 0, Some(tv)) {
+        let nk: Local<Name> = v8_str(scope, name).into();
+        define_accessor(scope, proto, nk, Some(g), None);
+    }
 }
 
 webidl_cb!(fn cb_brand_ro_const(scope, global, args, mut rv) {
@@ -94,35 +93,22 @@ webidl_cb!(fn cb_brand_ro_const(scope, global, args, mut rv) {
     }
 });
 
-webidl_cb!(fn cb_wm_get(scope, global, args, mut rv) {
-    let idx = args.data().int32_value(scope).unwrap_or(-1);
-    let Some(cfg) = read_slot_arr(scope, global, idx) else {
+webidl_cb!(fn cb_priv_ro_get(scope, global, args, mut rv) {
+    let raw = args.data().to_rust_string_lossy(scope);
+    let mut it = raw.split('\0');
+    let (Some(priv_name), Some(key), Some(brand)) = (it.next(), it.next(), it.next()) else {
         illegal(scope);
         return;
     };
-    if let Some(brand) = cfg.get_index(scope, 2).filter(|v| v.is_string()) {
-        let bstr = brand.to_rust_string_lossy(scope);
-        if !check_brand(scope, global, args.this().into(), &bstr) {
-            return;
-        }
+    if !brand.is_empty() && !check_brand(scope, global, args.this().into(), brand) {
+        return;
     }
-    let Some(val) = ctx_obj(scope, cfg, 0)
-        .and_then(|wm| wm_get(scope, wm, args.this().into()))
-        .filter(|v| !v.is_undefined())
-    else {
+    let Some(rec) = priv_get_obj(scope, args.this(), priv_name.as_bytes()) else {
         illegal(scope);
         return;
     };
-    if let Some(key) = cfg.get_index(scope, 1).filter(|v| v.is_string()) {
-        let Some(rec) = as_obj(val) else {
-            illegal(scope);
-            return;
-        };
-        if let Some(out) = rec.get(scope, key) {
-            rv.set(out);
-        }
-    } else {
-        rv.set(val);
+    if let Some(out) = get_prop(scope, rec, key) {
+        rv.set(out);
     }
 });
 
@@ -342,21 +328,13 @@ const APS_KEYS: [&str; 6] = [
 // 0..=5 AudioPlaybackStats getters, 6 resetLatency, 7 toJSON, 8 AudioContext.playbackStats
 webidl_cb!(fn cb_aps_op(scope, global, args, mut rv) {
     let packed = args.data().int32_value(scope).unwrap_or(-1);
-    let slot = packed >> 4;
     let op = (packed & 0xf) as usize;
     let this = args.this();
     if op == 8 {
         if !check_brand(scope, global, this.into(), "AudioContext") {
             return;
         }
-        let Some(pair) = read_slot_arr(scope, global, slot) else {
-            return;
-        };
-        let (Some(slots_wm), Some(ctx_wm)) = (ctx_obj(scope, pair, 0), ctx_obj(scope, pair, 1))
-        else {
-            return;
-        };
-        if let Some(existing) = wm_get(scope, ctx_wm, this.into()).filter(|v| !v.is_undefined()) {
+        if let Some(existing) = priv_get(scope, this, PRIV_APS_CTX) {
             rv.set(existing);
             return;
         }
@@ -370,14 +348,12 @@ webidl_cb!(fn cb_aps_op(scope, global, args, mut rv) {
         for key in APS_KEYS {
             set_prop(scope, rec, key, z.into());
         }
-        wm_set(scope, slots_wm, obj.into(), rec.into());
-        wm_set(scope, ctx_wm, this.into(), obj.into());
+        priv_set(scope, obj, PRIV_APS_SLOTS, rec.into());
+        priv_set(scope, this, PRIV_APS_CTX, obj.into());
         rv.set(obj.into());
         return;
     }
-    let Some(rec) =
-        read_slot_obj(scope, global, slot).and_then(|wm| wm_get_obj(scope, wm, this.into()))
-    else {
+    let Some(rec) = priv_get_obj(scope, this, PRIV_APS_SLOTS) else {
         illegal(scope);
         return;
     };
@@ -410,13 +386,7 @@ webidl_cb!(fn cb_aps_op(scope, global, args, mut rv) {
 // Installer
 // ---------------------------------------------------------------------------
 
-pub(super) fn install_tail_transports(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<v8::Object>,
-    wm: Local<v8::Object>,
-) {
-    let wm_slot = alloc_patch_slot(scope, global, wm.into());
-
+pub(super) fn install_tail_transports(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     for (i, m) in BT_METHODS.iter().enumerate() {
         if let Some(c) = get_fn(scope, global, "BluetoothUUID") {
             let co: Local<v8::Object> = c.into();
@@ -500,7 +470,7 @@ pub(super) fn install_tail_transports(
         ("ViewTransition", "types", 7),
     ] {
         if let Some(p) = proto_of(scope, global, cn) {
-            def_slot_lazy(scope, p, name, wm_slot, kind);
+            def_slot_lazy(scope, p, name, kind);
         }
     }
     for &(cn, name, len, kind) in &[
@@ -527,18 +497,14 @@ pub(super) fn install_tail_transports(
         proto_of(scope, global, "AudioPlaybackStats"),
         proto_of(scope, global, "AudioContext"),
     ) {
-        if let (Some(slots_wm), Some(ctx_wm)) = (new_wm(scope, global), new_wm(scope, global)) {
-            let slots_idx = alloc_patch_slot(scope, global, slots_wm.into());
-            for (i, key) in APS_KEYS.iter().enumerate() {
-                def_ro_i32(scope, aps_p, key, cb_aps_op, (slots_idx << 4) | i as i32);
-            }
-            for (op, name) in [(6, "resetLatency"), (7, "toJSON")] {
-                def_m_i32(scope, aps_p, name, 0, cb_aps_op, (slots_idx << 4) | op);
-            }
-            seat_ctor_last(scope, global, aps_p);
-            ensure_to_string_tag(scope, aps_p, "AudioPlaybackStats");
-            let pair_idx = alloc_pair_slot(scope, global, slots_wm.into(), ctx_wm.into());
-            def_ro_i32(scope, ac_p, "playbackStats", cb_aps_op, (pair_idx << 4) | 8);
+        for (i, key) in APS_KEYS.iter().enumerate() {
+            def_ro_i32(scope, aps_p, key, cb_aps_op, i as i32);
         }
+        for (op, name) in [(6, "resetLatency"), (7, "toJSON")] {
+            def_m_i32(scope, aps_p, name, 0, cb_aps_op, op);
+        }
+        seat_ctor_last(scope, global, aps_p);
+        ensure_to_string_tag(scope, aps_p, "AudioPlaybackStats");
+        def_ro_i32(scope, ac_p, "playbackStats", cb_aps_op, 8);
     }
 }

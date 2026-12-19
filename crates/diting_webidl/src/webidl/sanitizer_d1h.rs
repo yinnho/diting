@@ -7,17 +7,17 @@ use v8::{self, Local};
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::convert::throw_type_error;
 use super::dom_wrap_sel_d1h::{mk_ctor, mk_fn};
-use super::finalize_window::{wm_get, wm_set};
-use super::tail_dom_canvas::{alloc_patch_slot, new_wm};
 
 crate::webidl::v8_util::ext_refs!(=>
     cb_sanitizer_ctor, cb_sanitizer_method, cb_sanitizer_get,
 );
 
 use super::v8_util::{
-    as_obj, as_str, idx_obj, prop_arr, prop_bool, prop_fn, prop_obj, read_slot_obj, set_prop_bool,
-    set_prop_str, webidl_cb,
+    as_obj, as_str, idx_obj, priv_get_obj, priv_set, prop_arr, prop_bool, prop_fn, prop_obj,
+    set_prop_bool, set_prop_str, webidl_cb,
 };
+
+const PRIV_SANITIZER: &[u8] = b"diting#sanitizer";
 
 // ============================================================================
 // 3. sanitizer.js
@@ -412,12 +412,9 @@ fn san_from_config<'s>(
 
 fn san_use<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    wm_slot: i32,
     this: Local<'s, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    let wm = read_slot_obj(scope, global, wm_slot)?;
-    let Some(st) = wm_get(scope, wm, this.into()).and_then(as_obj) else {
+    let Some(st) = priv_get_obj(scope, this, PRIV_SANITIZER) else {
         throw_type_error(scope, "Illegal invocation");
         return None;
     };
@@ -486,17 +483,12 @@ webidl_cb!(fn cb_sanitizer_ctor(scope, args) {
         );
         return;
     }
-    let global = scope.get_current_context().global(scope);
-    let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
-    let Some(wm) = read_slot_obj(scope, global, wm_slot) else {
-        return;
-    };
     let st = if args.length() > 0 && !args.get(0).is_undefined() {
         san_from_config(scope, args.get(0))
     } else {
         san_default_state(scope)
     };
-    wm_set(scope, wm, args.this().into(), st.into());
+    priv_set(scope, args.this(), PRIV_SANITIZER, st.into());
 });
 
 const SAN_METHODS: &[(&str, i32)] = &[
@@ -512,14 +504,12 @@ const SAN_METHODS: &[(&str, i32)] = &[
     ("removeUnsafe", 0),
 ];
 
-webidl_cb!(fn cb_sanitizer_method(scope, global, args) {
-    let packed = args.data().int32_value(scope).unwrap_or(0);
-    let wm_slot = packed >> 4;
-    let kind = (packed & 0xF) as usize;
+webidl_cb!(fn cb_sanitizer_method(scope, args) {
+    let kind = args.data().int32_value(scope).unwrap_or(-1) as usize;
     let Some(&(mname, min_args)) = SAN_METHODS.get(kind) else {
         return;
     };
-    let Some(st) = san_use(scope, global, wm_slot, args.this()) else {
+    let Some(st) = san_use(scope, args.this()) else {
         return;
     };
     if args.length() < min_args {
@@ -666,8 +656,7 @@ webidl_cb!(fn cb_sanitizer_method(scope, global, args) {
 });
 
 webidl_cb!(fn cb_sanitizer_get(scope, global, args, mut rv) {
-    let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
-    let Some(st) = san_use(scope, global, wm_slot, args.this()) else {
+    let Some(st) = san_use(scope, args.this()) else {
         return;
     };
     let out = v8::Object::new(scope);
@@ -710,13 +699,9 @@ pub fn install_sanitizer(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
     let Some(proto) = prop_obj(scope, prev.into(), "prototype") else {
         return;
     };
-    let Some(wm) = new_wm(scope, global) else {
-        return;
-    };
-    let wm_slot = alloc_patch_slot(scope, global, wm.into());
-    let wm_v: Local<v8::Value> = v8::Integer::new(scope, wm_slot).into();
+    let undef: Local<v8::Value> = v8::undefined(scope).into();
 
-    let ctor = mk_ctor(scope, cb_sanitizer_ctor, "Sanitizer", 0, wm_v);
+    let ctor = mk_ctor(scope, cb_sanitizer_ctor, "Sanitizer", 0, undef);
     set_prop(scope, ctor.into(), "prototype", proto.into());
     let ck = v8_str(scope, "constructor");
     let mut cd = v8::PropertyDescriptor::new_from_value_writable(ctor.into(), true);
@@ -732,9 +717,8 @@ pub fn install_sanitizer(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
     let _ = global.define_property(scope, sk.into(), &sd);
 
     for (idx, &(name, len)) in SAN_METHODS.iter().enumerate() {
-        let packed: Local<v8::Value> =
-            v8::Integer::new(scope, (wm_slot << 4) | (idx as i32)).into();
-        let f = mk_fn(scope, cb_sanitizer_method, name, len, packed);
+        let dv: Local<v8::Value> = v8::Integer::new(scope, idx as i32).into();
+        let f = mk_fn(scope, cb_sanitizer_method, name, len, dv);
         let _ = call_global(scope, global, "_markNative", &[f.into()]);
         let k = v8_str(scope, name);
         let mut d = v8::PropertyDescriptor::new_from_value_writable(f.into(), true);
@@ -742,7 +726,7 @@ pub fn install_sanitizer(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
         d.set_configurable(true);
         let _ = proto.define_property(scope, k.into(), &d);
     }
-    let f_get = mk_fn(scope, cb_sanitizer_get, "get", 0, wm_v);
+    let f_get = mk_fn(scope, cb_sanitizer_get, "get", 0, undef);
     let _ = call_global(scope, global, "_markNative", &[f_get.into()]);
     let gk = v8_str(scope, "get");
     let mut gd = v8::PropertyDescriptor::new_from_value_writable(f_get.into(), true);

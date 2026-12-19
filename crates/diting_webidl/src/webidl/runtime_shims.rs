@@ -15,11 +15,14 @@
 use super::convert::{fail, throw_dom_exception};
 use super::finalize::obj_helpers;
 use super::finalize_window::{
-    alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, wm_get, wm_set, RawCb,
+    alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, RawCb,
 };
 use super::htmlelement_api::{get_own_desc, reseat_proto};
 use super::value_families::{build_sub_iface, define_method_on, seal_iface};
 use v8::{Local, Name, PropertyAttribute};
+
+pub(crate) const PRIV_LIFT_SLOT: &[u8] = b"diting#lift_slot";
+const PRIV_ERR_STACK: &[u8] = b"diting#err_stack";
 
 crate::webidl::v8_util::ext_refs!(=>
     cb_is_secure_context, cb_lift_slot, cb_error_stack_get, cb_swc_register, cb_swc_get_regs,
@@ -29,7 +32,7 @@ crate::webidl::v8_util::ext_refs!(=>
 );
 
 use super::v8_util::{
-    as_arr, as_fn, as_obj, idx_fn, idx_i32, idx_map, idx_obj, istr, new_wm, webidl_cb,
+    as_arr, as_fn, as_obj, idx_fn, idx_i32, idx_map, istr, priv_get, priv_set, webidl_cb,
 };
 
 fn object_create_null<'s>(scope: &mut v8::PinScope<'s, '_>) -> Option<Local<'s, v8::Object>> {
@@ -90,29 +93,21 @@ pub fn install_secure_context(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
 // 2. lift_slot (lift_slot.js)
 // ---------------------------------------------------------------------------
 
-webidl_cb!(fn cb_lift_slot(scope, global, args, mut rv) {
-    let sk = istr(scope, b"__diting_liftSlots");
-    let Some(wm) = global.get(scope, sk.into()).and_then(as_obj) else {
+webidl_cb!(fn cb_lift_slot(scope, args, mut rv) {
+    let Some(o) = as_obj(args.get(0)) else {
         return;
     };
-    let o = args.get(0);
-    if let Some(s) = wm_get(scope, wm, o) {
-        if !s.is_undefined() {
-            rv.set(s);
-            return;
-        }
+    if let Some(s) = priv_get(scope, o, PRIV_LIFT_SLOT) {
+        rv.set(s);
+        return;
     }
     if let Some(s) = object_create_null(scope) {
-        wm_set(scope, wm, o, s.into());
+        priv_set(scope, o, PRIV_LIFT_SLOT, s.into());
         rv.set(s.into());
     }
 });
 
 pub fn install_lift_slot(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    if let Some(wm) = new_wm(scope, global) {
-        let k = istr(scope, b"__diting_liftSlots");
-        global.set(scope, k.into(), wm.into());
-    }
     if let Some(f) = make_native_fn(scope, cb_lift_slot, "__diting_liftSlot", 1, None) {
         let k = istr(scope, b"__diting_liftSlot");
         global.set(scope, k.into(), f.into());
@@ -124,32 +119,21 @@ pub fn install_lift_slot(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
 // ---------------------------------------------------------------------------
 
 webidl_cb!(fn cb_error_stack_get(scope, args, mut rv) {
-    let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let Some(orig_get) = idx_fn(scope, pair, 0) else {
-        return;
-    };
-    let Some(cache) = idx_obj(scope, pair, 1) else {
+    let Some(orig_get) = read_patch_slot(scope, args.data()).and_then(as_fn) else {
         return;
     };
     let this = args.this();
-    let hk = istr(scope, b"has");
-    let has = cache
-        .get(scope, hk.into())
-        .and_then(as_fn)
-        .and_then(|f| f.call(scope, cache.into(), &[this.into()]))
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(false);
-    if !has {
+    let pk_s = istr(scope, PRIV_ERR_STACK);
+    let pk = v8::Private::for_api(scope, Some(pk_s));
+    if this.has_private(scope, pk) != Some(true) {
         let Some(val) = orig_get.call(scope, this.into(), &[]) else {
             return;
         };
-        wm_set(scope, cache, this.into(), val);
+        let _ = this.set_private(scope, pk, val);
         rv.set(val);
         return;
     }
-    if let Some(val) = wm_get(scope, cache, this.into()) {
+    if let Some(val) = this.get_private(scope, pk) {
         rv.set(val);
     }
 });
@@ -196,13 +180,7 @@ pub fn install_error_face(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
     let Some(orig_get) = d.get(scope, gk.into()).and_then(as_fn) else {
         return;
     };
-    let Some(cache) = new_wm(scope, global) else {
-        return;
-    };
-    let pair = v8::Array::new(scope, 2);
-    pair.set_index(scope, 0, orig_get.into());
-    pair.set_index(scope, 1, cache.into());
-    let slot = alloc_patch_slot(scope, global, pair.into());
+    let slot = alloc_patch_slot(scope, global, orig_get.into());
     let g = make_native_fn(scope, cb_error_stack_get, "get stack", 0, Some(slot));
     let sk: Local<Name> = istr(scope, b"stack").into();
     define_accessor(scope, &h, err_proto, sk, g, None, false, false);

@@ -15,7 +15,7 @@ use super::crypto_keys_d1p::{
 };
 use super::dom_shims_d1c::install_hidden_val;
 use super::fetch_helpers_d1j::{read_bytes_from_val, vec_to_u8_array};
-use super::finalize_window::{make_native_fn, new_weak_map, RawCb};
+use super::finalize_window::{make_native_fn, RawCb};
 use super::v8_util::{
     as_arr, as_fn, as_map, as_obj, idx_arr, idx_bool, idx_str_lossy, idx_u32, prop_bool, prop_obj,
     prop_str_lossy, webidl_cb,
@@ -1137,10 +1137,6 @@ pub(super) fn install_crypto_key_and_hooks(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) {
-    if let Some(km) = new_weak_map(scope, global) {
-        install_hidden_val(scope, global, "__diting_subtle_km", km.into());
-    }
-
     if let Some((ck_ctor, ck_p)) =
         build_iface(scope, global, "CryptoKey", 0, cb_ck_illegal_ctor, None)
     {

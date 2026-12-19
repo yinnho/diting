@@ -48,7 +48,7 @@ use v8::{FunctionCallbackArguments, Local, Name, PropertyAttribute};
 
 crate::webidl::v8_util::ext_refs!(=>
     cb_list_illegal_ctor, cb_list_len_get, cb_list_item, cb_list_make, cb_mutrec_make,
-    cb_wm_array_get, cb_wm_has_fn, cb_inputdevice_ctor, cb_csskeyword_ctor, cb_csskeyword_get,
+    cb_priv_array_get, cb_priv_has_fn, cb_inputdevice_ctor, cb_csskeyword_ctor, cb_csskeyword_get,
     cb_csskeyword_set, cb_phrase_ctor, cb_textformat_ctor, cb_cssunit_ctor, cb_cssunit_get,
     cb_cssunit_set,
 );
@@ -226,7 +226,7 @@ pub(super) fn define_priv_getter(
 ) {
     let packed: Local<v8::Value> = v8::Integer::new(scope, (priv_kind << 8) | idx).into();
     let gname = format!("get {name}");
-    if let Some(gf) = make_native_fn(scope, cb_wm_array_get, &gname, 0, Some(packed)) {
+    if let Some(gf) = make_native_fn(scope, cb_priv_array_get, &gname, 0, Some(packed)) {
         let fk: Local<Name> = v8::String::new(scope, name).unwrap().into();
         define_accessor(scope, h, proto, fk, Some(gf), None, true, true);
     }
@@ -315,7 +315,7 @@ pub(super) fn is_instance_of_global(
 // Generic private-slot array getter & brand predicate
 // ---------------------------------------------------------------------------
 
-webidl_cb!(fn cb_wm_array_get(scope, args, mut rv) {
+webidl_cb!(fn cb_priv_array_get(scope, args, mut rv) {
     let packed = args.data().int32_value(scope).unwrap_or(-1);
     let kind = (packed >> 8) as usize;
     let idx = (packed & 0xFF) as u32;
@@ -332,7 +332,7 @@ webidl_cb!(fn cb_wm_array_get(scope, args, mut rv) {
     }
 });
 
-webidl_cb!(fn cb_wm_has_fn(scope, args, mut rv) {
+webidl_cb!(fn cb_priv_has_fn(scope, args, mut rv) {
     let target = args.get(0);
     if !target.is_object() || target.is_null() || target.is_function() {
         rv.set(v8::Boolean::new(scope, false).into());
@@ -926,7 +926,7 @@ pub fn install_value_families(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
     let phrase_kind: Local<v8::Value> = v8::Integer::new(scope, PRIV_ARR_SPEECH_PHRASE).into();
     if let Some(fn_v) = make_native_fn(
         scope,
-        cb_wm_has_fn,
+        cb_priv_has_fn,
         "__diting_isSpeechPhrase",
         1,
         Some(phrase_kind),
@@ -957,7 +957,7 @@ pub fn install_value_families(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
     let tf_kind: Local<v8::Value> = v8::Integer::new(scope, PRIV_ARR_TEXT_FORMAT).into();
     if let Some(fn_v) = make_native_fn(
         scope,
-        cb_wm_has_fn,
+        cb_priv_has_fn,
         "__diting_isTextFormat",
         1,
         Some(tf_kind),

@@ -5,20 +5,22 @@
 
 use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
 use super::convert::{illegal_invocation as illegal, throw_type_error as fail};
-use super::finalize_window::{wm_get, wm_set};
 use super::tail_canvas_range::install_tail_canvas_range;
 use super::tail_chrome157::install_tail_chrome157;
 use super::tail_dom_canvas::{
-    alloc_pair_slot, alloc_patch_slot, as_obj, check_brand, def_m_i32, ensure_to_string_tag,
-    get_fn, get_obj, install_tail_dom_canvas, new_wm, obj_create_proto, proto_of, require_args,
-    seat_ctor_last, seat_proto_str, wm_get_obj,
+    as_obj, check_brand, def_m_i32, ensure_to_string_tag, get_fn, get_obj, install_tail_dom_canvas,
+    obj_create_proto, proto_of, require_args, seat_ctor_last, seat_proto_str,
 };
 use super::tail_media_css::install_tail_media_css;
-use super::tail_transports::{def_wm_ro, install_tail_transports};
+use super::tail_transports::{def_priv_ro, install_tail_transports};
 use super::tail_xr_events::install_tail_xr_events;
-use super::v8_util::{ctx_obj, read_slot_arr, read_slot_obj, webidl_cb};
+use super::v8_util::{priv_get, priv_get_obj, priv_set, webidl_cb};
 use super::value_families::is_instance_of_global;
 use v8::Local;
+
+const PRIV_XSLT: &[u8] = b"diting#xslt";
+const PRIV_PSEUDO_SLOTS_STR: &str = "diting#pseudo_slots";
+const PRIV_PSEUDO_CACHE: &[u8] = b"diting#pseudo_cache";
 
 crate::webidl::v8_util::ext_refs!(=>
     cb_xslt_op, cb_iter_op, cb_elem_pseudo,
@@ -31,21 +33,19 @@ crate::webidl::v8_util::ext_refs!(=>
 fn xslt_use<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<v8::Object>,
-    wm_slot: i32,
     this: Local<v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
     if !check_brand(scope, global, this.into(), "XSLTProcessor") {
         return None;
     }
-    let wm = read_slot_obj(scope, global, wm_slot)?;
-    if let Some(o) = wm_get_obj(scope, wm, this.into()) {
+    if let Some(o) = priv_get_obj(scope, this, PRIV_XSLT) {
         return Some(o);
     }
     let rec = v8::Object::new(scope);
     let (nv, params) = (v8::null(scope), v8::Map::new(scope));
     set_prop(scope, rec, "sheet", nv.into());
     set_prop(scope, rec, "params", params.into());
-    wm_set(scope, wm, this.into(), rec.into());
+    priv_set(scope, this, PRIV_XSLT, rec.into());
     Some(rec)
 }
 
@@ -298,15 +298,15 @@ fn param_key<'s>(
     v8::String::new(scope, &format!("{ns_s}\0{nm_s}"))
 }
 
-// Data = (wm_slot << 3) | op:
+// Data = op:
 // 0=importStylesheet, 1=transformToDocument, 2=transformToFragment,
 // 3=setParameter, 4=getParameter, 5=removeParameter, 6=clearParameters, 7=reset
 webidl_cb!(fn cb_xslt_op(scope, global, args, mut rv) {
-    let packed = args.data().int32_value(scope).unwrap_or(-1);
-    let Some(rec) = xslt_use(scope, global, packed >> 3, args.this()) else {
+    let op = args.data().int32_value(scope).unwrap_or(-1);
+    let Some(rec) = xslt_use(scope, global, args.this()) else {
         return;
     };
-    match packed & 7 {
+    match op {
         0 => {
             if require_args(scope, &args, 1, "importStylesheet", "XSLTProcessor")
                 && check_dom_node(scope, args.get(0), "importStylesheet")
@@ -389,7 +389,7 @@ webidl_cb!(fn cb_xslt_op(scope, global, args, mut rv) {
             }
         }
         6 | 7 => {
-            if (packed & 7) == 7 {
+            if op == 7 {
                 let nv = v8::null(scope);
                 set_prop(scope, rec, "sheet", nv.into());
             }
@@ -561,19 +561,9 @@ webidl_cb!(fn cb_iter_op(scope, args, mut rv) {
 // ---------------------------------------------------------------------------
 
 webidl_cb!(fn cb_elem_pseudo(scope, global, args, mut rv) {
-    let idx = args.data().int32_value(scope).unwrap_or(-1);
-    let Some(pair) = read_slot_arr(scope, global, idx) else {
-        illegal(scope);
-        return;
-    };
-    let (Some(slots_wm), Some(cache_wm)) = (ctx_obj(scope, pair, 0), ctx_obj(scope, pair, 1))
-    else {
-        illegal(scope);
-        return;
-    };
     let parent = args.this();
     let on_el = is_instance_of_global(scope, global, parent.into(), "Element");
-    let pseudo_rec = wm_get_obj(scope, slots_wm, parent.into());
+    let pseudo_rec = priv_get_obj(scope, parent, PRIV_PSEUDO_SLOTS_STR.as_bytes());
     if !on_el && pseudo_rec.is_none() {
         illegal(scope);
         return;
@@ -598,11 +588,11 @@ webidl_cb!(fn cb_elem_pseudo(scope, global, args, mut rv) {
         rv.set(v8::null(scope).into());
         return;
     }
-    let map = wm_get(scope, cache_wm, parent.into())
+    let map = priv_get(scope, parent, PRIV_PSEUDO_CACHE)
         .and_then(|v| Local::<v8::Map>::try_from(v).ok())
         .unwrap_or_else(|| {
             let m = v8::Map::new(scope);
-            wm_set(scope, cache_wm, parent.into(), m.into());
+            priv_set(scope, parent, PRIV_PSEUDO_CACHE, m.into());
             m
         });
     if let Some(cached) = map.get(scope, ts.into()).filter(|v| !v.is_undefined()) {
@@ -625,7 +615,7 @@ webidl_cb!(fn cb_elem_pseudo(scope, global, args, mut rv) {
     set_prop(scope, rec, "type", ts.into());
     set_prop(scope, rec, "element", element);
     set_prop(scope, rec, "parent", parent.into());
-    wm_set(scope, slots_wm, obj.into(), rec.into());
+    priv_set(scope, obj, PRIV_PSEUDO_SLOTS_STR.as_bytes(), rec.into());
     let _ = map.set(scope, ts.into(), obj.into());
     rv.set(obj.into());
 });
@@ -635,37 +625,31 @@ webidl_cb!(fn cb_elem_pseudo(scope, global, args, mut rv) {
 // ---------------------------------------------------------------------------
 
 pub fn install_tail_members(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    let Some(wm) = new_wm(scope, global) else {
-        return;
-    };
-    install_tail_dom_canvas(scope, global, wm);
-    install_tail_canvas_range(scope, global, wm);
-    install_tail_media_css(scope, global, wm);
-    install_tail_transports(scope, global, wm);
+    install_tail_dom_canvas(scope, global);
+    install_tail_canvas_range(scope, global);
+    install_tail_media_css(scope, global);
+    install_tail_transports(scope, global);
     install_tail_chrome157(scope, global);
-    install_tail_xr_events(scope, global, wm);
+    install_tail_xr_events(scope, global);
 
     if let Some(xp) = proto_of(scope, global, "XSLTProcessor") {
-        if let Some(xwm) = new_wm(scope, global) {
-            let slot = alloc_patch_slot(scope, global, xwm.into());
-            for (op, name, len) in [
-                (0, "importStylesheet", 1),
-                (1, "transformToDocument", 1),
-                (2, "transformToFragment", 2),
-                (3, "setParameter", 3),
-                (4, "getParameter", 2),
-                (5, "removeParameter", 2),
-                (6, "clearParameters", 0),
-                (7, "reset", 0),
-            ] {
-                def_m_i32(scope, xp, name, len, cb_xslt_op, (slot << 3) | op);
-            }
-            seat_proto_str(
-                scope,
-                xp,
-                "clearParameters getParameter importStylesheet removeParameter reset setParameter transformToDocument transformToFragment constructor",
-            );
+        for (op, name, len) in [
+            (0, "importStylesheet", 1),
+            (1, "transformToDocument", 1),
+            (2, "transformToFragment", 2),
+            (3, "setParameter", 3),
+            (4, "getParameter", 2),
+            (5, "removeParameter", 2),
+            (6, "clearParameters", 0),
+            (7, "reset", 0),
+        ] {
+            def_m_i32(scope, xp, name, len, cb_xslt_op, op);
         }
+        seat_proto_str(
+            scope,
+            xp,
+            "clearParameters getParameter importStylesheet removeParameter reset setParameter transformToDocument transformToFragment constructor",
+        );
     }
     if let Some(ip) = proto_of(scope, global, "Iterator") {
         def_m_i32(scope, ip, "join", 1, cb_iter_op, 0);
@@ -675,15 +659,12 @@ pub fn install_tail_members(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
         proto_of(scope, global, "CSSPseudoElement"),
         proto_of(scope, global, "Element"),
     ) {
-        if let (Some(slots_wm), Some(cache_wm)) = (new_wm(scope, global), new_wm(scope, global)) {
-            for name in ["type", "element", "parent"] {
-                def_wm_ro(scope, global, cp, name, slots_wm, Some(name), None);
-            }
-            let pair_slot = alloc_pair_slot(scope, global, slots_wm.into(), cache_wm.into());
-            def_m_i32(scope, cp, "pseudo", 1, cb_elem_pseudo, pair_slot);
-            def_m_i32(scope, ep, "pseudo", 1, cb_elem_pseudo, pair_slot);
-            seat_ctor_last(scope, global, cp);
-            ensure_to_string_tag(scope, cp, "CSSPseudoElement");
+        for name in ["type", "element", "parent"] {
+            def_priv_ro(scope, cp, name, PRIV_PSEUDO_SLOTS_STR, name, None);
         }
+        def_m_i32(scope, cp, "pseudo", 1, cb_elem_pseudo, 0);
+        def_m_i32(scope, ep, "pseudo", 1, cb_elem_pseudo, 0);
+        seat_ctor_last(scope, global, cp);
+        ensure_to_string_tag(scope, cp, "CSSPseudoElement");
     }
 }

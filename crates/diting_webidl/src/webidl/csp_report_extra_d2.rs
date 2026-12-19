@@ -707,10 +707,11 @@ webidl_cb!(fn cb_csp_img_src_set(scope, args) {
     if !allowed {
         let sk = v8_str(scope, "src");
         let _ = call_method(scope, this, "setAttribute", &[sk.into(), val_v8_s.into()]);
-        if let Some(st) = prop_obj(scope, global, "__diting_imgState")
-            .and_then(|wm| call_method(scope, wm, "get", &[this.into()]))
-            .and_then(as_obj)
-        {
+        if let Some(st) = crate::webidl::v8_util::priv_get_obj(
+            scope,
+            this,
+            crate::webidl::htmlelem_img_win_d2::PRIV_IMG_STATE,
+        ) {
             set_prop_bool(scope, st, "complete", false);
         }
         if let Some(cb) = mk_runtime_fn(scope, cb_csp_img_error_dispatch, this.into(), 0) {

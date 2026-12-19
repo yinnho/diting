@@ -5,16 +5,22 @@
 
 use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
 use super::convert::throw_type_error as fail;
-use super::finalize_window::{make_native_fn, wm_get, wm_set, RawCb};
+use super::finalize_window::{make_native_fn, RawCb};
 use super::tail_dom_canvas::{
-    alloc_patch_slot, as_obj, check_brand, check_obj, def_m_i32, def_ro_i32, def_rw_if_missing,
-    define_accessor, ensure_to_string_tag, get_fn, get_obj, new_global, new_wm, obj_create_proto,
-    proto_of, require_args, seat_proto_str, to_number_or_fail, wm_get_obj,
+    as_obj, check_brand, check_obj, def_m_i32, def_ro_i32, def_rw_if_missing, define_accessor,
+    ensure_to_string_tag, get_fn, get_obj, new_global, obj_create_proto, proto_of, require_args,
+    seat_proto_str, to_number_or_fail,
 };
-use super::tail_transports::{def_brand_ro_const, def_wm_ro};
-use super::v8_util::{priv_key, read_slot_obj, webidl_cb};
+use super::tail_transports::{def_brand_ro_const, def_priv_ro};
+use super::v8_util::{priv_get, priv_get_obj, priv_key, priv_set, webidl_cb};
 use super::value_families::is_instance_of_global;
 use v8::{Local, Name, PropertyAttribute};
+
+const PRIV_WT_DG: &[u8] = b"diting#wt_dg";
+const PRIV_MSTP_STR: &str = "diting#mstp";
+const PRIV_TT_POLICY: &[u8] = b"diting#tt_policy";
+const PRIV_AT_ANIMS: &[u8] = b"diting#at_anims";
+const PRIV_TTRL_LIST: &[u8] = b"diting#ttrl_list";
 
 crate::webidl::v8_util::ext_refs!(=>
     cb_wt_dg_get, cb_wt_dg_set, cb_mstp_ctor, cb_tt_create_policy, cb_tt_policy_op,
@@ -53,10 +59,9 @@ pub(crate) fn make_ctor<'s>(
 fn wt_dg_open<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<v8::Object>,
-    wm: Local<v8::Object>,
     this: Local<v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    if let Some(o) = wm_get_obj(scope, wm, this.into()) {
+    if let Some(o) = priv_get_obj(scope, this, PRIV_WT_DG) {
         return Some(o);
     }
     let rec = v8::Object::new(scope);
@@ -67,18 +72,16 @@ fn wt_dg_open<'s>(
     set_prop(scope, rec, "writable", ws.into());
     set_prop(scope, rec, "inBuf", one.into());
     set_prop(scope, rec, "outBuf", one.into());
-    wm_set(scope, wm, this.into(), rec.into());
+    priv_set(scope, this, PRIV_WT_DG, rec.into());
     Some(rec)
 }
 
 const WT_DG_KEYS: [&str; 4] = ["readable", "writable", "inBuf", "outBuf"];
 
-// Data = (wm_slot << 3) | kind: 0..=3 WebTransportDatagramDuplexStream getters, 4 WebTransport.datagrams
+// Data = kind: 0..=3 WebTransportDatagramDuplexStream getters, 4 WebTransport.datagrams
 webidl_cb!(fn cb_wt_dg_get(scope, global, args, mut rv) {
     let this = args.this();
-    let packed = args.data().int32_value(scope).unwrap_or(0);
-    let wm_slot = packed >> 3;
-    let kind = (packed & 0x7) as usize;
+    let kind = args.data().int32_value(scope).unwrap_or(-1) as usize;
     if kind == 4 {
         if !check_obj(scope, this.into()) {
             return;
@@ -87,12 +90,10 @@ webidl_cb!(fn cb_wt_dg_get(scope, global, args, mut rv) {
             rv.set(v);
             return;
         }
-        if let (Some(wm), Some(d)) = (
-            read_slot_obj(scope, global, wm_slot),
-            proto_of(scope, global, "WebTransportDatagramDuplexStream")
-                .and_then(|p| obj_create_proto(scope, p)),
-        ) {
-            let _ = wt_dg_open(scope, global, wm, d);
+        if let Some(d) = proto_of(scope, global, "WebTransportDatagramDuplexStream")
+            .and_then(|p| obj_create_proto(scope, p))
+        {
+            let _ = wt_dg_open(scope, global, d);
             set_prop(scope, this, "_datagrams", d.into());
             rv.set(d.into());
         }
@@ -107,9 +108,7 @@ webidl_cb!(fn cb_wt_dg_get(scope, global, args, mut rv) {
         return;
     }
     if let Some(v) = WT_DG_KEYS.get(kind).and_then(|&key| {
-        read_slot_obj(scope, global, wm_slot)
-            .and_then(|wm| wt_dg_open(scope, global, wm, this))
-            .and_then(|rec| get_prop(scope, rec, key))
+        wt_dg_open(scope, global, this).and_then(|rec| get_prop(scope, rec, key))
     }) {
         rv.set(v);
     }
@@ -126,8 +125,8 @@ webidl_cb!(fn cb_wt_dg_set(scope, args) {
     ) {
         return;
     }
-    let packed = args.data().int32_value(scope).unwrap_or(0);
-    let (prop_name, key) = if (packed & 0x7) == 3 {
+    let kind = args.data().int32_value(scope).unwrap_or(0);
+    let (prop_name, key) = if kind == 3 {
         ("outgoingMaxBufferedDatagrams", "outBuf")
     } else {
         ("incomingMaxBufferedDatagrams", "inBuf")
@@ -146,9 +145,7 @@ webidl_cb!(fn cb_wt_dg_set(scope, args) {
         }
         (r as u32).max(1)
     };
-    if let Some(rec) =
-        read_slot_obj(scope, global, packed >> 3).and_then(|wm| wt_dg_open(scope, global, wm, this))
-    {
+    if let Some(rec) = wt_dg_open(scope, global, this) {
         let nv = v8::Integer::new_from_unsigned(scope, count);
         set_prop(scope, rec, key, nv.into());
     }
@@ -190,9 +187,7 @@ webidl_cb!(fn cb_mstp_ctor(scope, global, args, mut rv) {
         );
         return;
     }
-    let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
-    let (Some(wm), Some(o), Some(rs)) = (
-        read_slot_obj(scope, global, wm_slot),
+    let (Some(o), Some(rs)) = (
         proto_of(scope, global, "MediaStreamTrackProcessor")
             .and_then(|p| obj_create_proto(scope, p)),
         new_global(scope, global, "ReadableStream", &[]),
@@ -204,7 +199,7 @@ webidl_cb!(fn cb_mstp_ctor(scope, global, args, mut rv) {
     set_prop(scope, rec, "readable", rs.into());
     set_prop(scope, rec, "total", z.into());
     set_prop(scope, rec, "discarded", z.into());
-    wm_set(scope, wm, o.into(), rec.into());
+    priv_set(scope, o, PRIV_MSTP_STR.as_bytes(), rec.into());
     rv.set(o.into());
 });
 
@@ -320,10 +315,7 @@ webidl_cb!(fn cb_tt_create_policy(scope, global, args, mut rv) {
         set_prop(scope, rec, rec_k, val);
     }
     let _ = names_set.add(scope, name_s.into());
-    let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
-    if let Some(wm) = read_slot_obj(scope, global, wm_slot) {
-        wm_set(scope, wm, o.into(), rec.into());
-    }
+    priv_set(scope, o, PRIV_TT_POLICY, rec.into());
     let sym_k = v8_str(scope, "diting.tt.policy");
     let sym = v8::Symbol::for_key(scope, sym_k);
     let _ = o.define_own_property(
@@ -340,16 +332,15 @@ webidl_cb!(fn cb_tt_create_policy(scope, global, args, mut rv) {
     rv.set(o.into());
 });
 
-// Data = (wm_slot << 1) | op: 0=TrustedTypePolicy.name, 1=TrustedTypePolicy.createParserOptions
+// Data = op: 0=TrustedTypePolicy.name, 1=TrustedTypePolicy.createParserOptions
 webidl_cb!(fn cb_tt_policy_op(scope, global, args, mut rv) {
     let this = args.this();
     if !check_brand(scope, global, this.into(), "TrustedTypePolicy") {
         return;
     }
-    let packed = args.data().int32_value(scope).unwrap_or(0);
-    let rec =
-        read_slot_obj(scope, global, packed >> 1).and_then(|wm| wm_get_obj(scope, wm, this.into()));
-    if (packed & 1) == 0 {
+    let op = args.data().int32_value(scope).unwrap_or(0);
+    let rec = priv_get_obj(scope, this, PRIV_TT_POLICY);
+    if op == 0 {
         let name = rec
             .and_then(|r| get_prop(scope, r, "name"))
             .unwrap_or_else(|| v8::String::empty(scope).into());
@@ -399,29 +390,24 @@ webidl_cb!(fn cb_tt_policy_op(scope, global, args, mut rv) {
 // 4. AnimationTrigger / TimelineTrigger / TimelineTriggerRangeList
 // ---------------------------------------------------------------------------
 
-fn at_anims<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    wm: Local<v8::Object>,
-    this: Local<v8::Object>,
-) -> Local<'s, v8::Array> {
+fn at_anims<'s>(scope: &mut v8::PinScope<'s, '_>, this: Local<v8::Object>) -> Local<'s, v8::Array> {
     if let Some(a) =
-        wm_get(scope, wm, this.into()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        priv_get(scope, this, PRIV_AT_ANIMS).and_then(|v| Local::<v8::Array>::try_from(v).ok())
     {
         return a;
     }
     let arr = v8::Array::new(scope, 0);
-    wm_set(scope, wm, this.into(), arr.into());
+    priv_set(scope, this, PRIV_AT_ANIMS, arr.into());
     arr
 }
 
-// Data = (at_slot << 2) | op: 0=addAnimation, 1=removeAnimation, 2=getAnimations
+// Data = op: 0=addAnimation, 1=removeAnimation, 2=getAnimations
 webidl_cb!(fn cb_at_method(scope, global, args, mut rv) {
     let this = args.this();
     if !check_brand(scope, global, this.into(), "AnimationTrigger") {
         return;
     }
-    let packed = args.data().int32_value(scope).unwrap_or(0);
-    let op = packed & 3;
+    let op = args.data().int32_value(scope).unwrap_or(-1);
     if op == 0 || op == 1 {
         let (method, need) = if op == 0 {
             ("addAnimation", 2)
@@ -452,10 +438,7 @@ webidl_cb!(fn cb_at_method(scope, global, args, mut rv) {
                 return;
             }
         }
-        let Some(wm) = read_slot_obj(scope, global, packed >> 2) else {
-            return;
-        };
-        let arr = at_anims(scope, wm, this);
+        let arr = at_anims(scope, this);
         let found = (0..arr.length()).find(|&i| {
             arr.get_index(scope, i)
                 .is_some_and(|v| v.strict_equals(anim))
@@ -469,10 +452,7 @@ webidl_cb!(fn cb_at_method(scope, global, args, mut rv) {
             let _ = call_method(scope, arr.into(), "splice", &[idx.into(), one.into()]);
         }
     } else if op == 2 {
-        let Some(wm) = read_slot_obj(scope, global, packed >> 2) else {
-            return;
-        };
-        let arr = at_anims(scope, wm, this);
+        let arr = at_anims(scope, this);
         let out = v8::Array::new(scope, arr.length() as i32);
         for i in 0..arr.length() {
             if let Some(v) = arr.get_index(scope, i) {
@@ -483,26 +463,22 @@ webidl_cb!(fn cb_at_method(scope, global, args, mut rv) {
     }
 });
 
-// Data = (slot << 2) | op: 0=TTRL.item, 1=TTRL.forEach, 2=TTRL iter, 3=TimelineTrigger.ranges
+// Data = op: 0=TTRL.item, 1=TTRL.forEach, 2=TTRL iter, 3=TimelineTrigger.ranges
 webidl_cb!(fn cb_ttrl_method(scope, global, args, mut rv) {
-    let packed = args.data().int32_value(scope).unwrap_or(-1);
-    let op = packed & 3;
+    let op = args.data().int32_value(scope).unwrap_or(-1);
     let this = args.this();
     if op == 3 {
         if !check_brand(scope, global, this.into(), "TimelineTrigger") {
             return;
         }
-        let Some(wm) = read_slot_obj(scope, global, packed >> 2) else {
-            return;
-        };
-        if let Some(v) = wm_get(scope, wm, this.into()).filter(|v| !v.is_undefined()) {
+        if let Some(v) = priv_get(scope, this, PRIV_TTRL_LIST) {
             rv.set(v);
             return;
         }
         if let Some(list) = proto_of(scope, global, "TimelineTriggerRangeList")
             .and_then(|lp| obj_create_proto(scope, lp))
         {
-            wm_set(scope, wm, this.into(), list.into());
+            priv_set(scope, this, PRIV_TTRL_LIST, list.into());
             rv.set(list.into());
         }
         return;
@@ -543,29 +519,23 @@ pub(super) fn install_tail_chrome157(scope: &mut v8::PinScope<'_, '_>, global: L
         proto_of(scope, global, "WebTransportDatagramDuplexStream"),
         proto_of(scope, global, "WebTransport"),
     ) {
-        if let Some(dg_wm) = new_wm(scope, global) {
-            let wm_slot = alloc_patch_slot(scope, global, dg_wm.into());
-            for (i, name, rw) in [
-                (0, "readable", false),
-                (1, "writable", false),
-                (2, "incomingMaxBufferedDatagrams", true),
-                (3, "outgoingMaxBufferedDatagrams", true),
-            ] {
-                let tag = (wm_slot << 3) | i;
-                if rw {
-                    let d = v8::Integer::new(scope, tag);
-                    def_rw_if_missing(scope, dgp, name, cb_wt_dg_get, cb_wt_dg_set, Some(d.into()));
-                } else {
-                    def_ro_i32(scope, dgp, name, cb_wt_dg_get, tag);
-                }
+        for (i, name, rw) in [
+            (0, "readable", false),
+            (1, "writable", false),
+            (2, "incomingMaxBufferedDatagrams", true),
+            (3, "outgoingMaxBufferedDatagrams", true),
+        ] {
+            if rw {
+                let d = v8::Integer::new(scope, i);
+                def_rw_if_missing(scope, dgp, name, cb_wt_dg_get, cb_wt_dg_set, Some(d.into()));
+            } else {
+                def_ro_i32(scope, dgp, name, cb_wt_dg_get, i);
             }
-            let d4 = v8::Integer::new(scope, (wm_slot << 3) | 4);
-            if let Some(g) =
-                make_native_fn(scope, cb_wt_dg_get, "get datagrams", 0, Some(d4.into()))
-            {
-                let dk: Local<Name> = v8_str(scope, "datagrams").into();
-                define_accessor(scope, wtp, dk, Some(g), None);
-            }
+        }
+        let d4 = v8::Integer::new(scope, 4);
+        if let Some(g) = make_native_fn(scope, cb_wt_dg_get, "get datagrams", 0, Some(d4.into())) {
+            let dk: Local<Name> = v8_str(scope, "datagrams").into();
+            define_accessor(scope, wtp, dk, Some(g), None);
         }
     }
 
@@ -573,48 +543,33 @@ pub(super) fn install_tail_chrome157(scope: &mut v8::PinScope<'_, '_>, global: L
         proto_of(scope, global, "MediaStreamTrackProcessor"),
         proto_of(scope, global, "MediaStreamTrack"),
     ) {
-        if let Some(ms_wm) = new_wm(scope, global) {
-            let ms_slot = alloc_patch_slot(scope, global, ms_wm.into());
-            let wsmi = v8::Integer::new(scope, ms_slot);
-            if let Some(ctor) = make_ctor(
+        if let Some(ctor) = make_ctor(scope, cb_mstp_ctor, "MediaStreamTrackProcessor", 1, None) {
+            set_prop(scope, ctor.into(), "prototype", p.into());
+            let (ck, gk) = (
+                v8_str(scope, "constructor"),
+                v8_str(scope, "MediaStreamTrackProcessor"),
+            );
+            let _ =
+                p.define_own_property(scope, ck.into(), ctor.into(), PropertyAttribute::DONT_ENUM);
+            let _ = global.define_own_property(
                 scope,
-                cb_mstp_ctor,
-                "MediaStreamTrackProcessor",
-                1,
-                Some(wsmi.into()),
-            ) {
-                set_prop(scope, ctor.into(), "prototype", p.into());
-                let (ck, gk) = (
-                    v8_str(scope, "constructor"),
-                    v8_str(scope, "MediaStreamTrackProcessor"),
-                );
-                let _ = p.define_own_property(
+                gk.into(),
+                ctor.into(),
+                PropertyAttribute::DONT_ENUM,
+            );
+            for (prop, key) in [
+                ("readable", "readable"),
+                ("totalFrames", "total"),
+                ("discardedFrames", "discarded"),
+            ] {
+                def_priv_ro(
                     scope,
-                    ck.into(),
-                    ctor.into(),
-                    PropertyAttribute::DONT_ENUM,
+                    p,
+                    prop,
+                    PRIV_MSTP_STR,
+                    key,
+                    Some("MediaStreamTrackProcessor"),
                 );
-                let _ = global.define_own_property(
-                    scope,
-                    gk.into(),
-                    ctor.into(),
-                    PropertyAttribute::DONT_ENUM,
-                );
-                for (prop, key) in [
-                    ("readable", "readable"),
-                    ("totalFrames", "total"),
-                    ("discardedFrames", "discarded"),
-                ] {
-                    def_wm_ro(
-                        scope,
-                        global,
-                        p,
-                        prop,
-                        ms_wm,
-                        Some(key),
-                        Some("MediaStreamTrackProcessor"),
-                    );
-                }
             }
         }
     }
@@ -625,19 +580,9 @@ pub(super) fn install_tail_chrome157(scope: &mut v8::PinScope<'_, '_>, global: L
         proto_of(scope, global, "TrustedHTMLParserOptions"),
     ) {
         ensure_to_string_tag(scope, op, "TrustedHTMLParserOptions");
-        if let Some(tt_wm) = new_wm(scope, global) {
-            let wm_slot = alloc_patch_slot(scope, global, tt_wm.into());
-            def_m_i32(scope, fp, "createPolicy", 1, cb_tt_create_policy, wm_slot);
-            def_ro_i32(scope, pp, "name", cb_tt_policy_op, wm_slot << 1);
-            def_m_i32(
-                scope,
-                pp,
-                "createParserOptions",
-                0,
-                cb_tt_policy_op,
-                (wm_slot << 1) | 1,
-            );
-        }
+        def_m_i32(scope, fp, "createPolicy", 1, cb_tt_create_policy, 0);
+        def_ro_i32(scope, pp, "name", cb_tt_policy_op, 0);
+        def_m_i32(scope, pp, "createParserOptions", 0, cb_tt_policy_op, 1);
     }
 
     if let (Some(atp), Some(ttp), Some(lp), Some(_)) = (
@@ -646,45 +591,41 @@ pub(super) fn install_tail_chrome157(scope: &mut v8::PinScope<'_, '_>, global: L
         proto_of(scope, global, "TimelineTriggerRangeList"),
         proto_of(scope, global, "Animation"),
     ) {
-        if let (Some(at_wm), Some(list_wm)) = (new_wm(scope, global), new_wm(scope, global)) {
-            let at_slot = alloc_patch_slot(scope, global, at_wm.into());
-            for (op, name, len) in [
-                (0, "addAnimation", 2),
-                (1, "removeAnimation", 1),
-                (2, "getAnimations", 0),
-            ] {
-                def_m_i32(scope, atp, name, len, cb_at_method, (at_slot << 2) | op);
-            }
-            let list_slot = alloc_patch_slot(scope, global, list_wm.into());
-            def_ro_i32(scope, ttp, "ranges", cb_ttrl_method, (list_slot << 2) | 3);
-            let z = v8::Integer::new(scope, 0);
-            def_brand_ro_const(
-                scope,
-                global,
-                "TimelineTriggerRangeList",
-                "length",
-                z.into(),
-            );
-            for (name, len, op) in [
-                ("item", 1, 0),
-                ("forEach", 1, 1),
-                ("entries", 0, 2),
-                ("keys", 0, 2),
-                ("values", 0, 2),
-            ] {
-                def_m_i32(scope, lp, name, len, cb_ttrl_method, op);
-            }
-            seat_proto_str(
-                scope,
-                atp,
-                "addAnimation getAnimations removeAnimation constructor",
-            );
-            seat_proto_str(scope, ttp, "ranges constructor");
-            seat_proto_str(
-                scope,
-                lp,
-                "entries keys values forEach length item constructor",
-            );
+        for (op, name, len) in [
+            (0, "addAnimation", 2),
+            (1, "removeAnimation", 1),
+            (2, "getAnimations", 0),
+        ] {
+            def_m_i32(scope, atp, name, len, cb_at_method, op);
         }
+        def_ro_i32(scope, ttp, "ranges", cb_ttrl_method, 3);
+        let z = v8::Integer::new(scope, 0);
+        def_brand_ro_const(
+            scope,
+            global,
+            "TimelineTriggerRangeList",
+            "length",
+            z.into(),
+        );
+        for (name, len, op) in [
+            ("item", 1, 0),
+            ("forEach", 1, 1),
+            ("entries", 0, 2),
+            ("keys", 0, 2),
+            ("values", 0, 2),
+        ] {
+            def_m_i32(scope, lp, name, len, cb_ttrl_method, op);
+        }
+        seat_proto_str(
+            scope,
+            atp,
+            "addAnimation getAnimations removeAnimation constructor",
+        );
+        seat_proto_str(scope, ttp, "ranges constructor");
+        seat_proto_str(
+            scope,
+            lp,
+            "entries keys values forEach length item constructor",
+        );
     }
 }

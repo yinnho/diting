@@ -1,4 +1,4 @@
-//! Phase D1p: Native `CryptoKey` slots/WeakMap, base64url helpers, `offThread` async bridge,
+//! Phase D1p: Native `CryptoKey` private slots, base64url helpers, `offThread` async bridge,
 //! and shared Chrome 157 parameter / usage / JWK validation.
 
 use std::collections::HashSet;
@@ -8,11 +8,12 @@ use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
 use super::canvas2d_elem_d1o::get_ops_obj;
 use super::event_hooks_d1j::is_instance_of_ctor;
 use super::fetch_helpers_d1j::{read_bytes_from_val, vec_to_u8_array};
-use super::finalize_window::{wm_get, wm_set};
 use super::v8_util::{
-    as_arr, as_obj, idx_bool, idx_fn, prop_arr, prop_fn, prop_obj, set_prop_bool, set_prop_str,
-    webidl_cb,
+    as_arr, as_obj, idx_bool, idx_fn, priv_get, priv_set, prop_arr, prop_fn, prop_obj,
+    set_prop_bool, set_prop_str, webidl_cb,
 };
+
+const PRIV_CRYPTO_KEY_MAT: &[u8] = b"diting#crypto_key_mat";
 use super::webrtc_media_d1n::lift_slot;
 
 crate::webidl::v8_util::ext_refs!(cb_offthread_ok, cb_offthread_err);
@@ -331,15 +332,8 @@ pub(super) fn enforce_opt_ulong<'s>(
 }
 
 // ============================================================================
-// CryptoKey & keyMaterial WeakMap
+// CryptoKey & private keyMaterial slot
 // ============================================================================
-
-pub(super) fn km_wm<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-) -> Option<Local<'s, v8::Object>> {
-    prop_obj(scope, global, "__diting_subtle_km")
-}
 
 pub(super) fn is_crypto_key(
     scope: &mut v8::PinScope<'_, '_>,
@@ -381,9 +375,7 @@ pub(super) fn make_key<'s>(
     let _ = call_method(scope, oc, "freeze", &[u_arr.into()]);
     set_prop(scope, ks, "usages", u_arr.into());
 
-    if let Some(wm) = km_wm(scope, global) {
-        wm_set(scope, wm, k.into(), material);
-    }
+    priv_set(scope, k, PRIV_CRYPTO_KEY_MAT, material);
     Some(k)
 }
 
@@ -400,16 +392,8 @@ pub(super) fn key_material<'s>(
             "InvalidAccessError",
         ));
     }
-    let Some(wm) = km_wm(scope, global) else {
-        return Err(sc_dom_err(
-            scope,
-            global,
-            "Argument is not a valid CryptoKey",
-            "InvalidAccessError",
-        ));
-    };
-    wm_get(scope, wm, key)
-        .filter(|v| !v.is_undefined())
+    as_obj(key)
+        .and_then(|o| priv_get(scope, o, PRIV_CRYPTO_KEY_MAT))
         .ok_or_else(|| {
             sc_dom_err(
                 scope,

@@ -5,56 +5,39 @@
 //! Split out of `html_controls_d1n.rs` and shared with `htmlelem_form_iframe_d2.rs`.
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, v8_str};
-use super::dom_shims_d1c::install_hidden_val;
-use super::finalize_window::{wm_get, wm_set};
-use super::v8_util::{as_obj, idx_obj, prop_bool, prop_fn, prop_i32, prop_obj, prop_str, prop_u32};
+use super::v8_util::{
+    as_obj, idx_obj, priv_delete, priv_get, priv_set, prop_bool, prop_i32, prop_obj, prop_str,
+    prop_u32,
+};
 use v8::Local;
 
-fn ensure_provenance_wm<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    name: &str,
-) -> Option<Local<'s, v8::Object>> {
-    if let Some(wm) = prop_obj(scope, global, name).filter(|_| true) {
-        return Some(wm);
-    }
-    let wm_ctor = prop_fn(scope, global, "WeakMap")?;
-    let wm = wm_ctor.new_instance(scope, &[])?;
-    install_hidden_val(scope, global, name, wm.into());
-    super::htmlelem_core_d2::push_hide_list(scope, global, name);
-    Some(wm)
-}
+const PRIV_USER_EDITED: &[u8] = b"diting#user_edited";
+const PRIV_BAD_INPUT: &[u8] = b"diting#bad_input";
+const PRIV_FILE_LIST_CACHE: &[u8] = b"diting#file_list_cache";
 
 pub(super) fn mark_user_edit(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
     raw_text: &str,
 ) {
-    if let Some(wm) = ensure_provenance_wm(scope, global, "__diting_userEditedWm") {
-        let tr = v8::Boolean::new(scope, true);
-        wm_set(scope, wm, el.into(), tr.into());
-    }
+    let tr = v8::Boolean::new(scope, true);
+    priv_set(scope, el, PRIV_USER_EDITED, tr.into());
     let is_num = get_prop(scope, el, "localName")
         .is_some_and(|v| v.to_rust_string_lossy(scope) == "input")
         && get_prop(scope, el, "type").is_some_and(|v| v.to_rust_string_lossy(scope) == "number");
-    if let Some(bwm) = ensure_provenance_wm(scope, global, "__diting_badInputWm") {
-        let bad = is_num && !raw_text.is_empty() && parse_html_float(raw_text).is_none();
-        let bv = v8::Boolean::new(scope, bad);
-        wm_set(scope, bwm, el.into(), bv.into());
-    }
+    let bad = is_num && !raw_text.is_empty() && parse_html_float(raw_text).is_none();
+    let bv = v8::Boolean::new(scope, bad);
+    priv_set(scope, el, PRIV_BAD_INPUT, bv.into());
 }
 
 pub(crate) fn clear_user_edit(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
 ) {
-    for name in ["__diting_userEditedWm", "__diting_badInputWm"] {
-        if let Some(wm) = prop_obj(scope, global, name) {
-            let _ = call_method(scope, wm, "delete", &[el.into()]);
-        }
-    }
+    priv_delete(scope, el, PRIV_USER_EDITED);
+    priv_delete(scope, el, PRIV_BAD_INPUT);
 }
 
 pub(crate) fn set_checked_clean_after_reset(
@@ -80,22 +63,18 @@ pub(super) fn is_checked_clean_after_reset(
 
 pub(super) fn is_user_edited(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
 ) -> bool {
-    prop_obj(scope, global, "__diting_userEditedWm")
-        .and_then(|wm| wm_get(scope, wm, el.into()))
-        .is_some_and(|v| v.boolean_value(scope))
+    priv_get(scope, el, PRIV_USER_EDITED).is_some_and(|v| v.boolean_value(scope))
 }
 
 pub(super) fn is_bad_input(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
 ) -> bool {
-    prop_obj(scope, global, "__diting_badInputWm")
-        .and_then(|wm| wm_get(scope, wm, el.into()))
-        .is_some_and(|v| v.boolean_value(scope))
+    priv_get(scope, el, PRIV_BAD_INPUT).is_some_and(|v| v.boolean_value(scope))
 }
 
 pub(super) fn sanitize_input_on_type_change(
@@ -132,26 +111,23 @@ pub(super) fn sanitize_input_on_type_change(
 
 pub(super) fn cache_file_list<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
     set_val: Option<Local<'s, v8::Value>>,
 ) -> Option<Local<'s, v8::Value>> {
-    let wm = ensure_provenance_wm(scope, global, "__diting_fileListCacheWm")?;
     if let Some(v) = set_val {
-        wm_set(scope, wm, el.into(), v);
+        priv_set(scope, el, PRIV_FILE_LIST_CACHE, v);
         return Some(v);
     }
-    wm_get(scope, wm, el.into()).filter(|v| v.is_object())
+    priv_get(scope, el, PRIV_FILE_LIST_CACHE).filter(|v| v.is_object())
 }
 
 pub(crate) fn clear_cached_file_list(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
 ) {
-    if let Some(wm) = prop_obj(scope, global, "__diting_fileListCacheWm") {
-        let _ = call_method(scope, wm, "delete", &[el.into()]);
-    }
+    priv_delete(scope, el, PRIV_FILE_LIST_CACHE);
 }
 
 pub(super) fn get_or_build_file_list<'s>(

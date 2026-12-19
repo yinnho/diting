@@ -9,7 +9,7 @@ use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str}
 use super::crypto_keys_d1p::set_bool;
 use super::dom_shims_d1c::install_hidden_val;
 use super::finalize_window::{
-    alloc_patch_slot, make_native_fn, mark_native, new_weak_map, read_patch_slot, wm_set, RawCb,
+    alloc_patch_slot, make_native_fn, mark_native, read_patch_slot, RawCb,
 };
 use super::htmlelem_core_d2::push_hide_list;
 use super::htmlelem_media_img_d2::{base64_encode_u8, dispatch_simple_ev};
@@ -17,9 +17,17 @@ use super::svg_values_d1q::{
     el_get_attr, el_set_attr, get_num, set_num, svg_dacc, svg_proto, svg_throw_type,
 };
 use super::v8_util::{
-    as_arr, as_obj, idx_bool, idx_f64, idx_obj, idx_str_lossy, prop_arr, prop_bool, prop_fn,
-    prop_i32, prop_obj, prop_set, prop_to_str, prop_u32, webidl_cb,
+    as_arr, as_obj, idx_bool, idx_f64, idx_obj, idx_str_lossy, priv_get, priv_set, prop_arr,
+    prop_bool, prop_fn, prop_i32, prop_obj, prop_set, prop_to_str, prop_u32, webidl_cb,
 };
+
+pub(crate) const PRIV_IMG_STATE: &[u8] = b"diting#img_state";
+
+webidl_cb!(pub(super) fn cb_img_state_lookup(scope, args, mut rv) {
+    if let Some(val) = as_obj(args.get(0)).and_then(|o| priv_get(scope, o, PRIV_IMG_STATE)) {
+        rv.set(val);
+    }
+});
 
 // ---------- Image & Audio ---------------------------------------------------
 
@@ -394,12 +402,11 @@ webidl_cb!(pub(super) fn cb_img_st_load(scope, args) {
 
 fn attach_img_state_impl<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     img: Local<'_, v8::Object>,
     w_arg: Local<'_, v8::Value>,
     h_arg: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
-    let wm = prop_obj(scope, global, "__diting_imgState")?;
     let st = v8::Object::new(scope);
     set_bool(scope, st, "complete", true);
     set_num(scope, st, "naturalWidth", 0.0);
@@ -428,7 +435,7 @@ fn attach_img_state_impl<'s>(
     {
         set_prop(scope, st, "load", load_fn.into());
     }
-    wm_set(scope, wm, img.into(), st.into());
+    priv_set(scope, img, PRIV_IMG_STATE, st.into());
     Some(st)
 }
 
@@ -736,8 +743,11 @@ pub(super) fn install_image_audio_and_body_win(
 ) {
     // Image & Audio
     if get_prop(scope, global, "Image").is_none_or(|v| v.is_undefined()) {
-        if let Some(wm) = new_weak_map(scope, global) {
-            install_hidden_val(scope, global, "__diting_imgState", wm.into());
+        // Bridge object exposing `.get(el)` over PRIV_IMG_STATE for page/load.rs (retired in Track F1).
+        if let Some(gf) = make_native_fn(scope, cb_img_state_lookup, "get", 1, None) {
+            let bridge = v8::Object::new(scope);
+            set_prop(scope, bridge, "get", gf.into());
+            install_hidden_val(scope, global, "__diting_imgState", bridge.into());
         }
         if let Some(af) = make_native_fn(scope, cb_attach_img_state_fn, "", 3, None) {
             install_hidden_val(scope, global, "__diting_attachImgState", af.into());

@@ -8,10 +8,11 @@
 
 use super::audio_nodes_d1n::def_acc_on;
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
-use super::finalize_window::{
-    alloc_patch_slot, make_native_fn, new_weak_map, read_patch_slot, wm_get, wm_set,
-};
+use super::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot};
+use super::v8_util::{priv_delete, priv_get, priv_set};
 use v8::{Local, PropertyAttribute};
+
+const PRIV_ACTIVE_VT: &[u8] = b"diting#active_vt";
 
 const COMMANDS: [&str; 43] = [
     "backcolor",
@@ -479,15 +480,11 @@ webidl_cb!(fn cb_vt_clear(scope, args) {
     let Some(cfg) = as_arr(args.data()) else {
         return;
     };
-    let (Some(wm), Some(el), Some(vt)) = (
-        idx_obj(scope, cfg, 0),
-        cfg.get_index(scope, 1),
-        cfg.get_index(scope, 2),
-    ) else {
+    let (Some(el), Some(vt)) = (idx_obj(scope, cfg, 0), cfg.get_index(scope, 1)) else {
         return;
     };
-    if wm_get(scope, wm, el).is_some_and(|cur| cur.strict_equals(vt)) {
-        let _ = call_method(scope, wm, "delete", &[el]);
+    if priv_get(scope, el, PRIV_ACTIVE_VT).is_some_and(|cur| cur.strict_equals(vt)) {
+        priv_delete(scope, el, PRIV_ACTIVE_VT);
     }
 });
 
@@ -563,28 +560,23 @@ webidl_cb!(fn cb_vt_start(scope, global, args, mut rv) {
         if let Some(vt) = make_transition(scope, global, args.get(0), root) {
             rv.set(vt.into());
         }
-    } else if let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) {
+    } else if let Some(vt) = make_transition(scope, global, args.get(0), this.into()) {
         // Element.prototype.startViewTransition
-        if let Some(vt) = make_transition(scope, global, args.get(0), this.into()) {
-            wm_set(scope, wm, this.into(), vt.into());
-            if let Some(fin) = prop_obj(scope, vt, "finished") {
-                let cfg = v8::Array::new(scope, 3);
-                cfg.set_index(scope, 0, wm.into());
-                cfg.set_index(scope, 1, this.into());
-                cfg.set_index(scope, 2, vt.into());
-                if let Some(cl) = make_native_fn(scope, cb_vt_clear, "", 0, Some(cfg.into())) {
-                    let _ = call_method(scope, fin, "then", &[cl.into(), cl.into()]);
-                }
+        priv_set(scope, this, PRIV_ACTIVE_VT, vt.into());
+        if let Some(fin) = prop_obj(scope, vt, "finished") {
+            let cfg = v8::Array::new(scope, 2);
+            cfg.set_index(scope, 0, this.into());
+            cfg.set_index(scope, 1, vt.into());
+            if let Some(cl) = make_native_fn(scope, cb_vt_clear, "", 0, Some(cfg.into())) {
+                let _ = call_method(scope, fin, "then", &[cl.into(), cl.into()]);
             }
-            rv.set(vt.into());
         }
+        rv.set(vt.into());
     }
 });
 
 webidl_cb!(fn cb_vt_active_get(scope, args, mut rv) {
-    let val = read_patch_slot(scope, args.data())
-        .and_then(as_obj)
-        .and_then(|wm| wm_get(scope, wm, args.this().into()))
+    let val = priv_get(scope, args.this(), PRIV_ACTIVE_VT)
         .filter(|v| v.boolean_value(scope))
         .unwrap_or_else(|| v8::null(scope).into());
     rv.set(val);
@@ -882,8 +874,6 @@ pub(super) fn install_webgaps_core(
     }
 
     // 3. View Transitions
-    let el_vt_slot =
-        new_weak_map(scope, global).map(|wm| alloc_patch_slot(scope, global, wm.into()));
     if let Some(dp) = prop_obj(scope, global, "Document")
         .and_then(|c| get_prop(scope, c, "prototype"))
         .and_then(as_obj)
@@ -909,26 +899,21 @@ pub(super) fn install_webgaps_core(
             }
         }
     }
-    if let (Some(ep), Some(vt_slot)) = (
-        prop_obj(scope, global, "Element")
-            .and_then(|c| get_prop(scope, c, "prototype"))
-            .and_then(as_obj),
-        el_vt_slot,
-    ) {
+    if let Some(ep) = prop_obj(scope, global, "Element")
+        .and_then(|c| get_prop(scope, c, "prototype"))
+        .and_then(as_obj)
+    {
         if !get_prop(scope, ep, "startViewTransition").is_some_and(|v| v.is_function()) {
+            let el_flag: Local<v8::Value> = v8::Integer::new(scope, 1).into();
             if let Some(sf) =
-                make_native_fn(scope, cb_vt_start, "startViewTransition", 0, Some(vt_slot))
+                make_native_fn(scope, cb_vt_start, "startViewTransition", 0, Some(el_flag))
             {
                 let _ = call_global(scope, global, "_markNative", &[sf.into()]);
                 set_prop(scope, ep, "startViewTransition", sf.into());
             }
-            if let Some(gf) = make_native_fn(
-                scope,
-                cb_vt_active_get,
-                "get activeViewTransition",
-                0,
-                Some(vt_slot),
-            ) {
+            if let Some(gf) =
+                make_native_fn(scope, cb_vt_active_get, "get activeViewTransition", 0, None)
+            {
                 let _ = call_global(scope, global, "_markNative", &[gf.into()]);
                 def_acc_on(scope, global, ep, "activeViewTransition", gf, None);
             }

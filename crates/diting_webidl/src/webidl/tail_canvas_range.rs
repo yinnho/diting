@@ -451,7 +451,6 @@ webidl_cb!(fn cb_opaque_method(scope, global, args, mut rv) {
 pub(super) fn install_tail_canvas_range(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<v8::Object>,
-    wm: Local<v8::Object>,
 ) {
     if let Some(cp) = proto_of(scope, global, "HTMLCanvasElement") {
         def_m_i32(scope, cp, "captureStream", 0, cb_canvas_method, 9);
@@ -467,7 +466,6 @@ pub(super) fn install_tail_canvas_range(
         install_on_handlers(
             scope,
             global,
-            wm,
             "HTMLCanvasElement",
             &["paint", "elementgeometryupdate"],
         );

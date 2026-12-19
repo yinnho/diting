@@ -10,10 +10,7 @@ use super::finalize::{obj_helpers, ObjHelpers};
 use super::finalize_window::{define_accessor as raw_define_accessor, make_native_fn, RawCb};
 use super::htmlelement_api::{get_own_desc, has_own};
 use super::tail_media_css::def_slot_lazy;
-use super::v8_util::{
-    ctx_obj, priv_get_obj, priv_get_val_obj, priv_set_val, read_slot_arr, read_slot_obj,
-    rejected_promise, webidl_cb,
-};
+use super::v8_util::{priv_get_obj, priv_get_val_obj, priv_set_val, rejected_promise, webidl_cb};
 use super::value_families::{
     define_method_on as raw_define_method_on, is_instance_of_global,
     require_args as raw_require_args,
@@ -30,8 +27,8 @@ crate::webidl::v8_util::ext_refs!(=>
 // ---------------------------------------------------------------------------
 
 pub(super) use super::v8_util::{
-    alloc_slot as alloc_patch_slot, as_obj, get_slot as read_patch_slot, new_wm, prop_fn as get_fn,
-    prop_obj as get_obj, wm_get_obj,
+    alloc_slot as alloc_patch_slot, as_obj, get_slot as read_patch_slot, prop_fn as get_fn,
+    prop_obj as get_obj,
 };
 
 pub(super) fn define_accessor(
@@ -141,7 +138,6 @@ const PRIV_TAIL_BAG: &[u8] = b"diting#tail_bag";
 
 pub(super) fn get_or_init_bag<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    _wm: Local<v8::Object>,
     this: Local<v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
     if let Some(o) = priv_get_val_obj(scope, this, PRIV_TAIL_BAG) {
@@ -157,11 +153,10 @@ pub(super) fn get_or_init_bag<'s>(
 
 pub(super) fn bag_sub<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    wm: Local<v8::Object>,
     this: Local<v8::Value>,
     sub: &str,
 ) -> Option<Local<'s, v8::Object>> {
-    let bag = get_or_init_bag(scope, wm, this)?;
+    let bag = get_or_init_bag(scope, this)?;
     get_obj(scope, bag, sub)
 }
 
@@ -477,25 +472,21 @@ pub(super) fn alloc_pair_slot(
 pub(super) fn install_on_handlers(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<v8::Object>,
-    wm: Local<v8::Object>,
     cn: &str,
     types: &[&str],
 ) {
     let Some(proto) = proto_of(scope, global, cn) else {
         return;
     };
-    let nv: Local<v8::Value> = v8::null(scope).into();
     for &t in types {
-        let tk = v8_str(scope, t);
-        let slot = alloc_tuple_slot(scope, global, &[wm.into(), tk.into(), nv]);
-        let data = v8::Integer::new(scope, slot << 1);
+        let tk: Local<v8::Value> = v8_str(scope, t).into();
         def_rw_if_missing(
             scope,
             proto,
             &format!("on{t}"),
             cb_bag_get,
             cb_bag_set,
-            Some(data.into()),
+            Some(tk),
         );
     }
 }
@@ -569,28 +560,31 @@ webidl_cb!(fn cb_tail_const_get(scope, global, args, mut rv) {
     }
 });
 
-// Unified bag getter/setter. Data = (cfg_slot << 1) | is_vbag, cfg = [wm, key, default]:
-//   is_vbag == 0 -> event-handler "h" sub-bag (getter returns fn|null; setter stores fn|null)
-//   is_vbag == 1 -> value "v" sub-bag (getter returns val|def; setter = ShadowRoot.referenceTarget)
-webidl_cb!(fn cb_bag_get(scope, global, args, mut rv) {
+// Unified bag getter/setter. Data:
+//   String -> event-handler "h" sub-bag (getter returns fn|null; setter stores fn|null)
+//   Smi 0  -> AudioContext.sinkId in "v" sub-bag (default "")
+//   Smi 1  -> ShadowRoot.referenceTarget ("rt") in "v" sub-bag (default null)
+webidl_cb!(fn cb_bag_get(scope, args, mut rv) {
     let this = args.this();
-    let packed = args.data().int32_value(scope).unwrap_or(-1);
-    if packed < 0 || !check_obj(scope, this.into()) {
+    if !check_obj(scope, this.into()) {
         return;
     }
-    let Some(cfg) = read_slot_arr(scope, global, packed >> 1) else {
+    let data = args.data();
+    if data.is_string() {
+        let val = bag_sub(scope, this.into(), "h")
+            .and_then(|b| b.get(scope, data))
+            .filter(|v| !v.is_undefined())
+            .unwrap_or_else(|| v8::null(scope).into());
+        rv.set(val);
         return;
+    }
+    let (key, def): (&str, Local<v8::Value>) = match data.int32_value(scope) {
+        Some(0) => ("sinkId", v8::String::empty(scope).into()),
+        Some(1) => ("rt", v8::null(scope).into()),
+        _ => return,
     };
-    let (Some(wm), Some(key), Some(def)) = (
-        ctx_obj(scope, cfg, 0),
-        cfg.get_index(scope, 1),
-        cfg.get_index(scope, 2),
-    ) else {
-        return;
-    };
-    let sub = if (packed & 1) != 0 { "v" } else { "h" };
-    let val = bag_sub(scope, wm, this.into(), sub)
-        .and_then(|b| b.get(scope, key))
+    let val = bag_sub(scope, this.into(), "v")
+        .and_then(|b| get_prop(scope, b, key))
         .filter(|v| !v.is_undefined())
         .unwrap_or(def);
     rv.set(val);
@@ -598,11 +592,11 @@ webidl_cb!(fn cb_bag_get(scope, global, args, mut rv) {
 
 webidl_cb!(fn cb_bag_set(scope, args) {
     let this = args.this();
-    let packed = args.data().int32_value(scope).unwrap_or(-1);
-    if packed < 0 || !check_obj(scope, this.into()) {
+    if !check_obj(scope, this.into()) {
         return;
     }
-    let is_rt = (packed & 1) != 0;
+    let data = args.data();
+    let is_rt = !data.is_string();
     let v = args.get(0);
     if is_rt && v.is_symbol() {
         fail(
@@ -611,29 +605,25 @@ webidl_cb!(fn cb_bag_set(scope, args) {
         );
         return;
     }
-    let global = scope.get_current_context().global(scope);
-    let Some(cfg) = read_slot_arr(scope, global, packed >> 1) else {
-        return;
-    };
-    let (Some(wm), Some(key)) = (ctx_obj(scope, cfg, 0), cfg.get_index(scope, 1)) else {
-        return;
-    };
-    if let Some(bag) = bag_sub(scope, wm, this.into(), if is_rt { "v" } else { "h" }) {
-        let stored: Local<v8::Value> = if is_rt {
-            if v.is_null_or_undefined() {
+    if let Some(bag) = bag_sub(scope, this.into(), if is_rt { "v" } else { "h" }) {
+        if is_rt {
+            let stored: Local<v8::Value> = if v.is_null_or_undefined() {
                 v8::null(scope).into()
             } else {
                 let Some(s) = v.to_string(scope) else {
                     return;
                 };
                 s.into()
-            }
-        } else if v.is_function() {
-            v
+            };
+            set_prop(scope, bag, "rt", stored);
         } else {
-            v8::null(scope).into()
-        };
-        bag.set(scope, key, stored);
+            let stored: Local<v8::Value> = if v.is_function() {
+                v
+            } else {
+                v8::null(scope).into()
+            };
+            bag.set(scope, data, stored);
+        }
     }
 });
 
@@ -762,7 +752,7 @@ webidl_cb!(fn cb_ac_sink_dispatch(scope, args) {
     }
 });
 
-webidl_cb!(fn cb_ac_set_sink_id(scope, global, args, mut rv) {
+webidl_cb!(fn cb_ac_set_sink_id(scope, args, mut rv) {
     let this = args.this();
     if this.is_null() || (!this.is_object() && !this.is_function()) {
         if let Some(p) = reject_type_err(scope, "Illegal invocation") {
@@ -783,10 +773,7 @@ webidl_cb!(fn cb_ac_set_sink_id(scope, global, args, mut rv) {
         return;
     };
     let promise = resolver.get_promise(scope);
-    let idx = args.data().int32_value(scope).unwrap_or(-1);
-    if let Some(vbag) =
-        read_slot_obj(scope, global, idx).and_then(|wm| bag_sub(scope, wm, this.into(), "v"))
-    {
+    if let Some(vbag) = bag_sub(scope, this.into(), "v") {
         let id = args.get(0);
         let next: Local<v8::Value> = if let Some(id_obj) = as_obj(id) {
             let tv = get_prop(scope, id_obj, "type")
@@ -962,16 +949,10 @@ const CONST_SPECS: &[ConstGroup] = &[
     ),
 ];
 
-pub(super) fn install_tail_dom_canvas(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<v8::Object>,
-    wm: Local<v8::Object>,
-) {
-    let wm_slot = alloc_patch_slot(scope, global, wm.into());
-
+pub(super) fn install_tail_dom_canvas(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     for &(cn, spec) in HANDLER_SPECS {
         let types: Vec<&str> = spec.split_whitespace().collect();
-        install_on_handlers(scope, global, wm, cn, &types);
+        install_on_handlers(scope, global, cn, &types);
     }
 
     for &(cn, entries, ctor_cfg) in CONST_SPECS {
@@ -1019,16 +1000,13 @@ pub(super) fn install_tail_dom_canvas(
         }
     }
     if let Some(acp) = proto_of(scope, global, "AudioContext") {
-        let sk = v8_str(scope, "sinkId");
-        let empty = v8::String::empty(scope);
-        let slot = alloc_tuple_slot(scope, global, &[wm.into(), sk.into(), empty.into()]);
-        def_ro_i32(scope, acp, "sinkId", cb_bag_get, (slot << 1) | 1);
-        def_m_i32(scope, acp, "setSinkId", 1, cb_ac_set_sink_id, wm_slot);
+        def_ro_i32(scope, acp, "sinkId", cb_bag_get, 0);
+        define_method_on(scope, acp, "setSinkId", cb_ac_set_sink_id, 1, None);
     }
     if let Some(bacp) = proto_of(scope, global, "BaseAudioContext") {
         let v128 = v8::Integer::new(scope, 128);
         install_ro_const(scope, global, bacp, "renderQuantumSize", v128.into());
-        def_slot_lazy(scope, bacp, "audioWorklet", wm_slot, 8);
+        def_slot_lazy(scope, bacp, "audioWorklet", 8);
     }
 
     if let (Some(ep), Some(dtp), Some(helpers)) = (
@@ -1066,13 +1044,10 @@ pub(super) fn install_tail_dom_canvas(
         }
     }
     if let Some(ip) = proto_of(scope, global, "HTMLIFrameElement") {
-        def_slot_lazy(scope, ip, "featurePolicy", wm_slot, 9);
+        def_slot_lazy(scope, ip, "featurePolicy", 9);
     }
     if let Some(srp) = proto_of(scope, global, "ShadowRoot") {
-        let rk = v8_str(scope, "rt");
-        let nv = v8::null(scope);
-        let slot = alloc_tuple_slot(scope, global, &[wm.into(), rk.into(), nv.into()]);
-        let d = v8::Integer::new(scope, (slot << 1) | 1);
+        let d = v8::Integer::new(scope, 1);
         def_rw_if_missing(
             scope,
             srp,

@@ -8,9 +8,7 @@
 
 use super::convert::{dom_string, fail, throw_dom_exception};
 use super::finalize::obj_helpers;
-use super::finalize_window::{
-    alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, wm_get, wm_set,
-};
+use super::finalize_window::{alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot};
 use super::htmlelement_api::{get_own_desc, has_own, install_on_handler, reseat_proto};
 use super::reflect::{install_elem_reflector, to_uint32};
 use super::value_families::{
@@ -23,18 +21,18 @@ crate::webidl::v8_util::ext_refs!(=>
     cb_tt_length, cb_img_state_get, cb_img_state_dim_set, cb_img_state_src_set,
 );
 
-use super::v8_util::{as_arr, as_fn, as_obj, idx_fn, idx_i32, idx_obj, istr, new_wm, webidl_cb};
+use super::v8_util::{
+    as_arr, as_fn, as_obj, idx_fn, idx_i32, istr, priv_get_obj, priv_set, webidl_cb,
+};
+
+const PRIV_HTML_MEDIA: &[u8] = b"diting#html_media";
 
 use super::v8_util::get_proto;
 
 use super::v8_util::object_create;
 
-fn media_st<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    wm: Local<v8::Object>,
-    el: Local<v8::Object>,
-) -> Local<'s, v8::Object> {
-    if let Some(s) = wm_get(scope, wm, el.into()).and_then(as_obj) {
+fn media_st<'s>(scope: &mut v8::PinScope<'s, '_>, el: Local<v8::Object>) -> Local<'s, v8::Object> {
+    if let Some(s) = priv_get_obj(scope, el, PRIV_HTML_MEDIA) {
         return s;
     }
     let s = v8::Object::new(scope);
@@ -59,7 +57,7 @@ fn media_st<'s>(
         let ks = v8::String::new(scope, k).unwrap();
         s.set(scope, ks.into(), v);
     }
-    wm_set(scope, wm, el.into(), s.into());
+    priv_set(scope, el, PRIV_HTML_MEDIA, s.into());
     s
 }
 
@@ -215,19 +213,13 @@ fn ensure_text_tracks<'s>(
 // 0=volume, 1=muted, 2=preservesPitch, 3=defaultPlaybackRate, 4=mediaKeys,
 // 5=srcObject, 6=textTracks, 7=remote, 8=controlsList, 9=complete
 webidl_cb!(fn cb_media_get(scope, args, mut rv) {
-    let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let tag = idx_i32(scope, pair, 0).unwrap_or(-1);
-    let Some(wm) = idx_obj(scope, pair, 1) else {
-        return;
-    };
+    let tag = args.data().int32_value(scope).unwrap_or(-1);
     let el = args.this();
-if tag == 9 {
+    if tag == 9 {
         rv.set(v8::Boolean::new(scope, true).into());
         return;
     }
-    let s = media_st(scope, wm, el);
+    let s = media_st(scope, el);
     match tag {
         0..=5 => {
             let key = match tag {
@@ -297,13 +289,7 @@ if tag == 9 {
 // setter tags: 0=volume, 1=muted, 2=preservesPitch, 3=defaultPlaybackRate,
 // 4=mediaKeys, 5=srcObject, 8=controlsList
 webidl_cb!(fn cb_media_set(scope, args) {
-    let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let tag = idx_i32(scope, pair, 0).unwrap_or(-1);
-    let Some(wm) = idx_obj(scope, pair, 1) else {
-        return;
-    };
+    let tag = args.data().int32_value(scope).unwrap_or(-1);
     let el = args.this();
     let v = args.get(0);
     match tag {
@@ -320,19 +306,19 @@ webidl_cb!(fn cb_media_set(scope, args) {
                 );
                 return;
             }
-            let s = media_st(scope, wm, el);
+            let s = media_st(scope, el);
             let k = istr(scope, b"volume");
             let nv: Local<v8::Value> = v8::Number::new(scope, n).into();
             s.set(scope, k.into(), nv);
         }
         1 => {
-            let s = media_st(scope, wm, el);
+            let s = media_st(scope, el);
             let k = istr(scope, b"muted");
             let bv: Local<v8::Value> = v8::Boolean::new(scope, v.boolean_value(scope)).into();
             s.set(scope, k.into(), bv);
         }
         2 => {
-            let s = media_st(scope, wm, el);
+            let s = media_st(scope, el);
             let k = istr(scope, b"preservesPitch");
             let bv: Local<v8::Value> = v8::Boolean::new(scope, v.boolean_value(scope)).into();
             s.set(scope, k.into(), bv);
@@ -342,14 +328,14 @@ webidl_cb!(fn cb_media_set(scope, args) {
                 return;
             };
             if (0.0..=16.0).contains(&n) {
-                let s = media_st(scope, wm, el);
+                let s = media_st(scope, el);
                 let k = istr(scope, b"defaultPlaybackRate");
                 let nv: Local<v8::Value> = v8::Number::new(scope, n).into();
                 s.set(scope, k.into(), nv);
             }
         }
         4 => {
-            let s = media_st(scope, wm, el);
+            let s = media_st(scope, el);
             let k = istr(scope, b"mediaKeys");
             let mv: Local<v8::Value> = if v.is_undefined() {
                 v8::null(scope).into()
@@ -359,7 +345,7 @@ webidl_cb!(fn cb_media_set(scope, args) {
             s.set(scope, k.into(), mv);
         }
         5 => {
-            let s = media_st(scope, wm, el);
+            let s = media_st(scope, el);
             let k = istr(scope, b"srcObject");
             if v.is_null_or_undefined() {
                 let nv: Local<v8::Value> = v8::null(scope).into();
@@ -403,16 +389,10 @@ webidl_cb!(fn cb_media_set(scope, args) {
 // 4=getVideoPlaybackQuality(0), 5=requestVideoFrameCallback(1),
 // 6=cancelVideoFrameCallback(1), 7=requestPictureInPicture(0), 8=decode(0)
 webidl_cb!(fn cb_media_call(scope, args, mut rv) {
-    let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let tag = idx_i32(scope, pair, 0).unwrap_or(-1);
-    let Some(wm) = idx_obj(scope, pair, 1) else {
-        return;
-    };
+    let tag = args.data().int32_value(scope).unwrap_or(-1);
     let el = args.this();
     let global = scope.get_current_context().global(scope);
-match tag {
+    match tag {
         0 => {
             let ctx = "Failed to execute 'addTextTrack' on 'HTMLMediaElement'";
             if !require_args(scope, args.length(), 1, ctx) {
@@ -433,7 +413,7 @@ match tag {
                 );
                 return;
             }
-            let s = media_st(scope, wm, el);
+            let s = media_st(scope, el);
             let _ = ensure_text_tracks(scope, s);
             let Some(tt_proto) = get_proto(scope, global, "TextTrack") else {
                 return;
@@ -513,7 +493,7 @@ match tag {
             ) {
                 return;
             }
-            let s = media_st(scope, wm, el);
+            let s = media_st(scope, el);
             let k = istr(scope, b"mediaKeys");
             let mv: Local<v8::Value> = if args.get(0).is_undefined() {
                 v8::null(scope).into()
@@ -541,7 +521,7 @@ match tag {
             ) {
                 return;
             }
-            let s = media_st(scope, wm, el);
+            let s = media_st(scope, el);
             let vk = istr(scope, b"vfc");
             let next = s
                 .get(scope, vk.into())
@@ -606,10 +586,7 @@ fn img_state_get_rec<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     this: Local<v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    let global = scope.get_current_context().global(scope);
-    let sk = istr(scope, b"__diting_imgState");
-    let wm = as_obj(global.get(scope, sk.into())?)?;
-    wm_get(scope, wm, this.into()).and_then(as_obj)
+    priv_get_obj(scope, this, super::htmlelem_img_win_d2::PRIV_IMG_STATE)
 }
 
 fn is_broken_dim(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>, dim_attr: &str) -> bool {
@@ -784,19 +761,6 @@ webidl_cb!(fn cb_img_state_src_set(scope, args) {
     }
 });
 
-fn tag_wm<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<v8::Object>,
-    tag: i32,
-    wm: Local<v8::Object>,
-) -> Local<'s, v8::Value> {
-    let p = v8::Array::new(scope, 2);
-    let tv: Local<v8::Value> = v8::Integer::new(scope, tag).into();
-    p.set_index(scope, 0, tv);
-    p.set_index(scope, 1, wm.into());
-    alloc_patch_slot(scope, global, p.into())
-}
-
 /// Install `VideoPlaybackQuality`, `HTMLMediaElement`/`HTMLVideoElement`/
 /// `HTMLImageElement` members, and `imagestate` wrappers.
 pub fn install_htmlmedia_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
@@ -821,9 +785,6 @@ pub fn install_htmlmedia_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
         get_proto(scope, global, "HTMLImageElement"),
         get_proto(scope, global, "Element"),
     ) else {
-        return;
-    };
-    let Some(wm) = new_wm(scope, global) else {
         return;
     };
 
@@ -872,9 +833,9 @@ pub fn install_htmlmedia_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
     let add_acc =
         |sc: &mut v8::PinScope<'_, '_>, proto: Local<v8::Object>, name: &str, tag: i32| {
             if !has_own(sc, proto, name) {
-                let slot = tag_wm(sc, global, tag, wm);
-                let g = make_native_fn(sc, cb_media_get, &format!("get {name}"), 0, Some(slot));
-                let s = make_native_fn(sc, cb_media_set, &format!("set {name}"), 1, Some(slot));
+                let d: Local<v8::Value> = v8::Integer::new(sc, tag).into();
+                let g = make_native_fn(sc, cb_media_get, &format!("get {name}"), 0, Some(d));
+                let s = make_native_fn(sc, cb_media_set, &format!("set {name}"), 1, Some(d));
                 let k: Local<Name> = v8::String::new(sc, name).unwrap().into();
                 define_accessor(sc, &h, proto, k, g, s, true, true);
             }
@@ -882,8 +843,8 @@ pub fn install_htmlmedia_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
     let add_get =
         |sc: &mut v8::PinScope<'_, '_>, proto: Local<v8::Object>, name: &str, tag: i32| {
             if !has_own(sc, proto, name) {
-                let slot = tag_wm(sc, global, tag, wm);
-                let g = make_native_fn(sc, cb_media_get, &format!("get {name}"), 0, Some(slot));
+                let d: Local<v8::Value> = v8::Integer::new(sc, tag).into();
+                let g = make_native_fn(sc, cb_media_get, &format!("get {name}"), 0, Some(d));
                 let k: Local<Name> = v8::String::new(sc, name).unwrap().into();
                 define_accessor(sc, &h, proto, k, g, None, true, true);
             }
@@ -894,8 +855,8 @@ pub fn install_htmlmedia_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
                   len: i32,
                   tag: i32| {
         if !has_own(sc, proto, name) {
-            let slot = tag_wm(sc, global, tag, wm);
-            define_method_on(sc, proto, name, len, cb_media_call, Some(slot));
+            let d: Local<v8::Value> = v8::Integer::new(sc, tag).into();
+            define_method_on(sc, proto, name, len, cb_media_call, Some(d));
         }
     };
 

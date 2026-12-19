@@ -7,8 +7,7 @@ use v8::{self, Local};
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::convert::throw_type_error;
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_ctor, mk_fn};
-use super::finalize_window::{wm_get, wm_set};
-use super::tail_dom_canvas::{alloc_patch_slot, new_wm};
+use super::tail_dom_canvas::alloc_patch_slot;
 
 crate::webidl::v8_util::ext_refs!(=>
     cb_illegal_ctor, cb_scr_getter, cb_scr_orient_type_get, cb_scr_orient_angle_get,
@@ -18,9 +17,11 @@ crate::webidl::v8_util::ext_refs!(=>
 );
 
 use super::v8_util::{
-    as_arr, as_obj, idx_arr, idx_f64, prop_arr, prop_bool, prop_fn, prop_obj, read_slot_obj,
-    set_prop_bool, set_prop_i32, webidl_cb,
+    as_arr, as_obj, idx_arr, idx_f64, priv_get_obj, priv_set, prop_arr, prop_bool, prop_fn,
+    prop_obj, read_slot_obj, set_prop_bool, set_prop_i32, webidl_cb,
 };
+
+const PRIV_VISUAL_VIEWPORT: &[u8] = b"diting#visual_viewport";
 
 use super::v8_util::define_hidden_live_accessor;
 
@@ -200,17 +201,13 @@ webidl_cb!(fn cb_screen_override(scope, global, args) {
     set_prop(scope, store, "orientAngle", ang);
 });
 
-webidl_cb!(fn cb_vv_slot_get(scope, global, args, mut rv) {
-    let packed = args.data().int32_value(scope).unwrap_or(0);
-    let wm_slot = packed >> 4;
-    let idx = (packed & 0xF) as usize;
+webidl_cb!(fn cb_vv_slot_get(scope, args, mut rv) {
+    let idx = args.data().int32_value(scope).unwrap_or(-1) as usize;
     let Some(&key) = VV_KEYS.get(idx) else {
         return;
     };
     let default_num = if key == "scale" { 1.0 } else { 0.0 };
-    let val = read_slot_obj(scope, global, wm_slot)
-        .and_then(|wm| wm_get(scope, wm, args.this().into()))
-        .and_then(as_obj)
+    let val = priv_get_obj(scope, args.this(), PRIV_VISUAL_VIEWPORT)
         .and_then(|st| get_prop(scope, st, key))
         .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
         .unwrap_or_else(|| v8::Number::new(scope, default_num).into());
@@ -229,7 +226,6 @@ webidl_cb!(fn cb_vv_page_get(scope, global, args, mut rv) {
 fn make_vv_instance<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
-    wm_slot: i32,
     w: Local<'s, v8::Value>,
     h: Local<'s, v8::Value>,
 ) -> Local<'s, v8::Object> {
@@ -239,23 +235,20 @@ fn make_vv_instance<'s>(
     if let Some(p) = vv_proto {
         let _ = vv.set_prototype(scope, p);
     }
-    if let Some(wm) = read_slot_obj(scope, global, wm_slot) {
-        let st = v8::Object::new(scope);
-        let z = v8::Integer::new(scope, 0);
-        let one = v8::Integer::new(scope, 1);
-        set_prop(scope, st, "width", w);
-        set_prop(scope, st, "height", h);
-        set_prop(scope, st, "offsetLeft", z.into());
-        set_prop(scope, st, "offsetTop", z.into());
-        set_prop(scope, st, "scale", one.into());
-        wm_set(scope, wm, vv.into(), st.into());
-    }
+    let st = v8::Object::new(scope);
+    let z = v8::Integer::new(scope, 0);
+    let one = v8::Integer::new(scope, 1);
+    set_prop(scope, st, "width", w);
+    set_prop(scope, st, "height", h);
+    set_prop(scope, st, "offsetLeft", z.into());
+    set_prop(scope, st, "offsetTop", z.into());
+    set_prop(scope, st, "scale", one.into());
+    priv_set(scope, vv, PRIV_VISUAL_VIEWPORT, st.into());
     vv
 }
 
 webidl_cb!(fn cb_make_visual_viewport(scope, global, args, mut rv) {
-    let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
-    let vv = make_vv_instance(scope, global, wm_slot, args.get(0), args.get(1));
+    let vv = make_vv_instance(scope, global, args.get(0), args.get(1));
     rv.set(vv.into());
 });
 
@@ -449,19 +442,12 @@ pub fn install_screen_viewport(scope: &mut v8::PinScope<'_, '_>, global: Local<v
     set_prop(scope, global, "__diting_screenApply", f_apply.into());
     set_prop(scope, global, "__diting_screenOverride", f_override.into());
 
-    // VisualViewport (WeakMap-backed — ZERO own properties on visualViewport!)
-    let Some(vv_wm) = new_wm(scope, global) else {
-        return;
-    };
-    let vv_wm_slot = alloc_patch_slot(scope, global, vv_wm.into());
-    let vv_wm_v: Local<v8::Value> = v8::Integer::new(scope, vv_wm_slot).into();
-
+    // VisualViewport (v8::Private-backed — ZERO own properties on visualViewport!)
     let vv_ctor = mk_ctor(scope, cb_illegal_ctor, "VisualViewport", 0, undef);
     if let Some(vp) = prop_obj(scope, vv_ctor.into(), "prototype") {
         for (idx, key) in VV_KEYS.iter().enumerate() {
-            let packed: Local<v8::Value> =
-                v8::Integer::new(scope, (vv_wm_slot << 4) | (idx as i32)).into();
-            def_acc_data(scope, vp, key, cb_vv_slot_get, None, Some(packed));
+            let d: Local<v8::Value> = v8::Integer::new(scope, idx as i32).into();
+            def_acc_data(scope, vp, key, cb_vv_slot_get, None, Some(d));
         }
         let d0: Local<v8::Value> = v8::Integer::new(scope, 0).into();
         let d1: Local<v8::Value> = v8::Integer::new(scope, 1).into();
@@ -475,12 +461,12 @@ pub fn install_screen_viewport(scope: &mut v8::PinScope<'_, '_>, global: Local<v
         cb_make_visual_viewport,
         "__diting_makeVisualViewport",
         2,
-        vv_wm_v,
+        undef,
     );
     set_prop(scope, global, "__diting_makeVisualViewport", f_mk_vv.into());
 
     let n1000 = v8::Integer::new(scope, 1000);
-    let vv_inst = make_vv_instance(scope, global, vv_wm_slot, n1920.into(), n1000.into());
+    let vv_inst = make_vv_instance(scope, global, n1920.into(), n1000.into());
     set_prop(scope, global, "visualViewport", vv_inst.into());
 
     set_prop_i32(scope, global, "devicePixelRatio", 1);

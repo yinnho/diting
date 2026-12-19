@@ -726,17 +726,11 @@ webidl_cb!(pub(super) fn cb_img_src_set(scope, args) {
     let sk = v8_str(scope, "src");
     let global = scope.get_current_context().global(scope);
     super::domcore_elem_d2::set_element_attr_native(scope, global, this, sk.into(), v);
-    if v.boolean_value(scope) {
-        if let Some(wm) = get_prop(scope, global, "__diting_imgState")
-            .and_then(|x| Local::<v8::Object>::try_from(x).ok())
-        {
-            let has = call_method(scope, wm, "has", &[this.into()])
-                .map(|x| x.boolean_value(scope))
-                .unwrap_or(false);
-            if !has {
-                let _ = call_global(scope, global, "__diting_attachImgState", &[this.into()]);
-            }
-        }
+    if v.boolean_value(scope)
+        && super::v8_util::priv_get(scope, this, super::htmlelem_img_win_d2::PRIV_IMG_STATE)
+            .is_none()
+    {
+        let _ = call_global(scope, global, "__diting_attachImgState", &[this.into()]);
     }
 });
 

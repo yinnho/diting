@@ -9,34 +9,20 @@ use v8::{self, Local};
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::convert::throw_type_error;
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_ctor, mk_fn};
-use super::finalize_window::{wm_get, wm_set};
-use super::tail_dom_canvas::{alloc_patch_slot, new_wm};
 
 crate::webidl::v8_util::ext_refs!(=>
     cb_vs_ctor, cb_vs_prop, cb_ctrl_acc, cb_ctrl_method, cb_form_check, cb_novalidate_get,
     cb_novalidate_set, cb_interactive_validate,
 );
 
-// State slot layout (Array len 3):
-// 0: custom WeakMap (el -> String)
-// 1: views WeakMap (el -> ValidityState)
-// 2: vs_el WeakMap (ValidityState -> el)
-
-fn fv_wm<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    slot: i32,
-    idx: u32,
-) -> Option<Local<'s, v8::Object>> {
-    read_slot_arr(scope, global, slot)
-        .and_then(|a| a.get_index(scope, idx))
-        .and_then(as_obj)
-}
+const PRIV_FV_CUSTOM: &[u8] = b"diting#fv_custom";
+const PRIV_FV_VIEW: &[u8] = b"diting#fv_view";
+const PRIV_FV_EL: &[u8] = b"diting#fv_el";
 
 use super::forms_act_d1i::{elem_attr, elem_has_attr as elem_has};
 use super::v8_util::{
-    as_obj, idx_obj, prop_bool, prop_fn, prop_obj, prop_str_lossy, prop_u32, read_slot_arr,
-    set_prop_bool, set_prop_str, webidl_cb,
+    as_obj, idx_obj, priv_delete, priv_get, priv_get_obj, priv_set, prop_bool, prop_fn, prop_obj,
+    prop_str_lossy, prop_u32, set_prop_bool, set_prop_str, webidl_cb,
 };
 
 fn elem_local_name(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> String {
@@ -490,13 +476,13 @@ impl ValidityFlags {
 fn compute_validity<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
-    slot: i32,
+    _slot: i32,
     el: Local<'s, v8::Object>,
 ) -> ValidityFlags {
-    let mut out = ValidityFlags::default();
-    if let Some(cwm) = fv_wm(scope, global, slot, 0) {
-        out.custom_error = wm_get(scope, cwm, el.into()).is_some_and(|v| v.boolean_value(scope));
-    }
+    let mut out = ValidityFlags {
+        custom_error: priv_get(scope, el, PRIV_FV_CUSTOM).is_some_and(|v| v.boolean_value(scope)),
+        ..ValidityFlags::default()
+    };
     let n = elem_local_name(scope, el);
     let is_mutable = !elem_has(scope, el, "disabled")
         && !fieldset_disabled(scope, el)
@@ -754,10 +740,8 @@ fn validation_message<'s>(
     slot: i32,
     el: Local<'s, v8::Object>,
 ) -> String {
-    if let Some(cwm) = fv_wm(scope, global, slot, 0) {
-        if let Some(c) = wm_get(scope, cwm, el.into()).filter(|v| v.boolean_value(scope)) {
-            return c.to_rust_string_lossy(scope);
-        }
+    if let Some(c) = priv_get(scope, el, PRIV_FV_CUSTOM).filter(|v| v.boolean_value(scope)) {
+        return c.to_rust_string_lossy(scope);
     }
     let f = compute_validity(scope, global, slot, el);
     let ln = elem_local_name(scope, el);
@@ -994,10 +978,7 @@ webidl_cb!(fn cb_vs_prop(scope, args, mut rv) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let (slot, kind) = (packed >> 4, packed & 15);
     let global = scope.get_current_context().global(scope);
-    let Some(el) = fv_wm(scope, global, slot, 2)
-        .and_then(|wm| wm_get(scope, wm, args.this().into()))
-        .and_then(as_obj)
-    else {
+    let Some(el) = priv_get_obj(scope, args.this(), PRIV_FV_EL) else {
         throw_type_error(scope, "Illegal invocation");
         return;
     };
@@ -1026,12 +1007,7 @@ webidl_cb!(fn cb_ctrl_acc(scope, args, mut rv) {
     let this = args.this();
     match kind {
         0 => {
-            let (Some(vwm), Some(ewm)) =
-                (fv_wm(scope, global, slot, 1), fv_wm(scope, global, slot, 2))
-            else {
-                return;
-            };
-            if let Some(existing) = wm_get(scope, vwm, this.into()).filter(|v| !v.is_undefined()) {
+            if let Some(existing) = priv_get(scope, this, PRIV_FV_VIEW) {
                 rv.set(existing);
                 return;
             }
@@ -1041,8 +1017,8 @@ webidl_cb!(fn cb_ctrl_acc(scope, args, mut rv) {
             {
                 vs.set_prototype(scope, p);
             }
-            wm_set(scope, vwm, this.into(), vs.into());
-            wm_set(scope, ewm, vs.into(), this.into());
+            priv_set(scope, this, PRIV_FV_VIEW, vs.into());
+            priv_set(scope, vs, PRIV_FV_EL, this.into());
             rv.set(vs.into());
         }
         1 => {
@@ -1112,13 +1088,11 @@ webidl_cb!(fn cb_ctrl_method(scope, args, mut rv) {
                 .to_rust_string_lossy(scope)
                 .replace("\r\n", "\n")
                 .replace('\r', "\n");
-            if let Some(cwm) = fv_wm(scope, global, slot, 0) {
-                if !s.is_empty() {
-                    let sv = v8_str(scope, &s);
-                    wm_set(scope, cwm, this.into(), sv.into());
-                } else {
-                    let _ = call_method(scope, cwm, "delete", &[this.into()]);
-                }
+            if !s.is_empty() {
+                let sv = v8_str(scope, &s);
+                priv_set(scope, this, PRIV_FV_CUSTOM, sv.into());
+            } else {
+                priv_delete(scope, this, PRIV_FV_CUSTOM);
             }
         }
         _ => {}
@@ -1180,14 +1154,7 @@ webidl_cb!(fn cb_interactive_validate(scope, args, mut rv) {
 });
 
 pub fn install_form_validation(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
-    let state = v8::Array::new(scope, 3);
-    let wm0 = new_wm(scope, global).unwrap();
-    let wm1 = new_wm(scope, global).unwrap();
-    let wm2 = new_wm(scope, global).unwrap();
-    state.set_index(scope, 0, wm0.into());
-    state.set_index(scope, 1, wm1.into());
-    state.set_index(scope, 2, wm2.into());
-    let slot = alloc_patch_slot(scope, global, state.into());
+    let slot = 0i32;
     let slot_v: Local<v8::Value> = v8::Integer::new(scope, slot).into();
     let undef: Local<v8::Value> = v8::undefined(scope).into();
 

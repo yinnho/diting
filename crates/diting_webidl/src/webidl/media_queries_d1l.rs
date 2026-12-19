@@ -10,12 +10,15 @@ use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str}
 use super::convert::throw_type_error;
 use super::dom_shims_d1c::install_hidden_val;
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_ctor, mk_fn};
-use super::finalize_window::{make_native_fn, wm_get, wm_set};
-use super::tail_dom_canvas::{alloc_patch_slot, new_wm};
+use super::finalize_window::make_native_fn;
+use super::tail_dom_canvas::alloc_patch_slot;
 use super::v8_util::{
     as_arr, as_fn, as_obj, idx_arr, idx_bool, idx_obj, idx_str_lossy, parse_js_float_prefix,
-    prop_bool, prop_f64, prop_fn, prop_obj, read_slot_arr as mq_state, set_prop_bool, webidl_cb,
+    priv_get, priv_set, prop_bool, prop_f64, prop_fn, prop_obj, read_slot_arr as mq_state,
+    set_prop_bool, webidl_cb,
 };
+
+const PRIV_MQL_REC: &[u8] = b"diting#mql_rec";
 
 crate::webidl::v8_util::ext_refs!(=>
     cb_mq_recompute, cb_mql_ctor, cb_mql_matches_get, cb_mql_media_get, cb_mql_onchange_get,
@@ -775,7 +778,7 @@ fn run_mq_flush(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>,
     let Some(st) = mq_state(scope, global, slot) else {
         return;
     };
-    let (Some(wm), Some(reg)) = (st_obj(scope, st, 0), st_arr(scope, st, 1)) else {
+    let Some(reg) = st_arr(scope, st, 1) else {
         return;
     };
     let has_lsn_fn = prop_fn(scope, global, "__diting_etHasListeners");
@@ -788,7 +791,7 @@ fn run_mq_flush(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>,
             continue;
         };
         if let Some(k) = keep {
-            let sub = wm_get(scope, wm, mq.into())
+            let sub = priv_get(scope, mq, PRIV_MQL_REC)
                 .and_then(as_arr)
                 .is_some_and(|r| mql_has_subscribers(scope, mq, r, has_lsn_fn, change_s));
             if !sub {
@@ -806,7 +809,7 @@ fn run_mq_flush(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>,
     // Two-pass flush: update cached `last` on ALL MQLs before dispatching any event.
     let mut to_dispatch: Vec<(Local<v8::Object>, bool, Local<v8::Value>)> = Vec::new();
     for mq in snapshot {
-        let Some(rec) = wm_get(scope, wm, mq.into()).and_then(as_arr) else {
+        let Some(rec) = priv_get(scope, mq, PRIV_MQL_REC).and_then(as_arr) else {
             continue;
         };
         let now = {
@@ -870,7 +873,6 @@ webidl_cb!(fn cb_mq_recompute(scope, global, _) {
 });
 
 webidl_cb!(fn cb_mql_ctor(scope, args, mut rv) {
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     let Some(q_js) = args.get(0).to_string(scope) else {
         return;
@@ -891,20 +893,17 @@ webidl_cb!(fn cb_mql_ctor(scope, args, mut rv) {
         rec.set_index(scope, i as u32, v);
     }
     let this = args.this();
-    if let Some(wm) = mq_state(scope, global, slot).and_then(|s| st_obj(scope, s, 0)) {
-        wm_set(scope, wm, this.into(), rec.into());
-    }
+    priv_set(scope, this, PRIV_MQL_REC, rec.into());
     rv.set(this.into());
 });
 
 fn lookup_mql_rec<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    slot: i32,
+    _global: Local<'_, v8::Object>,
+    _slot: i32,
     this: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Array>> {
-    let wm = mq_state(scope, global, slot).and_then(|s| st_obj(scope, s, 0))?;
-    wm_get(scope, wm, this.into()).and_then(as_arr)
+    priv_get(scope, this, PRIV_MQL_REC).and_then(as_arr)
 }
 
 fn mql_get_field(info: *const FunctionCallbackInfo, kind: u8) {
@@ -1059,7 +1058,7 @@ fn mq_async_cb(info: *const FunctionCallbackInfo, is_sync: bool) {
         return;
     };
     if is_sync {
-        let (Some(wm), Some(pending)) = (st_obj(scope, st, 0), st_arr(scope, st, 4)) else {
+        let Some(pending) = st_arr(scope, st, 4) else {
             return;
         };
         let empty = v8::Array::new(scope, 0);
@@ -1068,7 +1067,7 @@ fn mq_async_cb(info: *const FunctionCallbackInfo, is_sync: bool) {
         for i in 0..pending.length() {
             if let Some(mq) = st_obj(scope, pending, i) {
                 saw_iframe |= mql_has_own_matches(scope, mq);
-                if let Some(rec) = wm_get(scope, wm, mq.into()).and_then(as_arr) {
+                if let Some(rec) = priv_get(scope, mq, PRIV_MQL_REC).and_then(as_arr) {
                     sync_mql_if_needed(scope, mq, rec);
                 }
             }
@@ -1139,7 +1138,7 @@ pub fn install_media_queries(scope: &mut v8::PinScope<'_, '_>, global: Local<'_,
     let state = v8::Array::new(scope, 5);
     let fv: Local<v8::Value> = v8::Boolean::new(scope, false).into();
     let vals: [Local<v8::Value>; 5] = [
-        new_wm(scope, global).unwrap().into(),
+        v8::null(scope).into(),
         v8::Array::new(scope, 0).into(),
         fv,
         fv,

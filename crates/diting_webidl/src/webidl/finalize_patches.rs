@@ -178,13 +178,11 @@ webidl_cb!(fn cb_lift_rw_set(scope, args) {
 
 webidl_cb!(fn cb_lift_ro_get(scope, args, mut rv) {
     let key = args.data();
-    let global = scope.get_current_context().global(scope);
-    let lk = istr(scope, b"__diting_liftSlots");
-    let Some(wm) = global.get(scope, lk.into()).and_then(as_obj) else {
-        rv.set_undefined();
-        return;
-    };
-    let Some(slot) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
+    let Some(slot) = super::v8_util::priv_get_obj(
+        scope,
+        args.this(),
+        super::runtime_shims::PRIV_LIFT_SLOT,
+    ) else {
         let msg = istr(scope, b"Illegal invocation");
         let err = v8::Exception::type_error(scope, msg);
         scope.throw_exception(err);
@@ -208,14 +206,12 @@ fn call_lift_slot<'s>(
     as_obj(v)
 }
 
-webidl_cb!(fn cb_demote_get(scope, global, args, mut rv) {
-    let lk = istr(scope, b"__diting_liftSlots");
-    let slot = global
-        .get(scope, lk.into())
-        .and_then(as_obj)
-        .and_then(|wm| wm_get(scope, wm, args.this().into()))
-        .and_then(as_obj);
-    let Some(slot) = slot else {
+webidl_cb!(fn cb_demote_get(scope, args, mut rv) {
+    let Some(slot) = super::v8_util::priv_get_obj(
+        scope,
+        args.this(),
+        super::runtime_shims::PRIV_LIFT_SLOT,
+    ) else {
         let msg = istr(scope, b"Illegal invocation");
         let err = v8::Exception::type_error(scope, msg);
         scope.throw_exception(err);

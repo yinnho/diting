@@ -424,17 +424,13 @@ webidl_cb!(fn cb_acc_get(scope, args, mut rv) {
     let Some(priv_k) = read_patch_slot(scope, args.data()) else {
         return;
     };
-    let global = scope.get_current_context().global(scope);
-    if let Some(wm) = get_prop(scope, global, "__diting_liftSlots")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        if let Some(slot_o) = call_method(scope, wm, "get", &[args.this().into()])
-            .filter(|v| !v.is_undefined())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            if let Some(val) = slot_o.get(scope, priv_k) {
-                rv.set(val);
-            }
+    if let Some(slot_o) = super::v8_util::priv_get_obj(
+        scope,
+        args.this(),
+        super::runtime_shims::PRIV_LIFT_SLOT,
+    ) {
+        if let Some(val) = slot_o.get(scope, priv_k) {
+            rv.set(val);
         }
     }
 });

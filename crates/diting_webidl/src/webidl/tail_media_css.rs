@@ -7,12 +7,12 @@ use super::finalize::obj_helpers;
 use super::finalize_window::make_native_fn;
 use super::htmlelement_api::get_own_desc;
 use super::tail_dom_canvas::{
-    alloc_patch_slot, as_obj, bag_sub, check_brand, check_obj, def_m_i32, def_method_const,
-    def_method_if_missing, def_ro_i32, def_rw_if_missing, define_accessor, get_fn, get_obj,
-    install_ro_const, new_global, obj_create_proto, proto_of, require_args, seat_proto_str,
+    as_obj, bag_sub, check_brand, check_obj, def_m_i32, def_method_const, def_method_if_missing,
+    def_ro_i32, def_rw_if_missing, define_accessor, get_fn, get_obj, install_ro_const, new_global,
+    obj_create_proto, proto_of, require_args, seat_proto_str,
 };
 use super::tail_transports::{def_brand_method_const, def_brand_ro_const};
-use super::v8_util::{lift_slot, priv_key, read_slot_obj, webidl_cb};
+use super::v8_util::{lift_slot, priv_key, webidl_cb};
 use regex::Regex;
 use std::sync::OnceLock;
 use v8::{Local, Name};
@@ -39,10 +39,9 @@ pub(super) fn def_slot_lazy(
     scope: &mut v8::PinScope<'_, '_>,
     proto: Local<v8::Object>,
     name: &str,
-    wm_slot: i32,
     kind: i32,
 ) {
-    def_ro_i32(scope, proto, name, cb_slot_lazy_get, (wm_slot << 4) | kind);
+    def_ro_i32(scope, proto, name, cb_slot_lazy_get, kind);
 }
 
 webidl_cb!(fn cb_slot_lazy_get(scope, global, args, mut rv) {
@@ -50,14 +49,11 @@ webidl_cb!(fn cb_slot_lazy_get(scope, global, args, mut rv) {
     if !check_obj(scope, this.into()) {
         return;
     }
-    let packed = args.data().int32_value(scope).unwrap_or(0);
-    let kind = (packed & 0xf) as usize;
+    let kind = args.data().int32_value(scope).unwrap_or(-1) as usize;
     let Some(&key) = LAZY_KEYS.get(kind) else {
         return;
     };
-    let Some(vbag) = read_slot_obj(scope, global, packed >> 4)
-        .and_then(|wm| bag_sub(scope, wm, this.into(), "v"))
-    else {
+    let Some(vbag) = bag_sub(scope, this.into(), "v") else {
         return;
     };
     if let Some(v) = get_prop(scope, vbag, key) {
@@ -511,12 +507,7 @@ webidl_cb!(fn cb_putforward_set(scope, args) {
 // Installer
 // ---------------------------------------------------------------------------
 
-pub(super) fn install_tail_media_css(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<v8::Object>,
-    wm: Local<v8::Object>,
-) {
-    let wm_slot = alloc_patch_slot(scope, global, wm.into());
+pub(super) fn install_tail_media_css(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let z: Local<v8::Value> = v8::Integer::new(scope, 0).into();
     let nv: Local<v8::Value> = v8::null(scope).into();
     let empty: Local<v8::Value> = v8::String::empty(scope).into();
@@ -558,7 +549,7 @@ pub(super) fn install_tail_media_css(
         ("SVGGeometryElement", "pathLength", 12),
     ] {
         if let Some(p) = proto_of(scope, global, cn) {
-            def_slot_lazy(scope, p, prop, wm_slot, kind);
+            def_slot_lazy(scope, p, prop, kind);
         }
     }
     if let Some(p) = proto_of(scope, global, "MediaStream") {

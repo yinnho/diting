@@ -11,15 +11,19 @@ use super::convert::{
     illegal_invocation as illegal, throw_dom_exception, throw_type_error as fail,
 };
 use super::dom_shims_d1c::install_hidden_val;
-use super::finalize_window::{make_native_fn, wm_get, wm_set};
+use super::finalize_window::make_native_fn;
 use super::tail_chrome157::make_ctor;
 use super::tail_dom_canvas::{
-    alloc_pair_slot, alloc_patch_slot, def_method_if_missing, define_accessor, new_wm,
-    obj_create_proto, proto_of, require_args, seat_proto_order,
+    alloc_patch_slot, def_method_if_missing, define_accessor, obj_create_proto, proto_of,
+    require_args, seat_proto_order,
 };
 use super::v8_util::{
-    as_fn, as_obj, idx_obj, idx_u32, istr, read_slot_arr, read_slot_obj, webidl_cb,
+    as_fn, as_obj, idx_u32, istr, priv_get, priv_get_obj, priv_set, read_slot_arr, read_slot_obj,
+    webidl_cb,
 };
+
+const PRIV_SPEECH_VOICE: &[u8] = b"diting#speech_voice";
+const PRIV_SPEECH_EV: &[u8] = b"diting#speech_ev";
 use super::value_families::{is_instance_of_global, reflect_construct};
 use regex::Regex;
 use std::sync::OnceLock;
@@ -395,16 +399,8 @@ pub fn install_svg_tags(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obje
 const VOICE_KEYS: [&str; 5] = ["voiceURI", "name", "lang", "localService", "default"];
 
 webidl_cb!(fn cb_speech_voice_get(scope, args, mut rv) {
-    let packed = args.data().int32_value(scope).unwrap_or(0);
-    let wm_slot = packed >> 3;
-    let key_idx = (packed & 0x7) as usize;
-    let global = scope.get_current_context().global(scope);
-    let Some(wm) = read_slot_obj(scope, global, wm_slot) else {
-        illegal(scope);
-        return;
-    };
-    let this = args.this();
-    let Some(rec) = wm_get(scope, wm, this.into()).and_then(as_obj) else {
+    let key_idx = args.data().int32_value(scope).unwrap_or(-1) as usize;
+    let Some(rec) = priv_get_obj(scope, args.this(), PRIV_SPEECH_VOICE) else {
         illegal(scope);
         return;
     };
@@ -419,13 +415,7 @@ webidl_cb!(fn cb_speech_voice_get(scope, args, mut rv) {
 
 webidl_cb!(fn cb_make_speech_voice(scope, global, args, mut rv) {
     let idx = args.data().int32_value(scope).unwrap_or(-1);
-    let Some(pair) = read_slot_arr(scope, global, idx) else {
-        return;
-    };
-    let Some(vp) = idx_obj(scope, pair, 0) else {
-        return;
-    };
-    let Some(wm) = idx_obj(scope, pair, 1) else {
+    let Some(vp) = read_slot_obj(scope, global, idx) else {
         return;
     };
     let Some(v) = obj_create_proto(scope, vp) else {
@@ -446,18 +436,13 @@ webidl_cb!(fn cb_make_speech_voice(scope, global, args, mut rv) {
     rec.set(scope, k2.into(), lang);
     rec.set(scope, k3.into(), local.into());
     rec.set(scope, k4.into(), def.into());
-    wm_set(scope, wm, v.into(), rec.into());
+    priv_set(scope, v, PRIV_SPEECH_VOICE, rec.into());
     rv.set(v.into());
 });
 
-webidl_cb!(fn cb_is_speech_voice(scope, global, args, mut rv) {
-    let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
+webidl_cb!(fn cb_is_speech_voice(scope, args, mut rv) {
     let o = args.get(0);
-    let hit = o.is_object()
-        && read_slot_obj(scope, global, wm_slot)
-            .and_then(|wm| wm_get(scope, wm, o))
-            .map(|v| !v.is_undefined())
-            .unwrap_or(false);
+    let hit = as_obj(o).is_some_and(|obj| priv_get(scope, obj, PRIV_SPEECH_VOICE).is_some());
     rv.set(v8::Boolean::new(scope, hit).into());
 });
 
@@ -506,9 +491,7 @@ fn speech_ulong(
 }
 
 webidl_cb!(fn cb_speech_ev_ctor(scope, args, mut rv) {
-    let packed = args.data().int32_value(scope).unwrap_or(0);
-    let wm_slot = packed >> 1;
-    let with_error = (packed & 1) != 0;
+    let with_error = args.data().int32_value(scope).unwrap_or(0) != 0;
     let (n, dict) = if with_error {
         ("SpeechSynthesisErrorEvent", "SpeechSynthesisErrorEventInit")
     } else {
@@ -666,22 +649,15 @@ webidl_cb!(fn cb_speech_ev_ctor(scope, args, mut rv) {
     rec.set(scope, etk.into(), etv.into());
     rec.set(scope, nk.into(), name_s.into());
     rec.set(scope, ek.into(), err_val);
-    if let Some(wm) = read_slot_obj(scope, global, wm_slot) {
-        wm_set(scope, wm, ev_inst, rec.into());
+    if let Some(ev_obj) = as_obj(ev_inst) {
+        priv_set(scope, ev_obj, PRIV_SPEECH_EV, rec.into());
     }
     rv.set(ev_inst);
 });
 
 webidl_cb!(fn cb_speech_ev_get(scope, args, mut rv) {
-    let packed = args.data().int32_value(scope).unwrap_or(0);
-    let wm_slot = packed >> 3;
-    let key_idx = (packed & 0x7) as usize;
-    let global = scope.get_current_context().global(scope);
-    let Some(wm) = read_slot_obj(scope, global, wm_slot) else {
-        illegal(scope);
-        return;
-    };
-    let Some(rec) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
+    let key_idx = args.data().int32_value(scope).unwrap_or(-1) as usize;
+    let Some(rec) = priv_get_obj(scope, args.this(), PRIV_SPEECH_EV) else {
         illegal(scope);
         return;
     };
@@ -697,54 +673,46 @@ webidl_cb!(fn cb_speech_ev_get(scope, args, mut rv) {
 pub fn install_speech_gaps(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     // 1. SpeechSynthesisVoice
     if let Some(vp) = proto_of(scope, global, "SpeechSynthesisVoice") {
-        if let Some(vs_wm) = new_wm(scope, global) {
-            let wm_slot = alloc_patch_slot(scope, global, vs_wm.into());
-            for (i, key) in VOICE_KEYS.iter().enumerate() {
-                let d = v8::Integer::new(scope, (wm_slot << 3) | i as i32);
-                if let Some(g) = make_native_fn(
-                    scope,
-                    cb_speech_voice_get,
-                    &format!("get {key}"),
-                    0,
-                    Some(d.into()),
-                ) {
-                    let nk: Local<Name> = v8::String::new(scope, key).unwrap().into();
-                    define_accessor(scope, vp, nk, Some(g), None);
-                }
-            }
-            let pair_slot = alloc_pair_slot(scope, global, vp.into(), vs_wm.into());
-            let psmi = v8::Integer::new(scope, pair_slot);
-            if let Some(mf) = make_native_fn(
+        for (i, key) in VOICE_KEYS.iter().enumerate() {
+            let d = v8::Integer::new(scope, i as i32);
+            if let Some(g) = make_native_fn(
                 scope,
-                cb_make_speech_voice,
-                "__diting_speechVoice",
-                4,
-                Some(psmi.into()),
+                cb_speech_voice_get,
+                &format!("get {key}"),
+                0,
+                Some(d.into()),
             ) {
-                let k = istr(scope, b"__diting_speechVoice");
-                let _ = global.define_own_property(
-                    scope,
-                    k.into(),
-                    mf.into(),
-                    PropertyAttribute::DONT_ENUM,
-                );
+                let nk: Local<Name> = v8::String::new(scope, key).unwrap().into();
+                define_accessor(scope, vp, nk, Some(g), None);
             }
-            let wsmi = v8::Integer::new(scope, wm_slot);
-            if let Some(isf) = make_native_fn(
+        }
+        let vp_slot = alloc_patch_slot(scope, global, vp.into());
+        let psmi = v8::Integer::new(scope, vp_slot);
+        if let Some(mf) = make_native_fn(
+            scope,
+            cb_make_speech_voice,
+            "__diting_speechVoice",
+            4,
+            Some(psmi.into()),
+        ) {
+            let k = istr(scope, b"__diting_speechVoice");
+            let _ = global.define_own_property(
                 scope,
-                cb_is_speech_voice,
-                "__diting_isSpeechVoice",
-                1,
-                Some(wsmi.into()),
-            ) {
-                let k = istr(scope, b"__diting_isSpeechVoice");
-                let _ = global.define_own_property(
-                    scope,
-                    k.into(),
-                    isf.into(),
-                    PropertyAttribute::DONT_ENUM,
-                );
-            }
+                k.into(),
+                mf.into(),
+                PropertyAttribute::DONT_ENUM,
+            );
+        }
+        if let Some(isf) =
+            make_native_fn(scope, cb_is_speech_voice, "__diting_isSpeechVoice", 1, None)
+        {
+            let k = istr(scope, b"__diting_isSpeechVoice");
+            let _ = global.define_own_property(
+                scope,
+                k.into(),
+                isf.into(),
+                PropertyAttribute::DONT_ENUM,
+            );
         }
     }
 
@@ -756,21 +724,16 @@ pub fn install_speech_gaps(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
     let Some(ev_proto) = proto_of(scope, global, "SpeechSynthesisEvent") else {
         return;
     };
-    let Some(es_wm) = new_wm(scope, global) else {
-        return;
-    };
-    let es_slot = alloc_patch_slot(scope, global, es_wm.into());
 
     fn build_ev<'s>(
         sc: &mut v8::PinScope<'s, '_>,
         global: Local<v8::Object>,
-        es_slot: i32,
         name: &str,
         proto: Local<v8::Object>,
         parent: Local<v8::Function>,
         with_err: bool,
     ) -> Option<Local<'s, v8::Function>> {
-        let d = v8::Integer::new(sc, (es_slot << 1) | i32::from(with_err));
+        let d = v8::Integer::new(sc, i32::from(with_err));
         let ctor = make_ctor(sc, cb_speech_ev_ctor, name, 2, Some(d.into()))?;
         let pk = istr(sc, b"prototype");
         let ck = istr(sc, b"constructor");
@@ -780,7 +743,7 @@ pub fn install_speech_gaps(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
         let indices: &[usize] = if with_err { &[5] } else { &[0, 1, 2, 3, 4] };
         for &i in indices {
             let key = SPEECH_EV_KEYS[i];
-            let gd = v8::Integer::new(sc, (es_slot << 3) | i as i32);
+            let gd = v8::Integer::new(sc, i as i32);
             if let Some(g) = make_native_fn(
                 sc,
                 cb_speech_ev_get,
@@ -801,7 +764,6 @@ pub fn install_speech_gaps(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
     if let Some(ev_ctor) = build_ev(
         scope,
         global,
-        es_slot,
         "SpeechSynthesisEvent",
         ev_proto,
         ev_parent,
@@ -811,7 +773,6 @@ pub fn install_speech_gaps(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
             let _ = build_ev(
                 scope,
                 global,
-                es_slot,
                 "SpeechSynthesisErrorEvent",
                 err_proto,
                 ev_ctor,
