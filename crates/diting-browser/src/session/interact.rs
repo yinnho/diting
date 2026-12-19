@@ -903,6 +903,10 @@ function __htFireEnterLeave(kind, chain, rt, x, y, enter) {
   }
 }
 globalThis.__diting_hoverMove = globalThis.__diting_hoverMove || function(nextEl, x, y) {
+  var rxy = globalThis.__diting_lastRootXY;
+  globalThis.__diting_lastRootXY = null;
+  var rootX = rxy ? rxy[0] : x;
+  var rootY = rxy ? rxy[1] : y;
   var prev = globalThis.__diting_hoverEl;
   if (nextEl === prev) return;
   // A detached previous target gets no events (Chrome silently clears
@@ -923,8 +927,9 @@ globalThis.__diting_hoverMove = globalThis.__diting_hoverMove || function(nextEl
     aChain[aChain.length - 1] === bChain[bChain.length - 1];
   var rtLeave = (nextEl && sameDoc) ? nextEl : null;
   var rtEnter = (fireable && sameDoc) ? fireable : null;
-  var ac = fireable ? __htLocalXY(fireable, x, y) : [x, y];
-  var bc = nextEl ? __htLocalXY(nextEl, x, y) : [x, y];
+  var mapXY = globalThis.__diting_mapToElFrame || __htLocalXY;
+  var ac = fireable ? mapXY(fireable, rootX, rootY) : [rootX, rootY];
+  var bc = nextEl ? mapXY(nextEl, rootX, rootY) : [rootX, rootY];
   // One family at a time: Chrome completes the pointer family (out →
   // leave chain → over → enter chain) before starting the mouse one —
   // pinned order from the CDP probes.

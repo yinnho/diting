@@ -733,12 +733,8 @@ dependencies = [
  "cbc",
  "diting",
  "diting_authoring",
- "diting_cssparser",
  "diting_html2md",
- "diting_html5ever",
  "diting_png",
- "diting_selectors",
- "ego-tree",
  "flate2",
  "futures",
  "futures-util",
@@ -750,7 +746,6 @@ dependencies = [
  "libc",
  "mimalloc",
  "pbkdf2",
- "precomputed-hash",
  "rusqlite",
  "serde",
  "serde_json",
@@ -1194,12 +1189,6 @@ dependencies = [
  "subtle",
  "zeroize",
 ]
-
-[[package]]
-name = "ego-tree"
-version = "0.11.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7bd50d24b1b75aa817bb0339cb9f2e0e664bdfab1e160a69a0fda9145b77fab2"
 
 [[package]]
 name = "either"

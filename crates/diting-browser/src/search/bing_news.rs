@@ -88,50 +88,42 @@ impl SearchEngine for BingNewsEngine {
 /// aria-labelled spans name the publisher and age — folded into the snippet
 /// the way the RSS engine folded pubDate.
 fn parse_bing_news_fragment(body: &str) -> Result<Vec<RawSearchResult>, SearchEngineError> {
-    let document = crate::htmlq::Html::parse_document(body);
-
-    let item_selector = crate::htmlq::Selector::parse("div.newsitem")
-        .map_err(|e| SearchEngineError::Transient(format!("selector parse: {e}")))?;
-    let link_selector = crate::htmlq::Selector::parse("a.title")
-        .map_err(|e| SearchEngineError::Transient(format!("selector parse: {e}")))?;
-    let snippet_selector = crate::htmlq::Selector::parse("div.snippet")
-        .map_err(|e| SearchEngineError::Transient(format!("selector parse: {e}")))?;
-    // Bing's source bar class varies (source / t_source); substring-match the
-    // class attribute the way SearXNG's contains(@class, "source") does.
-    let source_selector = crate::htmlq::Selector::parse("div[class*='source']")
+    let document = crate::dom_query::parse_html(body);
+    let items = document
+        .query_selector_all("div.newsitem")
         .map_err(|e| SearchEngineError::Transient(format!("selector parse: {e}")))?;
 
-    let items: Vec<_> = document.select(&item_selector).collect();
     let total = items.len().max(1) as f64;
     let mut results = Vec::new();
 
-    for (i, item) in items.iter().enumerate() {
-        let link_el = match item.select(&link_selector).next() {
-            Some(el) => el,
-            None => continue,
+    for (i, item) in items.into_iter().enumerate() {
+        let Some(link_el) = document
+            .query_selector_from(item, "a.title")
+            .map_err(|e| SearchEngineError::Transient(format!("selector parse: {e}")))?
+        else {
+            continue;
         };
-        let title: String = link_el.text().collect::<String>().trim().to_string();
-        let url = link_el.value().attr("href").unwrap_or("").to_string();
+        let title = document.text_content(link_el).trim().to_string();
+        let url = crate::dom_query::attr(&document, link_el, "href").unwrap_or_default();
         if title.is_empty() || url.is_empty() {
             continue;
         }
 
-        let snippet: String = item
-            .select(&snippet_selector)
-            .next()
-            .map(|s| s.text().collect::<String>().trim().to_string())
+        let snippet = document
+            .query_selector_from(item, "div.snippet")
+            .ok()
+            .flatten()
+            .map(|s| document.text_content(s).trim().to_string())
             .unwrap_or_default();
 
         // Source metadata: the first aria-labelled span in the source bar
         // (publisher / age) plus the link's data-author, SearXNG's pair.
+        // Bing's source bar class varies (source / t_source); substring-match
+        // the class attribute the way SearXNG's contains(@class, "source") does.
         let mut metadata: Vec<String> = Vec::new();
-        if let Some(source) = item.select(&source_selector).next() {
-            let label_sel = crate::htmlq::Selector::parse("span[aria-label]")
-                .map_err(|e| SearchEngineError::Transient(format!("selector parse: {e}")))?;
-            if let Some(span) = source.select(&label_sel).next() {
-                let label = span
-                    .value()
-                    .attr("aria-label")
+        if let Ok(Some(source)) = document.query_selector_from(item, "div[class*='source']") {
+            if let Ok(Some(span)) = document.query_selector_from(source, "span[aria-label]") {
+                let label = crate::dom_query::attr(&document, span, "aria-label")
                     .unwrap_or_default()
                     .trim()
                     .to_string();
@@ -140,7 +132,7 @@ fn parse_bing_news_fragment(body: &str) -> Result<Vec<RawSearchResult>, SearchEn
                 }
             }
         }
-        if let Some(author) = link_el.value().attr("data-author") {
+        if let Some(author) = crate::dom_query::attr(&document, link_el, "data-author") {
             let author = author.trim();
             if !author.is_empty() {
                 metadata.push(author.to_string());

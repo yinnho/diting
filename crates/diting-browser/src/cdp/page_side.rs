@@ -506,6 +506,89 @@ pub(super) fn page_side_frames(
     }
 }
 
+impl super::PageSlot {
+    /// Construct a fresh page slot seeded with its initial main execution world
+    /// (`base_ctx`) and default per-target state.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new(
+        owner: u64,
+        target_id: String,
+        engine_session: String,
+        context: String,
+        url: String,
+        title: String,
+        base_ctx: i64,
+    ) -> Self {
+        Self {
+            owner,
+            target_id,
+            engine_session,
+            context,
+            url,
+            unreachable_url: None,
+            opener_id: None,
+            opener_frame_id: None,
+            can_access_opener: false,
+            pending_popup_url: None,
+            title,
+            loader: 1,
+            announced: Default::default(),
+            announced_order: Default::default(),
+            request_extra_announced: Default::default(),
+            response_extra_announced: Default::default(),
+            announced_req_hops: Default::default(),
+            announced_req_extra_hops: Default::default(),
+            announced_resp_extra_hops: Default::default(),
+            doc_rows: Default::default(),
+            fetch: None,
+            dialog: None,
+            extra_headers: Default::default(),
+            // The main world is there from the start, as in Chrome: a context
+            // id names it before any session turns `Runtime` on.
+            next_ctx: base_ctx + 1,
+            dom_next: 1,
+            worlds: vec![super::World {
+                id: base_ctx,
+                name: None,
+                frame_id: None,
+                owner_session: None,
+            }],
+            child_frames: Vec::new(),
+            bindings: Default::default(),
+            init_scripts: Vec::new(),
+            init_worlds: Vec::new(),
+            init_world_scripts: Vec::new(),
+            native_intl: None,
+            history_id_base: super::hub::alloc_history_id_base(),
+            history_meta: Default::default(),
+            object_groups: Default::default(),
+            object_frames: Default::default(),
+            dom_front_pushed: false,
+            io_streams: std::sync::Arc::new(tokio::sync::Mutex::new(Default::default())),
+            ignore_input_events: false,
+            intercept_file_chooser: false,
+            v8_inspector: None,
+            main_csp: None,
+            csp_issue_emitted: false,
+            audit_issues: Vec::new(),
+            manifest_cache: None,
+            geolocation_script_id: None,
+            file_chooser_script_id: None,
+            touch_active: false,
+            pending_xhr_hints: std::sync::Mutex::new(Default::default()),
+            push_tx: None,
+            mime_type: "text/html".to_string(),
+            deferred_load_loader: None,
+            parser_tail_loader: None,
+            pause_kind: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            paused_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+            resumed_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+            log_entries: std::sync::Mutex::new(Vec::new()),
+            binding_nonce: uuid::Uuid::new_v4().simple().to_string(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod round63_tests {
     use super::is_allowed_console_cdp_event;

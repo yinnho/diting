@@ -54,7 +54,9 @@ pub(super) async fn new_target(
 ) -> Response {
     let host = host_of(&headers);
     let url = match uri.query() {
-        Some(query) if !query.is_empty() && !query.contains('=') => percent_decode(query),
+        Some(query) if !query.is_empty() && !query.contains('=') => {
+            diting::percent_decode_utf8(query)
+        }
         _ => String::new(),
     };
     let url = if url.is_empty() {
@@ -88,8 +90,4 @@ pub(super) async fn activate(State(hub): State<SharedHub>, Path(id): Path<String
     } else {
         (StatusCode::NOT_FOUND, format!("No such target id: {id}")).into_response()
     }
-}
-
-fn percent_decode(raw: &str) -> String {
-    diting::percent_decode_utf8(raw)
 }

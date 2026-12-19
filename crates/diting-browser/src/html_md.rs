@@ -1,17 +1,18 @@
-//! HTML → Markdown adapter over `htmlq` backed by [`diting_html2md`].
+//! HTML → Markdown adapter over [`diting::diting_dom::DomTree`] backed by [`diting_html2md`].
 //!
 //! Replaces the ad-hoc converter with a thin `diting_html2md::Dom` adapter
-//! over `crate::htmlq::Html`, keeping `parse_html` and `parse_main_html`
+//! over `DomReadView`, keeping `parse_html` and `parse_main_html`
 //! (chrome-pruned Tier 1 extraction with 200-char / 20% fallback) intact.
 
 use std::collections::{HashMap, HashSet};
 
-use crate::htmlq::{Element, Html, Node, Selector};
+use crate::dom_query::{self, attr, text_joined, DomTree, NodeData, NodeId};
+use diting::diting_dom::tree::Node;
+use diting::diting_dom::DomReadView;
 use diting_html2md::{
     parse_srcset, prune_boilerplate, resource_url_attributes, Converter, Dom, NodeKind, Options,
     Pruned,
 };
-use ego_tree::{NodeId, NodeRef};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -90,21 +91,18 @@ pub fn parse_main_html(html: &str) -> String {
 
 /// Resolve the document's effective base URL per HTML5 §4.2.3 (first
 /// `<base href>` in `<head>`, resolved against `fallback_base`).
-pub(crate) fn effective_document_base(doc: &Html, fallback_base: Option<&Url>) -> Option<Url> {
-    if let Ok(sel) = Selector::parse("head base[href], base[href]") {
-        if let Some(el) = doc.select(&sel).next() {
-            if let Some(raw) = el
-                .value()
-                .attr("href")
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+pub(crate) fn effective_document_base(doc: &DomTree, fallback_base: Option<&Url>) -> Option<Url> {
+    if let Ok(Some(el)) = doc.query_selector("head base[href], base[href]") {
+        if let Some(raw) = attr(doc, el, "href")
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(resolved) = fallback_base
+                .and_then(|b| b.join(raw).ok())
+                .or_else(|| Url::parse(raw).ok())
             {
-                if let Some(resolved) = fallback_base
-                    .and_then(|b| b.join(raw).ok())
-                    .or_else(|| Url::parse(raw).ok())
-                {
-                    return Some(resolved);
-                }
+                return Some(resolved);
             }
         }
     }
@@ -150,15 +148,26 @@ fn parse_html_with_options(
     exclude_selectors: &[String],
     reference_links: bool,
 ) -> String {
-    let doc = Html::parse_document(html);
+    let doc = dom_query::parse_html(html);
     let eff_base = effective_document_base(&doc, base_url);
     let resolved_urls = collect_resolved_urls(&doc, eff_base.as_ref());
-    let dom = HtmlqDom {
-        doc: &doc,
+    let mut excluded: Vec<NodeId> = Vec::new();
+    for raw_sel in exclude_selectors {
+        let trimmed = raw_sel.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(ids) = doc.query_selector_all(trimmed) {
+            excluded.extend(ids);
+        }
+    }
+    let view = doc.read_view();
+    let dom = StaticDom {
+        view: &view,
         strip_chrome,
         resolved_urls,
     };
-    let root = doc.tree.root().id();
+    let root = view.document();
     let converter = Converter::new(Options {
         hoist_fences: true,
         reference_links,
@@ -169,17 +178,7 @@ fn parse_html_with_options(
     } else {
         HashSet::new()
     };
-    for raw_sel in exclude_selectors {
-        let trimmed = raw_sel.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Ok(sel) = Selector::parse(trimmed) {
-            for el in doc.select(&sel) {
-                hidden.insert(el.id());
-            }
-        }
-    }
+    hidden.extend(excluded);
     let out = if hidden.is_empty() {
         converter.convert(&dom, root)
     } else {
@@ -197,81 +196,64 @@ fn parse_html_with_options(
 /// Extract structured JSON tables from HTML `<table>` elements (top-level tables
 /// only; skips empty layout tables with no text cells).
 pub fn extract_tables_json(html: &str) -> Vec<ExtractedTable> {
-    let doc = Html::parse_document(html);
-    let Ok(table_sel) = Selector::parse("table") else {
-        return Vec::new();
-    };
-    let Ok(tr_sel) = Selector::parse("tr") else {
-        return Vec::new();
-    };
-    let Ok(cell_sel) = Selector::parse("th, td") else {
-        return Vec::new();
-    };
-    let Ok(cap_sel) = Selector::parse("caption") else {
+    let doc = dom_query::parse_html(html);
+    let Ok(tables) = doc.query_selector_all("table") else {
         return Vec::new();
     };
 
     let collapse_ws =
         |raw: &str| -> String { raw.split_whitespace().collect::<Vec<_>>().join(" ") };
+    let owned_by_table = |id: NodeId, table: NodeId| -> bool {
+        for p in doc.ancestors(id) {
+            if p == table {
+                return true;
+            }
+            if doc
+                .with_node(p, |n| n.as_element().is_some_and(|e| &*e.local == "table"))
+                .unwrap_or(false)
+            {
+                return false;
+            }
+        }
+        false
+    };
 
     let mut out = Vec::new();
-    for table in doc.select(&table_sel) {
+    for table in tables {
         // Skip nested tables so inner cells aren't double-counted.
-        if has_ancestor_tag(*table, &["table"]) {
+        if has_ancestor_tag_in_tree(&doc, table, &["table"]) {
             continue;
         }
-        let caption = table
-            .select(&cap_sel)
-            .find(|c| {
-                let mut cur = c.parent();
-                while let Some(p) = cur {
-                    if p.id() == table.id() {
-                        return true;
-                    }
-                    if p.value()
-                        .as_element()
-                        .is_some_and(|e| &*e.name.local == "table")
-                    {
-                        return false;
-                    }
-                    cur = p.parent();
-                }
-                false
-            })
-            .map(|c| collapse_ws(&c.text().collect::<Vec<_>>().join(" ")))
+        let caption = doc
+            .query_selector_all_from(table, "caption")
+            .unwrap_or_default()
+            .into_iter()
+            .find(|&c| owned_by_table(c, table))
+            .map(|c| collapse_ws(&text_joined(&doc, c, " ")))
             .filter(|s| !s.is_empty());
 
         let mut headers: Vec<String> = Vec::new();
         let mut rows: Vec<Vec<String>> = Vec::new();
 
-        for tr in table.select(&tr_sel) {
+        for tr in doc.query_selector_all_from(table, "tr").unwrap_or_default() {
             // Only rows directly belonging to this table (not a nested table).
-            let mut owner_is_this = false;
-            let mut cur = tr.parent();
-            while let Some(p) = cur {
-                if p.id() == table.id() {
-                    owner_is_this = true;
-                    break;
-                }
-                if p.value()
-                    .as_element()
-                    .is_some_and(|e| &*e.name.local == "table")
-                {
-                    break;
-                }
-                cur = p.parent();
-            }
-            if !owner_is_this {
+            if !owned_by_table(tr, table) {
                 continue;
             }
-            let in_thead = has_ancestor_tag(*tr, &["thead"]);
+            let in_thead = has_ancestor_tag_in_tree(&doc, tr, &["thead"]);
             let mut cells: Vec<(bool, String)> = Vec::new();
-            for cell in tr.select(&cell_sel) {
-                if cell.parent().is_none_or(|p| p.id() != tr.id()) {
+            for cell in doc
+                .query_selector_all_from(tr, "th, td")
+                .unwrap_or_default()
+            {
+                let parent = doc.with_node(cell, |n| n.parent).flatten();
+                if parent != Some(tr) {
                     continue;
                 }
-                let is_th = cell.value().name() == "th";
-                let txt = collapse_ws(&cell.text().collect::<Vec<_>>().join(" "));
+                let is_th = doc
+                    .with_node(cell, |n| n.as_element().is_some_and(|e| &*e.local == "th"))
+                    .unwrap_or(false);
+                let txt = collapse_ws(&text_joined(&doc, cell, " "));
                 cells.push((is_th, txt));
             }
             if cells.is_empty() || cells.iter().all(|(_, t)| t.is_empty()) {
@@ -299,21 +281,22 @@ pub fn extract_tables_json(html: &str) -> Vec<ExtractedTable> {
 /// Extract deduplicated absolute `http://` / `https://` URLs from `<a href>`
 /// tags, resolving relative links against `<base href>` and `base_url`.
 pub fn extract_links(html: &str, base_url: Option<&Url>) -> Vec<String> {
-    let doc = Html::parse_document(html);
+    let doc = dom_query::parse_html(html);
     let eff_base = effective_document_base(&doc, base_url);
-    let Ok(a_sel) = Selector::parse("a[href]") else {
+    let Ok(anchors) = doc.query_selector_all("a[href]") else {
         return Vec::new();
     };
     let mut seen: HashSet<String> = HashSet::new();
     let mut links: Vec<String> = Vec::new();
     const MAX_LINKS: usize = 5_000;
-    for el in doc.select(&a_sel) {
+    for el in anchors {
         if links.len() >= MAX_LINKS {
             break;
         }
-        let Some(raw) = el.value().attr("href").map(str::trim) else {
+        let Some(raw) = attr(&doc, el, "href") else {
             continue;
         };
+        let raw = raw.trim();
         if raw.is_empty() || raw.starts_with('#') {
             continue;
         }
@@ -336,63 +319,66 @@ pub fn extract_links(html: &str, base_url: Option<&Url>) -> Vec<String> {
     links
 }
 
-struct HtmlqDom<'a> {
-    doc: &'a Html,
+struct StaticDom<'a> {
+    view: &'a DomReadView<'a>,
     strip_chrome: bool,
     resolved_urls: HashMap<(NodeId, &'static str), String>,
 }
 
-impl<'a> HtmlqDom<'a> {
-    fn is_skipped(&self, node: NodeRef<'a, Node>) -> bool {
-        if let Node::Element(el) = node.value() {
-            let tag = el.name.local.as_ref();
-            if is_non_rendered_element(tag, el) {
+impl<'a> StaticDom<'a> {
+    fn is_skipped(&self, node: &Node) -> bool {
+        if let Some(name) = node.as_element() {
+            let tag = name.local.as_ref();
+            if is_non_rendered_element(tag, node) {
                 return true;
             }
-            if self.strip_chrome && is_page_chrome(tag, el, node) {
+            if self.strip_chrome && is_page_chrome(tag, node, self.view) {
                 return true;
             }
         }
         false
     }
 
-    fn next_retained(&self, mut node: Option<NodeRef<'a, Node>>) -> Option<NodeId> {
-        while let Some(cur) = node {
-            if !self.is_skipped(cur) {
-                return Some(cur.id());
+    fn next_retained(&self, mut id: Option<NodeId>) -> Option<NodeId> {
+        while let Some(cur) = id {
+            let node = self.view.get(cur)?;
+            if !self.is_skipped(node) {
+                return Some(cur);
             }
-            node = cur.next_sibling();
+            id = node.next_sibling;
         }
         None
     }
 }
 
-impl Dom for HtmlqDom<'_> {
+impl Dom for StaticDom<'_> {
     type NodeId = NodeId;
 
     fn node_kind(&self, id: Self::NodeId) -> NodeKind<'_> {
-        let Some(node) = self.doc.tree.get(id) else {
+        let Some(node) = self.view.get(id) else {
             return NodeKind::Other;
         };
         if self.is_skipped(node) {
             return NodeKind::Other;
         }
-        match node.value() {
-            Node::Document | Node::Fragment => NodeKind::Document,
-            Node::Element(el) => NodeKind::Element(&el.name.local),
-            Node::Text(text) => NodeKind::Text(text),
-            Node::Doctype(_) | Node::Comment(_) | Node::ProcessingInstruction(_) => NodeKind::Other,
+        match &node.data {
+            NodeData::Document | NodeData::DocumentFragment => NodeKind::Document,
+            NodeData::Element { name, .. } => NodeKind::Element(&name.local),
+            NodeData::Text { contents } => NodeKind::Text(contents),
+            NodeData::Doctype { .. }
+            | NodeData::Comment { .. }
+            | NodeData::ProcessingInstruction { .. } => NodeKind::Other,
         }
     }
 
     fn first_child(&self, id: Self::NodeId) -> Option<Self::NodeId> {
-        let node = self.doc.tree.get(id)?;
-        self.next_retained(node.first_child())
+        let node = self.view.get(id)?;
+        self.next_retained(node.first_child)
     }
 
     fn next_sibling(&self, id: Self::NodeId) -> Option<Self::NodeId> {
-        let node = self.doc.tree.get(id)?;
-        self.next_retained(node.next_sibling())
+        let node = self.view.get(id)?;
+        self.next_retained(node.next_sibling)
     }
 
     fn attribute(&self, id: Self::NodeId, name: &str) -> Option<&str> {
@@ -401,30 +387,32 @@ impl Dom for HtmlqDom<'_> {
                 return Some(resolved.as_str());
             }
         }
-        let node = self.doc.tree.get(id)?;
-        node.value().as_element()?.attr(name)
+        self.view.get(id)?.get_attribute(name)
     }
 }
 
 /// HTML5 UA non-rendered elements (`<head>`, `<script>`, `<style>`, `<noscript>`,
 /// `<template>`, `[hidden]:not([hidden="until-found" i])`, closed `<dialog>`,
 /// `[popover]`, and inline `display: none` / `visibility: hidden`).
-fn is_non_rendered_element(tag: &str, el: &Element) -> bool {
+fn is_non_rendered_element(tag: &str, el: &Node) -> bool {
     if matches!(tag, "head" | "script" | "style" | "noscript" | "template") {
         return true;
     }
-    if let Some(h) = el.attr("hidden") {
+    if let Some(h) = el.get_attribute("hidden") {
         if !h.trim().eq_ignore_ascii_case("until-found") {
             return true;
         }
     }
-    if tag == "dialog" && el.attr("open").is_none() {
+    if tag == "dialog" && el.get_attribute("open").is_none() {
         return true;
     }
-    if el.attr("popover").is_some() {
+    if el.get_attribute("popover").is_some() {
         return true;
     }
-    if el.attr("style").is_some_and(has_inline_hidden_style) {
+    if el
+        .get_attribute("style")
+        .is_some_and(has_inline_hidden_style)
+    {
         return true;
     }
     false
@@ -449,14 +437,14 @@ fn has_inline_hidden_style(style: &str) -> bool {
 
 /// Unambiguous HTML5 / WAI-ARIA structural page chrome skipped by
 /// [`parse_main_html`] (zero site/CMS class or ID allowlists).
-fn is_page_chrome(tag: &str, el: &Element, node: NodeRef<'_, Node>) -> bool {
+fn is_page_chrome(tag: &str, el: &Node, view: &DomReadView<'_>) -> bool {
     if matches!(tag, "nav" | "footer" | "aside") {
         return true;
     }
-    if tag == "header" && !has_ancestor_tag(node, &["article", "main"]) {
+    if tag == "header" && !has_ancestor_tag_in_view(view, el.parent, &["article", "main"]) {
         return true;
     }
-    if let Some(role) = el.attr("role") {
+    if let Some(role) = el.get_attribute("role") {
         let role = role.trim();
         if role.eq_ignore_ascii_case("navigation")
             || role.eq_ignore_ascii_case("banner")
@@ -536,46 +524,70 @@ fn resolve_srcset_against(raw: &str, base: Option<&Url>) -> Option<String> {
 }
 
 fn collect_resolved_urls(
-    doc: &Html,
+    doc: &DomTree,
     base: Option<&Url>,
 ) -> HashMap<(NodeId, &'static str), String> {
     let mut out = HashMap::new();
     let Some(base) = base else {
         return out;
     };
-    for node in doc.tree.nodes() {
-        let Some(el) = node.value().as_element() else {
-            continue;
-        };
-        let tag = el.name.local.as_ref();
-        for attr_name in resource_url_attributes(tag) {
-            let Some(raw) = el.attr(attr_name) else {
-                continue;
+    for id in doc.descendants_iter(doc.document()) {
+        let _ = doc.with_node(id, |node| {
+            let Some(name) = node.as_element() else {
+                return;
             };
-            let resolved = if attr_name == "srcset" || attr_name == "data-srcset" {
-                resolve_srcset_against(raw, Some(base))
-            } else {
-                resolve_url_against(raw, Some(base))
-            };
-            if let Some(abs) = resolved {
-                out.insert((node.id(), attr_name), abs);
+            let tag = name.local.as_ref();
+            for attr_name in resource_url_attributes(tag) {
+                let Some(raw) = node.get_attribute(attr_name) else {
+                    continue;
+                };
+                let resolved = if attr_name == "srcset" || attr_name == "data-srcset" {
+                    resolve_srcset_against(raw, Some(base))
+                } else {
+                    resolve_url_against(raw, Some(base))
+                };
+                if let Some(abs) = resolved {
+                    out.insert((id, attr_name), abs);
+                }
             }
-        }
+        });
     }
     out
 }
 
-fn has_ancestor_tag(node: NodeRef<'_, Node>, tags: &[&str]) -> bool {
-    let mut cur = node.parent();
-    while let Some(p) = cur {
-        if let Some(el) = p.value().as_element() {
-            if tags.contains(&&*el.name.local) {
+fn has_ancestor_tag_in_view(
+    view: &DomReadView<'_>,
+    mut cur: Option<NodeId>,
+    tags: &[&str],
+) -> bool {
+    let mut steps = 0usize;
+    let limit = view.node_slot_count();
+    while let Some(id) = cur {
+        steps += 1;
+        if steps > limit {
+            break;
+        }
+        let Some(node) = view.get(id) else {
+            break;
+        };
+        if let Some(name) = node.as_element() {
+            if tags.contains(&name.local.as_ref()) {
                 return true;
             }
         }
-        cur = p.parent();
+        cur = node.parent;
     }
     false
+}
+
+fn has_ancestor_tag_in_tree(doc: &DomTree, id: NodeId, tags: &[&str]) -> bool {
+    doc.ancestors(id).into_iter().any(|p| {
+        doc.with_node(p, |n| {
+            n.as_element()
+                .is_some_and(|name| tags.contains(&name.local.as_ref()))
+        })
+        .unwrap_or(false)
+    })
 }
 
 #[cfg(test)]

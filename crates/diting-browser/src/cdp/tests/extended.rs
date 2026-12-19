@@ -703,3 +703,91 @@ async fn round58_cdp_target_nav_input_trace_webmcp_autofill_hardening() {
         .await;
     assert!(af_card_err.contains("card"), "got {af_card_err}");
 }
+
+#[tokio::test]
+async fn get_outer_html_include_shadow_dom_and_native_media_error() {
+    let (mut client, _) = connect(axum::Router::new()).await;
+    let session = page_at(
+        &mut client,
+        1,
+        "data:text/html,<!doctype html><html><body><div id=\"host\"></div><div id=\"closed\"></div></body></html>",
+    )
+    .await;
+    let on = Some(session.as_str());
+
+    // Attach open + closed shadow roots and verify DOM.getOuterHTML({ includeShadowDOM: true })
+    // serializes both via native Element.prototype.getHTML.
+    let _ = client
+        .run(
+            "Runtime.evaluate",
+            json!({
+                "expression": "(() => { \
+                    const o = document.getElementById('host').attachShadow({ mode: 'open' }); \
+                    o.innerHTML = '<span>open-shadow<br></span>'; \
+                    const c = document.getElementById('closed').attachShadow({ mode: 'closed' }); \
+                    c.innerHTML = '<em>closed-shadow</em>'; \
+                    return true; \
+                })()",
+                "returnByValue": true
+            }),
+            on,
+        )
+        .await;
+    let doc = client
+        .run(
+            "DOM.getDocument",
+            json!({ "depth": -1, "pierce": true }),
+            on,
+        )
+        .await;
+    let root_id = doc["root"]["nodeId"].as_i64().unwrap();
+    let html = client
+        .run(
+            "DOM.getOuterHTML",
+            json!({ "nodeId": root_id, "includeShadowDOM": true }),
+            on,
+        )
+        .await;
+    let s = html["outerHTML"].as_str().unwrap();
+    assert!(
+        s.contains("<template shadowrootmode=\"open\"><span>open-shadow<br></span></template>"),
+        "got {s}"
+    );
+    assert!(
+        s.contains("<template shadowrootmode=\"closed\"><em>closed-shadow</em></template>"),
+        "got {s}"
+    );
+
+    // Verify native MediaError WebIDL + error dispatch through media_hook.js.
+    let media_res = client
+        .run(
+            "Runtime.evaluate",
+            json!({
+                "expression": "(async () => { \
+                    let ctorThrew = false; try { new MediaError(); } catch (e) { ctorThrew = e instanceof TypeError; } \
+                    let invThrew = false; try { Object.getOwnPropertyDescriptor(MediaError.prototype, 'code').get.call({}); } catch (e) { invThrew = e instanceof TypeError; } \
+                    const v = document.createElement('video'); \
+                    const errPromise = new Promise(res => v.addEventListener('error', () => res({ \
+                        inst: v.error instanceof MediaError, \
+                        tag: Object.prototype.toString.call(v.error), \
+                        code: v.error && v.error.code, \
+                        msg: v.error && v.error.message, \
+                    }))); \
+                    v.src = 'unsupported://bad'; \
+                    const ev = await errPromise; \
+                    return { ctorThrew, invThrew, c4: MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED, ev }; \
+                })()",
+                "awaitPromise": true,
+                "returnByValue": true
+            }),
+            on,
+        )
+        .await;
+    let val = &media_res["result"]["value"];
+    assert_eq!(val["ctorThrew"], json!(true), "val={val}");
+    assert_eq!(val["invThrew"], json!(true), "val={val}");
+    assert_eq!(val["c4"], json!(4), "val={val}");
+    assert_eq!(val["ev"]["inst"], json!(true), "val={val}");
+    assert_eq!(val["ev"]["tag"], json!("[object MediaError]"), "val={val}");
+    assert_eq!(val["ev"]["code"], json!(4), "val={val}");
+}

@@ -61,30 +61,32 @@ pub type PrefetchedResources = HashMap<String, Arc<Vec<u8>>>;
 /// in such a sheet, so the suffix test silently dropped it and the page
 /// rendered as one stacked column.
 pub fn stylesheet_hrefs(html: &str, base_url: &str) -> std::collections::HashSet<String> {
-    use crate::htmlq::{Html, Selector};
-
     let mut out = std::collections::HashSet::new();
     let Ok(base) = url::Url::parse(base_url) else {
         return out;
     };
-    let doc = Html::parse_document(html);
-    let Ok(sel) = Selector::parse("link[href]") else {
+    let doc = crate::dom_query::parse_html(html);
+    let Ok(links) = doc.query_selector_all("link[href]") else {
         return out;
     };
-    for el in doc.select(&sel) {
-        let is_css = el
-            .value()
-            .attr("rel")
-            .map(|r| {
-                r.split_ascii_whitespace()
-                    .any(|t| t.eq_ignore_ascii_case("stylesheet"))
+    for el in links {
+        let href = doc
+            .with_node(el, |n| {
+                let is_css = n
+                    .get_attribute("rel")
+                    .map(|r| {
+                        r.split_ascii_whitespace()
+                            .any(|t| t.eq_ignore_ascii_case("stylesheet"))
+                    })
+                    .unwrap_or(false);
+                is_css
+                    .then(|| n.get_attribute("href").map(|h| h.trim().to_string()))
+                    .flatten()
             })
-            .unwrap_or(false);
-        if is_css {
-            if let Some(href) = el.value().attr("href") {
-                if let Ok(u) = base.join(href.trim()) {
-                    out.insert(u.as_str().to_string());
-                }
+            .flatten();
+        if let Some(href) = href {
+            if let Ok(u) = base.join(&href) {
+                out.insert(u.as_str().to_string());
             }
         }
     }
@@ -104,7 +106,7 @@ const MAX_RESOURCES: usize = 32;
 /// fetching every candidate multiplies state-changing GETs (#662's damage)
 /// and burns the cap so stylesheets stop fitting.
 fn collect_resource_urls(html: &str, base: &url::Url, viewport_width: f32) -> Vec<url::Url> {
-    use crate::htmlq::{ElementRef, Html, Selector};
+    use crate::dom_query::{attr, parse_html, tag_name, DomTree, NodeId};
 
     fn push_resolved(base: &url::Url, raw: &str, out: &mut Vec<url::Url>) {
         let raw = raw.trim();
@@ -133,25 +135,25 @@ fn collect_resource_urls(html: &str, base: &url::Url, viewport_width: f32) -> Ve
     }
 
     // The single URL the diting layout path resolves for this img — a
-    // scraper-DOM mirror of `diting_layout::resolve_img_source`: the
-    // `<picture>` parent's first `<source>` whose media gate matches the
-    // viewport, else the img's own srcset selection. Plain `src` is NOT
-    // included (the caller pushes it separately for the Blitz path).
-    fn selection_winner(el: ElementRef, vw: f32) -> Option<String> {
-        let picture = ElementRef::wrap(el.parent()?).filter(|p| p.value().name() == "picture");
-        if let Some(pic) = picture {
-            for sib in pic.child_elements() {
+    // DOM mirror of `diting_layout::resolve_img_source`: the `<picture>`
+    // parent's first `<source>` whose media gate matches the viewport, else
+    // the img's own srcset selection. Plain `src` is NOT included.
+    fn selection_winner(doc: &DomTree, el: NodeId, vw: f32) -> Option<String> {
+        let parent = doc.with_node(el, |n| n.parent).flatten();
+        if let Some(pic) = parent.filter(|&p| tag_name(doc, p).as_deref() == Some("picture")) {
+            for sib in doc.children(pic) {
                 if sib == el {
                     break; // the img terminates the source scan
                 }
-                if sib.value().name() != "source" {
+                if tag_name(doc, sib).as_deref() != Some("source") {
                     continue;
                 }
-                if !diting::diting_layout::media_matches_width(sib.value().attr("media"), vw) {
+                let media = attr(doc, sib, "media");
+                if !diting::diting_layout::media_matches_width(media.as_deref(), vw) {
                     continue;
                 }
-                if let Some(srcset) = sib.value().attr("srcset") {
-                    let cands = diting::diting_layout::image::parse_srcset(srcset);
+                if let Some(srcset) = attr(doc, sib, "srcset") {
+                    let cands = diting::diting_layout::image::parse_srcset(&srcset);
                     if let Some(c) =
                         diting::diting_layout::image::select_srcset_candidate(&cands, vw)
                     {
@@ -160,42 +162,45 @@ fn collect_resource_urls(html: &str, base: &url::Url, viewport_width: f32) -> Ve
                 }
             }
         }
-        let srcset = el.value().attr("srcset")?;
-        let cands = diting::diting_layout::image::parse_srcset(srcset);
+        let srcset = attr(doc, el, "srcset")?;
+        let cands = diting::diting_layout::image::parse_srcset(&srcset);
         diting::diting_layout::image::select_srcset_candidate(&cands, vw).map(|c| c.url.clone())
     }
 
     let mut urls: Vec<url::Url> = Vec::new();
-    let doc = Html::parse_document(html);
+    let doc = parse_html(html);
     // Stylesheets first so image alternates can't starve them under the cap.
-    if let Ok(sel) = Selector::parse("link[href]") {
-        for el in doc.select(&sel) {
-            let is_css = el
-                .value()
-                .attr("rel")
-                .map(|r| {
-                    r.split_ascii_whitespace()
-                        .any(|t| t.eq_ignore_ascii_case("stylesheet"))
+    if let Ok(links) = doc.query_selector_all("link[href]") {
+        for el in links {
+            let href = doc
+                .with_node(el, |n| {
+                    let is_css = n
+                        .get_attribute("rel")
+                        .map(|r| {
+                            r.split_ascii_whitespace()
+                                .any(|t| t.eq_ignore_ascii_case("stylesheet"))
+                        })
+                        .unwrap_or(false);
+                    is_css
+                        .then(|| n.get_attribute("href").map(str::to_string))
+                        .flatten()
                 })
-                .unwrap_or(false);
-            if is_css {
-                if let Some(href) = el.value().attr("href") {
-                    push_resolved(base, href, &mut urls);
-                }
+                .flatten();
+            if let Some(href) = href {
+                push_resolved(base, &href, &mut urls);
             }
         }
     }
-    if let Ok(sel) = Selector::parse("img") {
-        for el in doc.select(&sel) {
-            // The diting path requests the selection winner; the Blitz path
-            // requests the bare `src` (it has no srcset support) — collect
-            // exactly that pair, not every candidate. Non-picture <source>
-            // elements (video/audio) are requested by neither path.
-            if let Some(winner) = selection_winner(el, viewport_width) {
+    if let Ok(imgs) = doc.query_selector_all("img") {
+        for el in imgs {
+            // The diting path requests the selection winner; collect the winner
+            // plus plain `src`. Non-picture <source> elements (video/audio) are
+            // not requested.
+            if let Some(winner) = selection_winner(&doc, el, viewport_width) {
                 push_resolved(base, &winner, &mut urls);
             }
-            if let Some(src) = el.value().attr("src") {
-                push_resolved(base, src, &mut urls);
+            if let Some(src) = attr(&doc, el, "src") {
+                push_resolved(base, &src, &mut urls);
             }
         }
     }

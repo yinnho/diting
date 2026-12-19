@@ -330,6 +330,33 @@ fn failure_code(e: &anyhow::Error) -> u16 {
     }
 }
 
+fn convert_html_to_markdown_and_refs(
+    raw_html: &str,
+    base: Option<&url::Url>,
+    only_main_content: bool,
+    exclude_tags: &[String],
+    wants_markdown: bool,
+    wants_citations: bool,
+) -> (Option<String>, Option<Vec<crate::html_md::FetchReference>>) {
+    if !wants_markdown {
+        return (None, None);
+    }
+    let stripped = crate::render::strip_non_content(raw_html);
+    let raw_md = if only_main_content {
+        crate::html_md::parse_main_html_filtered(&stripped, base, exclude_tags, false)
+    } else {
+        crate::html_md::parse_html_filtered(&stripped, base, exclude_tags, false)
+    };
+    if wants_citations {
+        let cited = diting_html2md::fold_reference_links(&raw_md);
+        let refs: Vec<crate::html_md::FetchReference> =
+            cited.references.into_iter().map(Into::into).collect();
+        (Some(cited.markdown), (!refs.is_empty()).then_some(refs))
+    } else {
+        (Some(raw_md), None)
+    }
+}
+
 /// Firecrawl's failure shape: HTTP 200, `success:false`, the reason in
 /// `metadata.error` — never a bare transport error.
 fn scrape_failure(
@@ -429,45 +456,17 @@ async fn scrape_with_fetch(
             let (markdown, html, links, references) = match format {
                 OutputFormat::Html => {
                     let raw = &resp.content;
-                    let md_and_refs = if wants_markdown {
-                        let stripped = crate::render::strip_non_content(raw);
-                        let raw_md = if req.only_main_content {
-                            crate::html_md::parse_main_html_filtered(
-                                &stripped,
-                                base.as_ref(),
-                                &req.exclude_tags,
-                                false,
-                            )
-                        } else {
-                            crate::html_md::parse_html_filtered(
-                                &stripped,
-                                base.as_ref(),
-                                &req.exclude_tags,
-                                false,
-                            )
-                        };
-                        if wants_citations {
-                            let cited = diting_html2md::fold_reference_links(&raw_md);
-                            let refs: Vec<crate::html_md::FetchReference> =
-                                cited.references.into_iter().map(Into::into).collect();
-                            (Some(cited.markdown), (!refs.is_empty()).then_some(refs))
-                        } else {
-                            (Some(raw_md), None)
-                        }
-                    } else {
-                        (None, None)
-                    };
-                    let h = if wants_html {
-                        Some(resp.content.clone())
-                    } else {
-                        None
-                    };
-                    let l = if wants_links {
-                        Some(crate::html_md::extract_links(raw, base.as_ref()))
-                    } else {
-                        None
-                    };
-                    (md_and_refs.0, h, l, md_and_refs.1)
+                    let (md, refs) = convert_html_to_markdown_and_refs(
+                        raw,
+                        base.as_ref(),
+                        req.only_main_content,
+                        &req.exclude_tags,
+                        wants_markdown,
+                        wants_citations,
+                    );
+                    let h = wants_html.then(|| resp.content.clone());
+                    let l = wants_links.then(|| crate::html_md::extract_links(raw, base.as_ref()));
+                    (md, h, l, refs)
                 }
                 OutputFormat::Markdown | OutputFormat::Citations => {
                     let md = if wants_markdown {
@@ -832,39 +831,16 @@ async fn scrape_with_session(
             // allocates a lowercased copy + same-capacity output, wasted on a
             // screenshot-only or html-only request.
             let base = url::Url::parse(&outcome.url).ok();
-            let (markdown, references) = if wants_markdown {
-                let stripped = crate::render::strip_non_content(&outcome.html);
-                let raw_md = if req.only_main_content {
-                    crate::html_md::parse_main_html_filtered(
-                        &stripped,
-                        base.as_ref(),
-                        &req.exclude_tags,
-                        false,
-                    )
-                } else {
-                    crate::html_md::parse_html_filtered(
-                        &stripped,
-                        base.as_ref(),
-                        &req.exclude_tags,
-                        false,
-                    )
-                };
-                if wants_citations {
-                    let cited = diting_html2md::fold_reference_links(&raw_md);
-                    let refs: Vec<crate::html_md::FetchReference> =
-                        cited.references.into_iter().map(Into::into).collect();
-                    (Some(cited.markdown), (!refs.is_empty()).then_some(refs))
-                } else {
-                    (Some(raw_md), None)
-                }
-            } else {
-                (None, None)
-            };
-            let links = if wants_links {
-                Some(crate::html_md::extract_links(&outcome.html, base.as_ref()))
-            } else {
-                None
-            };
+            let (markdown, references) = convert_html_to_markdown_and_refs(
+                &outcome.html,
+                base.as_ref(),
+                req.only_main_content,
+                &req.exclude_tags,
+                wants_markdown,
+                wants_citations,
+            );
+            let links =
+                wants_links.then(|| crate::html_md::extract_links(&outcome.html, base.as_ref()));
             let html = if wants_html { Some(outcome.html) } else { None };
             let description = html.as_deref().and_then(extract_description);
             let screenshot = outcome.screenshot_png.map(|png| {

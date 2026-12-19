@@ -9,6 +9,54 @@ use super::browser::{inject_cookies, run_on_local_runtime};
 use crate::{ScreenshotRequest, ScreenshotResponse};
 use anyhow::Result;
 
+#[allow(clippy::too_many_arguments)]
+async fn open_output_page(
+    url: &str,
+    html: Option<&str>,
+    use_proxy: bool,
+    tls_fingerprint: Option<&str>,
+    cookies: &[String],
+    width: u32,
+    height: u32,
+    emulate_print: bool,
+) -> Result<(crate::browser::Browser, crate::page::Page)> {
+    let (target, html_mode) = match html {
+        Some(h) if !h.trim().is_empty() => {
+            use base64::Engine;
+            (
+                format!(
+                    "data:text/html;charset=utf-8;base64,{}",
+                    base64::engine::general_purpose::STANDARD.encode(h)
+                ),
+                true,
+            )
+        }
+        _ => (url.to_string(), false),
+    };
+    if !html_mode {
+        crate::rate::check_domain(url).map_err(anyhow::Error::msg)?;
+    }
+    let browser = super::browser::build_browser_with_jar(
+        use_proxy,
+        &target,
+        tls_fingerprint,
+        html_mode || cookies.is_empty(),
+    )?;
+    if !html_mode {
+        inject_cookies(&browser, cookies, url);
+    }
+    let mut page = browser.new_page().await?;
+    page.inner
+        .set_layout_policy(diting::diting_browser::LayoutPolicy::OnDemand);
+    page.set_viewport_override(width as f32, height as f32, false, None);
+    if emulate_print {
+        page.inner
+            .set_emulated_media(None, Some(Some("print".into())));
+    }
+    page.goto(&target).await?;
+    Ok((browser, page))
+}
+
 /// /screenshot: render the JS-rendered DOM of a page to a PNG via the diting
 /// engine.
 ///
@@ -24,44 +72,17 @@ use anyhow::Result;
 pub fn do_screenshot(req: ScreenshotRequest) -> Result<ScreenshotResponse> {
     run_on_local_runtime(move |_rt| {
         Box::pin(async move {
-            // Literal-HTML mode: the bytes ride the request, nothing crosses
-            // the wire — the robots/rate gates are URL-fetch contracts and
-            // don't apply. The HTML is base64-encoded into a data: URL so
-            // page.goto's existing data: branch (decoder + content-type)
-            // feeds the very same load path a fetched document takes.
-            let (target, html_mode) = match req.html.as_deref() {
-                Some(h) if !h.trim().is_empty() => {
-                    use base64::Engine;
-                    (
-                        format!(
-                            "data:text/html;charset=utf-8;base64,{}",
-                            base64::engine::general_purpose::STANDARD.encode(h)
-                        ),
-                        true,
-                    )
-                }
-                _ => (req.url.clone(), false),
-            };
-            if !html_mode {
-                crate::rate::check_domain(&req.url).map_err(anyhow::Error::msg)?;
-            }
-            let browser = super::browser::build_browser_with_jar(
+            let (browser, mut page) = open_output_page(
+                &req.url,
+                req.html.as_deref(),
                 req.use_proxy,
-                &target,
                 req.tls_fingerprint.as_deref(),
-                html_mode || req.cookies.is_empty(),
-            )?;
-            if !html_mode {
-                inject_cookies(&browser, &req.cookies, &req.url);
-            }
-            let mut page = browser.new_page().await?;
-            page.inner
-                .set_layout_policy(diting::diting_browser::LayoutPolicy::OnDemand);
-            // Pin the viewport before navigation (same as /video and /pdf):
-            // JS-time layout (media queries) — and a bare SVG document's
-            // root intrinsic — must agree with the requested render size.
-            page.set_viewport_override(req.width as f32, req.height as f32, false, None);
-            page.goto(&target).await?;
+                &req.cookies,
+                req.width,
+                req.height,
+                false,
+            )
+            .await?;
 
             if let Some(wait) = req.wait_secs {
                 page.settle(super::fetch::user_wait_ms(wait)).await;
@@ -180,39 +201,17 @@ fn base64_png(bytes: &[u8]) -> String {
 pub fn do_video(req: crate::VideoRequest) -> Result<crate::VideoResponse> {
     run_on_local_runtime(move |_rt| {
         Box::pin(async move {
-            // Literal-HTML mode (the deterministic media pipeline): bytes ride
-            // the request, nothing crosses the wire — same data:-URL load
-            // path /screenshot's html mode uses.
-            let html_mode = req.html.as_deref().is_some_and(|h| !h.trim().is_empty());
-            let target = if html_mode {
-                use base64::Engine;
-                format!(
-                    "data:text/html;charset=utf-8;base64,{}",
-                    base64::engine::general_purpose::STANDARD
-                        .encode(req.html.as_deref().unwrap_or(""))
-                )
-            } else {
-                req.url.clone()
-            };
-            if !html_mode {
-                crate::rate::check_domain(&req.url).map_err(anyhow::Error::msg)?;
-            }
-            let browser = super::browser::build_browser_with_jar(
+            let (_browser, mut page) = open_output_page(
+                &req.url,
+                req.html.as_deref(),
                 req.use_proxy,
-                &target,
                 req.tls_fingerprint.as_deref(),
-                html_mode || req.cookies.is_empty(),
-            )?;
-            if !html_mode {
-                inject_cookies(&browser, &req.cookies, &req.url);
-            }
-            let mut page = browser.new_page().await?;
-            page.inner
-                .set_layout_policy(diting::diting_browser::LayoutPolicy::OnDemand);
-            // Pin the viewport so JS-time layout (media queries) and the band
-            // paint below agree on the requested size.
-            page.set_viewport_override(req.width as f32, req.height as f32, false, None);
-            page.goto(&target).await?;
+                &req.cookies,
+                req.width,
+                req.height,
+                false,
+            )
+            .await?;
 
             let opts = crate::authoring::video::TimelineVideoOptions {
                 fps: req.fps,
@@ -279,7 +278,6 @@ pub fn do_video(req: crate::VideoRequest) -> Result<crate::VideoResponse> {
 pub fn do_pdf(req: crate::PdfRequest) -> Result<crate::PdfResponse> {
     run_on_local_runtime(move |rt| {
         Box::pin(async move {
-            crate::rate::check_domain(&req.url).map_err(anyhow::Error::msg)?;
             let page_px = u64::from(req.width).saturating_mul(u64::from(req.height));
             if page_px == 0 || page_px > crate::authoring::pages::MAX_PAGE_PIXELS {
                 anyhow::bail!(
@@ -290,28 +288,17 @@ pub fn do_pdf(req: crate::PdfRequest) -> Result<crate::PdfResponse> {
                     crate::authoring::pages::MAX_PAGE_PIXELS
                 );
             }
-            let browser = super::browser::build_browser_with_jar(
-                req.use_proxy,
+            let (_browser, mut page) = open_output_page(
                 &req.url,
+                None,
+                req.use_proxy,
                 req.tls_fingerprint.as_deref(),
-                req.cookies.is_empty(),
-            )?;
-            inject_cookies(&browser, &req.cookies, &req.url);
-            let mut page = browser.new_page().await?;
-            page.inner
-                .set_layout_policy(diting::diting_browser::LayoutPolicy::OnDemand);
-            // Pin the viewport so JS-time layout and the band paints agree
-            // on the requested page width.
-            page.set_viewport_override(req.width as f32, req.height as f32, false, None);
-            // Print-media export semantics (what Chrome's save-as-PDF runs
-            // under): decks that park their page-per-slide layout in an
-            // `@media print` block un-stack here — the flex-row +
-            // translateX carousel renders one slide per page instead of the
-            // overflow-clipped screen frame. No-op for pages without a
-            // print block. Realm replay carries it past the navigation.
-            page.inner
-                .set_emulated_media(None, Some(Some("print".into())));
-            page.goto(&req.url).await?;
+                &req.cookies,
+                req.width,
+                req.height,
+                true,
+            )
+            .await?;
 
             // Native PPTX branches BEFORE the page-set render: its walker
             // collects element rects itself — painting page bands first

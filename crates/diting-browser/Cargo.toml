@@ -84,12 +84,8 @@ urlencoding = "2"
 # zlib (FlateDecode); workspace lock already carries flate2. ---
 flate2 = "1"
 
-# --- html / dom parsing (#42 ②: servo family vendored; htmlq = own query layer) ---
-ego-tree = "0.11"
-precomputed-hash = "0.1"
-diting_html5ever = { path = "../diting_html5ever" }
-diting_selectors = { path = "../diting_selectors" }
-diting_cssparser = { path = "../diting_cssparser" }
+# Static HTML parsing/querying routes through `diting::diting_dom::DomTree`
+# (`dom_query.rs`) — the parallel `htmlq` / `ego-tree` layer was retired.
 
 base64 = "0.23"
 sha2 = "0.11"

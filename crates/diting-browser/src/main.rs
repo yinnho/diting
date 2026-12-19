@@ -26,6 +26,7 @@ mod webdriver;
 // the device respawned with zero death trace anywhere else.
 mod crash;
 mod doctor_cli;
+mod dom_query;
 mod download;
 mod error;
 mod firecrawl_compat;
@@ -34,7 +35,6 @@ mod flow;
 mod har;
 mod host_guard;
 mod html_md;
-mod htmlq;
 mod mcp;
 mod page;
 mod panel;
@@ -495,11 +495,10 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    // The phone's glass is this browser's viewport. --panel, or the
-    // marker file the device drops, paints straight to DRM instead of
-    // handing JPEG frames to another process to paste.
+    // The phone's glass is this browser's viewport. --panel paints straight to
+    // DRM instead of handing JPEG frames to another process to paste.
     #[cfg(feature = "screenshot")]
-    if args.iter().any(|a| a == "--panel") || std::path::Path::new("/etc/aginx/panel.on").exists() {
+    if args.iter().any(|a| a == "--panel") {
         panel::start();
     }
 

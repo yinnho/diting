@@ -174,34 +174,39 @@ impl SearchEngine for DuckDuckGoEngine {
 }
 
 fn parse_ddg_html(html: &str) -> Result<Vec<RawSearchResult>, SearchEngineError> {
-    let document = crate::htmlq::Html::parse_document(html);
+    let document = crate::dom_query::parse_html(html);
 
-    let link_sel = crate::htmlq::Selector::parse("a.result__a")
+    let anchors = document
+        .query_selector_all("a.result__a")
         .map_err(|e| SearchEngineError::Transient(format!("selector parse: {e}")))?;
     // Snippets live in a sibling <a class="result__snippet"> within the same
-    // result wrapper; walk up from the link and query inside it.
-    let snippet_sel = crate::htmlq::Selector::parse("a.result__snippet")
+    // result wrapper; pre-collect them once and match by uddg target.
+    let snippets = document
+        .query_selector_all("a.result__snippet")
         .map_err(|e| SearchEngineError::Transient(format!("selector parse: {e}")))?;
 
     let mut results: Vec<RawSearchResult> = Vec::new();
-    for anchor in document.select(&link_sel) {
-        let title: String = anchor.text().collect();
-        let raw_href = anchor.value().attr("href").unwrap_or("");
+    for anchor in anchors {
+        let title = document.text_content(anchor);
+        let raw_href = crate::dom_query::attr(&document, anchor, "href").unwrap_or_default();
 
         // Links come as //duckduckgo.com/l/?uddg=<urlencoded real url>&rut=...
-        let url = unwrap_ddg_redirect(raw_href);
+        let url = unwrap_ddg_redirect(&raw_href);
         if title.trim().is_empty() || url.is_empty() {
             continue;
         }
 
         // Snippet: nearest following result__snippet whose uddg target
         // matches ours (DDG repeats the redirect href on the snippet link).
-        let want = extract_uddg(raw_href);
+        let want = extract_uddg(&raw_href);
         let mut snippet = String::new();
-        for sib in document.select(&snippet_sel) {
-            if extract_uddg(sib.value().attr("href").unwrap_or("")) == want && !want.is_empty() {
-                snippet = sib.text().collect::<Vec<_>>().join(" ");
-                break;
+        if !want.is_empty() {
+            for &sib in &snippets {
+                let sib_href = crate::dom_query::attr(&document, sib, "href").unwrap_or_default();
+                if extract_uddg(&sib_href) == want {
+                    snippet = crate::dom_query::text_joined(&document, sib, " ");
+                    break;
+                }
             }
         }
 

@@ -763,35 +763,45 @@ function __wdWrap(v, seen, depth) {\
     return v === undefined ? null : v;\
 }";
 
-async fn execute_sync(
-    State(hub): State<WdHub>,
-    Path(sid): Path<String>,
-    Json(body): Json<Value>,
-) -> Response {
-    let (engine, script_timeout_ms) = match active_engine_and_script_timeout(&hub, &sid).await {
-        Ok(pair) => pair,
-        Err(r) => return r,
-    };
+async fn parse_execute_request(
+    hub: &WdHub,
+    sid: &str,
+    body: &Value,
+) -> Result<(String, u64, String, String), Response> {
+    let (engine, script_timeout_ms) = active_engine_and_script_timeout(hub, sid).await?;
     let Some(script_src) = body.get("script").and_then(Value::as_str) else {
-        return wd_err(
+        return Err(wd_err(
             StatusCode::BAD_REQUEST,
             "invalid argument",
             "missing script",
-        );
+        ));
     };
     let args = match body.get("args") {
         None => json!([]),
         Some(v) if v.is_array() => v.clone(),
         Some(_) => {
-            return wd_err(
+            return Err(wd_err(
                 StatusCode::BAD_REQUEST,
                 "invalid argument",
                 "args must be an array",
-            )
+            ))
         }
     };
     let src_lit = serde_json::to_string(script_src).unwrap_or_else(|_| "\"\"".into());
     let args_lit = serde_json::to_string(&args).unwrap_or_else(|_| "[]".into());
+    Ok((engine, script_timeout_ms, src_lit, args_lit))
+}
+
+async fn execute_sync(
+    State(hub): State<WdHub>,
+    Path(sid): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let (engine, script_timeout_ms, src_lit, args_lit) =
+        match parse_execute_request(&hub, &sid, &body).await {
+            Ok(v) => v,
+            Err(r) => return r,
+        };
     let js = format!(
         "(function(){{ {WD_REGISTRY_JS} var __fn = new Function({src_lit}); var __args = __wdUnwrap({args_lit}); return __wdWrap(__fn.apply(null, __args)); }})()"
     );
@@ -806,30 +816,11 @@ async fn execute_async(
     Path(sid): Path<String>,
     Json(body): Json<Value>,
 ) -> Response {
-    let (engine, script_timeout_ms) = match active_engine_and_script_timeout(&hub, &sid).await {
-        Ok(pair) => pair,
-        Err(r) => return r,
-    };
-    let Some(script_src) = body.get("script").and_then(Value::as_str) else {
-        return wd_err(
-            StatusCode::BAD_REQUEST,
-            "invalid argument",
-            "missing script",
-        );
-    };
-    let args = match body.get("args") {
-        None => json!([]),
-        Some(v) if v.is_array() => v.clone(),
-        Some(_) => {
-            return wd_err(
-                StatusCode::BAD_REQUEST,
-                "invalid argument",
-                "args must be an array",
-            )
-        }
-    };
-    let src_lit = serde_json::to_string(script_src).unwrap_or_else(|_| "\"\"".into());
-    let args_lit = serde_json::to_string(&args).unwrap_or_else(|_| "[]".into());
+    let (engine, script_timeout_ms, src_lit, args_lit) =
+        match parse_execute_request(&hub, &sid, &body).await {
+            Ok(v) => v,
+            Err(r) => return r,
+        };
     let js = format!(
         "(function(){{ {WD_REGISTRY_JS} return new Promise(function(res, rej){{ try {{ var __fn = new Function({src_lit}); var __args = __wdUnwrap({args_lit}); __args.push(function(v){{ res(__wdWrap(v)); }}); __fn.apply(null, __args); }} catch(e){{ rej(e); }} }}); }})()"
     );

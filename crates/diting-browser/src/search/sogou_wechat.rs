@@ -342,20 +342,20 @@ fn extract_quoted_string(s: &str) -> Option<String> {
 
 /// Parse Sogou WeChat HTML search results.
 fn parse_sogou_wechat_html(html: &str) -> Result<Vec<RawSearchResult>, SearchEngineError> {
-    let document = crate::htmlq::Html::parse_document(html);
+    let document = crate::dom_query::parse_html(html);
 
     // Results are <li> elements with id starting with "sogou_vr_".
-    let item_selector = crate::htmlq::Selector::parse("li[id^=\"sogou_vr_\"]")
+    let items = document
+        .query_selector_all("li[id^=\"sogou_vr_\"]")
         .map_err(|e| SearchEngineError::Transient(format!("selector parse: {e}")))?;
 
-    let items: Vec<_> = document.select(&item_selector).collect();
     let total = items.len().max(1) as f64;
     let mut results = Vec::new();
 
-    for (i, item) in items.iter().enumerate() {
-        let title = extract_title(item);
-        let url = extract_url(item);
-        let snippet = extract_snippet(item);
+    for (i, item) in items.into_iter().enumerate() {
+        let title = extract_title(&document, item);
+        let url = extract_url(&document, item);
+        let snippet = extract_snippet(&document, item);
 
         if title.is_empty() || url.is_empty() {
             continue;
@@ -378,30 +378,23 @@ fn parse_sogou_wechat_html(html: &str) -> Result<Vec<RawSearchResult>, SearchEng
     Ok(results)
 }
 
-fn extract_title(item: &crate::htmlq::ElementRef) -> String {
-    let selector = match crate::htmlq::Selector::parse("h3 a") {
-        Ok(s) => s,
-        Err(_) => return String::new(),
-    };
-    item.select(&selector)
-        .next()
-        .map(|el| el.text().collect::<String>())
+fn extract_title(doc: &crate::dom_query::DomTree, item: crate::dom_query::NodeId) -> String {
+    doc.query_selector_from(item, "h3 a")
+        .ok()
+        .flatten()
+        .map(|el| doc.text_content(el))
         .unwrap_or_default()
         .trim()
         .to_string()
 }
 
-fn extract_url(item: &crate::htmlq::ElementRef) -> String {
-    let selector = match crate::htmlq::Selector::parse("h3 a") {
-        Ok(s) => s,
-        Err(_) => return String::new(),
-    };
-    let href = item
-        .select(&selector)
-        .next()
-        .and_then(|el| el.value().attr("href"))
-        .unwrap_or("")
-        .to_string();
+fn extract_url(doc: &crate::dom_query::DomTree, item: crate::dom_query::NodeId) -> String {
+    let href = doc
+        .query_selector_from(item, "h3 a")
+        .ok()
+        .flatten()
+        .and_then(|el| crate::dom_query::attr(doc, el, "href"))
+        .unwrap_or_default();
 
     if href.starts_with("/link?url=") {
         format!("https://weixin.sogou.com{}", href)
@@ -410,17 +403,15 @@ fn extract_url(item: &crate::htmlq::ElementRef) -> String {
     }
 }
 
-fn extract_snippet(item: &crate::htmlq::ElementRef) -> String {
+fn extract_snippet(doc: &crate::dom_query::DomTree, item: crate::dom_query::NodeId) -> String {
     // Try p.txt-info first.
     let selectors = ["p.txt-info", "p[class^=\"txt-info\"]", "div.txt-box p"];
     for sel_str in &selectors {
-        if let Ok(sel) = crate::htmlq::Selector::parse(sel_str) {
-            if let Some(el) = item.select(&sel).next() {
-                let text: String = el.text().collect();
-                let trimmed = text.trim();
-                if !trimmed.is_empty() {
-                    return trimmed.to_string();
-                }
+        if let Ok(Some(el)) = doc.query_selector_from(item, sel_str) {
+            let text = doc.text_content(el);
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
             }
         }
     }

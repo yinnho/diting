@@ -6,54 +6,38 @@ var _emit = console.debug.bind(console);
 var _pfx = "\u0000__diting_cdp_ev__:";
 var _send = function(m, p) { _emit(_pfx + JSON.stringify({ method: m, params: p })); };
 
-// 1. Web IDL-compliant MediaError
-var _meSecret = Symbol('MediaError');
+// 1. Back MediaError.prototype.code/message on the native WebIDL MediaError
+// (constructor, Illegal constructor guard, constants, and toStringTag already
+// live on the native V8 interface).
 var _meMap = new WeakMap();
-function MediaError(secret, code, message) {
-  if (secret !== _meSecret) {
-    throw new TypeError("Illegal constructor");
-  }
-  _meMap.set(this, { code: code, message: message });
-}
-Object.defineProperties(MediaError, {
-  MEDIA_ERR_ABORTED: { value: 1, enumerable: true, writable: false, configurable: false },
-  MEDIA_ERR_NETWORK: { value: 2, enumerable: true, writable: false, configurable: false },
-  MEDIA_ERR_DECODE: { value: 3, enumerable: true, writable: false, configurable: false },
-  MEDIA_ERR_SRC_NOT_SUPPORTED: { value: 4, enumerable: true, writable: false, configurable: false }
-});
-Object.defineProperties(MediaError.prototype, {
-  MEDIA_ERR_ABORTED: { value: 1, enumerable: true, writable: false, configurable: false },
-  MEDIA_ERR_NETWORK: { value: 2, enumerable: true, writable: false, configurable: false },
-  MEDIA_ERR_DECODE: { value: 3, enumerable: true, writable: false, configurable: false },
-  MEDIA_ERR_SRC_NOT_SUPPORTED: { value: 4, enumerable: true, writable: false, configurable: false },
-  code: {
-    get: function code() {
-      var st = _meMap.get(this);
-      if (!st) throw new TypeError("Illegal invocation");
-      return st.code;
+if (typeof MediaError === 'function' && MediaError.prototype) {
+  Object.defineProperties(MediaError.prototype, {
+    code: {
+      get: function code() {
+        var st = _meMap.get(this);
+        if (!st) throw new TypeError("Illegal invocation");
+        return st.code;
+      },
+      enumerable: true,
+      configurable: true
     },
-    enumerable: true,
-    configurable: true
-  },
-  message: {
-    get: function message() {
-      var st = _meMap.get(this);
-      if (!st) throw new TypeError("Illegal invocation");
-      return st.message;
-    },
-    enumerable: true,
-    configurable: true
-  }
-});
-try {
-  Object.defineProperty(MediaError.prototype, Symbol.toStringTag, {
-    value: 'MediaError', configurable: true
+    message: {
+      get: function message() {
+        var st = _meMap.get(this);
+        if (!st) throw new TypeError("Illegal invocation");
+        return st.message;
+      },
+      enumerable: true,
+      configurable: true
+    }
   });
-} catch (e) {}
-globalThis.MediaError = MediaError;
-
+}
 function _makeMediaError(code, msg) {
-  return new MediaError(_meSecret, code, msg);
+  var err = typeof MediaError === 'function' && MediaError.prototype
+    ? Object.create(MediaError.prototype)
+    : {};
+  _meMap.set(err, { code: code, message: msg });
+  return err;
 }
 
 var _pendingMedia = Object.create(null);
@@ -109,6 +93,18 @@ globalThis.__diting_media_done = function(reqId, ok, text) {
   }
 };
 
+function _failMediaAsync(el, gen) {
+  el.__ditingMediaNetworkState = 3;
+  el.__ditingMediaReadyState = 0;
+  Promise.resolve().then(function() {
+    if (el.__ditingMediaGen !== gen) return;
+    el.__ditingMediaError = _makeMediaError(4, 'MEDIA_ELEMENT_ERROR: Format error');
+    el.__ditingMediaNetworkState = 3;
+    el.__ditingMediaReadyState = 0;
+    el.dispatchEvent(new Event('error'));
+  });
+}
+
 function _startMediaLoad(el) {
   var raw = el.getAttribute && el.getAttribute('src');
   if (raw === null || raw === undefined || raw === '') {
@@ -124,25 +120,11 @@ function _startMediaLoad(el) {
   try {
     resolved = new URL(s, location.href).href;
   } catch (e) {
-    el.__ditingMediaNetworkState = 3;
-    el.__ditingMediaReadyState = 0;
-    Promise.resolve().then(function() {
-      if (el.__ditingMediaGen !== gen) return;
-      el.__ditingMediaError = _makeMediaError(4, 'MEDIA_ELEMENT_ERROR: Format error');
-      el.__ditingMediaNetworkState = 3;
-      el.__ditingMediaReadyState = 0;
-      el.dispatchEvent(new Event('error'));
-    });
+    _failMediaAsync(el, gen);
     return;
   }
   if (!/^https?:/i.test(resolved)) {
-    Promise.resolve().then(function() {
-      if (el.__ditingMediaGen !== gen) return;
-      el.__ditingMediaError = _makeMediaError(4, 'MEDIA_ELEMENT_ERROR: Format error');
-      el.__ditingMediaNetworkState = 3;
-      el.__ditingMediaReadyState = 0;
-      el.dispatchEvent(new Event('error'));
-    });
+    _failMediaAsync(el, gen);
     return;
   }
   el.__ditingMediaNetworkState = 2;
@@ -288,50 +270,48 @@ if (typeof HTMLTrackElement === 'function' && HTMLTrackElement.prototype) {
 // 2. DedicatedWorker & SharedWorker CDP target bridge (WebIDL-preserving)
 if (typeof Worker === 'function' && !globalThis.__diting_worker_hooked) {
   globalThis.__diting_worker_hooked = true;
-  var _OrigWorker = Worker;
-  var _OrigWorkerDesc = Object.getOwnPropertyDescriptor(globalThis, 'Worker');
   var _workerSeq = 0;
   var _workers = Object.create(null);
-  var _WrappedWorker = ({
-    Worker: function(scriptURL) {
-      if (!new.target) {
-        return _OrigWorker.apply(this, arguments);
-      }
-      var w = Reflect.construct(_OrigWorker, arguments, new.target);
-      var wid = (w && w.__diting_wid) ? String(w.__diting_wid) : ('w_' + (++_workerSeq));
+  function _wrapWorkerCtor(ctorName, idPrefix, shared) {
+    var Orig = globalThis[ctorName];
+    if (typeof Orig !== 'function') return null;
+    var desc = Object.getOwnPropertyDescriptor(globalThis, ctorName);
+    var Wrapped = ({ [ctorName]: function(scriptURL) {
+      if (!new.target) return Orig.apply(this, arguments);
+      var w = Reflect.construct(Orig, arguments, new.target);
+      var wid = (w && w.__diting_wid) ? String(w.__diting_wid) : (idPrefix + (++_workerSeq));
       var resolved = (w && typeof w._url === 'string' && w._url) ? w._url : '';
       var wname = (w && typeof w._name === 'string') ? w._name : '';
       _workers[wid] = w;
       if (w && !w.__diting_wid) {
         try {
           Object.defineProperty(w, '__diting_wid', {
-            value: wid,
-            writable: false,
-            enumerable: false,
-            configurable: true
+            value: wid, writable: false, enumerable: false, configurable: true
           });
         } catch (e) {}
       }
-      _send('__diting_worker_created', { wid: wid, url: resolved, name: wname, shared: false });
+      _send('__diting_worker_created', { wid: wid, url: resolved, name: wname, shared: shared });
       return w;
-    }
-  }).Worker;
-  Object.defineProperty(_WrappedWorker, 'prototype', {
-    value: _OrigWorker.prototype,
-    writable: false,
-    enumerable: false,
-    configurable: false
-  });
-  try { Object.setPrototypeOf(_WrappedWorker, Object.getPrototypeOf(_OrigWorker)); } catch (e) {}
-  try {
-    Object.defineProperty(_OrigWorker.prototype, 'constructor', {
-      value: _WrappedWorker,
-      writable: true,
-      enumerable: false,
-      configurable: true
+    } })[ctorName];
+    Object.defineProperty(Wrapped, 'prototype', {
+      value: Orig.prototype, writable: false, enumerable: false, configurable: false
     });
-  } catch (e) {}
-  var _origTerminate = _OrigWorker.prototype && _OrigWorker.prototype.terminate;
+    try { Object.setPrototypeOf(Wrapped, Object.getPrototypeOf(Orig)); } catch (e) {}
+    try {
+      Object.defineProperty(Orig.prototype, 'constructor', {
+        value: Wrapped, writable: true, enumerable: false, configurable: true
+      });
+    } catch (e) {}
+    Object.defineProperty(globalThis, ctorName, {
+      value: Wrapped,
+      writable: desc ? !!desc.writable : true,
+      enumerable: desc ? !!desc.enumerable : false,
+      configurable: desc ? !!desc.configurable : true
+    });
+    return Orig;
+  }
+  var _OrigWorker = _wrapWorkerCtor('Worker', 'w_', false);
+  var _origTerminate = _OrigWorker && _OrigWorker.prototype && _OrigWorker.prototype.terminate;
   if (typeof _origTerminate === 'function') {
     var _wrappedTerminate = ({
       terminate: function() {
@@ -351,62 +331,9 @@ if (typeof Worker === 'function' && !globalThis.__diting_worker_hooked) {
       configurable: true
     });
   }
-  Object.defineProperty(globalThis, 'Worker', {
-    value: _WrappedWorker,
-    writable: _OrigWorkerDesc ? !!_OrigWorkerDesc.writable : true,
-    enumerable: _OrigWorkerDesc ? !!_OrigWorkerDesc.enumerable : false,
-    configurable: _OrigWorkerDesc ? !!_OrigWorkerDesc.configurable : true
-  });
-
-  if (typeof SharedWorker === 'function' && !globalThis.__diting_shared_worker_hooked) {
+  if (!globalThis.__diting_shared_worker_hooked) {
     globalThis.__diting_shared_worker_hooked = true;
-    var _OrigSharedWorker = SharedWorker;
-    var _OrigSharedDesc = Object.getOwnPropertyDescriptor(globalThis, 'SharedWorker');
-    var _WrappedSharedWorker = ({
-      SharedWorker: function(scriptURL) {
-        if (!new.target) {
-          return _OrigSharedWorker.apply(this, arguments);
-        }
-        var w = Reflect.construct(_OrigSharedWorker, arguments, new.target);
-        var wid = (w && w.__diting_wid) ? String(w.__diting_wid) : ('sw_' + (++_workerSeq));
-        var resolved = (w && typeof w._url === 'string' && w._url) ? w._url : '';
-        var wname = (w && typeof w._name === 'string') ? w._name : '';
-        _workers[wid] = w;
-        if (w && !w.__diting_wid) {
-          try {
-            Object.defineProperty(w, '__diting_wid', {
-              value: wid,
-              writable: false,
-              enumerable: false,
-              configurable: true
-            });
-          } catch (e) {}
-        }
-        _send('__diting_worker_created', { wid: wid, url: resolved, name: wname, shared: true });
-        return w;
-      }
-    }).SharedWorker;
-    Object.defineProperty(_WrappedSharedWorker, 'prototype', {
-      value: _OrigSharedWorker.prototype,
-      writable: false,
-      enumerable: false,
-      configurable: false
-    });
-    try { Object.setPrototypeOf(_WrappedSharedWorker, Object.getPrototypeOf(_OrigSharedWorker)); } catch (e) {}
-    try {
-      Object.defineProperty(_OrigSharedWorker.prototype, 'constructor', {
-        value: _WrappedSharedWorker,
-        writable: true,
-        enumerable: false,
-        configurable: true
-      });
-    } catch (e) {}
-    Object.defineProperty(globalThis, 'SharedWorker', {
-      value: _WrappedSharedWorker,
-      writable: _OrigSharedDesc ? !!_OrigSharedDesc.writable : true,
-      enumerable: _OrigSharedDesc ? !!_OrigSharedDesc.enumerable : false,
-      configurable: _OrigSharedDesc ? !!_OrigSharedDesc.configurable : true
-    });
+    _wrapWorkerCtor('SharedWorker', 'sw_', true);
   }
 
   globalThis.__diting_worker_eval = function(wid, expr, isCall, args, awaitPromise) {

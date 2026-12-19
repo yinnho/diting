@@ -118,26 +118,28 @@ fn looks_walled(html: &str) -> bool {
 
 /// Parse Sogou's HTML search results.
 fn parse_sogou_html(html: &str) -> Result<Vec<RawSearchResult>, SearchEngineError> {
-    let document = crate::htmlq::Html::parse_document(html);
+    let document = crate::dom_query::parse_html(html);
 
-    let rb_selector = crate::htmlq::Selector::parse("div.rb")
+    let rb_items = document
+        .query_selector_all("div.rb")
         .map_err(|e| SearchEngineError::Transient(format!("selector parse: {e}")))?;
-    let vrwrap_selector = crate::htmlq::Selector::parse("div.vrwrap")
+    let vrwrap_items = document
+        .query_selector_all("div.vrwrap")
         .map_err(|e| SearchEngineError::Transient(format!("selector parse: {e}")))?;
 
     let mut results = Vec::new();
     let mut position = 0usize;
 
     // Type 1: Standard results (div.rb)
-    for item in document.select(&rb_selector) {
-        if let Some(r) = parse_sogou_standard_item(&item, &mut position) {
+    for item in rb_items {
+        if let Some(r) = parse_sogou_standard_item(&document, item, &mut position) {
             results.push(r);
         }
     }
 
     // Type 2: Rich results (div.vrwrap)
-    for item in document.select(&vrwrap_selector) {
-        if let Some(r) = parse_sogou_vrwrap_item(&item, &mut position) {
+    for item in vrwrap_items {
+        if let Some(r) = parse_sogou_vrwrap_item(&document, item, &mut position) {
             results.push(r);
         }
     }
@@ -162,25 +164,24 @@ fn parse_sogou_html(html: &str) -> Result<Vec<RawSearchResult>, SearchEngineErro
 }
 
 fn parse_sogou_standard_item(
-    item: &crate::htmlq::ElementRef,
+    doc: &crate::dom_query::DomTree,
+    item: crate::dom_query::NodeId,
     position: &mut usize,
 ) -> Option<RawSearchResult> {
-    let h3_selector = crate::htmlq::Selector::parse("h3.pt a").ok()?;
-    let ft_selector = crate::htmlq::Selector::parse("div.ft").ok()?;
-
-    let link_el = item.select(&h3_selector).next()?;
-    let title: String = link_el.text().collect();
-    let raw_url = link_el.value().attr("href").unwrap_or("").to_string();
+    let link_el = doc.query_selector_from(item, "h3.pt a").ok()??;
+    let title = doc.text_content(link_el);
+    let raw_url = crate::dom_query::attr(doc, link_el, "href").unwrap_or_default();
 
     if title.is_empty() || raw_url.is_empty() {
         return None;
     }
 
-    let url = resolve_sogou_url(&raw_url, &item.html());
-    let snippet = item
-        .select(&ft_selector)
-        .next()
-        .map(|el| el.text().collect::<String>())
+    let url = resolve_sogou_url(&raw_url, &doc.outer_html(item));
+    let snippet = doc
+        .query_selector_from(item, "div.ft")
+        .ok()
+        .flatten()
+        .map(|el| doc.text_content(el))
         .unwrap_or_default();
 
     *position += 1;
@@ -197,24 +198,20 @@ fn parse_sogou_standard_item(
 }
 
 fn parse_sogou_vrwrap_item(
-    item: &crate::htmlq::ElementRef,
+    doc: &crate::dom_query::DomTree,
+    item: crate::dom_query::NodeId,
     position: &mut usize,
 ) -> Option<RawSearchResult> {
-    // Try vr-title class first, then fallback to generic h3 a.
-    let h3_sel = crate::htmlq::Selector::parse("h3.vr-title a")
-        .ok()
-        .or_else(|| crate::htmlq::Selector::parse("h3 a").ok())?;
-
-    let link_el = item.select(&h3_sel).next()?;
-    let title: String = link_el.text().collect();
-    let raw_url = link_el.value().attr("href").unwrap_or("").to_string();
+    let link_el = doc.query_selector_from(item, "h3.vr-title a").ok()??;
+    let title = doc.text_content(link_el);
+    let raw_url = crate::dom_query::attr(doc, link_el, "href").unwrap_or_default();
 
     if title.is_empty() || raw_url.is_empty() {
         return None;
     }
 
-    let url = resolve_sogou_url(&raw_url, &item.html());
-    let snippet = extract_sogou_snippet(item);
+    let url = resolve_sogou_url(&raw_url, &doc.outer_html(item));
+    let snippet = extract_sogou_snippet(doc, item);
 
     *position += 1;
     Some(RawSearchResult {
@@ -229,7 +226,10 @@ fn parse_sogou_vrwrap_item(
     })
 }
 
-fn extract_sogou_snippet(item: &crate::htmlq::ElementRef) -> String {
+fn extract_sogou_snippet(
+    doc: &crate::dom_query::DomTree,
+    item: crate::dom_query::NodeId,
+) -> String {
     // Try attribute-centent first, then fz-mid space-txt.
     let selectors = [
         "div.attribute-centent",
@@ -239,12 +239,10 @@ fn extract_sogou_snippet(item: &crate::htmlq::ElementRef) -> String {
     ];
 
     for sel_str in &selectors {
-        if let Ok(sel) = crate::htmlq::Selector::parse(sel_str) {
-            if let Some(el) = item.select(&sel).next() {
-                let text: String = el.text().collect();
-                if !text.trim().is_empty() {
-                    return text.trim().to_string();
-                }
+        if let Ok(Some(el)) = doc.query_selector_from(item, sel_str) {
+            let text = doc.text_content(el);
+            if !text.trim().is_empty() {
+                return text.trim().to_string();
             }
         }
     }

@@ -113,18 +113,10 @@ behavior-preserving intake). Walls are dead because dependabot has no registry
 `selectors`/`html5ever` to bump in our graph anymore; when we WANT an upstream
 train update, the diff lands in these trees on our clock.
 
-**`htmlq`** (`diting-browser/src/htmlq.rs`, ~700 lines, ours) replaces
-`scraper` 0.29 for the ten call sites that used it (eight search engines,
-`html_md`, `render`/`screenshot` collectors). It ports the faces scraper
-actually gave us — `Html::parse_document` over an ego-tree + html5ever
-`TreeSink`, `Selector`/`ElementRef` over `diting_selectors` 0.42 by-value
-matching, text/attr/classes/ancestors navigation, outer/inner HTML via the
-html5ever serializer — and prunes what nothing used (fragment parsing,
-`root_element`, document-level `html()`, reversed select, error collection,
-`:hover`-family parsing stays a parse error exactly like scraper's default).
-Provenance comments in the module header; scraper's MIT OR Apache-2.0
-attribution stays in `NOTICE`. `ego-tree` itself stays registry (generic tree
-utility, like `flate2` under `diting_png`).
+**`htmlq`** (retired; formerly `diting-browser/src/htmlq.rs`) originally replaced
+`scraper` 0.29 over `ego-tree` + the vendored servo family; all product-crate
+call sites now run directly on `diting::diting_dom::DomTree` via
+`diting-browser/src/dom_query.rs`, and `ego-tree` has been dropped.
 
 ## Font stack (#42 ③ / #45, 2026-11-07)
 

@@ -67,9 +67,8 @@ fn looks_walled(html: &str) -> bool {
 /// A result container node: the outer card carries `result` /
 /// `c-container` classes; card internals stack their own `c-container`
 /// divs.
-fn is_result_container_node(node: &crate::htmlq::Node) -> bool {
-    matches!(node, crate::htmlq::Node::Element(el)
-        if el.classes().any(|c| c == "result" || c == "c-container"))
+fn is_result_container_node(doc: &crate::dom_query::DomTree, id: crate::dom_query::NodeId) -> bool {
+    crate::dom_query::has_any_class(doc, id, &["result", "c-container"])
 }
 
 /// Parse Baidu's HTML SERP. Results are `h3 a` headings whose NEAREST
@@ -79,40 +78,36 @@ fn is_result_container_node(node: &crate::htmlq::Node) -> bool {
 /// container's `mu` attribute; the `h3 a` href is Baidu's `/link?url=`
 /// redirect wrapper.
 fn parse_baidu_html(html: &str) -> Result<Vec<RawSearchResult>, SearchEngineError> {
-    let document = crate::htmlq::Html::parse_document(html);
-
-    let link_sel = crate::htmlq::Selector::parse("h3 a")
+    let document = crate::dom_query::parse_html(html);
+    let links = document
+        .query_selector_all("h3 a")
         .map_err(|e| SearchEngineError::Transient(format!("selector parse: {e}")))?;
 
     let mut results: Vec<RawSearchResult> = Vec::new();
-    for link in document.select(&link_sel) {
-        let title: String = link.text().collect::<String>().trim().to_string();
+    for link in links {
+        let title = document.text_content(link).trim().to_string();
         if title.is_empty() {
             continue;
         }
-        let Some(container_node) = link
-            .ancestors()
-            .find(|a| is_result_container_node(a.value()))
+        let Some(container) = document
+            .ancestors(link)
+            .into_iter()
+            .find(|&a| is_result_container_node(&document, a))
         else {
             continue;
         };
         // Card internals are c-container divs nested inside the outer card —
         // only the outermost container is a result.
-        if container_node
-            .ancestors()
-            .any(|a| is_result_container_node(a.value()))
+        if document
+            .ancestors(container)
+            .into_iter()
+            .any(|a| is_result_container_node(&document, a))
         {
             continue;
         }
-        let Some(container) = crate::htmlq::ElementRef::wrap(container_node) else {
-            continue;
-        };
-        let url = container
-            .value()
-            .attr("mu")
+        let url = crate::dom_query::attr(&document, container, "mu")
             .filter(|u| u.starts_with("http"))
-            .or_else(|| link.value().attr("href").filter(|h| !h.is_empty()))
-            .map(str::to_string);
+            .or_else(|| crate::dom_query::attr(&document, link, "href").filter(|h| !h.is_empty()));
         let Some(url) = url else {
             continue;
         };
@@ -125,7 +120,7 @@ fn parse_baidu_html(html: &str) -> Result<Vec<RawSearchResult>, SearchEngineErro
         results.push(RawSearchResult {
             title,
             url,
-            snippet: baidu_snippet(&container),
+            snippet: baidu_snippet(&document, container),
             engine: "baidu".to_string(),
             score: 0.0, // Assigned by position below.
             cookies: vec![],
@@ -149,11 +144,11 @@ fn parse_baidu_html(html: &str) -> Result<Vec<RawSearchResult>, SearchEngineErro
 /// Baidu's embedded JSON carries invalid `\-` escapes (their own bug —
 /// CSS custom properties like `--bottom-gap` land in a style string as
 /// `-\-bottom-gap`), so the escapes are repaired before serde sees it.
-fn baidu_snippet(item: &crate::htmlq::ElementRef) -> String {
-    if let Ok(sel) = crate::htmlq::Selector::parse("span[class*='summary-text']") {
-        let parts: Vec<String> = item
-            .select(&sel)
-            .map(|el| el.text().collect::<String>().trim().to_string())
+fn baidu_snippet(doc: &crate::dom_query::DomTree, item: crate::dom_query::NodeId) -> String {
+    if let Ok(spans) = doc.query_selector_all_from(item, "span[class*='summary-text']") {
+        let parts: Vec<String> = spans
+            .into_iter()
+            .map(|el| doc.text_content(el).trim().to_string())
             .filter(|t| !t.is_empty())
             .collect();
         if !parts.is_empty() {
@@ -161,16 +156,14 @@ fn baidu_snippet(item: &crate::htmlq::ElementRef) -> String {
         }
     }
 
-    if let Ok(sel) = crate::htmlq::Selector::parse("div.c-abstract") {
-        if let Some(el) = item.select(&sel).next() {
-            let t: String = el.text().collect();
-            if !t.trim().is_empty() {
-                return t.trim().to_string();
-            }
+    if let Ok(Some(el)) = doc.query_selector_from(item, "div.c-abstract") {
+        let t = doc.text_content(el);
+        if !t.trim().is_empty() {
+            return t.trim().to_string();
         }
     }
 
-    let html = item.html();
+    let html = doc.outer_html(item);
     let Some(start) = html.find("s-data:") else {
         return String::new();
     };

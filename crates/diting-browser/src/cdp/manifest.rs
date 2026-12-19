@@ -572,87 +572,11 @@ fn map_orientation_enum(s: &str) -> Option<&'static str> {
 }
 
 fn parse_css_color_to_rgba(raw: &str) -> Option<String> {
-    let s = raw.trim().to_ascii_lowercase();
-    if let Some(hex) = s.strip_prefix('#') {
-        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return None;
-        }
-        let (r, g, b, a) = match hex.len() {
-            3 => {
-                let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
-                let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
-                let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
-                (r, g, b, 255u8)
-            }
-            4 => {
-                let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
-                let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
-                let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
-                let a = u8::from_str_radix(&hex[3..4], 16).ok()? * 17;
-                (r, g, b, a)
-            }
-            6 => {
-                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-                (r, g, b, 255u8)
-            }
-            8 => {
-                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-                let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
-                (r, g, b, a)
-            }
-            _ => return None,
-        };
-        return Some(format_rgba(r, g, b, a));
+    if !raw.is_ascii() {
+        return None;
     }
-    if let Some(inner) = s
-        .strip_prefix("rgb(")
-        .or_else(|| s.strip_prefix("rgba("))
-        .and_then(|rest| rest.strip_suffix(')'))
-    {
-        let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
-        if parts.len() == 3 || parts.len() == 4 {
-            let r = parts[0].parse::<u8>().ok()?;
-            let g = parts[1].parse::<u8>().ok()?;
-            let b = parts[2].parse::<u8>().ok()?;
-            let a = if parts.len() == 4 {
-                let af = parts[3]
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|v| v.is_finite())?
-                    .clamp(0.0, 1.0);
-                (af * 255.0).round() as u8
-            } else {
-                255
-            };
-            return Some(format_rgba(r, g, b, a));
-        }
-    }
-    let named = match s.as_str() {
-        "black" => (0, 0, 0, 255),
-        "white" => (255, 255, 255, 255),
-        "red" => (255, 0, 0, 255),
-        "lime" => (0, 255, 0, 255),
-        "green" => (0, 128, 0, 255),
-        "blue" => (0, 0, 255, 255),
-        "yellow" => (255, 255, 0, 255),
-        "cyan" | "aqua" => (0, 255, 255, 255),
-        "magenta" | "fuchsia" => (255, 0, 255, 255),
-        "silver" => (192, 192, 192, 255),
-        "gray" | "grey" => (128, 128, 128, 255),
-        "maroon" => (128, 0, 0, 255),
-        "olive" => (128, 128, 0, 255),
-        "purple" => (128, 0, 128, 255),
-        "teal" => (0, 128, 128, 255),
-        "navy" => (0, 0, 128, 255),
-        "orange" => (255, 165, 0, 255),
-        "transparent" => (0, 0, 0, 0),
-        _ => return None,
-    };
-    Some(format_rgba(named.0, named.1, named.2, named.3))
+    let diting::diting_css::Color(r, g, b, a) = diting::diting_css::parse_color(raw)?;
+    Some(format_rgba(r, g, b, a))
 }
 
 fn format_rgba(r: u8, g: u8, b: u8, a: u8) -> String {

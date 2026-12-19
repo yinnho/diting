@@ -646,7 +646,7 @@ pub fn do_fetch_with_prefetch(
                     if !req.exclude_selectors.is_empty() {
                         let base = url::Url::parse(&page.url()).ok();
                         if let Some(sel) = req.selector.as_deref() {
-                            let h = crate::htmlq::extract_selector_html_bounded(
+                            let h = crate::dom_query::extract_selector_html_bounded(
                                 &rendered_html,
                                 sel,
                                 16 * 1024 * 1024,

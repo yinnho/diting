@@ -350,28 +350,7 @@ pub(super) async fn enable_audits_and_replay(hub: &SharedHub, session: &str, out
         )
     };
     if !has_quirks {
-        let compat = send_command(&engine, |reply| SessionCommand::Eval {
-            script: "(document.compatMode === 'BackCompat' || document.doctype === null) ? 'BackCompat' : (document.compatMode || '')".to_string(),
-            timeout_ms: None,
-            reply,
-        })
-        .await
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_string))
-        .unwrap_or_default();
-        if compat == "BackCompat" {
-            let issue = json!({
-                "code": "QuirksModeIssue",
-                "details": {
-                    "quirksModeIssueDetails": {
-                        "isLimitedQuirksMode": false,
-                        "documentNodeId": 1,
-                        "url": url,
-                        "frameId": target_id,
-                        "loaderId": loader,
-                    }
-                }
-            });
+        if let Some(issue) = probe_quirks_issue(&engine, &url, &target_id, &loader).await {
             let mut guard = hub.lock().await;
             if let Some(page) = guard.pages.get_mut(&target_id) {
                 if !page
@@ -402,6 +381,37 @@ pub(super) async fn enable_audits_and_replay(hub: &SharedHub, session: &str, out
     }
 }
 
+async fn probe_quirks_issue(
+    engine: &str,
+    url: &str,
+    target_id: &str,
+    loader: &str,
+) -> Option<Value> {
+    let compat = send_command(engine, |reply| SessionCommand::Eval {
+        script: "(document.compatMode === 'BackCompat' || document.doctype === null) ? 'BackCompat' : (document.compatMode || '')".to_string(),
+        timeout_ms: None,
+        reply,
+    })
+    .await
+    .ok()
+    .and_then(|v| v.as_str().map(str::to_string))
+    .unwrap_or_default();
+    (compat == "BackCompat").then(|| {
+        json!({
+            "code": "QuirksModeIssue",
+            "details": {
+                "quirksModeIssueDetails": {
+                    "isLimitedQuirksMode": false,
+                    "documentNodeId": 1,
+                    "url": url,
+                    "frameId": target_id,
+                    "loaderId": loader,
+                }
+            }
+        })
+    })
+}
+
 /// Emit `Audits.issueAdded` (`QuirksModeIssue`) if `document.compatMode === 'BackCompat'`
 /// and any session on this page has `Audits` enabled.
 pub(super) async fn emit_quirks_audit_if_needed(hub: &SharedHub, session: &str, out: &mut Out) {
@@ -427,28 +437,7 @@ pub(super) async fn emit_quirks_audit_if_needed(hub: &SharedHub, session: &str, 
     if !any_audits {
         return;
     }
-    let compat = send_command(&engine, |reply| SessionCommand::Eval {
-        script: "(document.compatMode === 'BackCompat' || document.doctype === null) ? 'BackCompat' : (document.compatMode || '')".to_string(),
-        timeout_ms: None,
-        reply,
-    })
-    .await
-    .ok()
-    .and_then(|v| v.as_str().map(str::to_string))
-    .unwrap_or_default();
-    if compat == "BackCompat" {
-        let issue = json!({
-            "code": "QuirksModeIssue",
-            "details": {
-                "quirksModeIssueDetails": {
-                    "isLimitedQuirksMode": false,
-                    "documentNodeId": 1,
-                    "url": url,
-                    "frameId": target_id,
-                    "loaderId": loader,
-                }
-            }
-        });
+    if let Some(issue) = probe_quirks_issue(&engine, &url, &target_id, &loader).await {
         let mut guard = hub.lock().await;
         if let Some(page) = guard.pages.get_mut(&target_id) {
             if page

@@ -229,35 +229,38 @@ fn strip_tags_with_body(html: &str, drop_tags: &[&[u8]]) -> String {
 
 /// Extract root `<html lang>` / `xml:lang` attribute per HTML5 §3.2.6.2.
 fn extract_document_language(html: &str) -> Option<String> {
-    use crate::htmlq::{Html, Selector};
-    let doc = Html::parse_document(html);
-    let sel = Selector::parse("html").ok()?;
-    let el = doc.select(&sel).next()?;
-    let lang = el
-        .value()
-        .attr("lang")
-        .or_else(|| el.value().attr("xml:lang"))
-        .unwrap_or("")
-        .trim();
-    Some(lang.to_string())
+    let doc = crate::dom_query::parse_html(html);
+    let el = doc.query_selector("html").ok()??;
+    let lang = doc
+        .with_node(el, |n| {
+            n.get_attribute("lang")
+                .or_else(|| n.get_attribute("xml:lang"))
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        })
+        .unwrap_or_default();
+    Some(lang)
 }
 
 /// Extract `<title>` from raw HTML per HTML5 §4.2.2 (preferring `<head><title>`,
 /// decoding character references, and avoiding `<svg><title>` collisions).
 fn extract_title(html: &str) -> Option<String> {
-    use crate::htmlq::{Html, Selector};
-    let doc = Html::parse_document(html);
+    let doc = crate::dom_query::parse_html(html);
     for pat in ["head > title", "title"] {
-        if let Ok(sel) = Selector::parse(pat) {
-            for el in doc.select(&sel) {
-                let in_svg = el
-                    .ancestors()
-                    .filter_map(|a| a.value().as_element())
-                    .any(|a| str::eq_ignore_ascii_case(&a.name.local, "svg"));
+        if let Ok(els) = doc.query_selector_all(pat) {
+            for el in els {
+                let in_svg = doc.ancestors(el).into_iter().any(|a| {
+                    doc.with_node(a, |n| {
+                        n.as_element()
+                            .is_some_and(|e| str::eq_ignore_ascii_case(&e.local, "svg"))
+                    })
+                    .unwrap_or(false)
+                });
                 if in_svg {
                     continue;
                 }
-                let text = el.text().collect::<String>();
+                let text = doc.text_content(el);
                 let trimmed = text.trim();
                 if !trimmed.is_empty() {
                     return Some(trimmed.to_string());
@@ -442,8 +445,8 @@ fn collect_ld_json_media(
 /// video/audio sources + poster — resolved against `<base href>` and `base_url`
 /// (HTML5 §4.2.3).
 fn collect_media(html: &str, base_url: Option<&url::Url>) -> Vec<String> {
-    use crate::htmlq::{ElementRef, Html, Selector};
-    let doc = Html::parse_document(html);
+    use crate::dom_query::{attr, parse_html, NodeId};
+    let doc = parse_html(html);
     let eff_base = crate::html_md::effective_document_base(&doc, base_url);
     let push_resolved = |raw: &str, out: &mut Vec<String>| {
         let trimmed = raw.trim();
@@ -455,19 +458,19 @@ fn collect_media(html: &str, base_url: Option<&url::Url>) -> Vec<String> {
         out.push(resolved);
     };
     let mut urls: Vec<String> = Vec::new();
-    let take = |el: &ElementRef, attrs: &[&str], out: &mut Vec<String>| {
+    let take = |el: NodeId, attrs: &[&str], out: &mut Vec<String>| {
         for a in attrs {
-            if let Some(v) = el.value().attr(a) {
-                push_resolved(v, out);
+            if let Some(v) = attr(&doc, el, a) {
+                push_resolved(&v, out);
             }
         }
     };
     // srcset entries: pick the largest valid candidate (aligned with
     // diting_html2md and Tier 2 media probing).
-    let take_largest_candidate = |el: &ElementRef, attrs: &[&str], out: &mut Vec<String>| {
+    let take_largest_candidate = |el: NodeId, attrs: &[&str], out: &mut Vec<String>| {
         for a in attrs {
-            if let Some(v) = el.value().attr(a) {
-                if let Some(best) = diting_html2md::parse_srcset(v)
+            if let Some(v) = attr(&doc, el, a) {
+                if let Some(best) = diting_html2md::parse_srcset(&v)
                     .into_iter()
                     .filter(|c| !c.url.is_empty() && !c.url.starts_with("data:"))
                     .max_by(|l, r| {
@@ -482,91 +485,89 @@ fn collect_media(html: &str, base_url: Option<&url::Url>) -> Vec<String> {
             }
         }
     };
-    if let Ok(sel) = Selector::parse(
+    if let Ok(els) = doc.query_selector_all(
         "meta[property='og:image'], meta[property='og:image:url'], meta[property='og:image:secure_url'], \
          meta[name='og:image'], meta[name='twitter:image'], meta[name='twitter:image:src'], \
          meta[property='twitter:image'], meta[property='og:video'], meta[property='og:video:url'], \
          meta[property='og:video:secure_url'], meta[property='og:audio'], meta[property='og:audio:url'], \
          meta[property='og:audio:secure_url']",
     ) {
-        for el in doc.select(&sel) {
-            if let Some(c) = el.value().attr("content") {
-                push_resolved(c, &mut urls);
+        for el in els {
+            if let Some(c) = attr(&doc, el, "content") {
+                push_resolved(&c, &mut urls);
             }
         }
     }
-    if let Ok(sel) = Selector::parse("link[rel]") {
-        for el in doc.select(&sel) {
-            let rel = el.value().attr("rel").unwrap_or_default();
+    if let Ok(els) = doc.query_selector_all("link[rel]") {
+        for el in els {
+            let rel = attr(&doc, el, "rel").unwrap_or_default();
             let tokens: Vec<String> = rel
                 .split_ascii_whitespace()
                 .map(|t| t.to_ascii_lowercase())
                 .collect();
             if tokens.iter().any(|t| t == "image_src") {
-                take(&el, &["href"], &mut urls);
+                take(el, &["href"], &mut urls);
             } else if tokens.iter().any(|t| t == "preload") {
-                let as_attr = el
-                    .value()
-                    .attr("as")
+                let as_attr = attr(&doc, el, "as")
                     .unwrap_or_default()
                     .to_ascii_lowercase();
                 if matches!(as_attr.as_str(), "image" | "video" | "audio") {
-                    take_largest_candidate(&el, &["imagesrcset"], &mut urls);
-                    take(&el, &["href"], &mut urls);
+                    take_largest_candidate(el, &["imagesrcset"], &mut urls);
+                    take(el, &["href"], &mut urls);
                 }
             }
         }
     }
-    if let Ok(sel) = Selector::parse("script[type='application/ld+json']") {
-        for el in doc.select(&sel) {
-            let raw_json: String = el.text().collect();
+    if let Ok(els) = doc.query_selector_all("script[type='application/ld+json']") {
+        for el in els {
+            let raw_json = doc.text_content(el);
             if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw_json) {
                 collect_ld_json_media(&parsed, false, 0, &mut |u| push_resolved(u, &mut urls));
             }
         }
     }
-    if let Ok(sel) = Selector::parse("video, audio, video source, audio source") {
-        for el in doc.select(&sel) {
-            take(&el, &["src", "data-src", "poster"], &mut urls);
+    if let Ok(els) = doc.query_selector_all("video, audio, video source, audio source") {
+        for el in els {
+            take(el, &["src", "data-src", "poster"], &mut urls);
         }
     }
-    if let Ok(sel) = Selector::parse("img") {
-        for el in doc.select(&sel) {
+    if let Ok(els) = doc.query_selector_all("img") {
+        for el in els {
             take(
-                &el,
+                el,
                 &["src", "data-src", "data-original", "data-lazy-src"],
                 &mut urls,
             );
-            take_largest_candidate(&el, &["srcset", "data-srcset"], &mut urls);
+            take_largest_candidate(el, &["srcset", "data-srcset"], &mut urls);
         }
     }
-    if let Ok(sel) = Selector::parse("picture source") {
-        for el in doc.select(&sel) {
-            take_largest_candidate(&el, &["srcset", "data-srcset"], &mut urls);
-            take(&el, &["src"], &mut urls);
+    if let Ok(els) = doc.query_selector_all("picture source") {
+        for el in els {
+            take_largest_candidate(el, &["srcset", "data-srcset"], &mut urls);
+            take(el, &["src"], &mut urls);
         }
     }
     finalize_media(urls)
 }
 
-fn iframe_elem_hidden(el: &crate::htmlq::Element) -> bool {
-    if el.attr("hidden").is_some() {
+fn iframe_elem_hidden(el: &diting::diting_dom::tree::Node) -> bool {
+    if el.get_attribute("hidden").is_some() {
         return true;
     }
     if el
-        .attr("aria-hidden")
+        .get_attribute("aria-hidden")
         .is_some_and(|s| s.trim().eq_ignore_ascii_case("true"))
     {
         return true;
     }
     if ["width", "height"].into_iter().any(|attr| {
-        el.attr(attr)
+        el.get_attribute(attr)
             .map(str::trim)
             .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("0px"))
     }) {
         return true;
     }
-    if let Some(style) = el.attr("style") {
+    if let Some(style) = el.get_attribute("style") {
         for decl in style.split(';') {
             let Some((prop, val)) = decl.split_once(':') else {
                 continue;
@@ -600,30 +601,41 @@ pub(crate) fn has_embedded_same_origin_iframe(html: &str, page_url: &url::Url) -
     {
         return false;
     }
-    let doc = crate::htmlq::Html::parse_document(html);
-    let Ok(sel) = crate::htmlq::Selector::parse("iframe") else {
+    let doc = crate::dom_query::parse_html(html);
+    let Ok(iframes) = doc.query_selector_all("iframe") else {
         return false;
     };
     let base = crate::html_md::effective_document_base(&doc, Some(page_url))
         .unwrap_or_else(|| page_url.clone());
     let page_origin = page_url.origin();
-    for el in doc.select(&sel) {
-        let v = el.value();
-        if iframe_elem_hidden(v) {
+    for el in iframes {
+        let hidden = doc.with_node(el, iframe_elem_hidden).unwrap_or(false);
+        if hidden {
             continue;
         }
-        if el.ancestors().any(|anc| {
-            anc.value().as_element().is_some_and(|ae| {
-                matches!(ae.name(), "noscript" | "template") || iframe_elem_hidden(ae)
+        if doc.ancestors(el).into_iter().any(|anc| {
+            doc.with_node(anc, |n| {
+                n.as_element().is_some_and(|name| {
+                    matches!(name.local.as_ref(), "noscript" | "template") || iframe_elem_hidden(n)
+                })
             })
+            .unwrap_or(false)
         }) {
             continue;
         }
-        if v.attr("srcdoc").is_some_and(|s| !s.trim().is_empty()) {
+        let has_srcdoc = doc
+            .with_node(el, |n| {
+                n.get_attribute("srcdoc")
+                    .is_some_and(|s| !s.trim().is_empty())
+            })
+            .unwrap_or(false);
+        if has_srcdoc {
             return true;
         }
-        if let Some(raw_src) = v.attr("src").map(str::trim).filter(|s| !s.is_empty()) {
-            if raw_src.eq_ignore_ascii_case("about:blank")
+        if let Some(raw_src) = crate::dom_query::attr(&doc, el, "src") {
+            let raw_src = raw_src.trim();
+            if raw_src.is_empty()
+                || raw_src.eq_ignore_ascii_case("about:blank")
                 || raw_src
                     .get(..11)
                     .is_some_and(|p| p.eq_ignore_ascii_case("javascript:"))
@@ -1009,7 +1021,7 @@ async fn http_fetch_inner(
         OutputFormat::Text => strip_html_tags(&body_html),
         OutputFormat::Markdown | OutputFormat::Citations => {
             if let Some(sel) = selector {
-                let doc = crate::htmlq::Html::parse_document(&html);
+                let doc = crate::dom_query::parse_html(&html);
                 let eff_base = crate::html_md::effective_document_base(&doc, Some(&resp.url));
                 let h = extract_selector_html(&body_html, sel);
                 if h.is_empty() {
@@ -1132,7 +1144,7 @@ async fn http_fetch_inner(
 /// `scraper`. Returns the full document if parsing/selecting fails.
 fn extract_selector_html(html: &str, selector: &str) -> String {
     const MAX_SELECTOR_HTML_BYTES: usize = 16 * 1024 * 1024;
-    crate::htmlq::extract_selector_html_bounded(html, selector, MAX_SELECTOR_HTML_BYTES)
+    crate::dom_query::extract_selector_html_bounded(html, selector, MAX_SELECTOR_HTML_BYTES)
 }
 
 /// Decide whether Tier 1 (HTTP) should be attempted at all for this request.

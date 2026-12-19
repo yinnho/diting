@@ -50,24 +50,23 @@ impl SearchEngine for BingImagesEngine {
 }
 
 fn parse_bing_images_html(html: &str) -> Result<Vec<RawSearchResult>, SearchEngineError> {
-    let document = crate::htmlq::Html::parse_document(html);
-
-    let anchor_selector = crate::htmlq::Selector::parse("a.iusc")
+    let document = crate::dom_query::parse_html(html);
+    let anchors = document
+        .query_selector_all("a.iusc")
         .map_err(|e| SearchEngineError::Transient(format!("selector parse: {e}")))?;
 
-    let anchors: Vec<_> = document.select(&anchor_selector).collect();
     let total = anchors.len().max(1) as f64;
     let mut results = Vec::new();
 
-    for (i, anchor) in anchors.iter().enumerate() {
-        let Some(m) = anchor.value().attr("m") else {
+    for (i, anchor) in anchors.into_iter().enumerate() {
+        let Some(m) = crate::dom_query::attr(&document, anchor, "m") else {
             continue;
         };
 
-        // The `m` attribute is a JSON string. scraper already unescapes HTML
+        // The `m` attribute is a JSON string. html5ever already unescapes HTML
         // entities, but fall back to manual &quot; replacement in case the
         // attribute was double-encoded in the raw HTML.
-        let meta: serde_json::Value = match serde_json::from_str(m) {
+        let meta: serde_json::Value = match serde_json::from_str(&m) {
             Ok(v) => v,
             Err(_) => match serde_json::from_str(&m.replace("&quot;", "\"")) {
                 Ok(v) => v,

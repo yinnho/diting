@@ -214,16 +214,17 @@ docgen is pure text and does not.
 
 ### DOM and query boundaries
 
-There are two deliberately separate DOM-shaped worlds:
+There are two deliberately separate DOM lifetimes built on the same `diting_dom`
+implementation (after retiring the parallel `ego-tree` `htmlq` parser):
 
 1. the live engine DOM in `diting_dom`, connected to layout, JS, mutation,
    and page lifetime;
-2. the inert static query tree in product `htmlq`, used for search/extraction
-   over already-downloaded HTML.
+2. inert, detached static `DomTree` snapshots parsed via product `dom_query`,
+   used for search/extraction over already-downloaded HTML.
 
-They do not share node identity. Selector behavior or tree lifetime must not
-be silently assumed interchangeable. Shared parser/selector crates are allowed;
-shared semantic identity is not.
+They never share node identity, JS wrappers, or live page state. Selector
+behavior and parsing share one implementation (`diting_dom`), while tree
+lifetimes stay strictly isolated.
 
 ### Product module splits
 

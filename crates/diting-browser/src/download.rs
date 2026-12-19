@@ -549,7 +549,7 @@ fn filename_from_url(url: &Url) -> Option<String> {
     if last.is_empty() {
         return None;
     }
-    let trimmed = percent_decode(last).trim().to_string();
+    let trimmed = diting::percent_decode_utf8(last).trim().to_string();
     if trimmed.is_empty() {
         None
     } else {
@@ -643,7 +643,7 @@ fn parse_content_disposition(header: &str) -> Option<String> {
             // charset'lang'percent-encoded-value
             if let Some((_charset, remainder)) = rest.split_once('\'') {
                 if let Some((_lang, encoded)) = remainder.split_once('\'') {
-                    let cleaned = percent_decode(encoded).trim().to_string();
+                    let cleaned = diting::percent_decode_utf8(encoded).trim().to_string();
                     if !cleaned.is_empty() {
                         star_val = Some(cleaned);
                     }
@@ -654,17 +654,13 @@ fn parse_content_disposition(header: &str) -> Option<String> {
                 .strip_prefix('"')
                 .and_then(|s| s.strip_suffix('"'))
                 .unwrap_or(val);
-            let cleaned = percent_decode(unquoted).trim().to_string();
+            let cleaned = diting::percent_decode_utf8(unquoted).trim().to_string();
             if !cleaned.is_empty() {
                 plain_val = Some(cleaned);
             }
         }
     }
     star_val.or(plain_val)
-}
-
-fn percent_decode(input: &str) -> String {
-    diting::percent_decode_utf8(input)
 }
 
 #[cfg(test)]
@@ -784,9 +780,9 @@ mod tests {
 
     #[test]
     fn percent_decode_plain_passthrough() {
-        assert_eq!(percent_decode("abc.zip"), "abc.zip");
-        assert_eq!(percent_decode("a%2zb"), "a%2zb"); // invalid hex untouched
-        assert_eq!(percent_decode("a%2Fb"), "a/b"); // valid hex decoded
+        assert_eq!(diting::percent_decode_utf8("abc.zip"), "abc.zip");
+        assert_eq!(diting::percent_decode_utf8("a%2zb"), "a%2zb"); // invalid hex untouched
+        assert_eq!(diting::percent_decode_utf8("a%2Fb"), "a/b"); // valid hex decoded
     }
 
     // ---- live streaming tests against a local fixture server ----

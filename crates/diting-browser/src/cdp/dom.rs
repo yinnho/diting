@@ -623,50 +623,37 @@ pub(super) async fn handle(
             let include_shadow = optional_boolean(params, "includeShadowDOM")?.unwrap_or(false);
             let body = if include_shadow {
                 r#"
-                var voidTags = {area:1,base:1,br:1,col:1,embed:1,hr:1,img:1,input:1,link:1,meta:1,param:1,source:1,track:1,wbr:1};
-                var escAttr = function(v) { return String(v).replace(/&/g,'&amp;').replace(/\u00a0/g,'&nbsp;').replace(/"/g,'&quot;'); };
-                var escText = function(v) { return String(v).replace(/&/g,'&amp;').replace(/\u00a0/g,'&nbsp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); };
-                var rawTags = {style:1,script:1,xmp:1,iframe:1,noembed:1,noframes:1,plaintext:1,noscript:1};
-                var ser = function(n) {
-                    if (!n) return '';
-                    if (n.nodeType === 9) {
-                        var dt = n.doctype ? ('<!DOCTYPE ' + n.doctype.name + '>') : '';
-                        return dt + (n.documentElement ? ser(n.documentElement) : '');
+                var srs = [];
+                var collect = function(n) {
+                    if (!n) return;
+                    if (n.nodeType === 1) {
+                        var sr = n.shadowRoot || n._shadowRoot;
+                        if (sr) { srs.push(sr); collect(sr); }
+                        if (n.localName === 'template' && n.content) collect(n.content);
                     }
-                    if (n.nodeType === 3) {
-                        var pt = n.parentNode && n.parentNode.localName ? n.parentNode.localName.toLowerCase() : '';
-                        return rawTags[pt] ? String(n.nodeValue || '') : escText(n.nodeValue || '');
-                    }
-                    if (n.nodeType === 8) return '<!--' + String(n.nodeValue || '') + '-->';
-                    if (n.nodeType === 11) {
-                        var out = '';
-                        for (var i = 0; n.childNodes && i < n.childNodes.length; i++) out += ser(n.childNodes[i]);
-                        return out;
-                    }
-                    if (n.nodeType !== 1) return '';
-                    var tag = String(n.localName || n.tagName || '').toLowerCase();
-                    var html = '<' + tag;
-                    for (var a = 0; n.attributes && a < n.attributes.length; a++) {
-                        html += ' ' + n.attributes[a].name + '="' + escAttr(n.attributes[a].value) + '"';
-                    }
-                    html += '>';
-                    if (voidTags[tag]) return html;
-                    var sr = n.shadowRoot || n._shadowRoot;
-                    if (sr) {
-                        html += '<template shadowrootmode="' + escAttr(sr.mode || 'open') + '"';
-                        if (sr.delegatesFocus) html += ' shadowrootdelegatesfocus=""';
-                        if (sr.serializable) html += ' shadowrootserializable=""';
-                        if (sr.clonable) html += ' shadowrootclonable=""';
-                        html += '>' + ser(sr) + '</template>';
-                    }
-                    if (tag === 'template' && n.content) {
-                        html += ser(n.content);
-                    } else {
-                        for (var c = 0; n.childNodes && c < n.childNodes.length; c++) html += ser(n.childNodes[c]);
-                    }
-                    return html + '</' + tag + '>';
+                    for (var c = n.firstChild; c; c = c.nextSibling) collect(c);
                 };
-                return ser(node);
+                var serEl = function(el) {
+                    if (!el) return '';
+                    var shell = el.cloneNode(false).outerHTML || '';
+                    var tag = el.localName || '';
+                    var close = '</' + tag + '>';
+                    if (!tag || !shell.endsWith(close)) return shell;
+                    var inner = el.getHTML({ serializableShadowRoots: true, shadowRoots: srs });
+                    return shell.slice(0, shell.length - close.length) + inner + close;
+                };
+                collect(node);
+                if (node.nodeType === 9) {
+                    var dt = node.doctype ? ('<!DOCTYPE ' + node.doctype.name + '>') : '';
+                    return dt + serEl(node.documentElement);
+                }
+                if (node.nodeType === 1) return serEl(node);
+                if (node.nodeType === 11 && typeof node.getHTML === 'function') {
+                    return node.getHTML({ serializableShadowRoots: true, shadowRoots: srs });
+                }
+                if (node.nodeType === 8) return '<!--' + String(node.nodeValue || '') + '-->';
+                if (node.nodeType === 3) return node.nodeValue || '';
+                return '';
                 "#
             } else {
                 r#"

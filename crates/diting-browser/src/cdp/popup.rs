@@ -4,7 +4,7 @@
 use serde_json::{json, Value};
 
 use super::page_side::CDP_EVENT_PREFIX;
-use super::{info_of, new_id, Hub, Out, PageSlot, SharedHub, World};
+use super::{info_of, new_id, Hub, Out, PageSlot, SharedHub};
 use crate::session::{send_command, SessionCommand, SESSIONS};
 
 /// Init script installed on every CDP page target so `window.open(...)` and
@@ -777,24 +777,7 @@ async fn open_popup_target(
         crate::session::close_session_and_wait(&engine).await;
         return;
     }
-    let _ = send_command(&engine, |reply| SessionCommand::Page {
-        op: crate::session::PageOp::AddInitScript {
-            identifier: "__diting_ti_natives".to_string(),
-            source: super::text_input::TEXT_INPUT_NATIVES_JS.to_string(),
-            run_immediately: true,
-        },
-        reply,
-    })
-    .await;
-    let _ = send_command(&engine, |reply| SessionCommand::Page {
-        op: crate::session::PageOp::AddInitScript {
-            identifier: "__diting_popup_hook".to_string(),
-            source: hook_js(),
-            run_immediately: true,
-        },
-        reply,
-    })
-    .await;
+    super::target::install_default_init_scripts(&engine, true).await;
     if !opener_origin.is_empty() && !session_snapshot.is_empty() {
         let orig_lit = serde_json::to_string(&opener_origin).unwrap_or_else(|_| "\"\"".into());
         let entries_lit = serde_json::to_string(&session_snapshot).unwrap_or_else(|_| "[]".into());
@@ -828,72 +811,18 @@ async fn open_popup_target(
 
     let want_nav = !url.is_empty() && url != "about:blank";
     let child_target_id = new_id();
-    let page = PageSlot {
+    let mut page = PageSlot::new(
         owner,
-        target_id: child_target_id.clone(),
-        engine_session: engine.clone(),
+        child_target_id.clone(),
+        engine.clone(),
         context,
-        url: "about:blank".to_string(),
-        unreachable_url: None,
-        opener_id: Some(opener_target_id.clone()),
-        opener_frame_id: Some(opener_target_id.clone()),
-        can_access_opener: !noopener,
-        pending_popup_url: None,
-        title: String::new(),
-        loader: 1,
-        announced: std::collections::HashSet::new(),
-        announced_order: std::collections::VecDeque::new(),
-        request_extra_announced: std::collections::HashSet::new(),
-        response_extra_announced: std::collections::HashSet::new(),
-        announced_req_hops: std::collections::HashMap::new(),
-        announced_req_extra_hops: std::collections::HashMap::new(),
-        announced_resp_extra_hops: std::collections::HashMap::new(),
-        doc_rows: std::collections::HashMap::new(),
-        fetch: None,
-        dialog: None,
-        extra_headers: std::collections::HashMap::new(),
-        next_ctx: base_ctx + 1,
-        dom_next: 1,
-        worlds: vec![World {
-            id: base_ctx,
-            name: None,
-            frame_id: None,
-            owner_session: None,
-        }],
-        child_frames: Vec::new(),
-        bindings: std::collections::HashMap::new(),
-        init_scripts: Vec::new(),
-        init_worlds: Vec::new(),
-        init_world_scripts: Vec::new(),
-        native_intl: None,
-        history_id_base: super::hub::alloc_history_id_base(),
-        history_meta: super::history_meta::HistoryMeta::default(),
-        object_groups: std::collections::HashMap::new(),
-        object_frames: std::collections::HashMap::new(),
-        dom_front_pushed: false,
-        io_streams: std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
-        ignore_input_events: false,
-        intercept_file_chooser: false,
-        v8_inspector: None,
-        main_csp: None,
-        csp_issue_emitted: false,
-        audit_issues: Vec::new(),
-        manifest_cache: None,
-        geolocation_script_id: None,
-        file_chooser_script_id: None,
-        touch_active: false,
-        pending_xhr_hints: std::sync::Mutex::new(std::collections::VecDeque::new()),
-        push_tx: None,
-        mime_type: "text/html".to_string(),
-        deferred_load_loader: None,
-        parser_tail_loader: None,
-        pause_kind: std::sync::Arc::new(std::sync::Mutex::new(None)),
-        paused_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
-        resumed_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
-        log_entries: std::sync::Mutex::new(Vec::new()),
-        binding_nonce: uuid::Uuid::new_v4().simple().to_string(),
-    };
-    let mut page = page;
+        "about:blank".to_string(),
+        String::new(),
+        base_ctx,
+    );
+    page.opener_id = Some(opener_target_id.clone());
+    page.opener_frame_id = Some(opener_target_id.clone());
+    page.can_access_opener = !noopener;
     page.push_tx = super::push::follow(hub.clone(), child_target_id.clone(), &engine).await;
 
     let mut out = Out::default();

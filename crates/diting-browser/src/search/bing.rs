@@ -62,27 +62,24 @@ impl SearchEngine for BingEngine {
 
 /// Parse Bing's HTML search results.
 fn parse_bing_html(html: &str) -> Result<Vec<RawSearchResult>, SearchEngineError> {
-    let document = crate::htmlq::Html::parse_document(html);
-
-    let item_selector = crate::htmlq::Selector::parse("ol#b_results li.b_algo")
-        .map_err(|e| SearchEngineError::Transient(format!("selector parse: {e}")))?;
-    let link_selector = crate::htmlq::Selector::parse("h2 a")
-        .map_err(|e| SearchEngineError::Transient(format!("selector parse: {e}")))?;
-    let snippet_selector = crate::htmlq::Selector::parse("p")
+    let document = crate::dom_query::parse_html(html);
+    let items = document
+        .query_selector_all("ol#b_results li.b_algo")
         .map_err(|e| SearchEngineError::Transient(format!("selector parse: {e}")))?;
 
-    let items: Vec<_> = document.select(&item_selector).collect();
     let total = items.len().max(1) as f64;
     let mut results = Vec::new();
 
-    for (i, item) in items.iter().enumerate() {
-        let link_el = match item.select(&link_selector).next() {
-            Some(el) => el,
-            None => continue,
+    for (i, item) in items.into_iter().enumerate() {
+        let Some(link_el) = document
+            .query_selector_from(item, "h2 a")
+            .map_err(|e| SearchEngineError::Transient(format!("selector parse: {e}")))?
+        else {
+            continue;
         };
 
-        let title: String = link_el.text().collect();
-        let raw_url = link_el.value().attr("href").unwrap_or("").to_string();
+        let title = document.text_content(link_el);
+        let raw_url = crate::dom_query::attr(&document, link_el, "href").unwrap_or_default();
 
         if title.is_empty() || raw_url.is_empty() {
             continue;
@@ -91,12 +88,12 @@ fn parse_bing_html(html: &str) -> Result<Vec<RawSearchResult>, SearchEngineError
         // Unwrap Bing redirect URLs.
         let url = unwrap_bing_url(&raw_url);
 
-        // Extract snippet. Remove algoSlug_icon spans first by extracting
-        // only the text from <p> children that are not spans.
-        let snippet: String = item
-            .select(&snippet_selector)
-            .next()
-            .map(|p| p.text().collect::<String>())
+        // Extract snippet from the first <p> under the result item.
+        let snippet = document
+            .query_selector_from(item, "p")
+            .ok()
+            .flatten()
+            .map(|p| document.text_content(p))
             .unwrap_or_default()
             .trim()
             .to_string();
