@@ -4,8 +4,7 @@
 use super::convert::{dom_string, fail, illegal_invocation, new_dom_exception, unsigned_long};
 use super::finalize::obj_helpers;
 use super::finalize_window::{
-    alloc_patch_slot, define_accessor, make_native_fn, new_weak_map, read_patch_slot, wm_get,
-    wm_set, RawCb,
+    alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, RawCb,
 };
 use super::value_families::{
     build_iface, call_method, define_method_on, is_instance_of_global, object_create, require_args,
@@ -24,7 +23,37 @@ crate::webidl::v8_util::ext_refs!(=>
 
 use super::v8_util::parse_array_index as parse_index;
 
-use super::v8_util::{ctx_obj, webidl_cb};
+use super::v8_util::{ctx_obj, istr, webidl_cb};
+
+#[inline]
+fn priv_attr_cache<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
+    let k = istr(scope, b"diting:el_attr_cache");
+    v8::Private::for_api(scope, Some(k))
+}
+
+#[inline]
+fn priv_el_nnm<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
+    let k = istr(scope, b"diting:el_nnm");
+    v8::Private::for_api(scope, Some(k))
+}
+
+#[inline]
+fn priv_nnm_owner<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
+    let k = istr(scope, b"diting:nnm_owner");
+    v8::Private::for_api(scope, Some(k))
+}
+
+fn nnm_owner_opt<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    val: Local<'_, v8::Value>,
+) -> Option<Local<'s, v8::Object>> {
+    let obj = Local::<v8::Object>::try_from(val).ok()?;
+    let target = super::dispatch::unwrap_platform_proxy(scope, obj)?;
+    let pk = priv_nnm_owner(scope);
+    target
+        .get_private(scope, pk)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+}
 
 fn ctx_fn<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -132,17 +161,18 @@ fn is_named_prop(html: bool, qname: &str) -> bool {
 
 fn attr_cache<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    ctx: Local<'_, v8::Array>,
+    _ctx: Local<'_, v8::Array>,
     el: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Map>> {
-    let nodes_wm = ctx_obj(scope, ctx, 0)?;
-    if let Some(m) =
-        wm_get(scope, nodes_wm, el.into()).and_then(|v| Local::<v8::Map>::try_from(v).ok())
+    let pk = priv_attr_cache(scope);
+    if let Some(m) = el
+        .get_private(scope, pk)
+        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
     {
         return Some(m);
     }
     let m = v8::Map::new(scope);
-    wm_set(scope, nodes_wm, el.into(), m.into());
+    let _ = el.set_private(scope, pk, m.into());
     Some(m)
 }
 
@@ -193,12 +223,13 @@ fn attr_of_row<'s>(
 
 fn detach_row(
     scope: &mut v8::PinScope<'_, '_>,
-    ctx: Local<v8::Array>,
+    _ctx: Local<v8::Array>,
     el: Local<v8::Object>,
     row: &AttrRow,
 ) {
-    let Some(m) = ctx_obj(scope, ctx, 0)
-        .and_then(|wm| wm_get(scope, wm, el.into()))
+    let pk = priv_attr_cache(scope);
+    let Some(m) = el
+        .get_private(scope, pk)
         .and_then(|v| Local::<v8::Map>::try_from(v).ok())
     else {
         return;
@@ -228,16 +259,11 @@ fn detach_row(
 
 fn el_of<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    ctx: Local<'_, v8::Array>,
+    _ctx: Local<'_, v8::Array>,
     this: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
-    if this.is_object() {
-        if let Some(el) = ctx_obj(scope, ctx, 2)
-            .and_then(|ow| wm_get(scope, ow, this))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            return Some(el);
-        }
+    if let Some(el) = nnm_owner_opt(scope, this) {
+        return Some(el);
     }
     illegal_invocation(scope);
     None
@@ -262,8 +288,8 @@ fn map_of<'s>(
     ctx: Local<'_, v8::Array>,
     el: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Value>> {
-    let maps = ctx_obj(scope, ctx, 1)?;
-    if let Some(existing) = wm_get(scope, maps, el.into()) {
+    let mp = priv_el_nnm(scope);
+    if let Some(existing) = el.get_private(scope, mp) {
         if !existing.is_undefined() {
             return Some(existing);
         }
@@ -271,11 +297,10 @@ fn map_of<'s>(
     let np = ctx_obj(scope, ctx, 3)?;
     let handler = ctx_obj(scope, ctx, 4)?;
     let target = object_create(scope, np)?;
+    let opk = priv_nnm_owner(scope);
+    let _ = target.set_private(scope, opk, el.into());
     let proxy = super::dispatch::new_platform_proxy(scope, target, handler)?;
-    let owners = ctx_obj(scope, ctx, 2)?;
-    wm_set(scope, owners, target.into(), el.into());
-    wm_set(scope, owners, proxy.into(), el.into());
-    wm_set(scope, maps, el.into(), proxy.into());
+    let _ = el.set_private(scope, mp, proxy.into());
     Some(proxy.into())
 }
 
@@ -428,13 +453,7 @@ webidl_cb!(fn cb_nnm_proxy_get(scope, args, mut rv) {
     let (t, k, r) = (args.get(0), args.get(1), args.get(2));
     if k.is_string() {
         let ks = k.to_rust_string_lossy(scope);
-        let el = ctx_obj(scope, ctx, 2)
-            .and_then(|ow| {
-                wm_get(scope, ow, r)
-                    .filter(|v| v.is_object())
-                    .or_else(|| wm_get(scope, ow, t).filter(|v| v.is_object()))
-            })
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        let el = nnm_owner_opt(scope, r).or_else(|| nnm_owner_opt(scope, t));
         if let Some(idx) = parse_index(&ks) {
             let Some(el) = el else {
                 rv.set(v8::undefined(scope).into());
@@ -466,18 +485,10 @@ webidl_cb!(fn cb_nnm_proxy_get(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_nnm_proxy_has(scope, args, mut rv) {
-    let Some(ctx) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
-        return;
-    };
     let (t, k) = (args.get(0), args.get(1));
     if k.is_string() {
         let ks = k.to_rust_string_lossy(scope);
-        if let Some(el) = ctx_obj(scope, ctx, 2)
-            .and_then(|ow| wm_get(scope, ow, t))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(el) = nnm_owner_opt(scope, t) {
             if let Some(idx) = parse_index(&ks) {
                 let has = (idx as usize) < attr_count_fast(scope, el);
                 rv.set(v8::Boolean::new(scope, has).into());
@@ -497,15 +508,8 @@ webidl_cb!(fn cb_nnm_proxy_has(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_nnm_proxy_ownkeys(scope, args, mut rv) {
-    let Some(ctx) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
-        return;
-    };
     let t = args.get(0);
-    let el_opt = ctx_obj(scope, ctx, 2)
-        .and_then(|ow| wm_get(scope, ow, t))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let el_opt = nnm_owner_opt(scope, t);
     let (rows, html) = match el_opt {
         Some(el) => (attr_rows(scope, el), is_html_el(scope, el)),
         None => (Vec::new(), false),
@@ -545,10 +549,7 @@ webidl_cb!(fn cb_nnm_proxy_gopd(scope, args, mut rv) {
     let (t, k) = (args.get(0), args.get(1));
     if k.is_string() {
         let ks = k.to_rust_string_lossy(scope);
-        if let Some(el) = ctx_obj(scope, ctx, 2)
-            .and_then(|ow| wm_get(scope, ow, t))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(el) = nnm_owner_opt(scope, t) {
             let target = if let Some(idx) = parse_index(&ks) {
                 attr_at_fast(scope, el, idx as usize).map(|r| (r, true))
             } else if is_named_prop(is_html_el(scope, el), &ks) {
@@ -1034,14 +1035,6 @@ pub fn install_attributes_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
     else {
         return;
     };
-    let (Some(nodes_wm), Some(maps_wm), Some(owners_wm)) = (
-        new_weak_map(scope, global),
-        new_weak_map(scope, global),
-        new_weak_map(scope, global),
-    ) else {
-        return;
-    };
-
     let Some((nnm_ctor, np)) =
         build_iface(scope, global, "NamedNodeMap", 0, cb_nnm_illegal_ctor, None)
     else {
@@ -1051,9 +1044,9 @@ pub fn install_attributes_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
     let undef: Local<v8::Value> = v8::undefined(scope).into();
     let handler = v8::Object::new(scope);
     let ctx = v8::Array::new(scope, 12);
-    ctx.set_index(scope, 0, nodes_wm.into());
-    ctx.set_index(scope, 1, maps_wm.into());
-    ctx.set_index(scope, 2, owners_wm.into());
+    ctx.set_index(scope, 0, undef);
+    ctx.set_index(scope, 1, undef);
+    ctx.set_index(scope, 2, undef);
     ctx.set_index(scope, 3, np.into());
     ctx.set_index(scope, 4, handler.into());
     for (i, name) in [

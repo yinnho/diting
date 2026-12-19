@@ -2645,9 +2645,12 @@ async fn round37_template_cycle_css_ownkeys_formdata_sparse_and_canvas_ops() {
                     if (origLenDesc) Object.defineProperty(CSSStyleDeclaration.prototype, 'length', origLenDesc);
                 }
 
-                // 3. FormData with mutated sparse _d.length must not OOM or hang.
+                // 3. FormData backing entries live in NativeArena (no `_d` JS property);
+                //    even if page JS plants a huge sparse `_d` expando, operations ignore it.
                 const fd = new FormData();
                 fd.append('a', '1');
+                const fdNoInternalD = fd._d === undefined;
+                fd._d = [];
                 fd._d.length = 0x7FFFFFFF;
                 fd.set('b', '2');
                 const fdGetA = fd.get('a');
@@ -2669,6 +2672,7 @@ async fn round37_template_cycle_css_ownkeys_formdata_sparse_and_canvas_ops() {
                 return JSON.stringify({
                     tplCloneChildren,
                     ownKeysCapped: ownKeysLen > 0 && ownKeysLen <= 70000,
+                    fdNoInternalD,
                     fdGetA,
                     fdHasB,
                     fdHasAAfter,
@@ -2687,6 +2691,7 @@ async fn round37_template_cycle_css_ownkeys_formdata_sparse_and_canvas_ops() {
         serde_json::from_str(result.value.unwrap().as_str().unwrap()).unwrap();
     assert_eq!(v["tplCloneChildren"], 1, "{v}");
     assert_eq!(v["ownKeysCapped"], true, "{v}");
+    assert_eq!(v["fdNoInternalD"], true, "{v}");
     assert_eq!(v["fdGetA"], "1", "{v}");
     assert_eq!(v["fdHasB"], true, "{v}");
     assert_eq!(v["fdHasAAfter"], false, "{v}");

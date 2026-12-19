@@ -27,8 +27,8 @@ crate::webidl::v8_util::ext_refs!(=>
 );
 
 use super::v8_util::{
-    as_fn, as_obj, idx_arr, mark_native_val as mark_native, prop_arr, prop_bool, prop_fn, prop_obj,
-    prop_to_str, prop_u32, read_slot_obj, set_prop_bool, webidl_cb,
+    as_fn, as_obj, mark_native_val as mark_native, prop_bool, prop_fn, prop_obj, prop_to_str,
+    prop_u32, read_slot_obj, set_prop_bool, webidl_cb,
 };
 
 // ============================================================================
@@ -153,27 +153,14 @@ webidl_cb!(fn cb_ei_set_form_value(scope, global, args) {
         set_prop(scope, st, "_value", val);
         if let Some(el) = prop_obj(scope, st, "_el") {
             let nul = v8::null(scope);
-            let is_fd = as_obj(val).and_then(|o| {
-                let dk = v8_str(scope, "_d");
-                if o.has_own_property(scope, dk.into()) == Some(true) {
-                    prop_arr(scope, o, "_d")
-                } else {
-                    None
-                }
-            });
-            if let Some(d_arr) = is_fd {
-                let snap = v8::Array::new(scope, d_arr.length() as i32);
-                for i in 0..d_arr.length() {
-                    if let Some(p) = idx_arr(scope, d_arr, i) {
-                        let pair = v8::Array::new(scope, 2);
-                        if let Some(k) = p.get_index(scope, 0) {
-                            pair.set_index(scope, 0, k);
-                        }
-                        if let Some(v) = p.get_index(scope, 1) {
-                            pair.set_index(scope, 1, v);
-                        }
-                        snap.set_index(scope, i, pair.into());
-                    }
+            let fd_entries =
+                as_obj(val).and_then(|o| super::form_data_d1e::form_data_entries_v8(scope, o));
+            if let Some(entries) = fd_entries {
+                let snap = v8::Array::new(scope, entries.len() as i32);
+                for (i, (k_s, v_val)) in entries.into_iter().enumerate() {
+                    let k_v: Local<v8::Value> = v8_str(scope, &k_s).into();
+                    let pair = v8::Array::new_with_elements(scope, &[k_v, v_val]);
+                    snap.set_index(scope, i as u32, pair.into());
                 }
                 super::htmlelem_core_d2::def_own_hidden(scope, el, "_faceFdEntries", snap.into());
                 super::htmlelem_core_d2::def_own_hidden(scope, el, "_faceVal", nul.into());

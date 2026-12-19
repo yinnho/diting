@@ -1,16 +1,16 @@
 //! Native WebIDL `Request` and `__diting_reqTake` (Phase C3c-3).
 
 use super::convert::{dom_string, fail, illegal_invocation};
-use super::fetchapi_api::{ctx_hctx, ctx_obj, get_str, parse_url, set_str};
+use super::fetchapi_api::{ctx_hctx, get_str, parse_url, set_str};
 use super::fetchbody::{
     drain_body, extract_body, follow_signal, is_disturbed, is_locked, make_rec, own_stream,
 };
-use super::finalize_window::{read_patch_slot, wm_get, wm_set};
+use super::finalize_window::read_patch_slot;
 use super::headers_api::{
     headers_add_raw, headers_copy, headers_has_raw, headers_make, is_cors_safelisted_ct,
     is_http_token,
 };
-use super::v8_util::{as_arr, as_fn, as_obj, idx_arr, istr, webidl_cb};
+use super::v8_util::{as_arr, as_fn, as_obj, istr, webidl_cb};
 use super::value_families::{is_instance_of_global, reflect_construct, require_args, require_new};
 use v8::Local;
 
@@ -20,18 +20,37 @@ crate::webidl::v8_util::ext_refs!(=>
     cb_req_ctor, cb_req_getter, cb_req_take,
 );
 
+fn priv_req_slot<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
+    let k = istr(scope, b"diting:req_slot");
+    v8::Private::for_api(scope, Some(k))
+}
+
+pub(super) fn read_req_slot_opt<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    val: Local<'_, v8::Value>,
+) -> Option<Local<'s, v8::Object>> {
+    let obj = as_obj(val)?;
+    let pk = priv_req_slot(scope);
+    obj.get_private(scope, pk).and_then(as_obj)
+}
+
+pub(super) fn set_req_slot(
+    scope: &mut v8::PinScope<'_, '_>,
+    val: Local<'_, v8::Value>,
+    slot: Local<'_, v8::Object>,
+) {
+    if let Some(obj) = as_obj(val) {
+        let pk = priv_req_slot(scope);
+        let _ = obj.set_private(scope, pk, slot.into());
+    }
+}
+
 pub(super) fn get_req_slot<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    fctx: Local<'_, v8::Array>,
     this: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
-    if this.is_object() {
-        if let Some(s) = ctx_obj(scope, fctx, 0)
-            .and_then(|wm| wm_get(scope, wm, this))
-            .and_then(as_obj)
-        {
-            return Some(s);
-        }
+    if let Some(s) = read_req_slot_opt(scope, this) {
+        return Some(s);
     }
     illegal_invocation(scope);
     None
@@ -130,12 +149,7 @@ webidl_cb!(pub(super) fn cb_req_ctor(scope, args, mut rv) {
     };
 
     let input = args.get(0);
-    let from = input
-        .is_object()
-        .then(|| ctx_obj(scope, fctx, 0))
-        .flatten()
-        .and_then(|wm| wm_get(scope, wm, input))
-        .and_then(as_obj);
+    let from = read_req_slot_opt(scope, input);
 
     let (
         url,
@@ -538,9 +552,7 @@ webidl_cb!(pub(super) fn cb_req_ctor(scope, args, mut rv) {
     slot.set(scope, sk.into(), signal);
     let rk = istr(scope, b"rec");
     slot.set(scope, rk.into(), rec.into());
-    if let Some(wm) = ctx_obj(scope, fctx, 0) {
-        wm_set(scope, wm, self_v, slot.into());
-    }
+    set_req_slot(scope, self_v, slot);
     if url.len() >= 5 && url.as_bytes()[..5].eq_ignore_ascii_case(b"blob:") {
         if let Some(self_o) = as_obj(self_v) {
             let snap_k = istr(scope, b"_blobSnap");
@@ -581,16 +593,8 @@ webidl_cb!(pub(super) fn cb_req_ctor(scope, args, mut rv) {
 });
 
 webidl_cb!(pub(super) fn cb_req_getter(scope, args, mut rv) {
-    let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let Some(tag_v) = pair.get_index(scope, 0) else {
-        return;
-    };
-    let Some(fctx) = idx_arr(scope, pair, 1) else {
-        return;
-    };
-    let Some(s) = get_req_slot(scope, fctx, args.this().into()) else {
+    let tag_v = args.data();
+    let Some(s) = get_req_slot(scope, args.this().into()) else {
         return;
     };
     if tag_v.is_string() {
@@ -625,20 +629,12 @@ webidl_cb!(pub(super) fn cb_req_getter(scope, args, mut rv) {
 });
 
 webidl_cb!(pub(super) fn cb_req_take(scope, args, mut rv) {
-    let Some(fctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
     let Some(resolver) = v8::PromiseResolver::new(scope) else {
         return;
     };
     let promise = resolver.get_promise(scope);
     let req = args.get(0);
-    let s = req
-        .is_object()
-        .then(|| ctx_obj(scope, fctx, 0))
-        .flatten()
-        .and_then(|wm| wm_get(scope, wm, req))
-        .and_then(as_obj);
+    let s = read_req_slot_opt(scope, req);
     let Some(s) = s else {
         let nv: Local<v8::Value> = v8::null(scope).into();
         resolver.resolve(scope, nv);

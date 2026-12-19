@@ -159,11 +159,8 @@ fn with_url_mut<R>(
 fn url_refresh_sp(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8::Object>, h: ArenaHandle) {
     let sp_pk = url_sp_priv(scope);
     if let Some(sp) = this.get_private(scope, sp_pk).and_then(as_obj) {
-        if get_prop(scope, sp, "_setFromString").is_some_and(|v| v.is_function()) {
-            let search = with_url(scope, h, |c| c.search.clone()).unwrap_or_default();
-            let sv = v8_str(scope, &search);
-            let _ = call_method(scope, sp, "_setFromString", &[sv.into()]);
-        }
+        let search = with_url(scope, h, |c| c.search.clone()).unwrap_or_default();
+        super::transfer_usp_d1e::usp_set_from_string_native(scope, sp, &search);
     }
 }
 
@@ -339,7 +336,7 @@ webidl_cb!(fn cb_url_search_params_get(scope, global, args, mut rv) {
     let search_v: Local<v8::Value> = v8_str(scope, &search).into();
     if let Some(usp_ctor) = prop_fn(scope, global, "URLSearchParams") {
         if let Some(sp) = usp_ctor.new_instance(scope, &[search_v]) {
-            set_prop(scope, sp, "_url", this.into());
+            super::transfer_usp_d1e::usp_bind_url(scope, sp, this);
             let _ = this.set_private(scope, sp_pk, sp.into());
             rv.set(sp.into());
         }

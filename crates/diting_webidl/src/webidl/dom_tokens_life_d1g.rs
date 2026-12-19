@@ -11,15 +11,17 @@ use v8::{self, Local, Name};
 use super::blob_form_d1e::{call_method, define_to_string_tag_getter, get_prop, set_prop, v8_str};
 use super::convert::{throw_dom_exception, throw_type_error};
 use super::dom_shims_d1c::install_hidden_val;
-use super::finalize_window::{make_native_fn, wm_get, wm_set};
+use super::finalize_window::make_native_fn;
 use super::tail_chrome157::make_ctor;
 use super::tail_dom_canvas::{
-    alloc_patch_slot, define_accessor, define_method_on, new_wm, read_patch_slot,
+    alloc_patch_slot, define_accessor, define_method_on, read_patch_slot,
 };
+use crate::arena::{get_arena_handle, set_arena_handle, ArenaHandle};
 use crate::dom_host::DomScanPayload;
 use crate::dom_wrapper::{
     drain_pending_gc, wrapper_demote_nids, wrapper_get_fast, wrapper_promote_nids,
 };
+use crate::realm_state::{ensure_realm_from_scope, realm_from_scope};
 
 crate::webidl::v8_util::ext_refs!(=>
     cb_dtl_ctor, cb_dtl_proxy_get, cb_dtl_proxy_has, cb_dtl_tokens, cb_dtl_write,
@@ -48,32 +50,76 @@ fn is_html_space(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | 0x0C | b'\r')
 }
 
-fn dtl_state<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    wm_slot: i32,
-    this: Local<'s, v8::Object>,
-) -> Option<Local<'s, v8::Object>> {
-    let raw = super::dispatch::unwrap_platform_proxy(scope, this)?;
-    let wm = read_patch_slot(scope, global, wm_slot)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    let v = wm_get(scope, wm, raw.into())?;
-    Local::<v8::Object>::try_from(v).ok()
+/// Native Rust backing state for a `DOMTokenList` instance (stored in
+/// `WebidlRealmState::dom_token_lists`; zero `WeakMap`s).
+#[derive(Clone, Debug)]
+pub(crate) struct DomTokenListState {
+    pub(crate) attr: String,
+    pub(crate) supported: Option<Vec<String>>,
 }
 
-fn dtl_read_tokens(scope: &mut v8::PinScope<'_, '_>, st: Local<'_, v8::Object>) -> Vec<String> {
-    let Some(el) = get_prop(scope, st, "el").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
-        return Vec::new();
-    };
-    let Some(attr) = get_prop(scope, st, "attr") else {
-        return Vec::new();
-    };
-    let raw = call_method(scope, el, "getAttribute", &[attr])
+#[inline]
+fn dtl_handle_priv<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
+    let k = istr(scope, b"diting:dtl_h");
+    v8::Private::for_api(scope, Some(k))
+}
+
+#[inline]
+fn dtl_el_priv<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
+    let k = istr(scope, b"diting:dtl_el");
+    v8::Private::for_api(scope, Some(k))
+}
+
+fn dtl_resolve<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    this: Local<'s, v8::Object>,
+) -> Option<(ArenaHandle, Local<'s, v8::Object>)> {
+    let raw = super::dispatch::unwrap_platform_proxy(scope, this)?;
+    let hp = dtl_handle_priv(scope);
+    let h = get_arena_handle(scope, raw, hp)?;
+    let ep = dtl_el_priv(scope);
+    let el = raw
+        .get_private(scope, ep)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    Some((h, el))
+}
+
+fn with_dtl<R>(
+    scope: &v8::PinScope<'_, '_>,
+    h: ArenaHandle,
+    f: impl FnOnce(&DomTokenListState) -> R,
+) -> Option<R> {
+    let realm = realm_from_scope(scope)?;
+    let arena = realm.dom_token_lists.borrow();
+    arena.get(h).map(f)
+}
+
+fn dtl_read_raw_attr(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+    attr: &str,
+) -> String {
+    if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el) {
+        if let Some(opt) =
+            crate::dom_direct::with_dom_tree_ref(scope, |d| d.get_attribute(nid, attr))
+        {
+            return opt.unwrap_or_default();
+        }
+    }
+    let attr_v = v8_str(scope, attr);
+    call_method(scope, el, "getAttribute", &[attr_v.into()])
         .filter(|v| v.boolean_value(scope))
         .and_then(|v| v.to_string(scope))
         .map(|s| s.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+fn dtl_read_tokens(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+    attr: &str,
+) -> Vec<String> {
+    let raw = dtl_read_raw_attr(scope, el, attr);
     if raw.is_empty() {
         return Vec::new();
     }
@@ -101,17 +147,14 @@ fn dtl_read_tokens(scope: &mut v8::PinScope<'_, '_>, st: Local<'_, v8::Object>) 
 
 fn dtl_write_tokens(
     scope: &mut v8::PinScope<'_, '_>,
-    st: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    attr: &str,
     tokens: &[String],
 ) {
-    if let (Some(el), Some(attr)) = (
-        get_prop(scope, st, "el").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        get_prop(scope, st, "attr"),
-    ) {
-        let joined = tokens.join(" ");
-        let jv = v8_str(scope, &joined);
-        let _ = call_method(scope, el, "setAttribute", &[attr, jv.into()]);
-    }
+    let joined = tokens.join(" ");
+    let attr_v = v8_str(scope, attr);
+    let jv = v8_str(scope, &joined);
+    let _ = call_method(scope, el, "setAttribute", &[attr_v.into(), jv.into()]);
 }
 
 fn validate_token(scope: &mut v8::PinScope<'_, '_>, tok: &str) -> bool {
@@ -189,7 +232,7 @@ webidl_cb!(fn cb_dtl_proxy_has(scope, args, mut rv) {
     }
 });
 
-// data = (wm_slot << 12) | handler_slot
+// data = handler_slot
 webidl_cb!(fn cb_dtl_ctor(scope, args, mut rv) {
     if !args.is_construct_call() {
         throw_type_error(
@@ -200,24 +243,42 @@ webidl_cb!(fn cb_dtl_ctor(scope, args, mut rv) {
     }
     let global = scope.get_current_context().global(scope);
     let this = args.this();
-    let packed = args.data().int32_value(scope).unwrap_or(0);
-    let handler_slot = packed & 0xFFF;
-    let wm_slot = packed >> 12;
+    let handler_slot = args.data().int32_value(scope).unwrap_or(-1);
 
-    let st = v8::Object::new(scope);
-    set_prop(scope, st, "el", args.get(0));
-    set_prop(scope, st, "attr", args.get(1));
+    let el_val = args.get(0);
+    let attr = args
+        .get(1)
+        .to_string(scope)
+        .map(|s| s.to_rust_string_lossy(scope))
+        .unwrap_or_default();
     let sup = args.get(2);
-    let sup_val: Local<'_, v8::Value> = if sup.boolean_value(scope) {
-        sup
+    let supported = if sup.boolean_value(scope) {
+        Local::<v8::Object>::try_from(sup).ok().map(|arr| {
+            let len = get_prop(scope, arr, "length")
+                .and_then(|v| v.uint32_value(scope))
+                .unwrap_or(0)
+                .min(256);
+            let mut out = Vec::with_capacity(len as usize);
+            for i in 0..len {
+                if let Some(v) = arr.get_index(scope, i).and_then(|v| v.to_string(scope)) {
+                    out.push(v.to_rust_string_lossy(scope).to_ascii_lowercase());
+                }
+            }
+            out
+        })
     } else {
-        v8::null(scope).into()
+        None
     };
-    set_prop(scope, st, "supported", sup_val);
-    if let Some(wm) =
-        read_patch_slot(scope, global, wm_slot).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        wm_set(scope, wm, this.into(), st.into());
+
+    if let Some(realm) = ensure_realm_from_scope(scope) {
+        let h = realm
+            .dom_token_lists
+            .borrow_mut()
+            .alloc(scope, this, DomTokenListState { attr, supported });
+        let hp = dtl_handle_priv(scope);
+        set_arena_handle(scope, this, hp, h);
+        let ep = dtl_el_priv(scope);
+        let _ = this.set_private(scope, ep, el_val);
     }
     if let Some(handler) = read_patch_slot(scope, global, handler_slot)
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -230,18 +291,22 @@ webidl_cb!(fn cb_dtl_ctor(scope, args, mut rv) {
     rv.set(this.into());
 });
 
-webidl_cb!(fn cb_dtl_tokens(scope, global, args, mut rv) {
-    let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
-    let toks = dtl_state(scope, global, wm_slot, args.this())
-        .map(|st| dtl_read_tokens(scope, st))
+webidl_cb!(fn cb_dtl_tokens(scope, args, mut rv) {
+    let toks = dtl_resolve(scope, args.this())
+        .and_then(|(h, el)| {
+            let attr = with_dtl(scope, h, |s| s.attr.clone())?;
+            Some(dtl_read_tokens(scope, el, &attr))
+        })
         .unwrap_or_default();
     let vals: Vec<Local<'_, v8::Value>> = toks.iter().map(|t| v8_str(scope, t).into()).collect();
     rv.set(v8::Array::new_with_elements(scope, &vals).into());
 });
 
-webidl_cb!(fn cb_dtl_write(scope, global, args) {
-    let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
-    let Some(st) = dtl_state(scope, global, wm_slot, args.this()) else {
+webidl_cb!(fn cb_dtl_write(scope, args) {
+    let Some((h, el)) = dtl_resolve(scope, args.this()) else {
+        return;
+    };
+    let Some(attr) = with_dtl(scope, h, |s| s.attr.clone()) else {
         return;
     };
     let Ok(arr) = Local::<v8::Object>::try_from(args.get(0)) else {
@@ -262,51 +327,47 @@ webidl_cb!(fn cb_dtl_write(scope, global, args) {
             }
         }
     }
-    dtl_write_tokens(scope, st, &toks);
+    dtl_write_tokens(scope, el, &attr, &toks);
 });
 
-webidl_cb!(fn cb_dtl_length_get(scope, global, args, mut rv) {
-    let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
-    let Some(st) = dtl_state(scope, global, wm_slot, args.this()) else {
+webidl_cb!(fn cb_dtl_length_get(scope, args, mut rv) {
+    let Some((h, el)) = dtl_resolve(scope, args.this()) else {
         super::convert::illegal_invocation(scope);
         return;
     };
-    let n = dtl_read_tokens(scope, st).len() as u32;
+    let Some(attr) = with_dtl(scope, h, |s| s.attr.clone()) else {
+        super::convert::illegal_invocation(scope);
+        return;
+    };
+    let n = dtl_read_tokens(scope, el, &attr).len() as u32;
     rv.set_uint32(n);
 });
 
-webidl_cb!(fn cb_dtl_value_get(scope, global, args, mut rv) {
-    let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
-    let Some(st) = dtl_state(scope, global, wm_slot, args.this()) else {
+webidl_cb!(fn cb_dtl_value_get(scope, args, mut rv) {
+    let Some((h, el)) = dtl_resolve(scope, args.this()) else {
         super::convert::illegal_invocation(scope);
         return;
     };
-    if let (Some(el), Some(attr)) = (
-        get_prop(scope, st, "el").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        get_prop(scope, st, "attr"),
-    ) {
-        let v = call_method(scope, el, "getAttribute", &[attr])
-            .filter(|x| x.boolean_value(scope))
-            .unwrap_or_else(|| v8_str(scope, "").into());
-        rv.set(v);
+    let Some(attr) = with_dtl(scope, h, |s| s.attr.clone()) else {
+        super::convert::illegal_invocation(scope);
         return;
-    }
-    rv.set(v8_str(scope, "").into());
+    };
+    let raw = dtl_read_raw_attr(scope, el, &attr);
+    rv.set(v8_str(scope, &raw).into());
 });
 
-webidl_cb!(fn cb_dtl_value_set(scope, global, args) {
-    let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
-    let Some(st) = dtl_state(scope, global, wm_slot, args.this()) else {
+webidl_cb!(fn cb_dtl_value_set(scope, args) {
+    let Some((h, el)) = dtl_resolve(scope, args.this()) else {
         super::convert::illegal_invocation(scope);
         return;
     };
-    if let (Some(el), Some(attr)) = (
-        get_prop(scope, st, "el").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        get_prop(scope, st, "attr"),
-    ) {
-        if let Some(vs) = args.get(0).to_string(scope) {
-            let _ = call_method(scope, el, "setAttribute", &[attr, vs.into()]);
-        }
+    let Some(attr) = with_dtl(scope, h, |s| s.attr.clone()) else {
+        super::convert::illegal_invocation(scope);
+        return;
+    };
+    if let Some(vs) = args.get(0).to_string(scope) {
+        let ak = v8_str(scope, &attr);
+        let _ = call_method(scope, el, "setAttribute", &[ak.into(), vs.into()]);
     }
 });
 
@@ -314,9 +375,11 @@ webidl_cb!(fn cb_dtl_item(scope, args, mut rv) {
     if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "DOMTokenList", "item") {
         return;
     }
-    let global = scope.get_current_context().global(scope);
-    let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
-    let Some(st) = dtl_state(scope, global, wm_slot, args.this()) else {
+    let Some((h, el)) = dtl_resolve(scope, args.this()) else {
+        super::convert::illegal_invocation(scope);
+        return;
+    };
+    let Some(attr) = with_dtl(scope, h, |s| s.attr.clone()) else {
         super::convert::illegal_invocation(scope);
         return;
     };
@@ -325,7 +388,7 @@ webidl_cb!(fn cb_dtl_item(scope, args, mut rv) {
         return;
     };
     let i = idx_f as usize;
-    let toks = dtl_read_tokens(scope, st);
+    let toks = dtl_read_tokens(scope, el, &attr);
     if let Some(t) = toks.get(i) {
         rv.set(v8_str(scope, t).into());
         return;
@@ -338,9 +401,11 @@ webidl_cb!(fn cb_dtl_contains(scope, args, mut rv) {
     {
         return;
     }
-    let global = scope.get_current_context().global(scope);
-    let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
-    let Some(st) = dtl_state(scope, global, wm_slot, args.this()) else {
+    let Some((h, el)) = dtl_resolve(scope, args.this()) else {
+        super::convert::illegal_invocation(scope);
+        return;
+    };
+    let Some(attr) = with_dtl(scope, h, |s| s.attr.clone()) else {
         super::convert::illegal_invocation(scope);
         return;
     };
@@ -348,17 +413,20 @@ webidl_cb!(fn cb_dtl_contains(scope, args, mut rv) {
         return;
     };
     let tok = ts.to_rust_string_lossy(scope);
-    let has = dtl_read_tokens(scope, st).iter().any(|t| t == &tok);
+    let has = dtl_read_tokens(scope, el, &attr).iter().any(|t| t == &tok);
     rv.set_bool(has);
 });
 
-webidl_cb!(fn cb_dtl_add(scope, global, args) {
-    let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
-    let Some(st) = dtl_state(scope, global, wm_slot, args.this()) else {
+webidl_cb!(fn cb_dtl_add(scope, args) {
+    let Some((h, el)) = dtl_resolve(scope, args.this()) else {
         super::convert::illegal_invocation(scope);
         return;
     };
-    let mut toks = dtl_read_tokens(scope, st);
+    let Some(attr) = with_dtl(scope, h, |s| s.attr.clone()) else {
+        super::convert::illegal_invocation(scope);
+        return;
+    };
+    let mut toks = dtl_read_tokens(scope, el, &attr);
     for i in 0..args.length() {
         let Some(s) = args.get(i).to_string(scope) else {
             return;
@@ -371,16 +439,19 @@ webidl_cb!(fn cb_dtl_add(scope, global, args) {
             toks.push(tok);
         }
     }
-    dtl_write_tokens(scope, st, &toks);
+    dtl_write_tokens(scope, el, &attr, &toks);
 });
 
-webidl_cb!(fn cb_dtl_remove(scope, global, args) {
-    let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
-    let Some(st) = dtl_state(scope, global, wm_slot, args.this()) else {
+webidl_cb!(fn cb_dtl_remove(scope, args) {
+    let Some((h, el)) = dtl_resolve(scope, args.this()) else {
         super::convert::illegal_invocation(scope);
         return;
     };
-    let mut toks = dtl_read_tokens(scope, st);
+    let Some(attr) = with_dtl(scope, h, |s| s.attr.clone()) else {
+        super::convert::illegal_invocation(scope);
+        return;
+    };
+    let mut toks = dtl_read_tokens(scope, el, &attr);
     for i in 0..args.length() {
         let Some(s) = args.get(i).to_string(scope) else {
             return;
@@ -391,16 +462,18 @@ webidl_cb!(fn cb_dtl_remove(scope, global, args) {
         }
         toks.retain(|x| x != &tok);
     }
-    dtl_write_tokens(scope, st, &toks);
+    dtl_write_tokens(scope, el, &attr, &toks);
 });
 
 webidl_cb!(fn cb_dtl_toggle(scope, args, mut rv) {
     if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "DOMTokenList", "toggle") {
         return;
     }
-    let global = scope.get_current_context().global(scope);
-    let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
-    let Some(st) = dtl_state(scope, global, wm_slot, args.this()) else {
+    let Some((h, el)) = dtl_resolve(scope, args.this()) else {
+        super::convert::illegal_invocation(scope);
+        return;
+    };
+    let Some(attr) = with_dtl(scope, h, |s| s.attr.clone()) else {
         super::convert::illegal_invocation(scope);
         return;
     };
@@ -411,7 +484,7 @@ webidl_cb!(fn cb_dtl_toggle(scope, args, mut rv) {
     if !validate_token(scope, &tok) {
         return;
     }
-    let mut toks = dtl_read_tokens(scope, st);
+    let mut toks = dtl_read_tokens(scope, el, &attr);
     let force_arg = args.get(1);
     let has = toks.contains(&tok);
     if has {
@@ -420,7 +493,7 @@ webidl_cb!(fn cb_dtl_toggle(scope, args, mut rv) {
             return;
         }
         toks.retain(|x| x != &tok);
-        dtl_write_tokens(scope, st, &toks);
+        dtl_write_tokens(scope, el, &attr, &toks);
         rv.set_bool(false);
         return;
     }
@@ -429,7 +502,7 @@ webidl_cb!(fn cb_dtl_toggle(scope, args, mut rv) {
         return;
     }
     toks.push(tok);
-    dtl_write_tokens(scope, st, &toks);
+    dtl_write_tokens(scope, el, &attr, &toks);
     rv.set_bool(true);
 });
 
@@ -438,9 +511,11 @@ webidl_cb!(fn cb_dtl_replace(scope, args, mut rv) {
     {
         return;
     }
-    let global = scope.get_current_context().global(scope);
-    let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
-    let Some(st) = dtl_state(scope, global, wm_slot, args.this()) else {
+    let Some((h, el)) = dtl_resolve(scope, args.this()) else {
+        super::convert::illegal_invocation(scope);
+        return;
+    };
+    let Some(attr) = with_dtl(scope, h, |s| s.attr.clone()) else {
         super::convert::illegal_invocation(scope);
         return;
     };
@@ -455,7 +530,7 @@ webidl_cb!(fn cb_dtl_replace(scope, args, mut rv) {
     if !validate_token(scope, &a) || !validate_token(scope, &b) {
         return;
     }
-    let mut toks = dtl_read_tokens(scope, st);
+    let mut toks = dtl_read_tokens(scope, el, &attr);
     let Some(pos) = toks.iter().position(|x| x == &a) else {
         rv.set_bool(false);
         return;
@@ -465,7 +540,7 @@ webidl_cb!(fn cb_dtl_replace(scope, args, mut rv) {
     } else {
         toks[pos] = b;
     }
-    dtl_write_tokens(scope, st, &toks);
+    dtl_write_tokens(scope, el, &attr, &toks);
     rv.set_bool(true);
 });
 
@@ -474,22 +549,24 @@ webidl_cb!(fn cb_dtl_supports(scope, args, mut rv) {
     {
         return;
     }
-    let global = scope.get_current_context().global(scope);
-    let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
-    let sup = dtl_state(scope, global, wm_slot, args.this())
-        .and_then(|st| get_prop(scope, st, "supported"))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    let Some(sup_obj) = sup else {
-        throw_type_error(scope, "DOMTokenList has no supported tokens.");
+    let Some((h, _)) = dtl_resolve(scope, args.this()) else {
+        super::convert::illegal_invocation(scope);
         return;
     };
     let Some(ts) = args.get(0).to_string(scope) else {
         return;
     };
     let lower = ts.to_rust_string_lossy(scope).to_ascii_lowercase();
-    let lv = v8_str(scope, &lower);
-    let ok = call_method(scope, sup_obj, "includes", &[lv.into()])
-        .is_some_and(|v| v.boolean_value(scope));
+    let res = with_dtl(scope, h, |s| {
+        s.supported
+            .as_ref()
+            .map(|list| list.iter().any(|t| t == &lower))
+    })
+    .flatten();
+    let Some(ok) = res else {
+        throw_type_error(scope, "DOMTokenList has no supported tokens.");
+        return;
+    };
     rv.set_bool(ok);
 });
 
@@ -507,12 +584,6 @@ pub fn install_domtokenlist(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
     let rp_arr = v8::Array::new_with_elements(scope, &rp_vals);
     install_hidden_val(scope, global, "REFERRER_POLICIES", rp_arr.into());
 
-    let Some(wm) = new_wm(scope, global) else {
-        return;
-    };
-    let wm_slot = alloc_patch_slot(scope, global, wm.into());
-    let wm_smi = v8::Integer::new(scope, wm_slot);
-
     let handler = v8::Object::new(scope);
     if let Some(f) = make_native_fn(scope, cb_dtl_proxy_get, "get", 3, None) {
         set_prop(scope, handler, "get", f.into());
@@ -521,15 +592,14 @@ pub fn install_domtokenlist(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
         set_prop(scope, handler, "has", f.into());
     }
     let handler_slot = alloc_patch_slot(scope, global, handler.into());
-    let packed = (wm_slot << 12) | (handler_slot & 0xFFF);
-    let packed_smi = v8::Integer::new(scope, packed);
+    let handler_smi = v8::Integer::new(scope, handler_slot);
 
     let Some(ctor) = make_ctor(
         scope,
         cb_dtl_ctor,
         "DOMTokenList",
         3,
-        Some(packed_smi.into()),
+        Some(handler_smi.into()),
     ) else {
         return;
     };
@@ -538,74 +608,26 @@ pub fn install_domtokenlist(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
         .unwrap();
 
     define_to_string_tag_getter(scope, global, proto, "DOMTokenList");
-    define_method_on(
-        scope,
-        proto,
-        "_tokens",
-        cb_dtl_tokens,
-        0,
-        Some(wm_smi.into()),
-    );
-    define_method_on(scope, proto, "_write", cb_dtl_write, 1, Some(wm_smi.into()));
+    define_method_on(scope, proto, "_tokens", cb_dtl_tokens, 0, None);
+    define_method_on(scope, proto, "_write", cb_dtl_write, 1, None);
     {
-        let g = make_native_fn(
-            scope,
-            cb_dtl_length_get,
-            "get length",
-            0,
-            Some(wm_smi.into()),
-        );
+        let g = make_native_fn(scope, cb_dtl_length_get, "get length", 0, None);
         let k: Local<Name> = v8_str(scope, "length").into();
         define_accessor(scope, proto, k, g, None);
     }
     {
-        let g = make_native_fn(scope, cb_dtl_value_get, "get value", 0, Some(wm_smi.into()));
-        let s = make_native_fn(scope, cb_dtl_value_set, "set value", 1, Some(wm_smi.into()));
+        let g = make_native_fn(scope, cb_dtl_value_get, "get value", 0, None);
+        let s = make_native_fn(scope, cb_dtl_value_set, "set value", 1, None);
         let k: Local<Name> = v8_str(scope, "value").into();
         define_accessor(scope, proto, k, g, s);
     }
-    define_method_on(scope, proto, "item", cb_dtl_item, 1, Some(wm_smi.into()));
-    define_method_on(
-        scope,
-        proto,
-        "contains",
-        cb_dtl_contains,
-        1,
-        Some(wm_smi.into()),
-    );
-    define_method_on(scope, proto, "add", cb_dtl_add, 0, Some(wm_smi.into()));
-    define_method_on(
-        scope,
-        proto,
-        "remove",
-        cb_dtl_remove,
-        0,
-        Some(wm_smi.into()),
-    );
-    define_method_on(
-        scope,
-        proto,
-        "toggle",
-        cb_dtl_toggle,
-        1,
-        Some(wm_smi.into()),
-    );
-    define_method_on(
-        scope,
-        proto,
-        "replace",
-        cb_dtl_replace,
-        2,
-        Some(wm_smi.into()),
-    );
-    define_method_on(
-        scope,
-        proto,
-        "supports",
-        cb_dtl_supports,
-        1,
-        Some(wm_smi.into()),
-    );
+    define_method_on(scope, proto, "item", cb_dtl_item, 1, None);
+    define_method_on(scope, proto, "contains", cb_dtl_contains, 1, None);
+    define_method_on(scope, proto, "add", cb_dtl_add, 0, None);
+    define_method_on(scope, proto, "remove", cb_dtl_remove, 0, None);
+    define_method_on(scope, proto, "toggle", cb_dtl_toggle, 1, None);
+    define_method_on(scope, proto, "replace", cb_dtl_replace, 2, None);
+    define_method_on(scope, proto, "supports", cb_dtl_supports, 1, None);
     if let Some(arr_proto) = get_prop(scope, global, "Array")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .and_then(|a| get_prop(scope, a, "prototype"))

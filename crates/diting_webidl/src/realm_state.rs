@@ -19,8 +19,12 @@ use crate::arena::NativeArena;
 use crate::dom_core::DomCore;
 use crate::dom_host::DomHostHandle;
 use crate::dom_wrapper::DomWrapperTable;
+use crate::webidl::blob_form_d1e::BlobState;
 use crate::webidl::css_decl_d1h::CssDeclState;
+use crate::webidl::dom_tokens_life_d1g::DomTokenListState;
+use crate::webidl::form_data_d1e::{FormDataIterState, FormDataState};
 use crate::webidl::headers_api::{HeadersIterState, HeadersState};
+use crate::webidl::transfer_usp_d1e::{UrlSearchParamsState, UspIterState};
 use crate::webidl::url_core::UrlComponents;
 use crate::webidl::worker_module_v8_d1m::WorkerModuleRegistry;
 use crate::webidl::worklet_d2::WorkletRegistry;
@@ -34,6 +38,12 @@ pub struct WebidlRealmState {
     pub(crate) headers: RefCell<NativeArena<HeadersState>>,
     pub(crate) headers_iters: RefCell<NativeArena<HeadersIterState>>,
     pub(crate) urls: RefCell<NativeArena<UrlComponents>>,
+    pub(crate) url_search_params: RefCell<NativeArena<UrlSearchParamsState>>,
+    pub(crate) usp_iters: RefCell<NativeArena<UspIterState>>,
+    pub(crate) dom_token_lists: RefCell<NativeArena<DomTokenListState>>,
+    pub(crate) blobs: RefCell<NativeArena<BlobState>>,
+    pub(crate) form_datas: RefCell<NativeArena<FormDataState>>,
+    pub(crate) form_data_iters: RefCell<NativeArena<FormDataIterState>>,
     pub(crate) css_decls: RefCell<NativeArena<CssDeclState>>,
     pub(crate) worker_modules: RefCell<Option<Rc<RefCell<WorkerModuleRegistry>>>>,
     pub(crate) worklets: RefCell<Option<Rc<RefCell<WorkletRegistry>>>>,
@@ -55,6 +65,12 @@ impl WebidlRealmState {
             headers: RefCell::new(NativeArena::new()),
             headers_iters: RefCell::new(NativeArena::new()),
             urls: RefCell::new(NativeArena::new()),
+            url_search_params: RefCell::new(NativeArena::new()),
+            usp_iters: RefCell::new(NativeArena::new()),
+            dom_token_lists: RefCell::new(NativeArena::new()),
+            blobs: RefCell::new(NativeArena::new()),
+            form_datas: RefCell::new(NativeArena::new()),
+            form_data_iters: RefCell::new(NativeArena::new()),
             css_decls: RefCell::new(NativeArena::new()),
             worker_modules: RefCell::new(None),
             worklets: RefCell::new(None),
@@ -78,6 +94,12 @@ impl WebidlRealmState {
         self.headers.borrow_mut().clear();
         self.headers_iters.borrow_mut().clear();
         self.urls.borrow_mut().clear();
+        self.url_search_params.borrow_mut().clear();
+        self.usp_iters.borrow_mut().clear();
+        self.dom_token_lists.borrow_mut().clear();
+        self.blobs.borrow_mut().clear();
+        self.form_datas.borrow_mut().clear();
+        self.form_data_iters.borrow_mut().clear();
         self.css_decls.borrow_mut().clear();
         self.dom_tree.borrow_mut().take();
         *self.dom_core.borrow_mut() = Rc::new(DomCore::new());
@@ -108,6 +130,12 @@ impl RealmAttachment for WebidlRealmState {
         self.headers.borrow_mut().drain_gc();
         self.headers_iters.borrow_mut().drain_gc();
         self.urls.borrow_mut().drain_gc();
+        self.url_search_params.borrow_mut().drain_gc();
+        self.usp_iters.borrow_mut().drain_gc();
+        self.dom_token_lists.borrow_mut().drain_gc();
+        self.blobs.borrow_mut().drain_gc();
+        self.form_datas.borrow_mut().drain_gc();
+        self.form_data_iters.borrow_mut().drain_gc();
         self.css_decls.borrow_mut().drain_gc();
     }
 

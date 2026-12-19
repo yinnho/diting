@@ -19,8 +19,7 @@ use v8::{Local, Name};
 #[path = "observer_cache_d2.rs"]
 pub(super) mod observer_cache;
 use super::v8_util::{
-    as_arr, as_fn, as_obj, as_set, idx_arr, idx_bool, idx_f64, idx_obj, idx_str, idx_u32, istr,
-    webidl_cb,
+    as_arr, as_fn, as_obj, as_set, idx_arr, idx_bool, idx_f64, idx_obj, idx_str, istr, webidl_cb,
 };
 pub(super) use observer_cache::{
     box_reflect_rect, matched_box_reflect, svg_elem_vp_rect, IoPassCache,
@@ -70,6 +69,30 @@ struct FireOutcome {
     saw_iframe: bool,
 }
 
+fn io_priv<'s>(scope: &mut v8::PinScope<'s, '_>, name: &'static [u8]) -> Local<'s, v8::Private> {
+    let k = istr(scope, name);
+    v8::Private::for_api(scope, Some(k))
+}
+
+fn get_io_st<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    obs: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    let pk = io_priv(scope, b"diting:io_st");
+    obs.get_private(scope, pk).and_then(as_obj)
+}
+
+fn set_io_st(
+    scope: &mut v8::PinScope<'_, '_>,
+    obs: Local<'_, v8::Value>,
+    st: Local<'_, v8::Object>,
+) {
+    if let Some(o) = as_obj(obs) {
+        let pk = io_priv(scope, b"diting:io_st");
+        let _ = o.set_private(scope, pk, st.into());
+    }
+}
+
 fn st_str(scope: &mut v8::PinScope<'_, '_>, obj: Local<v8::Object>, key: &str) -> String {
     let k = v8::String::new(scope, key).unwrap();
     obj.get(scope, k.into())
@@ -113,7 +136,7 @@ fn fire_observer(
     if !is_initial && fires >= MAX_FIRES {
         return outcome;
     }
-    let (Some(ep), Some(eslots)) = (idx_obj(scope, ctx_arr, 2), idx_obj(scope, ctx_arr, 3)) else {
+    let Some(ep) = idx_obj(scope, ctx_arr, 1) else {
         return outcome;
     };
     let sk = istr(scope, b"sent");
@@ -293,7 +316,8 @@ fn fire_observer(
         vals.set_index(scope, 5, v8::Boolean::new(scope, target_visible).into());
         vals.set_index(scope, 6, v8::Number::new(scope, tg.ratio).into());
         vals.set_index(scope, 7, target);
-        wm_set(scope, eslots, entry.into(), vals.into());
+        let pk_ioe = io_priv(scope, b"diting:ioe_vals");
+        let _ = entry.set_private(scope, pk_ioe, vals.into());
         records.set_index(scope, rec_count, entry.into());
         rec_count += 1;
     }
@@ -358,9 +382,6 @@ fn ensure_mo_wired(
     global: Local<v8::Object>,
     ctx_arr: Local<v8::Array>,
 ) {
-    let Some(wired_wm) = idx_obj(scope, ctx_arr, 4) else {
-        return;
-    };
     let dk = istr(scope, b"document");
     let dek = istr(scope, b"documentElement");
     let bk = istr(scope, b"body");
@@ -374,7 +395,12 @@ fn ensure_mo_wired(
     else {
         return;
     };
-    if wm_get(scope, wired_wm, root_node.into()).is_some_and(|v| !v.is_undefined()) {
+    let root_raw = super::dispatch::unwrap_platform_proxy(scope, root_node).unwrap_or(root_node);
+    let pk_wired = io_priv(scope, b"diting:io_wired");
+    if root_raw
+        .get_private(scope, pk_wired)
+        .is_some_and(|v| v.boolean_value(scope))
+    {
         return;
     }
     let mok = istr(scope, b"MutationObserver");
@@ -402,7 +428,8 @@ fn ensure_mo_wired(
     let _ = opts.set(tc, at.into(), t);
     let _ = opts.set(tc, sub.into(), t);
     let _ = call_method(tc, mo, "observe", &[root_node.into(), opts.into()]);
-    wm_set(tc, wired_wm, root_node.into(), t);
+    let pk_w = io_priv(tc, b"diting:io_wired");
+    let _ = root_raw.set_private(tc, pk_w, t);
 }
 
 // ---------------------------------------------------------------------------
@@ -419,16 +446,9 @@ webidl_cb!(fn cb_ioe_illegal_ctor(scope, args) {
 });
 
 webidl_cb!(fn cb_ioe_get(scope, args, mut rv) {
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(wm) = idx_obj(scope, data, 0) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let idx = idx_u32(scope, data, 1).unwrap_or(0);
-    let Some(vals) = wm_get(scope, wm, args.this().into()).and_then(as_arr) else {
+    let idx = args.data().uint32_value(scope).unwrap_or(u32::MAX);
+    let pk = io_priv(scope, b"diting:ioe_vals");
+    let Some(vals) = args.this().get_private(scope, pk).and_then(as_arr) else {
         illegal_invocation(scope);
         return;
     };
@@ -453,8 +473,7 @@ webidl_cb!(fn cb_io_ctor(scope, args, mut rv) {
     let Some(ctx_arr) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
-    let (Some(slots_wm), Some(live_arr)) = (idx_obj(scope, ctx_arr, 0), idx_arr(scope, ctx_arr, 1))
-    else {
+    let Some(live_arr) = idx_arr(scope, ctx_arr, 0) else {
         return;
     };
     let global = scope.get_current_context().global(scope);
@@ -520,27 +539,19 @@ webidl_cb!(fn cb_io_ctor(scope, args, mut rv) {
         let ks = v8::String::new(scope, k).unwrap();
         let _ = st.set(scope, ks.into(), v);
     }
-    wm_set(scope, slots_wm, self_v, st.into());
+    set_io_st(scope, self_v, st);
     let len = live_arr.length();
     live_arr.set_index(scope, len, self_v);
     rv.set(self_v);
 });
 
 webidl_cb!(fn cb_io_prop_get(scope, args, mut rv) {
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(wm) = idx_obj(scope, data, 0) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let idx = idx_u32(scope, data, 1).unwrap_or(0) as usize;
+    let idx = args.data().uint32_value(scope).unwrap_or(u32::MAX) as usize;
     let Some(&prop) = IO_PROPS.get(idx) else {
         illegal_invocation(scope);
         return;
     };
-    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
+    let Some(st) = get_io_st(scope, args.this()) else {
         illegal_invocation(scope);
         return;
     };
@@ -575,13 +586,12 @@ webidl_cb!(fn cb_io_disconnect(scope, args) {
         illegal_invocation(scope);
         return;
     };
-    let (Some(slots_wm), Some(live_arr)) = (idx_obj(scope, ctx_arr, 0), idx_arr(scope, ctx_arr, 1))
-    else {
+    let Some(live_arr) = idx_arr(scope, ctx_arr, 0) else {
         illegal_invocation(scope);
         return;
     };
     let this = args.this();
-    let Some(st) = wm_get(scope, slots_wm, this.into()).and_then(as_obj) else {
+    let Some(st) = get_io_st(scope, this) else {
         illegal_invocation(scope);
         return;
     };
@@ -736,12 +746,11 @@ webidl_cb!(fn cb_io_refire_microtask(scope, args) {
     let Some(ctx_arr) = as_arr(args.data()) else {
         return;
     };
-    ctx_arr.set_index(scope, 5, v8::Boolean::new(scope, false).into());
+    ctx_arr.set_index(scope, 2, v8::Boolean::new(scope, false).into());
     if scope.is_execution_terminating() {
         return;
     }
-    let (Some(slots_wm), Some(live_arr)) = (idx_obj(scope, ctx_arr, 0), idx_arr(scope, ctx_arr, 1))
-    else {
+    let Some(live_arr) = idx_arr(scope, ctx_arr, 0) else {
         return;
     };
     if live_arr.length() == 0 {
@@ -749,7 +758,7 @@ webidl_cb!(fn cb_io_refire_microtask(scope, args) {
     }
     let global = scope.get_current_context().global(scope);
     let stamp_start = observer_cache::current_io_stamp(scope, global);
-    let last_clean = idx_str(scope, ctx_arr, 6).unwrap_or_default();
+    let last_clean = idx_str(scope, ctx_arr, 3).unwrap_or_default();
     if !stamp_start.is_empty() && last_clean == stamp_start {
         return;
     }
@@ -774,7 +783,7 @@ webidl_cb!(fn cb_io_refire_microtask(scope, args) {
         if scope.is_execution_terminating() {
             return;
         }
-        let Some(st) = wm_get(scope, slots_wm, obs.into()).and_then(as_obj) else {
+        let Some(st) = get_io_st(scope, obs) else {
             continue;
         };
         if !st
@@ -847,7 +856,7 @@ webidl_cb!(fn cb_io_refire_microtask(scope, args) {
         }
     }
     if any_evaluated && start_ms > 0.0 {
-        ctx_arr.set_index(scope, 7, v8::Number::new(scope, start_ms).into());
+        ctx_arr.set_index(scope, 4, v8::Number::new(scope, start_ms).into());
     }
     let clean_ok = !any_iframe
         && !any_deferred
@@ -856,9 +865,9 @@ webidl_cb!(fn cb_io_refire_microtask(scope, args) {
         && observer_cache::current_io_stamp(scope, global) == stamp_start;
     if clean_ok {
         let sv = v8::String::new(scope, &stamp_start).unwrap();
-        ctx_arr.set_index(scope, 6, sv.into());
+        ctx_arr.set_index(scope, 3, sv.into());
     } else {
-        ctx_arr.set_index(scope, 6, v8::String::empty(scope).into());
+        ctx_arr.set_index(scope, 3, v8::String::empty(scope).into());
     }
 });
 
@@ -873,27 +882,27 @@ fn schedule_io_refire(scope: &mut v8::PinScope<'_, '_>, ctx_arr: Local<v8::Array
     if scope.is_execution_terminating() {
         return;
     }
-    if idx_arr(scope, ctx_arr, 1).is_none_or(|a| a.length() == 0) {
+    if idx_arr(scope, ctx_arr, 0).is_none_or(|a| a.length() == 0) {
         return;
     }
-    if idx_bool(scope, ctx_arr, 5) {
+    if idx_bool(scope, ctx_arr, 2) {
         return;
     }
     let global = scope.get_current_context().global(scope);
-    let last_clean = idx_str(scope, ctx_arr, 6).unwrap_or_default();
+    let last_clean = idx_str(scope, ctx_arr, 3).unwrap_or_default();
     if !last_clean.is_empty() {
         let cur = observer_cache::current_io_stamp(scope, global);
         if !cur.is_empty() && cur == last_clean {
             return;
         }
     }
-    ctx_arr.set_index(scope, 5, v8::Boolean::new(scope, true).into());
+    ctx_arr.set_index(scope, 2, v8::Boolean::new(scope, true).into());
     let Some(cb) = v8::Function::builder_raw(cb_io_refire_microtask)
         .data(ctx_arr.into())
         .constructor_behavior(v8::ConstructorBehavior::Throw)
         .build(scope)
     else {
-        ctx_arr.set_index(scope, 5, v8::Boolean::new(scope, false).into());
+        ctx_arr.set_index(scope, 2, v8::Boolean::new(scope, false).into());
         return;
     };
     // W3C IntersectionObserver §3.2 ("Update intersection observations steps"):
@@ -901,7 +910,7 @@ fn schedule_io_refire(scope: &mut v8::PinScope<'_, '_>, ctx_arr: Local<v8::Array
     // the same microtask checkpoint, coalesced to at most once per 16ms frame
     // during rapid load bursts while firing on the leading edge (0ms) after idle.
     let now_ms = observer_cache::perf_now_ms(scope, global);
-    let last_ms = idx_f64(scope, ctx_arr, 7).unwrap_or(0.0);
+    let last_ms = idx_f64(scope, ctx_arr, 4).unwrap_or(0.0);
     let elapsed = now_ms - last_ms;
     let delay_ms = if last_ms > 0.0 && (0.0..IO_FRAME_MS).contains(&elapsed) {
         (IO_FRAME_MS - elapsed).ceil().clamp(1.0, IO_FRAME_MS) as i32
@@ -940,12 +949,8 @@ webidl_cb!(fn cb_io_observe(scope, args) {
         illegal_invocation(scope);
         return;
     };
-    let Some(slots_wm) = idx_obj(scope, ctx_arr, 0) else {
-        illegal_invocation(scope);
-        return;
-    };
     let this = args.this();
-    let Some(st) = wm_get(scope, slots_wm, this.into()).and_then(as_obj) else {
+    let Some(st) = get_io_st(scope, this) else {
         illegal_invocation(scope);
         return;
     };
@@ -977,7 +982,7 @@ webidl_cb!(fn cb_io_observe(scope, args) {
     }
     let _ = tset.add(scope, el);
     set_st_str(scope, st, "lastStamp", "");
-    ctx_arr.set_index(scope, 6, v8::String::empty(scope).into());
+    ctx_arr.set_index(scope, 3, v8::String::empty(scope).into());
     if let Some(el_obj) = as_obj(el) {
         if observer_cache::is_node_in_other_doc(scope, global, el_obj) {
             let hit_k = istr(scope, b"hasIframeTarget");
@@ -1014,14 +1019,7 @@ webidl_cb!(fn cb_io_observe(scope, args) {
 });
 
 webidl_cb!(fn cb_io_take_records(scope, args, mut rv) {
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        illegal_invocation(scope);
-        return;
-    };
-    if wm_get(scope, wm, args.this().into())
-        .and_then(as_obj)
-        .is_none()
-    {
+    if get_io_st(scope, args.this()).is_none() {
         illegal_invocation(scope);
         return;
     }
@@ -1029,11 +1027,7 @@ webidl_cb!(fn cb_io_take_records(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_io_unobserve(scope, args) {
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
+    let Some(st) = get_io_st(scope, args.this()) else {
         illegal_invocation(scope);
         return;
     };
@@ -1069,13 +1063,6 @@ pub fn install_intersection_api(scope: &mut v8::PinScope<'_, '_>, global: Local<
     let Some(h) = obj_helpers(scope, global) else {
         return;
     };
-    let (Some(slots_wm), Some(eslots_wm), Some(wired_wm)) = (
-        new_weak_map(scope, global),
-        new_weak_map(scope, global),
-        new_weak_map(scope, global),
-    ) else {
-        return;
-    };
 
     // IntersectionObserverEntry
     let Some((e_ctor, ep)) = build_iface(
@@ -1089,32 +1076,25 @@ pub fn install_intersection_api(scope: &mut v8::PinScope<'_, '_>, global: Local<
         return;
     };
     for (i, &m) in IOE_PROPS.iter().enumerate() {
-        let p = v8::Array::new(scope, 2);
-        p.set_index(scope, 0, eslots_wm.into());
-        p.set_index(scope, 1, v8::Integer::new(scope, i as i32).into());
-        let sl = alloc_patch_slot(scope, global, p.into());
-        if let Some(gf) = make_native_fn(scope, cb_ioe_get, &format!("get {m}"), 0, Some(sl)) {
+        let idx_v: Local<v8::Value> = v8::Integer::new(scope, i as i32).into();
+        if let Some(gf) = make_native_fn(scope, cb_ioe_get, &format!("get {m}"), 0, Some(idx_v)) {
             let fk: Local<Name> = v8::String::new(scope, m).unwrap().into();
             define_accessor(scope, &h, ep, fk, Some(gf), None, true, true);
         }
     }
     seal_iface(scope, e_ctor, ep);
 
-    // Shared context array: [slots_wm, live_arr, ep, eslots_wm, wired_wm, pending_bool, last_clean_stamp, last_refire_ms]
-    let ctx_arr = v8::Array::new(scope, 8);
-    ctx_arr.set_index(scope, 0, slots_wm.into());
-    ctx_arr.set_index(scope, 1, v8::Array::new(scope, 0).into());
-    ctx_arr.set_index(scope, 2, ep.into());
-    ctx_arr.set_index(scope, 3, eslots_wm.into());
-    ctx_arr.set_index(scope, 4, wired_wm.into());
-    ctx_arr.set_index(scope, 5, v8::Boolean::new(scope, false).into());
-    ctx_arr.set_index(scope, 6, v8::String::empty(scope).into());
-    ctx_arr.set_index(scope, 7, v8::Number::new(scope, 0.0).into());
+    // Shared context array: [live_arr, ep, pending_bool, last_clean_stamp, last_refire_ms]
+    let ctx_arr = v8::Array::new(scope, 5);
+    ctx_arr.set_index(scope, 0, v8::Array::new(scope, 0).into());
+    ctx_arr.set_index(scope, 1, ep.into());
+    ctx_arr.set_index(scope, 2, v8::Boolean::new(scope, false).into());
+    ctx_arr.set_index(scope, 3, v8::String::empty(scope).into());
+    ctx_arr.set_index(scope, 4, v8::Number::new(scope, 0.0).into());
     let io_priv_k = istr(scope, b"__diting_io_ctx");
     let io_priv_sym = v8::Private::for_api(scope, Some(io_priv_k));
     let _ = global.set_private(scope, io_priv_sym, ctx_arr.into());
     let ctx_slot = alloc_patch_slot(scope, global, ctx_arr.into());
-    let slots_slot = alloc_patch_slot(scope, global, slots_wm.into());
 
     // IntersectionObserver
     if let Some((ctor, ip)) = build_iface(
@@ -1126,28 +1106,22 @@ pub fn install_intersection_api(scope: &mut v8::PinScope<'_, '_>, global: Local<
         Some(ctx_slot),
     ) {
         for (i, &prop) in IO_PROPS.iter().enumerate() {
-            let p = v8::Array::new(scope, 2);
-            p.set_index(scope, 0, slots_wm.into());
-            p.set_index(scope, 1, v8::Integer::new(scope, i as i32).into());
-            let sl = alloc_patch_slot(scope, global, p.into());
-            if let Some(gf) =
-                make_native_fn(scope, cb_io_prop_get, &format!("get {prop}"), 0, Some(sl))
-            {
+            let idx_v: Local<v8::Value> = v8::Integer::new(scope, i as i32).into();
+            if let Some(gf) = make_native_fn(
+                scope,
+                cb_io_prop_get,
+                &format!("get {prop}"),
+                0,
+                Some(idx_v),
+            ) {
                 let fk: Local<Name> = v8::String::new(scope, prop).unwrap().into();
                 define_accessor(scope, &h, ip, fk, Some(gf), None, true, true);
             }
         }
         define_method_on(scope, ip, "disconnect", 0, cb_io_disconnect, Some(ctx_slot));
         define_method_on(scope, ip, "observe", 1, cb_io_observe, Some(ctx_slot));
-        define_method_on(
-            scope,
-            ip,
-            "takeRecords",
-            0,
-            cb_io_take_records,
-            Some(slots_slot),
-        );
-        define_method_on(scope, ip, "unobserve", 1, cb_io_unobserve, Some(slots_slot));
+        define_method_on(scope, ip, "takeRecords", 0, cb_io_take_records, None);
+        define_method_on(scope, ip, "unobserve", 1, cb_io_unobserve, None);
         seal_iface(scope, ctor, ip);
     }
     super::geometry_utils_d2::install_geometry_utils(scope, global);

@@ -30,49 +30,24 @@ use super::css_rules_sheet_d1m::{
     cb_cs_get, cb_cs_set, cb_global_helper, cb_list_op, cb_media_list_op, cb_sheet_method,
     sync_media_list_indices,
 };
-pub(super) use super::finalize_window::wm_set;
-pub(super) use super::v8_util::wm_get_obj as wm_get;
 pub(super) use super::v8_util::{pack_data, unpack_op, unpack_slot};
 use v8::Local;
 
-pub(super) use super::v8_util::alloc_slot;
-
-pub(super) use super::v8_util::get_slot;
-
 pub(super) use super::v8_util::mk_i32_fn as mk_fn;
 use super::v8_util::{
-    as_arr, as_fn, as_obj, idx_obj, prop_arr, prop_obj, prop_str_lossy, prop_u32, set_prop_i32,
+    as_fn, as_obj, idx_obj, prop_arr, prop_obj, prop_str_lossy, prop_u32, set_prop_i32,
     set_prop_str, webidl_cb,
 };
-
-// State array inside slot:
-// 0: WeakMap D (rule -> internal record object)
-// 1: WeakMap RL (CSSRuleList wrapper -> backing rules Array)
-// 2: WeakMap ML (MediaList object -> backing items Array)
-// 3: WeakMap RL_REV (backing rules Array -> CSSRuleList wrapper)
-pub(super) const ST_RULES_WM: u32 = 0;
-pub(super) const ST_RULELIST_WM: u32 = 1;
-pub(super) const ST_MEDIALIST_WM: u32 = 2;
-pub(super) const ST_RULELIST_REV_WM: u32 = 3;
 
 crate::webidl::v8_util::ext_refs!(=>
     cb_rule_get, cb_rule_set, cb_cs_get, cb_cs_set, cb_sheet_method, cb_list_op,
     cb_media_list_op, cb_global_helper,
 );
 
-pub(super) fn get_wm<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    slot: i32,
-    idx: u32,
-) -> Option<Local<'s, v8::Object>> {
-    let st = get_slot(scope, global, slot).and_then(as_arr)?;
-    idx_obj(scope, st, idx)
-}
-
 const PRIV_RULE_REC: &str = "diting:css_rule_rec";
 const PRIV_RULELIST_REV: &str = "diting:css_rulelist_rev";
 pub(super) const PRIV_RULELIST_BACKING: &str = "diting:css_rulelist_backing";
+pub(super) const PRIV_MEDIALIST_ITEMS: &str = "diting:css_medialist_items";
 const PRIV_LIST_ITEM_FN: &str = "diting:css_list_item_fn";
 
 pub(super) fn css_priv<'s>(scope: &mut v8::PinScope<'s, '_>, name: &str) -> Local<'s, v8::Private> {
@@ -82,18 +57,13 @@ pub(super) fn css_priv<'s>(scope: &mut v8::PinScope<'s, '_>, name: &str) -> Loca
 
 pub(super) fn get_rec<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    slot: i32,
+    _global: Local<'_, v8::Object>,
+    _slot: i32,
     rule: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
-    if let Some(ro) = as_obj(rule) {
-        let pk = css_priv(scope, PRIV_RULE_REC);
-        if let Some(d) = ro.get_private(scope, pk).and_then(as_obj) {
-            return Some(d);
-        }
-    }
-    let wm = get_wm(scope, global, slot, ST_RULES_WM)?;
-    wm_get(scope, wm, rule)
+    let ro = as_obj(rule)?;
+    let pk = css_priv(scope, PRIV_RULE_REC);
+    ro.get_private(scope, pk).and_then(as_obj)
 }
 
 pub(super) use super::blob_form_d1e::call_method;
@@ -192,21 +162,14 @@ fn sync_rule_list_obj_from(
 
 pub(super) fn sync_rule_list_wrapper_from(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    slot: i32,
+    _global: Local<'_, v8::Object>,
+    _slot: i32,
     rules: Local<'_, v8::Array>,
     start_idx: u32,
 ) {
     let pk = css_priv(scope, PRIV_RULELIST_REV);
     if let Some(o) = rules.get_private(scope, pk).and_then(as_obj) {
         sync_rule_list_obj_from(scope, o, rules, start_idx);
-        return;
-    }
-    if let Some(rev_wm) = get_wm(scope, global, slot, ST_RULELIST_REV_WM) {
-        if let Some(o) = wm_get(scope, rev_wm, rules.into()) {
-            let _ = rules.set_private(scope, pk, o.into());
-            sync_rule_list_obj_from(scope, o, rules, start_idx);
-        }
     }
 }
 
@@ -222,7 +185,7 @@ pub(super) fn sync_rule_list_wrapper(
 pub(super) fn as_rule_list<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'s, v8::Object>,
-    slot: i32,
+    _slot: i32,
     rules: Local<'s, v8::Array>,
 ) -> Local<'s, v8::Value> {
     let pk = css_priv(scope, PRIV_RULELIST_REV);
@@ -232,16 +195,6 @@ pub(super) fn as_rule_list<'s>(
             sync_rule_list_obj_from(scope, existing, rules, 0);
         }
         return existing.into();
-    }
-    if let Some(rev_wm) = get_wm(scope, global, slot, ST_RULELIST_REV_WM) {
-        if let Some(existing) = wm_get(scope, rev_wm, rules.into()) {
-            let _ = rules.set_private(scope, pk, existing.into());
-            let old_len = prop_u32(scope, rules.into(), "_rlSyncedLen").unwrap_or(u32::MAX);
-            if old_len != rules.length() {
-                sync_rule_list_obj_from(scope, existing, rules, 0);
-            }
-            return existing.into();
-        }
     }
     let Some(proto) = prop_obj(scope, global, "CSSRuleList")
         .and_then(|c| get_prop(scope, c, "prototype"))
@@ -966,7 +919,7 @@ pub(super) fn normalize_media_query(raw: &str) -> String {
 pub(super) fn make_media_list<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'s, v8::Object>,
-    slot: i32,
+    _slot: i32,
     text: &str,
 ) -> Local<'s, v8::Object> {
     let items_vec = parse_media_query_list(text);
@@ -983,9 +936,8 @@ pub(super) fn make_media_list<'s>(
     } else {
         v8::Object::new(scope)
     };
-    if let Some(ml_wm) = get_wm(scope, global, slot, ST_MEDIALIST_WM) {
-        wm_set(scope, ml_wm, obj.into(), arr.into());
-    }
+    let pk_ml = css_priv(scope, PRIV_MEDIALIST_ITEMS);
+    let _ = obj.set_private(scope, pk_ml, arr.into());
     sync_media_list_indices(scope, obj, arr);
     obj
 }

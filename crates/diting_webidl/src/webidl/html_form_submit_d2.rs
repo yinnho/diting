@@ -16,8 +16,8 @@ use super::htmlelem_form_iframe_d2::{
 };
 use super::svg_values_d1q::{el_get_attr, el_has_attr, svg_throw_dom, svg_throw_type};
 use super::v8_util::{
-    as_arr, as_obj, idx_arr, idx_obj, idx_str_lossy, idx_u32, prop_arr, prop_bool, prop_fn,
-    prop_obj, prop_to_str, prop_u32, webidl_cb,
+    as_arr, as_obj, idx_obj, idx_str_lossy, idx_u32, prop_bool, prop_fn, prop_obj, prop_to_str,
+    prop_u32, webidl_cb,
 };
 
 // External refs (`cb_form_submit`, `cb_form_request_submit`, `cb_form_planned_nav`)
@@ -51,22 +51,8 @@ fn collect_submit_entries<'s>(
             let _ = el.set_private(tc, sub_key, bf.into());
             if let Some(fd_obj) = fd_res {
                 let mut entries = Vec::new();
-                if let Some(pairs) = prop_arr(tc, fd_obj, "_d") {
-                    let len = pairs.length();
-                    for i in 0..len {
-                        let Some(pair) = idx_arr(tc, pairs, i) else {
-                            continue;
-                        };
-                        let Some(k_s) = pair
-                            .get_index(tc, 0)
-                            .and_then(|v| v.to_string(tc))
-                            .map(|s| s.to_rust_string_lossy(tc))
-                        else {
-                            continue;
-                        };
-                        let val_v = pair
-                            .get_index(tc, 1)
-                            .unwrap_or_else(|| v8_str(tc, "").into());
+                if let Some(pairs) = super::form_data_d1e::form_data_entries_v8(tc, fd_obj) {
+                    for (k_s, val_v) in pairs {
                         if super::value_families::is_instance_of_global(tc, global, val_v, "File") {
                             if let Some(fo) = as_obj(val_v) {
                                 entries.push(SubmitEntry::File(k_s, fo));

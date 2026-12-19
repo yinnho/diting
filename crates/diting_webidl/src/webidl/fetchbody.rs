@@ -384,12 +384,8 @@ pub(super) fn extract_body<'s>(
     }
     if is_instance_of_global(scope, global, v, "Blob") {
         let vo = as_obj(v)?;
-        let bk = istr(scope, b"_bytes");
+        let bytes = super::blob_form_d1e::blob_bytes_copy(scope, vo);
         let tk = istr(scope, b"type");
-        let bytes = vo
-            .get(scope, bk.into())
-            .and_then(|b| read_u8_vec(scope, b))
-            .unwrap_or_default();
         let ct = vo
             .get(scope, tk.into())
             .filter(|t| t.is_string())

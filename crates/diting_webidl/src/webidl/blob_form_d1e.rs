@@ -9,11 +9,11 @@ use v8::{self, Local, Name};
 use super::convert::throw_type_error;
 use super::dom_shims_d1c::install_hidden_val;
 use super::finalize_window::{make_native_fn, RawCb};
+pub(super) use super::form_data_d1e::cb_call_entries;
 pub use super::form_data_d1e::install_form_data;
-pub(super) use super::form_data_d1e::{cb_call_entries, form_data_push_pair};
 use super::form_data_d1e::{
     cb_fd_append, cb_fd_delete, cb_fd_entries, cb_fd_for_each, cb_fd_get, cb_fd_get_all, cb_fd_has,
-    cb_fd_keys, cb_fd_set, cb_fd_values, cb_form_data_ctor,
+    cb_fd_iter_next, cb_fd_keys, cb_fd_set, cb_fd_values, cb_form_data_ctor,
 };
 use super::tail_chrome157::make_ctor;
 use super::tail_dom_canvas::{
@@ -21,13 +21,80 @@ use super::tail_dom_canvas::{
 };
 use super::v8_util::{as_fn, as_obj, idx_u32, istr, webidl_cb};
 use super::value_families::is_instance_of_global;
+use crate::arena::{get_arena_handle, set_arena_handle, ArenaHandle};
+use crate::realm_state::{ensure_realm_from_scope, realm_from_scope};
 
 crate::webidl::v8_util::ext_refs!(=>
-    cb_const_tag_get, cb_bytes_to_binary_string, cb_blob_ctor, cb_blob_slice, cb_blob_text,
-    cb_blob_array_buffer, cb_blob_bytes, cb_file_ctor, cb_form_data_ctor, cb_fd_append,
-    cb_fd_set, cb_fd_delete, cb_fd_get, cb_fd_get_all, cb_fd_has, cb_fd_entries, cb_fd_keys,
-    cb_fd_values, cb_call_entries, cb_fd_for_each,
+    cb_const_tag_get, cb_bytes_to_binary_string, cb_blob_ctor, cb_blob_size_get, cb_blob_type_get,
+    cb_blob_bytes_get, cb_blob_bytes_set, cb_blob_slice, cb_blob_text, cb_blob_array_buffer,
+    cb_blob_bytes, cb_file_ctor, cb_file_name_get, cb_file_last_modified_get, cb_form_data_ctor,
+    cb_fd_append, cb_fd_set, cb_fd_delete, cb_fd_get, cb_fd_get_all, cb_fd_has, cb_fd_entries,
+    cb_fd_keys, cb_fd_values, cb_call_entries, cb_fd_for_each, cb_fd_iter_next,
 );
+
+/// Native Rust backing state for `Blob` and `File` (stored in
+/// `WebidlRealmState::blobs`; zero `WeakMap`s, lazy `Uint8Array`).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BlobState {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) mime: String,
+    pub(crate) file_name: Option<String>,
+    pub(crate) last_modified: f64,
+}
+
+#[inline]
+fn blob_handle_priv<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
+    let k = istr(scope, b"diting:blob_h");
+    v8::Private::for_api(scope, Some(k))
+}
+
+#[inline]
+fn blob_handle(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<'_, v8::Object>,
+) -> Option<ArenaHandle> {
+    let pk = blob_handle_priv(scope);
+    get_arena_handle(scope, obj, pk)
+}
+
+fn with_blob<R>(
+    scope: &v8::PinScope<'_, '_>,
+    h: ArenaHandle,
+    f: impl FnOnce(&BlobState) -> R,
+) -> Option<R> {
+    let realm = realm_from_scope(scope)?;
+    let arena = realm.blobs.borrow();
+    arena.get(h).map(f)
+}
+
+fn with_blob_mut<R>(
+    scope: &v8::PinScope<'_, '_>,
+    h: ArenaHandle,
+    f: impl FnOnce(&mut BlobState) -> R,
+) -> Option<R> {
+    let realm = realm_from_scope(scope)?;
+    let mut arena = realm.blobs.borrow_mut();
+    arena.get_mut(h).map(f)
+}
+
+/// Fast Rust read of a `Blob`/`File`'s bytes directly from `NativeArena<BlobState>`
+/// without allocating a V8 `Uint8Array` (falls back to `_bytes` property if needed).
+pub(crate) fn blob_bytes_copy(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<'_, v8::Object>,
+) -> Vec<u8> {
+    if let Some(h) = blob_handle(scope, obj) {
+        if let Some(bytes) = with_blob(scope, h, |st| st.bytes.clone()) {
+            return bytes;
+        }
+    }
+    if let Some(bv) = get_prop(scope, obj, "_bytes") {
+        if let Ok(view) = Local::<v8::ArrayBufferView>::try_from(bv) {
+            return copy_uint8_view_bytes(view);
+        }
+    }
+    Vec::new()
+}
 
 // ============================================================================
 // Shared local helpers
@@ -114,14 +181,10 @@ fn promise_reject_illegal<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8:
 #[inline]
 fn is_blob_this(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     this: Local<'_, v8::Object>,
 ) -> bool {
-    if !is_instance_of_global(scope, global, this.into(), "Blob") {
-        return false;
-    }
-    let bk = v8_str(scope, "_bytes");
-    this.has_own_property(scope, bk.into()) == Some(true)
+    blob_handle(scope, this).is_some()
 }
 
 pub(super) fn def_named_accessor(
@@ -269,113 +332,7 @@ pub(crate) fn copy_array_buffer_bytes(ab: Local<'_, v8::ArrayBuffer>) -> Vec<u8>
 }
 
 fn read_blob_bytes(scope: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>) -> Vec<u8> {
-    if let Some(bv) = get_prop(scope, obj, "_bytes") {
-        if let Ok(view) = Local::<v8::ArrayBufferView>::try_from(bv) {
-            return copy_uint8_view_bytes(view);
-        }
-    }
-    Vec::new()
-}
-
-fn get_iterator_proto<'s>(scope: &mut v8::PinScope<'s, '_>) -> Option<Local<'s, v8::Value>> {
-    let arr = v8::Array::new(scope, 0);
-    let sym = v8::Symbol::get_iterator(scope);
-    let f = arr.get(scope, sym.into())?;
-    let func = as_fn(f)?;
-    let it = func.call(scope, arr.into(), &[])?;
-    let it_obj = as_obj(it)?;
-    let arr_iter_proto = it_obj.get_prototype(scope)?;
-    let arr_iter_obj = as_obj(arr_iter_proto)?;
-    arr_iter_obj.get_prototype(scope)
-}
-
-/// Build a JS iterator object over a backing JS Array of `[k, v]` pairs (`_d` or `_p`).
-/// `mode`: 0 = entries (live pair), 1 = keys, 2 = values, 3 = entries (cloned `[k, v]`).
-pub(super) fn make_pair_iterator<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    pairs: Local<'_, v8::Value>,
-    mode: i32,
-) -> Local<'s, v8::Object> {
-    let iter = v8::Object::new(scope);
-    if let Some(ip) = get_iterator_proto(scope) {
-        let _ = iter.set_prototype(scope, ip);
-    }
-    let state = v8::Object::new(scope);
-    set_prop(scope, state, "a", pairs);
-    let z = v8::Integer::new(scope, 0);
-    set_prop(scope, state, "i", z.into());
-    let m = v8::Integer::new(scope, mode);
-    set_prop(scope, state, "m", m.into());
-
-    let next_fn = v8::Function::builder(
-        |scope: &mut v8::PinScope<'_, '_>,
-         args: v8::FunctionCallbackArguments<'_>,
-         mut rv: v8::ReturnValue<'_>| {
-            let Some(st) = as_obj(args.data()) else {
-                return;
-            };
-            let Some(arr_v) = get_prop(scope, st, "a") else {
-                return;
-            };
-            let idx = get_prop(scope, st, "i")
-                .and_then(|v| v.uint32_value(scope))
-                .unwrap_or(0);
-            let mode = get_prop(scope, st, "m")
-                .and_then(|v| v.int32_value(scope))
-                .unwrap_or(0);
-            let len = as_obj(arr_v)
-                .and_then(|o| get_prop(scope, o, "length"))
-                .and_then(|v| v.uint32_value(scope))
-                .unwrap_or(0);
-
-            let res = v8::Object::new(scope);
-            if idx >= len {
-                let u = v8::undefined(scope);
-                let t = v8::Boolean::new(scope, true);
-                set_prop(scope, res, "value", u.into());
-                set_prop(scope, res, "done", t.into());
-                rv.set(res.into());
-                return;
-            }
-            let next_i = v8::Integer::new_from_unsigned(scope, idx + 1);
-            set_prop(scope, st, "i", next_i.into());
-            let pair_v = as_obj(arr_v)
-                .and_then(|o| o.get_index(scope, idx))
-                .unwrap_or_else(|| v8::undefined(scope).into());
-
-            let out_val: Local<'_, v8::Value> = match mode {
-                0 => pair_v,
-                1 => as_obj(pair_v)
-                    .and_then(|p| p.get_index(scope, 0))
-                    .unwrap_or_else(|| v8::undefined(scope).into()),
-                2 => as_obj(pair_v)
-                    .and_then(|p| p.get_index(scope, 1))
-                    .unwrap_or_else(|| v8::undefined(scope).into()),
-                _ => {
-                    if let Some(p) = as_obj(pair_v) {
-                        let k = p
-                            .get_index(scope, 0)
-                            .unwrap_or_else(|| v8::undefined(scope).into());
-                        let v = p
-                            .get_index(scope, 1)
-                            .unwrap_or_else(|| v8::undefined(scope).into());
-                        v8::Array::new_with_elements(scope, &[k, v]).into()
-                    } else {
-                        pair_v
-                    }
-                }
-            };
-            let f = v8::Boolean::new(scope, false);
-            set_prop(scope, res, "value", out_val);
-            set_prop(scope, res, "done", f.into());
-            rv.set(res.into());
-        },
-    )
-    .data(state.into())
-    .build(scope)
-    .unwrap();
-    set_prop(scope, iter, "next", next_fn.into());
-    iter
+    blob_bytes_copy(scope, obj)
 }
 
 // ============================================================================
@@ -570,37 +527,109 @@ fn init_blob_instance(
             }
         }
     }
-    let total = combined.len();
-    let u8_arr = uint8_array_from_slice(scope, &combined);
-    set_prop(scope, this, "_bytes", u8_arr.into());
-
-    if let Some(slot_v) = call_global(scope, global, "__diting_liftSlot", &[this.into()]) {
-        if let Some(slot) = as_obj(slot_v) {
-            let sz = v8::Number::new(scope, total as f64);
-            set_prop(scope, slot, "size", sz.into());
-            let Some(type_raw) = get_prop(scope, opts_obj, "type") else {
-                return false;
-            };
-            let t_str = if type_raw.is_undefined() {
-                String::new()
-            } else {
-                let Some(s) = type_raw.to_string(scope) else {
-                    return false;
-                };
-                s.to_rust_string_lossy(scope)
-            };
-            let clean_type = if t_str.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
-                t_str.to_ascii_lowercase()
-            } else {
-                String::new()
-            };
-            let tv = v8_str(scope, &clean_type);
-            set_prop(scope, slot, "type", tv.into());
-        }
+    let Some(type_raw) = get_prop(scope, opts_obj, "type") else {
+        return false;
+    };
+    let t_str = if type_raw.is_undefined() {
+        String::new()
+    } else {
+        let Some(s) = type_raw.to_string(scope) else {
+            return false;
+        };
+        s.to_rust_string_lossy(scope)
+    };
+    let clean_type = if t_str.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
+        t_str.to_ascii_lowercase()
+    } else {
+        String::new()
+    };
+    if let Some(realm) = ensure_realm_from_scope(scope) {
+        let h = realm.blobs.borrow_mut().alloc(
+            scope,
+            this,
+            BlobState {
+                bytes: combined,
+                mime: clean_type,
+                file_name: None,
+                last_modified: 0.0,
+            },
+        );
+        let pk = blob_handle_priv(scope);
+        set_arena_handle(scope, this, pk, h);
     }
-    let _ = call_global(scope, global, "__hideOwn", &[this.into()]);
     true
 }
+
+webidl_cb!(fn cb_blob_size_get(scope, args, mut rv) {
+    let Some(h) = blob_handle(scope, args.this()) else {
+        throw_type_error(scope, "Illegal invocation");
+        return;
+    };
+    let sz = with_blob(scope, h, |st| st.bytes.len() as f64).unwrap_or(0.0);
+    rv.set_double(sz);
+});
+
+webidl_cb!(fn cb_blob_type_get(scope, args, mut rv) {
+    let Some(h) = blob_handle(scope, args.this()) else {
+        throw_type_error(scope, "Illegal invocation");
+        return;
+    };
+    let mime = with_blob(scope, h, |st| st.mime.clone()).unwrap_or_default();
+    rv.set(v8_str(scope, &mime).into());
+});
+
+webidl_cb!(fn cb_blob_bytes_get(scope, args, mut rv) {
+    let Some(h) = blob_handle(scope, args.this()) else {
+        rv.set_undefined();
+        return;
+    };
+    let bytes = with_blob(scope, h, |st| st.bytes.clone()).unwrap_or_default();
+    rv.set(uint8_array_from_slice(scope, &bytes).into());
+});
+
+webidl_cb!(fn cb_blob_bytes_set(scope, args) {
+    let this = args.this();
+    let val = args.get(0);
+    if let Some(h) = blob_handle(scope, this) {
+        let new_bytes = if let Ok(view) = Local::<v8::ArrayBufferView>::try_from(val) {
+            copy_uint8_view_bytes(view)
+        } else if let Ok(ab) = Local::<v8::ArrayBuffer>::try_from(val) {
+            copy_array_buffer_bytes(ab)
+        } else {
+            Vec::new()
+        };
+        let _ = with_blob_mut(scope, h, |st| st.bytes = new_bytes);
+        return;
+    }
+    let k = istr(scope, b"_bytes");
+    let _ = this.define_own_property(scope, k.into(), val, v8::PropertyAttribute::DONT_ENUM);
+});
+
+webidl_cb!(fn cb_file_name_get(scope, args, mut rv) {
+    let Some(h) = blob_handle(scope, args.this()) else {
+        throw_type_error(scope, "Illegal invocation");
+        return;
+    };
+    let Some(name) = with_blob(scope, h, |st| st.file_name.clone()).flatten() else {
+        throw_type_error(scope, "Illegal invocation");
+        return;
+    };
+    rv.set(v8_str(scope, &name).into());
+});
+
+webidl_cb!(fn cb_file_last_modified_get(scope, args, mut rv) {
+    let Some(h) = blob_handle(scope, args.this()) else {
+        throw_type_error(scope, "Illegal invocation");
+        return;
+    };
+    let Some(lm) = with_blob(scope, h, |st| st.file_name.is_some().then_some(st.last_modified))
+        .flatten()
+    else {
+        throw_type_error(scope, "Illegal invocation");
+        return;
+    };
+    rv.set_double(lm);
+});
 
 webidl_cb!(fn cb_bytes_to_binary_string(scope, args, mut rv) {
     let val = args.get(0);
@@ -731,13 +760,9 @@ webidl_cb!(fn cb_blob_slice(scope, global, args, mut rv) {
     let Some(out_obj) = blob_ctor.new_instance(scope, &[empty_arr.into(), opts.into()]) else {
         return;
     };
-    let sliced_u8 = uint8_array_from_slice(scope, sliced);
-    set_prop(scope, out_obj, "_bytes", sliced_u8.into());
-    if let Some(slot_v) = call_global(scope, global, "__diting_liftSlot", &[out_obj.into()]) {
-        if let Some(slot) = as_obj(slot_v) {
-            let sz = v8::Number::new(scope, sliced.len() as f64);
-            set_prop(scope, slot, "size", sz.into());
-        }
+    if let Some(oh) = blob_handle(scope, out_obj) {
+        let sliced_vec = sliced.to_vec();
+        let _ = with_blob_mut(scope, oh, |st| st.bytes = sliced_vec);
     }
     rv.set(out_obj.into());
 });
@@ -761,18 +786,15 @@ webidl_cb!(fn cb_blob_array_buffer(scope, global, args, mut rv) {
         rv.set(promise_reject_illegal(scope));
         return;
     }
-    let bytes_v = get_prop(scope, this, "_bytes")
-        .unwrap_or_else(|| uint8_array_from_slice(scope, &[]).into());
-    let ab = call_global(scope, global, "_arrayBufferFromBytes", &[bytes_v]).unwrap_or_else(|| {
-        let bytes = read_blob_bytes(scope, this);
-        let ab = v8::ArrayBuffer::new(scope, bytes.len());
+    let bytes = read_blob_bytes(scope, this);
+    let ab = v8::ArrayBuffer::new(scope, bytes.len());
+    if !bytes.is_empty() {
         let bs = ab.get_backing_store();
         for (i, &b) in bytes.iter().enumerate() {
             bs[i].set(b);
         }
-        ab.into()
-    });
-    rv.set(promise_resolve(scope, ab));
+    }
+    rv.set(promise_resolve(scope, ab.into()));
 });
 
 webidl_cb!(fn cb_blob_bytes(scope, global, args, mut rv) {
@@ -819,29 +841,30 @@ webidl_cb!(fn cb_file_ctor(scope, args, mut rv) {
     if !init_blob_instance(scope, global, this, args.get(0), opts_obj.into(), true) {
         return;
     }
-    if let Some(slot_v) = call_global(scope, global, "__diting_liftSlot", &[this.into()]) {
-        if let Some(slot) = as_obj(slot_v) {
-            let Some(name_s) = args.get(1).to_string(scope) else {
-                return;
-            };
-            set_prop(scope, slot, "name", name_s.into());
-            let Some(lm_raw) = get_prop(scope, opts_obj, "lastModified") else {
-                return;
-            };
-            let lm_val: Local<'_, v8::Value> = if !lm_raw.is_undefined() {
-                let Some(n) = lm_raw.number_value(scope) else {
-                    return;
-                };
-                let clamped = if n.is_nan() { 0.0 } else { n.trunc() };
-                v8::Number::new(scope, clamped).into()
-            } else {
-                get_prop(scope, global, "Date")
-                    .and_then(as_obj)
-                    .and_then(|d| call_method(scope, d, "now", &[]))
-                    .unwrap_or_else(|| v8::Number::new(scope, 0.0).into())
-            };
-            set_prop(scope, slot, "lastModified", lm_val);
-        }
+    let Some(name_s) = args.get(1).to_string(scope) else {
+        return;
+    };
+    let name_rs = name_s.to_rust_string_lossy(scope);
+    let Some(lm_raw) = get_prop(scope, opts_obj, "lastModified") else {
+        return;
+    };
+    let lm_f64 = if !lm_raw.is_undefined() {
+        let Some(n) = lm_raw.number_value(scope) else {
+            return;
+        };
+        if n.is_nan() { 0.0 } else { n.trunc() }
+    } else {
+        get_prop(scope, global, "Date")
+            .and_then(as_obj)
+            .and_then(|d| call_method(scope, d, "now", &[]))
+            .and_then(|v| v.number_value(scope))
+            .unwrap_or(0.0)
+    };
+    if let Some(h) = blob_handle(scope, this) {
+        let _ = with_blob_mut(scope, h, |st| {
+            st.file_name = Some(name_rs);
+            st.last_modified = lm_f64;
+        });
     }
     rv.set(this.into());
 });
@@ -865,6 +888,18 @@ pub fn install_blob_file(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
                 .and_then(as_obj)
                 .unwrap();
             define_to_string_tag_getter(scope, global, blob_proto, "Blob");
+            def_named_accessor(scope, blob_proto, "size", Some(cb_blob_size_get), None);
+            def_named_accessor(scope, blob_proto, "type", Some(cb_blob_type_get), None);
+            if let (Some(g), Some(s)) = (
+                make_native_fn(scope, cb_blob_bytes_get, "get _bytes", 0, None),
+                make_native_fn(scope, cb_blob_bytes_set, "set _bytes", 1, None),
+            ) {
+                let mut desc = v8::PropertyDescriptor::new_from_get_set(g.into(), s.into());
+                desc.set_enumerable(false);
+                desc.set_configurable(true);
+                let k: Local<Name> = istr(scope, b"_bytes").into();
+                let _ = blob_proto.define_property(scope, k, &desc);
+            }
             define_method_on(
                 scope,
                 blob_proto,
@@ -901,6 +936,14 @@ pub fn install_blob_file(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
                 }
             }
             define_to_string_tag_getter(scope, global, file_proto, "File");
+            def_named_accessor(scope, file_proto, "name", Some(cb_file_name_get), None);
+            def_named_accessor(
+                scope,
+                file_proto,
+                "lastModified",
+                Some(cb_file_last_modified_get),
+                None,
+            );
             set_prop(scope, global, "File", file_ctor.into());
         }
     }

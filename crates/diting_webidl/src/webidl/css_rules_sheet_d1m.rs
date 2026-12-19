@@ -4,11 +4,10 @@
 use super::blob_form_d1e::{get_prop, set_prop, v8_str};
 use super::convert::{throw_dom_exception, throw_type_error};
 use super::css_rules_d1m::{
-    alloc_slot, as_rule_list, build_rule, call_method, cb_rule_get, cb_rule_set, css_priv,
-    detach_rule_tree, get_rec, get_wm, make_media_list, mk_fn, normalize_media_query,
-    notify_sheet_changed, pack_data, parse_rule_list, set_sheet_rules, sync_rule_list_wrapper_from,
-    unpack_op, unpack_slot, wm_get, PRIV_RULELIST_BACKING, ST_MEDIALIST_WM, ST_RULELIST_REV_WM,
-    ST_RULELIST_WM, ST_RULES_WM,
+    as_rule_list, build_rule, call_method, cb_rule_get, cb_rule_set, css_priv, detach_rule_tree,
+    get_rec, make_media_list, mk_fn, normalize_media_query, notify_sheet_changed, pack_data,
+    parse_rule_list, set_sheet_rules, sync_rule_list_wrapper_from, unpack_op, unpack_slot,
+    PRIV_MEDIALIST_ITEMS, PRIV_RULELIST_BACKING,
 };
 use super::css_rules_keyframes_d1m::{cb_kf_length_get, cb_rule_method};
 use super::css_rules_parse_d1m::{
@@ -19,7 +18,7 @@ use super::cssom_sheets_d1h::{
     sheet_priv, sync_sheet_cascade_notify, sync_sheet_cascade_notify_flags,
 };
 use super::v8_util::{
-    as_arr, as_obj, idx_obj, idx_str_lossy, prop_arr, prop_bool, prop_fn, prop_obj, prop_str_lossy,
+    as_arr, as_obj, idx_obj, idx_str_lossy, prop_arr, prop_bool, prop_obj, prop_str_lossy,
     prop_u32, set_prop_i32, set_prop_str, webidl_cb,
 };
 use v8::{Local, ReturnValue};
@@ -733,7 +732,6 @@ webidl_cb!(pub(super) fn cb_sheet_method(scope, args, mut rv) {
 
 webidl_cb!(pub(super) fn cb_list_op(scope, args, mut rv) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
-    let slot = unpack_slot(packed);
     let op = unpack_op(packed);
     let this = args.this();
 
@@ -760,17 +758,8 @@ webidl_cb!(pub(super) fn cb_list_op(scope, args, mut rv) {
         return;
     }
 
-    let global = scope.get_current_context().global(scope);
     let pk_back = css_priv(scope, PRIV_RULELIST_BACKING);
-    let arr_opt = this
-        .get_private(scope, pk_back)
-        .and_then(as_arr)
-        .or_else(|| {
-            get_wm(scope, global, slot, ST_RULELIST_WM)
-                .and_then(|wm| wm_get(scope, wm, this.into()))
-                .and_then(|o| as_arr(Local::<v8::Value>::from(o)))
-        });
-    let Some(arr) = arr_opt else {
+    let Some(arr) = this.get_private(scope, pk_back).and_then(as_arr) else {
         throw_type_error(scope, "Illegal invocation");
         return;
     };
@@ -799,15 +788,9 @@ webidl_cb!(pub(super) fn cb_list_op(scope, args, mut rv) {
 
 webidl_cb!(pub(super) fn cb_media_list_op(scope, args, mut rv) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
-    let slot = unpack_slot(packed);
     let op = unpack_op(packed);
-    let global = scope.get_current_context().global(scope);
-    let Some(wm) = get_wm(scope, global, slot, ST_MEDIALIST_WM) else {
-        return;
-    };
-    let Some(items) =
-        wm_get(scope, wm, args.this().into()).and_then(|o| as_arr(Local::<v8::Value>::from(o)))
-    else {
+    let pk_ml = css_priv(scope, PRIV_MEDIALIST_ITEMS);
+    let Some(items) = args.this().get_private(scope, pk_ml).and_then(as_arr) else {
         return;
     };
     match op {
@@ -997,23 +980,7 @@ fn def_proto_fn(
 }
 
 pub fn install_css_rules(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    let Some(wm_ctor) = prop_fn(scope, global, "WeakMap") else {
-        return;
-    };
-    let (Some(d_wm), Some(rl_wm), Some(ml_wm), Some(rl_rev_wm)) = (
-        wm_ctor.new_instance(scope, &[]),
-        wm_ctor.new_instance(scope, &[]),
-        wm_ctor.new_instance(scope, &[]),
-        wm_ctor.new_instance(scope, &[]),
-    ) else {
-        return;
-    };
-    let st = v8::Array::new(scope, 4);
-    st.set_index(scope, ST_RULES_WM, d_wm.into());
-    st.set_index(scope, ST_RULELIST_WM, rl_wm.into());
-    st.set_index(scope, ST_MEDIALIST_WM, ml_wm.into());
-    st.set_index(scope, ST_RULELIST_REV_WM, rl_rev_wm.into());
-    let slot = alloc_slot(scope, global, st.into());
+    let slot = 0;
 
     // 1. Prototype inheritance chain
     for &(child, parent) in CHAIN_PAIRS {

@@ -3,9 +3,7 @@
 
 use v8::{self, Local};
 
-use super::blob_form_d1e::{
-    call_global, call_method, collect_iterable, get_prop, make_pair_iterator, set_prop, v8_str,
-};
+use super::blob_form_d1e::{call_method, collect_iterable, get_prop, set_prop, v8_str};
 use super::convert::{throw_dom_exception, throw_type_error};
 use super::finalize_window::make_native_fn;
 use super::form_validation_d1k::fieldset_disabled;
@@ -13,20 +11,199 @@ use super::notification_api::call_event_state_trusted;
 use super::tail_chrome157::make_ctor;
 use super::tail_dom_canvas::define_method_on;
 use super::v8_util::{
-    as_arr, as_fn, as_obj, prop_arr, prop_bool, prop_fn, prop_obj, prop_u32, set_prop_str,
-    webidl_cb,
+    as_arr, as_fn, as_obj, istr, prop_bool, prop_fn, prop_obj, prop_u32, set_prop_str, webidl_cb,
 };
 use super::value_families::is_instance_of_global;
+use crate::arena::{get_arena_handle, set_arena_handle, ArenaHandle};
+use crate::realm_state::{ensure_realm_from_scope, realm_from_scope};
 
-pub(super) fn form_data_push_pair(
+/// One entry value stored in [`FormDataState`]. Strings stay pure Rust;
+/// `File`/`Blob` JS objects live in the instance's private `PRIV_FD_OBJS`
+/// array so V8 GC traces them with zero Rust reference cycles.
+#[derive(Clone, Debug)]
+pub(crate) enum FormDataVal {
+    Str(String),
+    Obj(u32),
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FormDataState {
+    pub(crate) entries: Vec<(String, FormDataVal)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FormDataIterState {
+    pub(crate) fd: ArenaHandle,
+    pub(crate) index: usize,
+    pub(crate) kind: u8, // 0=entries, 1=keys, 2=values
+    pub(crate) done: bool,
+}
+
+#[inline]
+fn fd_handle_priv<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
+    let k = istr(scope, b"diting:fd_h");
+    v8::Private::for_api(scope, Some(k))
+}
+
+#[inline]
+fn fd_objs_priv<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
+    let k = istr(scope, b"diting:fd_objs");
+    v8::Private::for_api(scope, Some(k))
+}
+
+#[inline]
+fn fd_iter_priv<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
+    let k = istr(scope, b"diting:fd_iter_h");
+    v8::Private::for_api(scope, Some(k))
+}
+
+#[inline]
+fn fd_iter_owner_priv<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
+    let k = istr(scope, b"diting:fd_iter_owner");
+    v8::Private::for_api(scope, Some(k))
+}
+
+#[inline]
+fn fd_handle(scope: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>) -> Option<ArenaHandle> {
+    let pk = fd_handle_priv(scope);
+    get_arena_handle(scope, obj, pk)
+}
+
+#[inline]
+fn fd_handle_checked(
     scope: &mut v8::PinScope<'_, '_>,
-    arr: Local<'_, v8::Array>,
-    name: Local<'_, v8::Value>,
+    obj: Local<'_, v8::Object>,
+) -> Option<ArenaHandle> {
+    if let Some(h) = fd_handle(scope, obj) {
+        return Some(h);
+    }
+    throw_type_error(scope, "Illegal invocation");
+    None
+}
+
+fn with_fd<R>(
+    scope: &v8::PinScope<'_, '_>,
+    h: ArenaHandle,
+    f: impl FnOnce(&FormDataState) -> R,
+) -> Option<R> {
+    let realm = realm_from_scope(scope)?;
+    let arena = realm.form_datas.borrow();
+    arena.get(h).map(f)
+}
+
+fn with_fd_mut<R>(
+    scope: &v8::PinScope<'_, '_>,
+    h: ArenaHandle,
+    f: impl FnOnce(&mut FormDataState) -> R,
+) -> Option<R> {
+    let realm = realm_from_scope(scope)?;
+    let mut arena = realm.form_datas.borrow_mut();
+    arena.get_mut(h).map(f)
+}
+
+fn fd_store_obj(
+    scope: &mut v8::PinScope<'_, '_>,
+    fd_obj: Local<'_, v8::Object>,
+    val: Local<'_, v8::Value>,
+) -> u32 {
+    let opk = fd_objs_priv(scope);
+    let arr = match fd_obj.get_private(scope, opk).and_then(as_arr) {
+        Some(a) => a,
+        None => {
+            let a = v8::Array::new(scope, 0);
+            let _ = fd_obj.set_private(scope, opk, a.into());
+            a
+        }
+    };
+    let idx = arr.length();
+    let _ = arr.set_index(scope, idx, val);
+    idx
+}
+
+fn fd_val_to_v8<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    fd_obj: Local<'_, v8::Object>,
+    val: &FormDataVal,
+) -> Local<'s, v8::Value> {
+    match val {
+        FormDataVal::Str(s) => v8_str(scope, s).into(),
+        FormDataVal::Obj(idx) => {
+            let opk = fd_objs_priv(scope);
+            fd_obj
+                .get_private(scope, opk)
+                .and_then(as_arr)
+                .and_then(|a| a.get_index(scope, *idx))
+                .unwrap_or_else(|| v8::undefined(scope).into())
+        }
+    }
+}
+
+pub(super) fn form_data_push_val(
+    scope: &mut v8::PinScope<'_, '_>,
+    fd_obj: Local<'_, v8::Object>,
+    h: ArenaHandle,
+    name: String,
     val: Local<'_, v8::Value>,
 ) {
-    let idx = arr.length();
-    let pair = v8::Array::new_with_elements(scope, &[name, val]);
-    let _ = arr.set_index(scope, idx, pair.into());
+    let fdv = if val.is_object() {
+        FormDataVal::Obj(fd_store_obj(scope, fd_obj, val))
+    } else {
+        let s = val
+            .to_string(scope)
+            .map(|s| s.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        FormDataVal::Str(s)
+    };
+    let _ = with_fd_mut(scope, h, |st| st.entries.push((name, fdv)));
+}
+
+pub(super) fn form_data_push_str(
+    scope: &v8::PinScope<'_, '_>,
+    h: ArenaHandle,
+    name: String,
+    val: String,
+) {
+    let _ = with_fd_mut(scope, h, |st| {
+        st.entries.push((name, FormDataVal::Str(val)))
+    });
+}
+
+/// Snapshot all live `(name, value)` entries of a `FormData` instance (returns
+/// `None` if `obj` is not a `FormData`).
+pub(crate) fn form_data_entries_v8<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    obj: Local<'_, v8::Object>,
+) -> Option<Vec<(String, Local<'s, v8::Value>)>> {
+    let h = fd_handle(scope, obj)?;
+    let entries = with_fd(scope, h, |st| st.entries.clone()).unwrap_or_default();
+    let mut out = Vec::with_capacity(entries.len());
+    for (k, v) in entries {
+        let vv = fd_val_to_v8(scope, obj, &v);
+        out.push((k, vv));
+    }
+    Some(out)
+}
+
+fn clone_fd_into(
+    scope: &mut v8::PinScope<'_, '_>,
+    src_obj: Local<'_, v8::Object>,
+    src_h: ArenaHandle,
+    dst_obj: Local<'_, v8::Object>,
+    dst_h: ArenaHandle,
+) {
+    let entries = with_fd(scope, src_h, |st| st.entries.clone()).unwrap_or_default();
+    let mut cloned = Vec::with_capacity(entries.len());
+    for (k, v) in entries {
+        let nv = match v {
+            FormDataVal::Str(s) => FormDataVal::Str(s),
+            FormDataVal::Obj(_) => {
+                let ov = fd_val_to_v8(scope, src_obj, &v);
+                FormDataVal::Obj(fd_store_obj(scope, dst_obj, ov))
+            }
+        };
+        cloned.push((k, nv));
+    }
+    let _ = with_fd_mut(scope, dst_h, |st| st.entries = cloned);
 }
 
 /// Convert a JS value to a WebIDL `USVString` (replacing lone UTF-16 surrogates
@@ -88,84 +265,6 @@ fn form_data_coerce_val<'s>(
     Some(to_usv_str(scope, val)?.0.into())
 }
 
-const MAX_FD_ENTRIES: usize = 65_536;
-const FD_DENSE_LIMIT: u32 = 4_096;
-
-/// Collect live `[name, value]` entries from FormData's `_d` array without
-/// iterating billions of holes or over-allocating if page JS mutated `_d.length`
-/// to a giant sparse value.
-fn fd_collect_entries<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    d: Local<'_, v8::Array>,
-) -> Vec<Local<'s, v8::Value>> {
-    let len = d.length();
-    if len <= FD_DENSE_LIMIT {
-        let mut out = Vec::with_capacity(len as usize);
-        for i in 0..len {
-            if let Some(v) = d.get_index(scope, i) {
-                if !v.is_undefined() {
-                    out.push(v);
-                }
-            }
-        }
-        return out;
-    }
-    let Some(keys) = d.get_own_property_names(scope, v8::GetPropertyNamesArgs::default()) else {
-        return Vec::new();
-    };
-    let n = (keys.length() as usize).min(MAX_FD_ENTRIES);
-    let mut out = Vec::with_capacity(n.min(4_096));
-    for i in 0..n {
-        if (i & 1023) == 1023 && scope.is_execution_terminating() {
-            break;
-        }
-        let Some(k) = keys.get_index(scope, i as u32) else {
-            continue;
-        };
-        let ks = k.to_rust_string_lossy(scope);
-        let Ok(idx) = ks.parse::<u32>() else {
-            continue;
-        };
-        if idx >= len {
-            continue;
-        }
-        if let Some(v) = d.get_index(scope, idx) {
-            if !v.is_undefined() {
-                out.push(v);
-            }
-        }
-    }
-    out
-}
-
-fn clone_fd_pairs<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    src: Local<'_, v8::Array>,
-) -> Local<'s, v8::Array> {
-    let entries = fd_collect_entries(scope, src);
-    let out = v8::Array::new(scope, entries.len() as i32);
-    let mut out_i = 0u32;
-    for p_v in entries {
-        if let Some(p) = as_obj(p_v) {
-            let k = p
-                .get_index(scope, 0)
-                .unwrap_or_else(|| v8::undefined(scope).into());
-            let v = p
-                .get_index(scope, 1)
-                .unwrap_or_else(|| v8::undefined(scope).into());
-            let pair = v8::Array::new_with_elements(scope, &[k, v]);
-            let _ = out.set_index(scope, out_i, pair.into());
-            out_i += 1;
-        }
-    }
-    if out_i < out.length() {
-        let lk = v8_str(scope, "length");
-        let lv = v8::Integer::new_from_unsigned(scope, out_i);
-        let _ = out.set(scope, lk.into(), lv.into());
-    }
-    out
-}
-
 webidl_cb!(pub(super) fn cb_form_data_ctor(scope, args, mut rv) {
     if !args.is_construct_call() {
         throw_type_error(
@@ -176,8 +275,15 @@ webidl_cb!(pub(super) fn cb_form_data_ctor(scope, args, mut rv) {
     }
     let global = scope.get_current_context().global(scope);
     let this = args.this();
-    let d = v8::Array::new(scope, 0);
-    set_prop(scope, this, "_d", d.into());
+    let Some(realm) = ensure_realm_from_scope(scope) else {
+        return;
+    };
+    let h = realm
+        .form_datas
+        .borrow_mut()
+        .alloc(scope, this, FormDataState::default());
+    let pk = fd_handle_priv(scope);
+    set_arena_handle(scope, this, pk, h);
 
     let form_v = args.get(0);
     if form_v.is_undefined() {
@@ -256,7 +362,6 @@ webidl_cb!(pub(super) fn cb_form_data_ctor(scope, args, mut rv) {
         }
     }
     let emit_submitter = |sc: &mut v8::PinScope<'_, '_>,
-                          d_arr: Local<'_, v8::Array>,
                           sub: Local<'_, v8::Object>,
                           stag: &str,
                           sty: &str| {
@@ -274,22 +379,18 @@ webidl_cb!(pub(super) fn cb_form_data_ctor(scope, args, mut rv) {
             } else {
                 (format!("{name_s}.x"), format!("{name_s}.y"))
             };
-            let zero_s = v8_str(sc, "0");
-            let kx_v = v8_str(sc, &kx);
-            let ky_v = v8_str(sc, &ky);
-            form_data_push_pair(sc, d_arr, kx_v.into(), zero_s.into());
-            form_data_push_pair(sc, d_arr, ky_v.into(), zero_s.into());
+            form_data_push_str(sc, h, kx, "0".to_string());
+            form_data_push_str(sc, h, ky, "0".to_string());
             return;
         }
         if !name_s.is_empty() {
-            let sname_v = v8_str(sc, &name_s);
-            let sval_v = get_prop(sc, sub, "value")
+            let sval = get_prop(sc, sub, "value")
                 .filter(|v| !v.is_null_or_undefined())
                 .and_then(|v| to_usv_str(sc, v))
-                .map(|(js, _)| js)
-                .unwrap_or_else(|| v8_str(sc, ""));
-            form_data_push_pair(sc, d_arr, sname_v.into(), sval_v.into());
-            append_dirname_if_applicable(sc, d_arr, sub, stag, sty);
+                .map(|(_, s)| s)
+                .unwrap_or_default();
+            form_data_push_str(sc, h, name_s, sval);
+            append_dirname_if_applicable(sc, h, sub, stag, sty);
         }
     };
     let mut sub_emitted = false;
@@ -307,7 +408,7 @@ webidl_cb!(pub(super) fn cb_form_data_ctor(scope, args, mut rv) {
                     if let Some((sub, ref stag, ref sty)) = validated_sub {
                         if !sub_emitted {
                             if el.strict_equals(sub.into()) {
-                                emit_submitter(scope, d, sub, stag, sty);
+                                emit_submitter(scope, sub, stag, sty);
                                 sub_emitted = true;
                                 continue;
                             }
@@ -321,14 +422,14 @@ webidl_cb!(pub(super) fn cb_form_data_ctor(scope, args, mut rv) {
                                 .and_then(|v| v.uint32_value(scope))
                                 .unwrap_or(0);
                                 if (pos & 4) != 0 {
-                                    emit_submitter(scope, d, sub, stag, sty);
+                                    emit_submitter(scope, sub, stag, sty);
                                     sub_emitted = true;
                                 }
                             }
                         }
                     }
                     if super::face_d1q::is_face(scope, el) {
-                        super::face_d1q::face_append_form_data(scope, el, d);
+                        super::face_d1q::face_append_form_data(scope, el, this, h);
                         continue;
                     }
                     let Some(name_v) = get_prop(scope, el, "name") else {
@@ -362,9 +463,8 @@ webidl_cb!(pub(super) fn cb_form_data_ctor(scope, args, mut rv) {
                     if (ty == "checkbox" || ty == "radio") && !prop_bool(scope, el, "checked") {
                         continue;
                     }
-                    let (name_usv, name_str) = to_usv_str(scope, name_v)
+                    let (_, name_str) = to_usv_str(scope, name_v)
                         .unwrap_or_else(|| (v8_str(scope, ""), String::new()));
-                    let name_v: Local<v8::Value> = name_usv.into();
                     if ty == "file" {
                         let fl = get_prop(scope, el, "files");
                         let fl_len = fl
@@ -377,7 +477,7 @@ webidl_cb!(pub(super) fn cb_form_data_ctor(scope, args, mut rv) {
                             if let Some(fl_v) = fl {
                                 if let Some(files) = collect_iterable(scope, fl_v) {
                                     for f in files {
-                                        form_data_push_pair(scope, d, name_v, f);
+                                        form_data_push_val(scope, this, h, name_str.clone(), f);
                                     }
                                     pushed_files = true;
                                 }
@@ -393,7 +493,7 @@ webidl_cb!(pub(super) fn cb_form_data_ctor(scope, args, mut rv) {
                                     scope,
                                     &[empty.into(), empty_name.into(), opts.into()],
                                 ) {
-                                    form_data_push_pair(scope, d, name_v, f.into());
+                                    form_data_push_val(scope, this, h, name_str.clone(), f.into());
                                 }
                             }
                         }
@@ -409,9 +509,9 @@ webidl_cb!(pub(super) fn cb_form_data_ctor(scope, args, mut rv) {
                                                 .and_then(|o| get_prop(scope, o, "value"))
                                                 .filter(|v| !v.is_null_or_undefined())
                                                 .and_then(|v| to_usv_str(scope, v))
-                                                .map(|(js, _)| js)
-                                                .unwrap_or_else(|| v8_str(scope, ""));
-                                            form_data_push_pair(scope, d, name_v, ov.into());
+                                                .map(|(_, s)| s)
+                                                .unwrap_or_default();
+                                            form_data_push_str(scope, h, name_str.clone(), ov);
                                         }
                                         continue;
                                     }
@@ -429,44 +529,40 @@ webidl_cb!(pub(super) fn cb_form_data_ctor(scope, args, mut rv) {
                             .get_private(scope, sub_key)
                             .is_some_and(|v| v.boolean_value(scope));
                         if is_submitting {
-                            v8_str(scope, "")
+                            String::new()
                         } else {
-                            v8_str(scope, "UTF-8")
+                            "UTF-8".to_string()
                         }
                     } else {
                         let raw_val = get_prop(scope, el, "value")
                             .filter(|v| !v.is_null_or_undefined())
-                            .and_then(|v| to_usv_str(scope, v));
+                            .and_then(|v| to_usv_str(scope, v))
+                            .map(|(_, s)| s)
+                            .unwrap_or_default();
                         if tag == "TEXTAREA"
                             && super::svg_values_d1q::el_get_attr(scope, el, "wrap")
                                 .is_some_and(|w| w.eq_ignore_ascii_case("hard"))
                         {
-                            let s = raw_val.map(|(_, s)| s).unwrap_or_default();
                             let cols = super::svg_values_d1q::el_get_attr(scope, el, "cols")
                                 .and_then(|c| c.trim().parse::<usize>().ok())
                                 .filter(|&n| n > 0)
                                 .unwrap_or(20);
-                            let wrapped =
-                                super::html_form_submit_d2::hard_wrap_textarea_value(&s, cols);
-                            v8_str(scope, &wrapped)
+                            super::html_form_submit_d2::hard_wrap_textarea_value(&raw_val, cols)
                         } else {
                             raw_val
-                                .map(|(js, _)| js)
-                                .unwrap_or_else(|| v8_str(scope, ""))
                         }
                     };
-                    form_data_push_pair(scope, d, name_v, val_s.into());
-                    append_dirname_if_applicable(scope, d, el, &tag, &ty);
+                    form_data_push_str(scope, h, name_str, val_s);
+                    append_dirname_if_applicable(scope, h, el, &tag, &ty);
                 }
             }
         }
     }
     if let Some((sub, ref stag, ref sty)) = validated_sub {
         if !sub_emitted {
-            emit_submitter(scope, d, sub, stag, sty);
+            emit_submitter(scope, sub, stag, sty);
         }
     }
-    let _ = call_global(scope, global, "__hideOwn", &[this.into()]);
     if let Some(form_obj) = as_obj(form_v) {
         let t_val = v8::Boolean::new(scope, true);
         let f_val = v8::Boolean::new(scope, false);
@@ -478,10 +574,9 @@ webidl_cb!(pub(super) fn cb_form_data_ctor(scope, args, mut rv) {
             prop_fn(scope, global, "FormData").and_then(|fd_ctor| fd_ctor.new_instance(scope, &[]));
         if let (Some(ev_fd), Some(fde_ctor)) = (ev_fd_opt, prop_fn(scope, global, "FormDataEvent"))
         {
-            let copied = clone_fd_pairs(scope, d);
-            set_prop(scope, ev_fd, "_d", copied.into());
-            let _ = call_global(scope, global, "__hideOwn", &[ev_fd.into()]);
-
+            if let Some(ev_h) = fd_handle(scope, ev_fd) {
+                clone_fd_into(scope, this, h, ev_fd, ev_h);
+            }
             let ev_type = v8_str(scope, "formdata");
             let init = v8::Object::new(scope);
             let bubbles = v8::Boolean::new(scope, true);
@@ -493,9 +588,8 @@ webidl_cb!(pub(super) fn cb_form_data_ctor(scope, args, mut rv) {
                 call_event_state_trusted(scope, global, ev.into());
                 let _ = call_method(scope, form_obj, "dispatchEvent", &[ev.into()]);
             }
-            if let Some(ev_d) = prop_arr(scope, ev_fd, "_d") {
-                let final_d = clone_fd_pairs(scope, ev_d);
-                set_prop(scope, this, "_d", final_d.into());
+            if let Some(ev_h) = fd_handle(scope, ev_fd) {
+                clone_fd_into(scope, ev_fd, ev_h, this, h);
             }
         }
         let _ = form_obj.set_private(scope, constructing_key, f_val.into());
@@ -503,32 +597,16 @@ webidl_cb!(pub(super) fn cb_form_data_ctor(scope, args, mut rv) {
     rv.set(this.into());
 });
 
-fn get_fd_array<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    this: Local<'_, v8::Object>,
-) -> Option<Local<'s, v8::Array>> {
-    let dk = v8_str(scope, "_d");
-    if this.has_own_property(scope, dk.into()) != Some(true) {
-        throw_type_error(scope, "Illegal invocation");
-        return None;
-    }
-    let v = this.get(scope, dk.into())?;
-    let Some(arr) = as_arr(v) else {
-        throw_type_error(scope, "Illegal invocation");
-        return None;
-    };
-    Some(arr)
-}
-
 webidl_cb!(pub(super) fn cb_fd_append(scope, args) {
     if !super::finalize_ladders::check_min_args(scope, args.length(), 2, "FormData", "append") {
         return;
     }
     let global = scope.get_current_context().global(scope);
-    let Some(d) = get_fd_array(scope, args.this()) else {
+    let this = args.this();
+    let Some(h) = fd_handle_checked(scope, this) else {
         return;
     };
-    let Some((k, _)) = to_usv_str(scope, args.get(0)) else {
+    let Some((_, k_rs)) = to_usv_str(scope, args.get(0)) else {
         return;
     };
     let Some(v) = form_data_coerce_val(
@@ -541,7 +619,7 @@ webidl_cb!(pub(super) fn cb_fd_append(scope, args) {
     ) else {
         return;
     };
-    form_data_push_pair(scope, d, k.into(), v);
+    form_data_push_val(scope, this, h, k_rs, v);
 });
 
 webidl_cb!(pub(super) fn cb_fd_set(scope, args) {
@@ -550,10 +628,10 @@ webidl_cb!(pub(super) fn cb_fd_set(scope, args) {
     }
     let global = scope.get_current_context().global(scope);
     let this = args.this();
-    let Some(d) = get_fd_array(scope, this) else {
+    let Some(h) = fd_handle_checked(scope, this) else {
         return;
     };
-    let Some((k, k_rs)) = to_usv_str(scope, args.get(0)) else {
+    let Some((_, k_rs)) = to_usv_str(scope, args.get(0)) else {
         return;
     };
     let Some(v) = form_data_coerce_val(
@@ -566,115 +644,102 @@ webidl_cb!(pub(super) fn cb_fd_set(scope, args) {
     ) else {
         return;
     };
-    let entries = fd_collect_entries(scope, d);
-    let mut replaced = false;
-    let mut kept = Vec::with_capacity(entries.len().min(4_096) + 1);
-    for p_v in entries {
-        if let Some(p) = as_obj(p_v) {
-            if let Some(pk) = p.get_index(scope, 0) {
-                if pk.to_rust_string_lossy(scope) == k_rs {
-                    if !replaced {
-                        let pair = v8::Array::new_with_elements(scope, &[k.into(), v]);
-                        kept.push(pair.into());
-                        replaced = true;
+    let new_val = if v.is_object() {
+        FormDataVal::Obj(fd_store_obj(scope, this, v))
+    } else {
+        FormDataVal::Str(
+            v.to_string(scope)
+                .map(|s| s.to_rust_string_lossy(scope))
+                .unwrap_or_default(),
+        )
+    };
+    let _ = with_fd_mut(scope, h, |st| {
+        let mut replaced = false;
+        let mut write_idx = 0usize;
+        for read_idx in 0..st.entries.len() {
+            if st.entries[read_idx].0 == k_rs {
+                if !replaced {
+                    st.entries[read_idx].1 = new_val.clone();
+                    if write_idx != read_idx {
+                        st.entries.swap(write_idx, read_idx);
                     }
-                    continue;
+                    write_idx += 1;
+                    replaced = true;
                 }
+            } else {
+                if write_idx != read_idx {
+                    st.entries.swap(write_idx, read_idx);
+                }
+                write_idx += 1;
             }
         }
-        kept.push(p_v);
-    }
-    if !replaced {
-        let pair = v8::Array::new_with_elements(scope, &[k.into(), v]);
-        kept.push(pair.into());
-    }
-    let new_len = kept.len() as u32;
-    for (i, item) in kept.into_iter().enumerate() {
-        let _ = d.set_index(scope, i as u32, item);
-    }
-    let lk = v8_str(scope, "length");
-    let lv = v8::Integer::new_from_unsigned(scope, new_len);
-    let _ = d.set(scope, lk.into(), lv.into());
+        st.entries.truncate(write_idx);
+        if !replaced {
+            st.entries.push((k_rs, new_val));
+        }
+    });
 });
 
 webidl_cb!(pub(super) fn cb_fd_delete(scope, args) {
     if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "FormData", "delete") {
         return;
     }
-    let this = args.this();
-    let Some(d) = get_fd_array(scope, this) else {
+    let Some(h) = fd_handle_checked(scope, args.this()) else {
         return;
     };
     let Some((_, k_rs)) = to_usv_str(scope, args.get(0)) else {
         return;
     };
-    let entries = fd_collect_entries(scope, d);
-    let mut kept = Vec::with_capacity(entries.len().min(4_096));
-    for p_v in entries {
-        if let Some(p) = as_obj(p_v) {
-            if let Some(pk) = p.get_index(scope, 0) {
-                if pk.to_rust_string_lossy(scope) != k_rs {
-                    kept.push(p_v);
-                }
-            }
-        }
-    }
-    let new_len = kept.len() as u32;
-    for (i, item) in kept.into_iter().enumerate() {
-        let _ = d.set_index(scope, i as u32, item);
-    }
-    let lk = v8_str(scope, "length");
-    let lv = v8::Integer::new_from_unsigned(scope, new_len);
-    let _ = d.set(scope, lk.into(), lv.into());
+    let _ = with_fd_mut(scope, h, |st| st.entries.retain(|(k, _)| k != &k_rs));
 });
 
 webidl_cb!(pub(super) fn cb_fd_get(scope, args, mut rv) {
     if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "FormData", "get") {
         return;
     }
-    let Some(d) = get_fd_array(scope, args.this()) else {
+    let this = args.this();
+    let Some(h) = fd_handle_checked(scope, this) else {
         return;
     };
     let Some((_, k_rs)) = to_usv_str(scope, args.get(0)) else {
         return;
     };
-    for p_v in fd_collect_entries(scope, d) {
-        if let Some(p) = as_obj(p_v) {
-            if let Some(pk) = p.get_index(scope, 0) {
-                if pk.to_rust_string_lossy(scope) == k_rs {
-                    if let Some(pv) = p.get_index(scope, 1) {
-                        rv.set(pv);
-                        return;
-                    }
-                }
-            }
-        }
+    let found = with_fd(scope, h, |st| {
+        st.entries
+            .iter()
+            .find(|(k, _)| k == &k_rs)
+            .map(|(_, v)| v.clone())
+    })
+    .flatten();
+    match found {
+        Some(v) => rv.set(fd_val_to_v8(scope, this, &v)),
+        None => rv.set_null(),
     }
-    rv.set_null();
 });
 
 webidl_cb!(pub(super) fn cb_fd_get_all(scope, args, mut rv) {
     if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "FormData", "getAll") {
         return;
     }
-    let Some(d) = get_fd_array(scope, args.this()) else {
+    let this = args.this();
+    let Some(h) = fd_handle_checked(scope, this) else {
         return;
     };
     let Some((_, k_rs)) = to_usv_str(scope, args.get(0)) else {
         return;
     };
-    let mut out = Vec::new();
-    for p_v in fd_collect_entries(scope, d) {
-        if let Some(p) = as_obj(p_v) {
-            if let Some(pk) = p.get_index(scope, 0) {
-                if pk.to_rust_string_lossy(scope) == k_rs {
-                    if let Some(pv) = p.get_index(scope, 1) {
-                        out.push(pv);
-                    }
-                }
-            }
-        }
-    }
+    let matches: Vec<FormDataVal> = with_fd(scope, h, |st| {
+        st.entries
+            .iter()
+            .filter(|(k, _)| k == &k_rs)
+            .map(|(_, v)| v.clone())
+            .collect()
+    })
+    .unwrap_or_default();
+    let out: Vec<Local<'_, v8::Value>> = matches
+        .iter()
+        .map(|v| fd_val_to_v8(scope, this, v))
+        .collect();
     rv.set(v8::Array::new_with_elements(scope, &out).into());
 });
 
@@ -682,44 +747,143 @@ webidl_cb!(pub(super) fn cb_fd_has(scope, args, mut rv) {
     if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "FormData", "has") {
         return;
     }
-    let Some(d) = get_fd_array(scope, args.this()) else {
+    let Some(h) = fd_handle_checked(scope, args.this()) else {
         return;
     };
     let Some((_, k_rs)) = to_usv_str(scope, args.get(0)) else {
         return;
     };
-    for p_v in fd_collect_entries(scope, d) {
-        if let Some(p) = as_obj(p_v) {
-            if let Some(pk) = p.get_index(scope, 0) {
-                if pk.to_rust_string_lossy(scope) == k_rs {
-                    rv.set_bool(true);
-                    return;
+    let found = with_fd(scope, h, |st| st.entries.iter().any(|(k, _)| k == &k_rs)).unwrap_or(false);
+    rv.set_bool(found);
+});
+
+webidl_cb!(pub(super) fn cb_fd_iter_next(scope, args, mut rv) {
+    let this = args.this();
+    let ipk = fd_iter_priv(scope);
+    let Some(ih) = get_arena_handle(scope, this, ipk) else {
+        throw_type_error(scope, "Illegal invocation");
+        return;
+    };
+    let opk = fd_iter_owner_priv(scope);
+    let owner_opt = this.get_private(scope, opk).and_then(as_obj);
+    let Some(realm) = realm_from_scope(scope) else {
+        return;
+    };
+    let (done, val_opt): (bool, Option<(u8, String, FormDataVal)>) = {
+        let mut iters = realm.form_data_iters.borrow_mut();
+        let Some(ist) = iters.get_mut(ih) else {
+            throw_type_error(scope, "Illegal invocation");
+            return;
+        };
+        if ist.done {
+            (true, None)
+        } else {
+            let fds = realm.form_datas.borrow();
+            match fds.get(ist.fd).and_then(|f| f.entries.get(ist.index)) {
+                Some((k, v)) => {
+                    ist.index += 1;
+                    (false, Some((ist.kind, k.clone(), v.clone())))
+                }
+                None => {
+                    ist.done = true;
+                    (true, None)
                 }
             }
         }
+    };
+    let res = v8::Object::new(scope);
+    if done {
+        let u = v8::undefined(scope);
+        let t = v8::Boolean::new(scope, true);
+        set_prop(scope, res, "value", u.into());
+        set_prop(scope, res, "done", t.into());
+    } else if let Some((kind, k_s, v_val)) = val_opt {
+        let val_v = match owner_opt {
+            Some(owner) => fd_val_to_v8(scope, owner, &v_val),
+            None => match &v_val {
+                FormDataVal::Str(s) => v8_str(scope, s).into(),
+                FormDataVal::Obj(_) => v8::undefined(scope).into(),
+            },
+        };
+        let out_val: Local<'_, v8::Value> = match kind {
+            1 => v8_str(scope, &k_s).into(),
+            2 => val_v,
+            _ => {
+                let kv: Local<'_, v8::Value> = v8_str(scope, &k_s).into();
+                v8::Array::new_with_elements(scope, &[kv, val_v]).into()
+            }
+        };
+        let f = v8::Boolean::new(scope, false);
+        set_prop(scope, res, "value", out_val);
+        set_prop(scope, res, "done", f.into());
     }
-    rv.set_bool(false);
+    rv.set(res.into());
 });
 
+fn make_fd_iterator<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    fd_obj: Local<'_, v8::Object>,
+    fd_h: ArenaHandle,
+    kind: u8,
+) -> Local<'s, v8::Object> {
+    let iter = v8::Object::new(scope);
+    let arr = v8::Array::new(scope, 0);
+    let sym = v8::Symbol::get_iterator(scope);
+    if let Some(ip) = arr
+        .get(scope, sym.into())
+        .and_then(as_fn)
+        .and_then(|f| f.call(scope, arr.into(), &[]))
+        .and_then(as_obj)
+        .and_then(|it| it.get_prototype(scope))
+        .and_then(as_obj)
+        .and_then(|ap| ap.get_prototype(scope))
+    {
+        let _ = iter.set_prototype(scope, ip);
+    }
+    if let Some(realm) = ensure_realm_from_scope(scope) {
+        let ih = realm.form_data_iters.borrow_mut().alloc(
+            scope,
+            iter,
+            FormDataIterState {
+                fd: fd_h,
+                index: 0,
+                kind,
+                done: false,
+            },
+        );
+        let ipk = fd_iter_priv(scope);
+        set_arena_handle(scope, iter, ipk, ih);
+    }
+    let opk = fd_iter_owner_priv(scope);
+    let _ = iter.set_private(scope, opk, fd_obj.into());
+    if let Some(next_fn) = make_native_fn(scope, cb_fd_iter_next, "next", 0, None) {
+        set_prop(scope, iter, "next", next_fn.into());
+    }
+    iter
+}
+
 webidl_cb!(pub(super) fn cb_fd_entries(scope, args, mut rv) {
-    let Some(d) = get_fd_array(scope, args.this()) else {
+    let this = args.this();
+    let Some(h) = fd_handle_checked(scope, this) else {
         return;
     };
-    rv.set(make_pair_iterator(scope, d.into(), 0).into());
+    rv.set(make_fd_iterator(scope, this, h, 0).into());
 });
 
 webidl_cb!(pub(super) fn cb_fd_keys(scope, args, mut rv) {
-    let Some(d) = get_fd_array(scope, args.this()) else {
+    let this = args.this();
+    let Some(h) = fd_handle_checked(scope, this) else {
         return;
     };
-    rv.set(make_pair_iterator(scope, d.into(), 1).into());
+    rv.set(make_fd_iterator(scope, this, h, 1).into());
 });
 
 webidl_cb!(pub(super) fn cb_fd_values(scope, args, mut rv) {
-    let Some(d) = get_fd_array(scope, args.this()) else {
+    let this = args.this();
+    let Some(h) = fd_handle_checked(scope, this) else {
         return;
     };
-    rv.set(make_pair_iterator(scope, d.into(), 2).into());
+    rv.set(make_fd_iterator(scope, this, h, 2).into());
 });
 
 webidl_cb!(pub(super) fn cb_call_entries(scope, args, mut rv) {
@@ -738,21 +902,21 @@ webidl_cb!(pub(super) fn cb_fd_for_each(scope, args) {
         return;
     };
     let this_arg = args.get(1);
-    let Some(d) = get_fd_array(scope, this) else {
+    let Some(h) = fd_handle_checked(scope, this) else {
         return;
     };
-    for p_v in fd_collect_entries(scope, d) {
-        if let Some(p) = as_obj(p_v) {
-            let k = p
-                .get_index(scope, 0)
-                .unwrap_or_else(|| v8::undefined(scope).into());
-            let v = p
-                .get_index(scope, 1)
-                .unwrap_or_else(|| v8::undefined(scope).into());
-            if cb.call(scope, this_arg, &[v, k, this.into()]).is_none() {
-                return;
-            }
+    let mut i = 0usize;
+    loop {
+        let entry_opt = with_fd(scope, h, |st| st.entries.get(i).cloned()).flatten();
+        let Some((k_s, v_val)) = entry_opt else {
+            break;
+        };
+        let k = v8_str(scope, &k_s);
+        let v = fd_val_to_v8(scope, this, &v_val);
+        if cb.call(scope, this_arg, &[v, k.into(), this.into()]).is_none() {
+            return;
         }
+        i += 1;
     }
 });
 
@@ -1059,7 +1223,7 @@ fn is_in_datalist(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -
 /// applicable controls (`<textarea>` and `<input>` of text/hidden/submit/etc.).
 fn append_dirname_if_applicable(
     scope: &mut v8::PinScope<'_, '_>,
-    d: Local<'_, v8::Array>,
+    h: ArenaHandle,
     el: Local<'_, v8::Object>,
     tag: &str,
     ty: &str,
@@ -1086,7 +1250,5 @@ fn append_dirname_if_applicable(
         return;
     };
     let dir = resolve_elem_directionality(scope, el);
-    let dn_v = v8_str(scope, &dn);
-    let dir_v = v8_str(scope, dir);
-    form_data_push_pair(scope, d, dn_v.into(), dir_v.into());
+    form_data_push_str(scope, h, dn, dir.to_string());
 }

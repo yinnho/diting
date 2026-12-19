@@ -3,12 +3,13 @@
 
 use super::blob_form_d1e::{call_global, get_prop, v8_str};
 use super::custom_elements_core_d1n::{ce_get, ce_set};
-use super::form_data_d1e::form_data_push_pair;
+use super::form_data_d1e::form_data_push_val;
 use super::htmlelem_core_d2::def_own_hidden;
 use super::v8_util::{
     as_obj, idx_arr, idx_obj, prop_arr, prop_bool, prop_i32, prop_obj, prop_str_lossy, prop_u32,
 };
 use super::value_families::call_method;
+use crate::arena::ArenaHandle;
 use v8::Local;
 
 pub(crate) fn is_face(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> bool {
@@ -267,7 +268,8 @@ pub(crate) fn sync_face_after_attr(
 pub(crate) fn face_append_form_data(
     scope: &mut v8::PinScope<'_, '_>,
     el: Local<'_, v8::Object>,
-    d: Local<'_, v8::Array>,
+    fd_obj: Local<'_, v8::Object>,
+    fd_h: ArenaHandle,
 ) {
     if !is_face(scope, el) || face_disabled(scope, el) {
         return;
@@ -280,7 +282,11 @@ pub(crate) fn face_append_form_data(
         for i in 0..fd_arr.length() {
             if let Some(pair) = idx_arr(scope, fd_arr, i) {
                 if let (Some(k), Some(v)) = (pair.get_index(scope, 0), pair.get_index(scope, 1)) {
-                    form_data_push_pair(scope, d, k, v);
+                    let ks = k
+                        .to_string(scope)
+                        .map(|s| s.to_rust_string_lossy(scope))
+                        .unwrap_or_default();
+                    form_data_push_val(scope, fd_obj, fd_h, ks, v);
                 }
             }
         }
@@ -295,7 +301,11 @@ pub(crate) fn face_append_form_data(
     else {
         return;
     };
-    form_data_push_pair(scope, d, name_v, val);
+    let name_s = name_v
+        .to_string(scope)
+        .map(|s| s.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    form_data_push_val(scope, fd_obj, fd_h, name_s, val);
 }
 
 pub(crate) fn face_will_validate(

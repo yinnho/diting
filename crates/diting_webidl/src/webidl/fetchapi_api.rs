@@ -10,14 +10,15 @@ use super::fetchbody::{
 };
 use super::finalize::obj_helpers;
 use super::finalize_window::{
-    alloc_patch_slot, define_accessor, make_native_fn, new_weak_map, read_patch_slot, wm_get,
-    wm_set, RawCb,
+    alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, RawCb,
 };
 use super::headers_api::{
     headers_add_lenient, headers_add_raw, headers_copy, headers_get_raw, headers_has_raw,
     headers_make, headers_set_guard, install_headers_api,
 };
-use super::request_api::{cb_req_ctor, cb_req_getter, cb_req_take, get_req_slot};
+use super::request_api::{
+    cb_req_ctor, cb_req_getter, cb_req_take, get_req_slot, read_req_slot_opt, set_req_slot,
+};
 use super::value_families::{
     build_iface, define_method_on, is_instance_of_global, object_create, push_hide_list,
     reflect_construct, require_args, require_new, seal_iface,
@@ -39,7 +40,32 @@ pub(super) fn ctx_hctx<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     ctx: Local<'_, v8::Array>,
 ) -> Option<Local<'s, v8::Array>> {
-    as_arr(ctx.get_index(scope, 2)?)
+    as_arr(ctx.get_index(scope, 0)?)
+}
+
+fn priv_res_slot<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
+    let k = istr(scope, b"diting:res_slot");
+    v8::Private::for_api(scope, Some(k))
+}
+
+fn read_res_slot_opt<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    val: Local<'_, v8::Value>,
+) -> Option<Local<'s, v8::Object>> {
+    let obj = as_obj(val)?;
+    let pk = priv_res_slot(scope);
+    obj.get_private(scope, pk).and_then(as_obj)
+}
+
+fn set_res_slot(
+    scope: &mut v8::PinScope<'_, '_>,
+    val: Local<'_, v8::Value>,
+    slot: Local<'_, v8::Object>,
+) {
+    if let Some(obj) = as_obj(val) {
+        let pk = priv_res_slot(scope);
+        let _ = obj.set_private(scope, pk, slot.into());
+    }
 }
 
 pub(super) fn set_str(scope: &mut v8::PinScope<'_, '_>, o: Local<v8::Object>, k: &str, v: &str) {
@@ -163,16 +189,10 @@ fn valid_status_text(t: &str) -> bool {
 
 fn get_res_slot<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    fctx: Local<'_, v8::Array>,
     this: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
-    if this.is_object() {
-        if let Some(s) = ctx_obj(scope, fctx, 1)
-            .and_then(|wm| wm_get(scope, wm, this))
-            .and_then(as_obj)
-        {
-            return Some(s);
-        }
+    if let Some(s) = read_res_slot_opt(scope, this) {
+        return Some(s);
     }
     illegal_invocation(scope);
     None
@@ -295,8 +315,7 @@ fn build_response<'s>(
     let fv: Local<v8::Value> = v8::Boolean::new(scope, false).into();
     slot.set(scope, redk.into(), fv);
 
-    let res_wm = ctx_obj(scope, fctx, 1)?;
-    wm_set(scope, res_wm, self_v, slot.into());
+    set_res_slot(scope, self_v, slot);
     Some(self_v)
 }
 
@@ -311,16 +330,7 @@ unsafe extern "C" fn cb_req_ctor_ext(info: *const v8::FunctionCallbackInfo) {
     let parts = info_ref.get_parts();
     let args = v8::FunctionCallbackArguments::from_function_callback_info_parts(info_ref, &parts);
     v8::callback_scope!(unsafe scope, info_ref);
-    let fctx = read_patch_slot(scope, args.data()).and_then(as_arr);
-    let from_slot = fctx.and_then(|fc| {
-        let input = args.get(0);
-        input
-            .is_object()
-            .then(|| ctx_obj(scope, fc, 0))
-            .flatten()
-            .and_then(|wm| wm_get(scope, wm, input))
-            .and_then(as_obj)
-    });
+    let from_slot = read_req_slot_opt(scope, args.get(0));
     let from_rec = from_slot.and_then(|slot| {
         let rk = istr(scope, b"rec");
         slot.get(scope, rk.into()).and_then(as_obj)
@@ -405,16 +415,8 @@ webidl_cb!(fn cb_res_ctor(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_res_getter(scope, args, mut rv) {
-    let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let Some(tag_v) = pair.get_index(scope, 0) else {
-        return;
-    };
-    let Some(fctx) = idx_arr(scope, pair, 1) else {
-        return;
-    };
-    let Some(s) = get_res_slot(scope, fctx, args.this().into()) else {
+    let tag_v = args.data();
+    let Some(s) = get_res_slot(scope, args.this().into()) else {
         return;
     };
     if tag_v.is_string() {
@@ -474,9 +476,9 @@ webidl_cb!(fn cb_body_async_method(scope, args, mut rv) {
     let tc = std::pin::pin!(v8::TryCatch::new(scope));
     let mut tc = tc.init();
     let slot = if is_res {
-        get_res_slot(&mut tc, fctx, args.this().into())
+        get_res_slot(&mut tc, args.this().into())
     } else {
-        get_req_slot(&mut tc, fctx, args.this().into())
+        get_req_slot(&mut tc, args.this().into())
     };
     let Some(s) = slot else {
         if let Some(exc) = tc.exception() {
@@ -569,9 +571,9 @@ webidl_cb!(fn cb_body_clone(scope, args, mut rv) {
     };
     let cls = if is_res { "Response" } else { "Request" };
     let Some(s) = (if is_res {
-        get_res_slot(scope, fctx, args.this().into())
+        get_res_slot(scope, args.this().into())
     } else {
-        get_req_slot(scope, fctx, args.this().into())
+        get_req_slot(scope, args.this().into())
     }) else {
         return;
     };
@@ -595,7 +597,7 @@ webidl_cb!(fn cb_body_clone(scope, args, mut rv) {
     let new_rec = make_rec(scope, new_body);
 
     if is_res {
-        let Some(sp) = ctx_obj(scope, fctx, 4) else {
+        let Some(sp) = ctx_obj(scope, fctx, 2) else {
             return;
         };
         let Some(c) = object_create(scope, sp) else {
@@ -610,9 +612,7 @@ webidl_cb!(fn cb_body_clone(scope, args, mut rv) {
         }
         ns.set(scope, hk.into(), new_h.into());
         ns.set(scope, rk.into(), new_rec.into());
-        if let Some(wm) = ctx_obj(scope, fctx, 1) {
-            wm_set(scope, wm, c.into(), ns.into());
-        }
+        set_res_slot(scope, c.into(), ns);
         let sig_k = istr(scope, b"__diting_abortSignal");
         if let Some(sig_v) = args
             .this()
@@ -624,7 +624,7 @@ webidl_cb!(fn cb_body_clone(scope, args, mut rv) {
         }
         rv.set(c.into());
     } else {
-        let Some(rp) = ctx_obj(scope, fctx, 3) else {
+        let Some(rp) = ctx_obj(scope, fctx, 1) else {
             return;
         };
         let Some(c) = object_create(scope, rp) else {
@@ -658,9 +658,7 @@ webidl_cb!(fn cb_body_clone(scope, args, mut rv) {
         ns.set(scope, hk.into(), new_h.into());
         ns.set(scope, sk.into(), new_sig);
         ns.set(scope, rk.into(), new_rec.into());
-        if let Some(wm) = ctx_obj(scope, fctx, 0) {
-            wm_set(scope, wm, c.into(), ns.into());
-        }
+        set_req_slot(scope, c.into(), ns);
         let snap_k = istr(scope, b"_blobSnap");
         if let Some(sv) = args
             .this()
@@ -675,18 +673,12 @@ webidl_cb!(fn cb_body_clone(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_body_textstream(scope, args, mut rv) {
-    let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let is_res = idx_i32(scope, pair, 0).unwrap_or(0) != 0;
-    let Some(fctx) = idx_arr(scope, pair, 1) else {
-        return;
-    };
+    let is_res = args.data().int32_value(scope).unwrap_or(0) != 0;
     let cls = if is_res { "Response" } else { "Request" };
     let Some(s) = (if is_res {
-        get_res_slot(scope, fctx, args.this().into())
+        get_res_slot(scope, args.this().into())
     } else {
-        get_req_slot(scope, fctx, args.this().into())
+        get_req_slot(scope, args.this().into())
     }) else {
         return;
     };
@@ -716,15 +708,13 @@ webidl_cb!(fn cb_res_static_error(scope, args, mut rv) {
     let Some(r) = build_response(scope, fctx, res_ctor, null_v, init.into(), SPRE, None) else {
         return;
     };
-    if let (Some(wm), Some(hctx)) = (ctx_obj(scope, fctx, 1), ctx_hctx(scope, fctx)) {
-        if let Some(s) = wm_get(scope, wm, r).and_then(as_obj) {
-            let zero: Local<v8::Value> = v8::Integer::new(scope, 0).into();
-            s.set(scope, sk.into(), zero);
-            set_str(scope, s, "type", "error");
-            let hk = istr(scope, b"headers");
-            if let Some(h) = s.get(scope, hk.into()).and_then(as_obj) {
-                headers_set_guard(scope, hctx, h, "immutable");
-            }
+    if let (Some(s), Some(hctx)) = (read_res_slot_opt(scope, r), ctx_hctx(scope, fctx)) {
+        let zero: Local<v8::Value> = v8::Integer::new(scope, 0).into();
+        s.set(scope, sk.into(), zero);
+        set_str(scope, s, "type", "error");
+        let hk = istr(scope, b"headers");
+        if let Some(h) = s.get(scope, hk.into()).and_then(as_obj) {
+            headers_set_guard(scope, hctx, h, "immutable");
         }
     }
     rv.set(r);
@@ -857,13 +847,11 @@ webidl_cb!(fn cb_res_static_redirect(scope, args, mut rv) {
         return;
     };
     let href = get_str(scope, u, "href");
-    if let (Some(wm), Some(hctx)) = (ctx_obj(scope, fctx, 1), ctx_hctx(scope, fctx)) {
-        if let Some(s) = wm_get(scope, wm, r).and_then(as_obj) {
-            let hk = istr(scope, b"headers");
-            if let Some(h) = s.get(scope, hk.into()).and_then(as_obj) {
-                headers_add_raw(scope, hctx, h, "location", &href);
-                headers_set_guard(scope, hctx, h, "immutable");
-            }
+    if let (Some(s), Some(hctx)) = (read_res_slot_opt(scope, r), ctx_hctx(scope, fctx)) {
+        let hk = istr(scope, b"headers");
+        if let Some(h) = s.get(scope, hk.into()).and_then(as_obj) {
+            headers_add_raw(scope, hctx, h, "location", &href);
+            headers_set_guard(scope, hctx, h, "immutable");
         }
     }
     rv.set(r);
@@ -876,7 +864,7 @@ webidl_cb!(fn cb_mk_response(scope, args, mut rv) {
     let Some(hctx) = ctx_hctx(scope, fctx) else {
         return;
     };
-    let Some(sp) = ctx_obj(scope, fctx, 4) else {
+    let Some(sp) = ctx_obj(scope, fctx, 2) else {
         return;
     };
     let Some(r) = object_create(scope, sp) else {
@@ -960,9 +948,7 @@ webidl_cb!(fn cb_mk_response(scope, args, mut rv) {
     let redv: Local<v8::Value> = v8::Boolean::new(scope, redb).into();
     slot.set(scope, redk.into(), redv);
 
-    if let Some(wm) = ctx_obj(scope, fctx, 1) {
-        wm_set(scope, wm, r.into(), slot.into());
-    }
+    set_res_slot(scope, r.into(), slot);
     rv.set(r.into());
 });
 
@@ -970,22 +956,15 @@ webidl_cb!(fn cb_mk_response(scope, args, mut rv) {
 // Installer
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
-fn def_getter_key(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<v8::Object>,
+fn def_getter_key<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
     h: &super::finalize::ObjHelpers<'_>,
     proto: Local<v8::Object>,
-    fctx: Local<v8::Array>,
     prop: &str,
     cb: RawCb,
-    tag: Local<v8::Value>,
+    tag: Local<'s, v8::Value>,
 ) {
-    let pair = v8::Array::new(scope, 2);
-    pair.set_index(scope, 0, tag);
-    pair.set_index(scope, 1, fctx.into());
-    let slot = alloc_patch_slot(scope, global, pair.into());
-    if let Some(g) = make_native_fn(scope, cb, &format!("get {prop}"), 0, Some(slot)) {
+    if let Some(g) = make_native_fn(scope, cb, &format!("get {prop}"), 0, Some(tag)) {
         let k: Local<Name> = v8::String::new(scope, prop).unwrap().into();
         define_accessor(scope, h, proto, k, Some(g), None, true, true);
     }
@@ -1027,15 +1006,10 @@ pub fn install_fetchapi_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
     let Some(hctx) = install_headers_api(scope, global) else {
         return;
     };
-    let (Some(req_wm), Some(res_wm)) = (new_weak_map(scope, global), new_weak_map(scope, global))
-    else {
-        return;
-    };
 
-    let fctx = v8::Array::new(scope, 5);
-    fctx.set_index(scope, 0, req_wm.into());
-    fctx.set_index(scope, 1, res_wm.into());
-    fctx.set_index(scope, 2, hctx.into());
+    // fctx = [hctx, Request.prototype, Response.prototype]
+    let fctx = v8::Array::new(scope, 3);
+    fctx.set_index(scope, 0, hctx.into());
     let fctx_slot = alloc_patch_slot(scope, global, fctx.into());
 
     // Request
@@ -1049,22 +1023,13 @@ pub fn install_fetchapi_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
     ) else {
         return;
     };
-    fctx.set_index(scope, 3, rp.into());
+    fctx.set_index(scope, 1, rp.into());
     for m in ["method", "url", "headers"] {
         let mk: Local<v8::Value> = v8::String::new(scope, m).unwrap().into();
-        def_getter_key(scope, global, &h, rp, fctx, m, cb_req_getter, mk);
+        def_getter_key(scope, &h, rp, m, cb_req_getter, mk);
     }
     let t1: Local<v8::Value> = v8::Integer::new(scope, 1).into();
-    def_getter_key(
-        scope,
-        global,
-        &h,
-        rp,
-        fctx,
-        "destination",
-        cb_req_getter,
-        t1,
-    );
+    def_getter_key(scope, &h, rp, "destination", cb_req_getter, t1);
     for m in [
         "referrer",
         "referrerPolicy",
@@ -1077,47 +1042,20 @@ pub fn install_fetchapi_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
         "signal",
     ] {
         let mk: Local<v8::Value> = v8::String::new(scope, m).unwrap().into();
-        def_getter_key(scope, global, &h, rp, fctx, m, cb_req_getter, mk);
+        def_getter_key(scope, &h, rp, m, cb_req_getter, mk);
     }
     let t2: Local<v8::Value> = v8::Integer::new(scope, 2).into();
     let t3: Local<v8::Value> = v8::Integer::new(scope, 3).into();
     let t4: Local<v8::Value> = v8::Integer::new(scope, 4).into();
     let t5: Local<v8::Value> = v8::Integer::new(scope, 5).into();
     let t6: Local<v8::Value> = v8::Integer::new(scope, 6).into();
-    def_getter_key(scope, global, &h, rp, fctx, "duplex", cb_req_getter, t2);
-    def_getter_key(
-        scope,
-        global,
-        &h,
-        rp,
-        fctx,
-        "isHistoryNavigation",
-        cb_req_getter,
-        t3,
-    );
-    def_getter_key(scope, global, &h, rp, fctx, "bodyUsed", cb_req_getter, t5);
+    def_getter_key(scope, &h, rp, "duplex", cb_req_getter, t2);
+    def_getter_key(scope, &h, rp, "isHistoryNavigation", cb_req_getter, t3);
+    def_getter_key(scope, &h, rp, "bodyUsed", cb_req_getter, t5);
     def_body_methods(scope, global, rp, fctx, 0);
-    def_getter_key(
-        scope,
-        global,
-        &h,
-        rp,
-        fctx,
-        "targetAddressSpace",
-        cb_req_getter,
-        t4,
-    );
-    def_getter_key(
-        scope,
-        global,
-        &h,
-        rp,
-        fctx,
-        "isReloadNavigation",
-        cb_req_getter,
-        t3,
-    );
-    def_getter_key(scope, global, &h, rp, fctx, "body", cb_req_getter, t6);
+    def_getter_key(scope, &h, rp, "targetAddressSpace", cb_req_getter, t4);
+    def_getter_key(scope, &h, rp, "isReloadNavigation", cb_req_getter, t3);
+    def_getter_key(scope, &h, rp, "body", cb_req_getter, t6);
     {
         let t = v8::Array::new(scope, 3);
         t.set_index(scope, 0, v8::Integer::new(scope, 0).into());
@@ -1125,11 +1063,15 @@ pub fn install_fetchapi_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
         t.set_index(scope, 2, fctx.into());
         let sl = alloc_patch_slot(scope, global, t.into());
         define_method_on(scope, rp, "bytes", 0, cb_body_async_method, Some(sl));
-        let p = v8::Array::new(scope, 2);
-        p.set_index(scope, 0, v8::Integer::new(scope, 0).into());
-        p.set_index(scope, 1, fctx.into());
-        let sl2 = alloc_patch_slot(scope, global, p.into());
-        define_method_on(scope, rp, "textStream", 0, cb_body_textstream, Some(sl2));
+        let tag_req: Local<v8::Value> = v8::Integer::new(scope, 0).into();
+        define_method_on(
+            scope,
+            rp,
+            "textStream",
+            0,
+            cb_body_textstream,
+            Some(tag_req),
+        );
     }
     seal_iface(scope, req_ctor, rp);
 
@@ -1139,21 +1081,21 @@ pub fn install_fetchapi_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
     else {
         return;
     };
-    fctx.set_index(scope, 4, sp.into());
+    fctx.set_index(scope, 2, sp.into());
     for m in ["type", "url", "redirected", "status"] {
         let mk: Local<v8::Value> = v8::String::new(scope, m).unwrap().into();
-        def_getter_key(scope, global, &h, sp, fctx, m, cb_res_getter, mk);
+        def_getter_key(scope, &h, sp, m, cb_res_getter, mk);
     }
     let rt1: Local<v8::Value> = v8::Integer::new(scope, 1).into();
     let rt2: Local<v8::Value> = v8::Integer::new(scope, 2).into();
     let rt3: Local<v8::Value> = v8::Integer::new(scope, 3).into();
-    def_getter_key(scope, global, &h, sp, fctx, "ok", cb_res_getter, rt1);
+    def_getter_key(scope, &h, sp, "ok", cb_res_getter, rt1);
     for m in ["statusText", "headers"] {
         let mk: Local<v8::Value> = v8::String::new(scope, m).unwrap().into();
-        def_getter_key(scope, global, &h, sp, fctx, m, cb_res_getter, mk);
+        def_getter_key(scope, &h, sp, m, cb_res_getter, mk);
     }
-    def_getter_key(scope, global, &h, sp, fctx, "body", cb_res_getter, rt2);
-    def_getter_key(scope, global, &h, sp, fctx, "bodyUsed", cb_res_getter, rt3);
+    def_getter_key(scope, &h, sp, "body", cb_res_getter, rt2);
+    def_getter_key(scope, &h, sp, "bodyUsed", cb_res_getter, rt3);
     def_body_methods(scope, global, sp, fctx, 1);
     {
         let t = v8::Array::new(scope, 3);
@@ -1162,11 +1104,15 @@ pub fn install_fetchapi_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
         t.set_index(scope, 2, fctx.into());
         let sl = alloc_patch_slot(scope, global, t.into());
         define_method_on(scope, sp, "bytes", 0, cb_body_async_method, Some(sl));
-        let p = v8::Array::new(scope, 2);
-        p.set_index(scope, 0, v8::Integer::new(scope, 1).into());
-        p.set_index(scope, 1, fctx.into());
-        let sl2 = alloc_patch_slot(scope, global, p.into());
-        define_method_on(scope, sp, "textStream", 0, cb_body_textstream, Some(sl2));
+        let tag_res: Local<v8::Value> = v8::Integer::new(scope, 1).into();
+        define_method_on(
+            scope,
+            sp,
+            "textStream",
+            0,
+            cb_body_textstream,
+            Some(tag_res),
+        );
     }
     seal_iface(scope, res_ctor, sp);
 
@@ -1195,11 +1141,16 @@ pub fn install_fetchapi_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
         Some(fctx_slot),
     );
 
-    for (name, len, cb) in [
-        ("__diting_mkResponse", 2, cb_mk_response as RawCb),
-        ("__diting_reqTake", 1, cb_req_take as RawCb),
+    for (name, len, cb, data) in [
+        (
+            "__diting_mkResponse",
+            2,
+            cb_mk_response as RawCb,
+            Some(fctx_slot),
+        ),
+        ("__diting_reqTake", 1, cb_req_take as RawCb, None),
     ] {
-        if let Some(f) = make_native_fn(scope, cb, name, len, Some(fctx_slot)) {
+        if let Some(f) = make_native_fn(scope, cb, name, len, data) {
             let k = v8::String::new(scope, name).unwrap();
             let _ =
                 global.define_own_property(scope, k.into(), f.into(), PropertyAttribute::DONT_ENUM);

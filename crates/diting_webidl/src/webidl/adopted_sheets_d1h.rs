@@ -14,13 +14,46 @@ use super::css_rules_parse_d1m::{contains_bare_host, parse_array_index, replace_
 use super::cssom_sheets_d1h::read_slot_obj;
 use super::dom_shims_d1c::install_hidden_val;
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_fn};
-use super::finalize_window::{wm_get, wm_set};
-use super::tail_dom_canvas::{alloc_patch_slot, new_wm};
+use super::tail_dom_canvas::alloc_patch_slot;
 use super::v8_util::{
-    as_arr, as_fn, as_obj, as_set, idx_arr, idx_i32, idx_obj, idx_u32, prop_arr, prop_bool,
+    as_arr, as_fn, as_obj, as_set, idx_arr, idx_i32, idx_obj, idx_u32, istr, prop_arr, prop_bool,
     prop_fn, prop_i32, prop_map, prop_obj, prop_set, prop_str, prop_u32, set_prop_i32,
     set_prop_str, webidl_cb,
 };
+
+fn adopted_cache_priv<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
+    let k = istr(scope, b"diting:adopted_sheet_cache");
+    v8::Private::for_api(scope, Some(k))
+}
+
+fn adopted_cache_get<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    state: Local<'_, v8::Object>,
+    sheet: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    let epoch = prop_i32(scope, state, "cacheEpoch").unwrap_or(0);
+    let pk = adopted_cache_priv(scope);
+    let pair = sheet.get_private(scope, pk).and_then(as_arr)?;
+    if idx_i32(scope, pair, 0)? == epoch {
+        idx_obj(scope, pair, 1)
+    } else {
+        None
+    }
+}
+
+fn adopted_cache_set(
+    scope: &mut v8::PinScope<'_, '_>,
+    state: Local<'_, v8::Object>,
+    sheet: Local<'_, v8::Object>,
+    info: Local<'_, v8::Object>,
+) {
+    let epoch = prop_i32(scope, state, "cacheEpoch").unwrap_or(0);
+    let pair = v8::Array::new(scope, 2);
+    pair.set_index(scope, 0, v8::Integer::new(scope, epoch).into());
+    pair.set_index(scope, 1, info.into());
+    let pk = adopted_cache_priv(scope);
+    let _ = sheet.set_private(scope, pk, pair.into());
+}
 
 fn adopted_token_for_host_rules(
     scope: &mut v8::PinScope<'_, '_>,
@@ -50,11 +83,8 @@ fn adopted_analyze_sheet<'s>(
     state: Local<'_, v8::Object>,
     sheet: Local<'s, v8::Object>,
 ) -> Local<'s, v8::Object> {
-    let cache = prop_obj(scope, state, "sheetCache");
-    if let Some(c) = cache {
-        if let Some(hit) = wm_get(scope, c, sheet.into()).and_then(as_obj) {
-            return hit;
-        }
+    if let Some(hit) = adopted_cache_get(scope, state, sheet) {
+        return hit;
     }
     let base_url_opt = prop_bool(scope, sheet, "_constructed")
         .then(|| prop_str(scope, sheet, "_baseURL").filter(|s| !s.is_empty()))
@@ -138,9 +168,7 @@ fn adopted_analyze_sheet<'s>(
     set_prop(scope, info, "shadowHostLines", shadow_host_arr.into());
     set_prop(scope, info, "shadowScopedLines", shadow_scoped_arr.into());
     set_prop(scope, info, "shadowScopedText", sst.into());
-    if let Some(c) = cache {
-        wm_set(scope, c, sheet.into(), info.into());
-    }
+    adopted_cache_set(scope, state, sheet, info);
     info
 }
 
@@ -504,15 +532,12 @@ fn adopted_resync_single_sheet<'s>(
     state: Local<'s, v8::Object>,
     sh: Local<'s, v8::Object>,
 ) {
-    let prev_had_host = prop_obj(scope, state, "sheetCache")
-        .and_then(|c| {
-            let old = wm_get(scope, c, sh.into()).and_then(as_obj);
-            let _ = call_method(scope, c, "delete", &[sh.into()]);
-            old
-        })
+    let prev_had_host = adopted_cache_get(scope, state, sh)
         .and_then(|info| get_prop(scope, info, "token"))
         .filter(|v| v.is_string())
         .is_some_and(|v| !v.to_rust_string_lossy(scope).is_empty());
+    let pk = adopted_cache_priv(scope);
+    let _ = sh.delete_private(scope, pk);
 
     let Some(owners_set) = prop_map(scope, state, "sheetOwners")
         .and_then(|m| m.get(scope, sh.into()))
@@ -566,8 +591,11 @@ webidl_cb!(pub(super) fn cb_adopted_resync(scope, global, args) {
             adopted_resync_single_sheet(scope, global, state, sh);
             return;
         }
-    } else if let Some(fresh) = new_wm(scope, global) {
-        set_prop(scope, state, "sheetCache", fresh.into());
+    } else {
+        let next_epoch = prop_i32(scope, state, "cacheEpoch")
+            .unwrap_or(0)
+            .wrapping_add(1);
+        set_prop_i32(scope, state, "cacheEpoch", next_epoch);
     }
     let has_owners = prop_set(scope, state, "owners")
         .map(|s| s.size() > 0)
@@ -1123,9 +1151,6 @@ webidl_cb!(
 );
 
 pub fn install_adopted_sheets(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    let Some(sheet_cache) = new_wm(scope, global) else {
-        return;
-    };
     let state = v8::Object::new(scope);
     let owners = v8::Set::new(scope);
     let sheet_owners = v8::Map::new(scope);
@@ -1139,9 +1164,9 @@ pub fn install_adopted_sheets(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
     set_prop(scope, state, "owners", owners.into());
     set_prop(scope, state, "sheetOwners", sheet_owners.into());
     set_prop(scope, state, "resyncGen", zero.into());
+    set_prop(scope, state, "cacheEpoch", zero.into());
     set_prop(scope, state, "hostSeq", zero.into());
     set_prop(scope, state, "hostGroupTokens", host_tokens.into());
-    set_prop(scope, state, "sheetCache", sheet_cache.into());
     set_prop(scope, state, "activeDocSheets", active_doc.into());
     set_prop(scope, state, "activeShadowSheets", active_shadow.into());
     set_prop(

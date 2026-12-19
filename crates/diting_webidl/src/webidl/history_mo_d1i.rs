@@ -9,8 +9,7 @@ use v8::{self, FunctionCallbackArguments, Local, ReturnValue};
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::convert::{throw_dom_exception, throw_type_error};
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_ctor, mk_fn};
-use super::finalize_window::{wm_get, wm_set};
-use super::tail_dom_canvas::{alloc_patch_slot, define_method_on, new_wm};
+use super::tail_dom_canvas::{alloc_patch_slot, define_method_on};
 
 crate::webidl::v8_util::ext_refs!(=>
     cb_hist_sync_css_target, cb_hist_length_get, cb_hist_state_get, cb_hist_push_state,
@@ -744,20 +743,29 @@ fn mo_build_records_impl<'s>(
     super::intersection_api::observer_cache::mo_build_records_impl(scope, global, payloads, cache)
 }
 
-webidl_cb!(fn cb_mo_ctor(scope, global, args) {
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
-    let Some(wm) = read_slot_obj(scope, global, slot) else {
-        return;
-    };
+fn mo_priv<'s>(scope: &mut v8::PinScope<'s, '_>, name: &'static [u8]) -> Local<'s, v8::Private> {
+    let k = v8::String::new_from_one_byte(scope, name, v8::NewStringType::Internalized).unwrap();
+    v8::Private::for_api(scope, Some(k))
+}
+
+fn mo_get_id<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    obs: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Value>> {
+    let pk = mo_priv(scope, b"diting:mo_id");
+    obs.get_private(scope, pk).filter(|v| v.is_number())
+}
+
+webidl_cb!(fn cb_mo_ctor(scope, args) {
     let Some(moid_i) = crate::dom_core::with_dom_core_ref(scope, |c| c.mo_new()) else {
         return;
     };
     let moid: Local<v8::Value> = v8::Integer::new(scope, moid_i).into();
     let this = args.this();
-    let st = v8::Object::new(scope);
-    set_prop(scope, st, "callback", args.get(0));
-    set_prop(scope, st, "moid", moid);
-    wm_set(scope, wm, this.into(), st.into());
+    let pk_id = mo_priv(scope, b"diting:mo_id");
+    let pk_cb = mo_priv(scope, b"diting:mo_cb");
+    let _ = this.set_private(scope, pk_id, moid);
+    let _ = this.set_private(scope, pk_cb, args.get(0));
 });
 
 webidl_cb!(fn cb_mo_observe(scope, args) {
@@ -771,7 +779,6 @@ webidl_cb!(fn cb_mo_observe(scope, args) {
         return;
     }
     let global = scope.get_current_context().global(scope);
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
     let target_v = args.get(0);
     let target_nid = as_obj(target_v).and_then(|o| {
         crate::dom_wrapper::dom_node_nid_opt(scope, o)
@@ -884,11 +891,7 @@ webidl_cb!(fn cb_mo_observe(scope, args) {
         }
         None => None,
     };
-    let Some(moid) = read_slot_obj(scope, global, slot)
-        .and_then(|wm| wm_get(scope, wm, args.this().into()))
-        .and_then(as_obj)
-        .and_then(|st| get_prop(scope, st, "moid"))
-    else {
+    let Some(moid) = mo_get_id(scope, args.this()) else {
         return;
     };
     let Some(moid_u) = moid.uint32_value(scope) else {
@@ -925,12 +928,7 @@ webidl_cb!(fn cb_mo_observe(scope, args) {
 });
 
 webidl_cb!(fn cb_mo_disconnect(scope, global, args) {
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
-    let Some(moid) = read_slot_obj(scope, global, slot)
-        .and_then(|wm| wm_get(scope, wm, args.this().into()))
-        .and_then(as_obj)
-        .and_then(|st| get_prop(scope, st, "moid"))
-    else {
+    let Some(moid) = mo_get_id(scope, args.this()) else {
         return;
     };
     if let Some(by_id) = prop_map(scope, global, "__moById") {
@@ -947,12 +945,7 @@ webidl_cb!(fn cb_mo_disconnect(scope, global, args) {
 });
 
 webidl_cb!(fn cb_mo_take_records(scope, global, args, mut rv) {
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
-    let Some(moid) = read_slot_obj(scope, global, slot)
-        .and_then(|wm| wm_get(scope, wm, args.this().into()))
-        .and_then(as_obj)
-        .and_then(|st| get_prop(scope, st, "moid"))
-    else {
+    let Some(moid) = mo_get_id(scope, args.this()) else {
         rv.set(v8::Array::new(scope, 0).into());
         return;
     };
@@ -967,8 +960,7 @@ webidl_cb!(fn cb_mo_take_records(scope, global, args, mut rv) {
     rv.set(recs.into());
 });
 
-webidl_cb!(fn cb_mo_flush(scope, global, args) {
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
+webidl_cb!(fn cb_mo_flush(scope, global, _) {
     set_prop_bool(scope, global, "__moFlushArmed", false);
     let batches =
         crate::dom_core::with_dom_core_ref(scope, |c| c.mo_flush_drain()).unwrap_or_default();
@@ -978,9 +970,7 @@ webidl_cb!(fn cb_mo_flush(scope, global, args) {
     let Some(by_id) = prop_map(scope, global, "__moById") else {
         return;
     };
-    let Some(wm) = read_slot_obj(scope, global, slot) else {
-        return;
-    };
+    let pk_cb = mo_priv(scope, b"diting:mo_cb");
     let mut shared_cache = std::collections::HashMap::new();
     for batch in &batches {
         let m_id: Local<v8::Value> = v8::Integer::new(scope, batch.moid as i32).into();
@@ -1000,11 +990,7 @@ webidl_cb!(fn cb_mo_flush(scope, global, args) {
                 &mut shared_cache,
             )
         };
-        let cb_opt = wm_get(scope, wm, obs.into())
-            .and_then(as_obj)
-            .and_then(|st| get_prop(scope, st, "callback"))
-            .and_then(as_fn);
-        let Some(cb) = cb_opt else {
+        let Some(cb) = obs.get_private(scope, pk_cb).and_then(as_fn) else {
             continue;
         };
         let caught: Option<Local<v8::Value>> = {
@@ -1108,11 +1094,6 @@ webidl_cb!(fn cb_notify_mutation(scope, global, args) {
 });
 
 pub fn install_mutation_observer(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    let Some(wm) = new_wm(scope, global) else {
-        return;
-    };
-    let slot = alloc_patch_slot(scope, global, wm.into());
-    let slot_v: Local<v8::Value> = v8::Integer::new(scope, slot).into();
     let undef: Local<v8::Value> = v8::undefined(scope).into();
 
     let by_id = v8::Map::new(scope);
@@ -1122,31 +1103,17 @@ pub fn install_mutation_observer(scope: &mut v8::PinScope<'_, '_>, global: Local
     set_prop(scope, global, "__moCount", zero.into());
     set_prop(scope, global, "__moFlushArmed", fl.into());
 
-    let ctor = mk_ctor(scope, cb_mo_ctor, "MutationObserver", 1, slot_v);
+    let ctor = mk_ctor(scope, cb_mo_ctor, "MutationObserver", 1, undef);
     if let Some(proto) = prop_obj(scope, ctor.into(), "prototype") {
-        define_method_on(scope, proto, "observe", cb_mo_observe, 2, Some(slot_v));
-        define_method_on(
-            scope,
-            proto,
-            "disconnect",
-            cb_mo_disconnect,
-            0,
-            Some(slot_v),
-        );
-        define_method_on(
-            scope,
-            proto,
-            "takeRecords",
-            cb_mo_take_records,
-            0,
-            Some(slot_v),
-        );
+        define_method_on(scope, proto, "observe", cb_mo_observe, 2, None);
+        define_method_on(scope, proto, "disconnect", cb_mo_disconnect, 0, None);
+        define_method_on(scope, proto, "takeRecords", cb_mo_take_records, 0, None);
     }
     set_prop(scope, global, "MutationObserver", ctor.into());
     set_prop(scope, global, "WebKitMutationObserver", ctor.into());
     let _ = call_global(scope, global, "__diting_markNative", &[ctor.into()]);
 
-    let f_flush = mk_fn(scope, cb_mo_flush, "__moFlush", 0, slot_v);
+    let f_flush = mk_fn(scope, cb_mo_flush, "__moFlush", 0, undef);
     let f_arm = mk_fn(scope, cb_mo_arm, "__moArm", 0, undef);
     let f_build = mk_fn(scope, cb_mo_build_records, "__moBuildRecords", 2, undef);
     let f_notify = mk_fn(scope, cb_notify_mutation, "__notifyMutation", 8, undef);

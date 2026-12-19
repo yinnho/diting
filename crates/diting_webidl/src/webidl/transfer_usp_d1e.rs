@@ -7,17 +7,17 @@
 use v8::{self, Local};
 
 use super::blob_form_d1e::{
-    call_global, call_method, def_named_accessor, define_to_string_tag_getter, form_data_push_pair,
-    get_prop, make_pair_iterator, set_prop, v8_str,
+    call_global, call_method, def_named_accessor, define_to_string_tag_getter, get_prop, set_prop,
+    v8_str,
 };
 use super::convert::{throw_type_error, usv_string};
 use super::dom_shims_d1c::install_hidden_val;
 use super::finalize_window::make_native_fn;
 use super::tail_chrome157::make_ctor;
 use super::tail_dom_canvas::define_method_on;
-use super::v8_util::{
-    as_arr, as_fn, as_obj, prop_bool, prop_obj, prop_to_str, set_prop_i32, webidl_cb,
-};
+use super::v8_util::{as_arr, as_fn, as_obj, istr, prop_bool, prop_obj, prop_to_str, webidl_cb};
+use crate::arena::{get_arena_handle, set_arena_handle, ArenaHandle};
+use crate::realm_state::{ensure_realm_from_scope, realm_from_scope};
 use std::collections::HashMap;
 
 crate::webidl::v8_util::ext_refs!(=>
@@ -26,7 +26,7 @@ crate::webidl::v8_util::ext_refs!(=>
     cb_dt_set_drag_image, cb_hexv, cb_usp_ctor, cb_usp_decode, cb_usp_parse_string,
     cb_usp_set_from_string, cb_usp_notify, cb_usp_append, cb_usp_get, cb_usp_get_all,
     cb_usp_set, cb_usp_delete, cb_usp_has, cb_usp_sort, cb_usp_size_get, cb_usp_to_string,
-    cb_usp_for_each, cb_usp_entries, cb_usp_keys, cb_usp_values,
+    cb_usp_for_each, cb_usp_entries, cb_usp_keys, cb_usp_values, cb_usp_iter_next,
 );
 
 // ============================================================================
@@ -286,32 +286,123 @@ webidl_cb!(fn cb_hexv(scope, args, mut rv) {
     rv.set_int32(res);
 });
 
-fn get_usp_pairs<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    this: Local<'_, v8::Object>,
-) -> Option<Local<'s, v8::Array>> {
-    let pk = v8_str(scope, "_p");
-    if this.has_own_property(scope, pk.into()) != Some(true) {
-        return None;
-    }
-    let v = this.get(scope, pk.into())?;
-    as_arr(v)
+/// Native Rust backing state for `URLSearchParams` (stored in
+/// `WebidlRealmState::url_search_params`; zero V8 nested `[k,v]` arrays).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct UrlSearchParamsState {
+    pub(crate) pairs: Vec<(String, String)>,
 }
 
-fn get_usp_pairs_checked<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
+/// Native Rust backing state for a live `URLSearchParams` iterator.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct UspIterState {
+    pub(crate) usp: ArenaHandle,
+    pub(crate) index: usize,
+    pub(crate) kind: u8, // 0=entries, 1=keys, 2=values
+    pub(crate) done: bool,
+}
+
+#[inline]
+fn usp_handle_priv<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
+    let k = istr(scope, b"diting:usp_h");
+    v8::Private::for_api(scope, Some(k))
+}
+
+#[inline]
+fn usp_url_priv<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
+    let k = istr(scope, b"diting:usp_url");
+    v8::Private::for_api(scope, Some(k))
+}
+
+#[inline]
+fn usp_iter_priv<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
+    let k = istr(scope, b"diting:usp_iter_h");
+    v8::Private::for_api(scope, Some(k))
+}
+
+#[inline]
+fn usp_handle(
+    scope: &mut v8::PinScope<'_, '_>,
     this: Local<'_, v8::Object>,
-) -> Option<Local<'s, v8::Array>> {
-    if let Some(p) = get_usp_pairs(scope, this) {
-        return Some(p);
+) -> Option<ArenaHandle> {
+    let pk = usp_handle_priv(scope);
+    get_arena_handle(scope, this, pk)
+}
+
+#[inline]
+fn usp_handle_checked(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<'_, v8::Object>,
+) -> Option<ArenaHandle> {
+    if let Some(h) = usp_handle(scope, this) {
+        return Some(h);
     }
     throw_type_error(scope, "Illegal invocation");
     None
 }
 
+fn with_usp<R>(
+    scope: &v8::PinScope<'_, '_>,
+    h: ArenaHandle,
+    f: impl FnOnce(&UrlSearchParamsState) -> R,
+) -> Option<R> {
+    let realm = realm_from_scope(scope)?;
+    let arena = realm.url_search_params.borrow();
+    arena.get(h).map(f)
+}
+
+fn with_usp_mut<R>(
+    scope: &v8::PinScope<'_, '_>,
+    h: ArenaHandle,
+    f: impl FnOnce(&mut UrlSearchParamsState) -> R,
+) -> Option<R> {
+    let realm = realm_from_scope(scope)?;
+    let mut arena = realm.url_search_params.borrow_mut();
+    arena.get_mut(h).map(f)
+}
+
+pub(super) fn usp_bind_url(
+    scope: &mut v8::PinScope<'_, '_>,
+    sp: Local<'_, v8::Object>,
+    url: Local<'_, v8::Object>,
+) {
+    let pk = usp_url_priv(scope);
+    let _ = sp.set_private(scope, pk, url.into());
+}
+
+pub(super) fn usp_set_from_string_native(
+    scope: &mut v8::PinScope<'_, '_>,
+    sp: Local<'_, v8::Object>,
+    raw: &str,
+) {
+    let Some(h) = usp_handle(scope, sp) else {
+        return;
+    };
+    let mut pairs = Vec::new();
+    usp_parse_into_vec(&mut pairs, raw);
+    let _ = with_usp_mut(scope, h, |st| st.pairs = pairs);
+}
+
+fn usp_parse_into_vec(pairs: &mut Vec<(String, String)>, raw: &str) {
+    let s = raw.strip_prefix('?').unwrap_or(raw);
+    if s.is_empty() {
+        return;
+    }
+    for pair in s.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = match pair.find('=') {
+            None => (pair, ""),
+            Some(i) => (&pair[..i], &pair[i + 1..]),
+        };
+        pairs.push((form_decode_str(k), form_decode_str(v)));
+    }
+}
+
 fn usp_init_from_iterable(
     scope: &mut v8::PinScope<'_, '_>,
-    p: Local<'_, v8::Array>,
+    pairs: &mut Vec<(String, String)>,
     init: Local<'_, v8::Value>,
     iter_fn_v: Local<'_, v8::Value>,
 ) -> bool {
@@ -386,15 +477,13 @@ fn usp_init_from_iterable(
         let Some(v_s) = usv_string(scope, pair_items[1], pre) else {
             return false;
         };
-        let k_v = v8_str(scope, &k_s);
-        let v_v = v8_str(scope, &v_s);
-        form_data_push_pair(scope, p, k_v.into(), v_v.into());
+        pairs.push((k_s, v_s));
     }
 }
 
 fn usp_init_from_record(
     scope: &mut v8::PinScope<'_, '_>,
-    p: Local<'_, v8::Array>,
+    pairs: &mut Vec<(String, String)>,
     init_obj: Local<'_, v8::Object>,
 ) -> bool {
     let Some(keys) = init_obj.get_own_property_names(scope, v8::GetPropertyNamesArgs::default())
@@ -402,7 +491,6 @@ fn usp_init_from_record(
         return false;
     };
     let pre = "Failed to construct 'URLSearchParams'";
-    let mut pairs: Vec<(String, String)> = Vec::with_capacity(keys.length() as usize);
     let mut index_by_key: HashMap<String, usize> = HashMap::new();
     for i in 0..keys.length() {
         if let Some(k) = keys.get_index(scope, i) {
@@ -423,74 +511,32 @@ fn usp_init_from_record(
             }
         }
     }
-    for (k_s, v_s) in pairs {
-        let k_v = v8_str(scope, &k_s);
-        let v_v = v8_str(scope, &v_s);
-        form_data_push_pair(scope, p, k_v.into(), v_v.into());
-    }
     true
 }
 
-fn usp_parse_string_into(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8::Object>, raw: &str) {
-    let Some(p) = get_usp_pairs(scope, this) else {
-        return;
-    };
-    let s = raw.strip_prefix('?').unwrap_or(raw);
-    if s.is_empty() {
-        return;
-    }
-    for pair in s.split('&') {
-        if pair.is_empty() {
-            continue;
-        }
-        let (k, v) = match pair.find('=') {
-            None => (pair, ""),
-            Some(i) => (&pair[..i], &pair[i + 1..]),
-        };
-        let dk = v8_str(scope, &form_decode_str(k));
-        let dv = v8_str(scope, &form_decode_str(v));
-        form_data_push_pair(scope, p, dk.into(), dv.into());
-    }
-}
-
-fn usp_serialize(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8::Object>) -> String {
-    let Some(p) = get_usp_pairs(scope, this) else {
-        return String::new();
-    };
-    let len = p.length();
+fn usp_serialize_pairs(pairs: &[(String, String)]) -> String {
     let mut out = String::new();
-    for i in 0..len {
-        if let Some(pair_v) = p.get_index(scope, i) {
-            if let Some(pair) = as_obj(pair_v) {
-                if i > 0 {
-                    out.push('&');
-                }
-                let k = pair
-                    .get_index(scope, 0)
-                    .and_then(|v| v.to_string(scope))
-                    .map(|s| s.to_rust_string_lossy(scope))
-                    .unwrap_or_default();
-                let v = pair
-                    .get_index(scope, 1)
-                    .and_then(|v| v.to_string(scope))
-                    .map(|s| s.to_rust_string_lossy(scope))
-                    .unwrap_or_default();
-                out.push_str(&form_encode_str(&k));
-                out.push('=');
-                out.push_str(&form_encode_str(&v));
-            }
+    for (i, (k, v)) in pairs.iter().enumerate() {
+        if i > 0 {
+            out.push('&');
         }
+        out.push_str(&form_encode_str(k));
+        out.push('=');
+        out.push_str(&form_encode_str(v));
     }
     out
 }
 
-fn usp_notify(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8::Object>) {
-    if let Some(u_v) = get_prop(scope, this, "_url") {
-        if let Some(u) = as_obj(u_v) {
-            let s = usp_serialize(scope, this);
-            let sv = v8_str(scope, &s);
-            let _ = call_method(scope, u, "_updateSearch", &[sv.into()]);
-        }
+fn usp_notify(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8::Object>, h: ArenaHandle) {
+    let upk = usp_url_priv(scope);
+    let url_v = this
+        .get_private(scope, upk)
+        .filter(|v| v.is_object())
+        .or_else(|| get_prop(scope, this, "_url").filter(|v| v.is_object()));
+    if let Some(u) = url_v.and_then(as_obj) {
+        let s = with_usp(scope, h, |st| usp_serialize_pairs(&st.pairs)).unwrap_or_default();
+        let sv = v8_str(scope, &s);
+        let _ = call_method(scope, u, "_updateSearch", &[sv.into()]);
     }
 }
 
@@ -502,13 +548,8 @@ webidl_cb!(fn cb_usp_ctor(scope, args, mut rv) {
         );
         return;
     }
-    let global = scope.get_current_context().global(scope);
     let this = args.this();
-    let p = v8::Array::new(scope, 0);
-    set_prop(scope, this, "_p", p.into());
-    let null_v = v8::null(scope);
-    set_prop(scope, this, "_url", null_v.into());
-
+    let mut pairs: Vec<(String, String)> = Vec::new();
     let init = args.get(0);
     if !init.is_undefined() {
         if let Some(init_obj) = as_obj(init) {
@@ -517,20 +558,27 @@ webidl_cb!(fn cb_usp_ctor(scope, args, mut rv) {
                 return;
             };
             if !iter_prop.is_null_or_undefined() {
-                if !usp_init_from_iterable(scope, p, init, iter_prop) {
+                if !usp_init_from_iterable(scope, &mut pairs, init, iter_prop) {
                     return;
                 }
-            } else if !usp_init_from_record(scope, p, init_obj) {
+            } else if !usp_init_from_record(scope, &mut pairs, init_obj) {
                 return;
             }
         } else {
             let Some(s) = usv_string(scope, init, "Failed to construct 'URLSearchParams'") else {
                 return;
             };
-            usp_parse_string_into(scope, this, &s);
+            usp_parse_into_vec(&mut pairs, &s);
         }
     }
-    let _ = call_global(scope, global, "__hideOwn", &[this.into()]);
+    if let Some(realm) = ensure_realm_from_scope(scope) {
+        let h = realm
+            .url_search_params
+            .borrow_mut()
+            .alloc(scope, this, UrlSearchParamsState { pairs });
+        let pk = usp_handle_priv(scope);
+        set_arena_handle(scope, this, pk, h);
+    }
     rv.set(this.into());
 });
 
@@ -543,28 +591,29 @@ webidl_cb!(fn cb_usp_decode(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_usp_parse_string(scope, args) {
+    let Some(h) = usp_handle(scope, args.this()) else {
+        return;
+    };
     let Some(s) = args.get(0).to_string(scope) else {
         return;
     };
     let raw = s.to_rust_string_lossy(scope);
-    usp_parse_string_into(scope, args.this(), &raw);
+    let _ = with_usp_mut(scope, h, |st| usp_parse_into_vec(&mut st.pairs, &raw));
 });
 
 webidl_cb!(fn cb_usp_set_from_string(scope, args) {
-    let this = args.this();
-    let Some(p) = get_usp_pairs(scope, this) else {
-        return;
-    };
-    set_prop_i32(scope, p.into(), "length", 0);
     let Some(s) = args.get(0).to_string(scope) else {
         return;
     };
     let raw = s.to_rust_string_lossy(scope);
-    usp_parse_string_into(scope, this, &raw);
+    usp_set_from_string_native(scope, args.this(), &raw);
 });
 
 webidl_cb!(fn cb_usp_notify(scope, args) {
-    usp_notify(scope, args.this());
+    let this = args.this();
+    if let Some(h) = usp_handle(scope, this) {
+        usp_notify(scope, this, h);
+    }
 });
 
 webidl_cb!(fn cb_usp_append(scope, args) {
@@ -578,7 +627,7 @@ webidl_cb!(fn cb_usp_append(scope, args) {
         return;
     }
     let this = args.this();
-    let Some(p) = get_usp_pairs_checked(scope, this) else {
+    let Some(h) = usp_handle_checked(scope, this) else {
         return;
     };
     let pre = "Failed to execute 'append' on 'URLSearchParams'";
@@ -588,17 +637,15 @@ webidl_cb!(fn cb_usp_append(scope, args) {
     let Some(vs) = usv_string(scope, args.get(1), pre) else {
         return;
     };
-    let k = v8_str(scope, &ks);
-    let v = v8_str(scope, &vs);
-    form_data_push_pair(scope, p, k.into(), v.into());
-    usp_notify(scope, this);
+    let _ = with_usp_mut(scope, h, |st| st.pairs.push((ks, vs)));
+    usp_notify(scope, this, h);
 });
 
 webidl_cb!(fn cb_usp_get(scope, args, mut rv) {
     if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "URLSearchParams", "get") {
         return;
     }
-    let Some(p) = get_usp_pairs_checked(scope, args.this()) else {
+    let Some(h) = usp_handle_checked(scope, args.this()) else {
         return;
     };
     let Some(ks) = usv_string(
@@ -608,22 +655,17 @@ webidl_cb!(fn cb_usp_get(scope, args, mut rv) {
     ) else {
         return;
     };
-    let k = v8_str(scope, &ks);
-    for i in 0..p.length() {
-        if let Some(pair_v) = p.get_index(scope, i) {
-            if let Some(pair) = as_obj(pair_v) {
-                if let Some(pk) = pair.get_index(scope, 0) {
-                    if pk.strict_equals(k.into()) {
-                        if let Some(pv) = pair.get_index(scope, 1) {
-                            rv.set(pv);
-                            return;
-                        }
-                    }
-                }
-            }
-        }
+    let found = with_usp(scope, h, |st| {
+        st.pairs
+            .iter()
+            .find(|(k, _)| k == &ks)
+            .map(|(_, v)| v.clone())
+    })
+    .flatten();
+    match found {
+        Some(v) => rv.set(v8_str(scope, &v).into()),
+        None => rv.set_null(),
     }
-    rv.set_null();
 });
 
 webidl_cb!(fn cb_usp_get_all(scope, args, mut rv) {
@@ -636,7 +678,7 @@ webidl_cb!(fn cb_usp_get_all(scope, args, mut rv) {
     ) {
         return;
     }
-    let Some(p) = get_usp_pairs_checked(scope, args.this()) else {
+    let Some(h) = usp_handle_checked(scope, args.this()) else {
         return;
     };
     let Some(ks) = usv_string(
@@ -646,21 +688,15 @@ webidl_cb!(fn cb_usp_get_all(scope, args, mut rv) {
     ) else {
         return;
     };
-    let k = v8_str(scope, &ks);
-    let mut out = Vec::new();
-    for i in 0..p.length() {
-        if let Some(pair_v) = p.get_index(scope, i) {
-            if let Some(pair) = as_obj(pair_v) {
-                if let Some(pk) = pair.get_index(scope, 0) {
-                    if pk.strict_equals(k.into()) {
-                        if let Some(pv) = pair.get_index(scope, 1) {
-                            out.push(pv);
-                        }
-                    }
-                }
-            }
-        }
-    }
+    let matches: Vec<String> = with_usp(scope, h, |st| {
+        st.pairs
+            .iter()
+            .filter(|(k, _)| k == &ks)
+            .map(|(_, v)| v.clone())
+            .collect()
+    })
+    .unwrap_or_default();
+    let out: Vec<Local<'_, v8::Value>> = matches.iter().map(|v| v8_str(scope, v).into()).collect();
     rv.set(v8::Array::new_with_elements(scope, &out).into());
 });
 
@@ -669,7 +705,7 @@ webidl_cb!(fn cb_usp_set(scope, args) {
         return;
     }
     let this = args.this();
-    let Some(p) = get_usp_pairs_checked(scope, this) else {
+    let Some(h) = usp_handle_checked(scope, this) else {
         return;
     };
     let pre = "Failed to execute 'set' on 'URLSearchParams'";
@@ -679,37 +715,32 @@ webidl_cb!(fn cb_usp_set(scope, args) {
     let Some(vs) = usv_string(scope, args.get(1), pre) else {
         return;
     };
-    let k = v8_str(scope, &ks);
-    let v = v8_str(scope, &vs);
-    let mut done = false;
-    let mut out: Vec<Local<'_, v8::Value>> = Vec::new();
-    for i in 0..p.length() {
-        if let Some(pair_v) = p.get_index(scope, i) {
-            if let Some(pair) = as_obj(pair_v) {
-                if let Some(pk) = pair.get_index(scope, 0) {
-                    if pk.strict_equals(k.into()) {
-                        if !done {
-                            let np = v8::Array::new_with_elements(scope, &[k.into(), v.into()]);
-                            out.push(np.into());
-                            done = true;
-                        }
-                    } else {
-                        out.push(pair_v);
+    let _ = with_usp_mut(scope, h, |st| {
+        let mut replaced = false;
+        let mut write_idx = 0usize;
+        for read_idx in 0..st.pairs.len() {
+            if st.pairs[read_idx].0 == ks {
+                if !replaced {
+                    st.pairs[read_idx].1 = vs.clone();
+                    if write_idx != read_idx {
+                        st.pairs.swap(write_idx, read_idx);
                     }
+                    write_idx += 1;
+                    replaced = true;
                 }
+            } else {
+                if write_idx != read_idx {
+                    st.pairs.swap(write_idx, read_idx);
+                }
+                write_idx += 1;
             }
         }
-    }
-    if !done {
-        let np = v8::Array::new_with_elements(scope, &[k.into(), v.into()]);
-        out.push(np.into());
-    }
-    for (i, item) in out.iter().enumerate() {
-        let _ = p.set_index(scope, i as u32, *item);
-    }
-    let len_v = v8::Integer::new_from_unsigned(scope, out.len() as u32);
-    set_prop(scope, p.into(), "length", len_v.into());
-    usp_notify(scope, this);
+        st.pairs.truncate(write_idx);
+        if !replaced {
+            st.pairs.push((ks, vs));
+        }
+    });
+    usp_notify(scope, this, h);
 });
 
 webidl_cb!(fn cb_usp_delete(scope, args) {
@@ -723,136 +754,84 @@ webidl_cb!(fn cb_usp_delete(scope, args) {
         return;
     }
     let this = args.this();
-    let Some(p) = get_usp_pairs_checked(scope, this) else {
+    let Some(h) = usp_handle_checked(scope, this) else {
         return;
     };
     let pre = "Failed to execute 'delete' on 'URLSearchParams'";
     let Some(ks) = usv_string(scope, args.get(0), pre) else {
         return;
     };
-    let k = v8_str(scope, &ks);
     let v_arg = args.get(1);
-    let hv = !v_arg.is_undefined();
-    let v_str = if hv {
+    let v_opt = if !v_arg.is_undefined() {
         let Some(vs) = usv_string(scope, v_arg, pre) else {
             return;
         };
-        Some(v8_str(scope, &vs))
+        Some(vs)
     } else {
         None
     };
-    let mut out: Vec<Local<'_, v8::Value>> = Vec::new();
-    for i in 0..p.length() {
-        if let Some(pair_v) = p.get_index(scope, i) {
-            if let Some(pair) = as_obj(pair_v) {
-                if let Some(pk) = pair.get_index(scope, 0) {
-                    let remove = if let Some(vs) = v_str {
-                        pk.strict_equals(k.into())
-                            && pair
-                                .get_index(scope, 1)
-                                .is_some_and(|pv| pv.strict_equals(vs.into()))
-                    } else {
-                        pk.strict_equals(k.into())
-                    };
-                    if !remove {
-                        out.push(pair_v);
-                    }
-                }
-            }
+    let _ = with_usp_mut(scope, h, |st| {
+        if let Some(ref vs) = v_opt {
+            st.pairs.retain(|(k, v)| !(k == &ks && v == vs));
+        } else {
+            st.pairs.retain(|(k, _)| k != &ks);
         }
-    }
-    for (i, item) in out.iter().enumerate() {
-        let _ = p.set_index(scope, i as u32, *item);
-    }
-    let len_v = v8::Integer::new_from_unsigned(scope, out.len() as u32);
-    set_prop(scope, p.into(), "length", len_v.into());
-    usp_notify(scope, this);
+    });
+    usp_notify(scope, this, h);
 });
 
 webidl_cb!(fn cb_usp_has(scope, args, mut rv) {
     if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "URLSearchParams", "has") {
         return;
     }
-    let Some(p) = get_usp_pairs_checked(scope, args.this()) else {
+    let Some(h) = usp_handle_checked(scope, args.this()) else {
         return;
     };
     let pre = "Failed to execute 'has' on 'URLSearchParams'";
     let Some(ks) = usv_string(scope, args.get(0), pre) else {
         return;
     };
-    let k = v8_str(scope, &ks);
     let v_arg = args.get(1);
-    let hv = !v_arg.is_undefined();
-    let v_str = if hv {
+    let v_opt = if !v_arg.is_undefined() {
         let Some(vs) = usv_string(scope, v_arg, pre) else {
             return;
         };
-        Some(v8_str(scope, &vs))
+        Some(vs)
     } else {
         None
     };
-    for i in 0..p.length() {
-        if let Some(pair_v) = p.get_index(scope, i) {
-            if let Some(pair) = as_obj(pair_v) {
-                if let Some(pk) = pair.get_index(scope, 0) {
-                    let matched = if let Some(vs) = v_str {
-                        pk.strict_equals(k.into())
-                            && pair
-                                .get_index(scope, 1)
-                                .is_some_and(|pv| pv.strict_equals(vs.into()))
-                    } else {
-                        pk.strict_equals(k.into())
-                    };
-                    if matched {
-                        rv.set_bool(true);
-                        return;
-                    }
-                }
-            }
-        }
-    }
-    rv.set_bool(false);
+    let found = with_usp(scope, h, |st| match v_opt.as_deref() {
+        Some(vs) => st.pairs.iter().any(|(k, v)| k == &ks && v == vs),
+        None => st.pairs.iter().any(|(k, _)| k == &ks),
+    })
+    .unwrap_or(false);
+    rv.set_bool(found);
 });
 
 webidl_cb!(fn cb_usp_sort(scope, args) {
     let this = args.this();
-    let Some(p) = get_usp_pairs_checked(scope, this) else {
+    let Some(h) = usp_handle_checked(scope, this) else {
         return;
     };
-    let len = p.length();
-    let mut items: Vec<(Vec<u16>, Local<'_, v8::Value>)> =
-        Vec::with_capacity((len as usize).min(4_096));
-    for i in 0..len {
-        if let Some(pair_v) = p.get_index(scope, i) {
-            if let Some(pair) = as_obj(pair_v) {
-                let k_u16: Vec<u16> = pair
-                    .get_index(scope, 0)
-                    .and_then(|v| v.to_string(scope))
-                    .map(|s| s.to_rust_string_lossy(scope).encode_utf16().collect())
-                    .unwrap_or_default();
-                items.push((k_u16, pair_v));
-            }
-        }
-    }
-    items.sort_by(|a, b| a.0.cmp(&b.0));
-    for (i, (_, pair_v)) in items.into_iter().enumerate() {
-        let _ = p.set_index(scope, i as u32, pair_v);
-    }
-    usp_notify(scope, this);
+    let _ = with_usp_mut(scope, h, |st| {
+        st.pairs.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
+    });
+    usp_notify(scope, this, h);
 });
 
 webidl_cb!(fn cb_usp_size_get(scope, args, mut rv) {
-    let Some(p) = get_usp_pairs_checked(scope, args.this()) else {
+    let Some(h) = usp_handle_checked(scope, args.this()) else {
         return;
     };
-    rv.set_uint32(p.length());
+    let n = with_usp(scope, h, |st| st.pairs.len() as u32).unwrap_or(0);
+    rv.set_uint32(n);
 });
 
 webidl_cb!(fn cb_usp_to_string(scope, args, mut rv) {
-    if get_usp_pairs_checked(scope, args.this()).is_none() {
+    let Some(h) = usp_handle_checked(scope, args.this()) else {
         return;
-    }
-    let s = usp_serialize(scope, args.this());
+    };
+    let s = with_usp(scope, h, |st| usp_serialize_pairs(&st.pairs)).unwrap_or_default();
     rv.set(v8_str(scope, &s).into());
 });
 
@@ -867,58 +846,153 @@ webidl_cb!(fn cb_usp_for_each(scope, args) {
         return;
     }
     let this = args.this();
-    if get_usp_pairs_checked(scope, this).is_none() {
+    let Some(h) = usp_handle_checked(scope, this) else {
         return;
-    }
+    };
     let Some(cb) = as_fn(args.get(0)) else {
         throw_type_error(scope, "callback is not a function");
         return;
     };
     let this_arg = args.get(1);
-    let mut i = 0u32;
+    let mut i = 0usize;
     loop {
-        let Some(p) = get_usp_pairs(scope, this) else {
-            return;
-        };
-        if i >= p.length() {
+        let pair_opt = with_usp(scope, h, |st| st.pairs.get(i).cloned()).flatten();
+        let Some((k_s, v_s)) = pair_opt else {
             break;
-        }
-        if let Some(pair_v) = p.get_index(scope, i) {
-            if let Some(pair) = as_obj(pair_v) {
-                let k = pair
-                    .get_index(scope, 0)
-                    .unwrap_or_else(|| v8::undefined(scope).into());
-                let v = pair
-                    .get_index(scope, 1)
-                    .unwrap_or_else(|| v8::undefined(scope).into());
-                if cb.call(scope, this_arg, &[v, k, this.into()]).is_none() {
-                    return;
-                }
-            }
+        };
+        let k = v8_str(scope, &k_s);
+        let v = v8_str(scope, &v_s);
+        if cb
+            .call(scope, this_arg, &[v.into(), k.into(), this.into()])
+            .is_none()
+        {
+            return;
         }
         i += 1;
     }
 });
 
-webidl_cb!(fn cb_usp_entries(scope, args, mut rv) {
-    let Some(p) = get_usp_pairs_checked(scope, args.this()) else {
+webidl_cb!(fn cb_usp_iter_next(scope, args, mut rv) {
+    let this = args.this();
+    let ipk = usp_iter_priv(scope);
+    let Some(ih) = get_arena_handle(scope, this, ipk) else {
+        throw_type_error(scope, "Illegal invocation");
         return;
     };
-    rv.set(make_pair_iterator(scope, p.into(), 3).into());
+    let Some(realm) = realm_from_scope(scope) else {
+        return;
+    };
+    let (done, val_opt): (bool, Option<(u8, String, String)>) = {
+        let mut iters = realm.usp_iters.borrow_mut();
+        let Some(ist) = iters.get_mut(ih) else {
+            throw_type_error(scope, "Illegal invocation");
+            return;
+        };
+        if ist.done {
+            (true, None)
+        } else {
+            let usps = realm.url_search_params.borrow();
+            match usps.get(ist.usp).and_then(|u| u.pairs.get(ist.index)) {
+                Some((k, v)) => {
+                    ist.index += 1;
+                    (false, Some((ist.kind, k.clone(), v.clone())))
+                }
+                None => {
+                    ist.done = true;
+                    (true, None)
+                }
+            }
+        }
+    };
+    let res = v8::Object::new(scope);
+    if done {
+        let u = v8::undefined(scope);
+        let t = v8::Boolean::new(scope, true);
+        set_prop(scope, res, "value", u.into());
+        set_prop(scope, res, "done", t.into());
+    } else if let Some((kind, k_s, v_s)) = val_opt {
+        let out_val: Local<'_, v8::Value> = match kind {
+            1 => v8_str(scope, &k_s).into(),
+            2 => v8_str(scope, &v_s).into(),
+            _ => {
+                let kv: Local<'_, v8::Value> = v8_str(scope, &k_s).into();
+                let vv: Local<'_, v8::Value> = v8_str(scope, &v_s).into();
+                v8::Array::new_with_elements(scope, &[kv, vv]).into()
+            }
+        };
+        let f = v8::Boolean::new(scope, false);
+        set_prop(scope, res, "value", out_val);
+        set_prop(scope, res, "done", f.into());
+    }
+    rv.set(res.into());
+});
+
+fn make_usp_iterator<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    usp_obj: Local<'_, v8::Object>,
+    usp_h: ArenaHandle,
+    kind: u8,
+) -> Local<'s, v8::Object> {
+    let iter = v8::Object::new(scope);
+    let arr = v8::Array::new(scope, 0);
+    let sym = v8::Symbol::get_iterator(scope);
+    if let Some(ip) = arr
+        .get(scope, sym.into())
+        .and_then(as_fn)
+        .and_then(|f| f.call(scope, arr.into(), &[]))
+        .and_then(as_obj)
+        .and_then(|it| it.get_prototype(scope))
+        .and_then(as_obj)
+        .and_then(|ap| ap.get_prototype(scope))
+    {
+        let _ = iter.set_prototype(scope, ip);
+    }
+    if let Some(realm) = ensure_realm_from_scope(scope) {
+        let ih = realm.usp_iters.borrow_mut().alloc(
+            scope,
+            iter,
+            UspIterState {
+                usp: usp_h,
+                index: 0,
+                kind,
+                done: false,
+            },
+        );
+        let ipk = usp_iter_priv(scope);
+        set_arena_handle(scope, iter, ipk, ih);
+    }
+    // Keep the parent URLSearchParams alive as long as the iterator is live.
+    let keep_k = istr(scope, b"diting:usp_iter_owner");
+    let keep_pk = v8::Private::for_api(scope, Some(keep_k));
+    let _ = iter.set_private(scope, keep_pk, usp_obj.into());
+    if let Some(next_fn) = make_native_fn(scope, cb_usp_iter_next, "next", 0, None) {
+        set_prop(scope, iter, "next", next_fn.into());
+    }
+    iter
+}
+
+webidl_cb!(fn cb_usp_entries(scope, args, mut rv) {
+    let this = args.this();
+    let Some(h) = usp_handle_checked(scope, this) else {
+        return;
+    };
+    rv.set(make_usp_iterator(scope, this, h, 0).into());
 });
 
 webidl_cb!(fn cb_usp_keys(scope, args, mut rv) {
-    let Some(p) = get_usp_pairs_checked(scope, args.this()) else {
+    let this = args.this();
+    let Some(h) = usp_handle_checked(scope, this) else {
         return;
     };
-    rv.set(make_pair_iterator(scope, p.into(), 1).into());
+    rv.set(make_usp_iterator(scope, this, h, 1).into());
 });
 
 webidl_cb!(fn cb_usp_values(scope, args, mut rv) {
-    let Some(p) = get_usp_pairs_checked(scope, args.this()) else {
+    let this = args.this();
+    let Some(h) = usp_handle_checked(scope, this) else {
         return;
     };
-    rv.set(make_pair_iterator(scope, p.into(), 2).into());
+    rv.set(make_usp_iterator(scope, this, h, 2).into());
 });
 
 pub fn install_url_search_params(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
