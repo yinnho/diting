@@ -8,16 +8,14 @@ use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
 use super::canvas2d_elem_d1o::get_ops_obj;
 use super::event_hooks_d1j::is_instance_of_ctor;
 use super::fetch_helpers_d1j::{read_bytes_from_val, vec_to_u8_array};
-use super::finalize_window::{wm_get, wm_set, RawCb};
+use super::finalize_window::{wm_get, wm_set};
 use super::v8_util::{
     as_arr, as_obj, idx_bool, idx_fn, prop_arr, prop_fn, prop_obj, set_prop_bool, set_prop_str,
     webidl_cb,
 };
 use super::webrtc_media_d1n::lift_slot;
 
-pub(crate) fn crypto_keys_external_refs() -> [RawCb; 2] {
-    [cb_offthread_ok, cb_offthread_err]
-}
+crate::webidl::v8_util::ext_refs!(cb_offthread_ok, cb_offthread_err);
 
 pub(super) const OCTET: i64 = 255;
 pub(super) const USHORT: i64 = 65535;
@@ -246,104 +244,10 @@ pub(super) fn val_to_str<'s>(
 // Base64 / Base64url & Byte buffers
 // ============================================================================
 
-pub(super) fn b64_decode_std(s: &str) -> Option<Vec<u8>> {
-    let clean: Vec<u8> = s
-        .bytes()
-        .filter(|b| !matches!(b, b'\t' | b'\n' | b'\x0c' | b'\r' | b' '))
-        .collect();
-    let mut padded = clean;
-    while !padded.len().is_multiple_of(4) {
-        padded.push(b'=');
-    }
-    if padded.is_empty() {
-        return Some(Vec::new());
-    }
-    let mut out = Vec::with_capacity(padded.len() * 3 / 4);
-    for chunk in padded.as_chunks::<4>().0 {
-        let mut vals = [0u8; 4];
-        let mut pad = 0usize;
-        for (idx, &ch) in chunk.iter().enumerate() {
-            if ch == b'=' {
-                if idx < 2 {
-                    return None;
-                }
-                pad += 1;
-                vals[idx] = 0;
-            } else {
-                if pad > 0 {
-                    return None;
-                }
-                vals[idx] = match ch {
-                    b'A'..=b'Z' => ch - b'A',
-                    b'a'..=b'z' => ch - b'a' + 26,
-                    b'0'..=b'9' => ch - b'0' + 52,
-                    b'+' => 62,
-                    b'/' => 63,
-                    _ => return None,
-                };
-            }
-        }
-        let n = (u32::from(vals[0]) << 18)
-            | (u32::from(vals[1]) << 12)
-            | (u32::from(vals[2]) << 6)
-            | u32::from(vals[3]);
-        out.push(((n >> 16) & 0xFF) as u8);
-        if pad < 2 {
-            out.push(((n >> 8) & 0xFF) as u8);
-        }
-        if pad == 0 {
-            out.push((n & 0xFF) as u8);
-        }
-    }
-    Some(out)
-}
-
-pub(super) fn b64url_decode_strict(s: &str) -> Option<Vec<u8>> {
-    if s.is_empty()
-        || s.len() % 4 == 1
-        || !s
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-        return None;
-    }
-    let std_s: String = s
-        .chars()
-        .map(|c| match c {
-            '-' => '+',
-            '_' => '/',
-            _ => c,
-        })
-        .collect();
-    b64_decode_std(&std_s)
-}
-
-pub(super) fn bytes_to_b64url_str(bytes: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    let mut i = 0;
-    while i + 3 <= bytes.len() {
-        let n =
-            (u32::from(bytes[i]) << 16) | (u32::from(bytes[i + 1]) << 8) | u32::from(bytes[i + 2]);
-        out.push(T[((n >> 18) & 63) as usize] as char);
-        out.push(T[((n >> 12) & 63) as usize] as char);
-        out.push(T[((n >> 6) & 63) as usize] as char);
-        out.push(T[(n & 63) as usize] as char);
-        i += 3;
-    }
-    let rem = bytes.len() - i;
-    if rem == 1 {
-        let n = u32::from(bytes[i]) << 16;
-        out.push(T[((n >> 18) & 63) as usize] as char);
-        out.push(T[((n >> 12) & 63) as usize] as char);
-    } else if rem == 2 {
-        let n = (u32::from(bytes[i]) << 16) | (u32::from(bytes[i + 1]) << 8);
-        out.push(T[((n >> 18) & 63) as usize] as char);
-        out.push(T[((n >> 12) & 63) as usize] as char);
-        out.push(T[((n >> 6) & 63) as usize] as char);
-    }
-    out
-}
+pub(super) use super::b64::{
+    decode_std_lenient_pad as b64_decode_std, decode_url_strict as b64url_decode_strict,
+    encode_url_nopad as bytes_to_b64url_str,
+};
 
 pub(super) fn bytes_to_ab<'s>(
     scope: &mut v8::PinScope<'s, '_>,

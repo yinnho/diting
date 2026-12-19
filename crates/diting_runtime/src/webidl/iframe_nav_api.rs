@@ -5,21 +5,14 @@ use v8::{self, Local};
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::convert::{throw_dom_exception, throw_type_error};
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_fn};
-use super::finalize_window::{wm_get, wm_set, RawCb};
+use super::finalize_window::{wm_get, wm_set};
 use super::nav_core_d1j::nav_meta_in_slot;
 use super::tail_dom_canvas::new_wm;
 
-pub(crate) fn iframe_nav_api_external_refs() -> [RawCb; 7] {
-    [
-        cb_fnav_prop,
-        cb_fnav_on_get,
-        cb_fnav_on_set,
-        cb_fnav_method,
-        cb_fnav_entry_prop,
-        cb_fnav_entry_get_state,
-        cb_fnav_async,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_fnav_prop, cb_fnav_on_get, cb_fnav_on_set, cb_fnav_method, cb_fnav_entry_prop,
+    cb_fnav_entry_get_state, cb_fnav_async,
+);
 
 // fnav state Array layout (len 8):
 // 0: win (Object)

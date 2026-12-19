@@ -30,6 +30,7 @@ pub mod audio_ctx_d1n;
 pub mod audio_ctx_live_d1n;
 pub mod audio_nodes_d1n;
 pub mod audio_speech_d1n;
+mod b64;
 pub mod bchk_apis_d1m;
 pub mod blob_form_d1e;
 pub mod bootstrap_d2;
@@ -59,6 +60,7 @@ pub mod crypto_keys_d1p;
 pub mod crypto_sign_gen_d1p;
 pub mod crypto_subtle_d1p;
 pub mod csp_report_d2;
+mod css_color;
 pub mod css_decl_d1h;
 pub mod css_dom_d1e;
 pub mod css_rects_d1f;
@@ -394,7 +396,7 @@ pub use finalize::{
     install_reorder_window_fn, register_window_order, ShapeIfaceSpec, ShapeKind, ShapeMemberSpec,
     SurfaceFinalize, SymAddSpec, SymAddVal, SymIfaceSpec,
 };
-pub use finalize_ladders::{apply_ctor_ladders, apply_method_ladders, MethodLadderSpec};
+pub use finalize_ladders::apply_ctor_ladders;
 pub use finalize_patches::{
     apply_demote_own, apply_hide_priv, apply_lift_own, install_demote_own_fn,
     install_internal_names, PropListSpec,

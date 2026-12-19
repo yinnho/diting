@@ -17,7 +17,6 @@ pub(crate) fn window_external_refs() -> Vec<RawCb> {
         cb_const_getter,
         cb_window_origin_get,
         cb_console_memory_get,
-        cb_console_memory_set,
         cb_window_accessors,
         cb_win_acc_forward,
         cb_win_replaceable_set,
@@ -593,7 +592,7 @@ pub fn apply_window_extras(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
         }
         if let (Some(mf), Some(ms)) = (
             make_native_fn(scope, cb_console_memory_get, "get memory", 0, None),
-            make_native_fn(scope, cb_console_memory_set, "set memory", 1, None),
+            make_native_fn(scope, super::v8_util::cb_noop, "set memory", 1, None),
         ) {
             let d = v8::Object::new(scope);
             let kg = istr(scope, b"get");
@@ -634,8 +633,6 @@ pub fn apply_window_extras(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
     // 5. WICG Observable API (`Observable`, `Subscriber`, `EventTarget.prototype.when`).
     super::observable_d2::install_observable(scope, global);
 }
-
-unsafe extern "C" fn cb_console_memory_set(_info: *const v8::FunctionCallbackInfo) {}
 
 webidl_cb!(fn cb_console_memory_get(scope, global, _, mut rv) {
     let pk = istr(scope, b"performance");

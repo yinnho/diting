@@ -2,7 +2,7 @@
 //! runtime `v8::Script::compile` in `perf_api_d1n::cb_popups_wrap_open`).
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
-use super::finalize_window::{make_native_fn, RawCb};
+use super::finalize_window::make_native_fn;
 use super::v8_util::{
     as_arr, as_fn, as_obj, idx_arr, idx_bool, idx_f64, idx_fn, idx_i32, idx_obj, prop_bool,
     prop_f64, prop_fn, prop_obj, set_prop_bool, set_prop_f64, set_prop_str, webidl_cb,
@@ -25,9 +25,7 @@ const PST_HANDLE: u32 = 4;
 const PST_ONLOAD: u32 = 5;
 const PST_LOAD_STARTED: u32 = 6;
 
-pub(super) fn perf_popup_external_refs() -> [RawCb; 2] {
-    [cb_popup_open_wrap, cb_popup_op]
-}
+crate::webidl::v8_util::ext_refs!(pub(super) EXTERNAL_REFS => cb_popup_open_wrap, cb_popup_op);
 
 fn date_now_ms() -> f64 {
     std::time::SystemTime::now()

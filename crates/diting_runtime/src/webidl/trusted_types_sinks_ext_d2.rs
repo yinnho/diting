@@ -15,8 +15,8 @@ use crate::webidl::convert::{illegal_invocation, new_dom_exception, throw_type_e
 use crate::webidl::csp_report_d2::{check_element_csp, flush_csp_violations_with_target};
 use crate::webidl::domcore_node_d2::ops_obj;
 use crate::webidl::finalize_window::{
-    alloc_patch_slot, make_native_fn, make_native_fn_fast, new_weak_map, read_patch_slot, wm_get,
-    wm_set, RawCb, SyncCFunction, SyncCFunctionInfo,
+    alloc_patch_slot, make_native_fn, new_weak_map, read_patch_slot, wm_get, wm_set, RawCb,
+    SyncCFunction, SyncCFunctionInfo,
 };
 use crate::webidl::html_insert_d1l::{read_tt_kind, read_tt_val_v8_str};
 use crate::webidl::trusted_types_d2::{
@@ -243,53 +243,19 @@ fn wrap_accessor_setter_tagged(
     fast_cf: Option<&'static SyncCFunction>,
     tag: i32,
 ) {
-    let Some(oc) = prop_obj(scope, global, "Object") else {
-        return;
-    };
-    let pk = v8_str(scope, prop_name);
-    let Some(desc) = call_method(
+    super::wrap_own_desc_fn(
         scope,
-        oc,
-        "getOwnPropertyDescriptor",
-        &[obj.into(), pk.into()],
-    )
-    .and_then(as_obj) else {
-        return;
-    };
-    let Some(orig_set) = prop_fn(scope, desc, "set") else {
-        return;
-    };
-    let slot = alloc_patch_slot(scope, global, orig_set.into());
-    let slot_i = slot.int32_value(scope).unwrap_or(0);
-    let packed: Local<v8::Value> =
-        v8::Integer::new(scope, (tag << 20) | (slot_i & 0xF_FFFF)).into();
-    let wrapped = if let Some(cf) = fast_cf {
-        make_native_fn_fast(
-            scope,
-            cb,
-            cf.as_slice(),
-            &format!("set {prop_name}"),
-            1,
-            Some(packed),
-        )
-    } else {
-        make_native_fn(scope, cb, &format!("set {prop_name}"), 1, Some(packed))
-    };
-    let Some(wrapped) = wrapped else {
-        return;
-    };
-    let new_desc = v8::Object::new(scope);
-    for k in ["get", "enumerable", "configurable"] {
-        if let Some(v) = get_prop(scope, desc, k) {
-            set_prop(scope, new_desc, k, v);
-        }
-    }
-    set_prop(scope, new_desc, "set", wrapped.into());
-    let _ = call_method(
-        scope,
-        oc,
-        "defineProperty",
-        &[obj.into(), pk.into(), new_desc.into()],
+        global,
+        obj,
+        prop_name,
+        "set",
+        &["get", "enumerable", "configurable"],
+        &format!("set {prop_name}"),
+        Some(1),
+        cb,
+        fast_cf,
+        Some(tag),
+        |_, orig| orig.into(),
     );
 }
 
@@ -302,45 +268,19 @@ fn wrap_method_tagged<'s, 'i>(
     tag: i32,
     build_data: impl FnOnce(&mut v8::PinScope<'s, 'i>, Local<'s, v8::Function>) -> Local<'s, v8::Value>,
 ) {
-    let Some(oc) = prop_obj(scope, global, "Object") else {
-        return;
-    };
-    let mk = v8_str(scope, method_name);
-    let Some(desc) = call_method(
+    super::wrap_own_desc_fn(
         scope,
-        oc,
-        "getOwnPropertyDescriptor",
-        &[obj.into(), mk.into()],
-    )
-    .and_then(as_obj) else {
-        return;
-    };
-    let Some(orig_fn) = prop_fn(scope, desc, "value") else {
-        return;
-    };
-    let arity = get_prop(scope, orig_fn.into(), "length")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(1);
-    let data = build_data(scope, orig_fn);
-    let slot = alloc_patch_slot(scope, global, data);
-    let slot_i = slot.int32_value(scope).unwrap_or(0);
-    let packed: Local<v8::Value> =
-        v8::Integer::new(scope, (tag << 20) | (slot_i & 0xF_FFFF)).into();
-    let Some(wrapped) = make_native_fn(scope, cb, method_name, arity, Some(packed)) else {
-        return;
-    };
-    let new_desc = v8::Object::new(scope);
-    for k in ["writable", "enumerable", "configurable"] {
-        if let Some(v) = get_prop(scope, desc, k) {
-            set_prop(scope, new_desc, k, v);
-        }
-    }
-    set_prop(scope, new_desc, "value", wrapped.into());
-    let _ = call_method(
-        scope,
-        oc,
-        "defineProperty",
-        &[obj.into(), mk.into(), new_desc.into()],
+        global,
+        obj,
+        method_name,
+        "value",
+        &["writable", "enumerable", "configurable"],
+        method_name,
+        None,
+        cb,
+        None,
+        Some(tag),
+        build_data,
     );
 }
 

@@ -1,12 +1,11 @@
 //! Phase D2b: Native `Document` accessors, queries, node/event/range factories,
 //! and `DOMImplementation`.
 
+use super::v8_util::{istr, webidl_cb};
 use std::borrow::Cow;
 use std::mem::MaybeUninit;
 
-use v8::{
-    FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, PropertyDescriptor, ReturnValue,
-};
+use v8::{Local, Name, PropertyDescriptor};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::dom_wrap_sel_d1h::{
@@ -22,11 +21,6 @@ use crate::dom_wrapper::{
 };
 
 #[inline]
-fn istr<'s>(scope: &mut v8::PinScope<'s, '_>, bytes: &[u8]) -> Local<'s, v8::String> {
-    v8::String::new_from_one_byte(scope, bytes, v8::NewStringType::Internalized).unwrap()
-}
-
-#[inline]
 fn doc_ct_kind_priv_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
     let k = istr(scope, b"diting::docCtKind");
     v8::Private::for_api(scope, Some(k))
@@ -39,34 +33,17 @@ use super::domcore_elem_query_d2::{query_selector_all_on, query_selector_on};
 use super::domcore_node_d2::{
     nid_val, ops_obj, throw_dom_in_node_realm, throw_type_in_node_realm, wrap_elem,
 };
-use super::finalize_window::{make_native_fn, RawCb};
+use super::finalize_window::make_native_fn;
 use super::htmlelem_core_d2::def_own_hidden;
 use super::svg_values_d1q::{svg_throw_dom, svg_throw_type};
 
-pub(crate) fn domcore_doc_external_refs() -> [RawCb; 14] {
-    [
-        cb_document_ctor,
-        cb_doc_get,
-        cb_doc_set,
-        cb_doc_clone_node,
-        cb_doc_query_mth,
-        cb_doc_create_elem,
-        cb_doc_create_elem_ns,
-        cb_doc_create_leaf,
-        cb_doc_create_event,
-        cb_doc_create_range,
-        cb_doc_get_selection,
-        cb_doc_impl_mth,
-        cb_doc_loc_get,
-        cb_doc_loc_set,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_document_ctor, cb_doc_get, cb_doc_set, cb_doc_clone_node, cb_doc_query_mth,
+    cb_doc_create_elem, cb_doc_create_elem_ns, cb_doc_create_leaf, cb_doc_create_event,
+    cb_doc_create_range, cb_doc_get_selection, cb_doc_impl_mth, cb_doc_loc_get, cb_doc_loc_set,
+);
 
-pub(super) unsafe extern "C" fn cb_document_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_document_ctor(scope, args) {
     if !args.is_construct_call() {
         svg_throw_type(
             scope,
@@ -112,14 +89,9 @@ pub(super) unsafe extern "C" fn cb_document_ctor(info: *const FunctionCallbackIn
         );
     }
     super::webmcp_api::stamp_document_brand(scope, this);
-}
+});
 
-pub(super) unsafe extern "C" fn cb_doc_loc_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_doc_loc_get(scope, args, mut rv) {
     if get_prop(scope, args.this(), "_detachedDoc").is_some_and(|v| v.boolean_value(scope)) {
         rv.set_null();
         return;
@@ -128,13 +100,9 @@ pub(super) unsafe extern "C" fn cb_doc_loc_get(info: *const FunctionCallbackInfo
     if let Some(loc) = get_prop(scope, global, "location") {
         rv.set(loc);
     }
-}
+});
 
-pub(super) unsafe extern "C" fn cb_doc_loc_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_doc_loc_set(scope, args) {
     let Some(us) = args.get(0).to_string(scope) else {
         return;
     };
@@ -147,7 +115,7 @@ pub(super) unsafe extern "C" fn cb_doc_loc_set(info: *const FunctionCallbackInfo
         let emp = v8_str(scope, "");
         let _ = call_method(scope, ops, "op_navigate", &[res_u, gm.into(), emp.into()]);
     }
-}
+});
 
 fn doc_content_type_str(
     scope: &mut v8::PinScope<'_, '_>,
@@ -400,12 +368,7 @@ fn is_body_potentially_scrollable(
 // 20=contentType, 21=readyState, 22=currentScript, 23=hidden, 24=visibilityState,
 // 25=activeElement, 26=scrollingElement, 27=implementation, 28=styleSheets,
 // 29=forms, 30=images, 31=links, 32=scripts, 33=cookie
-pub(super) unsafe extern "C" fn cb_doc_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_doc_get(scope, args, mut rv) {
     let this = args.this();
     let global = scope.get_current_context().global(scope);
     let is_detached = get_prop(scope, this, "_detachedDoc").is_some_and(|v| v.boolean_value(scope));
@@ -769,14 +732,10 @@ pub(super) unsafe extern "C" fn cb_doc_get(info: *const FunctionCallbackInfo) {
             }
         }
     }
-}
+});
 
 // Setters on Document.prototype: 0=title, 1=dir, 2=domain, 3=cookie
-pub(super) unsafe extern "C" fn cb_doc_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_doc_set(scope, args) {
     let this = args.this();
     let val = args.get(0);
     let global = scope.get_current_context().global(scope);
@@ -869,14 +828,9 @@ pub(super) unsafe extern "C" fn cb_doc_set(info: *const FunctionCallbackInfo) {
             }
         }
     }
-}
+});
 
-pub(super) unsafe extern "C" fn cb_doc_clone_node(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_doc_clone_node(scope, args, mut rv) {
     let deep = args.get(0).boolean_value(scope);
     let this = args.this();
     let global = scope.get_current_context().global(scope);
@@ -957,7 +911,7 @@ pub(super) unsafe extern "C" fn cb_doc_clone_node(info: *const FunctionCallbackI
         }
     }
     rv.set(cloned.into());
-}
+});
 
 fn css_escape_attr_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -976,12 +930,7 @@ fn css_escape_attr_str(s: &str) -> String {
 }
 
 // mode: 0 = getElementById, 1 = querySelector, 2 = querySelectorAll, 3 = getElementsByName
-pub(super) unsafe extern "C" fn cb_doc_query_mth(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_doc_query_mth(scope, args, mut rv) {
     let mode = args.data().int32_value(scope).unwrap_or(0);
     let mth = match mode {
         0 => "getElementById",
@@ -1064,7 +1013,7 @@ pub(super) unsafe extern "C" fn cb_doc_query_mth(info: *const FunctionCallbackIn
             }
         }
     }
-}
+});
 
 #[inline]
 fn doc_html_flags(
@@ -1240,16 +1189,11 @@ pub(crate) fn doc_create_elem_direct<'s>(
     doc_create_elem_with_str(scope, this, ts, &raw)
 }
 
-pub(super) unsafe extern "C" fn cb_doc_create_elem(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_doc_create_elem(scope, args, mut rv) {
     if let Some(el_v) = doc_create_elem_direct(scope, args.this(), args.get(0)) {
         rv.set(el_v);
     }
-}
+});
 
 pub(crate) fn doc_create_elem_ns_direct<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -1310,16 +1254,11 @@ pub(crate) fn doc_create_elem_ns_direct<'s>(
     Some(el_v)
 }
 
-pub(super) unsafe extern "C" fn cb_doc_create_elem_ns(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_doc_create_elem_ns(scope, args, mut rv) {
     if let Some(el_v) = doc_create_elem_ns_direct(scope, args.this(), args.get(0), args.get(1)) {
         rv.set(el_v);
     }
-}
+});
 
 pub(super) fn get_or_create_doc_implementation<'s>(
     scope: &mut v8::PinScope<'s, '_>,

@@ -5,24 +5,24 @@
 
 use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
 use super::convert::{illegal_invocation as illegal, throw_type_error as fail};
-use super::finalize_window::{wm_get, wm_set, RawCb};
+use super::finalize_window::{wm_get, wm_set};
 use super::tail_canvas_range::install_tail_canvas_range;
 use super::tail_chrome157::install_tail_chrome157;
 use super::tail_dom_canvas::{
-    alloc_pair_slot, alloc_patch_slot, as_obj, cb_enter, check_brand, def_m_i32,
-    ensure_to_string_tag, get_fn, get_obj, install_tail_dom_canvas, new_wm, obj_create_proto,
-    proto_of, require_args, seat_ctor_last, seat_proto_str, wm_get_obj,
+    alloc_pair_slot, alloc_patch_slot, as_obj, check_brand, def_m_i32, ensure_to_string_tag,
+    get_fn, get_obj, install_tail_dom_canvas, new_wm, obj_create_proto, proto_of, require_args,
+    seat_ctor_last, seat_proto_str, wm_get_obj,
 };
 use super::tail_media_css::install_tail_media_css;
 use super::tail_transports::{def_wm_ro, install_tail_transports};
 use super::tail_xr_events::install_tail_xr_events;
-use super::v8_util::{ctx_obj, read_slot_arr, read_slot_obj};
+use super::v8_util::{ctx_obj, read_slot_arr, read_slot_obj, webidl_cb};
 use super::value_families::is_instance_of_global;
-use v8::{FunctionCallbackInfo, Local};
+use v8::Local;
 
-pub(crate) fn tail_xslt_pseudo_external_refs() -> [RawCb; 3] {
-    [cb_xslt_op, cb_iter_op, cb_elem_pseudo]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_xslt_op, cb_iter_op, cb_elem_pseudo,
+);
 
 // ---------------------------------------------------------------------------
 // 1. XSLTProcessor
@@ -301,8 +301,7 @@ fn param_key<'s>(
 // Data = (wm_slot << 3) | op:
 // 0=importStylesheet, 1=transformToDocument, 2=transformToFragment,
 // 3=setParameter, 4=getParameter, 5=removeParameter, 6=clearParameters, 7=reset
-unsafe extern "C" fn cb_xslt_op(info: *const FunctionCallbackInfo) {
-    cb_enter!(info => scope, args, rv, global);
+webidl_cb!(fn cb_xslt_op(scope, global, args, mut rv) {
     let packed = args.data().int32_value(scope).unwrap_or(-1);
     let Some(rec) = xslt_use(scope, global, packed >> 3, args.this()) else {
         return;
@@ -400,7 +399,7 @@ unsafe extern "C" fn cb_xslt_op(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
 // ---------------------------------------------------------------------------
 // 2. Chrome 157 Iterator.prototype.{join, includes}
@@ -440,8 +439,7 @@ fn iter_next_step<'s>(
 }
 
 // Data: 0=Iterator.prototype.join, 1=Iterator.prototype.includes
-unsafe extern "C" fn cb_iter_op(info: *const FunctionCallbackInfo) {
-    cb_enter!(info => scope, args, rv);
+webidl_cb!(fn cb_iter_op(scope, args, mut rv) {
     let this = args.this();
     let (nk, dk, vk) = (
         v8_str(scope, "next"),
@@ -556,14 +554,13 @@ unsafe extern "C" fn cb_iter_op(info: *const FunctionCallbackInfo) {
         let err = v8::Exception::range_error(scope, msg);
         scope.throw_exception(err);
     }
-}
+});
 
 // ---------------------------------------------------------------------------
 // 3. CSSPseudoElement & Element.prototype.pseudo
 // ---------------------------------------------------------------------------
 
-unsafe extern "C" fn cb_elem_pseudo(info: *const FunctionCallbackInfo) {
-    cb_enter!(info => scope, args, rv, global);
+webidl_cb!(fn cb_elem_pseudo(scope, global, args, mut rv) {
     let idx = args.data().int32_value(scope).unwrap_or(-1);
     let Some(pair) = read_slot_arr(scope, global, idx) else {
         illegal(scope);
@@ -631,7 +628,7 @@ unsafe extern "C" fn cb_elem_pseudo(info: *const FunctionCallbackInfo) {
     wm_set(scope, slots_wm, obj.into(), rec.into());
     let _ = map.set(scope, ts.into(), obj.into());
     rv.set(obj.into());
-}
+});
 
 // ---------------------------------------------------------------------------
 // Unified entry point replacing `tail_members.js`

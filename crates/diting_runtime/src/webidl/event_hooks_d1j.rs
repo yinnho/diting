@@ -9,21 +9,10 @@ use super::dom_wrap_sel_d1h::mk_fn;
 use super::finalize_window::{wm_get, wm_set, RawCb};
 use super::tail_dom_canvas::{alloc_patch_slot, new_wm};
 
-pub(crate) fn event_hooks_d1j_external_refs() -> [RawCb; 11] {
-    [
-        cb_et_has_listeners,
-        cb_eh_enter,
-        cb_eh_exit,
-        cb_eh_report,
-        cb_eh_parent,
-        cb_eh_handler,
-        cb_eh_origin,
-        cb_eh_act_pre,
-        cb_eh_act_post,
-        cb_eh_registered,
-        cb_eh_unregistered,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_et_has_listeners, cb_eh_enter, cb_eh_exit, cb_eh_report, cb_eh_parent, cb_eh_handler,
+    cb_eh_origin, cb_eh_act_pre, cb_eh_act_post, cb_eh_registered, cb_eh_unregistered,
+);
 
 const DEAD_HANDLERS: &[&str] = &[
     "onwebkitanimationend",

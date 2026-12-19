@@ -15,39 +15,18 @@ use super::dom_form_shims_d1c::{
     cb_input_parse_number, cb_make_filelist,
 };
 pub use super::dom_form_shims_d1c::{install_form_state, install_html_input_conv};
-use super::finalize_window::{make_native_fn, RawCb};
+use super::finalize_window::make_native_fn;
 use super::htmlelement_api::has_own;
 use super::v8_util::{as_arr, as_fn, as_obj, idx_obj, istr, webidl_cb};
 use super::value_families::push_hide_list;
 use v8::{Local, PropertyAttribute};
 
-pub(crate) fn dom_shims_d1c_external_refs() -> [RawCb; 18] {
-    [
-        cb_shallow_clone_node,
-        cb_mirror_select_label,
-        cb_node_in_document,
-        cb_dom_parse,
-        cb_scan_op,
-        cb_hover_active_bridge,
-        cb_used_size,
-        cb_filelist_ctor,
-        cb_make_filelist,
-        cb_filelist_len,
-        cb_filelist_item,
-        cb_filelist_iter,
-        cb_input_parse_number,
-        cb_input_format_number,
-        cb_unused_0,
-        cb_unused_1,
-        cb_unused_2,
-        cb_unused_3,
-    ]
-}
-
-unsafe extern "C" fn cb_unused_0(_info: *const v8::FunctionCallbackInfo) {}
-unsafe extern "C" fn cb_unused_1(_info: *const v8::FunctionCallbackInfo) {}
-unsafe extern "C" fn cb_unused_2(_info: *const v8::FunctionCallbackInfo) {}
-unsafe extern "C" fn cb_unused_3(_info: *const v8::FunctionCallbackInfo) {}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_shallow_clone_node, cb_mirror_select_label, cb_node_in_document, cb_dom_parse,
+    cb_scan_op, cb_hover_active_bridge, cb_used_size, cb_filelist_ctor, cb_make_filelist,
+    cb_filelist_len, cb_filelist_item, cb_filelist_iter, cb_input_parse_number,
+    cb_input_format_number,
+);
 
 pub(super) fn install_hidden_val(
     scope: &mut v8::PinScope<'_, '_>,
@@ -72,9 +51,7 @@ fn make_string_set<'s>(scope: &mut v8::PinScope<'s, '_>, items: &[&str]) -> Loca
     set
 }
 
-fn bump_mutation_epoch(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    super::bootstrap_d2::bump_mutation_epoch(scope, global);
-}
+use super::bootstrap_d2::bump_mutation_epoch;
 
 // ---------------------------------------------------------------------------
 // 1. dom_op_tables.js

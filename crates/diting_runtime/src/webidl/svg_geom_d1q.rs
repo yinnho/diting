@@ -5,7 +5,7 @@ use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, PropertyD
 
 use super::blob_form_d1e::{get_prop, set_prop, v8_str};
 use super::crypto_keys_d1p::{set_bool, set_str};
-use super::finalize_window::{make_native_fn, RawCb};
+use super::finalize_window::make_native_fn;
 use super::svg_lists_d1q::pl_item_flush;
 use super::svg_values_d1q::{
     el_get_attr, el_set_attr, fmt_num, get_num, install_hidden_fn, new_with_proto, set_num,
@@ -13,46 +13,17 @@ use super::svg_values_d1q::{
 };
 use super::v8_util::{as_obj, istr, prop_bool, prop_obj, prop_to_str, webidl_cb};
 
-pub(crate) fn svg_geom_external_refs() -> [RawCb; 36] {
-    [
-        cb_svg_rect_get,
-        cb_svg_rect_set,
-        cb_mk_svg_rect,
-        cb_mk_svg_rect_attach,
-        cb_svg_pt_x_get,
-        cb_svg_pt_x_set,
-        cb_svg_pt_y_get,
-        cb_svg_pt_y_set,
-        cb_svg_pt_matrix_transform,
-        cb_mk_svg_point,
-        cb_svg_point_illegal_ctor,
-        cb_svg_mat_comp_get,
-        cb_svg_mat_comp_set,
-        cb_svg_mat_multiply,
-        cb_svg_mat_translate,
-        cb_svg_mat_scale,
-        cb_svg_mat_scale_non_uniform,
-        cb_svg_mat_rotate,
-        cb_svg_mat_rotate_from_vector,
-        cb_svg_mat_flip_x,
-        cb_svg_mat_flip_y,
-        cb_svg_mat_skew_x,
-        cb_svg_mat_skew_y,
-        cb_svg_mat_inverse,
-        cb_mk_svg_matrix,
-        cb_svg_xf_type_get,
-        cb_svg_xf_matrix_get,
-        cb_svg_xf_angle_get,
-        cb_svg_xf_set_matrix,
-        cb_svg_xf_set_translate,
-        cb_svg_xf_set_scale,
-        cb_svg_xf_set_rotate,
-        cb_svg_xf_set_skew_x,
-        cb_svg_xf_set_skew_y,
-        cb_mk_svg_transform,
-        cb_svg_par_dispatch,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_svg_rect_get, cb_svg_rect_set, cb_mk_svg_rect, cb_mk_svg_rect_attach, cb_svg_pt_x_get,
+    cb_svg_pt_x_set, cb_svg_pt_y_get, cb_svg_pt_y_set, cb_svg_pt_matrix_transform,
+    cb_mk_svg_point, cb_svg_mat_comp_get, cb_svg_mat_comp_set, cb_svg_mat_multiply,
+    cb_svg_mat_translate, cb_svg_mat_scale, cb_svg_mat_scale_non_uniform, cb_svg_mat_rotate,
+    cb_svg_mat_rotate_from_vector, cb_svg_mat_flip_x, cb_svg_mat_flip_y, cb_svg_mat_skew_x,
+    cb_svg_mat_skew_y, cb_svg_mat_inverse, cb_mk_svg_matrix, cb_svg_xf_type_get,
+    cb_svg_xf_matrix_get, cb_svg_xf_angle_get, cb_svg_xf_set_matrix, cb_svg_xf_set_translate,
+    cb_svg_xf_set_scale, cb_svg_xf_set_rotate, cb_svg_xf_set_skew_x, cb_svg_xf_set_skew_y,
+    cb_mk_svg_transform, cb_svg_par_dispatch,
+);
 
 // ---------- SVGPoint --------------------------------------------------------
 
@@ -206,10 +177,6 @@ webidl_cb!(fn cb_mk_svg_point(scope, global, args, mut rv) {
     let st = as_obj(args.get(0));
     let ro = args.get(1).boolean_value(scope);
     rv.set(mk_svg_point(scope, global, st, ro).into());
-});
-
-webidl_cb!(fn cb_svg_point_illegal_ctor(scope) {
-    svg_throw_type(scope, "Failed to construct 'SVGPoint': Illegal constructor");
 });
 
 // ---------- SVGMatrix -------------------------------------------------------
@@ -1053,7 +1020,8 @@ pub(crate) fn install_svg_point_illegal_ctor(
         return;
     };
     let orig_obj: Local<v8::Object> = orig_ctor.into();
-    let Some(w_fn) = v8::Function::builder_raw(cb_svg_point_illegal_ctor)
+    let Some(w_fn) = v8::Function::builder_raw(super::v8_util::cb_illegal_ctor_named)
+        .data(super::v8_util::istr(scope, b"SVGPoint").into())
         .length(0)
         .build(scope)
     else {

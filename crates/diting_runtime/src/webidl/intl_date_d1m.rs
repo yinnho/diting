@@ -11,18 +11,17 @@
 
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
 use super::dom_shims_d1c::install_hidden_val as def_hidden_prop;
-use super::finalize_window::RawCb;
 use super::intl_date_helpers_d1m::{
     call_method, cb_loc_snoop_get, cb_loc_snoop_has, cb_tz_opts_get, fix_intl_resolved_locale,
     format_zoned_with, icu_locale_to_bcp47, is_explicit_tz_date_str, locales_fell_back_to_default,
     reflect_apply, reflect_construct, set_proto_ctor, stamp_intl_default_locale,
     to_primitive_default, wrap_locale_snooper, wrap_tz_options_proxy,
 };
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::Local;
 
 use super::v8_util::{
-    alloc_slot, as_arr, as_obj, idx_bool, idx_fn, idx_obj, idx_str_lossy, prop_f64, prop_fn,
-    prop_obj, prop_str_lossy, set_prop_str, webidl_cb,
+    alloc_slot, as_arr, as_obj, idx_bool, idx_fn, idx_obj, idx_str_lossy, pack_data, prop_f64,
+    prop_fn, prop_obj, prop_str_lossy, set_prop_str, unpack_op, unpack_slot, webidl_cb,
 };
 
 use super::v8_util::get_slot;
@@ -96,33 +95,10 @@ const ST_HOST_OK: u32 = 6;
 const ST_HOST_OK_TZ: u32 = 7;
 const ST_ORIG_PARSE: u32 = 8;
 
-// Pack (slot, op) into a 30-bit Smi: (slot << 6) | (op & 0x3F)
-#[inline]
-fn pack_data(slot: i32, op: i32) -> i32 {
-    (slot << 6) | (op & 0x3F)
-}
-
-#[inline]
-fn unpack_slot(packed: i32) -> i32 {
-    packed >> 6
-}
-
-#[inline]
-fn unpack_op(packed: i32) -> i32 {
-    packed & 0x3F
-}
-
-pub(crate) fn intl_date_d1m_external_refs() -> [RawCb; 7] {
-    [
-        cb_lang_list,
-        cb_locale_arg,
-        cb_carrier_noop,
-        cb_proxy_trap,
-        cb_tz_opts_get,
-        cb_loc_snoop_get,
-        cb_loc_snoop_has,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_lang_list, cb_locale_arg, cb_proxy_trap, cb_tz_opts_get, cb_loc_snoop_get,
+    cb_loc_snoop_has,
+);
 
 fn lang_list_vec(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) -> Vec<String> {
     let raw = match get_prop(scope, global, "__diting_lang") {
@@ -623,8 +599,6 @@ webidl_cb!(fn cb_locale_arg(scope, global, args, mut rv) {
     rv.set(out);
 });
 
-unsafe extern "C" fn cb_carrier_noop(_info: *const v8::FunctionCallbackInfo) {}
-
 // Proxy trap dispatcher ops:
 //  0: DTF construct(target, args, newTarget)
 //  1: DTF apply(target, thisArg, args)
@@ -644,12 +618,7 @@ unsafe extern "C" fn cb_carrier_noop(_info: *const v8::FunctionCallbackInfo) {}
 // 28: Intl.* apply(target, thisArg, args)
 // 29: Number/BigInt.prototype.toLocaleString
 // 30: String.prototype.localeCompare
-unsafe extern "C" fn cb_proxy_trap(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_proxy_trap(scope, args, mut rv) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let slot = unpack_slot(packed);
     let op = unpack_op(packed);
@@ -659,10 +628,11 @@ unsafe extern "C" fn cb_proxy_trap(info: *const FunctionCallbackInfo) {
     };
 
     match op {
-        0 => {
+        0 | 1 => {
+            let is_ctor = op == 0;
             let target = args.get(0);
-            let a = args.get(1);
-            let nt = args.get(2);
+            let a = args.get(if is_ctor { 1 } else { 2 });
+            let nt = if is_ctor { args.get(2) } else { target };
             let mut exp_box = None;
             let mut rec_opts = None;
             let mut loc_snoop = None;
@@ -690,61 +660,16 @@ unsafe extern "C" fn cb_proxy_trap(info: *const FunctionCallbackInfo) {
                         if let Some(res2) =
                             reflect_construct(scope, global, target, retry_a.into(), target)
                         {
-                            if let (Ok(r1), Ok(r2)) = (
-                                Local::<v8::Object>::try_from(res),
-                                Local::<v8::Object>::try_from(res2),
-                            ) {
-                                if let Some(proto) = r1.get_prototype(scope) {
-                                    let _ = r2.set_prototype(scope, proto);
+                            if is_ctor {
+                                if let (Ok(r1), Ok(r2)) = (
+                                    Local::<v8::Object>::try_from(res),
+                                    Local::<v8::Object>::try_from(res2),
+                                ) {
+                                    if let Some(proto) = r1.get_prototype(scope) {
+                                        let _ = r2.set_prototype(scope, proto);
+                                    }
                                 }
                             }
-                            res = res2;
-                        }
-                    }
-                }
-                let explicit_tz = exp_box
-                    .and_then(|b| b.get_index(scope, 0))
-                    .is_some_and(|v| v.boolean_value(scope));
-                if explicit_tz {
-                    if let Some(ro) = as_obj(res) {
-                        let pk = dtf_explicit_tz_priv(scope);
-                        let tv = v8::Boolean::new(scope, true);
-                        let _ = ro.set_private(scope, pk, tv.into());
-                    }
-                }
-                rv.set(res);
-            }
-        }
-        1 => {
-            let target = args.get(0);
-            let a = args.get(2);
-            let mut exp_box = None;
-            let mut rec_opts = None;
-            let mut loc_snoop = None;
-            if let Some(arr) = as_arr(a) {
-                let Some((eb, rec, ls)) = bind_dtf_args(scope, global, arr) else {
-                    return;
-                };
-                exp_box = eb;
-                rec_opts = rec;
-                loc_snoop = ls;
-            }
-            if let Some(mut res) = reflect_construct(scope, global, target, a, target) {
-                if let (Some((tags, non_str)), Ok(to)) =
-                    (loc_snoop, Local::<v8::Object>::try_from(target))
-                {
-                    if locales_fell_back_to_default(scope, to, tags, non_str) {
-                        let dtag = default_locale_tag(scope, global);
-                        let retry_a = v8::Array::new(scope, 2);
-                        let dv = v8_str(scope, &dtag);
-                        retry_a.set_index(scope, 0, dv.into());
-                        let ro_v: Local<v8::Value> = rec_opts
-                            .map(Into::into)
-                            .unwrap_or_else(|| v8::undefined(scope).into());
-                        retry_a.set_index(scope, 1, ro_v);
-                        if let Some(res2) =
-                            reflect_construct(scope, global, target, retry_a.into(), target)
-                        {
                             res = res2;
                         }
                     }
@@ -999,9 +924,11 @@ unsafe extern "C" fn cb_proxy_trap(info: *const FunctionCallbackInfo) {
                 }
             }
         }
-        27 => {
+        27 | 28 => {
+            let is_ctor = op == 27;
             let target = args.get(0);
-            let a = args.get(1);
+            let this_arg = args.get(1);
+            let a = args.get(if is_ctor { 1 } else { 2 });
             let nt = args.get(2);
             let mut loc_snoop = None;
             let mut orig_opts_val: Option<Local<v8::Value>> = None;
@@ -1022,7 +949,12 @@ unsafe extern "C" fn cb_proxy_trap(info: *const FunctionCallbackInfo) {
                     used_default = true;
                 }
             }
-            if let Some(mut res) = reflect_construct(scope, global, target, a, nt) {
+            let first = if is_ctor {
+                reflect_construct(scope, global, target, a, nt)
+            } else {
+                reflect_apply(scope, global, target, this_arg, a)
+            };
+            if let Some(mut res) = first {
                 if let (Some((tags, non_str)), Ok(to)) =
                     (loc_snoop, Local::<v8::Object>::try_from(target))
                 {
@@ -1034,66 +966,22 @@ unsafe extern "C" fn cb_proxy_trap(info: *const FunctionCallbackInfo) {
                         retry_a.set_index(scope, 0, dv.into());
                         let opt_v = orig_opts_val.unwrap_or_else(|| v8::undefined(scope).into());
                         retry_a.set_index(scope, 1, opt_v);
-                        if let Some(res2) =
+                        let retry = if is_ctor {
                             reflect_construct(scope, global, target, retry_a.into(), target)
-                        {
-                            if let (Ok(r1), Ok(r2)) = (
-                                Local::<v8::Object>::try_from(res),
-                                Local::<v8::Object>::try_from(res2),
-                            ) {
-                                if let Some(proto) = r1.get_prototype(scope) {
-                                    let _ = r2.set_prototype(scope, proto);
+                        } else {
+                            reflect_apply(scope, global, target, this_arg, retry_a.into())
+                        };
+                        if let Some(res2) = retry {
+                            if is_ctor {
+                                if let (Ok(r1), Ok(r2)) = (
+                                    Local::<v8::Object>::try_from(res),
+                                    Local::<v8::Object>::try_from(res2),
+                                ) {
+                                    if let Some(proto) = r1.get_prototype(scope) {
+                                        let _ = r2.set_prototype(scope, proto);
+                                    }
                                 }
                             }
-                            res = res2;
-                        }
-                    }
-                }
-                if used_default {
-                    let dtag = default_locale_tag(scope, global);
-                    stamp_intl_default_locale(scope, res, &dtag);
-                }
-                rv.set(res);
-            }
-        }
-        28 => {
-            let target = args.get(0);
-            let this_arg = args.get(1);
-            let a = args.get(2);
-            let mut loc_snoop = None;
-            let mut orig_opts_val: Option<Local<v8::Value>> = None;
-            let mut used_default = false;
-            if let Some(arr) = as_arr(a) {
-                let a0 = arr
-                    .get_index(scope, 0)
-                    .unwrap_or_else(|| v8::undefined(scope).into());
-                orig_opts_val = arr.get_index(scope, 1);
-                let loc = resolve_locale_arg(scope, global, a0);
-                if loc.strict_equals(a0) {
-                    if let Some((px, tags, non_str)) = wrap_locale_snooper(scope, a0) {
-                        arr.set_index(scope, 0, px);
-                        loc_snoop = Some((tags, non_str));
-                    }
-                } else {
-                    arr.set_index(scope, 0, loc);
-                    used_default = true;
-                }
-            }
-            if let Some(mut res) = reflect_apply(scope, global, target, this_arg, a) {
-                if let (Some((tags, non_str)), Ok(to)) =
-                    (loc_snoop, Local::<v8::Object>::try_from(target))
-                {
-                    if locales_fell_back_to_default(scope, to, tags, non_str) {
-                        used_default = true;
-                        let dtag = default_locale_tag(scope, global);
-                        let retry_a = v8::Array::new(scope, 2);
-                        let dv = v8_str(scope, &dtag);
-                        retry_a.set_index(scope, 0, dv.into());
-                        let opt_v = orig_opts_val.unwrap_or_else(|| v8::undefined(scope).into());
-                        retry_a.set_index(scope, 1, opt_v);
-                        if let Some(res2) =
-                            reflect_apply(scope, global, target, this_arg, retry_a.into())
-                        {
                             res = res2;
                         }
                     }
@@ -1168,7 +1056,7 @@ unsafe extern "C" fn cb_proxy_trap(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
 fn make_carrier_handler<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -1177,7 +1065,7 @@ fn make_carrier_handler<'s>(
     construct_op: i32,
     apply_op: i32,
 ) -> Option<Local<'s, v8::Object>> {
-    let carrier = v8::Function::builder_raw(cb_carrier_noop)
+    let carrier = v8::Function::builder_raw(super::v8_util::cb_noop)
         .length(0)
         .build(scope)?;
     let cname = v8_str(scope, ctor_name);

@@ -23,17 +23,10 @@ use super::value_families::{
 };
 use v8::{Local, Name, PropertyAttribute};
 
-pub(crate) fn anim_api_external_refs() -> [RawCb; 7] {
-    [
-        cb_anim_ctor,
-        cb_anim_getter,
-        cb_anim_setter,
-        cb_anim_method,
-        cb_anim_update_rate,
-        cb_diting_animate,
-        cb_diting_get_animations,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_anim_ctor, cb_anim_getter, cb_anim_setter, cb_anim_method, cb_anim_update_rate,
+    cb_diting_animate, cb_diting_get_animations,
+);
 
 fn get_anim_slot<'s>(
     scope: &mut v8::PinScope<'s, '_>,

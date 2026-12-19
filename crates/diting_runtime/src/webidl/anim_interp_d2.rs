@@ -2,7 +2,8 @@
 //! interpolation (CSS Properties & Values 1 + Web Animations 1), and
 //! synchronous `CSSTransition` generation/flushing.
 
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, ReturnValue};
+use super::v8_util::{priv_key, webidl_cb};
+use v8::{Local, Name};
 
 use super::anim_effect::{actx_obj, document_timeline, new_effect, pnow};
 use super::anim_math::{compute_timing_progress, ease, parse_keyframes, Timing};
@@ -18,22 +19,15 @@ use super::anim_val_d2::{
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::convert::illegal_invocation;
 use super::finalize::obj_helpers;
-use super::finalize_window::{define_accessor, make_native_fn, wm_get, wm_set, RawCb};
+use super::finalize_window::{define_accessor, make_native_fn, wm_get, wm_set};
 
-pub(crate) fn anim_interp_d2_external_refs() -> [RawCb; 2] {
-    [cb_css_trans_prop_get, cb_css_trans_ev_microtask]
-}
+crate::webidl::v8_util::ext_refs!(cb_css_trans_prop_get, cb_css_trans_ev_microtask);
 
 const TRANS_WATCHED: [&str; 4] = ["opacity", "color", "background-color", "transform"];
 
 // ============================================================================
 // Private storage helpers on global
 // ============================================================================
-
-fn priv_key<'s>(scope: &mut v8::PinScope<'s, '_>, name: &str) -> Local<'s, v8::Private> {
-    let s = v8_str(scope, name);
-    v8::Private::for_api(scope, Some(s))
-}
 
 fn get_actx<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -96,12 +90,7 @@ fn set_in_flush(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>,
 // CSSTransition.prototype.transitionProperty getter + event microtask
 // ============================================================================
 
-unsafe extern "C" fn cb_css_trans_prop_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_css_trans_prop_get(scope, global, args, mut rv) {
     let Some(actx) = get_actx(scope, global) else {
         illegal_invocation(scope);
         return;
@@ -121,14 +110,10 @@ unsafe extern "C" fn cb_css_trans_prop_get(info: *const FunctionCallbackInfo) {
         illegal_invocation(scope);
         return;
     };
-    ReturnValue::from_function_callback_info(info).set(v8_str(scope, &tp).into());
-}
+    rv.set(v8_str(scope, &tp).into());
+});
 
-unsafe extern "C" fn cb_css_trans_ev_microtask(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_css_trans_ev_microtask(scope, args) {
     let Ok(cfg) = Local::<v8::Array>::try_from(args.data()) else {
         return;
     };
@@ -164,7 +149,7 @@ unsafe extern "C" fn cb_css_trans_ev_microtask(info: *const FunctionCallbackInfo
     if let Some(ev) = ctor.new_instance(tc, &[et.into(), init.into()]) {
         let _ = call_method(tc, el, "dispatchEvent", &[ev.into()]);
     }
-}
+});
 
 pub(crate) fn install_css_transition_support(
     scope: &mut v8::PinScope<'_, '_>,

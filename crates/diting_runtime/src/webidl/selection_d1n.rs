@@ -5,7 +5,7 @@ use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
 use super::convert::{throw_dom_exception, throw_type_error};
 use super::dom_shims_d1c::install_hidden_val;
 use super::finalize_window::{
-    alloc_patch_slot, make_native_fn, new_weak_map, read_patch_slot, wm_set, RawCb,
+    alloc_patch_slot, make_native_fn, new_weak_map, read_patch_slot, wm_set,
 };
 use super::range_d1n::{
     install_range_and_static_range, rng_check_offset, rng_cmp, rng_node_length, rng_root_nid,
@@ -25,16 +25,10 @@ use super::v8_util::{
 use super::value_families::{build_iface, call_method, is_instance_of_global, seal_iface};
 use v8::{Local, PropertyAttribute};
 
-pub(crate) fn selection_d1n_external_refs() -> [RawCb; 6] {
-    [
-        cb_selection_ctor,
-        cb_selection_getter,
-        cb_selection_method,
-        cb_selection_for,
-        cb_get_selection,
-        cb_doc_get_selection_v2,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_selection_ctor, cb_selection_getter, cb_selection_method, cb_selection_for,
+    cb_get_selection, cb_doc_get_selection_v2,
+);
 
 fn sel_chk(
     scope: &mut v8::PinScope<'_, '_>,
@@ -1299,16 +1293,6 @@ pub fn install_range_selection(scope: &mut v8::PinScope<'_, '_>, global: Local<v
                 let k = v8_str(scope, name);
                 let _ =
                     proto.define_own_property(scope, k.into(), f.into(), PropertyAttribute::NONE);
-                if matches!(op, 3..=5 | 8..=9 | 12..=15) {
-                    super::finalize_ladders::mark_self_arity(
-                        scope,
-                        f,
-                        "Selection",
-                        name,
-                        len as u8,
-                        false,
-                    );
-                }
             }
         }
         seal_iface(scope, ctor, proto);

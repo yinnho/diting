@@ -13,7 +13,7 @@ use super::convert::{dom_string, double, fail, illegal_invocation, unsigned_long
 use super::finalize::{get_proto, obj_helpers};
 use super::finalize_window::{
     alloc_patch_slot, define_accessor, make_native_fn, new_weak_map, read_patch_slot, wm_get,
-    wm_set, RawCb,
+    wm_set,
 };
 use super::v8_util::{as_arr, as_fn, as_obj, idx_obj, idx_u32, istr, webidl_cb};
 use v8::{Local, Name, PropertyAttribute};
@@ -293,9 +293,7 @@ pub static EVENT_SUBCLASSES: &[EventSubclassSpec] = &[
     },
 ];
 
-pub(crate) fn event_sub_external_refs() -> [RawCb; 2] {
-    [cb_event_sub_ctor, cb_event_sub_getter]
-}
+crate::webidl::v8_util::ext_refs!(cb_event_sub_ctor, cb_event_sub_getter);
 
 webidl_cb!(fn cb_event_sub_ctor(scope, args, mut rv) {
     let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {

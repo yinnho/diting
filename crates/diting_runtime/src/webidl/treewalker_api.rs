@@ -5,7 +5,7 @@ use super::convert::{fail, illegal_invocation, unsigned_long};
 use super::finalize::{get_proto, obj_helpers};
 use super::finalize_window::{
     alloc_patch_slot, define_accessor, make_native_fn, new_weak_map, read_patch_slot, wm_get,
-    wm_set, RawCb,
+    wm_set,
 };
 use super::v8_util::{as_arr, as_fn, as_obj, idx_i32, idx_obj, idx_u32, istr, webidl_cb};
 use super::value_families::{
@@ -13,26 +13,11 @@ use super::value_families::{
 };
 use v8::{FunctionCallbackArguments, Local, Name, PropertyAttribute};
 
-pub(crate) fn treewalker_external_refs() -> [RawCb; 14] {
-    [
-        cb_tw_illegal_ctor,
-        cb_tw_prop_get,
-        cb_tw_current_set,
-        cb_tw_parent_node,
-        cb_tw_traverse_children,
-        cb_tw_traverse_siblings,
-        cb_tw_prev_node,
-        cb_tw_next_node,
-        cb_ni_prop_get,
-        cb_ni_detach,
-        cb_ni_traverse,
-        cb_doc_create_tw,
-        cb_doc_create_ni,
-        cb_nodefilter_noop,
-    ]
-}
-
-unsafe extern "C" fn cb_nodefilter_noop(_info: *const v8::FunctionCallbackInfo) {}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_tw_illegal_ctor, cb_tw_prop_get, cb_tw_current_set, cb_tw_parent_node,
+    cb_tw_traverse_children, cb_tw_traverse_siblings, cb_tw_prev_node, cb_tw_next_node,
+    cb_ni_prop_get, cb_ni_detach, cb_ni_traverse, cb_doc_create_tw, cb_doc_create_ni,
+);
 
 const SHOW_ALL: u32 = 0xFFFF_FFFF;
 
@@ -1108,7 +1093,7 @@ pub fn install_treewalker_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
     // --- NodeFilter callback interface function (no `.prototype`, non-constructible) ---
     let nfk = istr(scope, b"NodeFilter");
     let old_nf = global.get(scope, nfk.into()).and_then(as_obj);
-    if let Some(nf_fn) = make_native_fn(scope, cb_nodefilter_noop, "NodeFilter", 0, None) {
+    if let Some(nf_fn) = make_native_fn(scope, super::v8_util::cb_noop, "NodeFilter", 0, None) {
         let nf_obj: Local<v8::Object> = nf_fn.into();
         if let Some(prev) = old_nf {
             for &k in NODE_FILTER_CONSTS {

@@ -7,15 +7,14 @@ use v8::{self, Local};
 use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
 use super::dom_shims_d1c::install_hidden_val;
 use super::dom_wrap_sel_d1h::mk_fn;
-use super::finalize_window::RawCb;
 use super::v8_util::{
     as_obj, idx_obj, prop_bool, prop_fn, prop_i32, prop_obj, prop_str, prop_str_lossy, prop_u32,
     set_prop_bool, set_prop_str, webidl_cb,
 };
 
-pub(crate) fn inner_text_d1i_external_refs() -> [RawCb; 3] {
-    [cb_it_cascade, cb_inner_text_display, cb_inner_text_collect]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_it_cascade, cb_inner_text_display, cb_inner_text_collect,
+);
 
 fn is_skip_tag(tag: &str) -> bool {
     matches!(tag, "script" | "style" | "template" | "noscript")

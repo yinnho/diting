@@ -9,7 +9,7 @@
 use super::convert::{dom_string, fail, throw_dom_exception};
 use super::finalize::obj_helpers;
 use super::finalize_window::{
-    alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, wm_get, wm_set, RawCb,
+    alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, wm_get, wm_set,
 };
 use super::htmlelement_api::{get_own_desc, has_own, install_on_handler, reseat_proto};
 use super::reflect::{install_elem_reflector, to_uint32};
@@ -18,21 +18,10 @@ use super::value_families::{
 };
 use v8::{Local, Name, PropertyAttribute};
 
-pub(crate) fn htmlmedia_external_refs() -> [RawCb; 11] {
-    [
-        cb_vpq_ctor,
-        cb_media_const,
-        cb_chain_get,
-        cb_chain_set,
-        cb_media_get,
-        cb_media_set,
-        cb_media_call,
-        cb_tt_length,
-        cb_img_state_get,
-        cb_img_state_dim_set,
-        cb_img_state_src_set,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_media_const, cb_chain_get, cb_chain_set, cb_media_get, cb_media_set, cb_media_call,
+    cb_tt_length, cb_img_state_get, cb_img_state_dim_set, cb_img_state_src_set,
+);
 
 use super::v8_util::{as_arr, as_fn, as_obj, idx_fn, idx_i32, idx_obj, istr, new_wm, webidl_cb};
 
@@ -160,14 +149,6 @@ fn promise_reject_dom<'s>(
 // ---------------------------------------------------------------------------
 // Callbacks
 // ---------------------------------------------------------------------------
-
-webidl_cb!(fn cb_vpq_ctor(scope) {
-    fail(
-        scope,
-        "Illegal constructor",
-        Some("Failed to construct 'VideoPlaybackQuality'"),
-    );
-});
 
 // 0=null, 1="", 2=0
 webidl_cb!(fn cb_media_const(scope, args, mut rv) {
@@ -822,9 +803,15 @@ pub fn install_htmlmedia_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
     let Some(h) = obj_helpers(scope, global) else {
         return;
     };
-    if let Some((ctor, proto)) =
-        build_iface(scope, global, "VideoPlaybackQuality", 0, cb_vpq_ctor, None)
-    {
+    let _cb_d_0: v8::Local<v8::Value> = super::v8_util::istr(scope, b"VideoPlaybackQuality").into();
+    if let Some((ctor, proto)) = build_iface(
+        scope,
+        global,
+        "VideoPlaybackQuality",
+        0,
+        super::v8_util::cb_illegal_ctor_named,
+        Some(_cb_d_0),
+    ) {
         seal_iface(scope, ctor, proto);
     }
 
@@ -961,12 +948,6 @@ pub fn install_htmlmedia_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
     add_fn(scope, med, "setSinkId", 1, 2);
     add_get(scope, med, "mediaKeys", 4);
     add_fn(scope, med, "setMediaKeys", 1, 3);
-    super::finalize_ladders::mark_proto_self_arity_batch(
-        scope,
-        med,
-        "HTMLMediaElement",
-        &[("setSinkId", 1, true), ("setMediaKeys", 1, true)],
-    );
     reseat_proto(
         scope,
         &h,

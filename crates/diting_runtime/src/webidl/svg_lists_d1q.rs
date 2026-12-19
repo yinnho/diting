@@ -17,34 +17,13 @@ use super::v8_util::{
     as_arr, as_obj, idx_arr, idx_f64, idx_i32, prop_arr, prop_obj, prop_to_str, webidl_cb,
 };
 
-pub(crate) fn svg_lists_external_refs() -> [RawCb; 24] {
-    [
-        cb_sl_len_get,
-        cb_sl_append,
-        cb_sl_clear,
-        cb_sl_get_item,
-        cb_sl_initialize,
-        cb_sl_insert_before,
-        cb_sl_remove_item,
-        cb_sl_replace_item,
-        cb_sl_px_get,
-        cb_sl_px_has,
-        cb_sl_px_own_keys,
-        cb_sl_px_gopd,
-        cb_mk_svg_string_list,
-        cb_ll_len_get,
-        cb_ll_append,
-        cb_ll_clear,
-        cb_ll_get_item,
-        cb_ll_initialize,
-        cb_ll_insert_before,
-        cb_ll_remove_item,
-        cb_ll_replace_item,
-        cb_mk_svg_length_list,
-        cb_nl_dispatch,
-        cb_mk_svg_number_list,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_sl_len_get, cb_sl_append, cb_sl_clear, cb_sl_get_item, cb_sl_initialize,
+    cb_sl_insert_before, cb_sl_remove_item, cb_sl_replace_item, cb_sl_px_get, cb_sl_px_has,
+    cb_sl_px_own_keys, cb_sl_px_gopd, cb_mk_svg_string_list, cb_ll_len_get, cb_ll_append,
+    cb_ll_clear, cb_ll_get_item, cb_ll_initialize, cb_ll_insert_before, cb_ll_remove_item,
+    cb_ll_replace_item, cb_mk_svg_length_list, cb_nl_dispatch, cb_mk_svg_number_list,
+);
 
 pub(crate) fn parse_canonical_uint(s: &str) -> Option<usize> {
     if s == "0" {

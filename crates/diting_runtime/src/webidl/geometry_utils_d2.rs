@@ -11,7 +11,6 @@ use super::blob_form_d1e::{call_global, call_method, get_prop, v8_str};
 use super::convert::{illegal_invocation, throw_type_error};
 use super::domcore_elem_box_d2::{is_node_viewport_fixed, root_scroll_xy};
 use super::domcore_node_d2::nid_i32;
-use super::finalize_window::RawCb;
 use super::font_presence_d1l::is_iframe_doc_fast;
 use super::intersection_geom::{
     cs_px, cs_str, has_display_none_in_chain, implicit_root_viewport, query_local_geom_full,
@@ -23,14 +22,9 @@ use super::v8_util::{
 };
 use super::value_families::{is_instance_of_global, parse_optional_dict, require_args};
 
-pub(crate) fn geometry_utils_external_refs() -> [RawCb; 4] {
-    [
-        cb_gu_get_box_quads,
-        cb_gu_convert_quad,
-        cb_gu_convert_rect,
-        cb_gu_convert_point,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_gu_get_box_quads, cb_gu_convert_quad, cb_gu_convert_rect, cb_gu_convert_point,
+);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CssBox {

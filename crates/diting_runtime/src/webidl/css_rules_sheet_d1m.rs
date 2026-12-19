@@ -22,7 +22,7 @@ use super::v8_util::{
     as_arr, as_obj, idx_obj, idx_str_lossy, prop_arr, prop_bool, prop_fn, prop_obj, prop_str_lossy,
     prop_u32, set_prop_i32, set_prop_str, webidl_cb,
 };
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::{Local, ReturnValue};
 
 pub(super) fn sync_media_list_indices(
     scope: &mut v8::PinScope<'_, '_>,
@@ -797,12 +797,7 @@ webidl_cb!(pub(super) fn cb_list_op(scope, args, mut rv) {
     }
 });
 
-pub(super) unsafe extern "C" fn cb_media_list_op(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_media_list_op(scope, args, mut rv) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let slot = unpack_slot(packed);
     let op = unpack_op(packed);
@@ -920,7 +915,7 @@ pub(super) unsafe extern "C" fn cb_media_list_op(info: *const FunctionCallbackIn
         }
         _ => {}
     }
-}
+});
 
 webidl_cb!(pub(super) fn cb_global_helper(scope, args, mut rv) {
     let packed = args.data().int32_value(scope).unwrap_or(0);

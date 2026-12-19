@@ -19,7 +19,7 @@ use super::v8_util::{
     priv_key as ro_priv_key, prop_bool, prop_fn, prop_obj, prop_set, webidl_cb,
 };
 use super::value_families::{build_iface, is_instance_of_global, parse_optional_dict, seal_iface};
-use v8::{FunctionCallbackInfo, Local, Name, PropertyAttribute};
+use v8::{Local, Name, PropertyAttribute};
 
 // ---------------------------------------------------------------------------
 // 3. resize_observer.js (ResizeObserver + ResizeObserverEntry + ResizeObserverSize)
@@ -105,11 +105,6 @@ webidl_cb!(pub(super) fn cb_roe_get(scope, args, mut rv) {
         rv.set(v);
     }
 });
-
-pub(super) unsafe extern "C" fn cb_ros_get(info: *const FunctionCallbackInfo) {
-    // Same WeakMap-slot getter mechanics as ResizeObserverEntry.
-    unsafe { cb_roe_get(info) };
-}
 
 fn ensure_ro_live(
     scope: &mut v8::PinScope<'_, '_>,
@@ -665,7 +660,7 @@ pub fn install_resize_observer(scope: &mut v8::PinScope<'_, '_>, global: Local<v
         p.set_index(scope, 0, size_wm.into());
         p.set_index(scope, 1, v8::Integer::new(scope, i as i32).into());
         let sl = alloc_win_slot(scope, global, p.into());
-        if let Some(gf) = make_native_fn(scope, cb_ros_get, &format!("get {m}"), 0, Some(sl)) {
+        if let Some(gf) = make_native_fn(scope, cb_roe_get, &format!("get {m}"), 0, Some(sl)) {
             let fk: Local<Name> = v8_str(scope, m).into();
             define_win_acc(scope, &h, sp, fk, Some(gf), None, true, true);
         }
@@ -705,16 +700,6 @@ pub fn install_resize_observer(scope: &mut v8::PinScope<'_, '_>, global: Local<v
                     f.into(),
                     PropertyAttribute::DONT_ENUM,
                 );
-                if matches!(name, "observe" | "unobserve") {
-                    super::finalize_ladders::mark_self_arity(
-                        scope,
-                        f,
-                        "ResizeObserver",
-                        name,
-                        1,
-                        false,
-                    );
-                }
             }
         }
     }
@@ -1119,14 +1104,6 @@ pub fn install_broadcastchannel(scope: &mut v8::PinScope<'_, '_>, global: Local<
             let k = istr(scope, b"postMessage");
             let _ =
                 proto.define_own_property(scope, k.into(), f.into(), PropertyAttribute::DONT_ENUM);
-            super::finalize_ladders::mark_self_arity(
-                scope,
-                f,
-                "BroadcastChannel",
-                "postMessage",
-                1,
-                false,
-            );
         }
         if let Some(f) = make_native_fn(scope, cb_bc_fire, "_fire", 1, None) {
             let k = istr(scope, b"_fire");

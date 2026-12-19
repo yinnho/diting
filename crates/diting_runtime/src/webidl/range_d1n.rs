@@ -14,16 +14,10 @@ use super::value_families::{build_iface, call_method, seal_iface};
 use std::collections::HashSet;
 use v8::{Local, PropertyAttribute};
 
-pub(crate) fn range_d1n_external_refs() -> [RawCb; 6] {
-    [
-        cb_range_ctor,
-        cb_range_getter,
-        cb_range_method,
-        super::selection_d1n::cb_static_range_ctor,
-        cb_rng_cmp,
-        cb_rng_node_index,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_range_ctor, cb_range_getter, cb_range_method, super::selection_d1n::cb_static_range_ctor,
+    cb_rng_cmp, cb_rng_node_index,
+);
 
 pub(super) fn node_type(scope: &mut v8::PinScope<'_, '_>, n: Local<'_, v8::Object>) -> i32 {
     prop_i32(scope, n, "nodeType").unwrap_or(0)
@@ -725,7 +719,7 @@ pub(super) fn install_range_and_static_range(
         ] {
             def_getter(scope, global, proto, name, cb_range_getter, op);
         }
-        let methods: [(&str, i32, i32); 24] = [
+        let methods: &[(&str, i32, i32)] = &[
             ("setStart", 2, 0),
             ("setEnd", 2, 1),
             ("setStartBefore", 1, 2),
@@ -742,26 +736,16 @@ pub(super) fn install_range_and_static_range(
             ("cloneRange", 0, 13),
             ("createContextualFragment", 1, 14),
             ("toString", 0, 15),
-            ("cloneContents", 0, 16),
-            ("extractContents", 0, 17),
-            ("deleteContents", 0, 18),
-            ("insertNode", 1, 19),
-            ("surroundContents", 1, 20),
             ("detach", 0, 21),
             ("getBoundingClientRect", 0, 22),
             ("getClientRects", 0, 23),
         ];
-        for (name, len, op) in methods {
+        for &(name, len, op) in methods {
             let dv = v8::Integer::new(scope, op);
             if let Some(f) = make_native_fn(scope, cb_range_method, name, len, Some(dv.into())) {
                 let k = v8_str(scope, name);
                 let _ =
                     proto.define_own_property(scope, k.into(), f.into(), PropertyAttribute::NONE);
-                if matches!(op, 0..=5 | 7..=12) {
-                    super::finalize_ladders::mark_self_arity(
-                        scope, f, "Range", name, len as u8, false,
-                    );
-                }
             }
         }
         for (k, v) in [

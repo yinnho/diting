@@ -22,8 +22,6 @@ use super::v8_util::{
     prop_str, prop_str_lossy, prop_to_str, set_prop_bool, webidl_cb,
 };
 
-pub(super) unsafe extern "C" fn cb_iframe_unused(_: *const v8::FunctionCallbackInfo) {}
-
 pub(super) fn populate_iframe_doc_xml(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,

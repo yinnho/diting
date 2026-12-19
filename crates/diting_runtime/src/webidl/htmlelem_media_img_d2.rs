@@ -11,7 +11,7 @@ use v8::{Local, PropertyAttribute};
 use super::blob_form_d1e::{call_global, call_method, get_prop, v8_str};
 use super::crypto_keys_d1p::set_bool;
 use super::dom_shims_d1c::install_hidden_val;
-use super::finalize_window::{make_native_fn, RawCb};
+use super::finalize_window::make_native_fn;
 use super::htmlelem_core_d2::{def_own_hidden, install_htmlelem_core};
 use super::htmlelem_img_win_d2::{
     cb_attach_img_state_fn, cb_audio_ctor, cb_body_win_inline_fn, cb_body_win_on_get,
@@ -25,41 +25,14 @@ use super::svg_values_d1q::{
     svg_throw_type,
 };
 
-pub(crate) fn htmlelem_media_img_external_refs() -> [RawCb; 27] {
-    [
-        cb_media_prop_get,
-        cb_media_duration_set,
-        cb_media_curtime_set,
-        cb_media_rate_set,
-        cb_media_meta_load_fn,
-        cb_media_meta_timer,
-        cb_media_play,
-        cb_media_pause,
-        cb_media_load,
-        cb_media_play_pause_timer,
-        cb_attach_img_state_fn,
-        cb_img_st_load,
-        cb_img_timer_data_blob,
-        cb_img_fetch_start,
-        cb_img_fetch_ok,
-        cb_img_fetch_err,
-        cb_image_ctor,
-        cb_audio_ctor,
-        cb_body_win_inline_fn,
-        cb_body_win_on_get,
-        cb_body_win_on_set,
-        cb_plain_win_on_get,
-        cb_install_win_on_handlers,
-        cb_media_seek_timer,
-        cb_media_unused_2,
-        cb_media_unused_3,
-        cb_media_unused_4,
-    ]
-}
-
-unsafe extern "C" fn cb_media_unused_2(_: *const v8::FunctionCallbackInfo) {}
-unsafe extern "C" fn cb_media_unused_3(_: *const v8::FunctionCallbackInfo) {}
-unsafe extern "C" fn cb_media_unused_4(_: *const v8::FunctionCallbackInfo) {}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_media_prop_get, cb_media_duration_set, cb_media_curtime_set, cb_media_rate_set,
+    cb_media_meta_load_fn, cb_media_meta_timer, cb_media_play, cb_media_pause, cb_media_load,
+    cb_media_play_pause_timer, cb_attach_img_state_fn, cb_img_st_load, cb_img_timer_data_blob,
+    cb_img_fetch_start, cb_img_fetch_ok, cb_img_fetch_err, cb_image_ctor, cb_audio_ctor,
+    cb_body_win_inline_fn, cb_body_win_on_get, cb_body_win_on_set, cb_plain_win_on_get,
+    cb_install_win_on_handlers, cb_media_seek_timer,
+);
 
 pub(super) use super::fetch_helpers_d1j::encode_base64 as base64_encode_u8;
 use super::v8_util::{as_arr, as_obj, idx_f64, idx_i32, idx_obj, prop_fn, prop_obj, webidl_cb};

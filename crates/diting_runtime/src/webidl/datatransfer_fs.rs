@@ -10,37 +10,18 @@ use super::blob_form_d1e::{
     v8_str,
 };
 use super::convert::{throw_dom_exception, throw_type_error};
-use super::finalize_window::{make_native_fn, RawCb};
+use super::finalize_window::make_native_fn;
 use super::tail_chrome157::make_ctor;
 use super::tail_dom_canvas::define_method_on;
 use super::value_families::is_instance_of_global;
 
-pub(crate) fn datatransfer_fs_external_refs() -> [RawCb; 22] {
-    [
-        cb_illegal_ctor,
-        cb_dti_kind_get,
-        cb_dti_type_get,
-        cb_dti_get_as_file,
-        cb_dti_get_as_string,
-        cb_dti_webkit_get_as_entry,
-        cb_dtil_length_get,
-        cb_dtil_item,
-        cb_dtil_add,
-        cb_dtil_remove,
-        cb_dtil_clear,
-        cb_dtil_proxy_get,
-        cb_dtil_proxy_gopd,
-        cb_fse_is_file_get,
-        cb_fse_is_dir_get,
-        cb_fse_name_get,
-        cb_fse_full_path_get,
-        cb_fse_filesystem_get,
-        cb_fsfe_file,
-        cb_fsde_create_reader,
-        cb_fsdr_read_entries,
-        cb_invoke_callback_pair,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_dti_kind_get, cb_dti_type_get, cb_dti_get_as_file, cb_dti_get_as_string,
+    cb_dti_webkit_get_as_entry, cb_dtil_length_get, cb_dtil_item, cb_dtil_add, cb_dtil_remove,
+    cb_dtil_clear, cb_dtil_proxy_get, cb_dtil_proxy_gopd, cb_fse_is_file_get, cb_fse_is_dir_get,
+    cb_fse_name_get, cb_fse_full_path_get, cb_fse_filesystem_get, cb_fsfe_file,
+    cb_fsde_create_reader, cb_fsdr_read_entries, cb_invoke_callback_pair,
+);
 
 // ---- Helpers ---------------------------------------------------------------
 
@@ -107,10 +88,6 @@ fn to_webidl_ulong(scope: &mut v8::PinScope<'_, '_>, v: Local<'_, v8::Value>) ->
     let m = t.rem_euclid(4294967296.0);
     Some(m as u32)
 }
-
-webidl_cb!(fn cb_illegal_ctor(scope) {
-    throw_type_error(scope, "Illegal constructor");
-});
 
 webidl_cb!(fn cb_invoke_callback_pair(scope, args) {
     if let Some(pair) = as_arr(args.data()) {
@@ -808,7 +785,7 @@ fn install_fs_iface<'s>(
     name: &'static str,
     parent: Option<&str>,
 ) -> Option<Local<'s, v8::Object>> {
-    let ctor = make_ctor(scope, cb_illegal_ctor, name, 0, None)?;
+    let ctor = make_ctor(scope, super::dispatch::cb_illegal_ctor, name, 0, None)?;
     let proto = prop_obj(scope, ctor.into(), "prototype")?;
     if let Some(pname) = parent {
         if let Some(pctor_v) = get_prop(scope, global, pname) {

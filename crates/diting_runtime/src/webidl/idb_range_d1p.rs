@@ -18,21 +18,10 @@ use super::v8_util::{
 };
 use super::value_families::{build_iface, seal_iface};
 
-pub(crate) fn idb_range_external_refs() -> [RawCb; 11] {
-    [
-        cb_kr_lower,
-        cb_kr_upper,
-        cb_kr_lower_open,
-        cb_kr_upper_open,
-        cb_kr_includes,
-        cb_kr_only,
-        cb_kr_lower_bound,
-        cb_kr_upper_bound,
-        cb_kr_bound,
-        cb_rc_get,
-        cb_idb_drain_mt,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_kr_lower, cb_kr_upper, cb_kr_lower_open, cb_kr_upper_open, cb_kr_includes, cb_kr_only,
+    cb_kr_lower_bound, cb_kr_upper_bound, cb_kr_bound, cb_rc_get, cb_idb_drain_mt,
+);
 
 // ============================================================================
 // IDBKeyRange & IDBRecord

@@ -14,39 +14,13 @@ use super::tail_dom_canvas::{
 use super::v8_util::{as_arr, as_fn, as_set, idx_obj, idx_u32, istr, read_slot_obj, webidl_cb};
 use v8::{Local, Name, PropertyAttribute};
 
-pub(crate) fn dom_shims_d1d_external_refs() -> [RawCb; 27] {
-    [
-        cb_mark_trusted,
-        cb_nodelist_ctor,
-        cb_nodelist_make,
-        cb_nodelist_len,
-        cb_nodelist_item,
-        cb_nodelist_for_each,
-        cb_nodelist_iter,
-        cb_nodelist_tag,
-        cb_attr_ctor,
-        cb_mk_attr,
-        cb_attr_value_get,
-        cb_attr_value_set,
-        cb_attr_node_name,
-        cb_attr_node_type,
-        cb_attr_null,
-        cb_attr_child_nodes,
-        cb_attr_false,
-        cb_attr_owner_doc,
-        cb_attr_text_content_set,
-        cb_details_attr,
-        cb_details_toggle_fire,
-        cb_details_open_get,
-        cb_details_open_set,
-        cb_details_name_get,
-        cb_details_name_set,
-        cb_summary_activation,
-        cb_d1d_unused,
-    ]
-}
-
-unsafe extern "C" fn cb_d1d_unused(_info: *const v8::FunctionCallbackInfo) {}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_mark_trusted, cb_nodelist_ctor, cb_nodelist_make, cb_nodelist_len, cb_nodelist_item,
+    cb_attr_ctor, cb_mk_attr, cb_attr_value_get, cb_attr_value_set, cb_attr_node_name,
+    cb_attr_node_type, cb_attr_child_nodes, cb_attr_owner_doc, cb_attr_text_content_set,
+    cb_details_attr, cb_details_toggle_fire, cb_details_open_get, cb_details_open_set,
+    cb_details_name_get, cb_details_name_set, cb_summary_activation,
+);
 
 // ---------------------------------------------------------------------------
 // 1. event_facade.js
@@ -177,74 +151,6 @@ if let Some(v) = args.this().get_index(scope, idx) {
     rv.set(v8::null(scope).into());
 });
 
-webidl_cb!(fn cb_nodelist_for_each(scope, args) {
-    let Some(cb) = as_fn(args.get(0)) else {
-        fail(scope, "Callback is not a function");
-        return;
-    };
-    let this_arg = args.get(1);
-    let this = args.this();
-    let lk = istr(scope, b"length");
-    let len = this
-        .get(scope, lk.into())
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
-    for i in 0..len {
-        if (i & 1023) == 1023 && scope.is_execution_terminating() {
-            return;
-        }
-        let Some(item) = this.get_index(scope, i) else {
-            return;
-        };
-        let idx = v8::Integer::new_from_unsigned(scope, i);
-        if cb
-            .call(scope, this_arg, &[item, idx.into(), this.into()])
-            .is_none()
-        {
-            return;
-        }
-    }
-});
-
-// kind: 0=entries, 1=keys, 2=values / Symbol.iterator
-webidl_cb!(fn cb_nodelist_iter(scope, args, mut rv) {
-    let kind = args.data().int32_value(scope).unwrap_or(2);
-    let this = args.this();
-    let lk = istr(scope, b"length");
-    let Some(len_v) = this.get(scope, lk.into()) else {
-        return;
-    };
-    let len = len_v.uint32_value(scope).unwrap_or(0);
-    let arr = v8::Array::new(scope, 0);
-    for i in 0..len {
-        if (i & 1023) == 1023 && scope.is_execution_terminating() {
-            return;
-        }
-        let Some(item) = this.get_index(scope, i) else {
-            return;
-        };
-        if arr.set_index(scope, i, item).is_none() {
-            return;
-        }
-    }
-    let mname = match kind {
-        0 => "entries",
-        1 => "keys",
-        _ => "values",
-    };
-    let mk = v8::String::new(scope, mname).unwrap();
-    if let Some(mf) = arr.get(scope, mk.into()).and_then(as_fn) {
-        if let Some(it) = mf.call(scope, arr.into(), &[]) {
-            rv.set(it);
-        }
-    }
-});
-
-webidl_cb!(fn cb_nodelist_tag(scope, mut rv) {
-    let s = istr(scope, b"NodeList");
-    rv.set(s.into());
-});
-
 pub fn install_nodelist(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let apk = istr(scope, b"__diting_accPrivs");
     if let Some(set) = global.get(scope, apk.into()).and_then(as_set) {
@@ -304,9 +210,14 @@ pub fn install_nodelist(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obje
                 }
             }
         }
-        if let Some(tg) =
-            make_native_fn(scope, cb_nodelist_tag, "get [Symbol.toStringTag]", 0, None)
-        {
+        let _cb_d_0: v8::Local<v8::Value> = super::v8_util::istr(scope, b"NodeList").into();
+        if let Some(tg) = make_native_fn(
+            scope,
+            super::v8_util::cb_ret_data,
+            "get [Symbol.toStringTag]",
+            0,
+            Some(_cb_d_0),
+        ) {
             let sym: Local<Name> = v8::Symbol::get_to_string_tag(scope).into();
             define_accessor(scope, proto, sym, Some(tg), None);
         }
@@ -482,14 +393,6 @@ webidl_cb!(fn cb_attr_node_type(scope, mut rv) {
     rv.set(v8::Integer::new(scope, 2).into());
 });
 
-webidl_cb!(fn cb_attr_null(scope, mut rv) {
-    rv.set(v8::null(scope).into());
-});
-
-webidl_cb!(fn cb_attr_false(scope, mut rv) {
-    rv.set(v8::Boolean::new(scope, false).into());
-});
-
 webidl_cb!(fn cb_attr_child_nodes(scope, global, _, mut rv) {
     let nk = istr(scope, b"_nodeList");
     if let Some(nf) = global.get(scope, nk.into()).and_then(as_fn) {
@@ -605,15 +508,21 @@ pub fn install_domattr(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Objec
         "previousSibling",
         "nextSibling",
     ] {
-        def_acc(scope, n, cb_attr_null, None);
+        def_acc(scope, n, super::v8_util::cb_ret_null, None);
     }
     def_acc(scope, "childNodes", cb_attr_child_nodes, None);
-    if let Some(hf) = make_native_fn(scope, cb_attr_false, "hasChildNodes", 0, None) {
+    if let Some(hf) = make_native_fn(
+        scope,
+        super::v8_util::cb_ret_false,
+        "hasChildNodes",
+        0,
+        None,
+    ) {
         let hk = istr(scope, b"hasChildNodes");
         let _ =
             proto.define_own_property(scope, hk.into(), hf.into(), PropertyAttribute::DONT_ENUM);
     }
-    def_acc(scope, "isConnected", cb_attr_false, None);
+    def_acc(scope, "isConnected", super::v8_util::cb_ret_false, None);
     def_acc(scope, "ownerDocument", cb_attr_owner_doc, None);
     def_acc(
         scope,

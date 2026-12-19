@@ -8,25 +8,14 @@ use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str}
 use super::convert::throw_type_error;
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_ctor, mk_fn};
 use super::fetch_helpers_d1j::{read_bytes_from_val, vec_to_u8_array};
-use super::finalize_window::{make_native_fn, wm_get, wm_set, RawCb};
+use super::finalize_window::{make_native_fn, wm_get, wm_set};
 use super::tail_dom_canvas::{alloc_patch_slot, new_wm};
 
-pub(crate) fn text_codec_d1k_external_refs() -> [RawCb; 12] {
-    [
-        cb_te_ctor,
-        cb_te_encoding,
-        cb_te_encode,
-        cb_te_encode_into,
-        cb_td_ctor,
-        cb_td_decode,
-        cb_tes_ctor,
-        cb_tds_ctor,
-        cb_ds_ctor,
-        cb_tes_transformer,
-        cb_tds_transformer,
-        cb_ds_transformer,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_te_ctor, cb_te_encoding, cb_te_encode, cb_te_encode_into, cb_td_ctor, cb_td_decode,
+    cb_tes_ctor, cb_tds_ctor, cb_ds_ctor, cb_tes_transformer, cb_tds_transformer,
+    cb_ds_transformer,
+);
 
 // =========================================================================
 // Pure-Rust WHATWG UTF-8 encoder & maximal-subpart U+FFFD decoder
@@ -967,14 +956,6 @@ pub fn install_text_codec(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8
         let f_into = make_native_fn(scope, cb_te_encode_into, "encodeInto", 2, None).unwrap();
         set_prop(scope, proto, "encode", f_enc.into());
         set_prop(scope, proto, "encodeInto", f_into.into());
-        super::finalize_ladders::mark_self_arity(
-            scope,
-            f_into,
-            "TextEncoder",
-            "encodeInto",
-            2,
-            false,
-        );
         lock_proto(scope, ctor, proto);
         set_prop(scope, global, "TextEncoder", ctor.into());
     }

@@ -24,20 +24,11 @@ use super::value_families::{
 };
 use v8::{Local, Name, PropertyAttribute};
 
-pub(crate) fn fetchapi_external_refs() -> Vec<RawCb> {
-    vec![
-        cb_res_ctor,
-        cb_res_getter,
-        cb_body_async_method,
-        cb_body_clone,
-        cb_body_textstream,
-        cb_res_static_error,
-        cb_res_static_json,
-        cb_res_static_redirect,
-        cb_mk_response,
-        cb_req_ctor_ext,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_res_ctor, cb_res_getter, cb_body_async_method, cb_body_clone, cb_body_textstream,
+    cb_res_static_error, cb_res_static_json, cb_res_static_redirect, cb_mk_response,
+    cb_req_ctor_ext,
+);
 
 const SPRE: &str = "Failed to construct 'Response'";
 

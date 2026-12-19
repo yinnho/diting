@@ -11,7 +11,7 @@ use super::convert::{
     illegal_invocation as illegal, throw_dom_exception, throw_type_error as fail,
 };
 use super::dom_shims_d1c::install_hidden_val;
-use super::finalize_window::{make_native_fn, wm_get, wm_set, RawCb};
+use super::finalize_window::{make_native_fn, wm_get, wm_set};
 use super::tail_chrome157::make_ctor;
 use super::tail_dom_canvas::{
     alloc_pair_slot, alloc_patch_slot, def_method_if_missing, define_accessor, new_wm,
@@ -25,29 +25,12 @@ use regex::Regex;
 use std::sync::OnceLock;
 use v8::{Local, Name, PropertyAttribute};
 
-pub(crate) fn webapi_shims_d1c_external_refs() -> [RawCb; 17] {
-    [
-        cb_cookie_gate,
-        cb_crypto_get_random_values,
-        cb_crypto_random_uuid,
-        cb_math_el_class,
-        cb_speech_voice_get,
-        cb_make_speech_voice,
-        cb_is_speech_voice,
-        cb_speech_ev_ctor,
-        cb_speech_ev_get,
-        cb_pi_get_attr,
-        cb_pi_get_attr_names,
-        cb_pi_has_attr,
-        cb_pi_has_attrs,
-        cb_pi_remove_attr,
-        cb_pi_set_attr,
-        cb_pi_toggle_attr,
-        cb_d1c_unused,
-    ]
-}
-
-unsafe extern "C" fn cb_d1c_unused(_info: *const v8::FunctionCallbackInfo) {}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_cookie_gate, cb_crypto_get_random_values, cb_crypto_random_uuid, cb_math_el_class,
+    cb_speech_voice_get, cb_make_speech_voice, cb_is_speech_voice, cb_speech_ev_ctor,
+    cb_speech_ev_get, cb_pi_get_attr, cb_pi_get_attr_names, cb_pi_has_attr, cb_pi_has_attrs,
+    cb_pi_remove_attr, cb_pi_set_attr, cb_pi_toggle_attr,
+);
 
 // ---------------------------------------------------------------------------
 // 1. cookie_gate.js

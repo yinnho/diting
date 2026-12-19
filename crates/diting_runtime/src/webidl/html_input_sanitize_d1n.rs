@@ -412,12 +412,7 @@ pub(super) fn length_bad_input_message(
     }
 }
 
-fn ops_obj<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-) -> Option<Local<'s, v8::Object>> {
-    prop_obj(scope, global, "_OPS")
-}
+use super::domcore_node_d2::ops_obj;
 
 pub(super) fn resolve_control_form_owner<'s>(
     scope: &mut v8::PinScope<'s, '_>,

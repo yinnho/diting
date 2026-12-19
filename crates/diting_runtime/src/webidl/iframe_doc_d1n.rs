@@ -2,7 +2,7 @@
 //! Split partner of `iframe_nav_d1n.rs` and `iframe_win_d1n.rs`.
 
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
-use super::finalize_window::{make_native_fn, RawCb};
+use super::finalize_window::make_native_fn;
 use super::iframe_nav_d1n::cb_frame_window_face;
 use super::v8_util::{
     as_fn, as_obj, idx_obj, prop_arr, prop_bool, prop_fn, prop_i32, prop_obj, prop_str,
@@ -11,9 +11,9 @@ use super::v8_util::{
 use super::value_families::{build_iface, call_method, seal_iface};
 use v8::{Local, PropertyAttribute};
 
-pub(crate) fn iframe_doc_d1n_external_refs() -> [RawCb; 3] {
-    [cb_iframe_doc_ctor, cb_iframe_doc_acc, cb_iframe_doc_method]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_iframe_doc_ctor, cb_iframe_doc_acc, cb_iframe_doc_method,
+);
 
 fn find_tag_ci(haystack: &str, needle_lower: &str, from: usize) -> Option<usize> {
     let h = haystack.as_bytes();

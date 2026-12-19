@@ -17,27 +17,11 @@ use super::v8_util::{
 };
 use super::value_families::{build_iface, seal_iface};
 
-pub(crate) fn idb_tx_external_refs() -> [RawCb; 17] {
-    [
-        cb_idb_queue_mt,
-        cb_idb_complete_mt,
-        cb_idb_abort_mt,
-        cb_idb_snap_undo,
-        cb_rq_result,
-        cb_rq_error,
-        cb_rq_source,
-        cb_rq_tx,
-        cb_rq_ready_state,
-        cb_tx_store_names,
-        cb_tx_mode,
-        cb_tx_durability,
-        cb_tx_db,
-        cb_tx_error,
-        cb_tx_abort,
-        cb_tx_commit,
-        cb_tx_object_store,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_idb_queue_mt, cb_idb_complete_mt, cb_idb_abort_mt, cb_idb_snap_undo, cb_rq_result,
+    cb_rq_error, cb_rq_source, cb_rq_tx, cb_rq_ready_state, cb_tx_store_names, cb_tx_mode,
+    cb_tx_durability, cb_tx_db, cb_tx_error, cb_tx_abort, cb_tx_commit, cb_tx_object_store,
+);
 
 // ============================================================================
 // Requests & Transactions

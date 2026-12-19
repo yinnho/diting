@@ -6,25 +6,16 @@
 
 use super::finalize::{get_own_desc, get_proto, is_configurable, obj_helpers, own_prop_names};
 use super::finalize_window::{
-    alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, wm_get, wm_set, RawCb,
+    alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, wm_get, wm_set,
 };
 use super::v8_util::{as_arr, as_fn, as_obj, as_str, idx_bool, idx_fn, idx_obj, istr, webidl_cb};
 use std::collections::HashSet;
 use v8::{Local, Name, PropertyAttribute};
 
-pub(crate) fn sweep_external_refs() -> [RawCb; 9] {
-    [
-        cb_detached_et_wrap,
-        cb_win_slot_get,
-        cb_win_slot_set,
-        cb_win_doc_get,
-        cb_install_all,
-        cb_doc_all_get,
-        cb_all_length_get,
-        cb_all_item,
-        cb_all_named_item,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_detached_et_wrap, cb_win_slot_get, cb_win_slot_set, cb_win_doc_get, cb_install_all,
+    cb_doc_all_get, cb_all_length_get, cb_all_item, cb_all_named_item,
+);
 
 fn call_global_fn1(
     scope: &mut v8::PinScope<'_, '_>,

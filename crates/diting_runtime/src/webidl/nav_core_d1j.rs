@@ -8,20 +8,16 @@ use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str}
 use super::convert::throw_dom_exception;
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_fn};
 use super::event_hooks_d1j::read_arr;
-use super::finalize_window::{wm_get, wm_set, RawCb};
+use super::finalize_window::{wm_get, wm_set};
 use super::nav_api_d1j::cb_nav_entries;
 use super::v8_util::{
     as_arr, as_obj, idx_arr, idx_bool, idx_fn, idx_i32, idx_obj, idx_str_lossy, prop_arr,
     prop_bool, prop_fn, prop_obj, prop_str_lossy, prop_u32, webidl_cb,
 };
 
-pub(crate) fn nav_core_d1j_external_refs() -> [RawCb; 3] {
-    [
-        cb_nav_entry_prop,
-        cb_nav_entry_get_state,
-        cb_nav_runtime_helper,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_nav_entry_prop, cb_nav_entry_get_state, cb_nav_runtime_helper,
+);
 
 // =========================================================================
 // navigation.js: Navigation API

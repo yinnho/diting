@@ -8,25 +8,16 @@
 use super::convert::{dom_string, fail, throw_dom_exception};
 use super::finalize::ObjHelpers;
 use super::finalize_window::{
-    alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, wm_get, wm_set, RawCb,
+    alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, wm_get, wm_set,
 };
 pub use super::htmlelement_install::install_htmlelement_api;
 use super::stylemap_api::{stylemap_computed_for, stylemap_for_element};
 use super::value_families::{is_instance_of_global, require_args};
 use v8::{Local, Name};
 
-pub(crate) fn htmlelement_external_refs() -> [RawCb; 8] {
-    [
-        cb_on_get,
-        cb_on_set,
-        cb_const_get,
-        cb_ht_get,
-        cb_ht_set,
-        cb_ht_call,
-        cb_aria_swallow_get,
-        cb_aria_swallow_set,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_on_get, cb_on_set, cb_const_get, cb_ht_get, cb_ht_set, cb_ht_call,
+);
 
 // ---- Shared prototype helpers (reused by domsmall_api, htmlmedia_api, htmlreflect_api)
 
@@ -254,12 +245,6 @@ webidl_cb!(pub(super) fn cb_const_get(scope, args, mut rv) {
     };
     rv.set(v);
 });
-
-webidl_cb!(pub(super) fn cb_aria_swallow_get(scope, mut rv) {
-    rv.set(v8::null(scope).into());
-});
-
-pub(super) unsafe extern "C" fn cb_aria_swallow_set(_info: *const v8::FunctionCallbackInfo) {}
 
 // ---- htctx layout:
 //   [0] nonce_slots (WeakMap)

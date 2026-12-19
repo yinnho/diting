@@ -8,7 +8,6 @@ use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, ReturnVal
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::crypto_keys_d1p::set_bool;
 use super::domcore_node_d2::{nid_val, wrap_node};
-use super::finalize_window::RawCb;
 use super::htmlelem_core_d2::def_own_hidden;
 use super::svg_values_d1q::{svg_dmth, svg_throw_dom};
 use super::v8_util::{
@@ -16,23 +15,11 @@ use super::v8_util::{
 };
 use crate::dom_host::with_dom_host_ref;
 
-pub(crate) fn domcore_doc_ops_external_refs() -> [RawCb; 13] {
-    [
-        cb_doc_write,
-        cb_doc_writeln,
-        cb_doc_open,
-        cb_doc_close,
-        cb_doc_has_focus,
-        cb_doc_exec_command,
-        cb_doc_storage_access,
-        cb_doc_import_node,
-        cb_doc_adopt_node,
-        cb_doc_elem_from_point,
-        cb_doc_elems_from_point,
-        cb_doc_create_attr,
-        cb_doc_create_attr_ns,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_doc_write, cb_doc_writeln, cb_doc_open, cb_doc_close, cb_doc_has_focus,
+    cb_doc_exec_command, cb_doc_storage_access, cb_doc_import_node, cb_doc_adopt_node,
+    cb_doc_elem_from_point, cb_doc_elems_from_point, cb_doc_create_attr, cb_doc_create_attr_ns,
+);
 
 // ---------- write / writeln / open / close / execCommand / misc -------------
 
@@ -778,16 +765,5 @@ pub(crate) fn install_document_ops(scope: &mut v8::PinScope<'_, '_>, dp: Local<'
         2,
         cb_doc_create_attr_ns,
         None,
-    );
-    super::finalize_ladders::mark_proto_self_arity_batch(
-        scope,
-        dp,
-        "Document",
-        &[
-            ("execCommand", 1, false),
-            ("importNode", 1, false),
-            ("createAttribute", 1, false),
-            ("createAttributeNS", 2, false),
-        ],
     );
 }

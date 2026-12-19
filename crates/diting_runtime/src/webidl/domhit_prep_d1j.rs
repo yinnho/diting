@@ -12,7 +12,7 @@ use super::dom_shims_d1c::install_hidden_val;
 use super::dom_wrap_sel_d1h::mk_fn;
 pub use super::domhit_d1j::install_domhit;
 use super::domhit_d1j::{cb_hit_candidates, cb_hit_target, cb_point_args};
-use super::finalize_window::{make_native_fn, RawCb};
+use super::finalize_window::make_native_fn;
 use super::geometry_utils_d2::cb_doc_or_sr_from_point;
 use super::svg_values_d1q::{svg_dmth, svg_proto};
 use super::v8_util::{
@@ -20,24 +20,13 @@ use super::v8_util::{
     prop_fn, prop_i32, prop_map, prop_obj, prop_str, set_prop_bool, set_prop_i32, webidl_cb,
 };
 
-pub(crate) fn domhit_prep_d1j_external_refs() -> [RawCb; 14] {
-    [
-        cb_point_args,
-        cb_hit_candidates,
-        cb_hit_target,
-        cb_prepare_inserted_subtree,
-        cb_prepare_inserted_styles_in,
-        cb_prepare_inserted_stylesheet_links_in,
-        cb_prepare_inserted_stylesheet_link,
-        cb_prepare_initial_stylesheets,
-        cb_fire_parser_script_event,
-        cb_style_load_timer,
-        cb_fire_link_event_timer,
-        cb_sheet_fetch_settled,
-        cb_sheet_fetch_rejected,
-        cb_doc_or_sr_from_point,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_point_args, cb_hit_candidates, cb_hit_target, cb_prepare_inserted_subtree,
+    cb_prepare_inserted_styles_in, cb_prepare_inserted_stylesheet_links_in,
+    cb_prepare_inserted_stylesheet_link, cb_prepare_initial_stylesheets,
+    cb_fire_parser_script_event, cb_style_load_timer, cb_fire_link_event_timer,
+    cb_sheet_fetch_settled, cb_sheet_fetch_rejected, cb_doc_or_sr_from_point,
+);
 
 fn flush_csp_violations(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     if let Some(f) = prop_fn(scope, global, "__diting_flushCspViolations") {
@@ -1249,15 +1238,6 @@ pub fn install_insertion_prep(scope: &mut v8::PinScope<'_, '_>, global: Local<'_
             2,
             cb_doc_or_sr_from_point,
             Some(m3.into()),
-        );
-        super::finalize_ladders::mark_proto_self_arity_batch(
-            scope,
-            sp,
-            "ShadowRoot",
-            &[
-                ("elementFromPoint", 2, false),
-                ("elementsFromPoint", 2, false),
-            ],
         );
     }
 }

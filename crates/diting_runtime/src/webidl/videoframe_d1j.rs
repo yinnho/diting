@@ -8,16 +8,16 @@ use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
 use super::convert::{throw_dom_exception, throw_type_error};
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_ctor, mk_fn};
 use super::event_hooks_d1j::is_instance_of_ctor;
-use super::finalize_window::{wm_get, wm_set, RawCb};
+use super::finalize_window::{wm_get, wm_set};
 use super::tail_dom_canvas::{alloc_patch_slot, new_wm};
 use super::v8_util::{
     as_arr, as_obj, idx_arr, idx_bool, idx_f64, idx_i32, idx_obj, idx_str_lossy, idx_u32, prop_fn,
     prop_obj, prop_u32, webidl_cb,
 };
 
-pub(crate) fn videoframe_d1j_external_refs() -> [RawCb; 4] {
-    [cb_vf_ctor, cb_vf_getter, cb_vf_method, cb_vf_copy_then]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_vf_ctor, cb_vf_getter, cb_vf_method, cb_vf_copy_then,
+);
 
 // =========================================================================
 // VideoFrame (videoframe.js)

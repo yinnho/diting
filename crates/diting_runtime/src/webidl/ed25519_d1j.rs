@@ -13,22 +13,17 @@ use super::crypto_keys_d1p::{
 };
 use super::dom_wrap_sel_d1h::mk_fn;
 use super::fetch_helpers_d1j::{read_arr, read_bytes_from_val, vec_to_u8_array};
-use super::finalize_window::{make_native_fn, RawCb};
+use super::finalize_window::make_native_fn;
 use super::tail_dom_canvas::alloc_patch_slot;
 use super::v8_util::{
     as_arr, as_fn, as_obj, idx_bool, idx_fn, prop_bool, prop_fn, prop_i32, prop_obj,
     prop_str_lossy, webidl_cb,
 };
 
-pub(crate) fn ed25519_d1j_external_refs() -> [RawCb; 5] {
-    [
-        cb_ed25519_dispatch,
-        cb_subtle_sleep_wrap,
-        cb_subtle_sleep_then,
-        cb_subtle_sleep_catch,
-        cb_subtle_sleep_finish,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_ed25519_dispatch, cb_subtle_sleep_wrap, cb_subtle_sleep_then, cb_subtle_sleep_catch,
+    cb_subtle_sleep_finish,
+);
 
 // =========================================================================
 // SubtleCrypto OKP (`Ed25519` & `X25519`) + op_sleep(0) task-boundary yield
@@ -665,10 +660,16 @@ webidl_cb!(fn cb_ed25519_dispatch(scope, args, mut rv) {
                 Err(e) => rv.set(sc_reject(scope, e)),
             }
         }
-        // 3: sign(algorithm, key, data)
-        3 => {
+        // 3: sign(algorithm, key, data) / 4: verify(algorithm, key, signature, data)
+        3 | 4 => {
+            let is_verify = kind == 4;
+            let (orig_slot, orig_argc, op_name, req_usage, req_type) = if is_verify {
+                (6, 4, "verify", "verify", "public")
+            } else {
+                (5, 3, "sign", "sign", "private")
+            };
             if !is_crypto_key(scope, global, args.get(1)) {
-                if let Some(r) = orig_call(scope, state, subtle, &args, 5, 3) {
+                if let Some(r) = orig_call(scope, state, subtle, &args, orig_slot, orig_argc) {
                     rv.set(r);
                 }
                 return;
@@ -687,132 +688,29 @@ webidl_cb!(fn cb_ed25519_dispatch(scope, args, mut rv) {
             let is_ed_alg = alg_name == "Ed25519" || alg_name == "Ed448";
             let is_ed_key = k_alg == "Ed25519" || k_alg == "Ed448";
             if !is_ed_alg && !is_ed_key {
-                if let Some(r) = orig_call(scope, state, subtle, &args, 5, 3) {
+                if let Some(r) = orig_call(scope, state, subtle, &args, orig_slot, orig_argc) {
                     rv.set(r);
                 }
                 return;
             }
             let res = (|| -> Result<Local<v8::Value>, Local<v8::Value>> {
-                let data = require_buf_arg(scope, args.get(2), "sign", 3)?;
-                if !is_ed_alg {
-                    if okp_spec(&alg_name).is_some() {
-                        return Err(sc_dom_err(
-                            scope,
-                            global,
-                            &format!("sign does not support {alg_name}"),
-                            "NotSupportedError",
-                        ));
-                    }
-                    return Err(sc_dom_err(
-                        scope,
-                        global,
-                        "key.algorithm does not match that of operation",
-                        "InvalidAccessError",
-                    ));
-                }
-                if k_alg != alg_name {
-                    return Err(sc_dom_err(
-                        scope,
-                        global,
-                        "key.algorithm does not match that of operation",
-                        "InvalidAccessError",
-                    ));
-                }
-                let mat_v = key_material(scope, global, key.into())?;
-                let m = Local::<v8::Object>::try_from(mat_v)
-                    .map_err(|_| sc_dom_err(scope, global, "", "InvalidAccessError"))?;
-                if !key_usages_vec(scope, key).iter().any(|u| u == "sign") {
-                    return Err(sc_dom_err(
-                        scope,
-                        global,
-                        "key.usages does not permit this operation",
-                        "InvalidAccessError",
-                    ));
-                }
-                if !get_prop(scope, key, "type")
-                    .is_some_and(|v| v.to_rust_string_lossy(scope) == "private")
-                {
-                    return Err(sc_dom_err(
-                        scope,
-                        global,
-                        "The key is not of the expected type",
-                        "InvalidAccessError",
-                    ));
-                }
-                let seed =
-                    get_prop(scope, m, "seed").unwrap_or_else(|| v8::undefined(scope).into());
-                let db = vec_to_u8_array(scope, &data);
-                let sig_v = if alg_name == "Ed448" {
-                    let ctx_b =
-                        match get_prop(scope, alg_obj, "context").filter(|v| !v.is_undefined()) {
-                            Some(cv) => {
-                                let b = require_buf_arg(scope, cv, "sign", 1)?;
-                                if b.len() > 255 {
-                                    return Err(sc_dom_err(
-                                        scope,
-                                        global,
-                                        "Ed448 context length must be at most 255 bytes",
-                                        "OperationError",
-                                    ));
-                                }
-                                b
-                            }
-                            None => Vec::new(),
-                        };
-                    let cb = vec_to_u8_array(scope, &ctx_b);
-                    call_op_raw(
-                        scope,
-                        global,
-                        "op_subtle_ed448_sign",
-                        &[seed, db.into(), cb.into()],
-                    )?
+                let sig_opt = if is_verify {
+                    Some(require_buf_arg(scope, args.get(2), "verify", 3)?)
                 } else {
-                    call_op_raw(scope, global, "op_subtle_ed25519_sign", &[seed, db.into()])?
+                    None
                 };
-                let sig_b = read_bytes_from_val(scope, sig_v);
-                Ok(bytes_to_ab(scope, &sig_b).into())
-            })();
-            match res {
-                Ok(v) => rv.set(sc_resolve(scope, v)),
-                Err(e) => rv.set(sc_reject(scope, e)),
-            }
-        }
-        // 4: verify(algorithm, key, signature, data)
-        4 => {
-            if !is_crypto_key(scope, global, args.get(1)) {
-                if let Some(r) = orig_call(scope, state, subtle, &args, 6, 4) {
-                    rv.set(r);
-                }
-                return;
-            }
-            let Some(key) = as_obj(args.get(1)) else {
-                return;
-            };
-            let (alg_name, alg_obj) = match normalize_algo(scope, global, args.get(0)) {
-                Ok(v) => v,
-                Err(e) => {
-                    rv.set(sc_reject(scope, e));
-                    return;
-                }
-            };
-            let k_alg = okp_key_alg(scope, key);
-            let is_ed_alg = alg_name == "Ed25519" || alg_name == "Ed448";
-            let is_ed_key = k_alg == "Ed25519" || k_alg == "Ed448";
-            if !is_ed_alg && !is_ed_key {
-                if let Some(r) = orig_call(scope, state, subtle, &args, 6, 4) {
-                    rv.set(r);
-                }
-                return;
-            }
-            let res = (|| -> Result<Local<v8::Value>, Local<v8::Value>> {
-                let sig = require_buf_arg(scope, args.get(2), "verify", 3)?;
-                let data = require_buf_arg(scope, args.get(3), "verify", 4)?;
+                let data = require_buf_arg(
+                    scope,
+                    args.get(if is_verify { 3 } else { 2 }),
+                    op_name,
+                    if is_verify { 4 } else { 3 },
+                )?;
                 if !is_ed_alg {
                     if okp_spec(&alg_name).is_some() {
                         return Err(sc_dom_err(
                             scope,
                             global,
-                            &format!("verify does not support {alg_name}"),
+                            &format!("{op_name} does not support {alg_name}"),
                             "NotSupportedError",
                         ));
                     }
@@ -834,7 +732,7 @@ webidl_cb!(fn cb_ed25519_dispatch(scope, args, mut rv) {
                 let mat_v = key_material(scope, global, key.into())?;
                 let m = Local::<v8::Object>::try_from(mat_v)
                     .map_err(|_| sc_dom_err(scope, global, "", "InvalidAccessError"))?;
-                if !key_usages_vec(scope, key).iter().any(|u| u == "verify") {
+                if !key_usages_vec(scope, key).iter().any(|u| u == req_usage) {
                     return Err(sc_dom_err(
                         scope,
                         global,
@@ -843,7 +741,7 @@ webidl_cb!(fn cb_ed25519_dispatch(scope, args, mut rv) {
                     ));
                 }
                 if !get_prop(scope, key, "type")
-                    .is_some_and(|v| v.to_rust_string_lossy(scope) == "public")
+                    .is_some_and(|v| v.to_rust_string_lossy(scope) == req_type)
                 {
                     return Err(sc_dom_err(
                         scope,
@@ -852,15 +750,11 @@ webidl_cb!(fn cb_ed25519_dispatch(scope, args, mut rv) {
                         "InvalidAccessError",
                     ));
                 }
-                let pub_k =
-                    get_prop(scope, m, "pub").unwrap_or_else(|| v8::undefined(scope).into());
-                let sb = vec_to_u8_array(scope, &sig);
-                let db = vec_to_u8_array(scope, &data);
-                if alg_name == "Ed448" {
+                let ctx_opt = if alg_name == "Ed448" {
                     let ctx_b =
                         match get_prop(scope, alg_obj, "context").filter(|v| !v.is_undefined()) {
                             Some(cv) => {
-                                let b = require_buf_arg(scope, cv, "verify", 1)?;
+                                let b = require_buf_arg(scope, cv, op_name, 1)?;
                                 if b.len() > 255 {
                                     return Err(sc_dom_err(
                                         scope,
@@ -873,20 +767,45 @@ webidl_cb!(fn cb_ed25519_dispatch(scope, args, mut rv) {
                             }
                             None => Vec::new(),
                         };
-                    let cb = vec_to_u8_array(scope, &ctx_b);
-                    call_op_raw(
-                        scope,
-                        global,
-                        "op_subtle_ed448_verify",
-                        &[pub_k, sb.into(), db.into(), cb.into()],
-                    )
+                    Some(vec_to_u8_array(scope, &ctx_b))
                 } else {
-                    call_op_raw(
-                        scope,
-                        global,
-                        "op_subtle_ed25519_verify",
-                        &[pub_k, sb.into(), db.into()],
-                    )
+                    None
+                };
+                let db = vec_to_u8_array(scope, &data);
+                if let Some(sig) = sig_opt {
+                    let pub_k =
+                        get_prop(scope, m, "pub").unwrap_or_else(|| v8::undefined(scope).into());
+                    let sb = vec_to_u8_array(scope, &sig);
+                    if let Some(cb) = ctx_opt {
+                        call_op_raw(
+                            scope,
+                            global,
+                            "op_subtle_ed448_verify",
+                            &[pub_k, sb.into(), db.into(), cb.into()],
+                        )
+                    } else {
+                        call_op_raw(
+                            scope,
+                            global,
+                            "op_subtle_ed25519_verify",
+                            &[pub_k, sb.into(), db.into()],
+                        )
+                    }
+                } else {
+                    let seed =
+                        get_prop(scope, m, "seed").unwrap_or_else(|| v8::undefined(scope).into());
+                    let sig_v = if let Some(cb) = ctx_opt {
+                        call_op_raw(
+                            scope,
+                            global,
+                            "op_subtle_ed448_sign",
+                            &[seed, db.into(), cb.into()],
+                        )?
+                    } else {
+                        call_op_raw(scope, global, "op_subtle_ed25519_sign", &[seed, db.into()])?
+                    };
+                    let sig_b = read_bytes_from_val(scope, sig_v);
+                    Ok(bytes_to_ab(scope, &sig_b).into())
                 }
             })();
             match res {

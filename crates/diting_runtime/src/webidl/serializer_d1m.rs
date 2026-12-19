@@ -10,7 +10,7 @@ use v8::{self, Local};
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::dom_shims_d1c::install_hidden_val;
 use super::dom_wrap_sel_d1h::{mk_ctor, mk_fn};
-use super::finalize_window::{make_native_fn, RawCb};
+use super::finalize_window::make_native_fn;
 use super::tail_dom_canvas::alloc_patch_slot;
 
 use super::v8_util::{
@@ -21,15 +21,10 @@ pub(super) use super::xml_wellformed::extract_xml_doctype;
 use super::xml_wellformed::{
     check_xml_well_formed_rust, parse_xml_doctype, xml_decode_entities, xml_well_formed_rust,
 };
-pub(crate) fn serializer_d1m_external_refs() -> [RawCb; 5] {
-    [
-        cb_check_xml_well_formed,
-        cb_xml_well_formed,
-        cb_xml_build_tree,
-        cb_xml_serializer_ctor,
-        cb_xml_serialize_to_string,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_check_xml_well_formed, cb_xml_well_formed, cb_xml_build_tree, cb_xml_serializer_ctor,
+    cb_xml_serialize_to_string,
+);
 
 webidl_cb!(fn cb_check_xml_well_formed(scope, args, mut rv) {
     let html = args.get(0).to_rust_string_lossy(scope);
@@ -859,14 +854,6 @@ pub(super) fn restore_xml_serializer_method(
         );
     }
     let _ = call_global(scope, global, "__diting_markNative", &[ser_fn.into()]);
-    super::finalize_ladders::mark_self_arity(
-        scope,
-        ser_fn,
-        "XMLSerializer",
-        "serializeToString",
-        1,
-        false,
-    );
 }
 
 webidl_cb!(fn cb_xml_serializer_ctor(scope, args, mut rv) {
@@ -962,11 +949,7 @@ pub(super) fn build_dp_stylesheets<'s>(
 
 pub fn install_serializer(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     let state = v8::Array::new(scope, 1);
-    if let Some(ops) = prop_obj(scope, global, "Deno")
-        .and_then(|d| get_prop(scope, d, "core"))
-        .and_then(as_obj)
-        .and_then(|c| get_prop(scope, c, "ops"))
-    {
+    if let Some(ops) = get_prop(scope, global, "_OPS") {
         state.set_index(scope, 0, ops);
     }
     let slot = alloc_patch_slot(scope, global, state.into());
@@ -1015,13 +998,5 @@ pub fn install_serializer(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8
     }
     let _ = call_global(scope, global, "__diting_markNative", &[ctor.into()]);
     let _ = call_global(scope, global, "__diting_markNative", &[ser_fn.into()]);
-    super::finalize_ladders::mark_self_arity(
-        scope,
-        ser_fn,
-        "XMLSerializer",
-        "serializeToString",
-        1,
-        false,
-    );
     set_prop(scope, global, "XMLSerializer", ctor.into());
 }

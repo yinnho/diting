@@ -10,25 +10,15 @@ use v8::{self, Local};
 
 use super::convert::throw_type_error;
 use super::dom_shims_d1c::install_hidden_val;
-use super::finalize_window::{make_native_fn, RawCb};
+use super::finalize_window::make_native_fn;
 use super::value_families::is_instance_of_global;
 
-pub(crate) fn dom_ua_d1e_external_refs() -> [RawCb; 12] {
-    [
-        cb_get_elements_by_class_name,
-        cb_parser_script_hidden,
-        cb_parser_visible_ids,
-        cb_dialog_escape_close,
-        cb_tab_navigate,
-        cb_platform_from_ua,
-        cb_uadata_platform_from_ua,
-        cb_chrome_major_from_ua,
-        cb_brand_list,
-        cb_nearest_build,
-        cb_create_object_url,
-        cb_revoke_object_url,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_get_elements_by_class_name, cb_parser_script_hidden, cb_parser_visible_ids,
+    cb_dialog_escape_close, cb_tab_navigate, cb_platform_from_ua, cb_uadata_platform_from_ua,
+    cb_chrome_major_from_ua, cb_brand_list, cb_nearest_build, cb_create_object_url,
+    cb_revoke_object_url,
+);
 
 // ============================================================================
 // Small local helpers

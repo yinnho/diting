@@ -9,13 +9,12 @@ use super::convert::{
 use super::finalize::obj_helpers;
 use super::finalize_window::{
     alloc_patch_slot, define_accessor, make_native_fn, new_weak_map, read_patch_slot, wm_get,
-    wm_set, RawCb,
+    wm_set,
 };
 use super::fontfaceset_api::{
     cb_doc_fonts_get, cb_ffs_add, cb_ffs_check, cb_ffs_clear, cb_ffs_delete, cb_ffs_entries,
-    cb_ffs_foreach, cb_ffs_handler_get, cb_ffs_handler_set, cb_ffs_has, cb_ffs_illegal_ctor,
-    cb_ffs_keys, cb_ffs_load, cb_ffs_load_return_hit, cb_ffs_ready_get, cb_ffs_size_get,
-    cb_ffs_status_get, cb_ffs_values, install_fontfaceset,
+    cb_ffs_foreach, cb_ffs_has, cb_ffs_keys, cb_ffs_load, cb_ffs_load_return_hit, cb_ffs_ready_get,
+    cb_ffs_size_get, cb_ffs_status_get, cb_ffs_values, install_fontfaceset,
 };
 use super::v8_util::{
     as_arr, as_fn, as_obj, idx_arr, idx_obj, idx_str_lossy, idx_u32, istr, webidl_cb,
@@ -27,44 +26,16 @@ use super::value_families::{
 use match_css::{encode_base64, parse_css_src_list, validate_ff_desc};
 use v8::{Local, Name};
 
-pub(crate) fn fontface_external_refs() -> [RawCb; 22] {
-    [
-        cb_ff_ctor,
-        cb_ff_family_get,
-        cb_ff_family_set,
-        cb_ff_desc_get,
-        cb_ff_desc_set,
-        cb_ff_status_get,
-        cb_ff_loaded_get,
-        cb_ff_load,
-        cb_ffs_illegal_ctor,
-        cb_ffs_handler_get,
-        cb_ffs_handler_set,
-        cb_ffs_ready_get,
-        cb_ffs_status_get,
-        cb_ffs_size_get,
-        cb_ffs_check,
-        cb_ffs_load,
-        cb_ffs_load_return_hit,
-        cb_ffs_add,
-        cb_ffs_clear,
-        cb_ffs_delete,
-        cb_ffs_entries,
-        cb_ffs_foreach,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_ff_ctor, cb_ff_family_get, cb_ff_family_set, cb_ff_desc_get, cb_ff_desc_set,
+    cb_ff_status_get, cb_ff_loaded_get, cb_ff_load, cb_ffs_ready_get, cb_ffs_status_get,
+    cb_ffs_size_get, cb_ffs_check, cb_ffs_load, cb_ffs_load_return_hit, cb_ffs_add,
+    cb_ffs_clear, cb_ffs_delete, cb_ffs_entries, cb_ffs_foreach,
+);
 
-pub(crate) fn fontface_extra_external_refs() -> [RawCb; 6] {
-    let [l0, l1] = super::fontface_load::fontface_load_external_refs();
-    [
-        cb_ffs_has,
-        cb_ffs_keys,
-        cb_ffs_values,
-        cb_doc_fonts_get,
-        l0,
-        l1,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(pub(crate) EXTRA_REFS =>
+    cb_ffs_has, cb_ffs_keys, cb_ffs_values, cb_doc_fonts_get,
+);
 
 // ---------------------------------------------------------------------------
 // FontFace defaults & helpers

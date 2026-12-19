@@ -4,7 +4,6 @@
 
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
 use super::convert::throw_dom_exception;
-use super::finalize_window::RawCb;
 use super::html_controls_d1n::input_type;
 use super::html_input_sanitize_d1n::{
     normalize_datetime_local_frac, parse_html_float, step_input_calc,
@@ -15,9 +14,7 @@ use super::v8_util::{
 use super::value_families::call_method;
 use v8::Local;
 
-pub(crate) fn html_controls_label_d1n_external_refs() -> [RawCb; 1] {
-    [cb_label_form]
-}
+crate::webidl::v8_util::ext_refs!(cb_label_form);
 
 webidl_cb!(
     /// HTML §4.10.4 `HTMLLabelElement.prototype.form`:

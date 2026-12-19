@@ -15,16 +15,10 @@ use super::v8_util::{
     idx_str_lossy, istr, prop_arr, prop_fn, prop_obj, webidl_cb,
 };
 
-pub(crate) fn service_worker_d2_external_refs() -> [RawCb; 6] {
-    [
-        cb_sw_promise_exec,
-        cb_sw_wself_fn,
-        cb_sw_clients_fn,
-        cb_sw_wait_until,
-        cb_sw_reg_method,
-        cb_sw_post_msg_task,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_sw_promise_exec, cb_sw_wself_fn, cb_sw_clients_fn, cb_sw_wait_until, cb_sw_reg_method,
+    cb_sw_post_msg_task,
+);
 
 // Per-realm SW state stored in `v8::Private("diting:swst")` on `global` (Array len 6):
 // 0: regs (Map: scope_url String -> reg_entry Array)

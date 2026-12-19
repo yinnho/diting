@@ -5,10 +5,10 @@
 //!
 //! Replaces lines 792–1015, 1148–1151 of `htmlelem.js`.
 
-use v8::{FunctionCallbackInfo, Local, ReturnValue};
+use v8::Local;
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
-use super::finalize_window::{alloc_patch_slot, read_patch_slot, RawCb};
+use super::finalize_window::{alloc_patch_slot, read_patch_slot};
 use super::htmlelem_core_d2::{
     build_elem_sub_ctor, cb_elem_sheet_get, def_own_hidden, new_target_name,
 };
@@ -20,36 +20,13 @@ use super::svg_values_d1q::{
 pub(crate) use super::html_dialog_d2::install_html_dialog;
 use super::v8_util::{prop_fn, prop_i32, prop_map, prop_obj, webidl_cb};
 
-pub(crate) fn htmlelem_svg_canvas_external_refs() -> Vec<RawCb> {
-    let mut refs: Vec<RawCb> = vec![
-        cb_svg_element_ctor,
-        cb_svg_pass_ctor,
-        cb_svg_point_init_ctor,
-        cb_svg_gfx_bbox,
-        cb_svg_gfx_null,
-        cb_svg_geom_total_len,
-        cb_svg_geom_pt_at_len,
-        cb_svg_str_refl_get,
-        cb_svg_str_refl_set,
-        cb_svg_a_rellist_get,
-        cb_svg_style_dis_get,
-        cb_svg_style_dis_set,
-        cb_svg_viewbox_get,
-        cb_canvas_get_ctx,
-        cb_canvas_to_data_url,
-        cb_canvas_to_blob,
-        cb_canvas_dim_get,
-        cb_canvas_dim_set,
-        cb_svg_tc_zero,
-        cb_svg_unused_a,
-        cb_svg_unused_b,
-    ];
-    refs.extend(super::html_dialog_d2::html_dialog_external_refs());
-    refs
-}
-
-unsafe extern "C" fn cb_svg_unused_a(_: *const v8::FunctionCallbackInfo) {}
-unsafe extern "C" fn cb_svg_unused_b(_: *const v8::FunctionCallbackInfo) {}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_svg_element_ctor, cb_svg_pass_ctor, cb_svg_point_init_ctor, cb_svg_gfx_bbox,
+    cb_svg_geom_total_len, cb_svg_geom_pt_at_len, cb_svg_str_refl_get,
+    cb_svg_str_refl_set, cb_svg_a_rellist_get, cb_svg_style_dis_get, cb_svg_style_dis_set,
+    cb_svg_viewbox_get, cb_canvas_get_ctx, cb_canvas_to_data_url, cb_canvas_to_blob,
+    cb_canvas_dim_get, cb_canvas_dim_set,
+);
 
 webidl_cb!(fn cb_svg_element_ctor(scope, args) {
     if !args.is_construct_call() {
@@ -122,15 +99,6 @@ webidl_cb!(fn cb_svg_gfx_bbox(scope, mut rv) {
         set_num(scope, o, k, 0.0);
     }
     rv.set(o.into());
-});
-
-unsafe extern "C" fn cb_svg_gfx_null(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    ReturnValue::<v8::Value>::from_function_callback_info(info).set_null();
-}
-
-webidl_cb!(fn cb_svg_tc_zero(scope, mut rv) {
-    rv.set(v8::Integer::new(scope, 0).into());
 });
 
 webidl_cb!(fn cb_svg_geom_total_len(scope, args, mut rv) {
@@ -410,8 +378,15 @@ pub(crate) fn install_svg_and_canvas(
         return;
     };
     svg_dmth(scope, gfx_p, "getBBox", 0, cb_svg_gfx_bbox, None);
-    svg_dmth(scope, gfx_p, "getScreenCTM", 0, cb_svg_gfx_null, None);
-    svg_dmth(scope, gfx_p, "getCTM", 0, cb_svg_gfx_null, None);
+    svg_dmth(
+        scope,
+        gfx_p,
+        "getScreenCTM",
+        0,
+        super::v8_util::cb_ret_null,
+        None,
+    );
+    svg_dmth(scope, gfx_p, "getCTM", 0, super::v8_util::cb_ret_null, None);
 
     // SVGPoint initial class shell (later finalized by install_svg_root)
     if let Some((pt_c, _)) = super::value_families::build_iface(
@@ -445,14 +420,6 @@ pub(crate) fn install_svg_and_canvas(
         cb_svg_geom_pt_at_len,
         None,
     );
-    super::finalize_ladders::mark_proto_self_arity(
-        scope,
-        geom_p,
-        "SVGGeometryElement",
-        "getPointAtLength",
-        1,
-        false,
-    );
 
     let Some((svg_svg_ctor, _)) = mint_svg_sub(scope, global, "SVGSVGElement", gfx_ctor) else {
         return;
@@ -462,13 +429,20 @@ pub(crate) fn install_svg_and_canvas(
         return;
     };
     svg_dmth(scope, tc_p, "getExtentOfChar", 0, cb_svg_gfx_bbox, None);
-    svg_dmth(scope, tc_p, "getSubStringLength", 0, cb_svg_tc_zero, None);
+    svg_dmth(
+        scope,
+        tc_p,
+        "getSubStringLength",
+        0,
+        super::v8_util::cb_ret_zero,
+        None,
+    );
     svg_dmth(
         scope,
         tc_p,
         "getComputedTextLength",
         0,
-        cb_svg_tc_zero,
+        super::v8_util::cb_ret_zero,
         None,
     );
 
@@ -637,14 +611,6 @@ pub(crate) fn install_svg_and_canvas(
     // HTMLCanvasElement methods & width/height
     if let Some((_, cp)) = svg_proto(scope, global, "HTMLCanvasElement") {
         svg_dmth(scope, cp, "getContext", 1, cb_canvas_get_ctx, None);
-        super::finalize_ladders::mark_proto_self_arity(
-            scope,
-            cp,
-            "HTMLCanvasElement",
-            "getContext",
-            1,
-            false,
-        );
         svg_dmth(scope, cp, "toDataURL", 2, cb_canvas_to_data_url, None);
         svg_dmth(scope, cp, "toBlob", 3, cb_canvas_to_blob, None);
         let i0 = v8::Integer::new(scope, 0);

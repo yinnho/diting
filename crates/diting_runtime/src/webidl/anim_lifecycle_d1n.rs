@@ -70,20 +70,11 @@ const ST_LEN: i32 = 38;
 const ANIM_EPOCH_CAP: i32 = 512;
 pub(super) const ANIM_SWEEP_SLICE_MS: f64 = 40.0;
 
-pub(crate) fn anim_lifecycle_external_refs() -> [RawCb; 10] {
-    [
-        cb_cssom_bump,
-        cb_dispatch_anim_event,
-        cb_anim_heal,
-        cb_schedule_anim,
-        cb_cancel_anims,
-        cb_drain_sweep_slice,
-        cb_anim_overflow,
-        cb_anim_microtask_drain,
-        cb_anim_iter_timer,
-        cb_anim_end_timer,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_cssom_bump, cb_dispatch_anim_event, cb_anim_heal, cb_schedule_anim, cb_cancel_anims,
+    cb_drain_sweep_slice, cb_anim_overflow, cb_anim_microtask_drain, cb_anim_iter_timer,
+    cb_anim_end_timer,
+);
 
 pub(super) fn read_state<'s>(
     scope: &mut v8::PinScope<'s, '_>,

@@ -1077,5 +1077,4 @@ pub fn install_structured_clone(scope: &mut v8::PinScope<'_, '_>, global: Local<
     let undef: Local<v8::Value> = v8::undefined(scope).into();
     let f = mk_fn(scope, cb_structured_clone, "structuredClone", 1, undef);
     set_prop(scope, global, "structuredClone", f.into());
-    super::finalize_ladders::mark_self_arity(scope, f, "Window", "structuredClone", 1, false);
 }

@@ -11,35 +11,20 @@ use super::value_families::{
     build_iface, call_method, define_method_on, is_instance_of_global, object_create, require_args,
     seal_iface,
 };
-use v8::{
-    FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, PropertyAttribute, ReturnValue,
-};
+use v8::{Local, Name, PropertyAttribute};
 
 const XHTML: &str = "http://www.w3.org/1999/xhtml";
 
-pub(crate) fn attributes_external_refs() -> [RawCb; 15] {
-    [
-        cb_nnm_illegal_ctor,
-        cb_nnm_proxy_get,
-        cb_nnm_proxy_has,
-        cb_nnm_proxy_ownkeys,
-        cb_nnm_proxy_gopd,
-        cb_nnm_length_get,
-        cb_nnm_item,
-        cb_attr_by_name,
-        cb_attr_by_ns,
-        cb_attr_set_node,
-        cb_el_attributes_get,
-        cb_el_remove_attr_node,
-        cb_el_remove_attr,
-        cb_el_remove_attr_ns,
-        cb_el_toggle_get_has_attr,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_nnm_illegal_ctor, cb_nnm_proxy_get, cb_nnm_proxy_has, cb_nnm_proxy_ownkeys,
+    cb_nnm_proxy_gopd, cb_nnm_length_get, cb_nnm_item, cb_attr_by_name, cb_attr_by_ns,
+    cb_attr_set_node, cb_el_attributes_get, cb_el_remove_attr_node, cb_el_remove_attr,
+    cb_el_remove_attr_ns, cb_el_toggle_get_has_attr,
+);
 
 use super::v8_util::parse_array_index as parse_index;
 
-use super::v8_util::ctx_obj;
+use super::v8_util::{ctx_obj, webidl_cb};
 
 fn ctx_fn<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -426,22 +411,15 @@ fn reflect_obj<'s>(scope: &mut v8::PinScope<'s, '_>) -> Option<Local<'s, v8::Obj
 // Callbacks
 // ---------------------------------------------------------------------------
 
-unsafe extern "C" fn cb_nnm_illegal_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_nnm_illegal_ctor(scope) {
     fail(
         scope,
         "Illegal constructor",
         Some("Failed to construct 'NamedNodeMap'"),
     );
-}
+});
 
-unsafe extern "C" fn cb_nnm_proxy_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+webidl_cb!(fn cb_nnm_proxy_get(scope, args, mut rv) {
     let Some(ctx) =
         read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
     else {
@@ -485,14 +463,9 @@ unsafe extern "C" fn cb_nnm_proxy_get(info: *const FunctionCallbackInfo) {
     if let Some(v) = reflect_obj(scope).and_then(|rf| call_method(scope, rf, "get", &[t, k, r])) {
         rv.set(v);
     }
-}
+});
 
-unsafe extern "C" fn cb_nnm_proxy_has(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+webidl_cb!(fn cb_nnm_proxy_has(scope, args, mut rv) {
     let Some(ctx) =
         read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
     else {
@@ -521,14 +494,9 @@ unsafe extern "C" fn cb_nnm_proxy_has(info: *const FunctionCallbackInfo) {
     if let Some(v) = reflect_obj(scope).and_then(|rf| call_method(scope, rf, "has", &[t, k])) {
         rv.set(v);
     }
-}
+});
 
-unsafe extern "C" fn cb_nnm_proxy_ownkeys(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+webidl_cb!(fn cb_nnm_proxy_ownkeys(scope, args, mut rv) {
     let Some(ctx) =
         read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
     else {
@@ -566,14 +534,9 @@ unsafe extern "C" fn cb_nnm_proxy_ownkeys(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set(out.into());
-}
+});
 
-unsafe extern "C" fn cb_nnm_proxy_gopd(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+webidl_cb!(fn cb_nnm_proxy_gopd(scope, args, mut rv) {
     let Some(ctx) =
         read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
     else {
@@ -618,13 +581,9 @@ unsafe extern "C" fn cb_nnm_proxy_gopd(info: *const FunctionCallbackInfo) {
     {
         rv.set(v);
     }
-}
+});
 
-unsafe extern "C" fn cb_nnm_length_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_nnm_length_get(scope, args, mut rv) {
     let Some(ctx) =
         read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
     else {
@@ -634,16 +593,10 @@ unsafe extern "C" fn cb_nnm_length_get(info: *const FunctionCallbackInfo) {
         return;
     };
     let len = attr_count_fast(scope, el) as u32;
-    ReturnValue::from_function_callback_info(info)
-        .set(v8::Integer::new_from_unsigned(scope, len).into());
-}
+    rv.set(v8::Integer::new_from_unsigned(scope, len).into());
+});
 
-unsafe extern "C" fn cb_nnm_item(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+webidl_cb!(fn cb_nnm_item(scope, args, mut rv) {
     let Some(ctx) =
         read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
     else {
@@ -666,15 +619,10 @@ unsafe extern "C" fn cb_nnm_item(info: *const FunctionCallbackInfo) {
     } else {
         rv.set(v8::null(scope).into());
     }
-}
+});
 
-/// Tag 0: NNM.getNamedItem, 1: NNM.removeNamedItem, 2: Element.getAttributeNode.
-unsafe extern "C" fn cb_attr_by_name(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+// Tag 0: NNM.getNamedItem, 1: NNM.removeNamedItem, 2: Element.getAttributeNode.
+webidl_cb!(fn cb_attr_by_name(scope, args, mut rv) {
     let Some((tag, ctx)) = read_tag_ctx(scope, args.data()) else {
         return;
     };
@@ -720,15 +668,10 @@ unsafe extern "C" fn cb_attr_by_name(info: *const FunctionCallbackInfo) {
             }
         }
     }
-}
+});
 
-/// Tag 0: NNM.getNamedItemNS, 1: NNM.removeNamedItemNS, 2: Element.getAttributeNodeNS.
-unsafe extern "C" fn cb_attr_by_ns(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+// Tag 0: NNM.getNamedItemNS, 1: NNM.removeNamedItemNS, 2: Element.getAttributeNodeNS.
+webidl_cb!(fn cb_attr_by_ns(scope, args, mut rv) {
     let Some((tag, ctx)) = read_tag_ctx(scope, args.data()) else {
         return;
     };
@@ -794,14 +737,10 @@ unsafe extern "C" fn cb_attr_by_ns(info: *const FunctionCallbackInfo) {
             }
         }
     }
-}
+});
 
-/// Tag 0: NNM.setNamedItem, 1: NNM.setNamedItemNS, 2: Element.setAttributeNode, 3: Element.setAttributeNodeNS.
-unsafe extern "C" fn cb_attr_set_node(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+// Tag 0: NNM.setNamedItem, 1: NNM.setNamedItemNS, 2: Element.setAttributeNode, 3: Element.setAttributeNodeNS.
+webidl_cb!(fn cb_attr_set_node(scope, args, mut rv) {
     let Some((tag, ctx)) = read_tag_ctx(scope, args.data()) else {
         return;
     };
@@ -839,15 +778,11 @@ unsafe extern "C" fn cb_attr_set_node(info: *const FunctionCallbackInfo) {
         return;
     }
     if let Some(old) = put_attr(scope, ctx, el, args.get(0), cls, method) {
-        ReturnValue::from_function_callback_info(info).set(old);
+        rv.set(old);
     }
-}
+});
 
-unsafe extern "C" fn cb_el_attributes_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_el_attributes_get(scope, args, mut rv) {
     let Some(ctx) =
         read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
     else {
@@ -857,15 +792,11 @@ unsafe extern "C" fn cb_el_attributes_get(info: *const FunctionCallbackInfo) {
         return;
     };
     if let Some(p) = map_of(scope, ctx, el) {
-        ReturnValue::from_function_callback_info(info).set(p);
+        rv.set(p);
     }
-}
+});
 
-unsafe extern "C" fn cb_el_remove_attr_node(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_el_remove_attr_node(scope, global, args, mut rv) {
     let Some(ctx) =
         read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
     else {
@@ -879,7 +810,6 @@ unsafe extern "C" fn cb_el_remove_attr_node(info: *const FunctionCallbackInfo) {
         return;
     }
     let a_v = args.get(0);
-    let global = scope.get_current_context().global(scope);
     if !a_v.is_object() || !is_instance_of_global(scope, global, a_v, "Attr") {
         fail(scope, "parameter 1 is not of type 'Attr'.", Some(pre));
         return;
@@ -920,14 +850,10 @@ unsafe extern "C" fn cb_el_remove_attr_node(info: *const FunctionCallbackInfo) {
     if let Some(orig_rem_ns) = ctx_fn(scope, ctx, 6) {
         orig_rem_ns.call(scope, el.into(), &[ns_v, local_v]);
     }
-    ReturnValue::from_function_callback_info(info).set(a_v);
-}
+    rv.set(a_v);
+});
 
-unsafe extern "C" fn cb_el_remove_attr(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_el_remove_attr(scope, args) {
     let Some(ctx) =
         read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
     else {
@@ -951,13 +877,9 @@ unsafe extern "C" fn cb_el_remove_attr(info: *const FunctionCallbackInfo) {
         let q_js: Local<v8::Value> = v8::String::new(scope, &q).unwrap().into();
         orig_rem.call(scope, el.into(), &[q_js]);
     }
-}
+});
 
-unsafe extern "C" fn cb_el_remove_attr_ns(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_el_remove_attr_ns(scope, args, mut rv) {
     let Some(ctx) =
         read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
     else {
@@ -992,18 +914,13 @@ unsafe extern "C" fn cb_el_remove_attr_ns(info: *const FunctionCallbackInfo) {
     if let Some(orig_rem_ns) = ctx_fn(scope, ctx, 6) {
         let argv: Vec<Local<v8::Value>> = (0..args.length()).map(|i| args.get(i)).collect();
         if let Some(v) = orig_rem_ns.call(scope, el.into(), &argv) {
-            ReturnValue::from_function_callback_info(info).set(v);
+            rv.set(v);
         }
     }
-}
+});
 
-/// Tag 0: toggleAttribute, 1: getAttributeNS, 2: hasAttributeNS.
-unsafe extern "C" fn cb_el_toggle_get_has_attr(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+// Tag 0: toggleAttribute, 1: getAttributeNS, 2: hasAttributeNS.
+webidl_cb!(fn cb_el_toggle_get_has_attr(scope, args, mut rv) {
     let Some((tag, ctx)) = read_tag_ctx(scope, args.data()) else {
         return;
     };
@@ -1079,7 +996,7 @@ unsafe extern "C" fn cb_el_toggle_get_has_attr(info: *const FunctionCallbackInfo
     } else {
         rv.set_bool(hit.is_some());
     }
-}
+});
 
 // ---------------------------------------------------------------------------
 // Installer

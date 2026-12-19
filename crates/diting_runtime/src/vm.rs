@@ -35,7 +35,7 @@ pub use bake::{create_snapshot, create_snapshot_with_hooks, SnapshotHook};
 pub use code_cache::{stats as code_cache_stats, CodeCacheStats};
 use entry::{
     deliver_batch, drive_side_es_modules_batch, eval_string_impl, execute_script_impl,
-    module_error_to_eval, read_rejection_handler,
+    read_rejection_handler,
 };
 pub use entry::{LifecycleTarget, SettleStateSnapshot};
 pub use shared_isolate::SharedIsolate;
@@ -888,48 +888,11 @@ impl Vm {
         } = self;
         let context: &v8::Global<v8::Context> = context.as_ref().expect("Vm context is alive");
         let map = map.clone();
-        std::future::poll_fn(move |cx| {
-            loop {
-                match load.poll_next(cx) {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(Some(Err(e))) => {
-                        return Poll::Ready(Err(ModuleEvalError::Threw(e.message().to_string())));
-                    }
-                    Poll::Ready(Some(Ok(item))) => {
-                        // Borrow SharedIsolate ONLY for the synchronous V8 step
-                        // — never across `poll_next` / `.await`.
-                        let err = {
-                            let mut shared_guard = shared.borrow_mut();
-                            shared_guard.enter_realm(context, realm_slots, |isolate, ctx, _| {
-                                let r = {
-                                    v8::scope_with_context!(cs, isolate, ctx);
-                                    load.register(cs, &item)
-                                };
-                                r.err().map(|e| module_error_to_eval(isolate, ctx, e))
-                            })
-                        };
-                        if let Some(e) = err {
-                            return Poll::Ready(Err(e));
-                        }
-                    }
-                    Poll::Ready(None) => {
-                        let root = load.root_module_id().expect("root registered before Done");
-                        let outcome = {
-                            let mut shared_guard = shared.borrow_mut();
-                            shared_guard.enter_realm(context, realm_slots, |isolate, ctx, _| {
-                                let r = {
-                                    v8::scope_with_context!(cs, isolate, ctx);
-                                    map.instantiate_module(cs, root)
-                                };
-                                match r {
-                                    Ok(()) => Ok(root),
-                                    Err(e) => Err(module_error_to_eval(isolate, ctx, e)),
-                                }
-                            })
-                        };
-                        return Poll::Ready(outcome);
-                    }
-                }
+        std::future::poll_fn(move |cx| loop {
+            match entry::poll_load_once(&mut load, shared, context, realm_slots, &map, cx) {
+                entry::LoadStep::Pending => return Poll::Pending,
+                entry::LoadStep::Progressed => {}
+                entry::LoadStep::Done(outcome) => return Poll::Ready(outcome),
             }
         })
         .await
@@ -1072,12 +1035,6 @@ impl Vm {
     /// (`DITING_REALM_SHRINK`, #276).
     pub fn shrink_heap(&mut self) {
         self.shared.borrow_mut().shrink_heap();
-        crate::dom_wrapper::drain_pending_gc_for_realm(&self.realm_slots);
-    }
-
-    /// Drain any pending detached DOM wrapper GC finalizers, freeing
-    /// unreachable detached subtrees in the realm's [`crate::dom_host::DomHost`].
-    pub fn drain_dom_wrapper_gc(&mut self) {
         crate::dom_wrapper::drain_pending_gc_for_realm(&self.realm_slots);
     }
 
@@ -1288,7 +1245,7 @@ fn dispatch_rejections_in(
         return Ok(());
     };
 
-    let mut failure: Option<Option<String>> = None;
+    let mut failure: Option<LoopError> = None;
     {
         v8::scope_with_context!(cs, isolate, context);
         v8::tc_scope!(let tc, cs);
@@ -1304,22 +1261,14 @@ fn dispatch_rejections_in(
                 for (p, r) in batch[i..].iter().rev() {
                     st.pending.push_front((p.clone(), r.clone()));
                 }
-                failure = Some(if tc.has_terminated() {
-                    None
-                } else {
-                    Some(match tc.message() {
-                        Some(m) => m.get(tc).to_rust_string_lossy(tc),
-                        None => "<no message>".into(),
-                    })
-                });
+                failure = Some(entry::tc_to_loop_error!(tc));
                 break;
             }
         }
     }
     match failure {
         None => Ok(()),
-        Some(None) => Err(LoopError::Terminated),
-        Some(Some(msg)) => Err(LoopError::TickThrew(msg)),
+        Some(err) => Err(err),
     }
 }
 

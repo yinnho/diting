@@ -4,7 +4,7 @@
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
 use super::dom_shims_d1c::install_hidden_val;
 use super::finalize_window::{
-    alloc_patch_slot, make_native_fn, new_weak_map, read_patch_slot, wm_get, wm_set, RawCb,
+    alloc_patch_slot, make_native_fn, new_weak_map, read_patch_slot, wm_get, wm_set,
 };
 use super::iframe_doc_d1n::install_iframe_doc_and_xo;
 use super::iframe_nav_d1n::{make_frame_history, make_frame_location};
@@ -15,22 +15,11 @@ use super::v8_util::{
 use super::value_families::{build_iface, call_method, seal_iface};
 use v8::{Local, PropertyAttribute};
 
-pub(crate) fn iframe_win_d1n_external_refs() -> [RawCb; 12] {
-    [
-        cb_iframe_win_ctor,
-        cb_iframe_win_vp,
-        cb_iframe_win_eval,
-        cb_iframe_win_function,
-        cb_iframe_win_forced_get,
-        cb_iframe_win_on_get,
-        cb_iframe_win_on_set,
-        cb_iframe_win_method,
-        cb_post_msg_microtask,
-        cb_aria_qs,
-        cb_iframe_blank_load,
-        cb_iframe_blank_reset,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_iframe_win_ctor, cb_iframe_win_vp, cb_iframe_win_eval, cb_iframe_win_function,
+    cb_iframe_win_forced_get, cb_iframe_win_on_get, cb_iframe_win_on_set, cb_iframe_win_method,
+    cb_post_msg_microtask, cb_iframe_blank_load, cb_iframe_blank_reset,
+);
 
 webidl_cb!(fn cb_iframe_win_vp(scope, global, args, mut rv) {
     let Some(cfg) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
@@ -1169,10 +1158,6 @@ webidl_cb!(fn cb_iframe_win_method(scope, global, args, mut rv) {
     }
 });
 
-webidl_cb!(fn cb_aria_qs(scope, mut rv) {
-    rv.set(v8::null(scope).into());
-});
-
 webidl_cb!(fn cb_iframe_blank_reset(scope, args) {
     if let Some(f) = read_patch_slot(scope, args.data()).and_then(as_obj) {
         let nl = v8::null(scope);
@@ -1299,7 +1284,7 @@ pub fn install_iframe_realm(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
         install_hidden_val(scope, global, "_IframeWindow", win_ctor.into());
     }
 
-    if let Some(aqs) = make_native_fn(scope, cb_aria_qs, "", 2, None) {
+    if let Some(aqs) = make_native_fn(scope, super::v8_util::cb_ret_null, "", 2, None) {
         set_prop(scope, global, "__ariaQuerySelector", aqs.into());
     }
     if let Some(fc) = prop_fn(scope, global, "Function") {

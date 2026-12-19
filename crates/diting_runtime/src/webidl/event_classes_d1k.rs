@@ -11,25 +11,14 @@ use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str}
 use super::convert::throw_type_error;
 use super::dom_shims_d1c::install_hidden_val;
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_ctor, mk_fn};
-use super::finalize_window::{make_native_fn, wm_get, wm_set, RawCb};
+use super::finalize_window::{make_native_fn, wm_get, wm_set};
 use super::tail_dom_canvas::{alloc_patch_slot, new_wm};
 
-pub(crate) fn event_classes_d1k_external_refs() -> [RawCb; 12] {
-    [
-        cb_evx_guard,
-        cb_evx_prop_get,
-        cb_evx_prop_set,
-        cb_evx_props,
-        cb_evx_ro,
-        cb_unhandled_rejection,
-        cb_handled_rejection,
-        cb_ev_sub_ctor,
-        cb_init_ui_event,
-        cb_init_mouse_event,
-        cb_mouse_xy_get,
-        cb_init_kbd_comp_event,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_evx_guard, cb_evx_prop_get, cb_evx_prop_set, cb_evx_props, cb_evx_ro,
+    cb_unhandled_rejection, cb_handled_rejection, cb_ev_sub_ctor, cb_init_ui_event,
+    cb_init_mouse_event, cb_mouse_xy_get, cb_init_kbd_comp_event,
+);
 
 // State slot layout (Array len 2):
 // 0: _evx WeakMap
@@ -895,33 +884,28 @@ pub fn install_event_classes(scope: &mut v8::PinScope<'_, '_>, global: Local<'_,
     install_hidden_val(scope, global, "_evxProps", f_props.into());
     install_hidden_val(scope, global, "_evxRo", f_ro.into());
 
-    // Register unhandledrejection / rejectionhandled on Deno.core while Deno is still on globalThis
-    if let Some(core) = prop_obj(scope, global, "Deno")
-        .and_then(|d| get_prop(scope, d, "core"))
-        .and_then(as_obj)
+    // Register unhandledrejection / rejectionhandled directly with the VM prelude hooks.
+    if get_prop(scope, global, "__diting_set_unhandled_rejection_handler")
+        .is_some_and(|v| v.is_function())
     {
-        if get_prop(scope, core, "setUnhandledPromiseRejectionHandler")
-            .is_some_and(|v| v.is_function())
-        {
-            let uh = make_native_fn(scope, cb_unhandled_rejection, "", 2, None).unwrap();
-            let _ = call_method(
-                scope,
-                core,
-                "setUnhandledPromiseRejectionHandler",
-                &[uh.into()],
-            );
-        }
-        if get_prop(scope, core, "setHandledPromiseRejectionHandler")
-            .is_some_and(|v| v.is_function())
-        {
-            let hd = make_native_fn(scope, cb_handled_rejection, "", 1, None).unwrap();
-            let _ = call_method(
-                scope,
-                core,
-                "setHandledPromiseRejectionHandler",
-                &[hd.into()],
-            );
-        }
+        let uh = make_native_fn(scope, cb_unhandled_rejection, "", 2, None).unwrap();
+        let _ = call_method(
+            scope,
+            global,
+            "__diting_set_unhandled_rejection_handler",
+            &[uh.into()],
+        );
+    }
+    if get_prop(scope, global, "__diting_set_handled_rejection_handler")
+        .is_some_and(|v| v.is_function())
+    {
+        let hd = make_native_fn(scope, cb_handled_rejection, "", 1, None).unwrap();
+        let _ = call_method(
+            scope,
+            global,
+            "__diting_set_handled_rejection_handler",
+            &[hd.into()],
+        );
     }
 
     // 1. UIEvent

@@ -44,7 +44,7 @@ pub(super) fn make_streaming_fetch_body<'s>(
                 return v8::null(scope).into();
             };
             let src = r#"
-                const ops = opsArg || globalThis._OPS || (globalThis.Deno && globalThis.Deno.core && globalThis.Deno.core.ops);
+                const ops = opsArg || globalThis._OPS;
                 const sid = String(streamId);
                 let ended = false;
                 let rtRecorded = false;

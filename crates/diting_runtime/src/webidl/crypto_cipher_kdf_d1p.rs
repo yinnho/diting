@@ -20,12 +20,11 @@ use super::crypto_subtle_d1p::crypto_modern_d1p::{
     argon2_derive_bits, argon2_params, is_argon2, modern_aead_cipher, Argon2Parsed,
 };
 use super::fetch_helpers_d1j::{read_bytes_from_val, vec_to_u8_array};
-use super::finalize_window::RawCb;
 use super::v8_util::{as_obj, prop_obj, prop_str_lossy};
 
-pub(crate) fn crypto_cipher_kdf_external_refs() -> [RawCb; 3] {
-    [cb_sc_digest, cb_sc_import_key, cb_sc_export_key]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_sc_digest, cb_sc_import_key, cb_sc_export_key,
+);
 
 pub(super) enum SyncOrAsync<'s> {
     Sync(Local<'s, v8::ArrayBuffer>),

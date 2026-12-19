@@ -7,24 +7,16 @@ use v8::{self, Local};
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::convert::{throw_dom_exception, throw_type_error};
 use super::dom_wrap_sel_d1h::{mk_ctor, mk_fn};
-use super::finalize_window::{make_native_fn, RawCb};
+use super::finalize_window::make_native_fn;
 use super::v8_util::{
     as_arr, as_obj, idx_bool, idx_i32, idx_obj, prop_bool, prop_fn, prop_i32, prop_obj, prop_set,
     prop_str_lossy, prop_u32, set_prop_str, webidl_cb,
 };
 
-pub(crate) fn domparser_d1k_external_refs() -> [RawCb; 8] {
-    [
-        cb_dp_ctor,
-        cb_dp_parse,
-        cb_dp_doc_getter,
-        cb_dp_title_set,
-        cb_dp_doc_method,
-        cb_dp_loc_get,
-        cb_dp_loc_set,
-        cb_dp_ss_helper,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_dp_ctor, cb_dp_parse, cb_dp_doc_getter, cb_dp_title_set, cb_dp_doc_method, cb_dp_loc_set,
+    cb_dp_ss_helper,
+);
 
 const MAX_DOMPARSER_WALK_DEPTH: usize = 256;
 
@@ -201,10 +193,6 @@ webidl_cb!(fn cb_dp_ctor(scope, args, mut rv) {
         let _ = this.set_private(scope, dpk, cd);
     }
     rv.set(this.into());
-});
-
-webidl_cb!(fn cb_dp_loc_get(scope, mut rv) {
-    rv.set(v8::null(scope).into());
 });
 
 webidl_cb!(fn cb_dp_loc_set(scope, args) {
@@ -1309,7 +1297,7 @@ webidl_cb!(fn cb_dp_parse(scope, args, mut rv) {
 
     // LegacyUnforgeable `location` (enumerable: true, configurable: false)
     {
-        let lg = make_native_fn(scope, cb_dp_loc_get, "get location", 0, None).unwrap();
+        let lg = make_native_fn(scope, super::v8_util::cb_ret_null, "get location", 0, None).unwrap();
         let ls = make_native_fn(scope, cb_dp_loc_set, "set location", 1, None).unwrap();
         let mut desc = v8::PropertyDescriptor::new_from_get_set(lg.into(), ls.into());
         desc.set_enumerable(true);
@@ -1339,6 +1327,5 @@ pub fn install_domparser(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
     let proto = prop_obj(scope, ctor.into(), "prototype").unwrap();
     let pfn = make_native_fn(scope, cb_dp_parse, "parseFromString", 2, None).unwrap();
     set_prop(scope, proto, "parseFromString", pfn.into());
-    super::finalize_ladders::mark_self_arity(scope, pfn, "DOMParser", "parseFromString", 2, false);
     set_prop(scope, global, "DOMParser", ctor.into());
 }

@@ -12,25 +12,17 @@ use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
 use super::convert::throw_type_error;
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_fn};
 use super::event_hooks_d1j::is_instance_of_ctor;
-use super::finalize_window::{make_native_fn, wm_get, wm_set, RawCb};
+use super::finalize_window::{make_native_fn, wm_get, wm_set};
 use super::tail_dom_canvas::new_wm;
 use super::v8_util::{
     as_arr, as_fn, as_obj, idx_arr, idx_i32, idx_u32, prop_arr, prop_bool, prop_fn, prop_obj,
     prop_str_lossy, set_prop_bool, set_prop_i32, set_prop_str, webidl_cb,
 };
 
-pub(crate) fn typedom_math_d1m_external_refs() -> [RawCb; 8] {
-    [
-        cb_css_sv_to_string,
-        cb_num_arr_len,
-        cb_num_arr_iter,
-        cb_num_arr_iter_next,
-        cb_num_arr_foreach,
-        cb_math_get,
-        cb_cnv_method,
-        cb_parse_static,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_css_sv_to_string, cb_num_arr_len, cb_num_arr_iter, cb_num_arr_iter_next,
+    cb_num_arr_foreach, cb_math_get, cb_cnv_method, cb_parse_static,
+);
 
 fn unit_family(u: &str) -> Option<&'static str> {
     match u {

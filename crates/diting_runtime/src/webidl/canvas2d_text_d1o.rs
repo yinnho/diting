@@ -9,7 +9,7 @@ use super::blob_form_d1e::{call_global, call_method, get_prop, v8_str};
 use super::canvas2d_draw_d1o::{c2d_set_pixel, c2d_state, js_round};
 use super::canvas2d_elem_d1o::{get_ops_obj, parse_css_color};
 use super::finalize_window::{
-    alloc_patch_slot, make_native_fn, new_weak_map, read_patch_slot, wm_get, wm_set, RawCb,
+    alloc_patch_slot, make_native_fn, new_weak_map, read_patch_slot, wm_get, wm_set,
 };
 use super::value_families::{build_iface, seal_iface};
 
@@ -59,16 +59,9 @@ const TM_KEYS: [&str; 10] = [
     "ideographicBaseline",
 ];
 
-pub(crate) fn canvas2d_text_external_refs() -> [RawCb; 6] {
-    [
-        cb_tm_illegal_ctor,
-        cb_tm_get,
-        cb_new_text_metrics,
-        cb_c2d_measure_text,
-        cb_c2d_fill_text,
-        cb_c2d_stroke_text,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_tm_get, cb_new_text_metrics, cb_c2d_measure_text, cb_c2d_fill_text, cb_c2d_stroke_text,
+);
 
 use super::convert::throw_type_error as throw_type_err;
 use super::v8_util::{
@@ -105,13 +98,6 @@ fn has_descender_char(s: &str) -> bool {
         )
     })
 }
-
-webidl_cb!(fn cb_tm_illegal_ctor(scope) {
-    throw_type_err(
-        scope,
-        "Failed to construct 'TextMetrics': Illegal constructor",
-    );
-});
 
 webidl_cb!(fn cb_tm_get(scope, args, mut rv) {
     let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
@@ -734,8 +720,15 @@ pub(super) fn install_text_metrics(
     };
     super::dom_shims_d1c::install_hidden_val(scope, global, "__diting_tm_wm", wm.into());
 
-    if let Some((ctor, p)) = build_iface(scope, global, "TextMetrics", 0, cb_tm_illegal_ctor, None)
-    {
+    let _cb_d_0: v8::Local<v8::Value> = super::v8_util::istr(scope, b"TextMetrics").into();
+    if let Some((ctor, p)) = build_iface(
+        scope,
+        global,
+        "TextMetrics",
+        0,
+        super::v8_util::cb_illegal_ctor_named,
+        Some(_cb_d_0),
+    ) {
         for (i, &key) in TM_KEYS.iter().enumerate() {
             let pair = v8::Array::new(scope, 2);
             pair.set_index(scope, 0, wm.into());

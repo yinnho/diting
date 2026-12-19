@@ -5,27 +5,15 @@
 use super::audio_nodes_d1n::def_acc_on;
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::finalize_window::{
-    alloc_patch_slot, make_native_fn, new_weak_map, read_patch_slot, wm_get, wm_set, RawCb,
+    alloc_patch_slot, make_native_fn, new_weak_map, read_patch_slot, wm_get, wm_set,
 };
 use super::value_families::{build_iface, seal_iface};
 use v8::{Local, PropertyAttribute};
 
-pub(crate) fn webrtc_media_external_refs() -> [RawCb; 12] {
-    [
-        cb_ms_ctor,
-        cb_ms_active_get,
-        cb_ms_method,
-        cb_mst_ctor,
-        cb_mst_member,
-        cb_html_unsafe,
-        cb_ssu_ctor,
-        cb_ssu_acc,
-        cb_is_utterance,
-        cb_caches_method,
-        cb_cache_method,
-        cb_mst_on_acc,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_ms_ctor, cb_ms_active_get, cb_ms_method, cb_mst_member, cb_html_unsafe, cb_ssu_ctor,
+    cb_ssu_acc, cb_is_utterance, cb_caches_method, cb_cache_method, cb_mst_on_acc,
+);
 
 pub(super) use super::v8_util::lift_slot;
 
@@ -237,13 +225,6 @@ webidl_cb!(fn cb_ms_method(scope, global, args, mut rv) {
 });
 
 // ---- MediaStreamTrack ----
-
-webidl_cb!(fn cb_mst_ctor(scope) {
-    throw_type_err(
-        scope,
-        "Failed to construct 'MediaStreamTrack': Illegal constructor",
-    );
-});
 
 fn mst_bag<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -1084,16 +1065,6 @@ pub(super) fn install_webrtc_media(
                 let k = v8_str(scope, name);
                 let _ =
                     proto.define_own_property(scope, k.into(), f.into(), PropertyAttribute::NONE);
-                if matches!(op, 3 | 4) {
-                    super::finalize_ladders::mark_self_arity(
-                        scope,
-                        f,
-                        "MediaStream",
-                        name,
-                        1,
-                        false,
-                    );
-                }
             }
         }
         seal_iface(scope, ctor, proto);
@@ -1154,7 +1125,8 @@ pub(super) fn install_webrtc_media(
             add_on(scope, "oncapturehandlechange", 3);
             add_fn(scope, "getCaptureHandle", 0, 16);
 
-            let mst_ctor = v8::Function::builder_raw(cb_mst_ctor)
+            let mst_ctor = v8::Function::builder_raw(super::v8_util::cb_illegal_ctor_named)
+                .data(super::v8_util::istr(scope, b"MediaStreamTrack").into())
                 .length(0)
                 .build(scope);
             if let Some(ctor) = mst_ctor {
@@ -1198,9 +1170,6 @@ pub(super) fn install_webrtc_tail(scope: &mut v8::PinScope<'_, '_>, global: Loca
             if let Some(f) = make_native_fn(scope, cb_html_unsafe, name, len, Some(ov.into())) {
                 let _ = call_global(scope, global, "_markNative", &[f.into()]);
                 set_prop(scope, ep, name, f.into());
-                if op == 0 {
-                    super::finalize_ladders::mark_self_arity(scope, f, "Element", name, 1, false);
-                }
             }
         }
     }

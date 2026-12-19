@@ -774,20 +774,6 @@ pub fn install_form_data(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
     define_method_on(scope, proto, "keys", cb_fd_keys, 0, None);
     define_method_on(scope, proto, "values", cb_fd_values, 0, None);
     define_method_on(scope, proto, "forEach", cb_fd_for_each, 2, None);
-    super::finalize_ladders::mark_proto_self_arity_batch(
-        scope,
-        proto,
-        "FormData",
-        &[
-            ("append", 2, false),
-            ("set", 2, false),
-            ("delete", 1, false),
-            ("get", 1, false),
-            ("getAll", 1, false),
-            ("has", 1, false),
-            ("forEach", 1, false),
-        ],
-    );
 
     if let Some(iter_fn) = make_native_fn(scope, cb_call_entries, "[Symbol.iterator]", 0, None) {
         let sym = v8::Symbol::get_iterator(scope);

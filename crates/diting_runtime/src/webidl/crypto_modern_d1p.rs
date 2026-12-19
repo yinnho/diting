@@ -12,13 +12,12 @@ use v8::Local;
 use super::super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
 use super::super::crypto_keys_d1p::{
     bytes_to_ab, bytes_to_b64url_str, call_op_raw, check_key_usages, check_usage_strings,
-    enforce_int_member, enforce_opt_ulong, is_shared_buf, jwk_member_bytes, jwk_require,
-    jwk_validate_common, key_material, key_raw_bytes, make_key, require_base_key, require_buf_arg,
-    require_buffer_member, sc_dom_err, sc_type_err, set_bool, set_str, set_u8a, to_bytes_vec,
-    OCTET, ULONG,
+    enforce_int_member, enforce_opt_ulong, is_shared_buf, key_material, key_raw_bytes, make_key,
+    require_base_key, require_buf_arg, require_buffer_member, sc_dom_err, sc_type_err, set_bool,
+    set_str, set_u8a, to_bytes_vec, OCTET, ULONG,
 };
 use super::super::fetch_helpers_d1j::{read_bytes_from_val, vec_to_u8_array};
-use crate::webidl::v8_util::{as_obj, prop_obj, set_prop_f64};
+use crate::webidl::v8_util::{prop_obj, set_prop_f64};
 
 pub(crate) fn is_argon2(name: &str) -> bool {
     matches!(name, "Argon2d" | "Argon2i" | "Argon2id")
@@ -254,11 +253,34 @@ pub(crate) fn mldsa_generate_key<'s>(
         ));
     }
     let pub_u: Vec<String> = usages.iter().filter(|u| *u == "verify").cloned().collect();
+    make_akp_keypair(
+        scope,
+        global,
+        alg_name,
+        "op_subtle_mldsa_generate",
+        32,
+        extractable,
+        &pub_u,
+        &priv_u,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn make_akp_keypair<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    alg_name: &str,
+    gen_op: &str,
+    seed_len: usize,
+    extractable: bool,
+    pub_u: &[String],
+    priv_u: &[String],
+) -> Result<Local<'s, v8::Value>, Local<'s, v8::Value>> {
     let nv = v8_str(scope, alg_name);
-    let flat_v = call_op_raw(scope, global, "op_subtle_mldsa_generate", &[nv.into()])?;
+    let flat_v = call_op_raw(scope, global, gen_op, &[nv.into()])?;
     let flat = read_bytes_from_val(scope, flat_v);
-    let seed = flat.get(..32).unwrap_or(&[]);
-    let pub_b = flat.get(32..).unwrap_or(&[]);
+    let seed = flat.get(..seed_len).unwrap_or(&[]);
+    let pub_b = flat.get(seed_len..).unwrap_or(&[]);
     let face_pub = v8::Object::new(scope);
     set_prop(scope, face_pub, "name", nv.into());
     let face_priv = v8::Object::new(scope);
@@ -275,7 +297,7 @@ pub(crate) fn mldsa_generate_key<'s>(
             "public",
             true,
             face_pub.into(),
-            &pub_u,
+            pub_u,
             m_pub.into(),
         ),
         make_key(
@@ -284,7 +306,7 @@ pub(crate) fn mldsa_generate_key<'s>(
             "private",
             extractable,
             face_priv.into(),
-            &priv_u,
+            priv_u,
             m_priv.into(),
         ),
     ) else {
@@ -305,147 +327,26 @@ pub(crate) fn mldsa_import_key<'s>(
     extractable: bool,
     usages: &[String],
 ) -> Result<Local<'s, v8::Object>, Local<'s, v8::Value>> {
-    check_usage_strings(scope, "importKey", usages)?;
-    let pub_len = mldsa_pub_len(name).unwrap_or(1312);
-    let (pub_b, seed_opt, ktype) = match format {
-        "raw-public" => {
-            let bytes = require_buf_arg(scope, key_data, "importKey", 2)?;
-            if bytes.len() != pub_len {
-                return Err(sc_dom_err(scope, global, "", "DataError"));
-            }
-            (bytes, None, "public")
-        }
-        "raw-seed" => {
-            let seed = require_buf_arg(scope, key_data, "importKey", 2)?;
-            if seed.len() != 32 {
-                return Err(sc_dom_err(scope, global, "", "DataError"));
-            }
-            let nv = v8_str(scope, name);
-            let su = vec_to_u8_array(scope, &seed);
-            let pv = call_op_raw(
-                scope,
-                global,
-                "op_subtle_mldsa_public",
-                &[nv.into(), su.into()],
-            )?;
-            (read_bytes_from_val(scope, pv), Some(seed), "private")
-        }
-        "spki" => {
-            let bytes = require_buf_arg(scope, key_data, "importKey", 2)?;
-            let hdr = &mldsa_spki(name, &vec![0u8; pub_len])[..22];
-            if bytes.len() != 22 + pub_len || &bytes[..22] != hdr {
-                return Err(sc_dom_err(scope, global, "", "DataError"));
-            }
-            (bytes[22..].to_vec(), None, "public")
-        }
-        "pkcs8" => {
-            let bytes = require_buf_arg(scope, key_data, "importKey", 2)?;
-            let hdr = &mldsa_pkcs8(name, &[0u8; 32])[..22];
-            if bytes.len() != 54 || &bytes[..22] != hdr {
-                return Err(sc_dom_err(scope, global, "", "DataError"));
-            }
-            let seed = bytes[22..].to_vec();
-            let nv = v8_str(scope, name);
-            let su = vec_to_u8_array(scope, &seed);
-            let pv = call_op_raw(
-                scope,
-                global,
-                "op_subtle_mldsa_public",
-                &[nv.into(), su.into()],
-            )?;
-            (read_bytes_from_val(scope, pv), Some(seed), "private")
-        }
-        "jwk" => {
-            let Ok(jwk) = as_obj(key_data)
-                .filter(|_| !key_data.is_null_or_undefined())
-                .ok_or(())
-            else {
-                return Err(sc_dom_err(
-                    scope,
-                    global,
-                    "The JWK \"kty\" member was not \"AKP\"",
-                    "DataError",
-                ));
-            };
-            let kty_ok = get_prop(scope, jwk, "kty")
-                .is_some_and(|v| v.is_string() && v.to_rust_string_lossy(scope) == "AKP");
-            if !kty_ok {
-                return Err(sc_dom_err(
-                    scope,
-                    global,
-                    "The JWK \"kty\" member was not \"AKP\"",
-                    "DataError",
-                ));
-            }
-            jwk_validate_common(scope, global, jwk, extractable, usages, Some(name))?;
-            jwk_require(scope, global, jwk, "pub")?;
-            let pb = if get_prop(scope, jwk, "pub")
-                .is_some_and(|v| v.is_string() && v.to_rust_string_lossy(scope).is_empty())
-            {
-                Vec::new()
-            } else {
-                jwk_member_bytes(scope, global, jwk, "pub")?
-            };
-            if pb.len() != pub_len {
-                return Err(sc_dom_err(scope, global, "", "DataError"));
-            }
-            if let Some(priv_v) = get_prop(scope, jwk, "priv").filter(|v| !v.is_undefined()) {
-                let raw = if priv_v.is_string() && priv_v.to_rust_string_lossy(scope).is_empty() {
-                    Vec::new()
-                } else {
-                    jwk_member_bytes(scope, global, jwk, "priv")?
-                };
-                if raw.len() != 32 {
-                    return Err(sc_dom_err(scope, global, "", "DataError"));
-                }
-                let nv = v8_str(scope, name);
-                let su = vec_to_u8_array(scope, &raw);
-                let pv = call_op_raw(
-                    scope,
-                    global,
-                    "op_subtle_mldsa_public",
-                    &[nv.into(), su.into()],
-                )?;
-                if read_bytes_from_val(scope, pv) != pb {
-                    return Err(sc_dom_err(scope, global, "", "DataError"));
-                }
-                (pb, Some(raw), "private")
-            } else {
-                (pb, None, "public")
-            }
-        }
-        _ => {
-            return Err(sc_dom_err(
-                scope,
-                global,
-                "Unsupported import key format for algorithm",
-                "NotSupportedError",
-            ));
-        }
+    let spec = super::super::crypto_asym_d1p::AkpImportSpec {
+        pub_len: mldsa_pub_len(name).unwrap_or(1312),
+        seed_len: 32,
+        supports_der: true,
+        pub_op: "op_subtle_mldsa_public",
+        spki_hdr_fn: mldsa_spki,
+        pkcs8_hdr_fn: mldsa_pkcs8,
+        priv_usages: &["sign"],
+        pub_usages: &["verify"],
     };
-    let allowed: &[&str] = if ktype == "private" {
-        &["sign"]
-    } else {
-        &["verify"]
-    };
-    check_key_usages(scope, global, usages, allowed, ktype == "public")?;
-    let m = v8::Object::new(scope);
-    set_u8a(scope, m, "pub", &pub_b);
-    if let Some(s) = seed_opt {
-        set_u8a(scope, m, "seed", &s);
-    }
-    let alg_o = v8::Object::new(scope);
-    set_str(scope, alg_o, "name", name);
-    make_key(
+    super::super::crypto_asym_d1p::akp_import_key(
         scope,
         global,
-        ktype,
+        format,
+        key_data,
+        name,
         extractable,
-        alg_o.into(),
         usages,
-        m.into(),
+        &spec,
     )
-    .ok_or_else(|| sc_dom_err(scope, global, "", "OperationError"))
 }
 
 #[allow(clippy::too_many_arguments)] // WebIDL exportKey ML-DSA dispatcher passes V8 scope + key slot metadata + format

@@ -29,28 +29,13 @@ use super::finalize_window::{make_native_fn, RawCb};
 use super::v8_util::{as_arr, as_obj, idx_obj, idx_str_lossy, prop_bool, prop_obj, webidl_cb};
 use super::value_families::{build_iface, seal_iface};
 
-pub(crate) fn crypto_subtle_external_refs() -> [RawCb; 18] {
-    [
-        cb_sc_illegal_ctor,
-        cb_sc_supports,
-        cb_sc_derive_bits,
-        cb_sc_derive_key,
-        cb_sc_wrap_key,
-        cb_sc_unwrap_key,
-        cb_sc_encapsulate_bits,
-        cb_sc_encapsulate_key,
-        cb_sc_decapsulate_bits,
-        cb_sc_decapsulate_key,
-        cb_sc_get_public_key,
-        cb_fwd_resolve,
-        cb_fwd_reject,
-        cb_derive_key_cont,
-        cb_wrap_key_cont,
-        cb_unwrap_key_cont,
-        cb_secret_shared_err,
-        cb_encap_key_cont,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_sc_illegal_ctor, cb_sc_supports, cb_sc_derive_bits, cb_sc_derive_key, cb_sc_wrap_key,
+    cb_sc_unwrap_key, cb_sc_encapsulate_bits, cb_sc_encapsulate_key, cb_sc_decapsulate_bits,
+    cb_sc_decapsulate_key, cb_sc_get_public_key, cb_fwd_resolve, cb_fwd_reject,
+    cb_derive_key_cont, cb_wrap_key_cont, cb_unwrap_key_cont, cb_secret_shared_err,
+    cb_encap_key_cont,
+);
 
 // ============================================================================
 // Monkeypatch-safe Promise continuation helpers (`Promise::then2`)

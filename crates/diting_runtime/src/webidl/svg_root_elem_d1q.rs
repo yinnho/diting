@@ -4,7 +4,7 @@
 //! Split out of `svg_animated_d1q.rs` to keep both modules well below the
 //! 1,500-line module cap.
 
-use v8::{FunctionCallbackInfo, Local, Name, ReturnValue};
+use v8::{Local, Name};
 
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
 use super::svg_animated_d1q::{ctor_last, mk_svg_anim_length, mk_svg_anim_par};
@@ -100,15 +100,6 @@ webidl_cb!(pub(super) fn cb_svg_root_zap_set(scope, args) {
     let global = scope.get_current_context().global(scope);
     let bag = svg_bag_ensure(scope, global, args.this().into());
     set_num(scope, bag, "zap", f64::from(zap));
-});
-
-pub(super) unsafe extern "C" fn cb_svg_root_false(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    ReturnValue::<v8::Value>::from_function_callback_info(info).set_bool(false);
-}
-
-webidl_cb!(pub(super) fn cb_svg_root_zero(scope, mut rv) {
-    rv.set(v8::Integer::new(scope, 0).into());
 });
 
 webidl_cb!(pub(super) fn cb_svg_root_one(scope, args, mut rv) {
@@ -605,7 +596,14 @@ pub(super) fn install_svg_root_proto(
 
         let i0 = v8::Integer::new(scope, 0);
         let i1 = v8::Integer::new(scope, 1);
-        svg_dmth(scope, sp, "animationsPaused", 0, cb_svg_root_false, None);
+        svg_dmth(
+            scope,
+            sp,
+            "animationsPaused",
+            0,
+            super::v8_util::cb_ret_false,
+            None,
+        );
         svg_dmth(
             scope,
             sp,
@@ -644,7 +642,14 @@ pub(super) fn install_svg_root_proto(
         );
         svg_dmth(scope, sp, "deselectAll", 0, cb_svg_root_noop, None);
         svg_dmth(scope, sp, "forceRedraw", 0, cb_svg_root_noop, None);
-        svg_dmth(scope, sp, "getCurrentTime", 0, cb_svg_root_zero, None);
+        svg_dmth(
+            scope,
+            sp,
+            "getCurrentTime",
+            0,
+            super::v8_util::cb_ret_zero,
+            None,
+        );
         svg_dmth(scope, sp, "getElementById", 1, cb_svg_root_get_by_id, None);
         svg_dmth(
             scope,
@@ -684,22 +689,6 @@ pub(super) fn install_svg_root_proto(
             Some(usr_s.into()),
         );
         svg_dmth(scope, sp, "unsuspendRedrawAll", 0, cb_svg_root_noop, None);
-        super::finalize_ladders::mark_proto_self_arity_batch(
-            scope,
-            sp,
-            "SVGSVGElement",
-            &[
-                ("checkEnclosure", 2, false),
-                ("checkIntersection", 2, false),
-                ("createSVGTransformFromMatrix", 1, false),
-                ("getElementById", 1, false),
-                ("getEnclosureList", 2, false),
-                ("getIntersectionList", 2, false),
-                ("setCurrentTime", 1, false),
-                ("suspendRedraw", 1, false),
-                ("unsuspendRedraw", 1, false),
-            ],
-        );
         ctor_last(scope, sp);
     }
 }

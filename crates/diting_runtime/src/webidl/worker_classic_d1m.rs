@@ -4,8 +4,8 @@
 //! worker's own `WorkerGlobalScope` target instead of leaking onto `Window`.
 
 use super::worker_module_d1m::{
-    can_precede_regex, extract_var_declarator_names, find_stmt_terminator, is_ident_char, match_kw,
-    parse_ident, skip_ws_and_comments, try_skip_regex_literal,
+    extract_var_declarator_names, find_stmt_terminator, match_kw, parse_ident,
+    skip_ws_and_comments, JsScanState,
 };
 
 fn is_classic_reserved_or_param(id: &str) -> bool {
@@ -73,173 +73,52 @@ pub(super) fn scan_classic_script_decls(src: &str) -> (Vec<String>, Vec<String>,
     let mut var_names = Vec::new();
     let mut fn_names = Vec::new();
     let mut lex_names = Vec::new();
-    let mut i = 0usize;
-    let mut at_stmt_start = true;
-    let mut brace_depth = 0i32;
-    let mut paren_depth = 0i32;
-    let mut prev_sig: u8 = 0;
-    let mut prev_ident = String::new();
-    let mut template_braces: Vec<i32> = Vec::new();
-    let mut in_template_text = false;
+    let mut st = JsScanState::new();
     let mut fn_braces: Vec<i32> = Vec::new();
     let mut pending_fn_brace: Option<i32> = None;
 
-    while i < bytes.len() {
-        if in_template_text {
-            while i < bytes.len() {
-                if bytes[i] == b'\\' {
-                    i = (i + 2).min(bytes.len());
-                } else if bytes[i] == b'`' {
-                    i += 1;
-                    in_template_text = false;
-                    prev_sig = b'`';
-                    prev_ident.clear();
-                    at_stmt_start = false;
-                    break;
-                } else if i + 1 < bytes.len() && bytes[i] == b'$' && bytes[i + 1] == b'{' {
-                    i += 2;
-                    template_braces.push(brace_depth);
-                    brace_depth += 1;
-                    in_template_text = false;
-                    prev_sig = b'{';
-                    prev_ident.clear();
-                    at_stmt_start = false;
-                    break;
-                } else {
-                    i += 1;
-                }
-            }
+    while st.i < bytes.len() {
+        if st.step_trivia_or_literal(src, None) {
             continue;
         }
-        let b = bytes[i];
-        if i + 1 < bytes.len() && b == b'/' && bytes[i + 1] == b'/' {
-            i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if i + 1 < bytes.len() && b == b'/' && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(bytes.len());
-            continue;
-        }
-        if b == b'/' && can_precede_regex(prev_sig, &prev_ident) {
-            if let Some(end_re) = try_skip_regex_literal(bytes, i) {
-                i = end_re;
-                prev_sig = b')';
-                prev_ident.clear();
-                at_stmt_start = false;
-                continue;
-            }
-        }
-        if b == b'\'' || b == b'"' {
-            let q = b;
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' {
-                    i = (i + 2).min(bytes.len());
-                } else if bytes[i] == q {
-                    i += 1;
-                    break;
-                } else {
-                    i += 1;
-                }
-            }
-            prev_sig = q;
-            prev_ident.clear();
-            at_stmt_start = false;
-            continue;
-        }
-        if b == b'`' {
-            i += 1;
-            in_template_text = true;
-            at_stmt_start = false;
-            continue;
-        }
-        if b.is_ascii_whitespace() {
-            if (b == b'\n' || b == b'\r') && brace_depth == 0 && paren_depth == 0 {
-                at_stmt_start = true;
-            }
-            i += 1;
-            continue;
-        }
+        let b = bytes[st.i];
         if b == b';' {
-            if pending_fn_brace == Some(paren_depth) {
+            if pending_fn_brace == Some(st.paren_depth) {
                 pending_fn_brace = None;
             }
-            if brace_depth == 0 && paren_depth == 0 {
-                at_stmt_start = true;
-            }
-            prev_sig = b';';
-            prev_ident.clear();
-            i += 1;
+            st.set_token(st.i + 1, b';', st.at_stmt_start || st.at_top_level());
             continue;
         }
-        if i + 1 < bytes.len() && b == b'=' && bytes[i + 1] == b'>' {
-            let ws = skip_ws_and_comments(bytes, i + 2);
+        if st.i + 1 < bytes.len() && b == b'=' && bytes[st.i + 1] == b'>' {
+            let ws = skip_ws_and_comments(bytes, st.i + 2);
             if ws < bytes.len() && bytes[ws] == b'{' {
-                pending_fn_brace = Some(paren_depth);
+                pending_fn_brace = Some(st.paren_depth);
             }
-            prev_sig = b'>';
-            prev_ident.clear();
-            at_stmt_start = false;
-            i += 2;
+            st.set_token(st.i + 2, b'>', false);
             continue;
         }
         if b == b'{' {
-            if pending_fn_brace == Some(paren_depth) {
-                fn_braces.push(brace_depth + 1);
+            if pending_fn_brace == Some(st.paren_depth) {
+                fn_braces.push(st.brace_depth + 1);
                 pending_fn_brace = None;
             }
-            brace_depth += 1;
-            prev_sig = b'{';
-            prev_ident.clear();
-            at_stmt_start = true;
-            i += 1;
+            st.brace_depth += 1;
+            st.set_token(st.i + 1, b'{', true);
             continue;
         }
         if b == b'}' {
-            if fn_braces.last().copied() == Some(brace_depth) {
+            if fn_braces.last().copied() == Some(st.brace_depth) {
                 fn_braces.pop();
             }
-            brace_depth = (brace_depth - 1).max(0);
-            i += 1;
-            if template_braces.last().copied() == Some(brace_depth) {
-                template_braces.pop();
-                in_template_text = true;
-                continue;
-            }
-            prev_sig = b'}';
-            prev_ident.clear();
-            at_stmt_start = brace_depth == 0 && paren_depth == 0;
-            continue;
-        }
-        if b == b'(' {
-            paren_depth += 1;
-            prev_sig = b'(';
-            prev_ident.clear();
-            at_stmt_start = false;
-            i += 1;
-            continue;
-        }
-        if b == b')' {
-            paren_depth = (paren_depth - 1).max(0);
-            prev_sig = b')';
-            prev_ident.clear();
-            at_stmt_start = false;
-            i += 1;
+            st.step_close_brace(None);
             continue;
         }
 
         if fn_braces.is_empty() {
-            if let Some(after_var) = match_kw(bytes, i, b"var") {
+            if let Some(after_var) = match_kw(bytes, st.i, b"var") {
                 let stmt_end = find_stmt_terminator(src, after_var);
                 let mut slice = &src[after_var..stmt_end];
-                if paren_depth > 0 {
+                if st.paren_depth > 0 {
                     if let Some(rp) = slice.find(')') {
                         slice = &slice[..rp];
                     }
@@ -255,42 +134,36 @@ pub(super) fn scan_classic_script_decls(src: &str) -> (Vec<String>, Vec<String>,
             }
         }
 
-        if at_stmt_start && brace_depth == 0 && paren_depth == 0 {
-            let mut fn_kw_pos = i;
-            if let Some(after_async) = match_kw(bytes, i, b"async") {
+        if st.at_stmt_start && st.at_top_level() {
+            let mut fn_kw_pos = st.i;
+            if let Some(after_async) = match_kw(bytes, st.i, b"async") {
                 let ws = skip_ws_and_comments(bytes, after_async);
                 if match_kw(bytes, ws, b"function").is_some() {
                     fn_kw_pos = ws;
                 }
             }
             if let Some(after_fn) = match_kw(bytes, fn_kw_pos, b"function") {
-                pending_fn_brace = Some(paren_depth);
+                pending_fn_brace = Some(st.paren_depth);
                 let mut name_pos = skip_ws_and_comments(bytes, after_fn);
                 if name_pos < bytes.len() && bytes[name_pos] == b'*' {
                     name_pos = skip_ws_and_comments(bytes, name_pos + 1);
                 }
                 if let Some((id, after_id)) = parse_ident(src, name_pos) {
                     push_unique_decl(&mut fn_names, id.to_string());
-                    i = after_id;
-                    prev_sig = b'a';
-                    prev_ident.clear();
-                    at_stmt_start = false;
+                    st.set_token(after_id, b'a', false);
                     continue;
                 }
             }
-            if let Some(after_cls) = match_kw(bytes, i, b"class") {
+            if let Some(after_cls) = match_kw(bytes, st.i, b"class") {
                 let name_pos = skip_ws_and_comments(bytes, after_cls);
                 if let Some((id, after_id)) = parse_ident(src, name_pos) {
                     push_unique_decl(&mut lex_names, id.to_string());
-                    i = after_id;
-                    prev_sig = b'a';
-                    prev_ident.clear();
-                    at_stmt_start = false;
+                    st.set_token(after_id, b'a', false);
                     continue;
                 }
             }
             for kw in [b"let".as_slice(), b"const".as_slice()] {
-                if let Some(after_kw) = match_kw(bytes, i, kw) {
+                if let Some(after_kw) = match_kw(bytes, st.i, kw) {
                     let stmt_end = find_stmt_terminator(src, after_kw);
                     for nm in extract_var_declarator_names(&src[after_kw..stmt_end]) {
                         push_unique_decl(&mut lex_names, nm);
@@ -300,35 +173,14 @@ pub(super) fn scan_classic_script_decls(src: &str) -> (Vec<String>, Vec<String>,
             }
         }
 
-        if let Some(after_fn) = match_kw(bytes, i, b"function") {
-            pending_fn_brace = Some(paren_depth);
-            i = after_fn;
-            prev_sig = b'a';
-            prev_ident.clear();
-            prev_ident.push_str("function");
-            at_stmt_start = false;
+        if let Some(after_fn) = match_kw(bytes, st.i, b"function") {
+            pending_fn_brace = Some(st.paren_depth);
+            st.set_token(after_fn, b'a', false);
+            st.prev_ident.push_str("function");
             continue;
         }
 
-        if b.is_ascii_alphabetic() || b == b'_' || b == b'$' {
-            let start = i;
-            i += 1;
-            while i < bytes.len() && is_ident_char(bytes[i]) {
-                i += 1;
-            }
-            let ident = &src[start..i];
-            prev_sig = b'a';
-            prev_ident.clear();
-            prev_ident.push_str(ident);
-            at_stmt_start = false;
-            continue;
-        }
-
-        let ch = src[i..].chars().next().unwrap();
-        i += ch.len_utf8();
-        prev_sig = b;
-        prev_ident.clear();
-        at_stmt_start = false;
+        st.step_ident_or_char(src, None);
     }
 
     (var_names, fn_names, lex_names)

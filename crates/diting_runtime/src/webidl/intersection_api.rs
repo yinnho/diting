@@ -5,7 +5,7 @@ use super::convert::{fail, illegal_invocation};
 use super::finalize::obj_helpers;
 use super::finalize_window::{
     alloc_patch_slot, define_accessor, make_native_fn, new_weak_map, read_patch_slot, wm_get,
-    wm_set, RawCb,
+    wm_set,
 };
 use super::intersection_geom::{
     build_root_clip_context, evaluate_target_intersection, make_rect_init, parse_io_init, ro_rect,
@@ -26,22 +26,11 @@ pub(super) use observer_cache::{
     box_reflect_rect, matched_box_reflect, svg_elem_vp_rect, IoPassCache,
 };
 
-pub(crate) fn intersection_external_refs() -> [RawCb; 12] {
-    [
-        cb_ioe_illegal_ctor,
-        cb_ioe_get,
-        cb_io_ctor,
-        cb_io_prop_get,
-        cb_io_disconnect,
-        cb_io_observe,
-        cb_io_take_records,
-        cb_io_unobserve,
-        cb_io_fire_microtask,
-        cb_io_fire_burst,
-        cb_io_mo_cb,
-        cb_io_refire_microtask,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_ioe_illegal_ctor, cb_ioe_get, cb_io_ctor, cb_io_prop_get, cb_io_disconnect,
+    cb_io_observe, cb_io_take_records, cb_io_unobserve, cb_io_fire_microtask, cb_io_fire_burst,
+    cb_io_mo_cb, cb_io_refire_microtask,
+);
 
 const MAX_FIRES: u32 = 256;
 const IO_FRAME_MS: f64 = 16.0;

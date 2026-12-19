@@ -1,5 +1,3 @@
-#![allow(dead_code)] // some helpers serve matrix_methods callers only
-
 /// Brand tag (0x0D01 rect, 0x0D02 point exist; matrix is the next family).
 /// field 0 = tag, 1..=16 = m, 17 = is2D as 1.0/0.0.
 pub(crate) const FAMILY: i32 = 0x0D03;
@@ -38,7 +36,7 @@ pub(crate) fn arg_num(
 
 /// dictNum: undefined/null -> default; symbol -> error with the
 /// "Failed to read the '<k>' property" chain; else Number(v).
-pub(crate) fn dict_num(
+fn dict_num(
     scope: &mut v8::PinScope<'_, '_>,
     d: Local<v8::Object>,
     k: &str,

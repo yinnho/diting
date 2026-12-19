@@ -9,18 +9,13 @@ use super::convert::{new_dom_exception, throw_dom_exception, throw_type_error};
 use super::finalize::obj_helpers;
 use super::finalize_window::{define_accessor, make_native_fn, RawCb};
 use super::v8_util::{
-    as_arr, as_obj, idx_obj, prop_bool, prop_fn, prop_obj, prop_str, prop_u32, webidl_cb,
+    as_arr, as_obj, idx_obj, priv_key, prop_bool, prop_fn, prop_obj, prop_str, prop_u32, webidl_cb,
 };
 use super::worker_d1m::call_method;
 use v8::{Local, PropertyAttribute};
 
 pub(super) const PRIV_WS_ERR_CODE: &str = "diting:ws_err_close_code";
 pub(super) const PRIV_WS_ERR_REASON: &str = "diting:ws_err_reason";
-
-pub(super) fn priv_key<'s>(scope: &mut v8::PinScope<'s, '_>, name: &str) -> Local<'s, v8::Private> {
-    let k = v8_str(scope, name);
-    v8::Private::for_api(scope, Some(k))
-}
 
 pub(super) fn get_priv<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -55,37 +50,7 @@ pub(super) fn mk_rt_fn<'s>(
         .build(scope)
 }
 
-pub(super) fn encode_base64_std(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = u32::from(chunk[0]);
-        let b1 = if chunk.len() > 1 {
-            u32::from(chunk[1])
-        } else {
-            0
-        };
-        let b2 = if chunk.len() > 2 {
-            u32::from(chunk[2])
-        } else {
-            0
-        };
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 63) as usize] as char);
-        out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[((n >> 6) & 63) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[(n & 63) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
-}
+pub(super) use super::b64::encode_std as encode_base64_std;
 
 fn json_escape_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);

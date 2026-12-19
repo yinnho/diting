@@ -11,17 +11,12 @@ use super::convert::throw_type_error;
 use super::dom_shims_d1c::install_hidden_val;
 use super::dom_wrap_sel_d1h::mk_fn;
 use super::fetch_helpers_d1j::encode_base64;
-use super::finalize_window::RawCb;
 use super::tail_dom_canvas::alloc_patch_slot;
 
-pub(crate) fn script_prep_d1l_external_refs() -> [RawCb; 4] {
-    [
-        cb_decode_data_script_url,
-        cb_prepare_inserted_script,
-        cb_sp_microtask_err,
-        cb_sp_async_step,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_decode_data_script_url, cb_prepare_inserted_script, cb_sp_microtask_err,
+    cb_sp_async_step,
+);
 
 // Shared state slot layout (Array len 3):
 // 0: iorderBodies Map (nid -> { body, failed, url })
@@ -1245,11 +1240,7 @@ pub fn install_script_prep(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v
     let state = v8::Array::new(scope, 3);
     let iorder = v8::Map::new(scope);
     state.set_index(scope, 0, iorder.into());
-    if let Some(ops) = prop_obj(scope, global, "Deno")
-        .and_then(|d| get_prop(scope, d, "core"))
-        .and_then(as_obj)
-        .and_then(|c| get_prop(scope, c, "ops"))
-    {
+    if let Some(ops) = get_prop(scope, global, "_OPS") {
         state.set_index(scope, 1, ops);
     }
     if let Some(fn_ctor) = prop_fn(scope, global, "Function") {

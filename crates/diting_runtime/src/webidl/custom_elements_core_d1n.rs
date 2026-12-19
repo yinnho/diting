@@ -2,7 +2,7 @@
 
 use super::blob_form_d1e::{call_global, get_prop, v8_str};
 use super::convert::throw_type_error;
-use super::finalize_window::read_patch_slot;
+pub(super) use super::v8_util::{pack_data, unpack_op, unpack_slot};
 use v8::Local;
 
 pub(super) const CE_RESERVED: &[&str] = &[
@@ -30,30 +30,9 @@ pub(super) const ST_ORIG_CREATE: u32 = 3;
 pub(super) const ST_ORIG_NS: u32 = 4;
 pub(super) const ST_ORIG_SHADOW: u32 = 5;
 
-#[inline]
-pub(super) fn pack_data(slot: i32, op: i32) -> i32 {
-    (slot << 6) | (op & 0x3F)
-}
-
-#[inline]
-pub(super) fn unpack_slot(packed: i32) -> i32 {
-    packed >> 6
-}
-
-#[inline]
-pub(super) fn unpack_op(packed: i32) -> i32 {
-    packed & 0x3F
-}
-
 pub(super) use super::v8_util::alloc_slot;
 
-pub(super) fn get_slot<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    idx: i32,
-) -> Option<Local<'s, v8::Value>> {
-    let iv = v8::Integer::new(scope, idx);
-    read_patch_slot(scope, iv.into())
-}
+pub(super) use super::v8_util::get_slot;
 
 pub(super) use super::v8_util::mk_i32_fn as mk_fn;
 
@@ -64,7 +43,8 @@ pub(super) fn get_state<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     slot: i32,
 ) -> Option<Local<'s, v8::Array>> {
-    get_slot(scope, slot).and_then(as_arr)
+    let global = scope.get_current_context().global(scope);
+    get_slot(scope, global, slot).and_then(as_arr)
 }
 
 pub(crate) fn is_valid_ce_name(name: &str) -> bool {

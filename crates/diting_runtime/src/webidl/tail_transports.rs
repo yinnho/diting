@@ -10,26 +10,19 @@ use super::convert::{
 use super::finalize_window::{wm_get, wm_set, RawCb};
 use super::htmlelement_api::has_own;
 use super::tail_dom_canvas::{
-    alloc_pair_slot, alloc_patch_slot, alloc_tuple_slot, as_obj, cb_enter, cb_noop, check_brand,
-    check_obj, def_m_i32, def_ro_const_unchecked, def_ro_i32, define_method_on,
-    ensure_to_string_tag, get_fn, install_ro_const, new_wm, obj_create_proto, proto_of,
-    reject_type_err, require_args, seat_ctor_last, wm_get_obj,
+    alloc_pair_slot, alloc_patch_slot, alloc_tuple_slot, as_obj, check_brand, check_obj, def_m_i32,
+    def_ro_const_unchecked, def_ro_i32, define_method_on, ensure_to_string_tag, get_fn,
+    install_ro_const, new_wm, obj_create_proto, proto_of, reject_type_err, require_args,
+    seat_ctor_last, wm_get_obj,
 };
 use super::tail_media_css::def_slot_lazy;
-use super::v8_util::{ctx_obj, read_slot_arr, read_slot_obj, rejected_promise};
+use super::v8_util::{ctx_obj, read_slot_arr, read_slot_obj, rejected_promise, webidl_cb};
 use super::value_families::is_instance_of_global;
-use v8::{FunctionCallbackInfo, Local};
+use v8::Local;
 
-pub(crate) fn tail_transports_external_refs() -> [RawCb; 6] {
-    [
-        cb_brand_ro_const,
-        cb_wm_get,
-        cb_bt_uuid,
-        cb_tail_static,
-        cb_transport_misc,
-        cb_aps_op,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_brand_ro_const, cb_wm_get, cb_bt_uuid, cb_tail_static, cb_transport_misc, cb_aps_op,
+);
 
 // ---------------------------------------------------------------------------
 // Shared branded constant & WeakMap slot getters (used across tail_*.rs)
@@ -85,8 +78,7 @@ pub(super) fn def_wm_ro(
     def_ro_i32(scope, proto, name, cb_wm_get, slot);
 }
 
-unsafe extern "C" fn cb_brand_ro_const(info: *const FunctionCallbackInfo) {
-    cb_enter!(info => scope, args, rv, global);
+webidl_cb!(fn cb_brand_ro_const(scope, global, args, mut rv) {
     let idx = args.data().int32_value(scope).unwrap_or(-1);
     let Some(pair) = read_slot_arr(scope, global, idx) else {
         return;
@@ -100,10 +92,9 @@ unsafe extern "C" fn cb_brand_ro_const(info: *const FunctionCallbackInfo) {
             rv.set(val);
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_wm_get(info: *const FunctionCallbackInfo) {
-    cb_enter!(info => scope, args, rv, global);
+webidl_cb!(fn cb_wm_get(scope, global, args, mut rv) {
     let idx = args.data().int32_value(scope).unwrap_or(-1);
     let Some(cfg) = read_slot_arr(scope, global, idx) else {
         illegal(scope);
@@ -133,7 +124,7 @@ unsafe extern "C" fn cb_wm_get(info: *const FunctionCallbackInfo) {
     } else {
         rv.set(val);
     }
-}
+});
 
 // ---------------------------------------------------------------------------
 // 1. Statics (HTMLScriptElement, BluetoothUUID, IdentityProvider, RestrictionTarget)
@@ -158,8 +149,7 @@ const BT_METHODS: [&str; 4] = [
     "getDescriptor",
 ];
 
-unsafe extern "C" fn cb_bt_uuid(info: *const FunctionCallbackInfo) {
-    cb_enter!(info => scope, args, rv);
+webidl_cb!(fn cb_bt_uuid(scope, args, mut rv) {
     let kind = args.data().int32_value(scope).unwrap_or(0) as usize;
     let m = BT_METHODS.get(kind).copied().unwrap_or("canonicalUUID");
     if !require_args(scope, &args, 1, m, "BluetoothUUID") {
@@ -196,12 +186,11 @@ unsafe extern "C" fn cb_bt_uuid(info: *const FunctionCallbackInfo) {
             &format!("Failed to execute '{m}' on 'BluetoothUUID': Invalid UUID: '{s}'."),
         );
     }
-}
+});
 
 // 0=HTMLScriptElement.supports, 1=IdentityProvider.getUserInfo,
 // 2=IdentityProvider.resolve, 3=RestrictionTarget.fromElement
-unsafe extern "C" fn cb_tail_static(info: *const FunctionCallbackInfo) {
-    cb_enter!(info => scope, args, rv, global);
+webidl_cb!(fn cb_tail_static(scope, global, args, mut rv) {
     match args.data().int32_value(scope).unwrap_or(-1) {
         0 => {
             if !require_args(scope, &args, 1, "supports", "HTMLScriptElement") {
@@ -263,7 +252,7 @@ unsafe extern "C" fn cb_tail_static(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
 // ---------------------------------------------------------------------------
 // 2. Transports, Misc Prototypes & AudioPlaybackStats
@@ -274,8 +263,7 @@ const ITER_NAMES: [&str; 3] = ["entries", "keys", "values"];
 // 0=[], 1={}, 2=Object.toString, 3..=5=RTCStatsReport iterators,
 // 6=RTCPeerConnectionIceEvent.candidate, 7=noop_obj, 8=ViewTransition.waitUntil,
 // 9/10=XMLHttpRequest.{setAttributionReporting,setPrivateToken}
-unsafe extern "C" fn cb_transport_misc(info: *const FunctionCallbackInfo) {
-    cb_enter!(info => scope, args, rv, global);
+webidl_cb!(fn cb_transport_misc(scope, global, args, mut rv) {
     let this = args.this();
     if !check_obj(scope, this.into()) {
         return;
@@ -339,7 +327,7 @@ unsafe extern "C" fn cb_transport_misc(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
 const APS_KEYS: [&str; 6] = [
     "underrunDuration",
@@ -352,8 +340,7 @@ const APS_KEYS: [&str; 6] = [
 
 // Data = (slot << 4) | op:
 // 0..=5 AudioPlaybackStats getters, 6 resetLatency, 7 toJSON, 8 AudioContext.playbackStats
-unsafe extern "C" fn cb_aps_op(info: *const FunctionCallbackInfo) {
-    cb_enter!(info => scope, args, rv, global);
+webidl_cb!(fn cb_aps_op(scope, global, args, mut rv) {
     let packed = args.data().int32_value(scope).unwrap_or(-1);
     let slot = packed >> 4;
     let op = (packed & 0xf) as usize;
@@ -417,7 +404,7 @@ unsafe extern "C" fn cb_aps_op(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
 // ---------------------------------------------------------------------------
 // Installer
@@ -447,7 +434,13 @@ pub(super) fn install_tail_transports(
             cb_tail_static as RawCb,
             Some(0),
         ),
-        ("IdentityProvider", "close", 0, cb_noop as RawCb, None),
+        (
+            "IdentityProvider",
+            "close",
+            0,
+            super::v8_util::cb_noop as RawCb,
+            None,
+        ),
         (
             "IdentityProvider",
             "getUserInfo",

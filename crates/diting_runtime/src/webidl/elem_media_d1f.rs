@@ -18,39 +18,13 @@ use super::tail_dom_canvas::{
     alloc_patch_slot, define_accessor, define_method_on, new_wm, proto_of, read_patch_slot,
 };
 
-pub(crate) fn elem_media_d1f_external_refs() -> [RawCb; 25] {
-    [
-        cb_ei_ctor,
-        cb_ei_set_form_value,
-        cb_ei_set_validity,
-        cb_ei_check_validity,
-        cb_ei_validity_get,
-        cb_ei_validation_message_get,
-        cb_ei_will_validate_get,
-        cb_ei_form_get,
-        cb_ei_labels_get,
-        cb_ei_shadow_root_get,
-        cb_ei_states_get,
-        cb_ei_aria_str_get,
-        cb_ei_aria_str_set,
-        cb_ei_aria_ref_get,
-        cb_ei_aria_ref_set,
-        cb_mr_is_type_supported,
-        cb_doc_pip_enabled_get,
-        cb_doc_pip_elem_get,
-        cb_doc_exit_pip,
-        cb_media_src_set,
-        cb_media_loading_get,
-        cb_media_loading_set,
-        cb_em_d1f_u1,
-        cb_em_d1f_u2,
-        cb_em_d1f_u3,
-    ]
-}
-
-unsafe extern "C" fn cb_em_d1f_u1(_info: *const v8::FunctionCallbackInfo) {}
-unsafe extern "C" fn cb_em_d1f_u2(_info: *const v8::FunctionCallbackInfo) {}
-unsafe extern "C" fn cb_em_d1f_u3(_info: *const v8::FunctionCallbackInfo) {}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_ei_ctor, cb_ei_set_form_value, cb_ei_set_validity, cb_ei_check_validity,
+    cb_ei_validity_get, cb_ei_validation_message_get, cb_ei_will_validate_get, cb_ei_form_get,
+    cb_ei_labels_get, cb_ei_shadow_root_get, cb_ei_states_get, cb_ei_aria_str_get,
+    cb_ei_aria_str_set, cb_ei_aria_ref_get, cb_ei_aria_ref_set, cb_mr_is_type_supported,
+    cb_doc_exit_pip, cb_media_src_set, cb_media_loading_get, cb_media_loading_set,
+);
 
 use super::v8_util::{
     as_fn, as_obj, idx_arr, mark_native_val as mark_native, prop_arr, prop_bool, prop_fn, prop_obj,
@@ -709,14 +683,6 @@ webidl_cb!(fn cb_mr_is_type_supported(scope, args, mut rv) {
     rv.set_bool(true);
 });
 
-webidl_cb!(fn cb_doc_pip_enabled_get(scope, mut rv) {
-    rv.set_bool(true);
-});
-
-webidl_cb!(fn cb_doc_pip_elem_get(scope, mut rv) {
-    rv.set_null();
-});
-
 webidl_cb!(fn cb_doc_exit_pip(scope, mut rv) {
     if let Some(resolver) = v8::PromiseResolver::new(scope) {
         let exc = new_dom_exception(
@@ -792,14 +758,14 @@ pub fn install_media_late(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
                 scope,
                 doc_proto,
                 "pictureInPictureEnabled",
-                Some(cb_doc_pip_enabled_get),
+                Some(super::v8_util::cb_ret_true),
                 None,
             );
             def_named_accessor(
                 scope,
                 doc_proto,
                 "pictureInPictureElement",
-                Some(cb_doc_pip_elem_get),
+                Some(super::v8_util::cb_ret_null),
                 None,
             );
             if let Some(f) = make_native_fn(scope, cb_doc_exit_pip, "exitPictureInPicture", 0, None)

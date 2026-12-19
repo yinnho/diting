@@ -7,7 +7,7 @@ use super::convert::{
 use super::finalize::ObjHelpers;
 use super::finalize_window::{
     alloc_patch_slot, define_accessor, make_native_fn, new_weak_map, read_patch_slot, wm_get,
-    wm_set, RawCb,
+    wm_set,
 };
 use super::value_families::{
     build_iface, define_method_on, define_wm_getter, parse_optional_dict, push_hide_list,
@@ -15,16 +15,10 @@ use super::value_families::{
 };
 use v8::{Local, Name, PropertyAttribute};
 
-pub(crate) fn media_rtc_external_refs() -> [RawCb; 6] {
-    [
-        cb_rtcice_ctor,
-        cb_rtcice_tojson,
-        cb_vttcue_ctor,
-        cb_vttcue_get,
-        cb_vttcue_set,
-        cb_vttcue_html,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_rtcice_ctor, cb_rtcice_tojson, cb_vttcue_ctor, cb_vttcue_get, cb_vttcue_set,
+    cb_vttcue_html,
+);
 
 // ---------------------------------------------------------------------------
 // Group C2: RTCIceCandidate

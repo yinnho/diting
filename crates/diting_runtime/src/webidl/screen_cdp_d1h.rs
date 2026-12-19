@@ -7,29 +7,15 @@ use v8::{self, Local};
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::convert::throw_type_error;
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_ctor, mk_fn};
-use super::finalize_window::{wm_get, wm_set, RawCb};
+use super::finalize_window::{wm_get, wm_set};
 use super::tail_dom_canvas::{alloc_patch_slot, new_wm};
 
-pub(crate) fn screen_cdp_d1h_external_refs() -> [RawCb; 16] {
-    [
-        cb_illegal_ctor,
-        cb_scr_getter,
-        cb_scr_orient_type_get,
-        cb_scr_orient_angle_get,
-        cb_scr_onchange_get,
-        cb_scr_onchange_set,
-        cb_screen_apply,
-        cb_screen_override,
-        cb_vv_slot_get,
-        cb_vv_page_get,
-        cb_make_visual_viewport,
-        cb_vp_metric_get,
-        cb_vp_metric_set,
-        cb_install_vp_accessors,
-        cb_cdp_set_persona,
-        cb_cdp_emulation_dispatch,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_illegal_ctor, cb_scr_getter, cb_scr_orient_type_get, cb_scr_orient_angle_get,
+    cb_scr_onchange_get, cb_scr_onchange_set, cb_screen_apply, cb_screen_override,
+    cb_vv_slot_get, cb_vv_page_get, cb_make_visual_viewport, cb_vp_metric_get, cb_vp_metric_set,
+    cb_install_vp_accessors, cb_cdp_set_persona, cb_cdp_emulation_dispatch,
+);
 
 use super::v8_util::{
     as_arr, as_obj, idx_arr, idx_f64, prop_arr, prop_bool, prop_fn, prop_obj, read_slot_obj,

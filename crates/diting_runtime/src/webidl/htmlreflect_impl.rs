@@ -3,14 +3,12 @@
 
 use super::blob_form_d1e::get_prop;
 use super::convert::{dom_string, fail, throw_dom_exception, unsigned_long};
-use super::finalize_window::{read_patch_slot, wm_get, wm_set, RawCb};
+use super::finalize_window::{read_patch_slot, wm_get, wm_set};
 use super::reflect::{parse_int_attr, to_int32};
 use super::value_families::{is_instance_of_global, require_args};
 use v8::Local;
 
-pub(super) fn htmlreflect_impl_external_refs() -> [RawCb; 3] {
-    [cb_hr_get, cb_hr_set, cb_hr_call]
-}
+crate::webidl::v8_util::ext_refs!(pub(super) EXTERNAL_REFS => cb_hr_get, cb_hr_set, cb_hr_call);
 
 use super::v8_util::{
     as_arr, as_fn, as_map, as_obj, get_proto, idx_arr, idx_fn, idx_i32, idx_obj, istr, prop_bool,

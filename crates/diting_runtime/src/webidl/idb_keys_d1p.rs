@@ -10,19 +10,11 @@ use super::finalize_window::{
     alloc_patch_slot, make_native_fn, new_weak_map, read_patch_slot, wm_get, RawCb,
 };
 
-pub(crate) fn idb_keys_external_refs() -> [RawCb; 9] {
-    [
-        cb_idb_illegal_ctor,
-        cb_strlist_item,
-        cb_strlist_contains,
-        cb_strlist_iter,
-        cb_strlist_px_get,
-        cb_strlist_px_has,
-        cb_strlist_px_own_keys,
-        cb_strlist_px_gopd,
-        cb_idb_on_acc,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_idb_illegal_ctor, cb_strlist_item, cb_strlist_contains, cb_strlist_iter,
+    cb_strlist_px_get, cb_strlist_px_has, cb_strlist_px_own_keys, cb_strlist_px_gopd,
+    cb_idb_on_acc,
+);
 
 // Indices inside the `__diting_idb_st` Array:
 pub(super) const WM_RQ: u32 = 0;

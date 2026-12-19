@@ -11,11 +11,10 @@ use super::iframe_nav_d1n::{
 };
 use super::iframe_proxy_d1n::unwrap_window_proxy_el;
 use super::observable_d2::{
-    add_abort_algo, arr_arr, arr_bool, arr_obj, cb_subscriber_ctor, construct_observable,
-    is_owner_live, mk_cb, mk_type_err, new_obs_with_proto, new_observable, obs_proto_for_win,
-    obs_state_of, sub_is_active, sub_signal, subscriber_complete, subscriber_error,
-    subscriber_next, KIND_EVENT_TARGET, KIND_FROM_ASYNC_ITER, KIND_FROM_PROMISE,
-    KIND_FROM_SYNC_ITER,
+    add_abort_algo, arr_arr, arr_bool, arr_obj, construct_observable, is_owner_live, mk_cb,
+    mk_type_err, new_obs_with_proto, new_observable, obs_proto_for_win, obs_state_of,
+    sub_is_active, sub_signal, subscriber_complete, subscriber_error, subscriber_next,
+    KIND_EVENT_TARGET, KIND_FROM_ASYNC_ITER, KIND_FROM_PROMISE, KIND_FROM_SYNC_ITER,
 };
 use super::tail_chrome157::make_ctor;
 use super::v8_util::{
@@ -23,28 +22,13 @@ use super::v8_util::{
     webidl_cb,
 };
 
-pub(super) fn observable_from_external_refs() -> Vec<RawCb> {
-    vec![
-        cb_observable_from,
-        cb_sync_iter_abort,
-        cb_async_iter_abort,
-        cb_async_iter_fulfilled,
-        cb_async_iter_rejected,
-        cb_async_iter_ret_check,
-        cb_promise_fulfilled,
-        cb_promise_rejected,
-        cb_et_when,
-        cb_et_when_listener,
-        cb_et_when_abort,
-        cb_iframe_obs_get,
-        cb_iframe_ctor_set,
-        cb_iframe_obs_ctor,
-        cb_iframe_obs_from,
-        cb_iframe_sub_get,
-        cb_iframe_et_get,
-        cb_iframe_et_ctor,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(pub(super) EXTERNAL_REFS =>
+    cb_observable_from, cb_sync_iter_abort, cb_async_iter_abort, cb_async_iter_fulfilled,
+    cb_async_iter_rejected, cb_async_iter_ret_check, cb_promise_fulfilled, cb_promise_rejected,
+    cb_et_when, cb_et_when_listener, cb_et_when_abort, cb_iframe_obs_get, cb_iframe_ctor_set,
+    cb_iframe_obs_ctor, cb_iframe_obs_from, cb_iframe_sub_get, cb_iframe_et_get,
+    cb_iframe_et_ctor,
+);
 
 // ============================================================================
 // Observable.from() conversion & subscribe algorithms
@@ -915,7 +899,14 @@ webidl_cb!(fn cb_iframe_sub_get(scope, global, args, mut rv) {
         return;
     };
     let child_proto = v8::Object::with_prototype_and_properties(scope, host_proto.into(), &[], &[]);
-    let Some(ctor) = make_ctor(scope, cb_subscriber_ctor, "Subscriber", 0, None) else {
+    let _cb_d_0: v8::Local<v8::Value> = super::v8_util::istr(scope, b"Subscriber").into();
+    let Some(ctor) = make_ctor(
+        scope,
+        super::v8_util::cb_illegal_ctor_named,
+        "Subscriber",
+        0,
+        Some(_cb_d_0),
+    ) else {
         return;
     };
     let pk = v8_str(scope, "prototype");

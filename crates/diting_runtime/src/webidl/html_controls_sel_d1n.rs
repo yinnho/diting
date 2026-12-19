@@ -3,7 +3,6 @@
 
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
 use super::convert::{throw_dom_exception, throw_type_error};
-use super::finalize_window::RawCb;
 use super::html_controls_d1n::ops_obj;
 use super::v8_util::{
     as_fn, as_obj, idx_obj, prop_bool, prop_i32, prop_obj, prop_str, prop_str_lossy, prop_u32,
@@ -12,9 +11,9 @@ use super::v8_util::{
 use super::value_families::call_method;
 use v8::Local;
 
-pub(crate) fn html_controls_sel_d1n_external_refs() -> [RawCb; 3] {
-    [cb_select_opt_acc, cb_text_sel_acc, cb_option_factory]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_select_opt_acc, cb_text_sel_acc, cb_option_factory,
+);
 
 fn strip_collapse_ascii_ws(s: &str) -> String {
     let mut out = String::with_capacity(s.len());

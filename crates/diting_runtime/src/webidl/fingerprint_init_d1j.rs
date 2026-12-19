@@ -12,22 +12,10 @@ use super::dom_wrap_sel_d1h::mk_fn;
 use super::finalize_window::{make_native_fn, RawCb};
 use super::tail_dom_canvas::alloc_patch_slot;
 
-pub(crate) fn fingerprint_init_d1j_external_refs() -> [RawCb; 12] {
-    [
-        cb_fp_seed_get,
-        cb_fp_seed_set,
-        cb_fp_cache_get,
-        cb_fp_cache_set,
-        cb_fp_rand,
-        cb_fp_platform,
-        cb_get_fp,
-        cb_fp,
-        cb_diting_init,
-        cb_gopn_wrap,
-        cb_keys_wrap,
-        cb_gopds_wrap,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_fp_seed_get, cb_fp_seed_set, cb_fp_cache_get, cb_fp_cache_set, cb_fp_rand,
+    cb_fp_platform, cb_get_fp, cb_fp, cb_diting_init, cb_gopn_wrap, cb_keys_wrap, cb_gopds_wrap,
+);
 
 // =========================================================================
 // Static persona pools in .rodata (zero snapshot heap bloat)

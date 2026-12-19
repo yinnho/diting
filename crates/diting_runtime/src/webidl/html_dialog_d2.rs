@@ -8,7 +8,7 @@ use v8::Local;
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::crypto_keys_d1p::{set_bool, set_str};
-use super::finalize_window::{alloc_patch_slot, read_patch_slot, RawCb};
+use super::finalize_window::{alloc_patch_slot, read_patch_slot};
 use super::htmlelem_core_d2::{def_own_hidden, mint_and_bind};
 use super::svg_values_d1q::{
     el_get_attr, el_has_attr, el_rm_attr, el_set_attr, svg_dacc, svg_dmth, svg_throw_dom,
@@ -18,21 +18,11 @@ use super::v8_util::{
     prop_i32, prop_obj, prop_str, prop_str_lossy, prop_u32, webidl_cb,
 };
 
-pub(crate) fn html_dialog_external_refs() -> [RawCb; 11] {
-    [
-        cb_dialog_open_get,
-        cb_dialog_open_set,
-        cb_dialog_ret_get,
-        cb_dialog_ret_set,
-        cb_dialog_closedby_get,
-        cb_dialog_closedby_set,
-        cb_dialog_show,
-        cb_dialog_show_modal,
-        cb_dialog_close_mth,
-        cb_dialog_timer_fire,
-        cb_dialog_focus_guard,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_dialog_open_get, cb_dialog_open_set, cb_dialog_ret_get, cb_dialog_ret_set,
+    cb_dialog_closedby_get, cb_dialog_closedby_set, cb_dialog_show, cb_dialog_show_modal,
+    cb_dialog_close_mth, cb_dialog_timer_fire, cb_dialog_focus_guard,
+);
 
 fn push_modal_dialog(
     scope: &mut v8::PinScope<'_, '_>,

@@ -13,32 +13,14 @@ use super::value_families::{
 };
 use v8::{Local, Name};
 
-pub(crate) fn docmisc_external_refs() -> [RawCb; 22] {
-    [
-        cb_dm_illegal_ctor,
-        cb_dm_last_modified,
-        cb_dm_live_coll_get,
-        cb_dm_live_get,
-        cb_dm_live_has,
-        cb_dm_live_ownkeys,
-        cb_dm_live_gopd,
-        cb_dm_applets_get,
-        cb_dm_design_mode_get,
-        cb_dm_design_mode_set,
-        cb_dm_color_get,
-        cb_dm_color_set,
-        cb_dm_const_get,
-        cb_dm_noop_set,
-        cb_dm_noop_method,
-        cb_dm_caret_slot_get,
-        cb_dm_caret_rect,
-        cb_dm_caret_from_point,
-        cb_dm_exit_fullscreen,
-        cb_dm_unpart_cookie,
-        cb_dm_frag_directive_get,
-        cb_dm_privacy_method,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_dm_illegal_ctor, cb_dm_last_modified, cb_dm_live_coll_get, cb_dm_live_get,
+    cb_dm_live_has, cb_dm_live_ownkeys, cb_dm_live_gopd, cb_dm_applets_get,
+    cb_dm_design_mode_get, cb_dm_design_mode_set, cb_dm_color_get, cb_dm_color_set,
+    cb_dm_const_get, cb_dm_noop_set, cb_dm_noop_method, cb_dm_caret_slot_get, cb_dm_caret_rect,
+    cb_dm_caret_from_point, cb_dm_exit_fullscreen, cb_dm_unpart_cookie,
+    cb_dm_frag_directive_get, cb_dm_privacy_method,
+);
 
 fn check_doc(scope: &mut v8::PinScope<'_, '_>, this: Local<v8::Object>) -> bool {
     let global = scope.get_current_context().global(scope);

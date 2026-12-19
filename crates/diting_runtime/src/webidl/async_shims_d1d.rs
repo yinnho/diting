@@ -8,12 +8,12 @@
 use super::broadcast_channel_d1d::{
     cb_bc_close, cb_bc_ctor, cb_bc_deliver, cb_bc_fire, cb_bc_post_message, cb_ro_ctor,
     cb_ro_disconnect, cb_ro_fire_for, cb_ro_microtask, cb_ro_mo_cb, cb_ro_observe, cb_ro_timer,
-    cb_ro_unobserve, cb_roe_get, cb_roe_illegal_ctor, cb_ros_get, cb_ros_illegal_ctor,
+    cb_ro_unobserve, cb_roe_get, cb_roe_illegal_ctor, cb_ros_illegal_ctor,
 };
 pub use super::broadcast_channel_d1d::{install_broadcastchannel, install_resize_observer};
 use super::convert::{throw_dom_exception, throw_type_error};
 use super::dom_shims_d1c::install_hidden_val;
-use super::finalize_window::{make_native_fn, RawCb};
+use super::finalize_window::make_native_fn;
 use super::tail_chrome157::make_ctor;
 use super::tail_dom_canvas::{alloc_patch_slot, define_accessor, proto_of};
 use super::v8_util::{
@@ -22,36 +22,13 @@ use super::v8_util::{
 use super::value_families::{is_instance_of_global, reflect_construct};
 use v8::{Local, Name, PropertyAttribute};
 
-pub(crate) fn async_shims_d1d_external_refs() -> [RawCb; 26] {
-    [
-        cb_probe_inflight_fetches,
-        cb_arm_fetch_probe,
-        cb_settle_quiet,
-        cb_fr_ctor,
-        cb_fr_tag,
-        cb_fr_read_as,
-        cb_fr_read_tick,
-        cb_fr_abort,
-        cb_fr_fire,
-        cb_ro_ctor,
-        cb_ro_fire_for,
-        cb_ro_observe,
-        cb_ro_microtask,
-        cb_ro_timer,
-        cb_ro_unobserve,
-        cb_ro_disconnect,
-        cb_bc_ctor,
-        cb_bc_post_message,
-        cb_bc_deliver,
-        cb_bc_fire,
-        cb_bc_close,
-        cb_roe_illegal_ctor,
-        cb_roe_get,
-        cb_ros_illegal_ctor,
-        cb_ros_get,
-        cb_ro_mo_cb,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_probe_inflight_fetches, cb_arm_fetch_probe, cb_settle_quiet, cb_fr_ctor, cb_fr_read_as,
+    cb_fr_read_tick, cb_fr_abort, cb_fr_fire, cb_ro_ctor, cb_ro_fire_for, cb_ro_observe,
+    cb_ro_microtask, cb_ro_timer, cb_ro_unobserve, cb_ro_disconnect, cb_bc_ctor,
+    cb_bc_post_message, cb_bc_deliver, cb_bc_fire, cb_bc_close, cb_roe_illegal_ctor, cb_roe_get,
+    cb_ros_illegal_ctor, cb_ro_mo_cb,
+);
 
 pub(super) fn call_hide_own(
     scope: &mut v8::PinScope<'_, '_>,
@@ -508,11 +485,6 @@ webidl_cb!(fn cb_fr_ctor(scope, global, args, mut rv) {
     }
     call_hide_own(scope, global, inst.into());
     rv.set(inst.into());
-});
-
-webidl_cb!(fn cb_fr_tag(scope, mut rv) {
-    let s = istr(scope, b"FileReader");
-    rv.set(s.into());
 });
 
 fn fr_fire(
@@ -983,7 +955,14 @@ pub fn install_filereader(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
         let _ = proto.set_prototype(scope, et_proto.into());
         let _ = ctor.set_prototype(scope, et_ctor.into());
     }
-    if let Some(tg) = make_native_fn(scope, cb_fr_tag, "get [Symbol.toStringTag]", 0, None) {
+    let _cb_d_0: v8::Local<v8::Value> = super::v8_util::istr(scope, b"FileReader").into();
+    if let Some(tg) = make_native_fn(
+        scope,
+        super::v8_util::cb_ret_data,
+        "get [Symbol.toStringTag]",
+        0,
+        Some(_cb_d_0),
+    ) {
         let sym: Local<Name> = v8::Symbol::get_to_string_tag(scope).into();
         define_accessor(scope, proto, sym, Some(tg), None);
     }
@@ -998,7 +977,6 @@ pub fn install_filereader(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
             let k = v8::String::new(scope, name).unwrap();
             let _ =
                 proto.define_own_property(scope, k.into(), f.into(), PropertyAttribute::DONT_ENUM);
-            super::finalize_ladders::mark_self_arity(scope, f, "FileReader", name, 1, false);
         }
     }
     if let Some(f) = make_native_fn(scope, cb_fr_abort, "abort", 0, None) {

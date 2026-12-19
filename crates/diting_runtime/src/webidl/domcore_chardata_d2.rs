@@ -3,6 +3,7 @@
 //! `CharacterData`, `Text`, `Comment`, `CDATASection`, `ProcessingInstruction`,
 //! and `_isValidPITarget`.
 
+use super::v8_util::webidl_cb;
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
@@ -16,44 +17,20 @@ use super::domcore_node_ns_d2::{
     cb_node_is_default_ns, cb_node_is_equal_node, cb_node_is_same_node, cb_node_lookup_ns_uri,
     cb_node_lookup_prefix,
 };
-use super::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot, RawCb};
+use super::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot};
 use super::htmlelem_core_d2::{build_elem_sub_ctor, push_hide_list};
 use super::svg_values_d1q::{svg_dacc, svg_dmth, svg_throw_dom, svg_throw_type};
 
-pub(crate) fn domcore_chardata_external_refs() -> [RawCb; 24] {
-    [
-        cb_pi_ctor,
-        cb_node_get_root_node,
-        cb_node_normalize,
-        cb_node_is_equal_node,
-        cb_node_is_same_node,
-        cb_node_lookup_ns_uri,
-        cb_node_lookup_prefix,
-        cb_node_is_default_ns,
-        cb_cd_data_get,
-        cb_cd_data_set,
-        cb_cd_length_get,
-        cb_cd_substring_data,
-        cb_cd_append_data,
-        cb_cd_insert_data,
-        cb_cd_delete_data,
-        cb_cd_replace_data,
-        cb_const_str_get,
-        cb_const_int_get,
-        cb_text_split_text,
-        cb_leaf_clone_node,
-        cb_cdata_pi_val_get,
-        cb_cdata_pi_val_set,
-        cb_pi_target_get,
-        cb_is_valid_pi_target,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_pi_ctor, cb_node_get_root_node, cb_node_normalize, cb_node_is_equal_node,
+    cb_node_is_same_node, cb_node_lookup_ns_uri, cb_node_lookup_prefix, cb_node_is_default_ns,
+    cb_cd_data_get, cb_cd_data_set, cb_cd_length_get, cb_cd_substring_data, cb_cd_append_data,
+    cb_cd_insert_data, cb_cd_delete_data, cb_cd_replace_data, cb_const_str_get,
+    cb_text_split_text, cb_leaf_clone_node, cb_cdata_pi_val_get,
+    cb_cdata_pi_val_set, cb_pi_target_get, cb_is_valid_pi_target,
+);
 
-unsafe extern "C" fn cb_pi_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_pi_ctor(scope, args) {
     if !args.is_construct_call() {
         svg_throw_type(
             scope,
@@ -65,14 +42,9 @@ unsafe extern "C" fn cb_pi_ctor(info: *const FunctionCallbackInfo) {
         scope,
         "Failed to construct 'ProcessingInstruction': Illegal constructor",
     );
-}
+});
 
-unsafe extern "C" fn cb_node_get_root_node(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_node_get_root_node(scope, args, mut rv) {
     let composed = Local::<v8::Object>::try_from(args.get(0))
         .ok()
         .and_then(|o| get_prop(scope, o, "composed"))
@@ -98,13 +70,9 @@ unsafe extern "C" fn cb_node_get_root_node(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set(this.into());
-}
+});
 
-unsafe extern "C" fn cb_node_normalize(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_node_normalize(scope, args) {
     let this = args.this();
     const MAX_NORMALIZE_STEPS: usize = 262_144;
     let mut child_opt =
@@ -182,7 +150,7 @@ unsafe extern "C" fn cb_node_normalize(info: *const FunctionCallbackInfo) {
         }
         child_opt = next;
     }
-}
+});
 
 // ---------- CharacterData / Text / Comment / CDATASection / PI --------------
 
@@ -353,12 +321,7 @@ pub(crate) fn replace_character_data_all(
     replace_character_data_impl(scope, global, this, 0, usize::MAX, sv);
 }
 
-unsafe extern "C" fn cb_cd_data_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_cd_data_set(scope, global, args) {
     let val = args.get(0);
     let sv = if val.is_null() {
         v8_str(scope, "")
@@ -369,20 +332,15 @@ unsafe extern "C" fn cb_cd_data_set(info: *const FunctionCallbackInfo) {
         s
     };
     replace_character_data_all(scope, global, args.this(), sv);
-}
+});
 
-unsafe extern "C" fn cb_cd_length_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_cd_length_get(scope, args, mut rv) {
     let len = get_prop(scope, args.this(), "data")
         .and_then(|v| v.to_string(scope))
         .map(|s| s.length() as u32)
         .unwrap_or(0);
     rv.set(v8::Integer::new_from_unsigned(scope, len).into());
-}
+});
 
 fn to_uint32_clamped(scope: &mut v8::PinScope<'_, '_>, v: Local<'_, v8::Value>) -> Option<usize> {
     v.uint32_value(scope).map(|u| u as usize)
@@ -402,12 +360,7 @@ fn check_cd_offset(scope: &mut v8::PinScope<'_, '_>, off: usize, len: usize, mth
     true
 }
 
-unsafe extern "C" fn cb_cd_substring_data(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_cd_substring_data(scope, args, mut rv) {
     if !super::finalize_ladders::check_min_args(
         scope,
         args.length(),
@@ -433,13 +386,9 @@ unsafe extern "C" fn cb_cd_substring_data(info: *const FunctionCallbackInfo) {
     ds.write_v2(scope, 0, &mut buf, v8::WriteFlags::empty());
     let out = utf16_slice_js(scope, &buf, off, off.saturating_add(cnt));
     rv.set(out.into());
-}
+});
 
-unsafe extern "C" fn cb_cd_append_data(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_cd_append_data(scope, args) {
     if !super::finalize_ladders::check_min_args(
         scope,
         args.length(),
@@ -458,13 +407,9 @@ unsafe extern "C" fn cb_cd_append_data(info: *const FunctionCallbackInfo) {
     };
     let global = scope.get_current_context().global(scope);
     replace_character_data_impl(scope, global, this, d0.length(), 0, s);
-}
+});
 
-unsafe extern "C" fn cb_cd_insert_data(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_cd_insert_data(scope, args) {
     if !super::finalize_ladders::check_min_args(
         scope,
         args.length(),
@@ -489,13 +434,9 @@ unsafe extern "C" fn cb_cd_insert_data(info: *const FunctionCallbackInfo) {
     }
     let global = scope.get_current_context().global(scope);
     replace_character_data_impl(scope, global, this, off, 0, ins);
-}
+});
 
-unsafe extern "C" fn cb_cd_delete_data(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_cd_delete_data(scope, args) {
     if !super::finalize_ladders::check_min_args(
         scope,
         args.length(),
@@ -521,13 +462,9 @@ unsafe extern "C" fn cb_cd_delete_data(info: *const FunctionCallbackInfo) {
     let global = scope.get_current_context().global(scope);
     let emp = v8_str(scope, "");
     replace_character_data_impl(scope, global, this, off, cnt, emp);
-}
+});
 
-unsafe extern "C" fn cb_cd_replace_data(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_cd_replace_data(scope, args) {
     if !super::finalize_ladders::check_min_args(
         scope,
         args.length(),
@@ -555,33 +492,17 @@ unsafe extern "C" fn cb_cd_replace_data(info: *const FunctionCallbackInfo) {
     }
     let global = scope.get_current_context().global(scope);
     replace_character_data_impl(scope, global, this, off, cnt, ins);
-}
+});
 
-pub(crate) unsafe extern "C" fn cb_const_str_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(crate) fn cb_const_str_get(scope, args, mut rv) {
     if let Some(s) = read_patch_slot(scope, args.data()) {
         rv.set(s);
     }
-}
+});
 
-pub(crate) unsafe extern "C" fn cb_const_int_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    rv.set(args.data());
-}
+pub(crate) use super::v8_util::cb_ret_data as cb_const_int_get;
 
-unsafe extern "C" fn cb_text_split_text(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_text_split_text(scope, args, mut rv) {
     if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "Text", "splitText") {
         return;
     }
@@ -636,15 +557,10 @@ unsafe extern "C" fn cb_text_split_text(info: *const FunctionCallbackInfo) {
         let _ = call_method(scope, parent, "insertBefore", &[new_w, ref_n]);
     }
     rv.set(new_w);
-}
+});
 
 // data slot: [mode: 0=Text, 1=Comment, 2=CDATASection, 3=PI; ctor_opt]
-unsafe extern "C" fn cb_leaf_clone_node(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_leaf_clone_node(scope, args, mut rv) {
     let this = args.this();
     let data_v = get_prop(scope, this, "data").unwrap_or_else(|| v8_str(scope, "").into());
     let global = scope.get_current_context().global(scope);
@@ -702,14 +618,9 @@ unsafe extern "C" fn cb_leaf_clone_node(info: *const FunctionCallbackInfo) {
             }
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_cdata_pi_val_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_cdata_pi_val_get(scope, args, mut rv) {
     if args.data().int32_value(scope) == Some(1) {
         // Text.prototype.wholeText: concatenate all contiguous Text/CDATASection siblings.
         let mut first = args.this();
@@ -752,26 +663,17 @@ unsafe extern "C" fn cb_cdata_pi_val_get(info: *const FunctionCallbackInfo) {
     if let Some(v) = get_prop(scope, args.this(), "data") {
         rv.set(v);
     }
-}
+});
 
-unsafe extern "C" fn cb_cdata_pi_val_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_cdata_pi_val_set(scope, args) {
     set_prop(scope, args.this(), "data", args.get(0));
-}
+});
 
-unsafe extern "C" fn cb_pi_target_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_pi_target_get(scope, args, mut rv) {
     if let Some(v) = get_prop(scope, args.this(), "_target") {
         rv.set(v);
     }
-}
+});
 
 fn is_xml_name_start_char(c: char) -> bool {
     let u = c as u32;
@@ -858,12 +760,7 @@ pub(crate) fn validate_pi_args_v8<'s>(
     Some((tv, sv))
 }
 
-unsafe extern "C" fn cb_is_valid_pi_target(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_is_valid_pi_target(scope, args, mut rv) {
     let arg = args.get(0);
     if !arg.is_string() {
         rv.set_bool(false);
@@ -873,7 +770,7 @@ unsafe extern "C" fn cb_is_valid_pi_target(info: *const FunctionCallbackInfo) {
         .to_string(scope)
         .is_some_and(|s| is_valid_pi_target_v8(scope, s));
     rv.set_bool(ok);
-}
+});
 
 pub(crate) fn install_node_tail_and_chardata(
     scope: &mut v8::PinScope<'_, '_>,
@@ -902,18 +799,6 @@ pub(crate) fn install_node_tail_and_chardata(
         cb_node_is_default_ns,
         None,
     );
-    super::finalize_ladders::mark_proto_self_arity_batch(
-        scope,
-        np,
-        "Node",
-        &[
-            ("isEqualNode", 1, false),
-            ("isSameNode", 1, false),
-            ("lookupNamespaceURI", 1, false),
-            ("lookupPrefix", 1, false),
-            ("isDefaultNamespace", 1, false),
-        ],
-    );
 
     // CharacterData extends Node
     let cd_ns = v8_str(scope, "CharacterData");
@@ -941,18 +826,6 @@ pub(crate) fn install_node_tail_and_chardata(
     svg_dmth(scope, cdp, "insertData", 2, cb_cd_insert_data, None);
     svg_dmth(scope, cdp, "deleteData", 2, cb_cd_delete_data, None);
     svg_dmth(scope, cdp, "replaceData", 3, cb_cd_replace_data, None);
-    super::finalize_ladders::mark_proto_self_arity_batch(
-        scope,
-        cdp,
-        "CharacterData",
-        &[
-            ("substringData", 2, false),
-            ("appendData", 1, false),
-            ("insertData", 2, false),
-            ("deleteData", 2, false),
-            ("replaceData", 3, false),
-        ],
-    );
 
     // Text extends CharacterData
     let tx_ns = v8_str(scope, "Text");
@@ -995,7 +868,6 @@ pub(crate) fn install_node_tail_and_chardata(
         Some(wt_flag.into()),
     );
     svg_dmth(scope, txp, "splitText", 1, cb_text_split_text, None);
-    super::finalize_ladders::mark_proto_self_arity(scope, txp, "Text", "splitText", 1, false);
     {
         let a = v8::Array::new(scope, 1);
         let z = v8::Integer::new(scope, 0);

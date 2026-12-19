@@ -6,7 +6,7 @@
 
 use super::audio_nodes_d1n::def_acc_on;
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
-use super::finalize_window::{make_native_fn, RawCb};
+use super::finalize_window::make_native_fn;
 use super::webrtc_media_d1n::lift_slot;
 use super::webrtc_sats_d1n::{
     install_rtc_pc_statics, mint_proto_obj, mint_sender_or_recv, mint_track, mint_transceiver,
@@ -62,15 +62,9 @@ const PC_ORDER: [&str; 46] = [
     "constructor",
 ];
 
-pub(crate) fn webrtc_pc_external_refs() -> [RawCb; 5] {
-    [
-        cb_pc_ctor,
-        cb_pc_state_get,
-        cb_pc_on_acc,
-        cb_pc_method,
-        cb_pc_gather_microtask,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_pc_ctor, cb_pc_state_get, cb_pc_on_acc, cb_pc_method, cb_pc_gather_microtask,
+);
 
 use super::convert::throw_type_error as throw_type_err;
 
@@ -108,12 +102,7 @@ use super::v8_util::{
     prop_str_lossy, set_prop_bool, set_prop_i32, set_prop_str, webidl_cb,
 };
 
-fn fp_rand(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>, idx: i32) -> f64 {
-    let iv = v8::Integer::new(scope, idx);
-    call_global(scope, global, "_fpRand", &[iv.into()])
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.5)
-}
+use super::navigator_subs_d1m::fp_rand;
 
 fn rtc_token(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>, n: i32) -> String {
     const ALPHA: &[u8; 64] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/";
@@ -1287,16 +1276,6 @@ pub(super) fn install_rtc_peer_connection(
             let _ = call_global(scope, global, "_markNative", &[f.into()]);
             let k = v8_str(scope, name);
             let _ = p.define_own_property(scope, k.into(), f.into(), PropertyAttribute::NONE);
-            if matches!(op, 5 | 15 | 16 | 18) {
-                super::finalize_ladders::mark_self_arity(
-                    scope,
-                    f,
-                    "RTCPeerConnection",
-                    name,
-                    1,
-                    false,
-                );
-            }
         }
     }
 

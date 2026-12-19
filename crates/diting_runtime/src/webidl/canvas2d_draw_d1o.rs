@@ -14,20 +14,15 @@ use super::canvas2d_raster_d1o::{
     write_mat, MAX_C2D_BYTES,
 };
 use super::convert::{throw_dom_exception, throw_type_error};
-use super::finalize_window::{make_native_fn, RawCb};
+use super::finalize_window::make_native_fn;
 use super::v8_util::{
     as_obj, prop_arr, prop_f64, prop_fn, prop_i32, prop_obj, prop_str_lossy, set_prop_f64,
     webidl_cb,
 };
 
-pub(crate) fn canvas2d_draw_external_refs() -> [RawCb; 4] {
-    [
-        cb_c2d_buf_get,
-        cb_c2d_resize,
-        cb_c2d_draw_op,
-        cb_c2d_path_fwd,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_c2d_buf_get, cb_c2d_resize, cb_c2d_draw_op, cb_c2d_path_fwd,
+);
 
 webidl_cb!(fn cb_c2d_buf_get(scope, global, args, mut rv) {
     if let Some(st) = c2d_state(scope, global, args.this()) {
@@ -1300,70 +1295,50 @@ pub(super) fn install_c2d_draw_methods(
     }
 
     let flag = if include_internal { 0 } else { 32 };
-    for (name, len, min_args, op) in [
-        ("fillRect", 4, 4u8, 0),
-        ("clearRect", 4, 4, 1),
-        ("strokeRect", 4, 4, 2),
-        ("getImageData", 4, 4, 3),
-        ("putImageData", 3, 3, 4),
-        ("createImageData", 2, 1, 5),
-        ("drawImage", 9, 3, 6),
-        ("translate", 2, 2, 7),
-        ("scale", 2, 2, 8),
-        ("rotate", 1, 1, 9),
-        ("transform", 6, 6, 10),
-        ("setTransform", 6, 0, 11),
-        ("resetTransform", 0, 0, 12),
-        ("getTransform", 0, 0, 13),
-        ("fill", 2, 0, 14),
-        ("stroke", 1, 0, 15),
-        ("clip", 2, 0, 16),
-        ("isPointInPath", 3, 2, 17),
-        ("isPointInStroke", 2, 2, 18),
-        ("save", 0, 0, 19),
-        ("restore", 0, 0, 20),
+    for (name, len, op) in [
+        ("fillRect", 4, 0),
+        ("clearRect", 4, 1),
+        ("strokeRect", 4, 2),
+        ("getImageData", 4, 3),
+        ("putImageData", 3, 4),
+        ("createImageData", 2, 5),
+        ("drawImage", 9, 6),
+        ("translate", 2, 7),
+        ("scale", 2, 8),
+        ("rotate", 1, 9),
+        ("transform", 6, 10),
+        ("setTransform", 6, 11),
+        ("resetTransform", 0, 12),
+        ("getTransform", 0, 13),
+        ("fill", 2, 14),
+        ("stroke", 1, 15),
+        ("clip", 2, 16),
+        ("isPointInPath", 3, 17),
+        ("isPointInStroke", 2, 18),
+        ("save", 0, 19),
+        ("restore", 0, 20),
     ] {
         let ov = v8::Integer::new(scope, op | flag);
         if let Some(f) = make_native_fn(scope, cb_c2d_draw_op, name, len, Some(ov.into())) {
-            if include_internal && min_args > 0 {
-                super::finalize_ladders::mark_self_arity(
-                    scope,
-                    f,
-                    "CanvasRenderingContext2D",
-                    name,
-                    min_args,
-                    false,
-                );
-            }
             let k = v8_str(scope, name);
             let _ = p.define_own_property(scope, k.into(), f.into(), PropertyAttribute::DONT_ENUM);
         }
     }
 
-    for (name, len, min_args, op) in [
-        ("beginPath", 0, 0u8, 0),
-        ("moveTo", 2, 2, 1),
-        ("lineTo", 2, 2, 2),
-        ("closePath", 0, 0, 3),
-        ("bezierCurveTo", 6, 6, 4),
-        ("quadraticCurveTo", 4, 4, 5),
-        ("arc", 6, 5, 6),
-        ("arcTo", 5, 5, 7),
-        ("ellipse", 8, 7, 8),
-        ("rect", 4, 4, 9),
+    for (name, len, op) in [
+        ("beginPath", 0, 0),
+        ("moveTo", 2, 1),
+        ("lineTo", 2, 2),
+        ("closePath", 0, 3),
+        ("bezierCurveTo", 6, 4),
+        ("quadraticCurveTo", 4, 5),
+        ("arc", 6, 6),
+        ("arcTo", 5, 7),
+        ("ellipse", 8, 8),
+        ("rect", 4, 9),
     ] {
         let ov = v8::Integer::new(scope, op | flag);
         if let Some(f) = make_native_fn(scope, cb_c2d_path_fwd, name, len, Some(ov.into())) {
-            if include_internal && min_args > 0 {
-                super::finalize_ladders::mark_self_arity(
-                    scope,
-                    f,
-                    "CanvasRenderingContext2D",
-                    name,
-                    min_args,
-                    false,
-                );
-            }
             let k = v8_str(scope, name);
             let _ = p.define_own_property(scope, k.into(), f.into(), PropertyAttribute::DONT_ENUM);
         }

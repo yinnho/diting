@@ -8,7 +8,7 @@ use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str}
 use super::convert::throw_type_error;
 use super::domcore_node_d2::ops_obj;
 use super::event_hooks_d1j::is_instance_of_ctor;
-use super::finalize_window::{make_native_fn, RawCb};
+use super::finalize_window::make_native_fn;
 use super::navigator_subs_d1m::{new_dom_exception, promise_reject, promise_resolve};
 use super::service_worker_d2::{
     clear_inflight_register, create_reg_and_sw_objects, def_own_val, dispatch_wself_event,
@@ -21,20 +21,10 @@ use super::v8_util::{
     idx_str_lossy, prop_bool, prop_fn, prop_i32, prop_obj, set_prop_bool, set_prop_str, webidl_cb,
 };
 
-pub(crate) fn service_worker_fetch_d2_external_refs() -> [RawCb; 10] {
-    [
-        cb_sw_body_ok,
-        cb_sw_body_err,
-        cb_sw_install_task,
-        cb_sw_installed_ok,
-        cb_sw_installed_err,
-        cb_sw_activated_ok,
-        cb_sw_respond_with,
-        cb_sw_fetch_ok,
-        cb_sw_fetch_err,
-        cb_sw_mgr_method,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_sw_body_ok, cb_sw_body_err, cb_sw_install_task, cb_sw_installed_ok, cb_sw_installed_err,
+    cb_sw_activated_ok, cb_sw_respond_with, cb_sw_fetch_ok, cb_sw_fetch_err, cb_sw_mgr_method,
+);
 
 const MAX_SW_SCRIPT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SW_REGISTRATIONS: usize = 64;

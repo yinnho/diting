@@ -22,33 +22,14 @@ use super::v8_util::{
 use super::worker_d1m::call_method;
 use v8::{Local, PropertyAttribute};
 
-pub(crate) fn trusted_types_sinks_d2_external_refs() -> [RawCb; 23] {
-    [
-        cb_tt_setter_wrap,
-        cb_tt_method_wrap,
-        cb_tt_attr_setter_wrap,
-        cb_tt_attr_node_wrap,
-        cb_tt_svg_href_get_wrap,
-        cb_tt_svg_baseval_wrap,
-        cb_tt_js_url_wrap,
-        cb_tt_fn_ctor_wrap,
-        cb_tt_shared_worker_wrap,
-        cb_nonce_get_wrap,
-        cb_nonce_set_wrap,
-        cb_clone_node_nonce_wrap,
-        ext::EXT_REFS[0],
-        ext::EXT_REFS[1],
-        ext::EXT_REFS[2],
-        ext::EXT_REFS[3],
-        ext::EXT_REFS[4],
-        ext::EXT_REFS[5],
-        ext::EXT_REFS[6],
-        ext::EXT_REFS[7],
-        ext::EXT_REFS[8],
-        ext::EXT_REFS[9],
-        ext::EXT_REFS[10],
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_tt_setter_wrap, cb_tt_method_wrap, cb_tt_attr_setter_wrap, cb_tt_attr_node_wrap,
+    cb_tt_svg_href_get_wrap, cb_tt_svg_baseval_wrap, cb_tt_js_url_wrap, cb_tt_fn_ctor_wrap,
+    cb_tt_shared_worker_wrap, cb_nonce_get_wrap, cb_nonce_set_wrap, cb_clone_node_nonce_wrap,
+    ext::EXT_REFS[0], ext::EXT_REFS[1], ext::EXT_REFS[2], ext::EXT_REFS[3], ext::EXT_REFS[4],
+    ext::EXT_REFS[5], ext::EXT_REFS[6], ext::EXT_REFS[7], ext::EXT_REFS[8], ext::EXT_REFS[9],
+    ext::EXT_REFS[10],
+);
 
 webidl_cb!(fn cb_tt_setter_wrap(scope, global, args) {
     let Some(cfg) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
@@ -532,12 +513,19 @@ pub(super) fn get_proto_obj<'s>(
         .and_then(as_obj)
 }
 
-pub(super) fn wrap_accessor_setter<'s, 'i>(
+#[allow(clippy::too_many_arguments)] // Shared descriptor wrapper takes V8 scope, target, prop metadata, callback, and optional Fast API CFunction
+pub(super) fn wrap_own_desc_fn<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
     global: Local<'_, v8::Object>,
     obj: Local<'_, v8::Object>,
     prop_name: &str,
+    field: &str,
+    copy_fields: &[&str],
+    label: &str,
+    arity_override: Option<i32>,
     cb: RawCb,
+    fast_cf: Option<&'static super::finalize_window::SyncCFunction>,
+    tag: Option<i32>,
     build_data: impl FnOnce(&mut v8::PinScope<'s, 'i>, Local<'s, v8::Function>) -> Local<'s, v8::Value>,
 ) {
     let Some(oc) = prop_obj(scope, global, "Object") else {
@@ -553,27 +541,71 @@ pub(super) fn wrap_accessor_setter<'s, 'i>(
     .and_then(as_obj) else {
         return;
     };
-    let Some(orig_set) = prop_fn(scope, desc, "set") else {
+    let Some(orig_fn) = prop_fn(scope, desc, field) else {
         return;
     };
-    let data = build_data(scope, orig_set);
+    let arity =
+        arity_override.unwrap_or_else(|| prop_i32(scope, orig_fn.into(), "length").unwrap_or(1));
+    let data = build_data(scope, orig_fn);
     let slot = alloc_patch_slot(scope, global, data);
-    let Some(wrapped) = make_native_fn(scope, cb, &format!("set {prop_name}"), 1, Some(slot))
-    else {
+    let cb_data: Local<v8::Value> = match tag {
+        Some(t) => {
+            let slot_i = slot.int32_value(scope).unwrap_or(0);
+            v8::Integer::new(scope, (t << 20) | (slot_i & 0xF_FFFF)).into()
+        }
+        None => slot,
+    };
+    let wrapped = if let Some(cf) = fast_cf {
+        super::finalize_window::make_native_fn_fast(
+            scope,
+            cb,
+            cf.as_slice(),
+            label,
+            arity,
+            Some(cb_data),
+        )
+    } else {
+        make_native_fn(scope, cb, label, arity, Some(cb_data))
+    };
+    let Some(wrapped) = wrapped else {
         return;
     };
     let new_desc = v8::Object::new(scope);
-    for k in ["get", "enumerable", "configurable"] {
+    for &k in copy_fields {
         if let Some(v) = get_prop(scope, desc, k) {
             set_prop(scope, new_desc, k, v);
         }
     }
-    set_prop(scope, new_desc, "set", wrapped.into());
+    set_prop(scope, new_desc, field, wrapped.into());
     let _ = call_method(
         scope,
         oc,
         "defineProperty",
         &[obj.into(), pk.into(), new_desc.into()],
+    );
+}
+
+pub(super) fn wrap_accessor_setter<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    global: Local<'_, v8::Object>,
+    obj: Local<'_, v8::Object>,
+    prop_name: &str,
+    cb: RawCb,
+    build_data: impl FnOnce(&mut v8::PinScope<'s, 'i>, Local<'s, v8::Function>) -> Local<'s, v8::Value>,
+) {
+    wrap_own_desc_fn(
+        scope,
+        global,
+        obj,
+        prop_name,
+        "set",
+        &["get", "enumerable", "configurable"],
+        &format!("set {prop_name}"),
+        Some(1),
+        cb,
+        None,
+        None,
+        build_data,
     );
 }
 
@@ -584,39 +616,19 @@ pub(super) fn wrap_accessor_getter(
     prop_name: &str,
     cb: RawCb,
 ) {
-    let Some(oc) = prop_obj(scope, global, "Object") else {
-        return;
-    };
-    let pk = v8_str(scope, prop_name);
-    let Some(desc) = call_method(
+    wrap_own_desc_fn(
         scope,
-        oc,
-        "getOwnPropertyDescriptor",
-        &[obj.into(), pk.into()],
-    )
-    .and_then(as_obj) else {
-        return;
-    };
-    let Some(orig_get) = prop_fn(scope, desc, "get") else {
-        return;
-    };
-    let slot = alloc_patch_slot(scope, global, orig_get.into());
-    let Some(wrapped) = make_native_fn(scope, cb, &format!("get {prop_name}"), 0, Some(slot))
-    else {
-        return;
-    };
-    let new_desc = v8::Object::new(scope);
-    for k in ["set", "enumerable", "configurable"] {
-        if let Some(v) = get_prop(scope, desc, k) {
-            set_prop(scope, new_desc, k, v);
-        }
-    }
-    set_prop(scope, new_desc, "get", wrapped.into());
-    let _ = call_method(
-        scope,
-        oc,
-        "defineProperty",
-        &[obj.into(), pk.into(), new_desc.into()],
+        global,
+        obj,
+        prop_name,
+        "get",
+        &["set", "enumerable", "configurable"],
+        &format!("get {prop_name}"),
+        Some(0),
+        cb,
+        None,
+        None,
+        |_, orig| orig.into(),
     );
 }
 
@@ -628,40 +640,19 @@ pub(super) fn wrap_method<'s, 'i>(
     cb: RawCb,
     build_data: impl FnOnce(&mut v8::PinScope<'s, 'i>, Local<'s, v8::Function>) -> Local<'s, v8::Value>,
 ) {
-    let Some(oc) = prop_obj(scope, global, "Object") else {
-        return;
-    };
-    let mk = v8_str(scope, method_name);
-    let Some(desc) = call_method(
+    wrap_own_desc_fn(
         scope,
-        oc,
-        "getOwnPropertyDescriptor",
-        &[obj.into(), mk.into()],
-    )
-    .and_then(as_obj) else {
-        return;
-    };
-    let Some(orig_fn) = prop_fn(scope, desc, "value") else {
-        return;
-    };
-    let arity = prop_i32(scope, orig_fn.into(), "length").unwrap_or(1);
-    let data = build_data(scope, orig_fn);
-    let slot = alloc_patch_slot(scope, global, data);
-    let Some(wrapped) = make_native_fn(scope, cb, method_name, arity, Some(slot)) else {
-        return;
-    };
-    let new_desc = v8::Object::new(scope);
-    for k in ["writable", "enumerable", "configurable"] {
-        if let Some(v) = get_prop(scope, desc, k) {
-            set_prop(scope, new_desc, k, v);
-        }
-    }
-    set_prop(scope, new_desc, "value", wrapped.into());
-    let _ = call_method(
-        scope,
-        oc,
-        "defineProperty",
-        &[obj.into(), mk.into(), new_desc.into()],
+        global,
+        obj,
+        method_name,
+        "value",
+        &["writable", "enumerable", "configurable"],
+        method_name,
+        None,
+        cb,
+        None,
+        None,
+        build_data,
     );
 }
 

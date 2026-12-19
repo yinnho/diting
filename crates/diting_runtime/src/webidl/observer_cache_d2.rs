@@ -1,6 +1,7 @@
 //! Shared observer pass caches, epoch stamps, and internal signal-only MO
 //! helpers (P0-2: Observer De-amplification for MO / IO / RO / MQL).
 
+use crate::webidl::v8_util::priv_key;
 use std::collections::HashMap;
 use v8::Local;
 
@@ -192,11 +193,6 @@ pub(crate) fn mo_build_records_typed<'s>(
         out.set_index(scope, i as u32, rec);
     }
     out
-}
-
-fn priv_key<'s>(scope: &mut v8::PinScope<'s, '_>, name: &str) -> Local<'s, v8::Private> {
-    let k = v8_str(scope, name);
-    v8::Private::for_api(scope, Some(k))
 }
 
 pub(crate) fn mo_is_signal_only(

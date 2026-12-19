@@ -86,17 +86,9 @@ const HDR_V: [(&str, &str); 16] = [
     ),
 ];
 
-pub(crate) fn webgaps_rtc_external_refs() -> [RawCb; 7] {
-    [
-        cb_dc_member,
-        cb_dc_on_acc,
-        cb_tr_member,
-        cb_te_ctor,
-        cb_te_get,
-        cb_iee_ctor,
-        cb_iee_get,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_dc_member, cb_dc_on_acc, cb_tr_member, cb_te_ctor, cb_te_get, cb_iee_ctor, cb_iee_get,
+);
 
 use super::convert::throw_type_error as throw_type_err;
 

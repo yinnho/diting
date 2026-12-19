@@ -6,24 +6,16 @@ use v8::{self, FunctionCallbackArguments, Local, PropertyAttribute};
 use super::blob_form_d1e::{call_global, get_prop, v8_str};
 use super::convert::throw_type_error;
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_ctor};
-use super::finalize_window::{make_native_fn, RawCb};
+use super::finalize_window::make_native_fn;
 use super::tail_dom_canvas::alloc_patch_slot;
 use super::v8_util::{
     as_arr, as_fn, as_obj, idx_arr, idx_bool, idx_fn, idx_i32, idx_obj, idx_u32, prop_fn, prop_obj,
     read_slot_arr, webidl_cb,
 };
 
-pub(crate) fn streams_qs_external_refs() -> [RawCb; 7] {
-    [
-        cb_qs_ctor,
-        cb_qs_hwm,
-        cb_qs_size_get,
-        cb_cqs_size,
-        cb_blqs_size,
-        cb_ws_writer_ctor,
-        cb_ws_writer_member,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_qs_ctor, cb_qs_hwm, cb_qs_size_get, cb_blqs_size, cb_ws_writer_ctor, cb_ws_writer_member,
+);
 
 fn qs_priv_key<'s>(scope: &mut v8::PinScope<'s, '_>, kind: i32) -> Local<'s, v8::Private> {
     let name = if kind == 0 {
@@ -34,10 +26,6 @@ fn qs_priv_key<'s>(scope: &mut v8::PinScope<'s, '_>, kind: i32) -> Local<'s, v8:
     let k = v8_str(scope, name);
     v8::Private::for_api(scope, Some(k))
 }
-
-webidl_cb!(fn cb_cqs_size(scope, mut rv) {
-    rv.set(v8::Number::new(scope, 1.0).into());
-});
 
 webidl_cb!(fn cb_blqs_size(scope, args, mut rv) {
     let chunk = args.get(0);
@@ -169,7 +157,10 @@ pub(crate) fn install_queuing_strategies_on(
     host_global: Local<'_, v8::Object>,
     target_global: Local<'_, v8::Object>,
 ) {
-    let Some(cqs_size) = make_native_fn(scope, cb_cqs_size, "size", 0, None) else {
+    let _cb_d_0: v8::Local<v8::Value> = v8::Number::new(scope, 1.0).into();
+    let Some(cqs_size) =
+        make_native_fn(scope, super::v8_util::cb_ret_data, "size", 0, Some(_cb_d_0))
+    else {
         return;
     };
     let Some(blqs_size) = make_native_fn(scope, cb_blqs_size, "size", 1, None) else {
@@ -446,30 +437,6 @@ pub(crate) fn p_then1<'s>(
 ) -> Option<Local<'s, v8::Promise>> {
     let pr = p_to_promise(scope, val)?;
     pr.then(scope, on_ok)
-}
-
-/// Create a deferred promise box `[promise, resolve, reject]`.
-#[allow(dead_code)]
-pub(crate) fn mk_promise_box<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-) -> Option<Local<'s, v8::Array>> {
-    let pctor = prop_fn(scope, global, "Promise")?;
-    let pbox = v8::Array::new(scope, 3);
-    let ec = v8::Array::new(scope, 2);
-    let k18 = v8::Integer::new(scope, 18);
-    ec.set_index(scope, 0, k18.into());
-    ec.set_index(scope, 1, pbox.into());
-    let exec = super::dom_wrap_sel_d1h::mk_fn(
-        scope,
-        super::streams_d1k::cb_stream_runtime_cb,
-        "",
-        2,
-        ec.into(),
-    );
-    let p = pctor.new_instance(scope, &[exec.into()])?;
-    pbox.set_index(scope, 0, p.into());
-    Some(pbox)
 }
 
 pub(crate) fn settle_box_ok(

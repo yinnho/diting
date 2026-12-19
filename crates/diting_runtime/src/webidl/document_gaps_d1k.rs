@@ -7,25 +7,14 @@ use v8::{self, Local};
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::convert::{throw_dom_exception, throw_type_error};
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_fn};
-use super::finalize_window::{make_native_fn, RawCb};
+use super::finalize_window::make_native_fn;
 use super::tail_dom_canvas::alloc_patch_slot;
 
-pub(crate) fn document_gaps_d1k_external_refs() -> [RawCb; 12] {
-    [
-        cb_dg_prop_get,
-        cb_dg_prop_set,
-        cb_dg_on_get,
-        cb_dg_on_set,
-        cb_dg_fp_method,
-        cb_dg_svt,
-        cb_dg_avt_clear,
-        cb_dg_caret_range,
-        cb_dg_webkit_exit_fs,
-        cb_dg_browsing_topics,
-        cb_dg_aria_notify,
-        cb_dg_body_acc,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_dg_prop_get, cb_dg_prop_set, cb_dg_on_get, cb_dg_on_set, cb_dg_fp_method, cb_dg_svt,
+    cb_dg_avt_clear, cb_dg_caret_range, cb_dg_webkit_exit_fs, cb_dg_browsing_topics,
+    cb_dg_aria_notify, cb_dg_body_acc,
+);
 
 const ON_NAMES: [&str; 7] = [
     "onreadystatechange",

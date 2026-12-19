@@ -583,215 +583,265 @@ pub(super) fn find_stmt_terminator(src: &str, mut i: usize) -> usize {
     bytes.len()
 }
 
+/// Shared lexical state for scanning JS sources while tracking comments,
+/// regex/string/template literals, paren/brace nesting, and statement boundaries.
+pub(super) struct JsScanState {
+    pub(super) i: usize,
+    pub(super) at_stmt_start: bool,
+    pub(super) brace_depth: i32,
+    pub(super) paren_depth: i32,
+    pub(super) prev_sig: u8,
+    pub(super) prev_ident: String,
+    template_braces: Vec<i32>,
+    in_template_text: bool,
+}
+
+impl JsScanState {
+    pub(super) fn new() -> Self {
+        Self {
+            i: 0,
+            at_stmt_start: true,
+            brace_depth: 0,
+            paren_depth: 0,
+            prev_sig: 0,
+            prev_ident: String::new(),
+            template_braces: Vec::new(),
+            in_template_text: false,
+        }
+    }
+
+    #[inline]
+    pub(super) fn at_top_level(&self) -> bool {
+        self.brace_depth == 0 && self.paren_depth == 0
+    }
+
+    #[inline]
+    pub(super) fn set_token(&mut self, next_i: usize, sig: u8, at_stmt_start: bool) {
+        self.i = next_i;
+        self.prev_sig = sig;
+        self.prev_ident.clear();
+        self.at_stmt_start = at_stmt_start;
+    }
+
+    /// Consumes template text, comments, regex/string/template literals, ASCII whitespace,
+    /// and `(` / `)`. Returns `true` if a token/trivia span was consumed.
+    pub(super) fn step_trivia_or_literal(&mut self, src: &str, out: Option<&mut String>) -> bool {
+        let bytes = src.as_bytes();
+        if self.in_template_text {
+            let start = self.i;
+            while self.i < bytes.len() {
+                if bytes[self.i] == b'\\' {
+                    self.i = (self.i + 2).min(bytes.len());
+                } else if bytes[self.i] == b'`' {
+                    self.i += 1;
+                    self.in_template_text = false;
+                    self.set_token(self.i, b'`', false);
+                    break;
+                } else if self.i + 1 < bytes.len()
+                    && bytes[self.i] == b'$'
+                    && bytes[self.i + 1] == b'{'
+                {
+                    self.i += 2;
+                    self.template_braces.push(self.brace_depth);
+                    self.brace_depth += 1;
+                    self.in_template_text = false;
+                    self.set_token(self.i, b'{', false);
+                    break;
+                } else {
+                    self.i += 1;
+                }
+            }
+            if let Some(o) = out {
+                o.push_str(&src[start..self.i]);
+            }
+            return true;
+        }
+        let b = bytes[self.i];
+        if self.i + 1 < bytes.len() && b == b'/' && bytes[self.i + 1] == b'/' {
+            let start = self.i;
+            self.i += 2;
+            while self.i < bytes.len() && bytes[self.i] != b'\n' {
+                self.i += 1;
+            }
+            if let Some(o) = out {
+                o.push_str(&src[start..self.i]);
+            }
+            return true;
+        }
+        if self.i + 1 < bytes.len() && b == b'/' && bytes[self.i + 1] == b'*' {
+            let start = self.i;
+            self.i += 2;
+            while self.i + 1 < bytes.len() && !(bytes[self.i] == b'*' && bytes[self.i + 1] == b'/')
+            {
+                self.i += 1;
+            }
+            self.i = (self.i + 2).min(bytes.len());
+            if let Some(o) = out {
+                o.push_str(&src[start..self.i]);
+            }
+            return true;
+        }
+        if b == b'/' && can_precede_regex(self.prev_sig, &self.prev_ident) {
+            if let Some(end_re) = try_skip_regex_literal(bytes, self.i) {
+                if let Some(o) = out {
+                    o.push_str(&src[self.i..end_re]);
+                }
+                self.set_token(end_re, b')', false);
+                return true;
+            }
+        }
+        if b == b'\'' || b == b'"' {
+            let start = self.i;
+            self.i += 1;
+            while self.i < bytes.len() {
+                if bytes[self.i] == b'\\' {
+                    self.i = (self.i + 2).min(bytes.len());
+                } else if bytes[self.i] == b {
+                    self.i += 1;
+                    break;
+                } else {
+                    self.i += 1;
+                }
+            }
+            if let Some(o) = out {
+                o.push_str(&src[start..self.i]);
+            }
+            self.set_token(self.i, b, false);
+            return true;
+        }
+        if b == b'`' {
+            if let Some(o) = out {
+                o.push('`');
+            }
+            self.i += 1;
+            self.in_template_text = true;
+            self.at_stmt_start = false;
+            return true;
+        }
+        if b.is_ascii_whitespace() {
+            if (b == b'\n' || b == b'\r') && self.at_top_level() {
+                self.at_stmt_start = true;
+            }
+            if let Some(o) = out {
+                o.push(b as char);
+            }
+            self.i += 1;
+            return true;
+        }
+        if b == b'(' || b == b')' {
+            if b == b'(' {
+                self.paren_depth += 1;
+            } else {
+                self.paren_depth = (self.paren_depth - 1).max(0);
+            }
+            if let Some(o) = out {
+                o.push(b as char);
+            }
+            self.set_token(self.i + 1, b, false);
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn step_close_brace(&mut self, out: Option<&mut String>) {
+        self.brace_depth = (self.brace_depth - 1).max(0);
+        if let Some(o) = out {
+            o.push('}');
+        }
+        self.i += 1;
+        if self.template_braces.last().copied() == Some(self.brace_depth) {
+            self.template_braces.pop();
+            self.in_template_text = true;
+            return;
+        }
+        self.set_token(self.i, b'}', self.at_top_level());
+    }
+
+    pub(super) fn step_ident_or_char(&mut self, src: &str, out: Option<&mut String>) {
+        let bytes = src.as_bytes();
+        let b = bytes[self.i];
+        if b.is_ascii_alphabetic() || b == b'_' || b == b'$' {
+            let start = self.i;
+            self.i += 1;
+            while self.i < bytes.len() && is_ident_char(bytes[self.i]) {
+                self.i += 1;
+            }
+            let ident = &src[start..self.i];
+            if let Some(o) = out {
+                o.push_str(ident);
+            }
+            self.prev_sig = b'a';
+            self.prev_ident.clear();
+            self.prev_ident.push_str(ident);
+            self.at_stmt_start = false;
+            return;
+        }
+        let ch = src[self.i..].chars().next().unwrap();
+        if let Some(o) = out {
+            o.push(ch);
+        }
+        self.set_token(self.i + ch.len_utf8(), b, false);
+    }
+}
+
 /// Transforms ES module source into strict async function body + collected static import specifiers.
 pub(super) fn transform_worker_module_source(src: &str) -> (String, Vec<String>) {
     let bytes = src.as_bytes();
     let mut out = String::with_capacity(src.len() + 256);
     let mut specs: Vec<String> = Vec::new();
     let mut deferred_exports: Vec<(String, String)> = Vec::new();
-    let mut i = 0usize;
-    let mut at_stmt_start = true;
-    let mut brace_depth = 0i32;
-    let mut paren_depth = 0i32;
-    let mut prev_sig: u8 = 0;
-    let mut prev_ident = String::new();
-    let mut template_braces: Vec<i32> = Vec::new();
-    let mut in_template_text = false;
+    let mut st = JsScanState::new();
 
-    while i < bytes.len() {
-        if in_template_text {
-            let start = i;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' {
-                    i = (i + 2).min(bytes.len());
-                } else if bytes[i] == b'`' {
-                    i += 1;
-                    in_template_text = false;
-                    prev_sig = b'`';
-                    prev_ident.clear();
-                    at_stmt_start = false;
-                    break;
-                } else if i + 1 < bytes.len() && bytes[i] == b'$' && bytes[i + 1] == b'{' {
-                    i += 2;
-                    template_braces.push(brace_depth);
-                    brace_depth += 1;
-                    in_template_text = false;
-                    prev_sig = b'{';
-                    prev_ident.clear();
-                    at_stmt_start = false;
-                    break;
-                } else {
-                    i += 1;
-                }
-            }
-            out.push_str(&src[start..i]);
+    while st.i < bytes.len() {
+        if st.step_trivia_or_literal(src, Some(&mut out)) {
             continue;
         }
-
-        let b = bytes[i];
-        // Line comment
-        if i + 1 < bytes.len() && b == b'/' && bytes[i + 1] == b'/' {
-            let start = i;
-            i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            out.push_str(&src[start..i]);
-            continue;
-        }
-        // Block comment
-        if i + 1 < bytes.len() && b == b'/' && bytes[i + 1] == b'*' {
-            let start = i;
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(bytes.len());
-            out.push_str(&src[start..i]);
-            continue;
-        }
-        // Regex literal (must run before strings/keywords so `/['"]/` or `/export/` never desyncs).
-        if b == b'/' && can_precede_regex(prev_sig, &prev_ident) {
-            if let Some(end_re) = try_skip_regex_literal(bytes, i) {
-                out.push_str(&src[i..end_re]);
-                i = end_re;
-                prev_sig = b')';
-                prev_ident.clear();
-                at_stmt_start = false;
-                continue;
-            }
-        }
-        // Single/double string literal
-        if b == b'\'' || b == b'"' {
-            let q = b;
-            let start = i;
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' {
-                    i = (i + 2).min(bytes.len());
-                } else if bytes[i] == q {
-                    i += 1;
-                    break;
-                } else {
-                    i += 1;
-                }
-            }
-            out.push_str(&src[start..i]);
-            prev_sig = q;
-            prev_ident.clear();
-            at_stmt_start = false;
-            continue;
-        }
-        // Template literal (descends into `${...}` so `import.meta` / `import()` inside
-        // interpolations transform properly).
-        if b == b'`' {
-            out.push('`');
-            i += 1;
-            in_template_text = true;
-            at_stmt_start = false;
-            continue;
-        }
-
-        if b.is_ascii_whitespace() {
-            if (b == b'\n' || b == b'\r') && brace_depth == 0 && paren_depth == 0 {
-                at_stmt_start = true;
-            }
-            out.push(b as char);
-            i += 1;
-            continue;
-        }
+        let b = bytes[st.i];
         if b == b';' {
-            if brace_depth == 0 && paren_depth == 0 {
-                at_stmt_start = true;
-            }
             out.push(';');
-            prev_sig = b';';
-            prev_ident.clear();
-            i += 1;
+            st.set_token(st.i + 1, b';', st.at_stmt_start || st.at_top_level());
             continue;
         }
         if b == b'{' {
-            brace_depth += 1;
+            st.brace_depth += 1;
             out.push('{');
-            prev_sig = b'{';
-            prev_ident.clear();
-            at_stmt_start = false;
-            i += 1;
+            st.set_token(st.i + 1, b'{', false);
             continue;
         }
         if b == b'}' {
-            brace_depth = (brace_depth - 1).max(0);
-            out.push('}');
-            i += 1;
-            if template_braces.last().copied() == Some(brace_depth) {
-                template_braces.pop();
-                in_template_text = true;
-                continue;
-            }
-            prev_sig = b'}';
-            prev_ident.clear();
-            // In minified bundles (`function f(){}export{f}`), a closing top-level
-            // brace immediately begins a new statement without `;` or `\n`.
-            at_stmt_start = brace_depth == 0 && paren_depth == 0;
-            continue;
-        }
-        if b == b'(' {
-            paren_depth += 1;
-            out.push('(');
-            prev_sig = b'(';
-            prev_ident.clear();
-            at_stmt_start = false;
-            i += 1;
-            continue;
-        }
-        if b == b')' {
-            paren_depth = (paren_depth - 1).max(0);
-            out.push(')');
-            prev_sig = b')';
-            prev_ident.clear();
-            at_stmt_start = false;
-            i += 1;
+            st.step_close_brace(Some(&mut out));
             continue;
         }
 
         // `import.meta` or dynamic `import(...)` or static `import ...`
-        if let Some(after_imp) = match_kw(bytes, i, b"import") {
+        if let Some(after_imp) = match_kw(bytes, st.i, b"import") {
             let ws = skip_ws_and_comments(bytes, after_imp);
             if ws < bytes.len() && bytes[ws] == b'.' {
                 let after_dot = skip_ws_and_comments(bytes, ws + 1);
                 if let Some(("meta", after_meta)) = parse_ident(src, after_dot) {
                     out.push_str("__import_meta");
-                    i = after_meta;
-                    prev_sig = b'a';
-                    prev_ident.clear();
-                    at_stmt_start = false;
+                    st.set_token(after_meta, b'a', false);
                     continue;
                 }
             }
             if ws < bytes.len() && bytes[ws] == b'(' {
                 out.push_str("__worker_import");
-                i = after_imp;
-                prev_sig = b'a';
-                prev_ident.clear();
-                at_stmt_start = false;
+                st.set_token(after_imp, b'a', false);
                 continue;
             }
-            if at_stmt_start && brace_depth == 0 && paren_depth == 0 {
-                if let Some((spec, rep, next_i)) = try_parse_static_import(src, i) {
+            if st.at_stmt_start && st.at_top_level() {
+                if let Some((spec, rep, next_i)) = try_parse_static_import(src, st.i) {
                     specs.push(spec);
                     out.push_str(&rep);
-                    i = next_i;
-                    prev_sig = b';';
-                    prev_ident.clear();
-                    at_stmt_start = true;
+                    st.set_token(next_i, b';', true);
                     continue;
                 }
             }
         }
 
         // Top-level `export ...`
-        if at_stmt_start && brace_depth == 0 && paren_depth == 0 {
-            if let Some(after_exp) = match_kw(bytes, i, b"export") {
+        if st.at_stmt_start && st.at_top_level() {
+            if let Some(after_exp) = match_kw(bytes, st.i, b"export") {
                 let ws = skip_ws_and_comments(bytes, after_exp);
                 // `export default ...`
                 if let Some(after_def) = match_kw(bytes, ws, b"default") {
@@ -810,18 +860,12 @@ pub(super) fn transform_worker_module_source(src: &str) -> (String, Vec<String>)
                         }
                         if let Some((id, _)) = parse_ident(src, name_pos) {
                             deferred_exports.push((id.to_string(), "default".to_string()));
-                            i = ws2;
-                            prev_sig = b';';
-                            prev_ident.clear();
-                            at_stmt_start = false;
+                            st.set_token(ws2, b';', false);
                             continue;
                         }
                     }
                     out.push_str("__exports[\"default\"] = ");
-                    i = ws2;
-                    prev_sig = b'=';
-                    prev_ident.clear();
-                    at_stmt_start = false;
+                    st.set_token(ws2, b'=', false);
                     continue;
                 }
                 // `export * from "spec"` or `export * as ns from "spec"`
@@ -850,10 +894,9 @@ pub(super) fn transform_worker_module_source(src: &str) -> (String, Vec<String>)
                                     "{{ const __m = await __worker_import({spec_json}); for (const __k of Object.keys(__m)) {{ if (__k !== \"default\") __exports[__k] = __m[__k]; }} }}"
                                 ));
                             }
-                            i = consume_stmt_end(bytes, skip_import_attributes(bytes, after_sp));
-                            prev_sig = b';';
-                            prev_ident.clear();
-                            at_stmt_start = true;
+                            let next_i =
+                                consume_stmt_end(bytes, skip_import_attributes(bytes, after_sp));
+                            st.set_token(next_i, b';', true);
                             continue;
                         }
                     }
@@ -878,23 +921,19 @@ pub(super) fn transform_worker_module_source(src: &str) -> (String, Vec<String>)
                                     out.push_str(&format!(" __exports[{dj}] = __m[{sj}];"));
                                 }
                                 out.push_str(" }");
-                                i = consume_stmt_end(
+                                let next_i = consume_stmt_end(
                                     bytes,
                                     skip_import_attributes(bytes, after_sp),
                                 );
-                                prev_sig = b';';
-                                prev_ident.clear();
-                                at_stmt_start = true;
+                                st.set_token(next_i, b';', true);
                                 continue;
                             }
                         }
                         for (loc_n, exp_n) in pairs {
                             deferred_exports.push((loc_n, exp_n));
                         }
-                        i = consume_stmt_end(bytes, close + 1);
-                        prev_sig = b';';
-                        prev_ident.clear();
-                        at_stmt_start = true;
+                        let next_i = consume_stmt_end(bytes, close + 1);
+                        st.set_token(next_i, b';', true);
                         continue;
                     }
                 }
@@ -924,36 +963,12 @@ pub(super) fn transform_worker_module_source(src: &str) -> (String, Vec<String>)
                         deferred_exports.push((id.to_string(), id.to_string()));
                     }
                 }
-                i = ws;
-                prev_sig = b';';
-                prev_ident.clear();
-                at_stmt_start = false;
+                st.set_token(ws, b';', false);
                 continue;
             }
         }
 
-        // Identifiers (track keyword for regex vs division disambiguation).
-        if b.is_ascii_alphabetic() || b == b'_' || b == b'$' {
-            let start = i;
-            i += 1;
-            while i < bytes.len() && is_ident_char(bytes[i]) {
-                i += 1;
-            }
-            let ident = &src[start..i];
-            out.push_str(ident);
-            prev_sig = b'a';
-            prev_ident.clear();
-            prev_ident.push_str(ident);
-            at_stmt_start = false;
-            continue;
-        }
-
-        let ch = src[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-        prev_sig = b;
-        prev_ident.clear();
-        at_stmt_start = false;
+        st.step_ident_or_char(src, Some(&mut out));
     }
 
     if !deferred_exports.is_empty() {

@@ -2,7 +2,6 @@
 //! FormData codec, and AbortSignal forwarding (Phase C3c-3).
 
 use super::convert::{dom_string, fail};
-use super::finalize_window::RawCb;
 use super::v8_util::{
     as_arr, as_fn, as_obj, idx_arr, idx_bool, idx_fn, idx_i32, idx_obj, idx_str_lossy, istr,
     webidl_cb,
@@ -10,18 +9,10 @@ use super::v8_util::{
 use super::value_families::{call_method, is_instance_of_global};
 use v8::Local;
 
-pub(crate) fn fetchbody_external_refs() -> Vec<RawCb> {
-    vec![
-        cb_body_stream_pull,
-        cb_body_textstream_start,
-        cb_body_drain_step,
-        cb_body_consume_finish,
-        cb_follow_signal_abort,
-        cb_body_proxy_pull,
-        cb_body_proxy_cancel,
-        cb_body_proxy_step,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_body_stream_pull, cb_body_textstream_start, cb_body_drain_step, cb_body_consume_finish,
+    cb_follow_signal_abort, cb_body_proxy_pull, cb_body_proxy_cancel, cb_body_proxy_step,
+);
 
 // ---------------------------------------------------------------------------
 // Low-level Uint8Array / UTF-8 helpers

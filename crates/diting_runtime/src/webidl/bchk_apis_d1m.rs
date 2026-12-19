@@ -12,22 +12,11 @@ use super::dom_shims_d1c::install_hidden_val;
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_ctor, mk_fn};
 use super::finalize_window::{make_native_fn, RawCb};
 
-pub(crate) fn bchk_apis_d1m_external_refs() -> [RawCb; 12] {
-    [
-        cb_illegal_ctor,
-        cb_bchk_ctor,
-        cb_bchk_get,
-        cb_bchk_set,
-        cb_bchk_method,
-        cb_make_geo_pos,
-        cb_crop_from_el,
-        cb_notif_req_perm,
-        cb_chrome_load_times,
-        cb_chrome_csi,
-        cb_chrome_app_method,
-        cb_noop,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_illegal_ctor, cb_bchk_ctor, cb_bchk_get, cb_bchk_set, cb_bchk_method, cb_make_geo_pos,
+    cb_crop_from_el, cb_notif_req_perm, cb_chrome_load_times, cb_chrome_csi,
+    cb_chrome_app_method,
+);
 
 fn p_resolve<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -56,11 +45,9 @@ fn new_pending_promise<'s>(
     global: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Value>> {
     let pctor = prop_fn(scope, global, "Promise")?;
-    let noop = make_native_fn(scope, cb_noop, "", 0, None)?;
+    let noop = make_native_fn(scope, super::v8_util::cb_noop, "", 0, None)?;
     pctor.new_instance(scope, &[noop.into()]).map(Into::into)
 }
-
-unsafe extern "C" fn cb_noop(_: *const v8::FunctionCallbackInfo) {}
 
 webidl_cb!(fn cb_illegal_ctor(scope, args) {
     let fixed = args.data();
@@ -700,12 +687,7 @@ webidl_cb!(fn cb_notif_req_perm(scope, global, _, mut rv) {
     }
 });
 
-fn fp_rand(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>, seed: i32) -> f64 {
-    let sv = v8::Integer::new(scope, seed);
-    call_global(scope, global, "_fpRand", &[sv.into()])
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.5)
-}
+use super::navigator_subs_d1m::fp_rand;
 
 use super::v8_util::{
     as_fn, as_obj, date_now, prop_fn, prop_obj, prop_set, set_prop_bool, set_prop_f64,
@@ -860,7 +842,7 @@ pub fn install_bchk_apis(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
     let kb_p = def_class_proto(scope, global, "Keyboard", cb_illegal_ctor, 0, undef);
     def_proto_method(scope, oc, kb_p, "getLayoutMap", 0, cb_bchk_method, 0);
     def_proto_method(scope, oc, kb_p, "lock", 0, cb_bchk_method, 1);
-    def_proto_method(scope, oc, kb_p, "unlock", 0, cb_noop, 0);
+    def_proto_method(scope, oc, kb_p, "unlock", 0, super::v8_util::cb_noop, 0);
     if let Some(kb_inst) = call_method(scope, oc, "create", &[kb_p.into()]) {
         install_hidden_val(scope, global, "__diting_keyboard", kb_inst);
     }
@@ -1034,7 +1016,15 @@ pub fn install_bchk_apis(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
     for (n, k) in [("updateCallbackDone", 38), ("ready", 39), ("finished", 40)] {
         def_proto_acc(scope, vt_p, n, k, false);
     }
-    def_proto_method(scope, oc, vt_p, "skipTransition", 0, cb_noop, 0);
+    def_proto_method(
+        scope,
+        oc,
+        vt_p,
+        "skipTransition",
+        0,
+        super::v8_util::cb_noop,
+        0,
+    );
 
     // WebGLObject
     let _ = def_class_proto(scope, global, "WebGLObject", cb_illegal_ctor, 0, undef);
@@ -1051,7 +1041,7 @@ pub fn install_bchk_apis(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
     ] {
         def_proto_acc(scope, wt_p, n, k, false);
     }
-    def_proto_method(scope, oc, wt_p, "close", 0, cb_noop, 0);
+    def_proto_method(scope, oc, wt_p, "close", 0, super::v8_util::cb_noop, 0);
     def_proto_method(
         scope,
         oc,
@@ -1074,7 +1064,7 @@ pub fn install_bchk_apis(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
     // WebSocketStream
     let d4: Local<v8::Value> = v8::Integer::new(scope, 4).into();
     let wss_p = def_class_proto(scope, global, "WebSocketStream", cb_bchk_ctor, 2, d4);
-    def_proto_method(scope, oc, wss_p, "close", 0, cb_noop, 0);
+    def_proto_method(scope, oc, wss_p, "close", 0, super::v8_util::cb_noop, 0);
 
     // CSSCounterStyleRule / CSSFontPaletteValuesRule
     let csr_p = def_class_proto(
@@ -1134,10 +1124,18 @@ pub fn install_bchk_apis(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
     if get_prop(scope, global, "AudioNode").is_none_or(|v| v.is_undefined()) {
         let an_p = def_class_proto(scope, global, "AudioNode", cb_illegal_ctor, 0, undef);
         def_proto_method(scope, oc, an_p, "connect", 1, cb_bchk_method, 8);
-        def_proto_method(scope, oc, an_p, "disconnect", 0, cb_noop, 0);
+        def_proto_method(scope, oc, an_p, "disconnect", 0, super::v8_util::cb_noop, 0);
     }
     let iir_p = def_class_proto(scope, global, "IIRFilterNode", cb_illegal_ctor, 0, undef);
-    def_proto_method(scope, oc, iir_p, "getFrequencyResponse", 0, cb_noop, 0);
+    def_proto_method(
+        scope,
+        oc,
+        iir_p,
+        "getFrequencyResponse",
+        0,
+        super::v8_util::cb_noop,
+        0,
+    );
 
     // globalThis.chrome (exact key order: loadTimes, csi, app)
     let chrome = v8::Object::new(scope);

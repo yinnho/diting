@@ -7,7 +7,7 @@
 use super::convert::{fail, illegal_invocation as illegal};
 use super::finalize::{obj_helpers, ObjHelpers};
 use super::finalize_window::{
-    alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, wm_get, wm_set, RawCb,
+    alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, wm_get, wm_set,
 };
 use super::value_families::{build_iface, build_sub_iface, define_method_on, seal_iface};
 use v8::{Local, Name, PropertyAttribute};
@@ -18,22 +18,10 @@ fn set_str(scope: &mut v8::PinScope<'_, '_>, obj: Local<v8::Object>, k: &str, v:
     obj.set(scope, ks.into(), vs.into());
 }
 
-pub(crate) fn stylemap_external_refs() -> [RawCb; 12] {
-    [
-        cb_css_val_to_string,
-        cb_ro_ctor,
-        cb_mp_ctor,
-        cb_ro_size,
-        cb_ro_get,
-        cb_ro_get_all,
-        cb_ro_has,
-        cb_ro_entries,
-        cb_ro_for_each,
-        cb_ro_keys,
-        cb_ro_values,
-        cb_mp_mutate,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_css_val_to_string, cb_ro_size, cb_ro_get, cb_ro_get_all, cb_ro_has, cb_ro_entries,
+    cb_ro_for_each, cb_ro_keys, cb_ro_values, cb_mp_mutate,
+);
 
 // sctx layout (stored in globalThis.__diting_patch_slots):
 //   [0] css_val_proto (Object with constructor.name='CSSStyleValue' + toString)
@@ -438,22 +426,6 @@ webidl_cb!(fn cb_css_val_to_string(scope, args, mut rv) {
     }
 });
 
-webidl_cb!(fn cb_ro_ctor(scope) {
-    fail(
-        scope,
-        "Illegal constructor",
-        Some("Failed to construct 'StylePropertyMapReadOnly'"),
-    );
-});
-
-webidl_cb!(fn cb_mp_ctor(scope) {
-    fail(
-        scope,
-        "Illegal constructor",
-        Some("Failed to construct 'StylePropertyMap'"),
-    );
-});
-
 webidl_cb!(fn cb_ro_size(scope, args, mut rv) {
     let Some(sctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
@@ -752,22 +724,25 @@ pub(crate) fn install_stylemap_api<'s>(
     let attr_cache = new_weakmap(scope, global)?;
     let comp_cache = new_weakmap(scope, global)?;
 
+    let _cb_d_0: v8::Local<v8::Value> =
+        super::v8_util::istr(scope, b"StylePropertyMapReadOnly").into();
     let (ro_ctor, ro_proto) = build_iface(
         scope,
         global,
         "StylePropertyMapReadOnly",
         0,
-        cb_ro_ctor,
-        None,
+        super::v8_util::cb_illegal_ctor_named,
+        Some(_cb_d_0),
     )?;
+    let _cb_d_1: v8::Local<v8::Value> = super::v8_util::istr(scope, b"StylePropertyMap").into();
     let (mp_ctor, mp_proto) = build_sub_iface(
         scope,
         global,
         "StylePropertyMap",
         0,
         "StylePropertyMapReadOnly",
-        cb_mp_ctor,
-        None,
+        super::v8_util::cb_illegal_ctor_named,
+        Some(_cb_d_1),
     )?;
 
     sctx.set_index(scope, 0, css_val_proto.into());

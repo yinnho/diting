@@ -10,6 +10,7 @@
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
 use super::dom_shims_d1c::install_hidden_val as def_hidden_prop;
 use super::finalize_window::{make_native_fn, RawCb};
+pub(super) use super::v8_util::{pack_data, unpack_op, unpack_slot};
 use super::worker_classic_d1m::{
     attach_worker_timers, cb_worker_proto_get, cb_worker_timer_bridge, define_readonly_self,
     eval_classic_worker_script, report_worker_exception, stamp_err_loc, ClassicEvalResult,
@@ -226,37 +227,11 @@ pub(super) fn unpack_step_data<'s>(
 // 0: _mainMaskSaved.list (Array or null)
 pub(super) const ST_MASK_SAVED: u32 = 0;
 
-#[inline]
-pub(super) fn pack_data(slot: i32, op: i32) -> i32 {
-    (slot << 6) | (op & 0x3F)
-}
-
-#[inline]
-pub(super) fn unpack_slot(packed: i32) -> i32 {
-    packed >> 6
-}
-
-#[inline]
-pub(super) fn unpack_op(packed: i32) -> i32 {
-    packed & 0x3F
-}
-
-pub(crate) fn worker_d1m_external_refs() -> [RawCb; 12] {
-    [
-        cb_worker_ctor,
-        cb_worker_method,
-        cb_worker_helper,
-        cb_scope_proxy,
-        cb_mask_toggle,
-        cb_async_step,
-        cb_surface_fn,
-        cb_import_scripts_call,
-        cb_worker_self_fn,
-        cb_worker_proto_get,
-        cb_worker_timer_bridge,
-        cb_worker_mod_step,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_worker_ctor, cb_worker_method, cb_worker_helper, cb_scope_proxy, cb_mask_toggle,
+    cb_async_step, cb_surface_fn, cb_import_scripts_call, cb_worker_self_fn,
+    cb_worker_proto_get, cb_worker_timer_bridge, cb_worker_mod_step,
+);
 
 pub(super) use super::blob_form_d1e::call_method;
 

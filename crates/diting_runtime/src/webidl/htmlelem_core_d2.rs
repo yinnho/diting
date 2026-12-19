@@ -4,9 +4,7 @@
 //!
 //! Replaces lines 1–241, 593–790 of `htmlelem.js`.
 
-use v8::{
-    FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, PropertyDescriptor, ReturnValue,
-};
+use v8::{Local, Name, PropertyDescriptor};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, v8_str};
 use super::dom_shims_d1c::install_hidden_val;
@@ -22,31 +20,15 @@ use super::idb_keys_d1p::inherit_iface;
 use super::svg_values_d1q::{
     el_get_attr, el_has_attr, el_rm_attr, el_set_attr, svg_dacc, svg_throw_type,
 };
+use super::v8_util::webidl_cb;
 
-pub(crate) fn htmlelem_core_external_refs() -> [RawCb; 20] {
-    [
-        cb_htmlelement_ctor,
-        cb_html_sub_ctor,
-        cb_html_has_instance,
-        cb_html_interface_fn,
-        cb_html_attr_get,
-        cb_html_attr_set,
-        cb_resolved_href_get,
-        cb_resolved_src_get,
-        cb_simple_attr_set,
-        cb_anchor_part_get,
-        cb_anchor_part_set,
-        cb_img_src_set,
-        cb_media_src_set,
-        cb_script_src_set,
-        cb_elem_sheet_get,
-        cb_template_content_get,
-        cb_slot_assigned_nodes,
-        cb_slot_assigned_elements,
-        cb_text_content_get,
-        cb_text_content_set,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_htmlelement_ctor, cb_html_sub_ctor, cb_html_has_instance, cb_html_interface_fn,
+    cb_html_attr_get, cb_html_attr_set, cb_resolved_href_get, cb_resolved_src_get,
+    cb_simple_attr_set, cb_anchor_part_get, cb_anchor_part_set, cb_img_src_set,
+    cb_media_src_set, cb_script_src_set, cb_elem_sheet_get, cb_template_content_get,
+    cb_slot_assigned_nodes, cb_slot_assigned_elements, cb_text_content_get, cb_text_content_set,
+);
 
 pub(crate) const XHTML_NS: &str = "http://www.w3.org/1999/xhtml";
 
@@ -158,12 +140,7 @@ pub(crate) fn new_target_name(
 
 // ---------- HTMLElement & _htmlInterface ------------------------------------
 
-pub(super) unsafe extern "C" fn cb_htmlelement_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_htmlelement_ctor(scope, args, mut rv) {
     if !args.is_construct_call() {
         svg_throw_type(
             scope,
@@ -226,13 +203,9 @@ pub(super) unsafe extern "C" fn cb_htmlelement_ctor(info: *const FunctionCallbac
         scope,
         &format!("Failed to construct '{nm}': Illegal constructor"),
     );
-}
+});
 
-pub(super) unsafe extern "C" fn cb_html_sub_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_html_sub_ctor(scope, args) {
     let Some(cfg) =
         read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
     else {
@@ -254,14 +227,9 @@ pub(super) unsafe extern "C" fn cb_html_sub_ctor(info: *const FunctionCallbackIn
         scope,
         &format!("Failed to construct '{name}': Illegal constructor"),
     );
-}
+});
 
-unsafe extern "C" fn cb_html_has_instance(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_html_has_instance(scope, args, mut rv) {
     let obj_v = args.get(0);
     let Ok(obj) = Local::<v8::Object>::try_from(obj_v) else {
         rv.set_bool(false);
@@ -324,7 +292,7 @@ unsafe extern "C" fn cb_html_has_instance(info: *const FunctionCallbackInfo) {
         _ => false,
     };
     rv.set_bool(ns_ok);
-}
+});
 
 // Attr modes stored in patch slot `[mode, cn, extra...]`:
 // 0 = plain string (null -> "null"), 1 = nullEmpty (null -> ""), 2 = boolean,
@@ -339,12 +307,7 @@ fn parse_html_nonneg_uint(s: &str) -> Option<f64> {
     digits.parse::<f64>().ok()
 }
 
-unsafe extern "C" fn cb_html_attr_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_html_attr_get(scope, args, mut rv) {
     let Some(spec) =
         read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
     else {
@@ -409,13 +372,9 @@ unsafe extern "C" fn cb_html_attr_get(info: *const FunctionCallbackInfo) {
             rv.set(v8_str(scope, &v).into());
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_html_attr_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_html_attr_set(scope, args) {
     let Some(spec) =
         read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
     else {
@@ -462,7 +421,7 @@ unsafe extern "C" fn cb_html_attr_set(info: *const FunctionCallbackInfo) {
             el_set_attr(scope, this, &cn, &s);
         }
     }
-}
+});
 
 fn install_attr_entry(
     scope: &mut v8::PinScope<'_, '_>,
@@ -604,13 +563,7 @@ pub(crate) fn html_interface_impl<'s>(
     Some((ctor, proto))
 }
 
-pub(super) unsafe extern "C" fn cb_html_interface_fn(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_html_interface_fn(scope, global, args, mut rv) {
     let name = args
         .get(0)
         .to_string(scope)
@@ -630,7 +583,7 @@ pub(super) unsafe extern "C" fn cb_html_interface_fn(info: *const FunctionCallba
     if let Some((ctor, _)) = html_interface_impl(scope, global, &name, &tag_refs, attrs, base) {
         rv.set(ctor.into());
     }
-}
+});
 
 // ---------- URL / src / sheet / template / slot / dialog callbacks ----------
 
@@ -673,12 +626,7 @@ fn elem_base_url<'s>(
     call_global(scope, global, "_anchorBase", &[]).unwrap_or_else(|| v8_str(scope, "").into())
 }
 
-pub(crate) unsafe extern "C" fn cb_resolved_href_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(crate) fn cb_resolved_href_get(scope, args, mut rv) {
     let this = args.this();
     let Some(raw) = el_get_attr(scope, this, "href") else {
         rv.set(v8_str(scope, "").into());
@@ -710,14 +658,9 @@ pub(crate) unsafe extern "C" fn cb_resolved_href_get(info: *const FunctionCallba
     } else {
         rv.set(raw_v.into());
     }
-}
+});
 
-pub(crate) unsafe extern "C" fn cb_resolved_src_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(crate) fn cb_resolved_src_get(scope, args, mut rv) {
     let this = args.this();
     let Some(raw) = el_get_attr(scope, this, "src") else {
         rv.set(v8_str(scope, "").into());
@@ -733,32 +676,23 @@ pub(crate) unsafe extern "C" fn cb_resolved_src_get(info: *const FunctionCallbac
     } else {
         rv.set(raw_v.into());
     }
-}
+});
 
-pub(super) unsafe extern "C" fn cb_simple_attr_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_simple_attr_set(scope, args) {
     let Some(ak) = read_patch_slot(scope, args.data()) else {
         return;
     };
     let this = args.this();
     let global = scope.get_current_context().global(scope);
     super::domcore_elem_d2::set_element_attr_native(scope, global, this, ak, args.get(0));
-}
+});
 
 pub(super) const ANCHOR_PARTS: [&str; 10] = [
     "protocol", "username", "password", "host", "hostname", "port", "pathname", "search", "hash",
     "origin",
 ];
 
-pub(super) unsafe extern "C" fn cb_anchor_part_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_anchor_part_get(scope, args, mut rv) {
     let idx = args.data().int32_value(scope).unwrap_or(0) as usize;
     let key = ANCHOR_PARTS[idx];
     let global = scope.get_current_context().global(scope);
@@ -772,13 +706,9 @@ pub(super) unsafe extern "C" fn cb_anchor_part_get(info: *const FunctionCallback
         }
     }
     rv.set(v8_str(scope, if idx == 0 { ":" } else { "" }).into());
-}
+});
 
-pub(super) unsafe extern "C" fn cb_anchor_part_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_anchor_part_set(scope, args) {
     let idx = args.data().int32_value(scope).unwrap_or(0) as usize;
     let pk = v8_str(scope, ANCHOR_PARTS[idx]);
     let global = scope.get_current_context().global(scope);
@@ -788,13 +718,9 @@ pub(super) unsafe extern "C" fn cb_anchor_part_set(info: *const FunctionCallback
         "_setElemHrefPart",
         &[args.this().into(), pk.into(), args.get(0)],
     );
-}
+});
 
-pub(super) unsafe extern "C" fn cb_img_src_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_img_src_set(scope, args) {
     let this = args.this();
     let v = args.get(0);
     let sk = v8_str(scope, "src");
@@ -812,13 +738,9 @@ pub(super) unsafe extern "C" fn cb_img_src_set(info: *const FunctionCallbackInfo
             }
         }
     }
-}
+});
 
-pub(super) unsafe extern "C" fn cb_media_src_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_media_src_set(scope, args) {
     let this = args.this();
     let v = args.get(0);
     let sk = v8_str(scope, "src");
@@ -836,28 +758,18 @@ pub(super) unsafe extern "C" fn cb_media_src_set(info: *const FunctionCallbackIn
             }
         }
     }
-}
+});
 
-pub(super) unsafe extern "C" fn cb_script_src_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_script_src_set(scope, args) {
     let this = args.this();
     let v = args.get(0);
     let sk = v8_str(scope, "src");
     let global = scope.get_current_context().global(scope);
     super::domcore_elem_d2::set_element_attr_native(scope, global, this, sk.into(), v);
-}
+});
 
-pub(crate) unsafe extern "C" fn cb_elem_sheet_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(crate) fn cb_elem_sheet_get(scope, global, args, mut rv) {
     if let Some(sh) = call_global(scope, global, "_elementSheet", &[args.this().into()]) {
         rv.set(sh);
     }
-}
+});

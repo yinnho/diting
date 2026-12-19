@@ -18,23 +18,13 @@ use super::css_rules_keyframes_d1m::{
 };
 use super::dom_shims_d1c::install_hidden_val;
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_ctor, mk_fn};
-use super::finalize_window::RawCb;
 use super::tail_dom_canvas::{alloc_patch_slot, define_method_on};
 
-pub(crate) fn css_decl_d1h_external_refs() -> [RawCb; 10] {
-    [
-        cb_new_css_decl,
-        cb_css_decl_ctor,
-        cb_css_decl_set_property,
-        cb_css_decl_remove_property,
-        cb_css_decl_get_property_value,
-        cb_css_decl_get_property_priority,
-        cb_css_decl_csstext_get,
-        cb_css_decl_csstext_set,
-        cb_css_decl_length_get,
-        cb_css_decl_item,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_new_css_decl, cb_css_decl_ctor, cb_css_decl_set_property, cb_css_decl_remove_property,
+    cb_css_decl_get_property_value, cb_css_decl_get_property_priority, cb_css_decl_csstext_get,
+    cb_css_decl_csstext_set, cb_css_decl_length_get, cb_css_decl_item,
+);
 
 use super::v8_util::{
     as_obj, prop_fn, prop_obj, prop_str, read_slot_obj, set_prop_bool, webidl_cb,
@@ -1398,18 +1388,6 @@ pub fn install_css_style_decl(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
         );
         def_acc_data(scope, proto, "length", cb_css_decl_length_get, None, None);
         define_method_on(scope, proto, "item", cb_css_decl_item, 1, None);
-        super::finalize_ladders::mark_proto_self_arity_batch(
-            scope,
-            proto,
-            "CSSStyleDeclaration",
-            &[
-                ("setProperty", 2, false),
-                ("removeProperty", 1, false),
-                ("getPropertyValue", 1, false),
-                ("getPropertyPriority", 1, false),
-                ("item", 1, false),
-            ],
-        );
         let _ = call_global(scope, global, "_markNativeProto", &[proto.into()]);
     }
 

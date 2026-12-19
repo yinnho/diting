@@ -2,6 +2,7 @@
 //! `removeChild`, `replaceChild`, `insertBefore`, `contains`, `hasChildNodes`,
 //! `cloneNode`, `compareDocumentPosition`), and `_nativeShadowRoots` WeakSet.
 
+pub(crate) use super::v8_util::istr;
 mod hotpath;
 mod nl_fast;
 
@@ -25,11 +26,10 @@ pub(crate) use nl_fast::{
     FAST_NL_IS_CONNECTED_GET, FAST_NL_NODE_TYPE_GET,
 };
 
+use super::v8_util::webidl_cb;
 use std::mem::MaybeUninit;
 
-use v8::{
-    FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, PropertyDescriptor, ReturnValue,
-};
+use v8::{Local, Name, PropertyDescriptor};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::dom_shims_d1c::install_hidden_val;
@@ -123,35 +123,16 @@ pub(crate) fn throw_dom_in_node_realm(
     svg_throw_dom(scope, msg, name);
 }
 
-pub(crate) fn domcore_node_external_refs() -> [RawCb; 21] {
-    [
-        cb_dom_nid_ctor,
-        cb_node_type_get,
-        cb_node_name_get,
-        cb_node_owner_doc_get,
-        cb_node_is_connected_get,
-        cb_node_base_uri_get,
-        cb_node_text_content_get,
-        cb_node_text_content_set,
-        cb_node_value_get,
-        cb_node_value_set,
-        cb_node_parent_node_get,
-        cb_node_parent_elem_get,
-        cb_node_child_nodes_get,
-        cb_node_rel_get,
-        cb_node_append_child,
-        cb_node_remove_child,
-        cb_node_replace_child,
-        cb_node_insert_before,
-        cb_node_contains,
-        cb_node_has_child_nodes,
-        cb_node_clone_node,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_dom_nid_ctor, cb_node_type_get, cb_node_name_get, cb_node_owner_doc_get,
+    cb_node_is_connected_get, cb_node_base_uri_get, cb_node_text_content_get,
+    cb_node_text_content_set, cb_node_value_get, cb_node_value_set, cb_node_parent_node_get,
+    cb_node_parent_elem_get, cb_node_child_nodes_get, cb_node_rel_get, cb_node_append_child,
+    cb_node_remove_child, cb_node_replace_child, cb_node_insert_before, cb_node_contains,
+    cb_node_has_child_nodes, cb_node_clone_node,
+);
 
-pub(crate) fn domcore_node_pos_external_refs() -> [RawCb; 1] {
-    [cb_node_compare_doc_pos]
-}
+crate::webidl::v8_util::ext_refs!(pub(crate) POS_EXTERNAL_REFS => cb_node_compare_doc_pos);
 
 const SR_WS_SLOT_KEY: &str = "__diting_native_sr_slot";
 
@@ -576,11 +557,6 @@ pub(crate) fn mark_native_shadow_root(
 // ---------- Shared DOM op helpers -------------------------------------------
 
 #[inline]
-pub(crate) fn istr<'s>(scope: &mut v8::PinScope<'s, '_>, bytes: &[u8]) -> Local<'s, v8::String> {
-    v8::String::new_from_one_byte(scope, bytes, v8::NewStringType::Internalized).unwrap()
-}
-
-#[inline]
 pub(crate) fn ops_obj<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
@@ -663,11 +639,7 @@ pub(crate) fn build_dom_root_ctor<'s>(
 
 // ---------- Node / CharacterData / Text / Comment / Document / Element ctor --
 
-pub(crate) unsafe extern "C" fn cb_dom_nid_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(crate) fn cb_dom_nid_ctor(scope, args) {
     let nm = read_patch_slot(scope, args.data())
         .and_then(|v| v.to_string(scope))
         .map(|s| s.to_rust_string_lossy(scope))
@@ -712,37 +684,21 @@ pub(crate) unsafe extern "C" fn cb_dom_nid_ctor(info: *const FunctionCallbackInf
         scope,
         &format!("Failed to construct '{nm}': Illegal constructor"),
     );
-}
+});
 
 // ---------- Node accessors --------------------------------------------------
 
-unsafe extern "C" fn cb_node_type_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_node_type_get(scope, args, mut rv) {
     node_type_get_impl(scope, args.this(), &mut rv);
-}
+});
 
-unsafe extern "C" fn cb_node_name_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_node_name_get(scope, args, mut rv) {
     node_name_get_impl_lazy(scope, args.this(), None, &mut rv);
-}
+});
 
-unsafe extern "C" fn cb_node_owner_doc_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_node_owner_doc_get(scope, global, args, mut rv) {
     node_owner_doc_get_impl(scope, global, args.this(), &mut rv);
-}
+});
 
 fn is_foreign_doc_connected_v2(
     scope: &mut v8::PinScope<'_, '_>,
@@ -773,15 +729,9 @@ fn is_foreign_doc_connected_v2(
     super::face_d1q::is_foreign_doc_connected(scope, global, start)
 }
 
-unsafe extern "C" fn cb_node_is_connected_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_node_is_connected_get(scope, global, args, mut rv) {
     node_is_connected_get_impl(scope, global, args.this(), &mut rv);
-}
+});
 
 /// Compute the HTML §2.5.4 document base URL for a Document (including
 /// detached/XML/DOMParser documents): only an HTML-namespace `<base href>`
@@ -890,13 +840,7 @@ pub(crate) fn copy_cloned_doc_base(
     }
 }
 
-unsafe extern "C" fn cb_node_base_uri_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_node_base_uri_get(scope, global, args, mut rv) {
     v8::tc_scope!(let tc, scope);
     let detached_doc =
         if get_prop(tc, args.this(), "_detachedDoc").is_some_and(|v| v.boolean_value(tc)) {
@@ -934,16 +878,11 @@ unsafe extern "C" fn cb_node_base_uri_get(info: *const FunctionCallbackInfo) {
     } else {
         rv.set(v);
     }
-}
+});
 
-pub(crate) unsafe extern "C" fn cb_node_text_content_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(crate) fn cb_node_text_content_get(scope, args, mut rv) {
     node_text_content_get_impl_lazy(scope, args.this(), None, &mut rv);
-}
+});
 
 /// Pre-unpacked fast path for `Node.prototype.textContent = val` when the
 /// caller already verified `this` is a non-`<script>` known HTML Element.
@@ -1131,22 +1070,13 @@ pub(crate) fn node_text_content_set_impl(
     }
 }
 
-unsafe extern "C" fn cb_node_text_content_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_node_text_content_set(scope, args) {
     node_text_content_set_impl(scope, args.this(), args.get(0));
-}
+});
 
-unsafe extern "C" fn cb_node_value_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_node_value_get(scope, args, mut rv) {
     node_value_get_impl_lazy(scope, args.this(), None, &mut rv);
-}
+});
 
 pub(crate) fn node_value_set_impl(
     scope: &mut v8::PinScope<'_, '_>,
@@ -1168,51 +1098,26 @@ pub(crate) fn node_value_set_impl(
     }
 }
 
-unsafe extern "C" fn cb_node_value_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_node_value_set(scope, args) {
     node_value_set_impl(scope, args.this(), args.get(0));
-}
+});
 
-unsafe extern "C" fn cb_node_parent_node_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_node_parent_node_get(scope, args, mut rv) {
     node_parent_node_get_impl_lazy(scope, args.this(), &mut rv);
-}
+});
 
-unsafe extern "C" fn cb_node_parent_elem_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_node_parent_elem_get(scope, args, mut rv) {
     node_parent_elem_get_impl_lazy(scope, args.this(), &mut rv);
-}
+});
 
-unsafe extern "C" fn cb_node_child_nodes_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_node_child_nodes_get(scope, global, args, mut rv) {
     node_child_nodes_get_impl(scope, global, args.this(), &mut rv);
-}
+});
 
-unsafe extern "C" fn cb_node_rel_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_node_rel_get(scope, args, mut rv) {
     let mode = args.data().int32_value(scope).unwrap_or(0);
     node_rel_get_impl_lazy(scope, args.this(), mode, &mut rv);
-}
+});
 
 const NODE_CONSTS: [(&str, i32); 18] = [
     ("ELEMENT_NODE", 1),
@@ -1340,19 +1245,6 @@ pub(crate) fn install_node_and_chardata<'s>(
         1,
         cb_node_compare_doc_pos,
         None,
-    );
-    super::finalize_ladders::mark_proto_self_arity_batch(
-        scope,
-        np,
-        "Node",
-        &[
-            ("appendChild", 1, false),
-            ("removeChild", 1, false),
-            ("replaceChild", 2, false),
-            ("insertBefore", 2, false),
-            ("contains", 1, false),
-            ("compareDocumentPosition", 1, false),
-        ],
     );
     set_prop(scope, global, "Node", node_ctor.into());
     install_node_tail_and_chardata(scope, global, node_ctor, np);

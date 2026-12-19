@@ -10,7 +10,7 @@ use v8::{self, Local, Name};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::dom_shims_d1c::install_hidden_val;
-use super::finalize_window::{make_native_fn, RawCb};
+use super::finalize_window::make_native_fn;
 use super::tail_dom_canvas::{alloc_patch_slot, define_accessor, read_patch_slot};
 use super::window_console_scroll_d1f::{
     cb_console_assert, cb_console_context, cb_console_create_task, cb_console_log_level,
@@ -20,39 +20,14 @@ use super::window_console_scroll_d1f::{
 
 pub use super::window_console_scroll_d1f::{install_console_face, install_scroll_family};
 
-pub(crate) fn window_console_d1f_external_refs() -> [RawCb; 27] {
-    [
-        cb_resolve_url,
-        cb_current_url,
-        cb_loc_parts,
-        cb_loc_href_get,
-        cb_loc_href_set,
-        cb_loc_part_get,
-        cb_loc_frag_dir_get,
-        cb_loc_to_string,
-        cb_loc_assign,
-        cb_loc_reload,
-        cb_loc_replace,
-        cb_global_loc_get,
-        cb_global_loc_set,
-        cb_default_onerror,
-        cb_report_uncaught,
-        cb_report_uncaught_error,
-        cb_console_log_level,
-        cb_console_noop,
-        cb_console_profile,
-        cb_console_assert,
-        cb_console_create_task,
-        cb_console_context,
-        cb_scroll_to,
-        cb_scroll_by,
-        cb_scroll_alias,
-        cb_scroll_offset_get,
-        cb_wc_d1f_unused,
-    ]
-}
-
-unsafe extern "C" fn cb_wc_d1f_unused(_info: *const v8::FunctionCallbackInfo) {}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_resolve_url, cb_current_url, cb_loc_parts, cb_loc_href_get, cb_loc_href_set,
+    cb_loc_part_get, cb_loc_frag_dir_get, cb_loc_to_string, cb_loc_assign, cb_loc_reload,
+    cb_loc_replace, cb_global_loc_get, cb_global_loc_set, cb_default_onerror,
+    cb_report_uncaught, cb_report_uncaught_error, cb_console_log_level, cb_console_noop,
+    cb_console_profile, cb_console_assert, cb_console_create_task, cb_console_context,
+    cb_scroll_to, cb_scroll_by, cb_scroll_alias, cb_scroll_offset_get,
+);
 
 pub(super) use super::v8_util::mark_native_val as mark_native;
 use super::v8_util::{

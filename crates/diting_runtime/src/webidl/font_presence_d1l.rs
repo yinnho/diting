@@ -3,7 +3,7 @@
 //!
 //! Replaces: `font_presence.js`
 
-use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::{self, Local};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::dom_shims_d1c::install_hidden_val;
@@ -11,19 +11,10 @@ use super::dom_wrap_sel_d1h::mk_fn;
 use super::domcore_elem_d2::elem_nav_op;
 use super::finalize_window::RawCb;
 
-pub(crate) fn font_presence_d1l_external_refs() -> [RawCb; 9] {
-    [
-        cb_installed_font_factor,
-        cb_font_box,
-        cb_iframe_doc,
-        cb_iframe_viewport,
-        cb_layout_box,
-        cb_inline_px,
-        cb_local_box,
-        cb_display_none,
-        cb_offset_parent,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_installed_font_factor, cb_font_box, cb_iframe_doc, cb_iframe_viewport, cb_layout_box,
+    cb_inline_px, cb_local_box, cb_display_none, cb_offset_parent,
+);
 
 const MAC_FONTS: &[&str] = &[
     "American Typewriter",
@@ -250,26 +241,20 @@ fn generic_font_scale(name: &str) -> Option<(f64, f64)> {
     }
 }
 
-use super::v8_util::parse_js_float_prefix;
+use super::v8_util::{parse_js_float_prefix, webidl_cb};
 
 fn js_round(x: f64) -> f64 {
     (x + 0.5).floor()
 }
 
-unsafe extern "C" fn cb_installed_font_factor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_installed_font_factor(scope, global, args, mut rv) {
     let name = args.get(0).to_rust_string_lossy(scope);
     let plat = font_platform(scope, global);
     match installed_font_factor_rust(plat, &name) {
         Some(f) => rv.set(v8::Number::new(scope, f).into()),
         None => rv.set_null(),
     }
-}
+});
 
 fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
     let hb = haystack.as_bytes();
@@ -498,13 +483,7 @@ pub(super) fn font_box_wh(
     Some((w, h))
 }
 
-unsafe extern "C" fn cb_font_box(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_font_box(scope, global, args, mut rv) {
     let Ok(el) = Local::<v8::Object>::try_from(args.get(0)) else {
         rv.set_null();
         return;
@@ -519,7 +498,7 @@ unsafe extern "C" fn cb_font_box(info: *const FunctionCallbackInfo) {
     } else {
         rv.set_null();
     }
-}
+});
 
 fn iframe_doc_impl<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -549,13 +528,7 @@ fn iframe_doc_impl<'s>(
     None
 }
 
-unsafe extern "C" fn cb_iframe_doc(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_iframe_doc(scope, global, args, mut rv) {
     let Ok(el) = Local::<v8::Object>::try_from(args.get(0)) else {
         rv.set_null();
         return;
@@ -565,7 +538,7 @@ unsafe extern "C" fn cb_iframe_doc(info: *const FunctionCallbackInfo) {
     } else {
         rv.set_null();
     }
-}
+});
 
 fn iframe_viewport_wh<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -621,13 +594,7 @@ fn iframe_viewport_wh<'s>(
     (300.0, 150.0)
 }
 
-unsafe extern "C" fn cb_iframe_viewport(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_iframe_viewport(scope, global, args, mut rv) {
     let (w, h) = match Local::<v8::Object>::try_from(args.get(0)) {
         Ok(el) => iframe_viewport_wh(scope, global, el),
         Err(_) => (300.0, 150.0),
@@ -641,7 +608,7 @@ unsafe extern "C" fn cb_iframe_viewport(info: *const FunctionCallbackInfo) {
     set_prop(scope, out, "h", hv.into());
     set_prop(scope, out, "arg", av.into());
     rv.set(out.into());
-}
+});
 
 fn layout_box_impl<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -677,13 +644,7 @@ fn layout_box_impl<'s>(
     Some(out)
 }
 
-unsafe extern "C" fn cb_layout_box(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_layout_box(scope, global, args, mut rv) {
     let Ok(el) = Local::<v8::Object>::try_from(args.get(0)) else {
         rv.set_null();
         return;
@@ -693,15 +654,9 @@ unsafe extern "C" fn cb_layout_box(info: *const FunctionCallbackInfo) {
     } else {
         rv.set_null();
     }
-}
+});
 
-unsafe extern "C" fn cb_local_box(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_local_box(scope, global, args, mut rv) {
     let Ok(el) = Local::<v8::Object>::try_from(args.get(0)) else {
         rv.set_null();
         return;
@@ -745,7 +700,7 @@ unsafe extern "C" fn cb_local_box(info: *const FunctionCallbackInfo) {
     } else {
         rv.set_null();
     }
-}
+});
 
 pub(super) fn is_iframe_doc_fast(
     scope: &mut v8::PinScope<'_, '_>,
@@ -828,12 +783,7 @@ pub(super) fn inline_px_rust(
     found.unwrap_or(fallback)
 }
 
-unsafe extern "C" fn cb_inline_px(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_inline_px(scope, args, mut rv) {
     let fallback = args.get(2);
     let global = scope.get_current_context().global(scope);
     v8::tc_scope!(let tc, scope);
@@ -856,7 +806,7 @@ unsafe extern "C" fn cb_inline_px(info: *const FunctionCallbackInfo) {
     } else {
         rv.set(fallback);
     }
-}
+});
 
 fn inline_style_display_is_none(
     scope: &mut v8::PinScope<'_, '_>,
@@ -907,27 +857,16 @@ pub(super) fn display_none_rust(
     inline_style_display_is_none(tc, global, el)
 }
 
-unsafe extern "C" fn cb_display_none(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_display_none(scope, global, args, mut rv) {
     let Ok(el) = Local::<v8::Object>::try_from(args.get(0)) else {
         rv.set(v8::Boolean::new(scope, false).into());
         return;
     };
     let is_none = display_none_rust(scope, global, el);
     rv.set(v8::Boolean::new(scope, is_none).into());
-}
+});
 
-unsafe extern "C" fn cb_offset_parent(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_offset_parent(scope, args, mut rv) {
     v8::tc_scope!(let tc, scope);
     let Ok(el) = Local::<v8::Object>::try_from(args.get(0)) else {
         rv.set_null();
@@ -1009,7 +948,7 @@ unsafe extern "C" fn cb_offset_parent(info: *const FunctionCallbackInfo) {
         cur = get_prop(tc, p, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok());
     }
     rv.set_null();
-}
+});
 
 pub fn install_font_presence(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     let undef: Local<v8::Value> = v8::undefined(scope).into();

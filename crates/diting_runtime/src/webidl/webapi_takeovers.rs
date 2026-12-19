@@ -11,7 +11,7 @@
 use super::convert::{fail, illegal_invocation as illegal};
 use super::finalize::obj_helpers;
 use super::finalize_window::{
-    alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, wm_get, wm_set, RawCb,
+    alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, wm_get, wm_set,
 };
 use super::htmlelement_api::{get_own_desc, has_own};
 use super::value_families::{
@@ -19,22 +19,11 @@ use super::value_families::{
 };
 use v8::{Local, Name, PropertyAttribute};
 
-pub(crate) fn webapi_takeovers_external_refs() -> [RawCb; 12] {
-    [
-        cb_range_lift_get,
-        cb_native_clone_hook,
-        cb_vcs_ctor,
-        cb_vcs_get,
-        cb_vcs_to_json,
-        cb_idb_ev_ctor,
-        cb_idb_ev_get,
-        cb_interest_get,
-        cb_interest_set,
-        cb_ttc_get,
-        cb_ttc_set,
-        cb_ttc_track_get,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_range_lift_get, cb_native_clone_hook, cb_vcs_ctor, cb_vcs_get, cb_vcs_to_json,
+    cb_idb_ev_ctor, cb_idb_ev_get, cb_interest_get, cb_interest_set, cb_ttc_get, cb_ttc_set,
+    cb_ttc_track_get,
+);
 
 use super::v8_util::{
     as_arr, as_fn, as_map, as_obj, idx_fn, idx_i32, idx_obj, idx_str_lossy, istr, new_wm, webidl_cb,

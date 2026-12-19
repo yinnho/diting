@@ -12,7 +12,7 @@ use super::domcore_node_d2::{
     FOREIGN_DOC_NONE,
 };
 use super::domcore_node_tree_d2::collect_array_like;
-use super::finalize_window::{make_native_fn, RawCb};
+use super::finalize_window::make_native_fn;
 use super::svg_values_d1q::{svg_throw_dom, svg_throw_type};
 use super::v8_util::{
     as_arr, as_map, as_obj, prop_bool, prop_fn, prop_i32, prop_obj, prop_str_lossy, set_prop_bool,
@@ -24,13 +24,9 @@ use crate::dom_wrapper::{
     DOM_BRAND_FRAGMENT, DOM_BRAND_SHADOW_ROOT,
 };
 
-pub(crate) fn domcore_move_before_external_refs() -> [RawCb; 3] {
-    [
-        cb_doc_adopt_node_v2,
-        cb_el_webkit_matches,
-        cb_move_before_v2,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_doc_adopt_node_v2, cb_el_webkit_matches, cb_move_before_v2,
+);
 
 /// Returns `true` if `val` is a real DOM `Node` (same-realm, iframe Document,
 /// or cross-realm iframe Node). Rejects plain JS objects like `{ nodeType: 1 }`.
@@ -1167,7 +1163,6 @@ pub(crate) fn install_domcore_overrides(
         if let Some(f) = make_native_fn(scope, cb_doc_adopt_node_v2, "adoptNode", 1, None) {
             let k: Local<Name> = v8_str(scope, "adoptNode").into();
             let _ = dp.define_own_property(scope, k, f.into(), PropertyAttribute::NONE);
-            super::finalize_ladders::mark_self_arity(scope, f, "Document", "adoptNode", 1, false);
         }
         let d1 = v8::Integer::new(scope, 1);
         if let Some(f) = make_native_fn(scope, cb_move_before_v2, "moveBefore", 2, Some(d1.into()))
@@ -1233,16 +1228,6 @@ pub(crate) fn install_domcore_overrides(
             let _ = fp.define_own_property(scope, k, f.into(), PropertyAttribute::NONE);
         }
     }
-}
-
-/// Helper to check whether `obj` inherits from `Element.prototype` fast.
-#[allow(dead_code)]
-pub(crate) fn is_elem_proto_fast(
-    scope: &mut v8::PinScope<'_, '_>,
-    obj: Local<'_, v8::Object>,
-    ep: Option<Local<'_, v8::Value>>,
-) -> bool {
-    ep.is_some_and(|p| has_proto_fast(scope, obj, p))
 }
 
 pub(super) fn set_scan_els_flag(

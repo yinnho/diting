@@ -15,17 +15,14 @@ use super::iframe_nav_d1n::{
     active_incumbent_window, restore_incumbent_window, swap_incumbent_window,
 };
 use super::observable_from_d2::{
-    cb_et_when, cb_observable_from, install_iframe_observable_accessors,
-    observable_from_external_refs, subscribe_event_target, subscribe_from_async_iter,
-    subscribe_from_promise, subscribe_from_sync_iter,
+    cb_et_when, cb_observable_from, install_iframe_observable_accessors, subscribe_event_target,
+    subscribe_from_async_iter, subscribe_from_promise, subscribe_from_sync_iter,
 };
-use super::observable_ops_d2::{
-    install_observable_ops, observable_ops_external_refs, run_operator_subscribe,
-};
+use super::observable_ops_d2::{install_observable_ops, run_operator_subscribe};
 use super::tail_chrome157::make_ctor;
 use super::v8_util::{
-    as_arr, as_fn, as_obj, idx_arr, idx_bool, idx_fn, idx_i32, idx_obj, prop_arr, prop_bool,
-    prop_fn, prop_obj, set_prop_bool, webidl_cb,
+    as_arr, as_fn, as_obj, idx_arr, idx_bool, idx_fn, idx_i32, idx_obj, priv_key, prop_arr,
+    prop_bool, prop_fn, prop_obj, set_prop_bool, webidl_cb,
 };
 
 pub(super) const KIND_USER: i32 = 0;
@@ -69,26 +66,20 @@ pub(crate) fn observable_d2_external_refs() -> Vec<RawCb> {
     let mut refs: Vec<RawCb> = vec![
         cb_observable_ctor,
         cb_observable_subscribe,
-        cb_subscriber_ctor,
         cb_sub_getter,
         cb_sub_method,
         cb_as_signal_abort_ext,
         cb_sub_abort_unsubscribe,
     ];
-    refs.extend(observable_from_external_refs());
-    refs.extend(observable_ops_external_refs());
+    refs.extend_from_slice(super::observable_from_d2::EXTERNAL_REFS);
+    refs.extend_from_slice(super::observable_ops_d2::EXTERNAL_REFS);
+    refs.extend_from_slice(super::observable_consumers_d2::EXTERNAL_REFS);
     refs
 }
 
 // ============================================================================
 // Private keys, brand checks, error & realm helpers
 // ============================================================================
-
-#[inline]
-fn priv_key<'s>(scope: &mut v8::PinScope<'s, '_>, name: &[u8]) -> Local<'s, v8::Private> {
-    let k = v8::String::new_from_one_byte(scope, name, v8::NewStringType::Internalized).unwrap();
-    v8::Private::for_api(scope, Some(k))
-}
 
 #[inline]
 pub(super) fn arr_obj<'s>(
@@ -157,7 +148,7 @@ pub(super) fn obs_state_of<'s>(
     val: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Array>> {
     let obj = as_obj(val)?;
-    let key = priv_key(scope, b"diting:obs_state");
+    let key = priv_key(scope, "diting:obs_state");
     as_arr(obj.get_private(scope, key)?)
 }
 
@@ -166,7 +157,7 @@ pub(super) fn sub_state_of<'s>(
     val: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Array>> {
     let obj = as_obj(val)?;
-    let key = priv_key(scope, b"diting:sub_state");
+    let key = priv_key(scope, "diting:sub_state");
     as_arr(obj.get_private(scope, key)?)
 }
 
@@ -212,7 +203,7 @@ pub(super) fn new_obs_with_proto<'s>(
     state.set_index(scope, OBS_PAYLOAD, payload);
     state.set_index(scope, OBS_ACTIVE_SUB, null_v);
     state.set_index(scope, OBS_OWNER_WIN, owner_win.unwrap_or(null_v));
-    let key = priv_key(scope, b"diting:obs_state");
+    let key = priv_key(scope, "diting:obs_state");
     let _ = obj.set_private(scope, key, state.into());
     obj
 }
@@ -410,7 +401,7 @@ pub(super) fn add_abort_algo<'s>(
     sig: Local<'_, v8::Object>,
     algo_fn: Local<'_, v8::Function>,
 ) -> Local<'s, v8::Array> {
-    let key = priv_key(scope, b"diting:abort_algos");
+    let key = priv_key(scope, "diting:abort_algos");
     let arr = sig
         .get_private(scope, key)
         .and_then(as_arr)
@@ -438,7 +429,7 @@ fn run_signal_abort_algos(
     sig: Local<'_, v8::Object>,
     reason: Local<'_, v8::Value>,
 ) -> bool {
-    let key = priv_key(scope, b"diting:abort_algos");
+    let key = priv_key(scope, "diting:abort_algos");
     let Some(arr) = sig.get_private(scope, key).and_then(as_arr) else {
         return true;
     };
@@ -574,7 +565,7 @@ pub(super) fn create_subscriber<'s>(
     st.set_index(scope, SUB_OBSERVERS, v8::Array::new(scope, 0).into());
     st.set_index(scope, SUB_OBS_STATE, obs_state.into());
     st.set_index(scope, SUB_OWNER_WIN, ow);
-    let key = priv_key(scope, b"diting:sub_state");
+    let key = priv_key(scope, "diting:sub_state");
     let _ = sub_obj.set_private(scope, key, st.into());
     Some((sub_obj, st))
 }
@@ -808,13 +799,6 @@ pub(super) fn subscriber_error(
         invoke_io_callback(scope, global, ow, io, IO_ERROR, Some(err), Some(err));
     }
 }
-
-webidl_cb!(pub(super) fn cb_subscriber_ctor(scope) {
-    throw_type_error(
-        scope,
-        "Failed to construct 'Subscriber': Illegal constructor",
-    );
-});
 
 // data: 0 = active, 1 = signal
 webidl_cb!(fn cb_sub_getter(scope, args, mut rv) {
@@ -1119,7 +1103,7 @@ pub(super) fn construct_observable<'s>(
     state.set_index(scope, OBS_PAYLOAD, cb.into());
     state.set_index(scope, OBS_ACTIVE_SUB, null_v);
     state.set_index(scope, OBS_OWNER_WIN, owner_win.unwrap_or(null_v));
-    let key = priv_key(scope, b"diting:obs_state");
+    let key = priv_key(scope, "diting:obs_state");
     let _ = this.set_private(scope, key, state.into());
     Some(this)
 }
@@ -1217,7 +1201,14 @@ pub fn install_observable(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8
         }
     }
 
-    if let Some(sub_ctor) = make_ctor(scope, cb_subscriber_ctor, "Subscriber", 0, None) {
+    let _cb_d_0: v8::Local<v8::Value> = super::v8_util::istr(scope, b"Subscriber").into();
+    if let Some(sub_ctor) = make_ctor(
+        scope,
+        super::v8_util::cb_illegal_ctor_named,
+        "Subscriber",
+        0,
+        Some(_cb_d_0),
+    ) {
         let sub_proto = v8::Object::new(scope);
         let pk = v8_str(scope, "prototype");
         let _ = sub_ctor.define_own_property(

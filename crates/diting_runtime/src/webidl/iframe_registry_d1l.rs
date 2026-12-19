@@ -10,26 +10,16 @@ use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str}
 use super::dom_shims_d1c::install_hidden_val;
 use super::dom_wrap_sel_d1h::mk_fn;
 use super::finalize_window::{
-    alloc_patch_slot as alloc_patch_val, make_native_fn, read_patch_slot as read_patch_val, RawCb,
+    alloc_patch_slot as alloc_patch_val, make_native_fn, read_patch_slot as read_patch_val,
 };
 use super::iframe_runner_d1l::cb_run_srcdoc_cb;
 use super::tail_dom_canvas::alloc_patch_slot;
 
-pub(crate) fn iframe_registry_d1l_external_refs() -> [RawCb; 11] {
-    [
-        cb_emit_frame_event,
-        cb_find_iframe_by_id,
-        cb_list_frames,
-        cb_frame_idx_get,
-        cb_register_iframe,
-        cb_register_iframes_in,
-        cb_prune_removed_frames,
-        cb_run_srcdoc_cb,
-        cb_iframe_vp_v2,
-        cb_iframe_box_v2,
-        cb_iframe_mql_matches_get,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_emit_frame_event, cb_find_iframe_by_id, cb_list_frames, cb_frame_idx_get,
+    cb_register_iframe, cb_register_iframes_in, cb_prune_removed_frames, cb_run_srcdoc_cb,
+    cb_iframe_vp_v2, cb_iframe_box_v2, cb_iframe_mql_matches_get,
+);
 
 // Shared state slot layout (Array len 4):
 // 0: _iframeRegistry Array
@@ -358,7 +348,7 @@ fn register_iframe_impl<'s>(
     }
 }
 
-fn frame_load_allowed(
+pub(super) fn frame_load_allowed(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     f: Local<'_, v8::Object>,
@@ -642,11 +632,7 @@ pub fn install_iframe_registry(scope: &mut v8::PinScope<'_, '_>, global: Local<'
     state.set_index(scope, 1, frame_regs.into());
     state.set_index(scope, 2, by_id.into());
     super::domcore_node_d2::cache_ir_state(scope, global, state);
-    if let Some(ops) = prop_obj(scope, global, "Deno")
-        .and_then(|d| get_prop(scope, d, "core"))
-        .and_then(as_obj)
-        .and_then(|c| get_prop(scope, c, "ops"))
-    {
+    if let Some(ops) = get_prop(scope, global, "_OPS") {
         state.set_index(scope, 3, ops);
     }
     let slot = alloc_patch_slot(scope, global, state.into());

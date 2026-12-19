@@ -5,25 +5,17 @@
 use super::audio_nodes_d1n::def_acc_on;
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::finalize_window::{
-    alloc_patch_slot, make_native_fn, new_weak_map, read_patch_slot, wm_get, wm_set, RawCb,
+    alloc_patch_slot, make_native_fn, new_weak_map, read_patch_slot, wm_get, wm_set,
 };
 use super::webgaps_core_d1n::install_webgaps_core;
 use super::webgaps_rtc_d1n::install_webgaps_rtc;
 use super::webrtc_media_d1n::{lift_slot, mk_op, read_op_arr};
 use v8::{Local, PropertyAttribute};
 
-pub(crate) fn webgaps_css_cookie_external_refs() -> [RawCb; 8] {
-    [
-        cb_hl_ctor,
-        cb_hl_member,
-        cb_reg_member,
-        cb_css_style_val_tostr,
-        cb_cookie_method,
-        cb_cookie_onchange,
-        cb_hl_foreach_step,
-        cb_reg_foreach_step,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_hl_ctor, cb_hl_member, cb_reg_member, cb_css_style_val_tostr, cb_cookie_method,
+    cb_cookie_onchange, cb_hl_foreach_step, cb_reg_foreach_step,
+);
 
 use super::convert::throw_type_error as throw_type_err;
 
@@ -916,16 +908,6 @@ fn install_css_highlights_and_cookiestore(
                     let os = mk_op(scope, global, slot, op);
                     if let Some(f) = make_native_fn(scope, cb_hl_member, name, nreq, Some(os)) {
                         let _ = call_global(scope, global, "_markNative", &[f.into()]);
-                        if nreq > 0 {
-                            super::finalize_ladders::mark_self_arity(
-                                scope,
-                                f,
-                                "Highlight",
-                                name,
-                                nreq as u8,
-                                false,
-                            );
-                        }
                         set_prop(scope, hp, name, f.into());
                     }
                 }

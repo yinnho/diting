@@ -4,7 +4,7 @@
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
 use super::convert::{throw_dom_exception, throw_type_error};
 use super::dom_shims_d1c::install_hidden_val;
-use super::finalize_window::{make_native_fn, RawCb};
+use super::finalize_window::make_native_fn;
 pub(crate) use super::html_controls_label_d1n::compute_ctrl_labels;
 use super::html_controls_label_d1n::{
     cb_ctrl_labels, cb_ctrl_len_acc, cb_label_form, parse_leading_pos_int, step_by,
@@ -13,18 +13,10 @@ use super::html_controls_sel_d1n::{cb_option_factory, cb_select_opt_acc, cb_text
 use super::value_families::{call_method, is_instance_of_global};
 use v8::{Local, PropertyAttribute};
 
-pub(crate) fn html_controls_d1n_external_refs() -> [RawCb; 8] {
-    [
-        cb_ctrl_form,
-        cb_ctrl_labels,
-        cb_ctrl_len_acc,
-        cb_input_acc,
-        cb_input_step,
-        cb_select_px_get,
-        cb_select_px_set,
-        cb_mark_user_edit,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_ctrl_form, cb_ctrl_labels, cb_ctrl_len_acc, cb_input_acc, cb_input_step,
+    cb_select_px_get, cb_select_px_set, cb_mark_user_edit,
+);
 
 use super::v8_util::{
     as_obj, idx_obj, parse_array_index as parse_select_idx, prop_fn, prop_obj, prop_str_lossy,
@@ -95,18 +87,11 @@ pub(super) fn input_type(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Obj
         .unwrap_or_else(|| "text".to_string())
 }
 
-fn bump_mutation_epoch(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
-    super::bootstrap_d2::bump_mutation_epoch(scope, global);
-}
+use super::bootstrap_d2::bump_mutation_epoch;
 
-pub(super) fn ops_obj<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-) -> Option<Local<'s, v8::Object>> {
-    prop_obj(scope, global, "_OPS")
-}
+pub(super) use super::domcore_node_d2::ops_obj;
 
-fn is_valid_input_type(raw: &str) -> bool {
+pub(super) fn is_valid_input_type(raw: &str) -> bool {
     matches!(
         raw,
         "hidden"
@@ -929,7 +914,6 @@ pub fn install_html_controls(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
         let k = v8_str(scope, "add");
         let _ = p_sel.define_own_property(scope, k.into(), f.into(), PropertyAttribute::NONE);
         let _ = call_global(scope, global, "__diting_markNative", &[f.into()]);
-        super::finalize_ladders::mark_self_arity(scope, f, "HTMLSelectElement", "add", 1, false);
     }
     let s19 = v8::Integer::new(scope, 19);
     if let Some(f) = make_native_fn(scope, cb_select_opt_acc, "remove", 0, Some(s19.into())) {
@@ -1013,10 +997,7 @@ pub fn install_html_controls(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
     def_acc(scope, oc, p_pr, "labels", labels_g, None);
 
     // Text-entry selection APIs on HTMLInputElement & HTMLTextAreaElement
-    for (proto, iface, ta_flag) in [
-        (p_in, "HTMLInputElement", 0),
-        (p_ta, "HTMLTextAreaElement", 16),
-    ] {
+    for (proto, ta_flag) in [(p_in, 0), (p_ta, 16)] {
         for (name, gop, sop) in [
             ("selectionStart", 0, 1),
             ("selectionEnd", 2, 3),
@@ -1044,11 +1025,6 @@ pub fn install_html_controls(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
                 let _ =
                     proto.define_own_property(scope, k.into(), f.into(), PropertyAttribute::NONE);
                 let _ = call_global(scope, global, "__diting_markNative", &[f.into()]);
-                if len > 0 {
-                    super::finalize_ladders::mark_self_arity(
-                        scope, f, iface, name, len as u8, false,
-                    );
-                }
             }
         }
     }

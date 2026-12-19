@@ -8,8 +8,7 @@
 use super::finalize::{obj_helpers, ObjHelpers};
 use super::finalize_window::{alloc_patch_slot, define_accessor, make_native_fn};
 use super::htmlelement_api::{
-    cb_aria_swallow_get, cb_aria_swallow_set, cb_const_get, cb_ht_call, cb_ht_get, cb_ht_set,
-    get_own_desc, has_own, install_on_handler,
+    cb_const_get, cb_ht_call, cb_ht_get, cb_ht_set, get_own_desc, has_own, install_on_handler,
 };
 use super::reflect::install_elem_reflector;
 use super::stylemap_api::install_stylemap_api;
@@ -367,8 +366,20 @@ pub fn install_htmlelement_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v
         "ariaLabelledByElements",
     ] {
         if !has_own(scope, el, name) {
-            let g = make_native_fn(scope, cb_aria_swallow_get, &format!("get {name}"), 0, None);
-            let s = make_native_fn(scope, cb_aria_swallow_set, &format!("set {name}"), 1, None);
+            let g = make_native_fn(
+                scope,
+                super::v8_util::cb_ret_null,
+                &format!("get {name}"),
+                0,
+                None,
+            );
+            let s = make_native_fn(
+                scope,
+                super::v8_util::cb_noop,
+                &format!("set {name}"),
+                1,
+                None,
+            );
             let k: Local<Name> = v8::String::new(scope, name).unwrap().into();
             define_accessor(scope, &h, el, k, g, s, true, true);
         }

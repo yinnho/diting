@@ -4,12 +4,10 @@
 
 pub(crate) use super::audio_ctx_live_d1n::install_audio_contexts;
 use super::audio_ctx_live_d1n::{cb_ac_acc_method, cb_ac_ctor, cb_oac_ctor_method};
-use super::audio_nodes_d1n::{
-    cb_audio_noop, ctx_bag, make_audio_listener, make_audio_node, make_audio_param,
-};
+use super::audio_nodes_d1n::{ctx_bag, make_audio_listener, make_audio_node, make_audio_param};
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
 use super::convert::throw_type_error;
-use super::finalize_window::{make_native_fn, read_patch_slot, RawCb};
+use super::finalize_window::{make_native_fn, read_patch_slot};
 use super::v8_util::{
     as_arr, as_obj, idx_i32, idx_obj, prop_fn, prop_obj, prop_str_lossy, prop_u32, set_prop_str,
     webidl_cb,
@@ -17,18 +15,10 @@ use super::v8_util::{
 use super::value_families::{call_method, object_create, reflect_construct};
 use v8::Local;
 
-pub(crate) fn audio_ctx_d1n_external_refs() -> [RawCb; 8] {
-    [
-        cb_ctx_statechange_mt,
-        cb_bac_ctor,
-        cb_bac_acc,
-        cb_bac_method,
-        cb_analyser_method,
-        cb_ac_ctor,
-        cb_ac_acc_method,
-        cb_oac_ctor_method,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_ctx_statechange_mt, cb_bac_ctor, cb_bac_acc, cb_bac_method, cb_analyser_method,
+    cb_ac_ctor, cb_ac_acc_method, cb_oac_ctor_method,
+);
 
 webidl_cb!(pub(super) fn cb_ctx_statechange_mt(scope, global, args, mut rv) {
     let Some(cfg) = as_arr(args.data()) else {
@@ -387,8 +377,8 @@ webidl_cb!(pub(super) fn cb_bac_method(scope, global, args, mut rv) {
             let dt = make_audio_param(scope, global, 0.0, None, None);
             let fl = v8::Boolean::new(scope, false);
             let z = v8::Integer::new(scope, 0);
-            let start = make_native_fn(scope, cb_audio_noop, "start", 0, None).unwrap();
-            let stop = make_native_fn(scope, cb_audio_noop, "stop", 0, None).unwrap();
+            let start = make_native_fn(scope, super::v8_util::cb_noop, "start", 0, None).unwrap();
+            let stop = make_native_fn(scope, super::v8_util::cb_noop, "stop", 0, None).unwrap();
             if let Some(n) = make_audio_node(
                 scope,
                 global,
@@ -456,8 +446,8 @@ webidl_cb!(pub(super) fn cb_bac_method(scope, global, args, mut rv) {
         }
         6 => {
             let off = make_audio_param(scope, global, 0.0, None, None);
-            let start = make_native_fn(scope, cb_audio_noop, "start", 0, None).unwrap();
-            let stop = make_native_fn(scope, cb_audio_noop, "stop", 0, None).unwrap();
+            let start = make_native_fn(scope, super::v8_util::cb_noop, "start", 0, None).unwrap();
+            let stop = make_native_fn(scope, super::v8_util::cb_noop, "stop", 0, None).unwrap();
             let nl = v8::null(scope);
             if let Some(n) = make_audio_node(
                 scope,
@@ -557,8 +547,8 @@ webidl_cb!(pub(super) fn cb_bac_method(scope, global, args, mut rv) {
             let sine = v8_str(scope, "sine");
             let freq = make_audio_param(scope, global, 440.0, None, None);
             let det = make_audio_param(scope, global, 0.0, None, None);
-            let start = make_native_fn(scope, cb_audio_noop, "start", 0, None).unwrap();
-            let stop = make_native_fn(scope, cb_audio_noop, "stop", 0, None).unwrap();
+            let start = make_native_fn(scope, super::v8_util::cb_noop, "start", 0, None).unwrap();
+            let stop = make_native_fn(scope, super::v8_util::cb_noop, "stop", 0, None).unwrap();
             let nl = v8::null(scope);
             if let Some(n) = make_audio_node(
                 scope,
@@ -591,8 +581,8 @@ webidl_cb!(pub(super) fn cb_bac_method(scope, global, args, mut rv) {
             let ox = make_audio_param(scope, global, 1.0, None, None);
             let oy = make_audio_param(scope, global, 0.0, None, None);
             let oz = make_audio_param(scope, global, 0.0, None, None);
-            let sp = make_native_fn(scope, cb_audio_noop, "setPosition", 0, None).unwrap();
-            let so = make_native_fn(scope, cb_audio_noop, "setOrientation", 0, None).unwrap();
+            let sp = make_native_fn(scope, super::v8_util::cb_noop, "setPosition", 0, None).unwrap();
+            let so = make_native_fn(scope, super::v8_util::cb_noop, "setOrientation", 0, None).unwrap();
             if let Some(n) = make_audio_node(
                 scope,
                 global,

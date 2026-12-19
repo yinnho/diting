@@ -10,12 +10,9 @@ use super::css_rules_d1m::{
     sync_rule_list_wrapper, unpack_op, unpack_slot,
 };
 use super::css_rules_parse_d1m::{scan_css, CssItem};
-use super::finalize_window::RawCb;
 use super::v8_util::{as_arr, prop_arr, prop_obj, prop_str_lossy, prop_u32, webidl_cb};
 
-pub(super) fn css_rules_keyframes_external_refs() -> [RawCb; 2] {
-    [cb_rule_method, cb_kf_length_get]
-}
+crate::webidl::v8_util::ext_refs!(pub(super) EXTERNAL_REFS => cb_rule_method, cb_kf_length_get);
 
 // ============================================================================
 // 1. Pure-Rust CSSStyleDeclaration value canonicalizers (moved from css_decl_d1h)

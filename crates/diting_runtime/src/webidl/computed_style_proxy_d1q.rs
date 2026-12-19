@@ -12,9 +12,7 @@ use super::computed_style_d1q::{
     cb_cs_lookup_fn, get_snapshot_obj, is_empty_computed_style, lookup_prop, normalize_pseudo_elt,
     refresh_rendered_for_ctx,
 };
-use super::computed_style_norm_d1q::{
-    cb_cs_get_prop_prio, cb_cs_px_set, cb_cs_readonly_throw, parse_canonical_uint,
-};
+use super::computed_style_norm_d1q::{cb_cs_px_set, cb_cs_readonly_throw, parse_canonical_uint};
 use super::computed_style_tables_d1q::COMPUTED_PROPS_KEBAB;
 use super::crypto_keys_d1p::{set_bool, set_str};
 use super::dom_shims_d1c::install_hidden_val;
@@ -165,7 +163,7 @@ webidl_cb!(pub(super) fn cb_cs_px_get(scope, args, mut rv) {
             return;
         }
         "getPropertyPriority" => {
-            if let Some(f) = v8::Function::builder_raw(cb_cs_get_prop_prio)
+            if let Some(f) = v8::Function::builder_raw(super::v8_util::cb_ret_empty_str)
                 .constructor_behavior(v8::ConstructorBehavior::Throw)
                 .build(scope)
             {
@@ -439,14 +437,6 @@ pub fn install_computed_style(scope: &mut v8::PinScope<'_, '_>, global: Local<'_
 
     if let Some(fn_v) = make_native_fn(scope, cb_get_computed_style, "getComputedStyle", 1, None) {
         set_prop(scope, global, "getComputedStyle", fn_v.into());
-        super::finalize_ladders::mark_self_arity(
-            scope,
-            fn_v,
-            "Window",
-            "getComputedStyle",
-            1,
-            false,
-        );
     }
 }
 

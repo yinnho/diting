@@ -8,25 +8,14 @@ use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str}
 use super::clone_worker_d1h::structured_clone_with_transfer_ports;
 use super::dom_shims_d1c::install_hidden_val;
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_ctor, mk_fn};
-use super::finalize_window::{make_native_fn, wm_get, wm_set, RawCb};
+use super::finalize_window::{make_native_fn, wm_get, wm_set};
 use super::tail_dom_canvas::{alloc_patch_slot, new_wm};
 
-pub(crate) fn message_port_d1k_external_refs() -> [RawCb; 12] {
-    [
-        cb_mp_ctor,
-        cb_mp_on_get,
-        cb_mp_on_set,
-        cb_mp_method,
-        cb_mc_ctor,
-        cb_mp_default_deliver,
-        cb_mp_macrotask_deliver,
-        cb_mp_arm_run,
-        cb_mp_new_pair,
-        cb_mp_sweep,
-        cb_mp_recover_wrap,
-        cb_mp_interval_sweep,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_mp_ctor, cb_mp_on_get, cb_mp_on_set, cb_mp_method, cb_mc_ctor, cb_mp_default_deliver,
+    cb_mp_macrotask_deliver, cb_mp_arm_run, cb_mp_new_pair, cb_mp_sweep, cb_mp_recover_wrap,
+    cb_mp_interval_sweep,
+);
 
 const STALL_MS: f64 = 5000.0;
 
@@ -1099,9 +1088,6 @@ pub fn install_message_port(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, 
         let d: Local<v8::Value> = v8::Integer::new(scope, (slot << 2) | k).into();
         let f = mk_fn(scope, cb_mp_method, name, len, d);
         set_prop(scope, mp_proto, name, f.into());
-        if k == 0 {
-            super::finalize_ladders::mark_self_arity(scope, f, "MessagePort", name, 1, false);
-        }
     }
     if let Some(oc) = prop_obj(scope, global, "Object") {
         let sym = v8::Symbol::get_to_string_tag(scope);

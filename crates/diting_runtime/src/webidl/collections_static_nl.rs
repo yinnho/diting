@@ -6,16 +6,16 @@ use super::collections_api::{lookup_controls, slot_arr, store_slot};
 use super::convert::{dom_string, illegal_invocation, unsigned_long};
 use super::finalize::obj_helpers;
 use super::finalize_window::{
-    define_accessor, make_native_fn, make_native_fn_fast, read_patch_slot, wm_get, RawCb,
-    SyncCFunction, SyncCFunctionInfo,
+    define_accessor, make_native_fn, make_native_fn_fast, read_patch_slot, wm_get, SyncCFunction,
+    SyncCFunctionInfo,
 };
 use super::v8_util::{as_arr, as_obj, idx_obj, istr, webidl_cb};
 use super::value_families::{call_method, define_method_on, push_hide_list, require_args};
 use v8::{Local, Name, PropertyAttribute};
 
-pub(crate) fn collections_static_nl_external_refs() -> [RawCb; 3] {
-    [cb_static_nl_make, cb_static_nl_len, cb_static_nl_item]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_static_nl_make, cb_static_nl_len, cb_static_nl_item,
+);
 
 fn static_nl_len_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
     let k = v8::String::new_from_one_byte(

@@ -6,24 +6,16 @@ use super::audio_ctx_d1n::install_audio_contexts;
 use super::audio_nodes_d1n::{def_acc_on, make_audio_node, make_audio_param, st_wm, ST_OAC_EV_BUF};
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
 use super::convert::{throw_dom_exception, throw_type_error};
-use super::finalize_window::{make_native_fn, wm_get, wm_set, RawCb};
+use super::finalize_window::{make_native_fn, wm_get, wm_set};
 use super::value_families::{
     build_sub_iface, call_method, is_instance_of_global, reflect_construct, seal_iface,
 };
 use v8::{Local, PropertyAttribute};
 
-pub(crate) fn audio_speech_d1n_external_refs() -> [RawCb; 8] {
-    [
-        cb_oac_ev_ctor,
-        cb_oac_ev_buf_check,
-        cb_oac_ev_rendered_buf,
-        cb_biquad_ctor,
-        cb_iir_ctor,
-        cb_audio_filter_noop,
-        cb_speech_method,
-        cb_speech_timer,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_oac_ev_ctor, cb_oac_ev_buf_check, cb_oac_ev_rendered_buf, cb_biquad_ctor, cb_iir_ctor,
+    cb_speech_method, cb_speech_timer,
+);
 
 const VOICES: &[(&str, &str, bool, bool)] = &[
     ("Alex", "en-US", true, true),
@@ -105,8 +97,6 @@ const VOICES: &[(&str, &str, bool, bool)] = &[
     ("Google 粤語（香港）", "zh-HK", false, false),
     ("Google闽南话（台湾）", "zh-TW", false, false),
 ];
-
-unsafe extern "C" fn cb_audio_filter_noop(_info: *const v8::FunctionCallbackInfo) {}
 
 webidl_cb!(fn cb_oac_ev_buf_check(scope, global, args, mut rv) {
     let raw = args.get(0);
@@ -275,7 +265,7 @@ webidl_cb!(fn cb_biquad_ctor(scope, global, args, mut rv) {
     let q = make_audio_param(scope, global, 1.0, None, None);
     let det = make_audio_param(scope, global, 0.0, None, None);
     let gain = make_audio_param(scope, global, 0.0, Some(-40.0), Some(40.0));
-    let gfr = make_native_fn(scope, cb_audio_filter_noop, "getFrequencyResponse", 0, None).unwrap();
+    let gfr = make_native_fn(scope, super::v8_util::cb_noop, "getFrequencyResponse", 0, None).unwrap();
     if let Some(o) = make_audio_node(
         scope,
         global,
@@ -844,9 +834,13 @@ pub fn install_audio_and_speech(scope: &mut v8::PinScope<'_, '_>, global: Local<
         cb_iir_ctor,
         Some(slot),
     ) {
-        if let Some(f) =
-            make_native_fn(scope, cb_audio_filter_noop, "getFrequencyResponse", 3, None)
-        {
+        if let Some(f) = make_native_fn(
+            scope,
+            super::v8_util::cb_noop,
+            "getFrequencyResponse",
+            3,
+            None,
+        ) {
             let k = v8_str(scope, "getFrequencyResponse");
             let _ = proto.define_own_property(scope, k.into(), f.into(), PropertyAttribute::NONE);
         }

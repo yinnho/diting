@@ -184,7 +184,15 @@ fn is_valid_mod_param_ident(s: &str) -> bool {
     {
         return false;
     }
-    !matches!(
+    !is_js_reserved_word(s)
+        && !matches!(
+            s,
+            "arguments" | "eval" | "__import_meta" | "__worker_import" | "__exports"
+        )
+}
+
+pub(crate) fn is_js_reserved_word(s: &str) -> bool {
+    matches!(
         s,
         "await"
             | "break"
@@ -226,11 +234,6 @@ fn is_valid_mod_param_ident(s: &str) -> bool {
             | "while"
             | "with"
             | "yield"
-            | "arguments"
-            | "eval"
-            | "__import_meta"
-            | "__worker_import"
-            | "__exports"
     )
 }
 
@@ -628,8 +631,6 @@ fn run_srcdoc_step(
     let mut slen = prop_u32(scope, scripts, "length").unwrap_or(0);
     let mut idx = idx_u32(scope, rctx, 8).unwrap_or(0);
 
-    let k_type = v8_str(scope, "type");
-    let k_nomod = v8_str(scope, "nomodule");
     let k_src = v8_str(scope, "src");
 
     while idx < slen {
@@ -645,35 +646,12 @@ fn run_srcdoc_step(
         {
             continue;
         }
-        let ty = call_method(scope, s, "getAttribute", &[k_type.into()])
-            .filter(|v| v.boolean_value(scope))
-            .map(|v| v.to_rust_string_lossy(scope).trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "text/javascript".to_string());
-        if ty == "importmap" {
-            set_prop_bool(scope, s, "_ditingIframeScriptStarted", true);
-            let tc_str = get_prop(scope, s, "textContent")
-                .filter(|v| v.boolean_value(scope))
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
-            super::iframe_scripts_d1l::register_iframe_import_map(scope, doc, &base, &tc_str);
+        let Some(is_mod) = super::iframe_scripts_d1l::classify_iframe_script(scope, doc, s, &base)
+        else {
             continue;
-        }
-        if !matches!(
-            ty.as_str(),
-            "text/javascript" | "module" | "application/javascript" | "application/ecmascript"
-        ) {
-            continue;
-        }
-        if ty != "module"
-            && call_method(scope, s, "hasAttribute", &[k_nomod.into()])
-                .is_some_and(|v| v.boolean_value(scope))
-        {
-            continue;
-        }
+        };
         set_prop_bool(scope, s, "_ditingIframeScriptStarted", true);
         isc::stamp_script_prep_doc(scope, global, s, Some(doc));
-        let is_mod = ty == "module";
         let src_attr = call_method(scope, s, "getAttribute", &[k_src.into()])
             .filter(|v| v.boolean_value(scope))
             .map(|v| v8_str(scope, &v.to_rust_string_lossy(scope)));

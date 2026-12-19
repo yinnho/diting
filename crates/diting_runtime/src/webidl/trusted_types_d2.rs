@@ -7,6 +7,7 @@ use std::cell::Cell;
 use super::blob_form_d1e::{get_prop, set_prop, v8_str};
 use super::convert::throw_type_error;
 use super::html_insert_d1l::{read_tt_kind, read_tt_val_string, read_tt_val_v8_str};
+pub(super) use super::v8_util::priv_key;
 use super::v8_util::{
     as_obj, as_str, idx_obj, prop_bool, prop_fn, prop_map, prop_obj, prop_str, prop_u32,
 };
@@ -58,11 +59,6 @@ pub(crate) enum EvalDefaultPolicyResult {
     Allowed(String),
     Rejected,
     Threw,
-}
-
-pub(super) fn priv_key<'s>(scope: &mut v8::PinScope<'s, '_>, name: &str) -> Local<'s, v8::Private> {
-    let k = v8_str(scope, name);
-    v8::Private::for_api(scope, Some(k))
 }
 
 pub(crate) fn get_crypto_nonce_slot<'s>(

@@ -11,7 +11,6 @@
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
 use super::convert::throw_type_error;
 use super::dom_shims_d1c::install_hidden_val as def_hidden_prop;
-use super::finalize_window::RawCb;
 use super::navigator_subs_d1m::{
     cb_locks_then, cb_sub_method, cb_sw_reg_catch, cb_sw_reg_then, fp_rand, new_dom_exception,
     promise_reject, promise_resolve,
@@ -24,8 +23,8 @@ pub(super) use super::v8_util::get_slot;
 
 pub(super) use super::v8_util::mk_i32_fn as mk_fn;
 use super::v8_util::{
-    as_arr, as_fn, as_obj, idx_obj, idx_str, idx_str_lossy, prop_fn, prop_obj, prop_str_lossy,
-    set_prop_str, webidl_cb,
+    as_arr, as_fn, as_obj, idx_obj, idx_str, idx_str_lossy, pack_data, prop_fn, prop_obj,
+    prop_str_lossy, set_prop_str, unpack_op, unpack_slot, webidl_cb,
 };
 
 // Anchor updated deterministically by `tools/apply_chrome_target.py` from `chrome-target.toml`.
@@ -170,36 +169,10 @@ const NAV_PROTO_ORDER: &[&str] = &[
     "unregisterProtocolHandler",
 ];
 
-// Pack (slot, idx) into a 30-bit Smi: (slot << 8) | (idx & 0xFF)
-#[inline]
-fn pack_data(slot: i32, idx: i32) -> i32 {
-    (slot << 8) | (idx & 0xFF)
-}
-
-#[inline]
-fn unpack_slot(packed: i32) -> i32 {
-    packed >> 8
-}
-
-#[inline]
-fn unpack_idx(packed: i32) -> i32 {
-    packed & 0xFF
-}
-
-pub(crate) fn navigator_persona_d1m_external_refs() -> [RawCb; 10] {
-    [
-        cb_navigator_ctor,
-        cb_nav_proto_get,
-        cb_store_dynamic_get,
-        cb_nav_set,
-        cb_nav_method,
-        cb_sub_method,
-        cb_sw_reg_then,
-        cb_sw_reg_catch,
-        cb_locks_then,
-        cb_noop_catch,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_navigator_ctor, cb_nav_proto_get, cb_store_dynamic_get, cb_nav_set, cb_nav_method,
+    cb_sub_method, cb_sw_reg_then, cb_sw_reg_catch, cb_locks_then,
+);
 
 fn is_instance_of(
     scope: &mut v8::PinScope<'_, '_>,
@@ -257,7 +230,7 @@ webidl_cb!(fn cb_nav_proto_get(scope, global, args, mut rv) {
     }
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let slot = unpack_slot(packed);
-    let idx = unpack_idx(packed) as usize;
+    let idx = unpack_op(packed) as usize;
     let Some(name) = NAV_ATTR_NAMES.get(idx) else {
         return;
     };
@@ -291,7 +264,7 @@ webidl_cb!(fn cb_nav_proto_get(scope, global, args, mut rv) {
 webidl_cb!(fn cb_store_dynamic_get(scope, args, mut rv) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let slot = unpack_slot(packed);
-    let kind = unpack_idx(packed);
+    let kind = unpack_op(packed);
     let global = scope.get_current_context().global(scope);
 
     match kind {
@@ -559,7 +532,7 @@ webidl_cb!(fn cb_nav_method(scope, args, mut rv) {
                 if let Some(p) = promise_resolve(scope, global, fp) {
                     if let Some(po) = as_obj(p) {
                         if let Some(cf) = prop_fn(scope, po, "catch") {
-                            let noop = mk_fn(scope, cb_noop_catch, "", 0, 0);
+                            let noop = mk_fn(scope, super::v8_util::cb_noop, "", 0, 0);
                             let _ = cf.call(scope, po.into(), &[noop.into()]);
                         }
                     }
@@ -635,8 +608,6 @@ webidl_cb!(fn cb_nav_method(scope, args, mut rv) {
         _ => {}
     }
 });
-
-unsafe extern "C" fn cb_noop_catch(_info: *const v8::FunctionCallbackInfo) {}
 
 fn def_store_getter(
     scope: &mut v8::PinScope<'_, '_>,
@@ -948,36 +919,26 @@ pub fn install_navigator_persona(scope: &mut v8::PinScope<'_, '_>, global: Local
     }
 
     // Install methods on Navigator.prototype
-    let methods: &[(&str, i32, i32, u8, bool)] = &[
-        ("getGamepads", 0, 0, 0, false),
-        ("javaEnabled", 0, 1, 0, false),
-        ("sendBeacon", 2, 2, 1, false),
-        ("vibrate", 0, 10, 1, false),
-        ("canShare", 0, 1, 0, false),
-        ("share", 0, 3, 0, false),
-        ("clearAppBadge", 0, 4, 0, false),
-        ("getBattery", 0, 5, 0, false),
-        ("getUserMedia", 0, 11, 3, false),
-        ("requestMIDIAccess", 0, 3, 0, false),
-        ("requestMediaKeySystemAccess", 0, 6, 2, true),
-        ("setAppBadge", 0, 4, 0, false),
-        ("webkitGetUserMedia", 2, 7, 3, false),
-        ("getInstalledRelatedApps", 0, 8, 0, false),
-        ("registerProtocolHandler", 0, 9, 2, false),
-        ("unregisterProtocolHandler", 0, 12, 2, false),
+    let methods: &[(&str, i32, i32)] = &[
+        ("getGamepads", 0, 0),
+        ("javaEnabled", 0, 1),
+        ("sendBeacon", 2, 2),
+        ("vibrate", 0, 10),
+        ("canShare", 0, 1),
+        ("share", 0, 3),
+        ("clearAppBadge", 0, 4),
+        ("getBattery", 0, 5),
+        ("getUserMedia", 0, 11),
+        ("requestMIDIAccess", 0, 3),
+        ("requestMediaKeySystemAccess", 0, 6),
+        ("setAppBadge", 0, 4),
+        ("webkitGetUserMedia", 2, 7),
+        ("getInstalledRelatedApps", 0, 8),
+        ("registerProtocolHandler", 0, 9),
+        ("unregisterProtocolHandler", 0, 12),
     ];
-    for &(m, arity, kind, min_args, is_promise) in methods {
+    for &(m, arity, kind) in methods {
         let f = mk_fn(scope, cb_nav_method, m, arity, kind);
-        if min_args > 0 {
-            super::finalize_ladders::mark_self_arity(
-                scope,
-                f,
-                "Navigator",
-                m,
-                min_args,
-                is_promise,
-            );
-        }
         let k = v8_str(scope, m);
         let mut desc = v8::PropertyDescriptor::new_from_value_writable(f.into(), true);
         desc.set_enumerable(true);

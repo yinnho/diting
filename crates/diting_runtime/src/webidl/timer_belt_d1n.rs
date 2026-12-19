@@ -4,10 +4,10 @@
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
 use super::convert::throw_type_error;
 use super::dom_shims_d1c::install_hidden_val;
-use super::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot, RawCb};
+use super::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot};
 use super::timer_wheel_d1n::{
-    cb_tb_noop, mt_arm, mt_qlen, now_ms, run_as_macrotask, sc_bool, sc_f64, sc_idx_i32,
-    sc_set_bool, sc_set_f64, sc_set_idx_i32, schedule_after, st_arr, st_obj, st_vec, timer_align,
+    mt_arm, mt_qlen, now_ms, run_as_macrotask, sc_bool, sc_f64, sc_idx_i32, sc_set_bool,
+    sc_set_f64, sc_set_idx_i32, schedule_after, st_arr, st_obj, st_vec, timer_align,
     timer_arm_next, timer_pop, SC_TIMER_NESTING, ST_CLEARED, ST_FETCH_REPORTED, ST_FETCH_RING,
     ST_HEAP, ST_INTERVALS, ST_MT_QUEUE, ST_NOOP, ST_SCALARS, ST_SLOW_RING,
 };
@@ -19,17 +19,10 @@ use super::v8_util::{
 use super::value_families::call_method;
 use v8::Local;
 
-pub(crate) fn timer_belt_d1n_external_refs() -> [RawCb; 7] {
-    [
-        cb_tb_global_fn,
-        cb_tb_timer_api,
-        cb_tb_str_eval,
-        cb_tb_raf_caf,
-        cb_tb_queue_mt,
-        cb_tb_run_mt,
-        cb_tb_live_acc,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_tb_global_fn, cb_tb_timer_api, cb_tb_str_eval, cb_tb_raf_caf, cb_tb_queue_mt,
+    cb_tb_run_mt, cb_tb_live_acc,
+);
 
 fn timer_belt_slot_priv_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
     let k = v8::String::new_from_one_byte(
@@ -1054,7 +1047,7 @@ pub fn install_timer_belt(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
     let slot_pk = timer_belt_slot_priv_key(scope);
     let _ = global.set_private(scope, slot_pk, slot_v);
 
-    if let Some(nf) = make_native_fn(scope, cb_tb_noop, "", 0, None) {
+    if let Some(nf) = make_native_fn(scope, super::v8_util::cb_noop, "", 0, None) {
         st.set_index(scope, ST_NOOP, nf.into());
     }
 
@@ -1087,9 +1080,6 @@ pub fn install_timer_belt(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
         if let Some(f) = make_native_fn(scope, cb_tb_timer_api, name, len, Some(packed.into())) {
             set_prop(scope, global, name, f.into());
             let _ = call_global(scope, global, "__diting_markNative", &[f.into()]);
-            if op == 0 || op == 2 {
-                super::finalize_ladders::mark_self_arity(scope, f, "Window", name, 1, false);
-            }
         }
     }
 
@@ -1106,14 +1096,6 @@ pub fn install_timer_belt(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
     ) {
         set_prop(scope, global, "requestAnimationFrame", raf.into());
         let _ = call_global(scope, global, "__diting_markNative", &[raf.into()]);
-        super::finalize_ladders::mark_self_arity(
-            scope,
-            raf,
-            "Window",
-            "requestAnimationFrame",
-            1,
-            false,
-        );
     }
     if let Some(wraf) = make_native_fn(
         scope,
@@ -1124,14 +1106,6 @@ pub fn install_timer_belt(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
     ) {
         set_prop(scope, global, "webkitRequestAnimationFrame", wraf.into());
         let _ = call_global(scope, global, "__diting_markNative", &[wraf.into()]);
-        super::finalize_ladders::mark_self_arity(
-            scope,
-            wraf,
-            "Window",
-            "webkitRequestAnimationFrame",
-            1,
-            false,
-        );
     }
     if let Some(caf) = make_native_fn(
         scope,
@@ -1142,27 +1116,11 @@ pub fn install_timer_belt(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
     ) {
         set_prop(scope, global, "cancelAnimationFrame", caf.into());
         let _ = call_global(scope, global, "__diting_markNative", &[caf.into()]);
-        super::finalize_ladders::mark_self_arity(
-            scope,
-            caf,
-            "Window",
-            "cancelAnimationFrame",
-            1,
-            false,
-        );
     }
     let has_qm = prop_bool(scope, global, "queueMicrotask");
     if !has_qm {
         if let Some(qm) = make_native_fn(scope, cb_tb_queue_mt, "queueMicrotask", 1, None) {
             set_prop(scope, global, "queueMicrotask", qm.into());
-            super::finalize_ladders::mark_self_arity(
-                scope,
-                qm,
-                "Window",
-                "queueMicrotask",
-                1,
-                false,
-            );
         }
     }
     if let Some(qm) = get_prop(scope, global, "queueMicrotask") {

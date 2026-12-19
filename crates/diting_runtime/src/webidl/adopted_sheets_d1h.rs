@@ -1190,16 +1190,6 @@ pub fn install_adopted_sheets(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
             d.set_configurable(true);
             let _ = cs_proto.define_property(scope, k.into(), &d);
             let _ = call_global(scope, global, "_markNative", &[wrapped.into()]);
-            if op >= 0 {
-                super::finalize_ladders::mark_self_arity(
-                    scope,
-                    wrapped,
-                    "CSSStyleSheet",
-                    name,
-                    1,
-                    op == 2,
-                );
-            }
         }
     }
 

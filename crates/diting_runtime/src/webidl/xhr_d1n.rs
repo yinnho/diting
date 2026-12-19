@@ -8,7 +8,7 @@
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::finalize_window::{
-    alloc_patch_slot, make_native_fn, new_weak_map, read_patch_slot, wm_get, wm_set, RawCb,
+    alloc_patch_slot, make_native_fn, new_weak_map, read_patch_slot, wm_get, wm_set,
 };
 use super::value_families::{build_sub_iface, seal_iface};
 use super::xhr_gate_d1n::{
@@ -30,19 +30,10 @@ const XHR_CONSTS: [(&str, i32); 5] = [
     ("DONE", 4),
 ];
 
-pub(crate) fn xhr_external_refs() -> Vec<RawCb> {
-    vec![
-        cb_xhret_ctor,
-        cb_xhr_ctor,
-        cb_xhr_method,
-        cb_xhr_timeout_timer,
-        cb_xhr_resp_then,
-        cb_xhr_body_then,
-        cb_xhr_resp_catch,
-        cb_xhr_hdr_foreach,
-        cb_xhr_event_handler,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_xhr_ctor, cb_xhr_method, cb_xhr_timeout_timer, cb_xhr_resp_then, cb_xhr_body_then,
+    cb_xhr_resp_catch, cb_xhr_hdr_foreach, cb_xhr_event_handler,
+);
 
 fn xhr_upload_brand_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
     let k = v8_str(scope, "diting:xhr_upload_brand");
@@ -248,10 +239,6 @@ pub(super) fn header_ci(
 }
 
 pub(super) use super::xhr_helpers_d1n::xhr_query_in_doc_charset;
-
-webidl_cb!(fn cb_xhret_ctor(scope) {
-    super::convert::throw_type_error(scope, "Illegal constructor");
-});
 
 webidl_cb!(fn cb_xhr_ctor(scope, args) {
     if !args.is_construct_call() {
@@ -963,7 +950,7 @@ pub fn install_xhr(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Objec
         "XMLHttpRequestEventTarget",
         0,
         "EventTarget",
-        cb_xhret_ctor,
+        super::dispatch::cb_illegal_ctor,
         None,
     ) {
         seal_iface(scope, et_ctor, et_proto);
@@ -1014,16 +1001,6 @@ pub fn install_xhr(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Objec
                     proto.define_own_property(scope, k.into(), f.into(), PropertyAttribute::NONE);
                 if mark {
                     let _ = call_global(scope, global, "_markNative", &[f.into()]);
-                }
-                if matches!(op, 0 | 1 | 2 | 4) {
-                    super::finalize_ladders::mark_self_arity(
-                        scope,
-                        f,
-                        "XMLHttpRequest",
-                        name,
-                        len as u8,
-                        false,
-                    );
                 }
             }
         }

@@ -73,11 +73,6 @@ pub(crate) fn snapshot_bytes() -> &'static [u8] {
     SNAPSHOT
 }
 
-#[cfg(test)]
-pub(crate) fn method_ladders_wrapped() -> &'static [(&'static str, &'static str)] {
-    snapshot_blob::METHOD_LADDERS_WRAPPED
-}
-
 pub(crate) fn install_worker_heap_guard(
     vm: &mut Vm,
     isolate_handle: IsolateHandle,

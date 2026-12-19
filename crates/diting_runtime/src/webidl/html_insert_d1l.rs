@@ -17,16 +17,10 @@ use super::v8_util::{
     prop_fn, prop_i32, prop_obj, prop_str_lossy, prop_u32, webidl_cb,
 };
 
-pub(crate) fn html_insert_d1l_external_refs() -> [RawCb; 6] {
-    [
-        cb_html_sync_insert,
-        cb_html_stream_open,
-        cb_html_stream_write,
-        cb_doc_parse_html,
-        cb_tt_create,
-        cb_tt_to_string,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_html_sync_insert, cb_html_stream_open, cb_html_stream_write, cb_doc_parse_html,
+    cb_tt_create, cb_tt_to_string,
+);
 
 const BLOCKED_TAGS: &[&str] = &["script", "iframe", "object", "embed", "base", "frame"];
 const URL_ATTRS: &[&str] = &["href", "cite", "src", "action", "formaction"];

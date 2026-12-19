@@ -12,7 +12,7 @@ use super::blob_form_d1e::{
 };
 use super::convert::{throw_type_error, usv_string};
 use super::dom_shims_d1c::install_hidden_val;
-use super::finalize_window::{make_native_fn, RawCb};
+use super::finalize_window::make_native_fn;
 use super::tail_chrome157::make_ctor;
 use super::tail_dom_canvas::define_method_on;
 use super::v8_util::{
@@ -20,38 +20,14 @@ use super::v8_util::{
 };
 use std::collections::HashMap;
 
-pub(crate) fn transfer_usp_d1e_external_refs() -> [RawCb; 28] {
-    [
-        cb_dt_ctor,
-        cb_dt_drop_effect_get,
-        cb_dt_drop_effect_set,
-        cb_dt_effect_allowed_get,
-        cb_dt_effect_allowed_set,
-        cb_dt_types_get,
-        cb_dt_files_get,
-        cb_dt_items_get,
-        cb_dt_set_drag_image,
-        cb_hexv,
-        cb_usp_ctor,
-        cb_usp_decode,
-        cb_usp_parse_string,
-        cb_usp_set_from_string,
-        cb_usp_notify,
-        cb_usp_append,
-        cb_usp_get,
-        cb_usp_get_all,
-        cb_usp_set,
-        cb_usp_delete,
-        cb_usp_has,
-        cb_usp_sort,
-        cb_usp_size_get,
-        cb_usp_to_string,
-        cb_usp_for_each,
-        cb_usp_entries,
-        cb_usp_keys,
-        cb_usp_values,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_dt_ctor, cb_dt_drop_effect_get, cb_dt_drop_effect_set, cb_dt_effect_allowed_get,
+    cb_dt_effect_allowed_set, cb_dt_types_get, cb_dt_files_get, cb_dt_items_get,
+    cb_dt_set_drag_image, cb_hexv, cb_usp_ctor, cb_usp_decode, cb_usp_parse_string,
+    cb_usp_set_from_string, cb_usp_notify, cb_usp_append, cb_usp_get, cb_usp_get_all,
+    cb_usp_set, cb_usp_delete, cb_usp_has, cb_usp_sort, cb_usp_size_get, cb_usp_to_string,
+    cb_usp_for_each, cb_usp_entries, cb_usp_keys, cb_usp_values,
+);
 
 // ============================================================================
 // 3. data_transfer.js
@@ -235,14 +211,6 @@ pub fn install_data_transfer(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
     def_named_accessor(scope, proto, "files", Some(cb_dt_files_get), None);
     def_named_accessor(scope, proto, "items", Some(cb_dt_items_get), None);
     define_method_on(scope, proto, "setDragImage", cb_dt_set_drag_image, 0, None);
-    super::finalize_ladders::mark_proto_self_arity(
-        scope,
-        proto,
-        "DataTransfer",
-        "setDragImage",
-        3,
-        false,
-    );
     define_to_string_tag_getter(scope, global, proto, "DataTransfer");
     set_prop(scope, global, "DataTransfer", ctor.into());
 }
@@ -989,20 +957,6 @@ pub fn install_url_search_params(scope: &mut v8::PinScope<'_, '_>, global: Local
     define_method_on(scope, proto, "entries", cb_usp_entries, 0, None);
     define_method_on(scope, proto, "keys", cb_usp_keys, 0, None);
     define_method_on(scope, proto, "values", cb_usp_values, 0, None);
-    super::finalize_ladders::mark_proto_self_arity_batch(
-        scope,
-        proto,
-        "URLSearchParams",
-        &[
-            ("append", 2, false),
-            ("get", 1, false),
-            ("getAll", 1, false),
-            ("set", 2, false),
-            ("delete", 1, false),
-            ("has", 1, false),
-            ("forEach", 1, false),
-        ],
-    );
 
     if let Some(entries_fn) = get_prop(scope, proto, "entries") {
         let sym = v8::Symbol::get_iterator(scope);

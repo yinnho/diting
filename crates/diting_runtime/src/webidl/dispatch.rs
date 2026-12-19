@@ -21,6 +21,12 @@ type RawCb = unsafe extern "C" fn(*const FunctionCallbackInfo);
 
 /// Fixed external references for the entire WebIDL binding kernel.
 /// Append-only contract: never reorder or remove entries once snapshotted.
+macro_rules! extend_mod_refs {
+    ($refs:ident; $($m:ident),* $(,)?) => {
+        $($refs.extend_from_slice(super::$m::EXTERNAL_REFS);)*
+    };
+}
+
 pub fn external_refs() -> Vec<v8::ExternalReference> {
     let mut refs: Vec<RawCb> = vec![
         cb_ctor as RawCb,
@@ -35,205 +41,70 @@ pub fn external_refs() -> Vec<v8::ExternalReference> {
         cb_stub_promise as RawCb,
         super::finalize::cb_reorder_window as RawCb,
     ];
+    refs.extend_from_slice(super::v8_util::EXTERNAL_REFS);
     refs.extend(super::finalize_window::window_external_refs());
-    refs.extend(super::finalize_ladders::ladder_external_refs());
-    refs.extend(super::finalize_patches::slot_external_refs());
-    refs.extend(super::finalize_surface::surface_external_refs());
-    refs.extend(super::finalize_sweeps::sweep_external_refs());
-    refs.extend(super::reflect::reflect_external_refs());
-    refs.extend(super::event_subclasses::event_sub_external_refs());
-    refs.extend(super::value_families::value_family_external_refs());
-    refs.extend(super::media_rtc_values::media_rtc_external_refs());
-    refs.extend(super::canvas_api::canvas_api_external_refs());
-    refs.extend(super::notification_api::notification_external_refs());
-    refs.extend(super::sensor_api::sensor_external_refs());
-    refs.extend(super::editctx_api::editctx_external_refs());
-    refs.extend(super::storage_api::storage_external_refs());
-    refs.extend(super::fontface_api::fontface_external_refs());
-    refs.extend(super::fontface_api::fontface_extra_external_refs());
-    refs.extend(super::treewalker_api::treewalker_external_refs());
-    refs.extend(super::speech_api::speech_external_refs());
-    refs.extend(super::intersection_api::intersection_external_refs());
-    refs.extend(super::dom_patches_api::dom_patches_external_refs());
-    refs.extend(super::collections_api::collections_external_refs());
-    refs.extend(super::docmisc_api::docmisc_external_refs());
-    refs.extend(super::attributes_api::attributes_external_refs());
-    refs.extend(super::xpath_api::xpath_external_refs());
-    refs.extend(super::uievent_api::uievent_external_refs());
-    refs.extend(super::headers_api::headers_external_refs());
-    refs.extend(super::fetchbody::fetchbody_external_refs());
-    refs.extend(super::request_api::request_external_refs());
-    refs.extend(super::fetchapi_api::fetchapi_external_refs());
-    refs.extend(super::anim_effect::anim_effect_external_refs());
-    refs.extend(super::anim_state::anim_state_external_refs());
-    refs.extend(super::anim_api::anim_api_external_refs());
-    refs.extend(super::stylemap_api::stylemap_external_refs());
-    refs.extend(super::htmlelement_api::htmlelement_external_refs());
-    refs.extend(super::domsmall_api::domsmall_external_refs());
-    refs.extend(super::htmlmedia_api::htmlmedia_external_refs());
-    refs.extend(super::prelude_bridge::prelude_bridge_external_refs());
-    refs.extend(super::htmlreflect_api::htmlreflect_external_refs());
-    refs.extend(super::runtime_shims::runtime_shims_external_refs());
-    refs.extend(super::webapi_takeovers::webapi_takeovers_external_refs());
-    refs.extend(super::tail_dom_canvas::tail_dom_canvas_external_refs());
-    refs.extend(super::tail_canvas_range::tail_canvas_range_external_refs());
-    refs.extend(super::tail_media_css::tail_media_css_external_refs());
-    refs.extend(super::tail_transports::tail_transports_external_refs());
-    refs.extend(super::tail_chrome157::tail_chrome157_external_refs());
-    refs.extend(super::tail_xr_events::tail_xr_events_external_refs());
-    refs.extend(super::tail_xslt_pseudo::tail_xslt_pseudo_external_refs());
-    refs.extend(super::dom_shims_d1c::dom_shims_d1c_external_refs());
-    refs.extend(super::webapi_shims_d1c::webapi_shims_d1c_external_refs());
-    refs.extend(super::dom_shims_d1d::dom_shims_d1d_external_refs());
-    refs.extend(super::window_shims_d1d::window_shims_d1d_external_refs());
-    refs.extend(super::async_shims_d1d::async_shims_d1d_external_refs());
-    refs.extend(super::css_dom_d1e::css_dom_d1e_external_refs());
-    refs.extend(super::dom_ua_d1e::dom_ua_d1e_external_refs());
-    refs.extend(super::blob_form_d1e::blob_form_d1e_external_refs());
-    refs.extend(super::transfer_usp_d1e::transfer_usp_d1e_external_refs());
-    refs.extend(super::datatransfer_fs::datatransfer_fs_external_refs());
-    refs.extend(super::window_console_d1f::window_console_d1f_external_refs());
-    refs.extend(super::abort_sse_d1f::abort_sse_d1f_external_refs());
-    refs.extend(super::css_rects_d1f::css_rects_d1f_external_refs());
-    refs.extend(super::elem_media_d1f::elem_media_d1f_external_refs());
-    refs.extend(super::url_doc_d1g::url_doc_d1g_external_refs());
-    refs.extend(super::dom_tokens_life_d1g::dom_tokens_life_d1g_external_refs());
-    refs.extend(super::events_handlers_d1g::events_handlers_d1g_external_refs());
-    refs.extend(super::console_img_d1g::console_img_d1g_external_refs());
-    refs.extend(super::dom_wrap_sel_d1h::dom_wrap_sel_d1h_external_refs());
-    refs.extend(super::css_decl_d1h::css_decl_d1h_external_refs());
-    refs.extend(super::cssom_sheets_d1h::cssom_sheets_d1h_external_refs());
-    refs.extend(super::plugins_d1h::plugins_d1h_external_refs());
-    refs.extend(super::screen_cdp_d1h::screen_cdp_d1h_external_refs());
-    refs.extend(super::clone_worker_d1h::clone_worker_d1h_external_refs());
-    refs.extend(super::sanitizer_d1h::sanitizer_d1h_external_refs());
-    refs.extend(super::extras_api_d1i::extras_api_d1i_external_refs());
-    refs.extend(super::forms_act_d1i::forms_act_d1i_external_refs());
-    refs.extend(super::history_mo_d1i::history_mo_d1i_external_refs());
-    refs.extend(super::inner_text_d1i::inner_text_d1i_external_refs());
-    refs.extend(super::fingerprint_init_d1j::fingerprint_init_d1j_external_refs());
-    refs.extend(super::domhit_prep_d1j::domhit_prep_d1j_external_refs());
-    refs.extend(super::event_hooks_d1j::event_hooks_d1j_external_refs());
-    refs.extend(super::nav_core_d1j::nav_core_d1j_external_refs());
-    refs.extend(super::nav_api_d1j::nav_api_d1j_external_refs());
-    refs.extend(super::world_membrane::world_membrane_external_refs());
-    refs.extend(super::fetch_helpers_d1j::fetch_helpers_d1j_external_refs());
-    refs.extend(super::ed25519_d1j::ed25519_d1j_external_refs());
-    refs.extend(super::videoframe_d1j::videoframe_d1j_external_refs());
-    refs.extend(super::path2d_d1j::path2d_d1j_external_refs());
-    refs.extend(super::domparser_d1k::domparser_d1k_external_refs());
-    refs.extend(super::text_codec_d1k::text_codec_d1k_external_refs());
-    refs.extend(super::document_gaps_d1k::document_gaps_d1k_external_refs());
-    refs.extend(super::event_classes_d1k::event_classes_d1k_external_refs());
-    refs.extend(super::streams_d1k::streams_d1k_external_refs());
-    refs.extend(super::streams_qs_d1k::streams_qs_external_refs());
-    refs.extend(super::message_port_d1k::message_port_d1k_external_refs());
-    refs.extend(super::form_validation_d1k::form_validation_d1k_external_refs());
-    refs.extend(super::websocket_d1k::websocket_d1k_external_refs());
-    refs.extend(super::media_queries_d1l::media_queries_d1l_external_refs());
-    refs.extend(super::named_access_d1l::named_access_d1l_external_refs());
-    refs.extend(super::html_table_d1l::html_table_d1l_external_refs());
-    refs.extend(super::html_insert_d1l::html_insert_d1l_external_refs());
-    refs.extend(super::iframe_registry_d1l::iframe_registry_d1l_external_refs());
-    refs.extend(super::script_prep_d1l::script_prep_d1l_external_refs());
-    refs.extend(super::fetch_d1l::fetch_d1l_external_refs());
-    refs.extend(super::font_presence_d1l::font_presence_d1l_external_refs());
-    refs.extend(super::bchk_apis_d1m::bchk_apis_d1m_external_refs());
-    refs.extend(super::serializer_d1m::serializer_d1m_external_refs());
-    refs.extend(super::typedom_math_d1m::typedom_math_d1m_external_refs());
-    refs.extend(super::canvas_font_d1m::canvas_font_d1m_external_refs());
-    refs.extend(super::intl_date_d1m::intl_date_d1m_external_refs());
-    refs.extend(super::navigator_persona_d1m::navigator_persona_d1m_external_refs());
-    refs.extend(super::css_rules_d1m::css_rules_d1m_external_refs());
-    refs.extend(super::worker_d1m::worker_d1m_external_refs());
-    refs.extend(super::service_worker_d2::service_worker_d2_external_refs());
-    refs.extend(super::service_worker_fetch_d2::service_worker_fetch_d2_external_refs());
-    refs.extend(super::custom_elements_d1n::custom_elements_d1n_external_refs());
-    refs.extend(super::webgl_ext_d1n::webgl_ext_d1n_external_refs());
-    refs.extend(super::webgl_d1n::webgl_d1n_external_refs());
-    refs.extend(super::range_d1n::range_d1n_external_refs());
-    refs.extend(super::selection_d1n::selection_d1n_external_refs());
-    refs.extend(super::media_source_d1n::media_source_d1n_external_refs());
-    refs.extend(super::iframe_doc_d1n::iframe_doc_d1n_external_refs());
-    refs.extend(super::iframe_nav_api::iframe_nav_api_external_refs());
-    refs.extend(super::iframe_nav_d1n::iframe_nav_d1n_external_refs());
-    refs.extend(super::iframe_win_d1n::iframe_win_d1n_external_refs());
-    refs.extend(super::html_controls_d1n::html_controls_d1n_external_refs());
-    refs.extend(super::html_controls_sel_d1n::html_controls_sel_d1n_external_refs());
-    refs.extend(super::audio_nodes_d1n::audio_nodes_d1n_external_refs());
-    refs.extend(super::audio_ctx_d1n::audio_ctx_d1n_external_refs());
-    refs.extend(super::audio_speech_d1n::audio_speech_d1n_external_refs());
-    refs.extend(super::timer_wheel_d1n::timer_wheel_d1n_external_refs());
-    refs.extend(super::timer_belt_d1n::timer_belt_d1n_external_refs());
-    refs.extend(super::anim_lifecycle_d1n::anim_lifecycle_external_refs());
-    refs.extend(super::anim_transition_d1n::anim_transition_external_refs());
-    refs.extend(super::perf_entries_d1n::perf_entries_external_refs());
-    refs.extend(super::perf_observer_d1n::perf_observer_external_refs());
-    refs.extend(super::perf_api_d1n::perf_api_external_refs());
-    refs.extend(super::xhr_d1n::xhr_external_refs());
-    refs.extend(super::xhr_gate_d1n::xhr_gate_external_refs());
-    refs.extend(super::webrtc_media_d1n::webrtc_media_external_refs());
-    refs.extend(super::opfs_d1q::opfs_d1q_external_refs());
-    refs.extend(super::webrtc_pc_d1n::webrtc_pc_external_refs());
-    refs.extend(super::webrtc_sats_d1n::webrtc_sats_external_refs());
-    refs.extend(super::webgaps_core_d1n::webgaps_core_external_refs());
-    refs.extend(super::webgaps_rtc_d1n::webgaps_rtc_external_refs());
-    refs.extend(super::webgaps_css_cookie_d1n::webgaps_css_cookie_external_refs());
-    refs.extend(super::canvas2d_text_d1o::canvas2d_text_external_refs());
-    refs.extend(super::canvas2d_draw_d1o::canvas2d_draw_external_refs());
-    refs.extend(super::canvas2d_elem_d1o::canvas2d_elem_external_refs());
-    refs.extend(super::idb_keys_d1p::idb_keys_external_refs());
-    refs.extend(super::idb_range_d1p::idb_range_external_refs());
-    refs.extend(super::idb_tx_d1p::idb_tx_external_refs());
-    refs.extend(super::idb_cursor_d1p::idb_cursor_external_refs());
-    refs.extend(super::idb_store_d1p::idb_store_external_refs());
-    refs.extend(super::idb_db_index_d1p::idb_db_index_external_refs());
-    refs.extend(super::idb_factory_d1p::idb_factory_external_refs());
-    refs.extend(super::crypto_keys_d1p::crypto_keys_external_refs());
-    refs.extend(super::crypto_asym_d1p::crypto_asym_external_refs());
-    refs.extend(super::crypto_cipher_kdf_d1p::crypto_cipher_kdf_external_refs());
-    refs.extend(super::crypto_sign_gen_d1p::crypto_sign_gen_external_refs());
-    refs.extend(super::crypto_subtle_d1p::crypto_subtle_external_refs());
-    refs.extend(super::computed_style_d1q::computed_style_external_refs());
-    refs.extend(super::svg_values_d1q::svg_values_external_refs());
-    refs.extend(super::svg_geom_d1q::svg_geom_external_refs());
-    refs.extend(super::svg_point_list_d1q::svg_point_list_external_refs());
-    refs.extend(super::svg_lists_d1q::svg_lists_external_refs());
-    refs.extend(super::svg_animated_d1q::svg_animated_external_refs());
-    refs.extend(super::svg_elements_d1q::svg_elements_external_refs());
-    refs.extend(super::htmlelem_core_d2::htmlelem_core_external_refs());
-    refs.extend(super::htmlelem_form_iframe_d2::htmlelem_form_iframe_external_refs());
-    refs.extend(super::htmlelem_svg_canvas_d2::htmlelem_svg_canvas_external_refs());
-    refs.extend(super::htmlelem_media_img_d2::htmlelem_media_img_external_refs());
-    refs.extend(super::bootstrap_d2::bootstrap_external_refs());
-    refs.extend(super::domcore_node_d2::domcore_node_external_refs());
-    refs.extend(super::domcore_node_d2::domcore_node_pos_external_refs());
-    refs.extend(super::domcore_chardata_d2::domcore_chardata_external_refs());
-    refs.extend(super::domcore_elem_d2::domcore_elem_external_refs());
-    refs.extend(super::domcore_elem_query_d2::domcore_elem_query_external_refs());
-    refs.extend(super::domcore_elem_ext_d2::domcore_elem_ext_external_refs());
-    refs.extend(super::domcore_elem_box_d2::domcore_elem_box_external_refs());
-    refs.extend(super::domcore_doc_d2::domcore_doc_external_refs());
-    refs.extend(super::domcore_doc_ops_d2::domcore_doc_ops_external_refs());
-    refs.extend(super::domcore_sub_d2::domcore_sub_external_refs());
-    refs.extend(super::domcore_sub_d2::domcore_sub_extra_external_refs());
-    refs.extend(super::idle_detector::idle_detector_external_refs());
-    refs.extend(super::webmcp_api::webmcp_external_refs());
-    refs.extend(super::live_collections::live_collections_external_refs());
-    refs.extend(super::geometry_utils_d2::geometry_utils_external_refs());
-    refs.extend(super::csp_report_d2::csp_report_d2_external_refs());
-    refs.extend(super::trusted_types_sinks_d2::trusted_types_sinks_d2_external_refs());
-    refs.extend(super::perf_rt_d2::perf_rt_d2_external_refs());
-    refs.extend(super::css_state_d2::css_state_d2_external_refs());
-    refs.extend(super::domcore_move_before_d2::domcore_move_before_external_refs());
-    refs.extend(super::collections_static_nl::collections_static_nl_external_refs());
-    refs.extend(super::range_mut_d1n::range_mut_d1n_external_refs());
-    refs.extend(super::html_controls_label_d1n::html_controls_label_d1n_external_refs());
-    refs.extend(super::forms_act_d1i::forms_act_reset_external_refs());
-    refs.extend(super::anim_interp_d2::anim_interp_d2_external_refs());
-    refs.extend(super::worklet_d2::worklet_d2_external_refs());
-    refs.extend(super::js_nav_d2::js_nav_d2_external_refs());
-    refs.extend(super::ws_stream_d2::ws_stream_d2_external_refs());
+    extend_mod_refs!(refs;
+        finalize_ladders, finalize_patches, finalize_surface, finalize_sweeps, reflect,
+        event_subclasses, value_families, media_rtc_values, canvas_api, notification_api,
+        sensor_api, editctx_api, storage_api, fontface_api,
+    );
+    refs.extend_from_slice(super::fontface_api::EXTRA_REFS);
+    extend_mod_refs!(refs;
+        fontface_load, treewalker_api, speech_api, intersection_api, dom_patches_api,
+        collections_api, docmisc_api, attributes_api, xpath_api, uievent_api, headers_api,
+        fetchbody, request_api, fetchapi_api, anim_effect, anim_state, anim_api, stylemap_api,
+        htmlelement_api, domsmall_api, htmlmedia_api, prelude_bridge, htmlreflect_api,
+        htmlreflect_impl, runtime_shims, webapi_takeovers, tail_dom_canvas, tail_canvas_range,
+        tail_media_css, tail_transports, tail_chrome157, tail_xr_events, tail_xslt_pseudo,
+        dom_shims_d1c, webapi_shims_d1c, dom_shims_d1d, window_shims_d1d, async_shims_d1d,
+        css_dom_d1e, dom_ua_d1e, blob_form_d1e, transfer_usp_d1e, datatransfer_fs,
+        window_console_d1f, abort_sse_d1f, css_rects_d1f, elem_media_d1f, url_doc_d1g,
+        dom_tokens_life_d1g, events_handlers_d1g, console_img_d1g, dom_wrap_sel_d1h,
+        css_decl_d1h, cssom_sheets_d1h, plugins_d1h, screen_cdp_d1h, clone_worker_d1h,
+        sanitizer_d1h, extras_api_d1i, forms_act_d1i, history_mo_d1i, inner_text_d1i,
+        fingerprint_init_d1j, domhit_prep_d1j, event_hooks_d1j, nav_core_d1j, nav_api_d1j,
+        world_membrane, fetch_helpers_d1j, ed25519_d1j, videoframe_d1j, path2d_d1j,
+        domparser_d1k, text_codec_d1k, document_gaps_d1k, event_classes_d1k, streams_d1k,
+        streams_byob_d1k, streams_reader_d1k, streams_qs_d1k, message_port_d1k,
+        form_validation_d1k, websocket_d1k, media_queries_d1l, named_access_d1l, html_table_d1l,
+        html_insert_d1l, iframe_registry_d1l, script_prep_d1l, fetch_d1l, font_presence_d1l,
+        bchk_apis_d1m, serializer_d1m, typedom_math_d1m, canvas_font_d1m, intl_date_d1m,
+        navigator_persona_d1m, css_rules_d1m, css_rules_keyframes_d1m, worker_d1m,
+        service_worker_d2, service_worker_fetch_d2, custom_elements_d1n, webgl_ext_d1n,
+        webgl_d1n, range_d1n, selection_d1n, media_source_d1n, iframe_doc_d1n, iframe_nav_api,
+        iframe_nav_d1n, iframe_win_d1n, html_controls_d1n, html_controls_sel_d1n,
+        audio_nodes_d1n, audio_ctx_d1n, audio_speech_d1n, timer_wheel_d1n, timer_belt_d1n,
+        anim_lifecycle_d1n, anim_transition_d1n, perf_entries_d1n, perf_observer_d1n,
+        perf_api_d1n, perf_popup_d1n, xhr_d1n, xhr_gate_d1n, webrtc_media_d1n, opfs_d1q,
+        webrtc_pc_d1n, webrtc_sats_d1n, webgaps_core_d1n, webgaps_rtc_d1n,
+        webgaps_css_cookie_d1n, canvas2d_text_d1o, canvas2d_draw_d1o, canvas2d_elem_d1o,
+        idb_keys_d1p, idb_range_d1p, idb_tx_d1p, idb_cursor_d1p, idb_store_d1p,
+        idb_db_index_d1p, idb_factory_d1p, crypto_keys_d1p, crypto_asym_d1p,
+        crypto_cipher_kdf_d1p, crypto_sign_gen_d1p, crypto_subtle_d1p, computed_style_d1q,
+        svg_values_d1q, svg_geom_d1q, svg_point_list_d1q, svg_lists_d1q, svg_animated_d1q,
+        svg_elements_d1q, htmlelem_core_d2, htmlelem_form_iframe_d2,
+    );
+    refs.extend_from_slice(super::htmlelem_form_iframe_d2::EXTRA_REFS);
+    extend_mod_refs!(refs;
+        htmlelem_svg_canvas_d2, html_dialog_d2, htmlelem_media_img_d2, bootstrap_d2,
+        domcore_node_d2,
+    );
+    refs.extend_from_slice(super::domcore_node_d2::POS_EXTERNAL_REFS);
+    extend_mod_refs!(refs;
+        domcore_chardata_d2, domcore_elem_d2, domcore_elem_query_d2, domcore_elem_ext_d2,
+        domcore_elem_box_d2, domcore_doc_d2, domcore_doc_ops_d2, domcore_sub_d2,
+    );
+    refs.extend_from_slice(super::domcore_sub_d2::EXTRA_EXTERNAL_REFS);
+    extend_mod_refs!(refs;
+        idle_detector, webmcp_api, live_collections, geometry_utils_d2, csp_report_d2,
+    );
+    refs.extend_from_slice(super::csp_report_d2::EXTRA_REFS);
+    extend_mod_refs!(refs;
+        trusted_types_sinks_d2, perf_rt_d2, css_state_d2, domcore_move_before_d2,
+        collections_static_nl, range_mut_d1n, html_controls_label_d1n,
+    );
+    refs.extend_from_slice(super::forms_act_d1i::RESET_EXTERNAL_REFS);
+    extend_mod_refs!(refs; anim_interp_d2, worklet_d2, js_nav_d2, ws_stream_d2);
     refs.extend(crate::dom_wrapper::dom_wrapper_external_refs());
     refs.into_iter()
         .map(|f| v8::ExternalReference { function: f })
@@ -948,34 +819,51 @@ pub(super) fn stub_ladder_spec(iface: &str, method: &str) -> Option<(i32, bool)>
     }
 }
 
-webidl_cb!(pub(crate) fn cb_stub_sync(scope, args, mut rv) {
+fn resolve_stub_member<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: &v8::FunctionCallbackArguments<'s>,
+    rv: &mut ReturnValue<'s, v8::Value>,
+) -> Option<(&'static IfaceDesc, &'static MemberDesc, &'static str)> {
     let raw = args.data().int32_value(scope).unwrap_or(0);
     let Some((_reg, iface, member)) = resolve_member(raw) else {
         illegal_invocation(scope);
-        return;
+        return None;
     };
     let mname = member_name_str(member);
     if let Some((min_args, is_promise)) = stub_ladder_spec(iface.name, mname) {
         let ok = if is_promise {
             super::finalize_ladders::check_min_args_promise(
                 scope,
-                &mut rv,
+                rv,
                 args.length(),
                 min_args,
                 iface.name,
                 mname,
             )
         } else {
-            super::finalize_ladders::check_min_args(scope, args.length(), min_args, iface.name, mname)
+            super::finalize_ladders::check_min_args(
+                scope,
+                args.length(),
+                min_args,
+                iface.name,
+                mname,
+            )
         };
         if !ok {
-            return;
+            return None;
         }
     }
     if !is_iface_instance(scope, args.this(), iface) {
         illegal_invocation(scope);
-        return;
+        return None;
     }
+    Some((iface, member, mname))
+}
+
+webidl_cb!(pub(crate) fn cb_stub_sync(scope, args, mut rv) {
+    let Some((iface, member, mname)) = resolve_stub_member(scope, &args, &mut rv) else {
+        return;
+    };
     if let MemberHandler::StubSync(ret) = member.handler {
         if let Some(v) = stub_value(scope, ret, iface.name, mname) {
             rv.set(v);
@@ -984,33 +872,9 @@ webidl_cb!(pub(crate) fn cb_stub_sync(scope, args, mut rv) {
 });
 
 webidl_cb!(pub(crate) fn cb_stub_promise(scope, args, mut rv) {
-    let raw = args.data().int32_value(scope).unwrap_or(0);
-    let Some((_reg, iface, member)) = resolve_member(raw) else {
-        illegal_invocation(scope);
+    let Some((iface, member, mname)) = resolve_stub_member(scope, &args, &mut rv) else {
         return;
     };
-    let mname = member_name_str(member);
-    if let Some((min_args, is_promise)) = stub_ladder_spec(iface.name, mname) {
-        let ok = if is_promise {
-            super::finalize_ladders::check_min_args_promise(
-                scope,
-                &mut rv,
-                args.length(),
-                min_args,
-                iface.name,
-                mname,
-            )
-        } else {
-            super::finalize_ladders::check_min_args(scope, args.length(), min_args, iface.name, mname)
-        };
-        if !ok {
-            return;
-        }
-    }
-    if !is_iface_instance(scope, args.this(), iface) {
-        illegal_invocation(scope);
-        return;
-    }
     if let MemberHandler::StubPromise(ret) = member.handler {
         emit_stub_promise(scope, ret, iface.name, mname, &mut rv);
     }

@@ -8,7 +8,7 @@
 
 use super::audio_nodes_d1n::def_acc_on;
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
-use super::finalize_window::{make_native_fn, RawCb};
+use super::finalize_window::make_native_fn;
 use super::perf_entries_d1n::{
     bump_dropped_count, install_perf_entries, mint_mark, mint_measure, mint_nav, mint_paint,
     mint_resource, mk_op, parse_mark_options, read_op_st, read_st, ST_PERF_INIT, ST_PERF_LAST,
@@ -18,22 +18,10 @@ use super::perf_observer_d1n::{parse_measure_args, po_emit, sort_entries_by_star
 use super::value_families::{build_sub_iface, is_instance_of_global, seal_iface};
 use v8::{Local, PropertyAttribute};
 
-pub(crate) fn perf_api_external_refs() -> [RawCb; 11] {
-    let [p0, p1] = super::perf_popup_d1n::perf_popup_external_refs();
-    [
-        cb_perf_ctor,
-        cb_perf_acc,
-        cb_perf_method,
-        cb_perf_buf_full_timer,
-        cb_ready_state_get,
-        cb_ready_state_set,
-        cb_popups_get,
-        cb_popups_set,
-        cb_popups_wrap_open,
-        p0,
-        p1,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_perf_ctor, cb_perf_acc, cb_perf_method, cb_perf_buf_full_timer, cb_ready_state_get,
+    cb_ready_state_set, cb_popups_get, cb_popups_set, cb_popups_wrap_open,
+);
 
 use super::convert::throw_type_error as throw_type_err;
 
@@ -95,12 +83,7 @@ fn perf_now(
     ((ms - noise) * 10.0).floor() / 10.0 + noise
 }
 
-fn fp_rand(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>, idx: i32) -> f64 {
-    let iv = v8::Integer::new(scope, idx);
-    call_global(scope, global, "_fpRand", &[iv.into()])
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.5)
-}
+use super::navigator_subs_d1m::fp_rand;
 
 fn nav_timing<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -892,16 +875,6 @@ pub fn install_performance(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v
             if let Some(f) = make_native_fn(scope, cb_perf_method, name, len, Some(os)) {
                 let k = v8_str(scope, name);
                 let _ = proto.define_own_property(scope, k.into(), f.into(), attr);
-                if matches!(op, 4 | 5 | 8) {
-                    super::finalize_ladders::mark_self_arity(
-                        scope,
-                        f,
-                        "Performance",
-                        name,
-                        1,
-                        false,
-                    );
-                }
             }
         }
         seal_iface(scope, ctor, proto);

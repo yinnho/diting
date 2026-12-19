@@ -12,32 +12,16 @@ use super::blob_form_d1e::{
 use super::convert::{new_dom_exception, throw_type_error};
 pub use super::eventsource_d1f::install_eventsource;
 use super::eventsource_d1f::{cb_es_close, cb_eventsource_ctor};
-use super::finalize_window::RawCb;
 use super::tail_chrome157::make_ctor;
 use super::tail_dom_canvas::{alloc_patch_slot, define_method_on, proto_of};
 use super::value_families::{reflect_construct, seal_iface_ro};
 
-pub(crate) fn abort_sse_d1f_external_refs() -> [RawCb; 15] {
-    [
-        cb_abort_signal_ctor,
-        cb_as_aborted_get,
-        cb_as_reason_get,
-        cb_as_onabort_get,
-        cb_as_onabort_set,
-        cb_as_throw_if_aborted,
-        cb_as_signal_abort,
-        cb_as_static_abort,
-        cb_as_static_timeout,
-        cb_as_static_any,
-        cb_abort_controller_ctor,
-        cb_ac_abort,
-        cb_eventsource_ctor,
-        cb_es_close,
-        cb_as_unused,
-    ]
-}
-
-unsafe extern "C" fn cb_as_unused(_info: *const v8::FunctionCallbackInfo) {}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_abort_signal_ctor, cb_as_aborted_get, cb_as_reason_get, cb_as_onabort_get,
+    cb_as_onabort_set, cb_as_throw_if_aborted, cb_as_signal_abort, cb_as_static_abort,
+    cb_as_static_timeout, cb_as_static_any, cb_abort_controller_ctor, cb_ac_abort,
+    cb_eventsource_ctor, cb_es_close,
+);
 
 use super::v8_util::{
     as_arr, as_fn, as_obj, idx_obj, mark_native_val as mark_native, prop_arr, prop_bool, prop_fn,

@@ -8,86 +8,30 @@ use super::convert::{
 };
 use super::finalize::{obj_helpers, ObjHelpers};
 use super::finalize_window::{
-    alloc_patch_slot as raw_alloc_patch_slot, define_accessor as raw_define_accessor,
-    make_native_fn, read_patch_slot as raw_read_patch_slot, wm_get, wm_set, RawCb,
+    define_accessor as raw_define_accessor, make_native_fn, wm_set, RawCb,
 };
 use super::htmlelement_api::{get_own_desc, has_own};
 use super::tail_media_css::def_slot_lazy;
-use super::v8_util::{ctx_obj, read_slot_arr, read_slot_obj, rejected_promise};
+use super::v8_util::{ctx_obj, read_slot_arr, read_slot_obj, rejected_promise, webidl_cb};
 use super::value_families::{
     define_method_on as raw_define_method_on, is_instance_of_global,
     require_args as raw_require_args,
 };
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, PropertyAttribute};
+use v8::{FunctionCallbackArguments, Local, Name, PropertyAttribute};
 
-pub(crate) fn tail_dom_canvas_external_refs() -> [RawCb; 11] {
-    [
-        cb_bag_get,
-        cb_bag_set,
-        cb_noop,
-        cb_an_get,
-        cb_an_set,
-        cb_ac_set_sink_id,
-        cb_ac_sink_dispatch,
-        cb_doctype_forward,
-        cb_attr_get,
-        cb_attr_set,
-        cb_tail_const_get,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_bag_get, cb_bag_set, cb_an_get, cb_an_set, cb_ac_set_sink_id, cb_ac_sink_dispatch,
+    cb_doctype_forward, cb_attr_get, cb_attr_set, cb_tail_const_get,
+);
 
 // ---------------------------------------------------------------------------
-// Shared callback macro & helpers reused across all `tail_*.rs` & `webidl/`
+// Shared helpers re-exported/wrapped for `tail_*.rs`
 // ---------------------------------------------------------------------------
 
-macro_rules! cb_enter {
-    ($info:ident => $scope:ident, $args:ident) => {
-        let $info = unsafe { &*$info };
-        let _p = $info.get_parts();
-        let $args = v8::FunctionCallbackArguments::from_function_callback_info_parts($info, &_p);
-        v8::callback_scope!(unsafe $scope, $info);
-    };
-    ($info:ident => $scope:ident, $args:ident, $rv:ident) => {
-        let $info = unsafe { &*$info };
-        let _p = $info.get_parts();
-        let $args = v8::FunctionCallbackArguments::from_function_callback_info_parts($info, &_p);
-        v8::callback_scope!(unsafe $scope, $info);
-        let mut $rv = v8::ReturnValue::from_function_callback_info($info);
-    };
-    ($info:ident => $scope:ident, $args:ident, $rv:ident, $global:ident) => {
-        let $info = unsafe { &*$info };
-        let _p = $info.get_parts();
-        let $args = v8::FunctionCallbackArguments::from_function_callback_info_parts($info, &_p);
-        v8::callback_scope!(unsafe $scope, $info);
-        let mut $rv = v8::ReturnValue::from_function_callback_info($info);
-        let $global = $scope.get_current_context().global($scope);
-    };
-}
-pub(super) use cb_enter;
-
-pub(super) use super::v8_util::new_wm;
-
-pub(super) fn alloc_patch_slot(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<v8::Object>,
-    val: Local<v8::Value>,
-) -> i32 {
-    raw_alloc_patch_slot(scope, global, val)
-        .int32_value(scope)
-        .unwrap_or(-1)
-}
-
-pub(super) fn read_patch_slot<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    _global: Local<v8::Object>,
-    idx: i32,
-) -> Option<Local<'s, v8::Value>> {
-    if idx < 0 {
-        return None;
-    }
-    let iv = v8::Integer::new(scope, idx);
-    raw_read_patch_slot(scope, iv.into())
-}
+pub(super) use super::v8_util::{
+    alloc_slot as alloc_patch_slot, as_obj, get_slot as read_patch_slot, new_wm, prop_fn as get_fn,
+    prop_obj as get_obj, wm_get_obj,
+};
 
 pub(super) fn define_accessor(
     scope: &mut v8::PinScope<'_, '_>,
@@ -126,38 +70,6 @@ pub(super) fn require_args(
         need,
         &format!("Failed to execute '{method}' on '{iface}'"),
     )
-}
-
-#[inline]
-pub(super) fn as_obj(v: Local<'_, v8::Value>) -> Option<Local<'_, v8::Object>> {
-    Local::<v8::Object>::try_from(v).ok()
-}
-
-#[inline]
-pub(super) fn get_obj<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    obj: Local<'_, v8::Object>,
-    name: &str,
-) -> Option<Local<'s, v8::Object>> {
-    get_prop(scope, obj, name).and_then(as_obj)
-}
-
-#[inline]
-pub(super) fn wm_get_obj<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    wm: Local<'_, v8::Object>,
-    key: Local<'_, v8::Value>,
-) -> Option<Local<'s, v8::Object>> {
-    wm_get(scope, wm, key).and_then(as_obj)
-}
-
-#[inline]
-pub(super) fn get_fn<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    obj: Local<'_, v8::Object>,
-    name: &str,
-) -> Option<Local<'s, v8::Function>> {
-    get_prop(scope, obj, name).and_then(|v| Local::<v8::Function>::try_from(v).ok())
 }
 
 #[inline]
@@ -644,10 +556,7 @@ pub(super) fn def_attr_rw(
 // Generic & Domain Callbacks
 // ---------------------------------------------------------------------------
 
-pub(super) unsafe extern "C" fn cb_noop(_info: *const FunctionCallbackInfo) {}
-
-unsafe extern "C" fn cb_tail_const_get(info: *const FunctionCallbackInfo) {
-    cb_enter!(info => scope, args, rv, global);
+webidl_cb!(fn cb_tail_const_get(scope, global, args, mut rv) {
     let packed = args.data().int32_value(scope).unwrap_or(-1);
     if packed < 0 || ((packed & 1) == 0 && !check_obj(scope, args.this().into())) {
         return;
@@ -655,13 +564,12 @@ unsafe extern "C" fn cb_tail_const_get(info: *const FunctionCallbackInfo) {
     if let Some(v) = read_patch_slot(scope, global, packed >> 1) {
         rv.set(v);
     }
-}
+});
 
 // Unified bag getter/setter. Data = (cfg_slot << 1) | is_vbag, cfg = [wm, key, default]:
 //   is_vbag == 0 -> event-handler "h" sub-bag (getter returns fn|null; setter stores fn|null)
 //   is_vbag == 1 -> value "v" sub-bag (getter returns val|def; setter = ShadowRoot.referenceTarget)
-unsafe extern "C" fn cb_bag_get(info: *const FunctionCallbackInfo) {
-    cb_enter!(info => scope, args, rv, global);
+webidl_cb!(fn cb_bag_get(scope, global, args, mut rv) {
     let this = args.this();
     let packed = args.data().int32_value(scope).unwrap_or(-1);
     if packed < 0 || !check_obj(scope, this.into()) {
@@ -683,10 +591,9 @@ unsafe extern "C" fn cb_bag_get(info: *const FunctionCallbackInfo) {
         .filter(|v| !v.is_undefined())
         .unwrap_or(def);
     rv.set(val);
-}
+});
 
-unsafe extern "C" fn cb_bag_set(info: *const FunctionCallbackInfo) {
-    cb_enter!(info => scope, args);
+webidl_cb!(fn cb_bag_set(scope, args) {
     let this = args.this();
     let packed = args.data().int32_value(scope).unwrap_or(-1);
     if packed < 0 || !check_obj(scope, this.into()) {
@@ -725,7 +632,7 @@ unsafe extern "C" fn cb_bag_set(info: *const FunctionCallbackInfo) {
         };
         bag.set(scope, key, stored);
     }
-}
+});
 
 fn need_an_state<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -751,8 +658,7 @@ const AN_GET_PROPS: [&str; 6] = [
 ];
 
 // Data: 0..=5 AudioNode getters, 6 AudioNode.connect, 7 Range.expand
-unsafe extern "C" fn cb_an_get(info: *const FunctionCallbackInfo) {
-    cb_enter!(info => scope, args, rv, global);
+webidl_cb!(fn cb_an_get(scope, global, args, mut rv) {
     let idx = args.data().int32_value(scope).unwrap_or(-1);
     let this = args.this();
     match idx {
@@ -789,10 +695,9 @@ unsafe extern "C" fn cb_an_get(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
-unsafe extern "C" fn cb_an_set(info: *const FunctionCallbackInfo) {
-    cb_enter!(info => scope, args);
+webidl_cb!(fn cb_an_set(scope, args) {
     let this = args.this();
     if !check_obj(scope, this.into()) {
         return;
@@ -838,10 +743,9 @@ unsafe extern "C" fn cb_an_set(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
-unsafe extern "C" fn cb_ac_sink_dispatch(info: *const FunctionCallbackInfo) {
-    cb_enter!(info => scope, args);
+webidl_cb!(fn cb_ac_sink_dispatch(scope, args) {
     let Some(target) = as_obj(args.data()) else {
         return;
     };
@@ -856,10 +760,9 @@ unsafe extern "C" fn cb_ac_sink_dispatch(info: *const FunctionCallbackInfo) {
             let _ = df.call(tc, target.into(), &[ev.into()]);
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_ac_set_sink_id(info: *const FunctionCallbackInfo) {
-    cb_enter!(info => scope, args, rv, global);
+webidl_cb!(fn cb_ac_set_sink_id(scope, global, args, mut rv) {
     let this = args.this();
     if this.is_null() || (!this.is_object() && !this.is_function()) {
         if let Some(p) = reject_type_err(scope, "Illegal invocation") {
@@ -926,10 +829,9 @@ unsafe extern "C" fn cb_ac_set_sink_id(info: *const FunctionCallbackInfo) {
     let u = v8::undefined(scope);
     resolver.resolve(scope, u.into());
     rv.set(promise.into());
-}
+});
 
-unsafe extern "C" fn cb_doctype_forward(info: *const FunctionCallbackInfo) {
-    cb_enter!(info => scope, args, rv, global);
+webidl_cb!(fn cb_doctype_forward(scope, global, args, mut rv) {
     let this = args.this();
     let idx = args.data().int32_value(scope).unwrap_or(-1);
     if !check_obj(scope, this.into()) {
@@ -943,12 +845,11 @@ unsafe extern "C" fn cb_doctype_forward(info: *const FunctionCallbackInfo) {
             rv.set(res);
         }
     }
-}
+});
 
 // Reflected DOM attribute getter/setter. Data = (attr_slot << 2) | mode:
 // 0 = string attribute (null -> ""), 1 = boolean attribute, 2 = canvas content enum
-unsafe extern "C" fn cb_attr_get(info: *const FunctionCallbackInfo) {
-    cb_enter!(info => scope, args, rv, global);
+webidl_cb!(fn cb_attr_get(scope, global, args, mut rv) {
     let this = args.this();
     let packed = args.data().int32_value(scope).unwrap_or(-1);
     if packed < 0 || !check_obj(scope, this.into()) {
@@ -982,10 +883,9 @@ unsafe extern "C" fn cb_attr_get(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
-unsafe extern "C" fn cb_attr_set(info: *const FunctionCallbackInfo) {
-    cb_enter!(info => scope, args);
+webidl_cb!(fn cb_attr_set(scope, args) {
     let this = args.this();
     let packed = args.data().int32_value(scope).unwrap_or(-1);
     if packed < 0 || !check_obj(scope, this.into()) {
@@ -1005,7 +905,7 @@ unsafe extern "C" fn cb_attr_set(info: *const FunctionCallbackInfo) {
     } else if let Some(sv) = args.get(0).to_string(scope) {
         let _ = call_method(scope, this, "setAttribute", &[attr, sv.into()]);
     }
-}
+});
 
 // ---------------------------------------------------------------------------
 // Installer
@@ -1107,15 +1007,7 @@ pub(super) fn install_tail_dom_canvas(
         if get_prop(scope, global, "__diting_anConnect").is_some_and(|v| v.is_function()) {
             let d6 = v8::Integer::new(scope, 6);
             define_method_on(scope, anp, "connect", cb_an_get, 1, Some(d6.into()));
-            super::finalize_ladders::mark_proto_self_arity(
-                scope,
-                anp,
-                "AudioNode",
-                "connect",
-                1,
-                false,
-            );
-            define_method_on(scope, anp, "disconnect", cb_noop, 0, None);
+            define_method_on(scope, anp, "disconnect", super::v8_util::cb_noop, 0, None);
         }
         for (i, &name) in AN_GET_PROPS.iter().enumerate() {
             if i < 3 {

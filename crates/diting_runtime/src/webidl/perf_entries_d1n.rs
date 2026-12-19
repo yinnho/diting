@@ -8,7 +8,7 @@
 use super::audio_nodes_d1n::def_acc_on;
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::finalize_window::{
-    alloc_patch_slot, make_native_fn, new_weak_map, read_patch_slot, wm_get, wm_set, RawCb,
+    alloc_patch_slot, make_native_fn, new_weak_map, read_patch_slot, wm_get, wm_set,
 };
 use super::v8_util::{
     as_arr, as_obj, idx_obj, prop_arr, prop_bool, prop_f64, prop_i32, prop_obj, prop_str, prop_u32,
@@ -158,22 +158,10 @@ pub(crate) const SUPPORTED_ENTRY_TYPES: [&str; 15] = [
     "visibility-state",
 ];
 
-pub(crate) fn perf_entries_external_refs() -> [RawCb; 12] {
-    [
-        cb_pe_ctor,
-        cb_pe_acc,
-        cb_pe_to_json,
-        cb_prt_ctor,
-        cb_prt_acc,
-        cb_prt_to_json,
-        cb_pmark_ctor,
-        cb_pmeas_ctor,
-        cb_ppaint_ctor,
-        cb_pnav_ctor,
-        cb_pnav_acc,
-        cb_pnav_to_json,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_pe_ctor, cb_pe_acc, cb_pe_to_json, cb_prt_ctor, cb_prt_acc, cb_prt_to_json,
+    cb_pmark_ctor, cb_pmeas_ctor, cb_ppaint_ctor, cb_pnav_ctor, cb_pnav_acc, cb_pnav_to_json,
+);
 
 pub(super) fn read_st<'s>(
     scope: &mut v8::PinScope<'s, '_>,

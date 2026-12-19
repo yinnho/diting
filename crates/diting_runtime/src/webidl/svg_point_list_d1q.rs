@@ -17,35 +17,14 @@ use super::svg_values_d1q::{
 };
 use super::v8_util::{as_obj, idx_obj, prop_arr, prop_bool, prop_obj, prop_to_str, webidl_cb};
 
-pub(crate) fn svg_point_list_external_refs() -> [RawCb; 25] {
-    [
-        cb_pl_px_get,
-        cb_pl_px_has,
-        cb_pl_px_own_keys,
-        cb_pl_px_gopd,
-        cb_pl_len_get,
-        cb_pl_append,
-        cb_pl_clear,
-        cb_pl_get_item,
-        cb_pl_initialize,
-        cb_pl_insert_before,
-        cb_pl_remove_item,
-        cb_pl_replace_item,
-        cb_poly_points_get,
-        cb_poly_anim_points_get,
-        cb_tl_len_get,
-        cb_tl_append,
-        cb_tl_clear,
-        cb_tl_consolidate,
-        cb_tl_create_from_matrix,
-        cb_tl_get_item,
-        cb_tl_initialize,
-        cb_tl_insert_before,
-        cb_tl_remove_item,
-        cb_tl_replace_item,
-        cb_mk_svg_transform_list,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_pl_px_get, cb_pl_px_has, cb_pl_px_own_keys, cb_pl_px_gopd, cb_pl_len_get, cb_pl_append,
+    cb_pl_clear, cb_pl_get_item, cb_pl_initialize, cb_pl_insert_before, cb_pl_remove_item,
+    cb_pl_replace_item, cb_poly_points_get, cb_poly_anim_points_get, cb_tl_len_get,
+    cb_tl_append, cb_tl_clear, cb_tl_consolidate, cb_tl_create_from_matrix, cb_tl_get_item,
+    cb_tl_initialize, cb_tl_insert_before, cb_tl_remove_item, cb_tl_replace_item,
+    cb_mk_svg_transform_list,
+);
 
 // ---------- SVGPointList (刀91) ---------------------------------------------
 

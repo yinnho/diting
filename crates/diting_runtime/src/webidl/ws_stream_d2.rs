@@ -10,7 +10,7 @@ use super::convert::{new_dom_exception, throw_dom_exception, throw_type_error};
 use super::crypto_keys_d1p::as_resolver;
 use super::fetch_helpers_d1j::read_bytes_from_val;
 use super::finalize::obj_helpers;
-use super::finalize_window::{define_accessor, make_native_fn, RawCb};
+use super::finalize_window::{define_accessor, make_native_fn};
 use super::headers_api::is_http_token;
 use super::v8_util::{
     as_arr, as_fn, as_obj, idx_arr, idx_bool, idx_fn, idx_i32, idx_obj, idx_str_lossy, prop_bool,
@@ -35,27 +35,12 @@ const WSS_STATE_OPEN: i32 = 1;
 const WSS_STATE_CLOSING: i32 = 2;
 const WSS_STATE_CLOSED: i32 = 3;
 
-pub(crate) fn ws_stream_d2_external_refs() -> [RawCb; 17] {
-    [
-        cb_ws_err_ctor,
-        cb_ws_err_get,
-        cb_wss_ctor,
-        cb_wss_get,
-        cb_wss_close,
-        cb_wss_open_kick,
-        cb_wss_open_then,
-        cb_wss_pump_step,
-        cb_wss_abort_handler,
-        cb_wss_rs_start,
-        cb_wss_rs_pull,
-        cb_wss_rs_cancel,
-        cb_wss_ws_start,
-        cb_wss_ws_write,
-        cb_wss_ws_close,
-        cb_wss_ws_abort,
-        cb_iframe_ws_spv_microtask,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_ws_err_ctor, cb_ws_err_get, cb_wss_ctor, cb_wss_get, cb_wss_close, cb_wss_open_kick,
+    cb_wss_open_then, cb_wss_pump_step, cb_wss_abort_handler, cb_wss_rs_start, cb_wss_rs_pull,
+    cb_wss_rs_cancel, cb_wss_ws_start, cb_wss_ws_write, cb_wss_ws_close, cb_wss_ws_abort,
+    cb_iframe_ws_spv_microtask,
+);
 
 fn wss_detach_abort(scope: &mut v8::PinScope<'_, '_>, st: Local<'_, v8::Array>) {
     if let (Some(sig), Some(afn)) = (idx_obj(scope, st, 13), idx_fn(scope, st, 14)) {

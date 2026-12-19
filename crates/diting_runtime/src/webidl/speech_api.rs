@@ -7,7 +7,7 @@ use super::convert::{
 use super::finalize::obj_helpers;
 use super::finalize_window::{
     alloc_patch_slot, define_accessor, make_native_fn, new_weak_map, read_patch_slot, wm_get,
-    wm_set, RawCb,
+    wm_set,
 };
 use super::notification_api::call_event_state_trusted;
 use super::speech_types::{
@@ -22,37 +22,13 @@ use super::value_families::{
 };
 use v8::{FunctionCallbackArguments, Local, Name, PropertyAttribute};
 
-pub(crate) fn speech_external_refs() -> [RawCb; 27] {
-    [
-        cb_sg_ctor,
-        cb_sg_src_get,
-        cb_sg_src_set,
-        cb_sg_weight_get,
-        cb_sg_weight_set,
-        cb_sgl_ctor,
-        cb_sgl_len_get,
-        cb_sgl_add_str,
-        cb_sgl_add_uri,
-        cb_sgl_item,
-        cb_sree_ctor,
-        cb_sree_get,
-        cb_sre_ctor,
-        cb_sre_get,
-        cb_sr_ctor,
-        cb_sr_prop_get,
-        cb_sr_prop_set,
-        cb_sr_handler_get,
-        cb_sr_handler_set,
-        cb_sr_start,
-        cb_sr_stop_or_abort,
-        cb_sr_fire_start,
-        cb_sr_fire_end,
-        cb_sr_available,
-        cb_sr_install,
-        cb_cce_ctor,
-        cb_cce_get,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_sg_ctor, cb_sg_src_get, cb_sg_src_set, cb_sg_weight_get, cb_sg_weight_set, cb_sgl_ctor,
+    cb_sgl_len_get, cb_sgl_add_str, cb_sgl_add_uri, cb_sgl_item, cb_sree_ctor, cb_sree_get,
+    cb_sre_ctor, cb_sre_get, cb_sr_ctor, cb_sr_prop_get, cb_sr_prop_set, cb_sr_start,
+    cb_sr_stop_or_abort, cb_sr_fire_start, cb_sr_fire_end, cb_sr_available, cb_sr_install,
+    cb_cce_ctor, cb_cce_get,
+);
 
 // ---------------------------------------------------------------------------
 // SpeechRecognition
@@ -247,56 +223,6 @@ webidl_cb!(fn cb_sr_prop_set(scope, args) {
             let _ = st.set(scope, k.into(), arr.into());
         }
         _ => {}
-    }
-});
-
-webidl_cb!(fn cb_sr_handler_get(scope, args, mut rv) {
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(wm) = idx_obj(scope, data, 0) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let idx = idx_u32(scope, data, 1).unwrap_or(0);
-    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let kh = istr(scope, b"h");
-    if let Some(val) = st
-        .get(scope, kh.into())
-        .and_then(as_arr)
-        .and_then(|a| a.get_index(scope, idx))
-    {
-        rv.set(val);
-    }
-});
-
-webidl_cb!(fn cb_sr_handler_set(scope, args) {
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(wm) = idx_obj(scope, data, 0) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let idx = idx_u32(scope, data, 1).unwrap_or(0);
-    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let kh = istr(scope, b"h");
-    if let Some(arr) = st.get(scope, kh.into()).and_then(as_arr) {
-        let v = args.get(0);
-        let next: Local<v8::Value> = if v.is_function() {
-            v
-        } else {
-            v8::null(scope).into()
-        };
-        arr.set_index(scope, idx, next);
     }
 });
 
@@ -692,29 +618,7 @@ pub fn install_speech_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
             let fk: Local<Name> = v8::String::new(scope, prop).unwrap().into();
             define_accessor(scope, &h, rp, fk, g, s, true, true);
         }
-        for (i, &ev) in SR_HANDLERS.iter().enumerate() {
-            let p = v8::Array::new(scope, 2);
-            p.set_index(scope, 0, rec_wm.into());
-            p.set_index(scope, 1, v8::Integer::new(scope, i as i32).into());
-            let sl = alloc_patch_slot(scope, global, p.into());
-            let prop = format!("on{ev}");
-            let g = make_native_fn(
-                scope,
-                cb_sr_handler_get,
-                &format!("get {prop}"),
-                0,
-                Some(sl),
-            );
-            let s = make_native_fn(
-                scope,
-                cb_sr_handler_set,
-                &format!("set {prop}"),
-                1,
-                Some(sl),
-            );
-            let fk: Local<Name> = v8::String::new(scope, &prop).unwrap().into();
-            define_accessor(scope, &h, rp, fk, g, s, true, true);
-        }
+        super::v8_util::install_wm_event_handlers(scope, global, &h, rp, rec_wm, SR_HANDLERS);
         define_method_on(scope, rp, "abort", 0, cb_sr_stop_or_abort, Some(rec_slot));
         define_method_on(scope, rp, "start", 0, cb_sr_start, Some(rec_slot));
         define_method_on(scope, rp, "stop", 0, cb_sr_stop_or_abort, Some(rec_slot));

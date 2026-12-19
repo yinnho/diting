@@ -9,21 +9,13 @@ use v8::{self, Local};
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::convert::throw_type_error;
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_ctor, mk_fn};
-use super::finalize_window::{wm_get, wm_set, RawCb};
+use super::finalize_window::{wm_get, wm_set};
 use super::tail_dom_canvas::{alloc_patch_slot, new_wm};
 
-pub(crate) fn form_validation_d1k_external_refs() -> [RawCb; 8] {
-    [
-        cb_vs_ctor,
-        cb_vs_prop,
-        cb_ctrl_acc,
-        cb_ctrl_method,
-        cb_form_check,
-        cb_novalidate_get,
-        cb_novalidate_set,
-        cb_interactive_validate,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_vs_ctor, cb_vs_prop, cb_ctrl_acc, cb_ctrl_method, cb_form_check, cb_novalidate_get,
+    cb_novalidate_set, cb_interactive_validate,
+);
 
 // State slot layout (Array len 3):
 // 0: custom WeakMap (el -> String)
@@ -60,31 +52,7 @@ fn type_of(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> Strin
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "text".to_string())
         .to_ascii_lowercase();
-    if matches!(
-        t.as_str(),
-        "hidden"
-            | "text"
-            | "search"
-            | "tel"
-            | "url"
-            | "email"
-            | "password"
-            | "date"
-            | "month"
-            | "week"
-            | "time"
-            | "datetime-local"
-            | "number"
-            | "range"
-            | "color"
-            | "checkbox"
-            | "radio"
-            | "file"
-            | "submit"
-            | "image"
-            | "reset"
-            | "button"
-    ) {
+    if super::html_controls_d1n::is_valid_input_type(t.as_str()) {
         t
     } else {
         "text".to_string()
@@ -1303,9 +1271,6 @@ pub fn install_form_validation(scope: &mut v8::PinScope<'_, '_>, global: Local<'
             let d: Local<v8::Value> =
                 v8::Integer::new(scope, (slot << 4) | ((iface_idx as i32) << 2) | k).into();
             let f = mk_fn(scope, cb_ctrl_method, name, len, d);
-            if k == 2 {
-                super::finalize_ladders::mark_self_arity(scope, f, cname, name, 1, false);
-            }
             def_m(scope, proto, name, f);
         }
     }

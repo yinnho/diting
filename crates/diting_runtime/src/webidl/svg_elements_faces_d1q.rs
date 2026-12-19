@@ -9,13 +9,12 @@ use super::crypto_keys_d1p::{set_bool, set_str};
 use super::finalize_window::make_native_fn;
 use super::svg_animated_d1q::{ctor_last, install_svg_animated_and_root};
 use super::svg_elements_d1q::{
-    cb_anim_el_noop, cb_anim_el_on_get, cb_anim_el_on_set, cb_anim_el_simple_dur,
-    cb_anim_el_start_time, cb_anim_el_target_get, cb_anim_el_zero, cb_el_anim_get,
-    cb_fe_drop_set_std_dev, cb_gfx_viewport_get, cb_img_cors_and_decode, cb_img_decoding_get,
-    cb_img_decoding_set, cb_marker_set_orient_angle, cb_marker_set_orient_auto,
-    cb_svg_el_autofocus_get, cb_svg_el_autofocus_set, cb_svg_el_owner_get, cb_svg_el_style_map_get,
-    cb_svg_el_viewport_get, cb_svga_str_get, cb_svga_str_set, cb_tc_char_oor, cb_tc_neg_one,
-    cb_tc_substr_len, cb_tc_zero,
+    cb_anim_el_on_get, cb_anim_el_on_set, cb_anim_el_simple_dur, cb_anim_el_start_time,
+    cb_anim_el_target_get, cb_el_anim_get, cb_fe_drop_set_std_dev, cb_gfx_viewport_get,
+    cb_img_cors_and_decode, cb_img_decoding_get, cb_img_decoding_set, cb_marker_set_orient_angle,
+    cb_marker_set_orient_auto, cb_svg_el_autofocus_get, cb_svg_el_autofocus_set,
+    cb_svg_el_owner_get, cb_svg_el_style_map_get, cb_svg_el_viewport_get, cb_svga_str_get,
+    cb_svga_str_set, cb_tc_char_oor, cb_tc_substr_len,
 };
 use super::svg_lists_d1q::install_svg_lists;
 use super::svg_values_d1q::{
@@ -261,11 +260,18 @@ fn install_svg_element_faces(scope: &mut v8::PinScope<'_, '_>, global: Local<'_,
             None,
         );
         def_anim_kind(scope, p, "systemLanguage", "systemLanguage", 10, None);
-        svg_dmth(scope, p, "beginElement", 0, cb_anim_el_noop, None);
-        svg_dmth(scope, p, "beginElementAt", 1, cb_anim_el_noop, None);
-        svg_dmth(scope, p, "endElement", 0, cb_anim_el_noop, None);
-        svg_dmth(scope, p, "endElementAt", 1, cb_anim_el_noop, None);
-        svg_dmth(scope, p, "getCurrentTime", 0, cb_anim_el_zero, None);
+        svg_dmth(scope, p, "beginElement", 0, super::v8_util::cb_noop, None);
+        svg_dmth(scope, p, "beginElementAt", 1, super::v8_util::cb_noop, None);
+        svg_dmth(scope, p, "endElement", 0, super::v8_util::cb_noop, None);
+        svg_dmth(scope, p, "endElementAt", 1, super::v8_util::cb_noop, None);
+        svg_dmth(
+            scope,
+            p,
+            "getCurrentTime",
+            0,
+            super::v8_util::cb_ret_zero,
+            None,
+        );
         svg_dmth(
             scope,
             p,
@@ -303,13 +309,34 @@ fn install_svg_element_faces(scope: &mut v8::PinScope<'_, '_>, global: Local<'_,
             svg_dconst(scope, p, n, v);
             svg_dconst(scope, ctor_obj, n, v);
         }
-        svg_dmth(scope, p, "getCharNumAtPosition", 1, cb_tc_neg_one, None);
-        svg_dmth(scope, p, "getComputedTextLength", 0, cb_tc_zero, None);
+        svg_dmth(
+            scope,
+            p,
+            "getCharNumAtPosition",
+            1,
+            super::v8_util::cb_ret_neg_one,
+            None,
+        );
+        svg_dmth(
+            scope,
+            p,
+            "getComputedTextLength",
+            0,
+            super::v8_util::cb_ret_zero,
+            None,
+        );
         for (m, arity) in [("getEndPositionOfChar", 1), ("getExtentOfChar", 1)] {
             let ms = v8_str(scope, m);
             svg_dmth(scope, p, m, arity, cb_tc_char_oor, Some(ms.into()));
         }
-        svg_dmth(scope, p, "getNumberOfChars", 0, cb_tc_zero, None);
+        svg_dmth(
+            scope,
+            p,
+            "getNumberOfChars",
+            0,
+            super::v8_util::cb_ret_zero,
+            None,
+        );
         for (m, arity) in [("getRotationOfChar", 1), ("getStartPositionOfChar", 1)] {
             let ms = v8_str(scope, m);
             svg_dmth(scope, p, m, arity, cb_tc_char_oor, Some(ms.into()));
@@ -323,19 +350,6 @@ fn install_svg_element_faces(scope: &mut v8::PinScope<'_, '_>, global: Local<'_,
             2,
             cb_tc_char_oor,
             Some(sel_s.into()),
-        );
-        super::finalize_ladders::mark_proto_self_arity_batch(
-            scope,
-            p,
-            "SVGTextContentElement",
-            &[
-                ("getEndPositionOfChar", 1, false),
-                ("getExtentOfChar", 1, false),
-                ("getRotationOfChar", 1, false),
-                ("getStartPositionOfChar", 1, false),
-                ("getSubStringLength", 2, false),
-                ("selectSubString", 2, false),
-            ],
         );
         ctor_last(scope, p);
     }

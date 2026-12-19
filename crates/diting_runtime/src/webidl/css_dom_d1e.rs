@@ -16,31 +16,12 @@ use regex::Regex;
 use std::sync::OnceLock;
 use v8::{Local, Name, PropertyAttribute};
 
-pub(crate) fn css_dom_d1e_external_refs() -> [RawCb; 19] {
-    [
-        cb_css_camel_to_kebab,
-        cb_css_kebab_to_camel,
-        cb_css_decl_accepted,
-        cb_dom_string_map_ctor,
-        cb_dom_string_map_tag,
-        cb_style_proxy,
-        cb_sp_get,
-        cb_sp_set,
-        cb_sp_has,
-        cb_sp_own_keys,
-        cb_sp_gopd,
-        cb_list_long_get,
-        cb_list_long_set,
-        cb_list_str_get,
-        cb_list_str_set,
-        cb_list_bool_get,
-        cb_list_bool_set,
-        cb_css_font_family_canon,
-        cb_c1e_unused,
-    ]
-}
-
-unsafe extern "C" fn cb_c1e_unused(_info: *const v8::FunctionCallbackInfo) {}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_css_camel_to_kebab, cb_css_kebab_to_camel, cb_css_decl_accepted, cb_dom_string_map_ctor,
+    cb_style_proxy, cb_sp_get, cb_sp_set, cb_sp_has, cb_sp_own_keys, cb_sp_gopd,
+    cb_list_long_get, cb_list_long_set, cb_list_str_get, cb_list_str_set, cb_list_bool_get,
+    cb_list_bool_set, cb_css_font_family_canon,
+);
 
 // ---------------------------------------------------------------------------
 // 1. css_names.js
@@ -554,11 +535,6 @@ webidl_cb!(fn cb_dom_string_map_ctor(scope, global, args) {
     }
 });
 
-webidl_cb!(fn cb_dom_string_map_tag(scope, mut rv) {
-    let s = istr(scope, b"DOMStringMap");
-    rv.set(s.into());
-});
-
 fn is_digits(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
@@ -1057,12 +1033,13 @@ pub fn install_dataset_style(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
     ) {
         let pk = istr(scope, b"prototype");
         if let Some(proto) = ctor.get(scope, pk.into()).and_then(as_obj) {
+            let _cb_d_0: v8::Local<v8::Value> = super::v8_util::istr(scope, b"DOMStringMap").into();
             if let Some(tg) = make_native_fn(
                 scope,
-                cb_dom_string_map_tag,
+                super::v8_util::cb_ret_data,
                 "get [Symbol.toStringTag]",
                 0,
-                None,
+                Some(_cb_d_0),
             ) {
                 let sym: Local<Name> = v8::Symbol::get_to_string_tag(scope).into();
                 define_accessor(scope, proto, sym, Some(tg), None);

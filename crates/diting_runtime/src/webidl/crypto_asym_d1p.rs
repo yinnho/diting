@@ -22,20 +22,11 @@ use super::v8_util::{
 };
 use super::value_families::{build_iface, seal_iface};
 
-pub(crate) fn crypto_asym_external_refs() -> [RawCb; 10] {
-    [
-        cb_ck_illegal_ctor,
-        cb_hook_make_key,
-        cb_hook_key_bytes,
-        cb_hook_to_bytes,
-        cb_hook_buffer_of,
-        cb_hook_b64url_to_bytes,
-        cb_hook_bytes_to_b64url,
-        cb_hook_run_op,
-        cb_ck_clone_hook,
-        cb_rsa_gen_done,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_ck_illegal_ctor, cb_hook_make_key, cb_hook_key_bytes, cb_hook_to_bytes,
+    cb_hook_buffer_of, cb_hook_b64url_to_bytes, cb_hook_bytes_to_b64url, cb_hook_run_op,
+    cb_ck_clone_hook, cb_rsa_gen_done,
+);
 
 // ============================================================================
 // EC, RSA & ML-KEM material helpers
@@ -790,7 +781,19 @@ pub(super) fn kem_pkcs8(name: &str, seed: &[u8]) -> Vec<u8> {
     out
 }
 
-pub(super) fn kem_import<'s>(
+pub(super) struct AkpImportSpec {
+    pub pub_len: usize,
+    pub seed_len: usize,
+    pub supports_der: bool,
+    pub pub_op: &'static str,
+    pub spki_hdr_fn: fn(&str, &[u8]) -> Vec<u8>,
+    pub pkcs8_hdr_fn: fn(&str, &[u8]) -> Vec<u8>,
+    pub priv_usages: &'static [&'static str],
+    pub pub_usages: &'static [&'static str],
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn akp_import_key<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     format: &str,
@@ -798,43 +801,34 @@ pub(super) fn kem_import<'s>(
     name: &str,
     extractable: bool,
     usages: &[String],
+    spec: &AkpImportSpec,
 ) -> Result<Local<'s, v8::Object>, Local<'s, v8::Value>> {
     check_usage_strings(scope, "importKey", usages)?;
-    let pub_len = kem_pub_len(name).unwrap_or(1184);
-    let seed_len = kem_seed_len(name);
+    let derive_pub =
+        |sc: &mut v8::PinScope<'s, '_>, seed: &[u8]| -> Result<Vec<u8>, Local<'s, v8::Value>> {
+            let nv = v8_str(sc, name);
+            let su = vec_to_u8_array(sc, seed);
+            let pv = call_op_raw(sc, global, spec.pub_op, &[nv.into(), su.into()])?;
+            Ok(read_bytes_from_val(sc, pv))
+        };
     let (pub_b, seed_opt, ktype) = match format {
-        "raw" | "raw-secret" => {
-            return Err(sc_dom_err(
-                scope,
-                global,
-                "Unsupported import key format for algorithm",
-                "NotSupportedError",
-            ));
-        }
         "raw-public" => {
             let bytes = require_buf_arg(scope, key_data, "importKey", 2)?;
-            if bytes.len() != pub_len {
+            if bytes.len() != spec.pub_len {
                 return Err(sc_dom_err(scope, global, "", "DataError"));
             }
             (bytes, None, "public")
         }
         "raw-seed" => {
             let seed = require_buf_arg(scope, key_data, "importKey", 2)?;
-            if seed.len() != seed_len {
+            if seed.len() != spec.seed_len {
                 return Err(sc_dom_err(scope, global, "", "DataError"));
             }
-            let nv = v8_str(scope, name);
-            let su = vec_to_u8_array(scope, &seed);
-            let pv = call_op_raw(
-                scope,
-                global,
-                "op_subtle_kem_public",
-                &[nv.into(), su.into()],
-            )?;
-            (read_bytes_from_val(scope, pv), Some(seed), "private")
+            let pub_b = derive_pub(scope, &seed)?;
+            (pub_b, Some(seed), "private")
         }
         "spki" => {
-            if !kem_supports_der(name) {
+            if !spec.supports_der {
                 return Err(sc_dom_err(
                     scope,
                     global,
@@ -843,14 +837,14 @@ pub(super) fn kem_import<'s>(
                 ));
             }
             let bytes = require_buf_arg(scope, key_data, "importKey", 2)?;
-            let hdr = &kem_spki(name, &vec![0u8; pub_len])[..22];
-            if bytes.len() != 22 + pub_len || &bytes[..22] != hdr {
+            let hdr = &(spec.spki_hdr_fn)(name, &vec![0u8; spec.pub_len])[..22];
+            if bytes.len() != 22 + spec.pub_len || &bytes[..22] != hdr {
                 return Err(sc_dom_err(scope, global, "", "DataError"));
             }
             (bytes[22..].to_vec(), None, "public")
         }
         "pkcs8" => {
-            if !kem_supports_der(name) {
+            if !spec.supports_der {
                 return Err(sc_dom_err(
                     scope,
                     global,
@@ -859,20 +853,13 @@ pub(super) fn kem_import<'s>(
                 ));
             }
             let bytes = require_buf_arg(scope, key_data, "importKey", 2)?;
-            let hdr = &kem_pkcs8(name, &[0u8; 64])[..22];
-            if bytes.len() != 86 || &bytes[..22] != hdr {
+            let hdr = &(spec.pkcs8_hdr_fn)(name, &vec![0u8; spec.seed_len])[..22];
+            if bytes.len() != 22 + spec.seed_len || &bytes[..22] != hdr {
                 return Err(sc_dom_err(scope, global, "", "DataError"));
             }
             let seed = bytes[22..].to_vec();
-            let nv = v8_str(scope, name);
-            let su = vec_to_u8_array(scope, &seed);
-            let pv = call_op_raw(
-                scope,
-                global,
-                "op_subtle_kem_public",
-                &[nv.into(), su.into()],
-            )?;
-            (read_bytes_from_val(scope, pv), Some(seed), "private")
+            let pub_b = derive_pub(scope, &seed)?;
+            (pub_b, Some(seed), "private")
         }
         "jwk" => {
             let Ok(jwk) = as_obj(key_data)
@@ -905,7 +892,7 @@ pub(super) fn kem_import<'s>(
             } else {
                 jwk_member_bytes(scope, global, jwk, "pub")?
             };
-            if pb.len() != pub_len {
+            if pb.len() != spec.pub_len {
                 return Err(sc_dom_err(scope, global, "", "DataError"));
             }
             if let Some(priv_v) = get_prop(scope, jwk, "priv").filter(|v| !v.is_undefined()) {
@@ -914,19 +901,10 @@ pub(super) fn kem_import<'s>(
                 } else {
                     jwk_member_bytes(scope, global, jwk, "priv")?
                 };
-                if raw.len() != seed_len {
+                if raw.len() != spec.seed_len {
                     return Err(sc_dom_err(scope, global, "", "DataError"));
                 }
-                let nv = v8_str(scope, name);
-                let su = vec_to_u8_array(scope, &raw);
-                let pv = call_op_raw(
-                    scope,
-                    global,
-                    "op_subtle_kem_public",
-                    &[nv.into(), su.into()],
-                )?;
-                let got = read_bytes_from_val(scope, pv);
-                if got != pb {
+                if derive_pub(scope, &raw)? != pb {
                     return Err(sc_dom_err(scope, global, "", "DataError"));
                 }
                 (pb, Some(raw), "private")
@@ -944,10 +922,10 @@ pub(super) fn kem_import<'s>(
         }
     };
 
-    let allowed: &[&str] = if ktype == "private" {
-        &["decapsulateBits", "decapsulateKey"]
+    let allowed = if ktype == "private" {
+        spec.priv_usages
     } else {
-        &["encapsulateBits", "encapsulateKey"]
+        spec.pub_usages
     };
     check_key_usages(scope, global, usages, allowed, ktype == "public")?;
 
@@ -968,6 +946,37 @@ pub(super) fn kem_import<'s>(
         m.into(),
     )
     .ok_or_else(|| sc_dom_err(scope, global, "", "OperationError"))
+}
+
+pub(super) fn kem_import<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    format: &str,
+    key_data: Local<'_, v8::Value>,
+    name: &str,
+    extractable: bool,
+    usages: &[String],
+) -> Result<Local<'s, v8::Object>, Local<'s, v8::Value>> {
+    let spec = AkpImportSpec {
+        pub_len: kem_pub_len(name).unwrap_or(1184),
+        seed_len: kem_seed_len(name),
+        supports_der: kem_supports_der(name),
+        pub_op: "op_subtle_kem_public",
+        spki_hdr_fn: kem_spki,
+        pkcs8_hdr_fn: kem_pkcs8,
+        priv_usages: &["decapsulateBits", "decapsulateKey"],
+        pub_usages: &["encapsulateBits", "encapsulateKey"],
+    };
+    akp_import_key(
+        scope,
+        global,
+        format,
+        key_data,
+        name,
+        extractable,
+        usages,
+        &spec,
+    )
 }
 
 // ============================================================================

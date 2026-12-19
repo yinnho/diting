@@ -9,20 +9,13 @@ use v8::{self, FunctionCallbackArguments, Local, ReturnValue};
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::convert::{throw_dom_exception, throw_type_error};
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_fn};
-use super::finalize_window::RawCb;
 use super::v8_util::{
     as_arr, as_fn, as_obj, idx_i32, idx_obj, prop_obj, prop_str_lossy, prop_u32, webidl_cb,
 };
 
-pub(crate) fn html_table_d1l_external_refs() -> [RawCb; 5] {
-    [
-        cb_table_get,
-        cb_table_set,
-        cb_table_method,
-        cb_row_get,
-        cb_row_method,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_table_get, cb_table_set, cb_table_method, cb_row_get, cb_row_method,
+);
 
 fn collect_children<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -1280,16 +1273,6 @@ pub fn install_html_table(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8
         ] {
             let dv: Local<v8::Value> = v8::Integer::new(scope, k).into();
             let f = mk_fn(scope, cb_table_method, name, len, dv);
-            if k == 8 {
-                super::finalize_ladders::mark_self_arity(
-                    scope,
-                    f,
-                    "HTMLTableElement",
-                    name,
-                    1,
-                    false,
-                );
-            }
             def_ecw_val(scope, oc, tp, name, f.into());
         }
     }
@@ -1300,16 +1283,6 @@ pub fn install_html_table(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8
         for (name, k) in [("insertRow", 9), ("deleteRow", 10)] {
             let dv: Local<v8::Value> = v8::Integer::new(scope, k).into();
             let f = mk_fn(scope, cb_table_method, name, 1, dv);
-            if k == 10 {
-                super::finalize_ladders::mark_self_arity(
-                    scope,
-                    f,
-                    "HTMLTableSectionElement",
-                    name,
-                    1,
-                    false,
-                );
-            }
             def_ecw_val(scope, oc, sp, name, f.into());
         }
     }
@@ -1322,16 +1295,6 @@ pub fn install_html_table(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8
         for (name, k) in [("insertCell", 0), ("deleteCell", 1)] {
             let dv: Local<v8::Value> = v8::Integer::new(scope, k).into();
             let f = mk_fn(scope, cb_row_method, name, 1, dv);
-            if k == 1 {
-                super::finalize_ladders::mark_self_arity(
-                    scope,
-                    f,
-                    "HTMLTableRowElement",
-                    name,
-                    1,
-                    false,
-                );
-            }
             def_ecw_val(scope, oc, rp, name, f.into());
         }
     }

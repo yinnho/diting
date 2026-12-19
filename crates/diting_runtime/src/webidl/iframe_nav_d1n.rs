@@ -3,7 +3,7 @@
 
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
 use super::convert::new_dom_exception;
-use super::finalize_window::{make_native_fn, read_patch_slot, RawCb};
+use super::finalize_window::{make_native_fn, read_patch_slot};
 pub(super) use super::iframe_proxy_d1n::{
     cb_frame_window_face, cb_xo_empty_keys, cb_xo_loc_replace, cb_xo_loc_trap, cb_xo_win_trap,
     frame_window_face_for, window_proxy_for_receiver,
@@ -16,19 +16,10 @@ use super::v8_util::{
 use super::value_families::{call_method, object_create};
 use v8::{FunctionCallbackArguments, Local, PropertyAttribute, ReturnValue};
 
-pub(crate) fn iframe_nav_d1n_external_refs() -> [RawCb; 9] {
-    [
-        cb_frame_loc_acc,
-        cb_frame_loc_method,
-        cb_frame_hist_acc,
-        cb_frame_hist_method,
-        cb_frame_window_face,
-        cb_xo_loc_trap,
-        cb_xo_win_trap,
-        cb_xo_loc_replace,
-        cb_xo_empty_keys,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_frame_loc_acc, cb_frame_loc_method, cb_frame_hist_acc, cb_frame_hist_method,
+    cb_frame_window_face, cb_xo_loc_trap, cb_xo_win_trap, cb_xo_loc_replace, cb_xo_empty_keys,
+);
 
 fn parse_url_obj<'s>(
     scope: &mut v8::PinScope<'s, '_>,

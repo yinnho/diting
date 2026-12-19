@@ -41,8 +41,6 @@ webidl_cb!(pub(super) fn cb_anim_timing(scope, args, mut rv) {
     rv.set(o.into());
 });
 
-pub(super) unsafe extern "C" fn cb_anim_noop(_: *const v8::FunctionCallbackInfo) {}
-
 webidl_cb!(pub(super) fn cb_el_animate(scope, args, mut rv) {
     let this = args.this();
     let opt = args.get(1);
@@ -112,7 +110,7 @@ webidl_cb!(pub(super) fn cb_el_animate(scope, args, mut rv) {
         "addEventListener",
         "removeEventListener",
     ] {
-        if let Some(nf) = v8::Function::builder_raw(cb_anim_noop)
+        if let Some(nf) = v8::Function::builder_raw(super::v8_util::cb_noop)
             .constructor_behavior(v8::ConstructorBehavior::Throw)
             .build(scope)
         {
@@ -123,10 +121,6 @@ webidl_cb!(pub(super) fn cb_el_animate(scope, args, mut rv) {
     set_prop(scope, out, "onfinish", nl.into());
     set_prop(scope, out, "oncancel", nl.into());
     rv.set(out.into());
-});
-
-webidl_cb!(pub(super) fn cb_el_get_animations(scope, mut rv) {
-    rv.set(v8::Array::new(scope, 0).into());
 });
 
 // ---------- ParentNode & ChildNode mutators ---------------------------------
@@ -428,7 +422,14 @@ pub(super) fn install_element_anim_and_mutators(
     let i1 = v8::Integer::new(scope, 1);
     let i2 = v8::Integer::new(scope, 2);
     svg_dmth(scope, ep, "animate", 1, cb_el_animate, None);
-    svg_dmth(scope, ep, "getAnimations", 0, cb_el_get_animations, None);
+    svg_dmth(
+        scope,
+        ep,
+        "getAnimations",
+        0,
+        super::v8_util::cb_ret_empty_arr,
+        None,
+    );
     svg_dmth(scope, ep, "remove", 0, cb_el_remove, None);
     svg_dmth(scope, ep, "append", 0, cb_el_append, None);
     svg_dmth(scope, ep, "prepend", 0, cb_el_prepend, None);

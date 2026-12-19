@@ -11,7 +11,7 @@ use super::blob_form_d1e::{
 };
 use super::convert::{new_dom_exception, throw_dom_exception, throw_type_error};
 use super::dom_shims_d1c::install_hidden_val;
-use super::finalize_window::{make_native_fn, RawCb};
+use super::finalize_window::make_native_fn;
 use super::tail_chrome157::make_ctor;
 use super::tail_dom_canvas::{alloc_patch_slot, define_method_on, read_patch_slot};
 use super::v8_util::{
@@ -19,20 +19,11 @@ use super::v8_util::{
 };
 use super::value_families::is_instance_of_global;
 
-pub(crate) fn console_img_d1g_external_refs() -> [RawCb; 10] {
-    [
-        cb_peek,
-        cb_fmt_val,
-        cb_image_data_ctor,
-        cb_offscreen_canvas_ctor,
-        cb_oc_get_context,
-        cb_oc_convert_to_blob,
-        cb_oc_transfer_to_bitmap,
-        cb_image_bitmap_ctor,
-        cb_ib_close,
-        cb_create_image_bitmap,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_peek, cb_fmt_val, cb_image_data_ctor, cb_offscreen_canvas_ctor, cb_oc_get_context,
+    cb_oc_convert_to_blob, cb_oc_transfer_to_bitmap, cb_image_bitmap_ctor, cb_ib_close,
+    cb_create_image_bitmap,
+);
 
 // ============================================================================
 // 1. console_format.js
@@ -1085,14 +1076,6 @@ pub fn install_image_bitmap(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
         if let Some(f) = make_native_fn(scope, cb_create_image_bitmap, "createImageBitmap", 1, None)
         {
             set_prop(scope, global, "createImageBitmap", f.into());
-            super::finalize_ladders::mark_self_arity(
-                scope,
-                f,
-                "Window",
-                "createImageBitmap",
-                1,
-                true,
-            );
         }
     }
 }

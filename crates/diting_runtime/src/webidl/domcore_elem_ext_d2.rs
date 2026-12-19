@@ -20,27 +20,11 @@ use super::v8_util::{
 };
 use crate::dom_host::with_dom_host_ref;
 
-pub(crate) fn domcore_elem_ext_external_refs() -> [RawCb; 17] {
-    [
-        cb_el_click,
-        cb_el_focus,
-        cb_el_blur,
-        cb_popover_get,
-        cb_popover_set,
-        cb_show_popover,
-        cb_hide_popover,
-        cb_toggle_popover,
-        cb_popover_timer,
-        cb_attach_internals,
-        cb_dataset_get,
-        cb_ds_px_get,
-        cb_ds_px_set,
-        cb_ds_px_has,
-        cb_ds_px_del,
-        cb_ds_px_keys,
-        cb_ds_px_gopd,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_el_click, cb_el_focus, cb_el_blur, cb_popover_get, cb_popover_set, cb_show_popover,
+    cb_hide_popover, cb_toggle_popover, cb_popover_timer, cb_attach_internals, cb_dataset_get,
+    cb_ds_px_get, cb_ds_px_set, cb_ds_px_has, cb_ds_px_del, cb_ds_px_keys, cb_ds_px_gopd,
+);
 
 // ---------- click / focus / blur --------------------------------------------
 

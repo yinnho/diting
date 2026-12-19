@@ -5,7 +5,7 @@
 //! - `HTMLLinkElement.disabled` HTML spec "explicitly enabled" flag &
 //!   `cloneNode` isolation (wired alongside `cssom_sheets_d1h.rs`).
 
-use v8::{FunctionCallbackInfo, Local};
+use v8::Local;
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::cssom_sheets_d1h::call_dom_state_op;
@@ -13,18 +13,12 @@ use super::tail_dom_canvas::{alloc_patch_slot, read_patch_slot};
 use super::v8_util::{
     as_arr, as_fn, as_obj, idx_bool, idx_fn, idx_obj, idx_str, idx_u32, prop_bool, prop_f64,
     prop_fn, prop_i32, prop_obj, prop_str_lossy, prop_u32, read_slot_arr, set_prop_bool, webidl_cb,
+    wrap_proto_method,
 };
 
-type RawCb = unsafe extern "C" fn(*const FunctionCallbackInfo);
-
-pub(crate) fn css_state_d2_external_refs() -> [RawCb; 4] {
-    [
-        cb_form_request_submit_hook,
-        cb_form_reset_hook,
-        cb_ffv_map_set,
-        cb_win_scroll_hook,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_form_request_submit_hook, cb_form_reset_hook, cb_ffv_map_set, cb_win_scroll_hook,
+);
 
 fn is_form_control_el(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> bool {
     let tag = get_prop(scope, el, "tagName")
@@ -624,38 +618,11 @@ pub(super) fn get_or_build_import_sheet<'s>(
     v8::null(scope).into()
 }
 
-fn wrap_proto_method_local(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    ctor_name: &str,
-    method_name: &str,
-    arity: i32,
-    cb: RawCb,
-) {
-    let Some(proto) = prop_obj(scope, global, ctor_name)
-        .and_then(|c| get_prop(scope, c, "prototype"))
-        .and_then(as_obj)
-    else {
-        return;
-    };
-    let Some(orig) = prop_fn(scope, proto, method_name) else {
-        return;
-    };
-    let slot = alloc_patch_slot(scope, global, orig.into());
-    let wrapped = super::v8_util::mk_i32_fn(scope, cb, method_name, arity, slot);
-    let k = v8_str(scope, method_name);
-    let mut d = v8::PropertyDescriptor::new_from_value_writable(wrapped.into(), true);
-    d.set_configurable(true);
-    d.set_enumerable(true);
-    let _ = proto.define_property(scope, k.into(), &d);
-    let _ = call_global(scope, global, "_markNative", &[wrapped.into()]);
-}
-
 pub(super) fn install_phase9a_state_hooks(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) {
-    wrap_proto_method_local(
+    wrap_proto_method(
         scope,
         global,
         "HTMLFormElement",
@@ -663,7 +630,7 @@ pub(super) fn install_phase9a_state_hooks(
         0,
         cb_form_request_submit_hook,
     );
-    wrap_proto_method_local(
+    wrap_proto_method(
         scope,
         global,
         "HTMLFormElement",

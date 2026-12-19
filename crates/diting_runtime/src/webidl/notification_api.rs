@@ -8,7 +8,7 @@ use super::convert::{
 use super::finalize::obj_helpers;
 use super::finalize_window::{
     alloc_patch_slot, define_accessor, make_native_fn, new_weak_map, read_patch_slot, wm_get,
-    wm_set, RawCb,
+    wm_set,
 };
 use super::v8_util::{
     as_arr, as_fn, as_map, as_obj, as_set, idx_arr, idx_fn, idx_obj, idx_str_lossy, idx_u32, istr,
@@ -20,20 +20,10 @@ use super::value_families::{
 };
 use v8::{Local, Name, PropertyAttribute};
 
-pub(crate) fn notification_external_refs() -> [RawCb; 10] {
-    [
-        cb_notif_ctor,
-        cb_notif_handler_get,
-        cb_notif_handler_set,
-        cb_notif_field_get,
-        cb_notif_close,
-        cb_notif_perm_get,
-        cb_notif_max_actions_get,
-        cb_notif_req_perm,
-        cb_notif_fire_error,
-        cb_notif_perm_cb,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_notif_ctor, cb_notif_field_get, cb_notif_close, cb_notif_perm_get, cb_notif_req_perm,
+    cb_notif_fire_error, cb_notif_perm_cb,
+);
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -570,56 +560,6 @@ webidl_cb!(fn cb_notif_ctor(scope, args, mut rv) {
     rv.set(self_v);
 });
 
-webidl_cb!(fn cb_notif_handler_get(scope, args, mut rv) {
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(wm) = idx_obj(scope, data, 0) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let idx = idx_u32(scope, data, 1).unwrap_or(0);
-    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let kh = istr(scope, b"h");
-    if let Some(val) = st
-        .get(scope, kh.into())
-        .and_then(as_arr)
-        .and_then(|a| a.get_index(scope, idx))
-    {
-        rv.set(val);
-    }
-});
-
-webidl_cb!(fn cb_notif_handler_set(scope, args) {
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(wm) = idx_obj(scope, data, 0) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let idx = idx_u32(scope, data, 1).unwrap_or(0);
-    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let kh = istr(scope, b"h");
-    if let Some(arr) = st.get(scope, kh.into()).and_then(as_arr) {
-        let v = args.get(0);
-        let next: Local<v8::Value> = if v.is_function() {
-            v
-        } else {
-            v8::null(scope).into()
-        };
-        arr.set_index(scope, idx, next);
-    }
-});
-
 webidl_cb!(fn cb_notif_field_get(scope, args, mut rv) {
     let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         illegal_invocation(scope);
@@ -665,10 +605,6 @@ webidl_cb!(fn cb_notif_perm_get(scope, args, mut rv) {
         }
     }
     rv.set(istr(scope, b"default").into());
-});
-
-webidl_cb!(fn cb_notif_max_actions_get(scope, mut rv) {
-    rv.set(v8::Integer::new(scope, 2).into());
 });
 
 webidl_cb!(fn cb_notif_perm_cb(scope, args) {
@@ -749,29 +685,7 @@ pub fn install_notification_api(scope: &mut v8::PinScope<'_, '_>, global: Local<
             cb_notif_ctor,
             Some(ctor_slot),
         ) {
-            for (i, &ev) in NOTIF_HANDLERS.iter().enumerate() {
-                let pair = v8::Array::new(scope, 2);
-                pair.set_index(scope, 0, wm.into());
-                pair.set_index(scope, 1, v8::Integer::new(scope, i as i32).into());
-                let slot = alloc_patch_slot(scope, global, pair.into());
-                let prop = format!("on{ev}");
-                let gf = make_native_fn(
-                    scope,
-                    cb_notif_handler_get,
-                    &format!("get {prop}"),
-                    0,
-                    Some(slot),
-                );
-                let sf = make_native_fn(
-                    scope,
-                    cb_notif_handler_set,
-                    &format!("set {prop}"),
-                    1,
-                    Some(slot),
-                );
-                let fk: Local<Name> = v8::String::new(scope, &prop).unwrap().into();
-                define_accessor(scope, &h, proto, fk, gf, sf, true, true);
-            }
+            super::v8_util::install_wm_event_handlers(scope, global, &h, proto, wm, NOTIF_HANDLERS);
             for (i, &field) in NOTIF_FIELDS.iter().enumerate() {
                 let pair = v8::Array::new(scope, 2);
                 pair.set_index(scope, 0, wm.into());
@@ -803,9 +717,14 @@ pub fn install_notification_api(scope: &mut v8::PinScope<'_, '_>, global: Local<
                 let pk: Local<Name> = istr(scope, b"permission").into();
                 define_accessor(scope, &h, ctor_obj, pk, Some(gf), None, true, true);
             }
-            if let Some(gf) =
-                make_native_fn(scope, cb_notif_max_actions_get, "get maxActions", 0, None)
-            {
+            let _cb_d_0: v8::Local<v8::Value> = v8::Integer::new(scope, 2).into();
+            if let Some(gf) = make_native_fn(
+                scope,
+                super::v8_util::cb_ret_data,
+                "get maxActions",
+                0,
+                Some(_cb_d_0),
+            ) {
                 let mk: Local<Name> = istr(scope, b"maxActions").into();
                 define_accessor(scope, &h, ctor_obj, mk, Some(gf), None, true, true);
             }

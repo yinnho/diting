@@ -5,24 +5,19 @@ use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str}
 use super::convert::{
     illegal_invocation as illegal, throw_dom_exception, throw_type_error as fail,
 };
-use super::finalize_window::{wm_get, wm_set, RawCb};
+use super::finalize_window::{wm_get, wm_set};
 use super::tail_dom_canvas::{
-    alloc_patch_slot, as_obj, cb_enter, check_brand, check_obj, def_attr_rw, def_m_i32,
+    alloc_patch_slot, as_obj, check_brand, check_obj, def_attr_rw, def_m_i32,
     def_method_if_missing, get_fn, get_obj, install_on_handlers, new_global, new_wm,
     obj_create_proto, proto_of, require_args, seat_after, seat_proto_str, to_number_or_fail,
 };
-use super::v8_util::read_slot_obj;
+use super::v8_util::{read_slot_obj, webidl_cb};
 use super::value_families::is_instance_of_global;
-use v8::{FunctionCallbackInfo, Local};
+use v8::Local;
 
-pub(crate) fn tail_canvas_range_external_refs() -> [RawCb; 4] {
-    [
-        cb_canvas_method,
-        cb_path2d_round_rect,
-        cb_create_value_range,
-        cb_opaque_method,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_canvas_method, cb_path2d_round_rect, cb_create_value_range, cb_opaque_method,
+);
 
 // Action tags: 0=NoCache, 1=CheckElemOnly, 2=TransformMatrix, 3=Noop, 4=PrepareOnly, 5=OffscreenReject
 const CANVAS_EL_SPECS: &[(&str, &str, i32, bool, u8)] = &[
@@ -152,8 +147,7 @@ fn prepare_canvas_el(
 
 // 0..=8: CANVAS_EL_SPECS, 9: captureStream, 10: transferControlToOffscreen,
 // 11/12: CanvasRenderingContext2D / OffscreenCanvasRenderingContext2D drawElementImage
-unsafe extern "C" fn cb_canvas_method(info: *const FunctionCallbackInfo) {
-    cb_enter!(info => scope, args, rv, global);
+webidl_cb!(fn cb_canvas_method(scope, global, args, mut rv) {
     let this = args.this();
     if !check_obj(scope, this.into()) {
         return;
@@ -277,14 +271,13 @@ unsafe extern "C" fn cb_canvas_method(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
 fn v8_num<'s>(sc: &mut v8::PinScope<'s, '_>, v: f64) -> Local<'s, v8::Value> {
     v8::Number::new(sc, v).into()
 }
 
-unsafe extern "C" fn cb_path2d_round_rect(info: *const FunctionCallbackInfo) {
-    cb_enter!(info => scope, args);
+webidl_cb!(fn cb_path2d_round_rect(scope, args) {
     let this = args.this();
     if !check_obj(scope, this.into()) || !require_args(scope, &args, 4, "roundRect", "Path2D") {
         return;
@@ -349,7 +342,7 @@ unsafe extern "C" fn cb_path2d_round_rect(info: *const FunctionCallbackInfo) {
     if let Some(cf) = close_path {
         let _ = cf.call(scope, this.into(), &[]);
     }
-}
+});
 
 fn to_idl_long(scope: &mut v8::PinScope<'_, '_>, v: Local<v8::Value>, iface: &str) -> Option<i64> {
     let n = to_number_or_fail(
@@ -364,8 +357,7 @@ fn to_idl_long(scope: &mut v8::PinScope<'_, '_>, v: Local<v8::Value>, iface: &st
     })
 }
 
-unsafe extern "C" fn cb_create_value_range(info: *const FunctionCallbackInfo) {
-    cb_enter!(info => scope, args, rv, global);
+webidl_cb!(fn cb_create_value_range(scope, global, args, mut rv) {
     let cn = if args.data().int32_value(scope).unwrap_or(0) == 0 {
         "HTMLInputElement"
     } else {
@@ -414,11 +406,10 @@ unsafe extern "C" fn cb_create_value_range(info: *const FunctionCallbackInfo) {
     set_prop(scope, r, "_so", sv.into());
     set_prop(scope, r, "_eo", ev.into());
     rv.set(r.into());
-}
+});
 
 // Data = (dead_wm_slot << 2) | op: 0=disconnect, 1=getBoundingClientRect, 2=getClientRects
-unsafe extern "C" fn cb_opaque_method(info: *const FunctionCallbackInfo) {
-    cb_enter!(info => scope, args, rv, global);
+webidl_cb!(fn cb_opaque_method(scope, global, args, mut rv) {
     let this = args.this();
     if !check_brand(scope, global, this.into(), "OpaqueRange") {
         return;
@@ -459,7 +450,7 @@ unsafe extern "C" fn cb_opaque_method(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
 pub(super) fn install_tail_canvas_range(
     scope: &mut v8::PinScope<'_, '_>,

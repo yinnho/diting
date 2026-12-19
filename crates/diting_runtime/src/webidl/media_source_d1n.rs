@@ -4,7 +4,7 @@
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
 use super::convert::{throw_dom_exception, throw_type_error};
 use super::dom_shims_d1c::install_hidden_val;
-use super::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot, RawCb};
+use super::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot};
 use super::mp4_scan_d1n::{
     cpt_answer, mp4_scan, mse_is_type_supported, parse_media_type, Mp4TrackInfo,
 };
@@ -14,23 +14,11 @@ use super::value_families::{
 use std::collections::HashMap;
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
 
-pub(crate) fn media_source_d1n_external_refs() -> [RawCb; 13] {
-    [
-        cb_can_play_type,
-        cb_parse_media_type,
-        cb_media_ranges,
-        cb_time_ranges_bound,
-        cb_sbl_ctor,
-        cb_sbl_item,
-        cb_sb_ctor,
-        cb_sb_buffered,
-        cb_sb_method,
-        cb_sb_microtask,
-        cb_ms_ctor,
-        cb_ms_getter_setter,
-        cb_ms_method,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_can_play_type, cb_parse_media_type, cb_media_ranges, cb_time_ranges_bound, cb_sbl_ctor,
+    cb_sbl_item, cb_sb_ctor, cb_sb_buffered, cb_sb_method, cb_sb_microtask, cb_ms_ctor,
+    cb_ms_getter_setter, cb_ms_method,
+);
 
 fn new_event<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -961,14 +949,6 @@ pub fn install_media_source(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
         if let Some(cpt_fn) = make_native_fn(scope, cb_can_play_type, "canPlayType", 1, None) {
             let _ = call_global(scope, global, "_markNative", &[cpt_fn.into()]);
             set_prop(scope, host_proto, "canPlayType", cpt_fn.into());
-            super::finalize_ladders::mark_self_arity(
-                scope,
-                cpt_fn,
-                "HTMLMediaElement",
-                "canPlayType",
-                1,
-                false,
-            );
         }
     }
 
@@ -1114,20 +1094,6 @@ pub fn install_media_source(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
                     f.into(),
                     PropertyAttribute::NONE,
                 );
-                if let Some(min_args) = match op {
-                    1 | 2 => Some(1u8),
-                    9 => Some(2u8),
-                    _ => None,
-                } {
-                    super::finalize_ladders::mark_self_arity(
-                        scope,
-                        f,
-                        "MediaSource",
-                        name,
-                        min_args,
-                        false,
-                    );
-                }
             }
         }
         seal_iface(scope, ms_ctor, ms_proto);

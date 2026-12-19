@@ -6,7 +6,7 @@ use super::convert::{dom_string, fail, illegal_invocation, new_dom_exception, un
 use super::finalize::obj_helpers;
 use super::finalize_window::{
     alloc_patch_slot, define_accessor, make_native_fn, new_weak_map, read_patch_slot, wm_get,
-    wm_set, RawCb,
+    wm_set,
 };
 use super::v8_util::{as_arr, as_obj, idx_arr, idx_i32, istr, webidl_cb};
 use super::value_families::{
@@ -18,20 +18,10 @@ use super::xpath_bridge::{
 };
 use v8::{FunctionCallbackArguments, Local, Name, PropertyAttribute};
 
-pub(crate) fn xpath_external_refs() -> [RawCb; 10] {
-    [
-        cb_xpath_illegal_ctor,
-        cb_xpath_illegal_expr_ctor,
-        cb_xpath_eval_ctor,
-        cb_xpath_noop,
-        cb_xpath_res_getter,
-        cb_xpath_res_iterate_next,
-        cb_xpath_res_snapshot_item,
-        cb_xpath_expr_evaluate,
-        cb_doc_xpath_method,
-        cb_eval_method,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_xpath_eval_ctor, cb_xpath_res_getter, cb_xpath_res_iterate_next,
+    cb_xpath_res_snapshot_item, cb_xpath_expr_evaluate, cb_doc_xpath_method, cb_eval_method,
+);
 
 const XPATH_CONSTS: &[(&str, i32)] = &[
     ("ANY_TYPE", 0),
@@ -206,22 +196,6 @@ fn do_evaluate<'s>(
 // Callbacks
 // ---------------------------------------------------------------------------
 
-webidl_cb!(fn cb_xpath_illegal_ctor(scope) {
-    fail(
-        scope,
-        "Illegal constructor",
-        Some("Failed to construct 'XPathResult'"),
-    );
-});
-
-webidl_cb!(fn cb_xpath_illegal_expr_ctor(scope) {
-    fail(
-        scope,
-        "Illegal constructor",
-        Some("Failed to construct 'XPathExpression'"),
-    );
-});
-
 webidl_cb!(fn cb_xpath_eval_ctor(scope, args) {
     if !require_new(scope, &args, "Failed to construct 'XPathEvaluator'") {
         return;
@@ -234,8 +208,6 @@ webidl_cb!(fn cb_xpath_eval_ctor(scope, args) {
         wm_set(scope, wm, args.this().into(), tv);
     }
 });
-
-unsafe extern "C" fn cb_xpath_noop(_info: *const v8::FunctionCallbackInfo) {}
 
 webidl_cb!(
     /// XPathResult getters: 0=resultType, 1=numberValue, 2=stringValue,
@@ -575,18 +547,25 @@ pub fn install_xpath_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
         return;
     };
 
-    let Some((xr_ctor, rp)) =
-        build_iface(scope, global, "XPathResult", 0, cb_xpath_illegal_ctor, None)
-    else {
+    let _cb_d_0: v8::Local<v8::Value> = super::v8_util::istr(scope, b"XPathResult").into();
+    let Some((xr_ctor, rp)) = build_iface(
+        scope,
+        global,
+        "XPathResult",
+        0,
+        super::v8_util::cb_illegal_ctor_named,
+        Some(_cb_d_0),
+    ) else {
         return;
     };
+    let _cb_d_1: v8::Local<v8::Value> = super::v8_util::istr(scope, b"XPathExpression").into();
     let Some((xe_ctor, xep)) = build_iface(
         scope,
         global,
         "XPathExpression",
         0,
-        cb_xpath_illegal_expr_ctor,
-        None,
+        super::v8_util::cb_illegal_ctor_named,
+        Some(_cb_d_1),
     ) else {
         return;
     };
@@ -596,7 +575,7 @@ pub fn install_xpath_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
     let mk = istr(scope, b"mo");
     state.set(scope, vk.into(), v8::Integer::new(scope, 0).into());
     state.set(scope, mk.into(), v8::null(scope).into());
-    let Some(noop) = make_native_fn(scope, cb_xpath_noop, "", 0, None) else {
+    let Some(noop) = make_native_fn(scope, super::v8_util::cb_noop, "", 0, None) else {
         return;
     };
 

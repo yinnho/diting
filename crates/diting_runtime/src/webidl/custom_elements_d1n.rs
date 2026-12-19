@@ -15,7 +15,7 @@
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
 use super::convert::{new_dom_exception, throw_dom_exception, throw_type_error};
 use super::dom_shims_d1c::install_hidden_val;
-use super::finalize_window::{make_native_fn, RawCb};
+use super::finalize_window::make_native_fn;
 use super::value_families::{build_iface, seal_iface};
 use v8::Local;
 
@@ -31,17 +31,10 @@ use super::v8_util::{
     prop_f64, prop_fn, prop_i32, prop_obj, prop_str_lossy, prop_u32, webidl_cb,
 };
 
-pub(crate) fn custom_elements_d1n_external_refs() -> [RawCb; 7] {
-    [
-        cb_cer_ctor,
-        cb_cer_method,
-        cb_ce_helper,
-        cb_ce_target_acc,
-        cb_ce_reg_getter,
-        cb_doc_wrap,
-        cb_when_defined_exec,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_cer_ctor, cb_cer_method, cb_ce_helper, cb_ce_target_acc, cb_ce_reg_getter, cb_doc_wrap,
+    cb_when_defined_exec,
+);
 
 webidl_cb!(fn cb_cer_ctor(scope, global, args, mut rv) {
     let this = args.this();
@@ -1098,28 +1091,12 @@ pub fn install_custom_elements(scope: &mut v8::PinScope<'_, '_>, global: Local<v
             let f = mk_fn(scope, cb_doc_wrap, "createElement", 1, pack_data(slot, 0));
             set_prop(scope, doc_proto, "createElement", f.into());
             let _ = call_global(scope, global, "__diting_markNative", &[f.into()]);
-            super::finalize_ladders::mark_self_arity(
-                scope,
-                f,
-                "Document",
-                "createElement",
-                1,
-                false,
-            );
         }
         if let Some(orig) = get_prop(scope, doc_proto, "createElementNS") {
             st.set_index(scope, ST_ORIG_NS, orig);
             let f = mk_fn(scope, cb_doc_wrap, "createElementNS", 2, pack_data(slot, 1));
             set_prop(scope, doc_proto, "createElementNS", f.into());
             let _ = call_global(scope, global, "__diting_markNative", &[f.into()]);
-            super::finalize_ladders::mark_self_arity(
-                scope,
-                f,
-                "Document",
-                "createElementNS",
-                2,
-                false,
-            );
         }
     }
     if let Some(el_proto) = prop_obj(scope, global, "Element")
@@ -1131,7 +1108,6 @@ pub fn install_custom_elements(scope: &mut v8::PinScope<'_, '_>, global: Local<v
             let f = mk_fn(scope, cb_doc_wrap, "attachShadow", 1, pack_data(slot, 2));
             set_prop(scope, el_proto, "attachShadow", f.into());
             let _ = call_global(scope, global, "__diting_markNative", &[f.into()]);
-            super::finalize_ladders::mark_self_arity(scope, f, "Element", "attachShadow", 1, false);
         }
     }
 

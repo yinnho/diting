@@ -50,17 +50,10 @@ pub(crate) fn native_child_nodes_owner_nid_fast(obj: Local<'_, v8::Object>) -> O
     Some(((packed as u32) >> 1) as i32)
 }
 
-pub(crate) fn live_collections_external_refs() -> [RawCb; 7] {
-    [
-        cb_nl_proxy_get,
-        cb_nl_proxy_has,
-        cb_nl_proxy_ownkeys,
-        cb_nl_proxy_gopd,
-        cb_nl_proxy_set,
-        cb_nl_proxy_defprop,
-        cb_nl_proxy_delprop,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_nl_proxy_get, cb_nl_proxy_has, cb_nl_proxy_ownkeys, cb_nl_proxy_gopd, cb_nl_proxy_set,
+    cb_nl_proxy_defprop, cb_nl_proxy_delprop,
+);
 
 use super::v8_util::{
     as_arr, as_obj, priv_key, prop_arr, prop_i32, prop_obj, prop_str, prop_str_lossy, set_prop_str,
@@ -696,16 +689,6 @@ pub(crate) fn live_nodelist_len(
     Some(live_nl_array(scope, global, this, owner).length())
 }
 
-fn reflect_call<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    method: &str,
-    call_args: &[Local<'_, v8::Value>],
-) -> Option<Local<'s, v8::Value>> {
-    let refl = prop_obj(scope, global, "Reflect")?;
-    call_method(scope, refl, method, call_args)
-}
-
 pub(crate) fn install_live_nodelist_handler(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -910,7 +893,7 @@ webidl_cb!(fn cb_nl_proxy_get(scope, args, mut rv) {
             }
         }
     }
-    if let Some(v) = reflect_call(scope, global, "get", &[target.into(), prop, receiver]) {
+    if let Some(v) = super::v8_util::reflect_call(scope, "get", &[target.into(), prop, receiver]) {
         rv.set(v);
     }
 });
@@ -931,7 +914,7 @@ webidl_cb!(fn cb_nl_proxy_has(scope, args, mut rv) {
             }
         }
     }
-    if let Some(v) = reflect_call(scope, global, "has", &[target.into(), prop]) {
+    if let Some(v) = super::v8_util::reflect_call(scope, "has", &[target.into(), prop]) {
         rv.set(v);
     }
 });
@@ -951,7 +934,7 @@ webidl_cb!(fn cb_nl_proxy_ownkeys(scope, args, mut rv) {
             oi += 1;
         }
     }
-    if let Some(tkeys) = reflect_call(scope, global, "ownKeys", &[target.into()]).and_then(as_arr) {
+    if let Some(tkeys) = super::v8_util::reflect_call(scope, "ownKeys", &[target.into()]).and_then(as_arr) {
         for i in 0..tkeys.length() {
             if let Some(k) = tkeys.get_index(scope, i) {
                 if k.is_string() && parse_array_index(&k.to_rust_string_lossy(scope)).is_some() {
@@ -987,9 +970,7 @@ webidl_cb!(fn cb_nl_proxy_gopd(scope, args, mut rv) {
             }
         }
     }
-    if let Some(v) = reflect_call(
-        scope,
-        global,
+    if let Some(v) = super::v8_util::reflect_call(scope,
         "getOwnPropertyDescriptor",
         &[target.into(), prop],
     ) {
@@ -1009,9 +990,8 @@ fn nl_proxy_mut_trap(
         rv.set_bool(false);
         return;
     }
-    let global = scope.get_current_context().global(scope);
     let call_args: Vec<Local<v8::Value>> = (0..argc).map(|i| args.get(i as i32)).collect();
-    if let Some(v) = reflect_call(scope, global, method, &call_args) {
+    if let Some(v) = super::v8_util::reflect_call(scope, method, &call_args) {
         rv.set(v);
     }
 }

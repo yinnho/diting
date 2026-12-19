@@ -5,7 +5,7 @@ use super::fetchapi_api::{ctx_hctx, ctx_obj, get_str, parse_url, set_str};
 use super::fetchbody::{
     drain_body, extract_body, follow_signal, is_disturbed, is_locked, make_rec, own_stream,
 };
-use super::finalize_window::{read_patch_slot, wm_get, wm_set, RawCb};
+use super::finalize_window::{read_patch_slot, wm_get, wm_set};
 use super::headers_api::{
     headers_add_raw, headers_copy, headers_has_raw, headers_make, is_cors_safelisted_ct,
     is_http_token,
@@ -16,9 +16,9 @@ use v8::Local;
 
 const RPRE: &str = "Failed to construct 'Request'";
 
-pub(crate) fn request_external_refs() -> [RawCb; 3] {
-    [cb_req_ctor, cb_req_getter, cb_req_take]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_req_ctor, cb_req_getter, cb_req_take,
+);
 
 pub(super) fn get_req_slot<'s>(
     scope: &mut v8::PinScope<'s, '_>,

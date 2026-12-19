@@ -4,7 +4,7 @@
 use super::anim_effect::{actx_obj, pnow};
 use super::anim_math::{compute_timing_progress, ends_of, Timing};
 use super::convert::new_dom_exception;
-use super::finalize_window::{wm_get, wm_set, RawCb};
+use super::finalize_window::{wm_get, wm_set};
 use super::notification_api::call_event_state_trusted;
 use super::v8_util::{as_arr, as_fn, as_obj, idx_arr, idx_fn, idx_obj, istr, webidl_cb};
 use super::value_families::{call_method, reflect_construct};
@@ -12,14 +12,9 @@ use v8::Local;
 
 const FRAME_MS: i32 = 16;
 
-pub(crate) fn anim_state_external_refs() -> [RawCb; 4] {
-    [
-        cb_anim_fire_timer,
-        cb_anim_task_timer,
-        cb_anim_arm_timer,
-        cb_anim_finish_microtask,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_anim_fire_timer, cb_anim_task_timer, cb_anim_arm_timer, cb_anim_finish_microtask,
+);
 
 // ---------------------------------------------------------------------------
 // Slot / promise / timer helpers

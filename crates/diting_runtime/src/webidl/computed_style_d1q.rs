@@ -15,11 +15,10 @@ use self::snapshot::{
 };
 use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
 use super::computed_style_norm_d1q::{
-    cb_cs_get_prop_prio, cb_cs_px_set, cb_cs_readonly_throw, columns_string,
-    css_animation_shorthand, css_collapse4, css_computed_color, css_computed_keyword, css_expand4,
-    css_pair, css_transition_shorthand, emphasis_style, font_synthesis_bits,
-    is_computed_color_prop, is_css_wide_kw, is_len_unit_tok, is_rebuilt_shorthand,
-    parse_border_edge, parse_columns, parse_text_decoration, prop_to_kebab,
+    cb_cs_px_set, cb_cs_readonly_throw, columns_string, css_animation_shorthand, css_collapse4,
+    css_computed_color, css_computed_keyword, css_expand4, css_pair, css_transition_shorthand,
+    emphasis_style, font_synthesis_bits, is_computed_color_prop, is_css_wide_kw, is_len_unit_tok,
+    is_rebuilt_shorthand, parse_border_edge, parse_columns, parse_text_decoration, prop_to_kebab,
 };
 pub use super::computed_style_proxy_d1q::install_computed_style;
 use super::computed_style_proxy_d1q::{
@@ -27,27 +26,17 @@ use super::computed_style_proxy_d1q::{
     cb_cs_px_own_keys, cb_get_computed_style,
 };
 use super::computed_style_tables_d1q::default_kebab;
-use super::finalize_window::{wm_get, wm_set, RawCb};
+use super::finalize_window::{wm_get, wm_set};
 use super::v8_util::{
     as_arr, as_fn, as_map, as_obj, idx_arr, idx_obj, idx_str, idx_u32, prop_arr, prop_bool,
     prop_fn, prop_obj, set_prop_str, webidl_cb,
 };
 
-pub(crate) fn computed_style_external_refs() -> [RawCb; 11] {
-    [
-        cb_get_computed_style,
-        cb_cs_lookup_fn,
-        cb_cs_get_prop_val,
-        cb_cs_get_prop_prio,
-        cb_cs_item_checked,
-        cb_cs_px_get,
-        cb_cs_px_set,
-        cb_cs_px_own_keys,
-        cb_cs_px_gopd,
-        cb_cs_px_has,
-        cb_cs_readonly_throw,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_get_computed_style, cb_cs_lookup_fn, cb_cs_get_prop_val, cb_cs_item_checked,
+    cb_cs_px_get, cb_cs_px_set, cb_cs_px_own_keys, cb_cs_px_gopd, cb_cs_px_has,
+    cb_cs_readonly_throw,
+);
 
 /// Sentinel pseudo name marking an invalid/unknown pseudo-element argument
 /// (e.g. `"::before(test)"`, `"::part(foo)"`, `":invalid"`), which per CSSOM

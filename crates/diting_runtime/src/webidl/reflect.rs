@@ -10,7 +10,7 @@
 //! into Rust.
 
 use super::finalize::{obj_helpers, ObjHelpers};
-use super::finalize_window::{define_accessor, make_native_fn, RawCb};
+use super::finalize_window::{define_accessor, make_native_fn};
 use super::reflect_elem_specs::{find_elem_spec, ELEM_REFLECT_SPECS};
 use super::v8_util::{as_obj, as_str, istr, webidl_cb};
 use std::sync::OnceLock;
@@ -175,15 +175,10 @@ pub(crate) fn probe_dom_pre_insert(
     (PRE_INSERT_PROBE.get()?)(scope, parent_nid, node_nid)
 }
 
-pub(crate) fn reflect_external_refs() -> [RawCb; 5] {
-    [
-        cb_reflect_get,
-        cb_reflect_set,
-        cb_reflect_install_one,
-        cb_elem_reflect_get,
-        cb_elem_reflect_set,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_reflect_get, cb_reflect_set, cb_reflect_install_one, cb_elem_reflect_get,
+    cb_elem_reflect_set,
+);
 
 /// Install `globalThis.__diting_reflect_one` ahead of `platform_bundle.js`.
 pub fn install_reflect_fn(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {

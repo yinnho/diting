@@ -13,7 +13,7 @@
 use super::convert::{dom_string, fail, illegal_invocation as illegal, usv_string};
 use super::finalize::obj_helpers;
 use super::finalize_window::{
-    alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, wm_get, wm_set, RawCb,
+    alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, wm_get, wm_set,
 };
 use super::htmlelement_api::{get_own_desc, reseat_proto};
 use super::value_families::{
@@ -22,22 +22,11 @@ use super::value_families::{
 };
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, ReturnValue};
 
-pub(crate) fn domsmall_external_refs() -> [RawCb; 12] {
-    [
-        cb_dom_mixin_get,
-        cb_small_event_ctor,
-        cb_small_event_get,
-        cb_msg_user_activation,
-        cb_msg_init,
-        cb_dt_clear_data,
-        cb_dt_get_data,
-        cb_dt_set_data,
-        cb_dt_types_get,
-        cb_sdp_ctor,
-        cb_sdp_acc,
-        cb_sdp_to_json,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_dom_mixin_get, cb_small_event_ctor, cb_small_event_get, cb_msg_user_activation,
+    cb_msg_init, cb_dt_clear_data, cb_dt_get_data, cb_dt_set_data, cb_dt_types_get, cb_sdp_ctor,
+    cb_sdp_acc, cb_sdp_to_json,
+);
 
 const SDP_TYPES: &[&str] = &["offer", "answer", "pranswer", "rollback"];
 

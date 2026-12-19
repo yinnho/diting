@@ -4,29 +4,23 @@
 
 use super::blob_form_d1e::{call_method, get_prop, v8_str};
 use super::convert::{illegal_invocation as illegal, throw_type_error as fail};
-use super::finalize_window::{make_native_fn, wm_set, RawCb};
+use super::finalize_window::{make_native_fn, wm_set};
 use super::tail_chrome157::make_ctor;
 use super::tail_dom_canvas::{
-    alloc_patch_slot, as_obj, cb_enter, check_brand, def_m_i32, def_method_if_missing,
-    def_ro_if_missing, def_rw_if_missing, ensure_to_string_tag, get_fn, get_obj,
-    install_ctor_proto, install_on_handlers, new_wm, obj_create_proto, proto_of, read_patch_slot,
-    reject_type_err, seat_proto_order, seat_proto_str,
+    alloc_patch_slot, as_obj, check_brand, def_m_i32, def_method_if_missing, def_ro_if_missing,
+    def_rw_if_missing, ensure_to_string_tag, get_fn, get_obj, install_ctor_proto,
+    install_on_handlers, new_wm, obj_create_proto, proto_of, read_patch_slot, reject_type_err,
+    seat_proto_order, seat_proto_str,
 };
 use super::tail_transports::{def_brand_ro_const, def_wm_ro};
-use super::v8_util::{read_slot_obj, rejected_promise};
+use super::v8_util::{read_slot_obj, rejected_promise, webidl_cb};
 use super::value_families::reflect_construct;
-use v8::{FunctionCallbackInfo, Local, PropertyAttribute};
+use v8::{Local, PropertyAttribute};
 
-pub(crate) fn tail_xr_events_external_refs() -> [RawCb; 6] {
-    [
-        cb_um_ctor,
-        cb_um_has_instance,
-        cb_um_set_constraints,
-        cb_unminted_illegal,
-        cb_unminted_reject,
-        cb_paint_event_ctor,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_um_ctor, cb_um_has_instance, cb_um_set_constraints, cb_unminted_illegal,
+    cb_unminted_reject, cb_paint_event_ctor,
+);
 
 // (iface, tag, ro_nulls, on_handlers, seat_order)
 const UM_SPECS: &[(&str, &str, &str, &str, &str)] = &[
@@ -54,8 +48,7 @@ const UM_SPECS: &[(&str, &str, &str, &str, &str)] = &[
 ];
 
 // Data: 0..=2 => UM_SPECS[idx] (checks `new`), 3 => ElementImage (always Illegal constructor)
-unsafe extern "C" fn cb_um_ctor(info: *const FunctionCallbackInfo) {
-    cb_enter!(info => scope, args);
+webidl_cb!(fn cb_um_ctor(scope, args) {
     let idx = args.data().int32_value(scope).unwrap_or(0) as usize;
     if idx == 3 {
         fail(
@@ -76,10 +69,9 @@ unsafe extern "C" fn cb_um_ctor(info: *const FunctionCallbackInfo) {
             &format!("Failed to construct '{name}': Illegal constructor"),
         );
     }
-}
+});
 
-unsafe extern "C" fn cb_um_has_instance(info: *const FunctionCallbackInfo) {
-    cb_enter!(info => scope, args, rv);
+webidl_cb!(fn cb_um_has_instance(scope, args, mut rv) {
     let want_tag = UM_SPECS
         .get(args.data().int32_value(scope).unwrap_or(0) as usize)
         .map_or("", |s| s.1);
@@ -98,10 +90,9 @@ unsafe extern "C" fn cb_um_has_instance(info: *const FunctionCallbackInfo) {
         tag_ok && ns_ok
     });
     rv.set(v8::Boolean::new(scope, matched).into());
-}
+});
 
-unsafe extern "C" fn cb_um_set_constraints(info: *const FunctionCallbackInfo) {
-    cb_enter!(info => scope, args);
+webidl_cb!(fn cb_um_set_constraints(scope, args) {
     let idx = args.data().int32_value(scope).unwrap_or(0) as usize;
     let cn = UM_SPECS.get(idx).map_or("HTMLCameraElement", |s| s.0);
     let global = scope.get_current_context().global(scope);
@@ -137,16 +128,13 @@ unsafe extern "C" fn cb_um_set_constraints(info: *const FunctionCallbackInfo) {
             }
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_unminted_illegal(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_unminted_illegal(scope) {
     illegal(scope);
-}
+});
 
-unsafe extern "C" fn cb_unminted_reject(info: *const FunctionCallbackInfo) {
-    cb_enter!(info => scope, args, rv, global);
+webidl_cb!(fn cb_unminted_reject(scope, global, args, mut rv) {
     let idx = args.data().int32_value(scope).unwrap_or(-1);
     let p = read_patch_slot(scope, global, idx)
         .and_then(|v| Local::<v8::String>::try_from(v).ok())
@@ -158,7 +146,7 @@ unsafe extern "C" fn cb_unminted_reject(info: *const FunctionCallbackInfo) {
     if let Some(p) = p {
         rv.set(p);
     }
-}
+});
 
 // Compact declarative specs: (iface, seat_plus_ctor, space-separated tagged members).
 // Prefix tags: r: ro, w: rw, m<len>: sync illegal method, p<len>: rejecting promise method.
@@ -183,8 +171,7 @@ const UNMINTED_SPECS: &[(&str, bool, &str)] = &[
     ("NavigationPrecommitController", false, "m1:addHandler"),
 ];
 
-unsafe extern "C" fn cb_paint_event_ctor(info: *const FunctionCallbackInfo) {
-    cb_enter!(info => scope, args, rv, global);
+webidl_cb!(fn cb_paint_event_ctor(scope, global, args, mut rv) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let name = if (packed & 1) != 0 {
         "ElementGeometryUpdateEvent"
@@ -216,7 +203,7 @@ unsafe extern "C" fn cb_paint_event_ctor(info: *const FunctionCallbackInfo) {
         wm_set(scope, wm, inst, arr.into());
     }
     rv.set(inst);
-}
+});
 
 pub(super) fn install_tail_xr_events(
     scope: &mut v8::PinScope<'_, '_>,

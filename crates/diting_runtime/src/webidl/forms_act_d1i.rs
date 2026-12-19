@@ -9,26 +9,15 @@ use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnVal
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::dom_shims_d1c::install_hidden_val;
 use super::dom_wrap_sel_d1h::mk_fn;
-use super::finalize_window::RawCb;
 use super::tail_dom_canvas::alloc_patch_slot;
 
-pub(crate) fn forms_act_d1i_external_refs() -> [RawCb; 9] {
-    [
-        cb_is_submit_button,
-        cb_labeled_control,
-        cb_dispatch_trusted_click,
-        cb_is_form_control_disabled,
-        cb_fire_blur_family,
-        cb_pre_click_flip,
-        cb_cancel_pre_click_flip,
-        cb_commit_pre_click_flip,
-        cb_post_click_activation,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_is_submit_button, cb_labeled_control, cb_dispatch_trusted_click,
+    cb_is_form_control_disabled, cb_fire_blur_family, cb_pre_click_flip,
+    cb_cancel_pre_click_flip, cb_commit_pre_click_flip, cb_post_click_activation,
+);
 
-pub(crate) fn forms_act_reset_external_refs() -> [RawCb; 1] {
-    [cb_form_reset_v2]
-}
+crate::webidl::v8_util::ext_refs!(pub(crate) RESET_EXTERNAL_REFS => cb_form_reset_v2);
 
 const LABELABLE_SELECTOR: &str =
     "button,input:not([type=hidden]),meter,output,progress,select,textarea";

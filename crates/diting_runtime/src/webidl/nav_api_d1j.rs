@@ -21,24 +21,11 @@ use super::v8_util::{
     prop_str_lossy, prop_u32, set_prop_bool, webidl_cb,
 };
 
-pub(crate) fn nav_api_d1j_external_refs() -> [RawCb; 14] {
-    [
-        cb_nav_add_listener,
-        cb_nav_prop,
-        cb_nav_on_get,
-        cb_nav_on_set,
-        cb_nav_entries,
-        cb_nav_navigate,
-        cb_nav_reload,
-        cb_nav_traverse_to,
-        cb_nav_back,
-        cb_nav_forward,
-        cb_nav_update_current_entry,
-        cb_nav_hist_wrap,
-        cb_nav_intercept_global,
-        cb_nav_global_get,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_nav_add_listener, cb_nav_prop, cb_nav_on_get, cb_nav_on_set, cb_nav_entries,
+    cb_nav_navigate, cb_nav_reload, cb_nav_traverse_to, cb_nav_back, cb_nav_forward,
+    cb_nav_update_current_entry, cb_nav_hist_wrap, cb_nav_intercept_global, cb_nav_global_get,
+);
 
 webidl_cb!(fn cb_nav_add_listener(scope, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
@@ -904,11 +891,9 @@ pub fn install_navigation(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8
         let d_push: Local<v8::Value> = v8::Integer::new(scope, slot << 1).into();
         let fp = def_method(scope, oc, tv, h, "pushState", cb_nav_hist_wrap, 0, d_push);
         let _ = call_global(scope, global, "_markNative", &[fp.into()]);
-        super::finalize_ladders::mark_self_arity(scope, fp, "History", "pushState", 2, false);
         let d_rep: Local<v8::Value> = v8::Integer::new(scope, (slot << 1) | 1).into();
         let fr = def_method(scope, oc, tv, h, "replaceState", cb_nav_hist_wrap, 0, d_rep);
         let _ = call_global(scope, global, "_markNative", &[fr.into()]);
-        super::finalize_ladders::mark_self_arity(scope, fr, "History", "replaceState", 2, false);
         super::history_mo_d1i::update_main_hist_nav_hooks(scope, h, fp, fr);
     }
 

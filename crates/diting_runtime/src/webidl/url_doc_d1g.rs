@@ -9,46 +9,20 @@ use v8::{self, Local, Name, PropertyAttribute};
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::convert::throw_type_error;
 use super::dom_shims_d1c::install_hidden_val;
-use super::finalize_window::{make_native_fn, wm_get, wm_set, RawCb};
+use super::finalize_window::{make_native_fn, wm_get, wm_set};
 use super::tail_chrome157::make_ctor;
 use super::tail_dom_canvas::{
     alloc_patch_slot, define_accessor, define_method_on, new_wm, read_patch_slot,
 };
 
-pub(crate) fn url_doc_d1g_external_refs() -> [RawCb; 27] {
-    [
-        cb_url_parse_op,
-        cb_url_set_op,
-        cb_url_resolve_op,
-        cb_url_ctor,
-        cb_url_href_get,
-        cb_url_href_set,
-        cb_url_part_get,
-        cb_url_part_set,
-        cb_url_search_set,
-        cb_url_origin_get,
-        cb_url_search_params_get,
-        cb_url_internal_set,
-        cb_url_refresh_sp,
-        cb_url_update_search,
-        cb_url_static_create_obj_url,
-        cb_url_static_revoke_obj_url,
-        cb_url_static_parse,
-        cb_url_static_can_parse,
-        cb_doc_encoding,
-        cb_doc_is_utf8,
-        cb_doc_content_type,
-        cb_doc_base,
-        cb_elem_href_url,
-        cb_set_elem_href_part,
-        cb_html_attr_name,
-        cb_ud_d1g_u1,
-        cb_ud_d1g_u2,
-    ]
-}
-
-unsafe extern "C" fn cb_ud_d1g_u1(_info: *const v8::FunctionCallbackInfo) {}
-unsafe extern "C" fn cb_ud_d1g_u2(_info: *const v8::FunctionCallbackInfo) {}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_url_parse_op, cb_url_set_op, cb_url_resolve_op, cb_url_ctor, cb_url_href_get,
+    cb_url_href_set, cb_url_part_get, cb_url_part_set, cb_url_search_set, cb_url_origin_get,
+    cb_url_search_params_get, cb_url_internal_set, cb_url_refresh_sp, cb_url_update_search,
+    cb_url_static_create_obj_url, cb_url_static_parse, cb_url_static_can_parse, cb_doc_encoding,
+    cb_doc_is_utf8, cb_doc_content_type, cb_doc_base, cb_elem_href_url, cb_set_elem_href_part,
+    cb_html_attr_name,
+);
 
 use super::v8_util::{
     as_obj, mark_native_val as mark_native, prop_bool, prop_fn, prop_obj, prop_to_str,
@@ -395,8 +369,6 @@ webidl_cb!(fn cb_url_static_create_obj_url(scope, global, _, mut rv) {
     rv.set(v8_str(scope, &tag).into());
 });
 
-unsafe extern "C" fn cb_url_static_revoke_obj_url(_info: *const v8::FunctionCallbackInfo) {}
-
 // data = (wm_slot << 12) | proto_slot
 webidl_cb!(fn cb_url_static_parse(scope, args, mut rv) {
     if args.length() < 1 {
@@ -597,13 +569,7 @@ pub fn install_url_face(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obje
     ) {
         set_prop(scope, ctor.into(), "createObjectURL", f.into());
     }
-    if let Some(f) = make_native_fn(
-        scope,
-        cb_url_static_revoke_obj_url,
-        "revokeObjectURL",
-        1,
-        None,
-    ) {
+    if let Some(f) = make_native_fn(scope, super::v8_util::cb_noop, "revokeObjectURL", 1, None) {
         set_prop(scope, ctor.into(), "revokeObjectURL", f.into());
     }
 

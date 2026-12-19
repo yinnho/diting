@@ -3,10 +3,11 @@
 //! `getAttributeNames`, `hasAttribute`, `hasAttributes`, `toggleAttribute`),
 //! split out of `domcore_elem_d2.rs`.
 
+use super::v8_util::{istr, webidl_cb};
 use std::borrow::Cow;
 use std::mem::MaybeUninit;
 
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::Local;
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, v8_str};
 use super::domcore_elem_ext_d2::popover_type_maybe_changed;
@@ -14,11 +15,6 @@ use super::domcore_node_d2::{nid_i32, nid_val, v8_text_str};
 use super::svg_values_d1q::svg_dmth;
 use crate::dom_host::{with_dom_host_ref, DomAttrWrite};
 use crate::dom_wrapper::{dom_node_nid_and_brand, DOM_BRAND_HTML};
-
-#[inline]
-fn istr<'s>(scope: &mut v8::PinScope<'s, '_>, bytes: &[u8]) -> Local<'s, v8::String> {
-    v8::String::new_from_one_byte(scope, bytes, v8::NewStringType::Internalized).unwrap()
-}
 
 #[inline]
 fn is_elem_connected_fast(
@@ -151,12 +147,7 @@ pub(crate) fn has_element_attr_native(
     get_element_attr_native(scope, global, this, n_arg).is_some_and(|v| !v.is_null_or_undefined())
 }
 
-pub(super) unsafe extern "C" fn cb_el_get_attr(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_el_get_attr(scope, args, mut rv) {
     if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "Element", "getAttribute")
     {
         return;
@@ -165,7 +156,7 @@ pub(super) unsafe extern "C" fn cb_el_get_attr(info: *const FunctionCallbackInfo
         Some(v) => rv.set(v),
         None => rv.set_null(),
     }
-}
+});
 
 #[inline]
 fn handle_dom_attr_write(
@@ -702,23 +693,15 @@ pub(crate) static FAST_EL_SET_ATTR: super::finalize_window::SyncCFunction =
         &FAST_EL_SET_ATTR_INFO,
     );
 
-pub(super) unsafe extern "C" fn cb_el_set_attr(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_el_set_attr(scope, args) {
     if !super::finalize_ladders::check_min_args(scope, args.length(), 2, "Element", "setAttribute")
     {
         return;
     }
     set_element_attr_impl(scope, None, args.this(), args.get(0), args.get(1));
-}
+});
 
-pub(super) unsafe extern "C" fn cb_el_set_attr_ns(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_el_set_attr_ns(scope, args) {
     if !super::finalize_ladders::check_min_args(
         scope,
         args.length(),
@@ -816,7 +799,7 @@ pub(super) unsafe extern "C" fn cb_el_set_attr_ns(info: *const FunctionCallbackI
             let _ = call_global(tc, global, "__prepareInsertedScript", &[this.into()]);
         }
     }
-}
+});
 
 pub(crate) fn remove_element_attr_native(
     scope: &mut v8::PinScope<'_, '_>,
@@ -925,20 +908,11 @@ pub(crate) fn remove_element_attr_native(
     }
 }
 
-pub(super) unsafe extern "C" fn cb_el_rm_attr(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_el_rm_attr(scope, global, args) {
     remove_element_attr_native(scope, global, args.this(), args.get(0));
-}
+});
 
-pub(super) unsafe extern "C" fn cb_el_rm_attr_ns(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_el_rm_attr_ns(scope, args) {
     let this = args.this();
     let ns_arg = args.get(0);
     let ns_s = if ns_arg.is_null_or_undefined() {
@@ -991,14 +965,9 @@ pub(super) unsafe extern "C" fn cb_el_rm_attr_ns(info: *const FunctionCallbackIn
         let _ = call_global(scope, global, "_scheduleAnimationCheck", &[this.into()]);
         let _ = call_global(scope, global, "_scheduleTransitionCheck", &[this.into()]);
     }
-}
+});
 
-pub(super) unsafe extern "C" fn cb_el_get_attr_names(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_el_get_attr_names(scope, args, mut rv) {
     let Some(nid_i) = nid_i32(scope, args.this()) else {
         super::convert::illegal_invocation(scope);
         return;
@@ -1010,7 +979,7 @@ pub(super) unsafe extern "C" fn cb_el_get_attr_names(info: *const FunctionCallba
         out.set_index(scope, i as u32, s.into());
     }
     rv.set(out.into());
-}
+});
 
 #[inline(never)]
 unsafe fn fast_el_has_attr_slow(
@@ -1089,12 +1058,7 @@ pub(crate) static FAST_EL_HAS_ATTR: super::finalize_window::SyncCFunction =
         &FAST_EL_HAS_ATTR_INFO,
     );
 
-pub(super) unsafe extern "C" fn cb_el_has_attr(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_el_has_attr(scope, args, mut rv) {
     if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "Element", "hasAttribute")
     {
         return;
@@ -1129,14 +1093,9 @@ pub(super) unsafe extern "C" fn cb_el_has_attr(info: *const FunctionCallbackInfo
         return;
     };
     rv.set_bool(!v.is_null());
-}
+});
 
-pub(super) unsafe extern "C" fn cb_el_has_attrs(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_el_has_attrs(scope, args, mut rv) {
     if let Some(nid) = nid_i32(scope, args.this()).filter(|&n| n >= 0) {
         let non_empty = with_dom_host_ref(scope, |h| h.attribute_count(nid) > 0).unwrap_or(false);
         rv.set_bool(non_empty);
@@ -1147,14 +1106,9 @@ pub(super) unsafe extern "C" fn cb_el_has_attrs(info: *const FunctionCallbackInf
         return;
     }
     rv.set_bool(false);
-}
+});
 
-pub(super) unsafe extern "C" fn cb_el_toggle_attr(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_el_toggle_attr(scope, args, mut rv) {
     let this = args.this();
     let Some(ns) = args.get(0).to_string(scope) else {
         return;
@@ -1197,7 +1151,7 @@ pub(super) unsafe extern "C" fn cb_el_toggle_attr(info: *const FunctionCallbackI
         return;
     }
     rv.set_bool(want);
-}
+});
 
 pub(super) fn install_element_attrs(scope: &mut v8::PinScope<'_, '_>, ep: Local<'_, v8::Object>) {
     let def_fast_mth = |sc: &mut v8::PinScope<'_, '_>,
@@ -1231,15 +1185,4 @@ pub(super) fn install_element_attrs(scope: &mut v8::PinScope<'_, '_>, ep: Local<
     def_fast_mth(scope, "hasAttribute", 1, cb_el_has_attr, &FAST_EL_HAS_ATTR);
     svg_dmth(scope, ep, "hasAttributes", 0, cb_el_has_attrs, None);
     svg_dmth(scope, ep, "toggleAttribute", 1, cb_el_toggle_attr, None);
-    super::finalize_ladders::mark_proto_self_arity_batch(
-        scope,
-        ep,
-        "Element",
-        &[
-            ("getAttribute", 1, false),
-            ("setAttribute", 2, false),
-            ("setAttributeNS", 3, false),
-            ("hasAttribute", 1, false),
-        ],
-    );
 }

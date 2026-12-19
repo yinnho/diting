@@ -1,7 +1,7 @@
 //! Phase D1q: Native `SVGAnimated*` interfaces (10 types).
 //! `SVGSVGElement` root prototype face lives in `svg_root_elem_d1q.rs`.
 
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, ReturnValue};
+use v8::{Local, Name};
 
 use super::blob_form_d1e::{get_prop, set_prop, v8_str};
 use super::crypto_keys_d1p::{set_bool, set_str};
@@ -9,11 +9,10 @@ use super::dom_shims_d1c::install_hidden_val;
 use super::finalize_window::{make_native_fn, RawCb};
 use super::svg_lists_d1q::{mk_svg_length_list, mk_svg_number_list, mk_svg_transform_list};
 use super::svg_root_elem_d1q::{
-    cb_svg_root_check_geom, cb_svg_root_factory, cb_svg_root_false, cb_svg_root_get_by_id,
-    cb_svg_root_len_get, cb_svg_root_list_geom, cb_svg_root_noop, cb_svg_root_one,
-    cb_svg_root_par_get, cb_svg_root_scale_get, cb_svg_root_scale_set, cb_svg_root_translate_get,
-    cb_svg_root_xf_from_matrix, cb_svg_root_zap_get, cb_svg_root_zap_set, cb_svg_root_zero,
-    install_svg_root_proto,
+    cb_svg_root_check_geom, cb_svg_root_factory, cb_svg_root_get_by_id, cb_svg_root_len_get,
+    cb_svg_root_list_geom, cb_svg_root_noop, cb_svg_root_one, cb_svg_root_par_get,
+    cb_svg_root_scale_get, cb_svg_root_scale_set, cb_svg_root_translate_get,
+    cb_svg_root_xf_from_matrix, cb_svg_root_zap_get, cb_svg_root_zap_set, install_svg_root_proto,
 };
 use super::svg_values_d1q::{
     el_get_attr, el_get_attr_ns, el_set_attr, fmt_num, get_num, mk_svg_angle, mk_svg_length,
@@ -24,46 +23,15 @@ use super::v8_util::{
     as_arr, as_fn, as_obj, idx_f64, prop_arr, prop_bool, prop_obj, prop_to_str, webidl_cb,
 };
 
-pub(crate) fn svg_animated_external_refs() -> [RawCb; 34] {
-    [
-        cb_anim_dual_get,
-        cb_mk_anim_length,
-        cb_mk_anim_par,
-        cb_mk_anim_angle,
-        cb_mk_anim_transform_list,
-        cb_mk_anim_length_list,
-        cb_mk_anim_number_list,
-        cb_mk_anim_rect,
-        cb_anim_num_get,
-        cb_anim_num_set,
-        cb_mk_anim_number,
-        cb_anim_enum_get,
-        cb_anim_enum_set,
-        cb_mk_anim_enum,
-        cb_anim_str_get,
-        cb_anim_str_set,
-        cb_mk_anim_string,
-        cb_svg_root_len_get,
-        cb_svg_root_scale_get,
-        cb_svg_root_scale_set,
-        cb_svg_root_translate_get,
-        cb_svg_root_par_get,
-        cb_svg_root_zap_get,
-        cb_svg_root_zap_set,
-        cb_svg_root_false,
-        cb_svg_root_zero,
-        cb_svg_root_one,
-        cb_svg_root_noop,
-        cb_svg_root_check_geom,
-        cb_svg_root_list_geom,
-        cb_svg_root_factory,
-        cb_svg_root_xf_from_matrix,
-        cb_svg_root_get_by_id,
-        cb_ctor_last_helper_unused,
-    ]
-}
-
-unsafe extern "C" fn cb_ctor_last_helper_unused(_: *const v8::FunctionCallbackInfo) {}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_anim_dual_get, cb_mk_anim_length, cb_mk_anim_par, cb_mk_anim_simple, cb_anim_num_get,
+    cb_anim_num_set, cb_mk_anim_number, cb_anim_enum_get, cb_anim_enum_set, cb_mk_anim_enum,
+    cb_anim_str_get, cb_anim_str_set, cb_svg_root_len_get, cb_svg_root_scale_get,
+    cb_svg_root_scale_set, cb_svg_root_translate_get, cb_svg_root_par_get, cb_svg_root_zap_get,
+    cb_svg_root_zap_set, cb_svg_root_one, cb_svg_root_noop, cb_svg_root_check_geom,
+    cb_svg_root_list_geom, cb_svg_root_factory, cb_svg_root_xf_from_matrix,
+    cb_svg_root_get_by_id,
+);
 
 pub(crate) fn ctor_last(scope: &mut v8::PinScope<'_, '_>, proto: Local<'_, v8::Object>) {
     let ck: Local<Name> = v8_str(scope, "constructor").into();
@@ -205,37 +173,16 @@ webidl_cb!(fn cb_mk_anim_par(scope, global, args, mut rv) {
     rv.set(mk_svg_anim_par(scope, global, el).into());
 });
 
-fn mk_anim_simple_cb(info: *const FunctionCallbackInfo, iface: &str) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_mk_anim_simple(scope, global, args, mut rv) {
+    let iface = args.data().to_rust_string_lossy(scope);
     let el = as_obj(args.get(0));
     let attr = args
         .get(1)
         .to_string(scope)
         .map(|s| s.to_rust_string_lossy(scope))
         .unwrap_or_default();
-    rv.set(mk_svg_anim_simple(scope, global, iface, el, &attr).into());
-}
-
-unsafe extern "C" fn cb_mk_anim_angle(info: *const FunctionCallbackInfo) {
-    mk_anim_simple_cb(info, "SVGAnimatedAngle");
-}
-unsafe extern "C" fn cb_mk_anim_transform_list(info: *const FunctionCallbackInfo) {
-    mk_anim_simple_cb(info, "SVGAnimatedTransformList");
-}
-unsafe extern "C" fn cb_mk_anim_length_list(info: *const FunctionCallbackInfo) {
-    mk_anim_simple_cb(info, "SVGAnimatedLengthList");
-}
-unsafe extern "C" fn cb_mk_anim_number_list(info: *const FunctionCallbackInfo) {
-    mk_anim_simple_cb(info, "SVGAnimatedNumberList");
-}
-unsafe extern "C" fn cb_mk_anim_rect(info: *const FunctionCallbackInfo) {
-    mk_anim_simple_cb(info, "SVGAnimatedRect");
-}
+    rv.set(mk_svg_anim_simple(scope, global, &iface, el, &attr).into());
+});
 
 // ---------- SVGAnimatedNumber -----------------------------------------------
 
@@ -594,10 +541,6 @@ webidl_cb!(fn cb_anim_str_set(scope, args) {
     set_str(scope, bag, "v", &s);
 });
 
-unsafe extern "C" fn cb_mk_anim_string(info: *const FunctionCallbackInfo) {
-    mk_anim_simple_cb(info, "SVGAnimatedString");
-}
-
 // ---------- Installer -------------------------------------------------------
 
 fn install_dual_anim(
@@ -607,13 +550,15 @@ fn install_dual_anim(
     base_mode: i32,
     hook_name: &str,
     hook_cb: RawCb,
+    pass_iface_data: bool,
 ) {
     if let Some((_, p)) = svg_proto(scope, global, iface) {
         let mb = v8::Integer::new(scope, base_mode);
         let ma = v8::Integer::new(scope, base_mode + 1);
         svg_dacc(scope, p, "baseVal", cb_anim_dual_get, None, Some(mb.into()));
         svg_dacc(scope, p, "animVal", cb_anim_dual_get, None, Some(ma.into()));
-        if let Some(f) = make_native_fn(scope, hook_cb, "", 0, None) {
+        let data = pass_iface_data.then(|| v8_str(scope, iface).into());
+        if let Some(f) = make_native_fn(scope, hook_cb, "", 0, data) {
             install_hidden_val(scope, global, hook_name, f.into());
         }
     }
@@ -630,6 +575,7 @@ pub(crate) fn install_svg_animated_and_root(
         0,
         "__diting_svgAnimLength",
         cb_mk_anim_length,
+        false,
     );
     install_dual_anim(
         scope,
@@ -638,6 +584,7 @@ pub(crate) fn install_svg_animated_and_root(
         2,
         "__diting_svgAnimPAR",
         cb_mk_anim_par,
+        false,
     );
 
     install_svg_root_proto(scope, global);
@@ -682,49 +629,31 @@ pub(crate) fn install_svg_animated_and_root(
             None,
         );
         svg_dacc(scope, p, "animVal", cb_anim_str_get, None, None);
-        if let Some(f) = make_native_fn(scope, cb_mk_anim_string, "", 0, None) {
+        let dv: Local<v8::Value> = v8_str(scope, "SVGAnimatedString").into();
+        if let Some(f) = make_native_fn(scope, cb_mk_anim_simple, "", 0, Some(dv)) {
             install_hidden_val(scope, global, "__diting_svgAnimString", f.into());
         }
     }
 
-    install_dual_anim(
-        scope,
-        global,
-        "SVGAnimatedAngle",
-        4,
-        "__diting_svgAnimAngle",
-        cb_mk_anim_angle,
-    );
-    install_dual_anim(
-        scope,
-        global,
-        "SVGAnimatedTransformList",
-        6,
-        "__diting_svgAnimTransformList",
-        cb_mk_anim_transform_list,
-    );
-    install_dual_anim(
-        scope,
-        global,
-        "SVGAnimatedLengthList",
-        8,
-        "__diting_svgAnimLengthList",
-        cb_mk_anim_length_list,
-    );
-    install_dual_anim(
-        scope,
-        global,
-        "SVGAnimatedNumberList",
-        10,
-        "__diting_svgAnimNumberList",
-        cb_mk_anim_number_list,
-    );
-    install_dual_anim(
-        scope,
-        global,
-        "SVGAnimatedRect",
-        12,
-        "__diting_svgAnimRect",
-        cb_mk_anim_rect,
-    );
+    for (iface, base_mode, hook) in [
+        ("SVGAnimatedAngle", 4, "__diting_svgAnimAngle"),
+        (
+            "SVGAnimatedTransformList",
+            6,
+            "__diting_svgAnimTransformList",
+        ),
+        ("SVGAnimatedLengthList", 8, "__diting_svgAnimLengthList"),
+        ("SVGAnimatedNumberList", 10, "__diting_svgAnimNumberList"),
+        ("SVGAnimatedRect", 12, "__diting_svgAnimRect"),
+    ] {
+        install_dual_anim(
+            scope,
+            global,
+            iface,
+            base_mode,
+            hook,
+            cb_mk_anim_simple,
+            true,
+        );
+    }
 }

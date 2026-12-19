@@ -12,19 +12,10 @@ use super::v8_util::{as_arr, as_fn, as_obj, idx_arr, idx_obj, istr, webidl_cb};
 use super::value_families::{push_hide_list, require_args};
 use v8::{Local, PropertyAttribute};
 
-pub(crate) fn prelude_bridge_external_refs() -> [RawCb; 9] {
-    [
-        cb_p_fail,
-        cb_p_args,
-        cb_p_dict,
-        cb_conv_dom_string,
-        cb_conv_usv_string,
-        cb_conv_boolean,
-        cb_conv_unsigned_long,
-        cb_conv_double,
-        cb_conv_unrestricted_double,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_p_fail, cb_p_args, cb_p_dict, cb_conv_dom_string, cb_conv_usv_string, cb_conv_boolean,
+    cb_conv_unsigned_long, cb_conv_double, cb_conv_unrestricted_double,
+);
 
 fn opt_prefix(scope: &mut v8::PinScope<'_, '_>, v: Local<v8::Value>) -> Option<String> {
     if v.is_null_or_undefined() {

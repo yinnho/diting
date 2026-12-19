@@ -5,7 +5,7 @@
 use super::finalize::{get_own_desc, get_proto, is_configurable, obj_helpers, own_prop_names};
 use super::finalize_window::{
     alloc_patch_slot, cb_const_getter, define_accessor, make_native_fn, new_weak_map,
-    read_patch_slot, wm_get, wm_set, RawCb,
+    read_patch_slot, wm_get, wm_set,
 };
 use super::v8_util::{as_arr, as_fn, as_obj, idx_obj, istr, webidl_cb};
 use v8::{Local, Name, PropertyAttribute};
@@ -16,17 +16,10 @@ pub struct PropListSpec {
     pub props: &'static [&'static str],
 }
 
-pub(crate) fn slot_external_refs() -> [RawCb; 7] {
-    [
-        cb_hide_priv_set,
-        cb_lift_rw_get,
-        cb_lift_rw_set,
-        cb_lift_ro_get,
-        cb_demote_own,
-        cb_demote_get,
-        cb_demote_set,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_hide_priv_set, cb_lift_rw_get, cb_lift_rw_set, cb_lift_ro_get, cb_demote_own,
+    cb_demote_get, cb_demote_set,
+);
 
 /// Replaces `internal_names.js`: builds `globalThis.__diting_internal_names` as a native `Set`.
 pub fn install_internal_names(

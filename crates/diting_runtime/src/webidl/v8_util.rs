@@ -8,9 +8,8 @@ use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str}
 use super::dom_wrap_sel_d1h::mk_fn as mk_val_fn;
 use super::finalize_window::{
     alloc_patch_slot as raw_alloc_patch_slot, make_native_fn,
-    read_patch_slot as raw_read_patch_slot, RawCb,
+    read_patch_slot as raw_read_patch_slot, wm_get, RawCb,
 };
-use super::tail_dom_canvas::read_patch_slot;
 
 /// Declare a V8 native function callback (`unsafe extern "C" fn`) without repeating
 /// the `FunctionCallbackInfo` / `FunctionCallbackArguments` / `callback_scope!` /
@@ -490,7 +489,7 @@ pub(crate) fn read_slot_obj<'s>(
     global: Local<'_, v8::Object>,
     slot: i32,
 ) -> Option<Local<'s, v8::Object>> {
-    read_patch_slot(scope, global, slot).and_then(as_obj)
+    get_slot(scope, global, slot).and_then(as_obj)
 }
 
 /// Mark a JS value as native via `__diting_markNative(val)`.
@@ -525,14 +524,115 @@ pub(crate) fn alloc_slot(
         .unwrap_or(0)
 }
 
-/// Read a patch slot by `i32` index.
+/// Read a patch slot by `i32` index (uses Wave 6A cached `read_patch_slot`).
 pub(crate) fn get_slot<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     _global: Local<'_, v8::Object>,
     idx: i32,
 ) -> Option<Local<'s, v8::Value>> {
+    if idx < 0 {
+        return None;
+    }
     let iv = v8::Integer::new(scope, idx);
     raw_read_patch_slot(scope, iv.into())
+}
+
+/// Pack `(slot, op)` into a 30-bit Smi: `(slot << 8) | (op & 0xFF)`.
+#[inline]
+pub(crate) const fn pack_data(slot: i32, op: i32) -> i32 {
+    (slot << 8) | (op & 0xFF)
+}
+
+#[inline]
+pub(crate) const fn unpack_slot(packed: i32) -> i32 {
+    packed >> 8
+}
+
+#[inline]
+pub(crate) const fn unpack_op(packed: i32) -> i32 {
+    packed & 0xFF
+}
+
+/// Read an object value from a JS `WeakMap`.
+#[inline]
+pub(crate) fn wm_get_obj<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    wm: Local<'_, v8::Object>,
+    key: Local<'_, v8::Value>,
+) -> Option<Local<'s, v8::Object>> {
+    wm_get(scope, wm, key).and_then(as_obj)
+}
+
+/// Check `wm.has(key)` on a JS `WeakMap`.
+#[inline]
+pub(crate) fn wm_has(
+    scope: &mut v8::PinScope<'_, '_>,
+    wm: Local<'_, v8::Object>,
+    key: Local<'_, v8::Value>,
+) -> bool {
+    prop_fn(scope, wm, "has")
+        .and_then(|f| f.call(scope, wm.into(), &[key]))
+        .is_some_and(|v| v.boolean_value(scope))
+}
+
+/// Wrap `global[ctor_name].prototype[method_name]` with a native callback receiving
+/// the original function's patch-slot index as `i32` data.
+pub(crate) fn wrap_proto_method(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    ctor_name: &str,
+    method_name: &str,
+    arity: i32,
+    cb: RawCb,
+) {
+    let Some(proto) = get_proto(scope, global, ctor_name) else {
+        return;
+    };
+    let Some(orig) = prop_fn(scope, proto, method_name) else {
+        return;
+    };
+    let slot = alloc_slot(scope, global, orig.into());
+    let wrapped = mk_i32_fn(scope, cb, method_name, arity, slot);
+    let k = v8_str(scope, method_name);
+    let mut d = v8::PropertyDescriptor::new_from_value_writable(wrapped.into(), true);
+    d.set_configurable(true);
+    d.set_enumerable(true);
+    let _ = proto.define_property(scope, k.into(), &d);
+    let _ = call_global(scope, global, "_markNative", &[wrapped.into()]);
+}
+
+/// Install WeakMap-backed `on<ev>` event-handler accessors backed by `state.h[i]`.
+pub(super) fn install_wm_event_handlers(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    h: &super::finalize::ObjHelpers<'_>,
+    proto: Local<'_, v8::Object>,
+    wm: Local<'_, v8::Object>,
+    events: &[&str],
+) {
+    for (i, ev) in events.iter().enumerate() {
+        let pair = v8::Array::new(scope, 2);
+        pair.set_index(scope, 0, wm.into());
+        pair.set_index(scope, 1, v8::Integer::new(scope, i as i32).into());
+        let slot = raw_alloc_patch_slot(scope, global, pair.into());
+        let prop = format!("on{ev}");
+        let gf = make_native_fn(
+            scope,
+            cb_wm_handler_get,
+            &format!("get {prop}"),
+            0,
+            Some(slot),
+        );
+        let sf = make_native_fn(
+            scope,
+            cb_wm_handler_set,
+            &format!("set {prop}"),
+            1,
+            Some(slot),
+        );
+        let fk: Local<v8::Name> = v8::String::new(scope, &prop).unwrap().into();
+        super::finalize_window::define_accessor(scope, h, proto, fk, gf, sf, true, true);
+    }
 }
 
 /// Call `global.Promise.resolve(val)`.
@@ -696,7 +796,7 @@ pub(crate) fn read_slot_arr<'s>(
     global: Local<'_, v8::Object>,
     slot: i32,
 ) -> Option<Local<'s, v8::Array>> {
-    read_patch_slot(scope, global, slot).and_then(as_arr)
+    get_slot(scope, global, slot).and_then(as_arr)
 }
 
 /// Canonical WebIDL / ES `Array` index parser (`"0"` or `[1-9][0-9]*` `< 2^32 - 1`).
@@ -1053,3 +1153,119 @@ pub(crate) fn copy_fetch_internal_privs(
         }
     }
 }
+
+/// Declare a module's static V8 external-reference callback slice without
+/// maintaining hardcoded `[RawCb; N]` array lengths.
+macro_rules! ext_refs {
+    ($vis:vis $name:ident => $($cb:expr),* $(,)?) => {
+        $vis const $name: &[crate::webidl::finalize_window::RawCb] = &[$($cb),*];
+    };
+    (=> $($cb:expr),* $(,)?) => {
+        pub(crate) const EXTERNAL_REFS: &[crate::webidl::finalize_window::RawCb] = &[$($cb),*];
+    };
+    ($($cb:expr),* $(,)?) => {
+        pub(crate) const EXTERNAL_REFS: &[crate::webidl::finalize_window::RawCb] = &[$($cb),*];
+    };
+}
+pub(crate) use ext_refs;
+
+// Shared trivial V8 callbacks (registered once in `dispatch::external_refs`).
+ext_refs!(=>
+    cb_noop, cb_ret_null, cb_ret_false, cb_ret_true, cb_ret_zero, cb_ret_neg_one,
+    cb_ret_empty_str, cb_ret_empty_arr, cb_ret_data, cb_illegal_ctor_named,
+    cb_wm_handler_get, cb_wm_handler_set,
+);
+
+webidl_cb!(
+    pub(crate) fn cb_noop() {}
+);
+
+webidl_cb!(pub(crate) fn cb_ret_null(_scope, mut rv) {
+    rv.set_null();
+});
+
+webidl_cb!(pub(crate) fn cb_ret_false(_scope, mut rv) {
+    rv.set_bool(false);
+});
+
+webidl_cb!(pub(crate) fn cb_ret_true(_scope, mut rv) {
+    rv.set_bool(true);
+});
+
+webidl_cb!(pub(crate) fn cb_ret_zero(_scope, mut rv) {
+    rv.set_int32(0);
+});
+
+webidl_cb!(pub(crate) fn cb_ret_neg_one(_scope, mut rv) {
+    rv.set_int32(-1);
+});
+
+webidl_cb!(pub(crate) fn cb_ret_empty_str(scope, mut rv) {
+    rv.set(istr(scope, b"").into());
+});
+
+webidl_cb!(pub(crate) fn cb_ret_empty_arr(scope, mut rv) {
+    rv.set(v8::Array::new(scope, 0).into());
+});
+
+webidl_cb!(pub(crate) fn cb_ret_data(_scope, args, mut rv) {
+    rv.set(args.data());
+});
+
+webidl_cb!(pub(crate) fn cb_illegal_ctor_named(scope, args) {
+    let name = args.data().to_rust_string_lossy(scope);
+    super::convert::throw_type_error(
+        scope,
+        &format!("Failed to construct '{name}': Illegal constructor"),
+    );
+});
+
+webidl_cb!(pub(crate) fn cb_wm_handler_get(scope, args, mut rv) {
+    let Some(data) = raw_read_patch_slot(scope, args.data()).and_then(as_arr) else {
+        super::convert::illegal_invocation(scope);
+        return;
+    };
+    let Some(wm) = idx_obj(scope, data, 0) else {
+        super::convert::illegal_invocation(scope);
+        return;
+    };
+    let idx = idx_u32(scope, data, 1).unwrap_or(0);
+    let Some(st) = wm_get_obj(scope, wm, args.this().into()) else {
+        super::convert::illegal_invocation(scope);
+        return;
+    };
+    let kh = istr(scope, b"h");
+    if let Some(val) = st
+        .get(scope, kh.into())
+        .and_then(as_arr)
+        .and_then(|a| a.get_index(scope, idx))
+    {
+        rv.set(val);
+    }
+});
+
+webidl_cb!(pub(crate) fn cb_wm_handler_set(scope, args) {
+    let Some(data) = raw_read_patch_slot(scope, args.data()).and_then(as_arr) else {
+        super::convert::illegal_invocation(scope);
+        return;
+    };
+    let Some(wm) = idx_obj(scope, data, 0) else {
+        super::convert::illegal_invocation(scope);
+        return;
+    };
+    let idx = idx_u32(scope, data, 1).unwrap_or(0);
+    let Some(st) = wm_get_obj(scope, wm, args.this().into()) else {
+        super::convert::illegal_invocation(scope);
+        return;
+    };
+    let kh = istr(scope, b"h");
+    if let Some(arr) = st.get(scope, kh.into()).and_then(as_arr) {
+        let v = args.get(0);
+        let next: Local<v8::Value> = if v.is_function() {
+            v
+        } else {
+            v8::null(scope).into()
+        };
+        arr.set_index(scope, idx, next);
+    }
+});

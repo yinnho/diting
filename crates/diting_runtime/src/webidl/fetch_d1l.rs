@@ -5,6 +5,7 @@
 //!
 //! Replaces: `fetch.js`
 
+use super::v8_util::promise_reject as p_reject;
 use v8::{self, Local, ReturnValue};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
@@ -14,16 +15,15 @@ use super::event_hooks_d1j::is_instance_of_ctor;
 use super::fetch_abort_d1l::{cb_fetch_promise_exec, cb_fetch_step};
 use super::fetch_helpers_d1j::{encode_base64, read_bytes_from_val};
 use super::fetch_stream_d1l::{fetch_input_url, has_header_ci, make_boundary};
-use super::finalize_window::RawCb;
 use super::tail_dom_canvas::alloc_patch_slot;
 use super::v8_util::{
     as_obj, idx_obj, prop_arr, prop_bool, prop_f64, prop_fn, prop_i32, prop_map, prop_obj,
     read_slot_arr, set_prop_i32, set_prop_str, webidl_cb,
 };
 
-pub(crate) fn fetch_d1l_external_refs() -> [RawCb; 3] {
-    [cb_fetch_entry, cb_fetch_step, cb_fetch_promise_exec]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_fetch_entry, cb_fetch_step, cb_fetch_promise_exec,
+);
 
 const STANDARD_METHODS: &[&str] = &[
     "CONNECT", "DELETE", "GET", "HEAD", "OPTIONS", "POST", "PUT", "TRACE",
@@ -81,15 +81,6 @@ fn lookup_shared_worker_url(
         i += 2;
     }
     None
-}
-
-fn p_reject<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    err: Local<'s, v8::Value>,
-) -> Option<Local<'s, v8::Value>> {
-    let pctor = prop_obj(scope, global, "Promise")?;
-    call_method(scope, pctor, "reject", &[err])
 }
 
 fn p_reject_type_err<'s>(
@@ -1096,11 +1087,7 @@ webidl_cb!(fn cb_fetch_entry(scope, args, mut rv) {
 
 pub fn install_fetch(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     let state = v8::Array::new(scope, 1);
-    if let Some(ops) = prop_obj(scope, global, "Deno")
-        .and_then(|d| get_prop(scope, d, "core"))
-        .and_then(as_obj)
-        .and_then(|c| get_prop(scope, c, "ops"))
-    {
+    if let Some(ops) = get_prop(scope, global, "_OPS") {
         state.set_index(scope, 0, ops);
     }
     let slot = alloc_patch_slot(scope, global, state.into());
@@ -1109,7 +1096,6 @@ pub fn install_fetch(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Obj
     let f = mk_fn(scope, cb_fetch_entry, "fetch", 1, slot_v);
     let _ = call_global(scope, global, "_markNative", &[f.into()]);
     set_prop(scope, global, "fetch", f.into());
-    super::finalize_ladders::mark_self_arity(scope, f, "Window", "fetch", 1, true);
     install_hidden_val(scope, global, "__ditingFetchShim", f.into());
     let nv = v8::null(scope);
     install_hidden_val(scope, global, "_initiatorHint", nv.into());

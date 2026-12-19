@@ -16,15 +16,10 @@ use super::v8_util::{as_obj, prop_fn, prop_obj, prop_str, prop_u32, webidl_cb};
 use super::value_families::{call_method, is_instance_of_global};
 use v8::{Local, Name, PropertyAttribute};
 
-pub(crate) fn range_mut_d1n_external_refs() -> [RawCb; 5] {
-    [
-        cb_range_insert_node,
-        cb_range_surround_contents,
-        cb_range_clone_contents,
-        cb_range_extract_contents,
-        cb_range_delete_contents,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_range_insert_node, cb_range_surround_contents, cb_range_clone_contents,
+    cb_range_extract_contents, cb_range_delete_contents,
+);
 
 fn check_range_receiver(
     scope: &mut v8::PinScope<'_, '_>,
@@ -862,9 +857,6 @@ pub(crate) fn install_range_mutations(
         if let Some(f) = make_native_fn(scope, cb, name, len, None) {
             let k: Local<Name> = v8_str(scope, name).into();
             let _ = rp.define_own_property(scope, k, f.into(), PropertyAttribute::NONE);
-            if len > 0 {
-                super::finalize_ladders::mark_self_arity(scope, f, "Range", name, len as u8, false);
-            }
         }
     }
 }

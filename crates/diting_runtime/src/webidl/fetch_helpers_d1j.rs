@@ -8,7 +8,7 @@ use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
 use super::convert::throw_type_error;
 use super::dom_shims_d1c::install_hidden_val;
 use super::dom_wrap_sel_d1h::mk_fn;
-use super::finalize_window::{make_native_fn, RawCb};
+use super::finalize_window::make_native_fn;
 use super::tail_dom_canvas::alloc_patch_slot;
 use super::v8_util::{
     as_arr, as_fn, as_obj, idx_arr, idx_bool, idx_fn, idx_i32, idx_obj, idx_str_lossy, idx_u32,
@@ -16,109 +16,21 @@ use super::v8_util::{
     webidl_cb,
 };
 
-pub(crate) fn fetch_helpers_d1j_external_refs() -> [RawCb; 14] {
-    [
-        cb_base64_to_u8,
-        cb_body_to_u8,
-        cb_bytes_to_binary_string,
-        cb_bytes_to_base64,
-        cb_concat_bytes,
-        cb_array_buffer_from_bytes,
-        cb_install_wasm_streaming,
-        cb_wasm_instantiate_streaming,
-        cb_wasm_then_source,
-        cb_wasm_then_ab,
-        cb_data_url_bytes,
-        cb_race_abort_signal,
-        cb_race_helper,
-        cb_record_fetch_timing,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_base64_to_u8, cb_body_to_u8, cb_bytes_to_binary_string, cb_bytes_to_base64,
+    cb_concat_bytes, cb_array_buffer_from_bytes, cb_install_wasm_streaming,
+    cb_wasm_instantiate_streaming, cb_wasm_then_source, cb_wasm_then_ab, cb_data_url_bytes,
+    cb_race_abort_signal, cb_race_helper, cb_record_fetch_timing,
+);
 
 // =========================================================================
 // Pure-Rust Base64 & WHATWG data: URL helpers
 // =========================================================================
 
-const B64_ALPHA: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-fn b64_val(b: u8) -> u8 {
-    match b {
-        b'A'..=b'Z' => b - b'A',
-        b'a'..=b'z' => b - b'a' + 26,
-        b'0'..=b'9' => b - b'0' + 52,
-        b'+' => 62,
-        b'/' => 63,
-        _ => 0,
-    }
-}
-
-pub(crate) fn decode_base64_clean(raw: &str) -> Vec<u8> {
-    let clean: Vec<u8> = raw
-        .bytes()
-        .filter(|b| !matches!(b, b'\r' | b'\n' | b' ' | b'\t' | b'\x0c' | b'\x0b'))
-        .collect();
-    if clean.is_empty() {
-        return Vec::new();
-    }
-    let padding = if clean.ends_with(b"==") {
-        2
-    } else if clean.ends_with(b"=") {
-        1
-    } else {
-        0
-    };
-    let out_len = ((clean.len() * 3) >> 2).saturating_sub(padding);
-    let mut out = Vec::with_capacity(out_len);
-    let mut i = 0usize;
-    while i < clean.len() {
-        let a = clean.get(i).copied().map(b64_val).unwrap_or(0) as u32;
-        let b = clean.get(i + 1).copied().map(b64_val).unwrap_or(0) as u32;
-        let c = match clean.get(i + 2).copied() {
-            Some(b'=') | None => 0,
-            Some(ch) => b64_val(ch) as u32,
-        };
-        let d = match clean.get(i + 3).copied() {
-            Some(b'=') | None => 0,
-            Some(ch) => b64_val(ch) as u32,
-        };
-        let n = (a << 18) | (b << 12) | (c << 6) | d;
-        if out.len() < out_len {
-            out.push(((n >> 16) & 0xff) as u8);
-        }
-        if out.len() < out_len {
-            out.push(((n >> 8) & 0xff) as u8);
-        }
-        if out.len() < out_len {
-            out.push((n & 0xff) as u8);
-        }
-        i += 4;
-    }
-    out
-}
-
-pub(crate) fn encode_base64(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let a = bytes[i];
-        let b = bytes.get(i + 1).copied();
-        let d = bytes.get(i + 2).copied();
-        out.push(B64_ALPHA[(a >> 2) as usize] as char);
-        out.push(B64_ALPHA[(((a & 3) << 4) | (b.unwrap_or(0) >> 4)) as usize] as char);
-        if let Some(bv) = b {
-            out.push(B64_ALPHA[(((bv & 15) << 2) | (d.unwrap_or(0) >> 6)) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if let Some(dv) = d {
-            out.push(B64_ALPHA[(dv & 63) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        i += 3;
-    }
-    out
-}
+pub(crate) use super::b64::{
+    decode_forgiving as forgiving_base64_decode, decode_lossy as decode_base64_clean,
+    encode_std as encode_base64,
+};
 
 fn hex_nibble(b: u8) -> Option<u8> {
     match b {
@@ -509,38 +421,6 @@ fn parse_data_url_mime(raw_meta: &str) -> (String, bool) {
         out.push_str(&val_out);
     }
     (out, is_b64)
-}
-
-fn forgiving_base64_decode(bytes: &[u8]) -> Option<Vec<u8>> {
-    let mut cleaned: Vec<u8> = Vec::with_capacity(bytes.len());
-    for &b in bytes {
-        if matches!(b, b'\t' | b'\n' | 0x0C | b'\r' | b' ') {
-            continue;
-        }
-        cleaned.push(b);
-    }
-    if cleaned.len().is_multiple_of(4) {
-        if cleaned.ends_with(b"==") {
-            cleaned.truncate(cleaned.len() - 2);
-        } else if cleaned.ends_with(b"=") {
-            cleaned.truncate(cleaned.len() - 1);
-        }
-    }
-    if cleaned.len() % 4 == 1 {
-        return None;
-    }
-    if !cleaned
-        .iter()
-        .all(|&b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
-    {
-        return None;
-    }
-    let rem = cleaned.len() % 4;
-    if rem != 0 {
-        cleaned.resize(cleaned.len() + (4 - rem), b'=');
-    }
-    let s = std::str::from_utf8(&cleaned).ok()?;
-    Some(decode_base64_clean(s))
 }
 
 /// Decode a WHATWG `data:` URL into `(mime, bytes)`, returning `None` on

@@ -25,23 +25,10 @@ const RTC_TAG_IFACES: [&str; 13] = [
     "RTCRtpTransceiver",
 ];
 
-pub(crate) fn webrtc_sats_external_refs() -> [RawCb; 11] {
-    [
-        cb_sat_illegal_ctor,
-        cb_sat_member,
-        cb_sdp_ice_ctor,
-        cb_eaf_ctor,
-        cb_eaf_acc,
-        cb_rtcerr_ctor,
-        cb_ice_ev_ctor,
-        cb_noop,
-        cb_sat_lazy_get,
-        cb_pc_gen_cert,
-        cb_pc_diag_log,
-    ]
-}
-
-unsafe extern "C" fn cb_noop(_info: *const v8::FunctionCallbackInfo) {}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_sat_illegal_ctor, cb_sat_member, cb_sdp_ice_ctor, cb_eaf_ctor, cb_eaf_acc,
+    cb_rtcerr_ctor, cb_ice_ev_ctor, cb_sat_lazy_get, cb_pc_gen_cert, cb_pc_diag_log,
+);
 
 use super::convert::throw_type_error as throw_type_err;
 use super::v8_util::{
@@ -319,7 +306,7 @@ fn install_rtc_satellites(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8
                 def_acc_on(scope, global, p, n, gf, None);
             }
         }
-        if let Some(cf) = make_native_fn(scope, cb_noop, "close", 0, None) {
+        if let Some(cf) = make_native_fn(scope, super::v8_util::cb_noop, "close", 0, None) {
             set_prop(scope, p, "close", cf.into());
         }
         let ov2 = v8::Integer::new(scope, 2);
@@ -368,8 +355,8 @@ fn install_rtc_satellites(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8
         None,
     ) {
         for (n, cb, op) in [
-            ("forEach", cb_noop as RawCb, -1),
-            ("get", cb_noop as RawCb, -1),
+            ("forEach", super::v8_util::cb_noop as RawCb, -1),
+            ("get", super::v8_util::cb_noop as RawCb, -1),
             ("has", cb_sat_member as RawCb, 5),
         ] {
             let d = (op >= 0).then(|| v8::Integer::new(scope, op).into());
@@ -467,7 +454,7 @@ fn install_rtc_satellites(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8
                 def_acc_on(scope, global, p, n, gf, None);
             }
         }
-        if let Some(sf) = make_native_fn(scope, cb_noop, "stop", 0, None) {
+        if let Some(sf) = make_native_fn(scope, super::v8_util::cb_noop, "stop", 0, None) {
             set_prop(scope, p, "stop", sf.into());
         }
         seal_iface(scope, c, p);

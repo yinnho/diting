@@ -25,22 +25,11 @@ use super::v8_util::{
 };
 use super::value_families::{build_iface, seal_iface};
 
-pub(crate) fn idb_db_index_external_refs() -> [RawCb; 12] {
-    [
-        cb_db_name,
-        cb_db_version,
-        cb_db_store_names,
-        cb_db_close,
-        cb_db_create_store,
-        cb_db_delete_store,
-        cb_db_transaction,
-        cb_ix_name_get,
-        cb_ix_name_set,
-        cb_ix_get_prop,
-        cb_ix_op_dispatch,
-        cb_ix_prod_dispatch,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_db_name, cb_db_version, cb_db_store_names, cb_db_close, cb_db_create_store,
+    cb_db_delete_store, cb_db_transaction, cb_ix_name_get, cb_ix_name_set, cb_ix_get_prop,
+    cb_ix_op_dispatch, cb_ix_prod_dispatch,
+);
 
 // ============================================================================
 // IDBDatabase

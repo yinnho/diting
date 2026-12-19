@@ -4,7 +4,7 @@
 //! - `domwrap.js`
 //! - `input_selection.js`
 
-use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::{self, Local};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::dom_shims_d1c::install_hidden_val;
@@ -50,25 +50,16 @@ pub(super) fn def_acc_data<'s>(
     define_accessor(scope, proto, k, g, s);
 }
 
-pub(crate) fn dom_wrap_sel_d1h_external_refs() -> [RawCb; 9] {
-    [
-        cb_element_class_for,
-        cb_wrap,
-        cb_wrap_el,
-        cb_doc_get,
-        cb_doc_set,
-        cb_ns_mirror_selection,
-        cb_ns_is_text_entry,
-        cb_ns_sanitize_date_value,
-        cb_date_draft_base,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_element_class_for, cb_wrap, cb_wrap_el, cb_doc_get, cb_doc_set, cb_ns_mirror_selection,
+    cb_ns_is_text_entry, cb_ns_sanitize_date_value, cb_date_draft_base,
+);
 
 // ============================================================================
 // 1. domwrap.js
 // ============================================================================
 
-use super::v8_util::read_slot_obj;
+use super::v8_util::{istr, read_slot_obj, webidl_cb};
 use crate::dom_host::{with_dom_host_ref, DomWrapMeta};
 use crate::dom_wrapper::{
     alloc_dom_node_from_ctor, alloc_dom_node_from_template, build_dom_obj_template,
@@ -79,11 +70,6 @@ use crate::dom_wrapper::{
     DOM_BRAND_PI, DOM_BRAND_SHADOW_ROOT, DOM_BRAND_SVG, DOM_BRAND_TEXT, HTML_TAG_FORM,
     HTML_TAG_SELECT,
 };
-
-#[inline]
-fn istr<'s>(scope: &mut v8::PinScope<'s, '_>, bytes: &[u8]) -> Local<'s, v8::String> {
-    v8::String::new_from_one_byte(scope, bytes, v8::NewStringType::Internalized).unwrap()
-}
 
 #[inline]
 fn istr_or_v8<'s>(scope: &mut v8::PinScope<'s, '_>, s: &str) -> Local<'s, v8::String> {
@@ -824,51 +810,36 @@ pub(super) fn intrinsic_dom_ctor<'s>(
         })
 }
 
-unsafe extern "C" fn cb_element_class_for(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_element_class_for(scope, global, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(state) = read_slot_obj(scope, global, slot) else {
         return;
     };
     let res = element_class_for_impl(scope, global, state, args.get(0));
-    ReturnValue::from_function_callback_info(info).set(res);
-}
+    rv.set(res);
+});
 
-unsafe extern "C" fn cb_wrap(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_wrap(scope, global, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(state) = read_slot_obj(scope, global, slot) else {
         return;
     };
     let res = wrap_impl(scope, global, state, args.get(0));
-    ReturnValue::from_function_callback_info(info).set(res);
-}
+    rv.set(res);
+});
 
-unsafe extern "C" fn cb_wrap_el(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_wrap_el(scope, global, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(state) = read_slot_obj(scope, global, slot) else {
         return;
     };
     let nid = args.get(0);
     if is_invalid_nid(scope, nid) {
-        ReturnValue::from_function_callback_info(info).set(v8::null(scope).into());
+        rv.set_null();
         return;
     }
     let Some(nid_i32) = nid.int32_value(scope).filter(|&n| n >= 0) else {
-        ReturnValue::from_function_callback_info(info).set(v8::null(scope).into());
+        rv.set_null();
         return;
     };
     // Fast path for brand-new HTML elements (`document.createElement`): the
@@ -881,36 +852,31 @@ unsafe extern "C" fn cb_wrap_el(info: *const FunctionCallbackInfo) {
         if let Some(res) =
             wrap_new_html_elem_with_state(scope, global, state, nid_i32, &lower_s, lower_v, has_pfx)
         {
-            ReturnValue::from_function_callback_info(info).set(res);
+            rv.set(res);
         }
         return;
     }
     if let Some(hit) = wrapper_get_fast(scope, nid_i32) {
-        ReturnValue::from_function_callback_info(info).set(hit.into());
+        rv.set(hit.into());
         return;
     }
     if let Some(meta) = with_dom_host_ref(scope, |h| h.wrap_meta(nid_i32)) {
         if let Some(n) = wrap_elem_from_meta(scope, global, state, nid_i32, &meta) {
             wrapper_birth(scope, nid_i32, n);
-            ReturnValue::from_function_callback_info(info).set(n.into());
+            rv.set(n.into());
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_doc_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_doc_get(scope, global, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(state) = read_slot_obj(scope, global, slot) else {
-        ReturnValue::from_function_callback_info(info).set(v8::null(scope).into());
+        rv.set_null();
         return;
     };
     if let Some(doc) = get_key(scope, state, b"doc") {
         if !doc.is_null_or_undefined() && doc.boolean_value(scope) {
-            ReturnValue::from_function_callback_info(info).set(doc);
+            rv.set(doc);
             return;
         }
     }
@@ -987,15 +953,10 @@ unsafe extern "C" fn cb_doc_get(info: *const FunctionCallbackInfo) {
         }
     };
     let out = doc_res.unwrap_or_else(|| v8::null(scope).into());
-    ReturnValue::from_function_callback_info(info).set(out);
-}
+    rv.set(out);
+});
 
-unsafe extern "C" fn cb_doc_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_doc_set(scope, global, args) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     if let Some(state) = read_slot_obj(scope, global, slot) {
         let v = args.get(0);
@@ -1004,7 +965,7 @@ unsafe extern "C" fn cb_doc_set(info: *const FunctionCallbackInfo) {
         let _ = global.set_private(scope, cd_pk, v);
         reset_cached_main_doc_info(scope);
     }
-}
+});
 
 pub fn install_domwrap(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let html_tags = v8::Map::new(scope);
@@ -1211,12 +1172,7 @@ fn sanitize_date_str(ty: &str, raw: &str) -> String {
     }
 }
 
-unsafe extern "C" fn cb_ns_mirror_selection(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_ns_mirror_selection(scope, global, args) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(state) = read_slot_obj(scope, global, slot) else {
         return;
@@ -1247,15 +1203,11 @@ unsafe extern "C" fn cb_ns_mirror_selection(info: *const FunctionCallbackInfo) {
     if tc.has_caught() {
         tc.reset();
     }
-}
+});
 
-unsafe extern "C" fn cb_ns_is_text_entry(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_ns_is_text_entry(scope, args, mut rv) {
     let Ok(el) = Local::<v8::Object>::try_from(args.get(0)) else {
-        ReturnValue::from_function_callback_info(info).set(v8::Boolean::new(scope, false).into());
+        rv.set_bool(false);
         return;
     };
     let ln = get_prop(scope, el, "localName")
@@ -1272,55 +1224,25 @@ unsafe extern "C" fn cb_ns_is_text_entry(info: *const FunctionCallbackInfo) {
             .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
             .map(|v| v.to_rust_string_lossy(scope).to_ascii_lowercase())
             .unwrap_or_else(|| "text".to_string());
-        let known = matches!(
-            raw_ty.as_str(),
-            "hidden"
-                | "text"
-                | "search"
-                | "tel"
-                | "url"
-                | "email"
-                | "password"
-                | "date"
-                | "month"
-                | "week"
-                | "time"
-                | "datetime-local"
-                | "number"
-                | "range"
-                | "color"
-                | "checkbox"
-                | "radio"
-                | "file"
-                | "submit"
-                | "image"
-                | "reset"
-                | "button"
-        );
-        let eff_ty = if known { raw_ty.as_str() } else { "text" };
+        let eff_ty = if super::html_controls_d1n::is_valid_input_type(raw_ty.as_str()) {
+            raw_ty.as_str()
+        } else {
+            "text"
+        };
         matches!(eff_ty, "text" | "search" | "url" | "tel" | "password")
     };
-    ReturnValue::from_function_callback_info(info).set(v8::Boolean::new(scope, res).into());
-}
+    rv.set_bool(res);
+});
 
-unsafe extern "C" fn cb_ns_sanitize_date_value(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_ns_sanitize_date_value(scope, args, mut rv) {
     let ty = args.get(0).to_rust_string_lossy(scope);
     let raw = args.get(1).to_rust_string_lossy(scope);
     let out = sanitize_date_str(&ty, &raw);
     let v = v8_str(scope, &out);
-    ReturnValue::from_function_callback_info(info).set(v.into());
-}
+    rv.set(v.into());
+});
 
-unsafe extern "C" fn cb_date_draft_base(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_date_draft_base(scope, global, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let el = args.get(0);
     let fallback = args.get(1);
@@ -1336,8 +1258,8 @@ unsafe extern "C" fn cb_date_draft_base(info: *const FunctionCallbackInfo) {
             }
         })
         .unwrap_or(fallback);
-    ReturnValue::from_function_callback_info(info).set(out);
-}
+    rv.set(out);
+});
 
 pub fn install_input_selection(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let Some(wm_start) = new_wm(scope, global) else {

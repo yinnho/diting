@@ -8,12 +8,10 @@
 //! trustworthiness) are `crate::webmcp`.
 
 use super::blob_form_d1e::{call_method, get_prop, v8_str};
-use super::convert::{illegal_constructor, throw_type_error};
+use super::convert::throw_type_error;
 use super::domcore_node_d2::{nid_val, ops_obj};
 use super::finalize::{get_proto, obj_helpers};
-use super::finalize_window::{
-    alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, RawCb,
-};
+use super::finalize_window::{alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot};
 use super::notification_api::call_event_state_trusted;
 use super::v8_util::{as_arr, as_fn, as_obj, istr, prop_obj, webidl_cb};
 use super::value_families::{build_iface, build_sub_iface, define_method_on, seal_iface};
@@ -73,22 +71,10 @@ fn install_frozen_hidden(
     let _ = global.define_own_property(scope, k.into(), val, attrs);
 }
 
-pub(crate) fn webmcp_external_refs() -> [RawCb; 8] {
-    [
-        cb_mc_ctor,
-        cb_mc_call,
-        cb_doc_mc_get,
-        cb_name_ok,
-        cb_norm_origin,
-        cb_trust,
-        cb_emit,
-        cb_set_tool_active,
-    ]
-}
-
-webidl_cb!(fn cb_mc_ctor(scope) {
-    illegal_constructor(scope);
-});
+crate::webidl::v8_util::ext_refs!(=>
+    cb_mc_call, cb_doc_mc_get, cb_name_ok, cb_norm_origin, cb_trust, cb_emit,
+    cb_set_tool_active,
+);
 
 webidl_cb!(
     /// Calls the script function stored in the data slot with the receiver and
@@ -253,7 +239,7 @@ pub fn install_webmcp(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object
         "ModelContext",
         0,
         "EventTarget",
-        cb_mc_ctor,
+        super::dispatch::cb_illegal_ctor,
         None,
     ) else {
         return;
@@ -303,7 +289,14 @@ pub fn install_webmcp(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object
     seal_iface(scope, ctor_obj, proto);
 
     // `[Exposed=Window, SecureContext] interface Tool`.
-    if let Some((tool_ctor, tool_proto)) = build_iface(scope, global, "Tool", 0, cb_mc_ctor, None) {
+    if let Some((tool_ctor, tool_proto)) = build_iface(
+        scope,
+        global,
+        "Tool",
+        0,
+        super::dispatch::cb_illegal_ctor,
+        None,
+    ) {
         let tk = istr(scope, b"toolCtor");
         api.set(scope, tk.into(), tool_ctor.into());
         if let Some(tgetters) = get_obj(scope, api, "toolGetters") {

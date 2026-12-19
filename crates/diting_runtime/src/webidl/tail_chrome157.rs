@@ -7,26 +7,19 @@ use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
 use super::convert::throw_type_error as fail;
 use super::finalize_window::{make_native_fn, wm_get, wm_set, RawCb};
 use super::tail_dom_canvas::{
-    alloc_patch_slot, as_obj, cb_enter, check_brand, check_obj, def_m_i32, def_ro_i32,
-    def_rw_if_missing, define_accessor, ensure_to_string_tag, get_fn, get_obj, new_global, new_wm,
-    obj_create_proto, proto_of, require_args, seat_proto_str, to_number_or_fail, wm_get_obj,
+    alloc_patch_slot, as_obj, check_brand, check_obj, def_m_i32, def_ro_i32, def_rw_if_missing,
+    define_accessor, ensure_to_string_tag, get_fn, get_obj, new_global, new_wm, obj_create_proto,
+    proto_of, require_args, seat_proto_str, to_number_or_fail, wm_get_obj,
 };
 use super::tail_transports::{def_brand_ro_const, def_wm_ro};
-use super::v8_util::{priv_key, read_slot_obj};
+use super::v8_util::{priv_key, read_slot_obj, webidl_cb};
 use super::value_families::is_instance_of_global;
-use v8::{FunctionCallbackInfo, Local, Name, PropertyAttribute};
+use v8::{Local, Name, PropertyAttribute};
 
-pub(crate) fn tail_chrome157_external_refs() -> [RawCb; 7] {
-    [
-        cb_wt_dg_get,
-        cb_wt_dg_set,
-        cb_mstp_ctor,
-        cb_tt_create_policy,
-        cb_tt_policy_op,
-        cb_at_method,
-        cb_ttrl_method,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_wt_dg_get, cb_wt_dg_set, cb_mstp_ctor, cb_tt_create_policy, cb_tt_policy_op,
+    cb_at_method, cb_ttrl_method,
+);
 
 pub(crate) fn make_ctor<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -81,8 +74,7 @@ fn wt_dg_open<'s>(
 const WT_DG_KEYS: [&str; 4] = ["readable", "writable", "inBuf", "outBuf"];
 
 // Data = (wm_slot << 3) | kind: 0..=3 WebTransportDatagramDuplexStream getters, 4 WebTransport.datagrams
-unsafe extern "C" fn cb_wt_dg_get(info: *const FunctionCallbackInfo) {
-    cb_enter!(info => scope, args, rv, global);
+webidl_cb!(fn cb_wt_dg_get(scope, global, args, mut rv) {
     let this = args.this();
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let wm_slot = packed >> 3;
@@ -121,10 +113,9 @@ unsafe extern "C" fn cb_wt_dg_get(info: *const FunctionCallbackInfo) {
     }) {
         rv.set(v);
     }
-}
+});
 
-unsafe extern "C" fn cb_wt_dg_set(info: *const FunctionCallbackInfo) {
-    cb_enter!(info => scope, args);
+webidl_cb!(fn cb_wt_dg_set(scope, args) {
     let global = scope.get_current_context().global(scope);
     let this = args.this();
     if !check_brand(
@@ -161,14 +152,13 @@ unsafe extern "C" fn cb_wt_dg_set(info: *const FunctionCallbackInfo) {
         let nv = v8::Integer::new_from_unsigned(scope, count);
         set_prop(scope, rec, key, nv.into());
     }
-}
+});
 
 // ---------------------------------------------------------------------------
 // 2. MediaStreamTrackProcessor
 // ---------------------------------------------------------------------------
 
-unsafe extern "C" fn cb_mstp_ctor(info: *const FunctionCallbackInfo) {
-    cb_enter!(info => scope, args, rv, global);
+webidl_cb!(fn cb_mstp_ctor(scope, global, args, mut rv) {
     if args.length() < 1 {
         fail(
             scope,
@@ -216,14 +206,13 @@ unsafe extern "C" fn cb_mstp_ctor(info: *const FunctionCallbackInfo) {
     set_prop(scope, rec, "discarded", z.into());
     wm_set(scope, wm, o.into(), rec.into());
     rv.set(o.into());
-}
+});
 
 // ---------------------------------------------------------------------------
 // 3. TrustedTypePolicy.createParserOptions
 // ---------------------------------------------------------------------------
 
-unsafe extern "C" fn cb_tt_create_policy(info: *const FunctionCallbackInfo) {
-    cb_enter!(info => scope, args, rv, global);
+webidl_cb!(fn cb_tt_create_policy(scope, global, args, mut rv) {
     if !super::finalize_ladders::check_min_args(
         scope,
         args.length(),
@@ -349,11 +338,10 @@ unsafe extern "C" fn cb_tt_create_policy(info: *const FunctionCallbackInfo) {
         let _ = this.set_private(scope, def_priv, o.into());
     }
     rv.set(o.into());
-}
+});
 
 // Data = (wm_slot << 1) | op: 0=TrustedTypePolicy.name, 1=TrustedTypePolicy.createParserOptions
-unsafe extern "C" fn cb_tt_policy_op(info: *const FunctionCallbackInfo) {
-    cb_enter!(info => scope, args, rv, global);
+webidl_cb!(fn cb_tt_policy_op(scope, global, args, mut rv) {
     let this = args.this();
     if !check_brand(scope, global, this.into(), "TrustedTypePolicy") {
         return;
@@ -405,7 +393,7 @@ unsafe extern "C" fn cb_tt_policy_op(info: *const FunctionCallbackInfo) {
     {
         rv.set(inst.into());
     }
-}
+});
 
 // ---------------------------------------------------------------------------
 // 4. AnimationTrigger / TimelineTrigger / TimelineTriggerRangeList
@@ -427,8 +415,7 @@ fn at_anims<'s>(
 }
 
 // Data = (at_slot << 2) | op: 0=addAnimation, 1=removeAnimation, 2=getAnimations
-unsafe extern "C" fn cb_at_method(info: *const FunctionCallbackInfo) {
-    cb_enter!(info => scope, args, rv, global);
+webidl_cb!(fn cb_at_method(scope, global, args, mut rv) {
     let this = args.this();
     if !check_brand(scope, global, this.into(), "AnimationTrigger") {
         return;
@@ -494,11 +481,10 @@ unsafe extern "C" fn cb_at_method(info: *const FunctionCallbackInfo) {
         }
         rv.set(out.into());
     }
-}
+});
 
 // Data = (slot << 2) | op: 0=TTRL.item, 1=TTRL.forEach, 2=TTRL iter, 3=TimelineTrigger.ranges
-unsafe extern "C" fn cb_ttrl_method(info: *const FunctionCallbackInfo) {
-    cb_enter!(info => scope, args, rv, global);
+webidl_cb!(fn cb_ttrl_method(scope, global, args, mut rv) {
     let packed = args.data().int32_value(scope).unwrap_or(-1);
     let op = packed & 3;
     let this = args.this();
@@ -546,7 +532,7 @@ unsafe extern "C" fn cb_ttrl_method(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
 // ---------------------------------------------------------------------------
 // Installer
@@ -642,14 +628,6 @@ pub(super) fn install_tail_chrome157(scope: &mut v8::PinScope<'_, '_>, global: L
         if let Some(tt_wm) = new_wm(scope, global) {
             let wm_slot = alloc_patch_slot(scope, global, tt_wm.into());
             def_m_i32(scope, fp, "createPolicy", 1, cb_tt_create_policy, wm_slot);
-            super::finalize_ladders::mark_proto_self_arity(
-                scope,
-                fp,
-                "TrustedTypePolicyFactory",
-                "createPolicy",
-                1,
-                false,
-            );
             def_ro_i32(scope, pp, "name", cb_tt_policy_op, wm_slot << 1);
             def_m_i32(
                 scope,

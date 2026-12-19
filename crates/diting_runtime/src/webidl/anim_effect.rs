@@ -6,7 +6,7 @@ use super::anim_state::{anim_changed, anim_current_time};
 use super::convert::{dom_string, fail, illegal_invocation, new_dom_exception};
 use super::finalize::obj_helpers;
 use super::finalize_window::{
-    alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, wm_get, wm_set, RawCb,
+    alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, wm_get, wm_set,
 };
 use super::v8_util::{as_arr, as_obj, idx_arr, idx_i32, idx_obj, istr, webidl_cb};
 use super::value_families::{
@@ -15,22 +15,11 @@ use super::value_families::{
 };
 use v8::{Local, Name};
 
-pub(crate) fn anim_effect_external_refs() -> [RawCb; 12] {
-    [
-        cb_anim_illegal_ctor,
-        cb_tl_getter,
-        cb_doc_tl_ctor,
-        cb_eff_method,
-        cb_ke_ctor,
-        cb_ke_accessor_get,
-        cb_ke_accessor_set,
-        cb_ke_keyframes_method,
-        cb_ape_ctor,
-        cb_ape_getter,
-        cb_doc_timeline_get,
-        cb_anim_noop,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_anim_illegal_ctor, cb_tl_getter, cb_doc_tl_ctor, cb_eff_method, cb_ke_ctor,
+    cb_ke_accessor_get, cb_ke_accessor_set, cb_ke_keyframes_method, cb_ape_ctor, cb_ape_getter,
+    cb_doc_timeline_get,
+);
 
 // actx layout (11 slots):
 // 0: effSlots WeakMap
@@ -198,8 +187,6 @@ fn get_eff_slot<'s>(
 // ---------------------------------------------------------------------------
 // Callbacks
 // ---------------------------------------------------------------------------
-
-unsafe extern "C" fn cb_anim_noop(_info: *const v8::FunctionCallbackInfo) {}
 
 webidl_cb!(
     /// Tag 0 = AnimationTimeline, 1 = AnimationEffect.
@@ -803,7 +790,7 @@ pub(super) fn install_anim_support<'s>(
         return;
     };
 
-    let Some(noop) = make_native_fn(scope, cb_anim_noop, "", 0, None) else {
+    let Some(noop) = make_native_fn(scope, super::v8_util::cb_noop, "", 0, None) else {
         return;
     };
     actx.set_index(scope, 10, noop.into());

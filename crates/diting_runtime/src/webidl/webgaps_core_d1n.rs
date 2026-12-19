@@ -9,7 +9,7 @@
 use super::audio_nodes_d1n::def_acc_on;
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::finalize_window::{
-    alloc_patch_slot, make_native_fn, new_weak_map, read_patch_slot, wm_get, wm_set, RawCb,
+    alloc_patch_slot, make_native_fn, new_weak_map, read_patch_slot, wm_get, wm_set,
 };
 use v8::{Local, PropertyAttribute};
 
@@ -98,32 +98,12 @@ const GPU_LIMITS: [&str; 36] = [
     "maxStorageTexturesInVertexStage",
 ];
 
-pub(crate) fn webgaps_core_external_refs() -> [RawCb; 20] {
-    [
-        cb_sched_post_task,
-        cb_sched_post_exec,
-        cb_sched_timer_or_abort,
-        cb_sched_abort_wrap,
-        cb_sched_yield,
-        cb_sched_yield_exec,
-        cb_blob_stream,
-        cb_blob_stream_start,
-        cb_blob_stream_ab_then,
-        cb_vt_start,
-        cb_vt_active_get,
-        cb_vt_clear,
-        cb_vt_run_cb,
-        cb_vt_noop,
-        cb_query_cmd,
-        cb_xml_serialize,
-        cb_waapi,
-        cb_cred_get,
-        cb_gpu_lim_get,
-        cb_gpu_fn,
-    ]
-}
-
-unsafe extern "C" fn cb_vt_noop(_info: *const v8::FunctionCallbackInfo) {}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_sched_post_task, cb_sched_post_exec, cb_sched_timer_or_abort, cb_sched_abort_wrap,
+    cb_sched_yield, cb_sched_yield_exec, cb_blob_stream, cb_blob_stream_start,
+    cb_blob_stream_ab_then, cb_vt_start, cb_vt_active_get, cb_vt_clear, cb_vt_run_cb,
+    cb_query_cmd, cb_xml_serialize, cb_waapi, cb_cred_get, cb_gpu_lim_get, cb_gpu_fn,
+);
 
 use super::convert::throw_type_error as throw_type_err;
 
@@ -553,7 +533,7 @@ fn make_transition<'s>(
     let undef: Local<v8::Value> = v8::undefined(scope).into();
     let base_p = call_method(scope, p_ctor, "resolve", &[undef]).and_then(as_obj)?;
     let run_fn = make_native_fn(scope, cb_vt_run_cb, "", 0, Some(cb_val))?;
-    let noop_fn = make_native_fn(scope, cb_vt_noop, "", 0, None)?;
+    let noop_fn = make_native_fn(scope, super::v8_util::cb_noop, "", 0, None)?;
     let ucd = call_method(scope, base_p, "then", &[run_fn.into()]).and_then(as_obj)?;
     let ready = call_method(scope, ucd, "then", &[noop_fn.into()]).and_then(as_obj)?;
     let finished = call_method(scope, ready, "then", &[noop_fn.into()]).and_then(as_obj)?;
@@ -565,7 +545,7 @@ fn make_transition<'s>(
     set_prop(scope, vt, "updateCallbackDone", ucd.into());
     set_prop(scope, vt, "ready", ready.into());
     set_prop(scope, vt, "finished", finished.into());
-    if let Some(skip) = make_native_fn(scope, cb_vt_noop, "skipTransition", 0, None) {
+    if let Some(skip) = make_native_fn(scope, super::v8_util::cb_noop, "skipTransition", 0, None) {
         set_prop(scope, vt, "skipTransition", skip.into());
     }
     set_prop(scope, vt, "types", types.into());
@@ -925,7 +905,6 @@ pub(super) fn install_webgaps_core(
                 let ov = v8::Integer::new(scope, op);
                 if let Some(f) = make_native_fn(scope, cb_query_cmd, name, len, Some(ov.into())) {
                     def_non_enum_fn(scope, global, dp, name, f, true);
-                    super::finalize_ladders::mark_self_arity(scope, f, "Document", name, 1, false);
                 }
             }
         }
@@ -967,14 +946,6 @@ pub(super) fn install_webgaps_core(
                 make_native_fn(scope, cb_xml_serialize, "serializeToString", 1, Some(slot))
             {
                 def_non_enum_fn(scope, global, xp, "serializeToString", wf, true);
-                super::finalize_ladders::mark_self_arity(
-                    scope,
-                    wf,
-                    "XMLSerializer",
-                    "serializeToString",
-                    1,
-                    false,
-                );
             }
         }
     }
@@ -992,7 +963,6 @@ pub(super) fn install_webgaps_core(
                 pair.set_index(scope, 1, af.into());
                 let _ = call_global(scope, global, "_markNative", &[af.into()]);
                 set_prop(scope, ep, "animate", af.into());
-                super::finalize_ladders::mark_self_arity(scope, af, "Element", "animate", 1, false);
             }
             let neg1 = v8::Integer::new(scope, -1);
             if let Some(ga) = make_native_fn(scope, cb_waapi, "getAnimations", 1, Some(neg1.into()))

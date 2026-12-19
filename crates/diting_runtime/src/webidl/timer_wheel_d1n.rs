@@ -2,7 +2,7 @@
 //! Split partner of `timer_belt_d1n.rs`.
 
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
-use super::finalize_window::{make_native_fn, read_patch_slot, RawCb};
+use super::finalize_window::{make_native_fn, read_patch_slot};
 use super::v8_util::{
     as_arr, as_fn, as_obj, idx_arr, idx_bool, idx_f64, idx_fn, idx_i32, idx_obj, idx_u32,
     prop_bool, prop_f64, prop_fn, prop_obj, webidl_cb,
@@ -23,14 +23,9 @@ pub(super) const ST_NOOP: u32 = 8; // pre-allocated noop fn
 
 pub(super) const TIMER_FLOOR_MS: f64 = 4.0;
 
-pub(crate) fn timer_wheel_d1n_external_refs() -> [RawCb; 4] {
-    [
-        cb_tb_noop,
-        cb_tb_wake_or_patrol,
-        cb_tb_drain_step,
-        cb_tb_mt_patrol,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_tb_wake_or_patrol, cb_tb_drain_step, cb_tb_mt_patrol,
+);
 
 pub(super) fn st_arr<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -781,8 +776,6 @@ pub(super) fn run_as_macrotask(
     }
     mt_arm(scope, global, slot_v, st);
 }
-
-pub(super) unsafe extern "C" fn cb_tb_noop(_info: *const v8::FunctionCallbackInfo) {}
 
 // [kind, slot_v, arg] (0=timer_wake(d), 1=timer_patrol_fn(Some(gen)), 2=timer_patrol_fn(None))
 webidl_cb!(pub(super) fn cb_tb_wake_or_patrol(scope, global, args) {

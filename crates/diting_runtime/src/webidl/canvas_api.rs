@@ -7,13 +7,14 @@
 //!   (`getLineDash`, `setLineDash`, `isContextLost`, `getContextAttributes`,
 //!   `drawFocusIfNeeded`, `reset`, `roundRect`).
 
+use super::convert::throw_range_error;
 use super::convert::{
     boolean, dom_string, double, fail, illegal_invocation, sequence, throw_dom_exception,
 };
 use super::finalize::{get_proto, obj_helpers};
 use super::finalize_window::{
     alloc_patch_slot, define_accessor, make_native_fn, new_weak_map, read_patch_slot, wm_get,
-    wm_set, RawCb,
+    wm_set,
 };
 use super::v8_util::{as_arr, as_obj, idx_obj, idx_u32, istr, webidl_cb};
 use super::value_families::{
@@ -22,26 +23,12 @@ use super::value_families::{
 };
 use v8::{Local, Name};
 
-pub(crate) fn canvas_api_external_refs() -> [RawCb; 16] {
-    [
-        cb_canvas_illegal_ctor,
-        cb_gradient_add_stop,
-        cb_ctx_linear_grad,
-        cb_ctx_radial_grad,
-        cb_ctx_conic_grad,
-        cb_ctx_create_pattern,
-        cb_pattern_set_transform,
-        cb_ctx_state_get,
-        cb_ctx_state_set,
-        cb_ctx_get_line_dash,
-        cb_ctx_set_line_dash,
-        cb_ctx_is_lost,
-        cb_ctx_get_attrs,
-        cb_ctx_draw_focus,
-        cb_ctx_reset,
-        cb_ctx_round_rect,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_canvas_illegal_ctor, cb_gradient_add_stop, cb_ctx_linear_grad, cb_ctx_radial_grad,
+    cb_ctx_conic_grad, cb_ctx_create_pattern, cb_pattern_set_transform, cb_ctx_state_get,
+    cb_ctx_state_set, cb_ctx_get_line_dash, cb_ctx_set_line_dash, cb_ctx_is_lost,
+    cb_ctx_get_attrs, cb_ctx_draw_focus, cb_ctx_reset, cb_ctx_round_rect,
+);
 
 // ---------------------------------------------------------------------------
 // CanvasGradient & CanvasPattern
@@ -864,12 +851,6 @@ webidl_cb!(fn cb_ctx_reset(scope, args) {
         let _ = this.set(scope, ks.into(), v);
     }
 });
-
-fn throw_range_error(scope: &mut v8::PinScope<'_, '_>, msg: &str) {
-    let m = v8::String::new(scope, msg).unwrap();
-    let e = v8::Exception::range_error(scope, m);
-    scope.throw_exception(e);
-}
 
 webidl_cb!(fn cb_ctx_round_rect(scope, args) {
     let this = args.this();

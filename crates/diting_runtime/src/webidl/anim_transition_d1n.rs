@@ -13,7 +13,7 @@ use super::anim_lifecycle_d1n::{
     ST_TRANS_SEL, ST_TRANS_TRACKED,
 };
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
-use super::finalize_window::{make_native_fn, wm_get, wm_set, RawCb};
+use super::finalize_window::{make_native_fn, wm_get, wm_set};
 use super::v8_util::{
     as_arr, as_obj, idx_arr, idx_f64, idx_map, idx_obj, idx_str_lossy, prop_arr, prop_bool,
     prop_fn, prop_i32, prop_map, prop_obj, prop_str_lossy, prop_u32, set_prop_f64, set_prop_str,
@@ -24,14 +24,9 @@ use v8::Local;
 
 const TRANS_WATCHED: [&str; 4] = ["opacity", "color", "background-color", "transform"];
 
-pub(crate) fn anim_transition_external_refs() -> [RawCb; 4] {
-    [
-        cb_cancel_transitions,
-        cb_schedule_transition,
-        cb_trans_start_timer,
-        cb_trans_end_timer,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_cancel_transitions, cb_schedule_transition, cb_trans_start_timer, cb_trans_end_timer,
+);
 
 fn dispatch_transition_event(
     scope: &mut v8::PinScope<'_, '_>,

@@ -4,9 +4,7 @@
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
 use super::convert::throw_type_error;
 use super::dom_shims_d1c::install_hidden_val;
-use super::finalize_window::{
-    alloc_patch_slot, make_native_fn, read_patch_slot, wm_get, wm_set, RawCb,
-};
+use super::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot, wm_get, wm_set};
 use super::value_families::{call_method, is_instance_of_global, object_create};
 use super::webgl_ext_d1n::{
     alloc_webgl_state, get_state, gl_base, gl_x_state, install_webgl_ext_and_event, st_obj, wm_has,
@@ -14,26 +12,16 @@ use super::webgl_ext_d1n::{
     ST_SH_TYPE, ST_XR_PROMISE,
 };
 use super::webgl_tables_d1n::{
-    GL_CONSTS1, GL_CONSTS2, GL_EXTS1, GL_EXTS2, GL_METHODS1, GL_METHODS2,
+    GL_CONSTS1_EXTRA, GL_CONSTS2_EXTRA, GL_CONSTS_SHARED, GL_EXTS1, GL_EXTS2, GL_METHODS1,
+    GL_METHODS2,
 };
 use v8::{Local, PropertyAttribute};
 
-pub(crate) fn webgl_d1n_external_refs() -> [RawCb; 12] {
-    [
-        cb_gl_method,
-        cb_gl_ret,
-        cb_gl_noop,
-        cb_gl_handle_creator,
-        cb_gl_canvas_get,
-        cb_gl_buf_width_get,
-        cb_gl_buf_height_get,
-        cb_gl_buf_format_get,
-        cb_gl_cs_get,
-        cb_gl_cs_set,
-        cb_gl_make_xr,
-        cb_gl_tex_elem_sub,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_gl_method, cb_gl_ret, cb_gl_handle_creator, cb_gl_canvas_get, cb_gl_buf_width_get,
+    cb_gl_buf_height_get, cb_gl_buf_format_get, cb_gl_cs_get, cb_gl_cs_set, cb_gl_make_xr,
+    cb_gl_tex_elem_sub,
+);
 
 fn new_typed_array<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -419,8 +407,6 @@ webidl_cb!(fn cb_gl_method(scope, global, args, mut rv) {
     }
 });
 
-unsafe extern "C" fn cb_gl_noop(_info: *const v8::FunctionCallbackInfo) {}
-
 // cb_gl_handle_creator data: class name string
 webidl_cb!(fn cb_gl_handle_creator(scope, global, args, mut rv) {
     let cls = args.data().to_rust_string_lossy(scope);
@@ -795,7 +781,7 @@ webidl_cb!(fn cb_gl_make_xr(scope, global, args, mut rv) {
         }
     }
     if let Some(pr_ctor) = prop_fn(scope, global, "Promise") {
-        if let Some(noop) = make_native_fn(scope, cb_gl_noop, "", 0, None) {
+        if let Some(noop) = make_native_fn(scope, super::v8_util::cb_noop, "", 0, None) {
             if let Some(pr) = pr_ctor.new_instance(scope, &[noop.into()]) {
                 wm_set(scope, xr_map, b, pr.into());
                 rv.set(pr.into());
@@ -969,7 +955,7 @@ fn make_gl_ret_fn<'s>(
         let cslot = alloc_patch_slot(scope, global, cfg.into());
         return make_native_fn(scope, cb_gl_ret, m, 0, Some(cslot));
     }
-    make_native_fn(scope, cb_gl_noop, m, 0, None)
+    make_native_fn(scope, super::v8_util::cb_noop, m, 0, None)
 }
 
 pub fn install_webgl(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
@@ -984,11 +970,21 @@ pub fn install_webgl(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>
         &'static [&'static str],
     );
     let targets: [GlTarget; 2] = [
-        ("WebGLRenderingContext", false, GL_CONSTS1, GL_METHODS1),
-        ("WebGL2RenderingContext", true, GL_CONSTS2, GL_METHODS2),
+        (
+            "WebGLRenderingContext",
+            false,
+            GL_CONSTS1_EXTRA,
+            GL_METHODS1,
+        ),
+        (
+            "WebGL2RenderingContext",
+            true,
+            GL_CONSTS2_EXTRA,
+            GL_METHODS2,
+        ),
     ];
 
-    for (iface_name, is_gl2, consts, methods) in targets {
+    for (iface_name, is_gl2, consts_extra, methods) in targets {
         let Some(glc) = prop_obj(scope, global, iface_name) else {
             continue;
         };
@@ -996,7 +992,7 @@ pub fn install_webgl(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>
             continue;
         };
 
-        for &(k, val) in consts {
+        for &(k, val) in GL_CONSTS_SHARED.iter().chain(consts_extra) {
             let ks = v8_str(scope, k);
             let num: Local<v8::Value> = if val >= i32::MIN as i64 && val <= i32::MAX as i64 {
                 v8::Integer::new(scope, val as i32).into()
@@ -1033,7 +1029,7 @@ pub fn install_webgl(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>
         ) {
             set_prop(scope, proto, "getShaderPrecisionFormat", f.into());
         }
-        if let Some(f) = make_native_fn(scope, cb_gl_noop, "bufferData", 0, None) {
+        if let Some(f) = make_native_fn(scope, super::v8_util::cb_noop, "bufferData", 0, None) {
             set_prop(scope, proto, "bufferData", f.into());
         }
         if let Some(f) = make_gl_method(scope, global, slot, is_gl2, 4, "readPixels", 7) {

@@ -21,30 +21,12 @@ use super::htmlelement_api::{get_own_desc, reseat_proto};
 use super::value_families::{build_sub_iface, define_method_on, seal_iface};
 use v8::{Local, Name, PropertyAttribute};
 
-pub(crate) fn runtime_shims_external_refs() -> [RawCb; 20] {
-    [
-        cb_is_secure_context,
-        cb_lift_slot,
-        cb_error_stack_get,
-        cb_swc_ctor,
-        cb_swc_register,
-        cb_swc_get_regs,
-        cb_netinfo_ctor,
-        cb_netinfo_onchange_get,
-        cb_netinfo_onchange_set,
-        cb_netinfo_const_get,
-        cb_btoa,
-        cb_atob,
-        cb_ric,
-        cb_ric_fire,
-        cb_ric_time_remaining,
-        cb_cic,
-        cb_raf,
-        cb_caf,
-        cb_raf_frame,
-        cb_raf_clear_ts,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_is_secure_context, cb_lift_slot, cb_error_stack_get, cb_swc_register, cb_swc_get_regs,
+    cb_netinfo_onchange_get, cb_netinfo_onchange_set, cb_netinfo_const_get, cb_btoa, cb_atob,
+    cb_ric, cb_ric_fire, cb_ric_time_remaining, cb_cic, cb_raf, cb_caf, cb_raf_frame,
+    cb_raf_clear_ts,
+);
 
 use super::v8_util::{
     as_arr, as_fn, as_obj, idx_fn, idx_i32, idx_map, idx_obj, istr, new_wm, webidl_cb,
@@ -230,8 +212,6 @@ pub fn install_error_face(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
 // 4. ServiceWorkerContainer fallback (swc_urlpattern.js)
 // ---------------------------------------------------------------------------
 
-unsafe extern "C" fn cb_swc_ctor(_info: *const v8::FunctionCallbackInfo) {}
-
 webidl_cb!(fn cb_swc_register(scope, mut rv) {
     if let Some(r) = v8::PromiseResolver::new(scope) {
         let u = v8::undefined(scope);
@@ -257,7 +237,7 @@ pub fn install_swc_stub(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obje
     {
         return;
     }
-    let ft = v8::FunctionTemplate::builder_raw(cb_swc_ctor).build(scope);
+    let ft = v8::FunctionTemplate::builder_raw(super::v8_util::cb_noop).build(scope);
     ft.set_class_name(k);
     let Some(ctor) = ft.get_function(scope) else {
         return;
@@ -281,14 +261,6 @@ pub fn install_swc_stub(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obje
 // ---------------------------------------------------------------------------
 // 5. NetworkInformation (networkinformation.js)
 // ---------------------------------------------------------------------------
-
-webidl_cb!(fn cb_netinfo_ctor(scope) {
-    fail(
-        scope,
-        "Illegal constructor",
-        Some("Failed to construct 'NetworkInformation'"),
-    );
-});
 
 webidl_cb!(fn cb_netinfo_onchange_get(scope, args, mut rv) {
     let k = istr(scope, b"_onchange");
@@ -326,14 +298,15 @@ pub fn install_network_information(scope: &mut v8::PinScope<'_, '_>, global: Loc
     let Some(h) = obj_helpers(scope, global) else {
         return;
     };
+    let _cb_d_0: v8::Local<v8::Value> = super::v8_util::istr(scope, b"NetworkInformation").into();
     let Some((ctor, proto)) = build_sub_iface(
         scope,
         global,
         "NetworkInformation",
         0,
         "EventTarget",
-        cb_netinfo_ctor,
-        None,
+        super::v8_util::cb_illegal_ctor_named,
+        Some(_cb_d_0),
     ) else {
         return;
     };
@@ -399,24 +372,13 @@ webidl_cb!(fn cb_btoa(scope, args, mut rv) {
         }
         bytes.push(cp as u8);
     }
-    let encoded = super::fetch_helpers_d1j::encode_base64(&bytes);
+    let encoded = super::b64::encode_std(&bytes);
     if let Some(vs) =
         v8::String::new_from_one_byte(scope, encoded.as_bytes(), v8::NewStringType::Normal)
     {
         rv.set(vs.into());
     }
 });
-
-fn b64_val(b: u8) -> Option<u8> {
-    match b {
-        b'A'..=b'Z' => Some(b - b'A'),
-        b'a'..=b'z' => Some(b - b'a' + 26),
-        b'0'..=b'9' => Some(b - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
-    }
-}
 
 webidl_cb!(fn cb_atob(scope, args, mut rv) {
     if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "Window", "atob") {
@@ -426,61 +388,17 @@ webidl_cb!(fn cb_atob(scope, args, mut rv) {
         return;
     };
     let rs = s.to_rust_string_lossy(scope);
-    let bad = |sc: &mut v8::PinScope<'_, '_>| {
+    let Some(out) = (rs.is_ascii())
+        .then(|| super::b64::decode_forgiving(rs.as_bytes()))
+        .flatten()
+    else {
         throw_dom_exception(
-            sc,
+            scope,
             "Failed to execute 'atob' on 'Window': The string to be decoded is not correctly encoded.",
             "InvalidCharacterError",
         );
-    };
-    let mut clean: Vec<u8> = Vec::with_capacity(rs.len());
-    for c in rs.chars() {
-        if matches!(c, ' ' | '\t' | '\n' | '\x0c' | '\r') {
-            continue;
-        }
-        let cp = c as u32;
-        if cp > 0x7F {
-            bad(scope);
-            return;
-        }
-        clean.push(cp as u8);
-    }
-    if clean.len().is_multiple_of(4) {
-        if clean.ends_with(b"=") {
-            clean.pop();
-        }
-        if clean.ends_with(b"=") {
-            clean.pop();
-        }
-    }
-    if clean.contains(&b'=') || clean.len() % 4 == 1 {
-        bad(scope);
         return;
-    }
-    let mut vals = Vec::with_capacity(clean.len());
-    for &b in &clean {
-        let Some(x) = b64_val(b) else {
-            bad(scope);
-            return;
-        };
-        vals.push(x);
-    }
-    let mut out = Vec::with_capacity((vals.len() * 3) / 4);
-    let mut i = 0;
-    while i < vals.len() {
-        let a = vals[i];
-        let b = vals[i + 1];
-        out.push((a << 2) | (b >> 4));
-        if i + 2 < vals.len() {
-            let c = vals[i + 2];
-            out.push(((b & 15) << 4) | (c >> 2));
-            if i + 3 < vals.len() {
-                let d = vals[i + 3];
-                out.push(((c & 3) << 6) | d);
-            }
-        }
-        i += 4;
-    }
+    };
     if let Some(vs) = v8::String::new_from_one_byte(scope, &out, v8::NewStringType::Normal) {
         rv.set(vs.into());
     }
@@ -496,7 +414,6 @@ pub fn install_btoa_atob(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
         if !exists {
             if let Some(f) = make_native_fn(scope, cb, name, 1, None) {
                 global.set(scope, k.into(), f.into());
-                super::finalize_ladders::mark_self_arity(scope, f, "Window", name, 1, false);
             }
         }
     }
@@ -608,14 +525,6 @@ pub fn install_idle_callbacks(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
     {
         if let Some(f) = make_native_fn(scope, cb_ric, "requestIdleCallback", 1, None) {
             global.set(scope, rk.into(), f.into());
-            super::finalize_ladders::mark_self_arity(
-                scope,
-                f,
-                "Window",
-                "requestIdleCallback",
-                1,
-                false,
-            );
         }
     }
     let ck = istr(scope, b"cancelIdleCallback");
@@ -626,14 +535,6 @@ pub fn install_idle_callbacks(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
     {
         if let Some(f) = make_native_fn(scope, cb_cic, "cancelIdleCallback", 1, None) {
             global.set(scope, ck.into(), f.into());
-            super::finalize_ladders::mark_self_arity(
-                scope,
-                f,
-                "Window",
-                "cancelIdleCallback",
-                1,
-                false,
-            );
         }
     }
 }

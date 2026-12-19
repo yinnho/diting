@@ -136,46 +136,7 @@ pub(super) const WORKER_MAIN_ONLY: &[&str] = &[
     "VTTRegion",
 ];
 
-const SURFACE_COPIES: &[&str] = &[
-    "Object",
-    "Array",
-    "Function",
-    "eval",
-    "Promise",
-    "Map",
-    "Set",
-    "WeakMap",
-    "WeakSet",
-    "Symbol",
-    "Reflect",
-    "Proxy",
-    "JSON",
-    "Math",
-    "Date",
-    "RegExp",
-    "Error",
-    "TypeError",
-    "RangeError",
-    "SyntaxError",
-    "ReferenceError",
-    "URIError",
-    "EvalError",
-    "Uint8Array",
-    "Uint8ClampedArray",
-    "Uint16Array",
-    "Uint32Array",
-    "Int8Array",
-    "Int16Array",
-    "Int32Array",
-    "Float16Array",
-    "Float32Array",
-    "Float64Array",
-    "BigInt64Array",
-    "BigUint64Array",
-    "ArrayBuffer",
-    "DataView",
-    "WebAssembly",
-    "Intl",
+const SURFACE_COPIES_EXTRA: &[&str] = &[
     "Crypto",
     "SubtleCrypto",
     "CryptoKey",
@@ -596,7 +557,10 @@ pub(super) fn build_worker_surface<'s>(
             }
         }
     }
-    for &k in SURFACE_COPIES {
+    for &k in super::worker_module_v8_d1m::REALM_INTRINSICS[..39]
+        .iter()
+        .chain(SURFACE_COPIES_EXTRA)
+    {
         let kv = v8_str(scope, k);
         if global.has(scope, kv.into()) == Some(true) {
             if let Some(v) = global.get(scope, kv.into()) {
@@ -904,7 +868,10 @@ webidl_cb!(pub(super) fn cb_scope_proxy(scope, args, mut rv) {
                 && !prop_is_internal
                 && prop_str
                     .as_deref()
-                    .is_some_and(|s| !SURFACE_COPIES.contains(&s))
+                    .is_some_and(|s| {
+                        !super::worker_module_v8_d1m::REALM_INTRINSICS[..39].contains(&s)
+                            && !SURFACE_COPIES_EXTRA.contains(&s)
+                    })
             {
                 v8::tc_scope!(let tc, scope);
                 let _ = global.delete(tc, prop);

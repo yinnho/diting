@@ -22,26 +22,12 @@ use super::finalize_window::{
 use super::v8_util::{as_arr, as_fn, as_obj, idx_obj, idx_u32, istr, webidl_cb};
 use v8::{FunctionCallbackArguments, Local, Name, PropertyAttribute};
 
-pub(crate) fn value_family_external_refs() -> [RawCb; 16] {
-    [
-        cb_list_illegal_ctor,
-        cb_list_len_get,
-        cb_list_item,
-        cb_list_make,
-        cb_mutrec_make,
-        cb_wm_array_get,
-        cb_wm_has_fn,
-        cb_inputdevice_ctor,
-        cb_csskeyword_ctor,
-        cb_csskeyword_get,
-        cb_csskeyword_set,
-        cb_phrase_ctor,
-        cb_textformat_ctor,
-        cb_cssunit_ctor,
-        cb_cssunit_get,
-        cb_cssunit_set,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_list_illegal_ctor, cb_list_len_get, cb_list_item, cb_list_make, cb_mutrec_make,
+    cb_wm_array_get, cb_wm_has_fn, cb_inputdevice_ctor, cb_csskeyword_ctor, cb_csskeyword_get,
+    cb_csskeyword_set, cb_phrase_ctor, cb_textformat_ctor, cb_cssunit_ctor, cb_cssunit_get,
+    cb_cssunit_set,
+);
 
 // ---------------------------------------------------------------------------
 // Shared install / callback helpers

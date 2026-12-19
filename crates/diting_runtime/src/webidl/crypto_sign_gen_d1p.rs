@@ -12,26 +12,19 @@ use super::crypto_keys_d1p::{
     bytes_to_ab, call_op_raw, check_buf_arg_type, check_key_usages, check_usage_strings,
     enforce_int_member, key_raw_bytes, key_usages_vec, make_key, normalize_algo, normalize_hash,
     off_thread_promise, read_usages_arg, require_base_key, require_buf_arg, require_crypto_key,
-    require_hash_param, sc_dom_err, sc_reject, sc_resolve, sc_type_err, set_str, set_u8a,
-    val_to_str, ULONG, USHORT,
+    require_hash_param, sc_dom_err, sc_reject, sc_resolve, sc_type_err, set_str, val_to_str, ULONG,
+    USHORT,
 };
 use super::crypto_subtle_d1p::crypto_modern_d1p::{
-    chacha20_generate_key, is_kmac, kmac_generate_key, kmac_sign, kmac_verify, mldsa_generate_key,
-    mldsa_pub_len, mldsa_sign, mldsa_verify,
+    chacha20_generate_key, is_kmac, kmac_generate_key, kmac_sign, kmac_verify, make_akp_keypair,
+    mldsa_generate_key, mldsa_pub_len, mldsa_sign, mldsa_verify,
 };
 use super::fetch_helpers_d1j::{read_bytes_from_val, vec_to_u8_array};
-use super::finalize_window::RawCb;
 use super::v8_util::{as_obj, prop_obj, set_prop_f64, webidl_cb};
 
-pub(crate) fn crypto_sign_gen_external_refs() -> [RawCb; 5] {
-    [
-        cb_sc_generate_key,
-        cb_sc_sign,
-        cb_sc_verify,
-        cb_sc_encrypt,
-        cb_sc_decrypt,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_sc_generate_key, cb_sc_sign, cb_sc_verify, cb_sc_encrypt, cb_sc_decrypt,
+);
 
 enum ValOrProm<'s> {
     Val(Local<'s, v8::Value>),
@@ -77,47 +70,17 @@ webidl_cb!(pub(super) fn cb_sc_generate_key(scope, global, args, mut rv) {
                 .filter(|u| matches!(u.as_str(), "encapsulateBits" | "encapsulateKey"))
                 .cloned()
                 .collect();
-            let nv = v8_str(scope, &alg_name);
-            let flat_v = call_op_raw(scope, global, "op_subtle_kem_generate", &[nv.into()])?;
-            let flat = read_bytes_from_val(scope, flat_v);
-            let slen = kem_seed_len(&alg_name);
-            let seed = flat.get(..slen).unwrap_or(&[]);
-            let pub_b = flat.get(slen..).unwrap_or(&[]);
-            let face_pub = v8::Object::new(scope);
-            set_prop(scope, face_pub, "name", nv.into());
-            let face_priv = v8::Object::new(scope);
-            set_prop(scope, face_priv, "name", nv.into());
-            let m_pub = v8::Object::new(scope);
-            set_u8a(scope, m_pub, "pub", pub_b);
-            let m_priv = v8::Object::new(scope);
-            set_u8a(scope, m_priv, "pub", pub_b);
-            set_u8a(scope, m_priv, "seed", seed);
-            let (Some(pub_k), Some(priv_k)) = (
-                make_key(
-                    scope,
-                    global,
-                    "public",
-                    true,
-                    face_pub.into(),
-                    &pub_u,
-                    m_pub.into(),
-                ),
-                make_key(
-                    scope,
-                    global,
-                    "private",
-                    extractable,
-                    face_priv.into(),
-                    &priv_u,
-                    m_priv.into(),
-                ),
-            ) else {
-                return Err(sc_dom_err(scope, global, "", "OperationError"));
-            };
-            let pair = v8::Object::new(scope);
-            set_prop(scope, pair, "publicKey", pub_k.into());
-            set_prop(scope, pair, "privateKey", priv_k.into());
-            return Ok(ValOrProm::Val(pair.into()));
+            let pair = make_akp_keypair(
+                scope,
+                global,
+                &alg_name,
+                "op_subtle_kem_generate",
+                kem_seed_len(&alg_name),
+                extractable,
+                &pub_u,
+                &priv_u,
+            )?;
+            return Ok(ValOrProm::Val(pair));
         }
 
         if mldsa_pub_len(&alg_name).is_some() {

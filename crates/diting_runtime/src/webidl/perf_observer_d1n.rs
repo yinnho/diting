@@ -3,7 +3,7 @@
 
 use super::audio_nodes_d1n::def_acc_on;
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
-use super::finalize_window::{make_native_fn, wm_get, wm_set, RawCb};
+use super::finalize_window::{make_native_fn, wm_get, wm_set};
 use super::perf_entries_d1n::{
     get_dropped_count, is_window_global, mk_op, object_create_proto, read_op_st, read_st,
     throw_illegal_ctor, throw_type_err, RESERVED_TIMING_ATTRS, ST_POEL_WM, ST_PO_KICK_FN,
@@ -16,19 +16,10 @@ use super::v8_util::{
 use super::value_families::{build_iface, seal_iface};
 use v8::{Local, PropertyAttribute};
 
-pub(crate) fn perf_observer_external_refs() -> [RawCb; 9] {
-    [
-        cb_pst_ctor,
-        cb_pst_acc,
-        cb_ec_ctor,
-        cb_ec_member,
-        cb_poel_ctor,
-        cb_poel_method,
-        cb_po_ctor_method,
-        cb_po_kick,
-        cb_po_supported_types,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_pst_ctor, cb_pst_acc, cb_ec_ctor, cb_ec_member, cb_poel_ctor, cb_poel_method,
+    cb_po_ctor_method, cb_po_kick, cb_po_supported_types,
+);
 
 fn mint_poel<'s>(
     scope: &mut v8::PinScope<'s, '_>,

@@ -2,7 +2,7 @@
 //! Split partner of `audio_ctx_d1n.rs` and `audio_speech_d1n.rs`.
 
 use super::blob_form_d1e::{get_prop, set_prop, v8_str};
-use super::finalize_window::{make_native_fn, read_patch_slot, wm_get, wm_set, RawCb};
+use super::finalize_window::{make_native_fn, read_patch_slot, wm_get, wm_set};
 use super::v8_util::{
     as_arr, as_obj, idx_i32, prop_arr, prop_f64, prop_fn, prop_obj, prop_u32, webidl_cb,
 };
@@ -19,16 +19,9 @@ pub(super) const ST_AB_BAG: u32 = 1;
 pub(super) const ST_CTX_BAG: u32 = 2;
 pub(super) const ST_OAC_EV_BUF: u32 = 3;
 
-pub(crate) fn audio_nodes_d1n_external_refs() -> [RawCb; 6] {
-    [
-        cb_audio_param_fn,
-        cb_audio_noop,
-        cb_an_connect,
-        cb_ab_ctor,
-        cb_ab_acc,
-        cb_ab_method,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_audio_param_fn, cb_an_connect, cb_ab_ctor, cb_ab_acc, cb_ab_method,
+);
 
 pub(super) fn st_wm<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -77,8 +70,6 @@ pub(super) fn def_acc_on(
         &[proto.into(), k.into(), desc.into()],
     );
 }
-
-pub(super) unsafe extern "C" fn cb_audio_noop(_info: *const v8::FunctionCallbackInfo) {}
 
 // op: 0=setValueAtTime, 1=return this
 webidl_cb!(pub(super) fn cb_audio_param_fn(scope, args, mut rv) {
@@ -163,7 +154,7 @@ pub(super) fn make_audio_listener<'s>(
         def_non_enum(scope, o, name, p.into());
     }
     for name in ["setPosition", "setOrientation"] {
-        if let Some(f) = make_native_fn(scope, cb_audio_noop, name, 0, None) {
+        if let Some(f) = make_native_fn(scope, super::v8_util::cb_noop, name, 0, None) {
             def_non_enum(scope, o, name, f.into());
         }
     }

@@ -4,12 +4,13 @@
 //! Animation (`animate`/`getAnimations`) and `ParentNode`/`ChildNode` mutators
 //! live in `domcore_elem_mut_d2.rs`.
 
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use super::v8_util::webidl_cb;
+use v8::Local;
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::domcore_elem_mut_d2::{
-    cb_anim_end_timer, cb_anim_noop, cb_anim_timing, cb_el_animate, cb_el_before_after_replace,
-    cb_el_get_animations, cb_el_remove, install_element_anim_and_mutators,
+    cb_anim_end_timer, cb_anim_timing, cb_el_animate, cb_el_before_after_replace, cb_el_remove,
+    install_element_anim_and_mutators,
 };
 pub(crate) use super::domcore_elem_mut_d2::{cb_el_append, cb_el_prepend, cb_el_replace_children};
 use super::domcore_elem_query_d2::{cb_refl_null_get, cb_refl_null_set};
@@ -18,39 +19,20 @@ use super::domcore_elem_scroll_d2::{
     cb_el_scroll_to, cb_fire_scroll_timer, cb_smooth_scroll_tick,
 };
 use super::domcore_node_d2::nid_i32;
-use super::finalize_window::{alloc_patch_slot, RawCb};
+use super::finalize_window::alloc_patch_slot;
 use super::font_presence_d1l::{
     clean_f32_coord, clean_rect4, display_none_rust, font_box_wh, has_element_child_fast,
     inline_px_rust, is_iframe_doc_fast, parse_rect4_str,
 };
 use super::svg_values_d1q::{svg_dacc, svg_dmth};
 
-pub(crate) fn domcore_elem_box_external_refs() -> [RawCb; 22] {
-    [
-        cb_el_geom_get,
-        cb_el_current_css_zoom_get,
-        cb_el_scroll_pos_get,
-        cb_el_scroll_pos_set,
-        cb_fire_scroll_timer,
-        cb_el_gbcr,
-        cb_el_gcr,
-        cb_el_check_visibility,
-        cb_el_scroll_into_view,
-        cb_el_scroll_to,
-        cb_el_scroll_by,
-        cb_el_animate,
-        cb_anim_end_timer,
-        cb_anim_timing,
-        cb_anim_noop,
-        cb_el_get_animations,
-        cb_el_remove,
-        cb_el_append,
-        cb_el_prepend,
-        cb_el_replace_children,
-        cb_el_before_after_replace,
-        cb_smooth_scroll_tick,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_el_geom_get, cb_el_current_css_zoom_get, cb_el_scroll_pos_get, cb_el_scroll_pos_set,
+    cb_fire_scroll_timer, cb_el_gbcr, cb_el_gcr, cb_el_check_visibility, cb_el_scroll_into_view,
+    cb_el_scroll_to, cb_el_scroll_by, cb_el_animate, cb_anim_end_timer, cb_anim_timing,
+    cb_el_remove, cb_el_append, cb_el_prepend, cb_el_replace_children,
+    cb_el_before_after_replace, cb_smooth_scroll_tick,
+);
 
 pub(super) fn query_node_css_zoom(
     scope: &mut v8::PinScope<'_, '_>,
@@ -78,12 +60,7 @@ pub(super) fn query_current_css_zoom(
     query_node_css_zoom(scope, global, el)
 }
 
-unsafe extern "C" fn cb_el_current_css_zoom_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_el_current_css_zoom_get(scope, args, mut rv) {
     if scope.is_execution_terminating() {
         return;
     }
@@ -91,7 +68,7 @@ unsafe extern "C" fn cb_el_current_css_zoom_get(info: *const FunctionCallbackInf
     let global = scope.get_current_context().global(scope);
     let z = query_current_css_zoom(scope, global, this);
     rv.set(v8::Number::new(scope, z).into());
-}
+});
 
 // ---------- Box & scroll geometry -------------------------------------------
 
@@ -536,12 +513,7 @@ pub(super) fn is_native_scroll_container(
 
 // mode: 0=offsetWidth, 1=offsetHeight, 2=offsetTop, 3=offsetLeft, 4=offsetParent,
 // 5=clientWidth, 6=clientHeight, 7=scrollWidth, 8=scrollHeight
-unsafe extern "C" fn cb_el_geom_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_el_geom_get(scope, args, mut rv) {
     if scope.is_execution_terminating() {
         return;
     }
@@ -700,7 +672,7 @@ unsafe extern "C" fn cb_el_geom_get(info: *const FunctionCallbackInfo) {
             rv.set(v8::Number::new(scope, n).into());
         }
     }
-}
+});
 
 fn new_dom_rect<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -719,12 +691,7 @@ fn new_dom_rect<'s>(
     dr.new_instance(scope, &[xv.into(), yv.into(), wv.into(), hv.into()])
 }
 
-unsafe extern "C" fn cb_el_gbcr(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_el_gbcr(scope, args, mut rv) {
     if scope.is_execution_terminating() {
         return;
     }
@@ -890,20 +857,15 @@ unsafe extern "C" fn cb_el_gbcr(info: *const FunctionCallbackInfo) {
     if let Some(r) = new_dom_rect(scope, global, x, (10 + row * 30) as f64, w, h) {
         rv.set(r.into());
     }
-}
+});
 
-unsafe extern "C" fn cb_el_gcr(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_el_gcr(scope, args, mut rv) {
     let out = v8::Array::new(scope, 1);
     if let Some(r) = call_method(scope, args.this(), "getBoundingClientRect", &[]) {
         out.set_index(scope, 0, r);
     }
     rv.set(out.into());
-}
+});
 
 fn cs_prop(scope: &mut v8::PinScope<'_, '_>, cs: Local<'_, v8::Object>, prop: &str) -> String {
     let pk = v8_str(scope, prop);
@@ -1106,12 +1068,7 @@ fn is_hidden_in_closed_details(
     true
 }
 
-unsafe extern "C" fn cb_el_check_visibility(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_el_check_visibility(scope, args, mut rv) {
     if scope.is_execution_terminating() {
         return;
     }
@@ -1219,7 +1176,7 @@ unsafe extern "C" fn cb_el_check_visibility(info: *const FunctionCallbackInfo) {
         is_self = false;
     }
     rv.set_bool(!(op_on && opacity == 0.0));
-}
+});
 
 pub(crate) fn install_element_box_and_mutators(
     scope: &mut v8::PinScope<'_, '_>,

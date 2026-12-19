@@ -15,28 +15,12 @@ use super::v8_util::{
     as_arr, as_fn, as_obj, idx_f64, idx_i32, promise_reject as reject_promise, prop_obj, webidl_cb,
 };
 
-pub(super) fn observable_consumers_external_refs() -> Vec<RawCb> {
-    vec![
-        cb_consumer_simple,
-        cb_consumer_foreach,
-        cb_consumer_pred,
-        cb_consumer_reduce,
-        cb_deferred_reject,
-        cb_deferred_reject_reason,
-        cb_toarray_next,
-        cb_toarray_complete,
-        cb_last_next,
-        cb_last_complete,
-        cb_first_next,
-        cb_first_complete,
-        cb_foreach_next,
-        cb_foreach_complete,
-        cb_pred_next,
-        cb_pred_complete,
-        cb_reduce_next,
-        cb_reduce_complete,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(pub(super) EXTERNAL_REFS =>
+    cb_consumer_simple, cb_consumer_foreach, cb_consumer_pred, cb_consumer_reduce,
+    cb_deferred_reject, cb_deferred_reject_reason, cb_toarray_next, cb_toarray_complete,
+    cb_last_next, cb_last_complete, cb_first_next, cb_first_complete, cb_foreach_next,
+    cb_foreach_complete, cb_pred_next, cb_pred_complete, cb_reduce_next, cb_reduce_complete,
+);
 
 fn new_deferred<'s>(
     scope: &mut v8::PinScope<'s, '_>,

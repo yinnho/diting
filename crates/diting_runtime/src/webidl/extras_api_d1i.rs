@@ -7,7 +7,7 @@
 //! - `svg_filters.js` (and `tools/webplatform/gen/gen_svg_filters.py`)
 
 use std::sync::OnceLock;
-use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::{self, Local};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::convert::throw_type_error;
@@ -109,22 +109,11 @@ pub fn register_extras_host(host: ExtrasHost) {
     let _ = EXTRAS_HOST.set(host);
 }
 
-pub(crate) fn extras_api_d1i_external_refs() -> [RawCb; 12] {
-    [
-        cb_canvas_to_data_url,
-        cb_canvas_to_blob,
-        cb_gl_ext_method,
-        cb_gl_ext_get,
-        cb_gl_ext_base_of,
-        cb_svg_int_get,
-        cb_svg_int_set,
-        cb_svg_bool_get,
-        cb_svg_bool_set,
-        cb_svg_filter_get,
-        cb_svg_filter_plain_get,
-        cb_svg_filter_plain_set,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_canvas_to_data_url, cb_canvas_to_blob, cb_gl_ext_method, cb_gl_ext_get,
+    cb_gl_ext_base_of, cb_svg_int_get, cb_svg_int_set, cb_svg_bool_get, cb_svg_bool_set,
+    cb_svg_filter_get, cb_svg_filter_plain_get, cb_svg_filter_plain_set,
+);
 
 use super::v8_util::{
     as_fn, as_map, as_obj, prop_bool, prop_fn, prop_i32, prop_map, prop_obj, prop_u32,
@@ -209,29 +198,7 @@ fn lookup_blank_const(
         .map(|e| e.data_url)
 }
 
-fn decode_b64_bytes(b64: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(b64.len() * 3 / 4);
-    let mut buf: u32 = 0;
-    let mut bits: u8 = 0;
-    for b in b64.bytes() {
-        let val = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' => break,
-            _ => continue,
-        };
-        buf = (buf << 6) | u32::from(val);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((buf >> bits) & 0xFF) as u8);
-        }
-    }
-    out
-}
+use super::b64::decode_lossy as decode_b64_bytes;
 
 webidl_cb!(fn cb_canvas_to_data_url(scope, global, args, mut rv) {
     let this = args.this();
@@ -336,7 +303,6 @@ pub fn install_canvas_face(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
         let s = alloc_patch_slot(scope, global, prev_blob);
         let sv: Local<v8::Value> = v8::Integer::new(scope, s).into();
         let f = mk_fn(scope, cb_canvas_to_blob, "toBlob", 3, sv);
-        super::finalize_ladders::mark_self_arity(scope, f, "HTMLCanvasElement", "toBlob", 1, false);
         set_prop(scope, proto, "toBlob", f.into());
     }
 }
@@ -563,12 +529,7 @@ fn split_svg_list(s: &str) -> Vec<&str> {
         .collect()
 }
 
-unsafe extern "C" fn cb_svg_int_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_svg_int_get(scope, global, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(st) = read_slot_obj(scope, global, slot)
         .and_then(|wm| wm_get(scope, wm, args.this().into()))
@@ -599,15 +560,10 @@ unsafe extern "C" fn cb_svg_int_get(info: *const FunctionCallbackInfo) {
             tok.and_then(parse_js_int10).unwrap_or(def)
         }
     };
-    ReturnValue::from_function_callback_info(info).set(v8::Integer::new(scope, out).into());
-}
+    rv.set(v8::Integer::new(scope, out).into());
+});
 
-unsafe extern "C" fn cb_svg_int_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_svg_int_set(scope, global, args) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(st) = read_slot_obj(scope, global, slot)
         .and_then(|wm| wm_get(scope, wm, args.this().into()))
@@ -650,7 +606,7 @@ unsafe extern "C" fn cb_svg_int_set(info: *const FunctionCallbackInfo) {
         let sv = v8_str(scope, &ser);
         let _ = call_method(scope, el, "setAttribute", &[ak, sv.into()]);
     }
-}
+});
 
 webidl_cb!(fn cb_svg_bool_get(scope, global, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);

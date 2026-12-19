@@ -8,28 +8,17 @@
 //! backing state. Zero cost when no isolated world is created (initialized
 //! lazily on first read of `globalThis.__diting_iso_worlds`).
 
-use v8::{
-    self, FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, PropertyAttribute,
-    PropertyDescriptor, ReturnValue,
-};
+use v8::{self, Local, Name, PropertyAttribute, PropertyDescriptor};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::convert::throw_type_error;
-use super::finalize_window::{make_native_fn, new_weak_map, wm_get, wm_set, RawCb};
+use super::finalize_window::{make_native_fn, new_weak_map, wm_get, wm_set};
 use super::v8_util::{as_fn, as_obj, prop_bool, prop_fn, prop_obj, set_prop_str, webidl_cb};
 
-pub(crate) fn world_membrane_external_refs() -> [RawCb; 8] {
-    [
-        cb_nav_ev_ctor,
-        cb_nav_ev_prop_get,
-        cb_nav_ev_noop,
-        cb_iso_worlds_get,
-        cb_iso_worlds_set,
-        cb_wm_event_fields,
-        cb_wm_event_set_target,
-        cb_wm_entry_get_state,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_nav_ev_ctor, cb_nav_ev_prop_get, cb_iso_worlds_get, cb_iso_worlds_set,
+    cb_wm_event_fields, cb_wm_event_set_target, cb_wm_entry_get_state,
+);
 
 fn priv_sym<'s>(scope: &mut v8::PinScope<'s, '_>, name: &str) -> Local<'s, v8::Private> {
     let k = v8_str(scope, name);
@@ -74,12 +63,7 @@ const NAV_EV_PROPS: &[&str] = &[
     "hasUAVisualTransition",
 ];
 
-unsafe extern "C" fn cb_nav_ev_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_nav_ev_ctor(scope, global, args, mut rv) {
     if !args.is_construct_call() {
         throw_type_error(
             scope,
@@ -97,7 +81,6 @@ unsafe extern "C" fn cb_nav_ev_ctor(info: *const FunctionCallbackInfo) {
         );
         return;
     }
-    let global = scope.get_current_context().global(scope);
     let type_v = args.get(0);
     let init_raw = args.get(1);
     let Some(init) = as_obj(init_raw) else {
@@ -160,7 +143,7 @@ unsafe extern "C" fn cb_nav_ev_ctor(info: *const FunctionCallbackInfo) {
     set_prop(scope, fields, "hasUAVisualTransition", ua_vis.into());
     store_nav_ev_slot(scope, global, ev, fields);
     rv.set(ev.into());
-}
+});
 
 webidl_cb!(fn cb_nav_ev_prop_get(scope, args, mut rv) {
     let idx = args.data().int32_value(scope).unwrap_or(-1);
@@ -181,8 +164,6 @@ webidl_cb!(fn cb_nav_ev_prop_get(scope, args, mut rv) {
     }
     throw_type_error(scope, "Illegal invocation");
 });
-
-unsafe extern "C" fn cb_nav_ev_noop(_info: *const v8::FunctionCallbackInfo) {}
 
 pub(crate) fn install_navigate_event_ctor(
     scope: &mut v8::PinScope<'_, '_>,
@@ -232,7 +213,7 @@ pub(crate) fn install_navigate_event_ctor(
         }
     }
     for m in ["intercept", "scroll"] {
-        if let Some(f) = make_native_fn(scope, cb_nav_ev_noop, m, 0, None) {
+        if let Some(f) = make_native_fn(scope, super::v8_util::cb_noop, m, 0, None) {
             let k: Local<Name> = v8_str(scope, m).into();
             let _ = proto.define_own_property(scope, k, f.into(), PropertyAttribute::NONE);
         }

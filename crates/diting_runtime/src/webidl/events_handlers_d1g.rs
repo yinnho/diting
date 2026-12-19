@@ -14,24 +14,12 @@ use super::tail_chrome157::make_ctor;
 use super::tail_dom_canvas::{alloc_patch_slot, define_accessor, proto_of, read_patch_slot};
 use super::value_families::{push_hide_list, reflect_construct, require_args};
 
-pub(crate) fn events_handlers_d1g_external_refs() -> [RawCb; 14] {
-    [
-        cb_on_handlers_deferred,
-        cb_on_handler_get,
-        cb_on_handler_set,
-        cb_pointer_event_ctor,
-        cb_ptr_cap_for,
-        cb_ptr_cap_release,
-        cb_el_set_ptr_cap,
-        cb_el_release_ptr_cap,
-        cb_el_has_ptr_cap,
-        cb_touch_ctor,
-        cb_touch_event_ctor,
-        cb_touch_list_ctor,
-        cb_touch_list_length_get,
-        cb_touch_list_item,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_on_handlers_deferred, cb_on_handler_get, cb_on_handler_set, cb_pointer_event_ctor,
+    cb_ptr_cap_for, cb_ptr_cap_release, cb_el_set_ptr_cap, cb_el_release_ptr_cap,
+    cb_el_has_ptr_cap, cb_touch_ctor, cb_touch_event_ctor, cb_touch_list_length_get,
+    cb_touch_list_item,
+);
 
 use super::v8_util::{
     as_arr, as_map, as_obj, mark_native_val as mark_native, prop_bool, prop_fn, prop_i32, prop_map,
@@ -787,13 +775,6 @@ webidl_cb!(fn cb_touch_ctor(scope, args, mut rv) {
     rv.set(this.into());
 });
 
-webidl_cb!(fn cb_touch_list_ctor(scope) {
-    throw_type_error(
-        scope,
-        "Failed to construct 'TouchList': Illegal constructor",
-    );
-});
-
 webidl_cb!(fn cb_touch_list_length_get(scope, args, mut rv) {
     let k = v8_str(scope, "diting#touch-list-len");
     let pk = v8::Private::for_api(scope, Some(k));
@@ -984,7 +965,6 @@ pub fn install_pointer_touch(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
                 if let Some(f) = make_native_fn(scope, cb, name, 1, Some(smi.into())) {
                     set_prop(scope, el_proto, name, f.into());
                     mark_native(scope, global, f.into());
-                    super::finalize_ladders::mark_self_arity(scope, f, "Element", name, 1, false);
                 }
             }
         }
@@ -994,7 +974,14 @@ pub fn install_pointer_touch(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
     if let Some(t_ctor) = make_ctor(scope, cb_touch_ctor, "Touch", 0, None) {
         set_prop(scope, global, "Touch", t_ctor.into());
     }
-    if let Some(tl_ctor) = make_ctor(scope, cb_touch_list_ctor, "TouchList", 0, None) {
+    let _cb_d_0: v8::Local<v8::Value> = super::v8_util::istr(scope, b"TouchList").into();
+    if let Some(tl_ctor) = make_ctor(
+        scope,
+        super::v8_util::cb_illegal_ctor_named,
+        "TouchList",
+        0,
+        Some(_cb_d_0),
+    ) {
         if let Some(tl_proto) = prop_obj(scope, tl_ctor.into(), "prototype") {
             if let Some(lg) = make_native_fn(scope, cb_touch_list_length_get, "get length", 0, None)
             {

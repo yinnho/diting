@@ -8,9 +8,8 @@
 //! removing an entry causes `getFile()` to reject with `NotFoundError` and
 //! recreating the same path revives existing handles (matching Chrome OPFS).
 
-use v8::{
-    self, FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue,
-};
+use super::v8_util::rejected_promise as p_reject;
+use v8::{self, Local, PropertyAttribute};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::convert::new_dom_exception;
@@ -22,18 +21,10 @@ use super::v8_util::{
     prop_str, prop_u32, webidl_cb,
 };
 
-pub(crate) fn opfs_d1q_external_refs() -> [RawCb; 8] {
-    [
-        cb_storage_get_directory,
-        cb_fs_handle_kind,
-        cb_fs_handle_name,
-        cb_fs_is_same_entry,
-        cb_fs_dir_method,
-        cb_fs_file_method,
-        cb_fs_writable_method,
-        cb_fs_iter_next,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_storage_get_directory, cb_fs_handle_kind, cb_fs_handle_name, cb_fs_is_same_entry,
+    cb_fs_dir_method, cb_fs_file_method, cb_fs_writable_method, cb_fs_iter_next,
+);
 
 // Realm patch slot holds an Object:
 //   roots: Map<origin_str, { dirs: Set<path>, files: Map<path, Uint8Array> }>
@@ -77,15 +68,6 @@ fn p_resolve<'s>(
 ) -> Option<Local<'s, v8::Value>> {
     let res = v8::PromiseResolver::new(scope)?;
     res.resolve(scope, val);
-    Some(res.get_promise(scope).into())
-}
-
-fn p_reject<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    err: Local<'s, v8::Value>,
-) -> Option<Local<'s, v8::Value>> {
-    let res = v8::PromiseResolver::new(scope)?;
-    res.reject(scope, err);
     Some(res.get_promise(scope).into())
 }
 
@@ -355,12 +337,7 @@ webidl_cb!(fn cb_fs_iter_next(scope, args, mut rv) {
 
 // packed data: (slot << 4) | op
 // op: 0=getDirectoryHandle, 1=getFileHandle, 2=removeEntry, 3=resolve, 4=entries, 5=keys, 6=values
-unsafe extern "C" fn cb_fs_dir_method(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_fs_dir_method(scope, args, mut rv) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let (slot, op) = (packed >> 4, packed & 15);
     let global = scope.get_current_context().global(scope);
@@ -856,7 +833,7 @@ unsafe extern "C" fn cb_fs_dir_method(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
 // packed data: (slot << 4) | op  (0 = getFile, 1 = createWritable)
 webidl_cb!(fn cb_fs_file_method(scope, args, mut rv) {

@@ -7,13 +7,11 @@ use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnVal
 
 use super::blob_form_d1e::{call_method, set_prop, v8_str};
 use super::dom_shims_d1c::install_hidden_val;
-use super::finalize_window::{make_native_fn, RawCb};
+use super::finalize_window::make_native_fn;
 use super::tail_dom_canvas::new_wm;
 use super::v8_util::prop_f64;
 
-pub(crate) fn canvas_font_d1m_external_refs() -> [RawCb; 1] {
-    [cb_diting_parse_font]
-}
+crate::webidl::v8_util::ext_refs!(cb_diting_parse_font);
 
 fn kw_size(k: &str) -> Option<f64> {
     Some(match k {

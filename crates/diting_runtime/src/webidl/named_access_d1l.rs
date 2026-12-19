@@ -9,21 +9,12 @@ use v8::{self, Local};
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::dom_shims_d1c::install_hidden_val;
 use super::dom_wrap_sel_d1h::mk_fn;
-use super::finalize_window::RawCb;
 use super::tail_dom_canvas::alloc_patch_slot;
 
-pub(crate) fn named_access_d1l_external_refs() -> [RawCb; 8] {
-    [
-        cb_gate_own_keys,
-        cb_gate_gopd,
-        cb_live_trap,
-        cb_named_get,
-        cb_named_set,
-        cb_named_delta,
-        cb_named_boot,
-        cb_named_noop,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_gate_own_keys, cb_gate_gopd, cb_live_trap, cb_named_get, cb_named_set, cb_named_delta,
+    cb_named_boot,
+);
 
 // Shared state slot layout (Array len 4):
 // 0: _namedGetters Map (name -> installed getter fn)
@@ -493,8 +484,6 @@ webidl_cb!(fn cb_named_boot(scope, args) {
     named_sync_batch(tc, global, st, all);
 });
 
-unsafe extern "C" fn cb_named_noop(_: *const v8::FunctionCallbackInfo) {}
-
 pub fn install_named_access(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     let state = v8::Array::new(scope, 5);
     let getters_map = v8::Map::new(scope);
@@ -504,11 +493,7 @@ pub fn install_named_access(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, 
     state.set_index(scope, 1, global.into());
     state.set_index(scope, 2, doc_set.into());
     state.set_index(scope, 3, fv.into());
-    if let Some(ops) = prop_obj(scope, global, "Deno")
-        .and_then(|d| get_prop(scope, d, "core"))
-        .and_then(as_obj)
-        .and_then(|c| get_prop(scope, c, "ops"))
-    {
+    if let Some(ops) = get_prop(scope, global, "_OPS") {
         state.set_index(scope, 4, ops);
     }
     let slot = alloc_patch_slot(scope, global, state.into());

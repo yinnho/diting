@@ -43,16 +43,10 @@ const PRIV_AWN_PARAMS: &str = "diting:awn_params";
 const PRIV_AWN_ONERR: &str = "diting:awn_onerr";
 const PRIV_AWN_BRAND: &str = "diting:awn_brand";
 
-pub(crate) fn worklet_d2_external_refs() -> [RawCb; 6] {
-    [
-        cb_worklet_add_module,
-        cb_worklet_step,
-        cb_audio_worklet_node_ctor,
-        cb_audio_worklet_node_get,
-        cb_audio_worklet_node_onerr_set,
-        cb_audio_worklet_proc_or_reg,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_worklet_add_module, cb_worklet_step, cb_audio_worklet_node_ctor,
+    cb_audio_worklet_node_get, cb_audio_worklet_node_onerr_set, cb_audio_worklet_proc_or_reg,
+);
 
 struct WorkletModRecord {
     url: String,

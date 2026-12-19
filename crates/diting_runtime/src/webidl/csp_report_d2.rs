@@ -10,7 +10,7 @@
 mod extra;
 
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
-use super::convert::{fail, illegal_constructor, illegal_invocation};
+use super::convert::{fail, illegal_invocation};
 use super::finalize::obj_helpers;
 use super::finalize_window::{
     alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, RawCb,
@@ -44,28 +44,13 @@ const CSP_BODY_FIELDS: [&str; 11] = [
     "columnNumber",
 ];
 
-pub(crate) fn csp_report_d2_external_refs() -> Vec<RawCb> {
-    let mut v = vec![
-        cb_illegal_ctor_csp as RawCb,
-        cb_report_body_to_json,
-        cb_csp_body_getter,
-        cb_csp_body_to_json,
-        cb_report_to_json,
-        cb_ro_ctor,
-        cb_ro_disconnect,
-        cb_ro_observe,
-        cb_ro_take_records,
-        cb_ro_deliver_microtask,
-        cb_spv_dispatch_microtask,
-        cb_flush_csp_violations,
-        cb_check_element_csp,
-        cb_csp_load_iframe_src,
-        cb_iframe_blocked_load,
-        cb_noop_catch,
-    ];
-    v.extend_from_slice(&extra::EXT_REFS);
-    v
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_report_body_to_json, cb_csp_body_getter, cb_csp_body_to_json, cb_report_to_json,
+    cb_ro_ctor, cb_ro_disconnect, cb_ro_observe, cb_ro_take_records, cb_ro_deliver_microtask,
+    cb_spv_dispatch_microtask, cb_flush_csp_violations, cb_check_element_csp,
+    cb_csp_load_iframe_src, cb_iframe_blocked_load,
+);
+pub(crate) const EXTRA_REFS: &[super::finalize_window::RawCb] = &extra::EXT_REFS;
 
 pub(super) fn get_priv<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -417,7 +402,7 @@ fn post_csp_report(
         .and_then(as_obj)
     {
         let undef: Local<v8::Value> = v8::undefined(tc).into();
-        if let Some(noop) = mk_runtime_fn(tc, cb_noop_catch, undef, 0) {
+        if let Some(noop) = mk_runtime_fn(tc, super::v8_util::cb_noop, undef, 0) {
             let _ = call_method(tc, p, "catch", &[noop.into()]);
         }
     }
@@ -810,10 +795,6 @@ pub(crate) fn check_element_csp_target(
 }
 
 // ---- Raw V8 callbacks ----
-
-webidl_cb!(fn cb_illegal_ctor_csp(scope) {
-    illegal_constructor(scope);
-});
 
 webidl_cb!(fn cb_report_body_to_json(scope, args, mut rv) {
     let this = args.this();
@@ -1215,8 +1196,6 @@ webidl_cb!(fn cb_iframe_blocked_load(scope, args) {
     }
 });
 
-unsafe extern "C" fn cb_noop_catch(_info: *const v8::FunctionCallbackInfo) {}
-
 // ---- Snapshot installation ----
 
 fn build_iface_pair<'s>(
@@ -1262,9 +1241,14 @@ fn install_reporting_interfaces(scope: &mut v8::PinScope<'_, '_>, global: Local<
     let Some(h) = obj_helpers(scope, global) else {
         return;
     };
-    let Some((rb_ctor, rb_proto)) =
-        build_iface_pair(scope, global, "ReportBody", cb_illegal_ctor_csp, 0, None)
-    else {
+    let Some((rb_ctor, rb_proto)) = build_iface_pair(
+        scope,
+        global,
+        "ReportBody",
+        super::dispatch::cb_illegal_ctor,
+        0,
+        None,
+    ) else {
         return;
     };
     if let Some(tj) = make_native_fn(scope, cb_report_body_to_json, "toJSON", 0, None) {
@@ -1283,7 +1267,7 @@ fn install_reporting_interfaces(scope: &mut v8::PinScope<'_, '_>, global: Local<
         scope,
         global,
         "CSPViolationReportBody",
-        cb_illegal_ctor_csp,
+        super::dispatch::cb_illegal_ctor,
         0,
         Some((rb_ctor, rb_proto)),
     ) {

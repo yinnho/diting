@@ -10,7 +10,7 @@ mod nodelevel;
 
 use super::convert::throw_type_error;
 use super::finalize::{get_own_desc, get_proto, obj_helpers};
-use super::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot, RawCb};
+use super::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot};
 use super::v8_util::{as_arr, as_fn, as_map, as_obj, as_set, idx_fn, idx_set, istr, webidl_cb};
 use super::value_families::push_hide_list;
 use nodelevel::{
@@ -19,16 +19,10 @@ use nodelevel::{
 };
 use v8::{Local, Name, PropertyAttribute};
 
-pub(crate) fn dom_patches_external_refs() -> [RawCb; 6] {
-    [
-        cb_ce_capture,
-        cb_ce_attr_invoke,
-        cb_nodelevel_get,
-        cb_nodelevel_set,
-        cb_nodelevel_method,
-        cb_owner_docs_set,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_ce_capture, cb_ce_attr_invoke, cb_nodelevel_get, cb_nodelevel_set, cb_nodelevel_method,
+    cb_owner_docs_set,
+);
 
 // ---------------------------------------------------------------------------
 // 1. Custom-element attribute reactions (ce_attr)

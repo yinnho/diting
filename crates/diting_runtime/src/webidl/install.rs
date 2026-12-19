@@ -488,9 +488,7 @@ pub fn patch_missing_segment(
             }
             MemberHandler::StubSync(_) if !is_static => {
                 let f = if let MemberKey::Str(mname) = m.key {
-                    if let Some((min_args, is_promise)) =
-                        super::dispatch::stub_ladder_spec(iface_name, mname)
-                    {
+                    if super::dispatch::stub_ladder_spec(iface_name, mname).is_some() {
                         let dv: Local<v8::Value> = v8::Integer::new(scope, data).into();
                         let Some(f) = super::finalize_window::make_native_fn(
                             scope,
@@ -501,14 +499,6 @@ pub fn patch_missing_segment(
                         ) else {
                             return;
                         };
-                        super::finalize_ladders::mark_self_arity(
-                            scope,
-                            f,
-                            iface_name,
-                            mname,
-                            min_args as u8,
-                            is_promise,
-                        );
                         f
                     } else {
                         let mt = fn_tmpl(scope, cb_stub_sync, data, i32::from(m.arity));
@@ -534,9 +524,7 @@ pub fn patch_missing_segment(
             }
             MemberHandler::StubPromise(_) if !is_static => {
                 let f = if let MemberKey::Str(mname) = m.key {
-                    if let Some((min_args, is_promise)) =
-                        super::dispatch::stub_ladder_spec(iface_name, mname)
-                    {
+                    if super::dispatch::stub_ladder_spec(iface_name, mname).is_some() {
                         let dv: Local<v8::Value> = v8::Integer::new(scope, data).into();
                         let Some(f) = super::finalize_window::make_native_fn(
                             scope,
@@ -547,14 +535,6 @@ pub fn patch_missing_segment(
                         ) else {
                             return;
                         };
-                        super::finalize_ladders::mark_self_arity(
-                            scope,
-                            f,
-                            iface_name,
-                            mname,
-                            min_args as u8,
-                            is_promise,
-                        );
                         f
                     } else {
                         let mt = fn_tmpl(scope, cb_stub_promise, data, i32::from(m.arity));

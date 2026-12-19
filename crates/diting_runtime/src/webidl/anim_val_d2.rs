@@ -3,8 +3,6 @@
 
 use std::f64::consts::PI;
 
-use super::computed_style_norm_d1q::css_computed_color;
-
 #[derive(Clone, Debug)]
 pub(super) enum AnimVal {
     Length(f64),     // px
@@ -119,7 +117,7 @@ pub(super) fn split_top_commas(s: &str) -> Vec<&str> {
     out
 }
 
-fn split_top_ws(s: &str) -> Vec<&str> {
+pub(super) fn split_top_ws(s: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut depth = 0i32;
     let mut start: Option<usize> = None;
@@ -259,20 +257,13 @@ pub(super) fn parse_color_rgba(s: &str, cur_color: Option<[f64; 4]>) -> Option<[
             [255.0, 255.0, 255.0, 1.0]
         });
     }
-    let norm = css_computed_color(t)?;
-    let inner = norm
-        .strip_prefix("rgba(")
-        .or_else(|| norm.strip_prefix("rgb("))
-        .and_then(|r| r.strip_suffix(')'))?;
-    let parts: Vec<f64> = inner
-        .split(',')
-        .filter_map(|p| p.trim().parse::<f64>().ok())
-        .collect();
-    match parts.as_slice() {
-        [r, g, b] => Some([*r, *g, *b, 1.0]),
-        [r, g, b, a] => Some([*r, *g, *b, *a]),
-        _ => None,
-    }
+    let [r, g, b, a] = super::css_color::parse_color_rgba8(t)?;
+    Some([
+        f64::from(r),
+        f64::from(g),
+        f64::from(b),
+        f64::from(a) / 255.0,
+    ])
 }
 
 fn parse_tf_fn(s: &str) -> Option<TfFunc> {

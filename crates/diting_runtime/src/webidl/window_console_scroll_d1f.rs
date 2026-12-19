@@ -1,7 +1,7 @@
 //! Phase D1f split partner: `console` face (`console_face.js`) and `window`
 //! scroll family (`scroll_family.js`).
 
-use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::{self, Local};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::convert::throw_type_error;
@@ -293,12 +293,7 @@ webidl_cb!(pub(super) fn cb_console_create_task(scope, args, mut rv) {
     rv.set(task.into());
 });
 
-pub(super) unsafe extern "C" fn cb_console_context(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+webidl_cb!(pub(super) fn cb_console_context(scope, args, mut rv) {
     let this = args.this();
     let lbl_arg = args.get(0);
     let label = if lbl_arg.is_undefined() {
@@ -342,7 +337,7 @@ pub(super) unsafe extern "C" fn cb_console_context(info: *const FunctionCallback
         }
     }
     rv.set(ctx.into());
-}
+});
 
 pub fn install_console_face(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let old_console = prop_obj(scope, global, "console");

@@ -308,31 +308,6 @@ pub fn enforce_range_unsigned_long(
     Some(t as u32)
 }
 
-/// WebIDL `long long` (i64, modular).
-pub fn long_long(
-    scope: &mut v8::PinScope<'_, '_>,
-    v: Local<v8::Value>,
-    prefix: &str,
-) -> Option<i64> {
-    if symbol_guard(scope, v, "number", prefix) {
-        return None;
-    }
-    let n = v.number_value(scope)?;
-    if !n.is_finite() || n == 0.0 {
-        return Some(0);
-    }
-    // WebIDL ConvertToInt(x, 64, signed)
-    let t = n.trunc();
-    let two64 = 18446744073709551616.0_f64;
-    let two63 = 9223372036854775808.0_f64;
-    let m = t.rem_euclid(two64);
-    Some(if m >= two63 {
-        (m - two64) as i64
-    } else {
-        m as i64
-    })
-}
-
 /// WebIDL `unsigned long long` (u64, modular).
 pub fn unsigned_long_long(
     scope: &mut v8::PinScope<'_, '_>,
@@ -374,15 +349,6 @@ pub fn double(scope: &mut v8::PinScope<'_, '_>, v: Local<v8::Value>, prefix: &st
         return None;
     }
     Some(n)
-}
-
-/// WebIDL `unrestricted float`: rounds to f32, NaN/Infinity pass through.
-pub fn unrestricted_float(
-    scope: &mut v8::PinScope<'_, '_>,
-    v: Local<v8::Value>,
-    prefix: &str,
-) -> Option<f32> {
-    unrestricted_double(scope, v, prefix).map(|n| n as f32)
 }
 
 /// WebIDL `float` (restricted): rejects non-finite before and after f32 narrowing.

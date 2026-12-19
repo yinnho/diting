@@ -679,8 +679,8 @@ pub(crate) fn handle_ts_runtime_cb<'s>(
             }
             None
         }
-        // 10: readable.cancel(reason)
-        10 => {
+        // 10: readable.cancel(reason) / 13: writable sink.abort(reason)
+        10 | 13 => {
             if let Some(fp) = rc_box
                 .get_index(scope, 8)
                 .filter(|v| !v.is_null_or_undefined())
@@ -716,10 +716,11 @@ pub(crate) fn handle_ts_runtime_cb<'s>(
             } else {
                 cancel_ret
             };
+            let finish_op = if sub == 10 { 17 } else { 18 };
             let ok_c = v8::Array::new(scope, 5);
             let k14 = v8::Integer::new(scope, 14);
             ok_c.set_index(scope, 0, k14.into());
-            ok_c.set_index(scope, 1, v8::Integer::new(scope, 17).into());
+            ok_c.set_index(scope, 1, v8::Integer::new(scope, finish_op).into());
             ok_c.set_index(scope, 2, rc_box.into());
             ok_c.set_index(scope, 3, reason);
             ok_c.set_index(scope, 4, fin_box.into());
@@ -761,64 +762,6 @@ pub(crate) fn handle_ts_runtime_cb<'s>(
         12 => {
             scope.throw_exception(args.get(0));
             None
-        }
-        // 13: writable sink.abort(reason)
-        13 => {
-            if let Some(fp) = rc_box
-                .get_index(scope, 8)
-                .filter(|v| !v.is_null_or_undefined())
-            {
-                return Some(fp);
-            }
-            let fin_box = mk_resolver_box(scope)?;
-            let fp = fin_box.get_index(scope, 0)?;
-            rc_box.set_index(scope, 8, fp);
-            let reason = args.get(0);
-            let tf = idx_obj(scope, ctx, 3);
-            let cached_cancel = idx_fn(scope, rc_box, 7);
-            ts_clear_algorithms(scope, rc_box);
-            let mut cancel_ret = None;
-            let caught = {
-                v8::tc_scope!(let tc, scope);
-                if let Some(cfn) = cached_cancel {
-                    let recv: Local<v8::Value> = tf
-                        .map(Into::into)
-                        .unwrap_or_else(|| v8::undefined(tc).into());
-                    cancel_ret = cfn.call(tc, recv, &[reason]);
-                }
-                if tc.has_caught() {
-                    let ex = tc.exception();
-                    tc.reset();
-                    ex
-                } else {
-                    None
-                }
-            };
-            let cancel_in: Option<Local<v8::Value>> = if let Some(e) = caught {
-                p_reject_native(scope, e).map(Into::into)
-            } else {
-                cancel_ret
-            };
-            let ok_c = v8::Array::new(scope, 5);
-            let k14 = v8::Integer::new(scope, 14);
-            ok_c.set_index(scope, 0, k14.into());
-            ok_c.set_index(scope, 1, v8::Integer::new(scope, 18).into());
-            ok_c.set_index(scope, 2, rc_box.into());
-            ok_c.set_index(scope, 3, reason);
-            ok_c.set_index(scope, 4, fin_box.into());
-            let ok_f = mk_fn(scope, cb_stream_runtime_cb, "", 0, ok_c.into());
-
-            let er_c = v8::Array::new(scope, 4);
-            er_c.set_index(scope, 0, k14.into());
-            er_c.set_index(scope, 1, v8::Integer::new(scope, 6).into());
-            er_c.set_index(scope, 2, rc_box.into());
-            er_c.set_index(scope, 3, fin_box.into());
-            let er_f = mk_fn(scope, cb_stream_runtime_cb, "", 1, er_c.into());
-
-            if let Some(p) = p_resolve_then2(scope, cancel_in, ok_f, er_f) {
-                p.mark_as_handled();
-            }
-            Some(fp)
         }
         // 14: writable sink.start() -> return startPromise (gates write & close behind start())
         14 => idx_arr(scope, rc_box, 4).and_then(|b| b.get_index(scope, 0)),

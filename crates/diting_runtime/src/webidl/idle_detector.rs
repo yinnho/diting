@@ -5,7 +5,7 @@ use super::convert::{illegal_invocation, new_dom_exception};
 use super::finalize::obj_helpers;
 use super::finalize_window::{
     alloc_patch_slot, define_accessor, make_native_fn, new_weak_map, read_patch_slot, wm_get,
-    wm_set, RawCb,
+    wm_set,
 };
 use super::notification_api::call_event_state_trusted;
 use super::v8_util::{as_arr, as_fn, as_obj, idx_i32, idx_obj, istr, webidl_cb};
@@ -15,19 +15,10 @@ use super::value_families::{
 };
 use v8::{Local, Name, PropertyAttribute, ReturnValue};
 
-pub(crate) fn idle_detector_external_refs() -> [RawCb; 9] {
-    [
-        cb_idle_ctor,
-        cb_idle_user_state_get,
-        cb_idle_screen_state_get,
-        cb_idle_onchange_get,
-        cb_idle_onchange_set,
-        cb_idle_start,
-        cb_idle_req_perm,
-        cb_idle_abort,
-        cb_idle_override_op,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_idle_ctor, cb_idle_user_state_get, cb_idle_screen_state_get, cb_idle_onchange_get,
+    cb_idle_onchange_set, cb_idle_start, cb_idle_req_perm, cb_idle_abort, cb_idle_override_op,
+);
 
 fn get_or_create_win_entry<'s>(
     scope: &mut v8::PinScope<'s, '_>,

@@ -10,7 +10,7 @@ use v8::Local;
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, v8_str};
 use super::domcore_node_d2::{nid_val, sr_slot_arr};
-use super::v8_util::{as_arr, as_obj, istr, prop_bool, prop_fn, prop_obj};
+use super::v8_util::{as_arr, as_obj, istr, prop_bool, prop_obj};
 
 #[inline]
 pub(crate) fn ce_ever_fast(
@@ -218,61 +218,7 @@ fn iframe_doc_host_win<'s>(
     None
 }
 
-fn iframe_load_allowed(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    f: Local<'_, v8::Object>,
-    url: &str,
-) -> bool {
-    let mut abs = url.to_string();
-    {
-        v8::tc_scope!(let tc, scope);
-        let parent_base = prop_obj(tc, f, "_parentWin")
-            .filter(|pw| !pw.strict_equals(global.into()))
-            .and_then(|pw| {
-                prop_obj(tc, pw, "document")
-                    .and_then(|d| get_prop(tc, d, "baseURI"))
-                    .filter(|v| v.is_string() && v.boolean_value(tc))
-                    .or_else(|| {
-                        prop_obj(tc, pw, "location")
-                            .and_then(|l| get_prop(tc, l, "href"))
-                            .filter(|v| v.is_string() && v.boolean_value(tc))
-                    })
-            })
-            .or_else(|| get_prop(tc, f, "baseURI").filter(|v| v.is_string() && v.boolean_value(tc)))
-            .or_else(|| call_global(tc, global, "_docBase", &[]));
-        if let (Some(uct), Some(base)) = (prop_fn(tc, global, "URL"), parent_base) {
-            let uv = v8_str(tc, url);
-            if let Some(u) = uct.new_instance(tc, &[uv.into(), base]) {
-                if let Some(h) = get_prop(tc, u, "href") {
-                    abs = h.to_rust_string_lossy(tc);
-                }
-            }
-        }
-    }
-    let abs_stripped = abs.split('#').next().unwrap_or("");
-    let mut depth = 0u32;
-    let mut cur = prop_obj(scope, f, "_parentWin");
-    while let Some(w) = cur {
-        if w.strict_equals(global.into()) {
-            break;
-        }
-        depth += 1;
-        if depth > 8 {
-            return false;
-        }
-        if let Some(href) = prop_obj(scope, w, "location")
-            .and_then(|l| get_prop(scope, l, "href"))
-            .map(|v| v.to_rust_string_lossy(scope))
-        {
-            if href.split('#').next().unwrap_or("") == abs_stripped {
-                return false;
-            }
-        }
-        cur = prop_obj(scope, w, "parent");
-    }
-    true
-}
+use super::iframe_registry_d1l::frame_load_allowed as iframe_load_allowed;
 
 pub(crate) fn register_iframes_in_host(
     scope: &mut v8::PinScope<'_, '_>,

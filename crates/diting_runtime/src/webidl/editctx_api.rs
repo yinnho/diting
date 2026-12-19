@@ -5,7 +5,7 @@ use super::convert::{dom_string, fail, illegal_invocation, throw_dom_exception, 
 use super::finalize::{get_proto, obj_helpers};
 use super::finalize_window::{
     alloc_patch_slot, define_accessor, make_native_fn, new_weak_map, read_patch_slot, wm_get,
-    wm_set, RawCb,
+    wm_set,
 };
 use super::v8_util::{as_arr, as_fn, as_obj, as_str, idx_i32, idx_obj, idx_u32, istr, webidl_cb};
 use super::value_families::{
@@ -14,24 +14,12 @@ use super::value_families::{
 };
 use v8::{Local, Name};
 
-pub(crate) fn editctx_external_refs() -> [RawCb; 14] {
-    [
-        cb_editctx_ctor,
-        cb_editctx_field_get,
-        cb_editctx_handler_get,
-        cb_editctx_handler_set,
-        cb_editctx_attached,
-        cb_editctx_char_bounds,
-        cb_editctx_update_char_bounds,
-        cb_editctx_update_bounds_rect,
-        cb_editctx_update_selection,
-        cb_editctx_update_text,
-        cb_html_editctx_get,
-        cb_html_editctx_set,
-        cb_tfue_ctor,
-        cb_tfue_get_formats,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_editctx_ctor, cb_editctx_field_get, cb_editctx_attached, cb_editctx_char_bounds,
+    cb_editctx_update_char_bounds, cb_editctx_update_bounds_rect, cb_editctx_update_selection,
+    cb_editctx_update_text, cb_html_editctx_get, cb_html_editctx_set, cb_tfue_ctor,
+    cb_tfue_get_formats,
+);
 
 fn wm_delete(scope: &mut v8::PinScope<'_, '_>, wm: Local<v8::Object>, key: Local<v8::Value>) {
     let _ = call_method(scope, wm, "delete", &[key]);
@@ -180,56 +168,6 @@ webidl_cb!(fn cb_editctx_field_get(scope, args, mut rv) {
     let k = v8::String::new(scope, name).unwrap();
     if let Some(v) = st.get(scope, k.into()) {
         rv.set(v);
-    }
-});
-
-webidl_cb!(fn cb_editctx_handler_get(scope, args, mut rv) {
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(wm) = idx_obj(scope, data, 0) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let idx = idx_u32(scope, data, 1).unwrap_or(0);
-    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let kh = istr(scope, b"h");
-    if let Some(val) = st
-        .get(scope, kh.into())
-        .and_then(as_arr)
-        .and_then(|a| a.get_index(scope, idx))
-    {
-        rv.set(val);
-    }
-});
-
-webidl_cb!(fn cb_editctx_handler_set(scope, args) {
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(wm) = idx_obj(scope, data, 0) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let idx = idx_u32(scope, data, 1).unwrap_or(0);
-    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let kh = istr(scope, b"h");
-    if let Some(arr) = st.get(scope, kh.into()).and_then(as_arr) {
-        let v = args.get(0);
-        let next: Local<v8::Value> = if v.is_function() {
-            v
-        } else {
-            v8::null(scope).into()
-        };
-        arr.set_index(scope, idx, next);
     }
 });
 
@@ -650,29 +588,7 @@ pub fn install_editctx_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
                     define_accessor(scope, &h, ep, fk, Some(gf), None, true, true);
                 }
             }
-            for (i, &ev) in EDITCTX_HANDLERS.iter().enumerate() {
-                let pair = v8::Array::new(scope, 2);
-                pair.set_index(scope, 0, wm.into());
-                pair.set_index(scope, 1, v8::Integer::new(scope, i as i32).into());
-                let slot = alloc_patch_slot(scope, global, pair.into());
-                let prop = format!("on{ev}");
-                let gf = make_native_fn(
-                    scope,
-                    cb_editctx_handler_get,
-                    &format!("get {prop}"),
-                    0,
-                    Some(slot),
-                );
-                let sf = make_native_fn(
-                    scope,
-                    cb_editctx_handler_set,
-                    &format!("set {prop}"),
-                    1,
-                    Some(slot),
-                );
-                let fk: Local<Name> = v8::String::new(scope, &prop).unwrap().into();
-                define_accessor(scope, &h, ep, fk, gf, sf, true, true);
-            }
+            super::v8_util::install_wm_event_handlers(scope, global, &h, ep, wm, EDITCTX_HANDLERS);
             let att_pair = v8::Array::new(scope, 2);
             att_pair.set_index(scope, 0, wm.into());
             att_pair.set_index(scope, 1, owner_wm.into());

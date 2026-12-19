@@ -22,28 +22,13 @@ use v8::{Local, Name};
 
 const STORAGE_QUOTA_BYTES: usize = 5 * 1024 * 1024;
 
-pub(crate) fn storage_external_refs() -> [RawCb; 18] {
-    [
-        cb_storage_illegal_ctor,
-        cb_storage_len_get,
-        cb_storage_clear,
-        cb_storage_get_item,
-        cb_storage_key,
-        cb_storage_remove_item,
-        cb_storage_set_item,
-        cb_storage_proxy_get,
-        cb_storage_proxy_set,
-        cb_storage_proxy_defprop,
-        cb_storage_proxy_delprop,
-        cb_storage_proxy_has,
-        cb_storage_proxy_gopd,
-        cb_storage_proxy_ownkeys,
-        cb_storage_ev_ctor,
-        cb_storage_ev_get,
-        cb_storage_ev_init,
-        cb_win_storage_get,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_storage_illegal_ctor, cb_storage_len_get, cb_storage_clear, cb_storage_get_item,
+    cb_storage_key, cb_storage_remove_item, cb_storage_set_item, cb_storage_proxy_get,
+    cb_storage_proxy_set, cb_storage_proxy_defprop, cb_storage_proxy_delprop,
+    cb_storage_proxy_has, cb_storage_proxy_gopd, cb_storage_proxy_ownkeys, cb_storage_ev_ctor,
+    cb_storage_ev_get, cb_storage_ev_init, cb_win_storage_get,
+);
 
 // ---------------------------------------------------------------------------
 // Storage + StorageEvent + localStorage / sessionStorage

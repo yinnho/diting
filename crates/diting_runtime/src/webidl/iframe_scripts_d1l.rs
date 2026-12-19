@@ -230,21 +230,44 @@ pub(super) fn report_iframe_uncaught_error(
     set_prop(scope, win, "_ditingIframeReportingError", fl.into());
 }
 
-fn resolve_url_against(spec: &str, base_url: &str) -> String {
-    if spec.starts_with("http://")
-        || spec.starts_with("https://")
-        || spec.starts_with("data:")
-        || spec.starts_with("blob:")
-    {
-        return spec.to_string();
+pub(super) fn classify_iframe_script(
+    scope: &mut v8::PinScope<'_, '_>,
+    doc: Local<'_, v8::Object>,
+    s: Local<'_, v8::Object>,
+    base: &str,
+) -> Option<bool> {
+    let k_type = v8_str(scope, "type");
+    let k_nomod = v8_str(scope, "nomodule");
+    let ty = call_method(scope, s, "getAttribute", &[k_type.into()])
+        .filter(|v| v.boolean_value(scope))
+        .map(|v| v.to_rust_string_lossy(scope).trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "text/javascript".to_string());
+    if ty == "importmap" {
+        set_prop_bool(scope, s, "_ditingIframeScriptStarted", true);
+        let tc = get_prop(scope, s, "textContent")
+            .filter(|v| v.boolean_value(scope))
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        register_iframe_import_map(scope, doc, base, &tc);
+        return None;
     }
-    url::Url::parse(base_url)
-        .ok()
-        .and_then(|b| b.join(spec).ok())
-        .map(|u| u.to_string())
-        .unwrap_or_else(|| spec.to_string())
+    if !matches!(
+        ty.as_str(),
+        "text/javascript" | "module" | "application/javascript" | "application/ecmascript"
+    ) {
+        return None;
+    }
+    if ty != "module"
+        && call_method(scope, s, "hasAttribute", &[k_nomod.into()])
+            .is_some_and(|v| v.boolean_value(scope))
+    {
+        return None;
+    }
+    Some(ty == "module")
 }
 
+use super::iframe_runner_d1l::resolve_iframe_module_url as resolve_url_against;
 /// Parse `<script type="importmap">` JSON and merge into `doc._iframeImportMap`.
 pub(super) fn register_iframe_import_map(
     scope: &mut v8::PinScope<'_, '_>,
@@ -807,8 +830,6 @@ pub(super) fn run_iframe_close_scripts(
         })
         .unwrap_or_else(|| v8::Array::new(scope, 0).into());
     let ordered = order_iframe_scripts(scope, raw_scripts);
-    let k_type = v8_str(scope, "type");
-    let k_nomod = v8_str(scope, "nomodule");
     let k_src = v8_str(scope, "src");
     let mut has_async_scripts = false;
     for i in 0..ordered.length() {
@@ -818,32 +839,12 @@ pub(super) fn run_iframe_close_scripts(
         if prop_bool(scope, s, "_ditingIframeScriptStarted") {
             continue;
         }
-        let ty = call_method(scope, s, "getAttribute", &[k_type.into()])
-            .filter(|v| v.boolean_value(scope))
-            .map(|v| v.to_rust_string_lossy(scope).trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "text/javascript".to_string());
-        if ty == "importmap" {
-            set_prop_bool(scope, s, "_ditingIframeScriptStarted", true);
-            let tc = prop_str(scope, s, "textContent").unwrap_or_default();
-            register_iframe_import_map(scope, doc, &base, &tc);
+        let Some(is_mod) = classify_iframe_script(scope, doc, s, &base) else {
             continue;
-        }
-        if !matches!(
-            ty.as_str(),
-            "text/javascript" | "module" | "application/javascript" | "application/ecmascript"
-        ) {
-            continue;
-        }
-        if ty != "module"
-            && call_method(scope, s, "hasAttribute", &[k_nomod.into()])
-                .is_some_and(|v| v.boolean_value(scope))
-        {
-            continue;
-        }
+        };
         let has_src = call_method(scope, s, "hasAttribute", &[k_src.into()])
             .is_some_and(|v| v.boolean_value(scope));
-        if has_src || ty == "module" {
+        if has_src || is_mod {
             has_async_scripts = true;
             continue;
         }

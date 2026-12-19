@@ -9,10 +9,9 @@ use v8::{self, FunctionCallbackArguments, Local};
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::convert::throw_type_error;
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_ctor, mk_fn};
-use super::finalize_window::{wm_get, wm_set, RawCb};
+use super::finalize_window::{wm_get, wm_set};
 use super::streams_byob_d1k::{
-    install_byob_interfaces, maybe_setup_auto_allocate, streams_byob_external_refs,
-    try_fill_byob_from_enqueue,
+    install_byob_interfaces, maybe_setup_auto_allocate, try_fill_byob_from_enqueue,
 };
 use super::streams_pipe_d1k::{
     handle_pipe_runtime_cb, handle_tee_clone_step, parse_pipe_options, rs_pipe_to_start,
@@ -26,7 +25,6 @@ use super::streams_reader_d1k::{
     async_iter_priv_key, cb_rs_ctrl_ctor, cb_rs_ctrl_desired, cb_rs_ctrl_method, cb_rs_from,
     cb_rs_reader_closed, cb_rs_reader_ctor, cb_rs_reader_method, create_rs_async_iter_proto,
     handle_rs_from_runtime_cb, reader_cache_closed, settle_pending_read_ok,
-    streams_reader_external_refs,
 };
 use super::streams_ts_d1k::{cb_ts_ctor, handle_ts_runtime_cb};
 use super::streams_wt_d1k::{
@@ -35,31 +33,12 @@ use super::streams_wt_d1k::{
 };
 use super::tail_dom_canvas::{alloc_patch_slot, new_wm};
 
-pub(crate) fn streams_d1k_external_refs() -> Vec<RawCb> {
-    let mut refs: Vec<RawCb> = vec![
-        cb_rs_ctor,
-        cb_rs_locked,
-        cb_rs_method,
-        cb_rs_ctrl_ctor,
-        cb_rs_ctrl_desired,
-        cb_rs_ctrl_method,
-        cb_rs_reader_ctor,
-        cb_rs_reader_closed,
-        cb_rs_reader_method,
-        cb_ws_ctrl_ctor,
-        cb_ws_ctrl_error,
-        cb_ws_ctrl_signal,
-        cb_ts_ctrl_member,
-        cb_ws_ctor,
-        cb_ws_locked,
-        cb_ws_method,
-        cb_ts_ctor,
-        cb_stream_runtime_cb,
-    ];
-    refs.extend(streams_byob_external_refs());
-    refs.extend(streams_reader_external_refs());
-    refs
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_rs_ctor, cb_rs_locked, cb_rs_method, cb_rs_ctrl_ctor, cb_rs_ctrl_desired,
+    cb_rs_ctrl_method, cb_rs_reader_ctor, cb_rs_reader_closed, cb_rs_reader_method,
+    cb_ws_ctrl_ctor, cb_ws_ctrl_error, cb_ws_ctrl_signal, cb_ts_ctrl_member, cb_ws_ctor,
+    cb_ws_locked, cb_ws_method, cb_ts_ctor, cb_stream_runtime_cb,
+);
 
 // Shared Streams WeakMap slot layout (Array len 3):
 // 0: rs_state WeakMap (ReadableStream -> Array[0:source, 1:queue, 2:closed, 3:errored, 4:locked, 5:pulling, 6:pendingReads, 7:controller, 8:closedBox, 9:pullAgain, 10:disturbed, 11:isBytes, 12:hwm, 13:sizeFn, 14:queueSizes, 15:queueTotal, 16:started, 17:closeRequested])
@@ -1200,16 +1179,6 @@ pub fn install_streams(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::O
             let d: Local<v8::Value> = v8::Integer::new(scope, (slot << 3) | k).into();
             let f = mk_fn(scope, cb_rs_method, name, len, d);
             set_prop(scope, proto, name, f.into());
-            if k == 2 || k == 3 {
-                super::finalize_ladders::mark_self_arity(
-                    scope,
-                    f,
-                    "ReadableStream",
-                    name,
-                    1,
-                    k == 2,
-                );
-            }
             if k == 5 {
                 values_fn = Some(f);
             }

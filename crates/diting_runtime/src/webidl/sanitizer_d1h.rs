@@ -7,12 +7,12 @@ use v8::{self, Local};
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::convert::throw_type_error;
 use super::dom_wrap_sel_d1h::{mk_ctor, mk_fn};
-use super::finalize_window::{wm_get, wm_set, RawCb};
+use super::finalize_window::{wm_get, wm_set};
 use super::tail_dom_canvas::{alloc_patch_slot, new_wm};
 
-pub(crate) fn sanitizer_d1h_external_refs() -> [RawCb; 3] {
-    [cb_sanitizer_ctor, cb_sanitizer_method, cb_sanitizer_get]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_sanitizer_ctor, cb_sanitizer_method, cb_sanitizer_get,
+);
 
 use super::v8_util::{
     as_obj, as_str, idx_obj, prop_arr, prop_bool, prop_fn, prop_obj, read_slot_obj, set_prop_bool,

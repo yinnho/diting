@@ -43,6 +43,80 @@ pub struct SettleStateSnapshot {
     pub mt_qlen: u32,
 }
 
+pub(super) enum LoadStep {
+    Pending,
+    Progressed,
+    Done(Result<ModuleId, ModuleEvalError>),
+}
+
+/// Advance one `RecursiveLoad` step; borrows `SharedIsolate` ONLY for the
+/// synchronous V8 register/instantiate step — never across `poll_next` / `.await`.
+pub(super) fn poll_load_once(
+    load: &mut RecursiveLoad,
+    shared: &Rc<RefCell<SharedIsolate>>,
+    context: &v8::Global<v8::Context>,
+    realm_slots: &Rc<RealmSlots>,
+    map: &ModuleMap,
+    cx: &mut std::task::Context<'_>,
+) -> LoadStep {
+    match load.poll_next(cx) {
+        Poll::Pending => LoadStep::Pending,
+        Poll::Ready(Some(Err(e))) => {
+            LoadStep::Done(Err(ModuleEvalError::Threw(e.message().to_string())))
+        }
+        Poll::Ready(Some(Ok(item))) => {
+            let err = {
+                let mut shared_guard = shared.borrow_mut();
+                shared_guard.enter_realm(context, realm_slots, |isolate, ctx, _| {
+                    let r = {
+                        v8::scope_with_context!(cs, isolate, ctx);
+                        load.register(cs, &item)
+                    };
+                    r.err().map(|e| module_error_to_eval(isolate, ctx, e))
+                })
+            };
+            match err {
+                Some(e) => LoadStep::Done(Err(e)),
+                None => LoadStep::Progressed,
+            }
+        }
+        Poll::Ready(None) => {
+            let root = load.root_module_id().expect("root registered before Done");
+            let outcome = {
+                let mut shared_guard = shared.borrow_mut();
+                shared_guard.enter_realm(context, realm_slots, |isolate, ctx, _| {
+                    let r = {
+                        v8::scope_with_context!(cs, isolate, ctx);
+                        map.instantiate_module(cs, root)
+                    };
+                    match r {
+                        Ok(()) => Ok(root),
+                        Err(e) => Err(module_error_to_eval(isolate, ctx, e)),
+                    }
+                })
+            };
+            LoadStep::Done(outcome)
+        }
+    }
+}
+
+/// Convert a failed V8 `TryCatch` scope into `LoopError` (`has_terminated()`
+/// is the precise signal: the termination interrupt carries no message).
+macro_rules! tc_to_loop_error {
+    ($tc:expr) => {
+        if $tc.has_terminated() {
+            crate::vm::LoopError::Terminated
+        } else {
+            let msg = match $tc.message() {
+                Some(m) => m.get($tc).to_rust_string_lossy($tc),
+                None => "<no message>".into(),
+            };
+            crate::vm::LoopError::TickThrew(msg)
+        }
+    };
+}
+pub(super) use tc_to_loop_error;
+
 /// Drive multiple side ESM dependency graphs concurrently over one shared
 /// [`ModuleMap`], instantiating each root as soon as its transitive static
 /// imports settle. If `deadline` resolves before all graphs finish, roots
@@ -73,45 +147,10 @@ pub(super) async fn drive_side_es_modules_batch(
                 let Some(load) = loads[idx].as_mut() else {
                     continue;
                 };
-                match load.poll_next(cx) {
-                    Poll::Pending => {}
-                    Poll::Ready(Some(Err(e))) => {
-                        outcomes[idx] = Some(Err(ModuleEvalError::Threw(e.message().to_string())));
-                        loads[idx] = None;
-                        progressed = true;
-                    }
-                    Poll::Ready(Some(Ok(item))) => {
-                        let err = {
-                            let mut shared_guard = shared.borrow_mut();
-                            shared_guard.enter_realm(context, realm_slots, |isolate, ctx, _| {
-                                let r = {
-                                    v8::scope_with_context!(cs, isolate, ctx);
-                                    load.register(cs, &item)
-                                };
-                                r.err().map(|e| module_error_to_eval(isolate, ctx, e))
-                            })
-                        };
-                        if let Some(e) = err {
-                            outcomes[idx] = Some(Err(e));
-                            loads[idx] = None;
-                        }
-                        progressed = true;
-                    }
-                    Poll::Ready(None) => {
-                        let root = load.root_module_id().expect("root registered before Done");
-                        let outcome = {
-                            let mut shared_guard = shared.borrow_mut();
-                            shared_guard.enter_realm(context, realm_slots, |isolate, ctx, _| {
-                                let r = {
-                                    v8::scope_with_context!(cs, isolate, ctx);
-                                    map.instantiate_module(cs, root)
-                                };
-                                match r {
-                                    Ok(()) => Ok(root),
-                                    Err(e) => Err(module_error_to_eval(isolate, ctx, e)),
-                                }
-                            })
-                        };
+                match poll_load_once(load, shared, context, realm_slots, &map, cx) {
+                    LoadStep::Pending => {}
+                    LoadStep::Progressed => progressed = true,
+                    LoadStep::Done(outcome) => {
                         outcomes[idx] = Some(outcome);
                         loads[idx] = None;
                         progressed = true;
@@ -189,14 +228,7 @@ pub(super) fn eval_string_impl(
         .and_then(|script| script.run(tc))
     {
         Some(v) => v,
-        None if tc.has_terminated() => return Err(LoopError::Terminated),
-        None => {
-            let msg = match tc.message() {
-                Some(m) => m.get(tc).to_rust_string_lossy(tc),
-                None => "<no message>".into(),
-            };
-            return Err(LoopError::TickThrew(msg));
-        }
+        None => return Err(tc_to_loop_error!(tc)),
     };
     // String(value) coercion through the global constructor.
     let key = v8::String::new(tc, "String").unwrap();
@@ -245,14 +277,7 @@ pub(super) fn execute_script_impl(
         .and_then(|s| s.run(tc))
     {
         Some(v) => v,
-        None if tc.has_terminated() => return Err(LoopError::Terminated),
-        None => {
-            let msg = match tc.message() {
-                Some(m) => m.get(tc).to_rust_string_lossy(tc),
-                None => "<no message>".into(),
-            };
-            return Err(LoopError::TickThrew(msg));
-        }
+        None => return Err(tc_to_loop_error!(tc)),
     };
     Ok(v8::Global::new(tc, value))
 }
@@ -266,9 +291,7 @@ pub(super) fn deliver_batch(
     settle_fn: &v8::Global<v8::Function>,
     batch: &[Triplet],
 ) -> Result<(), LoopError> {
-    // What tripped the first failing call. None-variant = the termination
-    // interrupt; Some = a JS exception with its message.
-    let mut failure: Option<Option<String>> = None;
+    let mut failure: Option<LoopError> = None;
     {
         v8::scope_with_context!(cs, isolate, context);
         v8::tc_scope!(let tc, cs);
@@ -280,26 +303,14 @@ pub(super) fn deliver_batch(
             let recv: v8::Local<v8::Value> = v8::undefined(tc).into();
             let args: [v8::Local<v8::Value>; 3] = [id.into(), ok.into(), payload.into()];
             if f.call(tc, recv, &args).is_none() {
-                // has_terminated() is the precise signal: the termination
-                // interrupt has no message, and is_execution_terminating()
-                // is only reliable while the exception is still unwinding
-                // (both pinned by the tripwire test below).
-                failure = Some(if tc.has_terminated() {
-                    None
-                } else {
-                    Some(match tc.message() {
-                        Some(m) => m.get(tc).to_rust_string_lossy(tc),
-                        None => "<no message>".into(),
-                    })
-                });
+                failure = Some(tc_to_loop_error!(tc));
                 break;
             }
         }
     }
     match failure {
         None => Ok(()),
-        Some(None) => Err(LoopError::Terminated),
-        Some(Some(msg)) => Err(LoopError::TickThrew(msg)),
+        Some(err) => Err(err),
     }
 }
 

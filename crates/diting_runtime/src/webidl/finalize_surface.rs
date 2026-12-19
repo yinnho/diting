@@ -8,7 +8,7 @@ use super::convert::throw_type_error;
 use super::finalize::{get_own_desc, get_proto, obj_helpers};
 use super::finalize_window::{
     alloc_patch_slot, cb_const_getter, define_accessor, make_native_fn, new_weak_map,
-    read_patch_slot, wm_set, RawCb,
+    read_patch_slot, wm_set,
 };
 use super::v8_util::{as_arr, as_fn, as_obj, as_str, idx_bool, idx_i32, idx_obj, istr, webidl_cb};
 use v8::{Local, Name, PropertyAttribute};
@@ -38,18 +38,10 @@ pub struct GlobalSurfaceSpec {
     pub et_singleton: &'static [(&'static str, &'static str)],
 }
 
-pub(crate) fn surface_external_refs() -> [RawCb; 8] {
-    [
-        cb_throw_ctor,
-        cb_ok_ctor,
-        cb_css_math_ctor,
-        cb_client_info_get,
-        cb_window_event_get,
-        cb_window_event_set,
-        cb_noop_setter,
-        cb_window_stub_method,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_throw_ctor, cb_ok_ctor, cb_css_math_ctor, cb_client_info_get, cb_window_event_get,
+    cb_window_event_set, cb_window_stub_method,
+);
 
 fn new_weak_set<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -294,8 +286,6 @@ webidl_cb!(fn cb_window_event_set(scope, args) {
     let _ = this.define_own_property(scope, k, args.get(0), v8::PropertyAttribute::NONE);
 });
 
-unsafe extern "C" fn cb_noop_setter(_info: *const v8::FunctionCallbackInfo) {}
-
 webidl_cb!(fn cb_window_stub_method(scope, args) {
     let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
@@ -499,11 +489,6 @@ pub fn apply_global_surface(
                 i32::from(row.len),
                 Some(slot_idx),
             );
-            if let Some(func) = f {
-                super::finalize_ladders::mark_self_arity(
-                    scope, func, "Window", row.name, row.len, false,
-                );
-            }
             f
         } else {
             make_native_fn(
@@ -599,7 +584,13 @@ pub fn apply_global_surface(
             0,
             Some(vt),
         );
-        let sf = make_native_fn(scope, cb_noop_setter, "set offscreenBuffering", 1, None);
+        let sf = make_native_fn(
+            scope,
+            super::v8_util::cb_noop,
+            "set offscreenBuffering",
+            1,
+            None,
+        );
         if gf.is_some() && sf.is_some() {
             let k: Local<Name> = istr(scope, b"offscreenBuffering").into();
             define_accessor(scope, &h, global, k, gf, sf, false, true);

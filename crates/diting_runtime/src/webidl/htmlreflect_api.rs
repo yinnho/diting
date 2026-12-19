@@ -9,12 +9,11 @@
 use super::convert::dom_string;
 use super::finalize::{obj_helpers, ObjHelpers};
 use super::finalize_window::{
-    alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, wm_get, wm_set, RawCb,
+    alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, wm_get, wm_set,
 };
 use super::htmlelement_api::{get_own_desc, has_own, reseat_proto};
 use super::htmlreflect_impl::{
-    call_m, cb_hr_call, cb_hr_get, cb_hr_set, ctx_obj, htmlreflect_impl_external_refs,
-    impl_call_tag, impl_get_tag, impl_set_tag,
+    call_m, cb_hr_call, cb_hr_get, cb_hr_set, ctx_obj, impl_call_tag, impl_get_tag, impl_set_tag,
 };
 use super::reflect::{
     install_host_reflector, ConstGetterVal, ReflectEntry, ReflectIfacePlan, WrapConv,
@@ -22,18 +21,9 @@ use super::reflect::{
 use super::value_families::{define_method_on, push_hide_list};
 use v8::{Local, Name, PropertyAttribute};
 
-pub(crate) fn htmlreflect_external_refs() -> Vec<RawCb> {
-    let mut v: Vec<RawCb> = vec![
-        cb_del_get,
-        cb_del_set,
-        cb_del_fn,
-        cb_tok_get,
-        cb_tok_set,
-        cb_hr_const,
-    ];
-    v.extend(htmlreflect_impl_external_refs());
-    v
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_del_get, cb_del_set, cb_del_fn, cb_tok_get, cb_tok_set, cb_hr_const,
+);
 
 use super::v8_util::{
     as_arr, as_fn, as_map, as_obj, idx_arr, idx_fn, idx_i32, idx_str_lossy, istr, new_wm, webidl_cb,

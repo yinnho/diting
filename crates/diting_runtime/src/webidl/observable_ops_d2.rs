@@ -7,9 +7,7 @@ use v8::{self, Local, PropertyAttribute};
 use super::blob_form_d1e::{call_method, get_prop, v8_str};
 use super::convert::throw_type_error;
 use super::finalize_window::{make_native_fn, RawCb};
-use super::observable_consumers_d2::{
-    install_observable_consumers, observable_consumers_external_refs,
-};
+use super::observable_consumers_d2::install_observable_consumers;
 use super::observable_d2::{
     abort_signal_any, add_abort_algo, arr_arr, arr_bool, arr_fn, arr_obj, make_internal_observer,
     mk_cb, new_abort_controller, new_observable, obs_state_of, owner_win_from_state,
@@ -21,35 +19,14 @@ use super::observable_d2::{
 use super::observable_from_d2::convert_from_value;
 use super::v8_util::{as_arr, as_fn, as_obj, webidl_cb};
 
-pub(super) fn observable_ops_external_refs() -> Vec<RawCb> {
-    let mut refs: Vec<RawCb> = vec![
-        cb_op_unary_fn,
-        cb_op_count,
-        cb_op_take_until,
-        cb_op_inspect,
-        cb_fwd_next,
-        cb_fwd_error,
-        cb_fwd_complete,
-        cb_map_next,
-        cb_filter_next,
-        cb_take_next,
-        cb_drop_next,
-        cb_flatmap_outer_next,
-        cb_flatmap_outer_complete,
-        cb_flatmap_inner_complete,
-        cb_switchmap_outer_next,
-        cb_switchmap_outer_complete,
-        cb_switchmap_inner_complete,
-        cb_catch_error,
-        cb_takeuntil_notifier_stop,
-        cb_inspect_next,
-        cb_inspect_error,
-        cb_inspect_complete,
-        cb_inspect_abort,
-    ];
-    refs.extend(observable_consumers_external_refs());
-    refs
-}
+crate::webidl::v8_util::ext_refs!(pub(super) EXTERNAL_REFS =>
+    cb_op_unary_fn, cb_op_count, cb_op_take_until, cb_op_inspect, cb_fwd_next, cb_fwd_error,
+    cb_fwd_complete, cb_map_next, cb_filter_next, cb_take_next, cb_drop_next,
+    cb_flatmap_outer_next, cb_flatmap_outer_complete, cb_flatmap_inner_complete,
+    cb_switchmap_outer_next, cb_switchmap_outer_complete, cb_switchmap_inner_complete,
+    cb_catch_error, cb_takeuntil_notifier_stop, cb_inspect_next, cb_inspect_error,
+    cb_inspect_complete, cb_inspect_abort,
+);
 
 // ============================================================================
 // Small helpers: Deferred promise (Promise.withResolvers), WebIDL u64, forwarders

@@ -1,6 +1,6 @@
 //! Phase D1p: Native `IDBObjectStore`.
 
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
+use v8::{Local, PropertyAttribute, ReturnValue};
 
 use super::audio_nodes_d1n::def_acc_on;
 use super::blob_form_d1e::{get_prop, set_prop, v8_str};
@@ -22,33 +22,12 @@ use super::v8_util::{
 };
 use super::value_families::{build_iface, seal_iface};
 
-pub(crate) fn idb_store_external_refs() -> [RawCb; 23] {
-    [
-        cb_os_name_get,
-        cb_os_name_set,
-        cb_os_key_path,
-        cb_os_index_names,
-        cb_os_tx,
-        cb_os_auto_inc,
-        cb_os_put,
-        cb_os_add,
-        cb_os_get,
-        cb_os_get_key,
-        cb_os_get_all,
-        cb_os_get_all_keys,
-        cb_os_get_all_records,
-        cb_os_count,
-        cb_os_delete,
-        cb_os_clear,
-        cb_os_open_cursor,
-        cb_os_open_key_cursor,
-        cb_os_index,
-        cb_os_create_index,
-        cb_os_delete_index,
-        cb_os_ix_undo,
-        cb_os_prod_dispatch,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_os_name_get, cb_os_name_set, cb_os_key_path, cb_os_index_names, cb_os_tx, cb_os_auto_inc,
+    cb_os_put_or_add, cb_os_get_or_key, cb_os_get_all_kind, cb_os_count, cb_os_delete,
+    cb_os_clear, cb_os_open_cursor_kind, cb_os_index, cb_os_create_index, cb_os_delete_index,
+    cb_os_ix_undo, cb_os_prod_dispatch,
+);
 
 // ============================================================================
 // IDBObjectStore
@@ -464,16 +443,12 @@ fn os_queue_op(
     rv.set(req.into());
 }
 
-fn idb_put_impl(info: *const FunctionCallbackInfo, meth: &str, no_overwrite: bool) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_os_put_or_add(scope, global, args, mut rv) {
+    let no_overwrite = args.data().int32_value(scope).unwrap_or(0) != 0;
+    let meth = if no_overwrite { "add" } else { "put" };
     if !idb_argc(scope, args.length(), 1, meth, "IDBObjectStore") {
         return;
     }
-    let global = scope.get_current_context().global(scope);
     let Some((s, t, srec)) = idb_os(scope, global, args.this().into(), meth) else {
         return;
     };
@@ -597,25 +572,14 @@ fn idb_put_impl(info: *const FunctionCallbackInfo, meth: &str, no_overwrite: boo
     ctx.set_index(scope, 4, explicit);
     ctx.set_index(scope, 5, v8::Boolean::new(scope, no_overwrite).into());
     os_queue_op(scope, global, args.this(), tx, ctx, &mut rv);
-}
+});
 
-unsafe extern "C" fn cb_os_put(info: *const FunctionCallbackInfo) {
-    idb_put_impl(info, "put", false);
-}
-unsafe extern "C" fn cb_os_add(info: *const FunctionCallbackInfo) {
-    idb_put_impl(info, "add", true);
-}
-
-fn idb_os_get_impl(info: *const FunctionCallbackInfo, meth: &str, op: i32) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_os_get_or_key(scope, global, args, mut rv) {
+    let op = args.data().int32_value(scope).unwrap_or(1);
+    let meth = if op == 2 { "getKey" } else { "get" };
     if !idb_argc(scope, args.length(), 1, meth, "IDBObjectStore") {
         return;
     }
-    let global = scope.get_current_context().global(scope);
     let Some((s, _, srec)) = idb_os(scope, global, args.this().into(), meth) else {
         return;
     };
@@ -633,22 +597,15 @@ fn idb_os_get_impl(info: *const FunctionCallbackInfo, meth: &str, op: i32) {
         .unwrap_or_else(|| v8::null(scope).into());
     ctx.set_index(scope, 2, rv_v);
     os_queue_op(scope, global, args.this(), tx, ctx, &mut rv);
-}
+});
 
-unsafe extern "C" fn cb_os_get(info: *const FunctionCallbackInfo) {
-    idb_os_get_impl(info, "get", 1);
-}
-unsafe extern "C" fn cb_os_get_key(info: *const FunctionCallbackInfo) {
-    idb_os_get_impl(info, "getKey", 2);
-}
-
-fn idb_os_all_impl(info: *const FunctionCallbackInfo, meth: &str, op: i32, records_mode: bool) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_os_get_all_kind(scope, global, args, mut rv) {
+    let op = args.data().int32_value(scope).unwrap_or(3);
+    let (meth, records_mode) = match op {
+        4 => ("getAllKeys", false),
+        5 => ("getAllRecords", true),
+        _ => ("getAll", false),
+    };
     let Some((s, _, srec)) = idb_os(scope, global, args.this().into(), meth) else {
         return;
     };
@@ -688,17 +645,7 @@ fn idb_os_all_impl(info: *const FunctionCallbackInfo, meth: &str, op: i32, recor
     let dv = v8_str(scope, &dir);
     ctx.set_index(scope, 4, dv.into());
     os_queue_op(scope, global, args.this(), tx, ctx, &mut rv);
-}
-
-unsafe extern "C" fn cb_os_get_all(info: *const FunctionCallbackInfo) {
-    idb_os_all_impl(info, "getAll", 3, false);
-}
-unsafe extern "C" fn cb_os_get_all_keys(info: *const FunctionCallbackInfo) {
-    idb_os_all_impl(info, "getAllKeys", 4, false);
-}
-unsafe extern "C" fn cb_os_get_all_records(info: *const FunctionCallbackInfo) {
-    idb_os_all_impl(info, "getAllRecords", 5, true);
-}
+});
 
 webidl_cb!(fn cb_os_count(scope, global, args, mut rv) {
     let Some((s, _, srec)) = idb_os(scope, global, args.this().into(), "count") else {
@@ -783,13 +730,9 @@ webidl_cb!(fn cb_os_clear(scope, global, args, mut rv) {
     os_queue_op(scope, global, args.this(), tx, ctx, &mut rv);
 });
 
-fn idb_os_cursor_impl(info: *const FunctionCallbackInfo, meth: &str, key_only: bool) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_os_open_cursor_kind(scope, global, args, mut rv) {
+    let key_only = args.data().int32_value(scope).unwrap_or(0) != 0;
+    let meth = if key_only { "openKeyCursor" } else { "openCursor" };
     let Some((s, _, srec)) = idb_os(scope, global, args.this().into(), meth) else {
         return;
     };
@@ -823,14 +766,7 @@ fn idb_os_cursor_impl(info: *const FunctionCallbackInfo, meth: &str, key_only: b
     ) {
         rv.set(req.into());
     }
-}
-
-unsafe extern "C" fn cb_os_open_cursor(info: *const FunctionCallbackInfo) {
-    idb_os_cursor_impl(info, "openCursor", false);
-}
-unsafe extern "C" fn cb_os_open_key_cursor(info: *const FunctionCallbackInfo) {
-    idb_os_cursor_impl(info, "openKeyCursor", true);
-}
+});
 
 webidl_cb!(fn cb_os_index(scope, args, mut rv) {
     if !idb_argc(scope, args.length(), 1, "index", "IDBObjectStore") {
@@ -1220,24 +1156,25 @@ pub(super) fn install_idb_store(scope: &mut v8::PinScope<'_, '_>, global: Local<
                 def_acc_on(scope, global, os_p, prop, gf, None);
             }
         }
-        for (mname, mlen, mcb) in [
-            ("put", 1, cb_os_put as RawCb),
-            ("add", 1, cb_os_add as RawCb),
-            ("get", 1, cb_os_get as RawCb),
-            ("getKey", 1, cb_os_get_key as RawCb),
-            ("getAll", 0, cb_os_get_all as RawCb),
-            ("getAllKeys", 0, cb_os_get_all_keys as RawCb),
-            ("getAllRecords", 0, cb_os_get_all_records as RawCb),
-            ("count", 0, cb_os_count as RawCb),
-            ("delete", 1, cb_os_delete as RawCb),
-            ("clear", 0, cb_os_clear as RawCb),
-            ("openCursor", 0, cb_os_open_cursor as RawCb),
-            ("openKeyCursor", 0, cb_os_open_key_cursor as RawCb),
-            ("index", 1, cb_os_index as RawCb),
-            ("createIndex", 2, cb_os_create_index as RawCb),
-            ("deleteIndex", 1, cb_os_delete_index as RawCb),
+        for (mname, mlen, mcb, tag) in [
+            ("put", 1, cb_os_put_or_add as RawCb, Some(0)),
+            ("add", 1, cb_os_put_or_add as RawCb, Some(1)),
+            ("get", 1, cb_os_get_or_key as RawCb, Some(1)),
+            ("getKey", 1, cb_os_get_or_key as RawCb, Some(2)),
+            ("getAll", 0, cb_os_get_all_kind as RawCb, Some(3)),
+            ("getAllKeys", 0, cb_os_get_all_kind as RawCb, Some(4)),
+            ("getAllRecords", 0, cb_os_get_all_kind as RawCb, Some(5)),
+            ("count", 0, cb_os_count as RawCb, None),
+            ("delete", 1, cb_os_delete as RawCb, None),
+            ("clear", 0, cb_os_clear as RawCb, None),
+            ("openCursor", 0, cb_os_open_cursor_kind as RawCb, Some(0)),
+            ("openKeyCursor", 0, cb_os_open_cursor_kind as RawCb, Some(1)),
+            ("index", 1, cb_os_index as RawCb, None),
+            ("createIndex", 2, cb_os_create_index as RawCb, None),
+            ("deleteIndex", 1, cb_os_delete_index as RawCb, None),
         ] {
-            def_pub_method(scope, os_p, mname, mlen, mcb, None);
+            let dv = tag.map(|t| v8::Integer::new(scope, t).into());
+            def_pub_method(scope, os_p, mname, mlen, mcb, dv);
         }
         let tv = v8_str(scope, "IDBObjectStore");
         let _ = os_p.define_own_property(

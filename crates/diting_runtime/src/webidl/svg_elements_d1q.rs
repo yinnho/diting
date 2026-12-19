@@ -9,7 +9,6 @@
 use v8::Local;
 
 use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
-use super::finalize_window::RawCb;
 use super::svg_animated_d1q::{
     mk_svg_anim_enum, mk_svg_anim_length, mk_svg_anim_number, mk_svg_anim_par, mk_svg_anim_simple,
     mk_svg_anim_string,
@@ -22,36 +21,14 @@ use super::svg_values_d1q::{
 };
 use super::v8_util::{as_fn, as_obj, prop_bool, prop_to_str, webidl_cb};
 
-pub(crate) fn svg_elements_external_refs() -> [RawCb; 26] {
-    [
-        cb_el_anim_get,
-        cb_marker_set_orient_angle,
-        cb_marker_set_orient_auto,
-        cb_anim_el_target_get,
-        cb_anim_el_on_get,
-        cb_anim_el_on_set,
-        cb_anim_el_noop,
-        cb_anim_el_zero,
-        cb_anim_el_simple_dur,
-        cb_anim_el_start_time,
-        cb_tc_neg_one,
-        cb_tc_zero,
-        cb_tc_char_oor,
-        cb_tc_substr_len,
-        cb_fe_drop_set_std_dev,
-        cb_svg_el_owner_get,
-        cb_svg_el_viewport_get,
-        cb_svg_el_autofocus_get,
-        cb_svg_el_autofocus_set,
-        cb_svg_el_style_map_get,
-        cb_gfx_viewport_get,
-        cb_svga_str_get,
-        cb_svga_str_set,
-        cb_img_decoding_get,
-        cb_img_decoding_set,
-        cb_img_cors_and_decode,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_el_anim_get, cb_marker_set_orient_angle, cb_marker_set_orient_auto,
+    cb_anim_el_target_get, cb_anim_el_on_get, cb_anim_el_on_set, cb_anim_el_simple_dur,
+    cb_anim_el_start_time, cb_tc_char_oor, cb_tc_substr_len, cb_fe_drop_set_std_dev,
+    cb_svg_el_owner_get, cb_svg_el_viewport_get, cb_svg_el_autofocus_get,
+    cb_svg_el_autofocus_set, cb_svg_el_style_map_get, cb_gfx_viewport_get, cb_svga_str_get,
+    cb_svga_str_set, cb_img_decoding_get, cb_img_decoding_set, cb_img_cors_and_decode,
+);
 
 const SVG_NS: &str = "http://www.w3.org/2000/svg";
 
@@ -218,12 +195,6 @@ webidl_cb!(pub(super) fn cb_anim_el_on_set(scope, args) {
     set_prop(scope, bag, &key, val);
 });
 
-pub(super) unsafe extern "C" fn cb_anim_el_noop(_: *const v8::FunctionCallbackInfo) {}
-
-webidl_cb!(pub(super) fn cb_anim_el_zero(scope, mut rv) {
-    rv.set(v8::Integer::new(scope, 0).into());
-});
-
 fn parse_simple_dur(s: &str) -> Option<f64> {
     let t = s.trim();
     let (num_s, factor) = if let Some(p) = t.strip_suffix("ms") {
@@ -286,14 +257,6 @@ webidl_cb!(pub(super) fn cb_anim_el_start_time(scope) {
 });
 
 // ---------- SVGTextContentElement -------------------------------------------
-
-webidl_cb!(pub(super) fn cb_tc_neg_one(scope, mut rv) {
-    rv.set(v8::Integer::new(scope, -1).into());
-});
-
-webidl_cb!(pub(super) fn cb_tc_zero(scope, mut rv) {
-    rv.set(v8::Integer::new(scope, 0).into());
-});
 
 webidl_cb!(pub(super) fn cb_tc_char_oor(scope, args) {
     let m = args

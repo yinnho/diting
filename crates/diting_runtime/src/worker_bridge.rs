@@ -1087,16 +1087,6 @@ pub fn with_realm_bridge<R>(
     .flatten()
 }
 
-pub fn blob_registry_insert(
-    scope: &v8::Isolate,
-    url: &str,
-    bytes: impl Into<Arc<[u8]>>,
-    mime: &str,
-) -> bool {
-    let origin = extract_blob_url_origin(url);
-    blob_registry_insert_for_context(scope, url, bytes, mime, &origin, "")
-}
-
 pub fn blob_registry_insert_for_context(
     scope: &v8::Isolate,
     url: &str,
@@ -1117,10 +1107,6 @@ pub fn blob_registry_insert_for_context(
     .unwrap_or(false)
 }
 
-pub fn blob_registry_get(scope: &v8::Isolate, url: &str) -> Option<SharedBlobEntry> {
-    with_realm_bridge(scope, |bridge| bridge.origin_ctx.blobs.get(url)).flatten()
-}
-
 pub fn blob_registry_get_for_context(
     scope: &v8::Isolate,
     url: &str,
@@ -1134,10 +1120,6 @@ pub fn blob_registry_get_for_context(
             .get_for_context(url, caller_origin, caller_part)
     })
     .flatten()
-}
-
-pub fn blob_registry_remove(scope: &v8::Isolate, url: &str) -> bool {
-    with_realm_bridge(scope, |bridge| bridge.origin_ctx.blobs.remove(url)).unwrap_or(false)
 }
 
 pub fn blob_registry_remove_for_context(

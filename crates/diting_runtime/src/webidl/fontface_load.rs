@@ -3,9 +3,8 @@
 
 use super::blob_form_d1e::{get_prop, set_prop, v8_str};
 use super::convert::new_dom_exception;
-use super::finalize_window::{make_native_fn, wm_get, RawCb};
+use super::finalize_window::{make_native_fn, wm_get};
 use super::fontface_api::call_font_validate;
-use super::fontface_api::match_css::encode_base64;
 use super::v8_util::{
     as_arr, as_obj, as_set, idx_arr, idx_i32, idx_obj, idx_str_lossy, idx_u32, istr, prop_f64,
     prop_fn, prop_obj, webidl_cb,
@@ -37,9 +36,9 @@ const AST_URL: u32 = 5;
 const AST_SW_RESP: u32 = 6;
 const AST_SW_B64: u32 = 7;
 
-pub(super) fn fontface_load_external_refs() -> [RawCb; 2] {
-    [cb_ff_async_step, cb_ff_hdr_collect]
-}
+crate::webidl::v8_util::ext_refs!(pub(super) EXTERNAL_REFS =>
+    cb_ff_async_step, cb_ff_hdr_collect,
+);
 
 pub(super) fn new_font_helpers<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -230,21 +229,9 @@ fn mk_step_cb<'s>(
 }
 
 fn array_buffer_to_base64(val: Local<'_, v8::Value>) -> String {
-    if let Ok(ab) = Local::<v8::ArrayBuffer>::try_from(val) {
-        let store = ab.get_backing_store();
-        let len = ab.byte_length();
-        let mut bytes = Vec::with_capacity(len);
-        for i in 0..len {
-            bytes.push(store[i].get());
-        }
-        return encode_base64(&bytes);
-    }
-    if let Ok(abv) = Local::<v8::ArrayBufferView>::try_from(val) {
-        let mut bytes = vec![0u8; abv.byte_length()];
-        abv.copy_contents(&mut bytes);
-        return encode_base64(&bytes);
-    }
-    String::new()
+    super::v8_util::bytes_from_buffer_source(val)
+        .map(|b| super::b64::encode_std(&b))
+        .unwrap_or_default()
 }
 
 fn call_op_fetch_font<'s>(

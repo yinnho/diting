@@ -13,35 +13,13 @@ use super::tail_dom_canvas::{define_accessor, seat_proto_order};
 use super::v8_util::{as_arr, as_fn, as_obj, as_set, idx_fn, idx_obj, istr, webidl_cb};
 use v8::{Local, Name, PropertyAttribute};
 
-pub(crate) fn window_shims_d1d_external_refs() -> [RawCb; 25] {
-    [
-        cb_css_supports,
-        cb_css_escape,
-        cb_css_unit_factory,
-        cb_uadata_ctor,
-        cb_uadata_brands,
-        cb_uadata_mobile,
-        cb_uadata_platform,
-        cb_uadata_high_entropy,
-        cb_uadata_to_json,
-        cb_loc_nav_raw,
-        cb_loc_nav,
-        cb_loc_href_set,
-        cb_loc_assign,
-        cb_loc_replace,
-        cb_loc_part_set,
-        cb_loc_hash_set,
-        cb_win_noop,
-        cb_win_alert,
-        cb_win_confirm,
-        cb_win_prompt,
-        cb_win_open,
-        cb_win_post_message,
-        cb_win_post_message_fire,
-        cb_win_stop,
-        cb_w1d_unused_1,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_css_supports, cb_css_escape, cb_css_unit_factory, cb_uadata_brands, cb_uadata_platform,
+    cb_uadata_high_entropy, cb_uadata_to_json, cb_loc_nav_raw, cb_loc_nav, cb_loc_href_set,
+    cb_loc_assign, cb_loc_replace, cb_loc_part_set, cb_loc_hash_set, cb_win_alert,
+    cb_win_confirm, cb_win_prompt, cb_win_open, cb_win_post_message, cb_win_post_message_fire,
+    cb_win_stop,
+);
 
 webidl_cb!(fn cb_win_stop(scope, global, _) {
     // Cancel active EventSource instances and dispatch a trusted `error` event (HTML §9.2.2).
@@ -98,7 +76,6 @@ webidl_cb!(fn cb_win_stop(scope, global, _) {
         }
     }
 });
-unsafe extern "C" fn cb_w1d_unused_1(_info: *const v8::FunctionCallbackInfo) {}
 
 // ---------------------------------------------------------------------------
 // 1. css_static_face.js
@@ -268,13 +245,6 @@ pub fn install_css_static_face(scope: &mut v8::PinScope<'_, '_>, global: Local<v
 // 2. uadata.js (NavigatorUAData)
 // ---------------------------------------------------------------------------
 
-webidl_cb!(fn cb_uadata_ctor(scope) {
-    fail(
-        scope,
-        "Failed to construct 'NavigatorUAData': Illegal constructor",
-    );
-});
-
 fn call_global_0<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<v8::Object>,
@@ -304,10 +274,6 @@ webidl_cb!(fn cb_uadata_brands(scope, global, _, mut rv) {
     if let Some(res) = call_global_1(scope, global, "__ditingBrandList", mv.into()) {
         rv.set(res);
     }
-});
-
-webidl_cb!(fn cb_uadata_mobile(scope, mut rv) {
-    rv.set(v8::Boolean::new(scope, false).into());
 });
 
 webidl_cb!(fn cb_uadata_platform(scope, global, _, mut rv) {
@@ -428,14 +394,21 @@ webidl_cb!(fn cb_uadata_to_json(scope, args, mut rv) {
 });
 
 pub fn install_uadata(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    let Some(ctor) = make_ctor(scope, cb_uadata_ctor, "NavigatorUAData", 0, None) else {
+    let _cb_d_0: v8::Local<v8::Value> = super::v8_util::istr(scope, b"NavigatorUAData").into();
+    let Some(ctor) = make_ctor(
+        scope,
+        super::v8_util::cb_illegal_ctor_named,
+        "NavigatorUAData",
+        0,
+        Some(_cb_d_0),
+    ) else {
         return;
     };
     let pk = istr(scope, b"prototype");
     if let Some(proto) = ctor.get(scope, pk.into()).and_then(as_obj) {
         for (name, cb) in [
             ("brands", cb_uadata_brands as RawCb),
-            ("mobile", cb_uadata_mobile as RawCb),
+            ("mobile", super::v8_util::cb_ret_false as RawCb),
             ("platform", cb_uadata_platform as RawCb),
         ] {
             if let Some(g) = make_native_fn(scope, cb, &format!("get {name}"), 0, None) {
@@ -829,12 +802,10 @@ pub fn install_location_nav(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
     if let Some(af) = make_native_fn(scope, cb_loc_assign, "assign", 1, None) {
         let k = istr(scope, b"assign");
         loc.set(scope, k.into(), af.into());
-        super::finalize_ladders::mark_self_arity(scope, af, "Location", "assign", 1, false);
     }
     if let Some(rf) = make_native_fn(scope, cb_loc_replace, "replace", 1, None) {
         let k = istr(scope, b"replace");
         loc.set(scope, k.into(), rf.into());
-        super::finalize_ladders::mark_self_arity(scope, rf, "Location", "replace", 1, false);
     }
     for (i, &name) in LOC_PARTS.iter().enumerate() {
         let g = existing_get(scope, &helpers, loc, name);
@@ -860,8 +831,6 @@ pub fn install_location_nav(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
 // ---------------------------------------------------------------------------
 // 4. window_misc.js
 // ---------------------------------------------------------------------------
-
-unsafe extern "C" fn cb_win_noop(_info: *const v8::FunctionCallbackInfo) {}
 
 fn call_dialog<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -1187,14 +1156,14 @@ webidl_cb!(fn cb_win_post_message(scope, args) {
 
 pub fn install_window_misc(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let entries: &[(&str, RawCb, i32)] = &[
-        ("focus", cb_win_noop, 0),
-        ("blur", cb_win_noop, 0),
-        ("print", cb_win_noop, 0),
+        ("focus", super::v8_util::cb_noop, 0),
+        ("blur", super::v8_util::cb_noop, 0),
+        ("print", super::v8_util::cb_noop, 0),
         ("alert", cb_win_alert, 1),
         ("confirm", cb_win_confirm, 1),
         ("prompt", cb_win_prompt, 2),
         ("open", cb_win_open, 3),
-        ("close", cb_win_noop, 0),
+        ("close", super::v8_util::cb_noop, 0),
         ("stop", cb_win_stop, 0),
         ("postMessage", cb_win_post_message, 2),
     ];
@@ -1202,16 +1171,6 @@ pub fn install_window_misc(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
         if let Some(f) = make_native_fn(scope, cb, name, len, None) {
             let k = v8::String::new(scope, name).unwrap();
             global.set(scope, k.into(), f.into());
-            if name == "postMessage" {
-                super::finalize_ladders::mark_self_arity(
-                    scope,
-                    f,
-                    "Window",
-                    "postMessage",
-                    1,
-                    false,
-                );
-            }
         }
     }
 }

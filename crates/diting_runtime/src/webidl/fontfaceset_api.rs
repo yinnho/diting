@@ -17,8 +17,7 @@ use super::fontface_api::{
     FF_DEFAULTS,
 };
 use super::v8_util::{
-    as_arr, as_fn, as_map, as_obj, as_set, as_str, idx_arr, idx_i32, idx_obj, idx_u32, istr,
-    webidl_cb,
+    as_arr, as_fn, as_map, as_obj, as_set, as_str, idx_arr, idx_i32, idx_obj, istr, webidl_cb,
 };
 use super::value_families::{
     build_sub_iface, call_method, define_method_on, object_create, require_args, seal_iface,
@@ -28,14 +27,6 @@ use v8::{Local, Name, PropertyAttribute};
 // ---------------------------------------------------------------------------
 // FontFaceSet helpers
 // ---------------------------------------------------------------------------
-
-webidl_cb!(pub(super) fn cb_ffs_illegal_ctor(scope) {
-    fail(
-        scope,
-        "Illegal constructor",
-        Some("Failed to construct 'FontFaceSet'"),
-    );
-});
 
 fn read_dual<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -345,56 +336,6 @@ fn matching_faces<'s>(
 // ---------------------------------------------------------------------------
 // FontFaceSet callbacks
 // ---------------------------------------------------------------------------
-
-webidl_cb!(pub(super) fn cb_ffs_handler_get(scope, args, mut rv) {
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(wm) = idx_obj(scope, data, 0) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let idx = idx_u32(scope, data, 1).unwrap_or(0);
-    let Some(st) = ffs_state(scope, wm, args.this()) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let kh = istr(scope, b"h");
-    if let Some(val) = st
-        .get(scope, kh.into())
-        .and_then(as_arr)
-        .and_then(|a| a.get_index(scope, idx))
-    {
-        rv.set(val);
-    }
-});
-
-webidl_cb!(pub(super) fn cb_ffs_handler_set(scope, args) {
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(wm) = idx_obj(scope, data, 0) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let idx = idx_u32(scope, data, 1).unwrap_or(0);
-    let Some(st) = ffs_state(scope, wm, args.this()) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let kh = istr(scope, b"h");
-    if let Some(arr) = st.get(scope, kh.into()).and_then(as_arr) {
-        let v = args.get(0);
-        let next: Local<v8::Value> = if v.is_function() {
-            v
-        } else {
-            v8::null(scope).into()
-        };
-        arr.set_index(scope, idx, next);
-    }
-});
 
 webidl_cb!(pub(super) fn cb_ffs_ready_get(scope, args, mut rv) {
     let Some((wm, _, _)) = read_dual(scope, args.data()) else {
@@ -991,41 +932,24 @@ pub(super) fn install_fontfaceset(
     dual.set_index(scope, 2, cfg.into());
     let dual_slot = alloc_patch_slot(scope, global, dual.into());
 
+    let _cb_d_0: v8::Local<v8::Value> = super::v8_util::istr(scope, b"FontFaceSet").into();
     if let Some((ctor_obj, fp)) = build_sub_iface(
         scope,
         global,
         "FontFaceSet",
         0,
         "EventTarget",
-        cb_ffs_illegal_ctor,
-        None,
+        super::v8_util::cb_illegal_ctor_named,
+        Some(_cb_d_0),
     ) {
-        for (i, ev) in ["loading", "loadingdone", "loadingerror"]
-            .iter()
-            .enumerate()
-        {
-            let pair = v8::Array::new(scope, 2);
-            pair.set_index(scope, 0, state_wm.into());
-            pair.set_index(scope, 1, v8::Integer::new(scope, i as i32).into());
-            let slot = alloc_patch_slot(scope, global, pair.into());
-            let prop = format!("on{ev}");
-            let g = make_native_fn(
-                scope,
-                cb_ffs_handler_get,
-                &format!("get {prop}"),
-                0,
-                Some(slot),
-            );
-            let s = make_native_fn(
-                scope,
-                cb_ffs_handler_set,
-                &format!("set {prop}"),
-                1,
-                Some(slot),
-            );
-            let pk: Local<Name> = v8::String::new(scope, &prop).unwrap().into();
-            define_accessor(scope, h, fp, pk, g, s, true, true);
-        }
+        super::v8_util::install_wm_event_handlers(
+            scope,
+            global,
+            h,
+            fp,
+            state_wm,
+            &["loading", "loadingdone", "loadingerror"],
+        );
         if let Some(rg) = make_native_fn(scope, cb_ffs_ready_get, "get ready", 0, Some(dual_slot)) {
             let rk: Local<Name> = istr(scope, b"ready").into();
             define_accessor(scope, h, fp, rk, Some(rg), None, true, true);

@@ -13,16 +13,10 @@ use super::super::finalize_window::{alloc_patch_slot, read_patch_slot, RawCb};
 use super::super::svg_values_d1q::{el_get_attr, svg_proto};
 use super::super::v8_util::{as_fn, as_obj, idx_obj, prop_obj, prop_u32, webidl_cb};
 
-pub(super) fn extra_external_refs() -> [RawCb; 6] {
-    [
-        cb_input_type_set_wrap,
-        cb_ctrl_autocomplete_get_wrap,
-        cb_ctrl_formaction_get_wrap,
-        cb_ctrl_labels_get_wrap,
-        cb_ctrl_autocomplete_set_pass,
-        cb_ctrl_formaction_set_pass,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(pub(super) EXTERNAL_REFS =>
+    cb_input_type_set_wrap, cb_ctrl_autocomplete_get_wrap, cb_ctrl_formaction_get_wrap,
+    cb_ctrl_labels_get_wrap, cb_ctrl_autocomplete_set_pass, cb_ctrl_formaction_set_pass,
+);
 
 fn input_type_lower(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> String {
     let raw = el_get_attr(scope, el, "type")

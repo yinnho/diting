@@ -5,7 +5,7 @@ use v8::{Local, PropertyAttribute};
 
 use super::audio_nodes_d1n::def_acc_on;
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
-use super::finalize_window::{make_native_fn, wm_get, wm_set, RawCb};
+use super::finalize_window::{make_native_fn, wm_get, wm_set};
 use super::idb_keys_d1p::{
     cb_idb_illegal_ctor, def_pub_method, idb_argc, idb_brand, idb_clone_key, idb_cmp, idb_enc,
     idb_enum, idb_extract, idb_extract_checked, idb_valid_key, idb_valid_key_checked, idb_wm,
@@ -19,19 +19,10 @@ use super::v8_util::{
 };
 use super::value_families::{build_iface, seal_iface};
 
-pub(crate) fn idb_cursor_external_refs() -> [RawCb; 9] {
-    [
-        cb_idb_cursor_step_mt,
-        cb_idb_cursor_update_prod,
-        cb_idb_cursor_delete_prod,
-        cb_cu_get,
-        cb_cu_advance,
-        cb_cu_continue,
-        cb_cu_continue_pk,
-        cb_cu_update,
-        cb_cu_delete,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_idb_cursor_step_mt, cb_idb_cursor_update_prod, cb_idb_cursor_delete_prod, cb_cu_get,
+    cb_cu_advance, cb_cu_continue, cb_cu_continue_pk, cb_cu_update, cb_cu_delete,
+);
 
 const IDB_BUSY: &str = "The cursor is being iterated or has iterated past its end.";
 // ============================================================================

@@ -4,13 +4,14 @@
 //! - `domtokenlist.js`
 //! - `wrap_lifetime.js`
 
+use super::v8_util::{istr, webidl_cb};
 use std::collections::HashSet;
-use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, ReturnValue};
+use v8::{self, Local, Name};
 
 use super::blob_form_d1e::{call_method, define_to_string_tag_getter, get_prop, set_prop, v8_str};
 use super::convert::{throw_dom_exception, throw_type_error};
 use super::dom_shims_d1c::install_hidden_val;
-use super::finalize_window::{make_native_fn, wm_get, wm_set, RawCb};
+use super::finalize_window::{make_native_fn, wm_get, wm_set};
 use super::tail_chrome157::make_ctor;
 use super::tail_dom_canvas::{
     alloc_patch_slot, define_accessor, define_method_on, new_wm, read_patch_slot,
@@ -20,31 +21,12 @@ use crate::dom_wrapper::{
     drain_pending_gc, wrapper_demote_nids, wrapper_get_fast, wrapper_promote_nids,
 };
 
-pub(crate) fn dom_tokens_life_d1g_external_refs() -> [RawCb; 21] {
-    [
-        cb_dtl_ctor,
-        cb_dtl_proxy_get,
-        cb_dtl_proxy_has,
-        cb_dtl_tokens,
-        cb_dtl_write,
-        cb_dtl_length_get,
-        cb_dtl_value_get,
-        cb_dtl_value_set,
-        cb_dtl_item,
-        cb_dtl_contains,
-        cb_dtl_add,
-        cb_dtl_remove,
-        cb_dtl_toggle,
-        cb_dtl_replace,
-        cb_dtl_supports,
-        cb_dtl_for_each,
-        cb_dtl_values,
-        cb_dtl_keys,
-        cb_dtl_entries,
-        cb_dtl_to_string,
-        cb_cache_live,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_dtl_ctor, cb_dtl_proxy_get, cb_dtl_proxy_has, cb_dtl_tokens, cb_dtl_write,
+    cb_dtl_length_get, cb_dtl_value_get, cb_dtl_value_set, cb_dtl_item, cb_dtl_contains,
+    cb_dtl_add, cb_dtl_remove, cb_dtl_toggle, cb_dtl_replace, cb_dtl_supports, cb_dtl_to_string,
+    cb_cache_live,
+);
 
 // ============================================================================
 // 1. domtokenlist.js
@@ -152,28 +134,7 @@ fn validate_token(scope: &mut v8::PinScope<'_, '_>, tok: &str) -> bool {
     true
 }
 
-fn make_array_iter<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    arr: Local<'s, v8::Array>,
-) -> Local<'s, v8::Value> {
-    let sym = v8::Symbol::get_iterator(scope);
-    if let Some(f) = arr
-        .get(scope, sym.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
-        if let Some(it) = f.call(scope, arr.into(), &[]) {
-            return it;
-        }
-    }
-    arr.into()
-}
-
-unsafe extern "C" fn cb_dtl_proxy_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+webidl_cb!(fn cb_dtl_proxy_get(scope, args, mut rv) {
     let Ok(target) = Local::<v8::Object>::try_from(args.get(0)) else {
         return;
     };
@@ -201,14 +162,9 @@ unsafe extern "C" fn cb_dtl_proxy_get(info: *const FunctionCallbackInfo) {
             rv.set(res);
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_dtl_proxy_has(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+webidl_cb!(fn cb_dtl_proxy_has(scope, args, mut rv) {
     let Ok(target) = Local::<v8::Object>::try_from(args.get(0)) else {
         return;
     };
@@ -231,15 +187,10 @@ unsafe extern "C" fn cb_dtl_proxy_has(info: *const FunctionCallbackInfo) {
             rv.set(res);
         }
     }
-}
+});
 
 // data = (wm_slot << 12) | handler_slot
-unsafe extern "C" fn cb_dtl_ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+webidl_cb!(fn cb_dtl_ctor(scope, args, mut rv) {
     if !args.is_construct_call() {
         throw_type_error(
             scope,
@@ -277,29 +228,18 @@ unsafe extern "C" fn cb_dtl_ctor(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set(this.into());
-}
+});
 
-unsafe extern "C" fn cb_dtl_tokens(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_dtl_tokens(scope, global, args, mut rv) {
     let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
     let toks = dtl_state(scope, global, wm_slot, args.this())
         .map(|st| dtl_read_tokens(scope, st))
         .unwrap_or_default();
     let vals: Vec<Local<'_, v8::Value>> = toks.iter().map(|t| v8_str(scope, t).into()).collect();
     rv.set(v8::Array::new_with_elements(scope, &vals).into());
-}
+});
 
-unsafe extern "C" fn cb_dtl_write(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_dtl_write(scope, global, args) {
     let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(st) = dtl_state(scope, global, wm_slot, args.this()) else {
         return;
@@ -323,15 +263,9 @@ unsafe extern "C" fn cb_dtl_write(info: *const FunctionCallbackInfo) {
         }
     }
     dtl_write_tokens(scope, st, &toks);
-}
+});
 
-unsafe extern "C" fn cb_dtl_length_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_dtl_length_get(scope, global, args, mut rv) {
     let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(st) = dtl_state(scope, global, wm_slot, args.this()) else {
         super::convert::illegal_invocation(scope);
@@ -339,15 +273,9 @@ unsafe extern "C" fn cb_dtl_length_get(info: *const FunctionCallbackInfo) {
     };
     let n = dtl_read_tokens(scope, st).len() as u32;
     rv.set_uint32(n);
-}
+});
 
-unsafe extern "C" fn cb_dtl_value_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_dtl_value_get(scope, global, args, mut rv) {
     let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(st) = dtl_state(scope, global, wm_slot, args.this()) else {
         super::convert::illegal_invocation(scope);
@@ -364,14 +292,9 @@ unsafe extern "C" fn cb_dtl_value_get(info: *const FunctionCallbackInfo) {
         return;
     }
     rv.set(v8_str(scope, "").into());
-}
+});
 
-unsafe extern "C" fn cb_dtl_value_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_dtl_value_set(scope, global, args) {
     let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(st) = dtl_state(scope, global, wm_slot, args.this()) else {
         super::convert::illegal_invocation(scope);
@@ -385,14 +308,9 @@ unsafe extern "C" fn cb_dtl_value_set(info: *const FunctionCallbackInfo) {
             let _ = call_method(scope, el, "setAttribute", &[attr, vs.into()]);
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_dtl_item(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+webidl_cb!(fn cb_dtl_item(scope, args, mut rv) {
     if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "DOMTokenList", "item") {
         return;
     }
@@ -413,14 +331,9 @@ unsafe extern "C" fn cb_dtl_item(info: *const FunctionCallbackInfo) {
         return;
     }
     rv.set_null();
-}
+});
 
-unsafe extern "C" fn cb_dtl_contains(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+webidl_cb!(fn cb_dtl_contains(scope, args, mut rv) {
     if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "DOMTokenList", "contains")
     {
         return;
@@ -437,14 +350,9 @@ unsafe extern "C" fn cb_dtl_contains(info: *const FunctionCallbackInfo) {
     let tok = ts.to_rust_string_lossy(scope);
     let has = dtl_read_tokens(scope, st).iter().any(|t| t == &tok);
     rv.set_bool(has);
-}
+});
 
-unsafe extern "C" fn cb_dtl_add(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_dtl_add(scope, global, args) {
     let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(st) = dtl_state(scope, global, wm_slot, args.this()) else {
         super::convert::illegal_invocation(scope);
@@ -464,14 +372,9 @@ unsafe extern "C" fn cb_dtl_add(info: *const FunctionCallbackInfo) {
         }
     }
     dtl_write_tokens(scope, st, &toks);
-}
+});
 
-unsafe extern "C" fn cb_dtl_remove(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_dtl_remove(scope, global, args) {
     let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(st) = dtl_state(scope, global, wm_slot, args.this()) else {
         super::convert::illegal_invocation(scope);
@@ -489,14 +392,9 @@ unsafe extern "C" fn cb_dtl_remove(info: *const FunctionCallbackInfo) {
         toks.retain(|x| x != &tok);
     }
     dtl_write_tokens(scope, st, &toks);
-}
+});
 
-unsafe extern "C" fn cb_dtl_toggle(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+webidl_cb!(fn cb_dtl_toggle(scope, args, mut rv) {
     if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "DOMTokenList", "toggle") {
         return;
     }
@@ -533,14 +431,9 @@ unsafe extern "C" fn cb_dtl_toggle(info: *const FunctionCallbackInfo) {
     toks.push(tok);
     dtl_write_tokens(scope, st, &toks);
     rv.set_bool(true);
-}
+});
 
-unsafe extern "C" fn cb_dtl_replace(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+webidl_cb!(fn cb_dtl_replace(scope, args, mut rv) {
     if !super::finalize_ladders::check_min_args(scope, args.length(), 2, "DOMTokenList", "replace")
     {
         return;
@@ -574,14 +467,9 @@ unsafe extern "C" fn cb_dtl_replace(info: *const FunctionCallbackInfo) {
     }
     dtl_write_tokens(scope, st, &toks);
     rv.set_bool(true);
-}
+});
 
-unsafe extern "C" fn cb_dtl_supports(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+webidl_cb!(fn cb_dtl_supports(scope, args, mut rv) {
     if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "DOMTokenList", "supports")
     {
         return;
@@ -603,106 +491,13 @@ unsafe extern "C" fn cb_dtl_supports(info: *const FunctionCallbackInfo) {
     let ok = call_method(scope, sup_obj, "includes", &[lv.into()])
         .is_some_and(|v| v.boolean_value(scope));
     rv.set_bool(ok);
-}
+});
 
-unsafe extern "C" fn cb_dtl_for_each(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let cb_v = args.get(0);
-    let Ok(cb) = Local::<v8::Function>::try_from(cb_v) else {
-        let s = cb_v
-            .to_string(scope)
-            .map(|x| x.to_rust_string_lossy(scope))
-            .unwrap_or_else(|| "undefined".to_string());
-        throw_type_error(scope, &format!("{s} is not a function"));
-        return;
-    };
-    let this = args.this();
-    let this_arg = args.get(1);
-    let global = scope.get_current_context().global(scope);
-    let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
-    let toks = dtl_state(scope, global, wm_slot, this)
-        .map(|st| dtl_read_tokens(scope, st))
-        .unwrap_or_default();
-    for (i, tok) in toks.iter().enumerate() {
-        let tv = v8_str(scope, tok);
-        let iv = v8::Integer::new_from_unsigned(scope, i as u32);
-        if cb
-            .call(scope, this_arg, &[tv.into(), iv.into(), this.into()])
-            .is_none()
-        {
-            return;
-        }
-    }
-}
-
-unsafe extern "C" fn cb_dtl_values(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
-    let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
-    let toks = dtl_state(scope, global, wm_slot, args.this())
-        .map(|st| dtl_read_tokens(scope, st))
-        .unwrap_or_default();
-    let vals: Vec<Local<'_, v8::Value>> = toks.iter().map(|t| v8_str(scope, t).into()).collect();
-    let arr = v8::Array::new_with_elements(scope, &vals);
-    rv.set(make_array_iter(scope, arr));
-}
-
-unsafe extern "C" fn cb_dtl_keys(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
-    let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
-    let n = dtl_state(scope, global, wm_slot, args.this())
-        .map(|st| dtl_read_tokens(scope, st).len())
-        .unwrap_or(0);
-    let vals: Vec<Local<'_, v8::Value>> = (0..n)
-        .map(|i| v8::Integer::new_from_unsigned(scope, i as u32).into())
-        .collect();
-    let arr = v8::Array::new_with_elements(scope, &vals);
-    rv.set(make_array_iter(scope, arr));
-}
-
-unsafe extern "C" fn cb_dtl_entries(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    let global = scope.get_current_context().global(scope);
-    let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
-    let toks = dtl_state(scope, global, wm_slot, args.this())
-        .map(|st| dtl_read_tokens(scope, st))
-        .unwrap_or_default();
-    let mut pairs: Vec<Local<'_, v8::Value>> = Vec::with_capacity(toks.len());
-    for (i, tok) in toks.iter().enumerate() {
-        let iv = v8::Integer::new_from_unsigned(scope, i as u32);
-        let tv = v8_str(scope, tok);
-        pairs.push(v8::Array::new_with_elements(scope, &[iv.into(), tv.into()]).into());
-    }
-    let arr = v8::Array::new_with_elements(scope, &pairs);
-    rv.set(make_array_iter(scope, arr));
-}
-
-unsafe extern "C" fn cb_dtl_to_string(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+webidl_cb!(fn cb_dtl_to_string(scope, args, mut rv) {
     if let Some(v) = get_prop(scope, args.this(), "value") {
         rv.set(v);
     }
-}
+});
 
 pub fn install_domtokenlist(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let rp_vals: Vec<Local<'_, v8::Value>> = REFERRER_POLICIES
@@ -811,18 +606,6 @@ pub fn install_domtokenlist(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
         1,
         Some(wm_smi.into()),
     );
-    super::finalize_ladders::mark_proto_self_arity_batch(
-        scope,
-        proto,
-        "DOMTokenList",
-        &[
-            ("item", 1, false),
-            ("contains", 1, false),
-            ("toggle", 1, false),
-            ("replace", 2, false),
-            ("supports", 1, false),
-        ],
-    );
     if let Some(arr_proto) = get_prop(scope, global, "Array")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .and_then(|a| get_prop(scope, a, "prototype"))
@@ -853,17 +636,7 @@ pub fn install_domtokenlist(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
 // 2. Native wrapper lifetime & direct DomHost tree-mutation scan bridge
 // ============================================================================
 
-#[inline]
-fn istr_lt<'s>(scope: &mut v8::PinScope<'s, '_>, bytes: &[u8]) -> Local<'s, v8::String> {
-    v8::String::new_from_one_byte(scope, bytes, v8::NewStringType::Internalized).unwrap()
-}
-
-unsafe extern "C" fn cb_cache_live(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+webidl_cb!(fn cb_cache_live(scope, args, mut rv) {
     if let Some(nid) = args.get(0).int32_value(scope) {
         if let Some(w) = wrapper_get_fast(scope, nid) {
             rv.set(w.into());
@@ -871,7 +644,7 @@ unsafe extern "C" fn cb_cache_live(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set_null();
-}
+});
 
 #[inline]
 fn scan_nid_array<'s>(
@@ -903,7 +676,7 @@ pub(crate) fn encode_dom_scan_payload<'s>(
         }
         if bits == 1 && p.e.is_empty() {
             let kv: Local<v8::Value> = v8::Integer::new(scope, 1).into();
-            let names: [Local<Name>; 1] = [istr_lt(scope, b"k").into()];
+            let names: [Local<Name>; 1] = [istr(scope, b"k").into()];
             let vals = [kv];
             let null_p: Local<v8::Value> = v8::null(scope).into();
             return v8::Object::with_prototype_and_properties(scope, null_p, &names, &vals).into();
@@ -923,9 +696,9 @@ pub(crate) fn encode_dom_scan_payload<'s>(
     let (ce_v, dce_v) = if p.ce.is_empty() && p.dce.is_empty() {
         (empty, empty)
     } else {
-        let tag_u = istr_lt(scope, b"u");
-        let tag_c = istr_lt(scope, b"c");
-        let tag_d = istr_lt(scope, b"d");
+        let tag_u = istr(scope, b"u");
+        let tag_c = istr(scope, b"c");
+        let tag_d = istr(scope, b"d");
         let ce_v = if p.ce.is_empty() {
             empty
         } else {
@@ -969,20 +742,20 @@ pub(crate) fn encode_dom_scan_payload<'s>(
     };
     let sc_v = scan_nid_array(scope, &p.sc, empty);
     let names: [Local<Name>; 14] = [
-        istr_lt(scope, b"k").into(),
-        istr_lt(scope, b"c").into(),
-        istr_lt(scope, b"mc").into(),
-        istr_lt(scope, b"mo").into(),
-        istr_lt(scope, b"s").into(),
-        istr_lt(scope, b"l").into(),
-        istr_lt(scope, b"y").into(),
-        istr_lt(scope, b"f").into(),
-        istr_lt(scope, b"e").into(),
-        istr_lt(scope, b"a").into(),
-        istr_lt(scope, b"ce").into(),
-        istr_lt(scope, b"dce").into(),
-        istr_lt(scope, b"nd").into(),
-        istr_lt(scope, b"sc").into(),
+        istr(scope, b"k").into(),
+        istr(scope, b"c").into(),
+        istr(scope, b"mc").into(),
+        istr(scope, b"mo").into(),
+        istr(scope, b"s").into(),
+        istr(scope, b"l").into(),
+        istr(scope, b"y").into(),
+        istr(scope, b"f").into(),
+        istr(scope, b"e").into(),
+        istr(scope, b"a").into(),
+        istr(scope, b"ce").into(),
+        istr(scope, b"dce").into(),
+        istr(scope, b"nd").into(),
+        istr(scope, b"sc").into(),
     ];
     let vals = [
         kv, cv, mcv, mov, sv, lv, yv, fv, ev, empty, ce_v, dce_v, nd_v, sc_v,

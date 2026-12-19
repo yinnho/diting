@@ -700,16 +700,6 @@ pub(crate) fn install_audio_contexts<'s>(
                 let k = v8_str(scope, name);
                 let _ =
                     proto.define_own_property(scope, k.into(), f.into(), PropertyAttribute::NONE);
-                if matches!(op, 5 | 7) {
-                    super::finalize_ladders::mark_self_arity(
-                        scope,
-                        f,
-                        "AudioContext",
-                        name,
-                        1,
-                        false,
-                    );
-                }
             }
         }
         seal_iface(scope, ctor, proto);

@@ -3,6 +3,7 @@
 //! `__diting_resolveInlineHandler`, `slot`/`tabIndex`/ARIA reflectors,
 //! and `attachShadow`/`shadowRoot`.
 
+use super::v8_util::{istr, webidl_cb};
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, ReturnValue};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
@@ -17,15 +18,9 @@ pub(crate) use super::domcore_elem_aria_d2::{
 use super::domcore_node_d2::{
     nid_i32, nid_val, throw_dom_in_node_realm, throw_type_in_node_realm, wrap_node,
 };
-use super::finalize_window::RawCb;
 use super::htmlelem_core_d2::def_own_hidden;
 use super::svg_values_d1q::{svg_dmth, svg_throw_dom, svg_throw_type};
 use crate::dom_host::with_dom_host;
-
-#[inline]
-fn istr<'s>(scope: &mut v8::PinScope<'s, '_>, bytes: &[u8]) -> Local<'s, v8::String> {
-    v8::String::new_from_one_byte(scope, bytes, v8::NewStringType::Internalized).unwrap()
-}
 
 #[inline]
 pub(super) fn parser_script_filter<'s>(
@@ -88,29 +83,13 @@ fn eval_matches_selector(
     }
 }
 
-pub(crate) fn domcore_elem_query_external_refs() -> [RawCb; 19] {
-    [
-        cb_el_query_selector,
-        cb_el_query_selector_all,
-        cb_el_by_tag_name,
-        cb_el_by_tag_name_ns,
-        cb_el_by_class_name,
-        cb_el_matches,
-        cb_el_closest,
-        cb_el_insert_adj_html,
-        cb_el_insert_adj_elem,
-        cb_el_insert_adj_text,
-        cb_resolve_inline_handler,
-        cb_refl_str_get,
-        cb_refl_str_set,
-        cb_refl_null_get,
-        cb_refl_null_set,
-        cb_tab_index_get,
-        cb_tab_index_set,
-        cb_attach_shadow,
-        cb_shadow_root_get,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_el_query_selector, cb_el_query_selector_all, cb_el_by_tag_name, cb_el_by_tag_name_ns,
+    cb_el_by_class_name, cb_el_matches, cb_el_closest, cb_el_insert_adj_html,
+    cb_el_insert_adj_elem, cb_el_insert_adj_text, cb_resolve_inline_handler, cb_refl_str_get,
+    cb_refl_str_set, cb_refl_null_get, cb_refl_null_set, cb_tab_index_get, cb_tab_index_set,
+    cb_attach_shadow, cb_shadow_root_get,
+);
 
 // ---------- Selector & collection queries -----------------------------------
 
@@ -381,12 +360,7 @@ fn check_elem_receiver(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8::Obj
     true
 }
 
-pub(crate) unsafe extern "C" fn cb_el_query_selector(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(crate) fn cb_el_query_selector(scope, args, mut rv) {
     let iface = if args.data().int32_value(scope) == Some(2) {
         "DocumentFragment"
     } else {
@@ -404,14 +378,9 @@ pub(crate) unsafe extern "C" fn cb_el_query_selector(info: *const FunctionCallba
     if let Some(res) = query_selector_on(scope, global, this, nid, args.get(0)) {
         rv.set(res);
     }
-}
+});
 
-pub(crate) unsafe extern "C" fn cb_el_query_selector_all(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(crate) fn cb_el_query_selector_all(scope, args, mut rv) {
     let iface = if args.data().int32_value(scope) == Some(2) {
         "DocumentFragment"
     } else {
@@ -430,14 +399,9 @@ pub(crate) unsafe extern "C" fn cb_el_query_selector_all(info: *const FunctionCa
     if let Some(res) = query_selector_all_on(scope, global, this, nid, args.get(0)) {
         rv.set(res);
     }
-}
+});
 
-pub(crate) unsafe extern "C" fn cb_el_by_tag_name(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(crate) fn cb_el_by_tag_name(scope, args, mut rv) {
     let iface = if args.data().int32_value(scope) == Some(1) {
         "Document"
     } else {
@@ -466,14 +430,9 @@ pub(crate) unsafe extern "C" fn cb_el_by_tag_name(info: *const FunctionCallbackI
     ) {
         rv.set(col);
     }
-}
+});
 
-pub(crate) unsafe extern "C" fn cb_el_by_tag_name_ns(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(crate) fn cb_el_by_tag_name_ns(scope, args, mut rv) {
     let iface = if args.data().int32_value(scope) == Some(1) {
         "Document"
     } else {
@@ -511,14 +470,9 @@ pub(crate) unsafe extern "C" fn cb_el_by_tag_name_ns(info: *const FunctionCallba
     ) {
         rv.set(col);
     }
-}
+});
 
-pub(crate) unsafe extern "C" fn cb_el_by_class_name(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(crate) fn cb_el_by_class_name(scope, args, mut rv) {
     let iface = if args.data().int32_value(scope) == Some(1) {
         "Document"
     } else {
@@ -542,7 +496,7 @@ pub(crate) unsafe extern "C" fn cb_el_by_class_name(info: *const FunctionCallbac
     ) {
         rv.set(col);
     }
-}
+});
 
 pub(crate) unsafe fn el_matches_entry(info: *const FunctionCallbackInfo, mth: &str) {
     let info = unsafe { &*info };
@@ -650,12 +604,7 @@ unsafe extern "C" fn cb_el_matches(info: *const FunctionCallbackInfo) {
     unsafe { el_matches_entry(info, "matches") };
 }
 
-unsafe extern "C" fn cb_el_closest(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_el_closest(scope, args, mut rv) {
     if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "Element", "closest") {
         return;
     }
@@ -726,7 +675,7 @@ unsafe extern "C" fn cb_el_closest(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set_null();
-}
+});
 
 // ---------- insertAdjacentHTML / Element / Text -----------------------------
 
@@ -752,11 +701,7 @@ pub(super) fn insert_adj_node_native<'s>(
     true
 }
 
-unsafe extern "C" fn cb_el_insert_adj_html(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_el_insert_adj_html(scope, args) {
     if !super::finalize_ladders::check_min_args(
         scope,
         args.length(),
@@ -904,14 +849,9 @@ unsafe extern "C" fn cb_el_insert_adj_html(info: *const FunctionCallbackInfo) {
             }
         }
     }
-}
+});
 
-unsafe extern "C" fn cb_el_insert_adj_elem(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_el_insert_adj_elem(scope, args, mut rv) {
     if !super::finalize_ladders::check_min_args(
         scope,
         args.length(),
@@ -987,13 +927,9 @@ unsafe extern "C" fn cb_el_insert_adj_elem(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set(elem);
-}
+});
 
-unsafe extern "C" fn cb_el_insert_adj_text(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_el_insert_adj_text(scope, args) {
     if !super::finalize_ladders::check_min_args(
         scope,
         args.length(),
@@ -1058,16 +994,11 @@ unsafe extern "C" fn cb_el_insert_adj_text(info: *const FunctionCallbackInfo) {
             );
         }
     }
-}
+});
 
 // ---------- Inline handler, reflectors & Shadow DOM -------------------------
 
-pub(super) unsafe extern "C" fn cb_resolve_inline_handler(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_resolve_inline_handler(scope, args, mut rv) {
     let Ok(el) = Local::<v8::Object>::try_from(args.get(0)) else {
         rv.set_null();
         return;
@@ -1182,7 +1113,7 @@ pub(super) unsafe extern "C" fn cb_resolve_inline_handler(info: *const FunctionC
         }
     }
     rv.set(fn_val);
-}
+});
 
 pub(crate) fn invalidate_inline_handler(
     scope: &mut v8::PinScope<'_, '_>,
@@ -1281,22 +1212,5 @@ pub(crate) fn install_element_queries_and_aria(
         2,
         cb_el_insert_adj_text,
         None,
-    );
-    super::finalize_ladders::mark_proto_self_arity_batch(
-        scope,
-        ep,
-        "Element",
-        &[
-            ("querySelector", 1, false),
-            ("querySelectorAll", 1, false),
-            ("getElementsByTagName", 1, false),
-            ("getElementsByTagNameNS", 2, false),
-            ("getElementsByClassName", 1, false),
-            ("matches", 1, false),
-            ("closest", 1, false),
-            ("insertAdjacentHTML", 2, false),
-            ("insertAdjacentElement", 2, false),
-            ("insertAdjacentText", 2, false),
-        ],
     );
 }

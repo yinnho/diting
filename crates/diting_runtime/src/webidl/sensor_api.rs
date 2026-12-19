@@ -5,7 +5,7 @@ use super::convert::{dom_string, double, enum_str, fail, illegal_invocation, thr
 use super::finalize::{obj_helpers, ObjHelpers};
 use super::finalize_window::{
     alloc_patch_slot, define_accessor, make_native_fn, new_weak_map, read_patch_slot, wm_get,
-    wm_set, RawCb,
+    wm_set,
 };
 use super::notification_api::call_event_state_trusted;
 use super::v8_util::{as_arr, as_fn, as_obj, idx_i32, idx_obj, idx_u32, istr, webidl_cb};
@@ -15,22 +15,11 @@ use super::value_families::{
 };
 use v8::{Local, Name};
 
-pub(crate) fn sensor_external_refs() -> [RawCb; 12] {
-    [
-        cb_sensor_illegal_ctor,
-        cb_sensor_concrete_ctor,
-        cb_sensor_const_get,
-        cb_sensor_handler_get,
-        cb_sensor_handler_set,
-        cb_sensor_start,
-        cb_sensor_stop,
-        cb_sensor_fire_error,
-        cb_sensor_kind_null_get,
-        cb_orient_populate_matrix,
-        cb_sensor_err_ev_ctor,
-        cb_sensor_err_ev_get,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_sensor_illegal_ctor, cb_sensor_concrete_ctor, cb_sensor_const_get, cb_sensor_start,
+    cb_sensor_stop, cb_sensor_fire_error, cb_sensor_kind_null_get, cb_orient_populate_matrix,
+    cb_sensor_err_ev_ctor, cb_sensor_err_ev_get,
+);
 
 // ---------------------------------------------------------------------------
 // Generic Sensor API
@@ -142,56 +131,6 @@ webidl_cb!(fn cb_sensor_const_get(scope, args, mut rv) {
         rv.set(v8::Boolean::new(scope, false).into());
     } else {
         rv.set(v8::null(scope).into());
-    }
-});
-
-webidl_cb!(fn cb_sensor_handler_get(scope, args, mut rv) {
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(wm) = idx_obj(scope, data, 0) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let idx = idx_u32(scope, data, 1).unwrap_or(0);
-    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let kh = istr(scope, b"h");
-    if let Some(val) = st
-        .get(scope, kh.into())
-        .and_then(as_arr)
-        .and_then(|a| a.get_index(scope, idx))
-    {
-        rv.set(val);
-    }
-});
-
-webidl_cb!(fn cb_sensor_handler_set(scope, args) {
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(wm) = idx_obj(scope, data, 0) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let idx = idx_u32(scope, data, 1).unwrap_or(0);
-    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let kh = istr(scope, b"h");
-    if let Some(arr) = st.get(scope, kh.into()).and_then(as_arr) {
-        let v = args.get(0);
-        let next: Local<v8::Value> = if v.is_function() {
-            v
-        } else {
-            v8::null(scope).into()
-        };
-        arr.set_index(scope, idx, next);
     }
 });
 
@@ -499,29 +438,14 @@ pub fn install_sensor_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
                 let fk: Local<Name> = istr(scope, b"timestamp").into();
                 define_accessor(scope, &h, sp, fk, Some(gf), None, true, true);
             }
-            for (i, ev) in ["error", "reading", "activate"].iter().enumerate() {
-                let pair = v8::Array::new(scope, 2);
-                pair.set_index(scope, 0, wm.into());
-                pair.set_index(scope, 1, v8::Integer::new(scope, i as i32).into());
-                let slot = alloc_patch_slot(scope, global, pair.into());
-                let prop = format!("on{ev}");
-                let gf = make_native_fn(
-                    scope,
-                    cb_sensor_handler_get,
-                    &format!("get {prop}"),
-                    0,
-                    Some(slot),
-                );
-                let sf = make_native_fn(
-                    scope,
-                    cb_sensor_handler_set,
-                    &format!("set {prop}"),
-                    1,
-                    Some(slot),
-                );
-                let fk: Local<Name> = v8::String::new(scope, &prop).unwrap().into();
-                define_accessor(scope, &h, sp, fk, gf, sf, true, true);
-            }
+            super::v8_util::install_wm_event_handlers(
+                scope,
+                global,
+                &h,
+                sp,
+                wm,
+                &["error", "reading", "activate"],
+            );
             let wm_slot = alloc_patch_slot(scope, global, wm.into());
             define_method_on(scope, sp, "start", 0, cb_sensor_start, Some(wm_slot));
             define_method_on(scope, sp, "stop", 0, cb_sensor_stop, Some(wm_slot));

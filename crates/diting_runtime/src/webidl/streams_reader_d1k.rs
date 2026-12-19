@@ -11,7 +11,7 @@ use super::convert::throw_type_error;
 use super::crypto_keys_d1p::as_resolver;
 use super::dom_wrap_sel_d1h::mk_fn;
 use super::event_hooks_d1j::is_instance_of_ctor;
-use super::finalize_window::{wm_set, RawCb};
+use super::finalize_window::wm_set;
 use super::streams_byob_d1k::{byob_reader_read, maybe_setup_auto_allocate};
 use super::streams_d1k::{
     cb_stream_runtime_cb, ctrl_close_impl, ctrl_enqueue_impl, ctrl_error_impl, illegal_ctor_throw,
@@ -27,9 +27,9 @@ use super::v8_util::{
     prop_obj, webidl_cb,
 };
 
-pub(crate) fn streams_reader_external_refs() -> [RawCb; 3] {
-    [cb_rs_from, cb_rs_async_iter_next, cb_rs_async_iter_return]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_rs_from, cb_rs_async_iter_next, cb_rs_async_iter_return,
+);
 
 fn reader_closed_priv_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
     let k = v8_str(scope, "diting:rs_reader_closed");

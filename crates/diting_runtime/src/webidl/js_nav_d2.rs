@@ -22,17 +22,10 @@ use super::v8_util::{
 };
 use super::worker_d1m::call_method;
 
-pub(crate) fn js_nav_d2_external_refs() -> [RawCb; 7] {
-    [
-        cb_js_nav_microtask,
-        cb_loc_nav_js_wrap,
-        cb_click_js_wrap,
-        cb_open_js_wrap,
-        cb_iframe_js_wrap,
-        cb_record_timing_fa_wrap,
-        cb_media_src_csp_microtask,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_js_nav_microtask, cb_loc_nav_js_wrap, cb_click_js_wrap, cb_open_js_wrap,
+    cb_iframe_js_wrap, cb_record_timing_fa_wrap, cb_media_src_csp_microtask,
+);
 
 const TARGET_SELF: i32 = 0;
 const TARGET_BLANK_NOOPENER: i32 = 1;

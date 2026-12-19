@@ -3,7 +3,7 @@
 use v8::{Local, PropertyAttribute};
 
 use super::blob_form_d1e::{get_prop, set_prop, v8_str};
-use super::finalize_window::{wm_get, wm_set, RawCb};
+use super::finalize_window::{wm_get, wm_set};
 use super::idb_cursor_d1p::install_idb_cursors;
 use super::idb_db_index_d1p::install_idb_db_and_index;
 use super::idb_keys_d1p::{
@@ -24,19 +24,10 @@ use super::v8_util::{
 };
 use super::value_families::{build_iface, seal_iface};
 
-pub(crate) fn idb_factory_external_refs() -> [RawCb; 9] {
-    [
-        cb_fa_open,
-        cb_fa_open_mt,
-        cb_fa_upgrade_run,
-        cb_fa_upgrade_undo,
-        cb_fa_upgrade_ondone,
-        cb_fa_delete_db,
-        cb_fa_delete_mt,
-        cb_fa_databases,
-        cb_fa_cmp,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_fa_open, cb_fa_open_mt, cb_fa_upgrade_run, cb_fa_upgrade_undo, cb_fa_upgrade_ondone,
+    cb_fa_delete_db, cb_fa_delete_mt, cb_fa_databases, cb_fa_cmp,
+);
 
 // ============================================================================
 // IDBFactory (`open`, `deleteDatabase`, `databases`, `cmp`)

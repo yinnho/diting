@@ -10,30 +10,18 @@ use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str}
 use super::convert::throw_type_error;
 use super::dom_shims_d1c::install_hidden_val;
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_ctor, mk_fn};
-use super::finalize_window::{make_native_fn, wm_get, wm_set, RawCb};
+use super::finalize_window::{make_native_fn, wm_get, wm_set};
 use super::tail_dom_canvas::{alloc_patch_slot, new_wm};
 use super::v8_util::{
     as_arr, as_fn, as_obj, idx_arr, idx_bool, idx_obj, idx_str_lossy, parse_js_float_prefix,
     prop_bool, prop_f64, prop_fn, prop_obj, read_slot_arr as mq_state, set_prop_bool, webidl_cb,
 };
 
-pub(crate) fn media_queries_d1l_external_refs() -> [RawCb; 13] {
-    [
-        cb_mq_recompute,
-        cb_mql_ctor,
-        cb_mql_matches_get,
-        cb_mql_media_get,
-        cb_mql_onchange_get,
-        cb_mql_onchange_set,
-        cb_mql_add_listener,
-        cb_mql_remove_listener,
-        cb_mq_flush,
-        cb_match_media,
-        cb_mq_mo_cb,
-        cb_mq_raf_flush,
-        cb_mq_sync_iframe,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_mq_recompute, cb_mql_ctor, cb_mql_matches_get, cb_mql_media_get, cb_mql_onchange_get,
+    cb_mql_onchange_set, cb_mql_add_listener, cb_mql_remove_listener, cb_mq_flush,
+    cb_match_media, cb_mq_mo_cb, cb_mq_raf_flush, cb_mq_sync_iframe,
+);
 
 // "feature:true_val,false_val,...": first value is true, remaining are false.
 const MQ_PERSONA_BOOL: &[(&str, &str)] = &[
@@ -1201,5 +1189,4 @@ pub fn install_media_queries(scope: &mut v8::PinScope<'_, '_>, global: Local<'_,
     let f_mm = mk_fn(scope, cb_match_media, "matchMedia", 1, slot_v);
     let _ = call_global(scope, global, "__diting_markNative", &[f_mm.into()]);
     set_prop(scope, global, "matchMedia", f_mm.into());
-    super::finalize_ladders::mark_self_arity(scope, f_mm, "Window", "matchMedia", 1, false);
 }

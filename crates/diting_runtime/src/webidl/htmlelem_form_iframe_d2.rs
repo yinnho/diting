@@ -12,51 +12,28 @@ use v8::Local;
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::crypto_keys_d1p::{set_bool, set_str};
 use super::dom_shims_d1c::install_hidden_val;
-use super::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot, RawCb};
+use super::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot};
 use super::html_form_submit_d2::{cb_form_planned_nav, cb_form_request_submit, cb_form_submit};
 use super::htmlelem_core_d2::{build_elem_sub_ctor, push_hide_list, reflect_construct_val};
 use super::htmlelem_iframe_d2::{
     cb_iframe_content_doc_get, cb_iframe_content_win_get, cb_iframe_fetch_err, cb_iframe_fetch_ok,
     cb_iframe_fetch_start, cb_iframe_src_set, cb_iframe_srcdoc_get, cb_iframe_srcdoc_set,
-    cb_iframe_unused, cb_load_iframe_src_fn, install_iframe,
+    cb_load_iframe_src_fn, install_iframe,
 };
 use super::svg_lists_d1q::reflect_get;
 use super::svg_values_d1q::{
     el_get_attr, el_has_attr, svg_dacc, svg_dmth, svg_proto, svg_throw_type,
 };
 
-pub(crate) fn htmlelem_form_iframe_external_refs() -> Vec<RawCb> {
-    let mut refs = vec![
-        cb_htmlform_ctor,
-        cb_form_elements_get,
-        cb_form_length_get,
-        cb_form_action_get,
-        cb_form_action_set,
-        cb_form_submit,
-        cb_form_request_submit,
-        cb_form_reset,
-        cb_form_px_get,
-        cb_form_px_has,
-        cb_form_px_gopd,
-        cb_form_px_del,
-        cb_form_px_set,
-        cb_form_px_def,
-        cb_load_iframe_src_fn,
-        cb_iframe_fetch_start,
-        cb_iframe_fetch_ok,
-        cb_iframe_fetch_err,
-        cb_iframe_src_set,
-        cb_iframe_srcdoc_get,
-        cb_iframe_srcdoc_set,
-        cb_iframe_content_doc_get,
-        cb_iframe_content_win_get,
-        cb_iframe_unused,
-        cb_form_planned_nav,
-        cb_form_px_ownkeys,
-    ];
-    refs.extend_from_slice(&extra::extra_external_refs());
-    refs
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_htmlform_ctor, cb_form_elements_get, cb_form_length_get, cb_form_action_get,
+    cb_form_action_set, cb_form_submit, cb_form_request_submit, cb_form_reset, cb_form_px_get,
+    cb_form_px_has, cb_form_px_gopd, cb_form_px_del, cb_form_px_set, cb_form_px_def,
+    cb_load_iframe_src_fn, cb_iframe_fetch_start, cb_iframe_fetch_ok, cb_iframe_fetch_err,
+    cb_iframe_src_set, cb_iframe_srcdoc_get, cb_iframe_srcdoc_set, cb_iframe_content_doc_get,
+    cb_iframe_content_win_get, cb_form_planned_nav, cb_form_px_ownkeys,
+);
+pub(crate) const EXTRA_REFS: &[super::finalize_window::RawCb] = extra::EXTERNAL_REFS;
 
 pub(crate) fn collect_form_associated_controls<'s>(
     scope: &mut v8::PinScope<'s, '_>,

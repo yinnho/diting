@@ -192,6 +192,12 @@ pub fn create_snapshot_with_hooks(
     install_faces(&mut isolate, &context);
     {
         v8::scope_with_context!(cs, &mut isolate, &context);
+        for &(target, hook_fn) in hooks {
+            if target.is_empty() {
+                let global = cs.get_current_context().global(cs);
+                hook_fn(cs, global);
+            }
+        }
         for (i, (name, src)) in scripts.iter().enumerate() {
             {
                 v8::tc_scope!(let tc, cs);

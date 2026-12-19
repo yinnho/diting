@@ -1,7 +1,7 @@
 //! Phase D1h: StyleSheet/CSSStyleSheet (`cssom_sheets.js`).
 //! Constructable `adoptedStyleSheets` lives in `adopted_sheets_d1h.rs`.
 
-use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::{self, Local};
 
 pub use super::adopted_sheets_d1h::install_adopted_sheets;
 use super::adopted_sheets_d1h::{
@@ -12,45 +12,17 @@ use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str}
 use super::convert::{throw_dom_exception, throw_type_error};
 use super::dom_shims_d1c::install_hidden_val;
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_ctor, mk_fn};
-use super::finalize_window::RawCb;
 use super::tail_dom_canvas::{alloc_patch_slot, read_patch_slot};
 
-pub(crate) fn cssom_sheets_d1h_external_refs() -> [RawCb; 32] {
-    [
-        cb_stylesheet_ctor,
-        cb_ss_href_get,
-        cb_ss_media_get,
-        cb_ss_media_set,
-        cb_ss_owner_node_get,
-        cb_ss_parent_get,
-        cb_ss_title_get,
-        cb_ss_type_get,
-        cb_ss_disabled_get,
-        cb_ss_disabled_set,
-        cb_css_stylesheet_ctor,
-        cb_ext_sheet_bodies,
-        cb_ext_sheets_map_get,
-        cb_ext_sheets_map_set,
-        cb_parse_sheet_rules,
-        cb_sheet_from_css_text,
-        cb_element_sheet,
-        cb_sheet_list,
-        cb_media_item,
-        cb_media_noop,
-        cb_doc_adopted_get,
-        cb_doc_adopted_set,
-        cb_adopted_resync,
-        cb_adopted_set,
-        cb_adopted_wrap_method,
-        cb_adopted_proxy_trap,
-        cb_shadow_stylesheets_get,
-        cb_css_supports_v2,
-        cb_elem_focus_hook,
-        cb_elem_blur_hook,
-        cb_dispatch_event_state_hook,
-        cb_link_disabled_set_hook,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_stylesheet_ctor, cb_ss_field_get, cb_ss_media_get, cb_ss_media_set, cb_ss_title_get,
+    cb_ss_disabled_set, cb_css_stylesheet_ctor, cb_ext_sheet_bodies, cb_ext_sheets_map_get,
+    cb_ext_sheets_map_set, cb_parse_sheet_rules, cb_sheet_from_css_text, cb_element_sheet,
+    cb_sheet_list, cb_doc_adopted_get, cb_doc_adopted_set, cb_adopted_resync, cb_adopted_set,
+    cb_adopted_wrap_method, cb_adopted_proxy_trap, cb_shadow_stylesheets_get,
+    cb_css_supports_v2, cb_elem_focus_hook, cb_elem_blur_hook, cb_dispatch_event_state_hook,
+    cb_link_disabled_set_hook,
+);
 
 webidl_cb!(fn cb_ext_sheets_map_get(scope, global, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
@@ -70,7 +42,7 @@ webidl_cb!(fn cb_ext_sheets_map_set(scope, global, args) {
 pub(super) use super::v8_util::read_slot_obj;
 use super::v8_util::{
     as_arr, as_fn, as_obj, as_str, idx_i32, idx_obj, prop_arr, prop_bool, prop_fn, prop_i32,
-    prop_obj, prop_str, set_prop_bool, set_prop_str, webidl_cb,
+    prop_obj, prop_str, set_prop_bool, set_prop_str, webidl_cb, wrap_proto_method,
 };
 
 // ============================================================================
@@ -110,19 +82,20 @@ webidl_cb!(fn cb_stylesheet_ctor(scope, args) {
     );
 });
 
-fn ss_get_field(
-    info: *const FunctionCallbackInfo,
-    field: &str,
-    default_str: Option<&str>,
-    as_bool: bool,
-) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
-    let val = ss_state(scope, global, slot, args.this(), false)
+const SS_FIELDS: &[(&str, Option<&str>, bool)] = &[
+    ("href", None, false),
+    ("ownerNode", None, false),
+    ("parentStyleSheet", None, false),
+    ("type", Some("text/css"), false),
+    ("disabled", None, true),
+];
+
+webidl_cb!(fn cb_ss_field_get(scope, global, args, mut rv) {
+    let op = args.data().int32_value(scope).unwrap_or(-1);
+    let Some(&(field, default_str, as_bool)) = SS_FIELDS.get(op as usize) else {
+        return;
+    };
+    let val = ss_state(scope, global, 0, args.this(), false)
         .and_then(|st| get_prop(scope, st, field))
         .filter(|v| !v.is_undefined());
     let out: Local<v8::Value> = if as_bool {
@@ -134,12 +107,8 @@ fn ss_get_field(
     } else {
         v8::null(scope).into()
     };
-    ReturnValue::from_function_callback_info(info).set(out);
-}
-
-unsafe extern "C" fn cb_ss_href_get(info: *const FunctionCallbackInfo) {
-    ss_get_field(info, "href", None, false);
-}
+    rv.set(out);
+});
 pub(super) fn set_sheet_import_links(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -232,9 +201,21 @@ fn make_real_media_list<'s>(
     let zero = v8::Integer::new(scope, 0);
     let empty = v8_str(scope, "");
     let undef = v8::undefined(scope);
-    let f_item = mk_fn(scope, cb_media_item, "item", 0, undef.into());
-    let f_app = mk_fn(scope, cb_media_noop, "appendMedium", 0, undef.into());
-    let f_del = mk_fn(scope, cb_media_noop, "deleteMedium", 0, undef.into());
+    let f_item = mk_fn(scope, super::v8_util::cb_ret_null, "item", 0, undef.into());
+    let f_app = mk_fn(
+        scope,
+        super::v8_util::cb_noop,
+        "appendMedium",
+        0,
+        undef.into(),
+    );
+    let f_del = mk_fn(
+        scope,
+        super::v8_util::cb_noop,
+        "deleteMedium",
+        0,
+        undef.into(),
+    );
     set_prop(scope, media, "length", zero.into());
     set_prop(scope, media, "item", f_item.into());
     set_prop(scope, media, "mediaText", empty.into());
@@ -279,12 +260,6 @@ webidl_cb!(fn cb_ss_media_set(scope, global, args) {
         set_prop(scope, ml, "mediaText", args.get(0));
     }
 });
-unsafe extern "C" fn cb_ss_owner_node_get(info: *const FunctionCallbackInfo) {
-    ss_get_field(info, "ownerNode", None, false);
-}
-unsafe extern "C" fn cb_ss_parent_get(info: *const FunctionCallbackInfo) {
-    ss_get_field(info, "parentStyleSheet", None, false);
-}
 webidl_cb!(fn cb_ss_title_get(scope, global, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     if let Some(st) = ss_state(scope, global, slot, args.this(), false) {
@@ -315,12 +290,6 @@ webidl_cb!(fn cb_ss_title_get(scope, global, args, mut rv) {
     }
     rv.set(v8::null(scope).into());
 });
-unsafe extern "C" fn cb_ss_type_get(info: *const FunctionCallbackInfo) {
-    ss_get_field(info, "type", Some("text/css"), false);
-}
-unsafe extern "C" fn cb_ss_disabled_get(info: *const FunctionCallbackInfo) {
-    ss_get_field(info, "disabled", None, true);
-}
 webidl_cb!(fn cb_ss_disabled_set(scope, global, args) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let this = args.this();
@@ -511,12 +480,6 @@ webidl_cb!(fn cb_parse_sheet_rules(scope, global, args, mut rv) {
     let out = parse_sheet_rules_impl(scope, global, args.get(0), args.get(1));
     rv.set(out);
 });
-
-webidl_cb!(fn cb_media_item(scope, mut rv) {
-    rv.set(v8::null(scope).into());
-});
-
-unsafe extern "C" fn cb_media_noop(_info: *const v8::FunctionCallbackInfo) {}
 
 fn sheet_from_css_text_impl<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -816,7 +779,12 @@ pub fn install_cssom_sheets(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
     let ss_ctor = mk_ctor(scope, cb_stylesheet_ctor, "StyleSheet", 0, wm_v);
     let ss_proto = prop_obj(scope, ss_ctor.into(), "prototype");
     if let Some(p) = ss_proto {
-        def_acc_data(scope, p, "href", cb_ss_href_get, None, Some(wm_v));
+        let op0: Local<v8::Value> = v8::Integer::new(scope, 0).into();
+        let op1: Local<v8::Value> = v8::Integer::new(scope, 1).into();
+        let op2: Local<v8::Value> = v8::Integer::new(scope, 2).into();
+        let op3: Local<v8::Value> = v8::Integer::new(scope, 3).into();
+        let op4: Local<v8::Value> = v8::Integer::new(scope, 4).into();
+        def_acc_data(scope, p, "href", cb_ss_field_get, None, Some(op0));
         def_acc_data(
             scope,
             p,
@@ -825,31 +793,24 @@ pub fn install_cssom_sheets(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
             Some(cb_ss_media_set),
             Some(wm_v),
         );
-        def_acc_data(
-            scope,
-            p,
-            "ownerNode",
-            cb_ss_owner_node_get,
-            None,
-            Some(wm_v),
-        );
+        def_acc_data(scope, p, "ownerNode", cb_ss_field_get, None, Some(op1));
         def_acc_data(
             scope,
             p,
             "parentStyleSheet",
-            cb_ss_parent_get,
+            cb_ss_field_get,
             None,
-            Some(wm_v),
+            Some(op2),
         );
         def_acc_data(scope, p, "title", cb_ss_title_get, None, Some(wm_v));
-        def_acc_data(scope, p, "type", cb_ss_type_get, None, Some(wm_v));
+        def_acc_data(scope, p, "type", cb_ss_field_get, None, Some(op3));
         def_acc_data(
             scope,
             p,
             "disabled",
-            cb_ss_disabled_get,
+            cb_ss_field_get,
             Some(cb_ss_disabled_set),
-            Some(wm_v),
+            Some(op4),
         );
     }
     set_prop(scope, global, "StyleSheet", ss_ctor.into());
@@ -1096,33 +1057,6 @@ webidl_cb!(fn cb_link_disabled_set_hook(scope, global, args) {
         }
     }
 });
-
-fn wrap_proto_method(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    ctor_name: &str,
-    method_name: &str,
-    arity: i32,
-    cb: RawCb,
-) {
-    let Some(proto) = prop_obj(scope, global, ctor_name)
-        .and_then(|c| get_prop(scope, c, "prototype"))
-        .and_then(as_obj)
-    else {
-        return;
-    };
-    let Some(orig) = prop_fn(scope, proto, method_name) else {
-        return;
-    };
-    let slot = alloc_patch_slot(scope, global, orig.into());
-    let wrapped = super::v8_util::mk_i32_fn(scope, cb, method_name, arity, slot);
-    let k = v8_str(scope, method_name);
-    let mut d = v8::PropertyDescriptor::new_from_value_writable(wrapped.into(), true);
-    d.set_configurable(true);
-    d.set_enumerable(true);
-    let _ = proto.define_property(scope, k.into(), &d);
-    let _ = call_global(scope, global, "_markNative", &[wrapped.into()]);
-}
 
 pub(super) fn install_css_and_state_hooks(
     scope: &mut v8::PinScope<'_, '_>,

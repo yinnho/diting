@@ -22,30 +22,12 @@ use super::tail_dom_canvas::{
 use super::v8_util::{as_fn, as_obj, idx_u32, istr, webidl_cb};
 use super::value_families::is_instance_of_global;
 
-pub(crate) fn blob_form_d1e_external_refs() -> [RawCb; 20] {
-    [
-        cb_const_tag_get,
-        cb_bytes_to_binary_string,
-        cb_blob_ctor,
-        cb_blob_slice,
-        cb_blob_text,
-        cb_blob_array_buffer,
-        cb_blob_bytes,
-        cb_file_ctor,
-        cb_form_data_ctor,
-        cb_fd_append,
-        cb_fd_set,
-        cb_fd_delete,
-        cb_fd_get,
-        cb_fd_get_all,
-        cb_fd_has,
-        cb_fd_entries,
-        cb_fd_keys,
-        cb_fd_values,
-        cb_call_entries,
-        cb_fd_for_each,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_const_tag_get, cb_bytes_to_binary_string, cb_blob_ctor, cb_blob_slice, cb_blob_text,
+    cb_blob_array_buffer, cb_blob_bytes, cb_file_ctor, cb_form_data_ctor, cb_fd_append,
+    cb_fd_set, cb_fd_delete, cb_fd_get, cb_fd_get_all, cb_fd_has, cb_fd_entries, cb_fd_keys,
+    cb_fd_values, cb_call_entries, cb_fd_for_each,
+);
 
 // ============================================================================
 // Shared local helpers

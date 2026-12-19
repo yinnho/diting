@@ -27,7 +27,7 @@ use super::worker_module_eval_d1m::{cb_worker_mod_step, fire_bootstrap_fail};
 
 /// JS built-in intrinsics that must come from the worker's own `v8::Context`
 /// rather than being copied from the parent Window context.
-const REALM_INTRINSICS: &[&str] = &[
+pub(super) const REALM_INTRINSICS: &[&str] = &[
     "Object",
     "Array",
     "Function",

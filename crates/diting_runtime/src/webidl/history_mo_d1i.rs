@@ -9,31 +9,15 @@ use v8::{self, FunctionCallbackArguments, Local, ReturnValue};
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::convert::{throw_dom_exception, throw_type_error};
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_ctor, mk_fn};
-use super::finalize_window::{wm_get, wm_set, RawCb};
+use super::finalize_window::{wm_get, wm_set};
 use super::tail_dom_canvas::{alloc_patch_slot, define_method_on, new_wm};
 
-pub(crate) fn history_mo_d1i_external_refs() -> [RawCb; 18] {
-    [
-        cb_hist_sync_css_target,
-        cb_hist_length_get,
-        cb_hist_state_get,
-        cb_hist_push_state,
-        cb_hist_replace_state,
-        cb_hist_go,
-        cb_hist_back,
-        cb_hist_forward,
-        cb_hist_debug_get,
-        cb_mo_ctor,
-        cb_mo_observe,
-        cb_mo_disconnect,
-        cb_mo_take_records,
-        cb_mo_flush,
-        cb_mo_arm,
-        cb_mo_build_records,
-        cb_notify_mutation,
-        cb_hist_async_event,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_hist_sync_css_target, cb_hist_length_get, cb_hist_state_get, cb_hist_push_state,
+    cb_hist_replace_state, cb_hist_go, cb_hist_back, cb_hist_forward, cb_hist_debug_get,
+    cb_mo_ctor, cb_mo_observe, cb_mo_disconnect, cb_mo_take_records, cb_mo_flush, cb_mo_arm,
+    cb_mo_build_records, cb_notify_mutation, cb_hist_async_event,
+);
 
 pub(crate) fn hist_schedule_macrotask(
     scope: &mut v8::PinScope<'_, '_>,
@@ -722,12 +706,6 @@ pub fn install_history_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
         3,
         Some(slot_v),
     );
-    super::finalize_ladders::mark_proto_self_arity_batch(
-        scope,
-        history,
-        "History",
-        &[("pushState", 2, false), ("replaceState", 2, false)],
-    );
     define_method_on(scope, history, "go", cb_hist_go, 1, Some(slot_v));
     define_method_on(scope, history, "back", cb_hist_back, 0, None);
     define_method_on(scope, history, "forward", cb_hist_forward, 0, None);
@@ -1152,14 +1130,6 @@ pub fn install_mutation_observer(scope: &mut v8::PinScope<'_, '_>, global: Local
     let ctor = mk_ctor(scope, cb_mo_ctor, "MutationObserver", 1, slot_v);
     if let Some(proto) = prop_obj(scope, ctor.into(), "prototype") {
         define_method_on(scope, proto, "observe", cb_mo_observe, 2, Some(slot_v));
-        super::finalize_ladders::mark_proto_self_arity(
-            scope,
-            proto,
-            "MutationObserver",
-            "observe",
-            1,
-            false,
-        );
         define_method_on(
             scope,
             proto,

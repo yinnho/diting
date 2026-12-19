@@ -15,31 +15,10 @@ mod webapi_extras {
     include!("src/webapi/extras_gen.rs");
 }
 
-// Snapshot scripts, in load order (table order = execution order). All run
-// in one realm inside the snapshot runtime; each script only declares
-// bindings at top level and touches earlier scripts' bindings at call time.
-const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[
-    // 10d host flip: the Deno shell. The retired deno_core snapshot carried
-    // the whole Deno.core object (promise ring, tick, encode/decode); the
-    // only face our scripts ever read is `Deno.core.ops` — bootstrap.js
-    // captures it at line 110 as a top-level const (`const _OPS =
-    // Deno.core.ops`) that every later script shares through the global
-    // lexical environment. The runtime installs the ops INTO that same
-    // object (Vm::install_ops_under), never onto globalThis — op names as
-    // window properties would change the fingerprint face. __diting_init
-    // deletes the `Deno` property per page exactly as before (anti-bot
-    // law: a Deno prop on window is the canonical deno-runtime marker).
-    // Must run FIRST: bootstrap's const capture is the first Deno read.
-    // 10d rejection face: bootstrap.js:10819+ registers its window-event
-    // handlers through Deno.core.set{Unhandled,Handled}PromiseRejectionHandler
-    // at bake time; the PRELUDE's registration functions store the closures
-    // into heap globals (baked, restore-free) where Vm::dispatch_rejections
-    // reads them live each round.
-    ("deno_shell", "globalThis.Deno = { core: { ops: {}, setUnhandledPromiseRejectionHandler: __diting_set_unhandled_rejection_handler, setHandledPromiseRejectionHandler: __diting_set_handled_rejection_handler } };"),
-    // Phase B–D2b complete: 236/236 JS files retired (0 `.js` files remain!).
-    // All bootstrap, DOM core, HTML/SVG/CSSOM, Web APIs, and Chrome 157 surface
-    // finalization run in native Rust via the `deno_shell` post-hook below.
-];
+// Phase B–D2b complete: 236/236 JS files retired (0 snapshot JS scripts remain!).
+// All bootstrap, DOM core, HTML/SVG/CSSOM, Web APIs, and Chrome 157 surface
+// finalization run directly in native Rust via the post-prelude snapshot hook below.
+const SNAPSHOT_SCRIPTS: &[(&str, &str)] = &[];
 
 fn emit_rerun_recursive(dir: &std::path::Path) {
     println!("cargo:rerun-if-changed={}", dir.display());
@@ -55,9 +34,6 @@ fn emit_rerun_recursive(dir: &std::path::Path) {
         }
     }
 }
-
-static WRAPPED_LADDERS: std::sync::Mutex<Vec<(&'static str, &'static str)>> =
-    std::sync::Mutex::new(Vec::new());
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
@@ -95,7 +71,7 @@ fn main() {
         read_tag_and_attr: |_, _, _| None,
         read_tag: |_, _| None,
     });
-    let hooks: &[(&str, diting_runtime::SnapshotHook)] = &[("deno_shell", |cs, global| {
+    let hooks: &[(&str, diting_runtime::SnapshotHook)] = &[("", |cs, global| {
         diting_runtime::webidl::install_bootstrap(cs, global);
         diting_runtime::webidl::install_dom_op_tables(cs, global);
         diting_runtime::webidl::install_shallow_clone(cs, global);
@@ -293,8 +269,6 @@ fn main() {
         );
         diting_runtime::webidl::install_text_cue(cs, global);
         diting_runtime::webidl::install_opfs(cs, global);
-        let wrapped = diting_runtime::webidl::apply_method_ladders(cs, global, fin.method_ladders);
-        *WRAPPED_LADDERS.lock().unwrap() = wrapped;
         diting_runtime::webidl::apply_sym_fix(cs, global, fin.syms);
         diting_runtime::webidl::apply_window_extras(cs, global);
         diting_runtime::webidl::install_html_insert(cs, global);
@@ -321,13 +295,6 @@ fn main() {
         snap_digest,
     ));
     blob_rs.push_str("pub(crate) static SNAPSHOT: &[u8] = unsafe { &DITING_SNAPSHOT };\n");
-    let wrapped_ladders = WRAPPED_LADDERS.lock().unwrap();
-    blob_rs
-        .push_str("#[cfg(test)]\npub(crate) const METHOD_LADDERS_WRAPPED: &[(&str, &str)] = &[\n");
-    for &(iface, method) in wrapped_ladders.iter() {
-        blob_rs.push_str(&format!("    ({iface:?}, {method:?}),\n"));
-    }
-    blob_rs.push_str("];\n");
     std::fs::write(out_dir.join("snapshot_blob.rs"), blob_rs)
         .expect("Failed to write snapshot_blob.rs");
 

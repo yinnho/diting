@@ -82,7 +82,6 @@ pub struct SurfaceFinalize {
     pub hide_priv: &'static [super::finalize_patches::PropListSpec],
     pub lift_rw: &'static [super::finalize_patches::PropListSpec],
     pub lift_ro: &'static [super::finalize_patches::PropListSpec],
-    pub method_ladders: &'static [super::finalize_ladders::MethodLadderSpec],
 }
 
 pub(super) struct ObjHelpers<'s> {

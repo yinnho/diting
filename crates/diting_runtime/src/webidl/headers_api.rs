@@ -3,28 +3,18 @@
 
 use super::convert::{dom_string, fail, illegal_invocation};
 use super::finalize::obj_helpers;
-use super::finalize_window::{
-    alloc_patch_slot, new_weak_map, read_patch_slot, wm_get, wm_set, RawCb,
-};
+use super::finalize_window::{alloc_patch_slot, new_weak_map, read_patch_slot, wm_get, wm_set};
 use super::value_families::{
     build_iface, call_method, define_method_on, object_create, reflect_construct, require_args,
     require_new, seal_iface,
 };
 use v8::{Local, Name, PropertyAttribute};
 
-pub(crate) fn headers_external_refs() -> [RawCb; 9] {
-    [
-        cb_headers_ctor,
-        cb_headers_append,
-        cb_headers_delete,
-        cb_headers_get,
-        cb_headers_get_set_cookie,
-        cb_headers_has,
-        cb_headers_set,
-        cb_headers_iter_make,
-        cb_headers_iter_next_or_foreach,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_headers_ctor, cb_headers_append, cb_headers_delete, cb_headers_get,
+    cb_headers_get_set_cookie, cb_headers_has, cb_headers_set, cb_headers_iter_make,
+    cb_headers_iter_next_or_foreach,
+);
 
 // headers_ctx layout (5 slots):
 // 0: lists WeakMap (Headers -> Array of [lowercase_name, value] pairs)

@@ -7,16 +7,14 @@ use v8::{self, Local};
 use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
 use super::convert::{throw_dom_exception, throw_type_error};
 use super::dom_wrap_sel_d1h::{mk_ctor, mk_fn};
-use super::finalize_window::{wm_get, wm_set, RawCb};
+use super::finalize_window::{wm_get, wm_set};
 use super::tail_dom_canvas::{alloc_patch_slot, new_wm};
 use super::v8_util::{
     as_arr, as_obj, idx_arr, idx_f64, idx_obj, prop_arr, prop_obj, set_prop_bool, webidl_cb,
 };
 use super::videoframe_d1j::vf_wm;
 
-pub(crate) fn path2d_d1j_external_refs() -> [RawCb; 2] {
-    [cb_p2d_ctor, cb_p2d_method]
-}
+crate::webidl::v8_util::ext_refs!(cb_p2d_ctor, cb_p2d_method);
 
 // =========================================================================
 // Path2D (path2d.js)
@@ -939,9 +937,6 @@ pub fn install_path2d(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Ob
     for (name, len, kind) in methods {
         let d: Local<v8::Value> = v8::Integer::new(scope, (slot << 4) | kind).into();
         let f = mk_fn(scope, cb_p2d_method, name, len, d);
-        if len > 0 {
-            super::finalize_ladders::mark_self_arity(scope, f, "Path2D", name, len as u8, false);
-        }
         set_prop(scope, proto, name, f.into());
     }
     set_prop(scope, global, "Path2D", ctor.into());

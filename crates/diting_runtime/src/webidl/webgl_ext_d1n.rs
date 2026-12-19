@@ -4,8 +4,9 @@
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
 use super::convert::throw_type_error;
 use super::finalize_window::{
-    alloc_patch_slot, make_native_fn, new_weak_map, read_patch_slot, wm_get, wm_set, RawCb,
+    alloc_patch_slot, make_native_fn, new_weak_map, read_patch_slot, wm_get, wm_set,
 };
+pub(super) use super::v8_util::wm_has;
 use super::v8_util::{
     as_arr, as_obj, idx_obj, prop_bool, prop_fn, prop_i32, prop_obj, set_prop_bool, set_prop_i32,
     webidl_cb,
@@ -30,15 +31,10 @@ pub(super) const ST_OBJ_PROTOS: u32 = 10;
 pub(super) const ST_CE_SM: u32 = 11;
 pub(super) const ST_SH_TYPE: u32 = 12;
 
-pub(crate) fn webgl_ext_d1n_external_refs() -> [RawCb; 5] {
-    [
-        cb_gl_ext_call,
-        cb_gl_lose_timer,
-        cb_gl_restore_timer,
-        cb_gl_ce_ctor,
-        cb_gl_ce_status_message,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_gl_ext_call, cb_gl_lose_timer, cb_gl_restore_timer, cb_gl_ce_ctor,
+    cb_gl_ce_status_message,
+);
 
 pub(super) fn get_state<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -64,20 +60,6 @@ pub(super) fn new_global_instance<'s>(
 ) -> Option<Local<'s, v8::Object>> {
     let ctor = prop_fn(scope, global, name)?;
     ctor.new_instance(scope, &[])
-}
-
-pub(super) fn wm_has(
-    scope: &mut v8::PinScope<'_, '_>,
-    wm: Local<'_, v8::Object>,
-    key: Local<'_, v8::Value>,
-) -> bool {
-    v8::tc_scope!(let tc, scope);
-    let res = call_method(tc, wm, "has", &[key]);
-    if tc.has_caught() {
-        tc.reset();
-        return false;
-    }
-    res.map(|v| v.boolean_value(tc)).unwrap_or(false)
 }
 
 pub(super) fn ws_add(

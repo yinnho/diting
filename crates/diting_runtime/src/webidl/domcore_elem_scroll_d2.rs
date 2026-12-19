@@ -5,7 +5,8 @@
 
 pub(crate) mod promises;
 
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use super::v8_util::webidl_cb;
+use v8::Local;
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::crypto_keys_d1p::set_bool;
@@ -169,11 +170,7 @@ pub(super) fn fire_scroll(
     }
 }
 
-pub(super) unsafe extern "C" fn cb_fire_scroll_timer(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_fire_scroll_timer(scope, args) {
     let Ok(el) = Local::<v8::Object>::try_from(args.data()) else {
         return;
     };
@@ -212,7 +209,7 @@ pub(super) unsafe extern "C" fn cb_fire_scroll_timer(info: *const FunctionCallba
             let _ = call_method(tc, target, "dispatchEvent", &[ev.into()]);
         }
     }
-}
+});
 
 fn resolve_scroll_target_and_vp<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -242,13 +239,7 @@ fn resolve_scroll_target_and_vp<'s>(
 }
 
 // mode: 0 = scrollTop (y), 1 = scrollLeft (x)
-pub(super) unsafe extern "C" fn cb_el_scroll_pos_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_el_scroll_pos_get(scope, global, args, mut rv) {
     let is_x = args.data().int32_value(scope).unwrap_or(0) != 0;
     let (t, is_vp, nid) = resolve_scroll_target_and_vp(scope, global, args.this());
     let pk = neg_scroll_key(scope, is_x);
@@ -289,13 +280,9 @@ pub(super) unsafe extern "C" fn cb_el_scroll_pos_get(info: *const FunctionCallba
         return;
     }
     rv.set_double(pos_v);
-}
+});
 
-pub(super) unsafe extern "C" fn cb_el_scroll_pos_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_el_scroll_pos_set(scope, args) {
     let is_x = args.data().int32_value(scope).unwrap_or(0) != 0;
     let Some(v) = args.get(0).number_value(scope) else {
         return;
@@ -395,7 +382,7 @@ pub(super) unsafe extern "C" fn cb_el_scroll_pos_set(info: *const FunctionCallba
     if changed && !suppress {
         fire_scroll(scope, global, this);
     }
-}
+});
 
 fn smooth_gen_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
     let k = v8_str(scope, "__diting_smooth_gen");
@@ -566,11 +553,7 @@ fn schedule_smooth_scroll(
     }
 }
 
-pub(super) unsafe extern "C" fn cb_smooth_scroll_tick(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_smooth_scroll_tick(scope, args) {
     let Ok(st) = Local::<v8::Array>::try_from(args.data()) else {
         return;
     };
@@ -653,7 +636,7 @@ pub(super) unsafe extern "C" fn cb_smooth_scroll_tick(info: *const FunctionCallb
         dispatch_scroll_event_only(scope, global, scroller, "scrollend");
         promises::settle_smooth_resolvers(scope, scroller, false);
     }
-}
+});
 
 fn snap_near_int(v: f64) -> f64 {
     let r = v.round();
@@ -1163,12 +1146,7 @@ fn scroll_container_to_target<'s>(
     ((0.0, 0.0), false)
 }
 
-pub(super) unsafe extern "C" fn cb_el_scroll_into_view(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_el_scroll_into_view(scope, args, mut rv) {
     if scope.is_execution_terminating() {
         return;
     }
@@ -1390,14 +1368,9 @@ pub(super) unsafe extern "C" fn cb_el_scroll_into_view(info: *const FunctionCall
         grp_state.set_index(scope, 0, sc_v.into());
     }
     rv.set(outer_promise.into());
-}
+});
 
-pub(super) unsafe extern "C" fn cb_el_scroll_to(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_el_scroll_to(scope, args, mut rv) {
     if scope.is_execution_terminating() {
         return;
     }
@@ -1416,14 +1389,9 @@ pub(super) unsafe extern "C" fn cb_el_scroll_to(info: *const FunctionCallbackInf
     if let Some(p) = perform_scroll_to_coords(scope, global, this, left_num, top_num, &behavior) {
         rv.set(p.into());
     }
-}
+});
 
-pub(super) unsafe extern "C" fn cb_el_scroll_by(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_el_scroll_by(scope, args, mut rv) {
     if scope.is_execution_terminating() {
         return;
     }
@@ -1453,4 +1421,4 @@ pub(super) unsafe extern "C" fn cb_el_scroll_by(info: *const FunctionCallbackInf
     if let Some(p) = perform_scroll_to_coords(scope, global, this, left_num, top_num, &behavior) {
         rv.set(p.into());
     }
-}
+});

@@ -20,22 +20,12 @@ use super::value_families::{
 };
 use v8::{FunctionCallbackArguments, Local, Name, PropertyAttribute};
 
-pub(crate) fn uievent_external_refs() -> [RawCb; 12] {
-    [
-        cb_uievent_ctor,
-        cb_uievent_slot_getter,
-        cb_uievent_derived_getter,
-        cb_uievent_get_mod_state,
-        cb_uievent_empty_array,
-        cb_uievent_init_ui,
-        cb_uievent_init_mouse,
-        cb_uievent_init_key,
-        cb_uievent_init_comp,
-        cb_uievent_set_offset,
-        cb_uievent_null_getter,
-        cb_uievent_which_getter,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_uievent_ctor, cb_uievent_slot_getter, cb_uievent_derived_getter,
+    cb_uievent_get_mod_state, cb_uievent_empty_array, cb_uievent_init_ui, cb_uievent_init_mouse,
+    cb_uievent_init_key, cb_uievent_init_comp, cb_uievent_set_offset, cb_uievent_null_getter,
+    cb_uievent_which_getter,
+);
 
 fn ctx_slots<'s>(
     scope: &mut v8::PinScope<'s, '_>,

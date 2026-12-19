@@ -117,11 +117,48 @@ mod tests {
         let dom = diting_dom::parse_html("<html><body><div id='d'></div></body></html>");
         rt.set_dom(dom);
 
-        let specs_json: Vec<serde_json::Value> = super::finalize_gen::FINALIZE
-            .method_ladders
-            .iter()
-            .map(|s| serde_json::json!([s.iface, s.method, s.min_args, s.is_promise]))
-            .collect();
+        let mut sync_lad: std::collections::BTreeMap<
+            String,
+            std::collections::BTreeMap<String, u8>,
+        > = std::collections::BTreeMap::new();
+        let mut prom_lad: std::collections::BTreeMap<
+            String,
+            std::collections::BTreeMap<String, u8>,
+        > = std::collections::BTreeMap::new();
+        for raw_json in [
+            include_str!("../../../../tools/webplatform/chrome/ladders-truth-157.json"),
+            include_str!("../../../../tools/webplatform/chrome/ladders-inst-truth-157.json"),
+        ] {
+            let parsed: serde_json::Value = serde_json::from_str(raw_json).unwrap();
+            for (iface, methods) in parsed["sync"].as_object().unwrap() {
+                let entry = sync_lad.entry(iface.clone()).or_default();
+                for (m, n) in methods.as_object().unwrap() {
+                    entry.insert(m.clone(), n.as_u64().unwrap() as u8);
+                }
+            }
+            for (iface, methods) in parsed["promise"].as_object().unwrap() {
+                let entry = prom_lad.entry(iface.clone()).or_default();
+                for (m, n) in methods.as_object().unwrap() {
+                    entry.insert(m.clone(), n.as_u64().unwrap() as u8);
+                }
+            }
+        }
+        let mut specs_json: Vec<serde_json::Value> = Vec::new();
+        for (iface, methods) in &sync_lad {
+            for (method, &min_args) in methods {
+                specs_json.push(serde_json::json!([iface, method, min_args, false]));
+            }
+        }
+        for (iface, methods) in &prom_lad {
+            for (method, &min_args) in methods {
+                specs_json.push(serde_json::json!([iface, method, min_args, true]));
+            }
+        }
+        assert_eq!(
+            specs_json.len(),
+            270,
+            "expected 270 Chrome 157 arity specs from ladders truth files"
+        );
         let payload = serde_json::to_string(&specs_json).unwrap();
         let script = format!(
             r#"(() => {{
@@ -241,10 +278,5 @@ mod tests {
             out["promiseFails"]
         );
         assert_eq!(out["wideOk"], true, "wide (>8) arg forwarding failed");
-        assert_eq!(
-            crate::runtime::method_ladders_wrapped(),
-            &[],
-            "all 270 METHOD_LADDERS entries should enforce arity natively without cb_method_ladder"
-        );
     }
 }

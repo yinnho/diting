@@ -18,30 +18,13 @@ use super::value_families::{
 };
 use v8::{Local, Name, PropertyAttribute};
 
-pub(crate) fn collections_external_refs() -> [RawCb; 20] {
-    [
-        cb_coll_illegal_ctor,
-        cb_coll_len_get,
-        cb_coll_item,
-        cb_coll_named_item,
-        cb_opt_len_set,
-        cb_opt_sel_get,
-        cb_opt_sel_set,
-        cb_opt_add,
-        cb_opt_remove,
-        cb_radio_val_get,
-        cb_radio_val_set,
-        cb_ctrl_named_item,
-        cb_coll_proxy_get,
-        cb_coll_proxy_has,
-        cb_coll_proxy_ownkeys,
-        cb_coll_proxy_gopd,
-        cb_coll_proxy_set,
-        cb_coll_proxy_defprop,
-        cb_coll_proxy_delprop,
-        cb_coll_make,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_coll_illegal_ctor, cb_coll_len_get, cb_coll_item, cb_coll_named_item, cb_opt_len_set,
+    cb_opt_sel_get, cb_opt_sel_set, cb_opt_add, cb_opt_remove, cb_radio_val_get,
+    cb_radio_val_set, cb_ctrl_named_item, cb_coll_proxy_get, cb_coll_proxy_has,
+    cb_coll_proxy_ownkeys, cb_coll_proxy_gopd, cb_coll_proxy_set, cb_coll_proxy_defprop,
+    cb_coll_proxy_delprop, cb_coll_make,
+);
 
 const COLL_CTOR_NAMES: &[&str] = &[
     "HTMLCollection",

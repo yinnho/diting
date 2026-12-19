@@ -16,34 +16,14 @@ pub(crate) use super::svg_geom_d1q::{
 };
 use super::v8_util::{as_arr, as_obj, prop_fn, prop_obj, prop_to_str, set_prop_f64, webidl_cb};
 
-pub(crate) fn svg_values_external_refs() -> [RawCb; 24] {
-    [
-        cb_svg_len_unit_type_get,
-        cb_svg_len_value_get,
-        cb_svg_len_value_set,
-        cb_svg_len_visu_get,
-        cb_svg_len_visu_set,
-        cb_svg_len_vas_get,
-        cb_svg_len_vas_set,
-        cb_svg_len_new_val,
-        cb_svg_len_convert,
-        cb_mk_svg_length,
-        cb_svg_ang_unit_type_get,
-        cb_svg_ang_value_get,
-        cb_svg_ang_value_set,
-        cb_svg_ang_visu_get,
-        cb_svg_ang_visu_set,
-        cb_svg_ang_vas_get,
-        cb_svg_ang_vas_set,
-        cb_svg_ang_new_val,
-        cb_svg_ang_convert,
-        cb_mk_svg_angle,
-        cb_mk_svg_angle_attach,
-        cb_svg_num_value_get,
-        cb_svg_num_value_set,
-        cb_mk_svg_number,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_svg_len_unit_type_get, cb_svg_len_value_get, cb_svg_len_value_set, cb_svg_len_visu_get,
+    cb_svg_len_visu_set, cb_svg_len_vas_get, cb_svg_len_vas_set, cb_svg_len_new_val,
+    cb_svg_len_convert, cb_mk_svg_length, cb_svg_ang_unit_type_get, cb_svg_ang_value_get,
+    cb_svg_ang_value_set, cb_svg_ang_visu_get, cb_svg_ang_visu_set, cb_svg_ang_vas_get,
+    cb_svg_ang_vas_set, cb_svg_ang_new_val, cb_svg_ang_convert, cb_mk_svg_angle,
+    cb_mk_svg_angle_attach, cb_svg_num_value_get, cb_svg_num_value_set, cb_mk_svg_number,
+);
 
 // ---------- Shared SVG WeakMap & descriptor helpers -------------------------
 

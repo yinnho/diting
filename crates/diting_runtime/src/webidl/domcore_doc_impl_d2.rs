@@ -2,9 +2,7 @@
 //! and [`install_document`].
 //! Split partner of `domcore_doc_d2.rs`.
 
-use v8::{
-    FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, PropertyDescriptor, ReturnValue,
-};
+use v8::{Local, Name, PropertyDescriptor};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::dom_shims_d1c::install_hidden_val;
@@ -19,14 +17,10 @@ use super::domcore_node_d2::ops_obj;
 use super::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot};
 use super::htmlelem_core_d2::{build_elem_sub_ctor, def_own_hidden, push_hide_list};
 use super::svg_values_d1q::{svg_dacc, svg_dmth, svg_throw_dom};
+use super::v8_util::webidl_cb;
 
 // data slot: `[mode: 0=Text, 1=Comment, 2=CDATA, 3=PI, 4=DocumentFragment; ctors_arr]`
-pub(super) unsafe extern "C" fn cb_doc_create_leaf(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_doc_create_leaf(scope, args, mut rv) {
     let Some(cfg) =
         read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
     else {
@@ -188,14 +182,9 @@ pub(super) unsafe extern "C" fn cb_doc_create_leaf(info: *const FunctionCallback
             }
         }
     }
-}
+});
 
-pub(super) unsafe extern "C" fn cb_doc_create_event(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_doc_create_event(scope, args, mut rv) {
     if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "Document", "createEvent")
     {
         return;
@@ -261,15 +250,9 @@ pub(super) unsafe extern "C" fn cb_doc_create_event(info: *const FunctionCallbac
         }
         rv.set(ev.into());
     }
-}
+});
 
-pub(super) unsafe extern "C" fn cb_doc_create_range(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_doc_create_range(scope, global, args, mut rv) {
     let this = args.this();
     if let Some(rc) =
         get_prop(scope, global, "Range").and_then(|v| Local::<v8::Function>::try_from(v).ok())
@@ -281,14 +264,9 @@ pub(super) unsafe extern "C" fn cb_doc_create_range(info: *const FunctionCallbac
             rv.set(r.into());
         }
     }
-}
+});
 
-pub(super) unsafe extern "C" fn cb_doc_get_selection(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_doc_get_selection(scope, args, mut rv) {
     let this = args.this();
     if get_prop(scope, this, "defaultView").is_some_and(|v| v.boolean_value(scope)) {
         let global = scope.get_current_context().global(scope);
@@ -298,16 +276,11 @@ pub(super) unsafe extern "C" fn cb_doc_get_selection(info: *const FunctionCallba
         }
     }
     rv.set_null();
-}
+});
 
 // DOMImplementation methods: 0=createHTMLDocument, 1=createDocument,
 // 2=createDocumentType, 3=hasFeature
-pub(super) unsafe extern "C" fn cb_doc_impl_mth(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_doc_impl_mth(scope, args, mut rv) {
     let Some(cfg) =
         read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
     else {
@@ -552,7 +525,7 @@ pub(super) unsafe extern "C" fn cb_doc_impl_mth(info: *const FunctionCallbackInf
         }
         _ => rv.set_bool(true),
     }
-}
+});
 
 pub(crate) fn install_document<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -695,25 +668,6 @@ pub(crate) fn install_document<'s>(
         svg_dmth(scope, dp, m, arity, cb_doc_create_leaf, Some(s));
     }
     svg_dmth(scope, dp, "createEvent", 1, cb_doc_create_event, None);
-    super::finalize_ladders::mark_proto_self_arity_batch(
-        scope,
-        dp,
-        "Document",
-        &[
-            ("getElementById", 1, false),
-            ("querySelector", 1, false),
-            ("querySelectorAll", 1, false),
-            ("getElementsByName", 1, false),
-            ("getElementsByTagName", 1, false),
-            ("getElementsByTagNameNS", 2, false),
-            ("getElementsByClassName", 1, false),
-            ("createTextNode", 1, false),
-            ("createComment", 1, false),
-            ("createCDATASection", 1, false),
-            ("createProcessingInstruction", 2, false),
-            ("createEvent", 1, false),
-        ],
-    );
     svg_dmth(scope, dp, "createRange", 0, cb_doc_create_range, None);
     svg_dmth(scope, dp, "getSelection", 0, cb_doc_get_selection, None);
 

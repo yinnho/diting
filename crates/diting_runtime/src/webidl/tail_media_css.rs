@@ -4,30 +4,23 @@
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::finalize::obj_helpers;
-use super::finalize_window::{make_native_fn, RawCb};
+use super::finalize_window::make_native_fn;
 use super::htmlelement_api::get_own_desc;
 use super::tail_dom_canvas::{
-    alloc_patch_slot, as_obj, bag_sub, cb_enter, check_brand, check_obj, def_m_i32,
-    def_method_const, def_method_if_missing, def_ro_i32, def_rw_if_missing, define_accessor,
-    get_fn, get_obj, install_ro_const, new_global, obj_create_proto, proto_of, require_args,
-    seat_proto_str,
+    alloc_patch_slot, as_obj, bag_sub, check_brand, check_obj, def_m_i32, def_method_const,
+    def_method_if_missing, def_ro_i32, def_rw_if_missing, define_accessor, get_fn, get_obj,
+    install_ro_const, new_global, obj_create_proto, proto_of, require_args, seat_proto_str,
 };
 use super::tail_transports::{def_brand_method_const, def_brand_ro_const};
-use super::v8_util::{lift_slot, priv_key, read_slot_obj};
+use super::v8_util::{lift_slot, priv_key, read_slot_obj, webidl_cb};
 use regex::Regex;
 use std::sync::OnceLock;
-use v8::{FunctionCallbackInfo, Local, Name};
+use v8::{Local, Name};
 
-pub(crate) fn tail_media_css_external_refs() -> [RawCb; 6] {
-    [
-        cb_slot_lazy_get,
-        cb_media_prop_get,
-        cb_ms_get_track_by_id,
-        cb_to_json,
-        cb_css_rule_get,
-        cb_putforward_set,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_slot_lazy_get, cb_media_prop_get, cb_ms_get_track_by_id, cb_to_json, cb_css_rule_get,
+    cb_putforward_set,
+);
 
 // ---------------------------------------------------------------------------
 // Shared lazy per-instance vbag getter (reused by tail_dom_canvas & tail_transports)
@@ -52,8 +45,7 @@ pub(super) fn def_slot_lazy(
     def_ro_i32(scope, proto, name, cb_slot_lazy_get, (wm_slot << 4) | kind);
 }
 
-unsafe extern "C" fn cb_slot_lazy_get(info: *const FunctionCallbackInfo) {
-    cb_enter!(info => scope, args, rv, global);
+webidl_cb!(fn cb_slot_lazy_get(scope, global, args, mut rv) {
     let this = args.this();
     if !check_obj(scope, this.into()) {
         return;
@@ -158,7 +150,7 @@ unsafe extern "C" fn cb_slot_lazy_get(info: *const FunctionCallbackInfo) {
         set_prop(scope, vbag, key, val);
         rv.set(val);
     }
-}
+});
 
 // ---------------------------------------------------------------------------
 // 1. File / ImageData / Media / Performance / Geolocation
@@ -166,8 +158,7 @@ unsafe extern "C" fn cb_slot_lazy_get(info: *const FunctionCallbackInfo) {
 
 // Data: 0=ICP.paintTime, 1=PSN.paintTime, 2=PPT.paintTime,
 //       3=File.lastModifiedDate, 4=ImageData.data, 5=ImageData.colorSpace
-unsafe extern "C" fn cb_media_prop_get(info: *const FunctionCallbackInfo) {
-    cb_enter!(info => scope, args, rv, global);
+webidl_cb!(fn cb_media_prop_get(scope, global, args, mut rv) {
     let this = args.this();
     let kind = args.data().int32_value(scope).unwrap_or(-1);
     match kind {
@@ -241,10 +232,9 @@ unsafe extern "C" fn cb_media_prop_get(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
-unsafe extern "C" fn cb_ms_get_track_by_id(info: *const FunctionCallbackInfo) {
-    cb_enter!(info => scope, args, rv);
+webidl_cb!(fn cb_ms_get_track_by_id(scope, args, mut rv) {
     let this = args.this();
     if !check_obj(scope, this.into())
         || !require_args(scope, &args, 1, "getTrackById", "MediaStream")
@@ -270,7 +260,7 @@ unsafe extern "C" fn cb_ms_get_track_by_id(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set(v8::null(scope).into());
-}
+});
 
 fn plain_to_json<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -329,8 +319,7 @@ const TO_JSON_FIELDS: [&str; 4] = [
 // 0=GeolocationCoordinates, 1=GeolocationPosition, 2=PerformanceTiming,
 // 3=PerformanceNavigation, 4=Performance, 5=PerformancePaintTiming,
 // 6=InteractionContentfulPaint
-unsafe extern "C" fn cb_to_json(info: *const FunctionCallbackInfo) {
-    cb_enter!(info => scope, args, rv, global);
+webidl_cb!(fn cb_to_json(scope, global, args, mut rv) {
     let this = args.this();
     if !check_obj(scope, this.into()) {
         return;
@@ -417,7 +406,7 @@ unsafe extern "C" fn cb_to_json(info: *const FunctionCallbackInfo) {
             rv.set(out.into());
         }
     }
-}
+});
 
 // ---------------------------------------------------------------------------
 // 2. CSS / SVG / PutForwards
@@ -440,7 +429,7 @@ fn read_css_text(scope: &mut v8::PinScope<'_, '_>, this: Local<v8::Object>) -> S
 // 0..=2: CSSFontPaletteValuesRule.{fontFamily,basePalette,overrideColors}
 // 3..=4: CSSScopeRule.{start,end}, 5: CSSKeyframesRule.length,
 // 6: CSSStyleDeclaration.parentRule, 7: CSSStyleDeclaration.cssFloat getter
-unsafe extern "C" fn cb_css_rule_get(info: *const FunctionCallbackInfo) {
+webidl_cb!(fn cb_css_rule_get(scope, args, mut rv) {
     static RE_LIST: [OnceLock<Regex>; 5] = [const { OnceLock::new() }; 5];
     const PATS: [&str; 5] = [
         r"(?i)font-family\s*:\s*([^;}]+)",
@@ -449,7 +438,6 @@ unsafe extern "C" fn cb_css_rule_get(info: *const FunctionCallbackInfo) {
         r"(?i)@scope\s*\(([^)]*)\)",
         r"(?i)@scope\s*(?:\([^)]*\))?\s*to\s*\(([^)]*)\)",
     ];
-    cb_enter!(info => scope, args, rv);
     let this = args.this();
     if !check_obj(scope, this.into()) {
         return;
@@ -492,11 +480,10 @@ unsafe extern "C" fn cb_css_rule_get(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
 // 0: media.mediaText, 1: style.cssText, 2: noop, 3: relList.value, 7: setProperty("float", sv)
-unsafe extern "C" fn cb_putforward_set(info: *const FunctionCallbackInfo) {
-    cb_enter!(info => scope, args);
+webidl_cb!(fn cb_putforward_set(scope, args) {
     let this = args.this();
     if !check_obj(scope, this.into()) {
         return;
@@ -518,7 +505,7 @@ unsafe extern "C" fn cb_putforward_set(info: *const FunctionCallbackInfo) {
     if let Some(target) = get_obj(scope, this, prop) {
         set_prop(scope, target, sub, sv.into());
     }
-}
+});
 
 // ---------------------------------------------------------------------------
 // Installer

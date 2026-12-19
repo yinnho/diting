@@ -6,7 +6,8 @@
 //! production-line ceiling while `domcore_node_external_refs()` keeps its
 //! exact callback indices.
 
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use super::v8_util::{istr, webidl_cb};
+use v8::{FunctionCallbackArguments, Local, ReturnValue};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, v8_str};
 use super::dom_wrap_sel_d1h::wrap_nid_fast;
@@ -361,11 +362,6 @@ pub(crate) fn check_pre_insert_valid(
     true
 }
 
-#[inline]
-fn istr<'s>(scope: &mut v8::PinScope<'s, '_>, bytes: &[u8]) -> Local<'s, v8::String> {
-    v8::String::new_from_one_byte(scope, bytes, v8::NewStringType::Internalized).unwrap()
-}
-
 pub(super) fn mark_foreign_doc_active(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -477,14 +473,9 @@ fn append_child_single(
     true
 }
 
-pub(super) unsafe extern "C" fn cb_node_append_child(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_node_append_child(scope, args, mut rv) {
     node_append_child_direct(scope, &args, &mut rv);
-}
+});
 
 #[inline]
 pub(crate) fn node_append_child_direct<'s>(
@@ -669,13 +660,7 @@ pub(crate) fn node_append_child_direct<'s>(
     rv.set(c_v);
 }
 
-pub(super) unsafe extern "C" fn cb_node_remove_child(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_node_remove_child(scope, global, args, mut rv) {
     let sr_arr = sr_slot_arr(scope, global);
     let ep = sr_arr
         .and_then(|a| a.get_index(scope, 3))
@@ -825,15 +810,9 @@ pub(super) unsafe extern "C" fn cb_node_remove_child(info: *const FunctionCallba
         super::cssom_sheets_d1h::detach_style_sheet_obj(scope, global, this);
     }
     rv.set(c_v);
-}
+});
 
-pub(super) unsafe extern "C" fn cb_node_replace_child(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_node_replace_child(scope, global, args, mut rv) {
     let Some((new_c, old_c)) = req_replace_child_args(scope, global, &args) else {
         return;
     };
@@ -1011,16 +990,11 @@ pub(super) unsafe extern "C" fn cb_node_replace_child(info: *const FunctionCallb
         super::css_state_d2::on_link_removed(scope, global, old_c);
     }
     rv.set(old_v);
-}
+});
 
-pub(super) unsafe extern "C" fn cb_node_insert_before(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_node_insert_before(scope, args, mut rv) {
     node_insert_before_direct(scope, &args, &mut rv);
-}
+});
 
 #[inline]
 pub(crate) fn node_insert_before_direct<'s>(
@@ -1175,12 +1149,7 @@ pub(crate) fn node_insert_before_direct<'s>(
     rv.set(n_v);
 }
 
-pub(super) unsafe extern "C" fn cb_node_contains(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_node_contains(scope, args, mut rv) {
     let this = args.this();
     let global = scope.get_current_context().global(scope);
     let Ok(o_opt) = opt_dom_node_arg(scope, global, &args, 0, "Node", "contains", true) else {
@@ -1224,14 +1193,9 @@ pub(super) unsafe extern "C" fn cb_node_contains(info: *const FunctionCallbackIn
         return;
     }
     rv.set_bool(false);
-}
+});
 
-pub(super) unsafe extern "C" fn cb_node_has_child_nodes(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_node_has_child_nodes(scope, args, mut rv) {
     let a1 = nid_val(scope, args.this());
     if let Some(nid) = a1.int32_value(scope).filter(|&n| n >= 0) {
         let has = with_dom_host_ref(scope, |h| h.first_child(nid) >= 0).unwrap_or(false);
@@ -1242,14 +1206,9 @@ pub(super) unsafe extern "C" fn cb_node_has_child_nodes(info: *const FunctionCal
         return;
     }
     rv.set_bool(false);
-}
+});
 
-pub(super) unsafe extern "C" fn cb_node_clone_node(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(pub(super) fn cb_node_clone_node(scope, args, mut rv) {
     let this = args.this();
     let deep = args.get(0).boolean_value(scope);
     let global = scope.get_current_context().global(scope);
@@ -1390,7 +1349,7 @@ pub(super) unsafe extern "C" fn cb_node_clone_node(info: *const FunctionCallback
         }
     }
     rv.set(root_o.into());
-}
+});
 
 fn node_root_f64<'s>(scope: &mut v8::PinScope<'s, '_>, nv: Local<'s, v8::Value>) -> Option<f64> {
     if let Some(id) = nv.int32_value(scope).filter(|&x| x >= 0) {
@@ -1404,13 +1363,7 @@ fn node_root_f64<'s>(scope: &mut v8::PinScope<'s, '_>, nv: Local<'s, v8::Value>)
     Some(nv.number_value(scope).unwrap_or(f64::NAN))
 }
 
-pub(super) unsafe extern "C" fn cb_node_compare_doc_pos(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(super) fn cb_node_compare_doc_pos(scope, global, args, mut rv) {
     let Some(other) = req_dom_node_arg(scope, global, &args, 0, "Node", "compareDocumentPosition")
     else {
         return;
@@ -1455,7 +1408,7 @@ pub(super) unsafe extern "C" fn cb_node_compare_doc_pos(info: *const FunctionCal
         return;
     };
     rv.set(v8::Integer::new(scope, if ord < 0 { 4 } else { 2 }).into());
-}
+});
 
 fn preserve_cdata_wrappers_in_clone(
     scope: &mut v8::PinScope<'_, '_>,

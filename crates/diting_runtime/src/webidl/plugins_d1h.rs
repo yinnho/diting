@@ -2,50 +2,23 @@
 //!
 //! Replaces `plugins.js`.
 
-use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::{self, Local};
 
 use super::blob_form_d1e::{collect_iterable, get_prop, set_prop, v8_str};
 use super::dom_shims_d1c::install_hidden_val;
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_ctor, mk_fn};
-use super::finalize_window::{wm_get, wm_set, RawCb};
+use super::finalize_window::{wm_get, wm_set};
 use super::tail_dom_canvas::{alloc_patch_slot, define_method_on, new_wm};
-
-pub(crate) fn plugins_d1h_external_refs() -> [RawCb; 26] {
-    [
-        cb_plugin_ctor,
-        cb_plugin_name_get,
-        cb_plugin_filename_get,
-        cb_plugin_desc_get,
-        cb_plugin_length_get,
-        cb_plugin_item,
-        cb_plugin_named_item,
-        cb_mime_ctor,
-        cb_mime_type_get,
-        cb_mime_desc_get,
-        cb_mime_suffixes_get,
-        cb_mime_enabled_get,
-        cb_plugin_arr_ctor,
-        cb_plugin_arr_length_get,
-        cb_plugin_arr_item,
-        cb_plugin_arr_named_item,
-        cb_plugin_arr_refresh,
-        cb_mime_arr_ctor,
-        cb_mime_arr_length_get,
-        cb_mime_arr_item,
-        cb_mime_arr_named_item,
-        cb_build_pdf_persona,
-        cb_plugins_inst_get,
-        cb_plugins_inst_set,
-        cb_mimes_inst_get,
-        cb_mimes_inst_set,
-    ]
-}
-
 use super::v8_util::{
-    as_arr, as_obj, idx_obj, prop_fn, prop_obj, prop_u32, read_slot_obj, webidl_cb,
+    as_arr, as_obj, define_hidden_live_accessor, idx_obj, pack_data, prop_fn, prop_obj, prop_u32,
+    read_slot_obj, unpack_op, unpack_slot, webidl_cb,
 };
 
-use super::v8_util::define_hidden_live_accessor;
+crate::webidl::v8_util::ext_refs!(=>
+    cb_plugin_ctor, cb_wm_prop_get, cb_plugin_item, cb_plugin_named_item, cb_mime_ctor,
+    cb_named_arr_ctor, cb_arr_length_get, cb_arr_named_item, cb_build_pdf_persona,
+    cb_state_prop_get, cb_state_prop_set,
+);
 
 fn def_data_prop(
     scope: &mut v8::PinScope<'_, '_>,
@@ -108,34 +81,30 @@ webidl_cb!(fn cb_plugin_ctor(scope, global, args) {
     wm_set(scope, wm, this.into(), st.into());
 });
 
-fn read_wm_prop(info: *const FunctionCallbackInfo, prop: &str) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
+const WM_PROPS: &[&str] = &[
+    "name",
+    "filename",
+    "description",
+    "length",
+    "type",
+    "suffixes",
+    "enabledPlugin",
+];
+
+webidl_cb!(fn cb_wm_prop_get(scope, global, args, mut rv) {
+    let packed = args.data().int32_value(scope).unwrap_or(-1);
+    let slot = unpack_slot(packed);
+    let Some(&prop) = WM_PROPS.get(unpack_op(packed) as usize) else {
+        return;
+    };
     if let Some(val) = read_slot_obj(scope, global, slot)
         .and_then(|wm| wm_get(scope, wm, args.this().into()))
         .and_then(as_obj)
         .and_then(|st| get_prop(scope, st, prop))
     {
-        ReturnValue::from_function_callback_info(info).set(val);
+        rv.set(val);
     }
-}
-
-unsafe extern "C" fn cb_plugin_name_get(info: *const FunctionCallbackInfo) {
-    read_wm_prop(info, "name");
-}
-unsafe extern "C" fn cb_plugin_filename_get(info: *const FunctionCallbackInfo) {
-    read_wm_prop(info, "filename");
-}
-unsafe extern "C" fn cb_plugin_desc_get(info: *const FunctionCallbackInfo) {
-    read_wm_prop(info, "description");
-}
-unsafe extern "C" fn cb_plugin_length_get(info: *const FunctionCallbackInfo) {
-    read_wm_prop(info, "length");
-}
+});
 
 webidl_cb!(fn cb_plugin_item(scope, args, mut rv) {
     let Some(idx) = args.get(0).uint32_value(scope) else {
@@ -179,26 +148,10 @@ webidl_cb!(fn cb_mime_ctor(scope, global, args) {
     wm_set(scope, wm, args.this().into(), st.into());
 });
 
-unsafe extern "C" fn cb_mime_type_get(info: *const FunctionCallbackInfo) {
-    read_wm_prop(info, "type");
-}
-unsafe extern "C" fn cb_mime_desc_get(info: *const FunctionCallbackInfo) {
-    read_wm_prop(info, "description");
-}
-unsafe extern "C" fn cb_mime_suffixes_get(info: *const FunctionCallbackInfo) {
-    read_wm_prop(info, "suffixes");
-}
-unsafe extern "C" fn cb_mime_enabled_get(info: *const FunctionCallbackInfo) {
-    read_wm_prop(info, "enabledPlugin");
-}
-
-fn init_named_array_ctor(info: *const FunctionCallbackInfo, key_prop: &str) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
+webidl_cb!(fn cb_named_arr_ctor(scope, global, args) {
+    let packed = args.data().int32_value(scope).unwrap_or(-1);
+    let slot = unpack_slot(packed);
+    let key_prop = if unpack_op(packed) == 0 { "name" } else { "type" };
     let Some(wm) = read_slot_obj(scope, global, slot) else {
         return;
     };
@@ -223,52 +176,22 @@ fn init_named_array_ctor(info: *const FunctionCallbackInfo, key_prop: &str) {
         }
     }
     wm_set(scope, wm, this.into(), arr.into());
-}
+});
 
-unsafe extern "C" fn cb_plugin_arr_ctor(info: *const FunctionCallbackInfo) {
-    init_named_array_ctor(info, "name");
-}
-unsafe extern "C" fn cb_mime_arr_ctor(info: *const FunctionCallbackInfo) {
-    init_named_array_ctor(info, "type");
-}
-
-fn arr_length_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_arr_length_get(scope, global, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let len = read_slot_obj(scope, global, slot)
         .and_then(|wm| wm_get(scope, wm, args.this().into()))
         .and_then(as_arr)
         .map(|a| a.length())
         .unwrap_or(0);
-    ReturnValue::from_function_callback_info(info)
-        .set(v8::Integer::new_from_unsigned(scope, len).into());
-}
+    rv.set(v8::Integer::new_from_unsigned(scope, len).into());
+});
 
-unsafe extern "C" fn cb_plugin_arr_length_get(info: *const FunctionCallbackInfo) {
-    arr_length_get(info);
-}
-unsafe extern "C" fn cb_mime_arr_length_get(info: *const FunctionCallbackInfo) {
-    arr_length_get(info);
-}
-
-unsafe extern "C" fn cb_plugin_arr_item(info: *const FunctionCallbackInfo) {
-    cb_plugin_item(info);
-}
-unsafe extern "C" fn cb_mime_arr_item(info: *const FunctionCallbackInfo) {
-    cb_plugin_item(info);
-}
-
-fn arr_named_item(info: *const FunctionCallbackInfo, key_prop: &str) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
+webidl_cb!(fn cb_arr_named_item(scope, global, args, mut rv) {
+    let packed = args.data().int32_value(scope).unwrap_or(-1);
+    let slot = unpack_slot(packed);
+    let key_prop = if unpack_op(packed) == 0 { "name" } else { "type" };
     let needle = args.get(0);
     if let Some(arr) = read_slot_obj(scope, global, slot)
         .and_then(|wm| wm_get(scope, wm, args.this().into()))
@@ -278,23 +201,15 @@ fn arr_named_item(info: *const FunctionCallbackInfo, key_prop: &str) {
             if let Some(item) = idx_obj(scope, arr, i) {
                 if let Some(kv) = get_prop(scope, item, key_prop) {
                     if kv.strict_equals(needle) {
-                        ReturnValue::from_function_callback_info(info).set(item.into());
+                        rv.set(item.into());
                         return;
                     }
                 }
             }
         }
     }
-    ReturnValue::from_function_callback_info(info).set(v8::null(scope).into());
-}
-
-unsafe extern "C" fn cb_plugin_arr_named_item(info: *const FunctionCallbackInfo) {
-    arr_named_item(info, "name");
-}
-unsafe extern "C" fn cb_mime_arr_named_item(info: *const FunctionCallbackInfo) {
-    arr_named_item(info, "type");
-}
-unsafe extern "C" fn cb_plugin_arr_refresh(_info: *const v8::FunctionCallbackInfo) {}
+    rv.set_null();
+});
 
 webidl_cb!(fn cb_build_pdf_persona(scope, global, args) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
@@ -373,30 +288,19 @@ webidl_cb!(fn cb_build_pdf_persona(scope, global, args) {
     set_prop(scope, state, "plugins", plugins_inst.into());
 });
 
-webidl_cb!(fn cb_plugins_inst_get(scope, global, args, mut rv) {
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
-    let out = read_slot_obj(scope, global, slot)
-        .and_then(|st| get_prop(scope, st, "plugins"))
+webidl_cb!(fn cb_state_prop_get(scope, global, args, mut rv) {
+    let packed = args.data().int32_value(scope).unwrap_or(-1);
+    let prop = if unpack_op(packed) == 0 { "plugins" } else { "mimes" };
+    let out = read_slot_obj(scope, global, unpack_slot(packed))
+        .and_then(|st| get_prop(scope, st, prop))
         .unwrap_or_else(|| v8::null(scope).into());
     rv.set(out);
 });
-webidl_cb!(fn cb_plugins_inst_set(scope, global, args) {
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
-    if let Some(st) = read_slot_obj(scope, global, slot) {
-        set_prop(scope, st, "plugins", args.get(0));
-    }
-});
-webidl_cb!(fn cb_mimes_inst_get(scope, global, args, mut rv) {
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
-    let out = read_slot_obj(scope, global, slot)
-        .and_then(|st| get_prop(scope, st, "mimes"))
-        .unwrap_or_else(|| v8::null(scope).into());
-    rv.set(out);
-});
-webidl_cb!(fn cb_mimes_inst_set(scope, global, args) {
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
-    if let Some(st) = read_slot_obj(scope, global, slot) {
-        set_prop(scope, st, "mimes", args.get(0));
+webidl_cb!(fn cb_state_prop_set(scope, global, args) {
+    let packed = args.data().int32_value(scope).unwrap_or(-1);
+    let prop = if unpack_op(packed) == 0 { "plugins" } else { "mimes" };
+    if let Some(st) = read_slot_obj(scope, global, unpack_slot(packed)) {
+        set_prop(scope, st, prop, args.get(0));
     }
 });
 
@@ -426,24 +330,15 @@ pub fn install_plugins(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Objec
     // Plugin
     let plugin_ctor = mk_ctor(scope, cb_plugin_ctor, "Plugin", 4, p_v);
     if let Some(pr) = prop_obj(scope, plugin_ctor.into(), "prototype") {
-        def_acc_data(scope, pr, "name", cb_plugin_name_get, None, Some(p_v));
-        def_acc_data(
-            scope,
-            pr,
-            "filename",
-            cb_plugin_filename_get,
-            None,
-            Some(p_v),
-        );
-        def_acc_data(
-            scope,
-            pr,
-            "description",
-            cb_plugin_desc_get,
-            None,
-            Some(p_v),
-        );
-        def_acc_data(scope, pr, "length", cb_plugin_length_get, None, Some(p_v));
+        for (prop, op) in [
+            ("name", 0),
+            ("filename", 1),
+            ("description", 2),
+            ("length", 3),
+        ] {
+            let dv: Local<v8::Value> = v8::Integer::new(scope, pack_data(p_idx, op)).into();
+            def_acc_data(scope, pr, prop, cb_wm_prop_get, None, Some(dv));
+        }
         define_method_on(scope, pr, "item", cb_plugin_item, 1, None);
         define_method_on(scope, pr, "namedItem", cb_plugin_named_item, 1, None);
         set_to_string_tag_data(scope, pr, "Plugin");
@@ -453,69 +348,37 @@ pub fn install_plugins(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Objec
     // MimeType
     let mime_ctor = mk_ctor(scope, cb_mime_ctor, "MimeType", 4, m_v);
     if let Some(pr) = prop_obj(scope, mime_ctor.into(), "prototype") {
-        def_acc_data(scope, pr, "type", cb_mime_type_get, None, Some(m_v));
-        def_acc_data(scope, pr, "description", cb_mime_desc_get, None, Some(m_v));
-        def_acc_data(scope, pr, "suffixes", cb_mime_suffixes_get, None, Some(m_v));
-        def_acc_data(
-            scope,
-            pr,
-            "enabledPlugin",
-            cb_mime_enabled_get,
-            None,
-            Some(m_v),
-        );
+        for (prop, op) in [
+            ("type", 4),
+            ("description", 2),
+            ("suffixes", 5),
+            ("enabledPlugin", 6),
+        ] {
+            let dv: Local<v8::Value> = v8::Integer::new(scope, pack_data(m_idx, op)).into();
+            def_acc_data(scope, pr, prop, cb_wm_prop_get, None, Some(dv));
+        }
         set_to_string_tag_data(scope, pr, "MimeType");
     }
     set_prop(scope, global, "MimeType", mime_ctor.into());
 
-    // PluginArray
-    let pa_ctor = mk_ctor(scope, cb_plugin_arr_ctor, "PluginArray", 0, pa_v);
-    if let Some(pr) = prop_obj(scope, pa_ctor.into(), "prototype") {
-        def_acc_data(
-            scope,
-            pr,
-            "length",
-            cb_plugin_arr_length_get,
-            None,
-            Some(pa_v),
-        );
-        define_method_on(scope, pr, "item", cb_plugin_arr_item, 1, None);
-        define_method_on(
-            scope,
-            pr,
-            "namedItem",
-            cb_plugin_arr_named_item,
-            1,
-            Some(pa_v),
-        );
-        define_method_on(scope, pr, "refresh", cb_plugin_arr_refresh, 0, None);
-        set_to_string_tag_data(scope, pr, "PluginArray");
+    // PluginArray & MimeTypeArray
+    for (name, idx, raw_v, op, add_refresh) in [
+        ("PluginArray", pa_idx, pa_v, 0, true),
+        ("MimeTypeArray", ma_idx, ma_v, 1, false),
+    ] {
+        let packed_v: Local<v8::Value> = v8::Integer::new(scope, pack_data(idx, op)).into();
+        let ctor = mk_ctor(scope, cb_named_arr_ctor, name, 0, packed_v);
+        if let Some(pr) = prop_obj(scope, ctor.into(), "prototype") {
+            def_acc_data(scope, pr, "length", cb_arr_length_get, None, Some(raw_v));
+            define_method_on(scope, pr, "item", cb_plugin_item, 1, None);
+            define_method_on(scope, pr, "namedItem", cb_arr_named_item, 1, Some(packed_v));
+            if add_refresh {
+                define_method_on(scope, pr, "refresh", super::v8_util::cb_noop, 0, None);
+            }
+            set_to_string_tag_data(scope, pr, name);
+        }
+        set_prop(scope, global, name, ctor.into());
     }
-    set_prop(scope, global, "PluginArray", pa_ctor.into());
-
-    // MimeTypeArray
-    let ma_ctor = mk_ctor(scope, cb_mime_arr_ctor, "MimeTypeArray", 0, ma_v);
-    if let Some(pr) = prop_obj(scope, ma_ctor.into(), "prototype") {
-        def_acc_data(
-            scope,
-            pr,
-            "length",
-            cb_mime_arr_length_get,
-            None,
-            Some(ma_v),
-        );
-        define_method_on(scope, pr, "item", cb_mime_arr_item, 1, None);
-        define_method_on(
-            scope,
-            pr,
-            "namedItem",
-            cb_mime_arr_named_item,
-            1,
-            Some(ma_v),
-        );
-        set_to_string_tag_data(scope, pr, "MimeTypeArray");
-    }
-    set_prop(scope, global, "MimeTypeArray", ma_ctor.into());
 
     let state = v8::Object::new(scope);
     let null_v = v8::null(scope);
@@ -533,20 +396,22 @@ pub fn install_plugins(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Objec
         state_v,
     );
     install_hidden_val(scope, global, "__ditingBuildPdfPersona", f_build.into());
+    let p_state_v: Local<v8::Value> = v8::Integer::new(scope, pack_data(state_idx, 0)).into();
+    let m_state_v: Local<v8::Value> = v8::Integer::new(scope, pack_data(state_idx, 1)).into();
     define_hidden_live_accessor(
         scope,
         global,
         "_pluginsInst",
-        cb_plugins_inst_get,
-        cb_plugins_inst_set,
-        state_v,
+        cb_state_prop_get,
+        cb_state_prop_set,
+        p_state_v,
     );
     define_hidden_live_accessor(
         scope,
         global,
         "_mimeTypesInst",
-        cb_mimes_inst_get,
-        cb_mimes_inst_set,
-        state_v,
+        cb_state_prop_get,
+        cb_state_prop_set,
+        m_state_v,
     );
 }

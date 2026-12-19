@@ -10,22 +10,13 @@ use super::convert::{throw_dom_exception, throw_type_error};
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_ctor, mk_fn};
 use super::event_hooks_d1j::is_instance_of_ctor;
 use super::fetch_helpers_d1j::read_bytes_from_val;
-use super::finalize_window::{wm_get, wm_set, RawCb};
+use super::finalize_window::{wm_get, wm_set};
 use super::tail_dom_canvas::{alloc_patch_slot, new_wm};
 
-pub(crate) fn websocket_d1k_external_refs() -> [RawCb; 9] {
-    [
-        cb_ws_ctor,
-        cb_ws_acc_get,
-        cb_ws_acc_set,
-        cb_ws_send,
-        cb_ws_close,
-        cb_ws_open_kick,
-        cb_ws_open_then,
-        cb_ws_pump_step,
-        cb_ws_buffered_drain,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_ws_ctor, cb_ws_acc_get, cb_ws_acc_set, cb_ws_send, cb_ws_close, cb_ws_open_kick,
+    cb_ws_open_then, cb_ws_pump_step, cb_ws_buffered_drain,
+);
 
 // Shared slot layout (Array len 2):
 // 0: ws_state WeakMap (WebSocket -> Array[url, readyState, bufferedAmount, binaryType, extensions, protocol, onopen, onmessage, onerror, onclose, id, terminal, sendQueue, cdpId, drainGen])
@@ -1272,7 +1263,6 @@ pub fn install_websocket(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
     let f_send = mk_fn(scope, cb_ws_send, "send", 1, slot_v);
     set_prop(scope, proto, "close", f_close.into());
     set_prop(scope, proto, "send", f_send.into());
-    super::finalize_ladders::mark_self_arity(scope, f_send, "WebSocket", "send", 1, false);
     if let Some(et_ctor) = prop_obj(scope, global, "EventTarget") {
         let _ = ctor.set_prototype(scope, et_ctor.into());
     }

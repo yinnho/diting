@@ -29,18 +29,10 @@ use super::v8_util::{
     webidl_cb,
 };
 
-pub(crate) fn streams_byob_external_refs() -> [RawCb; 8] {
-    [
-        cb_byte_ctrl_ctor,
-        cb_byte_ctrl_byob_req_get,
-        cb_byte_ctrl_desired,
-        cb_byte_ctrl_method,
-        cb_byob_req_ctor,
-        cb_byob_req_view_get,
-        cb_byob_req_method,
-        cb_byob_reader_ctor,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_byte_ctrl_ctor, cb_byte_ctrl_byob_req_get, cb_byte_ctrl_desired, cb_byte_ctrl_method,
+    cb_byob_req_ctor, cb_byob_req_view_get, cb_byob_req_method, cb_byob_reader_ctor,
+);
 
 // Pull-into descriptor Array layout (len 10), stored in `rec[21]`:
 // 0: buffer (ArrayBuffer, transferred)

@@ -16,8 +16,8 @@
 use super::blob_form_d1e::{get_prop, set_prop, v8_str};
 use super::convert::throw_dom_exception;
 use super::css_rules_keyframes_d1m::{
-    build_keyframe, css_rules_keyframes_external_refs, parse_import_layer_name_strict,
-    sync_keyframes_indices, validate_and_norm_key_text, validate_and_norm_selector_via_op,
+    build_keyframe, parse_import_layer_name_strict, sync_keyframes_indices,
+    validate_and_norm_key_text, validate_and_norm_selector_via_op,
 };
 use super::css_rules_parse_d1m::{
     collapse_ws, cs_valid_decl_head, escape_css_string, has_named_ns_prefix,
@@ -30,7 +30,9 @@ use super::css_rules_sheet_d1m::{
     cb_cs_get, cb_cs_set, cb_global_helper, cb_list_op, cb_media_list_op, cb_sheet_method,
     sync_media_list_indices,
 };
-use super::finalize_window::RawCb;
+pub(super) use super::finalize_window::wm_set;
+pub(super) use super::v8_util::wm_get_obj as wm_get;
+pub(super) use super::v8_util::{pack_data, unpack_op, unpack_slot};
 use v8::Local;
 
 pub(super) use super::v8_util::alloc_slot;
@@ -39,8 +41,8 @@ pub(super) use super::v8_util::get_slot;
 
 pub(super) use super::v8_util::mk_i32_fn as mk_fn;
 use super::v8_util::{
-    as_arr, as_fn, as_obj, idx_obj, prop_arr, prop_fn, prop_obj, prop_str_lossy, prop_u32,
-    set_prop_i32, set_prop_str, webidl_cb,
+    as_arr, as_fn, as_obj, idx_obj, prop_arr, prop_obj, prop_str_lossy, prop_u32, set_prop_i32,
+    set_prop_str, webidl_cb,
 };
 
 // State array inside slot:
@@ -53,37 +55,10 @@ pub(super) const ST_RULELIST_WM: u32 = 1;
 pub(super) const ST_MEDIALIST_WM: u32 = 2;
 pub(super) const ST_RULELIST_REV_WM: u32 = 3;
 
-// Pack (slot, op) into a 30-bit Smi: (slot << 7) | (op & 0x7F)
-#[inline]
-pub(super) fn pack_data(slot: i32, op: i32) -> i32 {
-    (slot << 7) | (op & 0x7F)
-}
-
-#[inline]
-pub(super) fn unpack_slot(packed: i32) -> i32 {
-    packed >> 7
-}
-
-#[inline]
-pub(super) fn unpack_op(packed: i32) -> i32 {
-    packed & 0x7F
-}
-
-pub(crate) fn css_rules_d1m_external_refs() -> [RawCb; 10] {
-    let kf = css_rules_keyframes_external_refs();
-    [
-        cb_rule_get,
-        cb_rule_set,
-        cb_cs_get,
-        cb_cs_set,
-        cb_sheet_method,
-        cb_list_op,
-        cb_media_list_op,
-        cb_global_helper,
-        kf[0],
-        kf[1],
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_rule_get, cb_rule_set, cb_cs_get, cb_cs_set, cb_sheet_method, cb_list_op,
+    cb_media_list_op, cb_global_helper,
+);
 
 pub(super) fn get_wm<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -93,27 +68,6 @@ pub(super) fn get_wm<'s>(
 ) -> Option<Local<'s, v8::Object>> {
     let st = get_slot(scope, global, slot).and_then(as_arr)?;
     idx_obj(scope, st, idx)
-}
-
-pub(super) fn wm_get<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    wm: Local<'_, v8::Object>,
-    key: Local<'_, v8::Value>,
-) -> Option<Local<'s, v8::Object>> {
-    let f = prop_fn(scope, wm, "get")?;
-    let val = f.call(scope, wm.into(), &[key])?;
-    as_obj(val)
-}
-
-fn wm_set(
-    scope: &mut v8::PinScope<'_, '_>,
-    wm: Local<v8::Object>,
-    key: Local<v8::Value>,
-    val: Local<v8::Value>,
-) {
-    if let Some(f) = prop_fn(scope, wm, "set") {
-        let _ = f.call(scope, wm.into(), &[key, val]);
-    }
 }
 
 const PRIV_RULE_REC: &str = "diting:css_rule_rec";

@@ -7,25 +7,16 @@ use v8::{self, Local};
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::clone_helpers_d1h::cb_structured_clone;
 use super::dom_wrap_sel_d1h::{mk_ctor, mk_fn};
-use super::finalize_window::RawCb;
 
 pub use super::clone_helpers_d1h::install_structured_clone;
 pub(crate) use super::clone_helpers_d1h::{
     structured_clone_value, structured_clone_with_transfer_ports,
 };
 
-pub(crate) fn clone_worker_d1h_external_refs() -> [RawCb; 8] {
-    [
-        cb_structured_clone,
-        cb_sw_ctor,
-        cb_sw_then_preload,
-        cb_sw_then_return_code,
-        cb_sw_then_run,
-        cb_sw_scope_add,
-        cb_sw_scope_remove,
-        cb_sw_scope_close,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_structured_clone, cb_sw_ctor, cb_sw_then_preload, cb_sw_then_return_code, cb_sw_then_run,
+    cb_sw_scope_add, cb_sw_scope_remove, cb_sw_scope_close,
+);
 
 // ============================================================================
 // 2. sharedworker.js

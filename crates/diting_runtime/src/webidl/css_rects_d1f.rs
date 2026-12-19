@@ -13,15 +13,10 @@ use super::convert::{throw_dom_exception, throw_type_error};
 use super::finalize_window::{make_native_fn, RawCb};
 use super::tail_dom_canvas::{alloc_patch_slot, proto_of, read_patch_slot};
 
-pub(crate) fn css_rects_d1f_external_refs() -> [RawCb; 5] {
-    [
-        cb_custom_prop_initial,
-        cb_css_register_property,
-        cb_el_get_client_rects,
-        cb_range_get_client_rects,
-        cb_range_get_bounding_client_rect,
-    ]
-}
+crate::webidl::v8_util::ext_refs!(=>
+    cb_custom_prop_initial, cb_css_register_property, cb_el_get_client_rects,
+    cb_range_get_client_rects, cb_range_get_bounding_client_rect,
+);
 
 use super::v8_util::{
     as_arr, as_fn, as_map, as_obj, idx_f64, mark_native_val as mark_native, prop_bool, prop_f64,
@@ -203,55 +198,9 @@ fn parse_syntax(s: &str) -> Option<ParsedSyntax<'_>> {
     Some(ParsedSyntax::Alts(alts))
 }
 
-fn split_top_level_commas(s: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut depth = 0i32;
-    let mut start = 0usize;
-    for (i, c) in s.char_indices() {
-        match c {
-            '(' => depth += 1,
-            ')' => depth = (depth - 1).max(0),
-            ',' if depth == 0 => {
-                out.push(s[start..i].trim());
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    out.push(s[start..].trim());
-    out
-}
-
-fn split_top_level_ws(s: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut depth = 0i32;
-    let mut start: Option<usize> = None;
-    for (i, c) in s.char_indices() {
-        match c {
-            '(' => {
-                depth += 1;
-                if start.is_none() {
-                    start = Some(i);
-                }
-            }
-            ')' => depth = (depth - 1).max(0),
-            c if depth == 0 && c.is_whitespace() => {
-                if let Some(st) = start.take() {
-                    out.push(&s[st..i]);
-                }
-            }
-            _ => {
-                if start.is_none() {
-                    start = Some(i);
-                }
-            }
-        }
-    }
-    if let Some(st) = start {
-        out.push(&s[st..]);
-    }
-    out
-}
+use super::anim_val_d2::{
+    split_top_commas as split_top_level_commas, split_top_ws as split_top_level_ws,
+};
 
 fn matches_syntax(alts: &[SyntaxAlt<'_>], value: &str) -> bool {
     let m = syntax_matchers();
