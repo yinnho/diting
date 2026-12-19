@@ -9,7 +9,6 @@ use v8::{self, FunctionCallbackArguments, Local};
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::convert::throw_type_error;
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_ctor, mk_fn};
-use super::finalize_window::{wm_get, wm_set};
 use super::streams_byob_d1k::{
     install_byob_interfaces, maybe_setup_auto_allocate, try_fill_byob_from_enqueue,
 };
@@ -31,7 +30,7 @@ use super::streams_wt_d1k::{
     cb_ts_ctrl_member, cb_ws_ctor, cb_ws_ctrl_ctor, cb_ws_ctrl_error, cb_ws_ctrl_signal,
     cb_ws_locked, cb_ws_method, install_writable_transform,
 };
-use super::tail_dom_canvas::{alloc_patch_slot, new_wm};
+use super::tail_dom_canvas::alloc_patch_slot;
 
 crate::webidl::v8_util::ext_refs!(=>
     cb_rs_ctor, cb_rs_locked, cb_rs_method, cb_rs_ctrl_ctor, cb_rs_ctrl_desired,
@@ -210,19 +209,18 @@ pub(crate) fn is_rs_disturbed(
 }
 
 use super::v8_util::{
-    as_arr, as_fn, as_obj, idx_arr, idx_bool, idx_f64, idx_fn, idx_i32, idx_obj, idx_u32, prop_obj,
-    read_slot_arr as st_arr, webidl_cb,
+    as_arr, as_fn, as_obj, idx_arr, idx_bool, idx_f64, idx_fn, idx_i32, idx_obj, idx_u32, priv_get,
+    priv_get_obj, priv_set, prop_obj, read_slot_arr as st_arr, webidl_cb,
 };
 
-pub(crate) fn st_wm<'s>(
+pub(crate) const PRIV_RS_AUX: &[u8] = b"diting#rs_aux";
+pub(crate) const PRIV_WS_REC: &[u8] = b"diting#ws_rec";
+
+pub(crate) fn ws_stream_rec<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    slot: i32,
-    idx: u32,
-) -> Option<Local<'s, v8::Object>> {
-    st_arr(scope, global, slot)
-        .and_then(|a| a.get_index(scope, idx))
-        .and_then(as_obj)
+    stream: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Array>> {
+    priv_get(scope, stream, PRIV_WS_REC).and_then(as_arr)
 }
 
 pub(crate) fn st_ctor<'s>(
@@ -238,23 +236,21 @@ pub(crate) fn st_ctor<'s>(
 
 pub(crate) fn rs_rec<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    slot: i32,
+    _global: Local<'_, v8::Object>,
+    _slot: i32,
     stream: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Array>> {
-    let wm = st_wm(scope, global, slot, 0)?;
-    wm_get(scope, wm, stream.into()).and_then(as_arr)
+    rs_rec_priv(scope, stream)
 }
 
 pub(crate) fn rs_from_aux<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    slot: i32,
+    _global: Local<'_, v8::Object>,
+    _slot: i32,
     aux: Local<'_, v8::Object>,
 ) -> Option<(Local<'s, v8::Object>, Local<'s, v8::Array>)> {
-    let wm_aux = st_wm(scope, global, slot, 1)?;
-    let stream = wm_get(scope, wm_aux, aux.into()).and_then(as_obj)?;
-    let rec = rs_rec(scope, global, slot, stream)?;
+    let stream = priv_get_obj(scope, aux, PRIV_RS_AUX)?;
+    let rec = rs_rec_priv(scope, stream)?;
     Some((stream, rec))
 }
 
@@ -629,7 +625,6 @@ webidl_cb!(fn cb_rs_ctor(scope, args, mut rv) {
         );
         return;
     }
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     let Some((hwm_opt, size_opt)) =
         convert_queuing_strategy_idl(scope, args.get(1), "ReadableStream", 2)
@@ -811,13 +806,7 @@ webidl_cb!(fn cb_rs_ctor(scope, args, mut rv) {
     rec.set_index(scope, 23, nv.into());
     let pk = rs_rec_priv_key(scope);
     let _ = this.set_private(scope, pk, rec.into());
-
-    if let (Some(wm_rs), Some(wm_aux)) =
-        (st_wm(scope, global, slot, 0), st_wm(scope, global, slot, 1))
-    {
-        wm_set(scope, wm_rs, this.into(), rec.into());
-        wm_set(scope, wm_aux, ctrl.into(), this.into());
-    }
+    priv_set(scope, ctrl, PRIV_RS_AUX, this.into());
 
     let start_ret = if let Some(sf) = start_fn {
         let Some(sr) = sf.call(scope, source.into(), &[ctrl.into()]) else {
@@ -856,7 +845,7 @@ webidl_cb!(fn cb_rs_locked(scope, args, mut rv) {
 pub(crate) fn rs_create_reader<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
-    slot: i32,
+    _slot: i32,
     this: Local<'_, v8::Object>,
     rec: Local<'_, v8::Array>,
     is_byob: bool,
@@ -893,9 +882,7 @@ pub(crate) fn rs_create_reader<'s>(
         reader.set_prototype(scope, p);
     }
     reader_cache_closed(scope, reader, rec);
-    if let Some(wm_aux) = st_wm(scope, global, slot, 1) {
-        wm_set(scope, wm_aux, reader.into(), this.into());
-    }
+    priv_set(scope, reader, PRIV_RS_AUX, this.into());
     Some(reader)
 }
 
@@ -996,12 +983,8 @@ webidl_cb!(fn cb_rs_method(scope, args, mut rv) {
         // 2: pipeTo(dest, options)
         2 => {
             let dest_v = args.get(0);
-            let ws_rec_opt = as_obj(dest_v).and_then(|d| {
-                st_wm(scope, global, slot, 2)
-                    .and_then(|wm| wm_get(scope, wm, d.into()))
-                    .and_then(as_arr)
-                    .map(|wr| (d, wr))
-            });
+            let ws_rec_opt =
+                as_obj(dest_v).and_then(|d| ws_stream_rec(scope, d).map(|wr| (d, wr)));
             let Some((dest, ws_rec)) = ws_rec_opt else {
                 let msg = v8_str(
                     scope,
@@ -1060,12 +1043,8 @@ webidl_cb!(fn cb_rs_method(scope, args, mut rv) {
             let Some(writable) = tf.get(scope, wk.into()) else {
                 return;
             };
-            let ws_rec_opt = as_obj(writable).and_then(|w| {
-                st_wm(scope, global, slot, 2)
-                    .and_then(|wm| wm_get(scope, wm, w.into()))
-                    .and_then(as_arr)
-                    .map(|wr| (w, wr))
-            });
+            let ws_rec_opt =
+                as_obj(writable).and_then(|w| ws_stream_rec(scope, w).map(|wr| (w, wr)));
             let Some((dest, ws_rec)) = ws_rec_opt else {
                 throw_type_error(
                     scope,
@@ -1143,18 +1122,14 @@ webidl_cb!(fn cb_rs_method(scope, args, mut rv) {
 
 pub fn install_streams(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     let state = v8::Array::new(scope, 7);
-    let wm0 = new_wm(scope, global).unwrap();
-    let wm1 = new_wm(scope, global).unwrap();
-    let wm2 = new_wm(scope, global).unwrap();
-    let wm5 = new_wm(scope, global).unwrap();
     let undef: Local<v8::Value> = v8::undefined(scope).into();
     let async_iter_proto = create_rs_async_iter_proto(scope);
-    state.set_index(scope, 0, wm0.into());
-    state.set_index(scope, 1, wm1.into());
-    state.set_index(scope, 2, wm2.into());
+    state.set_index(scope, 0, undef);
+    state.set_index(scope, 1, undef);
+    state.set_index(scope, 2, undef);
     state.set_index(scope, 3, undef);
     state.set_index(scope, 4, undef);
-    state.set_index(scope, 5, wm5.into());
+    state.set_index(scope, 5, undef);
     state.set_index(scope, 6, async_iter_proto.into());
     let slot = alloc_patch_slot(scope, global, state.into());
     let slot_v: Local<v8::Value> = v8::Integer::new(scope, slot).into();

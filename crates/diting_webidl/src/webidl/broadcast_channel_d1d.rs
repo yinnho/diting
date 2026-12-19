@@ -5,21 +5,22 @@ use super::async_shims_d1d::{call_acc_helper, call_def_hidden, call_hide_own};
 use super::blob_form_d1e::{call_global, call_method, v8_str};
 use super::convert::{fail, illegal_invocation, throw_dom_exception, throw_type_error};
 use super::finalize::obj_helpers;
-use super::finalize_window::{
-    alloc_patch_slot as alloc_win_slot, define_accessor as define_win_acc, make_native_fn,
-    read_patch_slot as read_win_slot, wm_get, wm_set, RawCb,
-};
+use super::finalize_window::{define_accessor as define_win_acc, make_native_fn, RawCb};
 use super::intersection_api::observer_cache::{
     current_ro_stamp, is_node_in_other_doc, RoPassCache,
 };
 use super::tail_chrome157::make_ctor;
-use super::tail_dom_canvas::{alloc_patch_slot, new_wm, read_patch_slot};
+use super::tail_dom_canvas::{alloc_patch_slot, read_patch_slot};
 use super::v8_util::{
-    as_arr, as_fn, as_map, as_obj, as_set, idx_arr, idx_bool, idx_obj, idx_str, idx_u32, istr,
-    priv_key as ro_priv_key, prop_bool, prop_fn, prop_obj, prop_set, webidl_cb,
+    as_arr, as_fn, as_map, as_obj, as_set, idx_arr, idx_bool, idx_obj, idx_str, istr, priv_get,
+    priv_has, priv_key as ro_priv_key, priv_set, prop_bool, prop_fn, prop_obj, prop_set, webidl_cb,
 };
 use super::value_families::{build_iface, is_instance_of_global, parse_optional_dict, seal_iface};
 use v8::{Local, Name, PropertyAttribute};
+
+pub(super) const PRIV_ROE_VALS: &[u8] = b"diting#roe_vals";
+pub(super) const PRIV_ROS_VALS: &[u8] = b"diting#ros_vals";
+const PRIV_RO_WIRED: &[u8] = b"diting#ro_wired";
 
 // ---------------------------------------------------------------------------
 // 3. resize_observer.js (ResizeObserver + ResizeObserverEntry + ResizeObserverSize)
@@ -87,17 +88,18 @@ webidl_cb!(pub(super) fn cb_ros_illegal_ctor(scope, args) {
     fail(scope, "Illegal constructor", pre);
 });
 
+// data: 0..=4 ResizeObserverEntry prop index, 100..=101 ResizeObserverSize prop index
 webidl_cb!(pub(super) fn cb_roe_get(scope, args, mut rv) {
-    let Some(data) = read_win_slot(scope, args.data()).and_then(as_arr) else {
+    let raw = args.data().int32_value(scope).unwrap_or(-1);
+    let (pk, idx) = if raw >= 100 {
+        (PRIV_ROS_VALS, (raw - 100) as u32)
+    } else if raw >= 0 {
+        (PRIV_ROE_VALS, raw as u32)
+    } else {
         illegal_invocation(scope);
         return;
     };
-    let Some(wm) = idx_obj(scope, data, 0) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let idx = idx_u32(scope, data, 1).unwrap_or(0);
-    let Some(vals) = wm_get(scope, wm, args.this().into()).and_then(as_arr) else {
+    let Some(vals) = priv_get(scope, args.this(), pk).and_then(as_arr) else {
         illegal_invocation(scope);
         return;
     };
@@ -151,9 +153,6 @@ fn ensure_ro_mo_wired(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object
     let Some(ctx) = ro_ctx(scope, global) else {
         return;
     };
-    let Some(wired_wm) = idx_obj(scope, ctx, 5) else {
-        return;
-    };
     let Some(doc) = prop_obj(scope, global, "document") else {
         return;
     };
@@ -162,7 +161,7 @@ fn ensure_ro_mo_wired(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object
     else {
         return;
     };
-    if wm_get(scope, wired_wm, root_node.into()).is_some_and(|v| !v.is_undefined()) {
+    if priv_has(scope, root_node, PRIV_RO_WIRED) {
         return;
     }
     let Some(mo_ctor) = prop_fn(scope, global, "MutationObserver") else {
@@ -187,7 +186,7 @@ fn ensure_ro_mo_wired(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object
         let _ = opts.set(tc, ks.into(), tr);
     }
     let _ = call_method(tc, mo, "observe", &[root_node.into(), opts.into()]);
-    wm_set(tc, wired_wm, root_node.into(), tr);
+    priv_set(tc, root_node, PRIV_RO_WIRED, tr);
 }
 
 webidl_cb!(pub(super) fn cb_ro_mo_cb(scope, args) {
@@ -241,14 +240,12 @@ webidl_cb!(pub(super) fn cb_ro_ctor(scope, args) {
         let ks = v8_str(scope, k);
         this.set(scope, ks.into(), v);
     }
-    if let Some(sent) = new_wm(scope, global) {
-        let k = v8_str(scope, "_sent");
-        this.set(scope, k.into(), sent.into());
-    }
-    if let Some(boxes) = new_wm(scope, global) {
-        let k = v8_str(scope, "_boxes");
-        this.set(scope, k.into(), boxes.into());
-    }
+    let sent = v8::Map::new(scope);
+    let k = v8_str(scope, "_sent");
+    this.set(scope, k.into(), sent.into());
+    let boxes = v8::Map::new(scope);
+    let k = v8_str(scope, "_boxes");
+    this.set(scope, k.into(), boxes.into());
     call_hide_own(scope, global, this.into());
 });
 
@@ -509,9 +506,9 @@ webidl_cb!(pub(super) fn cb_ro_observe(scope, args) {
     } else {
         let _ = targets.add(scope, el.into());
     }
-    if let Some(boxes) = prop_obj(scope, this, "_boxes") {
+    if let Some(boxes) = prop_obj(scope, this, "_boxes").and_then(as_map) {
         let bsv = v8_str(scope, &box_mode);
-        wm_set(scope, boxes, el.into(), bsv.into());
+        let _ = boxes.set(scope, el.into(), bsv.into());
     }
     if let Some(pending) = prop_set(scope, this, "_pending") {
         let _ = pending.add(scope, el.into());
@@ -598,11 +595,10 @@ webidl_cb!(pub(super) fn cb_ro_disconnect(scope, global, args) {
     if let Some(pending) = prop_set(scope, this, "_pending") {
         pending.clear();
     }
-    for wm_name in ["_sent", "_boxes"] {
-        if let Some(wm) = new_wm(scope, global) {
-            let k = v8_str(scope, wm_name);
-            this.set(scope, k.into(), wm.into());
-        }
+    for m_name in ["_sent", "_boxes"] {
+        let m = v8::Map::new(scope);
+        let k = v8_str(scope, m_name);
+        this.set(scope, k.into(), m.into());
     }
     ro_set_last_stamp(scope, this, "");
     ro_set_iframe_target(scope, this, false);
@@ -613,15 +609,8 @@ pub fn install_resize_observer(scope: &mut v8::PinScope<'_, '_>, global: Local<v
     let Some(h) = obj_helpers(scope, global) else {
         return;
     };
-    let (Some(entry_wm), Some(size_wm), Some(mo_wm)) = (
-        new_wm(scope, global),
-        new_wm(scope, global),
-        new_wm(scope, global),
-    ) else {
-        return;
-    };
 
-    // ResizeObserverEntry (prototype getters over WeakMap, zero own properties)
+    // ResizeObserverEntry (prototype getters over v8::Private, zero own properties)
     let Some((e_ctor, ep)) = build_iface(
         scope,
         global,
@@ -633,18 +622,15 @@ pub fn install_resize_observer(scope: &mut v8::PinScope<'_, '_>, global: Local<v
         return;
     };
     for (i, &m) in ROE_PROPS.iter().enumerate() {
-        let p = v8::Array::new(scope, 2);
-        p.set_index(scope, 0, entry_wm.into());
-        p.set_index(scope, 1, v8::Integer::new(scope, i as i32).into());
-        let sl = alloc_win_slot(scope, global, p.into());
-        if let Some(gf) = make_native_fn(scope, cb_roe_get, &format!("get {m}"), 0, Some(sl)) {
+        let iv: Local<v8::Value> = v8::Integer::new(scope, i as i32).into();
+        if let Some(gf) = make_native_fn(scope, cb_roe_get, &format!("get {m}"), 0, Some(iv)) {
             let fk: Local<Name> = v8_str(scope, m).into();
             define_win_acc(scope, &h, ep, fk, Some(gf), None, true, true);
         }
     }
     seal_iface(scope, e_ctor, ep);
 
-    // ResizeObserverSize (prototype getters over WeakMap)
+    // ResizeObserverSize (prototype getters over v8::Private)
     let Some((s_ctor, sp)) = build_iface(
         scope,
         global,
@@ -656,25 +642,23 @@ pub fn install_resize_observer(scope: &mut v8::PinScope<'_, '_>, global: Local<v
         return;
     };
     for (i, &m) in ROS_PROPS.iter().enumerate() {
-        let p = v8::Array::new(scope, 2);
-        p.set_index(scope, 0, size_wm.into());
-        p.set_index(scope, 1, v8::Integer::new(scope, i as i32).into());
-        let sl = alloc_win_slot(scope, global, p.into());
-        if let Some(gf) = make_native_fn(scope, cb_roe_get, &format!("get {m}"), 0, Some(sl)) {
+        let iv: Local<v8::Value> = v8::Integer::new(scope, 100 + i as i32).into();
+        if let Some(gf) = make_native_fn(scope, cb_roe_get, &format!("get {m}"), 0, Some(iv)) {
             let fk: Local<Name> = v8_str(scope, m).into();
             define_win_acc(scope, &h, sp, fk, Some(gf), None, true, true);
         }
     }
     seal_iface(scope, s_ctor, sp);
 
-    // Context array: [ep, entry_wm, sp, size_wm, live_arr, mo_wm, raf_queued, last_clean_stamp]
+    // Context array: [ep, null, sp, null, live_arr, null, raf_queued, last_clean_stamp]
+    let nul: Local<v8::Value> = v8::null(scope).into();
     let ctx = v8::Array::new(scope, 8);
     ctx.set_index(scope, 0, ep.into());
-    ctx.set_index(scope, 1, entry_wm.into());
+    ctx.set_index(scope, 1, nul);
     ctx.set_index(scope, 2, sp.into());
-    ctx.set_index(scope, 3, size_wm.into());
+    ctx.set_index(scope, 3, nul);
     ctx.set_index(scope, 4, v8::Array::new(scope, 0).into());
-    ctx.set_index(scope, 5, mo_wm.into());
+    ctx.set_index(scope, 5, nul);
     ctx.set_index(scope, 6, v8::Boolean::new(scope, false).into());
     ctx.set_index(scope, 7, v8::String::empty(scope).into());
     let ck = v8_str(scope, "__diting_ro_ctx");

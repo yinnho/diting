@@ -6,9 +6,8 @@ use v8::{self, FunctionCallbackArguments, Local};
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::crypto_keys_d1p::as_resolver;
 use super::dom_wrap_sel_d1h::mk_fn;
-use super::finalize_window::wm_get;
 use super::streams_byob_d1k::invalidate_byob_request;
-use super::streams_d1k::{cb_stream_runtime_cb, mk_iter_res, st_ctor, st_wm};
+use super::streams_d1k::{cb_stream_runtime_cb, mk_iter_res, st_ctor, ws_stream_rec};
 use super::streams_qs_d1k::{
     convert_queuing_strategy_idl, def_data_prop, extract_high_water_mark, null_proto_obj,
     p_reject_native, p_resolve_then2, p_then1, p_then2, p_to_promise, settle_box_err,
@@ -17,7 +16,7 @@ use super::streams_qs_d1k::{
 use super::streams_reader_d1k::{settle_pending_read_err, settle_pending_read_ok};
 use super::streams_wt_d1k::ws_start_erroring;
 use super::v8_util::{
-    as_arr, as_fn, as_obj, idx_arr, idx_bool, idx_f64, idx_fn, idx_i32, idx_obj, prop_f64, prop_fn,
+    as_fn, as_obj, idx_arr, idx_bool, idx_f64, idx_fn, idx_i32, idx_obj, prop_f64, prop_fn,
     prop_obj, webidl_cb,
 };
 
@@ -331,14 +330,11 @@ fn ts_clear_algorithms(scope: &mut v8::PinScope<'_, '_>, rc_box: Local<'_, v8::A
 
 fn ts_get_ws_rec<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     rc_box: Local<'_, v8::Array>,
 ) -> Option<Local<'s, v8::Array>> {
-    let slot = idx_i32(scope, rc_box, 2).unwrap_or(-1);
     let writable = idx_obj(scope, rc_box, 1)?;
-    st_wm(scope, global, slot, 2)
-        .and_then(|wm| wm_get(scope, wm, writable.into()))
-        .and_then(as_arr)
+    ws_stream_rec(scope, writable)
 }
 
 pub(crate) fn ts_set_backpressure(

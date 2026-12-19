@@ -6,8 +6,8 @@ use v8::{self, FunctionCallbackArguments, Local};
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::convert::throw_type_error;
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_ctor, mk_fn};
-use super::finalize_window::{make_native_fn, wm_get, wm_set};
-use super::streams_d1k::{cb_stream_runtime_cb, illegal_ctor_throw, st_wm};
+use super::finalize_window::make_native_fn;
+use super::streams_d1k::{cb_stream_runtime_cb, illegal_ctor_throw, ws_stream_rec, PRIV_WS_REC};
 use super::streams_qs_d1k::{
     compute_chunk_size, convert_queuing_strategy_idl, extract_high_water_mark, null_proto_obj,
     p_reject_native, p_resolve_then2, p_then2, p_to_promise,
@@ -796,10 +796,7 @@ webidl_cb!(pub(crate) fn cb_ws_ctrl_ctor(scope, args) {
 });
 
 webidl_cb!(pub(crate) fn cb_ws_ctrl_error(scope, args) {
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
-    let global = scope.get_current_context().global(scope);
-    let Some(ws_rec) = st_wm(scope, global, slot, 5)
-        .and_then(|wm| wm_get(scope, wm, args.this().into()))
+    let Some(ws_rec) = super::v8_util::priv_get(scope, args.this(), b"diting:ws_ctrl_rec")
         .and_then(as_arr)
     else {
         throw_type_error(scope, "Illegal invocation");
@@ -856,7 +853,6 @@ webidl_cb!(pub(crate) fn cb_ws_ctor(scope, args, mut rv) {
         );
         return;
     }
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     let Some((hwm_opt, size_opt)) =
         convert_queuing_strategy_idl(scope, args.get(1), "WritableStream", 2)
@@ -1012,9 +1008,6 @@ webidl_cb!(pub(crate) fn cb_ws_ctor(scope, args, mut rv) {
         24,
         v8::Boolean::new(scope, is_native_sync_write).into(),
     );
-    if let Some(wm_ctrl) = st_wm(scope, global, slot, 5) {
-        wm_set(scope, wm_ctrl, ctrl.into(), rec.into());
-    }
     {
         let pk_s = v8_str(scope, "diting:ws_ctrl_rec");
         let pk = v8::Private::for_api(scope, Some(pk_s));
@@ -1044,19 +1037,12 @@ webidl_cb!(pub(crate) fn cb_ws_ctor(scope, args, mut rv) {
             p.mark_as_handled();
         }
     }
-    if let Some(wm) = st_wm(scope, global, slot, 2) {
-        wm_set(scope, wm, args.this().into(), rec.into());
-    }
+    super::v8_util::priv_set(scope, args.this(), PRIV_WS_REC, rec.into());
     rv.set(args.this().into());
 });
 
 webidl_cb!(pub(crate) fn cb_ws_locked(scope, args, mut rv) {
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
-    let global = scope.get_current_context().global(scope);
-    let Some(r) = st_wm(scope, global, slot, 2)
-        .and_then(|wm| wm_get(scope, wm, args.this().into()))
-        .and_then(as_arr)
-    else {
+    let Some(r) = ws_stream_rec(scope, args.this()) else {
         throw_type_error(scope, "Illegal invocation");
         return;
     };
@@ -1066,15 +1052,12 @@ webidl_cb!(pub(crate) fn cb_ws_locked(scope, args, mut rv) {
 
 webidl_cb!(pub(crate) fn cb_ws_method(scope, args, mut rv) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
-    let (slot, kind) = (packed >> 2, packed & 3);
+    let kind = packed & 3;
     let global = scope.get_current_context().global(scope);
     match kind {
         // 0: getWriter()
         0 => {
-            let Some(rec) = st_wm(scope, global, slot, 2)
-                .and_then(|wm| wm_get(scope, wm, args.this().into()))
-                .and_then(as_arr)
-            else {
+            let Some(rec) = ws_stream_rec(scope, args.this()) else {
                 throw_type_error(scope, "Illegal invocation");
                 return;
             };
@@ -1096,10 +1079,7 @@ webidl_cb!(pub(crate) fn cb_ws_method(scope, args, mut rv) {
         }
         // 1: close() / 2: abort()
         1 | 2 => {
-            let Some(rec) = st_wm(scope, global, slot, 2)
-                .and_then(|wm| wm_get(scope, wm, args.this().into()))
-                .and_then(as_arr)
-            else {
+            let Some(rec) = ws_stream_rec(scope, args.this()) else {
                 let msg = v8_str(scope, "Illegal invocation");
                 let err = v8::Exception::type_error(scope, msg);
                 if let Some(p) = p_reject_native(scope, err) {

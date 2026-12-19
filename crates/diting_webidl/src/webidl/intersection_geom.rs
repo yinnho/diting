@@ -2,9 +2,10 @@
 //! helpers split out of `intersection_api.rs` (Cluster 1 / god-file hygiene).
 
 use super::blob_form_d1e::{call_global, get_prop, v8_str};
+use super::broadcast_channel_d1d::{PRIV_ROE_VALS, PRIV_ROS_VALS};
 use super::convert::{boolean, dom_string, double, fail, throw_dom_exception};
-use super::finalize_window::{wm_get, wm_set};
 use super::font_presence_d1l::display_none_rust;
+use super::v8_util::{as_map, priv_set};
 use super::value_families::{call_method, is_instance_of_global, object_create};
 use v8::{Local, PropertyAttribute};
 
@@ -1149,7 +1150,6 @@ fn mk_frozen_ro_size<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     size_proto: Local<'_, v8::Object>,
-    size_wm: Local<'_, v8::Object>,
     inline_sz: f64,
     block_sz: f64,
 ) -> Local<'s, v8::Value> {
@@ -1158,7 +1158,7 @@ fn mk_frozen_ro_size<'s>(
         let vals = v8::Array::new(scope, 2);
         vals.set_index(scope, 0, v8::Number::new(scope, inline_sz).into());
         vals.set_index(scope, 1, v8::Number::new(scope, block_sz).into());
-        wm_set(scope, size_wm, sz.into(), vals.into());
+        priv_set(scope, sz, PRIV_ROS_VALS, vals.into());
         arr.set_index(scope, 0, sz.into());
     }
     if let Some(obj_c) =
@@ -1182,7 +1182,8 @@ pub(super) fn build_resize_entry<'s>(
 ) -> Option<Local<'s, v8::Object>> {
     let m = measure_resize_target(scope, global, target, cache);
     let box_mode = boxes
-        .and_then(|wm| wm_get(scope, wm, target.into()))
+        .and_then(as_map)
+        .and_then(|map| map.get(scope, target.into()))
         .filter(|v| v.is_string())
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_else(|| "content-box".to_string());
@@ -1191,19 +1192,17 @@ pub(super) fn build_resize_entry<'s>(
         "device-pixel-content-box" => format!("d:{}x{}", m.dp_inl, m.dp_blk),
         _ => format!("c:{:.4}x{:.4}", m.c_inl, m.c_blk),
     };
-    if let Some(wm) = sent {
-        if let Some(prev) = wm_get(scope, wm, target.into()) {
+    if let Some(map) = sent.and_then(as_map) {
+        if let Some(prev) = map.get(scope, target.into()) {
             if prev.is_string() && prev.to_rust_string_lossy(scope) == key {
                 return None;
             }
         }
         let ks = v8_str(scope, &key);
-        wm_set(scope, wm, target.into(), ks.into());
+        let _ = map.set(scope, target.into(), ks.into());
     }
     let entry_proto = Local::<v8::Object>::try_from(ctx.get_index(scope, 0)?).ok()?;
-    let entry_wm = Local::<v8::Object>::try_from(ctx.get_index(scope, 1)?).ok()?;
     let size_proto = Local::<v8::Object>::try_from(ctx.get_index(scope, 2)?).ok()?;
-    let size_wm = Local::<v8::Object>::try_from(ctx.get_index(scope, 3)?).ok()?;
     let cr = get_prop(scope, global, "DOMRectReadOnly")
         .and_then(|v| Local::<v8::Function>::try_from(v).ok())
         .and_then(|c| {
@@ -1215,9 +1214,9 @@ pub(super) fn build_resize_entry<'s>(
         })
         .map(Into::into)
         .unwrap_or_else(|| v8::null(scope).into());
-    let cbox = mk_frozen_ro_size(scope, global, size_proto, size_wm, m.c_inl, m.c_blk);
-    let bbox = mk_frozen_ro_size(scope, global, size_proto, size_wm, m.b_inl, m.b_blk);
-    let dbox = mk_frozen_ro_size(scope, global, size_proto, size_wm, m.dp_inl, m.dp_blk);
+    let cbox = mk_frozen_ro_size(scope, global, size_proto, m.c_inl, m.c_blk);
+    let bbox = mk_frozen_ro_size(scope, global, size_proto, m.b_inl, m.b_blk);
+    let dbox = mk_frozen_ro_size(scope, global, size_proto, m.dp_inl, m.dp_blk);
     let entry = object_create(scope, entry_proto)?;
     let vals = v8::Array::new(scope, 5);
     vals.set_index(scope, 0, target.into());
@@ -1225,7 +1224,7 @@ pub(super) fn build_resize_entry<'s>(
     vals.set_index(scope, 2, cbox);
     vals.set_index(scope, 3, bbox);
     vals.set_index(scope, 4, dbox);
-    wm_set(scope, entry_wm, entry.into(), vals.into());
+    priv_set(scope, entry, PRIV_ROE_VALS, vals.into());
     Some(entry)
 }
 

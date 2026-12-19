@@ -11,12 +11,11 @@ use super::convert::throw_type_error;
 use super::crypto_keys_d1p::as_resolver;
 use super::dom_wrap_sel_d1h::mk_fn;
 use super::event_hooks_d1j::is_instance_of_ctor;
-use super::finalize_window::wm_set;
 use super::streams_byob_d1k::{byob_reader_read, maybe_setup_auto_allocate};
 use super::streams_d1k::{
     cb_stream_runtime_cb, ctrl_close_impl, ctrl_enqueue_impl, ctrl_error_impl, illegal_ctor_throw,
     init_reader_closed_resolver, mk_iter_res, rs_cancel_impl, rs_desired_size, rs_finalize_close,
-    rs_from_aux, rs_pull_if_needed, rs_rec, st_ctor, st_wm,
+    rs_from_aux, rs_pull_if_needed, rs_rec, st_ctor, PRIV_RS_AUX,
 };
 use super::streams_qs_d1k::{
     def_data_prop, null_proto_obj, p_reject_native, p_then1, p_then2, p_to_promise,
@@ -209,9 +208,7 @@ webidl_cb!(pub(crate) fn cb_rs_reader_ctor(scope, args, mut rv) {
     init_reader_closed_resolver(scope, global, rec);
     let this = args.this();
     reader_cache_closed(scope, this, rec);
-    if let Some(wm_aux) = st_wm(scope, global, slot, 1) {
-        wm_set(scope, wm_aux, this.into(), stream.into());
-    }
+    super::v8_util::priv_set(scope, this, PRIV_RS_AUX, stream.into());
     rv.set(this.into());
 });
 
@@ -417,8 +414,8 @@ webidl_cb!(pub(crate) fn cb_rs_reader_method(scope, args, mut rv) {
 /// §4.5.3 `ReadableStreamDefaultReaderErrorReadRequests` / BYOB read requests.
 pub(crate) fn rs_reader_release_lock(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    slot: i32,
+    _global: Local<'_, v8::Object>,
+    _slot: i32,
     reader: Local<'_, v8::Object>,
     rec: Local<'_, v8::Array>,
 ) {
@@ -468,9 +465,8 @@ pub(crate) fn rs_reader_release_lock(
     let fv = v8::Boolean::new(scope, false);
     rec.set_index(scope, 8, nv.into());
     rec.set_index(scope, 4, fv.into());
-    if let Some(wm_aux) = st_wm(scope, global, slot, 1) {
-        let _ = call_method(scope, wm_aux, "delete", &[reader.into()]);
-    }
+    let undef = v8::undefined(scope);
+    super::v8_util::priv_set(scope, reader, PRIV_RS_AUX, undef.into());
 }
 
 // =========================================================================

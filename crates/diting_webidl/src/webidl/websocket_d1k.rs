@@ -10,34 +10,25 @@ use super::convert::{throw_dom_exception, throw_type_error};
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_ctor, mk_fn};
 use super::event_hooks_d1j::is_instance_of_ctor;
 use super::fetch_helpers_d1j::read_bytes_from_val;
-use super::finalize_window::{wm_get, wm_set};
-use super::tail_dom_canvas::{alloc_patch_slot, new_wm};
 
 crate::webidl::v8_util::ext_refs!(=>
     cb_ws_ctor, cb_ws_acc_get, cb_ws_acc_set, cb_ws_send, cb_ws_close, cb_ws_open_kick,
     cb_ws_open_then, cb_ws_pump_step, cb_ws_buffered_drain,
 );
 
-// Shared slot layout (Array len 2):
-// 0: ws_state WeakMap (WebSocket -> Array[url, readyState, bufferedAmount, binaryType, extensions, protocol, onopen, onmessage, onerror, onclose, id, terminal, sendQueue, cdpId, drainGen])
-// 1: cdpSeq (i32)
+const PRIV_WS_STATE: &[u8] = b"diting#ws_state";
+const PRIV_WS_SEQ: &[u8] = b"diting#ws_seq";
 
 use super::v8_util::{
-    as_arr, as_fn, as_obj, idx_arr, idx_bool, idx_f64, idx_i32, idx_obj, idx_str_lossy, prop_arr,
-    prop_bool, prop_fn, prop_obj, prop_str_lossy, read_slot_arr as ws_slot_arr, set_prop_str,
-    webidl_cb,
+    as_arr, as_fn, as_obj, idx_arr, idx_bool, idx_f64, idx_i32, idx_obj, idx_str_lossy, priv_get,
+    priv_set, prop_arr, prop_bool, prop_fn, prop_obj, prop_str_lossy, set_prop_str, webidl_cb,
 };
 
 fn ws_rec<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    slot: i32,
     ws: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Array>> {
-    let wm = ws_slot_arr(scope, global, slot)?
-        .get_index(scope, 0)
-        .and_then(as_obj)?;
-    wm_get(scope, wm, ws.into()).and_then(as_arr)
+    priv_get(scope, ws, PRIV_WS_STATE).and_then(as_arr)
 }
 
 fn ws_now_secs(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> f64 {
@@ -679,7 +670,6 @@ webidl_cb!(fn cb_ws_ctor(scope, args, mut rv) {
         );
         return;
     }
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     let url_arg = args.get(0);
     let Some(url_str_v) = url_arg.to_string(scope) else {
@@ -854,15 +844,12 @@ webidl_cb!(fn cb_ws_ctor(scope, args, mut rv) {
     }
 
     let href = prop_str_lossy(scope, parsed, "href").unwrap_or_default();
-    let seq = ws_slot_arr(scope, global, slot)
-        .and_then(|a| a.get_index(scope, 1))
+    let seq = priv_get(scope, global, PRIV_WS_SEQ)
         .and_then(|v| v.int32_value(scope))
         .unwrap_or(0)
         + 1;
-    if let Some(a) = ws_slot_arr(scope, global, slot) {
-        let sv = v8::Integer::new(scope, seq);
-        a.set_index(scope, 1, sv.into());
-    }
+    let sv = v8::Integer::new(scope, seq);
+    priv_set(scope, global, PRIV_WS_SEQ, sv.into());
     let cdp_id_s = format!("ws-{seq}");
 
     let rec = v8::Array::new(scope, 15);
@@ -894,12 +881,7 @@ webidl_cb!(fn cb_ws_ctor(scope, args, mut rv) {
     rec.set_index(scope, 14, z.into());
 
     let this = args.this();
-    if let Some(wm) = ws_slot_arr(scope, global, slot)
-        .and_then(|a| a.get_index(scope, 0))
-        .and_then(as_obj)
-    {
-        wm_set(scope, wm, this.into(), rec.into());
-    }
+    priv_set(scope, this, PRIV_WS_STATE, rec.into());
     if let Some(iwin) = iwin {
         let list = match prop_arr(scope, iwin, "_ownedWebSockets") {
             Some(a) => a,
@@ -965,10 +947,8 @@ webidl_cb!(fn cb_ws_ctor(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_ws_acc_get(scope, args, mut rv) {
-    let packed = args.data().int32_value(scope).unwrap_or(0);
-    let (slot, idx) = (packed >> 4, (packed & 15) as u32);
-    let global = scope.get_current_context().global(scope);
-    let Some(rec) = ws_rec(scope, global, slot, args.this()) else {
+    let idx = args.data().uint32_value(scope).unwrap_or(0);
+    let Some(rec) = ws_rec(scope, args.this()) else {
         throw_type_error(scope, "Illegal invocation");
         return;
     };
@@ -978,10 +958,8 @@ webidl_cb!(fn cb_ws_acc_get(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_ws_acc_set(scope, args) {
-    let packed = args.data().int32_value(scope).unwrap_or(0);
-    let (slot, idx) = (packed >> 4, (packed & 15) as u32);
-    let global = scope.get_current_context().global(scope);
-    let Some(rec) = ws_rec(scope, global, slot, args.this()) else {
+    let idx = args.data().uint32_value(scope).unwrap_or(0);
+    let Some(rec) = ws_rec(scope, args.this()) else {
         throw_type_error(scope, "Illegal invocation");
         return;
     };
@@ -1018,9 +996,8 @@ webidl_cb!(fn cb_ws_send(scope, args) {
     if !super::finalize_ladders::check_min_args(scope, args.length(), 1, "WebSocket", "send") {
         return;
     }
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
-    let Some(rec) = ws_rec(scope, global, slot, args.this()) else {
+    let Some(rec) = ws_rec(scope, args.this()) else {
         throw_type_error(scope, "Illegal invocation");
         return;
     };
@@ -1114,10 +1091,9 @@ webidl_cb!(fn cb_ws_send(scope, args) {
 });
 
 webidl_cb!(fn cb_ws_close(scope, args) {
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     let this = args.this();
-    let Some(rec) = ws_rec(scope, global, slot, this) else {
+    let Some(rec) = ws_rec(scope, this) else {
         throw_type_error(scope, "Illegal invocation");
         return;
     };
@@ -1197,15 +1173,8 @@ pub fn install_websocket(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
     if get_prop(scope, global, "WebSocket").is_some_and(|v| !v.is_undefined()) {
         return;
     }
-    let state = v8::Array::new(scope, 2);
-    let wm = new_wm(scope, global).unwrap();
-    let z = v8::Integer::new(scope, 0);
-    state.set_index(scope, 0, wm.into());
-    state.set_index(scope, 1, z.into());
-    let slot = alloc_patch_slot(scope, global, state.into());
-    let slot_v: Local<v8::Value> = v8::Integer::new(scope, slot).into();
-
-    let ctor = mk_ctor(scope, cb_ws_ctor, "WebSocket", 1, slot_v);
+    let undef: Local<v8::Value> = v8::undefined(scope).into();
+    let ctor = mk_ctor(scope, cb_ws_ctor, "WebSocket", 1, undef);
     let proto = prop_obj(scope, ctor.into(), "prototype").unwrap();
     let pk = v8_str(scope, "prototype");
     let _ = ctor.define_own_property(
@@ -1236,7 +1205,7 @@ pub fn install_websocket(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
         ("onmessage", 7, true),
         ("binaryType", 3, true),
     ] {
-        let d: Local<v8::Value> = v8::Integer::new(scope, (slot << 4) | idx).into();
+        let d: Local<v8::Value> = v8::Integer::new(scope, idx).into();
         let setter = if has_set {
             Some(cb_ws_acc_set as _)
         } else {
@@ -1259,8 +1228,8 @@ pub fn install_websocket(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
             v8::PropertyAttribute::READ_ONLY | v8::PropertyAttribute::DONT_DELETE,
         );
     }
-    let f_close = mk_fn(scope, cb_ws_close, "close", 0, slot_v);
-    let f_send = mk_fn(scope, cb_ws_send, "send", 1, slot_v);
+    let f_close = mk_fn(scope, cb_ws_close, "close", 0, undef);
+    let f_send = mk_fn(scope, cb_ws_send, "send", 1, undef);
     set_prop(scope, proto, "close", f_close.into());
     set_prop(scope, proto, "send", f_send.into());
     if let Some(et_ctor) = prop_obj(scope, global, "EventTarget") {

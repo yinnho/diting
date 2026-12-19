@@ -9,7 +9,7 @@ use super::v8_util::{
     set_prop_bool, set_prop_f64, set_prop_i32, set_prop_str, webidl_cb,
 };
 use super::xhr_d1n::{
-    date_now, fire_xhr_event, fire_xhr_progress_event, header_ci, lift_slot, perf_now, read_wm,
+    date_now, fire_xhr_event, fire_xhr_progress_event, header_ci, lift_slot, perf_now,
     set_ready_state, throw_dom_exception, xhr_bag,
 };
 use v8::Local;
@@ -74,8 +74,7 @@ webidl_cb!(fn cb_signer_gate_settle(scope, args) {
         return;
     };
     let global = scope.get_current_context().global(scope);
-    let (Some(wm), Some(xhr), Some(gate), Some(resolve_fn)) = (
-        idx_obj(scope, cfg, 0),
+    let (Some(xhr), Some(gate), Some(resolve_fn)) = (
         idx_obj(scope, cfg, 1),
         idx_obj(scope, cfg, 2),
         idx_fn(scope, cfg, 3),
@@ -95,7 +94,7 @@ webidl_cb!(fn cb_signer_gate_settle(scope, args) {
     let page_has_xs = idx_bool(scope, cfg, 8);
     let t0 = idx_f64(scope, cfg, 9).unwrap_or(0.0);
 
-    let Some(bag) = xhr_bag(scope, wm, xhr) else {
+    let Some(bag) = xhr_bag(scope, xhr) else {
         return;
     };
     let aborted = prop_bool(scope, bag, "aborted");
@@ -277,22 +276,21 @@ webidl_cb!(fn cb_xhr_promise_exec(scope, args) {
 pub(super) fn signer_gate_hold<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
-    wm: Local<'_, v8::Object>,
     xhr: Local<'_, v8::Object>,
     url: Local<'_, v8::Value>,
     body: Local<'_, v8::Value>,
     gate: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Value>> {
-    let bag = xhr_bag(scope, wm, xhr)?;
+    let bag = xhr_bag(scope, xhr)?;
     let snap_url = get_prop(scope, bag, "url").unwrap_or_else(|| v8_str(scope, "").into());
     let snap_headers = prop_obj(scope, bag, "headers").unwrap_or_else(|| v8::Object::new(scope));
     let page_has_xs = has_xs_header(scope, snap_headers);
     let t0 = date_now(scope, global);
     let cfg = v8::Array::new(scope, 10);
-    cfg.set_index(scope, 0, wm.into());
+    let undef: Local<v8::Value> = v8::undefined(scope).into();
+    cfg.set_index(scope, 0, undef);
     cfg.set_index(scope, 1, xhr.into());
     cfg.set_index(scope, 2, gate.into());
-    let undef: Local<v8::Value> = v8::undefined(scope).into();
     cfg.set_index(scope, 3, undef);
     cfg.set_index(scope, 4, url);
     cfg.set_index(scope, 5, body);
@@ -308,16 +306,13 @@ pub(super) fn signer_gate_hold<'s>(
 }
 
 webidl_cb!(pub(super) fn cb_signer_gate_hold(scope, global, args, mut rv) {
-    let Some(wm) = read_wm(scope, global, args.data()) else {
-        return;
-    };
     let (Ok(xhr), Ok(gate)) = (
         Local::<v8::Object>::try_from(args.get(0)),
         Local::<v8::Object>::try_from(args.get(3)),
     ) else {
         return;
     };
-    if let Some(p) = signer_gate_hold(scope, global, wm, xhr, args.get(1), args.get(2), gate) {
+    if let Some(p) = signer_gate_hold(scope, global, xhr, args.get(1), args.get(2), gate) {
         rv.set(p);
     }
 });

@@ -972,10 +972,8 @@ webidl_cb!(fn cb_ws_writer_ctor(scope, args, mut rv) {
         );
         return;
     }
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
-    let Some(rec) = super::streams_d1k::st_wm(scope, global, slot, 2)
-        .and_then(|wm| super::finalize_window::wm_get(scope, wm, args.get(0)))
+    let Some(rec) = super::v8_util::priv_get_val(scope, args.get(0), super::streams_d1k::PRIV_WS_REC)
         .and_then(as_arr)
     else {
         throw_type_error(

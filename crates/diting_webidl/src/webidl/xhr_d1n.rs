@@ -7,9 +7,7 @@
 //! `__diting_liftSlot(this)` and prototype accessors.
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
-use super::finalize_window::{
-    alloc_patch_slot, make_native_fn, new_weak_map, read_patch_slot, wm_get, wm_set,
-};
+use super::finalize_window::make_native_fn;
 use super::value_families::{build_sub_iface, seal_iface};
 use super::xhr_gate_d1n::{
     apply_local_xhr, attach_xhr_worker_opts, cb_signer_gate_hold, cb_xhr_local_apply,
@@ -35,26 +33,24 @@ crate::webidl::v8_util::ext_refs!(=>
     cb_xhr_resp_catch, cb_xhr_hdr_foreach, cb_xhr_event_handler,
 );
 
+const PRIV_XHR_BAG: &[u8] = b"diting#xhr_bag";
+
 fn xhr_upload_brand_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
     let k = v8_str(scope, "diting:xhr_upload_brand");
     v8::Private::for_api(scope, Some(k))
 }
 
-webidl_cb!(fn cb_xhr_event_handler(scope, global, args, mut rv) {
-    let Some(cfg) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+// data: "<0|1>\0<0|1>\0<prop_name>" (is_setter, xhr_only, prop_name)
+webidl_cb!(fn cb_xhr_event_handler(scope, args, mut rv) {
+    let spec = args.data().to_rust_string_lossy(scope);
+    let mut parts = spec.splitn(3, '\0');
+    let is_setter = parts.next() == Some("1");
+    let xhr_only = parts.next() == Some("1");
+    let Some(prop_name) = parts.next() else {
         return;
     };
-    let Some(wm_slot) = cfg.get_index(scope, 0) else {
-        return;
-    };
-    let Some(wm) = read_wm(scope, global, wm_slot) else {
-        return;
-    };
-    let prop_name = idx_str_lossy(scope, cfg, 1).unwrap_or_default();
-    let is_setter = idx_bool(scope, cfg, 2);
-    let xhr_only = idx_bool(scope, cfg, 3);
     let this = args.this();
-    let is_xhr = xhr_bag(scope, wm, this).is_some();
+    let is_xhr = xhr_bag(scope, this).is_some();
     let is_valid = if xhr_only {
         is_xhr
     } else {
@@ -84,41 +80,18 @@ webidl_cb!(fn cb_xhr_event_handler(scope, global, args, mut rv) {
     }
 });
 
-pub(super) fn read_wm<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    _global: Local<'_, v8::Object>,
-    slot_val: Local<'_, v8::Value>,
-) -> Option<Local<'s, v8::Object>> {
-    let v = read_patch_slot(scope, slot_val)?;
-    as_obj(v)
-}
-
-fn read_op_wm<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    data: Local<'_, v8::Value>,
-) -> Option<(Local<'s, v8::Object>, i32)> {
-    let pair = read_patch_slot(scope, data).and_then(as_arr)?;
-    let wm_slot = pair.get_index(scope, 0)?;
-    let op = pair.get_index(scope, 1)?.int32_value(scope)?;
-    let wm = read_wm(scope, global, wm_slot)?;
-    Some((wm, op))
-}
-
 use super::v8_util::{
-    as_arr, as_obj, idx_bool, idx_str_lossy, mk_op, prop_bool, prop_f64, prop_fn, prop_i32,
-    prop_obj, prop_str, prop_str_lossy, set_prop_bool, set_prop_f64, set_prop_i32, set_prop_str,
-    webidl_cb,
+    as_obj, priv_get_obj, priv_set, prop_bool, prop_f64, prop_fn, prop_i32, prop_obj, prop_str,
+    prop_str_lossy, set_prop_bool, set_prop_f64, set_prop_i32, set_prop_str, webidl_cb,
 };
 
 pub(super) use super::v8_util::lift_slot;
 
 pub(super) fn xhr_bag<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    wm: Local<'_, v8::Object>,
     xhr: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    wm_get(scope, wm, xhr.into()).and_then(as_obj)
+    priv_get_obj(scope, xhr, PRIV_XHR_BAG)
 }
 
 pub(super) fn throw_dom_exception(
@@ -249,9 +222,6 @@ webidl_cb!(fn cb_xhr_ctor(scope, args) {
         return;
     }
     let global = scope.get_current_context().global(scope);
-    let Some(wm) = read_wm(scope, global, args.data()) else {
-        return;
-    };
     let this = args.this();
     let Some(xs) = lift_slot(scope, global, this) else {
         return;
@@ -304,11 +274,11 @@ webidl_cb!(fn cb_xhr_ctor(scope, args) {
         .map(Into::into)
         .unwrap_or(null_v);
     set_prop(scope, bag, "incumbentWin", inc_v);
-    wm_set(scope, wm, this.into(), bag.into());
+    priv_set(scope, this, PRIV_XHR_BAG, bag.into());
 });
 
 webidl_cb!(fn cb_xhr_method(scope, global, args, mut rv) {
-    let Some((wm, op)) = read_op_wm(scope, global, args.data()) else {
+    let Some(op) = args.data().int32_value(scope) else {
         return;
     };
     let arity_spec = match op {
@@ -330,7 +300,7 @@ webidl_cb!(fn cb_xhr_method(scope, global, args, mut rv) {
         }
     }
     let this = args.this();
-    let Some(bag) = xhr_bag(scope, wm, this) else {
+    let Some(bag) = xhr_bag(scope, this) else {
         super::convert::throw_type_error(scope, "Illegal invocation");
         return;
     };
@@ -629,7 +599,7 @@ webidl_cb!(fn cb_xhr_method(scope, global, args, mut rv) {
 
             let delegated = if gated {
                 sg.and_then(|sg_obj| {
-                    signer_gate_hold(scope, global, wm, this, uv.into(), body, sg_obj)
+                    signer_gate_hold(scope, global, this, uv.into(), body, sg_obj)
                 })
             } else {
                 let opts = v8::Object::new(scope);
@@ -876,17 +846,12 @@ webidl_cb!(fn cb_xhr_method(scope, global, args, mut rv) {
 });
 
 pub fn install_xhr(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
-    let Some(wm) = new_weak_map(scope, global) else {
-        return;
-    };
-    let slot = alloc_patch_slot(scope, global, wm.into());
-
     if let Some(f) = make_native_fn(
         scope,
         cb_signer_gate_hold,
         "__ditingSignerGateHold",
         4,
-        Some(slot),
+        None,
     ) {
         let k = v8_str(scope, "__ditingSignerGateHold");
         let _ = global.define_own_property(scope, k.into(), f.into(), PropertyAttribute::DONT_ENUM);
@@ -896,36 +861,25 @@ pub fn install_xhr(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Objec
                           proto_obj: Local<'_, v8::Object>,
                           name: &str,
                           xhr_only: bool| {
-        let gcfg = v8::Array::new(sc, 4);
-        let scfg = v8::Array::new(sc, 4);
         let nv = v8_str(sc, name);
-        let fv = v8::Boolean::new(sc, false);
         let tv = v8::Boolean::new(sc, true);
-        let xov = v8::Boolean::new(sc, xhr_only);
-        gcfg.set_index(sc, 0, slot);
-        gcfg.set_index(sc, 1, nv.into());
-        gcfg.set_index(sc, 2, fv.into());
-        gcfg.set_index(sc, 3, xov.into());
-        scfg.set_index(sc, 0, slot);
-        scfg.set_index(sc, 1, nv.into());
-        scfg.set_index(sc, 2, tv.into());
-        scfg.set_index(sc, 3, xov.into());
-        let gsl = alloc_patch_slot(sc, global, gcfg.into());
-        let ssl = alloc_patch_slot(sc, global, scfg.into());
+        let xo = if xhr_only { '1' } else { '0' };
+        let gd: Local<v8::Value> = v8_str(sc, &format!("0\0{xo}\0{name}")).into();
+        let sd: Local<v8::Value> = v8_str(sc, &format!("1\0{xo}\0{name}")).into();
         if let (Some(gf), Some(sf), Some(oc)) = (
             make_native_fn(
                 sc,
                 cb_xhr_event_handler,
                 &format!("get {name}"),
                 0,
-                Some(gsl),
+                Some(gd),
             ),
             make_native_fn(
                 sc,
                 cb_xhr_event_handler,
                 &format!("set {name}"),
                 1,
-                Some(ssl),
+                Some(sd),
             ),
             prop_obj(sc, global, "Object"),
         ) {
@@ -976,7 +930,7 @@ pub fn install_xhr(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Objec
         0,
         "XMLHttpRequestEventTarget",
         cb_xhr_ctor,
-        Some(slot),
+        None,
     ) {
         for (name, val) in XHR_CONSTS {
             let k = v8_str(scope, name);
@@ -994,7 +948,7 @@ pub fn install_xhr(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Objec
             ("send", 0, 5, true),
             ("abort", 0, 6, true),
         ] {
-            let os = mk_op(scope, global, slot, op);
+            let os: Local<v8::Value> = v8::Integer::new(scope, op).into();
             if let Some(f) = make_native_fn(scope, cb_xhr_method, name, len, Some(os)) {
                 let k = v8_str(scope, name);
                 let _ =
@@ -1010,8 +964,8 @@ pub fn install_xhr(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Objec
             ("timeout", 11, 12, true),
             ("withCredentials", 13, 14, true),
         ] {
-            let ug = mk_op(scope, global, slot, g_op);
-            let us = mk_op(scope, global, slot, s_op);
+            let ug: Local<v8::Value> = v8::Integer::new(scope, g_op).into();
+            let us: Local<v8::Value> = v8::Integer::new(scope, s_op).into();
             let gn = format!("get {prop_name}");
             let sn = format!("set {prop_name}");
             if let (Some(gf), Some(sf)) = (
@@ -1046,7 +1000,7 @@ pub fn install_xhr(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Objec
             ("response", 21),
             ("upload", 22),
         ] {
-            let ug = mk_op(scope, global, slot, g_op);
+            let ug: Local<v8::Value> = v8::Integer::new(scope, g_op).into();
             let gn = format!("get {prop_name}");
             if let (Some(gf), Some(oc)) = (
                 make_native_fn(scope, cb_xhr_method, &gn, 0, Some(ug)),

@@ -12,11 +12,11 @@ use super::convert::throw_type_error;
 use super::crypto_keys_d1p::as_resolver;
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_ctor, mk_fn};
 use super::event_hooks_d1j::is_instance_of_ctor;
-use super::finalize_window::{wm_set, RawCb};
+use super::finalize_window::RawCb;
 use super::streams_d1k::{
     ctrl_close_impl, ctrl_enqueue_impl, ctrl_error_impl, illegal_ctor_throw,
     init_reader_closed_resolver, mk_iter_res, rs_desired_size, rs_finalize_close, rs_from_aux,
-    rs_pull_if_needed, rs_rec, st_wm,
+    rs_pull_if_needed, rs_rec, PRIV_RS_AUX,
 };
 use super::streams_qs_d1k::{
     construct_view, p_reject_native, p_to_promise, transfer_array_buffer,
@@ -1122,9 +1122,7 @@ webidl_cb!(fn cb_byob_reader_ctor(scope, args, mut rv) {
     let this = args.this();
     super::htmlelem_core_d2::def_own_hidden(scope, this, "_isByob", tv.into());
     reader_cache_closed(scope, this, rec);
-    if let Some(wm_aux) = st_wm(scope, global, slot, 1) {
-        wm_set(scope, wm_aux, this.into(), stream.into());
-    }
+    super::v8_util::priv_set(scope, this, PRIV_RS_AUX, stream.into());
     rv.set(this.into());
 });
 
