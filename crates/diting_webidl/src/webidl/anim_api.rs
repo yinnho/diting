@@ -2,7 +2,10 @@
 //! `__diting_getAnimations` (Phase C3c-3).
 //! Replaces `platform/animation.impl.js` (paired with `anim_math.rs`, `anim_effect.rs`, `anim_state.rs`).
 
-use super::anim_effect::{actx_obj, document_timeline, install_anim_support, new_effect};
+use super::anim_effect::{
+    document_timeline, install_anim_support, new_effect, PRIV_ANIM_EFF, PRIV_ANIM_SLOT,
+    PRIV_ANIM_TL,
+};
 use super::anim_math::{
     compute_timing_progress, dbl, interpolate_prop, parse_keyframes, parse_timing, Timing,
 };
@@ -14,9 +17,11 @@ use super::anim_state::{
 use super::convert::{dom_string, fail, illegal_invocation, new_dom_exception};
 use super::finalize::obj_helpers;
 use super::finalize_window::{
-    alloc_patch_slot, define_accessor, make_native_fn, new_weak_map, read_patch_slot, wm_get, RawCb,
+    alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, RawCb,
 };
-use super::v8_util::{as_arr, as_obj, idx_arr, idx_i32, idx_obj, istr, webidl_cb};
+use super::v8_util::{
+    as_arr, as_obj, idx_arr, idx_i32, idx_obj, istr, priv_get_val_obj, priv_has_val, webidl_cb,
+};
 use super::value_families::{
     build_sub_iface, call_method, define_method_on, push_hide_list, require_args, require_new,
     seal_iface,
@@ -30,14 +35,11 @@ crate::webidl::v8_util::ext_refs!(=>
 
 fn get_anim_slot<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    actx: Local<'_, v8::Array>,
+    _actx: Local<'_, v8::Array>,
     this: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
     if this.is_object() {
-        if let Some(o) = actx_obj(scope, actx, 2)
-            .and_then(|wm| wm_get(scope, wm, this))
-            .and_then(as_obj)
-        {
+        if let Some(o) = priv_get_val_obj(scope, this, PRIV_ANIM_SLOT) {
             return Some(o);
         }
     }
@@ -70,11 +72,7 @@ webidl_cb!(fn cb_anim_ctor(scope, args, mut rv) {
     let effect: Local<v8::Value> = if eff_arg.is_null_or_undefined() {
         v8::null(scope).into()
     } else {
-        let ok = eff_arg.is_object()
-            && actx_obj(scope, actx, 0)
-                .and_then(|wm| wm_get(scope, wm, eff_arg))
-                .map(|v| !v.is_undefined())
-                .unwrap_or(false);
+        let ok = eff_arg.is_object() && priv_has_val(scope, eff_arg, PRIV_ANIM_EFF);
         if !ok {
             fail(
                 scope,
@@ -94,11 +92,7 @@ webidl_cb!(fn cb_anim_ctor(scope, args, mut rv) {
     } else if tl_arg.is_null() {
         v8::null(scope).into()
     } else {
-        let ok = tl_arg.is_object()
-            && actx_obj(scope, actx, 1)
-                .and_then(|wm| wm_get(scope, wm, tl_arg))
-                .map(|v| !v.is_undefined())
-                .unwrap_or(false);
+        let ok = tl_arg.is_object() && priv_has_val(scope, tl_arg, PRIV_ANIM_TL);
         if !ok {
             fail(
                 scope,
@@ -237,11 +231,7 @@ webidl_cb!(fn cb_anim_setter(scope, args) {
     match tag {
         0 => {
             if !v.is_null_or_undefined() {
-                let ok = v.is_object()
-                    && actx_obj(scope, actx, 0)
-                        .and_then(|wm| wm_get(scope, wm, v))
-                        .map(|x| !x.is_undefined())
-                        .unwrap_or(false);
+                let ok = v.is_object() && priv_has_val(scope, v, PRIV_ANIM_EFF);
                 if !ok {
                     fail(
                         scope,
@@ -267,10 +257,7 @@ webidl_cb!(fn cb_anim_setter(scope, args) {
                 set_null(scope, old_es, "animation");
             }
             if !next.is_null() {
-                if let Some(ns) = actx_obj(scope, actx, 0)
-                    .and_then(|wm| wm_get(scope, wm, next))
-                    .and_then(as_obj)
-                {
+                if let Some(ns) = priv_get_val_obj(scope, next, PRIV_ANIM_EFF) {
                     let ak = istr(scope, b"animation");
                     if let Some(prev_a) = ns.get(scope, ak.into()).and_then(as_obj) {
                         set_null(scope, prev_a, "effect");
@@ -284,11 +271,7 @@ webidl_cb!(fn cb_anim_setter(scope, args) {
         }
         1 => {
             if !v.is_null_or_undefined() {
-                let ok = v.is_object()
-                    && actx_obj(scope, actx, 1)
-                        .and_then(|wm| wm_get(scope, wm, v))
-                        .map(|x| !x.is_undefined())
-                        .unwrap_or(false);
+                let ok = v.is_object() && priv_has_val(scope, v, PRIV_ANIM_TL);
                 if !ok {
                     fail(
                         scope,
@@ -650,10 +633,7 @@ webidl_cb!(fn cb_diting_animate(scope, args, mut rv) {
     ) else {
         return;
     };
-    if let Some(es) = actx_obj(scope, actx, 0)
-        .and_then(|wm| wm_get(scope, wm, eff))
-        .and_then(as_obj)
-    {
+    if let Some(es) = priv_get_val_obj(scope, eff, PRIV_ANIM_EFF) {
         set_str(scope, es, "iterationComposite", &iter_composite);
     }
     let Some(dt) = document_timeline(scope, actx) else {
@@ -662,10 +642,7 @@ webidl_cb!(fn cb_diting_animate(scope, args, mut rv) {
     let Some(anim) = make_animation(scope, actx, anim_ctor, eff, dt) else {
         return;
     };
-    if let Some(a) = actx_obj(scope, actx, 2)
-        .and_then(|wm| wm_get(scope, wm, anim))
-        .and_then(as_obj)
-    {
+    if let Some(a) = priv_get_val_obj(scope, anim, PRIV_ANIM_SLOT) {
         set_str(scope, a, "id", &id);
         if !do_play(scope, actx, a, true) {
             return;
@@ -744,14 +721,6 @@ pub fn install_animation_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
     let Some(h) = obj_helpers(scope, global) else {
         return;
     };
-    let (Some(eff_wm), Some(tl_wm), Some(anim_wm), Some(ev_wm)) = (
-        new_weak_map(scope, global),
-        new_weak_map(scope, global),
-        new_weak_map(scope, global),
-        new_weak_map(scope, global),
-    ) else {
-        return;
-    };
 
     let state = v8::Object::new(scope);
     let seqk = istr(scope, b"seq");
@@ -762,10 +731,6 @@ pub fn install_animation_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
     state.set(scope, dtk.into(), nv);
 
     let actx = v8::Array::new(scope, 11);
-    actx.set_index(scope, 0, eff_wm.into());
-    actx.set_index(scope, 1, tl_wm.into());
-    actx.set_index(scope, 2, anim_wm.into());
-    actx.set_index(scope, 3, ev_wm.into());
     actx.set_index(scope, 4, state.into());
     actx.set_index(scope, 5, v8::Array::new(scope, 0).into());
     let actx_slot = alloc_patch_slot(scope, global, actx.into());

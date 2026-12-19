@@ -1,12 +1,14 @@
 //! Web Animations `Animation` state machine, timers, replace-state sweep,
 //! and deferred-promise helpers (Phase C3c-3).
 
-use super::anim_effect::{actx_obj, pnow};
+use super::anim_effect::{actx_obj, pnow, PRIV_ANIM_EFF, PRIV_ANIM_SLOT, PRIV_ANIM_TL};
 use super::anim_math::{compute_timing_progress, ends_of, Timing};
 use super::convert::new_dom_exception;
-use super::finalize_window::{wm_get, wm_set};
 use super::notification_api::call_event_state_trusted;
-use super::v8_util::{as_arr, as_fn, as_obj, idx_arr, idx_fn, idx_obj, istr, webidl_cb};
+use super::v8_util::{
+    as_arr, as_fn, as_obj, idx_arr, idx_fn, idx_obj, istr, priv_get_val_obj, priv_set_val,
+    webidl_cb,
+};
 use super::value_families::{call_method, reflect_construct};
 use v8::Local;
 
@@ -178,15 +180,14 @@ fn call_global_timer<'s>(
 
 pub(super) fn tl_now(
     scope: &mut v8::PinScope<'_, '_>,
-    actx: Local<v8::Array>,
+    _actx: Local<v8::Array>,
     a: Local<v8::Object>,
 ) -> Option<f64> {
     let tlk = istr(scope, b"timeline");
     let tl = a
         .get(scope, tlk.into())
         .filter(|v| !v.is_null_or_undefined())?;
-    let tl_wm = actx_obj(scope, actx, 1)?;
-    let s = as_obj(wm_get(scope, tl_wm, tl)?)?;
+    let s = priv_get_val_obj(scope, tl, PRIV_ANIM_TL)?;
     let ok = istr(scope, b"origin");
     let origin = s
         .get(scope, ok.into())
@@ -197,15 +198,14 @@ pub(super) fn tl_now(
 
 pub(super) fn eff_slot_of<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    actx: Local<'_, v8::Array>,
+    _actx: Local<'_, v8::Array>,
     a: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
     let ek = istr(scope, b"effect");
     let eff = a
         .get(scope, ek.into())
         .filter(|v| !v.is_null_or_undefined())?;
-    let wm = actx_obj(scope, actx, 0)?;
-    as_obj(wm_get(scope, wm, eff)?)
+    priv_get_val_obj(scope, eff, PRIV_ANIM_EFF)
 }
 
 pub(super) fn eff_end(
@@ -977,14 +977,10 @@ pub(super) fn make_animation<'s>(
     set_str(scope, a, "rangeStart", "normal");
     set_str(scope, a, "rangeEnd", "normal");
 
-    let anim_wm = actx_obj(scope, actx, 2)?;
-    wm_set(scope, anim_wm, self_v, a.into());
+    priv_set_val(scope, self_v, PRIV_ANIM_SLOT, a.into());
 
     if !effect.is_null_or_undefined() {
-        if let Some(es) = actx_obj(scope, actx, 0)
-            .and_then(|wm| wm_get(scope, wm, effect))
-            .and_then(as_obj)
-        {
+        if let Some(es) = priv_get_val_obj(scope, effect, PRIV_ANIM_EFF) {
             let ak = istr(scope, b"animation");
             if let Some(old_a) = es.get(scope, ak.into()).and_then(as_obj) {
                 set_null(scope, old_a, "effect");

@@ -17,15 +17,18 @@ use super::anim_transition_d1n::{
     css_seconds, js_parse_float,
 };
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
-use super::finalize_window::{
-    alloc_patch_slot, make_native_fn, new_weak_map, read_patch_slot, wm_get, wm_set, RawCb,
-};
+use super::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot, RawCb};
 use super::v8_util::{
     as_arr, as_obj, idx_arr, idx_bool, idx_f64, idx_i32, idx_map, idx_obj, idx_set, idx_str_lossy,
-    prop_arr, prop_bool, prop_f64, prop_fn, prop_i32, prop_obj, prop_str_lossy, set_prop_f64,
-    set_prop_i32, set_prop_str, webidl_cb,
+    priv_get, priv_get_obj, priv_set, priv_set_val, prop_arr, prop_bool, prop_f64, prop_fn,
+    prop_i32, prop_obj, prop_str_lossy, set_prop_f64, set_prop_i32, set_prop_str, webidl_cb,
 };
 use v8::{Local, PropertyAttribute};
+
+pub(super) const PRIV_ANIM_INS_STAMP: &[u8] = b"diting:ains";
+pub(super) const PRIV_ANIM_LAST_INS: &[u8] = b"diting#anim_last_ins";
+pub(super) const PRIV_ANIM_STARTED: &[u8] = b"diting#anim_started";
+pub(super) const PRIV_TRANS_LAST: &[u8] = b"diting#trans_last";
 
 pub(super) const ST_ANIM_TRACKED: u32 = 0;
 pub(super) const ST_ANIM_SCAN_DEPTH: u32 = 1;
@@ -36,9 +39,7 @@ pub(super) const ST_ANIM_EPOCH_SPENT: u32 = 5;
 pub(super) const ST_ANIM_EPOCH_BUDGET: u32 = 6;
 pub(super) const ST_ANIM_OVERFLOW_QUEUED: u32 = 7;
 pub(super) const ST_ANIM_INSERT_GEN: u32 = 8;
-pub(super) const ST_ANIM_INSERT_STAMP: u32 = 9;
-pub(super) const ST_ANIM_LAST_INSERT: u32 = 10;
-pub(super) const ST_ANIM_STARTED: u32 = 11;
+pub(super) const ST_ANIM_STARTED_EPOCH: u32 = 11;
 pub(super) const ST_ANIM_CAPPED_TAIL: u32 = 12;
 pub(super) const ST_ANIM_CSS_PROBE_EPOCH: u32 = 13;
 pub(super) const ST_ANIM_CSS_POSSIBLE: u32 = 14;
@@ -54,7 +55,6 @@ pub(super) const ST_ANIM_CHECK_QUEUED: u32 = 23;
 pub(super) const ST_ANIM_SWEEP_CONT_ARMED: u32 = 24;
 pub(super) const ST_ANIM_SWEEP_IDX: u32 = 25;
 pub(super) const ST_ANIM_DRAINING_DEFERRED: u32 = 26;
-pub(super) const ST_TRANS_LAST: u32 = 27;
 pub(super) const ST_TRANS_PENDING: u32 = 28;
 pub(super) const ST_TRANS_TRACKED: u32 = 29;
 pub(super) const ST_DRAIN_SWEEP_FN: u32 = 30;
@@ -145,14 +145,6 @@ pub(super) fn st_set<'s>(
     idx: u32,
 ) -> Option<Local<'s, v8::Set>> {
     idx_set(scope, st, idx)
-}
-
-pub(super) fn st_obj<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    st: Local<'_, v8::Array>,
-    idx: u32,
-) -> Option<Local<'s, v8::Object>> {
-    idx_obj(scope, st, idx)
 }
 
 pub(super) fn st_arr<'s>(
@@ -532,9 +524,8 @@ fn animation_check_one(
     };
     let existing = tracked.get(scope, nid).and_then(as_obj);
     if existing.is_none() && anim_cannot_animate(scope, global, state, el, false) {
-        if let Some(started) = st_obj(scope, state, ST_ANIM_STARTED) {
-            let _ = call_method(scope, started, "delete", &[el.into()]);
-        }
+        let u: Local<v8::Value> = v8::undefined(scope).into();
+        priv_set(scope, el, PRIV_ANIM_STARTED, u);
         return;
     }
     let epoch = mutation_epoch(scope, global);
@@ -558,16 +549,14 @@ fn animation_check_one(
     }
     st_set_i32(scope, state, ST_ANIM_EPOCH_BUDGET, budget + 1);
     let facts = anim_facts_of(scope, global, el);
-    let started = st_obj(scope, state, ST_ANIM_STARTED);
-    let prev = started
-        .and_then(|wm| wm_get(scope, wm, el.into()))
-        .and_then(as_obj);
+    let started_epoch = st_i32(scope, state, ST_ANIM_STARTED_EPOCH);
+    let prev = priv_get_obj(scope, el, PRIV_ANIM_STARTED)
+        .filter(|p| prop_i32(scope, *p, "epoch") == Some(started_epoch));
     if let Some(p) = prev {
         let pname = prop_str_lossy(scope, p, "name");
         if pname.as_deref() != facts.name.as_deref() {
-            if let Some(wm) = started {
-                let _ = call_method(scope, wm, "delete", &[el.into()]);
-            }
+            let u: Local<v8::Value> = v8::undefined(scope).into();
+            priv_set(scope, el, PRIV_ANIM_STARTED, u);
         }
     }
     let existing_name = existing
@@ -584,8 +573,7 @@ fn animation_check_one(
                 if let Some(p) = prev {
                     let pname = prop_str_lossy(scope, p, "name");
                     if pname.as_deref() == Some(name.as_str()) {
-                        let last_ins = st_obj(scope, state, ST_ANIM_LAST_INSERT)
-                            .and_then(|wm| wm_get(scope, wm, el.into()))
+                        let last_ins = priv_get(scope, el, PRIV_ANIM_LAST_INS)
                             .and_then(|v| v.int32_value(scope))
                             .unwrap_or(0);
                         let pgen = prop_i32(scope, p, "gen").unwrap_or(0);
@@ -595,13 +583,12 @@ fn animation_check_one(
                     }
                 }
             }
-            if let Some(wm) = started {
-                let rec = v8::Object::new(scope);
-                set_prop_str(scope, rec, "name", name);
-                let cur_gen = st_i32(scope, state, ST_ANIM_INSERT_GEN);
-                set_prop_i32(scope, rec, "gen", cur_gen);
-                wm_set(scope, wm, el.into(), rec.into());
-            }
+            let rec = v8::Object::new(scope);
+            set_prop_str(scope, rec, "name", name);
+            let cur_gen = st_i32(scope, state, ST_ANIM_INSERT_GEN);
+            set_prop_i32(scope, rec, "gen", cur_gen);
+            set_prop_i32(scope, rec, "epoch", started_epoch);
+            priv_set(scope, el, PRIV_ANIM_STARTED, rec.into());
             start_animation(scope, global, state, el, name, &facts);
         }
     }
@@ -711,9 +698,8 @@ pub(super) fn animation_check_in(
                 }
             }
         }
-        if let Some(fresh_wm) = new_weak_map(scope, global) {
-            state.set_index(scope, ST_ANIM_STARTED, fresh_wm.into());
-        }
+        let next_ep = st_i32(scope, state, ST_ANIM_STARTED_EPOCH).wrapping_add(1);
+        st_set_i32(scope, state, ST_ANIM_STARTED_EPOCH, next_ep);
         return;
     }
     if st_i32(scope, state, ST_ANIM_CSS_TRANSITION) > 0 {
@@ -742,17 +728,8 @@ pub(super) fn animation_check_in(
         let mut wlen: u32 = 1;
         let stamp = if solo {
             0
-        } else if !root.is_proxy() {
-            let pk =
-                v8::String::new_from_one_byte(tc, b"diting:ains", v8::NewStringType::Internalized)
-                    .unwrap();
-            let priv_k = v8::Private::for_api(tc, Some(pk));
-            root.get_private(tc, priv_k)
-                .and_then(|v| v.int32_value(tc))
-                .unwrap_or(0)
         } else {
-            st_obj(tc, state, ST_ANIM_INSERT_STAMP)
-                .and_then(|wm| wm_get(tc, wm, root.into()))
+            priv_get(tc, root, PRIV_ANIM_INS_STAMP)
                 .and_then(|v| v.int32_value(tc))
                 .unwrap_or(0)
         };
@@ -796,16 +773,14 @@ pub(super) fn animation_check_in(
             }
         }
         if stamp > 0 {
-            if let Some(last_wm) = st_obj(tc, state, ST_ANIM_LAST_INSERT) {
-                let sv = v8::Integer::new(tc, stamp);
-                for i in 0..wlen {
-                    if let Some(el) = walk.get_index(tc, i) {
-                        let cur = wm_get(tc, last_wm, el)
-                            .and_then(|v| v.int32_value(tc))
-                            .unwrap_or(0);
-                        if cur < stamp {
-                            wm_set(tc, last_wm, el, sv.into());
-                        }
+            let sv = v8::Integer::new(tc, stamp);
+            for i in 0..wlen {
+                if let Some(el) = walk.get_index(tc, i) {
+                    let cur = super::v8_util::priv_get_val(tc, el, PRIV_ANIM_LAST_INS)
+                        .and_then(|v| v.int32_value(tc))
+                        .unwrap_or(0);
+                    if cur < stamp {
+                        priv_set_val(tc, el, PRIV_ANIM_LAST_INS, sv.into());
                     }
                 }
             }
@@ -891,16 +866,7 @@ pub fn install_animation_lifecycle(
     state.set_index(scope, ST_ANIM_EPOCH_BUDGET, z.into());
     state.set_index(scope, ST_ANIM_OVERFLOW_QUEUED, f.into());
     state.set_index(scope, ST_ANIM_INSERT_GEN, z.into());
-    for idx in [
-        ST_ANIM_INSERT_STAMP,
-        ST_ANIM_LAST_INSERT,
-        ST_ANIM_STARTED,
-        ST_TRANS_LAST,
-    ] {
-        if let Some(wm) = new_weak_map(scope, global) {
-            state.set_index(scope, idx, wm.into());
-        }
-    }
+    state.set_index(scope, ST_ANIM_STARTED_EPOCH, z.into());
     state.set_index(scope, ST_ANIM_CAPPED_TAIL, s2.into());
     state.set_index(scope, ST_ANIM_CSS_PROBE_EPOCH, neg1.into());
     state.set_index(scope, ST_ANIM_CSS_POSSIBLE, f.into());

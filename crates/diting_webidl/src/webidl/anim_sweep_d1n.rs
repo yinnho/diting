@@ -4,20 +4,22 @@
 
 use super::anim_lifecycle_d1n::{
     animation_check_in, cancel_animations_in_subtree, date_now, dispatch_animation_event,
-    read_state, st_arr, st_bool, st_i32, st_map, st_obj, st_set, st_set_bool, st_set_i32,
-    ANIM_SWEEP_SLICE_MS, ST_ANIM_CAPPED_TAIL, ST_ANIM_CHECK_QUEUED, ST_ANIM_CSSOM_GEN,
-    ST_ANIM_DEFERRED, ST_ANIM_DRAINING_DEFERRED, ST_ANIM_EPOCH_BUDGET, ST_ANIM_INSERT_GEN,
-    ST_ANIM_INSERT_STAMP, ST_ANIM_OVERFLOW_QUEUED, ST_ANIM_PENDING, ST_ANIM_SCAN_DEPTH,
-    ST_ANIM_SWEEP_CONT_ARMED, ST_ANIM_SWEEP_IDX, ST_ANIM_SWEEP_WORK, ST_ANIM_TRACKED, ST_ANIM_WALK,
-    ST_ANIM_WALK_IDX, ST_DRAIN_SWEEP_FN, ST_MICROTASK_DRAIN_FN, ST_TRANS_PENDING, ST_TRANS_TRACKED,
+    read_state, st_arr, st_bool, st_i32, st_map, st_set, st_set_bool, st_set_i32,
+    ANIM_SWEEP_SLICE_MS, PRIV_ANIM_INS_STAMP, ST_ANIM_CAPPED_TAIL, ST_ANIM_CHECK_QUEUED,
+    ST_ANIM_CSSOM_GEN, ST_ANIM_DEFERRED, ST_ANIM_DRAINING_DEFERRED, ST_ANIM_EPOCH_BUDGET,
+    ST_ANIM_INSERT_GEN, ST_ANIM_OVERFLOW_QUEUED, ST_ANIM_PENDING, ST_ANIM_SCAN_DEPTH,
+    ST_ANIM_STARTED_EPOCH, ST_ANIM_SWEEP_CONT_ARMED, ST_ANIM_SWEEP_IDX, ST_ANIM_SWEEP_WORK,
+    ST_ANIM_TRACKED, ST_ANIM_WALK, ST_ANIM_WALK_IDX, ST_DRAIN_SWEEP_FN, ST_MICROTASK_DRAIN_FN,
+    ST_TRANS_PENDING, ST_TRANS_TRACKED,
 };
 use super::anim_transition_d1n::{
     anim_candidate_selector, animation_css_gate, cancel_transitions_in_subtree,
     doc_has_inline_style, transition_check_one,
 };
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop};
-use super::finalize_window::{new_weak_map, wm_set};
-use super::v8_util::{as_arr, as_obj, idx_obj, prop_i32, prop_obj, set_prop_i32, webidl_cb};
+use super::v8_util::{
+    as_arr, as_obj, idx_obj, priv_set, prop_i32, prop_obj, set_prop_i32, webidl_cb,
+};
 use v8::Local;
 
 fn maybe_arm_sweep_cont(
@@ -56,13 +58,8 @@ fn reset_anim_work_when_impossible(
             {
                 cancel_animations_in_subtree(scope, global, state, de, None);
             }
-            if let Some(fresh_wm) = new_weak_map(scope, global) {
-                state.set_index(
-                    scope,
-                    super::anim_lifecycle_d1n::ST_ANIM_STARTED,
-                    fresh_wm.into(),
-                );
-            }
+            let next_ep = st_i32(scope, state, ST_ANIM_STARTED_EPOCH).wrapping_add(1);
+            st_set_i32(scope, state, ST_ANIM_STARTED_EPOCH, next_ep);
         }
     }
     set_prop_i32(scope, work.into(), "length", 0);
@@ -278,18 +275,7 @@ fn schedule_anim_with_state(
         let g = st_i32(scope, state, ST_ANIM_INSERT_GEN) + 1;
         st_set_i32(scope, state, ST_ANIM_INSERT_GEN, g);
         let gv = v8::Integer::new(scope, g);
-        if !root.is_proxy() {
-            let pk = v8::String::new_from_one_byte(
-                scope,
-                b"diting:ains",
-                v8::NewStringType::Internalized,
-            )
-            .unwrap();
-            let priv_k = v8::Private::for_api(scope, Some(pk));
-            let _ = root.set_private(scope, priv_k, gv.into());
-        } else if let Some(wm) = st_obj(scope, state, ST_ANIM_INSERT_STAMP) {
-            wm_set(scope, wm, root.into(), gv.into());
-        }
+        priv_set(scope, root, PRIV_ANIM_INS_STAMP, gv.into());
     }
     if let Some(pending) = st_set(scope, state, ST_ANIM_PENDING) {
         let _ = pending.add(scope, root.into());

@@ -2,10 +2,10 @@
 //! interpolation (CSS Properties & Values 1 + Web Animations 1), and
 //! synchronous `CSSTransition` generation/flushing.
 
-use super::v8_util::{priv_key, webidl_cb};
+use super::v8_util::{priv_get_obj, priv_get_val_obj, priv_key, priv_set, webidl_cb};
 use v8::{Local, Name};
 
-use super::anim_effect::{actx_obj, document_timeline, new_effect, pnow};
+use super::anim_effect::{document_timeline, new_effect, pnow, PRIV_ANIM_SLOT};
 use super::anim_math::{compute_timing_progress, ease, parse_keyframes, Timing};
 use super::anim_state::{
     anim_changed, anim_current_time, do_cancel, eff_slot_of, get_f, get_str_opt, is_relevant,
@@ -19,7 +19,10 @@ use super::anim_val_d2::{
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::convert::illegal_invocation;
 use super::finalize::obj_helpers;
-use super::finalize_window::{define_accessor, make_native_fn, wm_get, wm_set};
+use super::finalize_window::{define_accessor, make_native_fn};
+
+const PRIV_TRANS_BEFORE: &[u8] = b"diting#trans_before";
+const PRIV_TRANS_ACTIVE: &[u8] = b"diting#trans_active";
 
 crate::webidl::v8_util::ext_refs!(cb_css_trans_prop_get, cb_css_trans_ev_microtask);
 
@@ -37,23 +40,6 @@ fn get_actx<'s>(
     global
         .get_private(scope, k)
         .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-}
-
-fn get_or_init_wm<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    key_name: &str,
-) -> Option<Local<'s, v8::Object>> {
-    let k = priv_key(scope, key_name);
-    if let Some(existing) = global
-        .get_private(scope, k)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        return Some(existing);
-    }
-    let wm = super::finalize_window::new_weak_map(scope, global)?;
-    let _ = global.set_private(scope, k, wm.into());
-    Some(wm)
 }
 
 fn get_or_init_set<'s>(
@@ -90,18 +76,12 @@ fn set_in_flush(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>,
 // CSSTransition.prototype.transitionProperty getter + event microtask
 // ============================================================================
 
-webidl_cb!(fn cb_css_trans_prop_get(scope, global, args, mut rv) {
-    let Some(actx) = get_actx(scope, global) else {
-        illegal_invocation(scope);
-        return;
-    };
+webidl_cb!(fn cb_css_trans_prop_get(scope, args, mut rv) {
     let this_v: Local<v8::Value> = args.this().into();
     let Some(a) = this_v
         .is_object()
-        .then(|| actx_obj(scope, actx, 2))
+        .then(|| priv_get_val_obj(scope, this_v, PRIV_ANIM_SLOT))
         .flatten()
-        .and_then(|wm| wm_get(scope, wm, this_v))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
     else {
         illegal_invocation(scope);
         return;
@@ -812,9 +792,7 @@ fn create_css_transition<'s>(
         None,
     )?;
     let anim = make_animation(scope, actx, trans_ctor, eff, dt)?;
-    let a = actx_obj(scope, actx, 2)
-        .and_then(|wm| wm_get(scope, wm, anim))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let a = priv_get_val_obj(scope, anim, PRIV_ANIM_SLOT)?;
 
     let tv = v8::Boolean::new(scope, true);
     set_prop(scope, a, "isCssTransition", tv.into());
@@ -887,12 +865,7 @@ fn flush_transitions_for_el(
     let Some(actx) = get_actx(scope, global) else {
         return;
     };
-    let Some(before_wm) = get_or_init_wm(scope, global, "diting:trans_before_map") else {
-        return;
-    };
-    let Some(before_rec) =
-        wm_get(scope, before_wm, el.into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(before_rec) = priv_get_obj(scope, el, PRIV_TRANS_BEFORE) else {
         return;
     };
     let now_ep = super::bootstrap_d2::current_mutation_epoch(scope, global);
@@ -922,17 +895,11 @@ fn flush_transitions_for_el(
         return;
     }
 
-    let Some(active_wm) = get_or_init_wm(scope, global, "diting:trans_active_map") else {
-        set_in_flush(scope, global, false);
-        return;
-    };
-    let active_obj = match wm_get(scope, active_wm, el.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    let active_obj = match priv_get_obj(scope, el, PRIV_TRANS_ACTIVE) {
         Some(o) => o,
         None => {
             let o = v8::Object::new(scope);
-            wm_set(scope, active_wm, el.into(), o.into());
+            priv_set(scope, el, PRIV_TRANS_ACTIVE, o.into());
             o
         }
     };
@@ -1217,13 +1184,8 @@ fn seed_before_prop(
     if !el_is_connected(scope, el, nid_opt) {
         return;
     }
-    let Some(before_wm) = get_or_init_wm(scope, global, "diting:trans_before_map") else {
-        return;
-    };
     let now_ep = super::bootstrap_d2::current_mutation_epoch(scope, global);
-    let rec = match wm_get(scope, before_wm, el.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    let rec = match priv_get_obj(scope, el, PRIV_TRANS_BEFORE) {
         Some(r) => r,
         None => {
             let r = v8::Object::new(scope);
@@ -1231,7 +1193,7 @@ fn seed_before_prop(
             set_prop(scope, r, "vals", vals.into());
             let ep_v = v8::Number::new(scope, now_ep);
             set_prop(scope, r, "_epoch", ep_v.into());
-            wm_set(scope, before_wm, el.into(), r.into());
+            priv_set(scope, el, PRIV_TRANS_BEFORE, r.into());
             if let Some(seeded) = get_or_init_set(scope, global, "diting:trans_seeded_els") {
                 let _ = seeded.add(scope, el.into());
             }

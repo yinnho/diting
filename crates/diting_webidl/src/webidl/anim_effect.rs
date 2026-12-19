@@ -5,10 +5,10 @@ use super::anim_math::{compute_timing_js, dbl, kf_out, parse_keyframes, parse_ti
 use super::anim_state::{anim_changed, anim_current_time};
 use super::convert::{dom_string, fail, illegal_invocation, new_dom_exception};
 use super::finalize::obj_helpers;
-use super::finalize_window::{
-    alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, wm_get, wm_set,
+use super::finalize_window::{alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot};
+use super::v8_util::{
+    as_arr, as_obj, idx_arr, idx_i32, idx_obj, istr, priv_get_val_obj, priv_set_val, webidl_cb,
 };
-use super::v8_util::{as_arr, as_obj, idx_arr, idx_i32, idx_obj, istr, webidl_cb};
 use super::value_families::{
     build_iface, build_sub_iface, call_method, define_method_on, is_instance_of_global,
     reflect_construct, require_args, require_new, seal_iface,
@@ -21,11 +21,13 @@ crate::webidl::v8_util::ext_refs!(=>
     cb_doc_timeline_get,
 );
 
-// actx layout (11 slots):
-// 0: effSlots WeakMap
-// 1: tlSlots WeakMap
-// 2: animSlots WeakMap
-// 3: evSlots WeakMap
+// Per-object private slots (v8::Private, zero JS WeakMap):
+pub(super) const PRIV_ANIM_EFF: &[u8] = b"diting#anim_eff";
+pub(super) const PRIV_ANIM_TL: &[u8] = b"diting#anim_tl";
+pub(super) const PRIV_ANIM_SLOT: &[u8] = b"diting#anim_slot";
+pub(super) const PRIV_ANIM_EV: &[u8] = b"diting#anim_ev";
+
+// actx layout (11 slots; 0..=3 reserved/unused, 4..=10 kept at stable indices):
 // 4: state obj { seq: 0, docTimeline: null }
 // 5: live Array of active animation slot objects
 // 6: DocumentTimeline ctor
@@ -80,7 +82,7 @@ pub(super) fn document_timeline<'s>(
 #[allow(clippy::too_many_arguments)] // internal KeyframeEffect builder taking V8 scope + 6 slot fields
 pub(super) fn new_effect<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    actx: Local<'_, v8::Array>,
+    _actx: Local<'_, v8::Array>,
     new_target: Local<'_, v8::Value>,
     target: Local<'_, v8::Value>,
     keyframes: Local<'_, v8::Array>,
@@ -108,8 +110,7 @@ pub(super) fn new_effect<'s>(
     set_p(scope, "keyframes", keyframes.into());
     let nv: Local<v8::Value> = v8::null(scope).into();
     set_p(scope, "animation", nv);
-    let eff_wm = actx_obj(scope, actx, 0)?;
-    wm_set(scope, eff_wm, self_v, slot.into());
+    priv_set_val(scope, self_v, PRIV_ANIM_EFF, slot.into());
     Some(self_v)
 }
 
@@ -169,14 +170,11 @@ fn valid_pseudo_el(s: &str) -> bool {
 
 fn get_eff_slot<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    actx: Local<'_, v8::Array>,
+    _actx: Local<'_, v8::Array>,
     this: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
     if this.is_object() {
-        if let Some(o) = actx_obj(scope, actx, 0)
-            .and_then(|wm| wm_get(scope, wm, this))
-            .and_then(as_obj)
-        {
+        if let Some(o) = priv_get_val_obj(scope, this, PRIV_ANIM_EFF) {
             return Some(o);
         }
     }
@@ -211,16 +209,11 @@ webidl_cb!(
             return;
         };
         let tag = idx_i32(scope, pair, 0).unwrap_or(0);
-        let Some(actx) = idx_arr(scope, pair, 1) else {
-            return;
-        };
         let this_v: Local<v8::Value> = args.this().into();
         let Some(s) = this_v
             .is_object()
-            .then(|| actx_obj(scope, actx, 1))
+            .then(|| priv_get_val_obj(scope, this_v, PRIV_ANIM_TL))
             .flatten()
-            .and_then(|wm| wm_get(scope, wm, this_v))
-            .and_then(as_obj)
         else {
             illegal_invocation(scope);
             return;
@@ -253,9 +246,6 @@ webidl_cb!(fn cb_doc_tl_ctor(scope, args, mut rv) {
     if !require_new(scope, &args, dpre) {
         return;
     }
-    let Some(actx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
     let opt = args.get(0);
     let mut origin = 0.0;
     if !opt.is_null_or_undefined() {
@@ -292,9 +282,7 @@ webidl_cb!(fn cb_doc_tl_ctor(scope, args, mut rv) {
     let ok = istr(scope, b"origin");
     let ov: Local<v8::Value> = v8::Number::new(scope, origin).into();
     slot.set(scope, ok.into(), ov);
-    if let Some(wm) = actx_obj(scope, actx, 1) {
-        wm_set(scope, wm, self_v, slot.into());
-    }
+    priv_set_val(scope, self_v, PRIV_ANIM_TL, slot.into());
     rv.set(self_v);
 });
 
@@ -370,10 +358,7 @@ webidl_cb!(fn cb_ke_ctor(scope, args, mut rv) {
     let target = args.get(0);
     // Copy constructor: new KeyframeEffect(existingEffect)
     if args.length() == 1 && target.is_object() {
-        if let Some(src) = actx_obj(scope, actx, 0)
-            .and_then(|wm| wm_get(scope, wm, target))
-            .and_then(as_obj)
-        {
+        if let Some(src) = priv_get_val_obj(scope, target, PRIV_ANIM_EFF) {
             let tgk = istr(scope, b"target");
             let kfk = istr(scope, b"keyframes");
             let tmk = istr(scope, b"timing");
@@ -416,10 +401,7 @@ webidl_cb!(fn cb_ke_ctor(scope, args, mut rv) {
                 &src_cm,
                 src_ps.as_deref(),
             ) {
-                if let Some(es) = actx_obj(scope, actx, 0)
-                    .and_then(|wm| wm_get(scope, wm, eff))
-                    .and_then(as_obj)
-                {
+                if let Some(es) = priv_get_val_obj(scope, eff, PRIV_ANIM_EFF) {
                     let sv: Local<v8::Value> = v8::String::new(scope, &src_ic).unwrap().into();
                     es.set(scope, ick.into(), sv);
                 }
@@ -503,10 +485,7 @@ webidl_cb!(fn cb_ke_ctor(scope, args, mut rv) {
         &composite,
         pseudo.as_deref(),
     ) {
-        if let Some(es) = actx_obj(scope, actx, 0)
-            .and_then(|wm| wm_get(scope, wm, eff))
-            .and_then(as_obj)
-        {
+        if let Some(es) = priv_get_val_obj(scope, eff, PRIV_ANIM_EFF) {
             let ick = istr(scope, b"iterationComposite");
             let sv: Local<v8::Value> = v8::String::new(scope, &iter_composite).unwrap().into();
             es.set(scope, ick.into(), sv);
@@ -666,9 +645,6 @@ webidl_cb!(fn cb_ape_ctor(scope, args, mut rv) {
     if !require_args(scope, args.length(), 1, epre) {
         return;
     }
-    let Some(actx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
     let init = args.get(1);
     let global = scope.get_current_context().global(scope);
     let Some(ev) = reflect_construct(
@@ -718,9 +694,7 @@ webidl_cb!(fn cb_ape_ctor(scope, args, mut rv) {
         .unwrap_or_else(|| v8::null(scope).into());
     slot.set(scope, ck.into(), cv);
     slot.set(scope, tk.into(), tv);
-    if let Some(wm) = actx_obj(scope, actx, 3) {
-        wm_set(scope, wm, ev, slot.into());
-    }
+    priv_set_val(scope, ev, PRIV_ANIM_EV, slot.into());
     rv.set(ev);
 });
 
@@ -729,16 +703,11 @@ webidl_cb!(fn cb_ape_getter(scope, args, mut rv) {
         return;
     };
     let tag = idx_i32(scope, pair, 0).unwrap_or(0);
-    let Some(actx) = idx_arr(scope, pair, 1) else {
-        return;
-    };
     let this_v: Local<v8::Value> = args.this().into();
     let Some(s) = this_v
         .is_object()
-        .then(|| actx_obj(scope, actx, 3))
+        .then(|| priv_get_val_obj(scope, this_v, PRIV_ANIM_EV))
         .flatten()
-        .and_then(|wm| wm_get(scope, wm, this_v))
-        .and_then(as_obj)
     else {
         illegal_invocation(scope);
         return;

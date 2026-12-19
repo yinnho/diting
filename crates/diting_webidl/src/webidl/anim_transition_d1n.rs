@@ -6,18 +6,18 @@
 
 use super::anim_lifecycle_d1n::{
     anim_node_in_subtree, date_now, mutation_epoch, node_in_document, read_state, st_bool, st_f64,
-    st_i32, st_map, st_obj, st_set, st_set_bool, st_set_f64, st_set_i32, ST_ANIM_CSSOM_GEN,
-    ST_ANIM_CSS_HAS_SHEET, ST_ANIM_CSS_POSSIBLE, ST_ANIM_CSS_PROBE_EPOCH, ST_ANIM_CSS_SHEET_EPOCH,
-    ST_ANIM_CSS_TRANSITION, ST_ANIM_SEL, ST_ANIM_SEL_ADOPTED_SIG, ST_ANIM_SEL_CSSOM_GEN,
-    ST_ANIM_SEL_EPOCH, ST_ANIM_SEL_SHEET_EPOCH, ST_ANIM_SEL_SIG, ST_TRANS_LAST, ST_TRANS_PENDING,
-    ST_TRANS_SEL, ST_TRANS_TRACKED,
+    st_i32, st_map, st_set, st_set_bool, st_set_f64, st_set_i32, PRIV_TRANS_LAST,
+    ST_ANIM_CSSOM_GEN, ST_ANIM_CSS_HAS_SHEET, ST_ANIM_CSS_POSSIBLE, ST_ANIM_CSS_PROBE_EPOCH,
+    ST_ANIM_CSS_SHEET_EPOCH, ST_ANIM_CSS_TRANSITION, ST_ANIM_SEL, ST_ANIM_SEL_ADOPTED_SIG,
+    ST_ANIM_SEL_CSSOM_GEN, ST_ANIM_SEL_EPOCH, ST_ANIM_SEL_SHEET_EPOCH, ST_ANIM_SEL_SIG,
+    ST_TRANS_PENDING, ST_TRANS_SEL, ST_TRANS_TRACKED,
 };
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
-use super::finalize_window::{make_native_fn, wm_get, wm_set};
+use super::finalize_window::make_native_fn;
 use super::v8_util::{
-    as_arr, as_obj, idx_arr, idx_f64, idx_map, idx_obj, idx_str_lossy, prop_arr, prop_bool,
-    prop_fn, prop_i32, prop_map, prop_obj, prop_str_lossy, prop_u32, set_prop_f64, set_prop_str,
-    webidl_cb,
+    as_arr, as_obj, idx_arr, idx_f64, idx_map, idx_obj, idx_str_lossy, priv_get_obj, priv_set,
+    prop_arr, prop_bool, prop_fn, prop_i32, prop_map, prop_obj, prop_str_lossy, prop_u32,
+    set_prop_f64, set_prop_str, webidl_cb,
 };
 use crate::dom_host::with_dom_host;
 use v8::Local;
@@ -264,14 +264,11 @@ pub(super) fn transition_check_one(
     if !node_in_document(scope, global, el.into()) {
         return;
     }
-    let Some(tlast) = st_obj(scope, state, ST_TRANS_LAST) else {
-        return;
-    };
     let Some(ttracked) = st_map(scope, state, ST_TRANS_TRACKED) else {
         return;
     };
-    let has_last =
-        call_method(scope, tlast, "has", &[el.into()]).is_some_and(|v| v.boolean_value(scope));
+    let prev_opt = priv_get_obj(scope, el, PRIV_TRANS_LAST);
+    let has_last = prev_opt.is_some();
     let has_tracked = ttracked.has(scope, nid).unwrap_or(false);
     if !has_last && !has_tracked && anim_cannot_animate(scope, global, state, el, true) {
         return;
@@ -297,7 +294,7 @@ pub(super) fn transition_check_one(
         set_prop_str(scope, now_obj, p, &v);
         now_vals[idx] = v;
     }
-    if let Some(prev) = wm_get(scope, tlast, el.into()).and_then(as_obj) {
+    if let Some(prev) = prev_opt {
         let dur_raw = read_prop(scope, "transition-duration");
         let durations: Vec<f64> = dur_raw.split(',').map(css_seconds).collect();
         let dur_max = durations.iter().copied().fold(0.0_f64, f64::max);
@@ -368,7 +365,7 @@ pub(super) fn transition_check_one(
             }
         }
     }
-    wm_set(scope, tlast, el.into(), now_obj.into());
+    priv_set(scope, el, PRIV_TRANS_LAST, now_obj.into());
 }
 
 pub(super) fn cancel_transitions_in_subtree(
