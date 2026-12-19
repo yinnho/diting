@@ -290,6 +290,7 @@ pub mod window_console_scroll_d1f;
 pub mod window_shims_d1d;
 pub mod worker_classic_d1m;
 pub mod worker_csp_d1m;
+mod worker_csp_hooks_d1m;
 pub mod worker_d1m;
 mod worker_import_scripts_d1m;
 pub mod worker_isolate_d1r;
