@@ -1,8 +1,11 @@
 //! Streaming `ReadableStream` body adapter for abortable live `fetch()` responses.
 
-use super::blob_form_d1e::{call_method, get_prop, v8_str};
-use super::dom_shims_d1c::install_hidden_val;
-use super::v8_util::{as_fn, as_obj, prop_fn, prop_obj, prop_str};
+use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
+use super::dom_wrap_sel_d1h::mk_fn;
+use super::v8_util::{
+    as_arr, as_obj, idx_bool, idx_fn, idx_obj, prop_bool, prop_fn, prop_obj, prop_str, webidl_cb,
+};
+use base64::Engine as _;
 use v8::Local;
 
 pub(super) fn verify_fetch_sri(
@@ -29,6 +32,380 @@ pub(super) fn verify_fetch_sri(
         .is_none_or(|v| v.boolean_value(scope))
 }
 
+// Per-stream state array slots (passed directly as callback data; GC'd with the stream):
+// [0] ops, [1] sid (String), [2] signal, [3] rtMeta, [4] ended (bool),
+// [5] rtRecorded (bool), [6] totalBytes (f64), [7] ctrlRef, [8] onAbort (Function).
+const FS_OPS: u32 = 0;
+const FS_SID: u32 = 1;
+const FS_SIGNAL: u32 = 2;
+const FS_RT_META: u32 = 3;
+const FS_ENDED: u32 = 4;
+const FS_RT_RECORDED: u32 = 5;
+const FS_TOTAL_BYTES: u32 = 6;
+const FS_CTRL: u32 = 7;
+const FS_ON_ABORT: u32 = 8;
+
+fn fs_record_rt_once(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    st: Local<'_, v8::Array>,
+) {
+    if idx_bool(scope, st, FS_RT_RECORDED) {
+        return;
+    }
+    let Some(rt_meta) = idx_obj(scope, st, FS_RT_META) else {
+        return;
+    };
+    let tr = v8::Boolean::new(scope, true);
+    let _ = st.set_index(scope, FS_RT_RECORDED, tr.into());
+    v8::tc_scope!(let tc, scope);
+    let total = st
+        .get_index(tc, FS_TOTAL_BYTES)
+        .and_then(|v| v.number_value(tc))
+        .unwrap_or(0.0);
+    let p_val = get_prop(tc, rt_meta, "parsed").unwrap_or_else(|| v8::undefined(tc).into());
+    if let Some(p_obj) = as_obj(p_val) {
+        let tot_v = v8::Number::new(tc, total);
+        set_prop(tc, p_obj, "decodedBodySize", tot_v.into());
+        let has_enc = get_prop(tc, p_obj, "encodedBodySize").is_some_and(|v| v.boolean_value(tc));
+        if !has_enc {
+            set_prop(tc, p_obj, "encodedBodySize", tot_v.into());
+        }
+    }
+    if let Some(rec_fn) = prop_fn(tc, global, "__recordFetchTiming") {
+        let undef: Local<v8::Value> = v8::undefined(tc).into();
+        let t0 = get_prop(tc, rt_meta, "t0").unwrap_or(undef);
+        let url = get_prop(tc, rt_meta, "url").unwrap_or(undef);
+        let init = get_prop(tc, rt_meta, "init").unwrap_or(undef);
+        let _ = rec_fn.call(tc, global.into(), &[t0, url, init, p_val]);
+    }
+    if tc.has_caught() {
+        tc.reset();
+    }
+}
+
+fn fs_abort_reason<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    st: Local<'_, v8::Array>,
+) -> Local<'s, v8::Value> {
+    if let Some(sig) = idx_obj(scope, st, FS_SIGNAL) {
+        if let Some(reason) = get_prop(scope, sig, "reason").filter(|v| !v.is_undefined()) {
+            return reason;
+        }
+    }
+    let msg = v8_str(scope, "The operation was aborted.");
+    if let Some(de_ctor) = prop_fn(scope, global, "DOMException") {
+        let name = v8_str(scope, "AbortError");
+        if let Some(obj) = de_ctor.new_instance(scope, &[msg.into(), name.into()]) {
+            return obj.into();
+        }
+    }
+    v8::Exception::error(scope, msg)
+}
+
+fn fs_remove_abort_listener(scope: &mut v8::PinScope<'_, '_>, st: Local<'_, v8::Array>) {
+    let Some(sig) = idx_obj(scope, st, FS_SIGNAL) else {
+        return;
+    };
+    let Some(on_abort) = idx_fn(scope, st, FS_ON_ABORT) else {
+        return;
+    };
+    if prop_fn(scope, sig, "removeEventListener").is_some() {
+        let ev = v8_str(scope, "abort");
+        let _ = call_method(
+            scope,
+            sig,
+            "removeEventListener",
+            &[ev.into(), on_abort.into()],
+        );
+    }
+}
+
+webidl_cb!(
+    fn cb_fs_noop() {}
+);
+
+fn fs_fire_abort_op(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    st: Local<'_, v8::Array>,
+) {
+    if idx_bool(scope, st, FS_ENDED) {
+        return;
+    }
+    let tr = v8::Boolean::new(scope, true);
+    let _ = st.set_index(scope, FS_ENDED, tr.into());
+    fs_record_rt_once(scope, global, st);
+    let Some(ops) = idx_obj(scope, st, FS_OPS) else {
+        return;
+    };
+    let Some(fetch_op) = prop_fn(scope, ops, "op_fetch_url") else {
+        return;
+    };
+    let sid = st
+        .get_index(scope, FS_SID)
+        .unwrap_or_else(|| v8_str(scope, "").into());
+    v8::tc_scope!(let tc, scope);
+    let m = v8_str(tc, "__DITING_STREAM_ABORT");
+    let h = v8_str(tc, "{}");
+    let e = v8_str(tc, "");
+    let args: [Local<v8::Value>; 8] = [
+        sid,
+        m.into(),
+        h.into(),
+        e.into(),
+        e.into(),
+        e.into(),
+        e.into(),
+        e.into(),
+    ];
+    if let Some(p_obj) = fetch_op.call(tc, ops.into(), &args).and_then(as_obj) {
+        if prop_fn(tc, p_obj, "catch").is_some() {
+            let undef: Local<v8::Value> = v8::undefined(tc).into();
+            let noop = mk_fn(tc, cb_fs_noop, "", 0, undef);
+            let _ = call_method(tc, p_obj, "catch", &[noop.into()]);
+        }
+    }
+    if tc.has_caught() {
+        tc.reset();
+    }
+}
+
+fn fs_on_abort(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    st: Local<'_, v8::Array>,
+) {
+    let err = fs_abort_reason(scope, global, st);
+    fs_fire_abort_op(scope, global, st);
+    if let Some(ctrl) = idx_obj(scope, st, FS_CTRL) {
+        v8::tc_scope!(let tc, scope);
+        let _ = call_method(tc, ctrl, "error", &[err]);
+        if tc.has_caught() {
+            tc.reset();
+        }
+    }
+}
+
+webidl_cb!(fn cb_fs_on_abort(scope, global, args) {
+    if let Some(st) = as_arr(args.data()) {
+        fs_on_abort(scope, global, st);
+    }
+});
+
+webidl_cb!(fn cb_fs_start(scope, global, args) {
+    let Some(st) = as_arr(args.data()) else {
+        return;
+    };
+    let ctrl = args.get(0);
+    let _ = st.set_index(scope, FS_CTRL, ctrl);
+    if let Some(sig) = idx_obj(scope, st, FS_SIGNAL) {
+        if prop_bool(scope, sig, "aborted") {
+            fs_on_abort(scope, global, st);
+            return;
+        }
+        if prop_fn(scope, sig, "addEventListener").is_some() {
+            if let Some(on_abort) = idx_fn(scope, st, FS_ON_ABORT) {
+                let ev = v8_str(scope, "abort");
+                let opts = v8::Object::new(scope);
+                let tr = v8::Boolean::new(scope, true);
+                set_prop(scope, opts, "once", tr.into());
+                let _ = call_method(
+                    scope,
+                    sig,
+                    "addEventListener",
+                    &[ev.into(), on_abort.into(), opts.into()],
+                );
+            }
+        }
+    }
+});
+
+fn decode_b64_to_u8_array<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    b64: &str,
+) -> Option<Local<'s, v8::Uint8Array>> {
+    let clean: Vec<u8> = b64
+        .bytes()
+        .filter(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        .collect();
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(&clean)
+        .ok()?;
+    let len = decoded.len();
+    let store = v8::ArrayBuffer::new_backing_store_from_vec(decoded).make_shared();
+    let ab = v8::ArrayBuffer::with_backing_store(scope, &store);
+    v8::Uint8Array::new(scope, ab, 0, len)
+}
+
+webidl_cb!(fn cb_fs_pull_ok(scope, global, args) {
+    let Some(pair) = as_arr(args.data()) else {
+        return;
+    };
+    let Some(st) = pair.get_index(scope, 0).and_then(as_arr) else {
+        return;
+    };
+    let Some(ctrl) = idx_obj(scope, pair, 1) else {
+        return;
+    };
+    if idx_bool(scope, st, FS_ENDED) {
+        return;
+    }
+    let Some(raw_str) = args.get(0).to_string(scope) else {
+        return;
+    };
+    let Some(msg) = v8::json::parse(scope, raw_str).and_then(as_obj) else {
+        return;
+    };
+    if prop_bool(scope, msg, "aborted") {
+        fs_on_abort(scope, global, st);
+        return;
+    }
+    if let Some(err_v) = get_prop(scope, msg, "error").filter(|v| v.boolean_value(scope)) {
+        let tr = v8::Boolean::new(scope, true);
+        let _ = st.set_index(scope, FS_ENDED, tr.into());
+        fs_remove_abort_listener(scope, st);
+        fs_record_rt_once(scope, global, st);
+        let err_s = err_v
+            .to_string(scope)
+            .unwrap_or_else(|| v8_str(scope, "Fetch stream error"));
+        let te = v8::Exception::type_error(scope, err_s);
+        let _ = call_method(scope, ctrl, "error", &[te]);
+        return;
+    }
+    if let Some(b64_v) = get_prop(scope, msg, "bodyBase64").filter(|v| v.boolean_value(scope)) {
+        let b64_s = b64_v.to_rust_string_lossy(scope);
+        let chunk_opt = decode_b64_to_u8_array(scope, &b64_s)
+            .map(Local::<v8::Value>::from)
+            .or_else(|| {
+                prop_fn(scope, global, "_base64ToUint8Array")
+                    .and_then(|f| f.call(scope, global.into(), &[b64_v]))
+            });
+        if let Some(chunk) = chunk_opt {
+            let blen = as_obj(chunk)
+                .and_then(|o| get_prop(scope, o, "byteLength"))
+                .and_then(|v| v.number_value(scope))
+                .unwrap_or(0.0);
+            let prev = st
+                .get_index(scope, FS_TOTAL_BYTES)
+                .and_then(|v| v.number_value(scope))
+                .unwrap_or(0.0);
+            let next = v8::Number::new(scope, prev + blen);
+            let _ = st.set_index(scope, FS_TOTAL_BYTES, next.into());
+            let _ = call_method(scope, ctrl, "enqueue", &[chunk]);
+        }
+    }
+    if prop_bool(scope, msg, "done") {
+        let tr = v8::Boolean::new(scope, true);
+        let _ = st.set_index(scope, FS_ENDED, tr.into());
+        fs_remove_abort_listener(scope, st);
+        fs_record_rt_once(scope, global, st);
+        let _ = call_method(scope, ctrl, "close", &[]);
+        if let Some(byob) = get_prop(scope, ctrl, "byobRequest").and_then(as_obj) {
+            v8::tc_scope!(let tc, scope);
+            let z = v8::Integer::new(tc, 0);
+            let _ = call_method(tc, byob, "respond", &[z.into()]);
+            if tc.has_caught() {
+                tc.reset();
+            }
+        }
+    }
+});
+
+webidl_cb!(fn cb_fs_pull_err(scope, global, args) {
+    let Some(pair) = as_arr(args.data()) else {
+        return;
+    };
+    let Some(st) = pair.get_index(scope, 0).and_then(as_arr) else {
+        return;
+    };
+    let Some(ctrl) = idx_obj(scope, pair, 1) else {
+        return;
+    };
+    if idx_bool(scope, st, FS_ENDED) {
+        return;
+    }
+    let tr = v8::Boolean::new(scope, true);
+    let _ = st.set_index(scope, FS_ENDED, tr.into());
+    fs_remove_abort_listener(scope, st);
+    fs_record_rt_once(scope, global, st);
+    let err = args.get(0);
+    let _ = call_method(scope, ctrl, "error", &[err]);
+});
+
+webidl_cb!(fn cb_fs_pull(scope, global, args, mut rv) {
+    let Some(st) = as_arr(args.data()) else {
+        return;
+    };
+    if idx_bool(scope, st, FS_ENDED) {
+        return;
+    }
+    if let Some(sig) = idx_obj(scope, st, FS_SIGNAL) {
+        if prop_bool(scope, sig, "aborted") {
+            fs_on_abort(scope, global, st);
+            return;
+        }
+    }
+    let ctrl = args.get(0);
+    let Some(ops) = idx_obj(scope, st, FS_OPS) else {
+        let tr = v8::Boolean::new(scope, true);
+        let _ = st.set_index(scope, FS_ENDED, tr.into());
+        fs_record_rt_once(scope, global, st);
+        if let Some(co) = as_obj(ctrl) {
+            let _ = call_method(scope, co, "close", &[]);
+        }
+        return;
+    };
+    let Some(fetch_op) = prop_fn(scope, ops, "op_fetch_url") else {
+        let tr = v8::Boolean::new(scope, true);
+        let _ = st.set_index(scope, FS_ENDED, tr.into());
+        fs_record_rt_once(scope, global, st);
+        if let Some(co) = as_obj(ctrl) {
+            let _ = call_method(scope, co, "close", &[]);
+        }
+        return;
+    };
+    let sid = st
+        .get_index(scope, FS_SID)
+        .unwrap_or_else(|| v8_str(scope, "").into());
+    let m = v8_str(scope, "__DITING_STREAM_READ");
+    let h = v8_str(scope, "{}");
+    let e = v8_str(scope, "");
+    let call_args: [Local<v8::Value>; 8] = [
+        sid,
+        m.into(),
+        h.into(),
+        e.into(),
+        e.into(),
+        e.into(),
+        e.into(),
+        e.into(),
+    ];
+    let Some(prom) = fetch_op.call(scope, ops.into(), &call_args) else {
+        return;
+    };
+    if let Some(po) = as_obj(prom) {
+        let pair = v8::Array::new(scope, 2);
+        let _ = pair.set_index(scope, 0, st.into());
+        let _ = pair.set_index(scope, 1, ctrl);
+        let on_ok = mk_fn(scope, cb_fs_pull_ok, "", 1, pair.into());
+        let on_err = mk_fn(scope, cb_fs_pull_err, "", 1, pair.into());
+        if let Some(chained) = call_method(scope, po, "then", &[on_ok.into(), on_err.into()]) {
+            rv.set(chained);
+            return;
+        }
+    }
+    rv.set(prom);
+});
+
+webidl_cb!(fn cb_fs_cancel(scope, global, args) {
+    if let Some(st) = as_arr(args.data()) {
+        fs_remove_abort_listener(scope, st);
+        fs_fire_abort_op(scope, global, st);
+    }
+});
+
 pub(super) fn make_streaming_fetch_body<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
@@ -37,153 +414,52 @@ pub(super) fn make_streaming_fetch_body<'s>(
     signal: Option<Local<'_, v8::Value>>,
     rt_meta: Option<Local<'_, v8::Value>>,
 ) -> Local<'s, v8::Value> {
-    let factory = match prop_fn(scope, global, "__diting_mkFetchStreamBody") {
-        Some(f) => f,
-        None => {
-            let Some(fc) = prop_fn(scope, global, "Function") else {
-                return v8::null(scope).into();
-            };
-            let src = r#"
-                const ops = opsArg || globalThis._OPS;
-                const sid = String(streamId);
-                let ended = false;
-                let rtRecorded = false;
-                let totalBytes = 0;
-                let ctrlRef = null;
-                const recordRtOnce = () => {
-                    if (rtRecorded || !rtMeta) return;
-                    rtRecorded = true;
-                    try {
-                        const p = rtMeta.parsed;
-                        if (p) {
-                            p.decodedBodySize = totalBytes;
-                            if (!p.encodedBodySize) p.encodedBodySize = totalBytes;
-                        }
-                        if (typeof globalThis.__recordFetchTiming === 'function') {
-                            globalThis.__recordFetchTiming(rtMeta.t0, rtMeta.url, rtMeta.init, p);
-                        }
-                    } catch (_) {}
-                };
-                const abortReason = () => {
-                    if (signal && signal.reason !== undefined) return signal.reason;
-                    return new DOMException('The operation was aborted.', 'AbortError');
-                };
-                const fireAbortOp = () => {
-                    if (ended) return;
-                    ended = true;
-                    recordRtOnce();
-                    if (ops && typeof ops.op_fetch_url === 'function') {
-                        try {
-                            const p = ops.op_fetch_url(sid, '__DITING_STREAM_ABORT', '{}', '', '', '', '', '');
-                            if (p && typeof p.catch === 'function') p.catch(() => {});
-                        } catch (_) {}
-                    }
-                };
-                const onAbort = () => {
-                    const err = abortReason();
-                    fireAbortOp();
-                    if (ctrlRef) {
-                        try { ctrlRef.error(err); } catch (_) {}
-                    }
-                };
-                return new ReadableStream({
-                    type: 'bytes',
-                    start(ctrl) {
-                        ctrlRef = ctrl;
-                        if (signal && signal.aborted) {
-                            onAbort();
-                            return;
-                        }
-                        if (signal && typeof signal.addEventListener === 'function') {
-                            signal.addEventListener('abort', onAbort, { once: true });
-                        }
-                    },
-                    pull(ctrl) {
-                        if (ended) return;
-                        if (signal && signal.aborted) {
-                            onAbort();
-                            return;
-                        }
-                        if (!ops || typeof ops.op_fetch_url !== 'function') {
-                            ended = true;
-                            recordRtOnce();
-                            ctrl.close();
-                            return;
-                        }
-                        return ops.op_fetch_url(sid, '__DITING_STREAM_READ', '{}', '', '', '', '', '').then((raw) => {
-                            if (ended) return;
-                            const msg = JSON.parse(raw);
-                            if (msg.aborted) {
-                                onAbort();
-                                return;
-                            }
-                            if (msg.error) {
-                                ended = true;
-                                if (signal && typeof signal.removeEventListener === 'function') {
-                                    signal.removeEventListener('abort', onAbort);
-                                }
-                                recordRtOnce();
-                                ctrl.error(new TypeError(msg.error));
-                                return;
-                            }
-                            if (msg.bodyBase64) {
-                                const chunk = globalThis._base64ToUint8Array(msg.bodyBase64);
-                                totalBytes += chunk.byteLength;
-                                ctrl.enqueue(chunk);
-                            }
-                            if (msg.done) {
-                                ended = true;
-                                if (signal && typeof signal.removeEventListener === 'function') {
-                                    signal.removeEventListener('abort', onAbort);
-                                }
-                                recordRtOnce();
-                                ctrl.close();
-                                if (ctrl.byobRequest) {
-                                    try { ctrl.byobRequest.respond(0); } catch (_) {}
-                                }
-                                return;
-                            }
-                        }, (e) => {
-                            if (ended) return;
-                            ended = true;
-                            if (signal && typeof signal.removeEventListener === 'function') {
-                                signal.removeEventListener('abort', onAbort);
-                            }
-                            recordRtOnce();
-                            ctrl.error(e);
-                        });
-                    },
-                    cancel() {
-                        if (signal && typeof signal.removeEventListener === 'function') {
-                            signal.removeEventListener('abort', onAbort);
-                        }
-                        fireAbortOp();
-                    },
-                }, { highWaterMark: 1 });
-            "#;
-            let params: [Local<v8::Value>; 5] = [
-                v8_str(scope, "opsArg").into(),
-                v8_str(scope, "streamId").into(),
-                v8_str(scope, "signal").into(),
-                v8_str(scope, "rtMeta").into(),
-                v8_str(scope, src).into(),
-            ];
-            let Some(f) = diting_runtime::vm::with_internal_codegen_allowed(scope, |s| {
-                fc.new_instance(s, &params)
-                    .and_then(|o| as_fn(Local::<v8::Value>::from(o)))
-            }) else {
-                return v8::null(scope).into();
-            };
-            install_hidden_val(scope, global, "__diting_mkFetchStreamBody", f.into());
-            f
-        }
+    let Some(rs_ctor) = prop_fn(scope, global, "ReadableStream") else {
+        return v8::null(scope).into();
     };
-    let ops_v = ops_arg.unwrap_or_else(|| v8::undefined(scope).into());
-    let sig_v = signal.unwrap_or_else(|| v8::undefined(scope).into());
-    let rt_v = rt_meta.unwrap_or_else(|| v8::undefined(scope).into());
-    factory
-        .call(scope, global.into(), &[ops_v, stream_id, sig_v, rt_v])
-        .unwrap_or_else(|| v8::null(scope).into())
+    let st = v8::Array::new(scope, 9);
+    let null_v: Local<v8::Value> = v8::null(scope).into();
+    let ops_v: Local<v8::Value> = ops_arg
+        .filter(|v| v.boolean_value(scope))
+        .or_else(|| prop_obj(scope, global, "_OPS").map(Local::<v8::Value>::from))
+        .unwrap_or(null_v);
+    let sid_v: Local<v8::Value> = stream_id
+        .to_string(scope)
+        .map(Local::<v8::Value>::from)
+        .unwrap_or_else(|| v8_str(scope, "").into());
+    let sig_v = signal.unwrap_or(null_v);
+    let rt_v = rt_meta.unwrap_or(null_v);
+    let fl = v8::Boolean::new(scope, false);
+    let z = v8::Number::new(scope, 0.0);
+    let on_abort = mk_fn(scope, cb_fs_on_abort, "", 0, st.into());
+    let _ = st.set_index(scope, FS_OPS, ops_v);
+    let _ = st.set_index(scope, FS_SID, sid_v);
+    let _ = st.set_index(scope, FS_SIGNAL, sig_v);
+    let _ = st.set_index(scope, FS_RT_META, rt_v);
+    let _ = st.set_index(scope, FS_ENDED, fl.into());
+    let _ = st.set_index(scope, FS_RT_RECORDED, fl.into());
+    let _ = st.set_index(scope, FS_TOTAL_BYTES, z.into());
+    let _ = st.set_index(scope, FS_CTRL, null_v);
+    let _ = st.set_index(scope, FS_ON_ABORT, on_abort.into());
+
+    let source = v8::Object::new(scope);
+    let bytes_s = v8_str(scope, "bytes");
+    let start_f = mk_fn(scope, cb_fs_start, "start", 1, st.into());
+    let pull_f = mk_fn(scope, cb_fs_pull, "pull", 1, st.into());
+    let cancel_f = mk_fn(scope, cb_fs_cancel, "cancel", 0, st.into());
+    set_prop(scope, source, "type", bytes_s.into());
+    set_prop(scope, source, "start", start_f.into());
+    set_prop(scope, source, "pull", pull_f.into());
+    set_prop(scope, source, "cancel", cancel_f.into());
+
+    let strategy = v8::Object::new(scope);
+    let one = v8::Integer::new(scope, 1);
+    set_prop(scope, strategy, "highWaterMark", one.into());
+
+    rs_ctor
+        .new_instance(scope, &[source.into(), strategy.into()])
+        .map(Local::<v8::Value>::from)
+        .unwrap_or(null_v)
 }
 
 /// Validate `RequestInit.priority` enum and `GET`/`HEAD` body prohibition for `fetch()`.

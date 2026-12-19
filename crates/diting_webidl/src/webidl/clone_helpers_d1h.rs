@@ -6,12 +6,10 @@ use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
 use super::convert::throw_dom_exception;
 use super::dom_wrap_sel_d1h::mk_fn;
 use super::v8_util::{
-    as_arr, as_fn, as_map, as_obj, as_set, prop_bool, prop_f64, prop_fn, prop_obj, prop_u32,
-    webidl_cb,
+    as_arr, as_fn, as_map, as_obj, as_set, prop_bool, prop_f64, prop_obj, prop_u32, webidl_cb,
 };
 
 const PRIV_SC_INTRINSICS: &str = "diting:sc_intrinsics";
-const PRIV_SC_TRANSFER_RS: &str = "diting:sc_transfer_rs";
 pub(crate) const PRIV_IB_DETACHED: &str = "diting:ib_detached";
 pub(crate) const PRIV_OC_DETACHED: &str = "diting:oc_detached";
 
@@ -289,42 +287,79 @@ fn mint_transferred_offscreen_canvas<'s>(
     oc_ctor.new_instance(scope, &[w, h])
 }
 
+webidl_cb!(fn cb_transfer_rs_on_read(scope, args) {
+    let Some(ctrl) = as_obj(args.data()) else {
+        return;
+    };
+    let r = args.get(0);
+    if let Some(ro) = as_obj(r) {
+        if prop_bool(scope, ro, "done") {
+            let _ = call_method(scope, ctrl, "close", &[]);
+            return;
+        }
+        let val = get_prop(scope, ro, "value").unwrap_or_else(|| v8::undefined(scope).into());
+        let _ = call_method(scope, ctrl, "enqueue", &[val]);
+    } else {
+        let undef: Local<v8::Value> = v8::undefined(scope).into();
+        let _ = call_method(scope, ctrl, "enqueue", &[undef]);
+    }
+});
+
+webidl_cb!(fn cb_transfer_rs_on_err(scope, args) {
+    let Some(ctrl) = as_obj(args.data()) else {
+        return;
+    };
+    let err = args.get(0);
+    let _ = call_method(scope, ctrl, "error", &[err]);
+});
+
+webidl_cb!(fn cb_transfer_rs_pull(scope, args, mut rv) {
+    let Some(reader) = as_obj(args.data()) else {
+        return;
+    };
+    let ctrl = args.get(0);
+    let Some(prom) = call_method(scope, reader, "read", &[]) else {
+        return;
+    };
+    if let Some(po) = as_obj(prom) {
+        let on_ok = mk_fn(scope, cb_transfer_rs_on_read, "", 1, ctrl);
+        let on_err = mk_fn(scope, cb_transfer_rs_on_err, "", 1, ctrl);
+        if let Some(chained) = call_method(scope, po, "then", &[on_ok.into(), on_err.into()]) {
+            rv.set(chained);
+            return;
+        }
+    }
+    rv.set(prom);
+});
+
+webidl_cb!(fn cb_transfer_rs_cancel(scope, args, mut rv) {
+    let Some(reader) = as_obj(args.data()) else {
+        return;
+    };
+    let res = if args.length() > 0 {
+        let reason = args.get(0);
+        call_method(scope, reader, "cancel", &[reason])
+    } else {
+        call_method(scope, reader, "cancel", &[])
+    };
+    if let Some(v) = res {
+        rv.set(v);
+    }
+});
+
 fn transfer_readable_stream<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     src: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
     let rs_ctor = sc_intrinsic_fn(scope, global, "ReadableStream")?;
-    let helper =
-        match super::v8_util::get_priv_val(scope, global, PRIV_SC_TRANSFER_RS).and_then(as_fn) {
-            Some(f) => f,
-            None => {
-                let fc = prop_fn(scope, global, "Function")?;
-                let body = v8_str(
-                    scope,
-                    "const reader = orig.getReader();\
-                 return new RS({\
-                   pull(c) {\
-                     return reader.read().then(r => {\
-                       if (r && r.done) { c.close(); } else { c.enqueue(r ? r.value : undefined); }\
-                     }, e => { c.error(e); });\
-                   },\
-                   cancel(reason) { return reader.cancel(reason); }\
-                 });",
-                );
-                let p1 = v8_str(scope, "RS");
-                let p2 = v8_str(scope, "orig");
-                let f = diting_runtime::vm::with_internal_codegen_allowed(scope, |s| {
-                    fc.new_instance(s, &[p1.into(), p2.into(), body.into()])
-                        .and_then(|o| as_fn(Local::<v8::Value>::from(o)))
-                })?;
-                super::v8_util::set_priv_val(scope, global, PRIV_SC_TRANSFER_RS, f.into());
-                f
-            }
-        };
-    helper
-        .call(scope, global.into(), &[rs_ctor.into(), src.into()])
-        .and_then(as_obj)
+    let reader = call_method(scope, src, "getReader", &[]).and_then(as_obj)?;
+    let source = v8::Object::new(scope);
+    let pull_f = mk_fn(scope, cb_transfer_rs_pull, "pull", 1, reader.into());
+    let cancel_f = mk_fn(scope, cb_transfer_rs_cancel, "cancel", 1, reader.into());
+    set_prop(scope, source, "pull", pull_f.into());
+    set_prop(scope, source, "cancel", cancel_f.into());
+    rs_ctor.new_instance(scope, &[source.into()])
 }
 
 pub(crate) fn structured_clone_value<'s>(
