@@ -439,7 +439,7 @@ pub(crate) fn set_element_html_native_with_cmd(
         .and_then(|v| v.int32_value(scope))
         .unwrap_or(0)
         > 0
-        || get_prop(scope, global, "__diting_iframeDocCount")
+        || crate::webidl::v8_util::priv_get(scope, global, b"diting#g:iframeDocCount")
             .and_then(|v| v.int32_value(scope))
             .unwrap_or(0)
             > 0;
@@ -479,10 +479,10 @@ pub(crate) fn set_element_html_native_with_cmd(
                 }
                 let payload = v8::Object::new(scope);
                 set_prop(scope, payload, "e", sliced.into());
-                let _ = call_global(
+                let _ = crate::webidl::v8_util::priv_call(
                     scope,
                     global,
-                    "__diting_pruneRemovedFrames",
+                    b"diting#g:pruneRemovedFrames",
                     &[payload.into()],
                 );
             }

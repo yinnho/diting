@@ -234,11 +234,10 @@ pub(super) fn install_static_nodelist_hardening<'s>(
         define_method_on(scope, nlp, "item", 1, cb_static_nl_item, Some(ctx_slot));
     }
     if let Some(mk) = make_native_fn(scope, cb_static_nl_make, "_nodeList", 1, None) {
-        for name in ["_nodeList", "__diting_mkNodeList"] {
-            let k: Local<Name> = v8::String::new(scope, name).unwrap().into();
-            let _ = global.define_own_property(scope, k, mk.into(), PropertyAttribute::DONT_ENUM);
-            push_hide_list(scope, global, name);
-        }
+        let k: Local<Name> = istr(scope, b"_nodeList").into();
+        let _ = global.define_own_property(scope, k, mk.into(), PropertyAttribute::DONT_ENUM);
+        push_hide_list(scope, global, "_nodeList");
+        super::v8_util::priv_set(scope, global, b"diting#g:mkNodeList", mk.into());
     }
 }
 

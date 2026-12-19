@@ -106,7 +106,7 @@ fn check_surf_worker_csp(
     kind: &str,
     target_url: &str,
 ) -> bool {
-    let Some(chk) = prop_fn(scope, surf, "__diting_checkWorkerCsp") else {
+    let Some(chk) = super::v8_util::priv_get_fn(scope, surf, b"diting#g:checkWorkerCsp") else {
         return true;
     };
     let kv = v8_str(scope, kind);

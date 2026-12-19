@@ -6,13 +6,12 @@ use v8::Local;
 
 use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
 use super::crypto_keys_d1p::{set_bool, set_str};
-use super::dom_shims_d1c::install_hidden_val;
 use super::finalize_window::{alloc_patch_slot, make_native_fn, RawCb};
 use super::htmlelem_core_d2::{
     build_elem_sub_ctor, cb_anchor_part_get, cb_anchor_part_set, cb_elem_sheet_get,
     cb_html_interface_fn, cb_html_sub_ctor, cb_htmlelement_ctor, cb_img_src_set, cb_media_src_set,
     cb_resolved_href_get, cb_resolved_src_get, cb_script_src_set, cb_simple_attr_set,
-    def_own_hidden, html_interface_impl, push_hide_list, ANCHOR_PARTS,
+    def_own_hidden, html_interface_impl, ANCHOR_PARTS,
 };
 use super::svg_values_d1q::{svg_dacc, svg_dmth, svg_proto, svg_throw_type};
 use super::v8_util::{
@@ -338,8 +337,7 @@ pub(crate) fn install_htmlelem_core(
     set_prop(scope, global, "HTMLElement", html_ctor.into());
 
     if let Some(hi_fn) = make_native_fn(scope, cb_html_interface_fn, "_htmlInterface", 4, None) {
-        install_hidden_val(scope, global, "__diting_htmlInterface", hi_fn.into());
-        push_hide_list(scope, global, "__diting_htmlInterface");
+        crate::webidl::v8_util::priv_set(scope, global, b"diting#g:htmlInterface", hi_fn.into());
     }
 
     let align_arr = v8::Array::new(scope, 1);

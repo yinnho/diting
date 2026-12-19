@@ -445,10 +445,10 @@ webidl_cb!(fn cb_html_unsafe(scope, global, args, mut rv) {
             };
             if let Some(dp_ctor) = prop_fn(scope, global, "DOMParser") {
                 if let Some(dp) = dp_ctor.new_instance(scope, &[]) {
-                    set_prop_bool(scope, global, "__diting_parseHtmlUnsafe", true);
+                    crate::webidl::v8_util::priv_set_bool(scope, global, b"diting#g:parseHtmlUnsafe", true);
                     let mime = v8_str(scope, "text/html");
                     let doc = call_method(scope, dp, "parseFromString", &[s.into(), mime.into()]);
-                    set_prop_bool(scope, global, "__diting_parseHtmlUnsafe", false);
+                    crate::webidl::v8_util::priv_set_bool(scope, global, b"diting#g:parseHtmlUnsafe", false);
                     if let Some(doc) = doc {
                         rv.set(doc);
                     }
@@ -634,7 +634,12 @@ webidl_cb!(fn cb_ssu_acc(scope, args, mut rv) {
                 set_prop(scope, st, "voice", null_v);
                 return;
             }
-            let ok = call_global(scope, global, "__diting_isSpeechVoice", &[v])
+            let ok = crate::webidl::v8_util::priv_call(
+                scope,
+                global,
+                b"diting#g:isSpeechVoice",
+                &[v],
+            )
                 .is_some_and(|r| r.boolean_value(scope));
             if !ok {
                 throw_type_err(
@@ -1241,14 +1246,8 @@ pub(super) fn install_webrtc_tail(scope: &mut v8::PinScope<'_, '_>, global: Loca
             }
             set_prop(scope, global, "SpeechSynthesisUtterance", ctor.into());
         }
-        if let Some(iu) = make_native_fn(scope, cb_is_utterance, "__diting_isUtterance", 1, None) {
-            let k = v8_str(scope, "__diting_isUtterance");
-            let _ = global.define_own_property(
-                scope,
-                k.into(),
-                iu.into(),
-                PropertyAttribute::DONT_ENUM,
-            );
+        if let Some(iu) = make_native_fn(scope, cb_is_utterance, "isUtterance", 1, None) {
+            priv_set(scope, global, b"diting#g:isUtterance", iu.into());
         }
     }
 

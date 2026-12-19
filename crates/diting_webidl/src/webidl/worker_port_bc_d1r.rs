@@ -9,10 +9,7 @@ use std::sync::Arc;
 use v8::Local;
 
 use super::blob_form_d1e::get_prop;
-use super::dom_shims_d1c::install_hidden_val;
-use super::v8_util::{
-    as_arr, as_obj, idx_arr, idx_bool, idx_obj, prop_i32, prop_map, set_prop_i32,
-};
+use super::v8_util::{as_arr, as_obj, idx_arr, idx_bool, idx_obj, prop_i32, set_prop_i32};
 use crate::worker_bridge::{
     with_realm_bridge, BroadcastPacket, CrossThreadPortEndpoint, CrossThreadPortPacket,
 };
@@ -46,11 +43,11 @@ fn ensure_remote_ports_map<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
 ) -> Local<'s, v8::Map> {
-    if let Some(m) = prop_map(scope, global, "__diting_remotePorts") {
+    if let Some(m) = crate::webidl::v8_util::priv_get_map(scope, global, b"diting#g:remotePorts") {
         return m;
     }
     let m = v8::Map::new(scope);
-    install_hidden_val(scope, global, "__diting_remotePorts", m.into());
+    crate::webidl::v8_util::priv_set(scope, global, b"diting#g:remotePorts", m.into());
     m
 }
 
@@ -77,7 +74,8 @@ fn detach_endpoint_from_port(
     let id = port_bridge_id_of(scope, port)?;
     let pk = port_bridge_priv_key(scope);
     let _ = port.delete_private(scope, pk);
-    if let Some(map) = prop_map(scope, global, "__diting_remotePorts") {
+    if let Some(map) = crate::webidl::v8_util::priv_get_map(scope, global, b"diting#g:remotePorts")
+    {
         let id_v = v8::Number::new(scope, id as f64);
         let _ = map.delete(scope, id_v.into());
     }
@@ -310,7 +308,8 @@ pub fn poll_remote_ports(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
     if ready.is_empty() {
         return 0;
     }
-    let Some(map) = prop_map(scope, global, "__diting_remotePorts") else {
+    let Some(map) = crate::webidl::v8_util::priv_get_map(scope, global, b"diting#g:remotePorts")
+    else {
         return 0;
     };
     let mut processed = 0usize;

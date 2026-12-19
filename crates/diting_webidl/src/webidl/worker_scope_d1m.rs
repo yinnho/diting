@@ -1,8 +1,7 @@
 //! Worker scope masking, WorkerGlobalScope surface, scope chain proxy, and
 //! `importScripts` runtime for `worker_d1m.rs` (Phase D1m-2).
 
-use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
-use super::dom_shims_d1c::install_hidden_val;
+use super::blob_form_d1e::{get_prop, set_prop, v8_str};
 use super::finalize_window::make_native_fn;
 use super::v8_util::{
     as_arr, as_obj, idx_arr, idx_bool, idx_i32, idx_str_lossy, prop_bool, prop_f64, prop_fn,
@@ -440,7 +439,9 @@ pub(super) fn ensure_worker_ifaces<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'s, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    if let Some(existing) = prop_obj(scope, global, "__diting_workerIfaces") {
+    if let Some(existing) =
+        crate::webidl::v8_util::priv_get_obj(scope, global, b"diting#g:workerIfaces")
+    {
         return Some(existing);
     }
     let et_ctor = prop_obj(scope, global, "EventTarget");
@@ -519,7 +520,7 @@ pub(super) fn ensure_worker_ifaces<'s>(
     set_prop(scope, bag, "_svwgsProto", svwgs_p.into());
     set_prop(scope, bag, "_wlocProto", wloc_p.into());
     set_prop(scope, bag, "_wnavProto", wnav_p.into());
-    install_hidden_val(scope, global, "__diting_workerIfaces", bag.into());
+    crate::webidl::v8_util::priv_set(scope, global, b"diting#g:workerIfaces", bag.into());
     Some(bag)
 }
 
@@ -591,9 +592,7 @@ pub(super) fn build_worker_surface<'s>(
     let worker_to = (clock_ms - 0.05).max(win_to + 0.05);
     let to_v = v8::Number::new(scope, worker_to);
     let perf = if let Some(inst) = super::perf_api_d1n::create_iframe_performance(scope, global) {
-        if let Some(ps) =
-            call_global(scope, global, "__diting_liftSlot", &[inst.into()]).and_then(as_obj)
-        {
+        if let Some(ps) = Some(crate::webidl::runtime_shims::ensure_lift_slot(scope, inst)) {
             set_prop(scope, ps, "_timeOrigin", to_v.into());
         }
         inst

@@ -10,7 +10,7 @@ use super::iframe_win_native_d1n::{
     cb_aria_qsa, install_iframe_globals_native, make_iframe_doc_ctor_proxy, wrap_iframe_fn_native,
 };
 use super::v8_util::{
-    as_arr, as_obj, idx_fn, idx_i32, idx_obj, priv_get_obj, priv_set, prop_arr, prop_fn, prop_obj,
+    as_arr, as_obj, idx_fn, idx_i32, idx_obj, priv_get_obj, priv_set, prop_fn, prop_obj,
     set_prop_bool, set_prop_i32, set_prop_str, webidl_cb,
 };
 use super::value_families::{build_iface, call_method, seal_iface};
@@ -375,7 +375,9 @@ webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
         // Copy snapshot frame globals with per-iframe function/constructor
         // isolation so iframe realm patches (e.g. Symbol.hasInstance on
         // HTMLIFrameElement / Array) never mutate or recurse into host globals.
-        if let Some(fg) = prop_arr(scope, global, "__diting_frame_globals") {
+        if let Some(fg) =
+            crate::webidl::v8_util::priv_get_arr(scope, global, b"diting#g:frame_globals")
+        {
             install_iframe_globals_native(scope, global, this, fg);
         }
 
@@ -456,7 +458,9 @@ webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
         }
 
         // Census parity with main window's bootstrap own names
-        let main_names = prop_arr(scope, global, "__diting_frame_own_names").or_else(|| {
+        let main_names =
+            crate::webidl::v8_util::priv_get_arr(scope, global, b"diting#g:frame_own_names")
+                .or_else(|| {
             call_method(scope, oc, "getOwnPropertyNames", &[global.into()]).and_then(as_arr)
         });
         if let Some(names) = main_names {

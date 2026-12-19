@@ -5,8 +5,8 @@ use super::convert::{dom_string, fail, illegal_invocation, throw_dom_exception, 
 use super::finalize::{get_proto, obj_helpers};
 use super::finalize_window::{define_accessor, make_native_fn};
 use super::v8_util::{
-    as_arr, as_fn, as_obj, as_str, istr, priv_delete, priv_get, priv_get_obj, priv_get_val,
-    priv_has_val, priv_set, priv_set_val, webidl_cb,
+    as_arr, as_obj, as_str, istr, priv_delete, priv_get, priv_get_obj, priv_get_val, priv_has_val,
+    priv_set, priv_set_val, webidl_cb,
 };
 use super::value_families::{
     build_sub_iface, call_method, define_method_on, is_instance_of_global, parse_optional_dict,
@@ -438,8 +438,8 @@ webidl_cb!(fn cb_tfue_ctor(scope, args, mut rv) {
             let Some(list) = super::blob_form_d1e::collect_iterable(scope, raw) else {
                 return;
             };
-            let ik = istr(scope, b"__diting_isTextFormat");
-            let is_tf = global.get(scope, ik.into()).and_then(as_fn);
+            let is_tf =
+                crate::webidl::v8_util::priv_get_fn(scope, global, b"diting#g:isTextFormat");
             for (i, f) in list.into_iter().enumerate() {
                 let ok = is_tf
                     .and_then(|fn_v| fn_v.call(scope, global.into(), &[f]))

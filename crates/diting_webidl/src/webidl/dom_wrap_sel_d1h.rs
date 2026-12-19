@@ -322,7 +322,7 @@ pub(crate) fn mint_doctype<'s>(
     system_id: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
     let ctor = intrinsic_dom_ctor(scope, global, 7, "DocumentType").or_else(|| {
-        get_key(scope, global, b"__diting_dtCtorSlot")
+        crate::webidl::v8_util::priv_get(scope, global, b"diting#g:dtCtorSlot")
             .and_then(|sv| super::finalize_window::read_patch_slot(scope, sv))
             .and_then(|v| Local::<v8::Function>::try_from(v).ok())
     })?;
@@ -380,7 +380,7 @@ fn html_elem_fallback_ctor<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
 ) -> Local<'s, v8::Value> {
-    get_key(scope, global, b"__diting_domNative")
+    crate::webidl::v8_util::priv_get(scope, global, b"diting#g:domNative")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .and_then(|dn| get_key(scope, dn, b"HTMLElement"))
         .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
@@ -408,7 +408,7 @@ fn resolve_html_ctor_for_tag<'s>(
                 return c;
             }
         }
-    } else if let Some(hf) = get_key(scope, global, b"__diting_domNative")
+    } else if let Some(hf) = crate::webidl::v8_util::priv_get(scope, global, b"diting#g:domNative")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .and_then(|dn| get_key(scope, dn, b"HTMLFormElement"))
         .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
@@ -462,7 +462,7 @@ fn element_class_for_meta<'s>(
                 }
             }
         }
-        return get_key(scope, global, b"__diting_domNative")
+        return crate::webidl::v8_util::priv_get(scope, global, b"diting#g:domNative")
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             .and_then(|dn| get_key(scope, dn, b"SVGElement"))
             .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
@@ -473,8 +473,9 @@ fn element_class_for_meta<'s>(
         if let Some(mc) = intrinsic_dom_ctor(scope, global, 9, "MathMLElement") {
             return mc.into();
         }
-        if let Some(mfn) = get_key(scope, global, b"__diting_mathElementClass")
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        if let Some(mfn) =
+            crate::webidl::v8_util::priv_get(scope, global, b"diting#g:mathElementClass")
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
         {
             if let Some(res) = mfn.call(scope, global.into(), &[]) {
                 return res;
@@ -529,7 +530,7 @@ fn maybe_proxy_form<'s>(
     ctor: Local<'s, v8::Value>,
     el: Local<'s, v8::Object>,
 ) -> Local<'s, v8::Value> {
-    let is_form = get_key(scope, global, b"__diting_domNative")
+    let is_form = crate::webidl::v8_util::priv_get(scope, global, b"diting#g:domNative")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .and_then(|dn| get_key(scope, dn, b"HTMLFormElement"))
         .map(|hf| hf.strict_equals(ctor))
@@ -656,7 +657,7 @@ fn wrap_impl<'s>(
     let node_obj: Option<Local<'s, v8::Object>> = match meta.node_type {
         1 => wrap_elem_from_meta(scope, global, state, nid_i32, &meta),
         3 => {
-            let is_cdata = get_key(scope, global, b"__diting_cdataNids")
+            let is_cdata = crate::webidl::v8_util::priv_get(scope, global, b"diting#g:cdataNids")
                 .and_then(|v| Local::<v8::Set>::try_from(v).ok())
                 .and_then(|s| s.has(scope, nid))
                 .unwrap_or(false);
@@ -922,7 +923,7 @@ pub(super) fn intrinsic_dom_ctor<'s>(
     leaf_idx: u32,
     fallback_name: &str,
 ) -> Option<Local<'s, v8::Function>> {
-    get_key(scope, global, b"__diting_domLeafCtors")
+    crate::webidl::v8_util::priv_get(scope, global, b"diting#g:domLeafCtors")
         .and_then(|sv| super::finalize_window::read_patch_slot(scope, sv))
         .and_then(|v| Local::<v8::Array>::try_from(v).ok())
         .and_then(|a| a.get_index(scope, leaf_idx))
@@ -1035,7 +1036,8 @@ webidl_cb!(fn cb_doc_get(scope, global, args, mut rv) {
                     let loc_k = v8_str(tc, "location");
                     let has_own = doc_obj.has_own_property(tc, loc_k.into()).unwrap_or(false);
                     if !has_own {
-                        let ld = get_prop(tc, global, "__diting_docLocDesc")
+                        let ld =
+                            crate::webidl::v8_util::priv_get(tc, global, b"diting#g:docLocDesc")
                             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                             .or_else(|| {
                                 let obj_ctor = get_prop(tc, global, "Object")
@@ -1116,17 +1118,8 @@ pub fn install_domwrap(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Objec
     let slot = alloc_patch_slot(scope, global, state.into());
     let slot_v: Local<v8::Value> = v8::Integer::new(scope, slot).into();
 
-    // __diting_htmlTagMap & __diting_svgTagMap (writable: true, enumerable: false, configurable: true)
-    for (name, val) in [
-        ("__diting_htmlTagMap", Local::<v8::Value>::from(html_tags)),
-        ("__diting_svgTagMap", Local::<v8::Value>::from(svg_tags)),
-    ] {
-        let k = v8_str(scope, name);
-        let mut d = v8::PropertyDescriptor::new_from_value_writable(val, true);
-        d.set_enumerable(false);
-        d.set_configurable(true);
-        let _ = global.define_property(scope, k.into(), &d);
-    }
+    crate::webidl::v8_util::priv_set(scope, global, b"diting#g:htmlTagMap", html_tags.into());
+    crate::webidl::v8_util::priv_set(scope, global, b"diting#g:svgTagMap", svg_tags.into());
 
     let f_class = mk_fn(scope, cb_element_class_for, "_elementClassFor", 1, slot_v);
     let f_wrap = mk_fn(scope, cb_wrap, "_wrap", 1, slot_v);
@@ -1403,15 +1396,14 @@ pub fn install_input_selection(scope: &mut v8::PinScope<'_, '_>, global: Local<v
         2,
         undef,
     );
-    let f_draft_base = mk_fn(
-        scope,
-        cb_date_draft_base,
-        "__diting_dateDraftBase",
-        2,
-        undef,
-    );
+    let f_draft_base = mk_fn(scope, cb_date_draft_base, "dateDraftBase", 2, undef);
 
-    set_prop(scope, global, "__diting_dateDraftBase", f_draft_base.into());
+    crate::webidl::v8_util::priv_set(
+        scope,
+        global,
+        b"diting#g:dateDraftBase",
+        f_draft_base.into(),
+    );
     install_hidden_val(scope, global, "_NS_DATE_VALUE_TYPES", types_arr.into());
     install_hidden_val(scope, global, "_ns_isTextEntry", f_is_text.into());
     install_hidden_val(scope, global, "_ns_mirrorSelection", f_mirror.into());

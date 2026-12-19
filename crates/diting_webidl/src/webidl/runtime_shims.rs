@@ -2,7 +2,7 @@
 //!
 //! Retires 10 top-level JS files:
 //! - `secure_context.js` (`globalThis.isSecureContext`)
-//! - `lift_slot.js` (`globalThis.__diting_liftSlots`, `globalThis.__diting_liftSlot`)
+//! - `lift_slot.js` (`PRIV_LIFT_SLOT` direct Rust `ensure_lift_slot`)
 //! - `error_face.js` (Error prototype `.name` normalization + memoized `.stack`)
 //! - `swc_urlpattern.js` (`ServiceWorkerContainer` fallback stub)
 //! - `networkinformation.js` (`NetworkInformation` interface)
@@ -25,25 +25,15 @@ pub(crate) const PRIV_LIFT_SLOT: &[u8] = b"diting#lift_slot";
 const PRIV_ERR_STACK: &[u8] = b"diting#err_stack";
 
 crate::webidl::v8_util::ext_refs!(=>
-    cb_is_secure_context, cb_lift_slot, cb_error_stack_get, cb_swc_register, cb_swc_get_regs,
+    cb_is_secure_context, cb_error_stack_get, cb_swc_register, cb_swc_get_regs,
     cb_netinfo_onchange_get, cb_netinfo_onchange_set, cb_netinfo_const_get, cb_btoa, cb_atob,
     cb_ric, cb_ric_fire, cb_ric_time_remaining, cb_cic, cb_raf, cb_caf, cb_raf_frame,
     cb_raf_clear_ts,
 );
 
 use super::v8_util::{
-    as_arr, as_fn, as_obj, idx_fn, idx_i32, idx_map, istr, priv_get, priv_set, webidl_cb,
+    as_arr, as_fn, as_obj, idx_fn, idx_i32, idx_map, istr, priv_get_obj, priv_set, webidl_cb,
 };
-
-fn object_create_null<'s>(scope: &mut v8::PinScope<'s, '_>) -> Option<Local<'s, v8::Object>> {
-    let global = scope.get_current_context().global(scope);
-    let ok = istr(scope, b"Object");
-    let ck = istr(scope, b"create");
-    let oc = as_obj(global.get(scope, ok.into())?)?;
-    let cf = as_fn(oc.get(scope, ck.into())?)?;
-    let nv = v8::null(scope);
-    as_obj(cf.call(scope, oc.into(), &[nv.into()])?)
-}
 
 // ---------------------------------------------------------------------------
 // 1. isSecureContext (secure_context.js)
@@ -93,25 +83,19 @@ pub fn install_secure_context(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
 // 2. lift_slot (lift_slot.js)
 // ---------------------------------------------------------------------------
 
-webidl_cb!(fn cb_lift_slot(scope, args, mut rv) {
-    let Some(o) = as_obj(args.get(0)) else {
-        return;
-    };
-    if let Some(s) = priv_get(scope, o, PRIV_LIFT_SLOT) {
-        rv.set(s);
-        return;
+/// Return (or lazily create) the null-prototype backing object stored at
+/// `PRIV_LIFT_SLOT` on `o` (zero `globalThis` lookup, zero `Object.create` JS call).
+pub(crate) fn ensure_lift_slot<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    o: Local<'_, v8::Object>,
+) -> Local<'s, v8::Object> {
+    if let Some(s) = priv_get_obj(scope, o, PRIV_LIFT_SLOT) {
+        return s;
     }
-    if let Some(s) = object_create_null(scope) {
-        priv_set(scope, o, PRIV_LIFT_SLOT, s.into());
-        rv.set(s.into());
-    }
-});
-
-pub fn install_lift_slot(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    if let Some(f) = make_native_fn(scope, cb_lift_slot, "__diting_liftSlot", 1, None) {
-        let k = istr(scope, b"__diting_liftSlot");
-        global.set(scope, k.into(), f.into());
-    }
+    let nv: Local<v8::Value> = v8::null(scope).into();
+    let s = v8::Object::with_prototype_and_properties(scope, nv, &[], &[]);
+    priv_set(scope, o, PRIV_LIFT_SLOT, s.into());
+    s
 }
 
 // ---------------------------------------------------------------------------
@@ -680,12 +664,10 @@ pub fn install_raf(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) 
     if let Some(clear_fn) = make_native_fn(scope, cb_raf_clear_ts, "", 0, None) {
         rctx.set_index(scope, 4, clear_fn.into());
     }
-    if let Some(f) = make_native_fn(scope, cb_raf, "__diting_raf", 1, Some(slot)) {
-        let k = istr(scope, b"__diting_raf");
-        global.set(scope, k.into(), f.into());
+    if let Some(f) = make_native_fn(scope, cb_raf, "raf", 1, Some(slot)) {
+        priv_set(scope, global, b"diting#g:raf", f.into());
     }
-    if let Some(f) = make_native_fn(scope, cb_caf, "__diting_caf", 1, Some(slot)) {
-        let k = istr(scope, b"__diting_caf");
-        global.set(scope, k.into(), f.into());
+    if let Some(f) = make_native_fn(scope, cb_caf, "caf", 1, Some(slot)) {
+        priv_set(scope, global, b"diting#g:caf", f.into());
     }
 }

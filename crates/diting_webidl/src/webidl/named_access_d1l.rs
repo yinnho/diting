@@ -6,7 +6,7 @@
 
 use v8::{self, Local};
 
-use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
+use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
 use super::dom_shims_d1c::install_hidden_val;
 use super::dom_wrap_sel_d1h::mk_fn;
 use super::tail_dom_canvas::alloc_patch_slot;
@@ -73,7 +73,8 @@ fn build_live_fresh<'s>(
             out_idx += 1;
         }
     }
-    call_global(scope, global, "__diting_mkCollection", &[els.into()]).and_then(as_obj)
+    super::v8_util::priv_call(scope, global, b"diting#g:mkCollection", &[els.into()])
+        .and_then(as_obj)
 }
 
 fn named_live_collection<'s>(
@@ -518,20 +519,7 @@ pub fn install_named_access(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, 
                 set_prop(tc, handler, "getOwnPropertyDescriptor", f_gd.into());
                 if let Some(gate) = v8::Proxy::new(tc, h, handler) {
                     let _ = call_method(tc, oc, "setPrototypeOf", &[global.into(), gate.into()]);
-                    let desc = v8::Object::new(tc);
-                    let tv = v8::Boolean::new(tc, true);
-                    let fl = v8::Boolean::new(tc, false);
-                    set_prop(tc, desc, "value", h.into());
-                    set_prop(tc, desc, "writable", tv.into());
-                    set_prop(tc, desc, "enumerable", fl.into());
-                    set_prop(tc, desc, "configurable", tv.into());
-                    let ks = v8_str(tc, "__diting_namedHolder");
-                    let _ = call_method(
-                        tc,
-                        oc,
-                        "defineProperty",
-                        &[global.into(), ks.into(), desc.into()],
-                    );
+                    crate::webidl::v8_util::priv_set(tc, global, b"diting#g:namedHolder", h.into());
                     state.set_index(tc, 1, h.into());
                 }
             }

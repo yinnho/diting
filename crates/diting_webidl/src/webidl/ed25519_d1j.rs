@@ -4,7 +4,7 @@
 
 use v8::{self, FunctionCallbackArguments, Local};
 
-use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
+use super::blob_form_d1e::{call_method, get_prop, set_prop};
 use super::crypto_keys_d1p::{
     b64url_decode_strict, bytes_to_ab, bytes_to_b64url_str, call_op_raw, check_buf_arg_type,
     check_key_usages, check_usage_strings, is_crypto_key, jwk_validate_common, key_material,
@@ -918,7 +918,8 @@ webidl_cb!(fn cb_subtle_sleep_wrap(scope, args, mut rv) {
 });
 
 pub fn install_ed25519(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
-    let Some(hooks) = prop_obj(scope, global, "__diting_subtle_hooks") else {
+    let Some(hooks) = crate::webidl::v8_util::priv_get_obj(scope, global, b"diting#g:subtle_hooks")
+    else {
         return;
     };
     let Some(subtle) = prop_obj(scope, global, "crypto")
@@ -927,8 +928,7 @@ pub fn install_ed25519(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::O
     else {
         return;
     };
-    let hk = v8_str(scope, "__diting_subtle_hooks");
-    global.delete(scope, hk.into());
+    crate::webidl::v8_util::priv_delete(scope, global, b"diting#g:subtle_hooks");
 
     let state = v8::Array::new(scope, 7);
     state.set_index(scope, 0, hooks.into());

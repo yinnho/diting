@@ -414,13 +414,8 @@ webidl_cb!(fn cb_abort_controller_ctor(scope, args, mut rv) {
     if let Some(as_ctor_v) = get_prop(scope, global, "AbortSignal") {
         if let Some(as_ctor) = as_fn(as_ctor_v) {
             if let Some(sig) = as_ctor.new_instance(scope, &[]) {
-                if let Some(slot_v) =
-                    call_global(scope, global, "__diting_liftSlot", &[this.into()])
-                {
-                    if let Some(slot) = as_obj(slot_v) {
-                        set_prop(scope, slot, "signal", sig.into());
-                    }
-                }
+                let slot = super::runtime_shims::ensure_lift_slot(scope, this);
+                set_prop(scope, slot, "signal", sig.into());
             }
         }
     }

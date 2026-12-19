@@ -10,7 +10,7 @@ use super::finalize_window::{make_native_fn, RawCb};
 use super::tail_chrome157::make_ctor;
 use super::tail_dom_canvas::{alloc_patch_slot, define_accessor, proto_of, read_patch_slot};
 use super::v8_util::{
-    as_arr, as_fn, as_set, idx_obj, idx_u32, istr, owner_doc_get, priv_delete, priv_get, priv_set,
+    as_arr, as_fn, idx_obj, idx_u32, istr, owner_doc_get, priv_delete, priv_get, priv_set,
     webidl_cb,
 };
 use v8::{Local, Name, PropertyAttribute};
@@ -155,8 +155,7 @@ if let Some(v) = args.this().get_index(scope, idx) {
 });
 
 pub fn install_nodelist(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    let apk = istr(scope, b"__diting_accPrivs");
-    if let Some(set) = global.get(scope, apk.into()).and_then(as_set) {
+    if let Some(set) = crate::webidl::v8_util::priv_get_set(scope, global, b"diting#g:accPrivs") {
         let lk = istr(scope, b"_len");
         let _ = set.add(scope, lk.into());
     }
@@ -228,8 +227,7 @@ pub fn install_nodelist(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obje
     super::live_collections::install_live_nodelist_handler(scope, global);
     if let Some(mk_fn) = make_native_fn(scope, cb_nodelist_make, "_nodeList", 1, None) {
         install_hidden_val(scope, global, "_nodeList", mk_fn.into());
-        let gmk = istr(scope, b"__diting_mkNodeList");
-        global.set(scope, gmk.into(), mk_fn.into());
+        super::v8_util::priv_set(scope, global, b"diting#g:mkNodeList", mk_fn.into());
     }
 }
 
@@ -259,12 +257,7 @@ webidl_cb!(fn cb_mk_attr(scope, global, args, mut rv) {
     else {
         return;
     };
-    let lsk = istr(scope, b"__diting_liftSlot");
-    let as_obj = global
-        .get(scope, lsk.into())
-        .and_then(as_fn)
-        .and_then(|f| f.call(scope, global.into(), &[inst.into()]))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let as_obj = Some(super::runtime_shims::ensure_lift_slot(scope, inst));
     let name = args.get(0);
     let val_arg = args.get(1);
     let val_s = if val_arg.is_undefined() {
@@ -454,9 +447,8 @@ pub fn install_domattr(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Objec
     {
         return;
     }
-    if let Some(mk) = make_native_fn(scope, cb_mk_attr, "__diting_mkAttr", 4, None) {
-        let mk_k = istr(scope, b"__diting_mkAttr");
-        global.set(scope, mk_k.into(), mk.into());
+    if let Some(mk) = make_native_fn(scope, cb_mk_attr, "mkAttr", 4, None) {
+        super::v8_util::priv_set(scope, global, b"diting#g:mkAttr", mk.into());
     }
     let tmpl = v8::FunctionTemplate::builder_raw(cb_attr_ctor)
         .length(1)

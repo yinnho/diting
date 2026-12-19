@@ -211,12 +211,11 @@ webidl_cb!(fn cb_native_clone_hook(scope, args, mut rv) {
 });
 
 pub fn install_native_clone_hooks(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    let hk = istr(scope, b"__diting_clone_hooks");
-    let hooks = match global.get(scope, hk.into()).and_then(as_obj) {
+    let hooks = match crate::webidl::v8_util::priv_get_obj(scope, global, b"diting#g:clone_hooks") {
         Some(o) => o,
         None => {
             let o = v8::Object::new(scope);
-            global.set(scope, hk.into(), o.into());
+            priv_set(scope, global, b"diting#g:clone_hooks", o.into());
             o
         }
     };

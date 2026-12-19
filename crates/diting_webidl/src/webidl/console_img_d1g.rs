@@ -6,9 +6,7 @@
 
 use v8::{self, Local};
 
-use super::blob_form_d1e::{
-    call_global, call_method, collect_iterable, get_prop, set_prop, v8_str,
-};
+use super::blob_form_d1e::{call_method, collect_iterable, get_prop, set_prop, v8_str};
 use super::convert::{new_dom_exception, throw_dom_exception, throw_type_error};
 use super::dom_shims_d1c::install_hidden_val;
 use super::finalize_window::make_native_fn;
@@ -560,7 +558,6 @@ webidl_cb!(fn cb_image_data_ctor(scope, args, mut rv) {
         );
         return;
     }
-    let global = scope.get_current_context().global(scope);
     let this = args.this();
     let w_arg = args.get(0);
     let h_arg = args.get(1);
@@ -673,7 +670,7 @@ webidl_cb!(fn cb_image_data_ctor(scope, args, mut rv) {
             calc_h
         };
         if let Some(is) =
-            call_global(scope, global, "__diting_liftSlot", &[this.into()]).and_then(as_obj)
+            Some(crate::webidl::runtime_shims::ensure_lift_slot(scope, this))
         {
             let wv = v8::Integer::new_from_unsigned(scope, sw);
             let hv = v8::Integer::new_from_unsigned(scope, sh);
@@ -717,7 +714,7 @@ webidl_cb!(fn cb_image_data_ctor(scope, args, mut rv) {
         };
         let ab = v8::ArrayBuffer::new(scope, byte_len);
         if let Some(is) =
-            call_global(scope, global, "__diting_liftSlot", &[this.into()]).and_then(as_obj)
+            Some(crate::webidl::runtime_shims::ensure_lift_slot(scope, this))
         {
             let wv = v8::Integer::new_from_unsigned(scope, sw);
             let hv = v8::Integer::new_from_unsigned(scope, sh);
@@ -741,7 +738,8 @@ webidl_cb!(fn cb_offscreen_canvas_ctor(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_oc_get_context(scope, global, args, mut rv) {
-    if let Some(f) = prop_fn(scope, global, "__diting_canvasGetContext") {
+    if let Some(f) = crate::webidl::v8_util::priv_get_fn(scope, global, b"diting#g:canvasGetContext")
+    {
         let n = args.length();
         let mut argv = Vec::with_capacity(n as usize);
         for i in 0..n {
@@ -817,7 +815,7 @@ webidl_cb!(fn cb_image_bitmap_ctor(scope, args) {
     );
 });
 
-webidl_cb!(fn cb_ib_close(scope, global, args) {
+webidl_cb!(fn cb_ib_close(scope, args) {
     let this = args.this();
     super::v8_util::set_priv_bool(
         scope,
@@ -826,7 +824,7 @@ webidl_cb!(fn cb_ib_close(scope, global, args) {
         true,
     );
     if let Some(slot) =
-        call_global(scope, global, "__diting_liftSlot", &[this.into()]).and_then(as_obj)
+        Some(crate::webidl::runtime_shims::ensure_lift_slot(scope, this))
     {
         let z = v8::Integer::new(scope, 0);
         set_prop(scope, slot, "width", z.into());
@@ -854,9 +852,7 @@ fn ib_mint_bitmap<'s>(
         return None;
     }
     let bmp = alloc_image_bitmap_raw(scope, global)?;
-    if let Some(slot) =
-        call_global(scope, global, "__diting_liftSlot", &[bmp.into()]).and_then(as_obj)
-    {
+    if let Some(slot) = Some(crate::webidl::runtime_shims::ensure_lift_slot(scope, bmp)) {
         let wv = v8::Number::new(scope, w);
         let hv = v8::Number::new(scope, h);
         set_prop(scope, slot, "width", wv.into());

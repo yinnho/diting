@@ -5,7 +5,6 @@ use v8::{Local, Name, PropertyAttribute};
 
 use super::audio_nodes_d1n::def_acc_on;
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
-use super::dom_shims_d1c::install_hidden_val;
 use super::finalize_window::{make_native_fn, RawCb};
 
 crate::webidl::v8_util::ext_refs!(=>
@@ -51,7 +50,7 @@ pub(super) fn idb_st<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Array>> {
-    prop_arr(scope, global, "__diting_idb_st")
+    crate::webidl::v8_util::priv_get_arr(scope, global, b"diting#g:idb_st")
 }
 
 #[inline]
@@ -1363,12 +1362,12 @@ pub(super) fn install_idb_state(scope: &mut v8::PinScope<'_, '_>, global: Local<
     if let Some(rx) = v8::RegExp::new(scope, pat, v8::RegExpCreationFlags::UNICODE) {
         st.set_index(scope, RX_IDENT, rx.into());
     }
-    install_hidden_val(scope, global, "__diting_idb_st", st.into());
+    crate::webidl::v8_util::priv_set(scope, global, b"diting#g:idb_st", st.into());
 
     let err_tap = v8::Object::new(scope);
     let z = v8::Integer::new(scope, 0);
     let nul = v8::null(scope);
     set_prop(scope, err_tap, "active", z.into());
     set_prop(scope, err_tap, "err", nul.into());
-    install_hidden_val(scope, global, "__diting_etErrTap", err_tap.into());
+    crate::webidl::v8_util::priv_set(scope, global, b"diting#g:etErrTap", err_tap.into());
 }

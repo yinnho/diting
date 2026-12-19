@@ -18,7 +18,7 @@ use super::trusted_types_d2::{
 };
 use super::v8_util::{
     as_arr, as_fn, as_obj, idx_i32, idx_obj, idx_str_lossy, idx_u32, prop_bool, prop_fn, prop_obj,
-    prop_str, prop_u32, set_prop_bool, webidl_cb,
+    prop_str, prop_u32, webidl_cb,
 };
 use super::worker_d1m::call_method;
 
@@ -215,13 +215,13 @@ fn eval_in_iframe(
     let str_res = if let Some(cw) = cwin {
         v8::tc_scope!(let tc, scope);
         let src_s = v8_str(tc, code);
-        let prev_js_eval = get_prop(tc, global, "__diting_inJsUrlEval")
+        let prev_js_eval = crate::webidl::v8_util::priv_get(tc, global, b"diting#g:inJsUrlEval")
             .unwrap_or_else(|| v8::Boolean::new(tc, false).into());
-        set_prop_bool(tc, global, "__diting_inJsUrlEval", true);
+        crate::webidl::v8_util::priv_set_bool(tc, global, b"diting#g:inJsUrlEval", true);
         let res = diting_runtime::vm::with_internal_codegen_allowed(tc, |s| {
             call_method(s, cw, "eval", &[src_s.into()])
         });
-        set_prop(tc, global, "__diting_inJsUrlEval", prev_js_eval);
+        crate::webidl::v8_util::priv_set(tc, global, b"diting#g:inJsUrlEval", prev_js_eval);
         if tc.has_caught() {
             tc.reset();
             None
@@ -938,14 +938,17 @@ fn wrap_global_fn(
 }
 
 pub(crate) fn install_js_nav(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
-    wrap_global_fn(
-        scope,
-        global,
-        "__diting_locNav",
-        cb_loc_nav_js_wrap,
-        3,
-        true,
-    );
+    if let Some(orig) = crate::webidl::v8_util::priv_get_fn(scope, global, b"diting#g:locNav") {
+        let eff_len = get_prop(scope, orig.into(), "length")
+            .and_then(|v| v.int32_value(scope))
+            .unwrap_or(3);
+        let slot = alloc_patch_slot(scope, global, orig.into());
+        if let Some(wrapped) =
+            make_native_fn(scope, cb_loc_nav_js_wrap, "locNav", eff_len, Some(slot))
+        {
+            crate::webidl::v8_util::priv_set(scope, global, b"diting#g:locNav", wrapped.into());
+        }
+    }
     wrap_global_fn(
         scope,
         global,

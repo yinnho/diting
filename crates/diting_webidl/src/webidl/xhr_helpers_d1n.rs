@@ -5,8 +5,8 @@
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::v8_util::{
-    as_arr, as_obj, as_set, as_str, idx_i32, idx_obj, prop_bool, prop_f64, prop_fn, prop_i32,
-    prop_obj, prop_str_lossy, prop_u32, set_prop_bool, set_prop_i32, set_prop_str,
+    as_arr, as_obj, as_str, idx_i32, idx_obj, prop_bool, prop_f64, prop_fn, prop_i32, prop_obj,
+    prop_str_lossy, prop_u32, set_prop_bool, set_prop_i32, set_prop_str,
 };
 use super::xhr_d1n::{
     clear_timeout_timer, fire_xhr_event, fire_xhr_progress_event, lift_slot, set_ready_state,
@@ -601,17 +601,11 @@ pub(super) fn xhr_register_stop_hook(
     bag: Local<'_, v8::Object>,
 ) {
     xhr_unregister_stop_hook(scope, global, bag);
-    let hk_key = v8_str(scope, "__diting_onStop");
-    let hooks = match global.get(scope, hk_key.into()).and_then(as_set) {
+    let hooks = match crate::webidl::v8_util::priv_get_set(scope, global, b"diting#g:onStop") {
         Some(s) => s,
         None => {
             let s = v8::Set::new(scope);
-            let _ = global.define_own_property(
-                scope,
-                hk_key.into(),
-                s.into(),
-                v8::PropertyAttribute::DONT_ENUM,
-            );
+            crate::webidl::v8_util::priv_set(scope, global, b"diting#g:onStop", s.into());
             s
         }
     };
@@ -688,8 +682,8 @@ pub(super) fn xhr_unregister_stop_hook(
     if let Some(cb) = get_prop(scope, bag, "stopHook").filter(|v| v.is_function()) {
         let nv: Local<v8::Value> = v8::null(scope).into();
         set_prop(scope, bag, "stopHook", nv);
-        let hk_key = v8_str(scope, "__diting_onStop");
-        if let Some(hooks) = global.get(scope, hk_key.into()).and_then(as_set) {
+        if let Some(hooks) = crate::webidl::v8_util::priv_get_set(scope, global, b"diting#g:onStop")
+        {
             let _ = hooks.delete(scope, cb);
         }
     }

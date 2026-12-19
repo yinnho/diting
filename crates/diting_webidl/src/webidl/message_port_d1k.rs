@@ -552,19 +552,14 @@ fn mp_recover_stalled(
         .unwrap_or(0.0);
     let now = date_now(scope, global);
     let has_onmsg = idx_bool(scope, rec, 1);
-    let has_lsn =
-        if get_prop(scope, global, "__diting_etHasListeners").is_some_and(|v| v.is_function()) {
-            let ms = v8_str(scope, "message");
-            call_global(
-                scope,
-                global,
-                "__diting_etHasListeners",
-                &[port.into(), ms.into()],
-            )
-            .is_some_and(|v| v.boolean_value(scope))
-        } else {
-            false
-        };
+    let ms = v8_str(scope, "message");
+    let has_lsn = super::v8_util::priv_call(
+        scope,
+        global,
+        b"diting#g:etHasListeners",
+        &[port.into(), ms.into()],
+    )
+    .is_some_and(|v| v.boolean_value(scope));
     if !has_onmsg && !has_lsn {
         if force || now - oldest_since >= STALL_MS {
             set_prop_i32(scope, pend.into(), "length", 0);
@@ -651,10 +646,10 @@ fn mp_port_sweep(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>
         let closed = idx_bool(scope, rec, 5);
         let pend_len2 = idx_arr(scope, rec, 7).map(|a| a.length()).unwrap_or(0);
         let has_onmsg = idx_bool(scope, rec, 1);
-        let has_lsn = call_global(
+        let has_lsn = super::v8_util::priv_call(
             scope,
             global,
-            "__diting_etHasListeners",
+            b"diting#g:etHasListeners",
             &[p.into(), ms.into()],
         )
         .is_some_and(|v| v.boolean_value(scope));
@@ -974,7 +969,7 @@ webidl_cb!(fn cb_mc_ctor(scope, args, mut rv) {
     };
     let this = args.this();
     if let Some(ps) =
-        call_global(scope, global, "__diting_liftSlot", &[this.into()]).and_then(as_obj)
+        Some(crate::webidl::runtime_shims::ensure_lift_slot(scope, this))
     {
         if let Some(p1) = pair.get_index(scope, 0) {
             set_prop(scope, ps, "port1", p1);

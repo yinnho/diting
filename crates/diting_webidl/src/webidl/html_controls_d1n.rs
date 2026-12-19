@@ -778,10 +778,10 @@ fn mint_html_iface<'s>(
     let tags = v8::Array::new(scope, 1);
     let ts = v8_str(scope, tag);
     tags.set_index(scope, 0, ts.into());
-    let ctor = call_global(
+    let ctor = super::v8_util::priv_call(
         scope,
         global,
-        "__diting_htmlInterface",
+        b"diting#g:htmlInterface",
         &[ns.into(), tags.into()],
     )
     .and_then(as_obj)?;
@@ -1037,8 +1037,8 @@ pub fn install_html_controls(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
     install_hidden_val(scope, global, "_selectIndexedProxy", sel_px.into());
     super::htmlelem_core_d2::push_hide_list(scope, global, "_selectIndexedProxy");
 
-    // Hidden export `_htmlInterface` (already global `__diting_htmlInterface`)
-    if let Some(hi) = get_prop(scope, global, "__diting_htmlInterface") {
+    // Hidden export `_htmlInterface` (copied from private `diting#g:htmlInterface`)
+    if let Some(hi) = super::v8_util::priv_get(scope, global, b"diting#g:htmlInterface") {
         install_hidden_val(scope, global, "_htmlInterface", hi);
     }
     if let Some(mf) = make_native_fn(scope, cb_mark_user_edit, "_markUserEdit", 2, None) {

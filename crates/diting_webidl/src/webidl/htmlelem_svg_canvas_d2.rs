@@ -7,7 +7,7 @@
 
 use v8::Local;
 
-use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
+use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
 use super::finalize_window::{alloc_patch_slot, read_patch_slot};
 use super::htmlelem_core_d2::{
     build_elem_sub_ctor, cb_elem_sheet_get, def_own_hidden, new_target_name,
@@ -18,7 +18,7 @@ use super::svg_values_d1q::{
 };
 
 pub(crate) use super::html_dialog_d2::install_html_dialog;
-use super::v8_util::{prop_fn, prop_i32, prop_map, prop_obj, webidl_cb};
+use super::v8_util::{prop_fn, prop_i32, prop_obj, webidl_cb};
 
 crate::webidl::v8_util::ext_refs!(=>
     cb_svg_element_ctor, cb_svg_pass_ctor, cb_svg_point_init_ctor, cb_svg_gfx_bbox,
@@ -147,7 +147,7 @@ webidl_cb!(fn cb_svg_geom_pt_at_len(scope, args, mut rv) {
     let st = v8::Object::new(scope);
     set_num(scope, st, "x", px);
     set_num(scope, st, "y", py);
-    if let Some(pt) = call_global(scope, global, "__diting_svgPoint", &[st.into()]) {
+    if let Some(pt) = crate::webidl::v8_util::priv_call(scope, global, b"diting#g:svgPoint", &[st.into()]) {
         rv.set(pt);
     }
 });
@@ -246,7 +246,8 @@ webidl_cb!(fn cb_canvas_get_ctx(scope, args, mut rv) {
         return;
     }
     let global = scope.get_current_context().global(scope);
-    let Some(f) = prop_fn(scope, global, "__diting_canvasGetContext") else {
+    let Some(f) = crate::webidl::v8_util::priv_get_fn(scope, global, b"diting#g:canvasGetContext")
+    else {
         return;
     };
     if let Some(res) = super::finalize_ladders::call_forwarded(scope, f, args.this().into(), &args)
@@ -256,7 +257,8 @@ webidl_cb!(fn cb_canvas_get_ctx(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_canvas_to_data_url(scope, global, args, mut rv) {
-    let Some(f) = prop_fn(scope, global, "__diting_canvasToDataURL") else {
+    let Some(f) = crate::webidl::v8_util::priv_get_fn(scope, global, b"diting#g:canvasToDataURL")
+    else {
         return;
     };
     if let Some(res) = f.call(scope, args.this().into(), &[args.get(0), args.get(1)]) {
@@ -265,7 +267,8 @@ webidl_cb!(fn cb_canvas_to_data_url(scope, global, args, mut rv) {
 });
 
 webidl_cb!(fn cb_canvas_to_blob(scope, global, args, mut rv) {
-    let Some(f) = prop_fn(scope, global, "__diting_canvasToBlob") else {
+    let Some(f) = crate::webidl::v8_util::priv_get_fn(scope, global, b"diting#g:canvasToBlob")
+    else {
         return;
     };
     if let Some(res) = f.call(
@@ -369,7 +372,7 @@ pub(crate) fn install_svg_and_canvas(
                 set_prop(scope, dn, k, c);
             }
         }
-        super::dom_shims_d1c::install_hidden_val(scope, global, "__diting_domNative", dn.into());
+        crate::webidl::v8_util::priv_set(scope, global, b"diting#g:domNative", dn.into());
     }
 
     // SVGGraphicsElement
@@ -459,7 +462,7 @@ pub(crate) fn install_svg_and_canvas(
         return;
     };
 
-    let svg_tag_map = prop_map(scope, global, "__diting_svgTagMap");
+    let svg_tag_map = crate::webidl::v8_util::priv_get_map(scope, global, b"diting#g:svgTagMap");
 
     let defs: &[(&str, Local<v8::Function>, &[&str])] = &[
         ("SVGGElement", gfx_ctor, &["g"]),

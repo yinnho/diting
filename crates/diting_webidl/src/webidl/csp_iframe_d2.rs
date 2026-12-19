@@ -17,7 +17,7 @@ use v8::{Local, Name, PropertyAttribute};
 
 use super::dom_hook::{copy_str_fields, num_or_default, send_iframe_net_report};
 use super::fetch_hook::{
-    cb_eval_iframe_csp_action, def_hidden_ro, def_hidden_rw, dispatch_simple_event, elem_attr_str,
+    cb_eval_iframe_csp_action, def_hidden_rw, dispatch_simple_event, elem_attr_str,
     eval_iframe_csp_action, extract_raw_meta_csp, is_http_url, mk_rt_fn, nonce_of, parse_json_obj,
     qsa_objs, resolve_url_str, truthy_str,
 };
@@ -579,7 +579,7 @@ webidl_cb!(fn cb_iframe_eval_wrap(scope, global, args, mut rv) {
         return;
     };
     let fwd: Vec<Local<v8::Value>> = (0..args.length()).map(|i| args.get(i)).collect();
-    if prop_bool(scope, global, "__diting_inJsUrlEval") {
+    if crate::webidl::v8_util::priv_get_bool(scope, global, b"diting#g:inJsUrlEval") {
         if let Some(res) = orig_eval.call(scope, args.this().into(), &fwd) {
             rv.set(res);
         }
@@ -629,9 +629,9 @@ webidl_cb!(fn cb_iframe_eval_wrap(scope, global, args, mut rv) {
         }
     }
 
-    let prev = get_prop(scope, global, "__diting_inWrappedIframeEval")
+    let prev = crate::webidl::v8_util::priv_get(scope, global, b"diting#g:inWrappedIframeEval")
         .unwrap_or_else(|| v8::undefined(scope).into());
-    set_prop_bool(scope, global, "__diting_inWrappedIframeEval", true);
+    crate::webidl::v8_util::priv_set_bool(scope, global, b"diting#g:inWrappedIframeEval", true);
     let (res_opt, exc_opt) = {
         v8::tc_scope!(let tc, scope);
         let r = orig_eval.call(tc, args.this().into(), &fwd);
@@ -643,7 +643,7 @@ webidl_cb!(fn cb_iframe_eval_wrap(scope, global, args, mut rv) {
             (r, None)
         }
     };
-    set_prop(scope, global, "__diting_inWrappedIframeEval", prev);
+    crate::webidl::v8_util::priv_set(scope, global, b"diting#g:inWrappedIframeEval", prev);
     if let Some(exc) = exc_opt {
         scope.throw_exception(exc);
     } else if let Some(res) = res_opt {
@@ -868,7 +868,9 @@ fn setup_iframe_csp_on_srcdoc<'s>(
             }
         }
     }
-    if doc_url == "about:srcdoc" && prop_fn(tc, global, "__diting_parseRawMetaCsp").is_some() {
+    if doc_url == "about:srcdoc"
+        && crate::webidl::v8_util::priv_get_fn(tc, global, b"diting#g:parseRawMetaCsp").is_some()
+    {
         for mp in extract_raw_meta_csp(&elem_attr_str(tc, el, "srcdoc")) {
             push_meta(&mp);
         }
@@ -1301,10 +1303,10 @@ pub(super) fn install_iframe_csp_hooks<'s>(
     iframe_resp_headers: Local<'s, v8::Map>,
 ) {
     if let Some(f) = make_native_fn(scope, cb_dispatch_iframe_spv, "dispatchIframeSpv", 4, None) {
-        def_hidden_ro(scope, global, "__diting_dispatchIframeSpv", f.into());
+        crate::webidl::v8_util::priv_set(scope, global, b"diting#g:dispatchIframeSpv", f.into());
     }
     if let Some(f) = make_native_fn(scope, cb_queue_iframe_spvs, "queueIframeSpvs", 4, None) {
-        def_hidden_ro(scope, global, "__diting_queueIframeSpvs", f.into());
+        crate::webidl::v8_util::priv_set(scope, global, b"diting#g:queueIframeSpvs", f.into());
     }
     if let Some(f) = make_native_fn(
         scope,
@@ -1313,7 +1315,7 @@ pub(super) fn install_iframe_csp_hooks<'s>(
         5,
         Some(ops.into()),
     ) {
-        def_hidden_ro(scope, global, "__diting_evalIframeCspAction", f.into());
+        crate::webidl::v8_util::priv_set(scope, global, b"diting#g:evalIframeCspAction", f.into());
     }
     if let Some(orig_run) = prop_fn(scope, global, "_runSrcdocScripts")
         .filter(|f| !prop_bool(scope, (*f).into(), "__ditingCspWrapped"))

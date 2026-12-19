@@ -177,8 +177,8 @@ webidl_cb!(fn cb_sr_prop_set(scope, args) {
                 return;
             };
             let global = scope.get_current_context().global(scope);
-            let pk = istr(scope, b"__diting_isSpeechPhrase");
-            let is_phrase = global.get(scope, pk.into()).and_then(as_fn);
+            let is_phrase =
+                crate::webidl::v8_util::priv_get_fn(scope, global, b"diting#g:isSpeechPhrase");
             let arr = v8::Array::new(scope, items.len() as i32);
             for (i, item) in items.into_iter().enumerate() {
                 let ok = item.is_object()

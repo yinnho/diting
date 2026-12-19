@@ -10,7 +10,7 @@ use super::domcore_elem_query_d2::cb_resolve_inline_handler;
 use super::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot};
 use super::htmlelem_core_d2::{def_own_hidden, push_hide_list};
 use super::svg_values_d1q::{svg_dacc, svg_dmth, svg_throw_dom, svg_throw_type};
-use super::v8_util::{as_obj, prop_bool, prop_set, prop_to_str, webidl_cb};
+use super::v8_util::{as_obj, prop_bool, prop_to_str, webidl_cb};
 
 webidl_cb!(pub(super) fn cb_refl_str_get(scope, args, mut rv) {
     let Some(attr) = read_patch_slot(scope, args.data()) else {
@@ -145,7 +145,7 @@ webidl_cb!(pub(super) fn cb_attach_shadow(scope, args, mut rv) {
         .unwrap_or_default();
     let ln_v = v8_str(scope, &ln);
     let allowed = ns_ok
-        && (prop_set(scope, global, "__diting_shadowHostNames")
+        && (crate::webidl::v8_util::priv_get_set(scope, global, b"diting#g:shadowHostNames")
             .and_then(|s| s.has(scope, ln_v.into()))
             .unwrap_or(false)
             || super::custom_elements_core_d1n::is_valid_ce_name(&ln));

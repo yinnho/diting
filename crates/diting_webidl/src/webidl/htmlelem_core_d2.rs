@@ -730,7 +730,7 @@ webidl_cb!(pub(super) fn cb_img_src_set(scope, args) {
         && super::v8_util::priv_get(scope, this, super::htmlelem_img_win_d2::PRIV_IMG_STATE)
             .is_none()
     {
-        let _ = call_global(scope, global, "__diting_attachImgState", &[this.into()]);
+        let _ = crate::webidl::v8_util::priv_call(scope, global, b"diting#g:attachImgState", &[this.into()]);
     }
 });
 

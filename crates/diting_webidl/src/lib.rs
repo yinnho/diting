@@ -27,6 +27,49 @@ pub use realm_state::{
 };
 pub use vm_bridge::{SettleStateSnapshot, VmWebidlExt};
 
+/// Read a hidden `v8::Private` internal slot on `global` (invisible to JS,
+/// snapshot-safe, replaces `globalThis.__diting_*` Rust-to-Rust globals).
+#[inline]
+pub fn global_priv_get<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: v8::Local<'_, v8::Object>,
+    key: &[u8],
+) -> Option<v8::Local<'s, v8::Value>> {
+    webidl::v8_util::priv_get(scope, global, key)
+}
+
+/// Write a hidden `v8::Private` internal slot on `global`.
+#[inline]
+pub fn global_priv_set(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: v8::Local<'_, v8::Object>,
+    key: &[u8],
+    val: v8::Local<'_, v8::Value>,
+) {
+    webidl::v8_util::priv_set(scope, global, key, val);
+}
+
+/// Call a function stored at hidden `v8::Private` internal slot `key` on `global`.
+#[inline]
+pub fn global_priv_call<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: v8::Local<'_, v8::Object>,
+    key: &[u8],
+    args: &[v8::Local<'_, v8::Value>],
+) -> Option<v8::Local<'s, v8::Value>> {
+    webidl::v8_util::priv_call(scope, global, key, args)
+}
+
+/// Delete a hidden `v8::Private` internal slot `key` on `global`.
+#[inline]
+pub fn global_priv_delete(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: v8::Local<'_, v8::Object>,
+    key: &[u8],
+) {
+    webidl::v8_util::priv_delete(scope, global, key);
+}
+
 fn collect_external_references() -> Vec<v8::ExternalReference> {
     let mut v = Vec::new();
     v.extend(native::external_refs());

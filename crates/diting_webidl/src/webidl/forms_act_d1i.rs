@@ -166,7 +166,7 @@ fn labeled_control_impl<'s>(
         return v8::null(scope).into();
     }
     let sel = v8_str(scope, LABELABLE_SELECTOR);
-    if prop_bool(scope, global, "__diting_faceEver") {
+    if crate::webidl::v8_util::priv_get_bool(scope, global, b"diting#g:faceEver") {
         let star = v8_str(scope, "*");
         if let Some(all) =
             call_method(scope, label, "querySelectorAll", &[star.into()]).and_then(as_obj)
@@ -906,13 +906,15 @@ unsafe extern "C" fn cb_post_click_activation(info: *const FunctionCallbackInfo)
                             "__diting_loadIframeSrc",
                             &[iframe_el.into(), rv.into(), tr.into()],
                         );
-                    } else if prop_fn(scope, global, "__diting_locNav").is_some() {
+                    } else if super::v8_util::priv_get_fn(scope, global, b"diting#g:locNav")
+                        .is_some()
+                    {
                         let fl = v8::Boolean::new(scope, false);
                         let tr = v8::Boolean::new(scope, true);
-                        let _ = call_global(
+                        let _ = super::v8_util::priv_call(
                             scope,
                             global,
-                            "__diting_locNav",
+                            b"diting#g:locNav",
                             &[hv.into(), fl.into(), tr.into()],
                         );
                     } else if let Some(loc) = prop_obj(scope, global, "location") {
@@ -1043,9 +1045,6 @@ webidl_cb!(
                         let _ = fi.delete(scope, nid);
                     }
                     super::html_input_sanitize_d1n::clear_cached_file_list(scope, global, f);
-                    if let Some(swm) = prop_obj(scope, global, "__diting_sharedFileList") {
-                        let _ = call_method(scope, swm, "delete", &[f.into()]);
-                    }
                 }
                 clear_live(scope, f);
                 if matches!(ftype.as_str(), "checkbox" | "radio") {

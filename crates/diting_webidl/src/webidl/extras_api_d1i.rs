@@ -329,10 +329,10 @@ webidl_cb!(fn cb_gl_ext_method(scope, global, args, mut rv) {
     let method_v = v8_str(scope, mem.name);
     let nreq_v = v8::Integer::new(scope, mem.nreq);
     let this_v: Local<v8::Value> = args.this().into();
-    if let Some(res) = call_global(
+    if let Some(res) = super::v8_util::priv_call(
         scope,
         global,
-        "__diting_glExtCall",
+        b"diting#g:glExtCall",
         &[
             iface_v.into(),
             method_v.into(),
@@ -456,15 +456,10 @@ pub fn install_webgl_ext(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
     let slot_v: Local<v8::Value> = v8::Integer::new(scope, slot).into();
     let undef: Local<v8::Value> = v8::undefined(scope).into();
 
-    let f_ext = mk_fn(scope, cb_gl_ext_get, "__diting_glExt", 2, slot_v);
-    let f_base = mk_fn(scope, cb_gl_ext_base_of, "__diting_glExtBaseOf", 1, undef);
-    for (name, f) in [("__diting_glExt", f_ext), ("__diting_glExtBaseOf", f_base)] {
-        let k = v8_str(scope, name);
-        let mut d = v8::PropertyDescriptor::new_from_value_writable(f.into(), true);
-        d.set_enumerable(false);
-        d.set_configurable(true);
-        let _ = global.define_property(scope, k.into(), &d);
-    }
+    let f_ext = mk_fn(scope, cb_gl_ext_get, "glExt", 2, slot_v);
+    let f_base = mk_fn(scope, cb_gl_ext_base_of, "glExtBaseOf", 1, undef);
+    super::v8_util::priv_set(scope, global, b"diting#g:glExt", f_ext.into());
+    super::v8_util::priv_set(scope, global, b"diting#g:glExtBaseOf", f_base.into());
 }
 
 // ============================================================================
@@ -646,10 +641,10 @@ fn svg_make_view<'s>(
             let dv = v8::Integer::new(scope, def);
             let nl = v8::null(scope);
             let mv = v8::Integer::new(scope, max);
-            call_global(
+            crate::webidl::v8_util::priv_call(
                 scope,
                 global,
-                "__diting_svgAnimEnum",
+                b"diting#g:svgAnimEnum",
                 &[
                     el.into(),
                     ak.into(),
@@ -660,10 +655,10 @@ fn svg_make_view<'s>(
                 ],
             )
         }
-        SvgFilterKind::Str => call_global(
+        SvgFilterKind::Str => crate::webidl::v8_util::priv_call(
             scope,
             global,
-            "__diting_svgAnimString",
+            b"diting#g:svgAnimString",
             &[el.into(), ak.into()],
         ),
         SvgFilterKind::Num { def, pair_idx } => {
@@ -672,10 +667,10 @@ fn svg_make_view<'s>(
                 Some(i) => v8::Integer::new(scope, i32::from(i)).into(),
                 None => v8::Boolean::new(scope, false).into(),
             };
-            call_global(
+            crate::webidl::v8_util::priv_call(
                 scope,
                 global,
-                "__diting_svgAnimNumber",
+                b"diting#g:svgAnimNumber",
                 &[el.into(), ak.into(), dv.into(), pv],
             )
         }
@@ -714,23 +709,25 @@ fn svg_make_view<'s>(
             priv_set(scope, obj, PRIV_SVG_ANIM_VIEW, vs.into());
             Some(obj.into())
         }
-        SvgFilterKind::NumList => call_global(
+        SvgFilterKind::NumList => crate::webidl::v8_util::priv_call(
             scope,
             global,
-            "__diting_svgAnimNumberList",
+            b"diting#g:svgAnimNumberList",
             &[el.into(), ak.into()],
         ),
-        SvgFilterKind::Par => call_global(scope, global, "__diting_svgAnimPAR", &[el.into()]),
-        SvgFilterKind::Rect => call_global(
+        SvgFilterKind::Par => {
+            crate::webidl::v8_util::priv_call(scope, global, b"diting#g:svgAnimPAR", &[el.into()])
+        }
+        SvgFilterKind::Rect => crate::webidl::v8_util::priv_call(
             scope,
             global,
-            "__diting_svgAnimRect",
+            b"diting#g:svgAnimRect",
             &[el.into(), ak.into()],
         ),
-        SvgFilterKind::StrList => call_global(
+        SvgFilterKind::StrList => crate::webidl::v8_util::priv_call(
             scope,
             global,
-            "__diting_svgStringList",
+            b"diting#g:svgStringList",
             &[el.into(), ak.into()],
         ),
         SvgFilterKind::Len {
@@ -744,10 +741,10 @@ fn svg_make_view<'s>(
             pair.set_index(scope, 0, v0.into());
             pair.set_index(scope, 1, v1.into());
             let pf = v8::Boolean::new(scope, pct_flag);
-            call_global(
+            crate::webidl::v8_util::priv_call(
                 scope,
                 global,
-                "__diting_svgAnimLength",
+                b"diting#g:svgAnimLength",
                 &[el.into(), ak.into(), pair.into(), pf.into()],
             )
         }

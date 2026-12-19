@@ -5,7 +5,6 @@
 //! cross-origin access restrictions against the iframe's current `_iframeWin`.
 
 use super::blob_form_d1e::{get_prop, set_prop, v8_str};
-use super::dom_shims_d1c::install_hidden_val;
 use super::finalize_window::{make_native_fn, read_patch_slot};
 use super::iframe_doc_d1n::def_own_val;
 use super::iframe_nav_d1n::{
@@ -729,7 +728,11 @@ pub(super) fn eval_code_in_iframe_window<'s>(
     w: Local<'_, v8::Object>,
     code: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Value>> {
-    let helper = match prop_fn(scope, global, "__diting_iframeEvalHelper") {
+    let helper = match crate::webidl::v8_util::priv_get_fn(
+        scope,
+        global,
+        b"diting#g:iframeEvalHelper",
+    ) {
         Some(h) => h,
         None => {
             let fc = prop_fn(scope, global, "Function")?;
@@ -758,7 +761,7 @@ pub(super) fn eval_code_in_iframe_window<'s>(
                 fc.new_instance(s, &params)
                     .and_then(|o| as_fn(Local::<v8::Value>::from(o)))
             })?;
-            install_hidden_val(scope, global, "__diting_iframeEvalHelper", h.into());
+            crate::webidl::v8_util::priv_set(scope, global, b"diting#g:iframeEvalHelper", h.into());
             h
         }
     };

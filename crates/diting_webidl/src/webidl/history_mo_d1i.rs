@@ -370,7 +370,8 @@ pub(super) fn exec_main_hist_acc(
             let len = prop_arr(scope, hst, "stack")
                 .map(|a| a.length())
                 .unwrap_or(0)
-                + prop_u32(scope, global, "__diting_jointHistDelta").unwrap_or(0);
+                + crate::webidl::v8_util::priv_get_u32(scope, global, b"diting#g:jointHistDelta")
+                    .unwrap_or(0);
             rv.set(v8::Integer::new_from_unsigned(scope, len).into());
         }
         1 => {
@@ -448,7 +449,7 @@ webidl_cb!(fn cb_hist_length_get(scope, args, mut rv) {
     let len = prop_arr(scope, hst, "stack")
         .map(|a| a.length())
         .unwrap_or(0)
-        + prop_u32(scope, global, "__diting_jointHistDelta").unwrap_or(0);
+        + crate::webidl::v8_util::priv_get_u32(scope, global, b"diting#g:jointHistDelta").unwrap_or(0);
     rv.set(v8::Integer::new_from_unsigned(scope, len).into());
 });
 

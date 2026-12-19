@@ -903,14 +903,14 @@ pub fn install_animation_lifecycle(
         state.set_index(scope, ST_MICROTASK_DRAIN_FN, mfn.into());
     }
 
-    def_hidden_fn(
+    let _ = crate::webidl::v8_util::priv_install_fn(
         scope,
         global,
-        "__diting_cssomBump",
-        cb_cssom_bump,
+        b"diting#g:cssomBump",
+        "cssomBump",
         0,
+        cb_cssom_bump,
         Some(slot),
-        false,
     );
     def_hidden_fn(
         scope,

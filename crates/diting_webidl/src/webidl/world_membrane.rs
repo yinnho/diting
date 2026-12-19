@@ -1313,7 +1313,7 @@ webidl_cb!(fn cb_wm_entry_get_state(scope, global, args, mut rv) {
 });
 
 webidl_cb!(fn cb_iso_worlds_get(scope, global, _, mut rv) {
-    let sym = priv_sym(scope, "__diting_iso_worlds_proxy");
+    let sym = priv_sym(scope, "diting#iso_worlds_proxy");
     if let Some(existing) = global.get_private(scope, sym) {
         if !existing.is_undefined() {
             rv.set(existing);
@@ -1334,7 +1334,7 @@ webidl_cb!(fn cb_iso_worlds_get(scope, global, _, mut rv) {
 });
 
 webidl_cb!(fn cb_iso_worlds_set(scope, global, args) {
-    let sym = priv_sym(scope, "__diting_iso_worlds_proxy");
+    let sym = priv_sym(scope, "diting#iso_worlds_proxy");
     let _ = global.set_private(scope, sym, args.get(0));
 });
 

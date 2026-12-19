@@ -109,7 +109,7 @@ fn css_names_has(
     global: Local<'_, v8::Object>,
     prop: Local<'_, v8::Value>,
 ) -> bool {
-    prop_obj(scope, global, "__diting_cssNames")
+    crate::webidl::v8_util::priv_get_obj(scope, global, b"diting#g:cssNames")
         .and_then(|cn| get_prop(scope, cn, "set"))
         .and_then(as_set)
         .and_then(|s| s.has(scope, prop))
@@ -247,7 +247,7 @@ webidl_cb!(pub(super) fn cb_cs_px_own_keys(scope, global, args, mut rv) {
             .map(|ctx| collect_custom_props(scope, global, ctx).len() as u32)
             .unwrap_or(0)
     };
-    let list_opt = prop_obj(scope, global, "__diting_cssNames")
+    let list_opt = crate::webidl::v8_util::priv_get_obj(scope, global, b"diting#g:cssNames")
         .and_then(|cn| get_prop(scope, cn, "list"))
         .and_then(as_arr);
     let extra_n = list_opt.map(|a| a.length()).unwrap_or(0);

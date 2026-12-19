@@ -5,8 +5,8 @@ use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
 use super::finalize_window::make_native_fn;
 use super::iframe_nav_d1n::cb_frame_window_face;
 use super::v8_util::{
-    as_fn, as_obj, idx_obj, prop_arr, prop_bool, prop_fn, prop_i32, prop_obj, prop_str,
-    prop_str_lossy, prop_u32, set_prop_bool, set_prop_i32, set_prop_str, webidl_cb,
+    as_fn, as_obj, idx_obj, prop_arr, prop_bool, prop_fn, prop_obj, prop_str, prop_str_lossy,
+    prop_u32, set_prop_bool, set_prop_str, webidl_cb,
 };
 use super::value_families::{build_iface, call_method, seal_iface};
 use v8::{Local, PropertyAttribute};
@@ -521,8 +521,10 @@ webidl_cb!(fn cb_iframe_doc_ctor(scope, global, args, mut rv) {
     def_own_val(scope, global, this, "hidden", fls.into());
     set_prop(scope, this, "_currentScript", null_v.into());
 
-    let cnt = prop_i32(scope, global, "__diting_iframeDocCount").unwrap_or(0) + 1;
-    set_prop_i32(scope, global, "__diting_iframeDocCount", cnt);
+    let cnt = crate::webidl::v8_util::priv_get_i32(scope, global, b"diting#g:iframeDocCount")
+        .unwrap_or(0)
+        + 1;
+    crate::webidl::v8_util::priv_set_i32(scope, global, b"diting#g:iframeDocCount", cnt);
     super::domcore_node_d2::raise_foreign_doc_state(
         scope,
         global,
@@ -1342,13 +1344,7 @@ pub(super) fn install_iframe_doc_and_xo<'s>(
     seal_iface(scope, ctor, proto);
 
     if let Some(fwf) = make_native_fn(scope, cb_frame_window_face, "_frameWindowFace", 1, None) {
-        let k = v8_str(scope, "__diting_frameWindowFace");
-        let _ =
-            global.define_own_property(scope, k.into(), fwf.into(), PropertyAttribute::DONT_ENUM);
-        if let Some(hide) = prop_arr(scope, global, "__diting_hide_list") {
-            let idx = hide.length();
-            hide.set_index(scope, idx, k.into());
-        }
+        super::v8_util::priv_set(scope, global, b"diting#g:frameWindowFace", fwf.into());
     }
 
     Some((ctor, proto))

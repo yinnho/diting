@@ -73,17 +73,6 @@ fn read_tag_ctx<'s>(
     Some((tag, ctx))
 }
 
-fn call_global_fn<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    name: &str,
-    argv: &[Local<'_, v8::Value>],
-) -> Option<Local<'s, v8::Value>> {
-    let global = scope.get_current_context().global(scope);
-    let k = v8::String::new(scope, name).unwrap();
-    let f = Local::<v8::Function>::try_from(global.get(scope, k.into())?).ok()?;
-    f.call(scope, global.into(), argv)
-}
-
 fn js_string_coerce(scope: &mut v8::PinScope<'_, '_>, v: Local<v8::Value>) -> Option<String> {
     Some(v.to_string(scope)?.to_rust_string_lossy(scope))
 }
@@ -207,10 +196,13 @@ fn attr_of_row<'s>(
         Some(p) => v8::String::new(scope, p).unwrap().into(),
         None => v8::null(scope).into(),
     };
-    let a = call_global_fn(scope, "__diting_mkAttr", &[q_js, val_js, ns_val, prefix_js])?;
-    if let Some(slot_o) = call_global_fn(scope, "__diting_liftSlot", &[a])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    let a = super::v8_util::priv_call_cur(
+        scope,
+        b"diting#g:mkAttr",
+        &[q_js, val_js, ns_val, prefix_js],
+    )?;
+    if let Ok(a_obj) = Local::<v8::Object>::try_from(a) {
+        let slot_o = super::runtime_shims::ensure_lift_slot(scope, a_obj);
         let lk = v8::String::new(scope, "localName").unwrap();
         let lv = v8::String::new(scope, &row.local).unwrap();
         slot_o.set(scope, lk.into(), lv.into());
@@ -248,9 +240,8 @@ fn detach_row(
         a_obj.set(scope, vk.into(), vv);
     }
     let _ = m.delete(scope, key_js);
-    if let Some(slot_o) = call_global_fn(scope, "__diting_liftSlot", &[a])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Ok(a_obj) = Local::<v8::Object>::try_from(a) {
+        let slot_o = super::runtime_shims::ensure_lift_slot(scope, a_obj);
         let ok = v8::String::new(scope, "ownerElement").unwrap();
         let null_v: Local<v8::Value> = v8::null(scope).into();
         slot_o.set(scope, ok.into(), null_v);
@@ -414,9 +405,8 @@ fn put_attr<'s>(
     } else if let Some(f) = ctx_fn(scope, ctx, 9) {
         f.call(scope, el.into(), &[q_js, val])?;
     }
-    if let Some(slot_o) = call_global_fn(scope, "__diting_liftSlot", &[attr_v])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    if let Ok(a_obj) = Local::<v8::Object>::try_from(attr_v) {
+        let slot_o = super::runtime_shims::ensure_lift_slot(scope, a_obj);
         slot_o.set(scope, oek.into(), el.into());
     }
     let key_js: Local<v8::Value> = v8::String::new(scope, &row_key(ns_opt.as_deref(), &local_s))

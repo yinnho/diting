@@ -185,15 +185,8 @@ crate::webidl::v8_util::ext_refs!(=>
 
 /// Install `globalThis.__diting_reflect_one` ahead of `platform_bundle.js`.
 pub fn install_reflect_fn(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    if let Some(f) = make_native_fn(
-        scope,
-        cb_reflect_install_one,
-        "__diting_reflect_one",
-        3,
-        None,
-    ) {
-        let k = istr(scope, b"__diting_reflect_one");
-        let _ = global.define_own_property(scope, k.into(), f.into(), PropertyAttribute::DONT_ENUM);
+    if let Some(f) = make_native_fn(scope, cb_reflect_install_one, "reflect_one", 3, None) {
+        crate::webidl::v8_util::priv_set(scope, global, b"diting#g:reflect_one", f.into());
     }
 }
 

@@ -347,10 +347,9 @@ pub fn apply_window_extras(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
     let v_undef: Local<v8::Value> = v8::undefined(scope).into();
     let tag_sym = v8::Symbol::get_to_string_tag(scope);
 
-    // 1. Re-point __diting_namedHolder prototype to Window.prototype.
-    let hk = istr(scope, b"__diting_namedHolder");
+    // 1. Re-point namedHolder prototype to Window.prototype.
     if let (Some(holder), Some((_, win_proto))) = (
-        global.get(scope, hk.into()).and_then(as_obj),
+        crate::webidl::v8_util::priv_get_obj(scope, global, b"diting#g:namedHolder"),
         get_proto(scope, global, "Window"),
     ) {
         if !holder.strict_equals(global.into()) && !win_proto.strict_equals(holder.into()) {
@@ -796,21 +795,14 @@ webidl_cb!(fn cb_win_replaceable_set(scope, global, args) {
 });
 
 /// Replaces `window_accessors.js`: runs the window accessor normalization pass and
-/// exposes `globalThis.__diting_window_accessors` backed by native [`cb_window_accessors`].
+/// exposes hidden `diting#g:window_accessors` backed by native [`cb_window_accessors`].
 pub fn install_and_run_window_accessors(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<v8::Object>,
 ) {
     run_window_accessors(scope, global);
-    if let Some(f) = make_native_fn(
-        scope,
-        cb_window_accessors,
-        "__diting_window_accessors",
-        0,
-        None,
-    ) {
-        let k = istr(scope, b"__diting_window_accessors");
-        let _ = global.define_own_property(scope, k.into(), f.into(), PropertyAttribute::DONT_ENUM);
+    if let Some(f) = make_native_fn(scope, cb_window_accessors, "window_accessors", 0, None) {
+        priv_set(scope, global, b"diting#g:window_accessors", f.into());
     }
 }
 

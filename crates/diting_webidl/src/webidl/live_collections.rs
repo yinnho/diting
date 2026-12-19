@@ -4,7 +4,7 @@
 
 use v8::Local;
 
-use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
+use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
 use super::domcore_node_d2::{nid_val, wrap_elem, wrap_node};
 use super::finalize_window::{make_native_fn, RawCb};
 use super::value_families::object_create;
@@ -1425,10 +1425,10 @@ pub(crate) fn make_live_html_collection<'s>(
     }
     let empty = v8::Array::new(scope, 0);
     let hk = v8_str(scope, "html");
-    call_global(
+    super::v8_util::priv_call(
         scope,
         global,
-        "__diting_mkCollection",
+        b"diting#g:mkCollection",
         &[empty.into(), hk.into(), owner.into(), spec.into()],
     )
 }

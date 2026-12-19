@@ -4,7 +4,7 @@
 
 use super::finalize::{get_own_desc, get_proto, is_configurable, obj_helpers, own_prop_names};
 use super::finalize_window::{cb_const_getter, define_accessor, make_native_fn};
-use super::v8_util::{as_arr, as_fn, as_obj, istr, priv_get_obj, priv_set, webidl_cb};
+use super::v8_util::{as_arr, as_obj, istr, priv_get_obj, priv_set, webidl_cb};
 use v8::{Local, Name, PropertyAttribute};
 
 const PRIV_LIFT_RW: &[u8] = b"diting#liftRw";
@@ -173,13 +173,13 @@ webidl_cb!(fn cb_lift_ro_get(scope, args, mut rv) {
 
 fn call_lift_slot<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     target: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
-    let lk = istr(scope, b"__diting_liftSlot");
-    let lfn = as_fn(global.get(scope, lk.into())?)?;
-    let v = lfn.call(scope, global.into(), &[target])?;
-    as_obj(v)
+    Some(super::runtime_shims::ensure_lift_slot(
+        scope,
+        as_obj(target)?,
+    ))
 }
 
 webidl_cb!(fn cb_demote_get(scope, args, mut rv) {
@@ -390,10 +390,9 @@ webidl_cb!(fn cb_demote_own(scope, global, _) {
     apply_demote_own(scope, global);
 });
 
-/// Expose `globalThis.__diting_demote_own` backed by native [`cb_demote_own`].
+/// Expose hidden `diting#g:demote_own` backed by native [`cb_demote_own`].
 pub fn install_demote_own_fn(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    if let Some(f) = make_native_fn(scope, cb_demote_own, "__diting_demote_own", 0, None) {
-        let k = istr(scope, b"__diting_demote_own");
-        let _ = global.define_own_property(scope, k.into(), f.into(), PropertyAttribute::DONT_ENUM);
+    if let Some(f) = make_native_fn(scope, cb_demote_own, "demote_own", 0, None) {
+        priv_set(scope, global, b"diting#g:demote_own", f.into());
     }
 }

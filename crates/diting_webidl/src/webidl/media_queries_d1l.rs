@@ -508,11 +508,14 @@ fn mq_expr_atom(
     let feature = trimmed[..colon].trim().to_ascii_lowercase();
     let value = trimmed[colon + 1..].trim().to_ascii_lowercase();
 
-    for key in ["__diting_mq_overrides", "_MQ_PERSONA_BOOL"] {
-        if let Some(tbl) = prop_obj(scope, global, key) {
-            if let Some(b) = lookup_bool_in_obj(scope, tbl, &feature, &value) {
-                return b;
-            }
+    if let Some(tbl) = super::v8_util::priv_get_obj(scope, global, b"diting#g:mq_overrides") {
+        if let Some(b) = lookup_bool_in_obj(scope, tbl, &feature, &value) {
+            return b;
+        }
+    }
+    if let Some(tbl) = prop_obj(scope, global, "_MQ_PERSONA_BOOL") {
+        if let Some(b) = lookup_bool_in_obj(scope, tbl, &feature, &value) {
+            return b;
         }
     }
     if get_prop(scope, global, "_MQ_PERSONA_BOOL").is_none_or(|v| !v.is_object()) {
@@ -612,7 +615,7 @@ fn mq_clause(
     if let Some(p0t) = parts.first().map(|p| p.trim()) {
         if !p0t.is_empty() && !p0t.starts_with('(') {
             let mt = p0t.to_ascii_lowercase();
-            let cur = get_prop(scope, global, "__diting_mq_media_type")
+            let cur = crate::webidl::v8_util::priv_get(scope, global, b"diting#g:mq_media_type")
                 .filter(|v| v.boolean_value(scope))
                 .map(|v| v.to_rust_string_lossy(scope))
                 .unwrap_or_else(|| "screen".to_string());
@@ -781,7 +784,7 @@ fn run_mq_flush(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>,
     let Some(reg) = st_arr(scope, st, 1) else {
         return;
     };
-    let has_lsn_fn = prop_fn(scope, global, "__diting_etHasListeners");
+    let has_lsn_fn = super::v8_util::priv_get_fn(scope, global, b"diting#g:etHasListeners");
     let change_s = v8_str(scope, "change");
     let keep = (reg.length() > MAX_MQL_REGISTRY).then(|| v8::Array::new(scope, 0));
     let mut keep_i = 0u32;
@@ -852,11 +855,11 @@ webidl_cb!(fn cb_mq_recompute(scope, global, _) {
     let t = v8::Object::new(scope);
     let mut any = false;
     for k in [
-        "__diting_mq_mobile",
-        "__diting_mq_touch",
-        "__diting_mq_emulated",
+        &b"diting#g:mq_mobile"[..],
+        &b"diting#g:mq_touch"[..],
+        &b"diting#g:mq_emulated"[..],
     ] {
-        if let Some(o) = get_prop(scope, global, k)
+        if let Some(o) = super::v8_util::priv_get(scope, global, k)
             .filter(|v| v.boolean_value(scope))
             .and_then(as_obj)
         {
@@ -869,7 +872,7 @@ webidl_cb!(fn cb_mq_recompute(scope, global, _) {
     } else {
         v8::null(scope).into()
     };
-    set_prop(scope, global, "__diting_mq_overrides", val);
+    super::v8_util::priv_set(scope, global, b"diting#g:mq_overrides", val);
 });
 
 webidl_cb!(fn cb_mql_ctor(scope, args, mut rv) {
@@ -1150,7 +1153,7 @@ pub fn install_media_queries(scope: &mut v8::PinScope<'_, '_>, global: Local<'_,
     let slot = alloc_patch_slot(scope, global, state.into());
     let slot_v: Local<v8::Value> = v8::Integer::new(scope, slot).into();
     let f_recomp = make_native_fn(scope, cb_mq_recompute, "", 0, None).unwrap();
-    set_prop(scope, global, "__diting_mqRecompute", f_recomp.into());
+    crate::webidl::v8_util::priv_set(scope, global, b"diting#g:mqRecompute", f_recomp.into());
 
     let ctor = mk_ctor(scope, cb_mql_ctor, "MediaQueryList", 1, slot_v);
     let proto = prop_obj(scope, ctor.into(), "prototype").unwrap();
@@ -1184,7 +1187,7 @@ pub fn install_media_queries(scope: &mut v8::PinScope<'_, '_>, global: Local<'_,
         set_prop(scope, global, "MediaQueryList", ctor.into());
     }
     let f_flush = mk_fn(scope, cb_mq_flush, "", 0, slot_v);
-    set_prop(scope, global, "__diting_mqFlush", f_flush.into());
+    crate::webidl::v8_util::priv_set(scope, global, b"diting#g:mqFlush", f_flush.into());
     let f_mm = mk_fn(scope, cb_match_media, "matchMedia", 1, slot_v);
     let _ = call_global(scope, global, "__diting_markNative", &[f_mm.into()]);
     set_prop(scope, global, "matchMedia", f_mm.into());

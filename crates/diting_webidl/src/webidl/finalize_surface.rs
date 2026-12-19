@@ -362,7 +362,7 @@ pub fn apply_global_surface(
 
     let stubs_ws = new_weak_set(scope, global);
     if let Some(ws) = stubs_ws {
-        define_global_non_enum(scope, global, "__diting_stubs", ws.into());
+        crate::webidl::v8_util::priv_set(scope, global, b"diting#g:stubs", ws.into());
     }
 
     // 1. Non-constructible (arity 0) and arity-checked constructible stub constructors.

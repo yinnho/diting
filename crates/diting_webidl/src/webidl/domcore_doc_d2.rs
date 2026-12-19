@@ -67,17 +67,16 @@ webidl_cb!(pub(super) fn cb_document_ctor(scope, args) {
     let bt = v8::Boolean::new(scope, true);
     def_own_hidden(scope, this, "_contentType", xml_ct.into());
     def_own_hidden(scope, this, "_detachedDoc", bt.into());
-    if get_prop(scope, global, "__diting_ceBind").is_some_and(|v| v.is_function()) {
-        let nv_null = v8::null(scope);
-        let _ = call_global(
-            scope,
-            global,
-            "__diting_ceBind",
-            &[this.into(), nv_null.into()],
-        );
-    }
+    let nv_null = v8::null(scope);
+    let _ = crate::webidl::v8_util::priv_call(
+        scope,
+        global,
+        b"diting#g:ceBind",
+        &[this.into(), nv_null.into()],
+    );
     if let (Some(ldesc), Some(oc)) = (
-        get_prop(scope, global, "__diting_docLocDesc").filter(|v| v.is_object()),
+        crate::webidl::v8_util::priv_get(scope, global, b"diting#g:docLocDesc")
+            .filter(|v| v.is_object()),
         get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
     ) {
         let lk = v8_str(scope, "location");
@@ -1291,8 +1290,6 @@ pub(super) fn get_or_create_doc_implementation<'s>(
     d.set_configurable(true);
     let ik: Local<Name> = v8_str(scope, "__diting_impl").into();
     let _ = this.define_property(scope, ik, &d);
-    if get_prop(scope, global, "__diting_demote_own").is_some_and(|v| v.is_function()) {
-        let _ = call_global(scope, global, "__diting_demote_own", &[]);
-    }
+    let _ = crate::webidl::v8_util::priv_call(scope, global, b"diting#g:demote_own", &[]);
     impl_o.into()
 }

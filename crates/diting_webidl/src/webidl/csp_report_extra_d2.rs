@@ -193,10 +193,10 @@ pub(super) fn consume_next_spv_overrides<'s>(
     col_override: u32,
 ) -> (Option<Local<'s, v8::Object>>, u32, u32) {
     let next_tgt = if want_target {
-        let t = prop_obj(scope, global, "__diting_nextSpvTarget");
+        let t = crate::webidl::v8_util::priv_get_obj(scope, global, b"diting#g:nextSpvTarget");
         if t.is_some() {
             let undef: Local<v8::Value> = v8::undefined(scope).into();
-            set_prop(scope, global, "__diting_nextSpvTarget", undef);
+            crate::webidl::v8_util::priv_set(scope, global, b"diting#g:nextSpvTarget", undef);
         }
         t
     } else {
@@ -204,11 +204,13 @@ pub(super) fn consume_next_spv_overrides<'s>(
     };
     let (mut eff_line, mut eff_col) = (line_override, col_override);
     if eff_line == 0 {
-        if let Some(loc_arr) = prop_arr(scope, global, "__diting_nextSpvLoc") {
+        if let Some(loc_arr) =
+            crate::webidl::v8_util::priv_get_arr(scope, global, b"diting#g:nextSpvLoc")
+        {
             eff_line = idx_u32(scope, loc_arr, 0).unwrap_or(0);
             eff_col = idx_u32(scope, loc_arr, 1).unwrap_or(0);
             let undef: Local<v8::Value> = v8::undefined(scope).into();
-            set_prop(scope, global, "__diting_nextSpvLoc", undef);
+            crate::webidl::v8_util::priv_set(scope, global, b"diting#g:nextSpvLoc", undef);
         }
     }
     (next_tgt, eff_line, eff_col)
@@ -460,13 +462,11 @@ webidl_cb!(fn cb_csp_iframe_cwin_get(scope, args, mut rv) {
             rv.set_null();
             return;
         }
-        if get_prop(scope, global, "__diting_frameWindowFace").is_some_and(|v| v.is_function()) {
-            if let Some(face) =
-                call_global(scope, global, "__diting_frameWindowFace", &[this.into()])
-            {
-                rv.set(face);
-                return;
-            }
+        if let Some(face) =
+            crate::webidl::v8_util::priv_call(scope, global, b"diting#g:frameWindowFace", &[this.into()])
+        {
+            rv.set(face);
+            return;
         }
         rv.set_null();
         return;
@@ -1006,7 +1006,8 @@ pub(super) fn sync_reporting_frame_globals(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) {
-    let Some(fg) = prop_arr(scope, global, "__diting_frame_globals") else {
+    let Some(fg) = crate::webidl::v8_util::priv_get_arr(scope, global, b"diting#g:frame_globals")
+    else {
         return;
     };
     let Some(h) = obj_helpers(scope, global) else {

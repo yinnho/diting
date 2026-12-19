@@ -23,8 +23,9 @@ crate::webidl::v8_util::ext_refs!(=>
 // 7: iframe_el (Object | null)
 
 fn bump_joint_history(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
-    let cur = prop_i32(scope, global, "__diting_jointHistDelta").unwrap_or(0);
-    set_prop_i32(scope, global, "__diting_jointHistDelta", cur + 1);
+    let cur = crate::webidl::v8_util::priv_get_i32(scope, global, b"diting#g:jointHistDelta")
+        .unwrap_or(0);
+    crate::webidl::v8_util::priv_set_i32(scope, global, b"diting#g:jointHistDelta", cur + 1);
 }
 
 use super::history_mo_d1i::hist_schedule_macrotask as fnav_schedule_macrotask;

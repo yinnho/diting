@@ -723,9 +723,9 @@ pub(crate) fn perform_atomic_move_before<'s>(
     let nnid = nid_val(scope, node);
     let tr_v = v8::Boolean::new(scope, true);
     let fl_v = v8::Boolean::new(scope, false);
-    set_prop(scope, global, "__diting_inMoveBefore", tr_v.into());
+    crate::webidl::v8_util::priv_set(scope, global, b"diting#g:inMoveBefore", tr_v.into());
     pre_remove_for_move_or_insert(scope, global, parent, node, nnid, ref_opt);
-    set_prop(scope, global, "__diting_inMoveBefore", fl_v.into());
+    crate::webidl::v8_util::priv_set(scope, global, b"diting#g:inMoveBefore", fl_v.into());
     let hint = nnid.int32_value(scope).map(|id| (id, node));
     let scan_v = if let Some(ref_o) = ref_opt {
         let rnid = nid_val(scope, ref_o);
@@ -873,7 +873,7 @@ webidl_cb!(
                 }
             }
             if let Some(slot_o) =
-                call_global(scope, global, "__diting_liftSlot", &[node.into()]).and_then(as_obj)
+                Some(crate::webidl::runtime_shims::ensure_lift_slot(scope, node))
             {
                 let nl: Local<v8::Value> = v8::null(scope).into();
                 set_prop(scope, slot_o, "ownerElement", nl);
@@ -1129,9 +1129,9 @@ webidl_cb!(fn cb_move_before_v2(scope, global, args) {
             if !old_p.strict_equals(this.into()) {
                 let tr_v = v8::Boolean::new(scope, true);
                 let fl_v = v8::Boolean::new(scope, false);
-                set_prop(scope, global, "__diting_inMoveBefore", tr_v.into());
+                crate::webidl::v8_util::priv_set(scope, global, b"diting#g:inMoveBefore", tr_v.into());
                 let _ = call_method(scope, old_p, "removeChild", &[node.into()]);
-                set_prop(scope, global, "__diting_inMoveBefore", fl_v.into());
+                crate::webidl::v8_util::priv_set(scope, global, b"diting#g:inMoveBefore", fl_v.into());
             }
         }
         set_prop_bool(scope, node, "_isIframeDocRoot", true);

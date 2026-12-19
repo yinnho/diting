@@ -8,8 +8,8 @@ use super::crypto_keys_d1p::{set_bool, set_str};
 use super::finalize_window::make_native_fn;
 use super::svg_lists_d1q::pl_item_flush;
 use super::svg_values_d1q::{
-    el_get_attr, el_set_attr, fmt_num, get_num, install_hidden_fn, new_with_proto, set_num,
-    svg_bag_ensure, svg_bag_get, svg_dacc, svg_dmth, svg_proto, svg_throw_dom, svg_throw_type,
+    el_get_attr, el_set_attr, fmt_num, get_num, new_with_proto, set_num, svg_bag_ensure,
+    svg_bag_get, svg_dacc, svg_dmth, svg_proto, svg_throw_dom, svg_throw_type,
 };
 use super::v8_util::{as_obj, istr, prop_bool, prop_obj, prop_to_str, webidl_cb};
 
@@ -873,11 +873,17 @@ pub(crate) fn install_svg_geom(scope: &mut v8::PinScope<'_, '_>, global: Local<'
                 Some(idx.into()),
             );
         }
-        install_hidden_fn(scope, global, "__diting_svgRect", cb_mk_svg_rect, None);
-        install_hidden_fn(
+        crate::webidl::v8_util::priv_install_fn0(
             scope,
             global,
-            "__diting_svgRectAttach",
+            b"diting#g:svgRect",
+            cb_mk_svg_rect,
+            None,
+        );
+        crate::webidl::v8_util::priv_install_fn0(
+            scope,
+            global,
+            b"diting#g:svgRectAttach",
             cb_mk_svg_rect_attach,
             None,
         );
@@ -893,7 +899,13 @@ pub(crate) fn install_svg_geom(scope: &mut v8::PinScope<'_, '_>, global: Local<'
             cb_svg_pt_matrix_transform,
             None,
         );
-        install_hidden_fn(scope, global, "__diting_svgPoint", cb_mk_svg_point, None);
+        crate::webidl::v8_util::priv_install_fn0(
+            scope,
+            global,
+            b"diting#g:svgPoint",
+            cb_mk_svg_point,
+            None,
+        );
     }
 
     if let Some((_, p)) = svg_proto(scope, global, "SVGMatrix") {
@@ -908,7 +920,13 @@ pub(crate) fn install_svg_geom(scope: &mut v8::PinScope<'_, '_>, global: Local<'
                 Some(idx.into()),
             );
         }
-        install_hidden_fn(scope, global, "__diting_svgMatrix", cb_mk_svg_matrix, None);
+        crate::webidl::v8_util::priv_install_fn0(
+            scope,
+            global,
+            b"diting#g:svgMatrix",
+            cb_mk_svg_matrix,
+            None,
+        );
         svg_dmth(scope, p, "multiply", 1, cb_svg_mat_multiply, None);
         svg_dmth(scope, p, "translate", 2, cb_svg_mat_translate, None);
         svg_dmth(scope, p, "scale", 1, cb_svg_mat_scale, None);
@@ -946,10 +964,10 @@ pub(crate) fn install_svg_geom(scope: &mut v8::PinScope<'_, '_>, global: Local<'
         svg_dmth(scope, p, "setRotate", 3, cb_svg_xf_set_rotate, None);
         svg_dmth(scope, p, "setSkewX", 1, cb_svg_xf_set_skew_x, None);
         svg_dmth(scope, p, "setSkewY", 1, cb_svg_xf_set_skew_y, None);
-        install_hidden_fn(
+        crate::webidl::v8_util::priv_install_fn0(
             scope,
             global,
-            "__diting_svgTransform",
+            b"diting#g:svgTransform",
             cb_mk_svg_transform,
             None,
         );
@@ -1002,10 +1020,10 @@ pub(crate) fn install_svg_geom(scope: &mut v8::PinScope<'_, '_>, global: Local<'
             let k: Local<Name> = v8_str(scope, "meetOrSlice").into();
             let _ = p.define_property(scope, k, &d);
         }
-        install_hidden_fn(
+        crate::webidl::v8_util::priv_install_fn0(
             scope,
             global,
-            "__diting_svgPAR",
+            b"diting#g:svgPAR",
             cb_svg_par_dispatch,
             Some(m4.into()),
         );

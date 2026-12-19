@@ -3,7 +3,7 @@
 
 use v8::{self, FunctionCallbackArguments, Local};
 
-use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
+use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
 use super::crypto_keys_d1p::as_resolver;
 use super::dom_wrap_sel_d1h::mk_fn;
 use super::streams_byob_d1k::invalidate_byob_request;
@@ -16,8 +16,8 @@ use super::streams_qs_d1k::{
 use super::streams_reader_d1k::{settle_pending_read_err, settle_pending_read_ok};
 use super::streams_wt_d1k::ws_start_erroring;
 use super::v8_util::{
-    as_fn, as_obj, idx_arr, idx_bool, idx_f64, idx_fn, idx_i32, idx_obj, prop_f64, prop_fn,
-    prop_obj, webidl_cb,
+    as_fn, idx_arr, idx_bool, idx_f64, idx_fn, idx_i32, idx_obj, prop_f64, prop_fn, prop_obj,
+    webidl_cb,
 };
 
 pub(crate) const WS_WRITABLE: i32 = 0;
@@ -1089,7 +1089,7 @@ webidl_cb!(pub(crate) fn cb_ts_ctor(scope, args, mut rv) {
     }
     let this = args.this();
     if let Some(ls) =
-        call_global(scope, global, "__diting_liftSlot", &[this.into()]).and_then(as_obj)
+        Some(crate::webidl::runtime_shims::ensure_lift_slot(scope, this))
     {
         if let Some(r) = readable {
             set_prop(scope, ls, "readable", r.into());

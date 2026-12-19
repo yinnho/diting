@@ -17,8 +17,8 @@ use super::fetch_helpers_d1j::{encode_base64, read_bytes_from_val};
 use super::fetch_stream_d1l::{fetch_input_url, has_header_ci, make_boundary};
 use super::tail_dom_canvas::alloc_patch_slot;
 use super::v8_util::{
-    as_obj, idx_obj, prop_arr, prop_bool, prop_f64, prop_fn, prop_i32, prop_map, prop_obj,
-    read_slot_arr, set_prop_i32, set_prop_str, webidl_cb,
+    as_obj, idx_obj, prop_arr, prop_bool, prop_fn, prop_i32, prop_map, prop_obj, read_slot_arr,
+    set_prop_i32, set_prop_str, webidl_cb,
 };
 
 crate::webidl::v8_util::ext_refs!(=>
@@ -257,7 +257,7 @@ pub(super) fn continue_network_fetch<'s>(
     let mut keepalive_charge: usize = 0;
     if is_keepalive {
         const KEEPALIVE_QUOTA_BYTES: usize = 65_536;
-        let cur = prop_f64(scope, global, "__diting_keepaliveBytes")
+        let cur = crate::webidl::v8_util::priv_get_f64(scope, global, b"diting#g:keepaliveBytes")
             .unwrap_or(0.0)
             .max(0.0) as usize;
         if cur.saturating_add(body_byte_len) > KEEPALIVE_QUOTA_BYTES {
@@ -269,8 +269,8 @@ pub(super) fn continue_network_fetch<'s>(
         }
         keepalive_charge = body_byte_len;
         let next_v = v8::Number::new(scope, (cur + keepalive_charge) as f64);
-        install_hidden_val(scope, global, "__diting_keepaliveBytes", next_v.into());
-        set_prop(scope, global, "__diting_keepaliveBytes", next_v.into());
+        crate::webidl::v8_util::priv_set(scope, global, b"diting#g:keepaliveBytes", next_v.into());
+        crate::webidl::v8_util::priv_set(scope, global, b"diting#g:keepaliveBytes", next_v.into());
     }
 
     if body_is_b64 && !body_str.is_empty() {
@@ -1041,7 +1041,9 @@ webidl_cb!(fn cb_fetch_entry(scope, args, mut rv) {
                 &[ev_k.into(), on_ab.into(), opts.into()],
             );
         }
-        if let Some(take_p) = call_global(scope, global, "__diting_reqTake", &[input]) {
+        if let Some(take_p) =
+            super::v8_util::priv_call(scope, global, b"diting#g:reqTake", &[input])
+        {
             let take_raced = if let Some(sig) = signal.filter(|v| v.boolean_value(scope)) {
                 call_global(scope, global, "_raceAbortSignal", &[sig, take_p]).unwrap_or(take_p)
             } else {

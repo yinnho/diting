@@ -12,7 +12,6 @@ use super::convert::throw_type_error;
 use super::finalize::{get_own_desc, get_proto, obj_helpers};
 use super::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot};
 use super::v8_util::{as_arr, as_fn, as_map, as_obj, as_set, idx_fn, idx_set, istr, webidl_cb};
-use super::value_families::push_hide_list;
 use nodelevel::{
     cb_nodelevel_get, cb_nodelevel_method, cb_nodelevel_set, install_owner_docs_hook_and_nodelevel,
 };
@@ -954,27 +953,11 @@ pub fn install_dom_patches_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v
     // 1. ce_attr
     let defs_map = v8::Map::new(scope);
     let defs_slot = alloc_patch_slot(scope, global, defs_map.into());
-    if let Some(f) = make_native_fn(
-        scope,
-        cb_ce_capture,
-        "__diting_ceCapture",
-        1,
-        Some(defs_slot),
-    ) {
-        let k = istr(scope, b"__diting_ceCapture");
-        let _ = global.define_own_property(scope, k.into(), f.into(), PropertyAttribute::DONT_ENUM);
-        push_hide_list(scope, global, "__diting_ceCapture");
+    if let Some(f) = make_native_fn(scope, cb_ce_capture, "ceCapture", 1, Some(defs_slot)) {
+        super::v8_util::priv_set(scope, global, b"diting#g:ceCapture", f.into());
     }
-    if let Some(f) = make_native_fn(
-        scope,
-        cb_ce_attr_invoke,
-        "__diting_ceAttrInvoke",
-        5,
-        Some(defs_slot),
-    ) {
-        let k = istr(scope, b"__diting_ceAttrInvoke");
-        let _ = global.define_own_property(scope, k.into(), f.into(), PropertyAttribute::DONT_ENUM);
-        push_hide_list(scope, global, "__diting_ceAttrInvoke");
+    if let Some(f) = make_native_fn(scope, cb_ce_attr_invoke, "ceAttrInvoke", 5, Some(defs_slot)) {
+        super::v8_util::priv_set(scope, global, b"diting#g:ceAttrInvoke", f.into());
     }
 
     // 2. foreign-doc tracker hook & nodelevel
@@ -1062,8 +1045,7 @@ pub fn install_dom_patches_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v
     }
 
     // 4. cssnames
-    let cnk = istr(scope, b"__diting_cssNames");
-    if let Some(cn) = global.get(scope, cnk.into()).and_then(as_obj) {
+    if let Some(cn) = crate::webidl::v8_util::priv_get_obj(scope, global, b"diting#g:cssNames") {
         let lk = istr(scope, b"list");
         let sk = istr(scope, b"set");
         let list_opt = cn.get(scope, lk.into()).and_then(as_arr);

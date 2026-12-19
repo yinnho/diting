@@ -8,9 +8,7 @@ use super::blob_form_d1e::{get_prop, set_prop, v8_str};
 use super::convert::throw_type_error;
 use super::html_insert_d1l::{read_tt_kind, read_tt_val_string, read_tt_val_v8_str};
 pub(super) use super::v8_util::priv_key;
-use super::v8_util::{
-    as_obj, as_str, idx_obj, prop_bool, prop_fn, prop_map, prop_obj, prop_str, prop_u32,
-};
+use super::v8_util::{as_obj, as_str, idx_obj, prop_bool, prop_fn, prop_obj, prop_str, prop_u32};
 use super::worker_d1m::call_method;
 use v8::Local;
 
@@ -667,7 +665,7 @@ pub(super) fn eval_iframe_csp_action<'s>(
     target: Local<'_, v8::Object>,
     opts: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    let fn_v = prop_fn(scope, global, "__diting_evalIframeCspAction")?;
+    let fn_v = crate::webidl::v8_util::priv_get_fn(scope, global, b"diting#g:evalIframeCspAction")?;
     let undef: Local<v8::Value> = v8::undefined(scope).into();
     let res = fn_v.call(
         scope,
@@ -694,7 +692,8 @@ pub(super) fn queue_iframe_csp_violations(
     let Some(viols) = get_prop(scope, res_obj, "violations").filter(|v| v.is_array()) else {
         return;
     };
-    let Some(qfn) = prop_fn(scope, global, "__diting_queueIframeSpvs") else {
+    let Some(qfn) = crate::webidl::v8_util::priv_get_fn(scope, global, b"diting#g:queueIframeSpvs")
+    else {
         return;
     };
     let undef: Local<v8::Value> = v8::undefined(scope).into();
@@ -948,7 +947,7 @@ fn find_active_shared_worker_meta<'s>(
     {
         return Some(meta);
     }
-    let map = prop_map(scope, global, "__diting_swMetaByUrl")?;
+    let map = crate::webidl::v8_util::priv_get_map(scope, global, b"diting#g:swMetaByUrl")?;
     if map.size() == 0 {
         return None;
     }
@@ -1143,8 +1142,8 @@ fn find_active_iframe_eval_ctx<'s>(
     Local<'s, v8::Object>,
     Local<'s, v8::Object>,
 )> {
-    if prop_bool(scope, global, "__diting_inWrappedIframeEval")
-        || prop_bool(scope, global, "__diting_inJsUrlEval")
+    if crate::webidl::v8_util::priv_get_bool(scope, global, b"diting#g:inWrappedIframeEval")
+        || crate::webidl::v8_util::priv_get_bool(scope, global, b"diting#g:inJsUrlEval")
     {
         return None;
     }

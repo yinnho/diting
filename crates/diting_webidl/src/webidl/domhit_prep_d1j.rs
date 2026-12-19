@@ -17,7 +17,7 @@ use super::geometry_utils_d2::cb_doc_or_sr_from_point;
 use super::svg_values_d1q::{svg_dmth, svg_proto};
 use super::v8_util::{
     as_arr, as_obj, idx_bool, idx_obj, idx_str, idx_str_lossy, prop_arr, prop_bool, prop_f64,
-    prop_fn, prop_i32, prop_map, prop_obj, prop_str, set_prop_bool, set_prop_i32, webidl_cb,
+    prop_fn, prop_i32, prop_obj, prop_str, set_prop_bool, set_prop_i32, webidl_cb,
 };
 
 crate::webidl::v8_util::ext_refs!(=>
@@ -222,11 +222,12 @@ fn ensure_script_preload_map<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
 ) -> Local<'s, v8::Map> {
-    if let Some(m) = prop_map(scope, global, "__diting_scriptPreloads") {
+    if let Some(m) = crate::webidl::v8_util::priv_get_map(scope, global, b"diting#g:scriptPreloads")
+    {
         return m;
     }
     let m = v8::Map::new(scope);
-    super::dom_shims_d1c::install_hidden_val(scope, global, "__diting_scriptPreloads", m.into());
+    crate::webidl::v8_util::priv_set(scope, global, b"diting#g:scriptPreloads", m.into());
     m
 }
 
@@ -238,7 +239,8 @@ fn evict_script_preload(
     if cache_key.is_empty() {
         return;
     }
-    if let Some(m) = prop_map(scope, global, "__diting_scriptPreloads") {
+    if let Some(m) = crate::webidl::v8_util::priv_get_map(scope, global, b"diting#g:scriptPreloads")
+    {
         let kv = v8_str(scope, cache_key);
         let _ = m.delete(scope, kv.into());
     }

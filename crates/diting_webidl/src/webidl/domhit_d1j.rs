@@ -188,7 +188,7 @@ fn active_modal_dialogs<'s>(
     global: Local<'_, v8::Object>,
 ) -> Vec<Local<'s, v8::Object>> {
     let mut out = Vec::new();
-    let Some(arr) = prop_arr(scope, global, "__diting_modalDialogs") else {
+    let Some(arr) = super::v8_util::priv_get_arr(scope, global, b"diting#g:modalDialogs") else {
         return out;
     };
     let ok = v8_str(scope, "open");

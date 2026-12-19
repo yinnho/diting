@@ -4,7 +4,6 @@ use v8::{Local, Name};
 
 use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
 use super::crypto_keys_d1p::{set_bool, set_str};
-use super::dom_shims_d1c::install_hidden_val;
 use super::finalize_window::{make_native_fn, RawCb};
 use super::svg_values_d1q::{
     el_get_attr, el_set_attr, fmt_num, mk_svg_length, mk_svg_number, new_with_proto, parse_svg_len,
@@ -1072,7 +1071,7 @@ pub(crate) fn install_svg_lists(scope: &mut v8::PinScope<'_, '_>, global: Local<
         svg_dmth(scope, p, "removeItem", 1, cb_sl_remove_item, None);
         svg_dmth(scope, p, "replaceItem", 2, cb_sl_replace_item, None);
         if let Some(f) = make_native_fn(scope, cb_mk_svg_string_list, "", 0, None) {
-            install_hidden_val(scope, global, "__diting_svgStringList", f.into());
+            crate::webidl::v8_util::priv_set(scope, global, b"diting#g:svgStringList", f.into());
         }
     }
 
@@ -1087,7 +1086,7 @@ pub(crate) fn install_svg_lists(scope: &mut v8::PinScope<'_, '_>, global: Local<
         svg_dmth(scope, p, "removeItem", 1, cb_ll_remove_item, None);
         svg_dmth(scope, p, "replaceItem", 2, cb_ll_replace_item, None);
         if let Some(f) = make_native_fn(scope, cb_mk_svg_length_list, "", 0, None) {
-            install_hidden_val(scope, global, "__diting_svgLengthList", f.into());
+            crate::webidl::v8_util::priv_set(scope, global, b"diting#g:svgLengthList", f.into());
         }
     }
 
@@ -1115,7 +1114,7 @@ pub(crate) fn install_svg_lists(scope: &mut v8::PinScope<'_, '_>, global: Local<
             svg_dmth(scope, p, mname, arity, cb_nl_dispatch, Some(mv.into()));
         }
         if let Some(f) = make_native_fn(scope, cb_mk_svg_number_list, "", 0, None) {
-            install_hidden_val(scope, global, "__diting_svgNumberList", f.into());
+            crate::webidl::v8_util::priv_set(scope, global, b"diting#g:svgNumberList", f.into());
         }
     }
 }

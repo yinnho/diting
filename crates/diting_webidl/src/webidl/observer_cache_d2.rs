@@ -77,8 +77,13 @@ pub(crate) fn mo_build_records_impl<'s>(
                         }
                     }
                 }
-                let nl = call_global(scope, global, "__diting_mkNodeList", &[wrapped.into()])
-                    .unwrap_or(wrapped.into());
+                let nl = crate::webidl::v8_util::priv_call(
+                    scope,
+                    global,
+                    b"diting#g:mkNodeList",
+                    &[wrapped.into()],
+                )
+                .unwrap_or(wrapped.into());
                 set_prop(scope, init, dst_k, nl);
             }
             let attr_v = get_prop(scope, p, "attr")
@@ -104,8 +109,13 @@ pub(crate) fn mo_build_records_impl<'s>(
                     .unwrap_or_else(|| v8::null(scope).into());
                 set_prop(scope, init, dst_k, sib);
             }
-            let built = call_global(scope, global, "__diting_mkMutationRecord", &[init.into()])
-                .unwrap_or(init.into());
+            let built = crate::webidl::v8_util::priv_call(
+                scope,
+                global,
+                b"diting#g:mkMutationRecord",
+                &[init.into()],
+            )
+            .unwrap_or(init.into());
             let _ = cache.set(scope, key_v.into(), built);
             built
         };
@@ -151,8 +161,13 @@ pub(crate) fn mo_build_records_typed<'s>(
                         wi += 1;
                     }
                 }
-                let nl = call_global(scope, global, "__diting_mkNodeList", &[wrapped.into()])
-                    .unwrap_or(wrapped.into());
+                let nl = crate::webidl::v8_util::priv_call(
+                    scope,
+                    global,
+                    b"diting#g:mkNodeList",
+                    &[wrapped.into()],
+                )
+                .unwrap_or(wrapped.into());
                 set_prop(scope, init, dst_k, nl);
             }
 
@@ -185,8 +200,13 @@ pub(crate) fn mo_build_records_typed<'s>(
                 set_prop(scope, init, dst_k, sib);
             }
 
-            let built = call_global(scope, global, "__diting_mkMutationRecord", &[init.into()])
-                .unwrap_or(init.into());
+            let built = crate::webidl::v8_util::priv_call(
+                scope,
+                global,
+                b"diting#g:mkMutationRecord",
+                &[init.into()],
+            )
+            .unwrap_or(init.into());
             cache.insert(key, built);
             built
         };

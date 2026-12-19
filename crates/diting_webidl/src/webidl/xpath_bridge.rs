@@ -449,8 +449,7 @@ fn wrap_nodes<'s>(
 ) -> Local<'s, v8::Array> {
     let global = scope.get_current_context().global(scope);
     let out = v8::Array::new(scope, 0);
-    let mk_attr_fn = global_fn(scope, global, "__diting_mkAttr");
-    let lift_fn = global_fn(scope, global, "__diting_liftSlot");
+    let mk_attr_fn = super::v8_util::priv_get_fn(scope, global, b"diting#g:mkAttr");
     let nid_k = istr(scope, b"nid");
     let attr_k = istr(scope, b"attr");
     let sa_k = istr(scope, b"standalone_attr");
@@ -497,13 +496,14 @@ fn wrap_nodes<'s>(
         if val.is_null() {
             continue;
         }
-        let (Some(mk_a), Some(lf)) = (mk_attr_fn, lift_fn) else {
+        let Some(mk_a) = mk_attr_fn else {
             continue;
         };
         let Some(a) = mk_a.call(scope, global.into(), &[name_v, val, null_v, null_v]) else {
             continue;
         };
-        if let Some(slot_o) = lf.call(scope, global.into(), &[a]).and_then(as_obj) {
+        if let Some(a_obj) = as_obj(a) {
+            let slot_o = super::runtime_shims::ensure_lift_slot(scope, a_obj);
             slot_o.set(scope, oek.into(), owner_v);
         }
         out.set_index(scope, dst, a);

@@ -159,15 +159,8 @@ fn build_frame_snapshots(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
             }
         }
     }
-    let fg_k = istr(scope, b"__diting_frame_globals");
-    let fon_k = istr(scope, b"__diting_frame_own_names");
-    let _ = global.define_own_property(scope, fg_k.into(), fg.into(), PropertyAttribute::DONT_ENUM);
-    let _ = global.define_own_property(
-        scope,
-        fon_k.into(),
-        fon.into(),
-        PropertyAttribute::DONT_ENUM,
-    );
+    priv_set(scope, global, b"diting#g:frame_globals", fg.into());
+    priv_set(scope, global, b"diting#g:frame_own_names", fon.into());
 }
 
 /// Replaces `snapshot_sweeps.js`: initial name sweep + detached-EventTarget wrap +
@@ -921,10 +914,8 @@ pub fn apply_interface_sweep(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
             .and_then(as_fn)
             .map(|mk_fn| alloc_patch_slot(tc, global, mk_fn.into()))
     };
-    if let Some(ia) = make_native_fn(scope, cb_install_all, "__diting_install_all", 0, mk_slot) {
-        let ik = istr(scope, b"__diting_install_all");
-        let _ =
-            global.define_own_property(scope, ik.into(), ia.into(), PropertyAttribute::DONT_ENUM);
+    if let Some(ia) = make_native_fn(scope, cb_install_all, "install_all", 0, mk_slot) {
+        crate::webidl::v8_util::priv_set(scope, global, b"diting#g:install_all", ia.into());
     }
 
     let _ = (k_conf, v_true);

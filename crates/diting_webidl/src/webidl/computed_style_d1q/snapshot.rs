@@ -43,7 +43,7 @@ pub(super) fn el_nid_and_arg2(
     }
     let nid_v: Local<v8::Value> = v8::Integer::new(scope, nid_i).into();
     let has_iframes =
-        get_prop(scope, global, "__diting_iframeDocCount").is_some_and(|v| v.boolean_value(scope));
+        crate::webidl::v8_util::priv_get_bool(scope, global, b"diting#g:iframeDocCount");
     let vp_suffix = if has_iframes {
         let is_main_conn = crate::dom_direct::with_dom_tree(scope, |h| h.is_connected(nid_i))
             .unwrap_or(false)

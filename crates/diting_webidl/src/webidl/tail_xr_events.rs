@@ -221,7 +221,7 @@ webidl_cb!(fn cb_paint_event_get(scope, args, mut rv) {
 
 pub(super) fn install_tail_xr_events(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     if let (Some(map), Some(he_ctor), Some(he_proto)) = (
-        get_obj(scope, global, "__diting_htmlTagMap"),
+        crate::webidl::v8_util::priv_get_obj(scope, global, b"diting#g:htmlTagMap"),
         get_fn(scope, global, "HTMLElement"),
         proto_of(scope, global, "HTMLElement"),
     ) {

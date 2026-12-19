@@ -8,8 +8,8 @@ use super::convert::{new_dom_exception, throw_type_error};
 use super::tail_chrome157::make_ctor;
 use super::tail_dom_canvas::{alloc_patch_slot, define_method_on};
 use super::v8_util::{
-    as_fn, as_obj, as_str, prop_bool, prop_fn, prop_i32, prop_obj, prop_set, prop_str_lossy,
-    read_slot_obj, set_prop_i32, set_prop_str, webidl_cb,
+    as_fn, as_obj, as_str, prop_bool, prop_fn, prop_i32, prop_obj, prop_str_lossy, read_slot_obj,
+    set_prop_i32, set_prop_str, webidl_cb,
 };
 
 fn call_def(
@@ -65,13 +65,11 @@ fn sse_track_live(
     es: Local<'_, v8::Object>,
     add: bool,
 ) {
-    let set_obj = match prop_set(scope, global, "__diting_liveES") {
+    let set_obj = match crate::webidl::v8_util::priv_get_set(scope, global, b"diting#g:liveES") {
         Some(s) => s,
         None if add => {
             let s = v8::Set::new(scope);
-            let k = v8_str(scope, "__diting_liveES");
-            let _ =
-                global.define_own_property(scope, k.into(), s.into(), PropertyAttribute::DONT_ENUM);
+            crate::webidl::v8_util::priv_set(scope, global, b"diting#g:liveES", s.into());
             s
         }
         None => return,

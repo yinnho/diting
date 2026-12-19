@@ -5,7 +5,6 @@ use v8::{Local, Name};
 
 use super::blob_form_d1e::{get_prop, set_prop, v8_str};
 use super::crypto_keys_d1p::{set_bool, set_str};
-use super::dom_shims_d1c::install_hidden_val;
 use super::finalize_window::{make_native_fn, RawCb};
 use super::svg_lists_d1q::{mk_svg_length_list, mk_svg_number_list, mk_svg_transform_list};
 use super::svg_root_elem_d1q::{
@@ -548,7 +547,7 @@ fn install_dual_anim(
     global: Local<'_, v8::Object>,
     iface: &str,
     base_mode: i32,
-    hook_name: &str,
+    hook_priv: &[u8],
     hook_cb: RawCb,
     pass_iface_data: bool,
 ) {
@@ -559,7 +558,7 @@ fn install_dual_anim(
         svg_dacc(scope, p, "animVal", cb_anim_dual_get, None, Some(ma.into()));
         let data = pass_iface_data.then(|| v8_str(scope, iface).into());
         if let Some(f) = make_native_fn(scope, hook_cb, "", 0, data) {
-            install_hidden_val(scope, global, hook_name, f.into());
+            crate::webidl::v8_util::priv_set(scope, global, hook_priv, f.into());
         }
     }
 }
@@ -573,7 +572,7 @@ pub(crate) fn install_svg_animated_and_root(
         global,
         "SVGAnimatedLength",
         0,
-        "__diting_svgAnimLength",
+        b"diting#g:svgAnimLength",
         cb_mk_anim_length,
         false,
     );
@@ -582,7 +581,7 @@ pub(crate) fn install_svg_animated_and_root(
         global,
         "SVGAnimatedPreserveAspectRatio",
         2,
-        "__diting_svgAnimPAR",
+        b"diting#g:svgAnimPAR",
         cb_mk_anim_par,
         false,
     );
@@ -600,7 +599,7 @@ pub(crate) fn install_svg_animated_and_root(
         );
         svg_dacc(scope, p, "animVal", cb_anim_num_get, None, None);
         if let Some(f) = make_native_fn(scope, cb_mk_anim_number, "", 0, None) {
-            install_hidden_val(scope, global, "__diting_svgAnimNumber", f.into());
+            crate::webidl::v8_util::priv_set(scope, global, b"diting#g:svgAnimNumber", f.into());
         }
     }
 
@@ -615,7 +614,7 @@ pub(crate) fn install_svg_animated_and_root(
         );
         svg_dacc(scope, p, "animVal", cb_anim_enum_get, None, None);
         if let Some(f) = make_native_fn(scope, cb_mk_anim_enum, "", 0, None) {
-            install_hidden_val(scope, global, "__diting_svgAnimEnum", f.into());
+            crate::webidl::v8_util::priv_set(scope, global, b"diting#g:svgAnimEnum", f.into());
         }
     }
 
@@ -631,20 +630,28 @@ pub(crate) fn install_svg_animated_and_root(
         svg_dacc(scope, p, "animVal", cb_anim_str_get, None, None);
         let dv: Local<v8::Value> = v8_str(scope, "SVGAnimatedString").into();
         if let Some(f) = make_native_fn(scope, cb_mk_anim_simple, "", 0, Some(dv)) {
-            install_hidden_val(scope, global, "__diting_svgAnimString", f.into());
+            crate::webidl::v8_util::priv_set(scope, global, b"diting#g:svgAnimString", f.into());
         }
     }
 
     for (iface, base_mode, hook) in [
-        ("SVGAnimatedAngle", 4, "__diting_svgAnimAngle"),
+        ("SVGAnimatedAngle", 4, &b"diting#g:svgAnimAngle"[..]),
         (
             "SVGAnimatedTransformList",
             6,
-            "__diting_svgAnimTransformList",
+            &b"diting#g:svgAnimTransformList"[..],
         ),
-        ("SVGAnimatedLengthList", 8, "__diting_svgAnimLengthList"),
-        ("SVGAnimatedNumberList", 10, "__diting_svgAnimNumberList"),
-        ("SVGAnimatedRect", 12, "__diting_svgAnimRect"),
+        (
+            "SVGAnimatedLengthList",
+            8,
+            &b"diting#g:svgAnimLengthList"[..],
+        ),
+        (
+            "SVGAnimatedNumberList",
+            10,
+            &b"diting#g:svgAnimNumberList"[..],
+        ),
+        ("SVGAnimatedRect", 12, &b"diting#g:svgAnimRect"[..]),
     ] {
         install_dual_anim(
             scope,

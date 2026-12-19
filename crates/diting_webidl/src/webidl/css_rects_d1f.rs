@@ -521,7 +521,8 @@ fn make_rect_list<'s>(
     items: &[Local<'s, v8::Value>],
 ) -> Local<'s, v8::Value> {
     let arr = v8::Array::new_with_elements(scope, items);
-    call_global(scope, global, "__diting_mkRectList", &[arr.into()]).unwrap_or_else(|| arr.into())
+    super::v8_util::priv_call(scope, global, b"diting#g:mkRectList", &[arr.into()])
+        .unwrap_or_else(|| arr.into())
 }
 
 fn make_rect_list_from_val<'s>(
@@ -529,7 +530,7 @@ fn make_rect_list_from_val<'s>(
     global: Local<'_, v8::Object>,
     val: Local<'s, v8::Value>,
 ) -> Local<'s, v8::Value> {
-    call_global(scope, global, "__diting_mkRectList", &[val]).unwrap_or(val)
+    super::v8_util::priv_call(scope, global, b"diting#g:mkRectList", &[val]).unwrap_or(val)
 }
 
 webidl_cb!(fn cb_el_get_client_rects(scope, global, args, mut rv) {

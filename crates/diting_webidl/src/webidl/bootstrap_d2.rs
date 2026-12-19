@@ -15,7 +15,7 @@ use v8::{
     PropertyFilter,
 };
 
-use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
+use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
 use super::dom_shims_d1c::install_hidden_val;
 use super::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot};
 use super::svg_values_d1q::svg_throw_type;
@@ -406,7 +406,6 @@ webidl_cb!(fn cb_acc_get(scope, args, mut rv) {
 
 webidl_cb!(fn cb_acc_set(scope, args) {
     let priv_k = args.data();
-    let global = scope.get_current_context().global(scope);
     let this = args.this();
     let val = args.get(0);
     let ks = priv_k.to_rust_string_lossy(scope);
@@ -416,8 +415,7 @@ webidl_cb!(fn cb_acc_set(scope, args) {
     } else {
         val
     };
-    if let Some(slot_o) = call_global(scope, global, "__diting_liftSlot", &[this.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if let Some(slot_o) = Some(crate::webidl::runtime_shims::ensure_lift_slot(scope, this))
     {
         let _ = slot_o.set(scope, priv_k, stored);
     }
@@ -439,8 +437,7 @@ webidl_cb!(fn cb_acc_fn(scope, args) {
         return;
     };
     let global = scope.get_current_context().global(scope);
-    let privs_set = get_prop(scope, global, "__diting_accPrivs")
-        .and_then(|v| Local::<v8::Set>::try_from(v).ok());
+    let privs_set = crate::webidl::v8_util::priv_get_set(scope, global, b"diting#g:accPrivs");
     for i in 0..names.length() {
         let Some(ks) = names.get_index(scope, i).and_then(|v| v.to_string(scope)) else {
             continue;
@@ -484,8 +481,7 @@ webidl_cb!(fn cb_acc_ro_fn(scope, args) {
         return;
     };
     let global = scope.get_current_context().global(scope);
-    let privs_set = get_prop(scope, global, "__diting_accPrivs")
-        .and_then(|v| Local::<v8::Set>::try_from(v).ok());
+    let privs_set = crate::webidl::v8_util::priv_get_set(scope, global, b"diting#g:accPrivs");
     for i in 0..names.length() {
         let Some(ks) = names.get_index(scope, i).and_then(|v| v.to_string(scope)) else {
             continue;
@@ -508,11 +504,11 @@ webidl_cb!(fn cb_acc_ro_fn(scope, args) {
 });
 
 webidl_cb!(fn cb_dom_deferred_fn(scope, global, args) {
-    let q = get_prop(scope, global, "__diting_dom_deferred")
+    let q = crate::webidl::v8_util::priv_get(scope, global, b"diting#g:dom_deferred")
         .and_then(|v| Local::<v8::Array>::try_from(v).ok())
         .unwrap_or_else(|| {
             let a = v8::Array::new(scope, 0);
-            install_hidden_val(scope, global, "__diting_dom_deferred", a.into());
+            crate::webidl::v8_util::priv_set(scope, global, b"diting#g:dom_deferred", a.into());
             a
         });
     let len = q.length();
@@ -729,7 +725,7 @@ pub fn install_bootstrap(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
     if let Some(ho) = make_native_fn(scope, cb_hide_own_fn, "__hideOwn", 1, None) {
         install_hidden_val(scope, global, "__hideOwn", ho.into());
     }
-    install_hidden_val(scope, global, "__diting_accPrivs", acc_privs.into());
+    priv_set(scope, global, b"diting#g:accPrivs", acc_privs.into());
     if let Some(af) = make_native_fn(scope, cb_acc_fn, "__acc", 2, None) {
         install_hidden_val(scope, global, "__acc", af.into());
     }
@@ -737,7 +733,7 @@ pub fn install_bootstrap(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
         install_hidden_val(scope, global, "__accRo", arf.into());
     }
     if let Some(dd) = make_native_fn(scope, cb_dom_deferred_fn, "_domDeferred", 1, None) {
-        install_hidden_val(scope, global, "__diting_domDeferred", dd.into());
+        crate::webidl::v8_util::priv_set(scope, global, b"diting#g:domDeferred", dd.into());
     }
     let m1 = v8::Integer::new(scope, 1);
     if let Some(rp) = make_native_fn(

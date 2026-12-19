@@ -702,21 +702,28 @@ pub fn install_canvas2d(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::
         seal_iface(scope, ctor, p);
     }
 
-    for (name, len, cb) in [
+    for (priv_k, name, len, cb) in [
         (
-            "__diting_canvasGetContext",
+            &b"diting#g:canvasGetContext"[..],
+            "canvasGetContext",
             1,
             cb_canvas_get_context as RawCb,
         ),
         (
-            "__diting_canvasToDataURL",
+            &b"diting#g:canvasToDataURL"[..],
+            "canvasToDataURL",
             2,
             cb_canvas_to_data_url_raw as RawCb,
         ),
-        ("__diting_canvasToBlob", 3, cb_canvas_to_blob_raw as RawCb),
+        (
+            &b"diting#g:canvasToBlob"[..],
+            "canvasToBlob",
+            3,
+            cb_canvas_to_blob_raw as RawCb,
+        ),
     ] {
         if let Some(f) = make_native_fn(scope, cb, name, len, None) {
-            super::dom_shims_d1c::install_hidden_val(scope, global, name, f.into());
+            crate::webidl::v8_util::priv_set(scope, global, priv_k, f.into());
         }
     }
 

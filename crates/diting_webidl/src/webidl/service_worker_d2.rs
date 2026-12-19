@@ -194,18 +194,8 @@ fn set_swc_controller(
     let Some(swc) = prop_obj(scope, nav, "serviceWorker") else {
         return;
     };
-    if let Some(lift_fn) = prop_fn(scope, global, "__diting_liftSlot") {
-        if let Some(slot_obj) = lift_fn
-            .call(scope, global.into(), &[swc.into()])
-            .and_then(as_obj)
-        {
-            set_prop(scope, slot_obj, "controller", sw_val);
-        } else {
-            def_own_val(scope, swc, "controller", sw_val, true);
-        }
-    } else {
-        def_own_val(scope, swc, "controller", sw_val, true);
-    }
+    let slot_obj = super::runtime_shims::ensure_lift_slot(scope, swc);
+    set_prop(scope, slot_obj, "controller", sw_val);
     if fire_event {
         if let Some(ev_ctor) = prop_fn(scope, global, "Event") {
             let ty = v8_str(scope, "controllerchange");

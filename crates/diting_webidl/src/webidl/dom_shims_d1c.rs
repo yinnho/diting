@@ -337,8 +337,7 @@ pub fn install_document_membership(scope: &mut v8::PinScope<'_, '_>, global: Loc
             "span",
         ],
     );
-    let k = istr(scope, b"__diting_shadowHostNames");
-    global.set(scope, k.into(), hosts.into());
+    crate::webidl::v8_util::priv_set(scope, global, b"diting#g:shadowHostNames", hosts.into());
 }
 
 // ---------------------------------------------------------------------------

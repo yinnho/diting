@@ -29,11 +29,11 @@ fn push_modal_dialog(
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
 ) {
-    let arr = match prop_arr(scope, global, "__diting_modalDialogs") {
+    let arr = match crate::webidl::v8_util::priv_get_arr(scope, global, b"diting#g:modalDialogs") {
         Some(a) => a,
         None => {
             let a = v8::Array::new(scope, 0);
-            def_own_hidden(scope, global, "__diting_modalDialogs", a.into());
+            crate::webidl::v8_util::priv_set(scope, global, b"diting#g:modalDialogs", a.into());
             a
         }
     };
@@ -51,7 +51,7 @@ fn push_modal_dialog(
     for (i, v) in kept.into_iter().enumerate() {
         next.set_index(scope, i as u32, v);
     }
-    def_own_hidden(scope, global, "__diting_modalDialogs", next.into());
+    crate::webidl::v8_util::priv_set(scope, global, b"diting#g:modalDialogs", next.into());
 }
 
 fn remove_modal_dialog(
@@ -59,7 +59,8 @@ fn remove_modal_dialog(
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
 ) {
-    let Some(arr) = prop_arr(scope, global, "__diting_modalDialogs") else {
+    let Some(arr) = crate::webidl::v8_util::priv_get_arr(scope, global, b"diting#g:modalDialogs")
+    else {
         return;
     };
     let len = arr.length();
@@ -82,7 +83,7 @@ fn remove_modal_dialog(
         for (i, v) in kept.into_iter().enumerate() {
             next.set_index(scope, i as u32, v);
         }
-        def_own_hidden(scope, global, "__diting_modalDialogs", next.into());
+        crate::webidl::v8_util::priv_set(scope, global, b"diting#g:modalDialogs", next.into());
     }
 }
 
@@ -92,13 +93,8 @@ pub(crate) fn on_dialog_removed_subtree(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) {
-    let mk = v8::String::new_from_one_byte(
-        scope,
-        b"__diting_modalDialogs",
-        v8::NewStringType::Internalized,
-    )
-    .unwrap();
-    let Some(arr) = global.get(scope, mk.into()).and_then(as_arr) else {
+    let Some(arr) = crate::webidl::v8_util::priv_get_arr(scope, global, b"diting#g:modalDialogs")
+    else {
         return;
     };
     let len = arr.length();
@@ -130,7 +126,7 @@ pub(crate) fn on_dialog_removed_subtree(
         for (i, v) in kept.into_iter().enumerate() {
             next.set_index(scope, i as u32, v);
         }
-        def_own_hidden(scope, global, "__diting_modalDialogs", next.into());
+        crate::webidl::v8_util::priv_set(scope, global, b"diting#g:modalDialogs", next.into());
     }
 }
 
@@ -151,7 +147,8 @@ pub(crate) fn is_element_inert(
         }
         cur = prop_obj(scope, o, "parentNode");
     }
-    let Some(arr) = prop_arr(scope, global, "__diting_modalDialogs") else {
+    let Some(arr) = crate::webidl::v8_util::priv_get_arr(scope, global, b"diting#g:modalDialogs")
+    else {
         return false;
     };
     let len = arr.length();

@@ -1336,17 +1336,21 @@ pub fn install_csp_report(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8
             0,
         ),
         ("__diting_checkElementCsp", cb_check_element_csp as RawCb, 3),
-        (
-            "__diting_pushIntegrityReport",
-            extra::cb_push_integrity_report as RawCb,
-            4,
-        ),
     ] {
         if let Some(f) = make_native_fn(scope, cb, name, len, None) {
             let k = v8_str(scope, name);
             let _ =
                 global.define_own_property(scope, k.into(), f.into(), PropertyAttribute::DONT_ENUM);
         }
+    }
+    if let Some(f) = make_native_fn(
+        scope,
+        extra::cb_push_integrity_report,
+        "pushIntegrityReport",
+        4,
+        None,
+    ) {
+        crate::webidl::v8_util::priv_set(scope, global, b"diting#g:pushIntegrityReport", f.into());
     }
     if let Some(orig) =
         get_prop(scope, global, "__diting_loadIframeSrc").filter(|v| v.is_function())

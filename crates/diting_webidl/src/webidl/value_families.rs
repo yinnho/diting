@@ -527,14 +527,7 @@ fn install_indexed_list(
     mk_data.set_index(scope, 1, tag_v);
     let mk_slot = alloc_patch_slot(scope, global, mk_data.into());
     if let Some(mk_fn) = make_native_fn(scope, cb_list_make, factory_name, 1, Some(mk_slot)) {
-        let fk = v8::String::new(scope, factory_name).unwrap();
-        let _ = global.define_own_property(
-            scope,
-            fk.into(),
-            mk_fn.into(),
-            PropertyAttribute::DONT_ENUM,
-        );
-        push_hide_list(scope, global, factory_name);
+        priv_set(scope, global, factory_name.as_bytes(), mk_fn.into());
     }
 }
 
@@ -560,21 +553,9 @@ fn install_mutation_record(
     seal_iface(scope, ctor_obj, proto);
 
     let mk_slot = alloc_patch_slot(scope, global, proto.into());
-    if let Some(mk_fn) = make_native_fn(
-        scope,
-        cb_mutrec_make,
-        "__diting_mkMutationRecord",
-        1,
-        Some(mk_slot),
-    ) {
-        let fk = istr(scope, b"__diting_mkMutationRecord");
-        let _ = global.define_own_property(
-            scope,
-            fk.into(),
-            mk_fn.into(),
-            PropertyAttribute::DONT_ENUM,
-        );
-        push_hide_list(scope, global, "__diting_mkMutationRecord");
+    if let Some(mk_fn) = make_native_fn(scope, cb_mutrec_make, "mkMutationRecord", 1, Some(mk_slot))
+    {
+        priv_set(scope, global, b"diting#g:mkMutationRecord", mk_fn.into());
     }
 }
 
@@ -870,14 +851,14 @@ pub fn install_value_families(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
     };
 
     // Group A: DOMRectList, StyleSheetList, MutationRecord
-    install_indexed_list(scope, global, &h, 0, "DOMRectList", "__diting_mkRectList");
+    install_indexed_list(scope, global, &h, 0, "DOMRectList", "diting#g:mkRectList");
     install_indexed_list(
         scope,
         global,
         &h,
         1,
         "StyleSheetList",
-        "__diting_mkSheetList",
+        "diting#g:mkSheetList",
     );
     install_mutation_record(scope, global, &h);
 
@@ -927,14 +908,11 @@ pub fn install_value_families(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
     if let Some(fn_v) = make_native_fn(
         scope,
         cb_priv_has_fn,
-        "__diting_isSpeechPhrase",
+        "isSpeechPhrase",
         1,
         Some(phrase_kind),
     ) {
-        let k = istr(scope, b"__diting_isSpeechPhrase");
-        let _ =
-            global.define_own_property(scope, k.into(), fn_v.into(), PropertyAttribute::DONT_ENUM);
-        push_hide_list(scope, global, "__diting_isSpeechPhrase");
+        priv_set(scope, global, b"diting#g:isSpeechPhrase", fn_v.into());
     }
 
     // Group B4: TextFormat + __diting_isTextFormat
@@ -955,17 +933,8 @@ pub fn install_value_families(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
         seal_iface(scope, ctor_obj, proto);
     }
     let tf_kind: Local<v8::Value> = v8::Integer::new(scope, PRIV_ARR_TEXT_FORMAT).into();
-    if let Some(fn_v) = make_native_fn(
-        scope,
-        cb_priv_has_fn,
-        "__diting_isTextFormat",
-        1,
-        Some(tf_kind),
-    ) {
-        let k = istr(scope, b"__diting_isTextFormat");
-        let _ =
-            global.define_own_property(scope, k.into(), fn_v.into(), PropertyAttribute::DONT_ENUM);
-        push_hide_list(scope, global, "__diting_isTextFormat");
+    if let Some(fn_v) = make_native_fn(scope, cb_priv_has_fn, "isTextFormat", 1, Some(tf_kind)) {
+        priv_set(scope, global, b"diting#g:isTextFormat", fn_v.into());
     }
 
     // Group C1: CSSUnitValue

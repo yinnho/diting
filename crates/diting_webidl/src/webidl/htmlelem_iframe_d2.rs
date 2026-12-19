@@ -132,7 +132,7 @@ fn build_iframe_doc_win_ct(
     def_own_hidden(scope, el, "_iframeWin", iwin.into());
     super::htmlelem_sub_d2::install_iframe_screen(scope, global, el, iwin);
     if let (Some(slot_v), Some(main_css_proto)) = (
-        get_prop(scope, global, "__diting_ssWmSlot"),
+        crate::webidl::v8_util::priv_get(scope, global, b"diting#g:ssWmSlot"),
         prop_obj(scope, global, "CSSStyleSheet").and_then(|c| get_prop(scope, c, "prototype")),
     ) {
         let pair = v8::Array::new(scope, 2);
@@ -171,10 +171,10 @@ fn finish_empty_iframe_load(
     {
         v8::tc_scope!(let tc, scope);
         let nav_s = v8_str(tc, "navigated");
-        let _ = call_global(
+        let _ = crate::webidl::v8_util::priv_call(
             tc,
             global,
-            "__diting_frameEvent",
+            b"diting#g:frameEvent",
             &[nav_s.into(), el.into()],
         );
     }
@@ -1201,11 +1201,11 @@ webidl_cb!(pub(super) fn cb_iframe_content_win_get(scope, global, args, mut rv) 
     {
         ensure_lazy_iframe_pair(scope, global, this);
     }
-    if get_prop(scope, global, "__diting_frameWindowFace").is_some_and(|v| v.is_function()) {
-        if let Some(face) = call_global(scope, global, "__diting_frameWindowFace", &[this.into()]) {
-            rv.set(face);
-            return;
-        }
+    if let Some(face) =
+        crate::webidl::v8_util::priv_call(scope, global, b"diting#g:frameWindowFace", &[this.into()])
+    {
+        rv.set(face);
+        return;
     }
     if let Some(w) = get_prop(scope, this, "_iframeWin") {
         rv.set(w);

@@ -12,8 +12,8 @@ use super::finalize_window::{
     alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, RawCb,
 };
 use super::value_families::{
-    build_iface, build_sub_iface, call_method, define_method_on, object_create, push_hide_list,
-    require_args, seal_iface,
+    build_iface, build_sub_iface, call_method, define_method_on, object_create, require_args,
+    seal_iface,
 };
 use v8::{Local, Name, PropertyAttribute};
 
@@ -984,17 +984,8 @@ pub fn install_collections_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v
     }
     ctx.set_index(scope, 6, handler.into());
 
-    if let Some(mk_fn) = make_native_fn(
-        scope,
-        cb_coll_make,
-        "__diting_mkCollection",
-        3,
-        Some(ctx_slot),
-    ) {
-        let k = istr(scope, b"__diting_mkCollection");
-        let _ =
-            global.define_own_property(scope, k.into(), mk_fn.into(), PropertyAttribute::DONT_ENUM);
-        push_hide_list(scope, global, "__diting_mkCollection");
+    if let Some(mk_fn) = make_native_fn(scope, cb_coll_make, "mkCollection", 3, Some(ctx_slot)) {
+        super::v8_util::priv_set(scope, global, b"diting#g:mkCollection", mk_fn.into());
     }
     install_static_nodelist_hardening(scope, global, ctx_slot);
 }

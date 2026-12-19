@@ -9,7 +9,7 @@ use super::convert::{throw_dom_exception, throw_type_error};
 use super::dom_wrap_sel_d1h::{mk_ctor, mk_fn};
 use super::finalize_window::make_native_fn;
 use super::v8_util::{
-    as_arr, as_obj, idx_bool, idx_i32, idx_obj, prop_bool, prop_fn, prop_i32, prop_obj, prop_set,
+    as_arr, as_obj, idx_bool, idx_i32, idx_obj, prop_bool, prop_fn, prop_i32, prop_obj,
     prop_str_lossy, prop_u32, set_prop_str, webidl_cb,
 };
 
@@ -335,7 +335,7 @@ webidl_cb!(fn cb_dp_doc_getter(scope, global, args, mut rv) {
             if let Some(r) = root {
                 arr.set_index(scope, idx, r.into());
             }
-            let nl = call_global(scope, global, "__diting_mkNodeList", &[arr.into()])
+            let nl = super::v8_util::priv_call(scope, global, b"diting#g:mkNodeList", &[arr.into()])
                 .unwrap_or(arr.into());
             rv.set(nl);
         }
@@ -381,7 +381,9 @@ webidl_cb!(fn cb_dp_doc_getter(scope, global, args, mut rv) {
             };
             let s = v8_str(scope, sel);
             if let Some(list) = call_method(scope, args.this(), "querySelectorAll", &[s.into()]) {
-                if let Some(col) = call_global(scope, global, "__diting_mkCollection", &[list]) {
+                if let Some(col) =
+                    super::v8_util::priv_call(scope, global, b"diting#g:mkCollection", &[list])
+                {
                     rv.set(col);
                 }
             }
@@ -499,9 +501,7 @@ webidl_cb!(fn cb_dp_doc_method(scope, global, args, mut rv) {
         4 => {
             let Some(r) = root else {
                 let empty = v8::Array::new(scope, 0);
-                let hc = call_global(scope, global, "__diting_mkHTMLCollection", &[empty.into()])
-                    .unwrap_or(empty.into());
-                rv.set(hc);
+                rv.set(empty.into());
                 return;
             };
             let Some(ts) = args.get(0).to_string(scope) else {
@@ -535,9 +535,7 @@ webidl_cb!(fn cb_dp_doc_method(scope, global, args, mut rv) {
                     }
                 }
             }
-            let hc = call_global(scope, global, "__diting_mkHTMLCollection", &[out.into()])
-                .unwrap_or(out.into());
-            rv.set(hc);
+            rv.set(out.into());
         }
         // 5: getElementById(id)
         5 => {
@@ -594,7 +592,9 @@ webidl_cb!(fn cb_dp_doc_method(scope, global, args, mut rv) {
             for (i, el) in hits.into_iter().enumerate() {
                 arr.set_index(scope, i as u32, el.into());
             }
-            if let Some(nl) = call_global(scope, global, "__diting_mkNodeList", &[arr.into()]) {
+            if let Some(nl) =
+                super::v8_util::priv_call(scope, global, b"diting#g:mkNodeList", &[arr.into()])
+            {
                 rv.set(nl);
             } else {
                 rv.set(arr.into());
@@ -688,12 +688,9 @@ webidl_cb!(fn cb_dp_doc_method(scope, global, args, mut rv) {
                 crate::dom_direct::with_dom_tree_ref(scope, |h| h.create_text_node(&s))
             {
                 if let Some(cd) = super::dom_wrap_sel_d1h::mint_cdata(scope, global, nid_i) {
-                    let cset = prop_set(scope, global, "__diting_cdataNids").unwrap_or_else(|| {
+                    let cset = crate::webidl::v8_util::priv_get_set(scope, global, b"diting#g:cdataNids").unwrap_or_else(|| {
                         let s = v8::Set::new(scope);
-                        super::dom_shims_d1c::install_hidden_val(
-                            scope,
-                            global,
-                            "__diting_cdataNids",
+                        crate::webidl::v8_util::priv_set(scope, global, b"diting#g:cdataNids",
                             s.into(),
                         );
                         s
@@ -1037,7 +1034,7 @@ webidl_cb!(fn cb_dp_parse(scope, args, mut rv) {
             }
         }
     } else {
-        let allow_dsd = prop_bool(scope, global, "__diting_parseHtmlUnsafe");
+        let allow_dsd = crate::webidl::v8_util::priv_get_bool(scope, global, b"diting#g:parseHtmlUnsafe");
         if let Some(meta) = crate::dom_core::with_dom_core_and_tree(scope, |c, dom| {
             c.parse_detached_html(dom, root_nid_i, &html, allow_dsd)
         })
@@ -1238,14 +1235,12 @@ webidl_cb!(fn cb_dp_parse(scope, args, mut rv) {
     }
     stamp_owner_doc(scope, global, root, doc_node);
 
-    if get_prop(scope, global, "__diting_ceBind").is_some_and(|v| v.is_function()) {
-        let _ = call_global(
-            scope,
-            global,
-            "__diting_ceBind",
-            &[doc_node.into(), nv.into()],
-        );
-    }
+    let _ = super::v8_util::priv_call(
+        scope,
+        global,
+        b"diting#g:ceBind",
+        &[doc_node.into(), nv.into()],
+    );
 
     // LegacyUnforgeable `location` (enumerable: true, configurable: false)
     {

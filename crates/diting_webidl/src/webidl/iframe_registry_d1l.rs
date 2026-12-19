@@ -194,11 +194,11 @@ webidl_cb!(fn cb_frame_idx_get(scope, args, mut rv) {
     if get_prop(scope, el, "_iframeWin").is_none_or(|v| !v.boolean_value(scope)) {
         let _ = get_prop(scope, el, "contentWindow");
     }
-    if get_prop(scope, global, "__diting_frameWindowFace").is_some_and(|v| v.is_function()) {
-        if let Some(w) = call_global(scope, global, "__diting_frameWindowFace", &[el.into()]) {
-            rv.set(w);
-            return;
-        }
+    if let Some(w) =
+        super::v8_util::priv_call(scope, global, b"diting#g:frameWindowFace", &[el.into()])
+    {
+        rv.set(w);
+        return;
     }
     if let Some(w) = get_prop(scope, el, "_iframeWin").filter(|v| v.boolean_value(scope)) {
         rv.set(w);
@@ -341,10 +341,17 @@ fn register_iframe_impl<'s>(
             }
         }
     }
-    if get_prop(scope, global, "__diting_frameEvent").is_some_and(|v| v.is_function()) {
+    if crate::webidl::v8_util::priv_get(scope, global, b"diting#g:frameEvent")
+        .is_some_and(|v| v.is_function())
+    {
         let ak = v8_str(scope, "attached");
         v8::tc_scope!(let tc, scope);
-        let _ = call_global(tc, global, "__diting_frameEvent", &[ak.into(), el.into()]);
+        let _ = crate::webidl::v8_util::priv_call(
+            tc,
+            global,
+            b"diting#g:frameEvent",
+            &[ak.into(), el.into()],
+        );
     }
 }
 
@@ -586,10 +593,10 @@ webidl_cb!(fn cb_prune_removed_frames(scope, args) {
             super::htmlelem_core_d2::def_own_hidden(scope, f, "_iframeWin", nv.into());
             super::htmlelem_core_d2::def_own_hidden(scope, f, "_iframeDoc", nv.into());
             changed = true;
-            if get_prop(scope, global, "__diting_frameEvent").is_some_and(|v| v.is_function()) {
+            if crate::webidl::v8_util::priv_get(scope, global, b"diting#g:frameEvent").is_some_and(|v| v.is_function()) {
                 let dk = v8_str(scope, "detached");
                 v8::tc_scope!(let tc, scope);
-                let _ = call_global(tc, global, "__diting_frameEvent", &[dk.into(), f.into()]);
+                let _ = crate::webidl::v8_util::priv_call(tc, global, b"diting#g:frameEvent", &[dk.into(), f.into()]);
             }
         }
         if changed {
@@ -658,10 +665,15 @@ pub fn install_iframe_registry(scope: &mut v8::PinScope<'_, '_>, global: Local<'
     );
     let f_srcdoc = mk_fn(scope, cb_run_srcdoc_cb, "_runSrcdocScripts", 2, slot_v);
 
-    install_hidden_val(scope, global, "__diting_frameEvent", f_ev.into());
+    crate::webidl::v8_util::priv_set(scope, global, b"diting#g:frameEvent", f_ev.into());
     install_hidden_val(scope, global, "__diting_findIframeById", f_find.into());
     install_hidden_val(scope, global, "__diting_listFrames", f_list.into());
-    install_hidden_val(scope, global, "__diting_pruneRemovedFrames", f_prune.into());
+    crate::webidl::v8_util::priv_set(
+        scope,
+        global,
+        b"diting#g:pruneRemovedFrames",
+        f_prune.into(),
+    );
     install_hidden_val(scope, global, "_registerIframe", f_reg.into());
     install_hidden_val(scope, global, "_registerIframesIn", f_reg_in.into());
     install_hidden_val(scope, global, "_runSrcdocScripts", f_srcdoc.into());

@@ -5,7 +5,6 @@
 use v8::{Local, Name, PropertyDescriptor};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
-use super::dom_shims_d1c::install_hidden_val;
 use super::domcore_chardata_d2::is_valid_pi_target_v8;
 use super::domcore_doc_d2::{
     cb_doc_clone_node, cb_doc_create_elem, cb_doc_create_elem_ns, cb_doc_get, cb_doc_loc_get,
@@ -14,7 +13,7 @@ use super::domcore_doc_d2::{
 use super::domcore_doc_ops_d2::install_document_ops;
 use super::domcore_elem_query_d2::{cb_el_by_class_name, cb_el_by_tag_name, cb_el_by_tag_name_ns};
 use super::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot};
-use super::htmlelem_core_d2::{build_elem_sub_ctor, def_own_hidden, push_hide_list};
+use super::htmlelem_core_d2::{build_elem_sub_ctor, def_own_hidden};
 use super::svg_values_d1q::{svg_dacc, svg_dmth, svg_throw_dom};
 use super::v8_util::webidl_cb;
 
@@ -108,11 +107,11 @@ webidl_cb!(pub(super) fn cb_doc_create_leaf(scope, args, mut rv) {
             if let Some(nid_i) = crate::dom_direct::with_dom_tree(scope, |h| h.create_text_node(&s)) {
                 if let Some(inst) = super::dom_wrap_sel_d1h::mint_cdata(scope, global, nid_i) {
                     crate::dom_wrapper::wrapper_insert_strong(scope, nid_i, inst);
-                    let cset = get_prop(scope, global, "__diting_cdataNids")
+                    let cset = crate::webidl::v8_util::priv_get(scope, global, b"diting#g:cdataNids")
                         .and_then(|v| Local::<v8::Set>::try_from(v).ok())
                         .unwrap_or_else(|| {
                             let s = v8::Set::new(scope);
-                            install_hidden_val(scope, global, "__diting_cdataNids", s.into());
+                            crate::webidl::v8_util::priv_set(scope, global, b"diting#g:cdataNids", s.into());
                             s
                         });
                     let nid_v: Local<v8::Value> = v8::Integer::new(scope, nid_i).into();
@@ -580,8 +579,7 @@ pub(crate) fn install_document<'s>(
     );
     let lk: Local<Name> = v8_str(scope, "location").into();
     if let Some(ldesc) = dp.get_own_property_descriptor(scope, lk) {
-        install_hidden_val(scope, global, "__diting_docLocDesc", ldesc);
-        push_hide_list(scope, global, "__diting_docLocDesc");
+        crate::webidl::v8_util::priv_set(scope, global, b"diting#g:docLocDesc", ldesc);
     }
     let _ = dp.delete(scope, lk.into());
 

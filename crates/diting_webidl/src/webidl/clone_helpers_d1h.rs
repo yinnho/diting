@@ -6,7 +6,7 @@ use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
 use super::convert::throw_dom_exception;
 use super::dom_wrap_sel_d1h::mk_fn;
 use super::v8_util::{
-    as_arr, as_fn, as_map, as_obj, as_set, prop_bool, prop_f64, prop_obj, prop_u32, webidl_cb,
+    as_arr, as_fn, as_map, as_obj, as_set, prop_bool, prop_f64, prop_u32, webidl_cb,
 };
 
 const PRIV_SC_INTRINSICS: &str = "diting:sc_intrinsics";
@@ -40,7 +40,6 @@ const CACHED_INTRINSICS: &[&str] = &[
     "ReadableStream",
     "Node",
     "DOMException",
-    "__diting_liftSlot",
     "FormData",
     "Navigator",
     "Location",
@@ -244,36 +243,24 @@ fn mint_cloned_image_bitmap<'s>(
     let bmp = super::console_img_d1g::alloc_image_bitmap_raw(scope, global)?;
     let w = prop_f64(scope, src, "width").unwrap_or(0.0);
     let h = prop_f64(scope, src, "height").unwrap_or(0.0);
-    if let Some(lift) = sc_intrinsic_fn(scope, global, "__diting_liftSlot") {
-        if let Some(slot) = lift
-            .call(scope, global.into(), &[bmp.into()])
-            .and_then(as_obj)
-        {
-            let wv = v8::Number::new(scope, w);
-            let hv = v8::Number::new(scope, h);
-            set_prop(scope, slot, "width", wv.into());
-            set_prop(scope, slot, "height", hv.into());
-        }
-    }
+    let slot = super::runtime_shims::ensure_lift_slot(scope, bmp);
+    let wv = v8::Number::new(scope, w);
+    let hv = v8::Number::new(scope, h);
+    set_prop(scope, slot, "width", wv.into());
+    set_prop(scope, slot, "height", hv.into());
     Some(bmp)
 }
 
 fn neuter_image_bitmap(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     src: Local<'_, v8::Object>,
 ) {
     super::v8_util::set_priv_bool(scope, src, PRIV_IB_DETACHED, true);
-    if let Some(lift) = sc_intrinsic_fn(scope, global, "__diting_liftSlot") {
-        if let Some(slot) = lift
-            .call(scope, global.into(), &[src.into()])
-            .and_then(as_obj)
-        {
-            let z = v8::Integer::new(scope, 0);
-            set_prop(scope, slot, "width", z.into());
-            set_prop(scope, slot, "height", z.into());
-        }
-    }
+    let slot = super::runtime_shims::ensure_lift_slot(scope, src);
+    let z = v8::Integer::new(scope, 0);
+    set_prop(scope, slot, "width", z.into());
+    set_prop(scope, slot, "height", z.into());
 }
 
 fn mint_transferred_offscreen_canvas<'s>(
@@ -833,7 +820,9 @@ fn try_clone_hook_boxed_or_error<'s>(
     let sym_tag = v8::Symbol::get_to_string_tag(scope);
     if let Some(tag_v) = obj.get(scope, sym_tag.into()) {
         if tag_v.is_string() {
-            if let Some(hooks) = prop_obj(scope, global, "__diting_clone_hooks") {
+            if let Some(hooks) =
+                crate::webidl::v8_util::priv_get_obj(scope, global, b"diting#g:clone_hooks")
+            {
                 if let Some(hook) = hooks.get(scope, tag_v).and_then(as_fn) {
                     return Some(hook.call(scope, hooks.into(), &[value, seen.into()]));
                 }

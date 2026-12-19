@@ -4,7 +4,7 @@
 use super::convert::{fail, illegal_invocation, unsigned_long};
 use super::finalize::{get_proto, obj_helpers};
 use super::finalize_window::{alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot};
-use super::v8_util::{as_arr, as_fn, as_obj, istr, priv_get_obj, priv_set, webidl_cb};
+use super::v8_util::{as_fn, as_obj, istr, priv_get_obj, priv_set, webidl_cb};
 use super::value_families::{
     build_iface, define_method_on, is_instance_of_global, object_create, require_args, seal_iface,
 };
@@ -680,23 +680,10 @@ webidl_cb!(fn cb_doc_create_ni(scope, args, mut rv) {
     priv_set(scope, it, PRIV_NI_STATE, st.into());
     // Register live NodeIterator state via WeakRef for WHATWG DOM §6.1 pre-removing steps.
     let global = scope.get_current_context().global(scope);
-    let list_k = v8::String::new_from_one_byte(
-        scope,
-        b"__diting_activeNodeIters",
-        v8::NewStringType::Internalized,
-    )
-    .unwrap();
-    let list = global
-        .get(scope, list_k.into())
-        .and_then(as_arr)
+    let list = super::v8_util::priv_get_arr(scope, global, b"diting#g:activeNodeIters")
         .unwrap_or_else(|| {
             let a = v8::Array::new(scope, 0);
-            let _ = global.define_own_property(
-                scope,
-                list_k.into(),
-                a.into(),
-                PropertyAttribute::DONT_ENUM,
-            );
+            priv_set(scope, global, b"diting#g:activeNodeIters", a.into());
             a
         });
     let wr_k = istr(scope, b"WeakRef");
@@ -796,13 +783,8 @@ pub(crate) fn pre_remove_node_iterators(
     global: Local<'_, v8::Object>,
     removed: Local<'_, v8::Object>,
 ) {
-    let list_k = v8::String::new_from_one_byte(
-        scope,
-        b"__diting_activeNodeIters",
-        v8::NewStringType::Internalized,
-    )
-    .unwrap();
-    let Some(list) = global.get(scope, list_k.into()).and_then(as_arr) else {
+    let Some(list) = super::v8_util::priv_get_arr(scope, global, b"diting#g:activeNodeIters")
+    else {
         return;
     };
     let len = list.length();
@@ -857,12 +839,7 @@ pub(crate) fn pre_remove_node_iterators(
         for (idx, item) in alive.into_iter().enumerate() {
             fresh.set_index(scope, idx as u32, item);
         }
-        let _ = global.define_own_property(
-            scope,
-            list_k.into(),
-            fresh.into(),
-            PropertyAttribute::DONT_ENUM,
-        );
+        priv_set(scope, global, b"diting#g:activeNodeIters", fresh.into());
     }
 }
 

@@ -257,13 +257,14 @@ fn invoke<'a>(
             {
                 let inc_override = handler_incumbent(scope, handler.into(), target);
                 let global = scope.get_current_context().global(scope);
-                let ik = s(scope, "__diting_incumbentWindow");
+                let ik = s(scope, "diting#g:incumbentWindow");
+                let ipk = v8::Private::for_api(scope, Some(ik));
                 let prev_inc = inc_override.map(|inc| {
                     let prev_prop = global
-                        .get(scope, ik.into())
+                        .get_private(scope, ipk)
                         .unwrap_or_else(|| v8::undefined(scope).into());
                     let prev_cont = scope.get_continuation_preserved_embedder_data();
-                    global.set(scope, ik.into(), inc);
+                    global.set_private(scope, ipk, inc);
                     scope.set_continuation_preserved_embedder_data(inc);
                     (prev_prop, prev_cont)
                 });
@@ -325,7 +326,7 @@ fn invoke<'a>(
                     }
                 }
                 if let Some((prev_prop, prev_cont)) = prev_inc {
-                    global.set(scope, ik.into(), prev_prop);
+                    global.set_private(scope, ipk, prev_prop);
                     scope.set_continuation_preserved_embedder_data(prev_cont);
                 }
             }
@@ -364,13 +365,14 @@ fn invoke<'a>(
                     .and_then(|co| handler_incumbent(scope, co, target))
             });
         let global = scope.get_current_context().global(scope);
-        let ik = s(scope, "__diting_incumbentWindow");
+        let ik = s(scope, "diting#g:incumbentWindow");
+        let ipk = v8::Private::for_api(scope, Some(ik));
         let prev_inc = inc_override.map(|inc| {
             let prev_prop = global
-                .get(scope, ik.into())
+                .get_private(scope, ipk)
                 .unwrap_or_else(|| v8::undefined(scope).into());
             let prev_cont = scope.get_continuation_preserved_embedder_data();
-            global.set(scope, ik.into(), inc);
+            global.set_private(scope, ipk, inc);
             scope.set_continuation_preserved_embedder_data(inc);
             (prev_prop, prev_cont)
         });
@@ -441,7 +443,7 @@ fn invoke<'a>(
             }
         }
         if let Some((prev_prop, prev_cont)) = prev_inc {
-            global.set(scope, ik.into(), prev_prop);
+            global.set_private(scope, ipk, prev_prop);
             scope.set_continuation_preserved_embedder_data(prev_cont);
         }
         if passive {

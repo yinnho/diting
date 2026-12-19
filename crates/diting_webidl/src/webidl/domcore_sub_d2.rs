@@ -361,11 +361,9 @@ fn flush_slotchange_cb(
     _rv: v8::ReturnValue<'_>,
 ) {
     let global = scope.get_current_context().global(scope);
-    let bf = v8::Boolean::new(scope, false);
-    let arm_k: Local<Name> = v8_str(scope, "__diting_slotChangeArmed").into();
-    let _ = global.set(scope, arm_k.into(), bf.into());
-    let Some(set_obj) = get_prop(scope, global, "__diting_pendingSlotChange")
-        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
+    crate::webidl::v8_util::priv_set_bool(scope, global, b"diting#g:slotChangeArmed", false);
+    let Some(set_obj) =
+        crate::webidl::v8_util::priv_get_set(scope, global, b"diting#g:pendingSlotChange")
     else {
         return;
     };
@@ -406,25 +404,27 @@ pub(crate) fn enqueue_slotchange_i32s(
     if sc_nids.is_empty() {
         return;
     }
-    let set_obj = match get_prop(scope, global, "__diting_pendingSlotChange")
-        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
-    {
-        Some(s) => s,
-        None => {
-            let s = v8::Set::new(scope);
-            def_own_hidden(scope, global, "__diting_pendingSlotChange", s.into());
-            s
-        }
-    };
+    let set_obj =
+        match crate::webidl::v8_util::priv_get_set(scope, global, b"diting#g:pendingSlotChange") {
+            Some(s) => s,
+            None => {
+                let s = v8::Set::new(scope);
+                crate::webidl::v8_util::priv_set(
+                    scope,
+                    global,
+                    b"diting#g:pendingSlotChange",
+                    s.into(),
+                );
+                s
+            }
+        };
     for &nid in sc_nids {
         let nv: Local<v8::Value> = v8::Integer::new(scope, nid).into();
         let _ = set_obj.add(scope, nv);
     }
-    let armed =
-        get_prop(scope, global, "__diting_slotChangeArmed").is_some_and(|v| v.boolean_value(scope));
+    let armed = crate::webidl::v8_util::priv_get_bool(scope, global, b"diting#g:slotChangeArmed");
     if !armed {
-        let bt = v8::Boolean::new(scope, true);
-        def_own_hidden(scope, global, "__diting_slotChangeArmed", bt.into());
+        crate::webidl::v8_util::priv_set_bool(scope, global, b"diting#g:slotChangeArmed", true);
         if let Some(cb) = v8::Function::new(scope, flush_slotchange_cb) {
             scope.enqueue_microtask(cb);
         }
@@ -442,26 +442,28 @@ pub(crate) fn enqueue_slotchange_nids(
     if sc_arr.length() == 0 {
         return;
     }
-    let set_obj = match get_prop(scope, global, "__diting_pendingSlotChange")
-        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
-    {
-        Some(s) => s,
-        None => {
-            let s = v8::Set::new(scope);
-            def_own_hidden(scope, global, "__diting_pendingSlotChange", s.into());
-            s
-        }
-    };
+    let set_obj =
+        match crate::webidl::v8_util::priv_get_set(scope, global, b"diting#g:pendingSlotChange") {
+            Some(s) => s,
+            None => {
+                let s = v8::Set::new(scope);
+                crate::webidl::v8_util::priv_set(
+                    scope,
+                    global,
+                    b"diting#g:pendingSlotChange",
+                    s.into(),
+                );
+                s
+            }
+        };
     for i in 0..sc_arr.length() {
         if let Some(v) = sc_arr.get_index(scope, i) {
             let _ = set_obj.add(scope, v);
         }
     }
-    let armed =
-        get_prop(scope, global, "__diting_slotChangeArmed").is_some_and(|v| v.boolean_value(scope));
+    let armed = crate::webidl::v8_util::priv_get_bool(scope, global, b"diting#g:slotChangeArmed");
     if !armed {
-        let bt = v8::Boolean::new(scope, true);
-        def_own_hidden(scope, global, "__diting_slotChangeArmed", bt.into());
+        crate::webidl::v8_util::priv_set_bool(scope, global, b"diting#g:slotChangeArmed", true);
         if let Some(cb) = v8::Function::new(scope, flush_slotchange_cb) {
             scope.enqueue_microtask(cb);
         }
@@ -736,8 +738,7 @@ pub fn install_domcore(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::O
     )
     .unwrap();
     let dt_slot = alloc_patch_slot(scope, global, dt_ctor.into());
-    install_hidden_val(scope, global, "__diting_dtCtorSlot", dt_slot);
-    push_hide_list(scope, global, "__diting_dtCtorSlot");
+    crate::webidl::v8_util::priv_set(scope, global, b"diting#g:dtCtorSlot", dt_slot);
     let i10 = v8::Integer::new(scope, 10);
     svg_dacc(
         scope,
@@ -968,8 +969,7 @@ pub fn install_domcore(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::O
             }
         }
         let lslot = alloc_patch_slot(scope, global, leaf_arr.into());
-        install_hidden_val(scope, global, "__diting_domLeafCtors", lslot);
-        push_hide_list(scope, global, "__diting_domLeafCtors");
+        crate::webidl::v8_util::priv_set(scope, global, b"diting#g:domLeafCtors", lslot);
     }
 
     // ParentNode mixin: share Element.prototype.{append, prepend, replaceChildren}
@@ -994,7 +994,7 @@ pub fn install_domcore(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::O
     }
 
     // Drain `__diting_dom_deferred`
-    if let Some(q) = get_prop(scope, global, "__diting_dom_deferred")
+    if let Some(q) = crate::webidl::v8_util::priv_get(scope, global, b"diting#g:dom_deferred")
         .and_then(|v| Local::<v8::Array>::try_from(v).ok())
     {
         let u = v8::undefined(scope);

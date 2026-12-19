@@ -481,7 +481,7 @@ fn iframe_doc_impl<'s>(
     global: Local<'_, v8::Object>,
     el: Local<'s, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    if !get_prop(scope, global, "__diting_iframeDocCount").is_some_and(|v| v.boolean_value(scope)) {
+    if !crate::webidl::v8_util::priv_get_bool(scope, global, b"diting#g:iframeDocCount") {
         return None;
     }
     if let Some(nid) = crate::dom_wrapper::dom_node_nid_opt(scope, el) {
@@ -690,7 +690,7 @@ pub(super) fn is_iframe_doc_fast(
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
 ) -> bool {
-    if !get_prop(scope, global, "__diting_iframeDocCount").is_some_and(|v| v.boolean_value(scope)) {
+    if !crate::webidl::v8_util::priv_get_bool(scope, global, b"diting#g:iframeDocCount") {
         return false;
     }
     if let Some(nid) = crate::dom_wrapper::dom_node_nid_opt(scope, el) {

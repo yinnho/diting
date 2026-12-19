@@ -39,7 +39,7 @@ fn ro_ctx<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Array>> {
-    let k = v8_str(scope, "__diting_ro_ctx");
+    let k = v8_str(scope, "diting#g:ro_ctx");
     let sym = v8::Private::for_api(scope, Some(k));
     global.get_private(scope, sym).and_then(as_arr)
 }
@@ -661,7 +661,7 @@ pub fn install_resize_observer(scope: &mut v8::PinScope<'_, '_>, global: Local<v
     ctx.set_index(scope, 5, nul);
     ctx.set_index(scope, 6, v8::Boolean::new(scope, false).into());
     ctx.set_index(scope, 7, v8::String::empty(scope).into());
-    let ck = v8_str(scope, "__diting_ro_ctx");
+    let ck = v8_str(scope, "diting#g:ro_ctx");
     let sym = v8::Private::for_api(scope, Some(ck));
     let _ = global.set_private(scope, sym, ctx.into());
 

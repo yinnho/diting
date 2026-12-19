@@ -31,8 +31,7 @@ crate::webidl::v8_util::ext_refs!(=>
 
 pub(super) use super::v8_util::mark_native_val as mark_native;
 use super::v8_util::{
-    as_arr, as_fn, as_obj, prop_bool, prop_fn, prop_obj, read_slot_obj, set_prop_bool,
-    set_prop_f64, set_prop_str, webidl_cb,
+    as_arr, as_fn, as_obj, prop_fn, prop_obj, read_slot_obj, set_prop_f64, set_prop_str, webidl_cb,
 };
 
 pub(super) fn def_own_acc(
@@ -238,7 +237,7 @@ webidl_cb!(fn cb_loc_part_get(scope, global, args, mut rv) {
 });
 
 webidl_cb!(fn cb_loc_frag_dir_get(scope, global, _, mut rv) {
-    if let Some(v) = get_prop(scope, global, "__diting_fragmentDirective") {
+    if let Some(v) = crate::webidl::v8_util::priv_get(scope, global, b"diting#g:fragmentDirective") {
         rv.set(v);
     }
 });
@@ -254,7 +253,7 @@ webidl_cb!(fn cb_loc_assign(scope, global, args) {
 });
 
 webidl_cb!(fn cb_loc_reload(scope, global, args) {
-    set_prop_bool(scope, global, "__diting_nav_reload", true);
+    crate::webidl::v8_util::priv_set_bool(scope, global, b"diting#g:nav_reload", true);
     let href = get_prop(scope, args.this(), "href").unwrap_or_else(|| v8::undefined(scope).into());
     loc_navigate_op(scope, global, href);
 });
@@ -278,10 +277,10 @@ webidl_cb!(fn cb_global_loc_get(scope, global, args, mut rv) {
 
 webidl_cb!(fn cb_global_loc_set(scope, global, args) {
     let f_val = v8::Boolean::new(scope, false);
-    let _ = call_global(
+    let _ = super::v8_util::priv_call(
         scope,
         global,
-        "__diting_locNav",
+        b"diting#g:locNav",
         &[args.get(0), f_val.into()],
     );
 });
@@ -353,7 +352,7 @@ pub fn install_location_face(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
 // ============================================================================
 
 webidl_cb!(fn cb_default_onerror(scope, global, args) {
-    let Some(errs_v) = get_prop(scope, global, "__diting_errors") else {
+    let Some(errs_v) = crate::webidl::v8_util::priv_get(scope, global, b"diting#g:errors") else {
         return;
     };
     let Some(errs) = as_arr(errs_v) else {
@@ -432,7 +431,7 @@ webidl_cb!(fn cb_report_uncaught(scope, global, args) {
         .and_then(|o| get_prop(tc, o, "stack"))
         .is_some_and(|v| v.boolean_value(tc));
 
-    if prop_bool(tc, global, "__diting_reporting") {
+    if crate::webidl::v8_util::priv_get_bool(tc, global, b"diting#g:reporting") {
         let log_v: Local<'_, v8::Value> = if err_has_stack {
             err_arg
         } else {
@@ -444,7 +443,7 @@ webidl_cb!(fn cb_report_uncaught(scope, global, args) {
         }
         return;
     }
-    set_prop_bool(tc, global, "__diting_reporting", true);
+    crate::webidl::v8_util::priv_set_bool(tc, global, b"diting#g:reporting", true);
 
     // 1. onerror handler
     let onerr_v = {
@@ -581,7 +580,7 @@ webidl_cb!(fn cb_report_uncaught(scope, global, args) {
     };
     call_console_error(tc, global, log_v);
 
-    set_prop_bool(tc, global, "__diting_reporting", false);
+    crate::webidl::v8_util::priv_set_bool(tc, global, b"diting#g:reporting", false);
     if tc.has_caught() {
         tc.reset();
     }
@@ -678,29 +677,23 @@ webidl_cb!(fn cb_report_uncaught_error(scope, global, args) {
     let m_v = v8_str(scope, &message);
     let s_v = v8_str(scope, &source);
     let l_v = v8::Integer::new(scope, line);
-    let _ = call_global(
+    let _ = crate::webidl::v8_util::priv_call(
         scope,
         global,
-        "__diting_reportUncaught",
+        b"diting#g:reportUncaught",
         &[m_v.into(), s_v.into(), l_v.into(), err],
     );
 });
 
 pub fn install_error_report(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let errs = v8::Array::new(scope, 0);
-    set_prop(scope, global, "__diting_errors", errs.into());
+    crate::webidl::v8_util::priv_set(scope, global, b"diting#g:errors", errs.into());
 
     if let Some(f) = make_native_fn(scope, cb_default_onerror, "onerror", 5, None) {
         set_prop(scope, global, "onerror", f.into());
     }
-    if let Some(f) = make_native_fn(
-        scope,
-        cb_report_uncaught,
-        "__diting_reportUncaught",
-        4,
-        None,
-    ) {
-        set_prop(scope, global, "__diting_reportUncaught", f.into());
+    if let Some(f) = make_native_fn(scope, cb_report_uncaught, "reportUncaught", 4, None) {
+        crate::webidl::v8_util::priv_set(scope, global, b"diting#g:reportUncaught", f.into());
     }
     if let Some(f) = make_native_fn(
         scope,

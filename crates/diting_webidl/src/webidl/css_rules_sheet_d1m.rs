@@ -1368,13 +1368,13 @@ pub fn install_css_rules(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
     let f_ml = mk_fn(
         scope,
         cb_global_helper,
-        "__diting_makeMediaList",
+        "makeMediaList",
         1,
         pack_data(slot, 2),
     );
     set_prop(scope, global, "__cssParseRules", f_parse.into());
     set_prop(scope, global, "__cssSetRules", f_set.into());
-    super::dom_shims_d1c::install_hidden_val(scope, global, "__diting_makeMediaList", f_ml.into());
+    crate::webidl::v8_util::priv_set(scope, global, b"diting#g:makeMediaList", f_ml.into());
 
     // Install strict `CSS.supports` wrapper + Cluster 1 live state hooks + CSSTransition support.
     super::cssom_sheets_d1h::install_css_and_state_hooks(scope, global);

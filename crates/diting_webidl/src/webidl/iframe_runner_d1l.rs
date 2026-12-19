@@ -140,10 +140,17 @@ fn finish_srcdoc(
     if !is_seq_live(scope, el, seq) {
         return;
     }
-    if get_prop(scope, global, "__diting_frameEvent").is_some_and(|v| v.is_function()) {
+    if crate::webidl::v8_util::priv_get(scope, global, b"diting#g:frameEvent")
+        .is_some_and(|v| v.is_function())
+    {
         let nk = v8_str(scope, "navigated");
         v8::tc_scope!(let tc, scope);
-        let _ = call_global(tc, global, "__diting_frameEvent", &[nk.into(), el.into()]);
+        let _ = crate::webidl::v8_util::priv_call(
+            tc,
+            global,
+            b"diting#g:frameEvent",
+            &[nk.into(), el.into()],
+        );
     }
     if let Some(ev_ctor) = ev_ctor {
         dispatch_frame_event(scope, ev_ctor, el, "load", false);

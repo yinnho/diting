@@ -449,8 +449,8 @@ pub fn install_interaction_handlers(scope: &mut v8::PinScope<'_, '_>, global: Lo
     ) {
         set_prop(scope, global, "__diting_dialogEscapeClose", f1.into());
     }
-    if let Some(f2) = make_native_fn(scope, cb_tab_navigate, "__diting_tabNavigate", 1, None) {
-        set_prop(scope, global, "__diting_tabNavigate", f2.into());
+    if let Some(f2) = make_native_fn(scope, cb_tab_navigate, "tabNavigate", 1, None) {
+        crate::webidl::v8_util::priv_set(scope, global, b"diting#g:tabNavigate", f2.into());
     }
 }
 

@@ -1,7 +1,7 @@
 //! Native Rust implementation of `tail_members.js` canvas & range faces (Phase D1b):
 //! `HTMLCanvasElement`, `OffscreenCanvas`, `Path2D.roundRect`, `createValueRange`, and `OpaqueRange`.
 
-use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
+use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
 use super::convert::{
     illegal_invocation as illegal, throw_dom_exception, throw_type_error as fail,
 };
@@ -440,7 +440,9 @@ webidl_cb!(fn cb_opaque_method(scope, global, args, mut rv) {
                 }
                 arr
             };
-            if let Some(res) = call_global(scope, global, "__diting_mkRectList", &[rects.into()]) {
+            if let Some(res) =
+                super::v8_util::priv_call(scope, global, b"diting#g:mkRectList", &[rects.into()])
+            {
                 rv.set(res);
             }
         }

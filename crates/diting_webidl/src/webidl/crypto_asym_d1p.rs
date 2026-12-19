@@ -13,11 +13,10 @@ use super::crypto_keys_d1p::{
     read_usages_arg, require_buf_arg, require_hash_param, sc_dom_err, sc_type_err, set_str,
     set_u8a, to_bytes_vec, val_to_str, ULONG,
 };
-use super::dom_shims_d1c::install_hidden_val;
 use super::fetch_helpers_d1j::{read_bytes_from_val, vec_to_u8_array};
 use super::finalize_window::{make_native_fn, RawCb};
 use super::v8_util::{
-    as_arr, as_fn, as_map, as_obj, idx_arr, idx_bool, idx_str_lossy, idx_u32, prop_bool, prop_obj,
+    as_arr, as_fn, as_map, as_obj, idx_arr, idx_bool, idx_str_lossy, idx_u32, prop_bool,
     prop_str_lossy, webidl_cb,
 };
 use super::value_families::{build_iface, seal_iface};
@@ -1165,16 +1164,17 @@ pub(super) fn install_crypto_key_and_hooks(
             set_prop(scope, hooks, nm, f.into());
         }
     }
-    set_prop(scope, global, "__diting_subtle_hooks", hooks.into());
+    crate::webidl::v8_util::priv_set(scope, global, b"diting#g:subtle_hooks", hooks.into());
 
-    let clone_hooks = match prop_obj(scope, global, "__diting_clone_hooks") {
-        Some(o) => o,
-        None => {
-            let o = v8::Object::new(scope);
-            install_hidden_val(scope, global, "__diting_clone_hooks", o.into());
-            o
-        }
-    };
+    let clone_hooks =
+        match crate::webidl::v8_util::priv_get_obj(scope, global, b"diting#g:clone_hooks") {
+            Some(o) => o,
+            None => {
+                let o = v8::Object::new(scope);
+                crate::webidl::v8_util::priv_set(scope, global, b"diting#g:clone_hooks", o.into());
+                o
+            }
+        };
     if let Some(ch_fn) = make_native_fn(scope, cb_ck_clone_hook, "", 2, None) {
         set_prop(scope, clone_hooks, "CryptoKey", ch_fn.into());
     }

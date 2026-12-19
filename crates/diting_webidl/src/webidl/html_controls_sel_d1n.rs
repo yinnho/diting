@@ -488,10 +488,10 @@ webidl_cb!(pub(super) fn cb_select_opt_acc(scope, global, args, mut rv) {
             let kind = v8_str(scope, "options");
             let spec = v8::Object::new(scope);
             set_prop_str(scope, spec, "kind", "selectOptions");
-            if let Some(col) = call_global(
+            if let Some(col) = super::v8_util::priv_call(
                 scope,
                 global,
-                "__diting_mkCollection",
+                b"diting#g:mkCollection",
                 &[empty.into(), kind.into(), this.into(), spec.into()],
             ) {
                 let ck = v8_str(scope, "_optionsCol");
@@ -646,10 +646,10 @@ webidl_cb!(pub(super) fn cb_select_opt_acc(scope, global, args, mut rv) {
             let kind = v8_str(scope, "collection");
             let spec = v8::Object::new(scope);
             set_prop_str(scope, spec, "kind", "selectedOptions");
-            if let Some(col) = call_global(
+            if let Some(col) = super::v8_util::priv_call(
                 scope,
                 global,
-                "__diting_mkCollection",
+                b"diting#g:mkCollection",
                 &[empty.into(), kind.into(), this.into(), spec.into()],
             ) {
                 let ck = v8_str(scope, "_selectedOptionsCol");
@@ -820,10 +820,10 @@ webidl_cb!(pub(super) fn cb_select_opt_acc(scope, global, args, mut rv) {
             let empty = v8::Array::new(scope, 0);
             let kind = v8_str(scope, "collection");
             let ok = v8_str(scope, "option");
-            if let Some(col) = call_global(
+            if let Some(col) = super::v8_util::priv_call(
                 scope,
                 global,
-                "__diting_mkCollection",
+                b"diting#g:mkCollection",
                 &[empty.into(), kind.into(), this.into(), ok.into()],
             ) {
                 rv.set(col);

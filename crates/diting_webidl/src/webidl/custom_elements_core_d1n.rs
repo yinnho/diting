@@ -372,9 +372,7 @@ pub(super) fn upgrade_element(
             crate::dom_core::with_dom_core_and_tree(tc, |c, dom| c.ce_upgrade_attrs(dom, nid_i))
                 .unwrap_or_default();
         if !attrs.is_empty()
-            && get_prop(tc, global, "__diting_ceAttrInvoke")
-                .map(|v| v.is_function())
-                .unwrap_or(false)
+            && super::v8_util::priv_get_fn(tc, global, b"diting#g:ceAttrInvoke").is_some()
         {
             let nl: Local<v8::Value> = v8::null(tc).into();
             for (local, val, ns) in attrs {
@@ -382,10 +380,10 @@ pub(super) fn upgrade_element(
                 let a2: Local<v8::Value> = v8_str(tc, &val).into();
                 let a3: Local<v8::Value> =
                     ns.as_deref().map(|s| v8_str(tc, s).into()).unwrap_or(nl);
-                let _ = call_global(
+                let _ = super::v8_util::priv_call(
                     tc,
                     global,
-                    "__diting_ceAttrInvoke",
+                    b"diting#g:ceAttrInvoke",
                     &[el.into(), a0, nl, a2, a3],
                 );
             }

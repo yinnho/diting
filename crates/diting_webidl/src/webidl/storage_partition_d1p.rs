@@ -243,8 +243,7 @@ pub(super) fn storage_ctx_array<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Array>> {
-    let k = istr(scope, b"__diting_storageCtx");
-    global.get(scope, k.into()).and_then(as_arr)
+    crate::webidl::v8_util::priv_get_arr(scope, global, b"diting#g:storageCtx")
 }
 
 pub(super) fn storage_backing_owner<'s>(

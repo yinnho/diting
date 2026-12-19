@@ -269,7 +269,7 @@ webidl_cb!(fn cb_store_dynamic_get(scope, args, mut rv) {
 
     match kind {
         0 => {
-            if let Some(v) = get_prop(scope, global, "__diting_userActivation") {
+            if let Some(v) = crate::webidl::v8_util::priv_get(scope, global, b"diting#g:userActivation") {
                 rv.set(v);
             }
         }
@@ -301,7 +301,9 @@ webidl_cb!(fn cb_store_dynamic_get(scope, args, mut rv) {
             rv.set(v8_str(scope, &av).into());
         }
         3 => {
-            if let Some(ov) = get_prop(scope, global, "__diting_platform_override") {
+            if let Some(ov) =
+                crate::webidl::v8_util::priv_get(scope, global, b"diting#g:platform_override")
+            {
                 if ov.boolean_value(scope) {
                     rv.set(ov);
                     return;
@@ -383,7 +385,7 @@ webidl_cb!(fn cb_store_dynamic_get(scope, args, mut rv) {
             }
         }
         10 => {
-            if let Some(v) = get_prop(scope, global, "__diting_keyboard") {
+            if let Some(v) = crate::webidl::v8_util::priv_get(scope, global, b"diting#g:keyboard") {
                 rv.set(v);
             }
         }

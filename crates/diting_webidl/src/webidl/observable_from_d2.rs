@@ -18,8 +18,7 @@ use super::observable_d2::{
 };
 use super::tail_chrome157::make_ctor;
 use super::v8_util::{
-    as_arr, as_fn, as_obj, mark_native_val, prop_arr, prop_bool, prop_fn, prop_obj, set_prop_bool,
-    webidl_cb,
+    as_arr, as_fn, as_obj, mark_native_val, prop_bool, prop_fn, prop_obj, set_prop_bool, webidl_cb,
 };
 
 crate::webidl::v8_util::ext_refs!(pub(super) EXTERNAL_REFS =>
@@ -984,7 +983,8 @@ fn upsert_frame_global_accessor(
     getter: RawCb,
     set_id: i32,
 ) {
-    let Some(fg) = prop_arr(scope, global, "__diting_frame_globals") else {
+    let Some(fg) = crate::webidl::v8_util::priv_get_arr(scope, global, b"diting#g:frame_globals")
+    else {
         return;
     };
     let Some(gf) = make_native_fn(scope, getter, &format!("get {name}"), 0, None) else {

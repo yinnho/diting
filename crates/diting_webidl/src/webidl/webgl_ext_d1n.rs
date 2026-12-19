@@ -282,7 +282,8 @@ webidl_cb!(fn cb_gl_ext_call(scope, global, args, mut rv) {
         throw_type_error(scope, &msg);
         return;
     }
-    let Some(base) = call_global(scope, global, "__diting_glExtBaseOf", &[recv]) else {
+    let Some(base) = super::v8_util::priv_call(scope, global, b"diting#g:glExtBaseOf", &[recv])
+    else {
         return;
     };
     if base.is_null() || !priv_has_val(scope, base, PRIV_GL_CANVAS) {
@@ -774,13 +775,7 @@ pub(super) fn install_webgl_ext_and_event(
     global: Local<'_, v8::Object>,
 ) {
     if let Some(ext_fn) = make_native_fn(scope, cb_gl_ext_call, "", 5, None) {
-        let k = v8_str(scope, "__diting_glExtCall");
-        let _ = global.define_own_property(
-            scope,
-            k.into(),
-            ext_fn.into(),
-            PropertyAttribute::DONT_ENUM,
-        );
+        super::v8_util::priv_set(scope, global, b"diting#g:glExtCall", ext_fn.into());
     }
 
     if let Some((ctor_obj, proto)) =

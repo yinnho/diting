@@ -9,7 +9,6 @@ use std::sync::atomic::Ordering;
 use v8::Local;
 
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
-use super::dom_shims_d1c::install_hidden_val;
 use super::worker_classic_d1m::{dispatch_outer_worker_error, extract_data_url_mime};
 use super::worker_csp_d1m::{check_doc_worker_csp, check_worker_csp_rust};
 use super::worker_d1m::{call_method, fire_worker_bootstrap_error};
@@ -30,8 +29,8 @@ pub use super::worker_isolate_d1r::{
 
 pub(super) use super::v8_util::priv_key;
 use super::v8_util::{
-    as_arr, as_obj, idx_obj, prop_arr, prop_bool, prop_f64, prop_fn, prop_map, prop_obj, prop_str,
-    prop_u32, set_prop_bool, webidl_cb,
+    as_arr, as_obj, idx_obj, prop_arr, prop_bool, prop_f64, prop_fn, prop_obj, prop_str, prop_u32,
+    set_prop_bool, webidl_cb,
 };
 
 fn threaded_wid_of(
@@ -52,11 +51,13 @@ fn ensure_threaded_workers_map<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
 ) -> Local<'s, v8::Map> {
-    if let Some(m) = prop_map(scope, global, "__diting_threadedWorkers") {
+    if let Some(m) =
+        crate::webidl::v8_util::priv_get_map(scope, global, b"diting#g:threadedWorkers")
+    {
         return m;
     }
     let m = v8::Map::new(scope);
-    install_hidden_val(scope, global, "__diting_threadedWorkers", m.into());
+    crate::webidl::v8_util::priv_set(scope, global, b"diting#g:threadedWorkers", m.into());
     m
 }
 
@@ -381,7 +382,9 @@ pub(super) fn try_threaded_worker_terminate(
     if let Some(ctrl) = with_realm_bridge(scope, |b| b.take_child_worker(&wid)).flatten() {
         ctrl.terminate_now();
     }
-    if let Some(map) = prop_map(scope, global, "__diting_threadedWorkers") {
+    if let Some(map) =
+        crate::webidl::v8_util::priv_get_map(scope, global, b"diting#g:threadedWorkers")
+    {
         let wv = v8_str(scope, &wid);
         let _ = map.delete(scope, wv.into());
     }
@@ -480,7 +483,9 @@ pub fn poll_realm_worker_bridges(scope: &mut v8::PinScope<'_, '_>) -> usize {
     if children.is_empty() {
         return total;
     }
-    let Some(map) = prop_map(scope, global, "__diting_threadedWorkers") else {
+    let Some(map) =
+        crate::webidl::v8_util::priv_get_map(scope, global, b"diting#g:threadedWorkers")
+    else {
         return total;
     };
     for (wid, ctrl) in children {

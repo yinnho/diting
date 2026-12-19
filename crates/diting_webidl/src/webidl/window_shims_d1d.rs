@@ -10,7 +10,7 @@ use super::finalize_window::{make_native_fn, RawCb};
 use super::htmlelement_api::get_own_desc;
 use super::tail_chrome157::make_ctor;
 use super::tail_dom_canvas::{define_accessor, seat_proto_order};
-use super::v8_util::{as_arr, as_fn, as_obj, as_set, idx_fn, idx_obj, istr, webidl_cb};
+use super::v8_util::{as_arr, as_fn, as_obj, idx_fn, idx_obj, istr, webidl_cb};
 use v8::{Local, Name, PropertyAttribute};
 
 crate::webidl::v8_util::ext_refs!(=>
@@ -23,8 +23,7 @@ crate::webidl::v8_util::ext_refs!(=>
 
 webidl_cb!(fn cb_win_stop(scope, global, _) {
     // Cancel active EventSource instances and dispatch a trusted `error` event (HTML §9.2.2).
-    let es_key = istr(scope, b"__diting_liveES");
-    if let Some(live_es) = global.get(scope, es_key.into()).and_then(as_set) {
+    if let Some(live_es) = crate::webidl::v8_util::priv_get_set(scope, global, b"diting#g:liveES") {
         let arr = live_es.as_array(scope);
         for i in 0..arr.length() {
             let Some(es) = idx_obj(scope, arr, i) else {
@@ -62,8 +61,7 @@ webidl_cb!(fn cb_win_stop(scope, global, _) {
         }
     }
     // Invoke any registered stop hooks (e.g. XHR abort-on-stop).
-    let hk_key = istr(scope, b"__diting_onStop");
-    if let Some(hooks) = global.get(scope, hk_key.into()).and_then(as_set) {
+    if let Some(hooks) = crate::webidl::v8_util::priv_get_set(scope, global, b"diting#g:onStop") {
         let arr = hooks.as_array(scope);
         for i in 0..arr.length() {
             if let Some(f) = idx_fn(scope, arr, i) {
@@ -606,9 +604,7 @@ fn loc_go_raw(
             }
         }
     }
-    let nrk = istr(scope, b"__diting_nav_replace");
-    let nrv = v8::Boolean::new(scope, replace);
-    global.set(scope, nrk.into(), nrv.into());
+    crate::webidl::v8_util::priv_set_bool(scope, global, b"diting#g:nav_replace", replace);
     if let Some(ops) = ops {
         let nk = istr(scope, b"op_navigate");
         if let Some(nf) = ops.get(scope, nk.into()).and_then(as_fn) {
@@ -768,13 +764,11 @@ webidl_cb!(fn cb_loc_hash_set(scope, args) {
 });
 
 pub fn install_location_nav(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    if let Some(f) = make_native_fn(scope, cb_loc_nav_raw, "__diting_locNavRaw", 3, None) {
-        let k = istr(scope, b"__diting_locNavRaw");
-        let _ = global.define_own_property(scope, k.into(), f.into(), PropertyAttribute::DONT_ENUM);
+    if let Some(f) = make_native_fn(scope, cb_loc_nav_raw, "locNavRaw", 3, None) {
+        super::v8_util::priv_set(scope, global, b"diting#g:locNavRaw", f.into());
     }
-    if let Some(f) = make_native_fn(scope, cb_loc_nav, "__diting_locNav", 3, None) {
-        let k = istr(scope, b"__diting_locNav");
-        let _ = global.define_own_property(scope, k.into(), f.into(), PropertyAttribute::DONT_ENUM);
+    if let Some(f) = make_native_fn(scope, cb_loc_nav, "locNav", 3, None) {
+        super::v8_util::priv_set(scope, global, b"diting#g:locNav", f.into());
     }
     let lk = istr(scope, b"_locationObj");
     let Some(loc) = global.get(scope, lk.into()).and_then(as_obj) else {

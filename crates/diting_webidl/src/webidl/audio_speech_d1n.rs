@@ -101,7 +101,7 @@ const VOICES: &[(&str, &str, bool, bool)] = &[
 webidl_cb!(fn cb_oac_ev_buf_check(scope, global, args, mut rv) {
     let raw = args.get(0);
     if !is_instance_of_global(scope, global, raw, "AudioBuffer") {
-        if let Some(p_obj) = prop_obj(scope, global, "__diting_P") {
+        if let Some(p_obj) = crate::webidl::v8_util::priv_get_obj(scope, global, b"diting#g:P") {
             let msg = v8_str(scope, "The provided value is not of type 'AudioBuffer'.");
             let _ = call_method(
                 scope,
@@ -126,7 +126,7 @@ webidl_cb!(fn cb_oac_ev_ctor(scope, global, args, mut rv) {
         );
         return;
     }
-    let Some(p_obj) = prop_obj(scope, global, "__diting_P") else {
+    let Some(p_obj) = crate::webidl::v8_util::priv_get_obj(scope, global, b"diting#g:P") else {
         return;
     };
     let ctor_v = get_prop(scope, global, "OfflineAudioCompletionEvent")
@@ -275,7 +275,7 @@ webidl_cb!(fn cb_biquad_ctor(scope, global, args, mut rv) {
 });
 
 webidl_cb!(fn cb_iir_ctor(scope, global, args, mut rv) {
-    let Some(p_obj) = prop_obj(scope, global, "__diting_P") else {
+    let Some(p_obj) = crate::webidl::v8_util::priv_get_obj(scope, global, b"diting#g:P") else {
         return;
     };
     let iir_ctor =
@@ -366,10 +366,10 @@ webidl_cb!(fn cb_iir_ctor(scope, global, args, mut rv) {
 
 fn speech_lift<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     ss: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    call_global(scope, global, "__diting_liftSlot", &[ss.into()]).and_then(as_obj)
+    Some(crate::webidl::runtime_shims::ensure_lift_slot(scope, ss))
 }
 
 use super::v8_util::{
@@ -524,10 +524,10 @@ webidl_cb!(fn cb_speech_method(scope, global, args, mut rv) {
                         let ls = v8_str(scope, lang);
                         let lb = v8::Boolean::new(scope, local);
                         let db = v8::Boolean::new(scope, def);
-                        if let Some(v) = call_global(
+                        if let Some(v) = crate::webidl::v8_util::priv_call(
                             scope,
                             global,
-                            "__diting_speechVoice",
+                            b"diting#g:speechVoice",
                             &[ns.into(), ls.into(), lb.into(), db.into()],
                         ) {
                             arr.set_index(scope, i as u32, v);
@@ -552,9 +552,10 @@ webidl_cb!(fn cb_speech_method(scope, global, args, mut rv) {
                 return;
             }
             let u = args.get(0);
-            let is_u = call_global(scope, global, "__diting_isUtterance", &[u])
-                .map(|v| v.boolean_value(scope))
-                .unwrap_or(false);
+            let is_u =
+                crate::webidl::v8_util::priv_call(scope, global, b"diting#g:isUtterance", &[u])
+                    .map(|v| v.boolean_value(scope))
+                    .unwrap_or(false);
             if !is_u {
                 throw_type_error(
                     scope,

@@ -139,9 +139,7 @@ pub(super) fn clear_sheet_import_links(
     if let Some(st) = ss_state(scope, global, 0, sheet, false) {
         set_prop(scope, st, "parentStyleSheet", null_v.into());
     }
-    if let Some(cs) =
-        call_global(scope, global, "__diting_liftSlot", &[sheet.into()]).and_then(as_obj)
-    {
+    if let Some(cs) = Some(crate::webidl::runtime_shims::ensure_lift_slot(scope, sheet)) {
         set_prop(scope, cs, "ownerRule", null_v.into());
     }
 }
@@ -192,7 +190,9 @@ fn make_real_media_list<'s>(
     text: &str,
 ) -> Local<'s, v8::Value> {
     let tv = v8_str(scope, text);
-    if let Some(ml) = call_global(scope, global, "__diting_makeMediaList", &[tv.into()]) {
+    if let Some(ml) =
+        crate::webidl::v8_util::priv_call(scope, global, b"diting#g:makeMediaList", &[tv.into()])
+    {
         if ml.is_object() {
             return ml;
         }
@@ -407,7 +407,7 @@ webidl_cb!(pub(crate) fn cb_css_stylesheet_ctor(scope, global, args) {
         );
     }
     if let Some(cs) =
-        call_global(scope, global, "__diting_liftSlot", &[this.into()]).and_then(as_obj)
+        Some(crate::webidl::runtime_shims::ensure_lift_slot(scope, this))
     {
         set_prop(scope, cs, "cssRules", rules.into());
         let null_v = v8::null(scope);
@@ -416,7 +416,7 @@ webidl_cb!(pub(crate) fn cb_css_stylesheet_ctor(scope, global, args) {
     if let Some(st) = ss_state(scope, global, slot, this, true) {
         set_prop_bool(scope, st, "disabled", opt_disabled);
         set_prop_str(scope, st, "mediaInitText", &opt_media_text);
-        if get_prop(scope, global, "__diting_makeMediaList").is_some_and(|v| v.is_function()) {
+        if crate::webidl::v8_util::priv_get_fn(scope, global, b"diting#g:makeMediaList").is_some() {
             let ml = make_real_media_list(scope, global, &opt_media_text);
             set_prop(scope, st, "media", ml);
         }
@@ -750,7 +750,9 @@ webidl_cb!(fn cb_element_sheet(scope, global, args, mut rv) {
 });
 
 webidl_cb!(fn cb_sheet_list(scope, global, args, mut rv) {
-    if let Some(res) = call_global(scope, global, "__diting_mkSheetList", &[args.get(0)]) {
+    if let Some(res) =
+        super::v8_util::priv_call(scope, global, b"diting#g:mkSheetList", &[args.get(0)])
+    {
         rv.set(res);
     }
 });
@@ -767,7 +769,7 @@ webidl_cb!(fn cb_doc_adopted_set(scope, global, args) {
 
 pub fn install_cssom_sheets(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let wm_v: Local<v8::Value> = v8::Integer::new(scope, 0).into();
-    install_hidden_val(scope, global, "__diting_ssWmSlot", wm_v);
+    crate::webidl::v8_util::priv_set(scope, global, b"diting#g:ssWmSlot", wm_v);
 
     let ss_ctor = mk_ctor(scope, cb_stylesheet_ctor, "StyleSheet", 0, wm_v);
     let ss_proto = prop_obj(scope, ss_ctor.into(), "prototype");
@@ -1276,8 +1278,8 @@ pub(super) fn sync_sheet_cascade_notify_flags(
     {
         let _ = call_global(scope, global, "__adoptedResync", &[sheet.into()]);
     }
-    if bump_anim && get_prop(scope, global, "__diting_cssomBump").is_some_and(|v| v.is_function()) {
-        let _ = call_global(scope, global, "__diting_cssomBump", &[]);
+    if bump_anim {
+        let _ = crate::webidl::v8_util::priv_call(scope, global, b"diting#g:cssomBump", &[]);
     }
 }
 

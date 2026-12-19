@@ -62,7 +62,6 @@ fn main() {
         diting_webidl::webidl::install_console_format(cs, global);
         diting_webidl::webidl::install_console_face(cs, global);
         diting_webidl::webidl::install_event_classes(cs, global);
-        diting_webidl::webidl::install_lift_slot(cs, global);
         diting_webidl::webidl::install_error_face(cs, global);
         diting_webidl::webidl::install_abort_signals(cs, global);
         diting_webidl::webidl::install_inner_text(cs, global);

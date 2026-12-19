@@ -235,14 +235,16 @@ webidl_cb!(fn cb_allows_inline_wrap(scope, global, args, mut rv) {
         if kind_s == "style" && !ok_bool {
             set_prop_bool(tc, m, "_ditingCspBlockedStyle", true);
         }
-        set_prop(tc, global, "__diting_nextSpvTarget", m.into());
+        crate::webidl::v8_util::priv_set(tc, global, b"diting#g:nextSpvTarget", m.into());
         if kind_s == "style" {
-            if let Some(loc_v) = prop_obj(tc, global, "__diting_parserStylePos").and_then(|pm| {
+            if let Some(loc_v) =
+                crate::webidl::v8_util::priv_get_obj(tc, global, b"diting#g:parserStylePos")
+                    .and_then(|pm| {
                 let nid = crate::dom_wrapper::dom_node_nid(tc, m).filter(|&n| n != 0)?;
                 let nid_v: Local<v8::Value> = v8::Integer::new(tc, nid).into();
                 pm.get(tc, nid_v).filter(|v| v.boolean_value(tc))
             }) {
-                set_prop(tc, global, "__diting_nextSpvLoc", loc_v);
+                crate::webidl::v8_util::priv_set(tc, global, b"diting#g:nextSpvLoc", loc_v);
             }
         }
         if tc.has_caught() {
@@ -382,15 +384,15 @@ webidl_cb!(fn cb_set_attribute_wrap(scope, global, args, mut rv) {
         return;
     }
 
-    let prev_tgt = get_prop(scope, global, "__diting_nextSpvTarget")
+    let prev_tgt = crate::webidl::v8_util::priv_get(scope, global, b"diting#g:nextSpvTarget")
         .unwrap_or_else(|| v8::undefined(scope).into());
-    set_prop(scope, global, "__diting_nextSpvTarget", this.into());
+    crate::webidl::v8_util::priv_set(scope, global, b"diting#g:nextSpvTarget", this.into());
 
     if is_handler {
         if let Some(ops) = idx_obj(scope, state, IDX_OPS) {
             if has_doc_csp(scope, ops) && !is_foreign_owner_doc(scope, global, this) {
                 let Some(val_v8) = args.get(1).to_string(scope) else {
-                    set_prop(scope, global, "__diting_nextSpvTarget", prev_tgt);
+                    crate::webidl::v8_util::priv_set(scope, global, b"diting#g:nextSpvTarget", prev_tgt);
                     return;
                 };
                 IN_SET_ATTR_HANDLER_CHECK.with(|c| c.set(true));
@@ -453,7 +455,7 @@ webidl_cb!(fn cb_set_attribute_wrap(scope, global, args, mut rv) {
     }
 
     drop(_sg);
-    set_prop(scope, global, "__diting_nextSpvTarget", prev_tgt);
+    crate::webidl::v8_util::priv_set(scope, global, b"diting#g:nextSpvTarget", prev_tgt);
     if let Some(exc) = exc_opt {
         scope.throw_exception(exc);
     } else if let Some(res) = res_opt {
@@ -482,7 +484,9 @@ fn check_style_attr_on_el(
         return;
     }
     if from_parser {
-        if let Some(ps) = prop_obj(scope, global, "__diting_parserStyledNids") {
+        if let Some(ps) =
+            crate::webidl::v8_util::priv_get_obj(scope, global, b"diting#g:parserStyledNids")
+        {
             if let Some(nid_v) = crate::dom_wrapper::dom_node_nid_opt(scope, el) {
                 if !set_contains_val(scope, ps, nid_v) {
                     return;
@@ -537,7 +541,7 @@ fn check_style_attr_on_el(
         return;
     };
     set_prop_bool(scope, el, "_ditingStyleAttrChecked", true);
-    set_prop(scope, global, "__diting_nextSpvTarget", el.into());
+    crate::webidl::v8_util::priv_set(scope, global, b"diting#g:nextSpvTarget", el.into());
     let mut ok = true;
     {
         v8::tc_scope!(let tc, scope);
@@ -556,7 +560,7 @@ fn check_style_attr_on_el(
         }
     }
     let undef: Local<v8::Value> = v8::undefined(scope).into();
-    set_prop(scope, global, "__diting_nextSpvTarget", undef);
+    crate::webidl::v8_util::priv_set(scope, global, b"diting#g:nextSpvTarget", undef);
     if !ok {
         if let Some(orig_sa) = idx_fn(scope, state, IDX_ORIG_SET_ATTR) {
             v8::tc_scope!(let tc, scope);
@@ -648,7 +652,8 @@ fn check_object_or_embed_el(
     if !ok {
         return;
     }
-    let Some(orig_op) = prop_fn(scope, global, "__diting_origOpFetch") else {
+    let Some(orig_op) = crate::webidl::v8_util::priv_get_fn(scope, global, b"diting#g:origOpFetch")
+    else {
         return;
     };
     let emp = v8_str(scope, "");
@@ -738,7 +743,12 @@ webidl_cb!(fn cb_clone_node_wrap(scope, global, args, mut rv) {
                 || (prop_obj(tc, global, "document").is_some_and(|doc| {
                     get_prop(tc, this, "ownerDocument")
                         .is_some_and(|od| od.strict_equals(doc.into()))
-                }) && prop_obj(tc, global, "__diting_parserStyledNids").is_some_and(|ps| {
+                }) && crate::webidl::v8_util::priv_get_obj(
+                    tc,
+                    global,
+                    b"diting#g:parserStyledNids",
+                )
+                .is_some_and(|ps| {
                     crate::dom_wrapper::dom_node_nid_opt(tc, this)
                         .is_some_and(|nid| !set_contains_val(tc, ps, nid))
                 }));
@@ -815,19 +825,20 @@ fn sweep_parser_csp(
                 let _ = sm.set(tc, tk.into(), q.into());
             }
             let z: Local<v8::Value> = v8::Integer::new(tc, 0).into();
-            let (line_v, col_v) = prop_obj(tc, global, "__diting_parserStylePos")
-                .and_then(|pm| {
-                    let nid = crate::dom_wrapper::dom_node_nid(tc, st).filter(|&n| n != 0)?;
-                    let nid_v: Local<v8::Value> = v8::Integer::new(tc, nid).into();
-                    pm.get(tc, nid_v).and_then(as_obj)
-                })
-                .map(|pa| {
-                    (
-                        pa.get_index(tc, 0).unwrap_or(z),
-                        pa.get_index(tc, 1).unwrap_or(z),
-                    )
-                })
-                .unwrap_or((z, z));
+            let (line_v, col_v) =
+                crate::webidl::v8_util::priv_get_obj(tc, global, b"diting#g:parserStylePos")
+                    .and_then(|pm| {
+                        let nid = crate::dom_wrapper::dom_node_nid(tc, st).filter(|&n| n != 0)?;
+                        let nid_v: Local<v8::Value> = v8::Integer::new(tc, nid).into();
+                        pm.get(tc, nid_v).and_then(as_obj)
+                    })
+                    .map(|pa| {
+                        (
+                            pa.get_index(tc, 0).unwrap_or(z),
+                            pa.get_index(tc, 1).unwrap_or(z),
+                        )
+                    })
+                    .unwrap_or((z, z));
             flush_csp_for_el(tc, global, &[st.into(), line_v, col_v]);
         }
 
@@ -972,7 +983,7 @@ pub(super) fn install_extra_csp_dom_hooks<'s>(
     set_priv(scope, global, PRIV_DOM_HOOK_STATE, state.into());
 
     if let Some(f) = make_native_fn(scope, cb_parse_raw_meta_csp, "extractRawMetaCsp", 1, None) {
-        def_hidden_ro(scope, global, "__diting_parseRawMetaCsp", f.into());
+        crate::webidl::v8_util::priv_set(scope, global, b"diting#g:parseRawMetaCsp", f.into());
     }
 
     if let Some(orig) = prop_fn(scope, global, "_elementSheet")
@@ -1128,7 +1139,7 @@ pub(super) fn install_extra_csp_dom_hooks<'s>(
         1,
         Some(ops.into()),
     ) {
-        def_hidden_ro(scope, global, "__diting_scanPrefetchSubtree", f.into());
+        crate::webidl::v8_util::priv_set(scope, global, b"diting#g:scanPrefetchSubtree", f.into());
     }
     if let Some(f) = make_native_fn(
         scope,
@@ -1137,10 +1148,10 @@ pub(super) fn install_extra_csp_dom_hooks<'s>(
         1,
         Some(state.into()),
     ) {
-        def_hidden_ro(
+        crate::webidl::v8_util::priv_set(
             scope,
             global,
-            "__diting_scanInsertedSubtreeForCsp",
+            b"diting#g:scanInsertedSubtreeForCsp",
             f.into(),
         );
     }
@@ -1167,7 +1178,7 @@ pub(super) fn install_extra_csp_dom_hooks<'s>(
         1,
         Some(state.into()),
     ) {
-        def_hidden_ro(scope, global, "__diting_sweepParserCsp", f.into());
+        crate::webidl::v8_util::priv_set(scope, global, b"diting#g:sweepParserCsp", f.into());
     }
     if let Some(doc) = prop_obj(scope, global, "document")
         .filter(|d| prop_fn(scope, *d, "addEventListener").is_some())
@@ -1330,7 +1341,7 @@ pub(super) fn send_iframe_net_report(
         set_prop(tc, wrap, "csp-report", inner.into());
         if let (Some(payload), Some(orig_op)) = (
             v8::json::stringify(tc, wrap.into()),
-            prop_fn(tc, global, "__diting_origOpFetch"),
+            crate::webidl::v8_util::priv_get_fn(tc, global, b"diting#g:origOpFetch"),
         ) {
             for i in 0..uris.length() {
                 let Some(raw_uri) = uris.get_index(tc, i).and_then(|x| x.to_string(tc)) else {

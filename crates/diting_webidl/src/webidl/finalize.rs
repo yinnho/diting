@@ -12,7 +12,7 @@
 use super::desc::WellKnownSymbol;
 use super::v8_util::{as_arr, as_fn, as_obj, istr, webidl_cb};
 use std::collections::HashSet;
-use v8::{Local, Name, PropertyAttribute};
+use v8::{Local, Name};
 
 #[derive(Clone, Copy)]
 pub enum SymAddVal {
@@ -676,9 +676,6 @@ pub fn apply_window_order(
     const HIDDEN_RUNTIME_GLOBALS: &[&str] = &[
         "__diting_objects",
         "__diting_oid",
-        "__diting_hw",
-        "__diting_mem",
-        "__diting_hw_plat",
         "__diting_gopn_patched",
         "__diting_ua",
         "__diting_lang",
@@ -799,11 +796,10 @@ webidl_cb!(
     }
 );
 
-/// Install `globalThis.__diting_reorder_window` (non-enumerable, native callback).
+/// Install hidden `diting#g:reorder_window` native callback.
 pub fn install_reorder_window_fn(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    let f = v8::Function::new_raw(scope, cb_reorder_window)
-        .expect("__diting_reorder_window instantiates");
-    let k = istr(scope, b"__diting_reorder_window");
+    let f = v8::Function::new_raw(scope, cb_reorder_window).expect("reorder_window instantiates");
+    let k = istr(scope, b"reorder_window");
     f.set_name(k);
-    global.define_own_property(scope, k.into(), f.into(), PropertyAttribute::DONT_ENUM);
+    crate::webidl::v8_util::priv_set(scope, global, b"diting#g:reorder_window", f.into());
 }

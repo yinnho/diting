@@ -750,7 +750,7 @@ pub(super) fn install_image_audio_and_body_win(
             install_hidden_val(scope, global, "__diting_imgState", bridge.into());
         }
         if let Some(af) = make_native_fn(scope, cb_attach_img_state_fn, "", 3, None) {
-            install_hidden_val(scope, global, "__diting_attachImgState", af.into());
+            crate::webidl::v8_util::priv_set(scope, global, b"diting#g:attachImgState", af.into());
         }
         if let Some(img_c) = v8::Function::builder_raw(cb_image_ctor)
             .length(0)
@@ -798,10 +798,10 @@ pub(super) fn install_image_audio_and_body_win(
         push_hide_list(scope, global, "_bodyWindowInline");
     }
     if let Some(iw_fn) = make_native_fn(scope, cb_install_win_on_handlers, "", 0, None) {
-        install_hidden_val(
+        crate::webidl::v8_util::priv_set(
             scope,
             global,
-            "__diting_installWindowOnHandlers",
+            b"diting#g:installWindowOnHandlers",
             iw_fn.into(),
         );
     }

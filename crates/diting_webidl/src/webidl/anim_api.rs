@@ -23,10 +23,9 @@ use super::v8_util::{
     as_arr, as_obj, idx_arr, idx_i32, idx_obj, istr, priv_get_val_obj, priv_has_val, webidl_cb,
 };
 use super::value_families::{
-    build_sub_iface, call_method, define_method_on, push_hide_list, require_args, require_new,
-    seal_iface,
+    build_sub_iface, call_method, define_method_on, require_args, require_new, seal_iface,
 };
-use v8::{Local, Name, PropertyAttribute};
+use v8::{Local, Name};
 
 crate::webidl::v8_util::ext_refs!(=>
     cb_anim_ctor, cb_anim_getter, cb_anim_setter, cb_anim_method, cb_anim_update_rate,
@@ -810,19 +809,22 @@ pub fn install_animation_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
     def_acc(scope, "overallProgress", 16, false);
     seal_iface(scope, anim_ctor, ap);
 
-    for (name, len, cb) in [
-        ("__diting_animate", 4, cb_diting_animate as RawCb),
+    for (priv_k, name, len, cb) in [
         (
-            "__diting_getAnimations",
+            &b"diting#g:animate"[..],
+            "animate",
+            4,
+            cb_diting_animate as RawCb,
+        ),
+        (
+            &b"diting#g:getAnimations"[..],
+            "getAnimations",
             3,
             cb_diting_get_animations as RawCb,
         ),
     ] {
         if let Some(f) = make_native_fn(scope, cb, name, len, Some(actx_slot)) {
-            let k = v8::String::new(scope, name).unwrap();
-            let _ =
-                global.define_own_property(scope, k.into(), f.into(), PropertyAttribute::DONT_ENUM);
-            push_hide_list(scope, global, name);
+            crate::webidl::v8_util::priv_set(scope, global, priv_k, f.into());
         }
     }
 }

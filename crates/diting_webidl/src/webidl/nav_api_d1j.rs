@@ -18,7 +18,7 @@ use super::nav_core_d1j::{
 use super::tail_dom_canvas::alloc_patch_slot;
 use super::v8_util::{
     as_arr, as_obj, idx_fn, idx_i32, idx_obj, prop_arr, prop_bool, prop_fn, prop_i32, prop_obj,
-    prop_str_lossy, prop_u32, set_prop_bool, webidl_cb,
+    prop_str_lossy, prop_u32, webidl_cb,
 };
 
 crate::webidl::v8_util::ext_refs!(=>
@@ -275,11 +275,21 @@ webidl_cb!(fn cb_nav_navigate(scope, args, mut rv) {
                 }
             } else {
                 if nav_type == "push" {
-                    set_prop_bool(sc, global, "__diting_nav_explicit_push", true);
+                    crate::webidl::v8_util::priv_set_bool(
+                        sc,
+                        global,
+                        b"diting#g:nav_explicit_push",
+                        true,
+                    );
                 }
                 let uv = v8_str(sc, &u_href);
                 let rep = v8::Boolean::new(sc, nav_type == "replace");
-                let _ = call_global(sc, global, "__diting_locNavRaw", &[uv.into(), rep.into()]);
+                let _ = crate::webidl::v8_util::priv_call(
+                    sc,
+                    global,
+                    b"diting#g:locNavRaw",
+                    &[uv.into(), rep.into()],
+                );
             }
         },
     ) {

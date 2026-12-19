@@ -191,8 +191,13 @@ pub(crate) fn frag_query_selector_all<'s>(
         query_selector_all_on(scope, global, global, neg.into(), sel_s.into())?;
         let empty = v8::Array::new(scope, 0);
         return Some(
-            call_global(scope, global, "__diting_mkNodeList", &[empty.into()])
-                .unwrap_or(empty.into()),
+            crate::webidl::v8_util::priv_call(
+                scope,
+                global,
+                b"diting#g:mkNodeList",
+                &[empty.into()],
+            )
+            .unwrap_or(empty.into()),
         );
     };
     let hit_v = call_method(scope, r, "matches", &[sel])?;
@@ -213,7 +218,10 @@ pub(crate) fn frag_query_selector_all<'s>(
             }
         }
     }
-    Some(call_global(scope, global, "__diting_mkNodeList", &[out.into()]).unwrap_or(out.into()))
+    Some(
+        crate::webidl::v8_util::priv_call(scope, global, b"diting#g:mkNodeList", &[out.into()])
+            .unwrap_or(out.into()),
+    )
 }
 
 pub(crate) fn query_selector_on<'s>(

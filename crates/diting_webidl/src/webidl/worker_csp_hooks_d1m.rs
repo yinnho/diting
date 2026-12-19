@@ -468,22 +468,7 @@ fn register_sw_url(
     if u.is_empty() || is_doc_loaded_script(scope, global, u) {
         return;
     }
-    let map = match get_prop(scope, global, "__diting_swMetaByUrl")
-        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
-    {
-        Some(m) => m,
-        None => {
-            let m = v8::Map::new(scope);
-            let k = v8_str(scope, "__diting_swMetaByUrl");
-            let _ = global.define_own_property(
-                scope,
-                k.into(),
-                m.into(),
-                PropertyAttribute::DONT_ENUM | PropertyAttribute::READ_ONLY,
-            );
-            m
-        }
-    };
+    let map = crate::webidl::v8_util::priv_ensure_map(scope, global, b"diting#g:swMetaByUrl");
     let uv = v8_str(scope, u);
     let _ = map.set(scope, uv.into(), sw_meta.into());
 }
@@ -581,7 +566,8 @@ fn invoke_fetch_csp_check(
             resp_url,
             Some(req_url),
         )
-    } else if let Some(chk) = prop_fn(scope, global, "__diting_checkWorkerCsp") {
+    } else if let Some(chk) = super::v8_util::priv_get_fn(scope, global, b"diting#g:checkWorkerCsp")
+    {
         let kv = v8_str(scope, "connect:redirect");
         let ruv = v8_str(scope, resp_url);
         let qv = v8_str(scope, req_url);
@@ -1135,19 +1121,8 @@ pub(super) fn install_worker_csp_checker_native(
         }
     }
 
-    let k = v8_str(scope, "__diting_checkWorkerCsp");
-    let _ = surf.define_own_property(
-        scope,
-        k.into(),
-        checker.into(),
-        PropertyAttribute::DONT_ENUM,
-    );
-    let _ = owner.define_own_property(
-        scope,
-        k.into(),
-        checker.into(),
-        PropertyAttribute::DONT_ENUM,
-    );
+    super::v8_util::priv_set(scope, surf, b"diting#g:checkWorkerCsp", checker.into());
+    super::v8_util::priv_set(scope, owner, b"diting#g:checkWorkerCsp", checker.into());
 }
 
 webidl_cb!(fn cb_dw_timer_guard(scope, global, args, mut rv) {
@@ -1209,8 +1184,7 @@ webidl_cb!(fn cb_dw_fetch(scope, global, args, mut rv) {
                 .get(..6)
                 .is_some_and(|p| p.eq_ignore_ascii_case(b"https:")))
     {
-        if let Some(map) = get_prop(scope, global, "__diting_pendingFetchInteg")
-            .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+        if let Some(map) = super::v8_util::priv_get_map(scope, global, b"diting#g:pendingFetchInteg")
         {
             let uk = v8_str(scope, &req_url);
             let q = map
@@ -1254,7 +1228,8 @@ pub(super) fn install_dw_timers_and_fetch_native(
         }
     }
     if let Some(orig_fetch) = prop_fn(scope, global, "fetch") {
-        let has_worker_csp = prop_fn(scope, global, "__diting_checkWorkerCsp").is_some();
+        let has_worker_csp =
+            super::v8_util::priv_get_fn(scope, global, b"diting#g:checkWorkerCsp").is_some();
         let pack = v8::Array::new(scope, 2);
         let hv = v8::Boolean::new(scope, has_worker_csp);
         let _ = pack.set_index(scope, 0, orig_fetch.into());

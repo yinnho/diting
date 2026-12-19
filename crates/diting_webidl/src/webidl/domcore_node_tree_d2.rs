@@ -6,7 +6,7 @@
 //! production-line ceiling while `domcore_node_external_refs()` keeps its
 //! exact callback indices.
 
-use super::v8_util::{istr, webidl_cb};
+use super::v8_util::webidl_cb;
 use v8::{FunctionCallbackArguments, Local, ReturnValue};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, v8_str};
@@ -367,10 +367,7 @@ pub(super) fn mark_foreign_doc_active(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) {
-    let k = istr(scope, b"__diting_hasForeignDoc");
-    let tr = v8::Boolean::new(scope, true);
-    let _ =
-        global.define_own_property(scope, k.into(), tr.into(), v8::PropertyAttribute::DONT_ENUM);
+    crate::webidl::v8_util::priv_set_bool(scope, global, b"diting#g:hasForeignDoc", true);
 }
 
 fn note_cross_doc_move_before_reparent(
@@ -382,13 +379,10 @@ fn note_cross_doc_move_before_reparent(
     if matches!(cached_realm_doc_flags(scope), Some((0, _))) {
         return;
     }
-    let k_fd = istr(scope, b"__diting_hasForeignDoc");
-    let k_ic = istr(scope, b"__diting_iframeDocCount");
-    let has_multi_doc = global.get(scope, k_fd.into()).is_some_and(|v| v.is_true())
-        || global
-            .get(scope, k_ic.into())
-            .and_then(|v| v.int32_value(scope))
-            .is_some_and(|n| n > 0);
+    let has_multi_doc =
+        crate::webidl::v8_util::priv_get_bool(scope, global, b"diting#g:hasForeignDoc")
+            || crate::webidl::v8_util::priv_get_i32(scope, global, b"diting#g:iframeDocCount")
+                .is_some_and(|n| n > 0);
     if !has_multi_doc {
         return;
     }
@@ -694,8 +688,7 @@ webidl_cb!(pub(super) fn cb_node_remove_child(scope, global, args, mut rv) {
         return;
     }
     let cnid = nid_val(scope, c);
-    let has_iters = get_prop(scope, global, "__diting_activeNodeIters")
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    let has_iters = crate::webidl::v8_util::priv_get_arr(scope, global, b"diting#g:activeNodeIters")
         .is_some_and(|a| a.length() > 0);
     let has_ranges = super::selection_text_d1n::has_live_ranges(scope, global);
     let expected_parent: Local<v8::Value> =
@@ -918,7 +911,7 @@ webidl_cb!(pub(super) fn cb_node_replace_child(scope, global, args, mut rv) {
         scan_bits_of(scope, *o).is_some() || get_prop(scope, *o, "e").is_some_and(|e| e.is_array())
     });
     if let Some(sc) = out_ok {
-        let _ = call_global(scope, global, "__diting_pruneRemovedFrames", &[sc.into()]);
+        let _ = crate::webidl::v8_util::priv_call(scope, global, b"diting#g:pruneRemovedFrames", &[sc.into()]);
     }
     let out_arg: Local<v8::Value> = out_ok
         .map(|s| s.into())
@@ -1414,7 +1407,7 @@ fn preserve_cdata_wrappers_in_clone(
     src_root: Local<'_, v8::Object>,
     dst_root: Local<'_, v8::Object>,
 ) {
-    let Some(cdata_set) = get_prop(scope, global, "__diting_cdataNids")
+    let Some(cdata_set) = crate::webidl::v8_util::priv_get(scope, global, b"diting#g:cdataNids")
         .and_then(|v| Local::<v8::Set>::try_from(v).ok())
     else {
         return;

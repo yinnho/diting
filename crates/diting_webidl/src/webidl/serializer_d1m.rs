@@ -14,7 +14,7 @@ use super::finalize_window::make_native_fn;
 use super::tail_dom_canvas::alloc_patch_slot;
 
 use super::v8_util::{
-    as_obj, idx_obj, prop_fn, prop_i32, prop_obj, prop_set, prop_str, prop_str_lossy, prop_u32,
+    as_obj, idx_obj, prop_fn, prop_i32, prop_obj, prop_str, prop_str_lossy, prop_u32,
     read_slot_arr, set_prop_bool, set_prop_str, webidl_cb,
 };
 pub(super) use super::xml_wellformed::extract_xml_doctype;
@@ -124,9 +124,9 @@ webidl_cb!(fn cb_xml_build_tree(scope, args, mut rv) {
                 return;
             };
             crate::dom_wrapper::wrapper_insert_strong(tc, nid_i, cdata);
-            let cset = prop_set(tc, global, "__diting_cdataNids").unwrap_or_else(|| {
+            let cset = crate::webidl::v8_util::priv_get_set(tc, global, b"diting#g:cdataNids").unwrap_or_else(|| {
                 let s = v8::Set::new(tc);
-                install_hidden_val(tc, global, "__diting_cdataNids", s.into());
+                crate::webidl::v8_util::priv_set(tc, global, b"diting#g:cdataNids", s.into());
                 s
             });
             let _ = cset.add(tc, nid);

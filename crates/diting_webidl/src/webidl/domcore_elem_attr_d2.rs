@@ -194,10 +194,10 @@ fn handle_dom_attr_write(
             .as_deref()
             .map(|s| v8_str(scope, s).into())
             .unwrap_or_else(|| v8::null(scope).into());
-        let _ = call_global(
+        let _ = crate::webidl::v8_util::priv_call(
             scope,
             global,
-            "__diting_ceAttrInvoke",
+            b"diting#g:ceAttrInvoke",
             &[this.into(), a1, a2, a3, a4],
         );
     }

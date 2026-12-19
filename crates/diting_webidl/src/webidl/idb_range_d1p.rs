@@ -442,7 +442,7 @@ pub(super) fn idb_fire_in_tx(
     tx_opt: Option<Local<'_, v8::Object>>,
     t_opt: Option<Local<'_, v8::Object>>,
 ) -> bool {
-    let tap = prop_obj(scope, global, "__diting_etErrTap");
+    let tap = crate::webidl::v8_util::priv_get_obj(scope, global, b"diting#g:etErrTap");
     if let Some(tp) = tap {
         let act = prop_i32(scope, tp, "active").unwrap_or(0);
         let av = v8::Integer::new(scope, act + 1);

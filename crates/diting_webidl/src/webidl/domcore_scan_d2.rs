@@ -17,18 +17,12 @@ pub(crate) fn ce_ever_fast(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) -> bool {
-    let k = istr(scope, b"__diting_ceEver");
-    global.get(scope, k.into()).is_some_and(|v| v.is_true())
+    crate::webidl::v8_util::priv_get_bool(scope, global, b"diting#g:ceEver")
 }
 
 #[inline]
 fn has_iframe_docs_fast(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> bool {
-    let k = istr(scope, b"__diting_iframeDocCount");
-    global
-        .get(scope, k.into())
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0)
-        > 0
+    crate::webidl::v8_util::priv_get_i32(scope, global, b"diting#g:iframeDocCount").unwrap_or(0) > 0
 }
 
 #[inline]
@@ -91,13 +85,18 @@ pub(super) fn run_post_scan_csp_and_prefetch(
         return;
     }
     if (bits & 0x010) != 0 {
-        let _ = call_global(scope, global, "__diting_scanPrefetchSubtree", &[node_v]);
-    }
-    if (bits & 0x10000) != 0 {
-        let _ = call_global(
+        let _ = crate::webidl::v8_util::priv_call(
             scope,
             global,
-            "__diting_scanInsertedSubtreeForCsp",
+            b"diting#g:scanPrefetchSubtree",
+            &[node_v],
+        );
+    }
+    if (bits & 0x10000) != 0 {
+        let _ = crate::webidl::v8_util::priv_call(
+            scope,
+            global,
+            b"diting#g:scanInsertedSubtreeForCsp",
             &[node_v],
         );
     }
@@ -137,7 +136,12 @@ pub(crate) fn post_remove_scan_reactions_ex(
             })
             || has_iframe_docs_fast(scope, global);
         if has_frames {
-            let _ = call_global(scope, global, "__diting_pruneRemovedFrames", &[sc.into()]);
+            let _ = crate::webidl::v8_util::priv_call(
+                scope,
+                global,
+                b"diting#g:pruneRemovedFrames",
+                &[sc.into()],
+            );
         }
         if (bits & 0x080) != 0 {
             let _ = call_global(

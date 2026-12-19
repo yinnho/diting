@@ -127,8 +127,7 @@ fn u16_to_v8_str<'s>(scope: &mut v8::PinScope<'s, '_>, units: &[u16]) -> Local<'
 
 use super::v8_util::{
     as_arr, as_obj, idx_arr, idx_bool, idx_obj, idx_u32, priv_get, priv_get_obj, priv_set,
-    prop_bool, prop_fn, prop_obj, prop_str, prop_str_lossy, prop_u32, set_prop_bool, set_prop_str,
-    webidl_cb,
+    prop_bool, prop_fn, prop_obj, prop_str, prop_str_lossy, set_prop_bool, set_prop_str, webidl_cb,
 };
 
 const PRIV_TEXT_DECODER: &[u8] = b"diting#text_decoder";
@@ -164,16 +163,12 @@ webidl_cb!(fn cb_te_ctor(scope, args, mut rv) {
         );
         return;
     }
-    let global = scope.get_current_context().global(scope);
     let this = args.this();
-    if let Some(ds) =
-        call_global(scope, global, "__diting_liftSlot", &[this.into()]).and_then(as_obj)
-    {
-        let bv = v8_str(scope, "TextEncoder");
-        let ev = v8_str(scope, "utf-8");
-        set_prop(scope, ds, "_codecBrand", bv.into());
-        set_prop(scope, ds, "encoding", ev.into());
-    }
+    let ds = crate::webidl::runtime_shims::ensure_lift_slot(scope, this);
+    let bv = v8_str(scope, "TextEncoder");
+    let ev = v8_str(scope, "utf-8");
+    set_prop(scope, ds, "_codecBrand", bv.into());
+    set_prop(scope, ds, "encoding", ev.into());
     rv.set(this.into());
 });
 
@@ -380,7 +375,7 @@ webidl_cb!(fn cb_td_ctor(scope, args, mut rv) {
     }
     let this = args.this();
     if let Some(ds) =
-        call_global(scope, global, "__diting_liftSlot", &[this.into()]).and_then(as_obj)
+        Some(crate::webidl::runtime_shims::ensure_lift_slot(scope, this))
     {
         let bv = v8_str(scope, "TextDecoder");
         let nv = v8_str(scope, &name);
@@ -484,12 +479,12 @@ webidl_cb!(fn cb_td_decode(scope, args, mut rv) {
             let id = idx_u32(scope, s, 0).unwrap_or(1);
             (Some(s), id)
         } else {
-            let next_id = prop_u32(scope, global, "__diting_tdSeq")
+            let next_id = crate::webidl::v8_util::priv_get_u32(scope, global, b"diting#g:tdSeq")
                 .unwrap_or(0)
                 .wrapping_add(1)
                 .max(1);
             let id_v = v8::Integer::new_from_unsigned(scope, next_id);
-            set_prop(scope, global, "__diting_tdSeq", id_v.into());
+            crate::webidl::v8_util::priv_set(scope, global, b"diting#g:tdSeq", id_v.into());
             let s = v8::Array::new(scope, 2);
             let fl = v8::Boolean::new(scope, false);
             s.set_index(scope, 0, id_v.into());
@@ -643,7 +638,7 @@ webidl_cb!(fn cb_tes_ctor(scope, args, mut rv) {
     };
     let this = args.this();
     if let Some(es) =
-        call_global(scope, global, "__diting_liftSlot", &[this.into()]).and_then(as_obj)
+        Some(crate::webidl::runtime_shims::ensure_lift_slot(scope, this))
     {
         let bv = v8_str(scope, "TextEncoderStream");
         let ev = v8_str(scope, "utf-8");
@@ -729,7 +724,7 @@ webidl_cb!(fn cb_tds_ctor(scope, args, mut rv) {
     };
     let this = args.this();
     if let Some(ds2) =
-        call_global(scope, global, "__diting_liftSlot", &[this.into()]).and_then(as_obj)
+        Some(crate::webidl::runtime_shims::ensure_lift_slot(scope, this))
     {
         set_prop_str(scope, ds2, "_codecBrand", "TextDecoderStream");
         for (src, k) in [
@@ -902,7 +897,7 @@ webidl_cb!(fn cb_ds_ctor(scope, args, mut rv) {
     };
     let this = args.this();
     if let Some(ds) =
-        call_global(scope, global, "__diting_liftSlot", &[this.into()]).and_then(as_obj)
+        Some(crate::webidl::runtime_shims::ensure_lift_slot(scope, this))
     {
         if let Some(r) = get_prop(scope, ts, "readable") {
             set_prop(scope, ds, "readable", r);

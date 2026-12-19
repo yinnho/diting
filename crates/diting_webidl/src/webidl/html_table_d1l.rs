@@ -6,7 +6,7 @@
 
 use v8::{self, FunctionCallbackArguments, Local, ReturnValue};
 
-use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
+use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
 use super::convert::{throw_dom_exception, throw_type_error};
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_fn};
 use super::v8_util::{
@@ -1058,10 +1058,10 @@ fn mint_table_iface<'s>(
     }
     let ns = v8_str(scope, name);
     let ctor_val = if specs.is_empty() {
-        call_global(
+        super::v8_util::priv_call(
             scope,
             global,
-            "__diting_htmlInterface",
+            b"diting#g:htmlInterface",
             &[ns.into(), tags_arr.into()],
         )?
     } else {
@@ -1122,10 +1122,10 @@ fn mint_table_iface<'s>(
             };
             sp_arr.set_index(scope, i as u32, entry);
         }
-        call_global(
+        super::v8_util::priv_call(
             scope,
             global,
-            "__diting_htmlInterface",
+            b"diting#g:htmlInterface",
             &[ns.into(), tags_arr.into(), sp_arr.into()],
         )?
     };

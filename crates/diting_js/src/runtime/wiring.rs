@@ -572,21 +572,15 @@ impl JsRuntime {
         }
     }
 
-    /// Apply touch emulation natively (`__diting_setTouch(enabled, points)`).
+    /// Apply touch emulation natively (`diting#g:setTouch`).
     pub fn set_touch_emulation(&mut self, enabled: bool, points: u32) {
         self.runtime.with_scope(|scope| {
             v8::tc_scope!(let tc, scope);
             let g = tc.get_current_context().global(tc);
-            if let Some(k) = v8::String::new(tc, "__diting_setTouch") {
-                if let Some(f) = g
-                    .get(tc, k.into())
-                    .and_then(|v| v.try_cast::<v8::Function>().ok())
-                {
-                    let e = v8::Boolean::new(tc, enabled);
-                    let p = v8::Integer::new_from_unsigned(tc, points);
-                    let _ = f.call(tc, g.into(), &[e.into(), p.into()]);
-                }
-            }
+            let e = v8::Boolean::new(tc, enabled);
+            let p = v8::Integer::new_from_unsigned(tc, points);
+            let _ =
+                diting_webidl::global_priv_call(tc, g, b"diting#g:setTouch", &[e.into(), p.into()]);
             if tc.has_caught() {
                 tc.reset();
             }
@@ -616,9 +610,16 @@ impl JsRuntime {
         });
     }
 
-    /// Clear viewport override natively (`__diting_clearViewport()`).
+    /// Clear viewport override natively (`diting#g:clearViewport`).
     pub fn clear_viewport_emulation(&mut self) {
-        self.runtime.call_global_void("__diting_clearViewport");
+        self.runtime.with_scope(|scope| {
+            v8::tc_scope!(let tc, scope);
+            let g = tc.get_current_context().global(tc);
+            let _ = diting_webidl::global_priv_call(tc, g, b"diting#g:clearViewport", &[]);
+            if tc.has_caught() {
+                tc.reset();
+            }
+        });
     }
 
     /// Apply viewport override natively (`__diting_setViewport`).
@@ -644,7 +645,7 @@ impl JsRuntime {
         });
     }
 
-    /// Apply screen override natively (`__diting_screenOverride`).
+    /// Apply screen override natively (`diting#g:screenOverride`).
     pub fn set_screen_emulation(
         &mut self,
         panel: Option<(f32, f32)>,
@@ -653,28 +654,25 @@ impl JsRuntime {
         self.runtime.with_scope(|scope| {
             v8::tc_scope!(let tc, scope);
             let g = tc.get_current_context().global(tc);
-            if let Some(k) = v8::String::new(tc, "__diting_screenOverride") {
-                if let Some(f) = g
-                    .get(tc, k.into())
-                    .and_then(|v| v.try_cast::<v8::Function>().ok())
-                {
-                    let undef: v8::Local<v8::Value> = v8::undefined(tc).into();
-                    let (wv, hv) = match panel {
-                        Some((w, h)) => (
-                            v8::Number::new(tc, f64::from(w)).into(),
-                            v8::Number::new(tc, f64::from(h)).into(),
-                        ),
-                        None => (undef, undef),
-                    };
-                    let (kv, av) = match orientation {
-                        Some((kind, angle)) => (
-                            v8::String::new(tc, kind).map(Into::into).unwrap_or(undef),
-                            v8::Number::new(tc, angle as f64).into(),
-                        ),
-                        None => (undef, undef),
-                    };
-                    let _ = f.call(tc, g.into(), &[wv, hv, kv, av]);
-                }
+            if let Some(f) = diting_webidl::global_priv_get(tc, g, b"diting#g:screenOverride")
+                .and_then(|v| v.try_cast::<v8::Function>().ok())
+            {
+                let undef: v8::Local<v8::Value> = v8::undefined(tc).into();
+                let (wv, hv) = match panel {
+                    Some((w, h)) => (
+                        v8::Number::new(tc, f64::from(w)).into(),
+                        v8::Number::new(tc, f64::from(h)).into(),
+                    ),
+                    None => (undef, undef),
+                };
+                let (kv, av) = match orientation {
+                    Some((kind, angle)) => (
+                        v8::String::new(tc, kind).map(Into::into).unwrap_or(undef),
+                        v8::Number::new(tc, angle as f64).into(),
+                    ),
+                    None => (undef, undef),
+                };
+                let _ = f.call(tc, g.into(), &[wv, hv, kv, av]);
             }
             if tc.has_caught() {
                 tc.reset();
@@ -862,31 +860,25 @@ impl JsRuntime {
             {
                 let _ = f.call(tc, g.into(), &[]);
             }
-            if let Some(f) = v8::String::new(tc, "__diting_sweepParserCsp")
-                .and_then(|k| g.get(tc, k.into()))
-                .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
-            {
-                let nv: v8::Local<v8::Value> = v8::Integer::new_from_unsigned(tc, nid).into();
-                let _ = f.call(tc, g.into(), &[nv]);
-            }
+            let nv: v8::Local<v8::Value> = v8::Integer::new_from_unsigned(tc, nid).into();
+            let _ = diting_webidl::global_priv_call(tc, g, b"diting#g:sweepParserCsp", &[nv]);
             if tc.has_caught() {
                 tc.reset();
             }
         });
     }
 
-    /// True if `__diting_parserStylePosInit` has already been initialized on this realm.
+    /// True if `diting#g:parserStylePosInit` has already been initialized on this realm.
     pub fn is_parser_style_pos_inited(&mut self) -> bool {
         self.runtime.with_scope(|scope| {
             let g = scope.get_current_context().global(scope);
-            v8::String::new(scope, "__diting_parserStylePosInit")
-                .and_then(|k| g.get(scope, k.into()))
+            diting_webidl::global_priv_get(scope, g, b"diting#g:parserStylePosInit")
                 .is_some_and(|v| v.boolean_value(scope))
         })
     }
 
-    /// Populate `__diting_parserStylePos`, `__diting_parserStyledNids`, and
-    /// `__diting_parserStylePosInit` natively without compiling JS.
+    /// Populate `diting#g:parserStylePos`, `diting#g:parserStyledNids`, and
+    /// `diting#g:parserStylePosInit` natively without compiling JS.
     pub fn init_parser_style_positions(
         &mut self,
         positions: &[(u32, u32, u32)],
@@ -895,15 +887,13 @@ impl JsRuntime {
         self.runtime.with_scope(|scope| {
             v8::tc_scope!(let tc, scope);
             let g = tc.get_current_context().global(tc);
-            let Some(init_k) = v8::String::new(tc, "__diting_parserStylePosInit") else {
-                return;
-            };
-            if g.get(tc, init_k.into())
+            if diting_webidl::global_priv_get(tc, g, b"diting#g:parserStylePosInit")
                 .is_some_and(|v| v.boolean_value(tc))
             {
                 return;
             }
-            let _ = g.set(tc, init_k.into(), v8::Boolean::new(tc, true).into());
+            let tv = v8::Boolean::new(tc, true);
+            diting_webidl::global_priv_set(tc, g, b"diting#g:parserStylePosInit", tv.into());
             let pos_obj = v8::Object::new(tc);
             for &(snid, line, col) in positions {
                 if let Some(sk) = v8::String::new(tc, &snid.to_string()) {
@@ -917,12 +907,8 @@ impl JsRuntime {
             for &nid in styled_nids {
                 let _ = styled_set.add(tc, v8::Integer::new_from_unsigned(tc, nid).into());
             }
-            if let Some(k) = v8::String::new(tc, "__diting_parserStylePos") {
-                let _ = g.set(tc, k.into(), pos_obj.into());
-            }
-            if let Some(k) = v8::String::new(tc, "__diting_parserStyledNids") {
-                let _ = g.set(tc, k.into(), styled_set.into());
-            }
+            diting_webidl::global_priv_set(tc, g, b"diting#g:parserStylePos", pos_obj.into());
+            diting_webidl::global_priv_set(tc, g, b"diting#g:parserStyledNids", styled_set.into());
             if let Some(f) = v8::String::new(tc, "__diting_flushCspViolations")
                 .and_then(|k| g.get(tc, k.into()))
                 .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())

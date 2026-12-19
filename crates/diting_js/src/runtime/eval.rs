@@ -239,21 +239,20 @@ impl super::JsRuntime {
         });
     }
 
-    /// Report an uncaught script error through `__diting_reportUncaught` natively.
+    /// Report an uncaught script error through native `diting#g:reportUncaught`.
     pub fn report_uncaught_error(&mut self, msg: &str, source: &str) {
         self.runtime.with_scope(|scope| {
             v8::tc_scope!(let tc, scope);
             let g = tc.get_current_context().global(tc);
-            if let (Some(f), Some(mv), Some(sv)) = (
-                v8::String::new(tc, "__diting_reportUncaught")
-                    .and_then(|k| g.get(tc, k.into()))
-                    .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok()),
-                v8::String::new(tc, msg),
-                v8::String::new(tc, source),
-            ) {
+            if let (Some(mv), Some(sv)) = (v8::String::new(tc, msg), v8::String::new(tc, source)) {
                 let z: v8::Local<v8::Value> = v8::Integer::new(tc, 0).into();
                 let nl: v8::Local<v8::Value> = v8::null(tc).into();
-                let _ = f.call(tc, g.into(), &[mv.into(), sv.into(), z, nl]);
+                let _ = diting_webidl::global_priv_call(
+                    tc,
+                    g,
+                    b"diting#g:reportUncaught",
+                    &[mv.into(), sv.into(), z, nl],
+                );
             }
             if tc.has_caught() {
                 tc.reset();
@@ -305,19 +304,17 @@ impl super::JsRuntime {
         self.runtime.with_scope(|scope| {
             let g = scope.get_current_context().global(scope);
             let fl: v8::Local<v8::Value> = v8::Boolean::new(scope, false).into();
-            let take_flag = |s: &mut v8::PinScope<'_, '_>, name: &str| -> bool {
-                let Some(k) = v8::String::new(s, name) else {
-                    return false;
-                };
-                let was = g.get(s, k.into()).is_some_and(|v| v.boolean_value(s));
+            let take_flag = |s: &mut v8::PinScope<'_, '_>, key: &[u8]| -> bool {
+                let was =
+                    diting_webidl::global_priv_get(s, g, key).is_some_and(|v| v.boolean_value(s));
                 if was {
-                    let _ = g.set(s, k.into(), fl);
+                    diting_webidl::global_priv_set(s, g, key, fl);
                 }
                 was
             };
-            let rl = take_flag(scope, "__diting_nav_reload");
-            let rp = take_flag(scope, "__diting_nav_replace");
-            let ep = take_flag(scope, "__diting_nav_explicit_push");
+            let rl = take_flag(scope, b"diting#g:nav_reload");
+            let rp = take_flag(scope, b"diting#g:nav_replace");
+            let ep = take_flag(scope, b"diting#g:nav_explicit_push");
             if rl {
                 "reload"
             } else if rp {
@@ -811,9 +808,9 @@ impl super::JsRuntime {
             self.runtime.with_scope(|scope| {
                 v8::tc_scope!(let tc, scope);
                 let g = tc.get_current_context().global(tc);
-                if let Some(ps) = v8::String::new(tc, "__diting_parserStyledNids")
-                    .and_then(|k| g.get(tc, k.into()))
-                    .and_then(|v| v8::Local::<v8::Set>::try_from(v).ok())
+                if let Some(ps) =
+                    diting_webidl::global_priv_get(tc, g, b"diting#g:parserStyledNids")
+                        .and_then(|v| v8::Local::<v8::Set>::try_from(v).ok())
                 {
                     for elnid in swept_styled_nids {
                         let nv: v8::Local<v8::Value> =

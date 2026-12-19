@@ -941,7 +941,7 @@ pub(crate) fn schedule_intersection_recheck(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) {
-    let k = istr(scope, b"__diting_io_ctx");
+    let k = istr(scope, b"diting#g:io_ctx");
     let sym = v8::Private::for_api(scope, Some(k));
     if let Some(ctx_arr) = global.get_private(scope, sym).and_then(as_arr) {
         schedule_io_refire(scope, ctx_arr);
@@ -1099,7 +1099,7 @@ pub fn install_intersection_api(scope: &mut v8::PinScope<'_, '_>, global: Local<
     ctx_arr.set_index(scope, 2, v8::Boolean::new(scope, false).into());
     ctx_arr.set_index(scope, 3, v8::String::empty(scope).into());
     ctx_arr.set_index(scope, 4, v8::Number::new(scope, 0.0).into());
-    let io_priv_k = istr(scope, b"__diting_io_ctx");
+    let io_priv_k = istr(scope, b"diting#g:io_ctx");
     let io_priv_sym = v8::Private::for_api(scope, Some(io_priv_k));
     let _ = global.set_private(scope, io_priv_sym, ctx_arr.into());
     let ctx_slot = alloc_patch_slot(scope, global, ctx_arr.into());

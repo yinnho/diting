@@ -52,7 +52,7 @@ pub(crate) fn collect_form_associated_controls<'s>(
         .map(|r| super::dispatch::unwrap_platform_proxy(scope, r).unwrap_or(r))
         .filter(|r| get_prop(scope, *r, "querySelectorAll").is_some_and(|v| v.is_function()))
         .unwrap_or(form);
-    let has_face = prop_bool(scope, global, "__diting_faceEver");
+    let has_face = crate::webidl::v8_util::priv_get_bool(scope, global, b"diting#g:faceEver");
     let qsel = v8_str(scope, if has_face { "*" } else { selector });
     let match_sel = has_face.then(|| v8_str(scope, selector));
     let out = v8::Array::new(scope, 0);
@@ -170,10 +170,10 @@ webidl_cb!(fn cb_form_elements_get(scope, args, mut rv) {
     let kind = v8_str(scope, "controls");
     let spec = v8::Object::new(scope);
     set_prop_str(scope, spec, "kind", "formElements");
-    if let Some(col) = call_global(
+    if let Some(col) = crate::webidl::v8_util::priv_call(
         scope,
         global,
-        "__diting_mkCollection",
+        b"diting#g:mkCollection",
         &[empty.into(), kind.into(), raw_this.into(), spec.into()],
     ) {
         super::htmlelem_core_d2::def_own_hidden(scope, raw_this, "_elementsCol", col);
@@ -343,7 +343,7 @@ impl Drop for FormPxGuard {
 }
 
 use super::v8_util::{
-    as_arr, as_obj, idx_obj, parse_array_index as parse_form_idx, prop_bool, prop_fn, prop_obj,
+    as_arr, as_obj, idx_obj, parse_array_index as parse_form_idx, prop_fn, prop_obj,
     prop_str_lossy, prop_to_str, prop_u32, set_prop_str, webidl_cb,
 };
 

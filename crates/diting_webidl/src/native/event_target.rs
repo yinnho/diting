@@ -229,9 +229,10 @@ pub(super) fn current_incumbent<'a>(scope: &mut v8::PinScope<'a, '_>) -> Local<'
     if cont.is_object() && !cont.is_null() && !cont.strict_equals(global.into()) {
         return cont;
     }
-    let ik = s(scope, "__diting_incumbentWindow");
+    let ik = s(scope, "diting#g:incumbentWindow");
+    let ipk = v8::Private::for_api(scope, Some(ik));
     global
-        .get(scope, ik.into())
+        .get_private(scope, ipk)
         .filter(|v| v.is_object() && !v.is_null() && !v.strict_equals(global.into()))
         .unwrap_or_else(|| v8::undefined(scope).into())
 }
@@ -937,10 +938,11 @@ pub(crate) fn install(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object
         ctor_fn.into(),
         PropertyAttribute::DONT_ENUM,
     );
-    // one-shot hook registration function (JS deletes it after use)
+    // one-shot hook registration function (event_hooks_d1j deletes it after use)
     let hs = v8::Function::new_raw(scope, hooks_set as Cb).unwrap();
-    let hk = s(scope, "__diting_event_hooks_set");
-    global.set(scope, hk.into(), hs.into());
+    let hk = s(scope, "diting#g:event_hooks_set");
+    let hpk = v8::Private::for_api(scope, Some(hk));
+    global.set_private(scope, hpk, hs.into());
     // internal CDP DOMDebugger.getEventListeners introspection helper
     let gl = v8::Function::new_raw(scope, get_listeners as Cb).unwrap();
     let gk = s(scope, "__diting_getEventListeners");

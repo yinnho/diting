@@ -5,7 +5,6 @@ use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, ReturnVal
 
 use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
 use super::crypto_keys_d1p::{set_bool, set_str};
-use super::dom_shims_d1c::install_hidden_val;
 use super::finalize_window::{make_native_fn, RawCb};
 use super::svg_lists_d1q::{oor_list, parse_canonical_uint, reflect_get};
 use super::svg_values_d1q::{
@@ -1147,7 +1146,7 @@ pub(crate) fn install_svg_point_and_xf_lists(
         svg_dmth(scope, p, "removeItem", 1, cb_tl_remove_item, None);
         svg_dmth(scope, p, "replaceItem", 2, cb_tl_replace_item, None);
         if let Some(f) = make_native_fn(scope, cb_mk_svg_transform_list, "", 0, None) {
-            install_hidden_val(scope, global, "__diting_svgTransformList", f.into());
+            crate::webidl::v8_util::priv_set(scope, global, b"diting#g:svgTransformList", f.into());
         }
     }
 }

@@ -696,7 +696,8 @@ pub(super) fn get_or_create_adopted_proxy<'s>(
         return p;
     }
     let backing = ensure_backing_arr(scope, owner);
-    let Some(state) = prop_obj(scope, global, "__diting_adoptedState") else {
+    let Some(state) = crate::webidl::v8_util::priv_get_obj(scope, global, b"diting#g:adoptedState")
+    else {
         return backing.into();
     };
     let handler = v8::Object::new(scope);
@@ -1185,7 +1186,7 @@ pub fn install_adopted_sheets(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
     let f_set = mk_fn(scope, cb_adopted_set, "__adoptedSet", 2, state_v);
     set_prop(scope, global, "__adoptedResync", f_resync.into());
     set_prop(scope, global, "__adoptedSet", f_set.into());
-    install_hidden_val(scope, global, "__diting_adoptedState", state.into());
+    crate::webidl::v8_util::priv_set(scope, global, b"diting#g:adoptedState", state.into());
 
     if let Some(cs_proto) = prop_obj(scope, global, "CSSStyleSheet")
         .and_then(|c| get_prop(scope, c, "prototype"))

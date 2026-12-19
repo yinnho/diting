@@ -254,15 +254,17 @@ fn ensure_link_enabled_ws<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    if let Some(ws) = prop_obj(scope, global, "__diting_linkExplicitlyEnabledWs") {
+    if let Some(ws) =
+        crate::webidl::v8_util::priv_get_obj(scope, global, b"diting#g:linkExplicitlyEnabledWs")
+    {
         return Some(ws);
     }
     let ctor = prop_fn(scope, global, "WeakSet")?;
     let ws = ctor.new_instance(scope, &[])?;
-    super::dom_shims_d1c::install_hidden_val(
+    crate::webidl::v8_util::priv_set(
         scope,
         global,
-        "__diting_linkExplicitlyEnabledWs",
+        b"diting#g:linkExplicitlyEnabledWs",
         ws.into(),
     );
     Some(ws)
@@ -287,7 +289,7 @@ pub(super) fn is_link_explicitly_enabled(
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
 ) -> bool {
-    prop_obj(scope, global, "__diting_linkExplicitlyEnabledWs")
+    crate::webidl::v8_util::priv_get_obj(scope, global, b"diting#g:linkExplicitlyEnabledWs")
         .and_then(|ws| call_method(scope, ws, "has", &[el.into()]))
         .is_some_and(|v| v.boolean_value(scope))
 }
@@ -591,9 +593,9 @@ pub(super) fn get_or_build_import_sheet<'s>(
                 href_v.into(),
                 shared_media.into(),
             );
-            if let Some(cs) = call_global(scope, global, "__diting_liftSlot", &[imp_sheet.into()])
-                .and_then(as_obj)
-            {
+            if let Some(cs) = Some(crate::webidl::runtime_shims::ensure_lift_slot(
+                scope, imp_sheet,
+            )) {
                 set_prop(scope, cs, "ownerRule", rule_this.into());
             }
             if let Some(css_body) = lookup_import_css_body(scope, global, &abs_href) {

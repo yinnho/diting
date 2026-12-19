@@ -6,7 +6,7 @@
 
 use v8::{Local, Name};
 
-use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
+use super::blob_form_d1e::{get_prop, set_prop, v8_str};
 use super::svg_animated_d1q::{ctor_last, mk_svg_anim_length, mk_svg_anim_par};
 use super::svg_values_d1q::{
     el_get_attr, get_num, mk_svg_angle, mk_svg_length, mk_svg_matrix, mk_svg_number, mk_svg_point,
@@ -523,7 +523,9 @@ webidl_cb!(pub(super) fn cb_svg_root_list_geom(scope, args, mut rv) {
         arr.set_index(scope, i as u32, el.into());
     }
     let global = scope.get_current_context().global(scope);
-    if let Some(nl) = call_global(scope, global, "__diting_mkNodeList", &[arr.into()]) {
+    if let Some(nl) =
+        super::v8_util::priv_call(scope, global, b"diting#g:mkNodeList", &[arr.into()])
+    {
         rv.set(nl);
     }
 });

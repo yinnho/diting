@@ -212,7 +212,9 @@ webidl_cb!(pub(super) fn cb_oac_ctor_method(scope, global, args, mut rv) {
                 throw_type_error(scope, &format!("{pre}Overload resolution failed."));
                 return;
             }
-            let Some(p_obj) = prop_obj(scope, global, "__diting_P") else {
+            let Some(p_obj) =
+                crate::webidl::v8_util::priv_get_obj(scope, global, b"diting#g:P")
+            else {
                 return;
             };
             let oac_ctor = get_prop(scope, global, "OfflineAudioContext")
@@ -517,9 +519,7 @@ pub(crate) fn install_audio_contexts(
     global: Local<'_, v8::Object>,
 ) {
     if let Some(cf) = make_native_fn(scope, cb_an_connect, "connect", 1, None) {
-        let k = v8_str(scope, "__diting_anConnect");
-        let _ =
-            global.define_own_property(scope, k.into(), cf.into(), PropertyAttribute::DONT_ENUM);
+        crate::webidl::v8_util::priv_set(scope, global, b"diting#g:anConnect", cf.into());
     }
 
     // AudioBuffer

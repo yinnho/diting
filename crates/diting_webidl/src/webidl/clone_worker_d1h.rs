@@ -542,7 +542,7 @@ webidl_cb!(fn cb_sw_ctor(scope, args) {
         .get_index(scope, 1)
         .unwrap_or_else(|| v8::undefined(scope).into());
     if let Some(slot) =
-        call_global(scope, global, "__diting_liftSlot", &[this.into()]).and_then(as_obj)
+        Some(crate::webidl::runtime_shims::ensure_lift_slot(scope, this))
     {
         set_prop(scope, slot, "port", page_end);
     }

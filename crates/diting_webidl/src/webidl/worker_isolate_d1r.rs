@@ -1082,9 +1082,7 @@ pub fn dress_dedicated_worker_global_scope(
         }
     }
     if let Some(perf) = super::perf_api_d1n::create_iframe_performance(scope, global) {
-        if let Some(ps) =
-            call_global(scope, global, "__diting_liftSlot", &[perf.into()]).and_then(as_obj)
-        {
+        if let Some(ps) = Some(crate::webidl::runtime_shims::ensure_lift_slot(scope, perf)) {
             set_prop_f64(scope, ps, "_timeOrigin", worker_to);
         }
         let pk = v8_str(scope, "performance");

@@ -17,8 +17,8 @@ crate::webidl::v8_util::ext_refs!(=>
 );
 
 use super::v8_util::{
-    as_arr, as_obj, idx_arr, idx_f64, priv_get_obj, priv_set, prop_arr, prop_bool, prop_fn,
-    prop_obj, read_slot_obj, set_prop_bool, set_prop_i32, webidl_cb,
+    as_arr, as_obj, idx_arr, idx_f64, priv_get_obj, priv_set, prop_arr, prop_fn, prop_obj,
+    read_slot_obj, set_prop_bool, set_prop_i32, webidl_cb,
 };
 
 const PRIV_VISUAL_VIEWPORT: &[u8] = b"diting#visual_viewport";
@@ -425,22 +425,10 @@ pub fn install_screen_viewport(scope: &mut v8::PinScope<'_, '_>, global: Local<v
     }
     set_prop(scope, global, "screen", screen_obj.into());
 
-    let f_apply = mk_fn(
-        scope,
-        cb_screen_apply,
-        "__diting_screenApply",
-        2,
-        scr_slot_v,
-    );
-    let f_override = mk_fn(
-        scope,
-        cb_screen_override,
-        "__diting_screenOverride",
-        4,
-        scr_slot_v,
-    );
-    set_prop(scope, global, "__diting_screenApply", f_apply.into());
-    set_prop(scope, global, "__diting_screenOverride", f_override.into());
+    let f_apply = mk_fn(scope, cb_screen_apply, "screenApply", 2, scr_slot_v);
+    let f_override = mk_fn(scope, cb_screen_override, "screenOverride", 4, scr_slot_v);
+    crate::webidl::v8_util::priv_set(scope, global, b"diting#g:screenApply", f_apply.into());
+    crate::webidl::v8_util::priv_set(scope, global, b"diting#g:screenOverride", f_override.into());
 
     // VisualViewport (v8::Private-backed — ZERO own properties on visualViewport!)
     let vv_ctor = mk_ctor(scope, cb_illegal_ctor, "VisualViewport", 0, undef);
@@ -459,11 +447,16 @@ pub fn install_screen_viewport(scope: &mut v8::PinScope<'_, '_>, global: Local<v
     let f_mk_vv = mk_fn(
         scope,
         cb_make_visual_viewport,
-        "__diting_makeVisualViewport",
+        "makeVisualViewport",
         2,
         undef,
     );
-    set_prop(scope, global, "__diting_makeVisualViewport", f_mk_vv.into());
+    crate::webidl::v8_util::priv_set(
+        scope,
+        global,
+        b"diting#g:makeVisualViewport",
+        f_mk_vv.into(),
+    );
 
     let n1000 = v8::Integer::new(scope, 1000);
     let vv_inst = make_vv_instance(scope, global, n1920.into(), n1000.into());
@@ -496,14 +489,14 @@ pub fn install_screen_viewport(scope: &mut v8::PinScope<'_, '_>, global: Local<v
     let f_inst_vp = mk_fn(
         scope,
         cb_install_vp_accessors,
-        "__diting_installViewportAccessors",
+        "installViewportAccessors",
         0,
         vp_slot_v,
     );
-    set_prop(
+    super::v8_util::priv_set(
         scope,
         global,
-        "__diting_installViewportAccessors",
+        b"diting#g:installViewportAccessors",
         f_inst_vp.into(),
     );
 
@@ -518,7 +511,7 @@ pub fn install_screen_viewport(scope: &mut v8::PinScope<'_, '_>, global: Local<v
 // ============================================================================
 
 fn cdp_touch_max(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> f64 {
-    if let Some(v) = get_prop(scope, global, "__diting_touch_points") {
+    if let Some(v) = crate::webidl::v8_util::priv_get(scope, global, b"diting#g:touch_points") {
         if v.is_number() {
             let n = v.number_value(scope).unwrap_or(0.0);
             if n > 0.0 {
@@ -547,7 +540,7 @@ fn cdp_dispatch_resize_and_mq_flush(
     }
     {
         v8::tc_scope!(let tc, scope);
-        let _ = call_global(tc, global, "__diting_mqFlush", &[]);
+        let _ = crate::webidl::v8_util::priv_call(tc, global, b"diting#g:mqFlush", &[]);
         if tc.has_caught() {
             tc.reset();
         }
@@ -568,16 +561,16 @@ fn cdp_set_persona_impl(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::
     let sw_v = v8::Number::new(scope, sw);
     let sh_v = v8::Number::new(scope, sh);
     let sh80_v = v8::Number::new(scope, sh - 80.0);
-    let _ = call_global(
+    let _ = crate::webidl::v8_util::priv_call(
         scope,
         global,
-        "__diting_screenApply",
+        b"diting#g:screenApply",
         &[sw_v.into(), sh_v.into()],
     );
-    if let Some(vv) = call_global(
+    if let Some(vv) = crate::webidl::v8_util::priv_call(
         scope,
         global,
-        "__diting_makeVisualViewport",
+        b"diting#g:makeVisualViewport",
         &[sw_v.into(), sh80_v.into()],
     ) {
         set_prop(scope, global, "visualViewport", vv);
@@ -596,28 +589,28 @@ fn cdp_set_persona_impl(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::
     let _ = crate::dom_host::with_dom_host_ref(scope, |h| h.set_viewport(vp_w, vp_h));
     let plat = call_global(scope, global, "_fpPlatform", &[])
         .unwrap_or_else(|| v8::undefined(scope).into());
-    let cur_hw = get_prop(scope, global, "__diting_hw");
-    let cur_plat = get_prop(scope, global, "__diting_hw_plat");
+    let cur_hw = crate::webidl::v8_util::priv_get(scope, global, b"diting#g:hw");
+    let cur_plat = crate::webidl::v8_util::priv_get(scope, global, b"diting#g:hw_plat");
     let need_draw = cur_hw.map(|v| v.is_undefined()).unwrap_or(true)
         || cur_plat.map(|p| !p.strict_equals(plat)).unwrap_or(true);
     if need_draw {
         let khw = v8_str(scope, "hw");
         let kmem = v8_str(scope, "mem");
         if let Some(hw) = call_global(scope, global, "_fp", &[khw.into()]) {
-            set_prop(scope, global, "__diting_hw", hw);
+            crate::webidl::v8_util::priv_set(scope, global, b"diting#g:hw", hw);
         }
         if let Some(mem) = call_global(scope, global, "_fp", &[kmem.into()]) {
-            set_prop(scope, global, "__diting_mem", mem);
+            crate::webidl::v8_util::priv_set(scope, global, b"diting#g:mem", mem);
         }
-        set_prop(scope, global, "__diting_hw_plat", plat);
+        crate::webidl::v8_util::priv_set(scope, global, b"diting#g:hw_plat", plat);
     }
     let hw_k = v8_str(scope, "hardwareConcurrency");
-    let hw_v =
-        get_prop(scope, global, "__diting_hw").unwrap_or_else(|| v8::undefined(scope).into());
+    let hw_v = crate::webidl::v8_util::priv_get(scope, global, b"diting#g:hw")
+        .unwrap_or_else(|| v8::undefined(scope).into());
     let _ = call_global(scope, global, "__diting_navSet", &[hw_k.into(), hw_v]);
     let mem_k = v8_str(scope, "deviceMemory");
-    let mem_v =
-        get_prop(scope, global, "__diting_mem").unwrap_or_else(|| v8::undefined(scope).into());
+    let mem_v = crate::webidl::v8_util::priv_get(scope, global, b"diting#g:mem")
+        .unwrap_or_else(|| v8::undefined(scope).into());
     let _ = call_global(scope, global, "__diting_navSet", &[mem_k.into(), mem_v]);
 }
 
@@ -657,7 +650,9 @@ webidl_cb!(fn cb_cdp_emulation_dispatch(scope, global, args) {
                     set_prop(scope, global, "devicePixelRatio", fallback);
                 }
             }
-            if let Some(vv) = call_global(scope, global, "__diting_makeVisualViewport", &[w, h]) {
+            if let Some(vv) =
+                crate::webidl::v8_util::priv_call(scope, global, b"diting#g:makeVisualViewport", &[w, h])
+            {
                 set_prop(scope, global, "visualViewport", vv);
             }
             let mq_mob = if mobile {
@@ -666,8 +661,8 @@ webidl_cb!(fn cb_cdp_emulation_dispatch(scope, global, args) {
             } else {
                 v8::null(scope).into()
             };
-            set_prop(scope, global, "__diting_mq_mobile", mq_mob);
-            let _ = call_global(scope, global, "__diting_mqRecompute", &[]);
+            super::v8_util::priv_set(scope, global, b"diting#g:mq_mobile", mq_mob);
+            let _ = crate::webidl::v8_util::priv_call(scope, global, b"diting#g:mqRecompute", &[]);
             let tm = cdp_touch_max(scope, global);
             let mtp = if tm > 0.0 {
                 tm
@@ -692,8 +687,8 @@ webidl_cb!(fn cb_cdp_emulation_dispatch(scope, global, args) {
         1 => {
             // __diting_clearViewport()
             let null_v = v8::null(scope);
-            set_prop(scope, global, "__diting_mq_mobile", null_v.into());
-            let _ = call_global(scope, global, "__diting_mqRecompute", &[]);
+            super::v8_util::priv_set(scope, global, b"diting#g:mq_mobile", null_v.into());
+            let _ = crate::webidl::v8_util::priv_call(scope, global, b"diting#g:mqRecompute", &[]);
             cdp_set_persona_impl(scope, global);
             let mtp_k = v8_str(scope, "maxTouchPoints");
             let tm = cdp_touch_max(scope, global);
@@ -715,24 +710,24 @@ webidl_cb!(fn cb_cdp_emulation_dispatch(scope, global, args) {
             } else {
                 v8::null(scope).into()
             };
-            set_prop(scope, global, "__diting_mq_touch", mq_t);
+            super::v8_util::priv_set(scope, global, b"diting#g:mq_touch", mq_t);
             let tp_val: Local<v8::Value> = if enabled {
                 v8::Number::new(scope, if max_pts > 0.0 { max_pts } else { 1.0 }).into()
             } else {
                 v8::null(scope).into()
             };
-            set_prop(scope, global, "__diting_touch_points", tp_val);
-            let _ = call_global(scope, global, "__diting_mqRecompute", &[]);
+            crate::webidl::v8_util::priv_set(scope, global, b"diting#g:touch_points", tp_val);
+            let _ = crate::webidl::v8_util::priv_call(scope, global, b"diting#g:mqRecompute", &[]);
             let mtp_v: Local<v8::Value> = if enabled {
                 tp_val
             } else {
-                let is_mob = prop_bool(scope, global, "__diting_mq_mobile");
+                let is_mob = super::v8_util::priv_get_bool(scope, global, b"diting#g:mq_mobile");
                 v8::Integer::new(scope, if is_mob { 5 } else { 0 }).into()
             };
             let mtp_k = v8_str(scope, "maxTouchPoints");
             let _ = call_global(scope, global, "__diting_navSet", &[mtp_k.into(), mtp_v]);
             v8::tc_scope!(let tc, scope);
-            let _ = call_global(tc, global, "__diting_mqFlush", &[]);
+            let _ = crate::webidl::v8_util::priv_call(tc, global, b"diting#g:mqFlush", &[]);
             if tc.has_caught() {
                 tc.reset();
             }
@@ -790,17 +785,17 @@ webidl_cb!(fn cb_cdp_emulation_dispatch(scope, global, args) {
             } else {
                 v8::null(scope).into()
             };
-            set_prop(scope, global, "__diting_mq_emulated", emu_v);
+            super::v8_util::priv_set(scope, global, b"diting#g:mq_emulated", emu_v);
             let is_print = mt.is_string() && mt.to_rust_string_lossy(scope) == "print";
             let mt_str = if is_print { "print" } else { "screen" };
             let mt_v = v8_str(scope, mt_str);
-            set_prop(scope, global, "__diting_mq_media_type", mt_v.into());
+            crate::webidl::v8_util::priv_set(scope, global, b"diting#g:mq_media_type", mt_v.into());
             let _ = crate::dom_host::with_dom_host_ref(scope, |h| {
                 h.set_media_env(rust_features, is_print);
             });
-            let _ = call_global(scope, global, "__diting_mqRecompute", &[]);
+            let _ = crate::webidl::v8_util::priv_call(scope, global, b"diting#g:mqRecompute", &[]);
             v8::tc_scope!(let tc, scope);
-            let _ = call_global(tc, global, "__diting_mqFlush", &[]);
+            let _ = crate::webidl::v8_util::priv_call(tc, global, b"diting#g:mqFlush", &[]);
             if tc.has_caught() {
                 tc.reset();
             }
@@ -813,9 +808,9 @@ webidl_cb!(fn cb_cdp_emulation_dispatch(scope, global, args) {
             let undef = v8::undefined(scope);
             set_prop(scope, global, "_fpSeed", sv.into());
             set_prop(scope, global, "_fpCache", null_v.into());
-            set_prop(scope, global, "__diting_hw", undef.into());
-            set_prop(scope, global, "__diting_mem", undef.into());
-            set_prop(scope, global, "__diting_hw_plat", undef.into());
+            crate::webidl::v8_util::priv_set(scope, global, b"diting#g:hw", undef.into());
+            crate::webidl::v8_util::priv_set(scope, global, b"diting#g:mem", undef.into());
+            crate::webidl::v8_util::priv_set(scope, global, b"diting#g:hw_plat", undef.into());
             cdp_set_persona_impl(scope, global);
         }
         _ => {}
@@ -824,18 +819,24 @@ webidl_cb!(fn cb_cdp_emulation_dispatch(scope, global, args) {
 
 pub fn install_cdp_emulation(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let undef: Local<v8::Value> = v8::undefined(scope).into();
-    let f_persona = mk_fn(scope, cb_cdp_set_persona, "__diting_setPersona", 0, undef);
-    set_prop(scope, global, "__diting_setPersona", f_persona.into());
+    let f_persona = mk_fn(scope, cb_cdp_set_persona, "setPersona", 0, undef);
+    crate::webidl::v8_util::priv_set(scope, global, b"diting#g:setPersona", f_persona.into());
 
     for (tag, name, len) in [
         (0, "__diting_setViewport", 4),
-        (1, "__diting_clearViewport", 0),
-        (2, "__diting_setTouch", 2),
         (3, "__diting_setMediaFeatures", 2),
-        (4, "__diting_setFpSeed", 1),
     ] {
         let d: Local<v8::Value> = v8::Integer::new(scope, tag).into();
         let f = mk_fn(scope, cb_cdp_emulation_dispatch, name, len, d);
         set_prop(scope, global, name, f.into());
+    }
+    for (tag, priv_k, fn_name, len) in [
+        (1, &b"diting#g:clearViewport"[..], "clearViewport", 0),
+        (2, &b"diting#g:setTouch"[..], "setTouch", 2),
+        (4, &b"diting#g:setFpSeed"[..], "setFpSeed", 1),
+    ] {
+        let d: Local<v8::Value> = v8::Integer::new(scope, tag).into();
+        let f = mk_fn(scope, cb_cdp_emulation_dispatch, fn_name, len, d);
+        crate::webidl::v8_util::priv_set(scope, global, priv_k, f.into());
     }
 }

@@ -27,10 +27,7 @@ pub(crate) fn is_face(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object
 
 #[inline]
 fn face_ever(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> bool {
-    let k =
-        v8::String::new_from_one_byte(scope, b"__diting_faceEver", v8::NewStringType::Internalized)
-            .unwrap();
-    global.get(scope, k.into()).is_some_and(|v| v.is_true())
+    crate::webidl::v8_util::priv_get_bool(scope, global, b"diting#g:faceEver")
 }
 
 pub(crate) fn dom_cmd_nid(
@@ -65,7 +62,7 @@ pub(crate) fn face_mark_if_needed(
     }
     let tru = v8::Boolean::new(scope, true);
     def_own_hidden(scope, el, "_isFace", tru.into());
-    def_own_hidden(scope, global, "__diting_faceEver", tru.into());
+    crate::webidl::v8_util::priv_set_bool(scope, global, b"diting#g:faceEver", true);
     dom_cmd_nid(scope, global, el, "ce_face_mark", "1");
 }
 

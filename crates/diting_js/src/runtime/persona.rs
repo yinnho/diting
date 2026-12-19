@@ -22,18 +22,9 @@ impl JsRuntime {
                 let nv = v8::null(tc);
                 let _ = g.set(tc, k.into(), nv.into());
             }
-            if let Some(k) = v8::String::new(tc, "__diting_hw_plat") {
-                let uv = v8::undefined(tc);
-                let _ = g.set(tc, k.into(), uv.into());
-            }
-            if let Some(k) = v8::String::new(tc, "__diting_setPersona") {
-                if let Some(f) = g
-                    .get(tc, k.into())
-                    .and_then(|v| v.try_cast::<v8::Function>().ok())
-                {
-                    let _ = f.call(tc, g.into(), &[]);
-                }
-            }
+            let uv = v8::undefined(tc);
+            diting_webidl::global_priv_set(tc, g, b"diting#g:hw_plat", uv.into());
+            let _ = diting_webidl::global_priv_call(tc, g, b"diting#g:setPersona", &[]);
             if tc.has_caught() {
                 tc.reset();
             }
@@ -49,15 +40,8 @@ impl JsRuntime {
         self.runtime.with_scope(|scope| {
             v8::tc_scope!(let tc, scope);
             let g = tc.get_current_context().global(tc);
-            if let Some(k) = v8::String::new(tc, "__diting_setFpSeed") {
-                if let Some(f) = g
-                    .get(tc, k.into())
-                    .and_then(|v| v.try_cast::<v8::Function>().ok())
-                {
-                    let arg = v8::Integer::new_from_unsigned(tc, s32);
-                    let _ = f.call(tc, g.into(), &[arg.into()]);
-                }
-            }
+            let arg = v8::Integer::new_from_unsigned(tc, s32);
+            let _ = diting_webidl::global_priv_call(tc, g, b"diting#g:setFpSeed", &[arg.into()]);
             if tc.has_caught() {
                 tc.reset();
             }
@@ -94,11 +78,8 @@ impl JsRuntime {
     pub fn set_navigator_platform(&mut self, platform: &str) {
         self.runtime.with_scope(|scope| {
             let g = scope.get_current_context().global(scope);
-            if let (Some(k), Some(v)) = (
-                v8::String::new(scope, "__diting_platform_override"),
-                v8::String::new(scope, platform),
-            ) {
-                let _ = g.set(scope, k.into(), v.into());
+            if let Some(v) = v8::String::new(scope, platform) {
+                diting_webidl::global_priv_set(scope, g, b"diting#g:platform_override", v.into());
             }
         });
     }

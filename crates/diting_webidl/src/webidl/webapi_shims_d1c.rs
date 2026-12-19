@@ -312,13 +312,12 @@ const HTML_TAG_WIRING: &[(&str, &str)] = &[
 fn wire_tag_map(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<v8::Object>,
-    map_name: &str,
+    map_priv: &[u8],
     base_name: &str,
     entries: &[(&str, &str)],
 ) {
-    let mk = v8::String::new(scope, map_name).unwrap();
     let bk = v8::String::new(scope, base_name).unwrap();
-    let Some(map) = global.get(scope, mk.into()).and_then(as_obj) else {
+    let Some(map) = crate::webidl::v8_util::priv_get_obj(scope, global, map_priv) else {
         return;
     };
     if !global
@@ -367,7 +366,7 @@ pub fn install_svg_tags(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obje
     wire_tag_map(
         scope,
         global,
-        "__diting_svgTagMap",
+        b"diting#g:svgTagMap",
         "SVGElement",
         SVG_TAG_WIRING,
     );
@@ -377,16 +376,16 @@ pub fn install_svg_tags(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obje
     if let Some(mf) = make_native_fn(
         scope,
         cb_math_el_class,
-        "__diting_mathElementClass",
+        "mathElementClass",
         0,
         Some(csmi.into()),
     ) {
-        install_hidden_val(scope, global, "__diting_mathElementClass", mf.into());
+        priv_set(scope, global, b"diting#g:mathElementClass", mf.into());
     }
     wire_tag_map(
         scope,
         global,
-        "__diting_htmlTagMap",
+        b"diting#g:htmlTagMap",
         "HTMLElement",
         HTML_TAG_WIRING,
     );
@@ -538,8 +537,7 @@ webidl_cb!(fn cb_speech_ev_ctor(scope, args, mut rv) {
         return;
     }
     let global = scope.get_current_context().global(scope);
-    let iuk = istr(scope, b"__diting_isUtterance");
-    if let Some(iuf) = global.get(scope, iuk.into()).and_then(as_fn) {
+    if let Some(iuf) = crate::webidl::v8_util::priv_get_fn(scope, global, b"diting#g:isUtterance") {
         if !iuf
             .call(scope, global.into(), &[utt])
             .map(|v| v.boolean_value(scope))
@@ -691,28 +689,14 @@ pub fn install_speech_gaps(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
         if let Some(mf) = make_native_fn(
             scope,
             cb_make_speech_voice,
-            "__diting_speechVoice",
+            "speechVoice",
             4,
             Some(psmi.into()),
         ) {
-            let k = istr(scope, b"__diting_speechVoice");
-            let _ = global.define_own_property(
-                scope,
-                k.into(),
-                mf.into(),
-                PropertyAttribute::DONT_ENUM,
-            );
+            priv_set(scope, global, b"diting#g:speechVoice", mf.into());
         }
-        if let Some(isf) =
-            make_native_fn(scope, cb_is_speech_voice, "__diting_isSpeechVoice", 1, None)
-        {
-            let k = istr(scope, b"__diting_isSpeechVoice");
-            let _ = global.define_own_property(
-                scope,
-                k.into(),
-                isf.into(),
-                PropertyAttribute::DONT_ENUM,
-            );
+        if let Some(isf) = make_native_fn(scope, cb_is_speech_voice, "isSpeechVoice", 1, None) {
+            priv_set(scope, global, b"diting#g:isSpeechVoice", isf.into());
         }
     }
 

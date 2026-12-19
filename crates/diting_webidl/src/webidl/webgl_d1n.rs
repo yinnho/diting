@@ -262,7 +262,9 @@ webidl_cb!(fn cb_gl_method(scope, global, args, mut rv) {
                 let _ = call_method(scope, en, "add", &[hk.into()]);
             }
             let hk = v8_str(scope, hit_name);
-            if let Some(ext_obj) = call_global(scope, global, "__diting_glExt", &[hk.into(), b]) {
+            if let Some(ext_obj) =
+                super::v8_util::priv_call(scope, global, b"diting#g:glExt", &[hk.into(), b])
+            {
                 rv.set(ext_obj);
             }
         }

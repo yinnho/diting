@@ -432,7 +432,8 @@ webidl_cb!(fn cb_on_handlers_deferred(scope, global, _) {
 
 pub fn install_on_handlers_belt(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     if let Some(cb) = make_native_fn(scope, cb_on_handlers_deferred, "", 0, None) {
-        let _ = call_global(scope, global, "__diting_domDeferred", &[cb.into()]);
+        let _ =
+            crate::webidl::v8_util::priv_call(scope, global, b"diting#g:domDeferred", &[cb.into()]);
     }
     install_on_handlers_on(scope, global, WINDOW_EVENT_NAMES, 2);
 
@@ -690,7 +691,6 @@ webidl_cb!(fn cb_touch_ctor(scope, args, mut rv) {
         );
         return;
     }
-    let global = scope.get_current_context().global(scope);
     let this = args.this();
     let opts_raw = args.get(0);
     let opts = if !opts_raw.is_null_or_undefined() {
@@ -710,8 +710,9 @@ webidl_cb!(fn cb_touch_ctor(scope, args, mut rv) {
         );
         return;
     };
-    if let Some(s_v) = call_global(scope, global, "__diting_liftSlot", &[this.into()]) {
-        if let Some(s) = as_obj(s_v) {
+    {
+        let s = super::runtime_shims::ensure_lift_slot(scope, this);
+        {
             let Some(ident) = num_val_or_default(scope, opts, "identifier", 0.0) else {
                 return;
             };

@@ -544,14 +544,10 @@ impl JsRuntime {
         let install_all_err = runtime.with_scope(|scope| {
             v8::tc_scope!(let tc, scope);
             let g = tc.get_current_context().global(tc);
-            let Some(k) = v8::String::new(tc, "__diting_install_all") else {
-                return Some("key allocation failed".to_string());
-            };
-            let Some(f) = g
-                .get(tc, k.into())
+            let Some(f) = diting_webidl::global_priv_get(tc, g, b"diting#g:install_all")
                 .and_then(|v| v.try_cast::<v8::Function>().ok())
             else {
-                return Some("__diting_install_all missing".to_string());
+                return Some("install_all missing".to_string());
             };
             let ok = f.call(tc, g.into(), &[]).is_some();
             let err = if !ok {
@@ -566,7 +562,7 @@ impl JsRuntime {
             if tc.has_caught() {
                 tc.reset();
             }
-            let _ = g.delete(tc, k.into());
+            diting_webidl::global_priv_delete(tc, g, b"diting#g:install_all");
             err
         });
         if let Some(e) = install_all_err {

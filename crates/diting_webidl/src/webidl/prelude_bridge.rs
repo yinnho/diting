@@ -8,8 +8,8 @@
 use super::convert::{dom_string, double, fail, unrestricted_double, unsigned_long, usv_string};
 use super::finalize_window::{make_native_fn, RawCb};
 use super::v8_util::{as_arr, as_fn, as_obj, idx_arr, idx_obj, istr, webidl_cb};
-use super::value_families::{push_hide_list, require_args};
-use v8::{Local, PropertyAttribute};
+use super::value_families::require_args;
+use v8::Local;
 
 crate::webidl::v8_util::ext_refs!(=>
     cb_p_fail, cb_p_args, cb_p_dict, cb_conv_dom_string, cb_conv_usv_string, cb_conv_boolean,
@@ -300,7 +300,5 @@ pub fn install_prelude_bridge(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
             p.set(scope, k.into(), f.into());
         }
     }
-    let pk = istr(scope, b"__diting_P");
-    let _ = global.define_own_property(scope, pk.into(), p.into(), PropertyAttribute::DONT_ENUM);
-    push_hide_list(scope, global, "__diting_P");
+    crate::webidl::v8_util::priv_set(scope, global, b"diting#g:P", p.into());
 }

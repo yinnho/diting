@@ -725,10 +725,10 @@ webidl_cb!(fn cb_waapi(scope, global, args, mut rv) {
         };
         let sb = v8::Boolean::new(scope, subtree);
         let mv = v8_str(scope, mode);
-        if let Some(out) = call_global(
+        if let Some(out) = crate::webidl::v8_util::priv_call(
             scope,
             global,
-            "__diting_getAnimations",
+            b"diting#g:getAnimations",
             &[this.into(), sb.into(), mv.into()],
         ) {
             rv.set(out);
@@ -746,10 +746,10 @@ webidl_cb!(fn cb_waapi(scope, global, args, mut rv) {
     };
     let kf = args.get(0);
     let opts = args.get(1);
-    let Some(anim) = call_global(
+    let Some(anim) = crate::webidl::v8_util::priv_call(
         scope,
         global,
-        "__diting_animate",
+        b"diting#g:animate",
         &[this.into(), kf, opts, self_fn],
     ) else {
         return;

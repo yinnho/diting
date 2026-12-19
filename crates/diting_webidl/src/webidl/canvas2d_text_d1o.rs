@@ -732,18 +732,7 @@ pub(super) fn install_text_metrics(
         seal_iface(scope, ctor, p);
     }
 
-    if let Some(ntm) = make_native_fn(
-        scope,
-        cb_new_text_metrics,
-        "__diting_newTextMetrics",
-        1,
-        None,
-    ) {
-        super::dom_shims_d1c::install_hidden_val(
-            scope,
-            global,
-            "__diting_newTextMetrics",
-            ntm.into(),
-        );
+    if let Some(ntm) = make_native_fn(scope, cb_new_text_metrics, "newTextMetrics", 1, None) {
+        crate::webidl::v8_util::priv_set(scope, global, b"diting#g:newTextMetrics", ntm.into());
     }
 }

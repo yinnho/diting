@@ -137,12 +137,11 @@ webidl_cb!(fn cb_cer_method(scope, args, mut rv) {
             let f = v8::Boolean::new(scope, false);
             set_prop(scope, this, "_defining", t.into());
             let mut obs_vec = Vec::new();
-            let caught_exc = if get_prop(scope, global, "__diting_ceCapture")
-                .map(|v| v.is_function())
-                .unwrap_or(false)
+            let caught_exc = if super::v8_util::priv_get_fn(scope, global, b"diting#g:ceCapture")
+                .is_some()
             {
                 v8::tc_scope!(let tc, scope);
-                match call_global(tc, global, "__diting_ceCapture", &[cls]) {
+                match super::v8_util::priv_call(tc, global, b"diting#g:ceCapture", &[cls]) {
                     Some(arr_v) if !tc.has_caught() => {
                         if let Some(arr) = as_arr(arr_v) {
                             for i in 0..arr.length() {
@@ -177,7 +176,7 @@ webidl_cb!(fn cb_cer_method(scope, args, mut rv) {
                 }
                 let _ = call_method(tc, by_ctor, "set", &[cls, name_v]);
                 let bt = v8::Boolean::new(tc, true);
-                super::htmlelem_core_d2::def_own_hidden(tc, global, "__diting_ceEver", bt.into());
+                crate::webidl::v8_util::priv_set(tc, global, b"diting#g:ceEver", bt.into());
                 let _ = call_method(tc, this, "_defineInner", &[name_v, cls, opts]);
                 if tc.has_caught() {
                     let ex = tc.exception();
@@ -1128,7 +1127,6 @@ pub fn install_custom_elements(scope: &mut v8::PinScope<'_, '_>, global: Local<v
         ("__upgradeCustomElementsIn", 3, 0),
         ("__disconnectMovedElements", 1, 1),
         ("__disconnectCustomElementsIn", 2, 2),
-        ("__diting_ceBind", 2, 3),
         ("_ceSetUpgraded", 2, 4),
         ("_ceUpgraded", 1, 5),
     ];
@@ -1136,4 +1134,6 @@ pub fn install_custom_elements(scope: &mut v8::PinScope<'_, '_>, global: Local<v
         let f = mk_fn(scope, cb_ce_helper, name, arity, pack_data(slot, op));
         install_hidden_val(scope, global, name, f.into());
     }
+    let ce_bind = mk_fn(scope, cb_ce_helper, "ceBind", 2, pack_data(slot, 3));
+    super::v8_util::priv_set(scope, global, b"diting#g:ceBind", ce_bind.into());
 }

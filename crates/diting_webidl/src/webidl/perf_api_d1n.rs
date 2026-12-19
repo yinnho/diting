@@ -27,10 +27,10 @@ use super::convert::throw_type_error as throw_type_err;
 
 fn perf_slot<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     this: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    call_global(scope, global, "__diting_liftSlot", &[this.into()]).and_then(as_obj)
+    Some(crate::webidl::runtime_shims::ensure_lift_slot(scope, this))
 }
 
 /// Sub-ms wall clock quantized to 100µs steps (Chrome non-COI posture).
@@ -994,9 +994,7 @@ pub(crate) fn stamp_page_lifecycle_timing(
     let Some(timing) = prop_obj(scope, ps, "_timing") else {
         return;
     };
-    let timing_store = call_global(scope, global, "__diting_liftSlot", &[timing.into()])
-        .and_then(as_obj)
-        .unwrap_or(timing);
+    let timing_store = crate::webidl::runtime_shims::ensure_lift_slot(scope, timing);
     let nav0 = prop_f64(scope, timing_store, "navigationStart")
         .filter(|&n| n > 0.0 && n.is_finite())
         .or_else(|| prop_f64(scope, ps, "_timeOrigin").filter(|&n| n > 0.0 && n.is_finite()))
@@ -1070,7 +1068,7 @@ pub(crate) fn stamp_page_lifecycle_timing(
 }
 
 webidl_cb!(fn cb_ready_state_get(scope, global, _, mut rv) {
-    let sym = priv_sym(scope, "__diting_readyState_val");
+    let sym = priv_sym(scope, "diting#readyState_val");
     if let Some(v) = global.get_private(scope, sym) {
         rv.set(v);
     } else {
@@ -1080,7 +1078,7 @@ webidl_cb!(fn cb_ready_state_get(scope, global, _, mut rv) {
 
 webidl_cb!(fn cb_ready_state_set(scope, global, args) {
     let val = args.get(0);
-    let sym = priv_sym(scope, "__diting_readyState_val");
+    let sym = priv_sym(scope, "diting#readyState_val");
     let _ = global.set_private(scope, sym, val);
     if !val.is_string() {
         return;
@@ -1104,7 +1102,7 @@ webidl_cb!(fn cb_ready_state_set(scope, global, args) {
 });
 
 webidl_cb!(fn cb_popups_get(scope, global, _, mut rv) {
-    let sym = priv_sym(scope, "__diting_popups_val");
+    let sym = priv_sym(scope, "diting#popups_val");
     if let Some(v) = global.get_private(scope, sym) {
         rv.set(v);
     } else {
@@ -1114,7 +1112,7 @@ webidl_cb!(fn cb_popups_get(scope, global, _, mut rv) {
 
 webidl_cb!(fn cb_popups_set(scope, global, args) {
     let val = args.get(0);
-    let sym = priv_sym(scope, "__diting_popups_val");
+    let sym = priv_sym(scope, "diting#popups_val");
     let _ = global.set_private(scope, sym, val);
     if val.is_object() {
         if let Some(resolver) = v8::PromiseResolver::new(scope) {

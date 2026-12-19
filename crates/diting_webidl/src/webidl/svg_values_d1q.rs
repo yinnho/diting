@@ -6,7 +6,6 @@ use v8::{Local, Name, PropertyAttribute, PropertyDescriptor};
 use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
 use super::convert::new_dom_exception;
 use super::crypto_keys_d1p::{set_bool, set_str};
-use super::dom_shims_d1c::install_hidden_val;
 use super::finalize_window::{make_native_fn, RawCb};
 use super::svg_lists_d1q::{len_list_set_tok, len_list_toks, num_list_set_tok, num_list_toks};
 
@@ -1100,18 +1099,6 @@ webidl_cb!(fn cb_mk_svg_number(scope, global, _, mut rv) {
 
 // ---------- Installer -------------------------------------------------------
 
-pub(crate) fn install_hidden_fn<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    name: &str,
-    cb: RawCb,
-    data: Option<Local<'s, v8::Value>>,
-) {
-    if let Some(f) = make_native_fn(scope, cb, "", 0, data) {
-        install_hidden_val(scope, global, name, f.into());
-    }
-}
-
 pub(crate) fn install_svg_values(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     if let Some((_, p)) = svg_proto(scope, global, "SVGLength") {
         svg_dacc(scope, p, "unitType", cb_svg_len_unit_type_get, None, None);
@@ -1155,7 +1142,13 @@ pub(crate) fn install_svg_values(scope: &mut v8::PinScope<'_, '_>, global: Local
             cb_svg_len_convert,
             None,
         );
-        install_hidden_fn(scope, global, "__diting_svgLength", cb_mk_svg_length, None);
+        crate::webidl::v8_util::priv_install_fn0(
+            scope,
+            global,
+            b"diting#g:svgLength",
+            cb_mk_svg_length,
+            None,
+        );
     }
 
     if let Some((_, p)) = svg_proto(scope, global, "SVGAngle") {
@@ -1200,11 +1193,17 @@ pub(crate) fn install_svg_values(scope: &mut v8::PinScope<'_, '_>, global: Local
             cb_svg_ang_convert,
             None,
         );
-        install_hidden_fn(scope, global, "__diting_svgAngle", cb_mk_svg_angle, None);
-        install_hidden_fn(
+        crate::webidl::v8_util::priv_install_fn0(
             scope,
             global,
-            "__diting_svgAngleAttach",
+            b"diting#g:svgAngle",
+            cb_mk_svg_angle,
+            None,
+        );
+        crate::webidl::v8_util::priv_install_fn0(
+            scope,
+            global,
+            b"diting#g:svgAngleAttach",
             cb_mk_svg_angle_attach,
             None,
         );
@@ -1219,7 +1218,13 @@ pub(crate) fn install_svg_values(scope: &mut v8::PinScope<'_, '_>, global: Local
             Some(cb_svg_num_value_set),
             None,
         );
-        install_hidden_fn(scope, global, "__diting_svgNumber", cb_mk_svg_number, None);
+        crate::webidl::v8_util::priv_install_fn0(
+            scope,
+            global,
+            b"diting#g:svgNumber",
+            cb_mk_svg_number,
+            None,
+        );
     }
 
     super::svg_geom_d1q::install_svg_geom(scope, global);

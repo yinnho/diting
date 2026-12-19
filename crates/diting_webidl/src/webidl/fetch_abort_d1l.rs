@@ -15,8 +15,7 @@ use super::fetch_helpers_d1j::{encode_base64, filter_fetch_response_headers, rea
 use super::fetch_stream_d1l::{make_streaming_fetch_body, verify_fetch_sri};
 use super::v8_util::{
     as_arr, as_obj, as_str, idx_bool, idx_f64, idx_fn, idx_i32, idx_obj, idx_str_lossy, prop_bool,
-    prop_f64, prop_fn, prop_i32, prop_map, prop_obj, prop_str, set_prop_bool, set_prop_str,
-    webidl_cb,
+    prop_fn, prop_i32, prop_map, prop_obj, prop_str, set_prop_bool, set_prop_str, webidl_cb,
 };
 
 fn abort_reason_if_aborted<'s>(
@@ -151,10 +150,10 @@ webidl_cb!(pub(super) fn cb_fetch_step(scope, args, mut rv) {
             } else {
                 bytes
             };
-            if let Some(resp) = call_global(
+            if let Some(resp) = crate::webidl::v8_util::priv_call(
                 scope,
                 global,
-                "__diting_mkResponse",
+                b"diting#g:mkResponse",
                 &[resp_payload, opts.into()],
             ) {
                 attach_response_abort_signal(scope, resp, sig);
@@ -274,9 +273,12 @@ webidl_cb!(pub(super) fn cb_fetch_step(scope, args, mut rv) {
             set_prop(scope, opts, "type", basic.into());
             set_prop(scope, opts, "url", uv);
             set_prop(scope, opts, "redirected", fl.into());
-            if let Some(resp) =
-                call_global(scope, global, "__diting_mkResponse", &[copied, opts.into()])
-            {
+            if let Some(resp) = crate::webidl::v8_util::priv_call(
+                scope,
+                global,
+                b"diting#g:mkResponse",
+                &[copied, opts.into()],
+            ) {
                 attach_response_abort_signal(scope, resp, sig);
                 let _ = res_f.call(scope, undef, &[resp]);
             }
@@ -284,10 +286,9 @@ webidl_cb!(pub(super) fn cb_fetch_step(scope, args, mut rv) {
         // 2: opCall resolved(raw), 3: opCall rejected(e)
         2 | 3 => {
             if let Some(ka) = idx_f64(scope, ctx, 4).filter(|&n| n > 0.0) {
-                let cur = prop_f64(scope, global, "__diting_keepaliveBytes").unwrap_or(0.0);
+                let cur = crate::webidl::v8_util::priv_get_f64(scope, global, b"diting#g:keepaliveBytes").unwrap_or(0.0);
                 let next_v = v8::Number::new(scope, (cur - ka).max(0.0));
-                install_hidden_val(scope, global, "__diting_keepaliveBytes", next_v.into());
-                set_prop(scope, global, "__diting_keepaliveBytes", next_v.into());
+                crate::webidl::v8_util::priv_set(scope, global, b"diting#g:keepaliveBytes", next_v.into());
             }
             if let (Some(fk), Some(cb)) = (ctx.get_index(scope, 1), idx_fn(scope, ctx, 2)) {
                 let st = v8_str(scope, if kind == 2 { "opok" } else { "operr" });
@@ -512,10 +513,10 @@ webidl_cb!(pub(super) fn cb_fetch_step(scope, args, mut rv) {
             set_prop(scope, opts, "type", rtv.into());
             set_prop(scope, opts, "url", final_url);
             set_prop(scope, opts, "redirected", redir.into());
-            if let Some(resp) = call_global(
+            if let Some(resp) = crate::webidl::v8_util::priv_call(
                 scope,
                 global,
-                "__diting_mkResponse",
+                b"diting#g:mkResponse",
                 &[resp_body, opts.into()],
             ) {
                 attach_response_abort_signal(scope, resp, sig);

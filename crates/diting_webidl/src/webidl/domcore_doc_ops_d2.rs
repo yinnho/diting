@@ -429,14 +429,14 @@ webidl_cb!(fn cb_doc_import_node(scope, args, mut rv) {
         let ns_v = get_prop(scope, no, "namespaceURI").unwrap_or_else(|| v8::null(scope).into());
         let pfx_v = get_prop(scope, no, "prefix").unwrap_or_else(|| v8::null(scope).into());
         let ln_v = get_prop(scope, no, "localName").unwrap_or(name_v);
-        if let Some(attr) = call_global(
+        if let Some(attr) = crate::webidl::v8_util::priv_call(
             scope,
             global,
-            "__diting_mkAttr",
+            b"diting#g:mkAttr",
             &[name_v, val_v, ns_v, pfx_v],
         ) {
             if let Some(slot_o) =
-                call_global(scope, global, "__diting_liftSlot", &[attr]).and_then(as_obj)
+                crate::webidl::v8_util::lift_slot_val(scope, attr)
             {
                 set_prop(scope, slot_o, "localName", ln_v);
             }
@@ -630,10 +630,10 @@ webidl_cb!(fn cb_doc_create_attr(scope, args, mut rv) {
     let nv = v8_str(scope, &name);
     let emp = v8_str(scope, "");
     let nl = v8::null(scope);
-    if let Some(attr) = call_global(
+    if let Some(attr) = crate::webidl::v8_util::priv_call(
         scope,
         global,
-        "__diting_mkAttr",
+        b"diting#g:mkAttr",
         &[nv.into(), emp.into(), nl.into(), nl.into()],
     ) {
         super::v8_util::owner_doc_set(scope, global, attr, args.this().into());
@@ -685,14 +685,14 @@ webidl_cb!(fn cb_doc_create_attr_ns(scope, args, mut rv) {
         Some(p) => v8_str(scope, p).into(),
         None => v8::null(scope).into(),
     };
-    if let Some(attr) = call_global(
+    if let Some(attr) = crate::webidl::v8_util::priv_call(
         scope,
         global,
-        "__diting_mkAttr",
+        b"diting#g:mkAttr",
         &[qnv.into(), emp.into(), ns_v, pv],
     ) {
         if let Some(slot_o) =
-            call_global(scope, global, "__diting_liftSlot", &[attr]).and_then(as_obj)
+            crate::webidl::v8_util::lift_slot_val(scope, attr)
         {
             set_prop_str(scope, slot_o, "localName", &local_name);
         }

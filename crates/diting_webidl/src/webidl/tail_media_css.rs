@@ -2,7 +2,7 @@
 //! File/ImageData/Media/Performance/Geolocation, CSS/SVG/PutForwards,
 //! and the shared lazy per-instance vbag slot getter `cb_slot_lazy_get`.
 
-use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
+use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
 use super::finalize::obj_helpers;
 use super::finalize_window::make_native_fn;
 use super::htmlelement_api::get_own_desc;
@@ -133,10 +133,7 @@ webidl_cb!(fn cb_slot_lazy_get(scope, global, args, mut rv) {
         }
         12 => {
             let (nm, z) = (v8_str(scope, "pathLength"), v8::Integer::new(scope, 0));
-            call_global(
-                scope,
-                global,
-                "__diting_svgAnimNumber",
+            crate::webidl::v8_util::priv_call(scope, global, b"diting#g:svgAnimNumber",
                 &[this.into(), nm.into(), z.into()],
             )
         }

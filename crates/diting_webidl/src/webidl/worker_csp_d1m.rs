@@ -275,7 +275,9 @@ pub(crate) fn check_worker_csp_rust(
     kind: &str,
     target_url: &str,
 ) -> bool {
-    let Some(checker) = prop_fn(scope, owner_or_surf, "__diting_checkWorkerCsp") else {
+    let Some(checker) =
+        super::v8_util::priv_get_fn(scope, owner_or_surf, b"diting#g:checkWorkerCsp")
+    else {
         return true;
     };
     let kv = v8_str(scope, kind);

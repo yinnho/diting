@@ -178,7 +178,7 @@ webidl_cb!(fn cb_eh_exit(scope, global, _) {
 
 webidl_cb!(fn cb_eh_report(scope, global, args) {
     let err = args.get(0);
-    if let Some(tap) = prop_obj(scope, global, "__diting_etErrTap") {
+    if let Some(tap) = crate::webidl::v8_util::priv_get_obj(scope, global, b"diting#g:etErrTap") {
         let active = prop_f64(scope, tap, "active").unwrap_or(0.0);
         let tap_err = get_prop(scope, tap, "err");
         if active > 0.0 && tap_err.is_some_and(|v| v.is_null()) {
@@ -650,7 +650,7 @@ webidl_cb!(fn cb_eh_handler(scope, args, mut rv) {
         }
     };
     if target.strict_equals(global.into()) {
-        if ev_type == "error" && prop_bool(scope, global, "__diting_reporting") {
+        if ev_type == "error" && crate::webidl::v8_util::priv_get_bool(scope, global, b"diting#g:reporting") {
             return;
         }
         let ks = v8_str(scope, &key);
@@ -718,7 +718,7 @@ webidl_cb!(fn cb_eh_handler(scope, args, mut rv) {
     }
     if let Some(iwin) = iframe_win_for_target(scope, global, target) {
         if ev_type == "error"
-            && (prop_bool(scope, global, "__diting_reporting")
+            && (crate::webidl::v8_util::priv_get_bool(scope, global, b"diting#g:reporting")
                 || prop_bool(scope, iwin, "_ditingIframeReportingError"))
         {
             return;
@@ -1088,9 +1088,8 @@ webidl_cb!(fn cb_eh_unregistered(scope, args) {
 });
 
 pub fn install_event_hooks(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
-    let reg = prop_fn(scope, global, "__diting_event_hooks_set");
-    let rk = v8_str(scope, "__diting_event_hooks_set");
-    global.delete(scope, rk.into());
+    let reg = super::v8_util::priv_get_fn(scope, global, b"diting#g:event_hooks_set");
+    super::v8_util::priv_delete(scope, global, b"diting#g:event_hooks_set");
 
     let node_c = get_prop(scope, global, "Node").unwrap_or_else(|| v8::undefined(scope).into());
     let doc_c = get_prop(scope, global, "document").unwrap_or_else(|| v8::undefined(scope).into());
@@ -1104,29 +1103,8 @@ pub fn install_event_hooks(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v
     let slot = alloc_patch_slot(scope, global, state.into());
     let data: Local<v8::Value> = v8::Integer::new(scope, slot).into();
 
-    let has_fn = mk_fn(
-        scope,
-        cb_et_has_listeners,
-        "__diting_etHasListeners",
-        2,
-        data,
-    );
-    if let Some(oc) = prop_obj(scope, global, "Object") {
-        let desc = v8::Object::new(scope);
-        set_prop(scope, desc, "value", has_fn.into());
-        let t = v8::Boolean::new(scope, true);
-        let fl = v8::Boolean::new(scope, false);
-        set_prop(scope, desc, "writable", t.into());
-        set_prop(scope, desc, "enumerable", fl.into());
-        set_prop(scope, desc, "configurable", t.into());
-        let hk = v8_str(scope, "__diting_etHasListeners");
-        let _ = call_method(
-            scope,
-            oc,
-            "defineProperty",
-            &[global.into(), hk.into(), desc.into()],
-        );
-    }
+    let has_fn = mk_fn(scope, cb_et_has_listeners, "etHasListeners", 2, data);
+    super::v8_util::priv_set(scope, global, b"diting#g:etHasListeners", has_fn.into());
 
     if let Some(register) = reg {
         let hooks = v8::Object::new(scope);

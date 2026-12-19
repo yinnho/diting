@@ -240,7 +240,7 @@ fn start_upgrade_impl(
     set_prop(scope, rs, "tx", vtx.into());
     set_prop_f64(scope, rec, "version", tv);
 
-    let tap = prop_obj(scope, global, "__diting_etErrTap");
+    let tap = crate::webidl::v8_util::priv_get_obj(scope, global, b"diting#g:etErrTap");
     if let Some(tp) = tap {
         let act = prop_i32(scope, tp, "active").unwrap_or(0);
         set_prop_i32(scope, tp, "active", act + 1);

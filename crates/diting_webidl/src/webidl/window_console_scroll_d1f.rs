@@ -8,7 +8,7 @@ use super::convert::throw_type_error;
 use super::finalize_window::{make_native_fn, RawCb};
 use super::tail_dom_canvas::{alloc_patch_slot, read_patch_slot};
 use super::v8_util::{
-    as_arr, as_fn, as_obj, as_str, prop_arr, prop_bool, prop_fn, prop_obj, prop_u32, set_prop_bool,
+    as_arr, as_fn, as_obj, as_str, prop_bool, prop_fn, prop_obj, prop_u32, set_prop_bool,
     set_prop_f64, set_prop_str, webidl_cb,
 };
 use super::window_console_d1f::{def_own_acc, json_stringify, mark_native};
@@ -132,11 +132,11 @@ fn console_emit(
 
     if level == "error" {
         v8::tc_scope!(let tc, scope);
-        let errs = match prop_arr(tc, global, "__diting_errors") {
+        let errs = match crate::webidl::v8_util::priv_get_arr(tc, global, b"diting#g:errors") {
             Some(a) => a,
             None => {
                 let a = v8::Array::new(tc, 0);
-                set_prop(tc, global, "__diting_errors", a.into());
+                crate::webidl::v8_util::priv_set(tc, global, b"diting#g:errors", a.into());
                 a
             }
         };

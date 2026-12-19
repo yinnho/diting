@@ -4,7 +4,6 @@
 use super::convert::{
     boolean, dom_string, fail, illegal_invocation, new_dom_exception, unsigned_long, usv_string,
 };
-use super::dom_shims_d1c::install_hidden_val;
 use super::finalize::obj_helpers;
 use super::finalize_window::{
     alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, RawCb,
@@ -1006,7 +1005,7 @@ pub fn install_storage_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
         ctx.set_index(scope, 3, sess_areas.into());
         ctx.set_index(scope, 4, nul);
         ctx.set_index(scope, 5, local_epochs.into());
-        install_hidden_val(scope, global, "__diting_storageCtx", ctx.into());
+        crate::webidl::v8_util::priv_set(scope, global, b"diting#g:storageCtx", ctx.into());
 
         install_window_storage_accessors(scope, global, global);
     }

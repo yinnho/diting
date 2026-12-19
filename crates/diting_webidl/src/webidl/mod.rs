@@ -449,9 +449,8 @@ pub use reflect::{
 };
 pub use registry::{register_segment, SEG_BUILTIN, SEG_EMBEDDER};
 pub use runtime_shims::{
-    install_btoa_atob, install_error_face, install_idle_callbacks, install_lift_slot,
-    install_network_information, install_node_filter, install_raf, install_secure_context,
-    install_swc_stub,
+    install_btoa_atob, install_error_face, install_idle_callbacks, install_network_information,
+    install_node_filter, install_raf, install_secure_context, install_swc_stub,
 };
 pub use sanitizer_d1h::install_sanitizer;
 pub use screen_cdp_d1h::{install_cdp_emulation, install_screen_viewport};

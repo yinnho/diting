@@ -156,7 +156,7 @@ fn ensure_file_reader_sync_ctor<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
 ) -> Local<'s, v8::Function> {
-    if let Some(existing) = prop_fn(scope, global, "__diting_FileReaderSync") {
+    if let Some(existing) = super::v8_util::priv_get_fn(scope, global, b"diting#g:FileReaderSync") {
         return existing;
     }
     let undef: Local<v8::Value> = v8::undefined(scope).into();
@@ -197,13 +197,7 @@ fn ensure_file_reader_sync_ctor<'s>(
             PropertyAttribute::DONT_ENUM | PropertyAttribute::READ_ONLY,
         );
     }
-    let gk = v8_str(scope, "__diting_FileReaderSync");
-    let _ = global.define_own_property(
-        scope,
-        gk.into(),
-        ctor.into(),
-        PropertyAttribute::DONT_ENUM | PropertyAttribute::READ_ONLY,
-    );
+    super::v8_util::priv_set(scope, global, b"diting#g:FileReaderSync", ctor.into());
     ctor
 }
 

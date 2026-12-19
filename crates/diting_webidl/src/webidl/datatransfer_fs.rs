@@ -130,8 +130,8 @@ pub(super) fn get_or_make_dt_item_face<'s>(
         }
     }
     let face = create_with_proto(scope, global, "DataTransferItem");
-    let k_dt = priv_key(scope, "__diting_dti_dt");
-    let k_back = priv_key(scope, "__diting_dti_backing");
+    let k_dt = priv_key(scope, "diting#dti_dt");
+    let k_back = priv_key(scope, "diting#dti_backing");
     let _ = face.set_private(scope, k_dt, dt.into());
     let _ = face.set_private(scope, k_back, backing.into());
     set_prop(scope, backing, "_face", face.into());
@@ -142,8 +142,8 @@ fn dti_active_backing<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     this: Local<'_, v8::Object>,
 ) -> Option<(Local<'s, v8::Object>, Local<'s, v8::Object>, String)> {
-    let k_dt = priv_key(scope, "__diting_dti_dt");
-    let k_back = priv_key(scope, "__diting_dti_backing");
+    let k_dt = priv_key(scope, "diting#dti_dt");
+    let k_back = priv_key(scope, "diting#dti_backing");
     let dt = as_obj(this.get_private(scope, k_dt)?)?;
     let backing = as_obj(this.get_private(scope, k_back)?)?;
     let mode = dt_mode(scope, dt);
@@ -274,7 +274,7 @@ fn dtil_dt<'s>(
     this: Local<'s, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
     let target = unwrap_proxy(scope, this);
-    let k_dt = priv_key(scope, "__diting_dtil_dt");
+    let k_dt = priv_key(scope, "diting#dtil_dt");
     let v = target.get_private(scope, k_dt)?;
     as_obj(v)
 }
@@ -541,7 +541,7 @@ pub(super) fn make_dt_items_view<'s>(
     dt: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
     let target = create_with_proto(scope, global, "DataTransferItemList");
-    let k_dt = priv_key(scope, "__diting_dtil_dt");
+    let k_dt = priv_key(scope, "diting#dtil_dt");
     let _ = target.set_private(scope, k_dt, dt.into());
 
     let handler = v8::Object::new(scope);
@@ -568,12 +568,12 @@ fn make_fs_file_entry<'s>(
     file_obj: Local<'_, v8::Object>,
 ) -> Local<'s, v8::Object> {
     let entry = create_with_proto(scope, global, "FileSystemFileEntry");
-    let k_is_file = priv_key(scope, "__diting_fse_isFile");
-    let k_is_dir = priv_key(scope, "__diting_fse_isDir");
-    let k_name = priv_key(scope, "__diting_fse_name");
-    let k_path = priv_key(scope, "__diting_fse_fullPath");
-    let k_fs = priv_key(scope, "__diting_fse_fs");
-    let k_file = priv_key(scope, "__diting_fsfe_file");
+    let k_is_file = priv_key(scope, "diting#fse_isFile");
+    let k_is_dir = priv_key(scope, "diting#fse_isDir");
+    let k_name = priv_key(scope, "diting#fse_name");
+    let k_path = priv_key(scope, "diting#fse_fullPath");
+    let k_fs = priv_key(scope, "diting#fse_fs");
+    let k_file = priv_key(scope, "diting#fsfe_file");
 
     let t = v8::Boolean::new(scope, true);
     let f = v8::Boolean::new(scope, false);
@@ -635,12 +635,12 @@ fn materialize_dir_entry<'s>(
     }
 
     let entry = create_with_proto(scope, global, "FileSystemDirectoryEntry");
-    let k_is_file = priv_key(scope, "__diting_fse_isFile");
-    let k_is_dir = priv_key(scope, "__diting_fse_isDir");
-    let k_name = priv_key(scope, "__diting_fse_name");
-    let k_path = priv_key(scope, "__diting_fse_fullPath");
-    let k_fs = priv_key(scope, "__diting_fse_fs");
-    let k_children = priv_key(scope, "__diting_fsde_children");
+    let k_is_file = priv_key(scope, "diting#fse_isFile");
+    let k_is_dir = priv_key(scope, "diting#fse_isDir");
+    let k_name = priv_key(scope, "diting#fse_name");
+    let k_path = priv_key(scope, "diting#fse_fullPath");
+    let k_fs = priv_key(scope, "diting#fse_fs");
+    let k_children = priv_key(scope, "diting#fsde_children");
 
     let t = v8::Boolean::new(scope, true);
     let f = v8::Boolean::new(scope, false);
@@ -684,35 +684,35 @@ fn make_file_from_spec<'s>(
 }
 
 webidl_cb!(fn cb_fse_is_file_get(scope, args, mut rv) {
-    let k = priv_key(scope, "__diting_fse_isFile");
+    let k = priv_key(scope, "diting#fse_isFile");
     if let Some(v) = args.this().get_private(scope, k) {
         rv.set(v);
     }
 });
 
 webidl_cb!(fn cb_fse_is_dir_get(scope, args, mut rv) {
-    let k = priv_key(scope, "__diting_fse_isDir");
+    let k = priv_key(scope, "diting#fse_isDir");
     if let Some(v) = args.this().get_private(scope, k) {
         rv.set(v);
     }
 });
 
 webidl_cb!(fn cb_fse_name_get(scope, args, mut rv) {
-    let k = priv_key(scope, "__diting_fse_name");
+    let k = priv_key(scope, "diting#fse_name");
     if let Some(v) = args.this().get_private(scope, k) {
         rv.set(v);
     }
 });
 
 webidl_cb!(fn cb_fse_full_path_get(scope, args, mut rv) {
-    let k = priv_key(scope, "__diting_fse_fullPath");
+    let k = priv_key(scope, "diting#fse_fullPath");
     if let Some(v) = args.this().get_private(scope, k) {
         rv.set(v);
     }
 });
 
 webidl_cb!(fn cb_fse_filesystem_get(scope, args, mut rv) {
-    let k = priv_key(scope, "__diting_fse_fs");
+    let k = priv_key(scope, "diting#fse_fs");
     if let Some(v) = args.this().get_private(scope, k) {
         rv.set(v);
     }
@@ -723,7 +723,7 @@ webidl_cb!(fn cb_fsfe_file(scope, args) {
     if !cb.is_function() {
         return;
     }
-    let k = priv_key(scope, "__diting_fsfe_file");
+    let k = priv_key(scope, "diting#fsfe_file");
     if let Some(file_v) = args.this().get_private(scope, k) {
         let global = scope.get_current_context().global(scope);
         queue_callback_with_arg(scope, global, cb, file_v);
@@ -732,9 +732,9 @@ webidl_cb!(fn cb_fsfe_file(scope, args) {
 
 webidl_cb!(fn cb_fsde_create_reader(scope, global, args, mut rv) {
     let reader = create_with_proto(scope, global, "FileSystemDirectoryReader");
-    let k_children = priv_key(scope, "__diting_fsde_children");
-    let k_entries = priv_key(scope, "__diting_fsdr_entries");
-    let k_offset = priv_key(scope, "__diting_fsdr_offset");
+    let k_children = priv_key(scope, "diting#fsde_children");
+    let k_entries = priv_key(scope, "diting#fsdr_entries");
+    let k_offset = priv_key(scope, "diting#fsdr_offset");
     let entries = args
         .this()
         .get_private(scope, k_children)
@@ -751,8 +751,8 @@ webidl_cb!(fn cb_fsdr_read_entries(scope, args) {
         return;
     }
     let this = args.this();
-    let k_entries = priv_key(scope, "__diting_fsdr_entries");
-    let k_offset = priv_key(scope, "__diting_fsdr_offset");
+    let k_entries = priv_key(scope, "diting#fsdr_entries");
+    let k_offset = priv_key(scope, "diting#fsdr_offset");
     let offset = this
         .get_private(scope, k_offset)
         .and_then(|v| v.uint32_value(scope))

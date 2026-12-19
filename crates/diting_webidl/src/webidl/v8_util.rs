@@ -285,131 +285,9 @@ pub(crate) fn prop_bool(
     get_prop(scope, obj, name).is_some_and(|v| v.boolean_value(scope))
 }
 
-/// Internalized `v8::Private` key for hidden per-object slots (invisible to JS,
-/// zero ephemeron WeakMap overhead, zero `alloc_patch_slot`).
-#[inline]
-pub(crate) fn priv_key_bytes<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    name: &[u8],
-) -> Local<'s, v8::Private> {
-    let k = istr(scope, name);
-    v8::Private::for_api(scope, Some(k))
-}
-
-#[inline]
-fn priv_unwrapped<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    obj: Local<'_, v8::Object>,
-) -> Option<Local<'s, v8::Object>> {
-    if obj.is_proxy() {
-        super::dispatch::unwrap_platform_proxy(scope, obj)
-    } else {
-        None
-    }
-}
-
-/// Read hidden `v8::Private` slot `name` on `obj` (`None` if absent or `undefined`).
-#[inline]
-pub(crate) fn priv_get<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    obj: Local<'_, v8::Object>,
-    name: &[u8],
-) -> Option<Local<'s, v8::Value>> {
-    let pk = priv_key_bytes(scope, name);
-    let v = if let Some(t) = priv_unwrapped(scope, obj) {
-        t.get_private(scope, pk)
-    } else {
-        obj.get_private(scope, pk)
-    };
-    v.filter(|v| !v.is_undefined())
-}
-
-/// Read hidden `v8::Private` slot `name` on `obj` as a `v8::Object`.
-#[inline]
-pub(crate) fn priv_get_obj<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    obj: Local<'_, v8::Object>,
-    name: &[u8],
-) -> Option<Local<'s, v8::Object>> {
-    priv_get(scope, obj, name).and_then(as_obj)
-}
-
-/// Read hidden `v8::Private` slot `name` on an arbitrary JS value (`None` for primitives/null).
-#[inline]
-pub(crate) fn priv_get_val<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    val: Local<'_, v8::Value>,
-    name: &[u8],
-) -> Option<Local<'s, v8::Value>> {
-    let obj = Local::<v8::Object>::try_from(val).ok()?;
-    priv_get(scope, obj, name)
-}
-
-/// Read hidden `v8::Private` slot `name` on an arbitrary JS value as a `v8::Object`.
-#[inline]
-pub(crate) fn priv_get_val_obj<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    val: Local<'_, v8::Value>,
-    name: &[u8],
-) -> Option<Local<'s, v8::Object>> {
-    priv_get_val(scope, val, name).and_then(as_obj)
-}
-
-/// Set hidden `v8::Private` slot `name` on `obj`.
-#[inline]
-pub(crate) fn priv_set(
-    scope: &mut v8::PinScope<'_, '_>,
-    obj: Local<'_, v8::Object>,
-    name: &[u8],
-    val: Local<'_, v8::Value>,
-) {
-    let pk = priv_key_bytes(scope, name);
-    if let Some(t) = priv_unwrapped(scope, obj) {
-        let _ = t.set_private(scope, pk, val);
-    } else {
-        let _ = obj.set_private(scope, pk, val);
-    }
-}
-
-/// Set hidden `v8::Private` slot `name` on an arbitrary JS value (no-op for primitives/null).
-#[inline]
-pub(crate) fn priv_set_val(
-    scope: &mut v8::PinScope<'_, '_>,
-    target: Local<'_, v8::Value>,
-    name: &[u8],
-    val: Local<'_, v8::Value>,
-) {
-    if let Ok(obj) = Local::<v8::Object>::try_from(target) {
-        priv_set(scope, obj, name, val);
-    }
-}
-
-/// Test whether `obj` carries hidden `v8::Private` slot `name`.
-#[inline]
-pub(crate) fn priv_has(
-    scope: &mut v8::PinScope<'_, '_>,
-    obj: Local<'_, v8::Object>,
-    name: &[u8],
-) -> bool {
-    let pk = priv_key_bytes(scope, name);
-    if let Some(t) = priv_unwrapped(scope, obj) {
-        t.has_private(scope, pk).unwrap_or(false)
-    } else {
-        obj.has_private(scope, pk).unwrap_or(false)
-    }
-}
-
-/// Test whether an arbitrary JS value carries hidden `v8::Private` slot `name`.
-#[inline]
-pub(crate) fn priv_has_val(
-    scope: &mut v8::PinScope<'_, '_>,
-    val: Local<'_, v8::Value>,
-    name: &[u8],
-) -> bool {
-    Local::<v8::Object>::try_from(val)
-        .ok()
-        .is_some_and(|obj| priv_has(scope, obj, name))
-}
+#[path = "priv_slot.rs"]
+mod priv_slot;
+pub(crate) use priv_slot::*;
 
 /// Read element `idx` from an array/object as a `v8::Object`.
 #[inline]
@@ -793,13 +671,22 @@ pub(crate) fn mk_op<'s>(
     raw_alloc_patch_slot(scope, global, a.into())
 }
 
-/// Call `__diting_liftSlot(obj)` and unwrap the resulting object.
+/// Return (or lazily create) the `v8::Private` lifted-accessor backing object on `obj`.
 pub(crate) fn lift_slot<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     obj: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    call_global(scope, global, "__diting_liftSlot", &[obj.into()]).and_then(as_obj)
+    Some(super::runtime_shims::ensure_lift_slot(scope, obj))
+}
+
+/// Return (or lazily create) the `v8::Private` lifted-accessor backing object on a JS value.
+pub(crate) fn lift_slot_val<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    val: Local<'_, v8::Value>,
+) -> Option<Local<'s, v8::Object>> {
+    let obj = Local::<v8::Object>::try_from(val).ok()?;
+    Some(super::runtime_shims::ensure_lift_slot(scope, obj))
 }
 
 /// Fetch or create a V8 `Private::for_api` key by name.
@@ -1111,21 +998,6 @@ pub(crate) fn evx_set(
     state: Local<'_, v8::Object>,
 ) {
     priv_set_val(scope, obj, PRIV_EVX, state.into());
-}
-
-/// Delete hidden `v8::Private` slot `name` on `obj`.
-#[inline]
-pub(crate) fn priv_delete(
-    scope: &mut v8::PinScope<'_, '_>,
-    obj: Local<'_, v8::Object>,
-    name: &[u8],
-) {
-    let pk = priv_key_bytes(scope, name);
-    if let Some(t) = priv_unwrapped(scope, obj) {
-        let _ = t.delete_private(scope, pk);
-    } else {
-        let _ = obj.delete_private(scope, pk);
-    }
 }
 
 pub(crate) fn set_priv_val(

@@ -172,17 +172,18 @@ pub(super) fn emit_integrity_violation(
     v: &IntegrityViol<'_>,
     endpoints: Option<Local<'_, v8::Array>>,
 ) {
-    if prop_fn(scope, global, "__diting_pushIntegrityReport").is_some() {
+    if crate::webidl::v8_util::priv_get_fn(scope, global, b"diting#g:pushIntegrityReport").is_some()
+    {
         let (dv, bv, dsv) = (
             v8_str(scope, v.doc_url),
             v8_str(scope, v.blocked_url),
             v8_str(scope, v.dest),
         );
         let rov = v8::Boolean::new(scope, v.report_only);
-        let _ = call_global(
+        let _ = crate::webidl::v8_util::priv_call(
             scope,
             global,
-            "__diting_pushIntegrityReport",
+            b"diting#g:pushIntegrityReport",
             &[dv.into(), bv.into(), dsv.into(), rov.into()],
         );
     }
@@ -747,7 +748,7 @@ webidl_cb!(pub(super) fn cb_fetch_post_resp(scope, global, args, mut rv) {
         let fin_url = if !fin_redir_url.is_empty() { fin_redir_url } else { url_str.clone() };
         let csp_val = get_header_ci(scope, global, hdrs, "content-security-policy");
         let allow_csp_from = get_header_ci(scope, global, hdrs, "allow-csp-from");
-        let raw_metas = if prop_fn(scope, global, "__diting_parseRawMetaCsp").is_some() {
+        let raw_metas = if crate::webidl::v8_util::priv_get_fn(scope, global, b"diting#g:parseRawMetaCsp").is_some() {
             get_prop(scope, parsed, "body")
                 .filter(|v| v.is_string())
                 .map(|v| extract_raw_meta_csp(&v.to_rust_string_lossy(scope)))
@@ -1236,10 +1237,12 @@ fn handle_prefetch_link_el(
         }
         return;
     }
-    let Some(orig_op) = prop_fn(scope, global, "__diting_origOpFetch").or_else(|| {
-        let f = prop_fn(scope, ops, "op_fetch_url")?;
-        call_method(scope, f.into(), "bind", &[ops.into()]).and_then(as_fn)
-    }) else {
+    let Some(orig_op) = crate::webidl::v8_util::priv_get_fn(scope, global, b"diting#g:origOpFetch")
+        .or_else(|| {
+            let f = prop_fn(scope, ops, "op_fetch_url")?;
+            call_method(scope, f.into(), "bind", &[ops.into()]).and_then(as_fn)
+        })
+    else {
         return;
     };
     let mode_s = if elem_has_attr(scope, el, "crossorigin") {

@@ -8,7 +8,6 @@ use v8::{self, Local};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::convert::{new_dom_exception, throw_type_error};
-use super::dom_shims_d1c::install_hidden_val;
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_ctor, mk_fn};
 use super::finalize_window::{make_native_fn, RawCb};
 
@@ -260,7 +259,7 @@ webidl_cb!(fn cb_bchk_ctor(scope, args, mut rv) {
                 }
             }
             if let Some(wss) =
-                call_global(scope, global, "__diting_liftSlot", &[this.into()]).and_then(as_obj)
+                Some(crate::webidl::runtime_shims::ensure_lift_slot(scope, this))
             {
                 set_prop_str(scope, wss, "url", &us_raw);
                 if let Some(p1) = new_pending_promise(scope, global) {
@@ -827,7 +826,7 @@ pub fn install_bchk_apis(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
         undef,
     );
     if let Some(fd_inst) = call_method(scope, oc, "create", &[fd_p.into()]) {
-        install_hidden_val(scope, global, "__diting_fragmentDirective", fd_inst);
+        crate::webidl::v8_util::priv_set(scope, global, b"diting#g:fragmentDirective", fd_inst);
     }
 
     // UserActivation
@@ -835,7 +834,7 @@ pub fn install_bchk_apis(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
     def_proto_acc(scope, ua_p, "hasBeenActive", 0, false);
     def_proto_acc(scope, ua_p, "isActive", 1, false);
     if let Some(ua_inst) = call_method(scope, oc, "create", &[ua_p.into()]) {
-        install_hidden_val(scope, global, "__diting_userActivation", ua_inst);
+        crate::webidl::v8_util::priv_set(scope, global, b"diting#g:userActivation", ua_inst);
     }
 
     // Keyboard
@@ -844,7 +843,7 @@ pub fn install_bchk_apis(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
     def_proto_method(scope, oc, kb_p, "lock", 0, cb_bchk_method, 1);
     def_proto_method(scope, oc, kb_p, "unlock", 0, super::v8_util::cb_noop, 0);
     if let Some(kb_inst) = call_method(scope, oc, "create", &[kb_p.into()]) {
-        install_hidden_val(scope, global, "__diting_keyboard", kb_inst);
+        crate::webidl::v8_util::priv_set(scope, global, b"diting#g:keyboard", kb_inst);
     }
 
     // LaunchQueue
@@ -917,10 +916,10 @@ pub fn install_bchk_apis(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
     def_proto_acc(scope, gp_p, "coords", 14, false);
     def_proto_acc(scope, gp_p, "timestamp", 15, false);
     let f_geo = make_native_fn(scope, cb_make_geo_pos, "", 3, None).unwrap();
-    set_prop(
+    crate::webidl::v8_util::priv_set(
         scope,
         global,
-        "__diting_makeGeolocationPosition",
+        b"diting#g:makeGeolocationPosition",
         f_geo.into(),
     );
 

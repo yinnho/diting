@@ -58,9 +58,7 @@ fn fresh_live_collection<'s>(
     let dk = istr(scope, b"document");
     let doc = as_obj(global.get(scope, dk.into())?)?;
     let nodes = call_method(scope, doc, "querySelectorAll", &[sel_val])?;
-    let mk = istr(scope, b"__diting_mkCollection");
-    let mk_fn = as_fn(global.get(scope, mk.into())?)?;
-    let coll = mk_fn.call(scope, global.into(), &[nodes])?;
+    let coll = super::v8_util::priv_call(scope, global, b"diting#g:mkCollection", &[nodes])?;
     as_obj(coll)
 }
 
@@ -187,12 +185,10 @@ webidl_cb!(fn cb_dm_live_coll_get(scope, args, mut rv) {
         }
     }
     let global = scope.get_current_context().global(scope);
-    let mk = istr(scope, b"__diting_mkCollection");
-    let Some(mk_fn) = global.get(scope, mk.into()).and_then(as_fn) else {
-        return;
-    };
     let empty: Local<v8::Value> = v8::Array::new(scope, 0).into();
-    let Some(target_v) = mk_fn.call(scope, global.into(), &[empty]) else {
+    let Some(target_v) =
+        super::v8_util::priv_call(scope, global, b"diting#g:mkCollection", &[empty])
+    else {
         return;
     };
     let Some(target) = as_obj(target_v) else {
@@ -231,13 +227,10 @@ webidl_cb!(fn cb_dm_applets_get(scope, args, mut rv) {
         }
     }
     let global = scope.get_current_context().global(scope);
-    let mk = istr(scope, b"__diting_mkCollection");
-    if let Some(mk_fn) = global.get(scope, mk.into()).and_then(as_fn) {
-        let empty: Local<v8::Value> = v8::Array::new(scope, 0).into();
-        if let Some(c) = mk_fn.call(scope, global.into(), &[empty]) {
-            cache.set_index(scope, 2, c);
-            rv.set(c);
-        }
+    let empty: Local<v8::Value> = v8::Array::new(scope, 0).into();
+    if let Some(c) = super::v8_util::priv_call(scope, global, b"diting#g:mkCollection", &[empty]) {
+        cache.set_index(scope, 2, c);
+        rv.set(c);
     }
 });
 

@@ -80,7 +80,7 @@ pub(super) fn active_incumbent_window<'s>(
             return Some(w);
         }
     }
-    get_prop(scope, global, "__diting_incumbentWindow")
+    super::v8_util::priv_get(scope, global, b"diting#g:incumbentWindow")
         .filter(|v| v.is_object() && !v.is_null() && !v.strict_equals(global.into()))
         .and_then(as_obj)
 }
@@ -90,10 +90,10 @@ pub(super) fn swap_incumbent_window<'s>(
     global: Local<'_, v8::Object>,
     next: Local<'_, v8::Value>,
 ) -> (Local<'s, v8::Value>, Local<'s, v8::Value>) {
-    let prev_prop = get_prop(scope, global, "__diting_incumbentWindow")
+    let prev_prop = super::v8_util::priv_get(scope, global, b"diting#g:incumbentWindow")
         .unwrap_or_else(|| v8::undefined(scope).into());
     let prev_cont = scope.get_continuation_preserved_embedder_data();
-    set_prop(scope, global, "__diting_incumbentWindow", next);
+    super::v8_util::priv_set(scope, global, b"diting#g:incumbentWindow", next);
     scope.set_continuation_preserved_embedder_data(next);
     (prev_prop, prev_cont)
 }
@@ -103,7 +103,7 @@ pub(super) fn restore_incumbent_window(
     global: Local<'_, v8::Object>,
     saved: (Local<'_, v8::Value>, Local<'_, v8::Value>),
 ) {
-    set_prop(scope, global, "__diting_incumbentWindow", saved.0);
+    super::v8_util::priv_set(scope, global, b"diting#g:incumbentWindow", saved.0);
     scope.set_continuation_preserved_embedder_data(saved.1);
 }
 
@@ -718,8 +718,15 @@ pub(super) fn exec_frame_hist_method<'s>(
                 let next_idx =
                     v8::Integer::new_from_unsigned(scope, stack.length().saturating_sub(1));
                 set_prop(scope, hst, "idx", next_idx.into());
-                let cur_j = prop_i32(scope, global, "__diting_jointHistDelta").unwrap_or(0);
-                set_prop_i32(scope, global, "__diting_jointHistDelta", cur_j + 1);
+                let cur_j =
+                    crate::webidl::v8_util::priv_get_i32(scope, global, b"diting#g:jointHistDelta")
+                        .unwrap_or(0);
+                crate::webidl::v8_util::priv_set_i32(
+                    scope,
+                    global,
+                    b"diting#g:jointHistDelta",
+                    cur_j + 1,
+                );
             } else {
                 stack.set_index(scope, idx, entry.into());
             }

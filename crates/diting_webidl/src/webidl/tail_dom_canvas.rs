@@ -662,8 +662,9 @@ webidl_cb!(fn cb_an_get(scope, global, args, mut rv) {
             ) {
                 return;
             }
-            if let Some(res) = get_fn(scope, global, "__diting_anConnect")
-                .and_then(|f| f.call(scope, this.into(), &[args.get(0)]))
+            if let Some(res) =
+                crate::webidl::v8_util::priv_get_fn(scope, global, b"diting#g:anConnect")
+                    .and_then(|f| f.call(scope, this.into(), &[args.get(0)]))
             {
                 rv.set(res);
             }
@@ -985,7 +986,7 @@ pub(super) fn install_tail_dom_canvas(scope: &mut v8::PinScope<'_, '_>, global: 
     }
 
     if let Some(anp) = proto_of(scope, global, "AudioNode") {
-        if get_prop(scope, global, "__diting_anConnect").is_some_and(|v| v.is_function()) {
+        if crate::webidl::v8_util::priv_get_fn(scope, global, b"diting#g:anConnect").is_some() {
             let d6 = v8::Integer::new(scope, 6);
             define_method_on(scope, anp, "connect", cb_an_get, 1, Some(d6.into()));
             define_method_on(scope, anp, "disconnect", super::v8_util::cb_noop, 0, None);

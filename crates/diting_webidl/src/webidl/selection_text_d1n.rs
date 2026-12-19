@@ -983,7 +983,7 @@ pub(crate) fn adjust_ranges_for_pre_remove(
     // apply HTML focus fixup on removal (silently clear focus) and release any
     // active pointer capture inside the removed subtree. Atomic `moveBefore`
     // sets `__diting_inMoveBefore` to preserve both.
-    if !prop_bool(scope, global, "__diting_inMoveBefore") {
+    if !crate::webidl::v8_util::priv_get_bool(scope, global, b"diting#g:inMoveBefore") {
         if let Some(focused) = prop_obj(scope, global, "__diting_focused") {
             if super::range_ops_d1n::is_shadow_including_descendant(scope, focused, child) {
                 let nl: Local<v8::Value> = v8::null(scope).into();

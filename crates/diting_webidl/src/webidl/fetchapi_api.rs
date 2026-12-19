@@ -20,10 +20,10 @@ use super::request_api::{
     cb_req_ctor, cb_req_getter, cb_req_take, get_req_slot, read_req_slot_opt, set_req_slot,
 };
 use super::value_families::{
-    build_iface, define_method_on, is_instance_of_global, object_create, push_hide_list,
-    reflect_construct, require_args, require_new, seal_iface,
+    build_iface, define_method_on, is_instance_of_global, object_create, reflect_construct,
+    require_args, require_new, seal_iface,
 };
-use v8::{Local, Name, PropertyAttribute};
+use v8::{Local, Name};
 
 crate::webidl::v8_util::ext_refs!(=>
     cb_res_ctor, cb_res_getter, cb_body_async_method, cb_body_clone, cb_body_textstream,
@@ -1141,20 +1141,24 @@ pub fn install_fetchapi_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
         Some(fctx_slot),
     );
 
-    for (name, len, cb, data) in [
+    for (priv_key, name, len, cb, data) in [
         (
-            "__diting_mkResponse",
+            &b"diting#g:mkResponse"[..],
+            "mkResponse",
             2,
             cb_mk_response as RawCb,
             Some(fctx_slot),
         ),
-        ("__diting_reqTake", 1, cb_req_take as RawCb, None),
+        (
+            &b"diting#g:reqTake"[..],
+            "reqTake",
+            1,
+            cb_req_take as RawCb,
+            None,
+        ),
     ] {
         if let Some(f) = make_native_fn(scope, cb, name, len, data) {
-            let k = v8::String::new(scope, name).unwrap();
-            let _ =
-                global.define_own_property(scope, k.into(), f.into(), PropertyAttribute::DONT_ENUM);
-            push_hide_list(scope, global, name);
+            super::v8_util::priv_set(scope, global, priv_key, f.into());
         }
     }
 }

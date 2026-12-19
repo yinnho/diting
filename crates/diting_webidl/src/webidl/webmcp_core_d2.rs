@@ -288,7 +288,10 @@ pub(super) fn win_face_of<'s>(s: &mut Scope<'s, '_>, g: Obj<'_>, o: Arr<'_>) -> 
     };
     let fe = frame_el_of(s, doc);
     let mut w: Val = prop_obj(s, doc, "defaultView").unwrap_or(g_loc).into();
-    if let (Some(fe_obj), Some(face_fn)) = (fe, prop_fn(s, g, "__diting_frameWindowFace")) {
+    if let (Some(fe_obj), Some(face_fn)) = (
+        fe,
+        crate::webidl::v8_util::priv_get_fn(s, g, b"diting#g:frameWindowFace"),
+    ) {
         v8::tc_scope!(let tc, s);
         if let Some(res) = face_fn.call(tc, g.into(), &[fe_obj.into()]) {
             if res.boolean_value(tc) {

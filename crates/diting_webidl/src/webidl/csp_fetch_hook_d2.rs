@@ -16,7 +16,7 @@ use crate::webidl::csp_report_d2::{get_priv, set_priv};
 use crate::webidl::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot, RawCb};
 use crate::webidl::v8_util::{
     as_arr, as_fn, as_obj, cb_noop, idx_fn, idx_map, idx_obj, promise_resolve, prop_arr, prop_bool,
-    prop_fn, prop_map, prop_obj, prop_str, prop_u32, set_prop_bool, set_prop_str, webidl_cb,
+    prop_fn, prop_obj, prop_str, prop_u32, set_prop_bool, set_prop_str, webidl_cb,
 };
 use crate::webidl::worker_d1m::call_method;
 use v8::{Local, PropertyAttribute};
@@ -420,7 +420,8 @@ pub(super) fn post_json_report(
     if prop_fn(tc, global, "fetch").is_none() {
         return;
     }
-    let Some(orig_op) = prop_fn(tc, global, "__diting_origOpFetch") else {
+    let Some(orig_op) = crate::webidl::v8_util::priv_get_fn(tc, global, b"diting#g:origOpFetch")
+    else {
         return;
     };
     if let Some(body) = v8::json::stringify(tc, payload_val) {
@@ -459,19 +460,6 @@ fn pop_map_queue<'s>(
         let _ = map.delete(scope, kv.into());
     }
     Some(item)
-}
-
-fn ensure_global_map<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    name: &str,
-) -> Local<'s, v8::Map> {
-    if let Some(m) = prop_map(scope, global, name) {
-        return m;
-    }
-    let m = v8::Map::new(scope);
-    def_hidden_ro(scope, global, name, m.into());
-    m
 }
 
 // ============================================================================
@@ -933,12 +921,16 @@ fn install_ops_fetch_hook<'s>(
     let bound_orig = call_method(scope, orig_fetch_raw.into(), "bind", &[ops.into()])
         .and_then(as_fn)
         .unwrap_or(orig_fetch_raw);
-    def_hidden_ro(scope, global, "__diting_origOpFetch", bound_orig.into());
+    crate::webidl::v8_util::priv_set(scope, global, b"diting#g:origOpFetch", bound_orig.into());
 
-    let pending_fetch_integ = ensure_global_map(scope, global, "__diting_pendingFetchInteg");
-    let pending_elem_meta = ensure_global_map(scope, global, "__diting_pendingElemMeta");
-    let iframe_resp_headers = ensure_global_map(scope, global, "__diting_iframeRespHeaders");
-    let pending_iframe_csp = ensure_global_map(scope, global, "__diting_pendingIframeCsp");
+    let pending_fetch_integ =
+        crate::webidl::v8_util::priv_ensure_map(scope, global, b"diting#g:pendingFetchInteg");
+    let pending_elem_meta =
+        crate::webidl::v8_util::priv_ensure_map(scope, global, b"diting#g:pendingElemMeta");
+    let iframe_resp_headers =
+        crate::webidl::v8_util::priv_ensure_map(scope, global, b"diting#g:iframeRespHeaders");
+    let pending_iframe_csp =
+        crate::webidl::v8_util::priv_ensure_map(scope, global, b"diting#g:pendingIframeCsp");
 
     super::iframe_csp::install_iframe_csp_hooks(scope, global, ops, iframe_resp_headers);
 
@@ -1005,20 +997,11 @@ pub(crate) fn ensure_ops_fetch_hooked(
 fn push_map_queue(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
-    map_name: &str,
+    map_key: &[u8],
     key: &str,
     val: Local<'_, v8::Value>,
 ) {
-    let map = match prop_map(scope, global, map_name) {
-        Some(m) => m,
-        None => {
-            let m = v8::Map::new(scope);
-            let k = v8_str(scope, map_name);
-            let _ =
-                global.define_own_property(scope, k.into(), m.into(), PropertyAttribute::DONT_ENUM);
-            m
-        }
-    };
+    let map = crate::webidl::v8_util::priv_ensure_map(scope, global, map_key);
     if map.size() >= 256 {
         map.clear();
     }
@@ -1146,7 +1129,7 @@ pub(crate) fn record_inserted_subresource_meta(
     push_map_queue(
         scope,
         global,
-        "__diting_pendingElemMeta",
+        b"diting#g:pendingElemMeta",
         &resolved,
         meta.into(),
     );
@@ -1167,7 +1150,7 @@ pub(crate) fn record_pending_img_meta(
     push_map_queue(
         scope,
         global,
-        "__diting_pendingElemMeta",
+        b"diting#g:pendingElemMeta",
         resolved_url,
         meta.into(),
     );
@@ -1219,7 +1202,7 @@ pub(crate) fn record_pending_iframe_csp(
     push_map_queue(
         scope,
         global,
-        "__diting_pendingIframeCsp",
+        b"diting#g:pendingIframeCsp",
         &resolved,
         rec.into(),
     );
@@ -1249,7 +1232,13 @@ webidl_cb!(fn cb_fetch_sec_wrap(scope, global, args, mut rv) {
             let resolved = resolve_url_str(&raw_u, &base);
             if resolved.starts_with("http://") || resolved.starts_with("https://") {
                 let iv = v8_str(scope, &integ);
-                push_map_queue(scope, global, "__diting_pendingFetchInteg", &resolved, iv.into());
+                push_map_queue(
+                    scope,
+                    global,
+                    b"diting#g:pendingFetchInteg",
+                    &resolved,
+                    iv.into(),
+                );
             }
         }
     }

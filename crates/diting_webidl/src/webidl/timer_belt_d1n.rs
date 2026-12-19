@@ -836,12 +836,12 @@ webidl_cb!(fn cb_tb_raf_caf(scope, args, mut rv) {
         return;
     }
     let global = scope.get_current_context().global(scope);
-    let name = if op == 1 {
-        "__diting_caf"
+    let key: &[u8] = if op == 1 {
+        b"diting#g:caf"
     } else {
-        "__diting_raf"
+        b"diting#g:raf"
     };
-    if let Some(r) = call_global(scope, global, name, &[args.get(0)]) {
+    if let Some(r) = crate::webidl::v8_util::priv_call(scope, global, key, &[args.get(0)]) {
         rv.set(r);
     }
 });
@@ -1054,7 +1054,6 @@ pub fn install_timer_belt(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
     // Public/internal globals
     for (name, len, op) in [
         ("__diting_set_background", 1, 3),
-        ("__diting_mt_host_wait", 1, 4),
         ("__diting_mt_recover_termination", 0, 7),
         ("__diting_mt_stalled", 0, 8),
         ("__diting_wheel_stalled", 0, 9),

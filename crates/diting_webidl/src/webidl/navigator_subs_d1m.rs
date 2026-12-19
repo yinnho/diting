@@ -179,10 +179,7 @@ webidl_cb!(pub(super) fn cb_sub_method(scope, args, mut rv) {
             let a0 = v8::Number::new(scope, lat).into();
             let a1 = v8::Number::new(scope, lon).into();
             let a2 = v8::Number::new(scope, acc).into();
-            let pos = call_global(
-                scope,
-                global,
-                "__diting_makeGeolocationPosition",
+            let pos = crate::webidl::v8_util::priv_call(scope, global, b"diting#g:makeGeolocationPosition",
                 &[a0, a1, a2],
             )
             .unwrap_or_else(|| v8::undefined(scope).into());
@@ -198,10 +195,7 @@ webidl_cb!(pub(super) fn cb_sub_method(scope, args, mut rv) {
                 let a0 = v8::Number::new(scope, lat).into();
                 let a1 = v8::Number::new(scope, lon).into();
                 let a2 = v8::Number::new(scope, acc).into();
-                let pos = call_global(
-                    scope,
-                    global,
-                    "__diting_makeGeolocationPosition",
+                let pos = crate::webidl::v8_util::priv_call(scope, global, b"diting#g:makeGeolocationPosition",
                     &[a0, a1, a2],
                 )
                 .unwrap_or_else(|| v8::undefined(scope).into());

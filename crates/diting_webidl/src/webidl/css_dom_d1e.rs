@@ -14,7 +14,7 @@ use super::tail_dom_canvas::{alloc_patch_slot, define_accessor, proto_of, read_p
 use super::v8_util::{as_arr, as_fn, as_obj, as_set, istr, read_slot_obj, webidl_cb};
 use regex::Regex;
 use std::sync::OnceLock;
-use v8::{Local, Name, PropertyAttribute};
+use v8::{Local, Name};
 
 crate::webidl::v8_util::ext_refs!(=>
     cb_css_camel_to_kebab, cb_css_kebab_to_camel, cb_css_decl_accepted, cb_dom_string_map_ctor,
@@ -147,13 +147,7 @@ pub fn install_css_names(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
     let sk = istr(scope, b"set");
     holder.set(scope, lk.into(), list.into());
     holder.set(scope, sk.into(), set.into());
-    let hk = istr(scope, b"__diting_cssNames");
-    let _ = global.define_own_property(
-        scope,
-        hk.into(),
-        holder.into(),
-        PropertyAttribute::DONT_ENUM,
-    );
+    crate::webidl::v8_util::priv_set(scope, global, b"diting#g:cssNames", holder.into());
 
     install_hidden_val(scope, global, "_CSS_PROPERTY_NAMES", list.into());
     install_hidden_val(scope, global, "_CSS_PROP_SET", set.into());

@@ -716,7 +716,7 @@ fn hide_internal_on_instance<'s>(
     if int_set.is_none() {
         return arr;
     }
-    let acc_privs = prop_set(scope, global, "__diting_accPrivs");
+    let acc_privs = crate::webidl::v8_util::priv_get_set(scope, global, b"diting#g:accPrivs");
     let len = arr.length();
     let out = v8::Array::new(scope, 0);
     let mut oi = 0u32;
@@ -894,7 +894,7 @@ webidl_cb!(fn cb_gopds_wrap(scope, args, mut rv) {
                 }
             } else if is_inst {
                 let int_set = prop_set(scope, global, "__diting_internal_names");
-                let acc_privs = prop_set(scope, global, "__diting_accPrivs");
+                let acc_privs = crate::webidl::v8_util::priv_get_set(scope, global, b"diting#g:accPrivs");
                 for i in 0..nlen {
                     if let Some(k) = all_names.get_index(scope, i) {
                         if should_hide_instance_name(scope, int_set, acc_privs, k) {
@@ -1178,16 +1178,16 @@ fn freeze_window_unforgeables(scope: &mut v8::PinScope<'_, '_>, global: Local<'_
 /// Snapshot-bake all static, op-free work of `__diting_init` once at build time.
 pub fn bake_diting_init_static(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     let _ = call_global(scope, global, "_installWasmStreamingFallback", &[]);
-    let _ = call_global(scope, global, "__diting_installWindowOnHandlers", &[]);
-    let _ = call_global(scope, global, "__diting_installViewportAccessors", &[]);
+    let _ =
+        crate::webidl::v8_util::priv_call(scope, global, b"diting#g:installWindowOnHandlers", &[]);
+    let _ =
+        crate::webidl::v8_util::priv_call(scope, global, b"diting#g:installViewportAccessors", &[]);
     ensure_hidden_runtime_obj_store(scope, global);
 
     // Seed all 16 timing fields so `__diting_demote_own` bakes all 16 live
     // readonly getters onto `PerformanceTiming.prototype` backed by `liftSlot`.
     if let Some(perf) = prop_obj(scope, global, "performance") {
-        let target = call_global(scope, global, "__diting_liftSlot", &[perf.into()])
-            .and_then(as_obj)
-            .unwrap_or(perf);
+        let target = crate::webidl::runtime_shims::ensure_lift_slot(scope, perf);
         let timing = v8::Object::new(scope);
         let zero: Local<v8::Value> = v8::Number::new(scope, 0.0).into();
         for &k in TIMING_KEYS {
@@ -1196,19 +1196,21 @@ pub fn bake_diting_init_static(scope: &mut v8::PinScope<'_, '_>, global: Local<'
         set_prop(scope, target, "_timing", timing.into());
     }
 
-    for name in ["__diting_demote_own", "__diting_window_accessors"] {
-        if get_prop(scope, global, name).is_some_and(|v| v.is_function()) {
-            v8::tc_scope!(let tc, scope);
-            let _ = call_global(tc, global, name, &[]);
-        }
+    for key in [
+        &b"diting#g:demote_own"[..],
+        &b"diting#g:window_accessors"[..],
+    ] {
+        v8::tc_scope!(let tc, scope);
+        let _ = crate::webidl::v8_util::priv_call(tc, global, key, &[]);
     }
     hide_global_hide_list(scope, global);
     delete_global_props(scope, global, &["Deno", "__bootstrap"]);
 
-    if get_prop(scope, global, "__diting_reorder_window").is_some_and(|v| v.is_function()) {
+    {
         let fv = v8::Boolean::new(scope, false);
         v8::tc_scope!(let tc, scope);
-        let _ = call_global(tc, global, "__diting_reorder_window", &[fv.into()]);
+        let _ =
+            crate::webidl::v8_util::priv_call(tc, global, b"diting#g:reorder_window", &[fv.into()]);
     }
     install_enum_boundary_patch(scope, global);
 }
@@ -1237,21 +1239,29 @@ pub fn run_diting_init(
 
     if !already_baked {
         ensure_hidden_runtime_obj_store(scope, global);
-        let _ = call_global(scope, global, "__diting_installWindowOnHandlers", &[]);
-        let _ = call_global(scope, global, "__diting_installViewportAccessors", &[]);
+        let _ = crate::webidl::v8_util::priv_call(
+            scope,
+            global,
+            b"diting#g:installWindowOnHandlers",
+            &[],
+        );
+        let _ = crate::webidl::v8_util::priv_call(
+            scope,
+            global,
+            b"diting#g:installViewportAccessors",
+            &[],
+        );
     }
 
     // 2. Materialize dynamic hardware/screen/viewport persona (writes live ops)
-    let _ = call_global(scope, global, "__diting_setPersona", &[]);
+    let _ = crate::webidl::v8_util::priv_call(scope, global, b"diting#g:setPersona", &[]);
 
     // 3. Per-realm performance._noise, NavigationTiming, and memory seeding
     let t0 = js_date_now(scope, global) - (5.0 + (call_fp_rand(scope, global, 641) * 95.0).floor());
     let dcl = 60.0 + (call_fp_rand(scope, global, 642) * 540.0).floor();
     let load = dcl + 40.0 + (call_fp_rand(scope, global, 643) * 760.0).floor();
     if let Some(perf) = prop_obj(scope, global, "performance") {
-        let target = call_global(scope, global, "__diting_liftSlot", &[perf.into()])
-            .and_then(as_obj)
-            .unwrap_or(perf);
+        let target = crate::webidl::runtime_shims::ensure_lift_slot(scope, perf);
         let noise_n = js_math_random(scope, global) * 0.1;
         set_prop_f64(scope, target, "_noise", noise_n);
         let to_n = t0 + call_fp_rand(scope, global, 644) * 0.9;
@@ -1276,9 +1286,8 @@ pub fn run_diting_init(
             t0 + load,
         ];
         let baked_timing_slot = if already_baked {
-            prop_obj(scope, target, "_timing").and_then(|t_obj| {
-                call_global(scope, global, "__diting_liftSlot", &[t_obj.into()]).and_then(as_obj)
-            })
+            prop_obj(scope, target, "_timing")
+                .map(|t_obj| crate::webidl::runtime_shims::ensure_lift_slot(scope, t_obj))
         } else {
             None
         };
@@ -1325,16 +1334,22 @@ pub fn run_diting_init(
         hide_global_hide_list(scope, global);
         delete_global_props(scope, global, &["Deno", "__bootstrap"]);
         install_enum_boundary_patch(scope, global);
-        for name in ["__diting_demote_own", "__diting_window_accessors"] {
-            if get_prop(scope, global, name).is_some_and(|v| v.is_function()) {
-                v8::tc_scope!(let tc, scope);
-                let _ = call_global(tc, global, name, &[]);
-            }
+        for key in [
+            &b"diting#g:demote_own"[..],
+            &b"diting#g:window_accessors"[..],
+        ] {
+            v8::tc_scope!(let tc, scope);
+            let _ = crate::webidl::v8_util::priv_call(tc, global, key, &[]);
         }
-        if get_prop(scope, global, "__diting_reorder_window").is_some_and(|v| v.is_function()) {
+        {
             let fv = v8::Boolean::new(scope, freeze_unforgeables);
             v8::tc_scope!(let tc, scope);
-            let _ = call_global(tc, global, "__diting_reorder_window", &[fv.into()]);
+            let _ = crate::webidl::v8_util::priv_call(
+                tc,
+                global,
+                b"diting#g:reorder_window",
+                &[fv.into()],
+            );
         }
     } else if freeze_unforgeables {
         freeze_window_unforgeables(scope, global);

@@ -987,10 +987,10 @@ fn run_single_activation_behavior(
                 let hv = super::blob_form_d1e::v8_str(scope, &href);
                 let fl = v8::Boolean::new(scope, false);
                 let tr = v8::Boolean::new(scope, true);
-                let _ = super::blob_form_d1e::call_global(
+                let _ = super::v8_util::priv_call(
                     scope,
                     global,
-                    "__diting_locNav",
+                    b"diting#g:locNav",
                     &[hv.into(), fl.into(), tr.into()],
                 );
                 return;

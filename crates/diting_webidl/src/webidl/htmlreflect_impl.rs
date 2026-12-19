@@ -774,11 +774,10 @@ match tag {
                 out.set_index(scope, i as u32, it);
             }
             let global = scope.get_current_context().global(scope);
-            let mk = istr(scope, b"__diting_mkCollection");
-            if let Some(f) = global.get(scope, mk.into()).and_then(as_fn) {
-                if let Some(col) = f.call(scope, global.into(), &[out.into()]) {
-                    rv.set(col);
-                }
+            if let Some(col) =
+                super::v8_util::priv_call(scope, global, b"diting#g:mkCollection", &[out.into()])
+            {
+                rv.set(col);
             }
         }
         29 => rv.set(v8::Integer::new(scope, 0).into()),
@@ -1278,7 +1277,9 @@ fn run_show_picker(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>, is_s
                 .and_then(|n| get_prop(scope, n, "userActivation"))
                 .and_then(as_obj)
         })
-        .or_else(|| prop_obj(scope, global, "__diting_userActivation"));
+        .or_else(|| {
+            crate::webidl::v8_util::priv_get_obj(scope, global, b"diting#g:userActivation")
+        });
     let is_active = ua_obj
         .and_then(|u| get_prop(scope, u, "isActive"))
         .is_some_and(|v| v.boolean_value(scope));

@@ -25,8 +25,8 @@ crate::webidl::v8_util::ext_refs!(=>
 
 use super::v8_util::{
     as_arr, as_map, as_obj, idx_arr, idx_bool, idx_fn, idx_i32, idx_map, idx_obj, idx_str,
-    idx_str_lossy, prop_bool, prop_fn, prop_i32, prop_map, prop_obj, prop_str,
-    read_slot_arr as sp_state, set_prop_bool, set_prop_i32, webidl_cb,
+    idx_str_lossy, prop_bool, prop_fn, prop_i32, prop_obj, prop_str, read_slot_arr as sp_state,
+    set_prop_bool, set_prop_i32, webidl_cb,
 };
 
 pub use super::iframe_scripts_d1l::{decode_data_text_url_rust, decode_data_url_bytes_rust};
@@ -382,15 +382,17 @@ fn start_fetch_attempt(
     // in-flight or resolved Promise on the initial attempt instead of opening
     // a duplicate wire fetch for the same URL + CORS/credentials pair.
     let preloaded_p = if attempt == 0 {
-        prop_map(scope, global, "__diting_scriptPreloads").and_then(|map| {
-            let key = format!("{full_url}\0{mode_s}\0{cred_s}");
-            let kv = v8_str(scope, &key);
-            let hit = map.get(scope, kv.into()).filter(|v| v.is_object());
-            if hit.is_some() {
-                let _ = map.delete(scope, kv.into());
-            }
-            hit
-        })
+        crate::webidl::v8_util::priv_get_map(scope, global, b"diting#g:scriptPreloads").and_then(
+            |map| {
+                let key = format!("{full_url}\0{mode_s}\0{cred_s}");
+                let kv = v8_str(scope, &key);
+                let hit = map.get(scope, kv.into()).filter(|v| v.is_object());
+                if hit.is_some() {
+                    let _ = map.delete(scope, kv.into());
+                }
+                hit
+            },
+        )
     } else {
         None
     };
