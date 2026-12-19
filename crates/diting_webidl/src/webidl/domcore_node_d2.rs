@@ -468,7 +468,9 @@ pub(crate) fn maybe_mark_parser_script_started_before_mutation(
     if had_src || had_text {
         let tr = v8::Boolean::new(scope, true);
         set_prop(scope, el, "_ditingScriptStarted", tr.into());
-        let _ = crate::dom_host::with_dom_host_ref(scope, |h| h.mark_script_started(nid));
+        let _ = crate::dom_core::with_dom_core_and_tree(scope, |c, dom| {
+            c.mark_script_started(dom, nid)
+        });
     }
 }
 
@@ -916,8 +918,8 @@ pub(crate) fn node_text_content_set_elem_packed(
             s.to_rust_cow_lossy(scope, &mut text_buf)
         }
     };
-    let fast_ok = crate::dom_host::with_dom_host_ref(scope, |h| {
-        h.set_element_text_fast_checked(nid_i, &text_cow, &|cid| {
+    let fast_ok = crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
+        c.set_element_text_fast_checked(dom, h, nid_i, &text_cow, &|cid| {
             crate::dom_wrapper::wrapper_is_live(scope, cid)
         })
     })
@@ -991,8 +993,8 @@ pub(crate) fn node_text_content_set_impl(
                 Some(s) => s.to_rust_cow_lossy(scope, &mut text_buf),
                 None => std::borrow::Cow::Borrowed(""),
             };
-            let fast_ok = crate::dom_host::with_dom_host_ref(scope, |h| {
-                h.set_element_text_fast_checked(nid_i, &text_cow, &|cid| {
+            let fast_ok = crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
+                c.set_element_text_fast_checked(dom, h, nid_i, &text_cow, &|cid| {
                     crate::dom_wrapper::wrapper_is_live(scope, cid)
                 })
             })

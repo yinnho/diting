@@ -1,20 +1,14 @@
-//! MutationObserver engine semantics in Rust: the observer registry
-//! (registration order is delivery order), per-observer optioned matching
-//! (type gating, attributeFilter, subtree chain walk — native tree side),
-//! and the record queues. What stays in JS is the author-facing face only:
-//! the MutationObserver class object, record object construction (wrappers),
-//! and callback invocation at the microtask checkpoint.
-//!
-//! Chrome truths the shapes below pin: re-observing one target replaces its
-//! options (never stacks); disconnect drops both registration and queued
-//! records; observers whose effective oldValue gating agrees share one
-//! record instance (the JS drain dedups on (seq, effold)); a mutation
-//! matching several of one observer's targets delivers ONE record.
+//! MutationObserver engine semantics in Rust: observer registry, per-observer
+//! optioned matching, and record queues. Lives directly in `diting_webidl` on
+//! [`super::DomCore`] so mutations bypass `DomHost` completely.
 
 use std::cell::Cell;
 
-use diting_dom::NodeId;
-use diting_webidl::dom_host::{DomMoBatch, DomMoObserve, DomMoRecord};
+use diting_dom::{DomTree, NodeId};
+
+use crate::dom_host::{DomMoBatch, DomMoObserve, DomMoRecord};
+
+use super::DomCore;
 
 #[derive(Clone)]
 pub(crate) struct MoOptions {
@@ -34,9 +28,6 @@ pub(crate) struct MoTarget {
     transient: bool,
 }
 
-/// One queued mutation as one observer sees it: the mutation facts plus
-/// this observer's effective oldValue. `seq` orders mutations within a
-/// drain batch and keys cross-observer record sharing in JS.
 pub(crate) struct MoRecord {
     seq: u64,
     kind: &'static str,
@@ -57,15 +48,20 @@ pub(crate) struct MoObserver {
     dirty: bool,
 }
 
-pub(crate) struct MoRegistry {
-    /// Registration order — the spec's delivery order at the checkpoint.
+pub struct MoRegistry {
     pub(crate) observers: Vec<(u32, MoObserver)>,
     next_id: Cell<u32>,
     seq: Cell<u64>,
 }
 
+impl Default for MoRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MoRegistry {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             observers: Vec::new(),
             next_id: Cell::new(1),
@@ -89,23 +85,20 @@ fn into_dom_record(r: MoRecord) -> DomMoRecord {
     }
 }
 
-pub(super) fn mo_new(st: &super::JsState) -> i32 {
-    let reg = st.mo_registry.borrow();
+pub(crate) fn mo_new(core: &DomCore) -> i32 {
+    let reg = core.mo_registry.borrow();
     let id = reg.next_id.get();
     reg.next_id.set(id + 1);
     id as i32
 }
 
-/// Registers (or updates) one target on an observer and returns the live
-/// observer count so JS can mirror it as a fast-path gate cache (never read
-/// for semantics — Rust is the only matcher).
 const MAX_MO_OBSERVERS: usize = 2048;
 const MAX_MO_TARGETS_PER_OBSERVER: usize = 4096;
 const MAX_MO_QUEUE_PER_OBSERVER: usize = 16_384;
 const MAX_MO_FILTER_LEN: usize = 512;
 
-pub(super) fn mo_observe(st: &super::JsState, moid: u32, target: u32, opts: DomMoObserve) -> i32 {
-    let mut reg = st.mo_registry.borrow_mut();
+pub(crate) fn mo_observe(core: &DomCore, moid: u32, target: u32, opts: DomMoObserve) -> i32 {
+    let mut reg = core.mo_registry.borrow_mut();
     let attribute_filter = opts.attribute_filter.map(|mut list| {
         list.truncate(MAX_MO_FILTER_LEN);
         list
@@ -158,24 +151,21 @@ pub(super) fn mo_observe(st: &super::JsState, moid: u32, target: u32, opts: DomM
             transient: false,
         });
     }
-    st.has_mo.set(!reg.observers.is_empty());
+    core.has_mo.set(!reg.observers.is_empty());
     reg.observers.len() as i32
 }
 
-/// Drops registration AND queued records (Chrome empties the queue on
-/// disconnect: takeRecords returns [] and no late callback fires).
-pub(super) fn mo_disconnect(st: &super::JsState, moid: u32) -> i32 {
-    let mut reg = st.mo_registry.borrow_mut();
+pub(crate) fn mo_disconnect(core: &DomCore, moid: u32) -> i32 {
+    let mut reg = core.mo_registry.borrow_mut();
     reg.observers.retain(|(id, _)| *id != moid);
-    st.has_mo.set(!reg.observers.is_empty());
+    core.has_mo.set(!reg.observers.is_empty());
     reg.observers.len() as i32
 }
 
-/// One mutation, matched and queued for every interested observer directly
-/// from typed Rust slices (zero CSV serialization / `_OPS` overhead).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn mo_notify(
-    st: &super::JsState,
+pub(crate) fn mo_notify(
+    core: &DomCore,
+    dom: &DomTree,
     kind: &str,
     target: u32,
     added: &[i32],
@@ -185,9 +175,6 @@ pub(super) fn mo_notify(
     prev: i32,
     next: i32,
 ) -> bool {
-    let Some(dom) = st.dom.as_ref() else {
-        return false;
-    };
     let target = NodeId::new(target);
     let added_ids: Vec<NodeId> = added
         .iter()
@@ -208,7 +195,7 @@ pub(super) fn mo_notify(
         _ => "childList",
     };
     mo_emit(
-        st,
+        core,
         dom,
         kind_static,
         target,
@@ -221,17 +208,10 @@ pub(super) fn mo_notify(
     )
 }
 
-/// The matching/queueing core, shared by the op crossing above (composite
-/// mutations the JS orchestrates — fragment inserts, whole-list swaps) and
-/// by the mutation ops themselves (ops/dom_cmds.rs), which emit inline in
-/// the same crossing as the tree change. `old` is the pre-mutation value
-/// the mutation site captured; the per-observer oldValue gating decides
-/// which queues actually carry it. Returns whether anyone matched — the
-/// caller's microtask-arming decision.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn mo_emit(
-    st: &super::JsState,
-    dom: &diting_dom::DomTree,
+    core: &DomCore,
+    dom: &DomTree,
     kind_static: &'static str,
     target: NodeId,
     added: &[NodeId],
@@ -242,7 +222,7 @@ pub(crate) fn mo_emit(
     next: Option<NodeId>,
 ) -> bool {
     mo_emit_with_ns(
-        st,
+        core,
         dom,
         kind_static,
         target,
@@ -258,8 +238,8 @@ pub(crate) fn mo_emit(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn mo_emit_with_ns(
-    st: &super::JsState,
-    dom: &diting_dom::DomTree,
+    core: &DomCore,
+    dom: &DomTree,
     kind_static: &'static str,
     target: NodeId,
     added: &[NodeId],
@@ -270,10 +250,10 @@ pub(crate) fn mo_emit_with_ns(
     prev: Option<NodeId>,
     next: Option<NodeId>,
 ) -> bool {
-    if !st.has_mo.get() {
+    if !core.has_mo.get() {
         return false;
     }
-    let mut reg = st.mo_registry.borrow_mut();
+    let mut reg = core.mo_registry.borrow_mut();
     if reg.observers.is_empty() {
         return false;
     }
@@ -417,49 +397,13 @@ fn flush_drain_reg(reg: &mut MoRegistry) -> Vec<DomMoBatch> {
     out
 }
 
-/// The microtask checkpoint drain: every observer's queue in registration
-/// order as plain Rust DTOs (zero JSON serialization).
-pub(super) fn mo_flush_drain(st: &super::JsState) -> Vec<DomMoBatch> {
-    let mut reg = st.mo_registry.borrow_mut();
+pub(crate) fn mo_flush_drain(core: &DomCore) -> Vec<DomMoBatch> {
+    let mut reg = core.mo_registry.borrow_mut();
     flush_drain_reg(&mut reg)
 }
 
-/// Compact layout/scroll/viewport stamp for internal IO/RO recheck gating.
-/// Empty when layout is burst-borrowed or screenshot layout state is absent
-/// (callers treat empty as "always re-evaluate").
-pub(super) fn observer_geom_stamp(st: &super::JsState) -> String {
-    #[cfg(feature = "screenshot")]
-    {
-        st.geom_stamp_observed.set(true);
-        if st.layout_burst_borrowed.get() {
-            return String::new();
-        }
-        let (le, sg) = st
-            .dom
-            .as_ref()
-            .map(|d| (d.layout_epoch(), d.scroll_gen()))
-            .unwrap_or((0, 0));
-        let lr = st.layout_rev.get();
-        let (sx, sy) = st.scroll_offset;
-        let (vw, vh) = st.viewport;
-        format!(
-            "{le}:{lr}:{sg}:{}:{}:{}:{}",
-            sx.to_bits(),
-            sy.to_bits(),
-            vw.to_bits(),
-            vh.to_bits()
-        )
-    }
-    #[cfg(not(feature = "screenshot"))]
-    {
-        let _ = st;
-        String::new()
-    }
-}
-
-/// takeRecords: synchronous drain of one observer's queue as plain Rust DTOs.
-pub(super) fn mo_take_records(st: &super::JsState, moid: u32) -> Vec<DomMoRecord> {
-    let mut reg = st.mo_registry.borrow_mut();
+pub(crate) fn mo_take_records(core: &DomCore, moid: u32) -> Vec<DomMoRecord> {
+    let mut reg = core.mo_registry.borrow_mut();
     let Some((_, obs)) = reg.observers.iter_mut().find(|(id, _)| *id == moid) else {
         return Vec::new();
     };
@@ -482,11 +426,11 @@ mod tests {
         let dom = diting_dom::parse_html("<html><body><div id='a'></div></body></html>");
         let root = dom.query_selector("html").unwrap().unwrap();
         let div = dom.query_selector("#a").unwrap().unwrap();
-        let gs = super::super::JsState::new();
+        let core = DomCore::new();
 
         {
-            let mut reg = gs.mo_registry.borrow_mut();
-            gs.has_mo.set(true);
+            let mut reg = core.mo_registry.borrow_mut();
+            core.has_mo.set(true);
             reg.observers.push((
                 1,
                 MoObserver {
@@ -531,9 +475,8 @@ mod tests {
             ));
         }
 
-        // First matching mutation sets signal-only #1 dirty (but not #2 because filter is "style").
         assert!(mo_emit(
-            &gs,
+            &core,
             &dom,
             "attributes",
             div,
@@ -544,9 +487,8 @@ mod tests {
             None,
             None
         ));
-        // Second identical mutation: #1 is already dirty and #2 doesn't match -> returns false (skips arming!).
         assert!(!mo_emit(
-            &gs,
+            &core,
             &dom,
             "attributes",
             div,
@@ -558,14 +500,13 @@ mod tests {
             None
         ));
         {
-            let reg = gs.mo_registry.borrow();
+            let reg = core.mo_registry.borrow();
             assert!(reg.observers[0].1.dirty);
             assert!(reg.observers[0].1.queue.is_empty());
             assert!(!reg.observers[1].1.dirty);
         }
-        // Matching style mutation dirties #2 without allocating records.
         assert!(mo_emit(
-            &gs,
+            &core,
             &dom,
             "attributes",
             div,
@@ -576,10 +517,7 @@ mod tests {
             None,
             None
         ));
-        let drained = {
-            let mut reg = gs.mo_registry.borrow_mut();
-            flush_drain_reg(&mut reg)
-        };
+        let drained = mo_flush_drain(&core);
         assert_eq!(
             drained,
             vec![
@@ -595,14 +533,9 @@ mod tests {
                 },
             ]
         );
-        // Draining resets dirty flags so another drain is empty, and a fresh mutation fires again.
-        let drained2 = {
-            let mut reg = gs.mo_registry.borrow_mut();
-            flush_drain_reg(&mut reg)
-        };
-        assert!(drained2.is_empty());
+        assert!(mo_flush_drain(&core).is_empty());
         assert!(mo_emit(
-            &gs,
+            &core,
             &dom,
             "childList",
             div,
@@ -613,58 +546,13 @@ mod tests {
             None,
             None
         ));
-        let drained3 = {
-            let mut reg = gs.mo_registry.borrow_mut();
-            flush_drain_reg(&mut reg)
-        };
         assert_eq!(
-            drained3,
+            mo_flush_drain(&core),
             vec![DomMoBatch {
                 moid: 1,
                 signal_only: true,
                 records: Vec::new(),
             }]
         );
-    }
-
-    #[cfg(feature = "screenshot")]
-    #[test]
-    fn observer_geom_stamp_tracks_layout_paint_scroll_and_burst() {
-        let dom = diting_dom::parse_html("<html><body><div id='a'></div></body></html>");
-        let div = dom.query_selector("#a").unwrap().unwrap();
-        let mut gs = super::super::JsState::new();
-        gs.dom = Some(dom);
-
-        let s0 = observer_geom_stamp(&gs);
-        assert!(!s0.is_empty());
-
-        // Detached node creation does not change layout_epoch / layout_rev / scroll_gen.
-        let detached = gs
-            .dom
-            .as_ref()
-            .unwrap()
-            .new_node(diting_dom::NodeData::Text {
-                contents: "x".into(),
-            });
-        assert_eq!(observer_geom_stamp(&gs), s0);
-
-        // Connected insertion bumps layout_epoch -> stamp changes.
-        gs.dom.as_ref().unwrap().append_child(div, detached);
-        let s1 = observer_geom_stamp(&gs);
-        assert_ne!(s1, s0);
-
-        // Paint-only / layout invalidation bumps layout_rev -> stamp changes.
-        gs.drop_paint_only();
-        let s2 = observer_geom_stamp(&gs);
-        assert_ne!(s2, s1);
-
-        // Element scroll bumps scroll_gen -> stamp changes.
-        gs.dom.as_ref().unwrap().set_node_scroll(div, 0.0, 42.0);
-        let s3 = observer_geom_stamp(&gs);
-        assert_ne!(s3, s2);
-
-        // Burst-borrowed layout returns empty stamp (disables skip).
-        gs.layout_burst_borrowed.set(true);
-        assert!(observer_geom_stamp(&gs).is_empty());
     }
 }

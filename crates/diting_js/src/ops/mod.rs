@@ -46,8 +46,6 @@ mod fetch_stream;
 mod fetch_walk;
 mod fonts;
 pub(crate) mod http_cache;
-mod mo;
-mod named_reg;
 mod props;
 mod text_geom;
 mod webmcp;
@@ -250,10 +248,7 @@ pub fn our_decls() -> Vec<diting_runtime::op_reg::OpDecl> {
 
 mod console;
 mod dom;
-mod dom_cmds;
-mod dom_cmds_scan;
 mod dom_host_impl;
-mod dom_scan;
 pub(crate) use dom_host_impl::JsDomHost;
 mod dom_state;
 mod dom_style;

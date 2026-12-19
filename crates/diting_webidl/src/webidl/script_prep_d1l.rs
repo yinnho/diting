@@ -960,8 +960,8 @@ webidl_cb!(fn cb_prepare_inserted_script(scope, args) {
             {
                 set_prop_bool(scope, script, "_ditingScriptStarted", true);
                 if let Some(nid_i) = nid.int32_value(scope) {
-                    let _ = crate::dom_host::with_dom_host_ref(scope, |h| {
-                        h.mark_script_started(nid_i)
+                    let _ = crate::dom_core::with_dom_core_and_tree(scope, |c, dom| {
+                        c.mark_script_started(dom, nid_i)
                     });
                 }
                 let cb = mk_fn(scope, cb_sp_microtask_err, "", 0, script.into());
@@ -991,7 +991,9 @@ webidl_cb!(fn cb_prepare_inserted_script(scope, args) {
             return;
         }
         if let Some(nid_i) = nid.int32_value(scope) {
-            let _ = crate::dom_host::with_dom_host_ref(scope, |h| h.mark_script_started(nid_i));
+            let _ = crate::dom_core::with_dom_core_and_tree(scope, |c, dom| {
+                c.mark_script_started(dom, nid_i)
+            });
         }
         attr_src_opt.clone()
     } else {
@@ -1002,8 +1004,8 @@ webidl_cb!(fn cb_prepare_inserted_script(scope, args) {
             {
                 set_prop_bool(scope, script, "_ditingScriptStarted", true);
                 if let Some(nid_i) = nid.int32_value(scope) {
-                    let _ = crate::dom_host::with_dom_host_ref(scope, |h| {
-                        h.mark_script_started(nid_i)
+                    let _ = crate::dom_core::with_dom_core_and_tree(scope, |c, dom| {
+                        c.mark_script_started(dom, nid_i)
                     });
                 }
             }

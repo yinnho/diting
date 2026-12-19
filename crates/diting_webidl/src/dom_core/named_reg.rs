@@ -24,6 +24,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use diting_dom::diting_html5ever;
 use diting_dom::tree::NodeId;
 use diting_dom::{DomTree, NodeData};
 

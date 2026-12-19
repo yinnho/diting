@@ -1242,10 +1242,8 @@ pub(crate) fn mutate_dom_and_invalidate_epoch(
     f: impl FnOnce(DirectDom<'_>) -> Option<bool>,
 ) {
     let conn = with_dom_tree_ref(scope, f).flatten();
-    let _ = crate::dom_host::with_dom_host_ref(scope, |h| {
-        if let Some(c) = conn {
-            h.invalidate_layout(c);
-        }
-        h.bump_mutation_epoch();
-    });
+    if let Some(c) = conn {
+        let _ = crate::dom_host::with_dom_host_ref(scope, |h| h.invalidate_layout(c));
+    }
+    let _ = crate::dom_core::with_dom_core_ref(scope, |c| c.bump_mutation_epoch());
 }

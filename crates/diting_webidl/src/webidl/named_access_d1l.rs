@@ -26,7 +26,7 @@ use super::v8_util::{
     as_arr, as_map, as_obj, idx_bool, idx_i32, idx_map, idx_obj, idx_set, prop_i32, prop_obj,
     read_slot_arr as na_state, set_prop_bool, webidl_cb,
 };
-use crate::dom_host::with_dom_host_ref;
+use crate::dom_core::with_dom_core_and_tree;
 
 fn named_query(
     scope: &mut v8::PinScope<'_, '_>,
@@ -34,7 +34,7 @@ fn named_query(
     doc: bool,
 ) -> Vec<(i32, bool)> {
     let name_s = name.to_rust_string_lossy(scope);
-    with_dom_host_ref(scope, |h| h.named_lookup_ex(&name_s, doc)).unwrap_or_default()
+    with_dom_core_and_tree(scope, |c, dom| c.named_lookup_ex(dom, &name_s, doc)).unwrap_or_default()
 }
 
 fn named_unbox<'s>(
@@ -431,7 +431,9 @@ fn named_sync_batch(
     if clean_names.is_empty() {
         return;
     }
-    let Some(res) = with_dom_host_ref(scope, |h| h.named_resolve_batch(&clean_names)) else {
+    let Some(res) =
+        with_dom_core_and_tree(scope, |c, dom| c.named_resolve_batch(dom, &clean_names))
+    else {
         return;
     };
     for (name_v, item) in clean_vals.into_iter().zip(res) {
@@ -476,7 +478,7 @@ webidl_cb!(fn cb_named_boot(scope, args) {
     let tv = v8::Boolean::new(scope, true);
     st.set_index(scope, 3, tv.into());
     v8::tc_scope!(let tc, scope);
-    let Some((w, d)) = with_dom_host_ref(tc, |h| h.named_prime()) else {
+    let Some((w, d)) = with_dom_core_and_tree(tc, |c, dom| c.named_prime(dom)) else {
         return;
     };
     let all = v8::Array::new(tc, (w.len() + d.len()) as i32);

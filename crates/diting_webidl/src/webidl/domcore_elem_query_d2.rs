@@ -800,7 +800,11 @@ webidl_cb!(fn cb_el_insert_adj_html(scope, args) {
         return;
     };
     let html_s = html_js.to_rust_string_lossy(scope);
-    if with_dom_host(scope, |h| h.set_inner_html(holder_nid_i, &html_s, false)).is_none() {
+    if crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
+        c.set_inner_html(dom, h, holder_nid_i, &html_s, false)
+    })
+    .is_none()
+    {
         return;
     }
     let child_i32s = crate::dom_direct::with_dom_tree(scope, |h| {

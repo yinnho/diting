@@ -1088,3 +1088,76 @@ pub(super) fn registered_prop_names_impl(gs: &JsState) -> Vec<String> {
     let _guard = diting_css::props::PropsScopeGuard::enter(sheet_snap.as_ref(), &reg_props);
     diting_css::props::registered_prop_names()
 }
+
+/// Compact layout/scroll/viewport stamp for internal IO/RO recheck gating.
+/// Empty when layout is burst-borrowed or screenshot layout state is absent
+/// (callers treat empty as "always re-evaluate").
+pub(super) fn observer_geom_stamp(st: &JsState) -> String {
+    #[cfg(feature = "screenshot")]
+    {
+        st.geom_stamp_observed.set(true);
+        if st.layout_burst_borrowed.get() {
+            return String::new();
+        }
+        let (le, sg) = st
+            .dom
+            .as_ref()
+            .map(|d| (d.layout_epoch(), d.scroll_gen()))
+            .unwrap_or((0, 0));
+        let lr = st.layout_rev.get();
+        let (sx, sy) = st.scroll_offset;
+        let (vw, vh) = st.viewport;
+        format!(
+            "{le}:{lr}:{sg}:{}:{}:{}:{}",
+            sx.to_bits(),
+            sy.to_bits(),
+            vw.to_bits(),
+            vh.to_bits()
+        )
+    }
+    #[cfg(not(feature = "screenshot"))]
+    {
+        let _ = st;
+        String::new()
+    }
+}
+
+#[cfg(all(test, feature = "screenshot"))]
+mod observer_geom_stamp_tests {
+    use super::*;
+
+    #[test]
+    fn observer_geom_stamp_tracks_layout_paint_scroll_and_burst() {
+        let dom = diting_dom::parse_html("<html><body><div id='a'></div></body></html>");
+        let div = dom.query_selector("#a").unwrap().unwrap();
+        let mut gs = JsState::new();
+        gs.dom = Some(dom);
+
+        let s0 = observer_geom_stamp(&gs);
+        assert!(!s0.is_empty());
+
+        let detached = gs
+            .dom
+            .as_ref()
+            .unwrap()
+            .new_node(diting_dom::NodeData::Text {
+                contents: "x".into(),
+            });
+        assert_eq!(observer_geom_stamp(&gs), s0);
+
+        gs.dom.as_ref().unwrap().append_child(div, detached);
+        let s1 = observer_geom_stamp(&gs);
+        assert_ne!(s1, s0);
+
+        gs.drop_paint_only();
+        let s2 = observer_geom_stamp(&gs);
+        assert_ne!(s2, s1);
+
+        gs.dom.as_ref().unwrap().set_node_scroll(div, 0.0, 42.0);
+        let s3 = observer_geom_stamp(&gs);
+        assert_ne!(s3, s2);
+
+        gs.layout_burst_borrowed.set(true);
+        assert!(observer_geom_stamp(&gs).is_empty());
+    }
+}

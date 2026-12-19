@@ -25,7 +25,6 @@ use super::htmlelem_core_d2::{
 };
 use super::svg_values_d1q::{svg_dacc, svg_dmth, svg_proto, svg_throw_dom, svg_throw_type};
 use super::v8_util::webidl_cb;
-use crate::dom_host::with_dom_host_ref;
 
 crate::webidl::v8_util::ext_refs!(=>
     cb_doc_frag_ctor, cb_frag_by_id, cb_frag_clone_node, cb_doctype_ctor, cb_doctype_get,
@@ -133,7 +132,9 @@ webidl_cb!(fn cb_frag_clone_node(scope, args, mut rv) {
             return;
         }
         let nid_i = a1.int32_value(scope).unwrap_or(-1);
-        if let Some(cn_nid) = with_dom_host_ref(scope, |h| h.clone_node(nid_i, deep)) {
+        if let Some(cn_nid) =
+            crate::dom_core::with_dom_core_and_tree(scope, |c, dom| c.clone_node(dom, nid_i, deep))
+        {
             if cn_nid >= 0 {
                 let c = wrap_nid_fast(scope, global, cn_nid);
                 if deep && c.boolean_value(scope) {
@@ -488,8 +489,9 @@ fn set_sr_html_and_notify(
     if let Some(nid_i) = nid_i32(scope, this) {
         let allow_dsd = cmd_name == "set_html_unsafe";
         let sv_rust = sv.to_rust_string_lossy(scope);
-        if let Some(hw) = with_dom_host_ref(scope, |h| h.set_inner_html(nid_i, &sv_rust, allow_dsd))
-        {
+        if let Some(hw) = crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
+            c.set_inner_html(dom, h, nid_i, &sv_rust, allow_dsd)
+        }) {
             if !hw.sc.is_empty() {
                 enqueue_slotchange_i32s(scope, global, &hw.sc);
             }

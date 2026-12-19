@@ -357,8 +357,8 @@ unsafe extern "C" fn fast_tt_node_text_content_set(
                         crate::dom_wrapper::v8_str_ascii_fast(isolate, s, &mut buf)
                     {
                         let addr = isolate as *const v8::Isolate as usize;
-                        if crate::dom_host::with_dom_host_by_addr(addr, |h| {
-                            h.set_element_text_fast_checked(nid, text_str, &|cid| {
+                        if crate::dom_core::with_dom_core_tree_host_by_addr(addr, |c, dom, h| {
+                            c.set_element_text_fast_checked(dom, h, nid, text_str, &|cid| {
                                 crate::dom_wrapper::wrapper_is_live_by_addr(addr, cid)
                             })
                         }) == Some(true)
@@ -699,7 +699,9 @@ fn mark_script_blocked(
     if let Some(nid_i) = crate::dom_wrapper::dom_node_nid_unwrapped(scope, script).or_else(|| {
         crate::dom_wrapper::dom_node_nid_opt(scope, script).and_then(|v| v.int32_value(scope))
     }) {
-        let _ = crate::dom_host::with_dom_host_ref(scope, |h| h.mark_script_started(nid_i));
+        let _ = crate::dom_core::with_dom_core_and_tree(scope, |c, dom| {
+            c.mark_script_started(dom, nid_i)
+        });
     }
 }
 

@@ -438,8 +438,8 @@ webidl_cb!(pub(super) fn cb_range_method(scope, global, args, mut rv) {
                 let ctx_nid = ctx_el
                     .and_then(|el| crate::dom_wrapper::dom_node_nid(scope, el));
                 if let Some(target_i) = nid.int32_value(scope) {
-                    let _ = crate::dom_host::with_dom_host_ref(scope, |h| {
-                        h.set_contextual_fragment(target_i, ctx_nid, &html)
+                    let _ = crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
+                        c.set_contextual_fragment(dom, h, target_i, ctx_nid, &html)
                     });
                 }
             }

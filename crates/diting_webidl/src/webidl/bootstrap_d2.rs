@@ -50,24 +50,14 @@ pub(crate) fn current_mutation_epoch(
     scope: &mut v8::PinScope<'_, '_>,
     _global: Local<'_, v8::Object>,
 ) -> f64 {
-    if let Some(ep) = crate::dom_host::with_dom_host_ref(scope, |h| h.mutation_epoch()) {
-        return ep as f64;
-    }
-    crate::realm_state::with_active_realm_ref(scope, |r| r.fallback_mutation_epoch.get())
-        .unwrap_or(0) as f64
+    crate::dom_core::with_dom_core_ref(scope, |c| c.mutation_epoch()).unwrap_or(0) as f64
 }
 
 pub(crate) fn bump_mutation_epoch(
     scope: &mut v8::PinScope<'_, '_>,
     _global: Local<'_, v8::Object>,
 ) {
-    if crate::dom_host::with_dom_host_ref(scope, |h| h.bump_mutation_epoch()).is_some() {
-        return;
-    }
-    let _ = crate::realm_state::with_active_realm_ref(scope, |r| {
-        r.fallback_mutation_epoch
-            .set(r.fallback_mutation_epoch.get().wrapping_add(1));
-    });
+    let _ = crate::dom_core::with_dom_core_ref(scope, |c| c.bump_mutation_epoch());
 }
 
 webidl_cb!(fn cb_scrollbar_hit(scope, args, mut rv) {

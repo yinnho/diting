@@ -271,35 +271,25 @@ pub struct DomDetachedHtmlResult {
     pub quirks: bool,
 }
 
-/// Direct Rust-side stateful DOM, layout, style, Custom Elements, and
-/// MutationObserver host installed on each browser realm.
+/// Direct Rust-side Layout, Style, Document, Font, and Stylesheet host bridge
+/// installed on each browser realm.
 ///
-/// Pure `DomTree` reads, traversals, node allocations, selector queries, and
-/// HTML serialization bypass this trait completely via [`crate::dom_direct`].
+/// Pure `DomTree` reads, traversals, node allocations, selector queries, HTML
+/// serialization, MutationObserver, Custom Elements, Named Access, and tree/
+/// attribute/text/innerHTML mutations bypass this trait completely via
+/// [`crate::dom_direct`] and [`crate::dom_core::DomCore`].
 pub trait DomHost {
-    // --- Stateful scroll, layout invalidation, mutation-epoch & MO guard ---
+    // --- Stateful scroll, layout invalidation, & CSP hooks ---
     fn scroll_x(&self, nid: i32, is_root: bool) -> f64;
     fn scroll_y(&self, nid: i32, is_root: bool) -> f64;
     fn set_scroll_axis(&self, nid: i32, is_root: bool, y_axis: bool, val: f64) -> bool;
+    fn has_layout_observers(&self) -> bool;
     fn invalidate_layout(&self, connected: bool);
-    fn mutation_epoch(&self) -> u64;
-    fn bump_mutation_epoch(&self);
-    fn has_mutation_observers(&self) -> bool;
+    fn invalidate_set_attr_layout(&self, nid: i32, name: &str, value: &str, ns: &str);
+    fn invalidate_remove_attr_layout(&self, nid: i32, name: &str, has_ns: bool);
+    fn add_meta_csp(&self, content: &str);
+    fn has_csp(&self) -> bool;
     fn document_url(&self) -> String;
-
-    // --- Stateful mutations (layout/MO/CE/named invalidation) ---
-    fn set_attribute(&self, nid: i32, name: &str, value: &str, ns: &str) -> DomAttrWrite;
-    fn remove_attribute(&self, nid: i32, name: &str, has_ns: bool, ns: &str) -> DomAttrWrite;
-    fn set_text_content(&self, nid: i32, text: &str) -> bool;
-    fn set_element_text_fast(&self, nid: i32, text: &str) -> bool;
-    fn set_element_text_fast_checked(
-        &self,
-        nid: i32,
-        text: &str,
-        _is_live: &dyn Fn(i32) -> bool,
-    ) -> bool {
-        self.set_element_text_fast(nid, text)
-    }
     fn has_css_anim_or_transition(&self) -> bool {
         true
     }
@@ -342,20 +332,6 @@ pub trait DomHost {
     fn scrollbar_hit(&self, nid: i32, x: f32, y: f32, ivp: &str) -> Option<(u8, f64)>;
     fn text_elem_rects(&self, is_text: bool, nid: i32, from: u32, to: u32)
         -> Option<Vec<[f64; 4]>>;
-    fn set_contextual_fragment(&self, target: i32, ctx: Option<i32>, html: &str) -> DomHtmlWrite;
-    fn parse_detached_html(
-        &self,
-        target: i32,
-        html: &str,
-        allow_dsd: bool,
-    ) -> Option<DomDetachedHtmlResult>;
-
-    // --- Direct tree-mutation scans ---
-    fn scan_append(&self, parent: i32, child: i32, batch: bool) -> DomScanPayload;
-    fn scan_insert_before(&self, new_node: i32, ref_node: i32, batch: bool) -> DomScanPayload;
-    fn scan_remove(&self, child: i32, expected_parent: i32, batch: bool) -> Option<DomScanPayload>;
-    fn scan_subtree(&self, nid: i32) -> DomScanPayload;
-    fn append_fragment_bulk(&self, parent: i32, frag: i32) -> Option<DomBulkInsertResult>;
 
     // --- Style & geometry fast paths (zero JSON) ---
     fn computed_style_prop(&self, nid: i32, arg2: &str) -> String;
@@ -371,13 +347,8 @@ pub trait DomHost {
     fn observer_geom_stamp(&self) -> String;
     fn stylesheet_epoch(&self) -> u64;
     fn anim_candidate_selectors(&self) -> Option<(String, String)>;
-    fn append_child_detached_fast(&self, _parent: i32, _child: i32, _allow_reparent: bool) -> bool {
-        false
-    }
 
-    // --- Stateful clone/HTML write/document metadata ---
-    fn clone_node(&self, nid: i32, deep: bool) -> i32;
-    fn set_inner_html(&self, nid: i32, html: &str, allow_dsd: bool) -> DomHtmlWrite;
+    // --- Document metadata & parser stream ---
     fn document_referrer(&self) -> String;
     fn document_base_url(&self) -> String;
     fn document_encoding(&self) -> String;
@@ -386,22 +357,6 @@ pub trait DomHost {
     fn document_write(&self, html: &str) -> Vec<(i32, i32)>;
     fn document_write_reset(&self);
     fn current_script_nid(&self) -> i32;
-    fn mark_script_started(&self, nid: i32) -> bool;
-
-    // --- Typed Named Access ---
-    fn named_lookup(&self, name: &str) -> Vec<i32>;
-    fn named_lookup_ex(&self, name: &str, doc: bool) -> Vec<(i32, bool)>;
-    fn named_prime(&self) -> (Vec<String>, Vec<String>);
-    fn named_resolve_batch(&self, names: &[String]) -> Vec<DomNamedBatchItem>;
-
-    // --- Typed Custom Elements state ---
-    fn ce_registry_alloc(&self) -> u32;
-    fn ce_define_observed(&self, rid: u32, name: &str, observed: &[String]);
-    fn ce_query(&self, nid: i32) -> (bool, bool, u32);
-    fn ce_mark(&self, nid: i32, upgraded: bool, connected: bool, rid: Option<u32>);
-    fn ce_bind(&self, nid: i32, rid: u32);
-    fn ce_bind_query(&self, nid: i32) -> i64;
-    fn ce_upgrade_attrs(&self, nid: i32) -> Vec<(String, String, Option<String>)>;
 
     // --- Typed CSS custom & registered properties ---
     fn dom_custom_prop(&self, nid: i32, name: &str) -> String;
@@ -411,48 +366,17 @@ pub trait DomHost {
     fn registered_prop_info(&self, name: &str) -> Option<(String, bool, String)>;
     fn registered_prop_names(&self) -> Vec<String>;
 
-    // --- Typed hot geometry, text, script-ctx & MutationObserver bridges (Wave 6C) ---
+    // --- Typed hot geometry, text & script-ctx bridges ---
     fn local_geom(&self, nid: i32) -> Option<[f64; 10]>;
     fn inner_text(&self, nid: i32) -> Option<String>;
     fn push_script_ctx(&self, base_url: &str, nonce: &str);
     fn pop_script_ctx(&self);
     fn register_script_ctx(&self, url: &str, base_url: &str, nonce: &str);
-    fn mo_new(&self) -> i32;
-    fn mo_observe(&self, moid: u32, target: u32, opts: DomMoObserve) -> i32;
-    fn mo_disconnect(&self, moid: u32) -> i32;
-    #[allow(clippy::too_many_arguments)]
-    fn mo_notify(
-        &self,
-        kind: &str,
-        target: u32,
-        added: &[i32],
-        removed: &[i32],
-        attr_name: Option<&str>,
-        old_value: Option<&str>,
-        prev: i32,
-        next: i32,
-    ) -> bool;
-    fn mo_flush_drain(&self) -> Vec<DomMoBatch>;
-    fn mo_take_records(&self, moid: u32) -> Vec<DomMoRecord>;
 }
 
 /// Shared trait-object handle stored on each realm's `RealmSlots` and mirrored
 /// in the thread-local active-realm slot.
 pub type DomHostHandle = Rc<dyn DomHost>;
-
-/// Zero-`Rc`-clone, zero-`CallbackScope` fast path for V8 Fast API callbacks
-/// that hold an isolate address (`options.isolate_unchecked()`).
-#[inline]
-pub(crate) fn with_dom_host_by_addr<R>(
-    addr: usize,
-    f: impl FnOnce(&dyn DomHost) -> R,
-) -> Option<R> {
-    crate::realm_state::with_active_realm_addr(addr, |st| {
-        let guard = st.dom_host.borrow();
-        guard.as_ref().map(|h| f(h.as_ref()))
-    })
-    .flatten()
-}
 
 /// Zero-`Rc`-clone fast path for short, non-reentrant [`DomHost`] queries and
 /// pure-Rust mutations that never invoke JS or re-enter V8.

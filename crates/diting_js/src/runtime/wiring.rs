@@ -784,7 +784,7 @@ impl JsRuntime {
         }
         {
             let gs = self.state.borrow();
-            let mut started = gs.already_started_scripts.borrow_mut();
+            let mut started = gs.dom_core.already_started_scripts.borrow_mut();
             if let Some(dom) = gs.dom.as_ref() {
                 for &nid in nids {
                     let node_id = diting_dom::NodeId::new(nid);

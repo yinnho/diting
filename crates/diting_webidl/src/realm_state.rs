@@ -7,7 +7,7 @@
 //! `DomHost`, and worker/worklet registries.
 
 use std::any::Any;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use diting_runtime::vm::{
@@ -16,6 +16,7 @@ use diting_runtime::vm::{
 };
 
 use crate::arena::NativeArena;
+use crate::dom_core::DomCore;
 use crate::dom_host::DomHostHandle;
 use crate::dom_wrapper::DomWrapperTable;
 use crate::webidl::css_decl_d1h::CssDeclState;
@@ -27,13 +28,13 @@ use crate::webidl::worklet_d2::WorkletRegistry;
 /// All WebIDL/DOM per-realm state owned by one browsing-context `Vm`.
 pub struct WebidlRealmState {
     pub(crate) dom_tree: RefCell<Option<diting_dom::DomTree>>,
+    pub(crate) dom_core: RefCell<Rc<DomCore>>,
     pub(crate) dom_host: RefCell<Option<DomHostHandle>>,
     pub(crate) dom_wrappers: Rc<RefCell<DomWrapperTable>>,
     pub(crate) headers: RefCell<NativeArena<HeadersState>>,
     pub(crate) headers_iters: RefCell<NativeArena<HeadersIterState>>,
     pub(crate) urls: RefCell<NativeArena<UrlComponents>>,
     pub(crate) css_decls: RefCell<NativeArena<CssDeclState>>,
-    pub(crate) fallback_mutation_epoch: Cell<u64>,
     pub(crate) worker_modules: RefCell<Option<Rc<RefCell<WorkerModuleRegistry>>>>,
     pub(crate) worklets: RefCell<Option<Rc<RefCell<WorkletRegistry>>>>,
 }
@@ -48,16 +49,20 @@ impl WebidlRealmState {
     pub fn new() -> Self {
         Self {
             dom_tree: RefCell::new(None),
+            dom_core: RefCell::new(Rc::new(DomCore::new())),
             dom_host: RefCell::new(None),
             dom_wrappers: Rc::new(RefCell::new(DomWrapperTable::new())),
             headers: RefCell::new(NativeArena::new()),
             headers_iters: RefCell::new(NativeArena::new()),
             urls: RefCell::new(NativeArena::new()),
             css_decls: RefCell::new(NativeArena::new()),
-            fallback_mutation_epoch: Cell::new(0),
             worker_modules: RefCell::new(None),
             worklets: RefCell::new(None),
         }
+    }
+
+    pub fn set_dom_core(&self, core: Rc<DomCore>) {
+        *self.dom_core.borrow_mut() = core;
     }
 
     pub fn set_dom_host(&self, host: DomHostHandle) {
@@ -75,6 +80,7 @@ impl WebidlRealmState {
         self.urls.borrow_mut().clear();
         self.css_decls.borrow_mut().clear();
         self.dom_tree.borrow_mut().take();
+        *self.dom_core.borrow_mut() = Rc::new(DomCore::new());
         self.dom_host.borrow_mut().take();
     }
 }
@@ -208,6 +214,21 @@ pub fn attach_realm_state(vm: &mut Vm) -> Rc<WebidlRealmState> {
     let st = Rc::new(WebidlRealmState::new());
     vm.set_realm_attachment(st.clone());
     st
+}
+
+/// Install a shared [`DomCore`] on `vm` (auto-attaching [`WebidlRealmState`]).
+pub fn set_dom_core(vm: &mut Vm, core: Rc<DomCore>) {
+    let st = attach_realm_state(vm);
+    st.set_dom_core(core);
+}
+
+/// Update the shared [`DomCore`] on an already-attached `vm` using shared `&Vm`.
+pub fn set_dom_core_ref(vm: &Vm, core: Rc<DomCore>) {
+    if let Some(att) = vm.realm_attachment() {
+        if let Some(st) = downcast_rc(att) {
+            st.set_dom_core(core);
+        }
+    }
 }
 
 /// Install a [`DomHostHandle`] on `vm` (auto-attaching [`WebidlRealmState`]).

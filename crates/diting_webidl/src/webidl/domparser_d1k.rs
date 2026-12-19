@@ -1043,10 +1043,10 @@ webidl_cb!(fn cb_dp_parse(scope, args, mut rv) {
             .map(|v| v.to_rust_string_lossy(scope))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "error while parsing XML".to_string());
-        if let Some(pe_nid_i) = crate::dom_direct::with_dom_tree_and_host(scope, |d, h| {
-            let id = d.create_element("parsererror", pe_ns_str);
-            let _ = h.set_attribute(id, "xmlns", pe_ns_str, "");
-            let _ = h.set_text_content(id, &err_txt);
+        if let Some(pe_nid_i) = crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
+            let id = crate::dom_direct::DirectDom(dom).create_element("parsererror", pe_ns_str);
+            let _ = c.set_attribute(dom, h, id, "xmlns", pe_ns_str, "");
+            let _ = c.set_text_content(dom, h, id, &err_txt);
             id
         }) {
             let pe_nid_v: Local<v8::Value> = v8::Integer::new(scope, pe_nid_i).into();
@@ -1059,8 +1059,8 @@ webidl_cb!(fn cb_dp_parse(scope, args, mut rv) {
         }
     } else {
         let allow_dsd = prop_bool(scope, global, "__diting_parseHtmlUnsafe");
-        if let Some(meta) = crate::dom_host::with_dom_host_ref(scope, |h| {
-            h.parse_detached_html(root_nid_i, &html, allow_dsd)
+        if let Some(meta) = crate::dom_core::with_dom_core_and_tree(scope, |c, dom| {
+            c.parse_detached_html(dom, root_nid_i, &html, allow_dsd)
         })
         .flatten()
         {

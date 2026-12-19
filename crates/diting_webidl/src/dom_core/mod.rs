@@ -1,0 +1,528 @@
+//! Per-realm pure-DOM engine core (`DomCore`) owned directly by
+//! [`crate::WebidlRealmState`] (and shared with `diting_js::JsState` via `Rc`).
+//!
+//! Holds all pure-DOM registries and mutation pipelines — mutation epoch,
+//! `NamedRegistry`, `MoRegistry`, Custom Elements tables, script-started set,
+//! attribute/text/HTML/tree mutators, and preorder scans — so DOM operations
+//! execute directly in `diting_webidl` with ZERO `DomHost` vtable dispatch.
+
+pub(crate) mod mo;
+pub(crate) mod mutate;
+pub(crate) mod named_reg;
+pub(crate) mod scan;
+
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+
+use diting_dom::{DomTree, NodeId};
+
+use crate::dom_host::{
+    DomAttrWrite, DomBulkInsertResult, DomDetachedHtmlResult, DomHost, DomHtmlWrite, DomMoBatch,
+    DomMoObserve, DomMoRecord, DomNamedBatchItem, DomScanPayload,
+};
+
+#[derive(Clone, Copy, Default)]
+pub struct CeNodeState {
+    pub upgraded: bool,
+    pub connected: bool,
+    pub registry: u32,
+}
+
+/// Shared pure-DOM engine state for one browsing-context realm.
+pub struct DomCore {
+    pub mutation_epoch: Cell<u64>,
+    pub(crate) named_reg: RefCell<named_reg::NamedRegistry>,
+    pub ce_state: RefCell<HashMap<NodeId, CeNodeState>>,
+    pub has_ce: Cell<bool>,
+    pub ce_next_registry: Cell<u32>,
+    pub ce_observed: RefCell<HashMap<u32, HashMap<String, Vec<String>>>>,
+    pub ce_node_reg: RefCell<HashMap<NodeId, u32>>,
+    pub mo_registry: RefCell<mo::MoRegistry>,
+    pub has_mo: Cell<bool>,
+    pub already_started_scripts: RefCell<HashSet<NodeId>>,
+}
+
+impl Default for DomCore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DomCore {
+    pub fn new() -> Self {
+        Self {
+            mutation_epoch: Cell::new(0),
+            named_reg: RefCell::new(named_reg::NamedRegistry::default()),
+            ce_state: RefCell::new(HashMap::new()),
+            has_ce: Cell::new(false),
+            ce_next_registry: Cell::new(1),
+            ce_observed: RefCell::new(HashMap::new()),
+            ce_node_reg: RefCell::new(HashMap::new()),
+            mo_registry: RefCell::new(mo::MoRegistry::new()),
+            has_mo: Cell::new(false),
+            already_started_scripts: RefCell::new(HashSet::new()),
+        }
+    }
+
+    #[inline]
+    pub fn mutation_epoch(&self) -> u64 {
+        self.mutation_epoch.get()
+    }
+
+    #[inline]
+    pub fn bump_mutation_epoch(&self) {
+        self.mutation_epoch
+            .set(self.mutation_epoch.get().wrapping_add(1));
+    }
+
+    // --- Script start state ---
+
+    pub fn mark_script_started(&self, dom: &DomTree, nid: i32) -> bool {
+        if nid < 0 {
+            return false;
+        }
+        let id = NodeId::new(nid as u32);
+        if !mutate::node_is_script(dom, id) {
+            return false;
+        }
+        self.already_started_scripts.borrow_mut().insert(id);
+        true
+    }
+
+    pub fn mark_script_subtree_started(&self, dom: &DomTree, root: NodeId) {
+        mutate::mark_script_subtree_started(self, dom, root);
+    }
+
+    pub fn node_is_script(dom: &DomTree, id: NodeId) -> bool {
+        mutate::node_is_script(dom, id)
+    }
+
+    // --- Named Access ---
+
+    pub fn named_lookup_ex(&self, dom: &DomTree, name: &str, doc: bool) -> Vec<(i32, bool)> {
+        let mut reg = self.named_reg.borrow_mut();
+        reg.ensure_primed(dom);
+        reg.lookup(dom, name, doc)
+            .into_iter()
+            .map(|(n, via)| (n.raw() as i32, via == "name"))
+            .collect()
+    }
+
+    pub fn named_prime(&self, dom: &DomTree) -> (Vec<String>, Vec<String>) {
+        let mut reg = self.named_reg.borrow_mut();
+        reg.ensure_primed(dom);
+        (reg.all_window_names(dom), reg.all_document_names(dom))
+    }
+
+    pub fn named_resolve_batch(&self, dom: &DomTree, names: &[String]) -> Vec<DomNamedBatchItem> {
+        let mut reg = self.named_reg.borrow_mut();
+        reg.ensure_primed(dom);
+        names
+            .iter()
+            .map(|name| {
+                let has_window = !reg.lookup(dom, name, false).is_empty();
+                let doc_matches = reg
+                    .lookup(dom, name, true)
+                    .into_iter()
+                    .map(|(nid, via)| (nid.raw() as i32, via == "name"))
+                    .collect();
+                DomNamedBatchItem {
+                    has_window,
+                    doc_matches,
+                }
+            })
+            .collect()
+    }
+
+    // --- Custom Elements ---
+
+    pub fn ce_registry_alloc(&self) -> u32 {
+        let id = self.ce_next_registry.get();
+        self.ce_next_registry.set(id + 1);
+        id
+    }
+
+    pub fn ce_define_observed(&self, rid: u32, name: &str, observed: &[String]) {
+        self.ce_observed
+            .borrow_mut()
+            .entry(rid)
+            .or_default()
+            .insert(name.to_string(), observed.to_vec());
+    }
+
+    pub fn ce_query(&self, nid: i32) -> (bool, bool, u32) {
+        if nid < 0 {
+            return (false, false, 0);
+        }
+        let st = self
+            .ce_state
+            .borrow()
+            .get(&NodeId::new(nid as u32))
+            .copied()
+            .unwrap_or_default();
+        (st.upgraded, st.connected, st.registry)
+    }
+
+    pub fn ce_mark(
+        &self,
+        dom: &DomTree,
+        nid: i32,
+        upgraded: bool,
+        connected: bool,
+        rid: Option<u32>,
+    ) {
+        if nid >= 0 {
+            mutate::ce_mark(self, dom, NodeId::new(nid as u32), upgraded, connected, rid);
+        }
+    }
+
+    pub fn ce_bind(&self, nid: i32, rid: u32) {
+        if nid >= 0 {
+            self.ce_node_reg
+                .borrow_mut()
+                .insert(NodeId::new(nid as u32), rid);
+        }
+    }
+
+    pub fn ce_bind_query(&self, nid: i32) -> i64 {
+        if nid < 0 {
+            return -1;
+        }
+        self.ce_node_reg
+            .borrow()
+            .get(&NodeId::new(nid as u32))
+            .copied()
+            .map_or(-1, i64::from)
+    }
+
+    pub fn ce_upgrade_attrs(
+        &self,
+        dom: &DomTree,
+        nid: i32,
+    ) -> Vec<(String, String, Option<String>)> {
+        if nid < 0 {
+            return Vec::new();
+        }
+        mutate::ce_upgrade_attrs(self, dom, NodeId::new(nid as u32))
+    }
+
+    // --- MutationObserver ---
+
+    pub fn mo_new(&self) -> i32 {
+        mo::mo_new(self)
+    }
+
+    pub fn mo_observe(&self, moid: u32, target: u32, opts: DomMoObserve) -> i32 {
+        mo::mo_observe(self, moid, target, opts)
+    }
+
+    pub fn mo_disconnect(&self, moid: u32) -> i32 {
+        mo::mo_disconnect(self, moid)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mo_notify(
+        &self,
+        dom: &DomTree,
+        kind: &str,
+        target: u32,
+        added: &[i32],
+        removed: &[i32],
+        attr_name: Option<&str>,
+        old_value: Option<&str>,
+        prev: i32,
+        next: i32,
+    ) -> bool {
+        mo::mo_notify(
+            self, dom, kind, target, added, removed, attr_name, old_value, prev, next,
+        )
+    }
+
+    pub fn mo_flush_drain(&self) -> Vec<DomMoBatch> {
+        mo::mo_flush_drain(self)
+    }
+
+    pub fn mo_take_records(&self, moid: u32) -> Vec<DomMoRecord> {
+        mo::mo_take_records(self, moid)
+    }
+
+    // --- Core DOM mutations & scans ---
+
+    pub fn clone_node(&self, dom: &DomTree, nid: i32, deep: bool) -> i32 {
+        if nid < 0 {
+            return -1;
+        }
+        let source = NodeId::new(nid as u32);
+        match dom.clone_node(source, deep) {
+            Some(cloned) => {
+                mutate::propagate_script_start_state(self, dom, source, cloned);
+                cloned.raw() as i32
+            }
+            None => -1,
+        }
+    }
+
+    pub fn set_attribute(
+        &self,
+        dom: &DomTree,
+        host: Option<&dyn DomHost>,
+        nid: i32,
+        name: &str,
+        value: &str,
+        ns: &str,
+    ) -> DomAttrWrite {
+        mutate::set_attribute(self, dom, host, nid, name, value, ns)
+    }
+
+    pub fn remove_attribute(
+        &self,
+        dom: &DomTree,
+        host: Option<&dyn DomHost>,
+        nid: i32,
+        name: &str,
+        has_ns: bool,
+        ns: &str,
+    ) -> DomAttrWrite {
+        mutate::remove_attribute(self, dom, host, nid, name, has_ns, ns)
+    }
+
+    pub fn set_text_content(
+        &self,
+        dom: &DomTree,
+        host: Option<&dyn DomHost>,
+        nid: i32,
+        text: &str,
+    ) -> bool {
+        mutate::set_text_content(self, dom, host, nid, text)
+    }
+
+    pub fn set_element_text_fast_checked(
+        &self,
+        dom: &DomTree,
+        host: Option<&dyn DomHost>,
+        nid: i32,
+        text: &str,
+        is_live: &dyn Fn(i32) -> bool,
+    ) -> bool {
+        mutate::set_element_text_fast_checked(self, dom, host, nid, text, is_live)
+    }
+
+    pub fn set_inner_html(
+        &self,
+        dom: &DomTree,
+        host: Option<&dyn DomHost>,
+        nid: i32,
+        html: &str,
+        allow_dsd: bool,
+    ) -> DomHtmlWrite {
+        if nid < 0 {
+            return DomHtmlWrite::default();
+        }
+        mutate::set_inner_html_impl(
+            self,
+            dom,
+            host,
+            NodeId::new(nid as u32),
+            html,
+            allow_dsd,
+            None,
+        )
+    }
+
+    pub fn set_contextual_fragment(
+        &self,
+        dom: &DomTree,
+        host: Option<&dyn DomHost>,
+        target: i32,
+        ctx: Option<i32>,
+        html: &str,
+    ) -> DomHtmlWrite {
+        if target < 0 {
+            return DomHtmlWrite::default();
+        }
+        let ctx_nid = ctx.filter(|&c| c >= 0).map(|c| NodeId::new(c as u32));
+        mutate::set_inner_html_impl(
+            self,
+            dom,
+            host,
+            NodeId::new(target as u32),
+            html,
+            false,
+            Some(ctx_nid),
+        )
+    }
+
+    pub fn parse_detached_html(
+        &self,
+        dom: &DomTree,
+        target: i32,
+        html: &str,
+        allow_dsd: bool,
+    ) -> Option<DomDetachedHtmlResult> {
+        if target < 0 {
+            return None;
+        }
+        Some(mutate::parse_detached_html(
+            self,
+            dom,
+            NodeId::new(target as u32),
+            html,
+            allow_dsd,
+        ))
+    }
+
+    pub fn scan_append(
+        &self,
+        dom: &DomTree,
+        host: Option<&dyn DomHost>,
+        parent: i32,
+        child: i32,
+        batch: bool,
+    ) -> DomScanPayload {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            mutate::scan_append(self, dom, host, parent, child, batch)
+        }))
+        .unwrap_or_default()
+    }
+
+    pub fn scan_insert_before(
+        &self,
+        dom: &DomTree,
+        host: Option<&dyn DomHost>,
+        new_node: i32,
+        ref_node: i32,
+        batch: bool,
+    ) -> DomScanPayload {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            mutate::scan_insert_before(self, dom, host, new_node, ref_node, batch)
+        }))
+        .unwrap_or_default()
+    }
+
+    pub fn scan_remove(
+        &self,
+        dom: &DomTree,
+        host: Option<&dyn DomHost>,
+        child: i32,
+        expected_parent: i32,
+        batch: bool,
+    ) -> Option<DomScanPayload> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            mutate::scan_remove(self, dom, host, child, expected_parent, batch)
+        }))
+        .unwrap_or_else(|_| Some(DomScanPayload::default()))
+    }
+
+    pub fn scan_subtree(&self, dom: &DomTree, nid: i32) -> DomScanPayload {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            mutate::scan_subtree(self, dom, nid)
+        }))
+        .unwrap_or_default()
+    }
+
+    pub fn append_fragment_bulk(
+        &self,
+        dom: &DomTree,
+        host: Option<&dyn DomHost>,
+        parent: i32,
+        frag: i32,
+    ) -> Option<DomBulkInsertResult> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            mutate::append_fragment_bulk(self, dom, host, parent, frag)
+        }))
+        .unwrap_or(None)
+    }
+
+    pub fn append_child_detached_fast(
+        &self,
+        dom: &DomTree,
+        host: Option<&dyn DomHost>,
+        parent: i32,
+        child: i32,
+        allow_reparent: bool,
+    ) -> bool {
+        mutate::append_child_detached_fast(self, dom, host, parent, child, allow_reparent)
+    }
+}
+
+// ---- Fast TLS realm accessors (zero Rc-clone, zero vtable) -----------------
+
+#[inline]
+pub(crate) fn with_dom_core_tree_host_by_addr<R>(
+    addr: usize,
+    f: impl FnOnce(&DomCore, &DomTree, Option<&dyn DomHost>) -> R,
+) -> Option<R> {
+    crate::realm_state::with_active_realm_addr(addr, |st| {
+        let dom_guard = st.dom_tree.borrow();
+        let dom = dom_guard.as_ref()?;
+        let core_guard = st.dom_core.borrow();
+        let host_guard = st.dom_host.borrow();
+        let host_ref = host_guard.as_deref();
+        Some(f(core_guard.as_ref(), dom, host_ref))
+    })
+    .flatten()
+}
+
+#[inline]
+pub(crate) fn with_dom_core_ref<R>(
+    scope: &v8::PinScope<'_, '_>,
+    f: impl FnOnce(&DomCore) -> R,
+) -> Option<R> {
+    let mut f_opt = Some(f);
+    if let Some(res) = crate::realm_state::with_active_realm_ref(scope, |st| {
+        let guard = st.dom_core.borrow();
+        (f_opt.take().unwrap())(guard.as_ref())
+    }) {
+        return Some(res);
+    }
+    let st = crate::realm_state::realm_from_scope(scope)?;
+    let core = st.dom_core.borrow().clone();
+    Some((f_opt.take().unwrap())(core.as_ref()))
+}
+
+#[inline]
+pub(crate) fn with_dom_core_and_tree<R>(
+    scope: &v8::PinScope<'_, '_>,
+    f: impl FnOnce(&DomCore, &DomTree) -> R,
+) -> Option<R> {
+    let mut f_opt = Some(f);
+    if let Some(res) = crate::realm_state::with_active_realm_ref(scope, |st| {
+        let dom_guard = st.dom_tree.borrow();
+        let dom = dom_guard.as_ref()?;
+        let core_guard = st.dom_core.borrow();
+        Some((f_opt.take().unwrap())(core_guard.as_ref(), dom))
+    }) {
+        return res;
+    }
+    let st = crate::realm_state::realm_from_scope(scope)?;
+    let dom = st.dom_tree.borrow().clone()?;
+    let core = st.dom_core.borrow().clone();
+    Some((f_opt.take().unwrap())(core.as_ref(), &dom))
+}
+
+#[inline]
+pub(crate) fn with_dom_core_tree_host<R>(
+    scope: &v8::PinScope<'_, '_>,
+    f: impl FnOnce(&DomCore, &DomTree, Option<&dyn DomHost>) -> R,
+) -> Option<R> {
+    let mut f_opt = Some(f);
+    if let Some(res) = crate::realm_state::with_active_realm_ref(scope, |st| {
+        let dom_guard = st.dom_tree.borrow();
+        let dom = dom_guard.as_ref()?;
+        let core_guard = st.dom_core.borrow();
+        let host_guard = st.dom_host.borrow();
+        let host_ref = host_guard.as_deref();
+        Some((f_opt.take().unwrap())(core_guard.as_ref(), dom, host_ref))
+    }) {
+        return res;
+    }
+    let st = crate::realm_state::realm_from_scope(scope)?;
+    let dom = st.dom_tree.borrow().clone()?;
+    let core = st.dom_core.borrow().clone();
+    let host = st.dom_host.borrow().clone();
+    Some((f_opt.take().unwrap())(
+        core.as_ref(),
+        &dom,
+        host.as_deref(),
+    ))
+}

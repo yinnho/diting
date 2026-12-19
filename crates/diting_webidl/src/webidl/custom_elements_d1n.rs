@@ -171,8 +171,8 @@ webidl_cb!(fn cb_cer_method(scope, args, mut rv) {
                 v8::tc_scope!(let tc, scope);
                 let rid = ce_registry_id(tc, global, slot, this);
                 if let Ok(rid_u) = u32::try_from(rid) {
-                    let _ = crate::dom_host::with_dom_host_ref(tc, |h| {
-                        h.ce_define_observed(rid_u, &name, &obs_vec)
+                    let _ = crate::dom_core::with_dom_core_ref(tc, |c| {
+                        c.ce_define_observed(rid_u, &name, &obs_vec)
                     });
                 }
                 let _ = call_method(tc, by_ctor, "set", &[cls, name_v]);
@@ -412,7 +412,7 @@ webidl_cb!(fn cb_cer_method(scope, args, mut rv) {
                     let cur = crate::dom_wrapper::dom_node_nid_opt(sc, node)
                         .and_then(|v| v.int32_value(sc))
                         .and_then(|ni| {
-                            crate::dom_host::with_dom_host_ref(sc, |h| h.ce_bind_query(ni))
+                            crate::dom_core::with_dom_core_ref(sc, |c| c.ce_bind_query(ni))
                         })
                         .unwrap_or(-1);
                     if cur == 0 {

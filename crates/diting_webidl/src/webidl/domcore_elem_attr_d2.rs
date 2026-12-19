@@ -13,7 +13,7 @@ use super::blob_form_d1e::{call_global, call_method, get_prop, v8_str};
 use super::domcore_elem_ext_d2::popover_type_maybe_changed;
 use super::domcore_node_d2::{nid_i32, nid_val, v8_text_str};
 use super::svg_values_d1q::svg_dmth;
-use crate::dom_host::{with_dom_host_ref, DomAttrWrite};
+use crate::dom_host::DomAttrWrite;
 use crate::dom_wrapper::{dom_node_nid_and_brand, DOM_BRAND_HTML};
 
 #[inline]
@@ -381,7 +381,9 @@ fn set_element_attr_impl(
             } else {
                 val_s.to_rust_cow_lossy(scope, &mut val_buf)
             };
-        if let Some(w) = with_dom_host_ref(scope, |h| h.set_attribute(nid, n_s, &val_cow, "")) {
+        if let Some(w) = crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
+            c.set_attribute(dom, h, nid, n_s, &val_cow, "")
+        }) {
             if !w.has_reactions() && !w.sh {
                 return;
             }
@@ -464,7 +466,9 @@ fn set_element_attr_impl(
     let Some(w) = nid_opt.and_then(|nid| {
         let mut val_buf = [MaybeUninit::<u8>::uninit(); 256];
         let dom_val_str = dom_val_s.to_rust_cow_lossy(scope, &mut val_buf);
-        with_dom_host_ref(scope, |h| h.set_attribute(nid, n_s, &dom_val_str, ""))
+        crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
+            c.set_attribute(dom, h, nid, n_s, &dom_val_str, "")
+        })
     }) else {
         return;
     };
@@ -652,9 +656,10 @@ unsafe extern "C" fn fast_el_set_attr(
                             crate::dom_wrapper::v8_str_ascii_fast(isolate, val_s, &mut buf)
                         {
                             let addr = isolate as *const v8::Isolate as usize;
-                            if let Some(w) = crate::dom_host::with_dom_host_by_addr(addr, |h| {
-                                h.set_attribute(nid, n_s, val_str, "")
-                            }) {
+                            if let Some(w) = crate::dom_core::with_dom_core_tree_host_by_addr(
+                                addr,
+                                |c, dom, h| c.set_attribute(dom, h, nid, n_s, val_str, ""),
+                            ) {
                                 if !w.has_reactions() && !w.sh {
                                     return;
                                 }
@@ -767,7 +772,9 @@ webidl_cb!(pub(super) fn cb_el_set_attr_ns(scope, args) {
     let Some(w) = nid_opt.and_then(|nid| {
         let mut v_buf = [MaybeUninit::<u8>::uninit(); 256];
         let v_rust = v_s.to_rust_cow_lossy(scope, &mut v_buf);
-        with_dom_host_ref(scope, |h| h.set_attribute(nid, &qn_rust, &v_rust, ns_str))
+        crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
+            c.set_attribute(dom, h, nid, &qn_rust, &v_rust, ns_str)
+        })
     }) else {
         return;
     };
@@ -856,9 +863,11 @@ pub(crate) fn remove_element_attr_native(
                 crate::dom_direct::with_dom_tree_ref(scope, |h| h.get_attribute(nid, n_s).is_some())
             })
             .unwrap_or(false);
-    let Some(w) = nid_opt
-        .and_then(|nid| with_dom_host_ref(scope, |h| h.remove_attribute(nid, n_s, false, "")))
-    else {
+    let Some(w) = nid_opt.and_then(|nid| {
+        crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
+            c.remove_attribute(dom, h, nid, n_s, false, "")
+        })
+    }) else {
         return;
     };
     if w.has_reactions() {
@@ -954,7 +963,9 @@ webidl_cb!(pub(super) fn cb_el_rm_attr_ns(scope, args) {
         } else {
             ns_s.to_rust_string_lossy(scope)
         };
-        with_dom_host_ref(scope, |h| h.remove_attribute(nid, &n_rust, true, &ns_rust))
+        crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
+            c.remove_attribute(dom, h, nid, &n_rust, true, &ns_rust)
+        })
     }) else {
         return;
     };

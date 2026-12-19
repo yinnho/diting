@@ -133,8 +133,8 @@ pub(crate) fn ce_get(
     let Ok(nid_i) = i32::try_from(nid) else {
         return (false, false);
     };
-    crate::dom_host::with_dom_host_ref(scope, |h| {
-        let (up, conn, _) = h.ce_query(nid_i);
+    crate::dom_core::with_dom_core_ref(scope, |c| {
+        let (up, conn, _) = c.ce_query(nid_i);
         (up, conn)
     })
     .unwrap_or((false, false))
@@ -152,7 +152,9 @@ pub(super) fn ce_set(
         return;
     };
     let rid_u = rid.and_then(|r| u32::try_from(r).ok()).filter(|&r| r != 0);
-    let _ = crate::dom_host::with_dom_host_ref(scope, |h| h.ce_mark(nid_i, up, conn, rid_u));
+    let _ = crate::dom_core::with_dom_core_and_tree(scope, |c, dom| {
+        c.ce_mark(dom, nid_i, up, conn, rid_u)
+    });
 }
 
 pub(super) fn ce_registry_id(
@@ -166,7 +168,7 @@ pub(super) fn ce_registry_id(
             return existing.number_value(scope).unwrap_or(0.0) as i64;
         }
     }
-    let rid = crate::dom_host::with_dom_host_ref(scope, |h| i64::from(h.ce_registry_alloc()))
+    let rid = crate::dom_core::with_dom_core_ref(scope, |c| i64::from(c.ce_registry_alloc()))
         .unwrap_or(0);
     let rv = v8::Number::new(scope, rid as f64);
     let key = v8_str(scope, "_ceRid");
@@ -256,7 +258,7 @@ pub(super) fn ce_get_binding<'s>(
     }
     let r = nid_v
         .int32_value(scope)
-        .and_then(|ni| crate::dom_host::with_dom_host_ref(scope, |h| h.ce_bind_query(ni)))
+        .and_then(|ni| crate::dom_core::with_dom_core_ref(scope, |c| c.ce_bind_query(ni)))
         .unwrap_or(-1);
     if r < 0 {
         return fallback_ce;
@@ -303,7 +305,7 @@ pub(super) fn ce_bind(
         0u32
     };
     if let Some(nid_i) = nid_v.int32_value(scope) {
-        let _ = crate::dom_host::with_dom_host_ref(scope, |h| h.ce_bind(nid_i, rid_u32));
+        let _ = crate::dom_core::with_dom_core_ref(scope, |c| c.ce_bind(nid_i, rid_u32));
     }
 }
 
@@ -366,8 +368,9 @@ pub(super) fn upgrade_element(
     }
 
     if let Ok(nid_i) = i32::try_from(nid) {
-        let attrs = crate::dom_host::with_dom_host_ref(tc, |h| h.ce_upgrade_attrs(nid_i))
-            .unwrap_or_default();
+        let attrs =
+            crate::dom_core::with_dom_core_and_tree(tc, |c, dom| c.ce_upgrade_attrs(dom, nid_i))
+                .unwrap_or_default();
         if !attrs.is_empty()
             && get_prop(tc, global, "__diting_ceAttrInvoke")
                 .map(|v| v.is_function())

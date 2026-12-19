@@ -749,7 +749,7 @@ webidl_cb!(fn cb_mo_ctor(scope, global, args) {
     let Some(wm) = read_slot_obj(scope, global, slot) else {
         return;
     };
-    let Some(moid_i) = crate::dom_host::with_dom_host_ref(scope, |h| h.mo_new()) else {
+    let Some(moid_i) = crate::dom_core::with_dom_core_ref(scope, |c| c.mo_new()) else {
         return;
     };
     let moid: Local<v8::Value> = v8::Integer::new(scope, moid_i).into();
@@ -908,7 +908,7 @@ webidl_cb!(fn cb_mo_observe(scope, args) {
         attribute_filter,
     };
     if let Some(cnt_i) =
-        crate::dom_host::with_dom_host_ref(scope, |h| h.mo_observe(moid_u, target_u, mo_opts))
+        crate::dom_core::with_dom_core_ref(scope, |c| c.mo_observe(moid_u, target_u, mo_opts))
     {
         if let Some(by_id) = prop_map(scope, global, "__moById") {
             let _ = by_id.set(scope, moid, args.this().into());
@@ -938,7 +938,7 @@ webidl_cb!(fn cb_mo_disconnect(scope, global, args) {
     }
     super::intersection_api::observer_cache::mo_full_set_update(scope, global, moid, false);
     if let Some(moid_u) = moid.uint32_value(scope) {
-        if let Some(cnt_i) = crate::dom_host::with_dom_host_ref(scope, |h| h.mo_disconnect(moid_u))
+        if let Some(cnt_i) = crate::dom_core::with_dom_core_ref(scope, |c| c.mo_disconnect(moid_u))
         {
             let cnt: Local<v8::Value> = v8::Integer::new(scope, cnt_i).into();
             set_prop(scope, global, "__moCount", cnt);
@@ -958,7 +958,7 @@ webidl_cb!(fn cb_mo_take_records(scope, global, args, mut rv) {
     };
     let records = moid
         .uint32_value(scope)
-        .and_then(|id| crate::dom_host::with_dom_host_ref(scope, |h| h.mo_take_records(id)))
+        .and_then(|id| crate::dom_core::with_dom_core_ref(scope, |c| c.mo_take_records(id)))
         .unwrap_or_default();
     let mut cache = std::collections::HashMap::new();
     let recs = super::intersection_api::observer_cache::mo_build_records_typed(
@@ -971,7 +971,7 @@ webidl_cb!(fn cb_mo_flush(scope, global, args) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     set_prop_bool(scope, global, "__moFlushArmed", false);
     let batches =
-        crate::dom_host::with_dom_host_ref(scope, |h| h.mo_flush_drain()).unwrap_or_default();
+        crate::dom_core::with_dom_core_ref(scope, |c| c.mo_flush_drain()).unwrap_or_default();
     if batches.is_empty() {
         return;
     }
@@ -1088,8 +1088,9 @@ webidl_cb!(fn cb_notify_mutation(scope, global, args) {
         .then(|| attr_v.to_rust_string_lossy(scope));
     let kind_s = args.get(0).to_rust_string_lossy(scope);
     let target_u = args.get(1).uint32_value(scope).unwrap_or(0);
-    let matched = crate::dom_host::with_dom_host_ref(scope, |h| {
-        h.mo_notify(
+    let matched = crate::dom_core::with_dom_core_and_tree(scope, |c, dom| {
+        c.mo_notify(
+            dom,
             &kind_s,
             target_u,
             &added,

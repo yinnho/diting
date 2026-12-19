@@ -292,7 +292,9 @@ webidl_cb!(fn cb_xml_build_tree(scope, args, mut rv) {
             };
             set_prop_str(tc, el, "_lname", lname);
             if lname == "script" {
-                let _ = crate::dom_host::with_dom_host_ref(tc, |h| h.mark_script_started(nid_i));
+                let _ = crate::dom_core::with_dom_core_and_tree(tc, |c, dom| {
+                    c.mark_script_started(dom, nid_i)
+                });
             }
             if let Some(p) = pfx {
                 set_prop_str(tc, el, "_pfx", p);

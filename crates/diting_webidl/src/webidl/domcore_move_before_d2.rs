@@ -17,7 +17,7 @@ use super::v8_util::{
     as_arr, as_map, as_obj, prop_bool, prop_fn, prop_i32, prop_obj, prop_str_lossy, set_prop_bool,
     webidl_cb,
 };
-use crate::dom_host::{with_dom_host_ref, DomScanPayload};
+use crate::dom_host::DomScanPayload;
 use crate::dom_wrapper::{
     dom_node_brand, dom_node_nid, drain_pending_gc, wrapper_promote_nids, DOM_BRAND_ELEMENT,
     DOM_BRAND_FRAGMENT, DOM_BRAND_SHADOW_ROOT,
@@ -1348,8 +1348,10 @@ pub(super) fn try_append_fragment_bulk(
     {
         return false;
     }
-    let Some(res) = with_dom_host_ref(scope, |h| h.append_fragment_bulk(pnid, cnid)).flatten()
-    else {
+    let Some(res) = crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
+        c.append_fragment_bulk(dom, h, pnid, cnid)
+    })
+    .flatten() else {
         return false;
     };
     if !res.moved_any {

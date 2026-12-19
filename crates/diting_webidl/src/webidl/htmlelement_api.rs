@@ -1102,8 +1102,10 @@ fn replace_html_child_outer_html(
         return;
     };
     let html_s = html_js.to_rust_string_lossy(scope);
-    if crate::dom_host::with_dom_host_ref(scope, |h| h.set_inner_html(eid, &html_s, false))
-        .is_none()
+    if crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
+        c.set_inner_html(dom, h, eid, &html_s, false)
+    })
+    .is_none()
     {
         return;
     }

@@ -30,7 +30,6 @@ use super::domcore_scan_d2::{
 pub(super) use super::domcore_scan_d2::{
     run_post_scan_csp_and_prefetch, run_pre_script_exec_hooks, scan_has_bit, sync_doc_base_uri,
 };
-use crate::dom_host::with_dom_host_ref;
 use crate::dom_wrapper::{
     cached_realm_doc_flags, dom_brand_to_node_type, dom_node_brand, dom_node_nid_and_brand,
     DOM_BRAND_ELEMENT, DOM_BRAND_FRAGMENT, DOM_BRAND_SHADOW_ROOT,
@@ -1241,7 +1240,9 @@ webidl_cb!(pub(super) fn cb_node_clone_node(scope, args, mut rv) {
             return;
         }
         let nid_i = a1.int32_value(scope).unwrap_or(-1);
-        let Some(cn_nid) = with_dom_host_ref(scope, |h| h.clone_node(nid_i, deep)) else {
+        let Some(cn_nid) =
+            crate::dom_core::with_dom_core_and_tree(scope, |c, dom| c.clone_node(dom, nid_i, deep))
+        else {
             return;
         };
         let c = wrap_nid_fast(scope, global, cn_nid);
@@ -1260,7 +1261,9 @@ webidl_cb!(pub(super) fn cb_node_clone_node(scope, args, mut rv) {
                             tr.into(),
                         );
                         if let Some(dnid_i) = nid_i32(scope, dst_o) {
-                            let _ = with_dom_host_ref(scope, |h| h.mark_script_started(dnid_i));
+                            let _ = crate::dom_core::with_dom_core_and_tree(scope, |c, dom| {
+                                c.mark_script_started(dom, dnid_i)
+                            });
                         }
                     }
                 }

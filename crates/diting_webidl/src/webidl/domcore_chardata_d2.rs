@@ -255,7 +255,10 @@ pub(crate) fn set_character_data_raw(
     sync_cd_u16_slot(scope, this, sv);
     if let Some(nid_i) = nid_i32(scope, this) {
         let s = sv.to_rust_string_lossy(scope);
-        if crate::dom_host::with_dom_host(scope, |h| h.set_text_content(nid_i, &s)).unwrap_or(false)
+        if crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
+            c.set_text_content(dom, h, nid_i, &s)
+        })
+        .unwrap_or(false)
         {
             let _ = call_global(scope, global, "__moArm", &[]);
         }
@@ -296,8 +299,10 @@ pub(crate) fn replace_character_data_impl(
     sync_cd_u16_slot(scope, this, next_js);
     if let Some(id) = nid_i {
         let next_s = next_js.to_rust_string_lossy(scope);
-        if crate::dom_host::with_dom_host(scope, |h| h.set_text_content(id, &next_s))
-            .unwrap_or(false)
+        if crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
+            c.set_text_content(dom, h, id, &next_s)
+        })
+        .unwrap_or(false)
         {
             let _ = call_global(scope, global, "__moArm", &[]);
         }

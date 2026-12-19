@@ -367,8 +367,8 @@ fn parse_html_nodes<'s>(
     if let Some(cnid) = crate::dom_wrapper::dom_node_nid_opt(scope, content) {
         if super::bootstrap_d2::check_dom_numeric_arg_val(scope, cnid) {
             if let Some(cnid_i) = cnid.int32_value(scope) {
-                let _ = crate::dom_host::with_dom_host_ref(scope, |h| {
-                    h.set_inner_html(cnid_i, html, !safe)
+                let _ = crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
+                    c.set_inner_html(dom, h, cnid_i, html, !safe)
                 });
             }
         }

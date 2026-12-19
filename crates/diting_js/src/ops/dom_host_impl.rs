@@ -1,30 +1,21 @@
 //! Concrete [`diting_webidl::dom_host::DomHost`] implementation backed by
-//! [`SharedState`], allowing hot `diting_runtime::webidl` callbacks to call
-//! directly into Rust DOM / style / layout logic without traversing
-//! `global._OPS` + `v8::Function::Call`.
-
-use std::cell::Cell;
+//! [`SharedState`], bridging Layout, Style, Document, Font, and Stylesheet
+//! state into `diting_webidl` with zero JSON.
 
 use diting_dom::NodeId;
 use diting_webidl::dom_host::{
-    DomAttrWrite, DomBulkInsertResult, DomCeAttrRecord, DomDetachedHtmlResult, DomFontCssRule,
-    DomHost, DomHtmlWrite, DomInnerTextStyle, DomIoStyleProps, DomMoBatch, DomMoObserve,
-    DomMoRecord, DomNamedBatchItem, DomResourceTiming, DomScanPayload,
+    DomFontCssRule, DomHost, DomInnerTextStyle, DomIoStyleProps, DomResourceTiming,
 };
 
 use super::SharedState;
 
 pub(crate) struct JsDomHost {
     shared: SharedState,
-    js_mutation_epoch: Cell<u64>,
 }
 
 impl JsDomHost {
     pub(crate) fn new(shared: SharedState) -> Self {
-        Self {
-            shared,
-            js_mutation_epoch: Cell::new(0),
-        }
+        Self { shared }
     }
 
     #[inline]
@@ -52,59 +43,6 @@ impl JsDomHost {
         }
         self.with_dom_or(default, |gs, dom| f(gs, dom, NodeId::new(nid as u32)))
     }
-
-    #[inline]
-    fn drop_layout_for_nid(gs: &super::JsState, dom: &diting_dom::DomTree, id: NodeId) {
-        #[cfg(feature = "screenshot")]
-        if dom.is_connected(id) {
-            gs.drop_layout();
-        } else {
-            gs.drop_iframe_layout();
-        }
-        #[cfg(not(feature = "screenshot"))]
-        let _ = (gs, dom, id);
-    }
-}
-
-fn convert_scan_payload(p: super::dom_scan::ScanPayload) -> DomScanPayload {
-    DomScanPayload {
-        conn: p.conn,
-        moved_conn: p.moved_conn,
-        mo: p.mo,
-        s: p.s,
-        l: p.l,
-        y: p.y,
-        f: p.f,
-        e: p.e,
-        a: p.a,
-        ce: p.ce,
-        dce: p.dce,
-        nd: p.nd,
-        sc: p.sc,
-        select_parent: p.select_parent,
-        has_base: p.has_base,
-        has_dialog: p.has_dialog,
-        has_link: p.has_link,
-        has_details: p.has_details,
-        has_csp: p.has_csp,
-    }
-}
-
-fn convert_attr_write(w: super::dom_cmds::SetAttrWrite) -> DomAttrWrite {
-    DomAttrWrite {
-        nd: w.nd,
-        ce: w.ce.map(|r| DomCeAttrRecord {
-            nid: r.nid,
-            local: r.local,
-            old: r.old,
-            new: r.new,
-            ns: r.ns,
-        }),
-        sh: w.sh,
-        mo: w.mo,
-        sc: w.sc.unwrap_or_default(),
-        conn: w.conn,
-    }
 }
 
 impl DomHost for JsDomHost {
@@ -118,6 +56,17 @@ impl DomHost for JsDomHost {
 
     fn set_scroll_axis(&self, nid: i32, is_root: bool, y_axis: bool, val: f64) -> bool {
         super::dom::set_scroll_axis_shared(&self.shared, nid, is_root, val, y_axis)
+    }
+
+    fn has_layout_observers(&self) -> bool {
+        #[cfg(feature = "screenshot")]
+        {
+            self.shared.borrow().has_layout_observers()
+        }
+        #[cfg(not(feature = "screenshot"))]
+        {
+            false
+        }
     }
 
     fn invalidate_layout(&self, connected: bool) {
@@ -134,67 +83,42 @@ impl DomHost for JsDomHost {
         let _ = connected;
     }
 
-    fn mutation_epoch(&self) -> u64 {
-        self.js_mutation_epoch.get()
+    fn invalidate_set_attr_layout(&self, nid: i32, name: &str, value: &str, ns: &str) {
+        #[cfg(feature = "screenshot")]
+        {
+            self.with_nid_or(nid, (), |gs, dom, id| {
+                super::dom::set_attr_layout_triage_ref(gs, dom, id, name, value, ns);
+            });
+        }
+        #[cfg(not(feature = "screenshot"))]
+        let _ = (nid, name, value, ns);
     }
 
-    fn bump_mutation_epoch(&self) {
-        self.js_mutation_epoch
-            .set(self.js_mutation_epoch.get().wrapping_add(1));
+    fn invalidate_remove_attr_layout(&self, nid: i32, name: &str, has_ns: bool) {
+        #[cfg(feature = "screenshot")]
+        {
+            self.with_nid_or(nid, (), |gs, dom, id| {
+                super::dom::remove_attr_layout_triage_ref(gs, dom, id, name, has_ns);
+            });
+        }
+        #[cfg(not(feature = "screenshot"))]
+        let _ = (nid, name, has_ns);
     }
 
-    fn has_mutation_observers(&self) -> bool {
-        super::dom_cmds_scan::mo_watching(&self.shared.borrow())
+    fn add_meta_csp(&self, content: &str) {
+        self.shared
+            .borrow()
+            .csp
+            .borrow_mut()
+            .add_meta_content(content);
+    }
+
+    fn has_csp(&self) -> bool {
+        !self.shared.borrow().csp.borrow().is_empty()
     }
 
     fn document_url(&self) -> String {
         self.shared.borrow().document.url().to_string()
-    }
-
-    fn set_attribute(&self, nid: i32, name: &str, value: &str, ns: &str) -> DomAttrWrite {
-        self.bump_mutation_epoch();
-        convert_attr_write(super::dom::set_attribute_shared(
-            &self.shared,
-            nid,
-            name,
-            value,
-            ns,
-        ))
-    }
-
-    fn remove_attribute(&self, nid: i32, name: &str, has_ns: bool, ns: &str) -> DomAttrWrite {
-        self.bump_mutation_epoch();
-        convert_attr_write(super::dom::remove_attribute_shared(
-            &self.shared,
-            nid,
-            name,
-            has_ns,
-            ns,
-        ))
-    }
-
-    fn set_text_content(&self, nid: i32, text: &str) -> bool {
-        self.bump_mutation_epoch();
-        super::dom::set_text_content_shared(&self.shared, nid, text)
-    }
-
-    fn set_element_text_fast(&self, nid: i32, text: &str) -> bool {
-        self.set_element_text_fast_checked(nid, text, &|_| true)
-    }
-
-    fn set_element_text_fast_checked(
-        &self,
-        nid: i32,
-        text: &str,
-        is_live: &dyn Fn(i32) -> bool,
-    ) -> bool {
-        let ok = self.with_nid_or(nid, false, |gs, dom, id| {
-            super::dom_cmds::set_element_text_fast_checked_impl(gs, dom, id, text, is_live)
-        });
-        if ok {
-            self.bump_mutation_epoch();
-        }
-        ok
     }
 
     fn has_css_anim_or_transition(&self) -> bool {
@@ -225,8 +149,9 @@ impl DomHost for JsDomHost {
     }
 
     fn ext_sheet_put(&self, key: &str, value: &str) {
-        self.bump_mutation_epoch();
-        super::dom_style::ext_sheet_put_impl(&self.shared.borrow(), key, value);
+        let gs = self.shared.borrow();
+        gs.dom_core.bump_mutation_epoch();
+        super::dom_style::ext_sheet_put_impl(&gs, key, value);
     }
 
     fn has_ext_sheet(&self, key: &str) -> bool {
@@ -238,12 +163,12 @@ impl DomHost for JsDomHost {
     }
 
     fn set_viewport(&self, w: f32, h: f32) {
-        self.bump_mutation_epoch();
+        self.shared.borrow().dom_core.bump_mutation_epoch();
         super::dom::set_viewport_shared(&self.shared, w, h);
     }
 
     fn set_media_env(&self, features: Vec<(String, String)>, is_print: bool) {
-        self.bump_mutation_epoch();
+        self.shared.borrow().dom_core.bump_mutation_epoch();
         super::dom::set_media_env_shared(&self.shared, features, is_print);
     }
 
@@ -472,85 +397,6 @@ impl DomHost for JsDomHost {
         })
     }
 
-    fn set_contextual_fragment(&self, target: i32, ctx: Option<i32>, html: &str) -> DomHtmlWrite {
-        self.bump_mutation_epoch();
-        self.with_nid_or(target, DomHtmlWrite::default(), |gs, dom, id| {
-            Self::drop_layout_for_nid(gs, dom, id);
-            let ctx_nid = ctx.filter(|&c| c >= 0).map(|c| NodeId::new(c as u32));
-            let (nd, sc) =
-                super::dom_cmds::set_inner_html_impl(gs, dom, id, html, false, Some(ctx_nid));
-            DomHtmlWrite { nd, sc }
-        })
-    }
-
-    fn parse_detached_html(
-        &self,
-        target: i32,
-        html: &str,
-        allow_dsd: bool,
-    ) -> Option<DomDetachedHtmlResult> {
-        self.with_nid_or(target, None, |gs, dom, id| {
-            Some(super::dom_cmds::parse_detached_html_impl(
-                gs, dom, id, html, allow_dsd,
-            ))
-        })
-    }
-
-    fn scan_append(&self, parent: i32, child: i32, batch: bool) -> DomScanPayload {
-        self.bump_mutation_epoch();
-        convert_scan_payload(super::dom_cmds_scan::scan_append_shared(
-            &self.shared,
-            parent,
-            child,
-            batch,
-        ))
-    }
-
-    fn scan_insert_before(&self, new_node: i32, ref_node: i32, batch: bool) -> DomScanPayload {
-        self.bump_mutation_epoch();
-        convert_scan_payload(super::dom_cmds_scan::scan_insert_before_shared(
-            &self.shared,
-            new_node,
-            ref_node,
-            batch,
-        ))
-    }
-
-    fn scan_remove(&self, child: i32, expected_parent: i32, batch: bool) -> Option<DomScanPayload> {
-        let res =
-            super::dom_cmds_scan::scan_remove_shared(&self.shared, child, expected_parent, batch)
-                .map(convert_scan_payload);
-        if res.is_some() {
-            self.bump_mutation_epoch();
-        }
-        res
-    }
-
-    fn scan_subtree(&self, nid: i32) -> DomScanPayload {
-        convert_scan_payload(super::dom_cmds_scan::scan_subtree_shared(&self.shared, nid))
-    }
-
-    fn append_fragment_bulk(&self, parent: i32, frag: i32) -> Option<DomBulkInsertResult> {
-        let res = super::dom_cmds_scan::append_fragment_bulk_shared(&self.shared, parent, frag)?;
-        if res.moved_any {
-            self.bump_mutation_epoch();
-        }
-        Some(res)
-    }
-
-    fn append_child_detached_fast(&self, parent: i32, child: i32, allow_reparent: bool) -> bool {
-        let ok = super::dom_cmds_scan::append_child_detached_fast_shared(
-            &self.shared,
-            parent,
-            child,
-            allow_reparent,
-        );
-        if ok {
-            self.bump_mutation_epoch();
-        }
-        ok
-    }
-
     fn computed_style_prop(&self, nid: i32, arg2: &str) -> String {
         #[cfg(feature = "screenshot")]
         {
@@ -744,7 +590,7 @@ impl DomHost for JsDomHost {
 
     fn observer_geom_stamp(&self) -> String {
         let gs = self.shared.borrow();
-        super::mo::observer_geom_stamp(&gs)
+        super::dom_style::observer_geom_stamp(&gs)
     }
 
     fn stylesheet_epoch(&self) -> u64 {
@@ -775,41 +621,7 @@ impl DomHost for JsDomHost {
         }
     }
 
-    // --- Typed Shadow / Tree / Subtree / Order queries (Wave 5C-1) ---
-    // --- Typed Attributes / Cloning / Template / Doctype / HTML ---
-    fn clone_node(&self, nid: i32, deep: bool) -> i32 {
-        self.with_nid_or(nid, -1, |gs, dom, source| {
-            match dom.clone_node(source, deep) {
-                Some(cloned) => {
-                    super::script_start::propagate_script_start_state(
-                        dom,
-                        source,
-                        cloned,
-                        &gs.already_started_scripts,
-                    );
-                    cloned.raw() as i32
-                }
-                None => -1,
-            }
-        })
-    }
-
-    fn set_inner_html(&self, nid: i32, html: &str, allow_dsd: bool) -> DomHtmlWrite {
-        if nid < 0 {
-            return DomHtmlWrite::default();
-        }
-        let target = NodeId::new(nid as u32);
-        let out = self.with_dom_or(DomHtmlWrite::default(), |gs, dom| {
-            Self::drop_layout_for_nid(gs, dom, target);
-            let (nd, sc) =
-                super::dom_cmds::set_inner_html_impl(gs, dom, target, html, allow_dsd, None);
-            DomHtmlWrite { nd, sc }
-        });
-        self.bump_mutation_epoch();
-        out
-    }
-
-    // --- Typed Document metadata / Write stream / Script / State ---
+    // --- Typed Document metadata / Write stream / Script ---
     fn document_referrer(&self) -> String {
         self.shared.borrow().document.referrer()
     }
@@ -817,7 +629,7 @@ impl DomHost for JsDomHost {
     fn document_base_url(&self) -> String {
         let gs = self.shared.borrow();
         match &gs.dom {
-            Some(dom) => super::dom_cmds::document_base_url_impl(&gs, dom),
+            Some(dom) => super::dom::document_base_url_impl(&gs, dom),
             None => gs.document.url(),
         }
     }
@@ -853,151 +665,18 @@ impl DomHost for JsDomHost {
     }
 
     fn document_write_reset(&self) {
-        {
-            let gs = self.shared.borrow();
-            #[cfg(feature = "screenshot")]
-            gs.drop_layout();
-            gs.pending_write_nav.set(true);
-            *gs.write_stream.borrow_mut() = None;
-        }
-        self.bump_mutation_epoch();
+        let gs = self.shared.borrow();
+        #[cfg(feature = "screenshot")]
+        gs.drop_layout();
+        gs.pending_write_nav.set(true);
+        *gs.write_stream.borrow_mut() = None;
+        gs.dom_core.bump_mutation_epoch();
     }
 
     fn current_script_nid(&self) -> i32 {
         let gs = self.shared.borrow();
         let slot = *gs.current_script.borrow();
         slot as i32
-    }
-
-    fn mark_script_started(&self, nid: i32) -> bool {
-        self.with_nid_or(nid, false, |gs, dom, id| {
-            if !super::script_start::node_is_script(dom, id) {
-                return false;
-            }
-            gs.already_started_scripts.borrow_mut().insert(id);
-            true
-        })
-    }
-
-    // --- Typed Named Access ---
-    fn named_lookup(&self, name: &str) -> Vec<i32> {
-        self.with_dom_or(Vec::new(), |gs, dom| {
-            let mut reg = gs.named_reg.borrow_mut();
-            reg.ensure_primed(dom);
-            reg.lookup(dom, name, false)
-                .into_iter()
-                .map(|(n, _)| n.raw() as i32)
-                .collect()
-        })
-    }
-
-    fn named_lookup_ex(&self, name: &str, doc: bool) -> Vec<(i32, bool)> {
-        self.with_dom_or(Vec::new(), |gs, dom| {
-            let mut reg = gs.named_reg.borrow_mut();
-            reg.ensure_primed(dom);
-            reg.lookup(dom, name, doc)
-                .into_iter()
-                .map(|(n, via)| (n.raw() as i32, via == "name"))
-                .collect()
-        })
-    }
-
-    fn named_prime(&self) -> (Vec<String>, Vec<String>) {
-        self.with_dom_or((Vec::new(), Vec::new()), |gs, dom| {
-            let mut reg = gs.named_reg.borrow_mut();
-            reg.ensure_primed(dom);
-            (reg.all_window_names(dom), reg.all_document_names(dom))
-        })
-    }
-
-    fn named_resolve_batch(&self, names: &[String]) -> Vec<DomNamedBatchItem> {
-        self.with_dom_or(Vec::new(), |gs, dom| {
-            let mut reg = gs.named_reg.borrow_mut();
-            reg.ensure_primed(dom);
-            names
-                .iter()
-                .map(|name| {
-                    let has_window = !reg.lookup(dom, name, false).is_empty();
-                    let doc_matches = reg
-                        .lookup(dom, name, true)
-                        .into_iter()
-                        .map(|(nid, via)| (nid.raw() as i32, via == "name"))
-                        .collect();
-                    DomNamedBatchItem {
-                        has_window,
-                        doc_matches,
-                    }
-                })
-                .collect()
-        })
-    }
-
-    // --- Typed Custom Elements state ---
-    fn ce_registry_alloc(&self) -> u32 {
-        let gs = self.shared.borrow();
-        let id = gs.ce_next_registry.get();
-        gs.ce_next_registry.set(id + 1);
-        id
-    }
-
-    fn ce_define_observed(&self, rid: u32, name: &str, observed: &[String]) {
-        let gs = self.shared.borrow();
-        gs.ce_observed
-            .borrow_mut()
-            .entry(rid)
-            .or_default()
-            .insert(name.to_string(), observed.to_vec());
-    }
-
-    fn ce_query(&self, nid: i32) -> (bool, bool, u32) {
-        if nid < 0 {
-            return (false, false, 0);
-        }
-        let gs = self.shared.borrow();
-        let st = gs
-            .ce_state
-            .borrow()
-            .get(&NodeId::new(nid as u32))
-            .copied()
-            .unwrap_or_default();
-        (st.upgraded, st.connected, st.registry)
-    }
-
-    fn ce_mark(&self, nid: i32, upgraded: bool, connected: bool, rid: Option<u32>) {
-        self.with_nid_or(nid, (), |gs, dom, id| {
-            super::dom_cmds::ce_mark_impl(gs, dom, id, upgraded, connected, rid);
-        });
-        self.bump_mutation_epoch();
-    }
-
-    fn ce_bind(&self, nid: i32, rid: u32) {
-        if nid < 0 {
-            return;
-        }
-        let gs = self.shared.borrow();
-        gs.ce_node_reg
-            .borrow_mut()
-            .insert(NodeId::new(nid as u32), rid);
-    }
-
-    fn ce_bind_query(&self, nid: i32) -> i64 {
-        if nid < 0 {
-            return -1;
-        }
-        let gs = self.shared.borrow();
-        let out = gs
-            .ce_node_reg
-            .borrow()
-            .get(&NodeId::new(nid as u32))
-            .copied()
-            .map_or(-1, i64::from);
-        out
-    }
-
-    fn ce_upgrade_attrs(&self, nid: i32) -> Vec<(String, String, Option<String>)> {
-        self.with_nid_or(nid, Vec::new(), |gs, dom, id| {
-            super::dom_cmds::ce_upgrade_attrs_impl(gs, dom, id)
-        })
     }
 
     // --- Typed CSS custom & registered properties ---
@@ -1084,50 +763,6 @@ impl DomHost for JsDomHost {
     fn register_script_ctx(&self, url: &str, base_url: &str, nonce: &str) {
         let gs = self.shared.borrow();
         crate::module_loader::script_ctx_reg(&gs.import_map, url, base_url, nonce);
-    }
-
-    fn mo_new(&self) -> i32 {
-        super::mo::mo_new(&self.shared.borrow())
-    }
-
-    fn mo_observe(&self, moid: u32, target: u32, opts: DomMoObserve) -> i32 {
-        super::mo::mo_observe(&self.shared.borrow(), moid, target, opts)
-    }
-
-    fn mo_disconnect(&self, moid: u32) -> i32 {
-        super::mo::mo_disconnect(&self.shared.borrow(), moid)
-    }
-
-    fn mo_notify(
-        &self,
-        kind: &str,
-        target: u32,
-        added: &[i32],
-        removed: &[i32],
-        attr_name: Option<&str>,
-        old_value: Option<&str>,
-        prev: i32,
-        next: i32,
-    ) -> bool {
-        super::mo::mo_notify(
-            &self.shared.borrow(),
-            kind,
-            target,
-            added,
-            removed,
-            attr_name,
-            old_value,
-            prev,
-            next,
-        )
-    }
-
-    fn mo_flush_drain(&self) -> Vec<DomMoBatch> {
-        super::mo::mo_flush_drain(&self.shared.borrow())
-    }
-
-    fn mo_take_records(&self, moid: u32) -> Vec<DomMoRecord> {
-        super::mo::mo_take_records(&self.shared.borrow(), moid)
     }
 }
 

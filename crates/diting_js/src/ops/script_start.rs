@@ -1,101 +1,10 @@
-// 脚本启动追踪：script 标记沿子树传播 + 动态脚本 fetch 门 — split out of the god file (ratchet, #75).
+// 脚本启动追踪：动态脚本 prepare / in-order / fetch 门 — split out of the god file (ratchet, #75).
 
-use std::cell::RefCell;
-use std::collections::HashSet;
-
-use diting_dom::{DomTree, NodeData, NodeId};
+use diting_dom::NodeId;
 use diting_ops::diting_op;
 use diting_runtime::state::OpState;
 
-use super::{JsState, SharedState};
-
-pub(crate) fn node_is_script(dom: &DomTree, node_id: NodeId) -> bool {
-    dom.with_node(node_id, |node| {
-        node.as_element()
-            .and_then(|name| name.local.as_str().rsplit(':').next())
-            .map(|local| local.eq_ignore_ascii_case("script"))
-            .unwrap_or(false)
-    })
-    .unwrap_or(false)
-}
-
-fn script_nodes_including_template_contents(dom: &DomTree, root: NodeId) -> Vec<NodeId> {
-    let mut scripts = Vec::new();
-    let mut stack = vec![root];
-    while let Some(node_id) = stack.pop() {
-        if node_is_script(dom, node_id) {
-            scripts.push(node_id);
-        }
-        let template_contents = dom
-            .with_node(node_id, |node| match &node.data {
-                NodeData::Element {
-                    template_contents, ..
-                } => *template_contents,
-                _ => None,
-            })
-            .flatten();
-        if let Some(contents) = template_contents {
-            stack.push(contents);
-        }
-        let children = dom.children(node_id);
-        for child in children.into_iter().rev() {
-            stack.push(child);
-        }
-    }
-    scripts
-}
-
-pub(crate) fn mark_script_subtree_started(state: &JsState, root: NodeId) {
-    let Some(dom) = state.dom.as_ref() else {
-        return;
-    };
-    let scripts = script_nodes_including_template_contents(dom, root);
-    state.already_started_scripts.borrow_mut().extend(scripts);
-}
-
-pub(crate) fn propagate_script_start_state(
-    dom: &DomTree,
-    source_root: NodeId,
-    cloned_root: NodeId,
-    started: &RefCell<HashSet<NodeId>>,
-) {
-    let mut pairs = vec![(source_root, cloned_root)];
-    let mut additions = Vec::new();
-    let current = started.borrow();
-    while let Some((source, cloned)) = pairs.pop() {
-        if current.contains(&source) {
-            additions.push(cloned);
-        }
-
-        let source_template = dom
-            .with_node(source, |node| match &node.data {
-                NodeData::Element {
-                    template_contents, ..
-                } => *template_contents,
-                _ => None,
-            })
-            .flatten();
-        let cloned_template = dom
-            .with_node(cloned, |node| match &node.data {
-                NodeData::Element {
-                    template_contents, ..
-                } => *template_contents,
-                _ => None,
-            })
-            .flatten();
-        if let (Some(source_contents), Some(cloned_contents)) = (source_template, cloned_template) {
-            pairs.push((source_contents, cloned_contents));
-        }
-
-        let source_children = dom.children(source);
-        let cloned_children = dom.children(cloned);
-        for pair in source_children.into_iter().zip(cloned_children).rev() {
-            pairs.push(pair);
-        }
-    }
-    drop(current);
-    started.borrow_mut().extend(additions);
-}
+use super::SharedState;
 
 /// The spec's prepare-a-script decision tree in one atomic crossing:
 /// type triage, the empty-script-consumes-no-slot rule, and the
@@ -119,7 +28,7 @@ pub(super) fn op_script_prepare(state: &OpState, nid: u32) -> String {
         return r#"{"kind":"inert"}"#.into();
     };
     let node_id = NodeId::new(nid);
-    if !node_is_script(dom, node_id) {
+    if !diting_webidl::DomCore::node_is_script(dom, node_id) {
         return r#"{"kind":"inert"}"#.into();
     }
     let attr = |name: &str| {
@@ -159,7 +68,12 @@ pub(super) fn op_script_prepare(state: &OpState, nid: u32) -> String {
     if src_attr.is_none() && code.is_empty() {
         return r#"{"kind":"empty"}"#.into();
     }
-    if !state.already_started_scripts.borrow_mut().insert(node_id) {
+    if !state
+        .dom_core
+        .already_started_scripts
+        .borrow_mut()
+        .insert(node_id)
+    {
         return r#"{"kind":"claimed"}"#.into();
     }
     // … and the non-empty insertion DOES claim — Chrome truth

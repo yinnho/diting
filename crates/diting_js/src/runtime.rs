@@ -482,6 +482,7 @@ impl JsRuntime {
             let host_slot: diting_webidl::worker_bridge::WorkerHostSlot = worker_supervisor.clone();
             ost.put(host_slot);
         }
+        diting_webidl::set_dom_core(&mut runtime, Rc::clone(&state.borrow().dom_core));
         diting_webidl::set_dom_host(
             &mut runtime,
             Rc::new(crate::ops::JsDomHost::new(state.clone())),

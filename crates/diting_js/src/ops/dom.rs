@@ -1,8 +1,6 @@
-// DOM 命令 dispatch 脊柱：op_dom 分诊 + 写路径布局失效 + attachShadow — split out of the god file (ratchet, #75).
+// DOM 布局/滚轴/视口/baseURL/hitTest 脊柱 — split out of the god file (ratchet, #75).
 
-#[cfg(feature = "screenshot")]
-use diting_dom::NodeData;
-use diting_dom::NodeId;
+use diting_dom::{DomTree, NodeId};
 use diting_ops::diting_op;
 use diting_runtime::op_glue::{EncodeError, ToV8Object};
 use diting_runtime::state::OpState;
@@ -11,89 +9,61 @@ use diting_runtime::state::OpState;
 use super::dom_style::{
     attr_write_is_layout_inert, hit_test_point_impl, style_write_is_paint_only,
 };
-use super::SharedState;
+use super::{JsState, SharedState};
 
-pub(super) fn set_attribute_shared(
-    gs: &SharedState,
-    nid: i32,
-    name: &str,
-    value: &str,
-    ns: &str,
-) -> super::dom_cmds::SetAttrWrite {
-    let nid = NodeId::new(nid.max(0) as u32);
-    let gsr = gs.borrow();
-    let Some(dom) = &gsr.dom else {
-        return super::dom_cmds::SetAttrWrite::default();
+pub(super) fn document_base_url_impl(gs: &JsState, dom: &DomTree) -> String {
+    let base = if dom.may_have_base() {
+        dom.query_selector("base[href]")
+            .ok()
+            .flatten()
+            .and_then(|nid| {
+                dom.get_node(nid)
+                    .and_then(|n| n.get_attribute("href").map(|v| v.to_string()))
+            })
+    } else {
+        None
     };
-    #[cfg(feature = "screenshot")]
-    set_attr_layout_triage_ref(&gsr, dom, nid, name, value, ns);
-    let ns_opt = if ns.is_empty() { None } else { Some(ns) };
-    super::dom_cmds::set_attribute_impl(&gsr, dom, nid, name, value, ns_opt)
+    let doc_url = gs.document.url();
+    let folded = base.and_then(|href| {
+        let doc = url::Url::parse(&doc_url).ok()?;
+        let u = doc.join(&href).ok()?;
+        gs.csp
+            .borrow()
+            .allows_base_uri(Some(&doc), &u)
+            .then(|| u.to_string())
+    });
+    folded.unwrap_or(doc_url)
 }
 
-pub(super) fn remove_attribute_shared(
-    gs: &SharedState,
-    nid: i32,
+#[cfg(feature = "screenshot")]
+pub(super) fn remove_attr_layout_triage_ref(
+    gsr: &JsState,
+    dom: &DomTree,
+    nid: NodeId,
     name: &str,
     has_ns: bool,
-    ns: &str,
-) -> super::dom_cmds::SetAttrWrite {
-    let nid = NodeId::new(nid.max(0) as u32);
-    let gsr = gs.borrow();
-    let Some(dom) = &gsr.dom else {
-        return super::dom_cmds::SetAttrWrite::default();
-    };
-    #[cfg(feature = "screenshot")]
-    {
-        if !dom.is_connected(nid) {
-            gsr.drop_iframe_layout();
-        } else {
-            let present = has_ns
-                || dom
-                    .with_node(nid, |n| n.get_attribute(name).is_some())
-                    .unwrap_or(false);
-            if present {
-                let inert = {
-                    let names = gsr.attr_selector_names.borrow();
-                    attr_write_is_layout_inert(name, names.as_ref())
-                };
-                if !inert {
-                    if name.eq_ignore_ascii_case("class") || name.eq_ignore_ascii_case("id") {
-                        gsr.drop_paint_only();
-                    } else {
-                        gsr.drop_layout();
-                    }
+) {
+    if !dom.is_connected(nid) {
+        gsr.drop_iframe_layout();
+    } else {
+        let present = has_ns
+            || dom
+                .with_node(nid, |n| n.get_attribute(name).is_some())
+                .unwrap_or(false);
+        if present {
+            let inert = {
+                let names = gsr.attr_selector_names.borrow();
+                attr_write_is_layout_inert(name, names.as_ref())
+            };
+            if !inert {
+                if name.eq_ignore_ascii_case("class") || name.eq_ignore_ascii_case("id") {
+                    gsr.drop_paint_only();
+                } else {
+                    gsr.drop_layout();
                 }
             }
         }
     }
-    let ns_opt = if ns.is_empty() { None } else { Some(ns) };
-    super::dom_cmds::remove_attribute_impl(&gsr, dom, nid, name, has_ns, ns_opt)
-}
-
-pub(super) fn set_text_content_shared(gs: &SharedState, nid: i32, text: &str) -> bool {
-    let nid = NodeId::new(nid.max(0) as u32);
-    let gs = gs.borrow();
-    let Some(dom) = &gs.dom else {
-        return false;
-    };
-    #[cfg(feature = "screenshot")]
-    {
-        if !dom.is_connected(nid) {
-            gs.drop_iframe_layout();
-        } else {
-            let same = dom
-                .with_node(nid, |n| match &n.data {
-                    NodeData::Text { contents } => contents == text,
-                    _ => false,
-                })
-                .unwrap_or(false);
-            if !same {
-                gs.drop_layout();
-            }
-        }
-    }
-    super::dom_cmds::set_text_content_impl(&gs, dom, nid, text)
 }
 
 pub(super) fn get_scroll_axis_shared(
@@ -339,7 +309,7 @@ pub(super) fn add_css_transition_shared(
 
 /// The set_attribute arm of layout invalidation triage (Phase 5 刀11).
 #[cfg(feature = "screenshot")]
-fn set_attr_layout_triage_ref(
+pub(super) fn set_attr_layout_triage_ref(
     gsr: &super::state::JsState,
     dom: &diting_dom::DomTree,
     nid: NodeId,

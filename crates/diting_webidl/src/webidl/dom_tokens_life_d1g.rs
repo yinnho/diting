@@ -16,7 +16,7 @@ use super::tail_chrome157::make_ctor;
 use super::tail_dom_canvas::{
     alloc_patch_slot, define_accessor, define_method_on, new_wm, read_patch_slot,
 };
-use crate::dom_host::{with_dom_host_ref, DomScanPayload};
+use crate::dom_host::DomScanPayload;
 use crate::dom_wrapper::{
     drain_pending_gc, wrapper_demote_nids, wrapper_get_fast, wrapper_promote_nids,
 };
@@ -778,11 +778,11 @@ pub(crate) fn run_scan_op_native(
     batch: bool,
     hint_node: Option<(i32, Local<'_, v8::Object>)>,
 ) -> Option<Option<DomScanPayload>> {
-    let payload_opt = with_dom_host_ref(scope, |h| match kind {
-        0 => Some(Some(h.scan_append(n0, n1, batch))),
-        1 => Some(Some(h.scan_insert_before(n0, n1, batch))),
-        2 => Some(h.scan_remove(n0, n1, batch)),
-        3 => Some(Some(h.scan_subtree(n0))),
+    let payload_opt = crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| match kind {
+        0 => Some(Some(c.scan_append(dom, h, n0, n1, batch))),
+        1 => Some(Some(c.scan_insert_before(dom, h, n0, n1, batch))),
+        2 => Some(c.scan_remove(dom, h, n0, n1, batch)),
+        3 => Some(Some(c.scan_subtree(dom, n0))),
         _ => None,
     })??;
     let Some(payload) = payload_opt else {
@@ -896,7 +896,10 @@ pub(crate) fn try_append_child_detached_packed(
     let Some(has_gc) = detached_append_realm_ready(scope) else {
         return false;
     };
-    if with_dom_host_ref(scope, |h| h.append_child_detached_fast(pnid, cnid, false)) == Some(true) {
+    if crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
+        c.append_child_detached_fast(dom, h, pnid, cnid, false)
+    }) == Some(true)
+    {
         if has_gc {
             drain_pending_gc(scope);
         }
@@ -906,8 +909,9 @@ pub(crate) fn try_append_child_detached_packed(
     // fast detached reparent when no live Range exists in this realm.
     let global = scope.get_current_context().global(scope);
     if !super::selection_text_d1n::has_live_ranges(scope, global)
-        && with_dom_host_ref(scope, |h| h.append_child_detached_fast(pnid, cnid, true))
-            == Some(true)
+        && crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
+            c.append_child_detached_fast(dom, h, pnid, cnid, true)
+        }) == Some(true)
     {
         if has_gc {
             drain_pending_gc(scope);

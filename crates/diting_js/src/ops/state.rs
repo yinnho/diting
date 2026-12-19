@@ -25,18 +25,6 @@ pub struct DialogPause {
     pub resolver: std::sync::mpsc::SyncSender<(bool, Option<String>)>,
 }
 
-/// Custom-element state owned by the engine. `registry` is the id of the
-/// registry whose definition performed the upgrade; zero means no recorded
-/// definition. Attribute reactions need that provenance because the same
-/// tag name can be defined with different observed-attribute lists in scoped
-/// registries.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct CeNodeState {
-    pub upgraded: bool,
-    pub connected: bool,
-    pub registry: u32,
-}
-
 /// (epoch, subtree root, viewport w bits, viewport h bits, run) — the
 /// iframe sub-run memo key, see `JsState::iframe_layout_cache`.
 #[cfg(feature = "screenshot")]
@@ -283,32 +271,11 @@ pub struct JsState {
     /// by the CDP layer after the console drain so the setContent tag
     /// clears the frame's lifecycle before the new load events land.
     pub pending_write_nav: std::cell::Cell<bool>,
-    /// Window/document named-access registry — the single owner of which
-    /// elements bear which names (ops/named_reg.rs; Phase 1 of the
-    /// three-migration roadmap). Mutation and attribute ops maintain it
-    /// inside the same crossing as the tree change.
-    pub(crate) named_reg: std::cell::RefCell<super::named_reg::NamedRegistry>,
-    /// Custom-element upgrade/connection state per nid (Phase 2 刀1/刀3):
-    /// owned here so the state survives the JS wrapper cache and is keyed
-    /// to the real node — expandos on wrappers were the dual-object-model
-    /// sync debt this replaces.
-    pub(crate) ce_state: std::cell::RefCell<std::collections::HashMap<NodeId, CeNodeState>>,
-    /// O(1) fast-path flag mirrored from `!ce_state.borrow().is_empty()`.
-    pub(crate) has_ce: std::cell::Cell<bool>,
-    /// Next registry id and define-time observed-attribute metadata. The
-    /// constructor objects stay in JS; these are the pure data Rust needs to
-    /// decide whether an attribute write produces a reaction.
-    pub(crate) ce_next_registry: std::cell::Cell<u32>,
-    pub(crate) ce_observed: std::cell::RefCell<
-        std::collections::HashMap<u32, std::collections::HashMap<String, Vec<String>>>,
-    >,
-    /// Node -> custom-element-registry association (Phase 2 刀4): the value
-    /// is the registry id, or 0 for an explicit null binding (a detached
-    /// document before adoption/initialize). Absence from the map is the
-    /// default — inherit the window registry — which keeps the map empty on
-    /// pages that never touch scoped registries. The registry objects stay
-    /// in JS; only the pure-data association lives here.
-    pub(crate) ce_node_reg: std::cell::RefCell<std::collections::HashMap<NodeId, u32>>,
+    /// Pure-DOM per-realm core state (mutation epoch, named-access registry,
+    /// Custom Elements tables, MutationObserver registry, script-started set),
+    /// shared via `Rc` with `diting_webidl::WebidlRealmState` so pure-DOM
+    /// mutations run directly in `diting_webidl` with zero `DomHost` vtable hops.
+    pub(crate) dom_core: Rc<diting_webidl::DomCore>,
     /// Dialog policy applied by `op_dialog` to subsequent window.confirm/
     /// prompt calls (alert has no answer). Default false = auto-dismiss, so
     /// dialogs can never block: the thread that would show the dialog is the
@@ -366,18 +333,6 @@ pub struct JsState {
     /// string-injected evals. Modules never touch it (spec: currentScript
     /// stays null inside module evaluation).
     pub(crate) current_script: RefCell<u32>,
-    /// MutationObserver registry: observer targets+options, the matching,
-    /// and the per-observer record queues. Registration order inside is the
-    /// spec's delivery order. JS keeps only the class face, record object
-    /// construction, and callback invocation — every option/filter/subtree
-    /// decision is native here.
-    pub(crate) mo_registry: RefCell<super::mo::MoRegistry>,
-    /// O(1) fast-path flag mirrored from `!mo_registry.borrow().observers.is_empty()`.
-    pub(crate) has_mo: std::cell::Cell<bool>,
-    /// HTML's per-script "already started" flag. This is native page state
-    /// rather than wrapper state, because it must survive moves and clones and
-    /// because fragment parsing can create nodes before a JS wrapper exists.
-    pub(crate) already_started_scripts: RefCell<HashSet<NodeId>>,
     /// Window-global import-map state shared by parser-discovered scripts,
     /// dynamically inserted import maps, and the module loader.
     pub(crate) import_map: Rc<RefCell<crate::import_map::ImportMap>>,
@@ -1034,12 +989,7 @@ impl JsState {
             intercept_enabled: false,
             pending_console_calls: Vec::new(),
             pending_write_nav: std::cell::Cell::new(false),
-            named_reg: std::cell::RefCell::new(super::named_reg::NamedRegistry::default()),
-            ce_state: std::cell::RefCell::new(std::collections::HashMap::new()),
-            has_ce: std::cell::Cell::new(false),
-            ce_next_registry: std::cell::Cell::new(1),
-            ce_observed: std::cell::RefCell::new(std::collections::HashMap::new()),
-            ce_node_reg: std::cell::RefCell::new(std::collections::HashMap::new()),
+            dom_core: Rc::new(diting_webidl::DomCore::new()),
             dialog_accept: false,
             dialog_prompt_text: None,
             dialog_intercept: None,
@@ -1051,9 +1001,6 @@ impl JsState {
             script_iorder: RefCell::new(std::collections::VecDeque::new()),
             script_iorder_ready: RefCell::new(HashSet::new()),
             current_script: RefCell::new(0),
-            mo_registry: RefCell::new(super::mo::MoRegistry::new()),
-            has_mo: std::cell::Cell::new(false),
-            already_started_scripts: RefCell::new(HashSet::new()),
             import_map: Rc::new(RefCell::new(crate::import_map::ImportMap::default())),
 
             dynamic_script_fetches: std::cell::Cell::new(0),
