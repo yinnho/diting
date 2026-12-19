@@ -485,7 +485,7 @@ impl Page {
     pub fn layout_rev(&self) -> u64 {
         self.js
             .as_ref()
-            .and_then(|js| js.with_state(|st| Some(st.layout_rev.get())))
+            .and_then(|js| js.with_state(|st| Some(st.observe_layout_rev())))
             .unwrap_or(0)
     }
 

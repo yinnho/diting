@@ -834,6 +834,17 @@ impl JsState {
         let _ = prev;
     }
 
+    /// Read `layout_rev` and arm `geom_stamp_observed` so subsequent connected
+    /// attribute writes (e.g. style/class updates during video/screencast
+    /// damage tracking) continue updating `layout_rev` even before a layout
+    /// solve has run.
+    #[cfg(feature = "screenshot")]
+    #[inline]
+    pub fn observe_layout_rev(&self) -> u64 {
+        self.geom_stamp_observed.set(true);
+        self.layout_rev.get()
+    }
+
     /// True when any layout/style/geometry cache, solve, mock cascade, or
     /// geometry stamp observer has been activated on this realm. When `false`,
     /// pure-DOM mutations can skip `is_connected` walks and cache-drop writes.
