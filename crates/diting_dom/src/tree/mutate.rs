@@ -74,6 +74,7 @@ impl DomTree {
                 parent.first_child = Some(child_id);
             }
             parent.last_child = Some(child_id);
+            parent.child_count = parent.child_count.saturating_add(1);
         }
 
         // Incremental match stamp (#111): the moved subtree re-probes and
@@ -81,11 +82,13 @@ impl DomTree {
         // removal side. A parked state anchor returning with the subtree
         // flips `:hover`/`:focus` compounds on its new ancestors — state
         // rules re-match (the detach stamp may be one mutation ago).
-        if super::state::state_anchor_within(&inner, child_id) {
-            inner.match_dirty.state = true;
+        if inner.match_cache.is_some() {
+            if super::state::state_anchor_within(&inner, child_id) {
+                inner.match_dirty.state = true;
+            }
+            inner.match_dirty.parent_zone(parent_id);
+            inner.match_dirty.inserted(child_id);
         }
-        inner.match_dirty.parent_zone(parent_id);
-        inner.match_dirty.inserted(child_id);
         let anc = super::style_epoch::ancestor_info_inner(&inner, parent_id);
         if anc.connected {
             inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
@@ -176,17 +179,23 @@ impl DomTree {
             if let Some(Some(node)) = inner.nodes.get_mut(prev.index()) {
                 node.next_sibling = Some(new_sibling_id);
             }
-        } else if let Some(Some(parent)) = inner.nodes.get_mut(parent_id.index()) {
-            parent.first_child = Some(new_sibling_id);
+        }
+        if let Some(Some(parent)) = inner.nodes.get_mut(parent_id.index()) {
+            if prev_id.is_none() {
+                parent.first_child = Some(new_sibling_id);
+            }
+            parent.child_count = parent.child_count.saturating_add(1);
         }
 
         // Incremental match stamp, mirroring append_child's (state anchor
         // re-entering the document included).
-        if super::state::state_anchor_within(&inner, new_sibling_id) {
-            inner.match_dirty.state = true;
+        if inner.match_cache.is_some() {
+            if super::state::state_anchor_within(&inner, new_sibling_id) {
+                inner.match_dirty.state = true;
+            }
+            inner.match_dirty.parent_zone(parent_id);
+            inner.match_dirty.inserted(new_sibling_id);
         }
-        inner.match_dirty.parent_zone(parent_id);
-        inner.match_dirty.inserted(new_sibling_id);
         let anc = super::style_epoch::ancestor_info_inner(&inner, parent_id);
         if anc.connected {
             inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
@@ -223,19 +232,23 @@ impl DomTree {
             if let Some(Some(node)) = inner.nodes.get_mut(prev.index()) {
                 node.next_sibling = next_id;
             }
-        } else if let Some(parent_id) = parent_id {
-            if let Some(Some(parent)) = inner.nodes.get_mut(parent_id.index()) {
-                parent.first_child = next_id;
-            }
         }
 
         if let Some(next) = next_id {
             if let Some(Some(node)) = inner.nodes.get_mut(next.index()) {
                 node.prev_sibling = prev_id;
             }
-        } else if let Some(parent_id) = parent_id {
+        }
+
+        if let Some(parent_id) = parent_id {
             if let Some(Some(parent)) = inner.nodes.get_mut(parent_id.index()) {
-                parent.last_child = prev_id;
+                if prev_id.is_none() {
+                    parent.first_child = next_id;
+                }
+                if next_id.is_none() {
+                    parent.last_child = prev_id;
+                }
+                parent.child_count = parent.child_count.saturating_sub(1);
             }
         }
 
@@ -263,11 +276,13 @@ impl DomTree {
                     );
                 }
             }
-            if super::state::state_anchor_within(&inner, node_id) {
-                inner.match_dirty.state = true;
+            if inner.match_cache.is_some() {
+                if super::state::state_anchor_within(&inner, node_id) {
+                    inner.match_dirty.state = true;
+                }
+                inner.match_dirty.parent_zone(parent_id);
+                inner.match_dirty.detached(node_id);
             }
-            inner.match_dirty.parent_zone(parent_id);
-            inner.match_dirty.detached(node_id);
         }
         inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
     }
@@ -442,14 +457,16 @@ impl DomTree {
             if matches!(inner.nodes.get(id.index()), Some(Some(_))) {
                 inner.nodes[id.index()] = None;
                 inner.live_nodes -= 1;
-                if inner.match_dirty.purge_roots.last() != Some(&id) {
-                    inner.match_dirty.purge_roots.push(id);
-                }
-                if inner.hovered_node == Some(id)
-                    || inner.focused_node == Some(id)
-                    || inner.active_node == Some(id)
-                {
-                    inner.match_dirty.state = true;
+                if inner.match_cache.is_some() {
+                    if inner.match_dirty.purge_roots.last() != Some(&id) {
+                        inner.match_dirty.purge_roots.push(id);
+                    }
+                    if inner.hovered_node == Some(id)
+                        || inner.focused_node == Some(id)
+                        || inner.active_node == Some(id)
+                    {
+                        inner.match_dirty.state = true;
+                    }
                 }
                 // free_list carries raw slots; the generation advance is what
                 // retires every outstanding reference to the freed node.
@@ -473,5 +490,450 @@ impl DomTree {
                 }
             }
         }
+    }
+
+    /// Single-borrow fast path for appending a plain detached child (with 0
+    /// element descendants) into a detached `DocumentFragment` or plain `Element`.
+    /// Returns `false` WITHOUT mutating on any edge case.
+    pub fn append_child_detached_fast(
+        &self,
+        parent_id: NodeId,
+        child_id: NodeId,
+        allow_reparent: bool,
+    ) -> bool {
+        if parent_id == child_id {
+            return false;
+        }
+        let mut inner = self.inner.borrow_mut();
+        if !inner.shadow_roots.is_empty()
+            || inner.template_hosts_by_contents.contains_key(&child_id)
+            || inner.generations.get(parent_id.index()).copied() != Some(parent_id.generation())
+            || inner.generations.get(child_id.index()).copied() != Some(child_id.generation())
+        {
+            return false;
+        }
+        let old_last = {
+            let Some(Some(pnode)) = inner.nodes.get(parent_id.index()) else {
+                return false;
+            };
+            match &pnode.data {
+                super::NodeData::DocumentFragment => {}
+                super::NodeData::Element { name, .. } => {
+                    if matches!(
+                        name.local.as_str(),
+                        "select" | "optgroup" | "script" | "style"
+                    ) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+            pnode.last_child
+        };
+        if Self::is_connected_inner(&inner, parent_id) {
+            return false;
+        }
+        let (old_parent, old_prev, old_next, child_first) = {
+            let Some(Some(cnode)) = inner.nodes.get(child_id.index()) else {
+                return false;
+            };
+            match &cnode.data {
+                super::NodeData::Element { .. }
+                | super::NodeData::Text { .. }
+                | super::NodeData::Comment { .. } => {}
+                _ => return false,
+            }
+            (
+                cnode.parent,
+                cnode.prev_sibling,
+                cnode.next_sibling,
+                cnode.first_child,
+            )
+        };
+        if let Some(op) = old_parent {
+            if !allow_reparent || Self::is_connected_inner(&inner, op) {
+                return false;
+            }
+            let Some(Some(op_node)) = inner.nodes.get(op.index()) else {
+                return false;
+            };
+            match &op_node.data {
+                super::NodeData::DocumentFragment => {}
+                super::NodeData::Element { name, .. } => {
+                    if matches!(
+                        name.local.as_str(),
+                        "select" | "optgroup" | "script" | "style"
+                    ) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        // Verify child has 0 Element/Fragment descendants (O(1) acyclicity & no reactions).
+        if let Some(first_c) = child_first {
+            let mut cur = Some(first_c);
+            let mut hops = 0usize;
+            while let Some(cid) = cur {
+                hops += 1;
+                if hops > 64 {
+                    return false;
+                }
+                let Some(Some(cn)) = inner.nodes.get(cid.index()) else {
+                    return false;
+                };
+                if !matches!(
+                    cn.data,
+                    super::NodeData::Text { .. } | super::NodeData::Comment { .. }
+                ) {
+                    return false;
+                }
+                cur = cn.next_sibling;
+            }
+        }
+
+        // Unlink from old detached parent if reparenting.
+        if let Some(op) = old_parent {
+            if let Some(prev) = old_prev {
+                if let Some(Some(n)) = inner.nodes.get_mut(prev.index()) {
+                    n.next_sibling = old_next;
+                }
+            }
+            if let Some(next) = old_next {
+                if let Some(Some(n)) = inner.nodes.get_mut(next.index()) {
+                    n.prev_sibling = old_prev;
+                }
+            }
+            if let Some(Some(opn)) = inner.nodes.get_mut(op.index()) {
+                if old_prev.is_none() {
+                    opn.first_child = old_next;
+                }
+                if old_next.is_none() {
+                    opn.last_child = old_prev;
+                }
+                opn.child_count = opn.child_count.saturating_sub(1);
+            }
+        }
+
+        let target_last = if old_parent == Some(parent_id) {
+            inner
+                .nodes
+                .get(parent_id.index())
+                .and_then(|n| n.as_ref())
+                .and_then(|n| n.last_child)
+        } else {
+            old_last
+        };
+
+        if let Some(Some(child)) = inner.nodes.get_mut(child_id.index()) {
+            child.parent = Some(parent_id);
+            child.prev_sibling = target_last;
+            child.next_sibling = None;
+        }
+        if let Some(old_last_id) = target_last {
+            if let Some(Some(old_last_node)) = inner.nodes.get_mut(old_last_id.index()) {
+                old_last_node.next_sibling = Some(child_id);
+            }
+        }
+        if let Some(Some(parent)) = inner.nodes.get_mut(parent_id.index()) {
+            if parent.first_child.is_none() {
+                parent.first_child = Some(child_id);
+            }
+            parent.last_child = Some(child_id);
+            parent.child_count = parent.child_count.saturating_add(1);
+        }
+        if inner.match_cache.is_some() {
+            if let Some(op) = old_parent {
+                inner.match_dirty.parent_zone(op);
+                inner.match_dirty.detached(child_id);
+            }
+            if super::state::state_anchor_within(&inner, child_id) {
+                inner.match_dirty.state = true;
+            }
+            inner.match_dirty.parent_zone(parent_id);
+            inner.match_dirty.inserted(child_id);
+        }
+        inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
+        true
+    }
+
+    /// Single-borrow O(k) splice of all direct children of a `DocumentFragment`
+    /// (`frag_id`) onto the end of `parent_id`, avoiding k separate `detach` +
+    /// `append_child` borrows and redundant ancestor walks.
+    pub fn splice_fragment_children(&self, parent_id: NodeId, frag_id: NodeId) -> bool {
+        if parent_id == frag_id {
+            return false;
+        }
+        let mut inner = self.inner.borrow_mut();
+        if inner.generations.get(parent_id.index()).copied() != Some(parent_id.generation())
+            || inner.generations.get(frag_id.index()).copied() != Some(frag_id.generation())
+        {
+            return false;
+        }
+        let (first_kid, last_kid, moved_count) =
+            match inner.nodes.get(frag_id.index()).and_then(|n| n.as_ref()) {
+                Some(f) if matches!(f.data, super::NodeData::DocumentFragment) => {
+                    (f.first_child, f.last_child, f.child_count)
+                }
+                _ => return false,
+            };
+        let (Some(first_k), Some(last_k)) = (first_kid, last_kid) else {
+            return true;
+        };
+        let old_last = match inner.nodes.get(parent_id.index()).and_then(|n| n.as_ref()) {
+            Some(p) => p.last_child,
+            None => return false,
+        };
+        let has_match_cache = inner.match_cache.is_some();
+        let anc = super::style_epoch::ancestor_info_inner(&inner, parent_id);
+
+        // Detach the entire chain from `frag_id` in O(1).
+        if let Some(Some(f)) = inner.nodes.get_mut(frag_id.index()) {
+            f.first_child = None;
+            f.last_child = None;
+            f.child_count = 0;
+        }
+
+        // Link `old_last <-> first_k` and update `parent_id` endpoints + count.
+        if let Some(ol) = old_last {
+            if let Some(Some(ol_node)) = inner.nodes.get_mut(ol.index()) {
+                ol_node.next_sibling = Some(first_k);
+            }
+        }
+        if let Some(Some(fk_node)) = inner.nodes.get_mut(first_k.index()) {
+            fk_node.prev_sibling = old_last;
+        }
+        if let Some(Some(p)) = inner.nodes.get_mut(parent_id.index()) {
+            if p.first_child.is_none() {
+                p.first_child = Some(first_k);
+            }
+            p.last_child = Some(last_k);
+            p.child_count = p.child_count.saturating_add(moved_count);
+        }
+
+        // Retarget `parent` on every spliced top-level child and stamp caches.
+        let mut cur = Some(first_k);
+        while let Some(kid) = cur {
+            let next = if let Some(Some(kn)) = inner.nodes.get_mut(kid.index()) {
+                kn.parent = Some(parent_id);
+                kn.next_sibling
+            } else {
+                None
+            };
+            if has_match_cache {
+                if super::state::state_anchor_within(&inner, kid) {
+                    inner.match_dirty.state = true;
+                }
+                inner.match_dirty.inserted(kid);
+            }
+            if anc.connected {
+                super::style_epoch::on_connected_subtree_attached(
+                    &mut inner,
+                    kid,
+                    anc.inside_style,
+                );
+            }
+            cur = next;
+        }
+        if has_match_cache {
+            inner.match_dirty.parent_zone(frag_id);
+            inner.match_dirty.parent_zone(parent_id);
+        }
+        if anc.connected {
+            inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+        }
+        inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
+        true
+    }
+
+    /// Single-borrow fast path for `Element.prototype.textContent = text`.
+    /// Handles 0 children (allocate + attach Text in 1 borrow), 1 unreferenced
+    /// Text child (mutate `contents` in place in 1 borrow), and 1+ Text-only
+    /// children (detach + optional attach in 1 borrow).
+    /// Returns `None` without mutating if shadow roots exist, `parent_id` is
+    /// not a simple non-`<script>`/non-`<style>` element, or any child is not
+    /// a `Text` node; returns `Some(is_connected)` on success.
+    pub fn set_element_text_single_borrow(
+        &self,
+        parent_id: NodeId,
+        text: &str,
+        is_live: &dyn Fn(i32) -> bool,
+    ) -> Option<bool> {
+        let mut inner = self.inner.borrow_mut();
+        if !inner.shadow_roots.is_empty()
+            || inner.generations.get(parent_id.index()).copied() != Some(parent_id.generation())
+        {
+            return None;
+        }
+        let p = inner
+            .nodes
+            .get(parent_id.index())
+            .and_then(|n| n.as_ref())?;
+        let (first_child, last_child) = match &p.data {
+            super::NodeData::Element { name, .. } => {
+                let local = name.local.as_str();
+                if local == "style" || local == "script" {
+                    return None;
+                }
+                (p.first_child, p.last_child)
+            }
+            _ => return None,
+        };
+
+        let alloc_text = |inner: &mut super::DomTreeInner, parent: NodeId, s: &str| -> NodeId {
+            let slot = if let Some(slot) = inner.free_list.pop() {
+                slot
+            } else {
+                let idx = inner.nodes.len() as u32;
+                inner.nodes.push(None);
+                inner.generations.push(0);
+                idx
+            };
+            let id = NodeId::from_slot(slot, inner.generations[slot as usize]);
+            inner.nodes[id.index()] = Some(super::Node {
+                parent: Some(parent),
+                first_child: None,
+                last_child: None,
+                prev_sibling: None,
+                next_sibling: None,
+                child_count: 0,
+                data: super::NodeData::Text {
+                    contents: s.to_string(),
+                },
+            });
+            inner.live_nodes += 1;
+            inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
+            id
+        };
+
+        let connected = Self::is_connected_inner(&inner, parent_id);
+        let has_match_cache = inner.match_cache.is_some();
+
+        // Case 0: no existing children (most common during fresh DOM construction).
+        let Some(first_cid) = first_child else {
+            if !text.is_empty() {
+                let tn = alloc_text(&mut inner, parent_id, text);
+                if let Some(Some(p)) = inner.nodes.get_mut(parent_id.index()) {
+                    p.first_child = Some(tn);
+                    p.last_child = Some(tn);
+                    p.child_count = 1;
+                }
+                if connected {
+                    inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+                }
+                if has_match_cache {
+                    inner.match_dirty.parent_zone(parent_id);
+                    inner.match_dirty.inserted(tn);
+                }
+                inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
+            }
+            return Some(connected);
+        };
+
+        // Case 1: single existing child.
+        if last_child == Some(first_cid) {
+            let is_text = inner
+                .nodes
+                .get(first_cid.index())
+                .and_then(|n| n.as_ref())
+                .is_some_and(|n| matches!(n.data, super::NodeData::Text { .. }));
+            if !is_text {
+                return None;
+            }
+            if !text.is_empty() && !is_live(first_cid.raw() as i32) {
+                if let Some(Some(n)) = inner.nodes.get_mut(first_cid.index()) {
+                    if let super::NodeData::Text { contents } = &mut n.data {
+                        contents.clear();
+                        contents.push_str(text);
+                    }
+                }
+                if connected {
+                    inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+                }
+                if has_match_cache {
+                    inner.match_dirty.parent_zone(parent_id);
+                    inner.match_dirty.structure = true;
+                }
+                inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
+                return Some(connected);
+            }
+            // Live Text wrapper or clearing to empty: detach old Text node.
+            if let Some(Some(n)) = inner.nodes.get_mut(first_cid.index()) {
+                n.parent = None;
+                n.prev_sibling = None;
+                n.next_sibling = None;
+            }
+            let new_tn = if !text.is_empty() {
+                Some(alloc_text(&mut inner, parent_id, text))
+            } else {
+                None
+            };
+            if let Some(Some(p)) = inner.nodes.get_mut(parent_id.index()) {
+                p.first_child = new_tn;
+                p.last_child = new_tn;
+                p.child_count = u32::from(new_tn.is_some());
+            }
+            if connected {
+                inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+            }
+            if has_match_cache {
+                inner.match_dirty.parent_zone(parent_id);
+                inner.match_dirty.detached(first_cid);
+                if let Some(tn) = new_tn {
+                    inner.match_dirty.inserted(tn);
+                }
+            }
+            inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
+            return Some(connected);
+        }
+
+        // Case 2: multiple existing children — validate all are Text before mutating.
+        let mut old_children = Vec::new();
+        let mut cur = Some(first_cid);
+        let cap = inner.nodes.len();
+        while let Some(cid) = cur {
+            if old_children.len() >= cap {
+                return None;
+            }
+            let Some(Some(cn)) = inner.nodes.get(cid.index()) else {
+                return None;
+            };
+            if !matches!(cn.data, super::NodeData::Text { .. }) {
+                return None;
+            }
+            old_children.push(cid);
+            cur = cn.next_sibling;
+        }
+        for &cid in &old_children {
+            if let Some(Some(cn)) = inner.nodes.get_mut(cid.index()) {
+                cn.parent = None;
+                cn.prev_sibling = None;
+                cn.next_sibling = None;
+            }
+        }
+        let new_tn = if !text.is_empty() {
+            Some(alloc_text(&mut inner, parent_id, text))
+        } else {
+            None
+        };
+        if let Some(Some(p)) = inner.nodes.get_mut(parent_id.index()) {
+            p.first_child = new_tn;
+            p.last_child = new_tn;
+            p.child_count = u32::from(new_tn.is_some());
+        }
+        if connected {
+            inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+        }
+        if has_match_cache {
+            inner.match_dirty.parent_zone(parent_id);
+            for cid in old_children {
+                inner.match_dirty.detached(cid);
+            }
+            if let Some(tn) = new_tn {
+                inner.match_dirty.inserted(tn);
+            }
+        }
+        inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
+        Some(connected)
     }
 }

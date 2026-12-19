@@ -5,7 +5,10 @@
 use super::collections_api::{lookup_controls, slot_arr, store_slot};
 use super::convert::{dom_string, illegal_invocation, unsigned_long};
 use super::finalize::obj_helpers;
-use super::finalize_window::{define_accessor, make_native_fn, read_patch_slot, wm_get, RawCb};
+use super::finalize_window::{
+    define_accessor, make_native_fn, make_native_fn_fast, read_patch_slot, wm_get, RawCb,
+    SyncCFunction, SyncCFunctionInfo,
+};
 use super::v8_util::{as_arr, as_obj, idx_obj, istr, webidl_cb};
 use super::value_families::{call_method, define_method_on, push_hide_list, require_args};
 use v8::{Local, Name, PropertyAttribute};
@@ -85,10 +88,63 @@ fn radio_list_arr<'s>(
     }
 }
 
+#[inline(never)]
+unsafe fn fast_nl_len_get_slow(
+    recv: Local<v8::Object>,
+    options: *mut v8::fast_api::FastApiCallbackOptions,
+) -> u32 {
+    let opts = unsafe { &*options };
+    v8::callback_scope!(unsafe scope, opts);
+    if let Some(len) = super::live_collections::live_nodelist_len(scope, recv) {
+        return len;
+    }
+    let len_pk = static_nl_len_key(scope);
+    if let Some(v) = recv.get_private(scope, len_pk) {
+        if let Some(len) = v.uint32_value(scope) {
+            return len;
+        }
+    }
+    if let Some(arr) = radio_list_arr(scope, opts.data, recv) {
+        return arr.length();
+    }
+    illegal_invocation(scope);
+    0
+}
+
+unsafe extern "C" fn fast_nl_len_get(
+    recv: Local<v8::Object>,
+    options: *mut v8::fast_api::FastApiCallbackOptions,
+) -> u32 {
+    if let Some(owner_nid) = super::live_collections::native_child_nodes_owner_nid_fast(recv) {
+        let addr = unsafe { (&*options).isolate_unchecked() as *const v8::Isolate as usize };
+        if let Some(cnt) =
+            crate::dom_host::with_dom_host_by_addr(addr, |h| h.child_count(owner_nid))
+        {
+            return cnt.max(0) as u32;
+        }
+    }
+    unsafe { fast_nl_len_get_slow(recv, options) }
+}
+
+static FAST_NL_LEN_GET_INFO: SyncCFunctionInfo =
+    SyncCFunctionInfo(v8::fast_api::CFunctionInfo::new(
+        v8::fast_api::Type::Uint32.as_info(),
+        &[
+            v8::fast_api::Type::V8Value.as_info(),
+            v8::fast_api::Type::CallbackOptions.as_info(),
+        ],
+        v8::fast_api::Int64Representation::Number,
+    ));
+
+pub(crate) static FAST_NL_LEN_GET: SyncCFunction = SyncCFunction::new(
+    fast_nl_len_get as *const std::ffi::c_void,
+    &FAST_NL_LEN_GET_INFO,
+);
+
 webidl_cb!(fn cb_static_nl_len(scope, args, mut rv) {
     let this = args.this();
     if let Some(len) = super::live_collections::live_nodelist_len(scope, this) {
-        rv.set(v8::Integer::new_from_unsigned(scope, len).into());
+        rv.set_uint32(len);
         return;
     }
     let len_pk = static_nl_len_key(scope);
@@ -99,7 +155,7 @@ webidl_cb!(fn cb_static_nl_len(scope, args, mut rv) {
         }
     }
     if let Some(arr) = radio_list_arr(scope, args.data(), this) {
-        rv.set(v8::Integer::new_from_unsigned(scope, arr.length()).into());
+        rv.set_uint32(arr.length());
         return;
     }
     illegal_invocation(scope);
@@ -164,7 +220,14 @@ pub(super) fn install_static_nodelist_hardening<'s>(
         .and_then(|c| c.get(scope, pk.into()))
         .and_then(as_obj)
     {
-        if let Some(gf) = make_native_fn(scope, cb_static_nl_len, "get length", 0, Some(ctx_slot)) {
+        if let Some(gf) = make_native_fn_fast(
+            scope,
+            cb_static_nl_len,
+            FAST_NL_LEN_GET.as_slice(),
+            "get length",
+            0,
+            Some(ctx_slot),
+        ) {
             let lk: Local<Name> = istr(scope, b"length").into();
             define_accessor(scope, &h, nlp, lk, Some(gf), None, true, true);
         }

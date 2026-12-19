@@ -3,6 +3,7 @@
 //! `cloneNode`, `compareDocumentPosition`), and `_nativeShadowRoots` WeakSet.
 
 mod hotpath;
+mod nl_fast;
 
 pub(crate) use hotpath::{
     elem_tag_name_v8_fast, exec_node_getter_fast, exec_node_getter_fast_lazy,
@@ -16,6 +17,12 @@ use hotpath::{
     node_parent_node_get_impl_lazy, node_rel_get_impl_lazy, node_text_content_get_impl_lazy,
     node_type_get_impl, node_value_get_impl_lazy, resolve_foreign_owner_doc, tag_node_getter,
     tag_node_method, tag_node_setter,
+};
+pub(crate) use nl_fast::{
+    cb_nl_child_nodes_get, cb_nl_first_child_get, cb_nl_is_connected_get, cb_nl_last_child_get,
+    cb_nl_next_sibling_get, cb_nl_node_type_get, cb_nl_parent_node_get, cb_nl_prev_sibling_get,
+    cb_nl_text_content_get, nodelevel_fast_cfuncs, nodelevel_fast_external_refs,
+    FAST_NL_IS_CONNECTED_GET, FAST_NL_NODE_TYPE_GET,
 };
 
 use std::mem::MaybeUninit;
@@ -602,6 +609,9 @@ pub(crate) fn wrap_node<'s>(
     global: Local<'_, v8::Object>,
     nid: Local<'s, v8::Value>,
 ) -> Local<'s, v8::Value> {
+    if let Some(id) = nid.int32_value(scope) {
+        return super::dom_wrap_sel_d1h::wrap_nid_fast(scope, global, id);
+    }
     call_global(scope, global, "_wrap", &[nid]).unwrap_or_else(|| v8::null(scope).into())
 }
 
@@ -610,6 +620,9 @@ pub(crate) fn wrap_elem<'s>(
     global: Local<'_, v8::Object>,
     nid: Local<'s, v8::Value>,
 ) -> Local<'s, v8::Value> {
+    if let Some(id) = nid.int32_value(scope) {
+        return super::dom_wrap_sel_d1h::wrap_nid_fast(scope, global, id);
+    }
     call_global(scope, global, "_wrapEl", &[nid]).unwrap_or_else(|| v8::null(scope).into())
 }
 
@@ -932,6 +945,55 @@ pub(crate) unsafe extern "C" fn cb_node_text_content_get(info: *const FunctionCa
     node_text_content_get_impl_lazy(scope, args.this(), None, &mut rv);
 }
 
+/// Pre-unpacked fast path for `Node.prototype.textContent = val` when the
+/// caller already verified `this` is a non-`<script>` known HTML Element.
+#[inline]
+pub(crate) fn node_text_content_set_elem_packed(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<'_, v8::Object>,
+    nid_i: i32,
+    tag_id: u8,
+    val: Local<'_, v8::Value>,
+) {
+    let mut ascii_buf = [0u8; 256];
+    let mut text_buf = [MaybeUninit::<u8>::uninit(); 256];
+    let text_cow = if val.is_null_or_undefined() {
+        std::borrow::Cow::Borrowed("")
+    } else if let Ok(s) = Local::<v8::String>::try_from(val) {
+        if let Some(a) = crate::dom_wrapper::v8_str_ascii_fast(scope, s, &mut ascii_buf) {
+            std::borrow::Cow::Borrowed(a)
+        } else {
+            s.to_rust_cow_lossy(scope, &mut text_buf)
+        }
+    } else {
+        let Some(s) = val.to_string(scope) else {
+            return;
+        };
+        if let Some(a) = crate::dom_wrapper::v8_str_ascii_fast(scope, s, &mut ascii_buf) {
+            std::borrow::Cow::Borrowed(a)
+        } else {
+            s.to_rust_cow_lossy(scope, &mut text_buf)
+        }
+    };
+    let fast_ok = crate::dom_host::with_dom_host_ref(scope, |h| {
+        h.set_element_text_fast_checked(nid_i, &text_cow, &|cid| {
+            crate::dom_wrapper::wrapper_is_live(scope, cid)
+        })
+    })
+    .unwrap_or(false);
+    if fast_ok {
+        if tag_id == 0
+            || tag_id == crate::dom_wrapper::HTML_TAG_SCRIPT
+            || tag_id == crate::dom_wrapper::HTML_TAG_STYLE
+        {
+            let global = scope.get_current_context().global(scope);
+            notify_element_children_changed(scope, global, this);
+        }
+        return;
+    }
+    node_text_content_set_impl(scope, this, val);
+}
+
 pub(crate) fn node_text_content_set_impl(
     scope: &mut v8::PinScope<'_, '_>,
     this: Local<'_, v8::Object>,
@@ -989,7 +1051,9 @@ pub(crate) fn node_text_content_set_impl(
                 None => std::borrow::Cow::Borrowed(""),
             };
             let fast_ok = crate::dom_host::with_dom_host_ref(scope, |h| {
-                h.set_element_text_fast(nid_i, &text_cow)
+                h.set_element_text_fast_checked(nid_i, &text_cow, &|cid| {
+                    crate::dom_wrapper::wrapper_is_live(scope, cid)
+                })
             })
             .unwrap_or(false);
             if fast_ok {

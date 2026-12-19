@@ -20,7 +20,9 @@ use super::domcore_node_d2::{
     cache_element_proto, cb_dom_nid_ctor, elem_tag_name_v8_fast, istr, nid_i32, nid_val,
     v8_text_str, wrap_elem_fast_i32,
 };
-use super::finalize_window::{alloc_patch_slot, RawCb};
+use super::finalize_window::{
+    alloc_patch_slot, make_native_fn, make_native_fn_fast, RawCb, SyncCFunction, SyncCFunctionInfo,
+};
 use super::htmlelem_core_d2::{build_elem_sub_ctor, def_own_hidden};
 use super::svg_values_d1q::svg_dacc;
 
@@ -63,11 +65,24 @@ unsafe extern "C" fn cb_el_tag_name_get(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    if let Some(tag) = elem_tag_name_v8_fast(scope, args.this(), None) {
+    let this = args.this();
+    if let Some(b) = crate::dom_wrapper::dom_node_brand_fast(this) {
+        let tid = crate::dom_wrapper::dom_brand_tag_id(b);
+        if tid != 0 {
+            if let Some(s) = crate::dom_wrapper::cached_html_tag_str_if_main(scope, tid) {
+                rv.set(s.into());
+                return;
+            }
+        }
+        if let Some(tag) = elem_tag_name_v8_fast(scope, this, Some(b)) {
+            rv.set(tag.into());
+            return;
+        }
+    } else if let Some(tag) = elem_tag_name_v8_fast(scope, this, None) {
         rv.set(tag.into());
-    } else {
-        rv.set(v8::String::empty(scope).into());
+        return;
     }
+    rv.set(v8::String::empty(scope).into());
 }
 
 unsafe extern "C" fn cb_el_local_name_get(info: *const FunctionCallbackInfo) {
@@ -183,19 +198,91 @@ unsafe extern "C" fn cb_el_class_name_get(info: *const FunctionCallbackInfo) {
     rv.set(v);
 }
 
-unsafe extern "C" fn cb_el_class_name_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let this = args.this();
-    let val_arg = args.get(0);
-    if let Some(nid) = nid_i32(scope, this).filter(|&n| n >= 0) {
-        let Some(val_s) = val_arg.to_string(scope) else {
-            return;
+#[inline(never)]
+unsafe fn fast_el_class_name_set_slow(
+    recv: Local<v8::Object>,
+    val_arg: Local<v8::Value>,
+    options: *mut v8::fast_api::FastApiCallbackOptions,
+) {
+    let opts = unsafe { &*options };
+    v8::callback_scope!(unsafe scope, opts);
+    el_class_name_set_impl(scope, recv, val_arg);
+}
+
+unsafe extern "C" fn fast_el_class_name_set(
+    recv: Local<v8::Object>,
+    val: Local<v8::Value>,
+    options: *mut v8::fast_api::FastApiCallbackOptions,
+) {
+    if let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(recv) {
+        if (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 && nid >= 0 {
+            if let Ok(s) = Local::<v8::String>::try_from(val) {
+                let opts = unsafe { &*options };
+                let isolate = unsafe { opts.isolate_unchecked() };
+                let mut buf = [0u8; 256];
+                if let Some(val_str) = crate::dom_wrapper::v8_str_ascii_fast(isolate, s, &mut buf) {
+                    let addr = isolate as *const v8::Isolate as usize;
+                    if let Some(w) = crate::dom_host::with_dom_host_by_addr(addr, |h| {
+                        h.set_attribute(nid, "class", val_str, "")
+                    }) {
+                        if !w.has_reactions() && !w.conn && !w.sh {
+                            return;
+                        }
+                        v8::callback_scope!(unsafe scope, opts);
+                        super::domcore_elem_attr_d2::finish_class_name_write(scope, recv, &w);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    unsafe { fast_el_class_name_set_slow(recv, val, options) };
+}
+
+static FAST_EL_CLASS_NAME_SET_INFO: SyncCFunctionInfo =
+    SyncCFunctionInfo(v8::fast_api::CFunctionInfo::new(
+        v8::fast_api::Type::Void.as_info(),
+        &[
+            v8::fast_api::Type::V8Value.as_info(),
+            v8::fast_api::Type::V8Value.as_info(),
+            v8::fast_api::Type::CallbackOptions.as_info(),
+        ],
+        v8::fast_api::Int64Representation::Number,
+    ));
+
+pub(crate) static FAST_EL_CLASS_NAME_SET: SyncCFunction = SyncCFunction::new(
+    fast_el_class_name_set as *const std::ffi::c_void,
+    &FAST_EL_CLASS_NAME_SET_INFO,
+);
+
+#[inline]
+fn el_class_name_set_impl(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<'_, v8::Object>,
+    val_arg: Local<'_, v8::Value>,
+) {
+    if let Some(nid) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this)
+        .map(|(n, _)| n)
+        .or_else(|| nid_i32(scope, this))
+        .filter(|&n| n >= 0)
+    {
+        let val_s = match Local::<v8::String>::try_from(val_arg) {
+            Ok(s) => s,
+            Err(_) => {
+                let Some(s) = val_arg.to_string(scope) else {
+                    return;
+                };
+                s
+            }
         };
+        let mut ascii_buf = [0u8; 256];
         let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 256];
-        let val_cow = val_s.to_rust_cow_lossy(scope, &mut buf);
+        let val_cow =
+            if let Some(a) = crate::dom_wrapper::v8_str_ascii_fast(scope, val_s, &mut ascii_buf) {
+                std::borrow::Cow::Borrowed(a)
+            } else {
+                val_s.to_rust_cow_lossy(scope, &mut buf)
+            };
         if let Some(w) = crate::dom_host::with_dom_host_ref(scope, |h| {
             h.set_attribute(nid, "class", &val_cow, "")
         }) {
@@ -218,6 +305,14 @@ unsafe extern "C" fn cb_el_class_name_set(info: *const FunctionCallbackInfo) {
     let ak = istr(scope, b"class");
     let global = scope.get_current_context().global(scope);
     super::domcore_elem_attr_d2::set_element_attr_native(scope, global, this, ak.into(), val_arg);
+}
+
+unsafe extern "C" fn cb_el_class_name_set(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    el_class_name_set_impl(scope, args.this(), args.get(0));
 }
 
 unsafe extern "C" fn cb_el_ns_uri_get(info: *const FunctionCallbackInfo) {
@@ -1022,14 +1117,23 @@ pub(crate) fn install_element<'s>(
     svg_dacc(scope, ep, "tagName", cb_el_tag_name_get, None, None);
     svg_dacc(scope, ep, "localName", cb_el_local_name_get, None, None);
     svg_dacc(scope, ep, "id", cb_el_id_get, Some(cb_el_id_set), None);
-    svg_dacc(
-        scope,
-        ep,
-        "className",
-        cb_el_class_name_get,
-        Some(cb_el_class_name_set),
-        None,
-    );
+    if let (Some(gfn), Some(sfn)) = (
+        make_native_fn(scope, cb_el_class_name_get, "get className", 0, None),
+        make_native_fn_fast(
+            scope,
+            cb_el_class_name_set,
+            FAST_EL_CLASS_NAME_SET.as_slice(),
+            "set className",
+            1,
+            None,
+        ),
+    ) {
+        let mut desc = v8::PropertyDescriptor::new_from_get_set(gfn.into(), sfn.into());
+        desc.set_enumerable(true);
+        desc.set_configurable(true);
+        let k: Local<v8::Name> = v8_str(scope, "className").into();
+        let _ = ep.define_property(scope, k, &desc);
+    }
     svg_dacc(scope, ep, "namespaceURI", cb_el_ns_uri_get, None, None);
     svg_dacc(
         scope,

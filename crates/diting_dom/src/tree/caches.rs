@@ -11,7 +11,9 @@ impl DomTree {
     /// use the scoped hooks instead (`note_attr_change` and friends).
     pub fn note_restyle(&self, _id: NodeId) {
         let mut inner = self.inner.borrow_mut();
-        inner.match_dirty.full = true;
+        if inner.match_cache.is_some() {
+            inner.match_dirty.full = true;
+        }
         inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
     }
 
@@ -54,25 +56,91 @@ impl DomTree {
     /// the changed class tokens / id / attribute name re-match, inside a
     /// zone anchored at the written element's parent.
     pub fn note_attr_change(&self, id: NodeId, name: &str, old: Option<&str>, new: Option<&str>) {
-        let parent = self.with_node(id, |n| n.parent).flatten();
         let mut inner = self.inner.borrow_mut();
         inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
-        inner.match_dirty.attr_change(name, old, new);
-        // A write on a detached element flips nothing attached — its own
-        // hits died with the detach — but the zone build skips detached
-        // anchors anyway, so stamping is harmless.
-        inner.match_dirty.attr_zone(id, parent);
+        if inner.match_cache.is_some() {
+            let parent = if inner.generations.get(id.index()).copied() == Some(id.generation()) {
+                inner
+                    .nodes
+                    .get(id.index())
+                    .and_then(|n| n.as_ref())
+                    .and_then(|n| n.parent)
+            } else {
+                None
+            };
+            inner.match_dirty.attr_change(name, old, new);
+            inner.match_dirty.attr_zone(id, parent);
+        }
+    }
+
+    /// Single-borrow null-namespace attribute write for the hot `className` /
+    /// `setAttribute` path. Skips `old: Option<String>` allocation and
+    /// `MatchDirty` work whenever `need_old` is false and `match_cache` is
+    /// absent, updates `inline_style_count`/`stylesheet_epoch_gen` inline, and
+    /// optionally returns shadow-including connectivity in the same borrow.
+    pub fn set_attribute_fast(
+        &self,
+        id: NodeId,
+        name: &str,
+        value: &str,
+        need_old: bool,
+        check_conn: bool,
+    ) -> (Option<String>, bool) {
+        let mut inner = self.inner.borrow_mut();
+        if inner.generations.get(id.index()).copied() != Some(id.generation()) {
+            return (None, false);
+        }
+        let has_match_cache = inner.match_cache.is_some();
+        let track_style_attr = name.eq_ignore_ascii_case("style");
+        let (old, parent, was_style_attr, now_style_attr, is_ss_elem) = {
+            let Some(Some(node)) = inner.nodes.get_mut(id.index()) else {
+                return (None, false);
+            };
+            let was_sa = track_style_attr && super::style_epoch::node_has_inline_style(node);
+            let ss_el = super::style_epoch::is_stylesheet_element(node);
+            let old = if need_old || has_match_cache {
+                node.get_attribute(name).map(str::to_string)
+            } else {
+                None
+            };
+            let parent = node.parent;
+            node.set_attribute_str(name, value);
+            let now_sa = track_style_attr && super::style_epoch::node_has_inline_style(node);
+            (old, parent, was_sa, now_sa, ss_el)
+        };
+        inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
+        if has_match_cache {
+            inner
+                .match_dirty
+                .attr_change(name, old.as_deref(), Some(value));
+            inner.match_dirty.attr_zone(id, parent);
+        }
+        let style_attr_changed = was_style_attr != now_style_attr;
+        let conn = if style_attr_changed || is_ss_elem {
+            let anc = super::style_epoch::ancestor_info_inner(&inner, id);
+            if anc.connected {
+                if !was_style_attr && now_style_attr {
+                    inner.inline_style_count += 1;
+                } else if was_style_attr && !now_style_attr {
+                    inner.inline_style_count = inner.inline_style_count.saturating_sub(1);
+                }
+                if is_ss_elem {
+                    inner.stylesheet_epoch_gen = inner.stylesheet_epoch_gen.wrapping_add(1);
+                }
+            }
+            anc.connected
+        } else if check_conn {
+            Self::is_connected_inner(&inner, id)
+        } else {
+            false
+        };
+        (old, conn)
     }
 
     /// Write an attribute and stamp exactly what changed; returns the old
     /// value (the ops layer's id index wants it).
     pub fn set_attribute_noted(&self, id: NodeId, name: &str, value: &str) -> Option<String> {
-        let old = self
-            .with_node(id, |n| n.get_attribute(name).map(str::to_string))
-            .flatten();
-        self.with_node_mut(id, |n| n.set_attribute(name, value.to_string()));
-        self.note_attr_change(id, name, old.as_deref(), Some(value));
-        old
+        self.set_attribute_fast(id, name, value, true, false).0
     }
 
     /// The namespaced write: the namespace is DOM state and belongs on the
@@ -103,25 +171,40 @@ impl DomTree {
     /// pseudo-classes re-match, document-wide (`:focus-within`, `:hover`
     /// up the chain and every descendant-combinator subject under it).
     pub(crate) fn note_state_change(&self) {
-        self.inner.borrow_mut().match_dirty.state = true;
+        let mut inner = self.inner.borrow_mut();
+        if inner.match_cache.is_some() {
+            inner.match_dirty.state = true;
+        }
     }
 
     /// A text node's data changed in place (`:empty` on its parent).
     pub fn note_text_change(&self, id: NodeId) {
-        let parent = self.with_node(id, |n| n.parent).flatten();
         let mut inner = self.inner.borrow_mut();
-        if let Some(p) = parent {
-            inner.match_dirty.parent_zone(p);
-        }
-        inner.match_dirty.structure = true;
         inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
+        if inner.match_cache.is_some() {
+            let parent = if inner.generations.get(id.index()).copied() == Some(id.generation()) {
+                inner
+                    .nodes
+                    .get(id.index())
+                    .and_then(|n| n.as_ref())
+                    .and_then(|n| n.parent)
+            } else {
+                None
+            };
+            if let Some(p) = parent {
+                inner.match_dirty.parent_zone(p);
+            }
+            inner.match_dirty.structure = true;
+        }
     }
 
     /// A form control's live value / checkedness / indeterminate state
     /// changed (`:checked`, `:indeterminate` and the other wild rules).
     pub fn note_live_change(&self) {
         let mut inner = self.inner.borrow_mut();
-        inner.match_dirty.live = true;
+        if inner.match_cache.is_some() {
+            inner.match_dirty.live = true;
+        }
         inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
     }
 }

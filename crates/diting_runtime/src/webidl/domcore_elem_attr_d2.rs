@@ -238,7 +238,7 @@ pub(super) fn finish_class_name_write(
             &[this.into()],
         );
     }
-    if w.conn {
+    if w.conn && super::anim_transition_d1n::has_any_anim_or_transition_source(scope, global) {
         let _ = call_global(scope, global, "_scheduleAnimationCheck", &[this.into()]);
         let _ = call_global(scope, global, "_scheduleTransitionCheck", &[this.into()]);
     }
@@ -367,14 +367,26 @@ fn set_element_attr_impl(
     };
     let n_s = n_str.as_ref();
     if !is_special_set_attr(n_s) {
-        let Some(val_s) = val_arg.to_string(scope) else {
-            return;
+        let val_s = match Local::<v8::String>::try_from(val_arg) {
+            Ok(s) => s,
+            Err(_) => {
+                let Some(s) = val_arg.to_string(scope) else {
+                    return;
+                };
+                s
+            }
         };
         let Some(nid) = nid_opt else {
             return;
         };
+        let mut ascii_buf = [0u8; 256];
         let mut val_buf = [MaybeUninit::<u8>::uninit(); 256];
-        let val_cow = val_s.to_rust_cow_lossy(scope, &mut val_buf);
+        let val_cow =
+            if let Some(a) = crate::dom_wrapper::v8_str_ascii_fast(scope, val_s, &mut ascii_buf) {
+                Cow::Borrowed(a)
+            } else {
+                val_s.to_rust_cow_lossy(scope, &mut val_buf)
+            };
         if let Some(w) = with_dom_host_ref(scope, |h| h.set_attribute(nid, n_s, &val_cow, "")) {
             if !w.has_reactions() && !w.sh {
                 return;
@@ -569,7 +581,10 @@ fn set_element_attr_impl(
             let _ = call_global(tc, global, "__prepareInsertedScript", &[this.into()]);
         }
     }
-    if (n_s == "class" || n_s == "style") && is_conn {
+    if (n_s == "class" || n_s == "style")
+        && is_conn
+        && super::anim_transition_d1n::has_any_anim_or_transition_source(scope, global)
+    {
         let _ = call_global(scope, global, "_scheduleAnimationCheck", &[this.into()]);
         let _ = call_global(scope, global, "_scheduleTransitionCheck", &[this.into()]);
     }
@@ -600,6 +615,92 @@ fn set_element_attr_impl(
         super::face_d1q::sync_face_after_attr(scope, global, this, n_s);
     }
 }
+
+#[inline(never)]
+unsafe fn fast_el_set_attr_slow(
+    recv: Local<v8::Object>,
+    name: *const v8::fast_api::FastApiOneByteString,
+    val: Local<v8::Value>,
+    options: *mut v8::fast_api::FastApiCallbackOptions,
+) {
+    let opts = unsafe { &*options };
+    let bytes = unsafe { (&*name).as_bytes() };
+    v8::callback_scope!(unsafe scope, opts);
+    let Some(name_s) = v8::String::new_from_one_byte(scope, bytes, v8::NewStringType::Normal)
+    else {
+        return;
+    };
+    set_element_attr_impl(scope, None, recv, name_s.into(), val);
+}
+
+unsafe extern "C" fn fast_el_set_attr(
+    recv: Local<v8::Object>,
+    name: *const v8::fast_api::FastApiOneByteString,
+    val: Local<v8::Value>,
+    options: *mut v8::fast_api::FastApiCallbackOptions,
+) {
+    let bytes = unsafe { (&*name).as_bytes() };
+    if bytes.is_ascii() && !bytes.iter().any(|b| b.is_ascii_uppercase()) {
+        // SAFETY: `bytes.is_ascii()` guarantees valid UTF-8.
+        let n_s = unsafe { std::str::from_utf8_unchecked(bytes) };
+        if !is_special_set_attr(n_s) {
+            if let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(recv) {
+                if (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 && nid >= 0 {
+                    if let Ok(val_s) = Local::<v8::String>::try_from(val) {
+                        let opts = unsafe { &*options };
+                        let isolate = unsafe { opts.isolate_unchecked() };
+                        let mut buf = [0u8; 256];
+                        if let Some(val_str) =
+                            crate::dom_wrapper::v8_str_ascii_fast(isolate, val_s, &mut buf)
+                        {
+                            let addr = isolate as *const v8::Isolate as usize;
+                            if let Some(w) = crate::dom_host::with_dom_host_by_addr(addr, |h| {
+                                h.set_attribute(nid, n_s, val_str, "")
+                            }) {
+                                if !w.has_reactions() && !w.sh {
+                                    return;
+                                }
+                                v8::callback_scope!(unsafe scope, opts);
+                                let global = resolve_elem_global_opt(scope, None, recv);
+                                if w.has_reactions() {
+                                    handle_dom_attr_write(scope, global, recv, &w, true);
+                                }
+                                if w.sh {
+                                    let _ = call_global(
+                                        scope,
+                                        global,
+                                        "__prepareInsertedStylesheetLink",
+                                        &[recv.into()],
+                                    );
+                                }
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    unsafe { fast_el_set_attr_slow(recv, name, val, options) };
+}
+
+static FAST_EL_SET_ATTR_INFO: super::finalize_window::SyncCFunctionInfo =
+    super::finalize_window::SyncCFunctionInfo(v8::fast_api::CFunctionInfo::new(
+        v8::fast_api::Type::Void.as_info(),
+        &[
+            v8::fast_api::Type::V8Value.as_info(),
+            v8::fast_api::Type::SeqOneByteString.as_info(),
+            v8::fast_api::Type::V8Value.as_info(),
+            v8::fast_api::Type::CallbackOptions.as_info(),
+        ],
+        v8::fast_api::Int64Representation::Number,
+    ));
+
+pub(crate) static FAST_EL_SET_ATTR: super::finalize_window::SyncCFunction =
+    super::finalize_window::SyncCFunction::new(
+        fast_el_set_attr as *const std::ffi::c_void,
+        &FAST_EL_SET_ATTR_INFO,
+    );
 
 pub(super) unsafe extern "C" fn cb_el_set_attr(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
@@ -688,7 +789,10 @@ pub(super) unsafe extern "C" fn cb_el_set_attr_ns(info: *const FunctionCallbackI
     if ns_arg.is_null_or_undefined() && ln.starts_with("on") {
         super::domcore_elem_query_d2::invalidate_inline_handler(scope, global, this, &ln, true);
     }
-    if (ln == "class" || ln == "style") && is_conn {
+    if (ln == "class" || ln == "style")
+        && is_conn
+        && super::anim_transition_d1n::has_any_anim_or_transition_source(scope, global)
+    {
         let _ = call_global(scope, global, "_scheduleAnimationCheck", &[this.into()]);
         let _ = call_global(scope, global, "_scheduleTransitionCheck", &[this.into()]);
     }
@@ -779,7 +883,10 @@ pub(crate) fn remove_element_attr_native(
     if let Some(prev) = popover_prev {
         popover_type_maybe_changed(scope, global, this, prev);
     }
-    if (n_s == "class" || n_s == "style") && is_conn {
+    if (n_s == "class" || n_s == "style")
+        && is_conn
+        && super::anim_transition_d1n::has_any_anim_or_transition_source(scope, global)
+    {
         let _ = call_global(scope, global, "_scheduleAnimationCheck", &[this.into()]);
         let _ = call_global(scope, global, "_scheduleTransitionCheck", &[this.into()]);
     }
@@ -877,7 +984,10 @@ pub(super) unsafe extern "C" fn cb_el_rm_attr_ns(info: *const FunctionCallbackIn
             had_on_attr,
         );
     }
-    if (ln == "class" || ln == "style") && is_conn {
+    if (ln == "class" || ln == "style")
+        && is_conn
+        && super::anim_transition_d1n::has_any_anim_or_transition_source(scope, global)
+    {
         let _ = call_global(scope, global, "_scheduleAnimationCheck", &[this.into()]);
         let _ = call_global(scope, global, "_scheduleTransitionCheck", &[this.into()]);
     }
@@ -902,6 +1012,83 @@ pub(super) unsafe extern "C" fn cb_el_get_attr_names(info: *const FunctionCallba
     rv.set(out.into());
 }
 
+#[inline(never)]
+unsafe fn fast_el_has_attr_slow(
+    recv: Local<v8::Object>,
+    name: *const v8::fast_api::FastApiOneByteString,
+    options: *mut v8::fast_api::FastApiCallbackOptions,
+) -> bool {
+    let opts = unsafe { &*options };
+    let bytes = unsafe { (&*name).as_bytes() };
+    v8::callback_scope!(unsafe scope, opts);
+    let Some(n_js) = v8::String::new_from_one_byte(scope, bytes, v8::NewStringType::Normal) else {
+        return false;
+    };
+    let mut n_buf = [MaybeUninit::<u8>::uninit(); 128];
+    let n_rust = n_js.to_rust_cow_lossy(scope, &mut n_buf);
+    if let Some((nid, is_html_brand)) = match dom_node_nid_and_brand(scope, recv) {
+        Some((n, b)) if n >= 0 => Some((n, (b & DOM_BRAND_HTML) != 0)),
+        _ => nid_i32(scope, recv).filter(|&n| n >= 0).map(|n| (n, false)),
+    } {
+        if let Some(has) = with_dom_host_ref(scope, |h| {
+            if h.has_attribute(nid, &n_rust) {
+                return true;
+            }
+            if n_rust.bytes().any(|b| b.is_ascii_uppercase())
+                && (is_html_brand || h.wrap_meta(nid).is_html_ns)
+            {
+                let lower = n_rust.to_ascii_lowercase();
+                return h.has_attribute(nid, &lower);
+            }
+            false
+        }) {
+            return has;
+        }
+    }
+    call_method(scope, recv, "getAttribute", &[n_js.into()]).is_some_and(|v| !v.is_null())
+}
+
+unsafe extern "C" fn fast_el_has_attr(
+    recv: Local<v8::Object>,
+    name: *const v8::fast_api::FastApiOneByteString,
+    options: *mut v8::fast_api::FastApiCallbackOptions,
+) -> bool {
+    let bytes = unsafe { (&*name).as_bytes() };
+    if bytes.is_ascii() && !bytes.iter().any(|b| b.is_ascii_uppercase()) {
+        if let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(recv) {
+            if (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 && nid >= 0 {
+                // SAFETY: `bytes.is_ascii()` guarantees valid UTF-8.
+                let n_s = unsafe { std::str::from_utf8_unchecked(bytes) };
+                let addr =
+                    unsafe { (&*options).isolate_unchecked() as *const v8::Isolate as usize };
+                if let Some(has) =
+                    crate::dom_host::with_dom_host_by_addr(addr, |h| h.has_attribute(nid, n_s))
+                {
+                    return has;
+                }
+            }
+        }
+    }
+    unsafe { fast_el_has_attr_slow(recv, name, options) }
+}
+
+static FAST_EL_HAS_ATTR_INFO: super::finalize_window::SyncCFunctionInfo =
+    super::finalize_window::SyncCFunctionInfo(v8::fast_api::CFunctionInfo::new(
+        v8::fast_api::Type::Bool.as_info(),
+        &[
+            v8::fast_api::Type::V8Value.as_info(),
+            v8::fast_api::Type::SeqOneByteString.as_info(),
+            v8::fast_api::Type::CallbackOptions.as_info(),
+        ],
+        v8::fast_api::Int64Representation::Number,
+    ));
+
+pub(crate) static FAST_EL_HAS_ATTR: super::finalize_window::SyncCFunction =
+    super::finalize_window::SyncCFunction::new(
+        fast_el_has_attr as *const std::ffi::c_void,
+        &FAST_EL_HAS_ATTR_INFO,
+    );
+
 pub(super) unsafe extern "C" fn cb_el_has_attr(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -912,7 +1099,33 @@ pub(super) unsafe extern "C" fn cb_el_has_attr(info: *const FunctionCallbackInfo
     {
         return;
     }
-    let Some(v) = call_method(scope, args.this(), "getAttribute", &[args.get(0)]) else {
+    let this = args.this();
+    let Some(n_js) = args.get(0).to_string(scope) else {
+        return;
+    };
+    let mut n_buf = [MaybeUninit::<u8>::uninit(); 128];
+    let n_rust = n_js.to_rust_cow_lossy(scope, &mut n_buf);
+    if let Some((nid, is_html_brand)) = match dom_node_nid_and_brand(scope, this) {
+        Some((n, b)) if n >= 0 => Some((n, (b & DOM_BRAND_HTML) != 0)),
+        _ => nid_i32(scope, this).filter(|&n| n >= 0).map(|n| (n, false)),
+    } {
+        if let Some(has) = with_dom_host_ref(scope, |h| {
+            if h.has_attribute(nid, &n_rust) {
+                return true;
+            }
+            if n_rust.bytes().any(|b| b.is_ascii_uppercase())
+                && (is_html_brand || h.wrap_meta(nid).is_html_ns)
+            {
+                let lower = n_rust.to_ascii_lowercase();
+                return h.has_attribute(nid, &lower);
+            }
+            false
+        }) {
+            rv.set_bool(has);
+            return;
+        }
+    }
+    let Some(v) = call_method(scope, this, "getAttribute", &[n_js.into()]) else {
         return;
     };
     rv.set_bool(!v.is_null());
@@ -987,8 +1200,23 @@ pub(super) unsafe extern "C" fn cb_el_toggle_attr(info: *const FunctionCallbackI
 }
 
 pub(super) fn install_element_attrs(scope: &mut v8::PinScope<'_, '_>, ep: Local<'_, v8::Object>) {
+    let def_fast_mth = |sc: &mut v8::PinScope<'_, '_>,
+                        name: &str,
+                        arity: i32,
+                        cb: super::finalize_window::RawCb,
+                        cf: &'static super::finalize_window::SyncCFunction| {
+        if let Some(f) =
+            super::finalize_window::make_native_fn_fast(sc, cb, cf.as_slice(), name, arity, None)
+        {
+            let mut desc = v8::PropertyDescriptor::new_from_value_writable(f.into(), true);
+            desc.set_enumerable(true);
+            desc.set_configurable(true);
+            let k: Local<v8::Name> = v8_str(sc, name).into();
+            let _ = ep.define_property(sc, k, &desc);
+        }
+    };
     svg_dmth(scope, ep, "getAttribute", 1, cb_el_get_attr, None);
-    svg_dmth(scope, ep, "setAttribute", 2, cb_el_set_attr, None);
+    def_fast_mth(scope, "setAttribute", 2, cb_el_set_attr, &FAST_EL_SET_ATTR);
     svg_dmth(scope, ep, "setAttributeNS", 3, cb_el_set_attr_ns, None);
     svg_dmth(scope, ep, "removeAttribute", 1, cb_el_rm_attr, None);
     svg_dmth(scope, ep, "removeAttributeNS", 2, cb_el_rm_attr_ns, None);
@@ -1000,7 +1228,7 @@ pub(super) fn install_element_attrs(scope: &mut v8::PinScope<'_, '_>, ep: Local<
         cb_el_get_attr_names,
         None,
     );
-    svg_dmth(scope, ep, "hasAttribute", 1, cb_el_has_attr, None);
+    def_fast_mth(scope, "hasAttribute", 1, cb_el_has_attr, &FAST_EL_HAS_ATTR);
     svg_dmth(scope, ep, "hasAttributes", 0, cb_el_has_attrs, None);
     svg_dmth(scope, ep, "toggleAttribute", 1, cb_el_toggle_attr, None);
     super::finalize_ladders::mark_proto_self_arity_batch(

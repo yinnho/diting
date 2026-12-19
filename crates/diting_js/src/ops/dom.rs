@@ -85,6 +85,31 @@ impl ToV8Object for NullableStr {
     }
 }
 
+static KNOWN_HTML_LOCAL_NAMES: std::sync::OnceLock<[diting_html5ever::LocalName; 111]> =
+    std::sync::OnceLock::new();
+
+#[inline]
+pub(super) fn create_known_html_element_shared(gs: &SharedState, tag_id: u8) -> i32 {
+    if tag_id == 0 || usize::from(tag_id) > 111 {
+        return -1;
+    }
+    let table = KNOWN_HTML_LOCAL_NAMES.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let lower = diting_runtime::dom_wrapper::html_tag_pair((i + 1) as u8)
+                .map(|(lo, _)| lo)
+                .unwrap_or("");
+            diting_html5ever::LocalName::from(lower)
+        })
+    });
+    let gs = gs.borrow();
+    let Some(dom) = &gs.dom else {
+        return -1;
+    };
+    let local = table[(tag_id - 1) as usize].clone();
+    let is_base = local.as_str() == "base";
+    dom.new_plain_html_element(local, is_base).raw() as i32
+}
+
 pub(super) fn create_element_shared(gs: &SharedState, name: &str, ns: &str) -> i32 {
     let gs = gs.borrow();
     let Some(dom) = &gs.dom else {
@@ -609,6 +634,9 @@ fn set_attr_layout_triage_ref(
     value: &str,
     ns: &str,
 ) {
+    if !gsr.has_layout_observers() {
+        return;
+    }
     if !dom.is_connected(nid) {
         gsr.drop_iframe_layout();
         return;

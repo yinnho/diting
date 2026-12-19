@@ -3,12 +3,10 @@
 
 use super::super::finalize::{get_own_desc, get_proto, ObjHelpers};
 use super::super::finalize_window::{
-    alloc_patch_slot, define_accessor, make_native_fn, new_weak_map, read_patch_slot, wm_get,
-    wm_set,
+    alloc_patch_slot, define_accessor, make_native_fn, make_native_fn_fast, new_weak_map,
+    read_patch_slot, wm_get, wm_set, RawCb,
 };
-use super::super::v8_util::{
-    as_arr, as_fn, as_map, as_obj, idx_arr, idx_obj, istr as dp_istr, webidl_cb,
-};
+use super::super::v8_util::{as_arr, as_fn, as_map, as_obj, idx_obj, istr as dp_istr, webidl_cb};
 use super::super::value_families::define_method_on;
 use v8::{Local, Name, PropertyAttribute};
 
@@ -136,16 +134,15 @@ fn nl_resolve_entry_slow<'s>(
 #[inline]
 fn read_nl_slot<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     idx_val: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Array>> {
     if !idx_val.is_int32() {
         return as_arr(Local::new(scope, idx_val));
     }
-    let idx = (idx_val.int32_value(scope)? & 0xF_FFFF) as u32;
-    let k = dp_istr(scope, b"__diting_patch_slots");
-    let arr = as_arr(global.get(scope, k.into())?)?;
-    idx_arr(scope, arr, idx)
+    let idx = idx_val.int32_value(scope)? & 0xF_FFFF;
+    let slot_v = v8::Integer::new(scope, idx);
+    read_patch_slot(scope, slot_v.into()).and_then(as_arr)
 }
 
 #[inline]
@@ -436,15 +433,54 @@ pub(super) fn install_owner_docs_hook_and_nodelevel(
         let Some(slot) = nl_build_slot(scope, global, base_primary, primary_table, np) else {
             continue;
         };
+        let base_tag = base_primary
+            .is_int32()
+            .then(|| base_primary.int32_value(scope))
+            .flatten();
+        let specialized_get: Option<RawCb> = match (name, base_tag) {
+            ("nodeType", Some(1)) => Some(super::super::domcore_node_d2::cb_nl_node_type_get),
+            ("isConnected", Some(4)) => Some(super::super::domcore_node_d2::cb_nl_is_connected_get),
+            ("parentNode", Some(5)) => Some(super::super::domcore_node_d2::cb_nl_parent_node_get),
+            ("childNodes", Some(7)) => Some(super::super::domcore_node_d2::cb_nl_child_nodes_get),
+            ("firstChild", Some(8)) => Some(super::super::domcore_node_d2::cb_nl_first_child_get),
+            ("lastChild", Some(9)) => Some(super::super::domcore_node_d2::cb_nl_last_child_get),
+            ("nextSibling", Some(10)) => {
+                Some(super::super::domcore_node_d2::cb_nl_next_sibling_get)
+            }
+            ("previousSibling", Some(11)) => {
+                Some(super::super::domcore_node_d2::cb_nl_prev_sibling_get)
+            }
+            ("textContent", Some(12)) => {
+                Some(super::super::domcore_node_d2::cb_nl_text_content_get)
+            }
+            _ => None,
+        };
+        let fast_get_cfunc: Option<&'static super::super::finalize_window::SyncCFunction> =
+            match (name, base_tag) {
+                ("nodeType", Some(1)) => {
+                    Some(&super::super::domcore_node_d2::FAST_NL_NODE_TYPE_GET)
+                }
+                ("isConnected", Some(4)) => {
+                    Some(&super::super::domcore_node_d2::FAST_NL_IS_CONNECTED_GET)
+                }
+                _ => None,
+            };
+        let get_cb = specialized_get.unwrap_or(cb_nodelevel_get);
         match kind {
             0 => {
-                if let Some(gf) = make_native_fn(
-                    scope,
-                    cb_nodelevel_get,
-                    &format!("get {name}"),
-                    0,
-                    Some(slot),
-                ) {
+                let gf = if let Some(cf) = fast_get_cfunc {
+                    make_native_fn_fast(
+                        scope,
+                        get_cb,
+                        cf.as_slice(),
+                        &format!("get {name}"),
+                        0,
+                        Some(slot),
+                    )
+                } else {
+                    make_native_fn(scope, get_cb, &format!("get {name}"), 0, Some(slot))
+                };
+                if let Some(gf) = gf {
                     define_accessor(scope, h, np, k, Some(gf), None, true, true);
                 }
             }
@@ -455,13 +491,7 @@ pub(super) fn install_owner_docs_hook_and_nodelevel(
                 else {
                     continue;
                 };
-                let gf = make_native_fn(
-                    scope,
-                    cb_nodelevel_get,
-                    &format!("get {name}"),
-                    0,
-                    Some(slot),
-                );
+                let gf = make_native_fn(scope, get_cb, &format!("get {name}"), 0, Some(slot));
                 let sf = make_native_fn(
                     scope,
                     cb_nodelevel_set,

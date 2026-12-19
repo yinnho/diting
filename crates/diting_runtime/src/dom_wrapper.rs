@@ -10,25 +10,66 @@
 //! `DENSE_SLOT_CAP`) and verifies `stored_nid == nid` on every read/update so a
 //! recycled arena slot can never alias a stale wrapper.
 
-use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
+mod table;
+pub(crate) use table::*;
 
 use v8::{
     FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, PropertyAttribute,
     PropertyDescriptor, ReturnValue,
 };
 
-use crate::dom_host::{with_dom_host_ref, DomHost};
 use crate::webidl::dispatch::unwrap_platform_proxy;
 
 type RawCb = unsafe extern "C" fn(*const FunctionCallbackInfo);
+
+/// Zero-GC, zero-`PinScope` ASCII reader for 1-byte V8 strings (including
+/// `ConsString`s such as `'card item-' + i`): copies directly via
+/// `write_one_byte_v2` without flattening on the V8 heap. Returns `None` for
+/// two-byte, non-ASCII, or `> buf.len()` strings so callers fall back cleanly.
+#[inline]
+pub(crate) fn v8_str_ascii_fast<'b>(
+    isolate: &v8::Isolate,
+    s: Local<'_, v8::String>,
+    buf: &'b mut [u8],
+) -> Option<&'b str> {
+    if !s.is_onebyte() {
+        return None;
+    }
+    let len = s.length();
+    if len > buf.len() {
+        return None;
+    }
+    if len == 0 {
+        return Some("");
+    }
+    s.write_one_byte_v2(isolate, 0, &mut buf[..len], v8::WriteFlags::empty());
+    let slice = &buf[..len];
+    if slice.is_ascii() {
+        // SAFETY: `is_ascii()` guarantees every byte is < 0x80 (valid UTF-8).
+        Some(unsafe { std::str::from_utf8_unchecked(slice) })
+    } else {
+        None
+    }
+}
 
 /// High-byte magic tag in `InternalField(1)` that fits in a signed 31-bit V8
 /// Smi (`<= 0x3FFF_FFFF`) and is disjoint from WebIDL `dispatch.rs` brand IDs,
 /// `URLPattern`, and geometry objects.
 pub const DOM_BRAND_MAGIC: i32 = 0x2A00_0000;
 pub const DOM_BRAND_MAGIC_MASK: i32 = 0x3F00_0000;
+
+/// Unique internal-field count reserved exclusively for native 48-bit packed
+/// DOM wrappers created by private Rust `ObjectTemplate`s / `cb_dom_alloc`.
+/// No other object in the runtime uses count 3 (`2` = WebIDL/legacy DOM ctors,
+/// `4` = native `NodeList`, `5` = `DOMQuad`/`DOMRect`, `18` = `DOMMatrix`).
+pub(crate) const DOM_PACKED_FIELD_COUNT: usize = 3;
+/// External-pointer tag (`0 <= tag <= V8_EMBEDDER_DATA_TAG_COUNT - 1`) for
+/// `set_aligned_pointer_in_internal_field` / `get_aligned_pointer_from_internal_field`.
+pub(crate) const DOM_PTR_TAG: u16 = 0;
+/// 3-bit non-zero magic in bits `45..=47` of the 48-bit aligned pointer payload
+/// (bits `48..=63` are strictly zero to satisfy V8's `kExternalPointerPayloadMask`).
+const DOM_PACKED_MAGIC: usize = 0b101;
+const DOM_PACKED_HAS_NID_BIT: usize = 1 << 44;
 
 pub const DOM_BRAND_NODE: i32 = 1 << 0;
 pub const DOM_BRAND_ELEMENT: i32 = 1 << 1;
@@ -63,7 +104,7 @@ pub(crate) const HTML_TAG_IFRAME: u8 = 28;
 
 macro_rules! define_known_html_tags {
     ($(($id:expr, $lo:literal, $up:literal)),* $(,)?) => {
-        const KNOWN_HTML_TAGS: &[(&str, &str)] = &[$(($lo, $up)),*];
+        pub(super) const KNOWN_HTML_TAGS: &[(&str, &str)] = &[$(($lo, $up)),*];
 
         /// Map an exact lowercase ASCII HTML element local name (no prefix) to its
         /// 1-based `KNOWN_HTML_TAG_ID` (`0` if unknown / uppercase / prefixed).
@@ -192,7 +233,7 @@ define_known_html_tags!(
 );
 
 #[inline]
-pub(crate) fn html_tag_pair(tag_id: u8) -> Option<(&'static str, &'static str)> {
+pub fn html_tag_pair(tag_id: u8) -> Option<(&'static str, &'static str)> {
     (tag_id > 0)
         .then(|| KNOWN_HTML_TAGS.get((tag_id - 1) as usize).copied())
         .flatten()
@@ -235,11 +276,6 @@ pub(crate) fn dom_brand_to_node_type(brand: i32) -> i32 {
     }
 }
 
-/// Dense vector cap (`1 << 20` = 1,048,576 slots). Nodes beyond this slot index
-/// or with negative nids fall back to `overflow: HashMap<i32, WrapperSlot>`.
-const DENSE_SLOT_CAP: usize = 1 << 20;
-const SLOT_INDEX_MASK: usize = 0x00FF_FFFF;
-
 pub(crate) fn dom_wrapper_external_refs() -> [RawCb; 4] {
     [
         cb_dom_alloc,
@@ -250,7 +286,7 @@ pub(crate) fn dom_wrapper_external_refs() -> [RawCb; 4] {
 }
 
 #[inline]
-fn istr<'s>(scope: &mut v8::PinScope<'s, '_>, bytes: &[u8]) -> Local<'s, v8::String> {
+pub(super) fn istr<'s>(scope: &mut v8::PinScope<'s, '_>, bytes: &[u8]) -> Local<'s, v8::String> {
     v8::String::new_from_one_byte(scope, bytes, v8::NewStringType::Internalized).unwrap()
 }
 
@@ -267,11 +303,128 @@ fn plain_alloc_priv_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::P
 }
 
 // ============================================================================
-// Internal-field read/write helpers
+// 48-bit aligned pointer packing & internal-field read/write helpers
 // ============================================================================
 
-/// Stamp `InternalField(0) = nid` and `InternalField(1) = magic | brand_flags`
-/// onto a native DOM wrapper object (must have `internal_field_count() >= 2`).
+const KIND_TO_BRAND: [i32; 16] = [
+    DOM_BRAND_NODE,
+    DOM_BRAND_NODE | DOM_BRAND_ELEMENT | DOM_BRAND_HTML,
+    DOM_BRAND_NODE | DOM_BRAND_ELEMENT | DOM_BRAND_SVG,
+    DOM_BRAND_NODE | DOM_BRAND_ELEMENT | DOM_BRAND_MATHML,
+    DOM_BRAND_NODE | DOM_BRAND_ELEMENT,
+    DOM_BRAND_NODE | DOM_BRAND_TEXT,
+    DOM_BRAND_NODE | DOM_BRAND_TEXT | DOM_BRAND_CDATA,
+    DOM_BRAND_NODE | DOM_BRAND_COMMENT,
+    DOM_BRAND_NODE | DOM_BRAND_DOCUMENT,
+    DOM_BRAND_NODE | DOM_BRAND_FRAGMENT,
+    DOM_BRAND_NODE | DOM_BRAND_FRAGMENT | DOM_BRAND_SHADOW_ROOT,
+    DOM_BRAND_NODE | DOM_BRAND_DOCTYPE,
+    DOM_BRAND_NODE | DOM_BRAND_PI,
+    DOM_BRAND_NODE | DOM_BRAND_ATTR,
+    DOM_BRAND_NODE,
+    DOM_BRAND_NODE,
+];
+
+#[inline(always)]
+fn dom_brand_to_kind(brand_flags: i32) -> usize {
+    if (brand_flags & DOM_BRAND_ELEMENT) != 0 {
+        if (brand_flags & DOM_BRAND_HTML) != 0 {
+            1
+        } else if (brand_flags & DOM_BRAND_SVG) != 0 {
+            2
+        } else if (brand_flags & DOM_BRAND_MATHML) != 0 {
+            3
+        } else {
+            4
+        }
+    } else if (brand_flags & DOM_BRAND_CDATA) != 0 {
+        6
+    } else if (brand_flags & DOM_BRAND_TEXT) != 0 {
+        5
+    } else if (brand_flags & DOM_BRAND_COMMENT) != 0 {
+        7
+    } else if (brand_flags & DOM_BRAND_DOCUMENT) != 0 {
+        8
+    } else if (brand_flags & DOM_BRAND_SHADOW_ROOT) != 0 {
+        10
+    } else if (brand_flags & DOM_BRAND_FRAGMENT) != 0 {
+        9
+    } else if (brand_flags & DOM_BRAND_DOCTYPE) != 0 {
+        11
+    } else if (brand_flags & DOM_BRAND_PI) != 0 {
+        12
+    } else if (brand_flags & DOM_BRAND_ATTR) != 0 {
+        13
+    } else {
+        0
+    }
+}
+
+/// Pack `(nid_opt, brand_flags)` into a 48-bit 2-byte-aligned payload:
+/// - bit `0`: `0` (aligned pointer tag)
+/// - bits `1..=31`: `nid` (`u32`, bit 31 = 0)
+/// - bits `32..=39`: `KNOWN_HTML_TAG_ID` (`u8`)
+/// - bits `40..=43`: `kind` (`0..=13`, index into `KIND_TO_BRAND`)
+/// - bit `44`: `has_nid` (`1` when `nid_opt` is `Some`)
+/// - bits `45..=47`: `DOM_PACKED_MAGIC` (`0b101`), bits `48..=63` = `0`
+#[inline(always)]
+pub(crate) fn pack_dom_aligned(nid_opt: Option<i32>, brand_flags: i32) -> usize {
+    let kind = dom_brand_to_kind(brand_flags);
+    let tag_id = usize::from(dom_brand_tag_id(brand_flags));
+    let (has_nid, nid_bits) = match nid_opt {
+        Some(n) if n >= 0 => (DOM_PACKED_HAS_NID_BIT, ((n as u32) as usize) << 1),
+        _ => (0, 0),
+    };
+    (DOM_PACKED_MAGIC << 45) | has_nid | (kind << 40) | (tag_id << 32) | nid_bits
+}
+
+#[inline(always)]
+pub(crate) fn unpack_dom_aligned(packed: usize) -> Option<(Option<i32>, i32)> {
+    if (packed >> 45) != DOM_PACKED_MAGIC {
+        return None;
+    }
+    let kind = (packed >> 40) & 0x0F;
+    let tag_id = ((packed >> 32) & 0xFF) as i32;
+    let brand = KIND_TO_BRAND[kind] | (tag_id << DOM_TAG_ID_SHIFT);
+    let nid = if (packed & DOM_PACKED_HAS_NID_BIT) != 0 {
+        Some(((packed as u32) >> 1) as i32)
+    } else {
+        None
+    };
+    Some((nid, brand))
+}
+
+#[inline(always)]
+pub(crate) fn stamp_dom_packed(obj: Local<'_, v8::Object>, nid_opt: Option<i32>, brand_flags: i32) {
+    let packed = pack_dom_aligned(nid_opt, brand_flags);
+    obj.set_aligned_pointer_in_internal_field(0, packed as *const std::ffi::c_void, DOM_PTR_TAG);
+}
+
+/// Zero-`PinScope` 2-FFI fast path reading `(nid, brand)` from a packed 3-field
+/// native DOM wrapper. Returns `None` for non-packed objects, proxies (`count == 0`),
+/// legacy 2-field wrappers, or `Attr` (`has_nid == 0`).
+#[inline(always)]
+pub(crate) fn dom_node_nid_and_brand_fast(obj: Local<'_, v8::Object>) -> Option<(i32, i32)> {
+    if obj.internal_field_count() != DOM_PACKED_FIELD_COUNT {
+        return None;
+    }
+    let packed = unsafe { obj.get_aligned_pointer_from_internal_field(0, DOM_PTR_TAG) } as usize;
+    let (nid_opt, brand) = unpack_dom_aligned(packed)?;
+    Some((nid_opt?, brand))
+}
+
+/// Zero-`PinScope` 2-FFI fast path reading `brand` from a packed 3-field DOM wrapper.
+#[inline(always)]
+pub(crate) fn dom_node_brand_fast(obj: Local<'_, v8::Object>) -> Option<i32> {
+    if obj.internal_field_count() != DOM_PACKED_FIELD_COUNT {
+        return None;
+    }
+    let packed = unsafe { obj.get_aligned_pointer_from_internal_field(0, DOM_PTR_TAG) } as usize;
+    unpack_dom_aligned(packed).map(|(_, brand)| brand)
+}
+
+/// Stamp `nid` and `brand_flags` onto a native DOM wrapper object (either a
+/// packed 3-field wrapper or a legacy 2-field constructor wrapper).
 #[inline]
 pub fn write_dom_fields(
     scope: &mut v8::PinScope<'_, '_>,
@@ -279,44 +432,21 @@ pub fn write_dom_fields(
     nid: i32,
     brand_flags: i32,
 ) {
+    if obj.internal_field_count() == DOM_PACKED_FIELD_COUNT {
+        stamp_dom_packed(obj, (nid >= 0).then_some(nid), brand_flags);
+        return;
+    }
     let nid_v = v8::Integer::new(scope, nid);
     let brand_v = v8::Integer::new(scope, DOM_BRAND_MAGIC | DOM_BRAND_NODE | brand_flags);
     obj.set_internal_field(0, nid_v.into());
     obj.set_internal_field(1, brand_v.into());
 }
 
-/// True iff `obj` (already unwrapped from any platform Proxy) carries our
-/// native DOM wrapper internal fields.
 #[inline]
-pub fn is_dom_wrapper_unwrapped(
-    scope: &mut v8::PinScope<'_, '_>,
-    obj: Local<'_, v8::Object>,
-) -> bool {
-    if obj.internal_field_count() < 2 {
-        return false;
-    }
-    let Some(raw) = obj.get_internal_field(scope, 1) else {
-        return false;
-    };
-    let Ok(val): Result<Local<v8::Value>, _> = raw.try_into() else {
-        return false;
-    };
-    if !val.is_int32() {
-        return false;
-    }
-    val.int32_value(scope)
-        .is_some_and(|b| (b & DOM_BRAND_MAGIC_MASK) == DOM_BRAND_MAGIC)
-}
-
-/// Read `InternalField(1)` brand flags from an unwrapped DOM wrapper.
-#[inline]
-pub fn dom_node_brand_unwrapped(
+fn dom_node_brand_legacy2(
     scope: &mut v8::PinScope<'_, '_>,
     obj: Local<'_, v8::Object>,
 ) -> Option<i32> {
-    if obj.internal_field_count() < 2 {
-        return None;
-    }
     let raw = obj.get_internal_field(scope, 1)?;
     let val: Local<v8::Value> = raw.try_into().ok()?;
     if !val.is_int32() {
@@ -326,15 +456,12 @@ pub fn dom_node_brand_unwrapped(
     ((b & DOM_BRAND_MAGIC_MASK) == DOM_BRAND_MAGIC).then_some(b & !DOM_BRAND_MAGIC_MASK)
 }
 
-/// Read `(nid, brand)` in a single pass over internal fields 1 and 0 from an
-/// unwrapped native DOM wrapper (eliminates the duplicate `InternalField(1)`
-/// read of calling `is_dom_wrapper_unwrapped` + `dom_node_nid_unwrapped`).
 #[inline]
-pub(crate) fn dom_node_nid_and_brand_unwrapped(
+fn dom_node_nid_and_brand_legacy2(
     scope: &mut v8::PinScope<'_, '_>,
     obj: Local<'_, v8::Object>,
 ) -> Option<(i32, i32)> {
-    let brand = dom_node_brand_unwrapped(scope, obj)?;
+    let brand = dom_node_brand_legacy2(scope, obj)?;
     let raw = obj.get_internal_field(scope, 0)?;
     let val: Local<v8::Value> = raw.try_into().ok()?;
     if !val.is_int32() {
@@ -343,18 +470,80 @@ pub(crate) fn dom_node_nid_and_brand_unwrapped(
     Some((val.int32_value(scope)?, brand))
 }
 
-/// Read `InternalField(1)` brand flags from any native DOM wrapper (handling
-/// platform proxies like `<form>` / `<select>`).
+/// True iff `obj` (already unwrapped from any platform Proxy) carries our
+/// native DOM wrapper internal fields.
+#[inline]
+pub fn is_dom_wrapper_unwrapped(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<'_, v8::Object>,
+) -> bool {
+    let count = obj.internal_field_count();
+    if count == DOM_PACKED_FIELD_COUNT {
+        let packed =
+            unsafe { obj.get_aligned_pointer_from_internal_field(0, DOM_PTR_TAG) } as usize;
+        return (packed >> 45) == DOM_PACKED_MAGIC;
+    }
+    count == 2 && dom_node_brand_legacy2(scope, obj).is_some()
+}
+
+/// Read brand flags from an unwrapped native DOM wrapper (2 FFI on hot path).
+#[inline]
+pub fn dom_node_brand_unwrapped(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<'_, v8::Object>,
+) -> Option<i32> {
+    let count = obj.internal_field_count();
+    if count == DOM_PACKED_FIELD_COUNT {
+        let packed =
+            unsafe { obj.get_aligned_pointer_from_internal_field(0, DOM_PTR_TAG) } as usize;
+        return unpack_dom_aligned(packed).map(|(_, brand)| brand);
+    }
+    if count == 2 {
+        return dom_node_brand_legacy2(scope, obj);
+    }
+    None
+}
+
+/// Read `(nid, brand)` from an unwrapped native DOM wrapper (2 FFI on hot path).
+#[inline]
+pub(crate) fn dom_node_nid_and_brand_unwrapped(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<'_, v8::Object>,
+) -> Option<(i32, i32)> {
+    let count = obj.internal_field_count();
+    if count == DOM_PACKED_FIELD_COUNT {
+        let packed =
+            unsafe { obj.get_aligned_pointer_from_internal_field(0, DOM_PTR_TAG) } as usize;
+        let (nid_opt, brand) = unpack_dom_aligned(packed)?;
+        return Some((nid_opt?, brand));
+    }
+    if count == 2 {
+        return dom_node_nid_and_brand_legacy2(scope, obj);
+    }
+    None
+}
+
+/// Read brand flags from any native DOM wrapper (handling platform proxies like
+/// `<form>` / `<select>`). Skips `is_proxy()` on non-zero internal-field objects
+/// because V8 `Proxy` always reports `internal_field_count() == 0`.
 #[inline]
 pub(crate) fn dom_node_brand(
     scope: &mut v8::PinScope<'_, '_>,
     obj: Local<'_, v8::Object>,
 ) -> Option<i32> {
-    if !obj.is_proxy() {
-        dom_node_brand_unwrapped(scope, obj)
-    } else {
-        unwrap_platform_proxy(scope, obj).and_then(|t| dom_node_brand_unwrapped(scope, t))
+    let count = obj.internal_field_count();
+    if count == DOM_PACKED_FIELD_COUNT {
+        let packed =
+            unsafe { obj.get_aligned_pointer_from_internal_field(0, DOM_PTR_TAG) } as usize;
+        return unpack_dom_aligned(packed).map(|(_, brand)| brand);
     }
+    if count == 2 {
+        return dom_node_brand_legacy2(scope, obj);
+    }
+    if count == 0 && obj.is_proxy() {
+        return unwrap_platform_proxy(scope, obj).and_then(|t| dom_node_brand_unwrapped(scope, t));
+    }
+    None
 }
 
 /// Read `(nid, brand)` from any native DOM wrapper (handling platform proxies).
@@ -363,14 +552,24 @@ pub(crate) fn dom_node_nid_and_brand(
     scope: &mut v8::PinScope<'_, '_>,
     obj: Local<'_, v8::Object>,
 ) -> Option<(i32, i32)> {
-    if !obj.is_proxy() {
-        dom_node_nid_and_brand_unwrapped(scope, obj)
-    } else {
-        unwrap_platform_proxy(scope, obj).and_then(|t| dom_node_nid_and_brand_unwrapped(scope, t))
+    let count = obj.internal_field_count();
+    if count == DOM_PACKED_FIELD_COUNT {
+        let packed =
+            unsafe { obj.get_aligned_pointer_from_internal_field(0, DOM_PTR_TAG) } as usize;
+        let (nid_opt, brand) = unpack_dom_aligned(packed)?;
+        return Some((nid_opt?, brand));
     }
+    if count == 2 {
+        return dom_node_nid_and_brand_legacy2(scope, obj);
+    }
+    if count == 0 && obj.is_proxy() {
+        return unwrap_platform_proxy(scope, obj)
+            .and_then(|t| dom_node_nid_and_brand_unwrapped(scope, t));
+    }
+    None
 }
 
-/// Read `InternalField(0)` (`nid`) from an unwrapped native DOM wrapper.
+/// Read `nid` from an unwrapped native DOM wrapper.
 #[inline]
 pub fn dom_node_nid_unwrapped(
     scope: &mut v8::PinScope<'_, '_>,
@@ -380,23 +579,33 @@ pub fn dom_node_nid_unwrapped(
 }
 
 /// Fast path to read a DOM node's `nid` (`i32`):
-/// 1. Direct non-proxy native wrapper -> ~2ns, zero JS property lookup.
-/// 2. Platform proxy (`<form>` / `<select>`) -> unwrap target without traps.
+/// 1. Direct packed 3-field native wrapper -> 2 FFI, zero JS property lookup.
+/// 2. Legacy 2-field wrapper or platform proxy (`<form>` / `<select>`).
 /// 3. Legacy/mock plain JS objects -> fall back to `obj._nid`.
 #[inline]
 pub fn dom_node_nid(scope: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>) -> Option<i32> {
-    if !obj.is_proxy() {
-        if let Some(brand) = dom_node_brand_unwrapped(scope, obj) {
-            let _ = brand;
-            let raw = obj.get_internal_field(scope, 0)?;
-            let val: Local<v8::Value> = raw.try_into().ok()?;
-            return val.is_int32().then(|| val.int32_value(scope)).flatten();
+    let count = obj.internal_field_count();
+    if count == DOM_PACKED_FIELD_COUNT {
+        let packed =
+            unsafe { obj.get_aligned_pointer_from_internal_field(0, DOM_PTR_TAG) } as usize;
+        if let Some((nid_opt, _)) = unpack_dom_aligned(packed) {
+            return nid_opt;
         }
-    } else if let Some(target) = unwrap_platform_proxy(scope, obj) {
-        if dom_node_brand_unwrapped(scope, target).is_some() {
-            let raw = target.get_internal_field(scope, 0)?;
-            let val: Local<v8::Value> = raw.try_into().ok()?;
-            return val.is_int32().then(|| val.int32_value(scope)).flatten();
+    } else if count == 2 {
+        if let Some((nid, _)) = dom_node_nid_and_brand_legacy2(scope, obj) {
+            return Some(nid);
+        }
+        if dom_node_brand_legacy2(scope, obj).is_some() {
+            return None;
+        }
+    } else if count == 0 && obj.is_proxy() {
+        if let Some(target) = unwrap_platform_proxy(scope, obj) {
+            if let Some((nid, _)) = dom_node_nid_and_brand_unwrapped(scope, target) {
+                return Some(nid);
+            }
+            if is_dom_wrapper_unwrapped(scope, target) {
+                return None;
+            }
         }
     }
     let k = istr(scope, b"_nid");
@@ -411,22 +620,36 @@ pub fn dom_node_nid_val<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     obj: Local<'_, v8::Object>,
 ) -> Local<'s, v8::Value> {
-    let native = if !obj.is_proxy() {
-        dom_node_brand_unwrapped(scope, obj)
-            .is_some()
-            .then_some(obj)
-    } else {
-        unwrap_platform_proxy(scope, obj).filter(|t| dom_node_brand_unwrapped(scope, *t).is_some())
-    };
-    if let Some(target) = native {
-        if let Some(raw) = target.get_internal_field(scope, 0) {
-            if let Ok(val) = Local::<v8::Value>::try_from(raw) {
-                if val.is_int32() {
-                    return val;
+    let count = obj.internal_field_count();
+    if count == DOM_PACKED_FIELD_COUNT {
+        let packed =
+            unsafe { obj.get_aligned_pointer_from_internal_field(0, DOM_PTR_TAG) } as usize;
+        if let Some((nid_opt, _)) = unpack_dom_aligned(packed) {
+            return match nid_opt {
+                Some(nid) => v8::Integer::new(scope, nid).into(),
+                None => v8::undefined(scope).into(),
+            };
+        }
+    } else if count == 2 {
+        if dom_node_brand_legacy2(scope, obj).is_some() {
+            if let Some(raw) = obj.get_internal_field(scope, 0) {
+                if let Ok(val) = Local::<v8::Value>::try_from(raw) {
+                    if val.is_int32() {
+                        return val;
+                    }
                 }
             }
+            return v8::undefined(scope).into();
         }
-        return v8::undefined(scope).into();
+    } else if count == 0 && obj.is_proxy() {
+        if let Some(target) = unwrap_platform_proxy(scope, obj) {
+            if let Some((nid, _)) = dom_node_nid_and_brand_unwrapped(scope, target) {
+                return v8::Integer::new(scope, nid).into();
+            }
+            if is_dom_wrapper_unwrapped(scope, target) {
+                return v8::undefined(scope).into();
+            }
+        }
     }
     let k = istr(scope, b"_nid");
     obj.get(scope, k.into())
@@ -438,16 +661,24 @@ pub fn dom_node_nid_val<'s>(
 // ============================================================================
 
 /// Internal allocator callback backing every native DOM wrapper prototype.
-/// Never exposed on `globalThis`; allocates an object with 2 internal fields
-/// and stamps `(nid, DOM_BRAND_MAGIC | DOM_BRAND_NODE | brand_flags)`.
+/// Never exposed on `globalThis`; allocates a 3-field packed wrapper and stamps
+/// the 48-bit aligned pointer `(nid, brand)` into `InternalField(0)`.
 pub(crate) unsafe extern "C" fn cb_dom_alloc(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let this = args.this();
-    this.set_internal_field(0, args.get(0).into());
-    this.set_internal_field(1, args.get(1).into());
+    let a0 = args.get(0);
+    let a1 = args.get(1);
+    if this.internal_field_count() == DOM_PACKED_FIELD_COUNT {
+        let nid_opt = a0.is_int32().then(|| a0.int32_value(scope)).flatten();
+        let brand = a1.int32_value(scope).unwrap_or(0);
+        stamp_dom_packed(this, nid_opt, brand);
+        return;
+    }
+    this.set_internal_field(0, a0.into());
+    this.set_internal_field(1, a1.into());
 }
 
 /// Internal allocator callback for non-DOM illegal constructors (`NodeList`,
@@ -456,8 +687,8 @@ pub(crate) unsafe extern "C" fn cb_dom_alloc(info: *const FunctionCallbackInfo) 
 pub(crate) unsafe extern "C" fn cb_plain_alloc(_info: *const FunctionCallbackInfo) {}
 
 /// `Node.prototype._nid` getter (non-enumerable, hidden from `Object.getOwnPropertyNames`
-/// via WebIDL prototype filtering). Exposes `InternalField(0)` to CDP / internal
-/// JS callers with ZERO own `_nid` property on DOM instances.
+/// via WebIDL prototype filtering). Exposes `nid` to CDP / internal JS callers
+/// with ZERO own `_nid` property on DOM instances.
 unsafe extern "C" fn cb_node_nid_get(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -465,22 +696,15 @@ unsafe extern "C" fn cb_node_nid_get(info: *const FunctionCallbackInfo) {
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     let this = args.this();
-    let target = if !this.is_proxy() {
-        Some(this)
-    } else {
-        unwrap_platform_proxy(scope, this)
-    };
-    if let Some(obj) = target {
-        if let Some(nid) = dom_node_nid_unwrapped(scope, obj) {
-            rv.set(v8::Integer::new(scope, nid).into());
-            return;
-        }
+    if let Some((nid, _)) = dom_node_nid_and_brand(scope, this) {
+        rv.set_int32(nid);
+        return;
     }
     rv.set_undefined();
 }
 
-/// `Node.prototype._nid` setter: updates `InternalField(0)` on native DOM
-/// wrappers, or defines a non-enumerable own `_nid` on plain fallback objects.
+/// `Node.prototype._nid` setter: updates `nid` on native DOM wrappers, or
+/// defines a non-enumerable own `_nid` on plain fallback objects.
 unsafe extern "C" fn cb_node_nid_set(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -488,13 +712,32 @@ unsafe extern "C" fn cb_node_nid_set(info: *const FunctionCallbackInfo) {
     v8::callback_scope!(unsafe scope, info);
     let this = args.this();
     let val = args.get(0);
-    let target = if !this.is_proxy() {
+    let target = if this.internal_field_count() > 0 || !this.is_proxy() {
         Some(this)
     } else {
         unwrap_platform_proxy(scope, this)
     };
     if let Some(obj) = target {
-        if is_dom_wrapper_unwrapped(scope, obj) {
+        let count = obj.internal_field_count();
+        if count == DOM_PACKED_FIELD_COUNT {
+            let packed =
+                unsafe { obj.get_aligned_pointer_from_internal_field(0, DOM_PTR_TAG) } as usize;
+            if (packed >> 45) == DOM_PACKED_MAGIC {
+                if val.is_number() {
+                    if let Some(nid) = val.int32_value(scope).filter(|&n| n >= 0) {
+                        let new_packed = (packed & !0xFFFF_FFFF)
+                            | DOM_PACKED_HAS_NID_BIT
+                            | (((nid as u32) as usize) << 1);
+                        obj.set_aligned_pointer_in_internal_field(
+                            0,
+                            new_packed as *const std::ffi::c_void,
+                            DOM_PTR_TAG,
+                        );
+                    }
+                }
+                return;
+            }
+        } else if count == 2 && dom_node_brand_legacy2(scope, obj).is_some() {
             if val.is_number() {
                 if let Some(nid) = val.int32_value(scope) {
                     obj.set_internal_field(0, v8::Integer::new(scope, nid).into());
@@ -535,8 +778,41 @@ pub fn install_node_nid_accessor(
     let _ = node_proto.define_property(scope, k, &desc);
 }
 
+/// Build a C++ `ObjectTemplate` (+ paired constructor `Function` keeping its
+/// `prototype` alive) whose `.new_instance(scope)` allocates a 3-field packed
+/// DOM wrapper inheriting `proto` directly in C++ with ZERO `cb_dom_alloc` call.
+pub(crate) fn build_dom_obj_template<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    proto: Local<'_, v8::Object>,
+) -> Option<(Local<'s, v8::ObjectTemplate>, Local<'s, v8::Function>)> {
+    let tmpl = v8::FunctionTemplate::builder_raw(cb_dom_alloc).build(scope);
+    let inst = tmpl.instance_template(scope);
+    inst.set_internal_field_count(DOM_PACKED_FIELD_COUNT);
+    let alloc_fn = tmpl.get_function(scope)?;
+    let pk = istr(scope, b"prototype");
+    alloc_fn.set(scope, pk.into(), proto.into());
+    Some((inst, alloc_fn))
+}
+
+/// Allocate a packed 3-field native DOM wrapper directly from a cached C++
+/// `ObjectTemplate` with ZERO JS construct call and stamp `(nid, brand_flags)`.
+#[inline]
+pub(crate) fn alloc_dom_node_from_template<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    tmpl: Local<'_, v8::ObjectTemplate>,
+    nid: i32,
+    brand_flags: i32,
+) -> Option<Local<'s, v8::Object>> {
+    let obj = tmpl.new_instance(scope)?;
+    stamp_dom_packed(obj, (nid >= 0).then_some(nid), brand_flags);
+    Some(obj)
+}
+
 /// Build and attach a private 2-internal-field DOM allocator `Function` onto
 /// `proto` (stored under `v8::Private::for_api("diting::domAlloc")`).
+/// Hot runtime wrappers allocate via [`build_dom_obj_template`] (3-field packed
+/// aligned-pointer layout); this 2-field allocator preserves the snapshot API
+/// contract for [`alloc_dom_node`].
 pub fn attach_dom_allocator<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     proto: Local<'_, v8::Object>,
@@ -677,791 +953,13 @@ pub(crate) fn alloc_plain_instance<'s>(
     alloc_fn.new_instance(scope, &[])
 }
 
-// ============================================================================
-// DomWrapperTable (per-RealmSlots strong/weak wrapper identity & GC table)
-// ============================================================================
-
-enum WrapperSlot {
-    Strong(v8::Global<v8::Object>),
-    Weak(v8::Weak<v8::Object>),
-}
-
-/// Per-realm DOM wrapper identity & GC lifecycle table.
-///
-/// Replaces the legacy JS wrapper cache `Map`, JS `WeakRef`, JS
-/// `FinalizationRegistry`, and JS-side birth/promote/demote hooks.
-pub(crate) struct DomWrapperTable {
-    dense: Vec<Option<(i32, WrapperSlot)>>,
-    overflow: HashMap<i32, WrapperSlot>,
-    pending_gc: Rc<RefCell<Vec<i32>>>,
-    /// Per-realm cached internalized V8 strings for `KNOWN_HTML_TAGS` uppercase
-    /// (`tagName`/`nodeName`) and lowercase (`localName`), indexed by `tag_id - 1`.
-    upper_tag_strings: Vec<Option<v8::Global<v8::String>>>,
-    lower_tag_strings: Vec<Option<v8::Global<v8::String>>>,
-    /// Per-realm cached private 2-internal-field allocator functions for plain
-    /// (non-proxied) HTML tags, indexed by `tag_id - 1`.
-    html_tag_allocs: Vec<Option<v8::Global<v8::Function>>>,
-    /// Per-realm cached native `NodeList` allocator (with V8 indexed handler).
-    live_nl_alloc: Option<v8::Global<v8::Function>>,
-    /// Per-realm mirror of `foreign_doc_state` (`-1` = uninitialized, `0..=2`).
-    foreign_doc_state: i8,
-    /// Per-realm mirror of `main_doc_is_html` (`-1` = unset, `0` = false, `1` = true).
-    main_doc_is_html: i8,
-    /// Cached main `document` nid (`-1` = unset) and content-type kind (`-1` = unset,
-    /// `0` = text/html, `1` = xhtml, `2` = xml) for zero-global `createElement`.
-    main_doc_nid: i32,
-    main_doc_ct_kind: i8,
-    /// Per-realm mirror of `ST_BINDS_EVER` (true once any scoped custom-element
-    /// registry binding has been registered in this realm).
-    ce_binds_ever: bool,
-}
-
-impl Default for DomWrapperTable {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl DomWrapperTable {
-    pub(crate) fn new() -> Self {
-        Self {
-            dense: Vec::new(),
-            overflow: HashMap::new(),
-            pending_gc: Rc::new(RefCell::new(Vec::new())),
-            upper_tag_strings: Vec::new(),
-            lower_tag_strings: Vec::new(),
-            html_tag_allocs: Vec::new(),
-            live_nl_alloc: None,
-            foreign_doc_state: -1,
-            main_doc_is_html: -1,
-            main_doc_nid: -1,
-            main_doc_ct_kind: -1,
-            ce_binds_ever: false,
-        }
-    }
-
-    #[inline]
-    fn dense_index(nid: i32) -> Option<usize> {
-        if nid < 0 {
-            return None;
-        }
-        let idx = (nid as usize) & SLOT_INDEX_MASK;
-        (idx < DENSE_SLOT_CAP).then_some(idx)
-    }
-
-    #[inline]
-    fn make_weak(
-        pending_gc: &Rc<RefCell<Vec<i32>>>,
-        scope: &mut v8::PinScope<'_, '_>,
-        nid: i32,
-        obj: Local<'_, v8::Object>,
-    ) -> WrapperSlot {
-        let q = Rc::clone(pending_gc);
-        let weak = v8::Weak::with_guaranteed_finalizer(
-            scope,
-            obj,
-            Box::new(move || {
-                if let Ok(mut pending) = q.try_borrow_mut() {
-                    pending.push(nid);
-                }
-            }),
-        );
-        WrapperSlot::Weak(weak)
-    }
-
-    /// Look up the live JS wrapper for `nid`, returning `None` if absent,
-    /// generation-mismatched, or already collected by V8 GC.
-    pub(crate) fn get<'s>(
-        &mut self,
-        scope: &mut v8::PinScope<'s, '_>,
-        nid: i32,
-    ) -> Option<Local<'s, v8::Object>> {
-        if let Some(idx) = Self::dense_index(nid) {
-            let slot_opt = self.dense.get_mut(idx)?;
-            let (stored_nid, slot) = slot_opt.as_ref()?;
-            if *stored_nid != nid {
-                return None;
-            }
-            match slot {
-                WrapperSlot::Strong(g) => return Some(Local::new(scope, g)),
-                WrapperSlot::Weak(w) => {
-                    if let Some(local) = w.to_local(scope) {
-                        return Some(local);
-                    }
-                    // Dead weak handle: clear slot and enqueue `nid` in case
-                    // dropping the `Weak` cancels an un-dispatched second-pass
-                    // finalizer.
-                    *slot_opt = None;
-                    if let Ok(mut q) = self.pending_gc.try_borrow_mut() {
-                        q.push(nid);
-                    }
-                    return None;
-                }
-            }
-        }
-        let dead = match self.overflow.get(&nid)? {
-            WrapperSlot::Strong(g) => return Some(Local::new(scope, g)),
-            WrapperSlot::Weak(w) => {
-                if let Some(local) = w.to_local(scope) {
-                    return Some(local);
-                }
-                true
-            }
-        };
-        if dead {
-            self.overflow.remove(&nid);
-            if let Ok(mut q) = self.pending_gc.try_borrow_mut() {
-                q.push(nid);
-            }
-        }
-        None
-    }
-
-    /// True if `nid` currently maps to a live Strong or non-empty Weak wrapper.
-    /// Zero V8 HandleScope allocations.
-    #[inline]
-    pub(crate) fn is_live(&mut self, nid: i32) -> bool {
-        if let Some(idx) = Self::dense_index(nid) {
-            let Some(slot_opt) = self.dense.get_mut(idx) else {
-                return false;
-            };
-            let Some((stored_nid, slot)) = slot_opt.as_ref() else {
-                return false;
-            };
-            if *stored_nid != nid {
-                return false;
-            }
-            match slot {
-                WrapperSlot::Strong(_) => return true,
-                WrapperSlot::Weak(w) => {
-                    if !w.is_empty() {
-                        return true;
-                    }
-                    *slot_opt = None;
-                    return false;
-                }
-            }
-        }
-        match self.overflow.get(&nid) {
-            Some(WrapperSlot::Strong(_)) => true,
-            Some(WrapperSlot::Weak(w)) => {
-                if !w.is_empty() {
-                    true
-                } else {
-                    self.overflow.remove(&nid);
-                    false
-                }
-            }
-            None => false,
-        }
-    }
-
-    /// True iff `nid` is currently stored as a live `Weak` wrapper.
-    #[inline]
-    pub(crate) fn is_weak(&self, nid: i32) -> bool {
-        if let Some(idx) = Self::dense_index(nid) {
-            return matches!(
-                self.dense.get(idx),
-                Some(Some((stored_nid, WrapperSlot::Weak(w)))) if *stored_nid == nid && !w.is_empty()
-            );
-        }
-        matches!(self.overflow.get(&nid), Some(WrapperSlot::Weak(w)) if !w.is_empty())
-    }
-
-    /// Insert or replace `nid` as a Strong `v8::Global` handle (0 finalizer
-    /// overhead; cancels any previous `Weak` finalizer on the same slot).
-    pub(crate) fn insert_strong(
-        &mut self,
-        scope: &mut v8::PinScope<'_, '_>,
-        nid: i32,
-        obj: Local<'_, v8::Object>,
-    ) {
-        let g = v8::Global::new(scope, obj);
-        self.store_slot(nid, WrapperSlot::Strong(g));
-    }
-
-    /// Insert or replace `nid` as a Weak handle with a guaranteed finalizer
-    /// pushing `nid` to `pending_gc`.
-    pub(crate) fn insert_weak(
-        &mut self,
-        scope: &mut v8::PinScope<'_, '_>,
-        nid: i32,
-        obj: Local<'_, v8::Object>,
-    ) {
-        let slot = Self::make_weak(&self.pending_gc, scope, nid, obj);
-        self.store_slot(nid, slot);
-    }
-
-    #[inline]
-    fn store_slot(&mut self, nid: i32, slot: WrapperSlot) {
-        if let Some(idx) = Self::dense_index(nid) {
-            if idx >= self.dense.len() {
-                self.dense.resize_with(idx + 1, || None);
-            }
-            self.dense[idx] = Some((nid, slot));
-        } else {
-            self.overflow.insert(nid, slot);
-        }
-    }
-
-    /// Promote every listed `nid` from `Weak` -> `Strong`. Dropping the `Weak`
-    /// handle automatically cancels its V8 finalizer.
-    pub(crate) fn promote_nids(
-        &mut self,
-        scope: &mut v8::PinScope<'_, '_>,
-        nids: &[i32],
-        hint: Option<(i32, Local<'_, v8::Object>)>,
-    ) {
-        for &nid in nids {
-            if let Some(idx) = Self::dense_index(nid) {
-                let Some(slot_opt) = self.dense.get_mut(idx) else {
-                    continue;
-                };
-                let needs_promote = matches!(
-                    slot_opt.as_ref(),
-                    Some((stored_nid, WrapperSlot::Weak(_))) if *stored_nid == nid
-                );
-                if !needs_promote {
-                    continue;
-                }
-                let local_opt = match hint {
-                    Some((hnid, hobj)) if hnid == nid => Some(hobj),
-                    _ => match slot_opt.as_ref() {
-                        Some((_, WrapperSlot::Weak(w))) => w.to_local(scope),
-                        _ => None,
-                    },
-                };
-                match local_opt {
-                    Some(local) => {
-                        let g = v8::Global::new(scope, local);
-                        *slot_opt = Some((nid, WrapperSlot::Strong(g)));
-                    }
-                    None => {
-                        *slot_opt = None;
-                    }
-                }
-            } else if matches!(self.overflow.get(&nid), Some(WrapperSlot::Weak(_))) {
-                let local_opt = match hint {
-                    Some((hnid, hobj)) if hnid == nid => Some(hobj),
-                    _ => match self.overflow.get(&nid) {
-                        Some(WrapperSlot::Weak(w)) => w.to_local(scope),
-                        _ => None,
-                    },
-                };
-                match local_opt {
-                    Some(local) => {
-                        let g = v8::Global::new(scope, local);
-                        self.overflow.insert(nid, WrapperSlot::Strong(g));
-                    }
-                    None => {
-                        self.overflow.remove(&nid);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Demote every listed `nid` from `Strong` -> `Weak` with a guaranteed
-    /// finalizer so GC can collect detached subtrees and reclaim Rust `DomTree`
-    /// slots.
-    pub(crate) fn demote_nids(&mut self, scope: &mut v8::PinScope<'_, '_>, nids: &[i32]) {
-        for &nid in nids {
-            if let Some(idx) = Self::dense_index(nid) {
-                let Some(slot_opt) = self.dense.get_mut(idx) else {
-                    continue;
-                };
-                let local_opt = match slot_opt.as_ref() {
-                    Some((stored_nid, WrapperSlot::Strong(g))) if *stored_nid == nid => {
-                        Some(Local::new(scope, g))
-                    }
-                    _ => None,
-                };
-                if let Some(local) = local_opt {
-                    let weak = Self::make_weak(&self.pending_gc, scope, nid, local);
-                    *slot_opt = Some((nid, weak));
-                }
-            } else {
-                let local_opt = match self.overflow.get(&nid) {
-                    Some(WrapperSlot::Strong(g)) => Some(Local::new(scope, g)),
-                    _ => None,
-                };
-                if let Some(local) = local_opt {
-                    let weak = Self::make_weak(&self.pending_gc, scope, nid, local);
-                    self.overflow.insert(nid, weak);
-                }
-            }
-        }
-    }
-
-    /// Pure Rust DFS checking whether ANY node in `root`'s subtree still has a
-    /// live JS wrapper (ZERO V8 calls).
-    pub(crate) fn has_live_in_subtree(&mut self, host: &dyn DomHost, root: i32) -> bool {
-        let mut stack = vec![root];
-        let mut seen = HashSet::new();
-        while let Some(n) = stack.pop() {
-            if !seen.insert(n) || seen.len() > 200_000 {
-                continue;
-            }
-            if self.is_live(n) {
-                return true;
-            }
-            let mut c = host.first_child(n);
-            while c >= 0 {
-                if c == n {
-                    break;
-                }
-                stack.push(c);
-                c = host.next_sibling(c);
-            }
-        }
-        false
-    }
-
-    #[inline]
-    pub(crate) fn has_pending_gc(&self) -> bool {
-        self.pending_gc.try_borrow().is_ok_and(|q| !q.is_empty())
-    }
-
-    #[inline]
-    pub(crate) fn take_pending_gc(&self) -> Vec<i32> {
-        self.pending_gc
-            .try_borrow_mut()
-            .map(|mut q| std::mem::take(&mut *q))
-            .unwrap_or_default()
-    }
-
-    /// Drop EVERY `v8::Global` and `v8::Weak` handle and clear `pending_gc`.
-    /// Dropping `v8::Weak` cancels all armed finalizers immediately, making
-    /// `SharedIsolate` context teardown 100% UAF-free.
-    pub(crate) fn clear(&mut self) {
-        self.dense.clear();
-        self.overflow.clear();
-        self.upper_tag_strings.clear();
-        self.lower_tag_strings.clear();
-        self.html_tag_allocs.clear();
-        self.live_nl_alloc = None;
-        self.foreign_doc_state = -1;
-        self.main_doc_is_html = -1;
-        self.main_doc_nid = -1;
-        self.main_doc_ct_kind = -1;
-        self.ce_binds_ever = false;
-        if let Ok(mut q) = self.pending_gc.try_borrow_mut() {
-            q.clear();
-        }
-    }
-}
-
-// ============================================================================
-// Realm-scoped fast helpers (zero-Rc-clone TLS mirror + Context slot fallback)
-// ============================================================================
-
-#[inline]
-fn with_wrappers_ref<R>(
-    scope: &v8::PinScope<'_, '_>,
-    f: impl FnOnce(&RefCell<DomWrapperTable>) -> R,
-) -> Option<R> {
-    let mut f_opt = Some(f);
-    if let Some(res) = crate::vm::RealmSlots::with_active_dom_wrappers_ref(scope, |tbl| {
-        (f_opt.take().unwrap())(tbl)
-    }) {
-        return Some(res);
-    }
-    let slots = crate::vm::realm_slots_from_scope(scope)?;
-    Some((f_opt.take().unwrap())(&slots.dom_wrappers))
-}
-
-#[inline]
-fn with_wrappers_ref_mut<'s, 'i, R>(
-    scope: &mut v8::PinScope<'s, 'i>,
-    f: impl FnOnce(&mut v8::PinScope<'s, 'i>, &RefCell<DomWrapperTable>) -> R,
-) -> Option<R> {
-    let addr = (&*scope as &v8::Isolate) as *const v8::Isolate as usize;
-    let mut f_opt = Some(f);
-    if let Some(res) = crate::vm::RealmSlots::with_active_dom_wrappers_addr(addr, |tbl| {
-        (f_opt.take().unwrap())(scope, tbl)
-    }) {
-        return Some(res);
-    }
-    let slots = crate::vm::realm_slots_from_scope(scope)?;
-    Some((f_opt.take().unwrap())(scope, &slots.dom_wrappers))
-}
-
-#[inline]
-fn resolve_wrappers(scope: &v8::PinScope<'_, '_>) -> Option<Rc<RefCell<DomWrapperTable>>> {
-    crate::vm::active_dom_wrappers_fast(scope)
-        .or_else(|| crate::vm::realm_slots_from_scope(scope).map(|s| s.dom_wrappers.clone()))
-}
-
-/// Zero-`Rc`-clone lookup of a live DOM wrapper for `nid` in the active realm's
-/// `DomWrapperTable`.
-#[inline]
-pub(crate) fn wrapper_get_fast<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    nid: i32,
-) -> Option<Local<'s, v8::Object>> {
-    with_wrappers_ref_mut(scope, |scope, tbl| tbl.borrow_mut().get(scope, nid)).flatten()
-}
-
-/// Look up a live DOM wrapper for `nid` in the active realm's `DomWrapperTable`.
-#[inline]
-pub(crate) fn wrapper_get<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    nid: i32,
-) -> Option<Local<'s, v8::Object>> {
-    wrapper_get_fast(scope, nid)
-}
-
-/// Look up (or lazily intern & cache) the static V8 string for a known HTML
-/// `tag_id` (`upper = true` for `tagName`/`nodeName`, `false` for `localName`).
-#[inline]
-pub(crate) fn cached_html_tag_str<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    tag_id: u8,
-    upper: bool,
-) -> Option<Local<'s, v8::String>> {
-    let (lower_s, upper_s) = html_tag_pair(tag_id)?;
-    let idx = (tag_id - 1) as usize;
-    let cached = with_wrappers_ref_mut(scope, |scope, tbl| {
-        let mut t = tbl.borrow_mut();
-        let vec = if upper {
-            &mut t.upper_tag_strings
-        } else {
-            &mut t.lower_tag_strings
-        };
-        if let Some(Some(g)) = vec.get(idx) {
-            return Local::new(scope, g);
-        }
-        let bytes = if upper {
-            upper_s.as_bytes()
-        } else {
-            lower_s.as_bytes()
-        };
-        let s = istr(scope, bytes);
-        if vec.len() <= idx {
-            vec.resize_with(KNOWN_HTML_TAGS.len(), || None);
-        }
-        vec[idx] = Some(v8::Global::new(scope, s));
-        s
-    });
-    Some(cached.unwrap_or_else(|| {
-        let bytes = if upper {
-            upper_s.as_bytes()
-        } else {
-            lower_s.as_bytes()
-        };
-        istr(scope, bytes)
-    }))
-}
-
-#[inline]
-pub(crate) fn cached_html_tag_alloc<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    tag_id: u8,
-) -> Option<Local<'s, v8::Function>> {
-    if tag_id == 0 {
-        return None;
-    }
-    let idx = (tag_id - 1) as usize;
-    with_wrappers_ref(scope, |tbl| {
-        tbl.borrow()
-            .html_tag_allocs
-            .get(idx)
-            .and_then(|o| o.as_ref())
-            .map(|g| Local::new(scope, g))
-    })
-    .flatten()
-}
-
-#[inline]
-pub(crate) fn store_html_tag_alloc(
-    scope: &mut v8::PinScope<'_, '_>,
-    tag_id: u8,
-    alloc_fn: Local<'_, v8::Function>,
-) {
-    if tag_id == 0 || tag_id == HTML_TAG_FORM || tag_id == HTML_TAG_SELECT {
-        return;
-    }
-    let idx = (tag_id - 1) as usize;
-    let _ = with_wrappers_ref(scope, |tbl| {
-        let mut t = tbl.borrow_mut();
-        if t.html_tag_allocs.len() <= idx {
-            t.html_tag_allocs
-                .resize_with(KNOWN_HTML_TAGS.len(), || None);
-        }
-        t.html_tag_allocs[idx] = Some(v8::Global::new(scope, alloc_fn));
-    });
-}
-
-#[inline]
-pub(crate) fn cached_live_nl_alloc<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-) -> Option<Local<'s, v8::Function>> {
-    with_wrappers_ref(scope, |tbl| {
-        tbl.borrow()
-            .live_nl_alloc
-            .as_ref()
-            .map(|g| Local::new(scope, g))
-    })
-    .flatten()
-}
-
-#[inline]
-pub(crate) fn store_live_nl_alloc(
-    scope: &mut v8::PinScope<'_, '_>,
-    alloc_fn: Local<'_, v8::Function>,
-) {
-    let _ = with_wrappers_ref(scope, |tbl| {
-        tbl.borrow_mut().live_nl_alloc = Some(v8::Global::new(scope, alloc_fn));
-    });
-}
-
-#[inline]
-pub(crate) fn cached_realm_doc_flags(scope: &v8::PinScope<'_, '_>) -> Option<(i8, i8)> {
-    with_wrappers_ref(scope, |tbl| {
-        let t = tbl.borrow();
-        (t.foreign_doc_state, t.main_doc_is_html)
-    })
-}
-
-#[inline]
-pub(crate) fn set_cached_foreign_doc_state(scope: &v8::PinScope<'_, '_>, level: i32) {
-    let _ = with_wrappers_ref(scope, |tbl| {
-        let mut t = tbl.borrow_mut();
-        if (level as i8) > t.foreign_doc_state {
-            t.foreign_doc_state = level as i8;
-        }
-    });
-}
-
-#[inline]
-pub(crate) fn set_cached_main_doc_is_html(scope: &v8::PinScope<'_, '_>, is_html: bool) {
-    let _ = with_wrappers_ref(scope, |tbl| {
-        tbl.borrow_mut().main_doc_is_html = i8::from(is_html);
-    });
-}
-
-/// Fast single-borrow lookup for `document.createElement(knownTag)` on the main
-/// document: returns `Some((is_html_doc, use_html_ns, cached_alloc))` when
-/// `doc_nid` matches the cached main document.
-#[inline]
-pub(crate) fn cached_main_doc_create_fast<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    doc_nid: i32,
-    tag_id: u8,
-) -> Option<(bool, bool, Option<Local<'s, v8::Function>>)> {
-    with_wrappers_ref(scope, |tbl| {
-        let t = tbl.borrow();
-        if t.main_doc_nid != doc_nid || t.main_doc_ct_kind < 0 {
-            return None;
-        }
-        let alloc = if tag_id > 0 && tag_id != HTML_TAG_FORM && tag_id != HTML_TAG_SELECT {
-            t.html_tag_allocs
-                .get((tag_id - 1) as usize)
-                .and_then(|o| o.as_ref())
-                .map(|g| Local::new(scope, g))
-        } else {
-            None
-        };
-        Some((t.main_doc_ct_kind == 0, t.main_doc_ct_kind <= 1, alloc))
-    })
-    .flatten()
-}
-
-#[inline]
-pub(crate) fn set_cached_main_doc_info(scope: &v8::PinScope<'_, '_>, doc_nid: i32, ct_kind: i8) {
-    let _ = with_wrappers_ref(scope, |tbl| {
-        let mut t = tbl.borrow_mut();
-        t.main_doc_nid = doc_nid;
-        t.main_doc_ct_kind = ct_kind;
-    });
-}
-
-#[inline]
-pub(crate) fn reset_cached_main_doc_info(scope: &v8::PinScope<'_, '_>) {
-    let _ = with_wrappers_ref(scope, |tbl| {
-        let mut t = tbl.borrow_mut();
-        t.main_doc_nid = -1;
-        t.main_doc_ct_kind = -1;
-        t.main_doc_is_html = -1;
-    });
-}
-
-#[inline]
-pub(crate) fn cached_ce_binds_ever_fast(scope: &v8::PinScope<'_, '_>) -> Option<bool> {
-    with_wrappers_ref(scope, |tbl| tbl.borrow().ce_binds_ever)
-}
-
-#[inline]
-pub(crate) fn set_cached_ce_binds_ever(scope: &v8::PinScope<'_, '_>) {
-    let _ = with_wrappers_ref(scope, |tbl| {
-        tbl.borrow_mut().ce_binds_ever = true;
-    });
-}
-
-/// Register a newly minted wrapper in `DomWrapperTable`.
-///
-/// Newly created / connected nodes start as `Strong` (zero Weak/finalizer
-/// overhead on `createElement` + `appendChild`, and preserves expandos on
-/// detached subtrees before initial insertion). If a node is wrapped while
-/// belonging to an already-demoted (`Weak`) detached ancestor, it starts as
-/// `Weak` so accessing `removedDiv.firstChild` cannot pin the detached subtree.
-pub(crate) fn wrapper_birth(
-    scope: &mut v8::PinScope<'_, '_>,
-    nid: i32,
-    obj: Local<'_, v8::Object>,
-) {
-    let Some(table) = resolve_wrappers(scope) else {
-        return;
-    };
-    let should_drain = table.borrow().has_pending_gc();
-    if should_drain {
-        drain_pending_gc(scope);
-    }
-    let ancestor_is_weak = with_dom_host_ref(scope, |host| {
-        if host.is_connected(nid) {
-            return false;
-        }
-        let tbl = table.borrow();
-        let mut cur = host.parent_node(nid);
-        let mut hops = 0usize;
-        while cur >= 0 && hops < 256 {
-            if tbl.is_weak(cur) {
-                return true;
-            }
-            cur = host.parent_node(cur);
-            hops += 1;
-        }
-        false
-    })
-    .unwrap_or(false);
-    if ancestor_is_weak {
-        table.borrow_mut().insert_weak(scope, nid, obj);
-    } else {
-        table.borrow_mut().insert_strong(scope, nid, obj);
-    }
-}
-
-/// Register `nid -> obj` unconditionally as `Strong` (for freshly created
-/// detached nodes like `createElement` / `new Text` / `createDocumentFragment`).
-#[inline]
-pub(crate) fn wrapper_insert_strong(
-    scope: &mut v8::PinScope<'_, '_>,
-    nid: i32,
-    obj: Local<'_, v8::Object>,
-) {
-    let need_drain = with_wrappers_ref_mut(scope, |scope, tbl| {
-        let mut t = tbl.borrow_mut();
-        if t.has_pending_gc() {
-            true
-        } else {
-            t.insert_strong(scope, nid, obj);
-            false
-        }
-    });
-    if need_drain == Some(true) {
-        drain_pending_gc(scope);
-        let _ = with_wrappers_ref_mut(scope, |scope, tbl| {
-            tbl.borrow_mut().insert_strong(scope, nid, obj);
-        });
-    }
-}
-
-#[inline]
-pub(crate) fn wrapper_promote_nids(
-    scope: &mut v8::PinScope<'_, '_>,
-    nids: &[i32],
-    hint: Option<(i32, Local<'_, v8::Object>)>,
-) {
-    if nids.is_empty() {
-        return;
-    }
-    let _ = with_wrappers_ref_mut(scope, |scope, tbl| {
-        tbl.borrow_mut().promote_nids(scope, nids, hint);
-    });
-}
-
-#[inline]
-pub(crate) fn wrapper_demote_nids(scope: &mut v8::PinScope<'_, '_>, nids: &[i32]) {
-    if nids.is_empty() {
-        return;
-    }
-    let _ = with_wrappers_ref_mut(scope, |scope, tbl| {
-        tbl.borrow_mut().demote_nids(scope, nids);
-    });
-}
-
-/// Drain any `nid`s whose `v8::Weak` guaranteed finalizer fired, walking to
-/// each detached component's root and calling `DomHost::free_subtree(root)`
-/// whenever no live wrapper remains anywhere in that subtree.
-///
-/// Zero V8 allocations and zero JS calls. Safe on `SharedIsolate` because it
-/// resolves the CURRENT context's own `RealmSlots` directly.
-pub(crate) fn drain_pending_gc(scope: &v8::PinScope<'_, '_>) {
-    if with_wrappers_ref(scope, |tbl| tbl.borrow().has_pending_gc()) == Some(false) {
-        return;
-    }
-    let Some(slots) = scope
-        .get_current_context()
-        .get_slot::<crate::vm::RealmSlots>()
-        .or_else(|| crate::vm::active_realm_slots(scope))
-    else {
-        return;
-    };
-    drain_pending_gc_for_realm(&slots);
-}
-
-/// Drain pending GC using a realm bundle directly (called from `Vm` after
-/// turns / GC notifications, outside of a `PinScope`).
-pub(crate) fn drain_pending_gc_for_realm(slots: &crate::vm::RealmSlots) {
-    if !slots.dom_wrappers.borrow().has_pending_gc() {
-        return;
-    }
-    let pending = slots.dom_wrappers.borrow().take_pending_gc();
-    if pending.is_empty() {
-        return;
-    }
-    let Some(host) = slots.dom_host.borrow().clone() else {
-        return;
-    };
-    let mut checked_roots: HashSet<i32> = HashSet::new();
-    for nid in pending {
-        if nid < 0 {
-            continue;
-        }
-        if slots.dom_wrappers.borrow_mut().is_live(nid) {
-            continue;
-        }
-        let mut root = nid;
-        for _ in 0..100_000 {
-            let p = host.parent_node(root);
-            if p < 0 {
-                break;
-            }
-            root = p;
-        }
-        if !checked_roots.insert(root) {
-            continue;
-        }
-        if host.is_connected(root) {
-            continue;
-        }
-        let any_live = slots
-            .dom_wrappers
-            .borrow_mut()
-            .has_live_in_subtree(host.as_ref(), root);
-        if !any_live {
-            let _ = host.free_subtree(root);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::dom_host::{DomAttrWrite, DomHost, DomIoStyleProps, DomScanPayload, DomWrapMeta};
     use crate::vm::{SharedIsolate, Vm};
     use std::cell::RefCell;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::rc::Rc;
 
     struct MiniDomHost {
@@ -1954,5 +1452,76 @@ mod tests {
             freed_a.borrow().is_empty(),
             "cancelled weak finalizers from dropped context must not run"
         );
+    }
+
+    #[test]
+    fn packed_48bit_aligned_pointer_and_template_gc_safety() {
+        let mut vm = Vm::new();
+        vm.with_scope(|scope| {
+            let proto = v8::Object::new(scope);
+            let (tmpl, alloc_fn) = build_dom_obj_template(scope, proto).unwrap();
+            let g_tmpl = v8::Global::new(scope, tmpl);
+            let _g_fn = v8::Global::new(scope, alloc_fn);
+            let g_proto = v8::Global::new(scope, proto);
+
+            let kinds = [
+                (0, Some(1)),
+                (
+                    dom_brand_with_tag(DOM_BRAND_ELEMENT | DOM_BRAND_HTML, 1),
+                    Some((7 << 24) | 42),
+                ),
+                (DOM_BRAND_ELEMENT | DOM_BRAND_SVG, Some(100)),
+                (DOM_BRAND_ELEMENT | DOM_BRAND_MATHML, Some(101)),
+                (DOM_BRAND_ELEMENT, Some(102)),
+                (DOM_BRAND_TEXT, Some(103)),
+                (DOM_BRAND_TEXT | DOM_BRAND_CDATA, Some(104)),
+                (DOM_BRAND_COMMENT, Some(105)),
+                (DOM_BRAND_DOCUMENT, Some(0)),
+                (DOM_BRAND_FRAGMENT, Some(106)),
+                (DOM_BRAND_FRAGMENT | DOM_BRAND_SHADOW_ROOT, Some(107)),
+                (DOM_BRAND_DOCTYPE, Some(108)),
+                (DOM_BRAND_PI, Some(109)),
+                (DOM_BRAND_ATTR, None),
+            ];
+            for (brand, nid_opt) in kinds {
+                let packed = pack_dom_aligned(nid_opt, brand);
+                assert_eq!(packed & 1, 0, "aligned pointer must have LSB=0");
+                assert_eq!(packed >> 48, 0, "payload must fit in 48 bits");
+                let (got_nid, got_brand) = unpack_dom_aligned(packed).unwrap();
+                assert_eq!(got_nid, nid_opt);
+                assert_eq!(got_brand, DOM_BRAND_NODE | brand);
+            }
+
+            let l_tmpl = Local::new(scope, &g_tmpl);
+            let el = alloc_dom_node_from_template(
+                scope,
+                l_tmpl,
+                (5 << 24) | 99,
+                dom_brand_with_tag(DOM_BRAND_ELEMENT | DOM_BRAND_HTML, 1),
+            )
+            .unwrap();
+            assert_eq!(el.internal_field_count(), DOM_PACKED_FIELD_COUNT);
+            assert!(el
+                .get_prototype(scope)
+                .is_some_and(|p| p.strict_equals(Local::new(scope, &g_proto).into())));
+            assert_eq!(
+                dom_node_nid_and_brand_fast(el),
+                Some((
+                    (5 << 24) | 99,
+                    DOM_BRAND_NODE | DOM_BRAND_ELEMENT | DOM_BRAND_HTML | (1 << DOM_TAG_ID_SHIFT)
+                ))
+            );
+            assert!(is_dom_wrapper_unwrapped(scope, el));
+
+            // Non-DOM objects and proxies must safely return None / false without UB.
+            let plain = v8::Object::new(scope);
+            assert!(!is_dom_wrapper_unwrapped(scope, plain));
+            assert_eq!(dom_node_nid_and_brand(scope, plain), None);
+            let proxy: Local<v8::Object> = v8::Proxy::new(scope, plain, v8::Object::new(scope))
+                .unwrap()
+                .into();
+            assert_eq!(proxy.internal_field_count(), 0);
+            assert_eq!(dom_node_nid_and_brand(scope, proxy), None);
+        });
     }
 }

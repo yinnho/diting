@@ -195,20 +195,7 @@ impl DomHost for JsDomHost {
     }
 
     fn child_count(&self, nid: i32) -> i32 {
-        self.with_nid_or(nid, 0, |_, dom, id| {
-            let view = dom.read_view();
-            let cap = view.node_slot_count();
-            let mut count = 0i32;
-            let mut cur = view.get(id).and_then(|n| n.first_child);
-            while let Some(cid) = cur {
-                count += 1;
-                if count as usize > cap {
-                    break;
-                }
-                cur = view.get(cid).and_then(|n| n.next_sibling);
-            }
-            count
-        })
+        self.with_node_or(nid, 0, |n| n.child_count as i32)
     }
 
     fn child_nids(&self, nid: i32) -> Vec<i32> {
@@ -385,6 +372,10 @@ impl DomHost for JsDomHost {
         self.with_node_or(nid, None, |n| n.get_attribute(name).map(str::to_string))
     }
 
+    fn has_attribute(&self, nid: i32, name: &str) -> bool {
+        self.with_node_or(nid, false, |n| n.get_attribute(name).is_some())
+    }
+
     fn attributes_info(&self, nid: i32) -> Vec<DomAttrRow> {
         self.with_node_or(nid, Vec::new(), |n| {
             n.attrs()
@@ -469,6 +460,10 @@ impl DomHost for JsDomHost {
         super::dom::create_element_shared(&self.shared, name, ns)
     }
 
+    fn create_known_html_element(&self, tag_id: u8) -> i32 {
+        super::dom::create_known_html_element_shared(&self.shared, tag_id)
+    }
+
     fn create_text_node(&self, data: &str) -> i32 {
         self.with_dom_or(-1, |_, dom| {
             dom.new_node(NodeData::Text {
@@ -521,73 +516,39 @@ impl DomHost for JsDomHost {
     }
 
     fn set_element_text_fast(&self, nid: i32, text: &str) -> bool {
-        if nid < 0 {
-            return false;
-        }
-        let ok = self.with_dom_or(false, |gs, dom| {
-            if super::dom_cmds_scan::mo_watching(gs) {
-                return false;
-            }
-            let id = NodeId::new(nid as u32);
-            // Zero-Vec fast path for 0-child or 1-Text-child plain elements.
-            let quick = {
-                let view = dom.read_view();
-                if view.has_shadow_roots() {
-                    return false;
-                }
-                let Some(n) = view.get(id) else {
-                    return false;
-                };
-                match &n.data {
-                    NodeData::Element { name, .. } => {
-                        let local = name.local.as_str();
-                        if local == "style" || local == "script" {
-                            return false;
-                        }
-                    }
-                    _ => return false,
-                }
-                match (n.first_child, n.last_child) {
-                    (None, _) => Some(None),
-                    (Some(fc), Some(lc)) if fc == lc => {
-                        let is_text = view
-                            .get(fc)
-                            .is_some_and(|c| matches!(c.data, NodeData::Text { .. }));
-                        if is_text {
-                            Some(Some(fc))
-                        } else {
-                            return false;
-                        }
-                    }
-                    _ => None,
-                }
-            };
-            if let Some(old_text_opt) = quick {
-                if let Some(old_cid) = old_text_opt {
-                    dom.detach(old_cid);
-                }
-                if !text.is_empty() {
-                    let tn = dom.new_node(NodeData::Text {
-                        contents: text.to_string(),
-                    });
-                    dom.append_child(id, tn);
-                }
-                #[cfg(feature = "screenshot")]
-                {
-                    if dom.is_connected(id) {
-                        gs.drop_layout();
-                    } else {
-                        gs.drop_iframe_layout();
-                    }
-                }
-                return true;
-            }
-            super::dom_cmds::set_element_text_fast_impl(gs, dom, id, text)
+        self.set_element_text_fast_checked(nid, text, &|_| true)
+    }
+
+    fn set_element_text_fast_checked(
+        &self,
+        nid: i32,
+        text: &str,
+        is_live: &dyn Fn(i32) -> bool,
+    ) -> bool {
+        let ok = self.with_nid_or(nid, false, |gs, dom, id| {
+            super::dom_cmds::set_element_text_fast_checked_impl(gs, dom, id, text, is_live)
         });
         if ok {
             self.bump_mutation_epoch();
         }
         ok
+    }
+
+    fn has_css_anim_or_transition(&self) -> bool {
+        self.with_dom_or(true, |gs, dom| {
+            if dom.stylesheet_elem_count() > 0
+                || dom.has_inline_style()
+                || dom.has_shadow_roots()
+                || !gs.ext_sheets.borrow().is_empty()
+            {
+                return true;
+            }
+            #[cfg(feature = "screenshot")]
+            if !gs.css_transitions.borrow().is_empty() {
+                return true;
+            }
+            false
+        })
     }
 
     fn dom_raw(&self, cmd: &str, arg1: &str, arg2: &str) -> String {
@@ -1390,6 +1351,7 @@ impl DomHost for JsDomHost {
                     },
                 );
             }
+            gs.has_ce.set(!states.is_empty());
         });
     }
 
@@ -2028,5 +1990,184 @@ mod tests {
             .await
             .unwrap();
         println!("WAVE5A_BENCH={}", res.value.unwrap());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn wave6a_fast_api_and_hotpath_edge_cases() {
+        let mut rt = JsRuntime::new();
+        rt.set_dom(diting_dom::parse_html(
+            "<!doctype html><html><body><div id='root'></div></body></html>",
+        ));
+        rt.set_url("https://example.com/");
+        let script = r#"
+        async () => {
+            'use strict';
+            const root = document.getElementById('root');
+            const el = document.createElement('div');
+            root.appendChild(el);
+
+            // Warm V8 TurboFan / Maglev Fast API ICs on all 7 fast bindings.
+            function warmLoop(n) {
+                let acc = 0;
+                const nl = el.childNodes;
+                for (let i = 0; i < n; i++) {
+                    el.className = 'c-' + i;
+                    el.setAttribute('data-k', 'v-' + i);
+                    el.textContent = 't-' + i;
+                    acc += el.nodeType;
+                    acc += el.isConnected ? 1 : 0;
+                    acc += el.hasAttribute('data-k') ? 1 : 0;
+                    acc += nl.length;
+                }
+                return acc;
+            }
+            const warmAcc = warmLoop(4000);
+            if (warmAcc !== 4000 * 4) throw new Error('warmAcc=' + warmAcc);
+
+            // 1) setAttribute arity & non-string / UTF-8 / >256B values after JIT warmup
+            let oneArgThrew = false;
+            try { el.setAttribute('only-name'); } catch (e) { oneArgThrew = e instanceof TypeError; }
+            if (!oneArgThrew) throw new Error('setAttribute 1-arg must throw TypeError');
+
+            el.setAttribute('data-u', undefined);
+            el.setAttribute('data-n', null);
+            el.setAttribute('data-num', 42);
+            const utf8Val = 'héllo-🌍-中文';
+            const longVal = 'x'.repeat(400);
+            el.setAttribute('data-utf8', utf8Val);
+            el.setAttribute('data-long', longVal);
+            if (el.getAttribute('data-u') !== 'undefined') throw new Error('attr undef');
+            if (el.getAttribute('data-n') !== 'null') throw new Error('attr null');
+            if (el.getAttribute('data-num') !== '42') throw new Error('attr num');
+            if (el.getAttribute('data-utf8') !== utf8Val) throw new Error('attr utf8');
+            if (el.getAttribute('data-long') !== longVal) throw new Error('attr long');
+            if (!el.hasAttribute('data-utf8') || el.hasAttribute('data-missing')) {
+                throw new Error('hasAttribute mismatch');
+            }
+
+            // 2) className edge cases (UTF-8, >256B, null/undefined/number/empty)
+            el.className = utf8Val;
+            if (el.className !== utf8Val) throw new Error('className utf8');
+            el.className = longVal;
+            if (el.className !== longVal) throw new Error('className long');
+            el.className = null;
+            if (el.className !== 'null') throw new Error('className null');
+            el.className = '';
+            if (el.className !== '') throw new Error('className empty');
+
+            // 3) textContent edge cases + live Text wrapper preservation (must NOT mutate live wrapper)
+            el.textContent = 'before';
+            const liveText = el.firstChild;
+            el.textContent = 'after';
+            if (liveText.nodeValue !== 'before') throw new Error('live text mutated in place!');
+            if (el.textContent !== 'after') throw new Error('textContent after');
+            el.textContent = utf8Val;
+            if (el.textContent !== utf8Val) throw new Error('textContent utf8');
+            el.textContent = longVal;
+            if (el.textContent !== longVal) throw new Error('textContent long');
+            el.textContent = null;
+            if (el.textContent !== '' || el.childNodes.length !== 0) throw new Error('textContent null');
+            el.textContent = undefined;
+            if (el.textContent !== '' || el.childNodes.length !== 0) throw new Error('textContent undef');
+
+            // 4) MutationObserver must still see className, setAttribute, and textContent mutations
+            const recs = [];
+            const mo = new MutationObserver(list => {
+                for (const r of list) recs.push(r.type + ':' + (r.attributeName || '') + ':' + (r.oldValue || ''));
+            });
+            el.className = 'old-c';
+            el.textContent = 'old-t';
+            mo.observe(el, { attributes: true, attributeOldValue: true, childList: true });
+            el.className = 'new-c';
+            el.setAttribute('data-mo', '1');
+            el.textContent = 'new-t';
+            await Promise.resolve();
+            mo.disconnect();
+            if (recs.length < 3 || !recs.some(r => r === 'attributes:class:old-c')
+                || !recs.some(r => r.startsWith('attributes:data-mo:'))
+                || !recs.some(r => r.startsWith('childList:'))) {
+                throw new Error('MO missed fast mutation: ' + JSON.stringify(recs));
+            }
+
+            // 5) Non-DOM / wrong-internal-field / Proxy receivers on Fast API getters & methods
+            //    (must never crash or misread non-DOM internal fields as packed DOM pointers).
+            const ntGet = Object.getOwnPropertyDescriptor(Node.prototype, 'nodeType').get;
+            const icGet = Object.getOwnPropertyDescriptor(Node.prototype, 'isConnected').get;
+            const cnSet = Object.getOwnPropertyDescriptor(Element.prototype, 'className').set;
+            const tcSet = Object.getOwnPropertyDescriptor(Node.prototype, 'textContent').set;
+            const nlLenGet = Object.getOwnPropertyDescriptor(NodeList.prototype, 'length').get;
+            const badReceivers = [
+                {},
+                Object.create(Node.prototype),
+                Object.create(Element.prototype),
+                Object.create(NodeList.prototype),
+                new URL('https://example.com/'),
+            ];
+            for (const bad of badReceivers) {
+                if (ntGet.call(bad) !== 0) throw new Error('bad nodeType');
+                if (icGet.call(bad) !== false) throw new Error('bad isConnected');
+                try { cnSet.call(bad, 'x'); } catch (_) {}
+                try { tcSet.call(bad, 'x'); } catch (_) {}
+                try { Element.prototype.setAttribute.call(bad, 'a', 'b'); } catch (_) {}
+                try { Element.prototype.hasAttribute.call(bad, 'a'); } catch (_) {}
+                let nlThrew = false;
+                try { nlLenGet.call(bad); } catch (e) { nlThrew = e instanceof TypeError; }
+                if (!nlThrew) throw new Error('NodeList.length on invalid receiver must throw TypeError');
+            }
+            // User Proxy does NOT forward internal slots (WebIDL) and must not crash;
+            // platform Proxy (HTMLFormElement) MUST unwrap cleanly across all fast paths.
+            const px = new Proxy(el, {});
+            if (ntGet.call(px) !== 0 || icGet.call(px) !== false) {
+                throw new Error('user Proxy unexpectedly bypassed internal slot check');
+            }
+            const form = document.createElement('form');
+            root.appendChild(form);
+            form.className = 'fc';
+            form.setAttribute('data-f', '1');
+            form.textContent = 'ft';
+            if (form.nodeType !== 1 || form.isConnected !== true
+                || !form.hasAttribute('data-f') || form.className !== 'fc'
+                || form.textContent !== 'ft' || form.childNodes.length !== 1) {
+                throw new Error('platform Proxy (form) failed');
+            }
+            const detached = document.createElement('span');
+            if (detached.nodeType !== 1 || detached.isConnected !== false) {
+                throw new Error('detached span check failed');
+            }
+            const txt = document.createTextNode('hi');
+            const cmt = document.createComment('c');
+            const frag = document.createDocumentFragment();
+            if (txt.nodeType !== 3 || cmt.nodeType !== 8 || frag.nodeType !== 11 || document.nodeType !== 9) {
+                throw new Error('leaf nodeType check failed');
+            }
+
+            // 6) O(1) child_count & childNodes.length accuracy across mutations
+            const box = document.createElement('div');
+            const bnl = box.childNodes;
+            if (box.childNodes !== bnl || bnl.length !== 0) throw new Error('box empty');
+            const a = document.createElement('p');
+            const b = document.createElement('span');
+            const c = document.createElement('em');
+            box.appendChild(a);
+            box.appendChild(b);
+            box.insertBefore(c, b);
+            if (bnl.length !== 3 || box.firstChild !== a || a.nextSibling !== c || c.nextSibling !== b) {
+                throw new Error('box insertBefore');
+            }
+            box.removeChild(c);
+            if (bnl.length !== 2) throw new Error('box removeChild');
+            box.textContent = '';
+            if (bnl.length !== 0) throw new Error('box clear');
+
+            // 7) window.document fast getter identity
+            if (window.document !== document) throw new Error('window.document mismatch');
+
+            return 'OK';
+        }"#;
+        let res = rt
+            .call_function_on_remote(script, None, &[], true, true)
+            .await
+            .unwrap();
+        assert_eq!(res.value.unwrap(), serde_json::json!("OK"));
     }
 }

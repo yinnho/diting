@@ -7,7 +7,7 @@
 use v8::{Local, ReturnValue};
 
 use super::super::blob_form_d1e::{get_prop, v8_str};
-use super::{is_foreign_doc_connected_v2, istr, nid_i32, nid_val, wrap_elem, wrap_node};
+use super::{is_foreign_doc_connected_v2, istr, nid_i32, nid_val, wrap_elem};
 
 /// No foreign document has ever been created or assigned in this realm.
 pub(crate) const FOREIGN_DOC_NONE: i32 = 0;
@@ -156,14 +156,14 @@ pub(crate) fn elem_tag_name_v8_fast<'s>(
     this: Local<'_, v8::Object>,
     known_brand: Option<i32>,
 ) -> Option<Local<'s, v8::String>> {
-    let brand = known_brand.or_else(|| crate::dom_wrapper::dom_node_brand(scope, this));
+    let brand = known_brand
+        .or_else(|| crate::dom_wrapper::dom_node_brand_fast(this))
+        .or_else(|| crate::dom_wrapper::dom_node_brand(scope, this));
     if let Some(b) = brand {
         let tag_id = crate::dom_wrapper::dom_brand_tag_id(b);
         if tag_id != 0 {
-            if let Some((0, mh)) = crate::dom_wrapper::cached_realm_doc_flags(scope) {
-                if mh >= 0 {
-                    return crate::dom_wrapper::cached_html_tag_str(scope, tag_id, mh != 0);
-                }
+            if let Some(s) = crate::dom_wrapper::cached_html_tag_str_if_main(scope, tag_id) {
+                return Some(s);
             }
             let global = scope.get_current_context().global(scope);
             let fstate = foreign_doc_state(scope, global);
@@ -791,8 +791,33 @@ fn wrap_node_lazy<'s>(scope: &mut v8::PinScope<'s, '_>, nid_i: i32) -> Local<'s,
         return hit.into();
     }
     let global = scope.get_current_context().global(scope);
-    let nid: Local<'s, v8::Value> = v8::Integer::new(scope, nid_i).into();
-    wrap_node(scope, global, nid)
+    super::super::dom_wrap_sel_d1h::wrap_nid_fast(scope, global, nid_i)
+}
+
+#[inline]
+pub(super) fn node_parent_node_get_elem_fast(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<'_, v8::Object>,
+    nid_i: i32,
+    rv: &mut ReturnValue<v8::Value>,
+) {
+    let no_foreign = matches!(
+        crate::dom_wrapper::cached_realm_doc_flags(scope),
+        Some((0, _))
+    );
+    if !no_foreign {
+        node_parent_node_get_impl_lazy(scope, this, rv);
+        return;
+    }
+    if let Some(p) = crate::dom_host::with_dom_host_ref(scope, |h| h.parent_node(nid_i)) {
+        if p >= 0 {
+            rv.set(wrap_node_lazy(scope, p));
+        } else {
+            rv.set_null();
+        }
+        return;
+    }
+    rv.set_null();
 }
 
 #[inline]

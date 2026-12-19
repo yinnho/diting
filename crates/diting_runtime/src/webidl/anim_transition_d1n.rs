@@ -595,6 +595,28 @@ fn adopted_sheets_len_fast(scope: &mut v8::PinScope<'_, '_>, doc: Local<'_, v8::
     prop_u32(scope, adopted, "length").unwrap_or(0)
 }
 
+/// Fast O(1) gate for connected `className` / `setAttribute` animation and
+/// transition scheduling: returns `false` (skipping both `call_global` hops)
+/// when the document has zero `<style>`/`<link>` stylesheets, zero inline
+/// `style` attributes, zero shadow roots, zero external/adopted stylesheets,
+/// and zero active CSS transitions.
+#[inline]
+pub(crate) fn has_any_anim_or_transition_source(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) -> bool {
+    if crate::dom_host::with_dom_host_ref(scope, |h| h.has_css_anim_or_transition()).unwrap_or(true)
+    {
+        return true;
+    }
+    let doc = crate::dom_wrapper::cached_main_doc_fast(scope)
+        .or_else(|| prop_obj(scope, global, "document"));
+    match doc {
+        Some(d) => adopted_sheets_len_fast(scope, d) > 0,
+        None => true,
+    }
+}
+
 /// Fast O(adoptedStyleSheets.length) signature for `document.adoptedStyleSheets`.
 /// Returns `0` in O(1) with zero allocations when empty (99% of pages); returns a
 /// non-zero 53-bit exact-f64 hash encoding length, sheet identities, rule counts,

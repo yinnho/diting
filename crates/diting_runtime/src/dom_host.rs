@@ -217,6 +217,9 @@ pub trait DomHost {
     fn tag_name_for_doc(&self, nid: i32, doc_is_html: bool) -> String;
     fn wrap_meta(&self, nid: i32) -> DomWrapMeta;
     fn get_attribute(&self, nid: i32, name: &str) -> Option<String>;
+    fn has_attribute(&self, nid: i32, name: &str) -> bool {
+        self.get_attribute(nid, name).is_some()
+    }
     fn attributes_info(&self, nid: i32) -> Vec<DomAttrRow>;
     fn attribute_count(&self, nid: i32) -> usize;
     fn attribute_at(&self, nid: i32, idx: usize) -> Option<DomAttrRow>;
@@ -228,6 +231,12 @@ pub trait DomHost {
 
     // --- Creations & mutations ---
     fn create_element(&self, name: &str, ns: &str) -> i32;
+    fn create_known_html_element(&self, tag_id: u8) -> i32 {
+        match crate::dom_wrapper::html_tag_pair(tag_id) {
+            Some((lower, _)) => self.create_element(lower, "http://www.w3.org/1999/xhtml"),
+            None => -1,
+        }
+    }
     fn create_text_node(&self, data: &str) -> i32;
     fn create_comment_node(&self, data: &str) -> i32;
     fn create_document_fragment(&self) -> i32;
@@ -235,6 +244,17 @@ pub trait DomHost {
     fn remove_attribute(&self, nid: i32, name: &str, has_ns: bool, ns: &str) -> DomAttrWrite;
     fn set_text_content(&self, nid: i32, text: &str) -> bool;
     fn set_element_text_fast(&self, nid: i32, text: &str) -> bool;
+    fn set_element_text_fast_checked(
+        &self,
+        nid: i32,
+        text: &str,
+        _is_live: &dyn Fn(i32) -> bool,
+    ) -> bool {
+        self.set_element_text_fast(nid, text)
+    }
+    fn has_css_anim_or_transition(&self) -> bool {
+        true
+    }
     fn dom_raw(&self, cmd: &str, arg1: &str, arg2: &str) -> String;
 
     // --- Wrapper GC & direct tree-mutation scans ---
@@ -346,6 +366,16 @@ pub trait DomHost {
 /// Shared trait-object handle stored on each realm's `RealmSlots` and mirrored
 /// in the thread-local active-realm slot.
 pub type DomHostHandle = Rc<dyn DomHost>;
+
+/// Zero-`Rc`-clone, zero-`CallbackScope` fast path for V8 Fast API callbacks
+/// that hold an isolate address (`options.isolate_unchecked()`).
+#[inline]
+pub(crate) fn with_dom_host_by_addr<R>(
+    addr: usize,
+    f: impl FnOnce(&dyn DomHost) -> R,
+) -> Option<R> {
+    crate::vm::RealmSlots::with_active_dom_host_addr(addr, f)
+}
 
 /// Zero-`Rc`-clone fast path for short, non-reentrant [`DomHost`] queries and
 /// pure-Rust mutations that never invoke JS or re-enter V8.

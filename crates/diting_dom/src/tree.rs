@@ -130,6 +130,7 @@ pub struct Node {
     pub last_child: Option<NodeId>,
     pub prev_sibling: Option<NodeId>,
     pub next_sibling: Option<NodeId>,
+    pub child_count: u32,
     pub data: NodeData,
 }
 
@@ -181,6 +182,33 @@ impl Node {
                 attrs.push(Attribute {
                     name: QualName::new(None, Namespace::default(), LocalName::from(name)),
                     value,
+                });
+            }
+        }
+    }
+
+    /// Update an existing attribute's `String` buffer in place (zero allocation)
+    /// or insert a new null-namespace attribute using static atoms for hot names.
+    pub fn set_attribute_str(&mut self, name: &str, value: &str) {
+        if let NodeData::Element { attrs, .. } = &mut self.data {
+            if let Some(attr) = attrs.iter_mut().find(|a| a.qualified_name_eq(name)) {
+                attr.value.clear();
+                attr.value.push_str(value);
+            } else {
+                let local = match name {
+                    "class" => diting_html5ever::local_name!("class"),
+                    "id" => diting_html5ever::local_name!("id"),
+                    "style" => diting_html5ever::local_name!("style"),
+                    "href" => diting_html5ever::local_name!("href"),
+                    "src" => diting_html5ever::local_name!("src"),
+                    "type" => diting_html5ever::local_name!("type"),
+                    "name" => diting_html5ever::local_name!("name"),
+                    "value" => diting_html5ever::local_name!("value"),
+                    _ => LocalName::from(name),
+                };
+                attrs.push(Attribute {
+                    name: QualName::new(None, Namespace::default(), local),
+                    value: value.to_string(),
                 });
             }
         }
@@ -424,6 +452,7 @@ impl DomTree {
             last_child: None,
             prev_sibling: None,
             next_sibling: None,
+            child_count: 0,
             data: NodeData::Document,
         };
         DomTree {
@@ -521,6 +550,14 @@ impl DomTree {
         self.inner.borrow().inline_style_count
     }
 
+    pub fn stylesheet_elem_count(&self) -> usize {
+        self.inner.borrow().stylesheet_elem_count
+    }
+
+    pub fn has_shadow_roots(&self) -> bool {
+        !self.inner.borrow().shadow_roots.is_empty()
+    }
+
     pub(crate) fn is_connected_inner(inner: &DomTreeInner, node: NodeId) -> bool {
         let doc = inner.document;
         let mut current = node;
@@ -587,6 +624,45 @@ impl DomTree {
         self.inner.borrow()
     }
 
+    /// Fast allocation for a brand-new empty HTML-namespace element (`createElement`).
+    #[inline]
+    pub fn new_plain_html_element(&self, local: LocalName, is_base: bool) -> NodeId {
+        let mut inner = self.inner.borrow_mut();
+        let slot = if let Some(slot) = inner.free_list.pop() {
+            slot
+        } else {
+            let idx = inner.nodes.len() as u32;
+            inner.nodes.push(None);
+            inner.generations.push(0);
+            idx
+        };
+        let id = NodeId::from_slot(slot, inner.generations[slot as usize]);
+        if is_base {
+            inner.base_ever = true;
+        }
+        inner.nodes[id.index()] = Some(Node {
+            parent: None,
+            first_child: None,
+            last_child: None,
+            prev_sibling: None,
+            next_sibling: None,
+            child_count: 0,
+            data: NodeData::Element {
+                name: QualName::new(None, diting_html5ever::ns!(html), local),
+                attrs: Vec::new(),
+                template_contents: None,
+                mathml_annotation_xml_integration_point: false,
+                live_value: None,
+                live_checked: None,
+                live_indeterminate: false,
+            },
+        });
+        inner.live_nodes += 1;
+        inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
+        inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
+        id
+    }
+
     pub fn new_node(&self, data: NodeData) -> NodeId {
         let mut inner = self.inner.borrow_mut();
         let slot = if let Some(slot) = inner.free_list.pop() {
@@ -628,6 +704,7 @@ impl DomTree {
             last_child: None,
             prev_sibling: None,
             next_sibling: None,
+            child_count: 0,
             data,
         });
         inner.live_nodes += 1;
@@ -702,6 +779,10 @@ impl DomTree {
             }
         }
         Some(out)
+    }
+
+    pub fn child_count(&self, id: NodeId) -> u32 {
+        self.with_node(id, |n| n.child_count).unwrap_or(0)
     }
 
     pub fn len(&self) -> usize {

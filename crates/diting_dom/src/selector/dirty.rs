@@ -121,15 +121,27 @@ impl MatchDirty {
         }
         match lower.as_str() {
             "class" => {
-                let toks = |v: Option<&str>| -> HashSet<String> {
-                    v.unwrap_or("")
-                        .split_ascii_whitespace()
-                        .map(str::to_string)
-                        .collect()
-                };
-                let (a, b) = (toks(old), toks(new));
-                self.classes
-                    .extend(a.symmetric_difference(&b).map(|t| t.to_ascii_lowercase()));
+                let old_s = old.unwrap_or("").trim_ascii();
+                let new_s = new.unwrap_or("").trim_ascii();
+                if old_s.is_empty() {
+                    self.classes
+                        .extend(new_s.split_ascii_whitespace().map(str::to_ascii_lowercase));
+                } else if new_s.is_empty() {
+                    self.classes
+                        .extend(old_s.split_ascii_whitespace().map(str::to_ascii_lowercase));
+                } else if !old_s.bytes().any(|b| b.is_ascii_whitespace())
+                    && !new_s.bytes().any(|b| b.is_ascii_whitespace())
+                {
+                    if old_s != new_s {
+                        self.classes.push(old_s.to_ascii_lowercase());
+                        self.classes.push(new_s.to_ascii_lowercase());
+                    }
+                } else {
+                    let a: HashSet<&str> = old_s.split_ascii_whitespace().collect();
+                    let b: HashSet<&str> = new_s.split_ascii_whitespace().collect();
+                    self.classes
+                        .extend(a.symmetric_difference(&b).map(|t| t.to_ascii_lowercase()));
+                }
             }
             "id" => self.ids.extend(
                 [old, new]

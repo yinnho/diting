@@ -293,6 +293,8 @@ pub struct JsState {
     /// to the real node — expandos on wrappers were the dual-object-model
     /// sync debt this replaces.
     pub(crate) ce_state: std::cell::RefCell<std::collections::HashMap<NodeId, CeNodeState>>,
+    /// O(1) fast-path flag mirrored from `!ce_state.borrow().is_empty()`.
+    pub(crate) has_ce: std::cell::Cell<bool>,
     /// Next registry id and define-time observed-attribute metadata. The
     /// constructor objects stay in JS; these are the pure data Rust needs to
     /// decide whether an attribute write produces a reaction.
@@ -370,6 +372,8 @@ pub struct JsState {
     /// construction, and callback invocation — every option/filter/subtree
     /// decision is native here.
     pub(crate) mo_registry: RefCell<super::mo::MoRegistry>,
+    /// O(1) fast-path flag mirrored from `!mo_registry.borrow().observers.is_empty()`.
+    pub(crate) has_mo: std::cell::Cell<bool>,
     /// HTML's per-script "already started" flag. This is native page state
     /// rather than wrapper state, because it must survive moves and clones and
     /// because fragment parsing can create nodes before a JS wrapper exists.
@@ -583,6 +587,10 @@ pub struct JsState {
     /// report fresh geometry (the AginxOS five-mutation report).
     #[cfg(feature = "screenshot")]
     pub layout_rev: std::cell::Cell<u64>,
+    /// True once `observer_geom_stamp` has been sampled in this realm so
+    /// subsequent attribute writes keep bumping `layout_rev` even before a solve.
+    #[cfg(feature = "screenshot")]
+    pub(crate) geom_stamp_observed: std::cell::Cell<bool>,
     /// Process-wide generation stamp of this realm (#189). The tree epoch
     /// and `layout_rev` are per-realm counters that restart at 0 on every
     /// navigation, so two equally static documents can collide on
@@ -826,6 +834,22 @@ impl JsState {
         let _ = prev;
     }
 
+    /// True when any layout/style/geometry cache, solve, mock cascade, or
+    /// geometry stamp observer has been activated on this realm. When `false`,
+    /// pure-DOM mutations can skip `is_connected` walks and cache-drop writes.
+    #[cfg(feature = "screenshot")]
+    #[inline]
+    pub(crate) fn has_layout_observers(&self) -> bool {
+        self.solves.get() > 0
+            || self.mock_cascade_done.get()
+            || self.geom_stamp_observed.get()
+            || self.layout_cache.borrow().is_some()
+            || self.style_cache.borrow().is_some()
+            || self.geometry_cache.borrow().is_some()
+            || self.iframe_layout_cache.borrow().is_some()
+            || self.attr_selector_names.borrow().is_some()
+    }
+
     /// Drop the memoized layout run and stamp the invalidation revision.
     /// Every cache-drop site must go through here — a bare cache drop hides
     /// the invalidation from epoch-keyed consumers like the screencast
@@ -1029,6 +1053,7 @@ impl JsState {
             pending_write_nav: std::cell::Cell::new(false),
             named_reg: std::cell::RefCell::new(super::named_reg::NamedRegistry::default()),
             ce_state: std::cell::RefCell::new(std::collections::HashMap::new()),
+            has_ce: std::cell::Cell::new(false),
             ce_next_registry: std::cell::Cell::new(1),
             ce_observed: std::cell::RefCell::new(std::collections::HashMap::new()),
             ce_node_reg: std::cell::RefCell::new(std::collections::HashMap::new()),
@@ -1044,6 +1069,7 @@ impl JsState {
             script_iorder_ready: RefCell::new(HashSet::new()),
             current_script: RefCell::new(0),
             mo_registry: RefCell::new(super::mo::MoRegistry::new()),
+            has_mo: std::cell::Cell::new(false),
             already_started_scripts: RefCell::new(HashSet::new()),
             import_map: Rc::new(RefCell::new(crate::import_map::ImportMap::default())),
 
@@ -1104,6 +1130,8 @@ impl JsState {
             css_transitions: std::cell::RefCell::new(Vec::new()),
             #[cfg(feature = "screenshot")]
             layout_rev: std::cell::Cell::new(0),
+            #[cfg(feature = "screenshot")]
+            geom_stamp_observed: std::cell::Cell::new(false),
             #[cfg(feature = "screenshot")]
             realm_gen: std::cell::Cell::new(
                 REALM_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed),

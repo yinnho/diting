@@ -71,11 +71,11 @@ pub(crate) fn dom_wrap_sel_d1h_external_refs() -> [RawCb; 9] {
 use super::v8_util::read_slot_obj;
 use crate::dom_host::{with_dom_host_ref, DomWrapMeta};
 use crate::dom_wrapper::{
-    alloc_dom_node_from_ctor, cached_html_tag_alloc, dom_brand_with_tag, dom_node_nid_val,
-    get_or_attach_dom_allocator, known_html_tag_id, reset_cached_main_doc_info,
-    store_html_tag_alloc, wrapper_birth, wrapper_get_fast, wrapper_insert_strong, DOM_BRAND_CDATA,
-    DOM_BRAND_COMMENT, DOM_BRAND_DOCTYPE, DOM_BRAND_DOCUMENT, DOM_BRAND_ELEMENT,
-    DOM_BRAND_FRAGMENT, DOM_BRAND_HTML, DOM_BRAND_MAGIC, DOM_BRAND_MATHML, DOM_BRAND_NODE,
+    alloc_dom_node_from_ctor, alloc_dom_node_from_template, build_dom_obj_template,
+    cached_html_tag_template, dom_brand_with_tag, dom_node_nid_val, known_html_tag_id,
+    reset_cached_main_doc_info, store_html_tag_template, wrapper_birth, wrapper_get_fast,
+    wrapper_insert_strong, DOM_BRAND_CDATA, DOM_BRAND_COMMENT, DOM_BRAND_DOCTYPE,
+    DOM_BRAND_DOCUMENT, DOM_BRAND_ELEMENT, DOM_BRAND_FRAGMENT, DOM_BRAND_HTML, DOM_BRAND_MATHML,
     DOM_BRAND_PI, DOM_BRAND_SHADOW_ROOT, DOM_BRAND_SVG, DOM_BRAND_TEXT, HTML_TAG_FORM,
     HTML_TAG_SELECT,
 };
@@ -142,13 +142,42 @@ pub(crate) fn is_main_document_fast(
 }
 
 #[inline]
+fn alloc_leaf_dom_packed<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    cache_slot: usize,
+    leaf_idx: u32,
+    ctor_name: &str,
+    nid: i32,
+    brand: i32,
+) -> Option<Local<'s, v8::Object>> {
+    if let Some(tmpl) = crate::dom_wrapper::cached_leaf_dom_template(scope, cache_slot) {
+        if let Some(obj) = alloc_dom_node_from_template(scope, tmpl, nid, brand) {
+            return Some(obj);
+        }
+    }
+    let ctor = intrinsic_dom_ctor(scope, global, leaf_idx, ctor_name)?;
+    let ctor_obj: Local<v8::Object> = ctor.into();
+    if let Some(proto) =
+        get_key(scope, ctor_obj, b"prototype").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        if let Some((tmpl, alloc_fn)) = build_dom_obj_template(scope, proto) {
+            crate::dom_wrapper::store_leaf_dom_template(scope, cache_slot, tmpl, alloc_fn);
+            if let Some(obj) = alloc_dom_node_from_template(scope, tmpl, nid, brand) {
+                return Some(obj);
+            }
+        }
+    }
+    alloc_dom_node_from_ctor(scope, ctor_obj, nid, brand)
+}
+
+#[inline]
 pub(crate) fn mint_comment<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     nid: i32,
 ) -> Option<Local<'s, v8::Object>> {
-    let ctor = intrinsic_dom_ctor(scope, global, 0, "Comment")?;
-    alloc_dom_node_from_ctor(scope, ctor.into(), nid, DOM_BRAND_COMMENT)
+    alloc_leaf_dom_packed(scope, global, 0, 0, "Comment", nid, DOM_BRAND_COMMENT)
 }
 
 #[inline]
@@ -180,8 +209,15 @@ pub(crate) fn mint_doc_fragment<'s>(
     global: Local<'_, v8::Object>,
     nid: i32,
 ) -> Option<Local<'s, v8::Object>> {
-    let ctor = intrinsic_dom_ctor(scope, global, 3, "DocumentFragment")?;
-    alloc_dom_node_from_ctor(scope, ctor.into(), nid, DOM_BRAND_FRAGMENT)
+    alloc_leaf_dom_packed(
+        scope,
+        global,
+        2,
+        3,
+        "DocumentFragment",
+        nid,
+        DOM_BRAND_FRAGMENT,
+    )
 }
 
 #[inline]
@@ -190,8 +226,7 @@ pub(crate) fn mint_text<'s>(
     global: Local<'_, v8::Object>,
     nid: i32,
 ) -> Option<Local<'s, v8::Object>> {
-    let ctor = intrinsic_dom_ctor(scope, global, 4, "Text")?;
-    alloc_dom_node_from_ctor(scope, ctor.into(), nid, DOM_BRAND_TEXT)
+    alloc_leaf_dom_packed(scope, global, 1, 4, "Text", nid, DOM_BRAND_TEXT)
 }
 
 #[inline]
@@ -200,8 +235,7 @@ pub(crate) fn mint_html_doc<'s>(
     global: Local<'_, v8::Object>,
     nid: i32,
 ) -> Option<Local<'s, v8::Object>> {
-    let ctor = intrinsic_dom_ctor(scope, global, 5, "HTMLDocument")?;
-    let obj = alloc_dom_node_from_ctor(scope, ctor.into(), nid, DOM_BRAND_DOCUMENT)?;
+    let obj = alloc_leaf_dom_packed(scope, global, 3, 5, "HTMLDocument", nid, DOM_BRAND_DOCUMENT)?;
     super::webmcp_api::stamp_document_brand(scope, obj);
     Some(obj)
 }
@@ -212,8 +246,7 @@ pub(crate) fn mint_doc<'s>(
     global: Local<'_, v8::Object>,
     nid: i32,
 ) -> Option<Local<'s, v8::Object>> {
-    let ctor = intrinsic_dom_ctor(scope, global, 11, "Document")?;
-    let obj = alloc_dom_node_from_ctor(scope, ctor.into(), nid, DOM_BRAND_DOCUMENT)?;
+    let obj = alloc_leaf_dom_packed(scope, global, 4, 11, "Document", nid, DOM_BRAND_DOCUMENT)?;
     super::webmcp_api::stamp_document_brand(scope, obj);
     Some(obj)
 }
@@ -224,8 +257,7 @@ pub(crate) fn mint_node<'s>(
     global: Local<'_, v8::Object>,
     nid: i32,
 ) -> Option<Local<'s, v8::Object>> {
-    let ctor = intrinsic_dom_ctor(scope, global, 6, "Node")?;
-    alloc_dom_node_from_ctor(scope, ctor.into(), nid, 0)
+    alloc_leaf_dom_packed(scope, global, 5, 6, "Node", nid, 0)
 }
 
 #[inline]
@@ -482,16 +514,19 @@ fn alloc_html_elem_with_tag<'s>(
     tag_id: u8,
 ) -> Option<Local<'s, v8::Object>> {
     let brand = dom_brand_with_tag(DOM_BRAND_ELEMENT | DOM_BRAND_HTML, tag_id);
-    let pk = istr(scope, b"prototype");
-    let proto = ctor_obj
-        .get(scope, pk.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    let alloc_fn = get_or_attach_dom_allocator(scope, proto)?;
-    store_html_tag_alloc(scope, tag_id, alloc_fn);
-    let nid_v: Local<v8::Value> = v8::Integer::new(scope, nid_i32).into();
-    let brand_v: Local<v8::Value> =
-        v8::Integer::new(scope, DOM_BRAND_MAGIC | DOM_BRAND_NODE | brand).into();
-    alloc_fn.new_instance(scope, &[nid_v, brand_v])
+    if tag_id != 0 && tag_id != HTML_TAG_FORM && tag_id != HTML_TAG_SELECT {
+        if let Some(tmpl) = cached_html_tag_template(scope, tag_id) {
+            return alloc_dom_node_from_template(scope, tmpl, nid_i32, brand);
+        }
+        let pk = istr(scope, b"prototype");
+        let proto = ctor_obj
+            .get(scope, pk.into())
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+        let (tmpl, alloc_fn) = build_dom_obj_template(scope, proto)?;
+        store_html_tag_template(scope, tag_id, tmpl, alloc_fn);
+        return alloc_dom_node_from_template(scope, tmpl, nid_i32, brand);
+    }
+    alloc_dom_node_from_ctor(scope, ctor_obj, nid_i32, brand)
 }
 
 fn wrap_elem_from_meta<'s>(
@@ -508,12 +543,9 @@ fn wrap_elem_from_meta<'s>(
             0
         };
         if tag_id != 0 && tag_id != HTML_TAG_FORM && tag_id != HTML_TAG_SELECT {
-            if let Some(alloc_fn) = cached_html_tag_alloc(scope, tag_id) {
+            if let Some(tmpl) = cached_html_tag_template(scope, tag_id) {
                 let brand = dom_brand_with_tag(DOM_BRAND_ELEMENT | DOM_BRAND_HTML, tag_id);
-                let nid_v: Local<v8::Value> = v8::Integer::new(scope, nid_i32).into();
-                let brand_v: Local<v8::Value> =
-                    v8::Integer::new(scope, DOM_BRAND_MAGIC | DOM_BRAND_NODE | brand).into();
-                return alloc_fn.new_instance(scope, &[nid_v, brand_v]);
+                return alloc_dom_node_from_template(scope, tmpl, nid_i32, brand);
             }
         }
         let ctor_v = element_class_for_meta(scope, global, state, meta);
@@ -662,12 +694,9 @@ fn wrap_new_html_elem_with_state<'s>(
         0
     };
     if tag_id != 0 && tag_id != HTML_TAG_FORM && tag_id != HTML_TAG_SELECT {
-        if let Some(alloc_fn) = cached_html_tag_alloc(scope, tag_id) {
+        if let Some(tmpl) = cached_html_tag_template(scope, tag_id) {
             let brand = dom_brand_with_tag(DOM_BRAND_ELEMENT | DOM_BRAND_HTML, tag_id);
-            let nid_v: Local<v8::Value> = v8::Integer::new(scope, nid_i32).into();
-            let brand_v: Local<v8::Value> =
-                v8::Integer::new(scope, DOM_BRAND_MAGIC | DOM_BRAND_NODE | brand).into();
-            let el = alloc_fn.new_instance(scope, &[nid_v, brand_v])?;
+            let el = alloc_dom_node_from_template(scope, tmpl, nid_i32, brand)?;
             wrapper_insert_strong(scope, nid_i32, el);
             return Some(el.into());
         }
@@ -731,12 +760,9 @@ pub(crate) fn wrap_new_html_elem_direct_ex<'s>(
         0
     };
     if tag_id != 0 && tag_id != HTML_TAG_FORM && tag_id != HTML_TAG_SELECT {
-        if let Some(alloc_fn) = cached_html_tag_alloc(scope, tag_id) {
+        if let Some(tmpl) = cached_html_tag_template(scope, tag_id) {
             let brand = dom_brand_with_tag(DOM_BRAND_ELEMENT | DOM_BRAND_HTML, tag_id);
-            let nid_v: Local<v8::Value> = v8::Integer::new(scope, nid_i32).into();
-            let brand_v: Local<v8::Value> =
-                v8::Integer::new(scope, DOM_BRAND_MAGIC | DOM_BRAND_NODE | brand).into();
-            if let Some(el) = alloc_fn.new_instance(scope, &[nid_v, brand_v]) {
+            if let Some(el) = alloc_dom_node_from_template(scope, tmpl, nid_i32, brand) {
                 wrapper_insert_strong(scope, nid_i32, el);
                 return el.into();
             }

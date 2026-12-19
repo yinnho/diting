@@ -15,10 +15,10 @@ use super::dom_wrap_sel_d1h::{
 pub(crate) use super::domcore_doc_impl_d2::install_document;
 use crate::dom_host::with_dom_host_ref;
 use crate::dom_wrapper::{
-    cached_main_doc_create_fast, dom_brand_with_tag, dom_node_nid_unwrapped, known_html_tag_id,
-    set_cached_main_doc_info, set_cached_main_doc_is_html, wrapper_insert_strong,
-    DOM_BRAND_ELEMENT, DOM_BRAND_HTML, DOM_BRAND_MAGIC, DOM_BRAND_NODE, HTML_TAG_FORM,
-    HTML_TAG_SELECT, HTML_TAG_TEMPLATE,
+    alloc_dom_node_from_template, cached_main_doc_create_fast, dom_brand_with_tag,
+    dom_node_nid_unwrapped, known_html_tag_id, set_cached_main_doc_info,
+    set_cached_main_doc_is_html, wrapper_insert_strong, DOM_BRAND_ELEMENT, DOM_BRAND_HTML,
+    HTML_TAG_FORM, HTML_TAG_SELECT, HTML_TAG_TEMPLATE,
 };
 
 #[inline]
@@ -1162,20 +1162,21 @@ pub(crate) fn doc_create_elem_with_str<'s>(
             fast_tag_id,
             HTML_TAG_TEMPLATE | HTML_TAG_FORM | HTML_TAG_SELECT
         ) {
-            if let Some(doc_nid) = dom_node_nid_unwrapped(scope, this) {
-                if let Some((_, true, Some(alloc_fn))) =
+            if let Some(doc_nid) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this)
+                .map(|(n, _)| n)
+                .or_else(|| dom_node_nid_unwrapped(scope, this))
+            {
+                if let Some((_, true, Some(tmpl))) =
                     cached_main_doc_create_fast(scope, doc_nid, fast_tag_id)
                 {
                     if let Some(nid_i32) =
-                        with_dom_host_ref(scope, |h| h.create_element(raw, HTML_NS))
+                        with_dom_host_ref(scope, |h| h.create_known_html_element(fast_tag_id))
                     {
-                        let nid_v: Local<v8::Value> = v8::Integer::new(scope, nid_i32).into();
                         let brand_flags =
                             dom_brand_with_tag(DOM_BRAND_ELEMENT | DOM_BRAND_HTML, fast_tag_id);
-                        let brand_v: Local<v8::Value> =
-                            v8::Integer::new(scope, DOM_BRAND_MAGIC | DOM_BRAND_NODE | brand_flags)
-                                .into();
-                        if let Some(el) = alloc_fn.new_instance(scope, &[nid_v, brand_v]) {
+                        if let Some(el) =
+                            alloc_dom_node_from_template(scope, tmpl, nid_i32, brand_flags)
+                        {
                             wrapper_insert_strong(scope, nid_i32, el);
                             return Some(el.into());
                         }

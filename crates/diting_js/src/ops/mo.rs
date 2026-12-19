@@ -211,6 +211,7 @@ pub(super) fn op_mo_observe(
             transient: false,
         });
     }
+    st.has_mo.set(!reg.observers.is_empty());
     reg.observers.len() as i32
 }
 
@@ -222,6 +223,7 @@ pub(super) fn op_mo_disconnect(state: &OpState, moid: u32) -> i32 {
     let st = shared.borrow();
     let mut reg = st.mo_registry.borrow_mut();
     reg.observers.retain(|(id, _)| *id != moid);
+    st.has_mo.set(!reg.observers.is_empty());
     reg.observers.len() as i32
 }
 
@@ -333,6 +335,9 @@ pub(crate) fn mo_emit_with_ns(
     prev: Option<NodeId>,
     next: Option<NodeId>,
 ) -> bool {
+    if !st.has_mo.get() {
+        return false;
+    }
     let mut reg = st.mo_registry.borrow_mut();
     if reg.observers.is_empty() {
         return false;
@@ -502,6 +507,7 @@ pub(super) fn op_mo_flush_drain(state: &OpState) -> String {
 pub(super) fn observer_geom_stamp(st: &super::JsState) -> String {
     #[cfg(feature = "screenshot")]
     {
+        st.geom_stamp_observed.set(true);
         if st.layout_burst_borrowed.get() {
             return String::new();
         }
@@ -566,6 +572,7 @@ mod tests {
 
         {
             let mut reg = gs.mo_registry.borrow_mut();
+            gs.has_mo.set(true);
             reg.observers.push((
                 1,
                 MoObserver {

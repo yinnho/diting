@@ -1060,28 +1060,20 @@ pub fn install_wrap_lifetime(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
     }
 }
 
-/// Zero-`global` / zero-`sr_slot_arr` fast path for `frag.appendChild(div)`
-/// (and appending plain leaf/text-only nodes into any detached plain Element
-/// or DocumentFragment). Falls back (`false`) before mutating on any complex
-/// case (connected tree, MO, shadow roots, foreign docs, special elements,
-/// non-leaf subtrees, or live ranges when reparenting).
+/// Pre-unpacked fast path for `frag.appendChild(div)` and detached plain
+/// appends when the caller already unpacked `(pnid, pbrand)` and `(cnid, cbrand)`.
 #[inline]
-pub(crate) fn try_append_child_detached_fast(
+pub(crate) fn try_append_child_detached_packed(
     scope: &mut v8::PinScope<'_, '_>,
-    this: Local<'_, v8::Object>,
-    child: Local<'_, v8::Object>,
+    pnid: i32,
+    pbrand: i32,
+    cnid: i32,
+    cbrand: i32,
 ) -> bool {
     use crate::dom_wrapper::{
-        cached_realm_doc_flags, dom_brand_tag_id, dom_node_nid_and_brand, DOM_BRAND_COMMENT,
-        DOM_BRAND_ELEMENT, DOM_BRAND_FRAGMENT, DOM_BRAND_SHADOW_ROOT, DOM_BRAND_TEXT,
-        HTML_TAG_FORM, HTML_TAG_INPUT, HTML_TAG_SCRIPT, HTML_TAG_SELECT, HTML_TAG_STYLE,
-        HTML_TAG_TEMPLATE,
-    };
-    let Some((pnid, pbrand)) = dom_node_nid_and_brand(scope, this) else {
-        return false;
-    };
-    let Some((cnid, cbrand)) = dom_node_nid_and_brand(scope, child) else {
-        return false;
+        detached_append_realm_ready, dom_brand_tag_id, DOM_BRAND_COMMENT, DOM_BRAND_ELEMENT,
+        DOM_BRAND_FRAGMENT, DOM_BRAND_SHADOW_ROOT, DOM_BRAND_TEXT, HTML_TAG_FORM, HTML_TAG_INPUT,
+        HTML_TAG_SCRIPT, HTML_TAG_SELECT, HTML_TAG_STYLE, HTML_TAG_TEMPLATE,
     };
     if pnid < 0 || cnid < 0 || pnid == cnid {
         return false;
@@ -1128,11 +1120,13 @@ pub(crate) fn try_append_child_detached_fast(
     } else if (cbrand & (DOM_BRAND_TEXT | DOM_BRAND_COMMENT)) == 0 {
         return false;
     }
-    if !matches!(cached_realm_doc_flags(scope), Some((0, _))) {
+    let Some(has_gc) = detached_append_realm_ready(scope) else {
         return false;
-    }
+    };
     if with_dom_host_ref(scope, |h| h.append_child_detached_fast(pnid, cnid, false)) == Some(true) {
-        drain_pending_gc(scope);
+        if has_gc {
+            drain_pending_gc(scope);
+        }
         return true;
     }
     // If `child` was already in another detached fragment/element, allow the
@@ -1142,8 +1136,34 @@ pub(crate) fn try_append_child_detached_fast(
         && with_dom_host_ref(scope, |h| h.append_child_detached_fast(pnid, cnid, true))
             == Some(true)
     {
-        drain_pending_gc(scope);
+        if has_gc {
+            drain_pending_gc(scope);
+        }
         return true;
     }
     false
+}
+
+/// Zero-`global` / zero-`sr_slot_arr` fast path for `frag.appendChild(div)`
+/// (and appending plain leaf/text-only nodes into any detached plain Element
+/// or DocumentFragment). Falls back (`false`) before mutating on any complex
+/// case (connected tree, MO, shadow roots, foreign docs, special elements,
+/// non-leaf subtrees, or live ranges when reparenting).
+#[inline]
+pub(crate) fn try_append_child_detached_fast(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<'_, v8::Object>,
+    child: Local<'_, v8::Object>,
+) -> bool {
+    let Some((pnid, pbrand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this)
+        .or_else(|| crate::dom_wrapper::dom_node_nid_and_brand(scope, this))
+    else {
+        return false;
+    };
+    let Some((cnid, cbrand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(child)
+        .or_else(|| crate::dom_wrapper::dom_node_nid_and_brand(scope, child))
+    else {
+        return false;
+    };
+    try_append_child_detached_packed(scope, pnid, pbrand, cnid, cbrand)
 }

@@ -46,13 +46,15 @@ pub(crate) fn set_attribute_impl(
     ns: Option<&str>,
 ) -> SetAttrWrite {
     let mut out = SetAttrWrite::default();
-    // The write stamps exactly what changed (class tokens, id, attribute
-    // name): the incremental matcher re-matches only the rules that read
-    // those. A namespaced write stores the namespace on the attribute
-    // itself — it is DOM state the tree owns (clones, serialization and
-    // custom-element upgrade enumeration all read it back).
-    let track_slots =
-        ns.is_none() && (name == "slot" || name == "name") && dom.read_view().has_shadow_roots();
+    let has_mo = gs.has_mo.get();
+    let has_ce = gs.has_ce.get();
+    let is_null_ns = ns.is_none_or(str::is_empty);
+    let is_id = is_null_ns && name == "id";
+    let is_class_or_style = name == "class"
+        || name == "style"
+        || name.eq_ignore_ascii_case("class")
+        || name.eq_ignore_ascii_case("style");
+    let track_slots = ns.is_none() && (name == "slot" || name == "name") && dom.has_shadow_roots();
     let slot_roots = if track_slots {
         let mut r = vec![node_id];
         if let Some(p) = dom.with_node(node_id, |n| n.parent).flatten() {
@@ -67,9 +69,12 @@ pub(crate) fn set_attribute_impl(
     } else {
         Vec::new()
     };
-    let old = match ns {
-        Some(ns) => dom.set_attribute_ns_noted(node_id, ns, name, value),
-        None => dom.set_attribute_noted(node_id, name, value),
+    let (old, fast_conn) = match ns {
+        Some(ns) => (dom.set_attribute_ns_noted(node_id, ns, name, value), false),
+        None => {
+            let need_old = has_mo || has_ce || is_id;
+            dom.set_attribute_fast(node_id, name, value, need_old, is_class_or_style)
+        }
     };
     if track_slots {
         let sc = super::dom_scan::diff_shadow_slots(dom, slot_before, &slot_roots);
@@ -77,34 +82,33 @@ pub(crate) fn set_attribute_impl(
             out.sc = Some(sc);
         }
     }
-    if ns.is_none_or(str::is_empty) && name == "id" {
+    if is_id {
         dom.update_id_index(node_id, old.as_deref(), Some(value));
     }
-    out.ce = ce_attr_reaction_impl(gs, dom, node_id, name, old.as_deref(), Some(value), ns);
-    // MutationObserver: every setAttribute write is a record, value-changed
-    // or not (the attribute write itself is the mutation). The old value is
-    // the same capture the CE reaction above already paid for.
-    let mo_ns = ns.filter(|s| !s.is_empty());
-    let mo_local = if mo_ns.is_some() {
-        name.split_once(':').map(|(_, l)| l).unwrap_or(name)
-    } else {
-        name
-    };
-    out.mo = super::mo::mo_emit_with_ns(
-        gs,
-        dom,
-        "attributes",
-        node_id,
-        &[],
-        &[],
-        Some(mo_local),
-        mo_ns,
-        old.clone(),
-        None,
-        None,
-    );
-    // Named registry: id/name writes re-evaluate membership for connected
-    // elements — the delta drives the JS getter layer.
+    if has_ce {
+        out.ce = ce_attr_reaction_impl(gs, dom, node_id, name, old.as_deref(), Some(value), ns);
+    }
+    if has_mo {
+        let mo_ns = ns.filter(|s| !s.is_empty());
+        let mo_local = if mo_ns.is_some() {
+            name.split_once(':').map(|(_, l)| l).unwrap_or(name)
+        } else {
+            name
+        };
+        out.mo = super::mo::mo_emit_with_ns(
+            gs,
+            dom,
+            "attributes",
+            node_id,
+            &[],
+            &[],
+            Some(mo_local),
+            mo_ns,
+            old,
+            None,
+            None,
+        );
+    }
     if name == "id" || name == "name" {
         let mut reg = gs.named_reg.borrow_mut();
         reg.ensure_primed(dom);
@@ -113,10 +117,6 @@ pub(crate) fn set_attribute_impl(
             out.nd = Some(nd.touched);
         }
     }
-    // Sheet-link reentry (HTML §the-link-element: "whenever an href is set,
-    // changed… run these steps"): an href/rel write on a connected LINK
-    // restarts its fetch — the connectivity and tag triage are tree facts,
-    // so the flag is computed here rather than re-decided in JS.
     if (name == "href" || name == "rel") && super::dom_scan::shadow_conn(dom, node_id) {
         let is_link = dom
             .with_node(node_id, |n| {
@@ -127,8 +127,12 @@ pub(crate) fn set_attribute_impl(
             out.sh = true;
         }
     }
-    if name.eq_ignore_ascii_case("class") || name.eq_ignore_ascii_case("style") {
-        out.conn = super::dom_scan::shadow_conn(dom, node_id);
+    if is_class_or_style {
+        out.conn = if ns.is_none() {
+            fast_conn
+        } else {
+            super::dom_scan::shadow_conn(dom, node_id)
+        };
     }
     out
 }
@@ -792,53 +796,29 @@ pub(crate) fn set_text_content_impl(gs: &JsState, dom: &DomTree, nid: NodeId, te
 /// nodes. Replaces three bridge crossings + temporary V8 arrays with one op;
 /// returns `false` so callers fall back to the full DOM removal/insert path
 /// for any complex case.
-pub(crate) fn set_element_text_fast_impl(
+pub(crate) fn set_element_text_fast_checked_impl(
     gs: &JsState,
     dom: &DomTree,
     nid: NodeId,
     text: &str,
+    is_live: &dyn Fn(i32) -> bool,
 ) -> bool {
-    if super::dom_cmds_scan::mo_watching(gs) || dom.read_view().has_shadow_roots() {
+    if super::dom_cmds_scan::mo_watching(gs) {
         return false;
     }
-    let is_simple_elem = dom
-        .with_node(nid, |n| match &n.data {
-            NodeData::Element { name, .. } => {
-                let local = name.local.as_str();
-                local != "style" && local != "script"
-            }
-            _ => false,
-        })
-        .unwrap_or(false);
-    if !is_simple_elem {
+    let Some(connected) = dom.set_element_text_single_borrow(nid, text, is_live) else {
         return false;
-    }
-    let old_children = dom.children(nid);
-    for &cid in &old_children {
-        let is_text = dom
-            .with_node(cid, |n| matches!(n.data, NodeData::Text { .. }))
-            .unwrap_or(false);
-        if !is_text {
-            return false;
-        }
-    }
-    for cid in old_children {
-        dom.detach(cid);
-    }
-    if !text.is_empty() {
-        let tn = dom.new_node(NodeData::Text {
-            contents: text.to_string(),
-        });
-        dom.append_child(nid, tn);
-    }
+    };
     #[cfg(feature = "screenshot")]
-    {
-        if dom.is_connected(nid) {
+    if gs.has_layout_observers() {
+        if connected {
             gs.drop_layout();
         } else {
             gs.drop_iframe_layout();
         }
     }
+    #[cfg(not(feature = "screenshot"))]
+    let _ = connected;
     true
 }
 
@@ -890,6 +870,7 @@ pub(crate) fn dom_cmd_create(
                         },
                     );
                 }
+                gs.has_ce.set(!states.is_empty());
             }
             "true".into()
         }

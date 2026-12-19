@@ -17,7 +17,7 @@ use super::{JsState, SharedState};
 /// True when any observer is registered — the mutation ops gate their
 /// pre-mutation capture on it so the unwatched fast path pays nothing.
 pub(crate) fn mo_watching(gs: &JsState) -> bool {
-    !gs.mo_registry.borrow().observers.is_empty()
+    gs.has_mo.get()
 }
 
 /// Pre-mutation capture of a moved node's removal context: (old parent,
@@ -665,13 +665,15 @@ pub(super) fn append_fragment_bulk_shared(
         };
 
         #[cfg(feature = "screenshot")]
-        if parent_conn {
-            gs.drop_layout();
-        } else {
-            gs.drop_iframe_layout();
+        if gs.has_layout_observers() {
+            if parent_conn {
+                gs.drop_layout();
+            } else {
+                gs.drop_iframe_layout();
+            }
         }
-        for &k in &kids {
-            dom.append_child(parent_id, k);
+        if !dom.splice_fragment_children(parent_id, frag_id) {
+            return None;
         }
         let nd_touched = if parent_conn && has_named {
             let mut reg = gs.named_reg.borrow_mut();
@@ -717,79 +719,12 @@ pub(super) fn append_child_detached_fast_shared(
     }
     let parent_id = NodeId::new(parent as u32);
     let child_id = NodeId::new(child as u32);
-    {
-        let view = dom.read_view();
-        if view.has_shadow_roots() {
-            return false;
-        }
-        let Some(pnode) = view.get(parent_id) else {
-            return false;
-        };
-        match &pnode.data {
-            NodeData::DocumentFragment => {}
-            NodeData::Element { name, .. } => {
-                if matches!(
-                    name.local.as_str(),
-                    "select" | "optgroup" | "script" | "style"
-                ) {
-                    return false;
-                }
-            }
-            _ => return false,
-        }
-        if view.is_connected(parent_id) {
-            return false;
-        }
-        let Some(cnode) = view.get(child_id) else {
-            return false;
-        };
-        match &cnode.data {
-            NodeData::Element { .. } | NodeData::Text { .. } | NodeData::Comment { .. } => {}
-            _ => return false,
-        }
-        if let Some(old_p) = cnode.parent {
-            if !allow_reparent || view.is_connected(old_p) {
-                return false;
-            }
-            let Some(op_node) = view.get(old_p) else {
-                return false;
-            };
-            match &op_node.data {
-                NodeData::DocumentFragment => {}
-                NodeData::Element { name, .. } => {
-                    if matches!(
-                        name.local.as_str(),
-                        "select" | "optgroup" | "script" | "style"
-                    ) {
-                        return false;
-                    }
-                }
-                _ => return false,
-            }
-        }
-        // Ensure child has NO Element/Fragment descendants (0 children or only
-        // Text/Comment leaves): guarantees O(1) acyclicity against `parent`
-        // and zero special-element reactions.
-        if let Some(first_c) = cnode.first_child {
-            let mut cur = Some(first_c);
-            let mut hops = 0usize;
-            while let Some(cid) = cur {
-                hops += 1;
-                if hops > 64 {
-                    return false;
-                }
-                let Some(cn) = view.get(cid) else {
-                    return false;
-                };
-                if !matches!(cn.data, NodeData::Text { .. } | NodeData::Comment { .. }) {
-                    return false;
-                }
-                cur = cn.next_sibling;
-            }
-        }
+    if !dom.append_child_detached_fast(parent_id, child_id, allow_reparent) {
+        return false;
     }
-    dom.append_child(parent_id, child_id);
     #[cfg(feature = "screenshot")]
-    gs.drop_iframe_layout();
+    if gs.has_layout_observers() {
+        gs.drop_iframe_layout();
+    }
     true
 }

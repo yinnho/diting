@@ -361,7 +361,31 @@ webidl_cb!(fn cb_win_slot_set(scope, args) {
     let _ = slot.set(scope, key, val);
 });
 
+#[inline]
+fn win_slot_doc_priv_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
+    let k = istr(scope, b"diting#win-slot-doc");
+    v8::Private::for_api(scope, Some(k))
+}
+
+webidl_cb!(pub(super) fn cb_win_slot_doc_get(scope, args, mut rv) {
+    let pk = win_slot_doc_priv_key(scope);
+    if let Some(v) = args.this().get_private(scope, pk) {
+        rv.set(v);
+    }
+});
+
+webidl_cb!(pub(super) fn cb_win_slot_doc_set(scope, args) {
+    let val = args.get(0);
+    let pk = win_slot_doc_priv_key(scope);
+    let _ = args.this().set_private(scope, pk, val);
+    crate::dom_wrapper::set_doc_override_active(scope, !val.is_undefined());
+});
+
 webidl_cb!(fn cb_win_doc_get(scope, args, mut rv) {
+    if let Some(doc) = crate::dom_wrapper::cached_main_doc_fast(scope) {
+        rv.set(doc.into());
+        return;
+    }
     let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
@@ -385,11 +409,21 @@ webidl_cb!(fn cb_win_doc_get(scope, args, mut rv) {
     }
     let global = scope.get_current_context().global(scope);
     if let Some(cached) = super::dom_wrap_sel_d1h::cached_main_document(scope, global) {
+        if let Some(doc_obj) = as_obj(cached) {
+            if crate::dom_host::with_dom_host_ref(scope, |_| ()).is_some() {
+                crate::dom_wrapper::store_cached_main_doc(scope, doc_obj);
+            }
+        }
         rv.set(cached);
         return;
     }
     if let Some(orig) = idx_fn(scope, data, 2) {
         if let Some(res) = orig.call(scope, global.into(), &[]) {
+            if let Some(doc_obj) = as_obj(res) {
+                if crate::dom_host::with_dom_host_ref(scope, |_| ()).is_some() {
+                    crate::dom_wrapper::store_cached_main_doc(scope, doc_obj);
+                }
+            }
             rv.set(res);
         }
     }
@@ -940,13 +974,19 @@ pub fn apply_interface_sweep(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
     convert_win(GET_SET, true);
     convert_win(GET_ONLY_FROZEN, false);
 
-    // document accessor wrap.
+    // document accessor wrap: track writes to `__ditingWinSlot.document` via
+    // an accessor so `cb_win_doc_get` can return `cached_main_doc_fast` in O(1)
+    // whenever no frame/worker override is active.
     let doc_k_str = istr(scope, b"document");
     let doc_kn: Local<Name> = doc_k_str.into();
     if let Some(ddoc) = get_own_desc(scope, &h, global, doc_kn) {
         if let Some(orig_doc_get) = ddoc.get(scope, k_get.into()).and_then(as_fn) {
             let v_undef: Local<v8::Value> = v8::undefined(scope).into();
-            let _ = slot.set(scope, doc_k_str.into(), v_undef);
+            let pk = win_slot_doc_priv_key(scope);
+            let _ = slot.set_private(scope, pk, v_undef);
+            let sg = make_native_fn(scope, cb_win_slot_doc_get, "get document", 0, None);
+            let ss = make_native_fn(scope, cb_win_slot_doc_set, "set document", 1, None);
+            define_accessor(scope, &h, slot, doc_kn, sg, ss, true, true);
             let ddata = v8::Array::new(scope, 3);
             ddata.set_index(scope, 0, slot.into());
             ddata.set_index(scope, 1, hide.into());

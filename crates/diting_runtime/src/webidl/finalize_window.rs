@@ -22,7 +22,23 @@ pub(crate) fn window_external_refs() -> Vec<RawCb> {
         cb_win_acc_forward,
         cb_win_replaceable_set,
         super::event_subclasses::cb_post_click_activation_v2,
+        super::finalize_sweeps::cb_win_slot_doc_get,
+        super::finalize_sweeps::cb_win_slot_doc_set,
+        super::trusted_types_sinks_d2::ext::cb_tt_node_text_content_set,
+        super::trusted_types_sinks_d2::ext::cb_tt_node_append_child,
     ];
+    refs.extend(super::domcore_node_d2::nodelevel_fast_external_refs());
+    for cf in super::domcore_node_d2::nodelevel_fast_cfuncs() {
+        push_fast_cfunc_refs(&mut refs, cf);
+    }
+    push_fast_cfunc_refs(&mut refs, &super::collections_static_nl::FAST_NL_LEN_GET);
+    push_fast_cfunc_refs(&mut refs, &super::domcore_elem_d2::FAST_EL_CLASS_NAME_SET);
+    push_fast_cfunc_refs(&mut refs, &super::domcore_elem_attr_d2::FAST_EL_SET_ATTR);
+    push_fast_cfunc_refs(&mut refs, &super::domcore_elem_attr_d2::FAST_EL_HAS_ATTR);
+    push_fast_cfunc_refs(
+        &mut refs,
+        &super::trusted_types_sinks_d2::ext::FAST_TT_NODE_TEXT_CONTENT_SET,
+    );
     refs.extend(super::observable_d2::observable_d2_external_refs());
     refs
 }
@@ -60,6 +76,9 @@ pub(super) fn read_patch_slot<'s>(
         return Some(v8::Local::new(scope, idx_val));
     }
     let idx = idx_val.uint32_value(scope)?;
+    if let Some(hit) = crate::dom_wrapper::cached_patch_slot(scope, idx as usize) {
+        return Some(hit);
+    }
     let global = scope.get_current_context().global(scope);
     let k = v8::String::new_from_one_byte(
         scope,
@@ -68,7 +87,11 @@ pub(super) fn read_patch_slot<'s>(
     )
     .unwrap();
     let arr = as_arr(global.get(scope, k.into())?)?;
-    arr.get_index(scope, idx)
+    let val = arr.get_index(scope, idx)?;
+    if crate::dom_host::with_dom_host_ref(scope, |_| ()).is_some() {
+        crate::dom_wrapper::store_patch_slot(scope, idx as usize, val);
+    }
+    Some(val)
 }
 
 pub(super) fn make_native_fn<'s>(
@@ -88,6 +111,88 @@ pub(super) fn make_native_fn<'s>(
     let ns = v8::String::new(scope, name).unwrap();
     f.set_name(ns);
     Some(f)
+}
+
+/// `Sync` wrapper around immutable static `v8::fast_api::CFunctionInfo` so a
+/// single process-wide address is shared between `build_fast` and snapshot
+/// `external_references` (avoiding `const` rvalue promotion creating distinct
+/// addresses per call site).
+#[repr(transparent)]
+pub(crate) struct SyncCFunctionInfo(pub(crate) v8::fast_api::CFunctionInfo);
+// SAFETY: `CFunctionInfo` is immutable metadata read only by V8.
+unsafe impl Sync for SyncCFunctionInfo {}
+
+/// `Sync` wrapper around a 1-element static `[v8::fast_api::CFunction; 1]`.
+#[repr(transparent)]
+pub(crate) struct SyncCFunction(pub(crate) [v8::fast_api::CFunction; 1]);
+// SAFETY: `CFunction` holds immutable static code & metadata pointers.
+unsafe impl Sync for SyncCFunction {}
+
+impl SyncCFunction {
+    pub(crate) const fn new(
+        address: *const std::ffi::c_void,
+        info: &'static SyncCFunctionInfo,
+    ) -> Self {
+        Self([v8::fast_api::CFunction::new(address, &info.0)])
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&'static self) -> &'static [v8::fast_api::CFunction] {
+        &self.0
+    }
+}
+
+/// Build a non-constructible native JS function with V8 Fast API overload(s).
+/// Every `CFunction` in `overloads` MUST also have its `address()` and
+/// `type_info()` registered in `window_external_refs()` for V8 snapshots.
+pub(super) fn make_native_fn_fast<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    cb: RawCb,
+    overloads: &'static [v8::fast_api::CFunction],
+    name: &str,
+    len: i32,
+    data: Option<Local<'s, v8::Value>>,
+) -> Option<Local<'s, v8::Function>> {
+    let mut b = v8::FunctionTemplate::builder_raw(cb)
+        .length(len)
+        .constructor_behavior(v8::ConstructorBehavior::Throw);
+    if let Some(d) = data {
+        b = b.data(d);
+    }
+    let tmpl = b.build_fast(scope, overloads);
+    let f = tmpl.get_function(scope)?;
+    let ns = v8::String::new(scope, name).unwrap();
+    f.set_name(ns);
+    Some(f)
+}
+
+/// Register all external-reference pointers of a static [`SyncCFunction`]
+/// (`&CFunction`, `address()`, and `type_info()`) into the `RawCb` list
+/// consumed by `dispatch::external_refs` (where `v8::ExternalReference` is a
+/// pointer-sized C union overlapping `function`, `pointer`, and `type_info`).
+/// V8 152 (crrev.com/c/7828135) stores the raw `v8::CFunction*` directly inside
+/// `FunctionTemplateInfo`, so the `CFunction` pointer itself must also be listed.
+pub(super) fn push_fast_cfunc_refs(refs: &mut Vec<RawCb>, cf: &'static SyncCFunction) {
+    let cfunc = &cf.0[0];
+    // SAFETY: `v8::ExternalReference` is a C union of single pointer-sized
+    // fields (`function`, `pointer`, `type_info`). Storing these static
+    // pointers through `RawCb` produces identical entries in V8's table.
+    unsafe {
+        refs.push(
+            std::mem::transmute::<*const v8::fast_api::CFunction, RawCb>(
+                cfunc as *const v8::fast_api::CFunction,
+            ),
+        );
+        refs.push(std::mem::transmute::<*const std::ffi::c_void, RawCb>(
+            cfunc.address(),
+        ));
+        refs.push(std::mem::transmute::<
+            *const v8::fast_api::CFunctionInfo,
+            RawCb,
+        >(
+            cfunc.type_info() as *const v8::fast_api::CFunctionInfo
+        ));
+    }
 }
 
 pub(super) fn new_weak_map<'s>(
