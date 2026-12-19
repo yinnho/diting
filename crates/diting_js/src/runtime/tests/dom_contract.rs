@@ -698,17 +698,23 @@ fn native_dom_wrapper_internal_fields_zero_own_nid_and_ctors() {
                     .filter(([, , ks]) => ks.length > 0);
                 const noOwnNid = [div, frm, sel, txt, com, frag, doc2, svg, math, img, opt, aud].every(
                     (n) => !Object.prototype.hasOwnProperty.call(n, '_nid')
-                        && typeof n._nid === 'number'
-                        && n._nid >= 0
+                        && !('_nid' in n)
+                        && n._nid === undefined
+                        && typeof globalThis._nodeId(n) === 'number'
+                        && globalThis._nodeId(n) >= 0
                 );
                 const ownNamesOk = nonEmptyOwn.length === 0 && noOwnNid;
                 const ceOk = ce instanceof XNativeEl
                     && ce instanceof HTMLElement
                     && ce.flag === 7
                     && !Object.prototype.hasOwnProperty.call(ce, '_nid')
-                    && typeof ce._nid === 'number';
-                const nodeProtoHidesNid = !Object.getOwnPropertyNames(Node.prototype).includes('_nid');
-                const attrNoNid = attr._nid === undefined && !Object.prototype.hasOwnProperty.call(attr, '_nid');
+                    && ce._nid === undefined
+                    && typeof globalThis._nodeId(ce) === 'number';
+                const nodeProtoHidesNid = !Object.getOwnPropertyNames(Node.prototype).includes('_nid')
+                    && !('_nid' in Node.prototype);
+                const attrNoNid = attr._nid === undefined
+                    && !Object.prototype.hasOwnProperty.call(attr, '_nid')
+                    && globalThis._nodeId(attr) === undefined;
 
                 const illegalCtors = [
                     'HTMLDivElement', 'HTMLElement', 'Node', 'Element',
@@ -774,6 +780,12 @@ fn native_dom_wrapper_internal_fields_zero_own_nid_and_ctors() {
         let pk = v8::String::new(scope, "__probeNodes").unwrap();
         let arr: v8::Local<v8::Array> = global.get(scope, pk.into()).unwrap().try_into().unwrap();
         let nk = v8::String::new(scope, "_nid").unwrap();
+        let nid_fn_k = v8::String::new(scope, "_nodeId").unwrap();
+        let nid_fn: v8::Local<v8::Function> = global
+            .get(scope, nid_fn_k.into())
+            .unwrap()
+            .try_into()
+            .unwrap();
         for i in 0..arr.length() {
             let obj: v8::Local<v8::Object> = arr.get_index(scope, i).unwrap().try_into().unwrap();
             let raw_target = if obj.is_proxy() {
@@ -793,15 +805,19 @@ fn native_dom_wrapper_internal_fields_zero_own_nid_and_ctors() {
                 diting_webidl::dom_wrapper::is_dom_wrapper_unwrapped(scope, raw_target),
                 "probe node {i} must carry native DOM brand in InternalField(1)"
             );
+            assert!(
+                obj.get(scope, nk.into()).unwrap().is_undefined(),
+                "probe node {i} must NOT expose JS _nid property"
+            );
             let field_nid = diting_webidl::dom_wrapper::dom_node_nid(scope, obj).unwrap();
-            let getter_nid = obj
-                .get(scope, nk.into())
+            let helper_nid = nid_fn
+                .call(scope, global.into(), &[obj.into()])
                 .unwrap()
                 .int32_value(scope)
                 .unwrap();
             assert_eq!(
-                field_nid, getter_nid,
-                "InternalField(0) must match Node.prototype._nid"
+                field_nid, helper_nid,
+                "InternalField(0) must match internal _nodeId helper"
             );
         }
         let ak = v8::String::new(scope, "__probeAttr").unwrap();
@@ -835,8 +851,8 @@ fn native_dom_wrapper_identity_and_detached_subtree_gc() {
                 const leaf = document.createElement('span');
                 sub.appendChild(leaf);
                 document.body.appendChild(sub);
-                const subNid = sub._nid;
-                const leafNid = leaf._nid;
+                const subNid = globalThis._nodeId(sub);
+                const leafNid = globalThis._nodeId(leaf);
                 sub.remove();
                 return { sameIdentity, survivedReattach, subNid, leafNid };
             })()"#,
@@ -882,7 +898,7 @@ fn native_dom_wrapper_identity_and_detached_subtree_gc() {
     // a freed 24-bit slot with an incremented 7-bit generation, and our
     // DomWrapperTable keeps the new wrapper distinct from the freed nid.
     let next_nid = rt
-        .evaluate("({ nid: document.createElement('div')._nid })")
+        .evaluate("({ nid: globalThis._nodeId(document.createElement('div')) })")
         .unwrap()["nid"]
         .as_u64()
         .unwrap() as u32;

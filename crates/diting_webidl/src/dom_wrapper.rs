@@ -13,10 +13,7 @@
 mod table;
 pub(crate) use table::*;
 
-use v8::{
-    FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, PropertyAttribute,
-    PropertyDescriptor, ReturnValue,
-};
+use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local};
 
 use crate::webidl::dispatch::unwrap_platform_proxy;
 
@@ -276,13 +273,8 @@ pub(crate) fn dom_brand_to_node_type(brand: i32) -> i32 {
     }
 }
 
-pub(crate) fn dom_wrapper_external_refs() -> [RawCb; 4] {
-    [
-        cb_dom_alloc,
-        cb_plain_alloc,
-        cb_node_nid_get,
-        cb_node_nid_set,
-    ]
+pub(crate) fn dom_wrapper_external_refs() -> [RawCb; 2] {
+    [cb_dom_alloc, cb_plain_alloc]
 }
 
 #[inline]
@@ -581,7 +573,7 @@ pub fn dom_node_nid_unwrapped(
 /// Fast path to read a DOM node's `nid` (`i32`):
 /// 1. Direct packed 3-field native wrapper -> 2 FFI, zero JS property lookup.
 /// 2. Legacy 2-field wrapper or platform proxy (`<form>` / `<select>`).
-/// 3. Legacy/mock plain JS objects -> fall back to `obj._nid`.
+/// 3. Non-DOM objects -> `None` (no JS `_nid` property fallback).
 #[inline]
 pub fn dom_node_nid(scope: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>) -> Option<i32> {
     let count = obj.internal_field_count();
@@ -608,9 +600,7 @@ pub fn dom_node_nid(scope: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>
             }
         }
     }
-    let k = istr(scope, b"_nid");
-    let v = obj.get(scope, k.into())?;
-    v.is_number().then(|| v.int32_value(scope)).flatten()
+    None
 }
 
 /// Fast path returning `Local<v8::Value>` for callers that pass `nid` to V8
@@ -651,14 +641,12 @@ pub fn dom_node_nid_val<'s>(
             }
         }
     }
-    let k = istr(scope, b"_nid");
-    obj.get(scope, k.into())
-        .unwrap_or_else(|| v8::undefined(scope).into())
+    v8::undefined(scope).into()
 }
 
 /// Fast `Option<Local<v8::Value>>` variant of [`dom_node_nid_val`]: returns
-/// `Some(Integer(nid))` when `obj` carries a numeric DOM node ID (via packed
-/// InternalField or fallback `_nid`), or `None` when absent.
+/// `Some(Integer(nid))` when `obj` carries a numeric DOM node ID in its
+/// V8 `InternalField(0)`, or `None` when absent.
 #[inline]
 pub fn dom_node_nid_opt<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -668,7 +656,7 @@ pub fn dom_node_nid_opt<'s>(
 }
 
 // ============================================================================
-// Private native allocators & Node.prototype._nid compatibility accessor
+// Private native allocators
 // ============================================================================
 
 /// Internal allocator callback backing every native DOM wrapper prototype.
@@ -696,98 +684,6 @@ pub(crate) unsafe extern "C" fn cb_dom_alloc(info: *const FunctionCallbackInfo) 
 /// `ImageBitmap`, `Selection`) that need 0 internal fields and an O(1) cached
 /// `initial_map` without passing a mint token to their public constructor.
 pub(crate) unsafe extern "C" fn cb_plain_alloc(_info: *const FunctionCallbackInfo) {}
-
-/// `Node.prototype._nid` getter (non-enumerable, hidden from `Object.getOwnPropertyNames`
-/// via WebIDL prototype filtering). Exposes `nid` to CDP / internal JS callers
-/// with ZERO own `_nid` property on DOM instances.
-unsafe extern "C" fn cb_node_nid_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let this = args.this();
-    if let Some((nid, _)) = dom_node_nid_and_brand(scope, this) {
-        rv.set_int32(nid);
-        return;
-    }
-    rv.set_undefined();
-}
-
-/// `Node.prototype._nid` setter: updates `nid` on native DOM wrappers, or
-/// defines a non-enumerable own `_nid` on plain fallback objects.
-unsafe extern "C" fn cb_node_nid_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let this = args.this();
-    let val = args.get(0);
-    let target = if this.internal_field_count() > 0 || !this.is_proxy() {
-        Some(this)
-    } else {
-        unwrap_platform_proxy(scope, this)
-    };
-    if let Some(obj) = target {
-        let count = obj.internal_field_count();
-        if count == DOM_PACKED_FIELD_COUNT {
-            let packed =
-                unsafe { obj.get_aligned_pointer_from_internal_field(0, DOM_PTR_TAG) } as usize;
-            if (packed >> 45) == DOM_PACKED_MAGIC {
-                if val.is_number() {
-                    if let Some(nid) = val.int32_value(scope).filter(|&n| n >= 0) {
-                        let new_packed = (packed & !0xFFFF_FFFF)
-                            | DOM_PACKED_HAS_NID_BIT
-                            | (((nid as u32) as usize) << 1);
-                        obj.set_aligned_pointer_in_internal_field(
-                            0,
-                            new_packed as *const std::ffi::c_void,
-                            DOM_PTR_TAG,
-                        );
-                    }
-                }
-                return;
-            }
-        } else if count == 2 && dom_node_brand_legacy2(scope, obj).is_some() {
-            if val.is_number() {
-                if let Some(nid) = val.int32_value(scope) {
-                    obj.set_internal_field(0, v8::Integer::new(scope, nid).into());
-                }
-            }
-            return;
-        }
-    }
-    let k: Local<Name> = istr(scope, b"_nid").into();
-    v8::tc_scope!(let tc, scope);
-    let _ = this.define_own_property(tc, k, val, PropertyAttribute::DONT_ENUM);
-}
-
-/// Install the non-enumerable `_nid` getter/setter on `Node.prototype`.
-pub fn install_node_nid_accessor(
-    scope: &mut v8::PinScope<'_, '_>,
-    node_proto: Local<'_, v8::Object>,
-) {
-    let g = v8::Function::builder_raw(cb_node_nid_get)
-        .length(0)
-        .constructor_behavior(v8::ConstructorBehavior::Throw)
-        .build(scope);
-    let s = v8::Function::builder_raw(cb_node_nid_set)
-        .length(1)
-        .constructor_behavior(v8::ConstructorBehavior::Throw)
-        .build(scope);
-    let (Some(g), Some(s)) = (g, s) else {
-        return;
-    };
-    let gn = istr(scope, b"get _nid");
-    let sn = istr(scope, b"set _nid");
-    g.set_name(gn);
-    s.set_name(sn);
-    let mut desc = PropertyDescriptor::new_from_get_set(g.into(), s.into());
-    desc.set_enumerable(false);
-    desc.set_configurable(true);
-    let k: Local<Name> = istr(scope, b"_nid").into();
-    let _ = node_proto.define_property(scope, k, &desc);
-}
 
 /// Build a C++ `ObjectTemplate` (+ paired constructor `Function` keeping its
 /// `prototype` alive) whose `.new_instance(scope)` allocates a 3-field packed

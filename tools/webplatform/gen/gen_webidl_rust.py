@@ -838,7 +838,7 @@ def generate_finalize():
         ("MediaQueryList", ["_change", "_last", "_q"]),
         ("MessagePort", ["_closed", "_deliver", "_listeners", "_onmessage", "_onmessageerror", "_other", "_pending", "_queue", "_started"]),
         ("MutationObserver", ["_callback", "_records", "_targets"]),
-        ("Node", ["_nid", "_ownerDocument"]),
+        ("Node", ["_ownerDocument"]),
         ("Path2D", ["_cur", "_cx", "_cy", "_lc", "_lct", "_subs", "_sx", "_sy"]),
         ("PerformanceEntry", ["_peDetail", "_peDur", "_peName", "_peStart", "_peType"]),
         ("PerformanceNavigationTiming", ["_prt"]),

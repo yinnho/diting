@@ -54,6 +54,20 @@ impl Page {
         self.dom.as_ref().map(f)
     }
 
+    /// Resolve `document.querySelector(selector)` natively and return the
+    /// element's DOM node ID (zero JS eval / zero `._nid` property lookup).
+    pub fn query_selector_nid(&mut self, selector: &str) -> Option<u32> {
+        self.materialize_deferred_realm();
+        if let Some(js) = &mut self.js {
+            js.query_selector_nid(selector)
+        } else {
+            self.dom
+                .as_ref()
+                .and_then(|dom| dom.query_selector(selector).ok().flatten())
+                .map(|id| id.0)
+        }
+    }
+
     /// Like [`Self::evaluate`] but bounded by a V8 watchdog so a runaway
     /// expression cannot hang the process. A non-zero `timeout` of zero falls
     /// back to the unbounded path.

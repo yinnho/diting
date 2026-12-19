@@ -896,4 +896,328 @@ impl super::JsRuntime {
             }
         });
     }
+
+    /// Resolve `document.querySelector(selector)` natively and read the matched
+    /// element's DOM node ID directly from V8 `InternalField(0)`.
+    pub fn query_selector_nid(&mut self, selector: &str) -> Option<u32> {
+        self.runtime.with_scope(|scope| {
+            v8::tc_scope!(let tc, scope);
+            let global = tc.get_current_context().global(tc);
+            let doc_k = v8::String::new(tc, "document")?;
+            let doc_obj = global
+                .get(tc, doc_k.into())
+                .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())?;
+            let qs_k = v8::String::new(tc, "querySelector")?;
+            let qs_fn = doc_obj
+                .get(tc, qs_k.into())
+                .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())?;
+            let sel_v: v8::Local<v8::Value> = v8::String::new(tc, selector)?.into();
+            let res = qs_fn.call(tc, doc_obj.into(), &[sel_v]);
+            if tc.has_caught() {
+                tc.reset();
+                return None;
+            }
+            let el = v8::Local::<v8::Object>::try_from(res?).ok()?;
+            let nid = diting_webidl::dom_wrapper::dom_node_nid(tc, el)?;
+            u32::try_from(nid).ok()
+        })
+    }
+
+    /// Collect the document `baseURI` (falling back to `location.href`) and,
+    /// when `with_frames` is true, `(iframe_nid, child_doc_nid, child_base_url)`
+    /// for all loaded `<iframe>`/`<frame>` elements (including nested frames and
+    /// Shadow DOM hosts, BFS-capped) natively via V8 APIs + `dom_node_nid`.
+    pub fn collect_frame_map_and_base(
+        &mut self,
+        with_frames: bool,
+    ) -> (Option<String>, Vec<(u32, u32, String)>) {
+        fn get_nonempty_str(
+            scope: &mut v8::PinScope<'_, '_>,
+            obj: v8::Local<'_, v8::Object>,
+            key: &str,
+        ) -> Option<String> {
+            v8::tc_scope!(let tc, scope);
+            let k = v8::String::new(tc, key)?;
+            let v = obj.get(tc, k.into());
+            if tc.has_caught() {
+                tc.reset();
+                return None;
+            }
+            let v = v?;
+            if !v.is_string() {
+                return None;
+            }
+            let s = v.to_rust_string_lossy(tc);
+            (!s.is_empty()).then_some(s)
+        }
+
+        fn get_obj_prop(
+            scope: &mut v8::PinScope<'_, '_>,
+            obj: v8::Local<'_, v8::Object>,
+            key: &str,
+        ) -> Option<v8::Global<v8::Object>> {
+            v8::tc_scope!(let tc, scope);
+            let k = v8::String::new(tc, key)?;
+            let v = obj.get(tc, k.into());
+            if tc.has_caught() {
+                tc.reset();
+                return None;
+            }
+            let o = v8::Local::<v8::Object>::try_from(v?).ok()?;
+            Some(v8::Global::new(tc, o))
+        }
+
+        fn positive_nid(
+            scope: &mut v8::PinScope<'_, '_>,
+            obj: v8::Local<'_, v8::Object>,
+        ) -> Option<u32> {
+            diting_webidl::dom_wrapper::dom_node_nid(scope, obj)
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n > 0)
+        }
+
+        fn collect_frames_in_doc(
+            scope: &mut v8::PinScope<'_, '_>,
+            root: v8::Local<'_, v8::Object>,
+        ) -> Vec<v8::Global<v8::Object>> {
+            let mut out = Vec::new();
+            let seen_roots = v8::Set::new(scope);
+            let mut rq = std::collections::VecDeque::new();
+            rq.push_back(v8::Global::new(scope, root));
+
+            while let Some(r_g) = rq.pop_front() {
+                if seen_roots.size() >= 128 {
+                    break;
+                }
+                let r = v8::Local::new(scope, &r_g);
+                if seen_roots.has(scope, r.into()).unwrap_or(false) {
+                    continue;
+                }
+                let qsa_g = {
+                    v8::tc_scope!(let tc, scope);
+                    let Some(k) = v8::String::new(tc, "querySelectorAll") else {
+                        continue;
+                    };
+                    let v = r.get(tc, k.into());
+                    if tc.has_caught() {
+                        tc.reset();
+                        continue;
+                    }
+                    let Some(f) = v.and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
+                    else {
+                        continue;
+                    };
+                    v8::Global::new(tc, f)
+                };
+                let _ = seen_roots.add(scope, r.into());
+                let qsa = v8::Local::new(scope, &qsa_g);
+
+                // 1. Direct iframe/frame elements in this root
+                {
+                    v8::tc_scope!(let tc, scope);
+                    if let Some(sel) = v8::String::new(tc, "iframe, frame") {
+                        let res = qsa.call(tc, r.into(), &[sel.into()]);
+                        if tc.has_caught() {
+                            tc.reset();
+                        } else if let Some(fs) =
+                            res.and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
+                        {
+                            let len = v8::String::new(tc, "length")
+                                .and_then(|k| fs.get(tc, k.into()))
+                                .and_then(|v| v.uint32_value(tc))
+                                .unwrap_or(0);
+                            if tc.has_caught() {
+                                tc.reset();
+                            } else {
+                                for i in 0..len {
+                                    if let Some(el) = fs
+                                        .get_index(tc, i)
+                                        .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
+                                    {
+                                        out.push(v8::Global::new(tc, el));
+                                    }
+                                    if tc.has_caught() {
+                                        tc.reset();
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 2. Shadow DOM roots (BFS up to 4000 elements per root)
+                let all_g = {
+                    v8::tc_scope!(let tc, scope);
+                    let Some(sel) = v8::String::new(tc, "*") else {
+                        continue;
+                    };
+                    let res = qsa.call(tc, r.into(), &[sel.into()]);
+                    if tc.has_caught() {
+                        tc.reset();
+                        continue;
+                    }
+                    let Some(all) = res.and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
+                    else {
+                        continue;
+                    };
+                    let len = v8::String::new(tc, "length")
+                        .and_then(|k| all.get(tc, k.into()))
+                        .and_then(|v| v.uint32_value(tc))
+                        .unwrap_or(0);
+                    if tc.has_caught() {
+                        tc.reset();
+                        continue;
+                    }
+                    (v8::Global::new(tc, all), len.min(4000))
+                };
+                let (all_handle, cap) = all_g;
+                let all_obj = v8::Local::new(scope, &all_handle);
+                for j in 0..cap {
+                    v8::tc_scope!(let tc, scope);
+                    let Some(el) = all_obj
+                        .get_index(tc, j)
+                        .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
+                    else {
+                        if tc.has_caught() {
+                            tc.reset();
+                        }
+                        continue;
+                    };
+                    let sr = v8::String::new(tc, "_shadowRoot")
+                        .and_then(|k| el.get(tc, k.into()))
+                        .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
+                        .or_else(|| {
+                            if tc.has_caught() {
+                                tc.reset();
+                            }
+                            v8::String::new(tc, "shadowRoot")
+                                .and_then(|k| el.get(tc, k.into()))
+                                .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
+                        });
+                    if tc.has_caught() {
+                        tc.reset();
+                        continue;
+                    }
+                    if let Some(sr) = sr {
+                        if !seen_roots.has(tc, sr.into()).unwrap_or(false) {
+                            rq.push_back(v8::Global::new(tc, sr));
+                        }
+                    }
+                }
+            }
+            out
+        }
+
+        self.runtime.with_scope(|scope| {
+            let global = scope.get_current_context().global(scope);
+            let Some(doc_g) = get_obj_prop(scope, global, "document") else {
+                return (None, Vec::new());
+            };
+            let doc_obj = v8::Local::new(scope, &doc_g);
+            let base = get_nonempty_str(scope, doc_obj, "baseURI").or_else(|| {
+                get_obj_prop(scope, global, "location").and_then(|loc_g| {
+                    let loc = v8::Local::new(scope, &loc_g);
+                    get_nonempty_str(scope, loc, "href")
+                })
+            });
+            if !with_frames {
+                return (base, Vec::new());
+            }
+
+            let mut frames: Vec<(u32, u32, String)> = Vec::new();
+            let seen = v8::Set::new(scope);
+            let mut q = std::collections::VecDeque::new();
+            q.push_back((doc_g, base.clone().unwrap_or_default(), 0usize));
+
+            while let Some((cur_doc_g, pbase, depth)) = q.pop_front() {
+                if frames.len() >= 64 {
+                    break;
+                }
+                if depth > 4 {
+                    continue;
+                }
+                let doc = v8::Local::new(scope, &cur_doc_g);
+                if seen.has(scope, doc.into()).unwrap_or(false) {
+                    continue;
+                }
+                let _ = seen.add(scope, doc.into());
+                let ifs = collect_frames_in_doc(scope, doc);
+                for f_g in ifs {
+                    if frames.len() >= 64 {
+                        break;
+                    }
+                    let f = v8::Local::new(scope, &f_g);
+                    let Some(fnid) = positive_nid(scope, f) else {
+                        continue;
+                    };
+                    let Some(cd_g) = get_obj_prop(scope, f, "_iframeDoc") else {
+                        continue;
+                    };
+                    let cd = v8::Local::new(scope, &cd_g);
+                    if seen.has(scope, cd.into()).unwrap_or(false) {
+                        continue;
+                    }
+                    let dnid = positive_nid(scope, cd)
+                        .or_else(|| {
+                            get_obj_prop(scope, cd, "_root").and_then(|rg| {
+                                let r = v8::Local::new(scope, &rg);
+                                positive_nid(scope, r)
+                            })
+                        })
+                        .or_else(|| {
+                            get_obj_prop(scope, cd, "documentElement").and_then(|dg| {
+                                let de = v8::Local::new(scope, &dg);
+                                positive_nid(scope, de)
+                            })
+                        });
+                    let Some(dnid) = dnid else {
+                        continue;
+                    };
+                    let mut cbase = get_nonempty_str(scope, cd, "baseURI")
+                        .or_else(|| get_nonempty_str(scope, cd, "_url"))
+                        .or_else(|| get_nonempty_str(scope, cd, "URL"))
+                        .unwrap_or_default();
+                    if cbase.is_empty() || cbase == "about:blank" || cbase == "about:srcdoc" {
+                        let src_raw = {
+                            v8::tc_scope!(let tc, scope);
+                            let mut out = String::new();
+                            if let (Some(k_ga), Some(k_src)) = (
+                                v8::String::new(tc, "getAttribute"),
+                                v8::String::new(tc, "src"),
+                            ) {
+                                if let Some(ga) = f
+                                    .get(tc, k_ga.into())
+                                    .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
+                                {
+                                    if let Some(v) = ga.call(tc, f.into(), &[k_src.into()]) {
+                                        if v.is_string() {
+                                            out = v.to_rust_string_lossy(tc);
+                                        }
+                                    }
+                                }
+                            }
+                            if tc.has_caught() {
+                                tc.reset();
+                            }
+                            out
+                        };
+                        let src = src_raw.trim();
+                        if !src.is_empty() && src != "about:blank" {
+                            cbase = url::Url::parse(&pbase)
+                                .and_then(|b| b.join(src))
+                                .or_else(|_| url::Url::parse(src))
+                                .map(|u| u.to_string())
+                                .unwrap_or_else(|_| pbase.clone());
+                        } else {
+                            cbase = pbase.clone();
+                        }
+                    }
+                    frames.push((fnid, dnid, cbase.clone()));
+                    q.push_back((cd_g, cbase, depth + 1));
+                }
+            }
+            (base, frames)
+        })
+    }
 }

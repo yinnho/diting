@@ -1153,7 +1153,6 @@ pub(crate) fn install_node_and_chardata<'s>(
     let node_ns = v8_str(scope, "Node");
     let nslot = alloc_patch_slot(scope, global, node_ns.into());
     let (node_ctor, np) = build_dom_root_ctor(scope, "Node", cb_dom_nid_ctor, Some(nslot))?;
-    crate::dom_wrapper::install_node_nid_accessor(scope, np);
     if let Some(et_ctor) = get_prop(scope, global, "EventTarget") {
         let _ = node_ctor.set_prototype(scope, et_ctor);
     }

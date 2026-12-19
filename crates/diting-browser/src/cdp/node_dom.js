@@ -461,8 +461,9 @@
                     out.templateContent = dom.describeTree(node.content, null, 0, pierce, assignFront, undefined, keepWs, sid);
                 }
                 if (node.tagName === 'IFRAME' || node.tagName === 'FRAME') {
-                    if (node._nid !== undefined && node._nid !== null) {
-                        out.frameId = 'iframe-' + node._nid;
+                    var fNid = globalThis._nodeId ? globalThis._nodeId(node) : undefined;
+                    if (fNid !== undefined && fNid !== null) {
+                        out.frameId = 'iframe-' + fNid;
                     }
                     if (pierce && node.tagName === 'IFRAME') {
                         try {
@@ -550,8 +551,9 @@
                     desc.templateContent = dom.describePreserving(node.content, null, includeWs, sid, null);
                 }
                 if (node.tagName === 'IFRAME' || node.tagName === 'FRAME') {
-                    if (node._nid !== undefined && node._nid !== null) {
-                        desc.frameId = 'iframe-' + node._nid;
+                    var fNid = globalThis._nodeId ? globalThis._nodeId(node) : undefined;
+                    if (fNid !== undefined && fNid !== null) {
+                        desc.frameId = 'iframe-' + fNid;
                     }
                     if (node.tagName === 'IFRAME') {
                         try {

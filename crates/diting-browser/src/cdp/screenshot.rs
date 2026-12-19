@@ -426,7 +426,8 @@ async fn collect_visible_iframes(
     if (!html) continue;
     var idoc = f._iframeDoc || doc;
     var rEl = (idoc && idoc._root) || doc.documentElement;
-    var rnid = (rEl && rEl._nid !== undefined && rEl._nid !== null) ? rEl._nid : null;
+    var rNidRaw = (rEl && globalThis._nodeId) ? globalThis._nodeId(rEl) : undefined;
+    var rnid = (rNidRaw !== undefined && rNidRaw !== null) ? rNidRaw : null;
     out.push({{ x: x, y: y, cw: cw, ch: ch, scx: scx, html: html, rootNid: rnid }});
   }}
   return out;

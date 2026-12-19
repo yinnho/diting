@@ -166,7 +166,8 @@ const STATE_SCRIPT: &str = r#"
         try {
             if (el.matches && el.matches(SELECTOR)) return true;
         } catch (e) {}
-        if (el._nid !== undefined && clickNids[String(el._nid)]) return true;
+        var elNid = globalThis._nodeId ? globalThis._nodeId(el) : undefined;
+        if (elNid !== undefined && clickNids[String(elNid)]) return true;
         return false;
     }
 
@@ -423,8 +424,9 @@ const STATE_SCRIPT: &str = r#"
                 }
             }
         } catch (e) {}
-        if (el._nid !== undefined) {
-            indexMap[idx] = el._nid;
+        var elNid = globalThis._nodeId ? globalThis._nodeId(el) : undefined;
+        if (elNid !== undefined) {
+            indexMap[idx] = elNid;
         }
         elements.push(info);
         idx++;

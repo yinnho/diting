@@ -21,7 +21,6 @@ fn native_dom_allocator_survives_snapshot_roundtrip() {
             .get(scope, pk.into())
             .and_then(|v| diting_runtime::v8::Local::<diting_runtime::v8::Object>::try_from(v).ok())
             .unwrap();
-        diting_webidl::dom_wrapper::install_node_nid_accessor(scope, proto);
         diting_webidl::dom_wrapper::attach_dom_allocator(scope, proto)
             .expect("attach_dom_allocator succeeds");
     })];
@@ -73,7 +72,8 @@ fn native_dom_allocator_survives_snapshot_roundtrip() {
         global.set(scope, ek.into(), el.into());
     });
     assert_eq!(vm.eval_string("el instanceof FakeDiv").unwrap(), "true");
-    assert_eq!(vm.eval_string("el._nid").unwrap(), "42");
+    assert_eq!(vm.eval_string("String(el._nid)").unwrap(), "undefined");
+    assert_eq!(vm.eval_string("'_nid' in el").unwrap(), "false");
     assert_eq!(
         vm.eval_string("JSON.stringify(Object.getOwnPropertyNames(el))")
             .unwrap(),

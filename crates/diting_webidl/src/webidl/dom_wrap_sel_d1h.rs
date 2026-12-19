@@ -51,8 +51,8 @@ pub(super) fn def_acc_data<'s>(
 }
 
 crate::webidl::v8_util::ext_refs!(=>
-    cb_element_class_for, cb_wrap, cb_wrap_el, cb_doc_get, cb_doc_set, cb_ns_mirror_selection,
-    cb_ns_is_text_entry, cb_ns_sanitize_date_value, cb_date_draft_base,
+    cb_element_class_for, cb_wrap, cb_wrap_el, cb_node_id, cb_doc_get, cb_doc_set,
+    cb_ns_mirror_selection, cb_ns_is_text_entry, cb_ns_sanitize_date_value, cb_date_draft_base,
 );
 
 // ============================================================================
@@ -925,6 +925,18 @@ webidl_cb!(fn cb_wrap_el(scope, global, args, mut rv) {
     }
 });
 
+webidl_cb!(fn cb_node_id(scope, _global, args, mut rv) {
+    let Ok(obj) = Local::<v8::Object>::try_from(args.get(0)) else {
+        rv.set_undefined();
+        return;
+    };
+    if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, obj) {
+        rv.set_int32(nid);
+    } else {
+        rv.set_undefined();
+    }
+});
+
 webidl_cb!(fn cb_doc_get(scope, global, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(state) = read_slot_obj(scope, global, slot) else {
@@ -1059,6 +1071,9 @@ pub fn install_domwrap(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Objec
     install_hidden_val(scope, global, "_tagInterfaces", html_tags.into());
     install_hidden_val(scope, global, "_wrap", f_wrap.into());
     install_hidden_val(scope, global, "_wrapEl", f_wrap_el.into());
+    if let Some(f_node_id) = make_native_fn(scope, cb_node_id, "_nodeId", 1, None) {
+        install_hidden_val(scope, global, "_nodeId", f_node_id.into());
+    }
 
     // Lazy `document` accessor on globalThis (enumerable: true, configurable: true)
     let doc_get = mk_fn(scope, cb_doc_get, "get document", 0, slot_v);

@@ -475,17 +475,13 @@ fn document_write_inserts_at_the_writing_scripts_position() {
     // The slot lives in Rust now — what the production runner writes through
     // the typed facade while a script executes. Author-side globals no longer
     // reach the read path, so the test drives the same facade the runner does.
-    let hnid = rt
-        .evaluate("document.getElementById('hwriter')._nid")
-        .unwrap();
-    rt.set_current_script(hnid.as_f64().unwrap_or(0.0) as u32);
+    let hnid = rt.query_selector_nid("#hwriter").unwrap();
+    rt.set_current_script(hnid);
     let _ = rt
         .evaluate(r#"document.write('<meta id="hmeta" name="k" content="v">');"#)
         .unwrap();
-    let bnid = rt
-        .evaluate("document.getElementById('bwriter')._nid")
-        .unwrap();
-    rt.set_current_script(bnid.as_f64().unwrap_or(0.0) as u32);
+    let bnid = rt.query_selector_nid("#bwriter").unwrap();
+    rt.set_current_script(bnid);
     let result = rt
         .evaluate(
             r#"
@@ -553,10 +549,8 @@ fn document_write_keeps_call_order_at_the_insertion_point() {
         r#"<html><head></head><body><script id="writer"></script><p id="after">x</p></body></html>"#,
     );
     // Same facade-driven shape as the position test above.
-    let nid = rt
-        .evaluate("document.getElementById('writer')._nid")
-        .unwrap();
-    rt.set_current_script(nid.as_f64().unwrap_or(0.0) as u32);
+    let nid = rt.query_selector_nid("#writer").unwrap();
+    rt.set_current_script(nid);
     let result = rt
         .evaluate(
             r#"
@@ -579,8 +573,8 @@ fn document_write_in_head_closes_head_into_body_and_merges_body_attrs() {
     let mut rt = setup_runtime(
         r#"<html><head><script id="s1"></script><script id="s2"></script></head><body data-keep="orig"><p id="existing">x</p></body></html>"#,
     );
-    let s1 = rt.evaluate("document.getElementById('s1')._nid").unwrap();
-    rt.set_current_script(s1.as_f64().unwrap_or(0.0) as u32);
+    let s1 = rt.query_selector_nid("#s1").unwrap();
+    rt.set_current_script(s1);
     let _ = rt
         .evaluate(
             r#"
@@ -592,8 +586,8 @@ fn document_write_in_head_closes_head_into_body_and_merges_body_attrs() {
             "#,
         )
         .unwrap();
-    let s2 = rt.evaluate("document.getElementById('s2')._nid").unwrap();
-    rt.set_current_script(s2.as_f64().unwrap_or(0.0) as u32);
+    let s2 = rt.query_selector_nid("#s2").unwrap();
+    rt.set_current_script(s2);
     let result = rt
         .evaluate(
             r#"

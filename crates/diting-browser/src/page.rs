@@ -16,17 +16,6 @@ pub(crate) const INTERACTION_EVAL_TIMEOUT: Duration = Duration::from_secs(10);
 
 static NEXT_HANDLE_SCOPE: AtomicU64 = AtomicU64::new(1);
 
-/// Read a DOM node id from a JS `evaluate` result. the engine serializes JS numbers
-/// as f64, so `Value::as_u64` returns None for an integer-valued result; accept
-/// either an integer or a non-negative finite float. null / non-numbers -> None.
-fn nid_from_value(v: &Value) -> Option<u64> {
-    v.as_u64().or_else(|| {
-        v.as_f64()
-            .filter(|f| f.is_finite() && *f >= 0.0)
-            .map(|f| f as u64)
-    })
-}
-
 /// A browser tab/page.
 pub struct Page {
     pub(crate) inner: InnerPage,
@@ -269,16 +258,13 @@ impl Page {
     /// which case the click script reports failure. None of those cases may
     /// dereference invalid memory.
     pub fn query_selector(&mut self, selector: &str) -> Option<ElementHandle> {
-        let sel_lit = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".to_string());
-        let js = format!(
-            "(function() {{ var el = document.querySelector({sel_lit}); return el ? el._nid : null; }})()"
-        );
-        let val = self.evaluate(&js);
-        nid_from_value(&val).map(|node_id| ElementHandle {
-            node_id,
-            scope: self.handle_scope,
-            realm_epoch: self.inner.realm_epoch,
-        })
+        self.inner
+            .query_selector_nid(selector)
+            .map(|node_id| ElementHandle {
+                node_id: u64::from(node_id),
+                scope: self.handle_scope,
+                realm_epoch: self.inner.realm_epoch,
+            })
     }
 
     /// Click an element previously returned by [`Page::query_selector`].
