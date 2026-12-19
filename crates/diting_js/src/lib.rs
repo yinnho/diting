@@ -21,7 +21,7 @@ pub use layout_policy::LayoutPolicy;
 pub use ops::ed25519::verify_ed25519;
 pub use runtime::{
     cancel_current_shared_isolate_termination, enter_shared_isolate_scope, MarkdownStyle,
-    SharedIsolateScope,
+    NativeMouseEvent, NativeMouseKind, SharedIsolateScope,
 };
 pub use worker_thread::{set_worker_cpu_profiler_active, stop_and_harvest_worker_cpu_profiles};
 

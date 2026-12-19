@@ -112,6 +112,108 @@ impl Page {
         }
     }
 
+    /// Collect live post-settle media manifest URLs natively via V8 APIs.
+    pub fn probe_media_urls(&mut self) -> Vec<String> {
+        self.materialize_deferred_realm();
+        match &mut self.js {
+            Some(js) => js.probe_media_urls(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Collect `<video>`/`<audio>`/`<source>`/`<iframe>` DOM media candidates
+    /// natively as `(resolved_url, lowercase_tag)` pairs.
+    pub fn probe_dom_media_candidates(&mut self) -> Vec<(String, String)> {
+        self.materialize_deferred_realm();
+        match &mut self.js {
+            Some(js) => js.probe_dom_media_candidates(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Extract the composed interactive DOM state natively via V8 APIs.
+    pub fn collect_interactive_state(
+        &mut self,
+        timeout: std::time::Duration,
+    ) -> Result<serde_json::Value, String> {
+        self.materialize_deferred_realm();
+        match &mut self.js {
+            Some(js) => js.collect_interactive_state(timeout),
+            None => Err("no JS runtime".to_string()),
+        }
+    }
+
+    /// Re-verify and click a DOM element by nid natively via V8 APIs.
+    pub fn click_element_by_nid(
+        &mut self,
+        nid: u64,
+        ref_label: &str,
+        expected_tag: &str,
+        timeout: std::time::Duration,
+    ) -> serde_json::Value {
+        self.materialize_deferred_realm();
+        match &mut self.js {
+            Some(js) => js.click_element_by_nid(nid, ref_label, expected_tag, timeout),
+            None => serde_json::json!({"clicked": false, "reason": "no-js"}),
+        }
+    }
+
+    /// Fill an `<input>`/`<textarea>`/`<select>` by nid natively via V8 APIs.
+    pub fn input_element_by_nid(
+        &mut self,
+        nid: u64,
+        ref_label: &str,
+        expected_tag: &str,
+        text: &str,
+        full_events: bool,
+        timeout: std::time::Duration,
+    ) -> serde_json::Value {
+        self.materialize_deferred_realm();
+        match &mut self.js {
+            Some(js) => {
+                js.input_element_by_nid(nid, ref_label, expected_tag, text, full_events, timeout)
+            }
+            None => serde_json::json!({"filled": false, "reason": "no-js"}),
+        }
+    }
+
+    /// Assign real `File` objects to an `<input type="file">` natively via V8 APIs.
+    pub fn set_files_by_selector(
+        &mut self,
+        selector: &str,
+        files: &[serde_json::Value],
+        timeout: std::time::Duration,
+    ) -> serde_json::Value {
+        self.materialize_deferred_realm();
+        match &mut self.js {
+            Some(js) => js.set_files_by_selector(selector, files, timeout),
+            None => serde_json::json!({"set": false, "error": "no JS runtime"}),
+        }
+    }
+
+    /// Probe `document.querySelector(selector)` natively for `wait(selector)` loops.
+    pub fn probe_selector(
+        &mut self,
+        selector: &str,
+        timeout: std::time::Duration,
+    ) -> Option<serde_json::Value> {
+        self.materialize_deferred_realm();
+        self.js.as_mut()?.probe_selector(selector, timeout)
+    }
+
+    /// Dispatch a coordinate mouse event natively via V8 APIs.
+    pub fn dispatch_mouse_event_native(
+        &mut self,
+        ev: diting_js::NativeMouseEvent,
+        timeout: std::time::Duration,
+    ) -> Result<(), String> {
+        self.materialize_deferred_realm();
+        match &mut self.js {
+            Some(js) => js.dispatch_mouse_event_native(ev, timeout),
+            None => Ok(()),
+        }
+    }
+
     pub fn evaluate(&mut self, expression: &str) -> serde_json::Value {
         self.materialize_deferred_realm();
         if let Some(js) = &mut self.js {

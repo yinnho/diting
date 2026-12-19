@@ -83,7 +83,11 @@ pub(super) fn get_str_opt(
 }
 
 #[inline]
-fn get_bool(scope: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>, key: &str) -> bool {
+pub(super) fn get_bool(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<'_, v8::Object>,
+    key: &str,
+) -> bool {
     get_prop(scope, obj, key).is_some_and(|v| v.boolean_value(scope))
 }
 

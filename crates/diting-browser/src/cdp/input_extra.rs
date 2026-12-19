@@ -4,9 +4,13 @@
 
 use serde_json::Value;
 
+#[path = "input_helpers.rs"]
+pub(super) mod helpers;
+
+use self::helpers::INPUT_HELPERS;
 use super::params::string;
 use super::{ack, page_of_mut, Failure, Out, SharedHub};
-use crate::session::{send_command, SessionCommand, INPUT_HELPERS};
+use crate::session::{send_command, SessionCommand};
 
 /// Appended after `INPUT_HELPERS` for CDP `Input.*` commands. Upgrades
 /// `__diting_hitTarget` and provides affine iframe coordinate transforms,

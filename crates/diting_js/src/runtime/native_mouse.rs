@@ -1,0 +1,994 @@
+//! Native V8 coordinate mouse-event synthesis for non-CDP `click_xy` and
+//! `drag_xy` (Phase F2).
+//!
+//! Replaces `INPUT_HELPERS` + `mouse_down_js` / `mouse_move_js` / `mouse_up_js`
+//! evaluation on every drag waypoint and coordinate click with direct V8 C++
+//! API calls — zero JS compilation per mouse step.
+
+use std::time::Duration;
+use v8::Local;
+
+use super::native_interact::{
+    focus_text_entry, frame_scope_of, in_frame_scope, mark_trusted, set_field_value,
+};
+use super::subresource_boot::{
+    call_method, el_get_attr, get_bool, get_fn, get_obj, get_prop, get_str_opt, s_val, set_prop,
+};
+use super::JsRuntime;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeMouseKind {
+    Down,
+    Move,
+    Up,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct NativeMouseEvent {
+    pub kind: NativeMouseKind,
+    pub x: f64,
+    pub y: f64,
+    pub button_code: u8,
+    pub buttons: u64,
+    pub click_count: u64,
+    pub modifiers: u64,
+}
+
+fn parse_js_px(s: &str) -> f64 {
+    let trimmed = s.trim();
+    let end = trimmed
+        .find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '+' | '-')))
+        .unwrap_or(trimmed.len());
+    trimmed[..end].parse::<f64>().unwrap_or(0.0)
+}
+
+fn hit_target<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    x: f64,
+    y: f64,
+) -> Option<(Local<'s, v8::Object>, f64, f64)> {
+    if !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    let mut doc = get_obj(scope, global, "document")?;
+    let mut ox = 0.0;
+    let mut oy = 0.0;
+    let mut el: Option<Local<'s, v8::Object>> = None;
+    let hit_cands_fn = get_fn(scope, global, "__ditingHitCandidates");
+
+    for _ in 0..8 {
+        let lx = x - ox;
+        let ly = y - oy;
+        let lxv = v8::Number::new(scope, lx);
+        let lyv = v8::Number::new(scope, ly);
+        let cand_first = hit_cands_fn.and_then(|f| {
+            v8::tc_scope!(let tc, scope);
+            let res = f
+                .call(tc, doc.into(), &[lxv.into(), lyv.into()])
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(|arr| {
+                    let len = get_prop(tc, arr, "length")
+                        .and_then(|v| v.uint32_value(tc))
+                        .unwrap_or(0);
+                    if len > 0 {
+                        arr.get_index(tc, 0)
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    } else {
+                        None
+                    }
+                });
+            if tc.has_caught() {
+                tc.reset();
+                None
+            } else {
+                res
+            }
+        });
+        el = cand_first.or_else(|| {
+            v8::tc_scope!(let tc, scope);
+            let r = call_method(tc, doc, "elementFromPoint", &[lxv.into(), lyv.into()])
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            if tc.has_caught() {
+                tc.reset();
+                None
+            } else {
+                r
+            }
+        });
+        let Some(hit_el) = el else {
+            break;
+        };
+        if get_str_opt(scope, hit_el, "localName").as_deref() != Some("iframe") {
+            break;
+        }
+        let Some(idoc) = get_obj(scope, hit_el, "_iframeDoc") else {
+            break;
+        };
+        if get_fn(scope, idoc, "elementFromPoint").is_none() {
+            break;
+        }
+        if let Some(r) = call_method(scope, hit_el, "getBoundingClientRect", &[])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            ox += get_prop(scope, r, "left")
+                .and_then(|v| v.number_value(scope))
+                .unwrap_or(0.0);
+            oy += get_prop(scope, r, "top")
+                .and_then(|v| v.number_value(scope))
+                .unwrap_or(0.0);
+        }
+        doc = idoc;
+    }
+    el.map(|e| (e, x - ox, y - oy))
+}
+
+fn scrollbar_mouse_down(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    x: f64,
+    y: f64,
+) -> bool {
+    if !x.is_finite() || !y.is_finite() {
+        return false;
+    }
+    let Some(hit_fn) = get_fn(scope, global, "__diting_scrollbarHit") else {
+        return false;
+    };
+    let Some(mut doc) = get_obj(scope, global, "document") else {
+        return false;
+    };
+    let mut win_ref = Some(Local::new(scope, global));
+    let mut lx = x;
+    let mut ly = y;
+    let mut ivp_arg = String::new();
+
+    let apply_hit = |scope: &mut v8::PinScope<'_, '_>,
+                     el: Local<'_, v8::Object>,
+                     is_root: bool,
+                     win: Option<Local<'_, v8::Object>>,
+                     h: Local<'_, v8::Object>|
+     -> bool {
+        let len = get_prop(scope, h, "length")
+            .and_then(|v| v.uint32_value(scope))
+            .unwrap_or(0);
+        if len < 2 {
+            return false;
+        }
+        let axis = h
+            .get_index(scope, 0)
+            .and_then(|v| v.int32_value(scope))
+            .unwrap_or(-1);
+        let pos = h
+            .get_index(scope, 1)
+            .and_then(|v| v.number_value(scope))
+            .unwrap_or(0.0);
+        let pos_v = v8::Number::new(scope, pos);
+        if axis == 0 {
+            if is_root {
+                if let Some(w) = win.filter(|w| get_fn(scope, *w, "scrollTo").is_some()) {
+                    let sy = get_prop(scope, w, "scrollY")
+                        .and_then(|v| v.number_value(scope))
+                        .unwrap_or(0.0);
+                    let sy_v = v8::Number::new(scope, sy);
+                    let _ = call_method(scope, w, "scrollTo", &[pos_v.into(), sy_v.into()]);
+                    return true;
+                }
+            }
+            set_prop(scope, el, "scrollLeft", pos_v.into());
+            return true;
+        } else if axis == 1 {
+            if is_root {
+                if let Some(w) = win.filter(|w| get_fn(scope, *w, "scrollTo").is_some()) {
+                    let sx = get_prop(scope, w, "scrollX")
+                        .and_then(|v| v.number_value(scope))
+                        .unwrap_or(0.0);
+                    let sx_v = v8::Number::new(scope, sx);
+                    let _ = call_method(scope, w, "scrollTo", &[sx_v.into(), pos_v.into()]);
+                    return true;
+                }
+            }
+            set_prop(scope, el, "scrollTop", pos_v.into());
+            return true;
+        }
+        false
+    };
+
+    for _ in 0..8 {
+        let lxv = v8::Number::new(scope, lx);
+        let lyv = v8::Number::new(scope, ly);
+        let ivp_v = s_val(scope, &ivp_arg);
+        let de = get_obj(scope, doc, "documentElement");
+        if let Some(de_el) = de {
+            if let Some(r0) = hit_fn
+                .call(
+                    scope,
+                    global.into(),
+                    &[de_el.into(), lxv.into(), lyv.into(), ivp_v.into()],
+                )
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                if apply_hit(scope, de_el, true, win_ref, r0) {
+                    return true;
+                }
+            }
+        }
+        let el = call_method(scope, doc, "elementFromPoint", &[lxv.into(), lyv.into()])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        let mut cur = el;
+        while let Some(c) = cur {
+            if de.is_some_and(|d| c.same_value(d.into())) {
+                break;
+            }
+            if let Some(r1) = hit_fn
+                .call(
+                    scope,
+                    global.into(),
+                    &[c.into(), lxv.into(), lyv.into(), ivp_v.into()],
+                )
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                if apply_hit(scope, c, false, win_ref, r1) {
+                    return true;
+                }
+            }
+            cur = get_obj(scope, c, "parentElement");
+        }
+        let Some(hit_el) = el else {
+            break;
+        };
+        if get_str_opt(scope, hit_el, "localName").as_deref() != Some("iframe") {
+            break;
+        }
+        let Some(idoc) = get_obj(scope, hit_el, "_iframeDoc") else {
+            break;
+        };
+        let Some(ide) = get_obj(scope, idoc, "documentElement") else {
+            break;
+        };
+        let Some(rect) = call_method(scope, hit_el, "getBoundingClientRect", &[])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        else {
+            break;
+        };
+        let cs = get_fn(scope, global, "getComputedStyle")
+            .and_then(|f| f.call(scope, global.into(), &[hit_el.into()]))
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        let px_p = |scope: &mut v8::PinScope<'_, '_>, k: &str| {
+            cs.and_then(|c| get_str_opt(scope, c, k))
+                .map(|s| parse_js_px(&s))
+                .unwrap_or(0.0)
+        };
+        let left = get_prop(scope, rect, "left")
+            .and_then(|v| v.number_value(scope))
+            .unwrap_or(0.0);
+        let top = get_prop(scope, rect, "top")
+            .and_then(|v| v.number_value(scope))
+            .unwrap_or(0.0);
+        let rw = get_prop(scope, rect, "width")
+            .and_then(|v| v.number_value(scope))
+            .unwrap_or(0.0);
+        let rh = get_prop(scope, rect, "height")
+            .and_then(|v| v.number_value(scope))
+            .unwrap_or(0.0);
+        lx -= left + px_p(scope, "borderLeftWidth") + px_p(scope, "paddingLeft");
+        ly -= top + px_p(scope, "borderTopWidth") + px_p(scope, "paddingTop");
+        ivp_arg = get_fn(scope, global, "_ditingIframeViewport")
+            .and_then(|f| f.call(scope, global.into(), &[ide.into()]))
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(|o| get_str_opt(scope, o, "arg"))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("{}x{}", rw.round() as i64, rh.round() as i64));
+        win_ref = get_obj(scope, hit_el, "_iframeWin");
+        doc = idoc;
+    }
+    false
+}
+
+fn ht_chain<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    el: Local<'_, v8::Object>,
+) -> Vec<Local<'s, v8::Object>> {
+    let el = Local::new(scope, el);
+    let mut chain = Vec::new();
+    let mut cur = Some(el);
+    while let Some(n) = cur {
+        chain.push(n);
+        if get_bool(scope, n, "_isIframeDocRoot") {
+            return chain;
+        }
+        cur = get_obj(scope, n, "parentNode");
+    }
+    let nt = get_prop(scope, el, "nodeType")
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0);
+    if nt != 9 {
+        if let Some(doc) = get_obj(scope, el, "ownerDocument") {
+            if !chain.last().is_some_and(|l| l.same_value(doc.into())) {
+                chain.push(doc);
+            }
+        }
+    }
+    chain
+}
+
+fn ht_local_xy(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+    x: f64,
+    y: f64,
+) -> (f64, f64) {
+    let mut ox = 0.0;
+    let mut oy = 0.0;
+    let mut cur = Some(Local::new(scope, el));
+    while let Some(n) = cur {
+        if get_bool(scope, n, "_isIframeDocRoot") {
+            if let Some(ifr) =
+                get_obj(scope, n, "_ownerDoc").and_then(|d| get_obj(scope, d, "_iframeEl"))
+            {
+                if let Some(r) = call_method(scope, ifr, "getBoundingClientRect", &[])
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    ox += get_prop(scope, r, "left")
+                        .and_then(|v| v.number_value(scope))
+                        .unwrap_or(0.0);
+                    oy += get_prop(scope, r, "top")
+                        .and_then(|v| v.number_value(scope))
+                        .unwrap_or(0.0);
+                }
+            }
+        }
+        cur = get_obj(scope, n, "parentNode");
+    }
+    (x - ox, y - oy)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_pointer_or_mouse_ev<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    is_pointer: bool,
+    kind: &str,
+    bubbles: bool,
+    cancelable: bool,
+    composed: bool,
+    win: Local<'_, v8::Object>,
+    x: f64,
+    y: f64,
+    button: u8,
+    buttons: u64,
+    detail: u64,
+    modifiers: u64,
+    related: Option<Local<'_, v8::Object>>,
+) -> Option<Local<'s, v8::Object>> {
+    let ctor = get_fn(
+        scope,
+        global,
+        if is_pointer {
+            "PointerEvent"
+        } else {
+            "MouseEvent"
+        },
+    )?;
+    let init = v8::Object::new(scope);
+    let b_v = v8::Boolean::new(scope, bubbles);
+    let c_v = v8::Boolean::new(scope, cancelable);
+    set_prop(scope, init, "bubbles", b_v.into());
+    set_prop(scope, init, "cancelable", c_v.into());
+    if composed {
+        let comp_v = v8::Boolean::new(scope, true);
+        set_prop(scope, init, "composed", comp_v.into());
+    }
+    set_prop(scope, init, "view", win.into());
+    let xv = v8::Number::new(scope, x);
+    let yv = v8::Number::new(scope, y);
+    let btn_v = v8::Integer::new(scope, button as i32);
+    let btns_v = v8::Integer::new(scope, buttons as i32);
+    set_prop(scope, init, "clientX", xv.into());
+    set_prop(scope, init, "clientY", yv.into());
+    set_prop(scope, init, "button", btn_v.into());
+    set_prop(scope, init, "buttons", btns_v.into());
+    if is_pointer {
+        let pid_v = v8::Integer::new(scope, 1);
+        let ptype_v = s_val(scope, "mouse");
+        let prim_v = v8::Boolean::new(scope, true);
+        let press_v = v8::Number::new(scope, if buttons != 0 { 0.5 } else { 0.0 });
+        let one_v = v8::Integer::new(scope, 1);
+        set_prop(scope, init, "pointerId", pid_v.into());
+        set_prop(scope, init, "pointerType", ptype_v.into());
+        set_prop(scope, init, "isPrimary", prim_v.into());
+        set_prop(scope, init, "pressure", press_v.into());
+        set_prop(scope, init, "width", one_v.into());
+        set_prop(scope, init, "height", one_v.into());
+    } else {
+        let det_v = v8::Integer::new(scope, detail as i32);
+        set_prop(scope, init, "detail", det_v.into());
+        let alt_v = v8::Boolean::new(scope, modifiers & 1 != 0);
+        let ctrl_v = v8::Boolean::new(scope, modifiers & 2 != 0);
+        let meta_v = v8::Boolean::new(scope, modifiers & 4 != 0);
+        let shift_v = v8::Boolean::new(scope, modifiers & 8 != 0);
+        set_prop(scope, init, "altKey", alt_v.into());
+        set_prop(scope, init, "ctrlKey", ctrl_v.into());
+        set_prop(scope, init, "metaKey", meta_v.into());
+        set_prop(scope, init, "shiftKey", shift_v.into());
+    }
+    if let Some(rt) = related {
+        set_prop(scope, init, "relatedTarget", rt.into());
+    }
+    let kv = s_val(scope, kind);
+    let ev = ctor.new_instance(scope, &[kv.into(), init.into()])?;
+    Some(mark_trusted(scope, global, ev))
+}
+
+fn hover_move(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    next_el: Option<Local<'_, v8::Object>>,
+    x: f64,
+    y: f64,
+) {
+    let prev = get_obj(scope, global, "__diting_hoverEl");
+    let same = match (prev, next_el) {
+        (None, None) => true,
+        (Some(p), Some(n)) => p.same_value(n.into()),
+        _ => false,
+    };
+    if same {
+        return;
+    }
+    let fireable = prev.filter(|p| {
+        get_prop(scope, *p, "isConnected")
+            .map(|v| !v.is_false())
+            .unwrap_or(true)
+    });
+    let next_val: Local<v8::Value> = next_el
+        .map(|n| n.into())
+        .unwrap_or_else(|| v8::null(scope).into());
+    set_prop(scope, global, "__diting_hoverEl", next_val);
+    if let Some(f) = get_fn(scope, global, "__diting_setHoverTree") {
+        let fv: Local<v8::Value> = fireable
+            .map(|p| p.into())
+            .unwrap_or_else(|| v8::null(scope).into());
+        let _ = f.call(scope, global.into(), &[fv, next_val]);
+    }
+    let a_chain = fireable.map(|p| ht_chain(scope, p)).unwrap_or_default();
+    let b_chain = next_el.map(|n| ht_chain(scope, n)).unwrap_or_default();
+    if a_chain.is_empty() && b_chain.is_empty() {
+        return;
+    }
+    let mut shared = 0;
+    while shared < a_chain.len()
+        && shared < b_chain.len()
+        && a_chain[a_chain.len() - 1 - shared]
+            .same_value(b_chain[b_chain.len() - 1 - shared].into())
+    {
+        shared += 1;
+    }
+    let leave = &a_chain[..a_chain.len() - shared];
+    let enter = &b_chain[..b_chain.len() - shared];
+    let same_doc = !a_chain.is_empty()
+        && !b_chain.is_empty()
+        && a_chain
+            .last()
+            .unwrap()
+            .same_value((*b_chain.last().unwrap()).into());
+    let rt_leave = if same_doc { next_el } else { None };
+    let rt_enter = if same_doc { fireable } else { None };
+    let ac = fireable
+        .map(|p| ht_local_xy(scope, p, x, y))
+        .unwrap_or((x, y));
+    let bc = next_el
+        .map(|n| ht_local_xy(scope, n, x, y))
+        .unwrap_or((x, y));
+
+    for fam in 0..2 {
+        let is_ptr = fam == 0;
+        let (out_k, over_k, leave_k, enter_k) = if is_ptr {
+            ("pointerout", "pointerover", "pointerleave", "pointerenter")
+        } else {
+            ("mouseout", "mouseover", "mouseleave", "mouseenter")
+        };
+        if let Some(p) = fireable {
+            let fsc = frame_scope_of(scope, global, p);
+            in_frame_scope(scope, global, fsc, |s, win| {
+                if let Some(ev) = build_pointer_or_mouse_ev(
+                    s, global, is_ptr, out_k, true, true, true, win, ac.0, ac.1, 0, 0, 0, 0,
+                    rt_leave,
+                ) {
+                    let _ = call_method(s, p, "dispatchEvent", &[ev.into()]);
+                }
+            });
+            for &el in leave {
+                let fsc = frame_scope_of(scope, global, el);
+                in_frame_scope(scope, global, fsc, |s, win| {
+                    if let Some(ev) = build_pointer_or_mouse_ev(
+                        s, global, is_ptr, leave_k, false, false, true, win, ac.0, ac.1, 0, 0, 0,
+                        0, rt_leave,
+                    ) {
+                        let _ = call_method(s, el, "dispatchEvent", &[ev.into()]);
+                    }
+                });
+            }
+        }
+        if let Some(n) = next_el {
+            let fsc = frame_scope_of(scope, global, n);
+            in_frame_scope(scope, global, fsc, |s, win| {
+                if let Some(ev) = build_pointer_or_mouse_ev(
+                    s, global, is_ptr, over_k, true, true, true, win, bc.0, bc.1, 0, 0, 0, 0,
+                    rt_enter,
+                ) {
+                    let _ = call_method(s, n, "dispatchEvent", &[ev.into()]);
+                }
+            });
+            for &el in enter.iter().rev() {
+                let fsc = frame_scope_of(scope, global, el);
+                in_frame_scope(scope, global, fsc, |s, win| {
+                    if let Some(ev) = build_pointer_or_mouse_ev(
+                        s, global, is_ptr, enter_k, false, false, true, win, bc.0, bc.1, 0, 0, 0,
+                        0, rt_enter,
+                    ) {
+                        let _ = call_method(s, el, "dispatchEvent", &[ev.into()]);
+                    }
+                });
+            }
+        }
+    }
+}
+
+fn press_active(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Option<Local<'_, v8::Object>>,
+) {
+    let prev: Local<v8::Value> = get_obj(scope, global, "__diting_activeEl")
+        .map(|o| o.into())
+        .unwrap_or_else(|| v8::null(scope).into());
+    let next: Local<v8::Value> = el
+        .map(|o| o.into())
+        .unwrap_or_else(|| v8::null(scope).into());
+    set_prop(scope, global, "__diting_activeEl", next);
+    if let Some(f) = get_fn(scope, global, "__diting_setActiveTree") {
+        let _ = f.call(scope, global.into(), &[prev, next]);
+    }
+}
+
+fn range_mouse_down(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    t: Local<'_, v8::Object>,
+    x: f64,
+) {
+    v8::tc_scope!(let tc, scope);
+    if get_str_opt(tc, t, "localName").as_deref() != Some("input") || get_bool(tc, t, "disabled") {
+        return;
+    }
+    if !el_get_attr(tc, t, "type")
+        .unwrap_or_default()
+        .eq_ignore_ascii_case("range")
+    {
+        return;
+    }
+    let Some(r) = call_method(tc, t, "getBoundingClientRect", &[])
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let width = get_prop(tc, r, "width")
+        .and_then(|v| v.number_value(tc))
+        .unwrap_or(0.0);
+    if width <= 0.0 {
+        return;
+    }
+    let left = get_prop(tc, r, "left")
+        .and_then(|v| v.number_value(tc))
+        .unwrap_or(0.0);
+    let min = get_str_opt(tc, t, "min")
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0);
+    let max = get_str_opt(tc, t, "max")
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= min)
+        .unwrap_or(min.max(100.0));
+    let step = get_str_opt(tc, t, "step")
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(1.0);
+    let thumb = 7.0;
+    let span = (width - thumb * 2.0).max(1.0);
+    let frac = ((x - left - thumb) / span).clamp(0.0, 1.0);
+    let raw = min + frac * (max - min);
+    let v = (min + ((raw - min) / step).round() * step).clamp(min, max);
+    let old = get_str_opt(tc, t, "value").unwrap_or_default();
+    let v_str = s_val(tc, &v.to_string());
+    set_field_value(tc, global, t, "value", v_str.into());
+    if let Some(ev_ctor) = get_fn(tc, global, "Event") {
+        let kv = s_val(tc, "input");
+        let init = v8::Object::new(tc);
+        let tv = v8::Boolean::new(tc, true);
+        set_prop(tc, init, "bubbles", tv.into());
+        if let Some(ev) = ev_ctor.new_instance(tc, &[kv.into(), init.into()]) {
+            let ev = mark_trusted(tc, global, ev);
+            let _ = call_method(tc, t, "dispatchEvent", &[ev.into()]);
+        }
+    }
+    let rd = v8::Object::new(tc);
+    let old_v = s_val(tc, &old);
+    set_prop(tc, rd, "el", t.into());
+    set_prop(tc, rd, "old", old_v.into());
+    set_prop(tc, global, "__diting_range_down", rd.into());
+    if tc.has_caught() {
+        tc.reset();
+    }
+}
+
+impl JsRuntime {
+    /// Dispatch a coordinate mouse event (`Down` / `Move` / `Up`) natively via
+    /// V8 APIs (replaces `INPUT_HELPERS` + `mouse_down_js`/`mouse_move_js`/`mouse_up_js`
+    /// for non-CDP `click_xy` and `drag_xy`).
+    pub fn dispatch_mouse_event_native(
+        &mut self,
+        ev: NativeMouseEvent,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        self.heal_before_entry();
+        let token = self.arm_watchdog(timeout);
+        self.runtime.with_active_scope(|scope| {
+            v8::tc_scope!(let tc, scope);
+            let global = tc.get_current_context().global(tc);
+            let doc = get_obj(tc, global, "document");
+
+            match ev.kind {
+                NativeMouseKind::Down => {
+                    if ev.button_code == 0 && scrollbar_mouse_down(tc, global, ev.x, ev.y) {
+                        let md = v8::Object::new(tc);
+                        let tv = v8::Boolean::new(tc, true);
+                        let zv = v8::Integer::new(tc, 0);
+                        set_prop(tc, md, "scrollbar", tv.into());
+                        set_prop(tc, md, "button", zv.into());
+                        set_prop(tc, global, "__diting_mouse_down", md.into());
+                        return;
+                    }
+                    let hit = hit_target(tc, global, ev.x, ev.y);
+                    let target = hit
+                        .map(|(e, _, _)| e)
+                        .or_else(|| get_obj(tc, global, "__diting_click_target"))
+                        .or_else(|| doc.and_then(|d| get_obj(tc, d, "activeElement")))
+                        .or_else(|| doc.and_then(|d| get_obj(tc, d, "body")));
+                    let Some(target) = target else {
+                        return;
+                    };
+                    let (ex, ey) = hit.map(|(_, hx, hy)| (hx, hy)).unwrap_or((ev.x, ev.y));
+                    hover_move(tc, global, hit.map(|(e, _, _)| e), ex, ey);
+                    press_active(tc, global, Some(target));
+                    set_prop(tc, global, "__diting_click_target", target.into());
+                    let md = v8::Object::new(tc);
+                    let btn_v = v8::Integer::new(tc, ev.button_code as i32);
+                    let cc_v = v8::Integer::new(tc, ev.click_count as i32);
+                    set_prop(tc, md, "target", target.into());
+                    set_prop(tc, md, "button", btn_v.into());
+                    set_prop(tc, md, "clickCount", cc_v.into());
+                    set_prop(tc, global, "__diting_mouse_down", md.into());
+
+                    let fsc = frame_scope_of(tc, global, target);
+                    in_frame_scope(tc, global, fsc, |s, win| {
+                        let pd_ok = build_pointer_or_mouse_ev(
+                            s,
+                            global,
+                            true,
+                            "pointerdown",
+                            true,
+                            true,
+                            true,
+                            win,
+                            ex,
+                            ey,
+                            ev.button_code,
+                            ev.buttons,
+                            ev.click_count,
+                            ev.modifiers,
+                            None,
+                        )
+                        .is_some_and(|pd| {
+                            call_method(s, target, "dispatchEvent", &[pd.into()])
+                                .is_some_and(|v| v.boolean_value(s))
+                        });
+                        if pd_ok {
+                            let md_ok = build_pointer_or_mouse_ev(
+                                s,
+                                global,
+                                false,
+                                "mousedown",
+                                true,
+                                true,
+                                false,
+                                win,
+                                ex,
+                                ey,
+                                ev.button_code,
+                                ev.buttons,
+                                ev.click_count,
+                                ev.modifiers,
+                                None,
+                            )
+                            .is_some_and(|m| {
+                                call_method(s, target, "dispatchEvent", &[m.into()])
+                                    .is_some_and(|v| v.boolean_value(s))
+                            });
+                            if md_ok {
+                                focus_text_entry(s, target);
+                                if ev.button_code == 0 {
+                                    range_mouse_down(s, global, target, ex);
+                                }
+                            }
+                        }
+                    });
+                }
+                NativeMouseKind::Move => {
+                    let cap = get_fn(tc, global, "__diting_pointerCaptureFor")
+                        .and_then(|f| {
+                            let one = v8::Integer::new(tc, 1);
+                            f.call(tc, global.into(), &[one.into()])
+                        })
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+                    let hit = match cap {
+                        Some(c) => Some((c, ev.x, ev.y)),
+                        None => hit_target(tc, global, ev.x, ev.y),
+                    };
+                    let target = hit
+                        .map(|(e, _, _)| e)
+                        .or_else(|| doc.and_then(|d| get_obj(tc, d, "body")));
+                    let Some(target) = target else {
+                        return;
+                    };
+                    let (ex, ey) = hit.map(|(_, hx, hy)| (hx, hy)).unwrap_or((ev.x, ev.y));
+                    hover_move(tc, global, hit.map(|(e, _, _)| e), ex, ey);
+                    let fsc = frame_scope_of(tc, global, target);
+                    in_frame_scope(tc, global, fsc, |s, win| {
+                        if let Some(pm) = build_pointer_or_mouse_ev(
+                            s,
+                            global,
+                            true,
+                            "pointermove",
+                            true,
+                            true,
+                            true,
+                            win,
+                            ex,
+                            ey,
+                            0,
+                            ev.buttons,
+                            0,
+                            ev.modifiers,
+                            None,
+                        ) {
+                            let _ = call_method(s, target, "dispatchEvent", &[pm.into()]);
+                        }
+                        if let Some(mm) = build_pointer_or_mouse_ev(
+                            s,
+                            global,
+                            false,
+                            "mousemove",
+                            true,
+                            true,
+                            false,
+                            win,
+                            ex,
+                            ey,
+                            0,
+                            ev.buttons,
+                            0,
+                            ev.modifiers,
+                            None,
+                        ) {
+                            let _ = call_method(s, target, "dispatchEvent", &[mm.into()]);
+                        }
+                    });
+                }
+                NativeMouseKind::Up => {
+                    let cap = get_fn(tc, global, "__diting_pointerCaptureFor")
+                        .and_then(|f| {
+                            let one = v8::Integer::new(tc, 1);
+                            f.call(tc, global.into(), &[one.into()])
+                        })
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+                    let hit = match cap {
+                        Some(c) => Some((c, ev.x, ev.y)),
+                        None => hit_target(tc, global, ev.x, ev.y),
+                    };
+                    let target = hit
+                        .map(|(e, _, _)| e)
+                        .or_else(|| get_obj(tc, global, "__diting_click_target"))
+                        .or_else(|| doc.and_then(|d| get_obj(tc, d, "activeElement")))
+                        .or_else(|| doc.and_then(|d| get_obj(tc, d, "body")));
+                    let Some(target) = target else {
+                        return;
+                    };
+                    let (ex, ey) = hit.map(|(_, hx, hy)| (hx, hy)).unwrap_or((ev.x, ev.y));
+                    let down = get_obj(tc, global, "__diting_mouse_down");
+                    let null_v = v8::null(tc);
+                    set_prop(tc, global, "__diting_mouse_down", null_v.into());
+                    if down.is_some_and(|d| get_bool(tc, d, "scrollbar")) {
+                        return;
+                    }
+                    hover_move(tc, global, hit.map(|(e, _, _)| e), ex, ey);
+                    press_active(tc, global, None);
+                    let fsc = frame_scope_of(tc, global, target);
+                    in_frame_scope(tc, global, fsc, |s, win| {
+                        if let Some(pu) = build_pointer_or_mouse_ev(
+                            s,
+                            global,
+                            true,
+                            "pointerup",
+                            true,
+                            true,
+                            true,
+                            win,
+                            ex,
+                            ey,
+                            ev.button_code,
+                            0,
+                            ev.click_count,
+                            ev.modifiers,
+                            None,
+                        ) {
+                            let _ = call_method(s, target, "dispatchEvent", &[pu.into()]);
+                        }
+                        if let Some(mu) = build_pointer_or_mouse_ev(
+                            s,
+                            global,
+                            false,
+                            "mouseup",
+                            true,
+                            true,
+                            false,
+                            win,
+                            ex,
+                            ey,
+                            ev.button_code,
+                            0,
+                            ev.click_count,
+                            ev.modifiers,
+                            None,
+                        ) {
+                            let _ = call_method(s, target, "dispatchEvent", &[mu.into()]);
+                        }
+                        let rd = get_obj(s, global, "__diting_range_down");
+                        let nv = v8::null(s);
+                        set_prop(s, global, "__diting_range_down", nv.into());
+                        if let Some(rd) = rd {
+                            if let Some(rel) = get_obj(s, rd, "el") {
+                                let old = get_str_opt(s, rd, "old").unwrap_or_default();
+                                let cur = get_str_opt(s, rel, "value").unwrap_or_default();
+                                if cur != old {
+                                    if let Some(ev_ctor) = get_fn(s, global, "Event") {
+                                        let kv = s_val(s, "change");
+                                        let init = v8::Object::new(s);
+                                        let tv = v8::Boolean::new(s, true);
+                                        set_prop(s, init, "bubbles", tv.into());
+                                        if let Some(cev) =
+                                            ev_ctor.new_instance(s, &[kv.into(), init.into()])
+                                        {
+                                            let _ =
+                                                call_method(s, rel, "dispatchEvent", &[cev.into()]);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let Some(down) = down else {
+                            return;
+                        };
+                        let down_btn = get_prop(s, down, "button")
+                            .and_then(|v| v.int32_value(s))
+                            .unwrap_or(-1);
+                        if down_btn != ev.button_code as i32 {
+                            return;
+                        }
+                        let mut click_target = get_obj(s, down, "target");
+                        while let Some(ct) = click_target {
+                            if ct.same_value(target.into())
+                                || call_method(s, ct, "contains", &[target.into()])
+                                    .is_some_and(|v| v.boolean_value(s))
+                            {
+                                break;
+                            }
+                            click_target = get_obj(s, ct, "parentElement");
+                        }
+                        let Some(click_target) = click_target else {
+                            return;
+                        };
+                        if ev.button_code != 0 {
+                            if let Some(aux) = build_pointer_or_mouse_ev(
+                                s,
+                                global,
+                                false,
+                                "auxclick",
+                                true,
+                                true,
+                                true,
+                                win,
+                                ex,
+                                ey,
+                                ev.button_code,
+                                0,
+                                ev.click_count,
+                                ev.modifiers,
+                                None,
+                            ) {
+                                let _ =
+                                    call_method(s, click_target, "dispatchEvent", &[aux.into()]);
+                            }
+                            return;
+                        }
+                        if let Some(click) = build_pointer_or_mouse_ev(
+                            s,
+                            global,
+                            false,
+                            "click",
+                            true,
+                            true,
+                            false,
+                            win,
+                            ex,
+                            ey,
+                            0,
+                            0,
+                            ev.click_count,
+                            ev.modifiers,
+                            None,
+                        ) {
+                            if let Some(dt) = get_fn(s, global, "__diting_dispatchTrustedClick") {
+                                let multi = v8::Boolean::new(s, ev.click_count >= 3);
+                                let _ = dt.call(
+                                    s,
+                                    global.into(),
+                                    &[click_target.into(), click.into(), multi.into()],
+                                );
+                            } else {
+                                let _ =
+                                    call_method(s, click_target, "dispatchEvent", &[click.into()]);
+                            }
+                        }
+                        if ev.click_count == 2 {
+                            if let Some(dbl) = build_pointer_or_mouse_ev(
+                                s,
+                                global,
+                                false,
+                                "dblclick",
+                                true,
+                                true,
+                                false,
+                                win,
+                                ex,
+                                ey,
+                                0,
+                                0,
+                                2,
+                                ev.modifiers,
+                                None,
+                            ) {
+                                let _ =
+                                    call_method(s, click_target, "dispatchEvent", &[dbl.into()]);
+                            }
+                        }
+                    });
+                    if cap.is_some() {
+                        if let Some(rel_fn) = get_fn(tc, global, "__diting_pointerCaptureRelease") {
+                            let one = v8::Integer::new(tc, 1);
+                            let _ = rel_fn.call(tc, global.into(), &[one.into()]);
+                        }
+                    }
+                }
+            }
+            if tc.has_caught() {
+                tc.reset();
+            }
+        });
+        let fired = self.disarm_watchdog(token);
+        if fired {
+            return Err("mouse event timed out".to_string());
+        }
+        Ok(())
+    }
+}

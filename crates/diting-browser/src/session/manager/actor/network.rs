@@ -10,7 +10,7 @@ use super::super::super::commands::{
     NavigateCdpReply, PageNavigation, SameDocumentKind, SessionCommand, SessionEvent,
     SessionNavResponse,
 };
-use super::super::super::interact::{merge_dom_candidates, DOM_MEDIA_SCRIPT};
+use super::super::super::interact::merge_dom_candidates;
 use super::SessionActor;
 
 /// A script-initiated request older than this is not "slow", it is hung —
@@ -454,11 +454,7 @@ impl SessionActor {
             // loading), so they cannot surface in the
             // network log — collect their DOM sources and
             // merge them in as candidates.
-            let dom = page
-                .evaluate_with_timeout(DOM_MEDIA_SCRIPT, crate::page::INTERACTION_EVAL_TIMEOUT)
-                .as_str()
-                .unwrap_or("[]")
-                .to_string();
+            let dom = page.inner.probe_dom_media_candidates();
             let events = &record.events;
             let mut media = crate::har::media_entries(events);
             merge_dom_candidates(&mut media, &dom);

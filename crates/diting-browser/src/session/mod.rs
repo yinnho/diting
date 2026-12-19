@@ -28,9 +28,7 @@ pub use commands::{
     CallOnRequest, CdpCookieOp, EmulateOp, HandleParts, InspectorHandle, PageOp, SameDocumentKind,
     ScrollDirection, SessionCommand, SessionEvent,
 };
-pub(crate) use interact::{
-    mouse_button_code, mouse_button_mask, mouse_down_js, mouse_move_js, mouse_up_js, INPUT_HELPERS,
-};
+pub(crate) use interact::{mouse_button_code, mouse_button_mask};
 pub(crate) use manager::{
     close_session_and_wait, pause_eval, send_command, send_command_readonly, send_screenshot,
     to_cdp_cookie, wait_cooperative,

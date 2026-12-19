@@ -63,10 +63,16 @@ pub use wiring::MarkdownStyle;
 mod persona;
 // ES module fetch and evaluation. The raw script entry stays in this file.
 mod module_eval;
-// Native V8 parser subresource boot & paint-demanded CSS background-image loader.
+// Native V8 parser subresource boot, CSS bg/font demand loader, rendered text,
+// media probes, and session interaction executors.
 mod css_bg_load;
+mod interactive_state;
+mod media_probe;
+mod native_interact;
+mod native_mouse;
 mod rendered_text;
 mod subresource_boot;
+pub use native_mouse::{NativeMouseEvent, NativeMouseKind};
 
 mod snapshot_blob {
     include!(concat!(env!("OUT_DIR"), "/snapshot_blob.rs"));

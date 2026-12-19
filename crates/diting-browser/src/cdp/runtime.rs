@@ -79,12 +79,12 @@ use diting::diting_js::runtime::{EvalOutcome, ExceptionInfo, RemoteObjectInfo};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use super::input_extra::helpers::{mouse_down_js, mouse_move_js, mouse_up_js, INPUT_HELPERS};
 use super::objects;
 use super::session_msg;
 use super::Failure;
 use crate::session::{
-    mouse_button_code, mouse_button_mask, mouse_down_js, mouse_move_js, mouse_up_js, send_command,
-    CallOnRequest, HandleParts, SessionCommand, INPUT_HELPERS,
+    mouse_button_code, mouse_button_mask, send_command, CallOnRequest, HandleParts, SessionCommand,
 };
 
 use super::params::{

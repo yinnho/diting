@@ -7,9 +7,10 @@ use std::time::UNIX_EPOCH;
 
 use serde_json::{json, Value};
 
+use super::input_extra::helpers::INPUT_HELPERS;
 use super::params::{number, string};
 use super::{ack, page_of_mut, Failure, Out, SharedHub};
-use crate::session::{send_command, SessionCommand, INPUT_HELPERS};
+use crate::session::{send_command, SessionCommand};
 
 const CDP_DRAG_HELPERS: &str = r#"
 (function() {

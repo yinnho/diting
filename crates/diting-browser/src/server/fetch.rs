@@ -6,9 +6,7 @@
 use super::browser::{inject_cookies, run_on_local_runtime};
 use super::challenge::{maybe_bypass_byte_waf, maybe_bypass_challenge, ride_out_challenges};
 use super::fetch_documents::{binary_document_text, embedded_documents_text};
-use super::fetch_facts::{
-    media_from_eval, parse_layout_facts, prefetch_resource_facts, MEDIA_PROBE,
-};
+use super::fetch_facts::{parse_layout_facts, prefetch_resource_facts};
 use super::route_fallback::{
     effective_nav_ceiling_ms, nav_deadline_hit_before_commit, navigation_uses_direct,
     note_direct_navigation_outcome, note_proxy_hosts, proxy_retry_pair, remaining_retry_nav_ms,
@@ -749,7 +747,7 @@ pub fn do_fetch_with_prefetch(
             // attributes cover images that never fired, srcset keeps only
             // its first candidate, video/audio carry sources + poster.
             // Research loops get body + asset leads in a single /fetch.
-            let media = media_from_eval(page.evaluate(MEDIA_PROBE));
+            let media = crate::render::finalize_media(page.inner.probe_media_urls());
 
             // The `resources:true` pass (#279): fetch the subresource bodies
             // through the same bounded machinery the screenshot path uses,
