@@ -689,18 +689,6 @@ pub(crate) fn wm_get_obj<'s>(
     wm_get(scope, wm, key).and_then(as_obj)
 }
 
-/// Check `wm.has(key)` on a JS `WeakMap`.
-#[inline]
-pub(crate) fn wm_has(
-    scope: &mut v8::PinScope<'_, '_>,
-    wm: Local<'_, v8::Object>,
-    key: Local<'_, v8::Value>,
-) -> bool {
-    prop_fn(scope, wm, "has")
-        .and_then(|f| f.call(scope, wm.into(), &[key]))
-        .is_some_and(|v| v.boolean_value(scope))
-}
-
 /// Wrap `global[ctor_name].prototype[method_name]` with a native callback receiving
 /// the original function's patch-slot index as `i32` data.
 pub(crate) fn wrap_proto_method(

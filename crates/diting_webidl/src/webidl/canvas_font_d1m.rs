@@ -1,5 +1,5 @@
 //! Phase D1m-1: Native Canvas 2D `font` shorthand parser (`_ditingParseFont`)
-//! and per-context WeakMap `_dFontSlots` (Chrome 145/157 k117a–k semantics).
+//! and per-context private slot `PRIV_C2D_FONT` (Chrome 145/157 k117a–k semantics).
 //!
 //! Replaces: `canvas_font.js`
 
@@ -8,8 +8,9 @@ use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnVal
 use super::blob_form_d1e::{call_method, set_prop, v8_str};
 use super::dom_shims_d1c::install_hidden_val;
 use super::finalize_window::make_native_fn;
-use super::tail_dom_canvas::new_wm;
 use super::v8_util::prop_f64;
+
+pub(super) const PRIV_C2D_FONT: &[u8] = b"diting#c2d_font";
 
 crate::webidl::v8_util::ext_refs!(cb_diting_parse_font);
 
@@ -923,8 +924,6 @@ unsafe extern "C" fn cb_diting_parse_font(info: *const FunctionCallbackInfo) {
 }
 
 pub fn install_canvas_font(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
-    let wm = new_wm(scope, global).unwrap();
     let f = make_native_fn(scope, cb_diting_parse_font, "_ditingParseFont", 1, None).unwrap();
-    install_hidden_val(scope, global, "_dFontSlots", wm.into());
     install_hidden_val(scope, global, "_ditingParseFont", f.into());
 }

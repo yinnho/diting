@@ -7,12 +7,13 @@ use super::convert::{
     illegal_invocation as illegal, throw_dom_exception, throw_type_error as fail,
 };
 use super::finalize::{obj_helpers, ObjHelpers};
-use super::finalize_window::{
-    define_accessor as raw_define_accessor, make_native_fn, wm_set, RawCb,
-};
+use super::finalize_window::{define_accessor as raw_define_accessor, make_native_fn, RawCb};
 use super::htmlelement_api::{get_own_desc, has_own};
 use super::tail_media_css::def_slot_lazy;
-use super::v8_util::{ctx_obj, read_slot_arr, read_slot_obj, rejected_promise, webidl_cb};
+use super::v8_util::{
+    ctx_obj, priv_get_obj, priv_get_val_obj, priv_set_val, read_slot_arr, read_slot_obj,
+    rejected_promise, webidl_cb,
+};
 use super::value_families::{
     define_method_on as raw_define_method_on, is_instance_of_global,
     require_args as raw_require_args,
@@ -136,19 +137,21 @@ pub(super) fn check_obj(scope: &mut v8::PinScope<'_, '_>, this: Local<v8::Value>
     true
 }
 
+const PRIV_TAIL_BAG: &[u8] = b"diting#tail_bag";
+
 pub(super) fn get_or_init_bag<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    wm: Local<v8::Object>,
+    _wm: Local<v8::Object>,
     this: Local<v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
-    if let Some(o) = wm_get_obj(scope, wm, this) {
+    if let Some(o) = priv_get_val_obj(scope, this, PRIV_TAIL_BAG) {
         return Some(o);
     }
     let bag = v8::Object::new(scope);
     let (h, v) = (obj_create_null(scope)?, obj_create_null(scope)?);
     set_prop(scope, bag, "h", h.into());
     set_prop(scope, bag, "v", v.into());
-    wm_set(scope, wm, this, bag.into());
+    priv_set_val(scope, this, PRIV_TAIL_BAG, bag.into());
     Some(bag)
 }
 
@@ -638,10 +641,7 @@ fn need_an_state<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     this: Local<v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    let global = scope.get_current_context().global(scope);
-    if let Some(o) =
-        get_obj(scope, global, "__diting_anState").and_then(|wm| wm_get_obj(scope, wm, this.into()))
-    {
+    if let Some(o) = priv_get_obj(scope, this, super::audio_nodes_d1n::PRIV_AN_STATE) {
         return Some(o);
     }
     illegal(scope);

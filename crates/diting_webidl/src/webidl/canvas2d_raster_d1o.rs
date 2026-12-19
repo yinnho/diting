@@ -5,10 +5,14 @@ use std::cell::Cell;
 use v8::Local;
 
 use super::blob_form_d1e::{get_prop, set_prop, v8_str};
-use super::finalize_window::{wm_get, wm_set};
-use super::v8_util::{as_obj, idx_arr, idx_f64, idx_obj, prop_arr, prop_bool, prop_fn, prop_obj};
+use super::canvas_api::PRIV_C2D_ATTR;
+use super::canvas_font_d1m::PRIV_C2D_FONT;
+use super::v8_util::{
+    as_obj, idx_arr, idx_f64, idx_obj, priv_get_obj, priv_set, prop_arr, prop_bool, prop_fn,
+};
 
 pub(super) const MAX_C2D_BYTES: usize = 128 * 1024 * 1024;
+const PRIV_C2D_ST: &[u8] = b"diting#c2d_st";
 
 /// Exact ECMAScript `Math.round(n)`.
 #[inline]
@@ -26,16 +30,15 @@ pub(super) fn js_round(n: f64) -> f64 {
 
 pub(super) fn c2d_state<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     ctx: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    let wm = prop_obj(scope, global, "__diting_c2d_wm")?;
-    wm_get(scope, wm, ctx.into()).and_then(as_obj)
+    priv_get_obj(scope, ctx, PRIV_C2D_ST)
 }
 
 pub(super) fn init_c2d_state(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     ctx: Local<'_, v8::Object>,
     w: i32,
     h: i32,
@@ -67,17 +70,12 @@ pub(super) fn init_c2d_state(
     let stack = v8::Array::new(scope, 0);
     set_prop(scope, st, "stack", stack.into());
 
-    if let Some(wm) = prop_obj(scope, global, "__diting_c2d_wm") {
-        wm_set(scope, wm, ctx.into(), st.into());
+    priv_set(scope, ctx, PRIV_C2D_ST, st.into());
+    if let Some(attr_st) = priv_get_obj(scope, ctx, PRIV_C2D_ATTR) {
+        super::canvas_api::fill_state_defaults(scope, attr_st);
     }
-    if let Some(attr_wm) = prop_obj(scope, global, "__diting_c2d_attr_wm") {
-        if let Some(attr_st) = wm_get(scope, attr_wm, ctx.into()).and_then(as_obj) {
-            super::canvas_api::fill_state_defaults(scope, attr_st);
-        }
-    }
-    if let Some(font_wm) = prop_obj(scope, global, "_dFontSlots") {
-        let _ = super::blob_form_d1e::call_method(scope, font_wm, "delete", &[ctx.into()]);
-    }
+    let undef = v8::undefined(scope);
+    priv_set(scope, ctx, PRIV_C2D_FONT, undef.into());
 
     let blk = v8_str(scope, "#000000");
     let one = v8::Number::new(scope, 1.0);

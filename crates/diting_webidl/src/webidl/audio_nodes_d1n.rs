@@ -4,17 +4,18 @@
 use super::blob_form_d1e::{get_prop, set_prop, v8_str};
 use super::finalize_window::{make_native_fn, read_patch_slot, wm_get, wm_set};
 use super::v8_util::{
-    as_arr, as_obj, idx_i32, prop_arr, prop_f64, prop_fn, prop_obj, prop_u32, webidl_cb,
+    as_arr, as_obj, idx_i32, priv_set, prop_arr, prop_f64, prop_fn, prop_obj, prop_u32, webidl_cb,
 };
 use super::value_families::{call_method, object_create, reflect_construct};
 use v8::{Local, PropertyAttribute};
 
+pub(super) const PRIV_AN_STATE: &[u8] = b"diting#an_state";
+
 // Shared Audio state array indices (stored in patch slot):
-// 0: _anState (WeakMap)
+// 0: unused (AudioNode state migrated to PRIV_AN_STATE)
 // 1: _abBag (WeakMap)
 // 2: _ctxBagMap (WeakMap)
 // 3: _oacEvBuf (WeakMap)
-pub(super) const ST_AN_STATE: u32 = 0;
 pub(super) const ST_AB_BAG: u32 = 1;
 pub(super) const ST_CTX_BAG: u32 = 2;
 pub(super) const ST_OAC_EV_BUF: u32 = 3;
@@ -235,9 +236,8 @@ pub(super) fn make_audio_node<'s>(
             set_prop(scope, o, k, v);
         }
     }
-    if let Some(an_wm) = st_wm(scope, slot_val, ST_AN_STATE) {
-        wm_set(scope, an_wm, o.into(), st.into());
-    }
+    let _ = slot_val;
+    priv_set(scope, o, PRIV_AN_STATE, st.into());
     Some(o)
 }
 

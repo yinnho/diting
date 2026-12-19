@@ -7,21 +7,23 @@
 //!   (`getLineDash`, `setLineDash`, `isContextLost`, `getContextAttributes`,
 //!   `drawFocusIfNeeded`, `reset`, `roundRect`).
 
+use super::canvas_font_d1m::PRIV_C2D_FONT;
 use super::convert::throw_range_error;
 use super::convert::{
     boolean, dom_string, double, fail, illegal_invocation, sequence, throw_dom_exception,
 };
 use super::finalize::{get_proto, obj_helpers};
-use super::finalize_window::{
-    alloc_patch_slot, define_accessor, make_native_fn, new_weak_map, read_patch_slot, wm_get,
-    wm_set,
-};
-use super::v8_util::{as_arr, as_obj, idx_obj, idx_u32, istr, webidl_cb};
+use super::finalize_window::{alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot};
+use super::v8_util::{as_arr, as_obj, istr, priv_get_obj, priv_set, webidl_cb};
 use super::value_families::{
     build_iface, call_method, define_method_on, is_instance_of_global, object_create, require_args,
     seal_iface,
 };
 use v8::{Local, Name};
+
+const PRIV_C2D_GRAD: &[u8] = b"diting#c2d_grad";
+const PRIV_C2D_PAT: &[u8] = b"diting#c2d_pat";
+pub(super) const PRIV_C2D_ATTR: &[u8] = b"diting#c2d_attr";
 
 crate::webidl::v8_util::ext_refs!(=>
     cb_canvas_illegal_ctor, cb_gradient_add_stop, cb_ctx_linear_grad, cb_ctx_radial_grad,
@@ -109,11 +111,7 @@ fn is_valid_color(scope: &mut v8::PinScope<'_, '_>, raw: &str) -> bool {
 }
 
 webidl_cb!(fn cb_gradient_add_stop(scope, args) {
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(g) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
+    let Some(g) = priv_get_obj(scope, args.this(), PRIV_C2D_GRAD) else {
         illegal_invocation(scope);
         return;
     };
@@ -159,13 +157,11 @@ webidl_cb!(fn cb_gradient_add_stop(scope, args) {
 
 fn make_gradient<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    data_slot: Local<'_, v8::Value>,
+    proto_slot: Local<'_, v8::Value>,
     kind: &str,
     nums: &[f64],
 ) -> Option<Local<'s, v8::Value>> {
-    let data = as_arr(read_patch_slot(scope, data_slot)?)?;
-    let proto = as_obj(data.get_index(scope, 0)?)?;
-    let wm = as_obj(data.get_index(scope, 1)?)?;
+    let proto = as_obj(read_patch_slot(scope, proto_slot)?)?;
     let g = object_create(scope, proto)?;
     let st = v8::Object::new(scope);
     let kk = istr(scope, b"kind");
@@ -182,7 +178,7 @@ fn make_gradient<'s>(
     );
     let _ = st.set(scope, vk.into(), vals.into());
     let _ = st.set(scope, sk.into(), v8::Array::new(scope, 0).into());
-    wm_set(scope, wm, g.into(), st.into());
+    priv_set(scope, g, PRIV_C2D_GRAD, st.into());
     Some(g.into())
 }
 
@@ -349,10 +345,7 @@ webidl_cb!(fn cb_ctx_create_pattern(scope, args, mut rv) {
         }
     }
 
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let (Some(proto), Some(wm)) = (idx_obj(scope, data, 0), idx_obj(scope, data, 1)) else {
+    let Some(proto) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
         return;
     };
     let Some(p) = object_create(scope, proto) else {
@@ -369,16 +362,12 @@ webidl_cb!(fn cb_ctx_create_pattern(scope, args, mut rv) {
         v8::String::new(scope, &rep_str).unwrap().into(),
     );
     let _ = st.set(scope, tk.into(), v8::null(scope).into());
-    wm_set(scope, wm, p.into(), st.into());
+    priv_set(scope, p, PRIV_C2D_PAT, st.into());
     rv.set(p.into());
 });
 
 webidl_cb!(fn cb_pattern_set_transform(scope, args) {
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
+    let Some(st) = priv_get_obj(scope, args.this(), PRIV_C2D_PAT) else {
         illegal_invocation(scope);
         return;
     };
@@ -466,18 +455,17 @@ pub(super) fn fill_state_defaults(scope: &mut v8::PinScope<'_, '_>, s: Local<v8:
 
 fn get_or_init_ctx_state<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    wm: Local<'_, v8::Object>,
     this: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
     if !check_ctx_receiver(scope, this) {
         return None;
     }
-    if let Some(existing) = wm_get(scope, wm, this.into()).and_then(as_obj) {
+    if let Some(existing) = priv_get_obj(scope, this, PRIV_C2D_ATTR) {
         return Some(existing);
     }
     let s = v8::Object::new(scope);
     fill_state_defaults(scope, s);
-    wm_set(scope, wm, this.into(), s.into());
+    priv_set(scope, this, PRIV_C2D_ATTR, s.into());
     Some(s)
 }
 
@@ -545,20 +533,12 @@ fn is_valid_filter(s: &str) -> bool {
 }
 
 webidl_cb!(fn cb_ctx_state_get(scope, args, mut rv) {
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(wm) = idx_obj(scope, data, 0) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let idx = idx_u32(scope, data, 1).unwrap_or(0) as usize;
+    let idx = args.data().uint32_value(scope).unwrap_or(u32::MAX) as usize;
     let Some(&name) = STATE_ATTRS.get(idx) else {
         illegal_invocation(scope);
         return;
     };
-    let Some(st) = get_or_init_ctx_state(scope, wm, args.this()) else {
+    let Some(st) = get_or_init_ctx_state(scope, args.this()) else {
         return;
     };
     let k = v8::String::new(scope, name).unwrap();
@@ -605,20 +585,12 @@ fn enum_allowed(name: &str) -> Option<&'static [&'static str]> {
 }
 
 webidl_cb!(fn cb_ctx_state_set(scope, args) {
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(wm) = idx_obj(scope, data, 0) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let idx = idx_u32(scope, data, 1).unwrap_or(0) as usize;
+    let idx = args.data().uint32_value(scope).unwrap_or(u32::MAX) as usize;
     let Some(&name) = STATE_ATTRS.get(idx) else {
         illegal_invocation(scope);
         return;
     };
-    let Some(st) = get_or_init_ctx_state(scope, wm, args.this()) else {
+    let Some(st) = get_or_init_ctx_state(scope, args.this()) else {
         return;
     };
     let v = args.get(0);
@@ -696,11 +668,7 @@ webidl_cb!(fn cb_ctx_state_set(scope, args) {
 });
 
 webidl_cb!(fn cb_ctx_get_line_dash(scope, args, mut rv) {
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(st) = get_or_init_ctx_state(scope, wm, args.this()) else {
+    let Some(st) = get_or_init_ctx_state(scope, args.this()) else {
         return;
     };
     let lk = istr(scope, b"lineDash");
@@ -716,11 +684,7 @@ webidl_cb!(fn cb_ctx_get_line_dash(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_ctx_set_line_dash(scope, args) {
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(st) = get_or_init_ctx_state(scope, wm, args.this()) else {
+    let Some(st) = get_or_init_ctx_state(scope, args.this()) else {
         return;
     };
     const PRE: &str = "Failed to execute 'setLineDash' on 'CanvasRenderingContext2D'";
@@ -801,22 +765,15 @@ webidl_cb!(fn cb_ctx_draw_focus(scope, args) {
 });
 
 webidl_cb!(fn cb_ctx_reset(scope, args) {
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        illegal_invocation(scope);
-        return;
-    };
     let this = args.this();
-    let Some(st) = get_or_init_ctx_state(scope, wm, this) else {
+    let Some(st) = get_or_init_ctx_state(scope, this) else {
         return;
     };
     fill_state_defaults(scope, st);
 
     let global = scope.get_current_context().global(scope);
-    if let Some(font_wm) =
-        super::blob_form_d1e::get_prop(scope, global, "_dFontSlots").and_then(as_obj)
-    {
-        let _ = call_method(scope, font_wm, "delete", &[this.into()]);
-    }
+    let undef = v8::undefined(scope);
+    priv_set(scope, this, PRIV_C2D_FONT, undef.into());
     if let Some(c2d_st) = super::canvas2d_raster_d1o::c2d_state(scope, global, this) {
         if let Some(ab) = super::blob_form_d1e::get_prop(scope, c2d_st, "ab")
             .and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())
@@ -1007,7 +964,7 @@ pub fn install_canvas_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
     };
 
     // CanvasGradient & gradient factories
-    if let Some(grads) = new_weak_map(scope, global) {
+    {
         let zero: Local<v8::Value> = v8::Integer::new(scope, 0).into();
         if let Some((ctor_obj, gp)) = build_iface(
             scope,
@@ -1017,21 +974,10 @@ pub fn install_canvas_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
             cb_canvas_illegal_ctor,
             Some(zero),
         ) {
-            let gslot = alloc_patch_slot(scope, global, grads.into());
-            define_method_on(
-                scope,
-                gp,
-                "addColorStop",
-                2,
-                cb_gradient_add_stop,
-                Some(gslot),
-            );
+            define_method_on(scope, gp, "addColorStop", 2, cb_gradient_add_stop, None);
             seal_iface(scope, ctor_obj, gp);
 
-            let pair = v8::Array::new(scope, 2);
-            pair.set_index(scope, 0, gp.into());
-            pair.set_index(scope, 1, grads.into());
-            let pslot = alloc_patch_slot(scope, global, pair.into());
+            let pslot = alloc_patch_slot(scope, global, gp.into());
             define_method_on(
                 scope,
                 ctx_proto,
@@ -1060,7 +1006,7 @@ pub fn install_canvas_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
     }
 
     // CanvasPattern & createPattern
-    if let Some(pats) = new_weak_map(scope, global) {
+    {
         let one: Local<v8::Value> = v8::Integer::new(scope, 1).into();
         if let Some((ctor_obj, pp)) = build_iface(
             scope,
@@ -1070,21 +1016,10 @@ pub fn install_canvas_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
             cb_canvas_illegal_ctor,
             Some(one),
         ) {
-            let pslot = alloc_patch_slot(scope, global, pats.into());
-            define_method_on(
-                scope,
-                pp,
-                "setTransform",
-                0,
-                cb_pattern_set_transform,
-                Some(pslot),
-            );
+            define_method_on(scope, pp, "setTransform", 0, cb_pattern_set_transform, None);
             seal_iface(scope, ctor_obj, pp);
 
-            let pair = v8::Array::new(scope, 2);
-            pair.set_index(scope, 0, pp.into());
-            pair.set_index(scope, 1, pats.into());
-            let mk_slot = alloc_patch_slot(scope, global, pair.into());
+            let mk_slot = alloc_patch_slot(scope, global, pp.into());
             define_method_on(
                 scope,
                 ctx_proto,
@@ -1097,60 +1032,48 @@ pub fn install_canvas_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
     }
 
     // CanvasRenderingContext2D state accessors & methods
-    if let Some(state_wm) = new_weak_map(scope, global) {
-        super::dom_shims_d1c::install_hidden_val(
-            scope,
-            global,
-            "__diting_c2d_attr_wm",
-            state_wm.into(),
-        );
-        for (i, &name) in STATE_ATTRS.iter().enumerate() {
-            let pair = v8::Array::new(scope, 2);
-            pair.set_index(scope, 0, state_wm.into());
-            pair.set_index(scope, 1, v8::Integer::new(scope, i as i32).into());
-            let slot = alloc_patch_slot(scope, global, pair.into());
-            let gname = format!("get {name}");
-            let sname = format!("set {name}");
-            let gf = make_native_fn(scope, cb_ctx_state_get, &gname, 0, Some(slot));
-            let sf = make_native_fn(scope, cb_ctx_state_set, &sname, 1, Some(slot));
-            let fk: Local<Name> = v8::String::new(scope, name).unwrap().into();
-            define_accessor(scope, &h, ctx_proto, fk, gf, sf, true, true);
-        }
-        let wm_slot = alloc_patch_slot(scope, global, state_wm.into());
-        define_method_on(
-            scope,
-            ctx_proto,
-            "getLineDash",
-            0,
-            cb_ctx_get_line_dash,
-            Some(wm_slot),
-        );
-        define_method_on(
-            scope,
-            ctx_proto,
-            "setLineDash",
-            1,
-            cb_ctx_set_line_dash,
-            Some(wm_slot),
-        );
-        define_method_on(scope, ctx_proto, "isContextLost", 0, cb_ctx_is_lost, None);
-        define_method_on(
-            scope,
-            ctx_proto,
-            "getContextAttributes",
-            0,
-            cb_ctx_get_attrs,
-            None,
-        );
-        define_method_on(
-            scope,
-            ctx_proto,
-            "drawFocusIfNeeded",
-            1,
-            cb_ctx_draw_focus,
-            None,
-        );
-        define_method_on(scope, ctx_proto, "reset", 0, cb_ctx_reset, Some(wm_slot));
-        define_method_on(scope, ctx_proto, "roundRect", 4, cb_ctx_round_rect, None);
+    for (i, &name) in STATE_ATTRS.iter().enumerate() {
+        let idx_v: Local<v8::Value> = v8::Integer::new(scope, i as i32).into();
+        let gname = format!("get {name}");
+        let sname = format!("set {name}");
+        let gf = make_native_fn(scope, cb_ctx_state_get, &gname, 0, Some(idx_v));
+        let sf = make_native_fn(scope, cb_ctx_state_set, &sname, 1, Some(idx_v));
+        let fk: Local<Name> = v8::String::new(scope, name).unwrap().into();
+        define_accessor(scope, &h, ctx_proto, fk, gf, sf, true, true);
     }
+    define_method_on(
+        scope,
+        ctx_proto,
+        "getLineDash",
+        0,
+        cb_ctx_get_line_dash,
+        None,
+    );
+    define_method_on(
+        scope,
+        ctx_proto,
+        "setLineDash",
+        1,
+        cb_ctx_set_line_dash,
+        None,
+    );
+    define_method_on(scope, ctx_proto, "isContextLost", 0, cb_ctx_is_lost, None);
+    define_method_on(
+        scope,
+        ctx_proto,
+        "getContextAttributes",
+        0,
+        cb_ctx_get_attrs,
+        None,
+    );
+    define_method_on(
+        scope,
+        ctx_proto,
+        "drawFocusIfNeeded",
+        1,
+        cb_ctx_draw_focus,
+        None,
+    );
+    define_method_on(scope, ctx_proto, "reset", 0, cb_ctx_reset, None);
+    define_method_on(scope, ctx_proto, "roundRect", 4, cb_ctx_round_rect, None);
 }

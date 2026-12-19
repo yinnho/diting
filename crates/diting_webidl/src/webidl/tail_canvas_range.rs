@@ -5,13 +5,12 @@ use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str}
 use super::convert::{
     illegal_invocation as illegal, throw_dom_exception, throw_type_error as fail,
 };
-use super::finalize_window::{wm_get, wm_set};
 use super::tail_dom_canvas::{
-    alloc_patch_slot, as_obj, check_brand, check_obj, def_attr_rw, def_m_i32,
-    def_method_if_missing, get_fn, get_obj, install_on_handlers, new_global, new_wm,
-    obj_create_proto, proto_of, require_args, seat_after, seat_proto_str, to_number_or_fail,
+    as_obj, check_brand, check_obj, def_attr_rw, def_m_i32, def_method_if_missing, get_fn, get_obj,
+    install_on_handlers, new_global, obj_create_proto, proto_of, require_args, seat_after,
+    seat_proto_str, to_number_or_fail,
 };
-use super::v8_util::{read_slot_obj, webidl_cb};
+use super::v8_util::{priv_get, priv_set, webidl_cb};
 use super::value_families::is_instance_of_global;
 use v8::Local;
 
@@ -408,23 +407,21 @@ webidl_cb!(fn cb_create_value_range(scope, global, args, mut rv) {
     rv.set(r.into());
 });
 
-// Data = (dead_wm_slot << 2) | op: 0=disconnect, 1=getBoundingClientRect, 2=getClientRects
+const PRIV_OR_DEAD: &[u8] = b"diting#or_dead";
+
+// Data = op: 0=disconnect, 1=getBoundingClientRect, 2=getClientRects
 webidl_cb!(fn cb_opaque_method(scope, global, args, mut rv) {
     let this = args.this();
     if !check_brand(scope, global, this.into(), "OpaqueRange") {
         return;
     }
-    let packed = args.data().int32_value(scope).unwrap_or(0);
-    let dslot = packed >> 2;
-    match packed & 3 {
+    match args.data().int32_value(scope).unwrap_or(-1) {
         0 => {
             let z = v8::Integer::new(scope, 0);
             set_prop(scope, this, "_so", z.into());
             set_prop(scope, this, "_eo", z.into());
-            if let Some(wm) = read_slot_obj(scope, global, dslot) {
-                let tv = v8::Boolean::new(scope, true);
-                wm_set(scope, wm, this.into(), tv.into());
-            }
+            let tv = v8::Boolean::new(scope, true);
+            priv_set(scope, this, PRIV_OR_DEAD, tv.into());
         }
         1 => {
             if let Some(r) = new_global(scope, global, "DOMRect", &[]) {
@@ -432,8 +429,7 @@ webidl_cb!(fn cb_opaque_method(scope, global, args, mut rv) {
             }
         }
         2 => {
-            let is_dead = read_slot_obj(scope, global, dslot)
-                .and_then(|wm| wm_get(scope, wm, this.into()))
+            let is_dead = priv_get(scope, this, PRIV_OR_DEAD)
                 .is_some_and(|v| v.boolean_value(scope));
             let rects = if is_dead {
                 v8::Array::new(scope, 0)
@@ -504,20 +500,17 @@ pub(super) fn install_tail_canvas_range(
         }
     }
     if let Some(orp) = proto_of(scope, global, "OpaqueRange") {
-        if let Some(dead_wm) = new_wm(scope, global) {
-            let dslot = alloc_patch_slot(scope, global, dead_wm.into());
-            for (op, name) in [
-                (0, "disconnect"),
-                (1, "getBoundingClientRect"),
-                (2, "getClientRects"),
-            ] {
-                def_m_i32(scope, orp, name, 0, cb_opaque_method, (dslot << 2) | op);
-            }
-            seat_proto_str(
-                scope,
-                orp,
-                "disconnect getBoundingClientRect getClientRects constructor",
-            );
+        for (op, name) in [
+            (0, "disconnect"),
+            (1, "getBoundingClientRect"),
+            (2, "getClientRects"),
+        ] {
+            def_m_i32(scope, orp, name, 0, cb_opaque_method, op);
         }
+        seat_proto_str(
+            scope,
+            orp,
+            "disconnect getBoundingClientRect getClientRects constructor",
+        );
     }
 }

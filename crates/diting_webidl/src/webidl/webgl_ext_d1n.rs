@@ -3,12 +3,10 @@
 
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
 use super::convert::throw_type_error;
-use super::finalize_window::{
-    alloc_patch_slot, make_native_fn, new_weak_map, read_patch_slot, wm_get, wm_set,
-};
-pub(super) use super::v8_util::wm_has;
+use super::finalize_window::make_native_fn;
 use super::v8_util::{
-    as_arr, as_obj, idx_obj, prop_bool, prop_fn, prop_i32, prop_obj, set_prop_bool, set_prop_i32,
+    as_arr, as_obj, idx_obj, priv_get, priv_get_obj, priv_get_val, priv_get_val_obj, priv_has_val,
+    priv_set, priv_set_val, prop_bool, prop_fn, prop_i32, prop_obj, set_prop_bool, set_prop_i32,
     webidl_cb,
 };
 use super::value_families::{
@@ -16,42 +14,25 @@ use super::value_families::{
 };
 use v8::{Local, PropertyAttribute};
 
-// Indices into the shared WebGL state array stored in a patch slot:
-pub(super) const ST_CANVAS_MAP: u32 = 0;
-pub(super) const ST_BASE_OF: u32 = 1;
-pub(super) const ST_COLOR_SPACE: u32 = 2;
-pub(super) const ST_ATTRS: u32 = 3;
-pub(super) const ST_XR_PROMISE: u32 = 4;
-pub(super) const ST_XST: u32 = 5;
-pub(super) const ST_GLX_VALL: u32 = 6;
-pub(super) const ST_GLX_QALL: u32 = 7;
-pub(super) const ST_SH_SRC: u32 = 8;
-pub(super) const ST_SH_COMPILED: u32 = 9;
-pub(super) const ST_OBJ_PROTOS: u32 = 10;
-pub(super) const ST_CE_SM: u32 = 11;
-pub(super) const ST_SH_TYPE: u32 = 12;
+pub(super) const PRIV_GL_CANVAS: &[u8] = b"diting#gl_canvas";
+pub(super) const PRIV_GL_ATTRS: &[u8] = b"diting#gl_attrs";
+pub(super) const PRIV_GL_CS: &[u8] = b"diting#gl_cs";
+pub(super) const PRIV_GL_XR: &[u8] = b"diting#gl_xr";
+pub(super) const PRIV_GL_XST: &[u8] = b"diting#gl_xst";
+pub(super) const PRIV_GL_SH_SRC: &[u8] = b"diting#gl_sh_src";
+pub(super) const PRIV_GL_SH_COMP: &[u8] = b"diting#gl_sh_comp";
+pub(super) const PRIV_GL_SH_TYPE: &[u8] = b"diting#gl_sh_type";
+const PRIV_GL_VALL: &[u8] = b"diting#gl_vall";
+const PRIV_GL_QALL: &[u8] = b"diting#gl_qall";
+const PRIV_GL_VACT: &[u8] = b"diting#gl_vact";
+const PRIV_GL_QACT: &[u8] = b"diting#gl_qact";
+const PRIV_GL_CE_SM: &[u8] = b"diting#gl_ce_sm";
+const PRIV_GL_OBJ_PROTOS: &[u8] = b"diting#gl_obj_protos";
 
 crate::webidl::v8_util::ext_refs!(=>
     cb_gl_ext_call, cb_gl_lose_timer, cb_gl_restore_timer, cb_gl_ce_ctor,
     cb_gl_ce_status_message,
 );
-
-pub(super) fn get_state<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    slot_val: Local<'_, v8::Value>,
-) -> Option<Local<'s, v8::Array>> {
-    let v = read_patch_slot(scope, slot_val)?;
-    as_arr(v)
-}
-
-pub(super) fn st_obj<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    st: Local<'_, v8::Array>,
-    idx: u32,
-) -> Option<Local<'s, v8::Object>> {
-    let v = st.get_index(scope, idx)?;
-    as_obj(v)
-}
 
 pub(super) fn new_global_instance<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -62,40 +43,13 @@ pub(super) fn new_global_instance<'s>(
     ctor.new_instance(scope, &[])
 }
 
-pub(super) fn ws_add(
-    scope: &mut v8::PinScope<'_, '_>,
-    ws: Local<'_, v8::Object>,
-    key: Local<'_, v8::Value>,
-) {
-    v8::tc_scope!(let tc, scope);
-    let _ = call_method(tc, ws, "add", &[key]);
-    if tc.has_caught() {
-        tc.reset();
-    }
-}
-
-pub(super) fn ws_delete(
-    scope: &mut v8::PinScope<'_, '_>,
-    ws: Local<'_, v8::Object>,
-    key: Local<'_, v8::Value>,
-) {
-    v8::tc_scope!(let tc, scope);
-    let _ = call_method(tc, ws, "delete", &[key]);
-    if tc.has_caught() {
-        tc.reset();
-    }
-}
-
 pub(super) fn gl_base<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    st: Local<'_, v8::Array>,
     this_val: Local<'s, v8::Value>,
 ) -> Local<'s, v8::Value> {
-    if let Some(base_of) = st_obj(scope, st, ST_BASE_OF) {
-        if let Some(b) = wm_get(scope, base_of, this_val) {
-            if !b.is_undefined() && !b.is_null() {
-                return b;
-            }
+    if let Some(obj) = as_obj(this_val) {
+        if let Some(unwrapped) = super::dispatch::unwrap_platform_proxy(scope, obj) {
+            return unwrapped.into();
         }
     }
     this_val
@@ -104,14 +58,10 @@ pub(super) fn gl_base<'s>(
 pub(super) fn gl_x_state<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
-    st: Local<'_, v8::Array>,
     base: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
-    let xst = st_obj(scope, st, ST_XST)?;
-    if let Some(existing) = wm_get(scope, xst, base) {
-        if let Some(obj) = as_obj(existing) {
-            return Some(obj);
-        }
+    if let Some(existing) = priv_get_val_obj(scope, base, PRIV_GL_XST) {
+        return Some(existing);
     }
     let s = v8::Object::new(scope);
     let zero = v8::Integer::new(scope, 0);
@@ -133,27 +83,19 @@ pub(super) fn gl_x_state<'s>(
     if let Some(en) = new_global_instance(scope, global, "Set") {
         set_prop(scope, s, "en", en.into());
     }
-    if let Some(va) = new_global_instance(scope, global, "WeakSet") {
-        set_prop(scope, s, "vAct", va.into());
-    }
-    if let Some(qa) = new_global_instance(scope, global, "WeakSet") {
-        set_prop(scope, s, "qAct", qa.into());
-    }
+    let v_tok = v8::Object::new(scope);
+    let q_tok = v8::Object::new(scope);
+    set_prop(scope, s, "vTok", v_tok.into());
+    set_prop(scope, s, "qTok", q_tok.into());
     let (mut vp_w, mut vp_h) = (300i32, 150i32);
-    if let Some(attrs) = st_obj(scope, st, ST_ATTRS)
-        .and_then(|m| wm_get(scope, m, base))
-        .and_then(as_obj)
-    {
+    if let Some(attrs) = priv_get_val_obj(scope, base, PRIV_GL_ATTRS) {
         if let Some(w) = prop_i32(scope, attrs, "_initVpW") {
             vp_w = w.clamp(0, 16384);
         }
         if let Some(h) = prop_i32(scope, attrs, "_initVpH") {
             vp_h = h.clamp(0, 16384);
         }
-    } else if let Some(c) = st_obj(scope, st, ST_CANVAS_MAP)
-        .and_then(|m| wm_get(scope, m, base))
-        .and_then(as_obj)
-    {
+    } else if let Some(c) = priv_get_val_obj(scope, base, PRIV_GL_CANVAS) {
         if let Some(w) = prop_i32(scope, c, "width") {
             vp_w = w.clamp(0, 16384);
         }
@@ -170,24 +112,28 @@ pub(super) fn gl_x_state<'s>(
     vp_arr.set_index(scope, 2, vw.into());
     vp_arr.set_index(scope, 3, vh.into());
     set_prop(scope, s, "vp", vp_arr.into());
-    wm_set(scope, xst, base, s.into());
+    priv_set_val(scope, base, PRIV_GL_XST, s.into());
     Some(s)
 }
 
 fn gl_obj_proto<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
-    st: Local<'_, v8::Array>,
     tag: &str,
 ) -> Option<Local<'s, v8::Object>> {
-    let protos = st_obj(scope, st, ST_OBJ_PROTOS)?;
-    let tk = v8_str(scope, tag);
-    if let Some(existing) = call_method(scope, protos, "get", &[tk.into()]) {
-        if let Some(obj) = as_obj(existing) {
-            return Some(obj);
+    let protos = match priv_get_obj(scope, global, PRIV_GL_OBJ_PROTOS) {
+        Some(m) => m,
+        None => {
+            let m = v8::Object::new(scope);
+            priv_set(scope, global, PRIV_GL_OBJ_PROTOS, m.into());
+            m
         }
+    };
+    if let Some(existing) = prop_obj(scope, protos, tag) {
+        return Some(existing);
     }
     let p = v8::Object::new(scope);
+    let tk = v8_str(scope, tag);
     let tag_sym: Local<v8::Name> = v8::Symbol::get_to_string_tag(scope).into();
     let _ = p.define_own_property(
         scope,
@@ -200,35 +146,33 @@ fn gl_obj_proto<'s>(
             let _ = p.set_prototype(scope, wgp.into());
         }
     }
-    let _ = call_method(scope, protos, "set", &[tk.into(), p.into()]);
+    set_prop(scope, protos, tag, p.into());
     Some(p)
 }
 
 fn gl_mint<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
-    st: Local<'_, v8::Array>,
     tag: &str,
-    ws_idx: u32,
+    priv_tag: &[u8],
 ) -> Option<Local<'s, v8::Object>> {
-    let p = gl_obj_proto(scope, global, st, tag)?;
+    let p = gl_obj_proto(scope, global, tag)?;
     let o = object_create(scope, p)?;
-    if let Some(ws) = st_obj(scope, st, ws_idx) {
-        ws_add(scope, ws, o.into());
-    }
+    let tv = v8::Boolean::new(scope, true);
+    priv_set(scope, o, priv_tag, tv.into());
     Some(o)
 }
 
 fn glx_check_type(
     scope: &mut v8::PinScope<'_, '_>,
     v: Local<'_, v8::Value>,
-    ws: Local<'_, v8::Object>,
+    priv_tag: &[u8],
     meth: &str,
     iface: &str,
     param: u32,
     tname: &str,
 ) -> bool {
-    if v.is_null() || v.is_undefined() || !v.is_object() || !wm_has(scope, ws, v) {
+    if !priv_has_val(scope, v, priv_tag) {
         let msg = format!(
             "Failed to execute '{meth}' on '{iface}': parameter {param} is not of type '{tname}'."
         );
@@ -256,7 +200,7 @@ fn set_err(scope: &mut v8::PinScope<'_, '_>, xst: Local<'_, v8::Object>, code: i
 }
 
 webidl_cb!(fn cb_gl_lose_timer(scope, global, args) {
-    let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+    let Some(pair) = as_arr(args.data()) else {
         return;
     };
     let Some(xst) = idx_obj(scope, pair, 0) else {
@@ -281,7 +225,7 @@ webidl_cb!(fn cb_gl_lose_timer(scope, global, args) {
 });
 
 webidl_cb!(fn cb_gl_restore_timer(scope, global, args) {
-    let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+    let Some(pair) = as_arr(args.data()) else {
         return;
     };
     let Some(xst) = idx_obj(scope, pair, 0) else {
@@ -306,12 +250,10 @@ webidl_cb!(fn cb_gl_restore_timer(scope, global, args) {
     if let Some(en) = new_global_instance(scope, global, "Set") {
         set_prop(scope, xst, "en", en.into());
     }
-    if let Some(va) = new_global_instance(scope, global, "WeakSet") {
-        set_prop(scope, xst, "vAct", va.into());
-    }
-    if let Some(qa) = new_global_instance(scope, global, "WeakSet") {
-        set_prop(scope, xst, "qAct", qa.into());
-    }
+    let v_tok = v8::Object::new(scope);
+    let q_tok = v8::Object::new(scope);
+    set_prop(scope, xst, "vTok", v_tok.into());
+    set_prop(scope, xst, "qTok", q_tok.into());
     if let Some(canvas) = idx_obj(scope, pair, 1) {
         if let Some(ce_ctor) = prop_fn(scope, global, "WebGLContextEvent") {
             let etype = v8_str(scope, "webglcontextrestored");
@@ -323,9 +265,6 @@ webidl_cb!(fn cb_gl_restore_timer(scope, global, args) {
 });
 
 webidl_cb!(fn cb_gl_ext_call(scope, global, args, mut rv) {
-    let Some(st) = get_state(scope, args.data()) else {
-        return;
-    };
     let iface = args.get(0).to_rust_string_lossy(scope);
     let meth = args.get(1).to_rust_string_lossy(scope);
     let nreq = args.get(2).int32_value(scope).unwrap_or(0);
@@ -346,14 +285,11 @@ webidl_cb!(fn cb_gl_ext_call(scope, global, args, mut rv) {
     let Some(base) = call_global(scope, global, "__diting_glExtBaseOf", &[recv]) else {
         return;
     };
-    let Some(cmap) = st_obj(scope, st, ST_CANVAS_MAP) else {
-        return;
-    };
-    if base.is_null() || !wm_has(scope, cmap, base) {
+    if base.is_null() || !priv_has_val(scope, base, PRIV_GL_CANVAS) {
         throw_type_error(scope, "Illegal invocation");
         return;
     }
-    let Some(xst) = gl_x_state(scope, global, st, base) else {
+    let Some(xst) = gl_x_state(scope, global, base) else {
         return;
     };
     let key = format!("{iface}.{meth}");
@@ -363,7 +299,7 @@ webidl_cb!(fn cb_gl_ext_call(scope, global, args, mut rv) {
                 rv.set(v8::null(scope).into());
                 return;
             }
-            if let Some(o) = gl_mint(scope, global, st, "WebGLVertexArrayObjectOES", ST_GLX_VALL) {
+            if let Some(o) = gl_mint(scope, global, "WebGLVertexArrayObjectOES", PRIV_GL_VALL) {
                 rv.set(o.into());
             }
         }
@@ -372,13 +308,10 @@ webidl_cb!(fn cb_gl_ext_call(scope, global, args, mut rv) {
             if v.is_null() || v.is_undefined() {
                 return;
             }
-            let Some(vall) = st_obj(scope, st, ST_GLX_VALL) else {
-                return;
-            };
             if !glx_check_type(
                 scope,
                 v,
-                vall,
+                PRIV_GL_VALL,
                 "bindVertexArrayOES",
                 "OESVertexArrayObject",
                 1,
@@ -386,8 +319,8 @@ webidl_cb!(fn cb_gl_ext_call(scope, global, args, mut rv) {
             ) {
                 return;
             }
-            if let Some(vact) = prop_obj(scope, xst, "vAct") {
-                ws_add(scope, vact, v);
+            if let Some(v_tok) = get_prop(scope, xst, "vTok") {
+                priv_set_val(scope, v, PRIV_GL_VACT, v_tok);
             }
         }
         "OESVertexArrayObject.deleteVertexArrayOES" => {
@@ -395,13 +328,10 @@ webidl_cb!(fn cb_gl_ext_call(scope, global, args, mut rv) {
             if v.is_null() || v.is_undefined() {
                 return;
             }
-            let Some(vall) = st_obj(scope, st, ST_GLX_VALL) else {
-                return;
-            };
             if !glx_check_type(
                 scope,
                 v,
-                vall,
+                PRIV_GL_VALL,
                 "deleteVertexArrayOES",
                 "OESVertexArrayObject",
                 1,
@@ -409,9 +339,8 @@ webidl_cb!(fn cb_gl_ext_call(scope, global, args, mut rv) {
             ) {
                 return;
             }
-            if let Some(vact) = prop_obj(scope, xst, "vAct") {
-                ws_delete(scope, vact, v);
-            }
+            let undef = v8::undefined(scope);
+            priv_set_val(scope, v, PRIV_GL_VACT, undef.into());
         }
         "OESVertexArrayObject.isVertexArrayOES" => {
             let v = arr_arg(scope, a_obj, 0);
@@ -419,13 +348,10 @@ webidl_cb!(fn cb_gl_ext_call(scope, global, args, mut rv) {
                 rv.set(v8::Boolean::new(scope, false).into());
                 return;
             }
-            let Some(vall) = st_obj(scope, st, ST_GLX_VALL) else {
-                return;
-            };
             if !glx_check_type(
                 scope,
                 v,
-                vall,
+                PRIV_GL_VALL,
                 "isVertexArrayOES",
                 "OESVertexArrayObject",
                 1,
@@ -433,9 +359,9 @@ webidl_cb!(fn cb_gl_ext_call(scope, global, args, mut rv) {
             ) {
                 return;
             }
-            let has = prop_obj(scope, xst, "vAct")
-                .map(|vact| wm_has(scope, vact, v))
-                .unwrap_or(false);
+            let has = get_prop(scope, xst, "vTok")
+                .zip(priv_get_val(scope, v, PRIV_GL_VACT))
+                .is_some_and(|(tok, cur)| cur.strict_equals(tok));
             rv.set(v8::Boolean::new(scope, has).into());
         }
         "EXTDisjointTimerQuery.createQueryEXT" => {
@@ -443,19 +369,16 @@ webidl_cb!(fn cb_gl_ext_call(scope, global, args, mut rv) {
                 rv.set(v8::null(scope).into());
                 return;
             }
-            if let Some(o) = gl_mint(scope, global, st, "WebGLTimerQueryEXT", ST_GLX_QALL) {
+            if let Some(o) = gl_mint(scope, global, "WebGLTimerQueryEXT", PRIV_GL_QALL) {
                 rv.set(o.into());
             }
         }
         "EXTDisjointTimerQuery.beginQueryEXT" => {
             let q = arr_arg(scope, a_obj, 1);
-            let Some(qall) = st_obj(scope, st, ST_GLX_QALL) else {
-                return;
-            };
             if !glx_check_type(
                 scope,
                 q,
-                qall,
+                PRIV_GL_QALL,
                 "beginQueryEXT",
                 "EXTDisjointTimerQuery",
                 2,
@@ -475,8 +398,8 @@ webidl_cb!(fn cb_gl_ext_call(scope, global, args, mut rv) {
                 return;
             }
             set_prop(scope, xst, "curQ", q);
-            if let Some(qact) = prop_obj(scope, xst, "qAct") {
-                ws_add(scope, qact, q);
+            if let Some(q_tok) = get_prop(scope, xst, "qTok") {
+                priv_set_val(scope, q, PRIV_GL_QACT, q_tok);
             }
         }
         "EXTDisjointTimerQuery.endQueryEXT" => {
@@ -523,13 +446,10 @@ webidl_cb!(fn cb_gl_ext_call(scope, global, args, mut rv) {
         }
         "EXTDisjointTimerQuery.getQueryObjectEXT" => {
             let q = arr_arg(scope, a_obj, 0);
-            let Some(qall) = st_obj(scope, st, ST_GLX_QALL) else {
-                return;
-            };
             if !glx_check_type(
                 scope,
                 q,
-                qall,
+                PRIV_GL_QALL,
                 "getQueryObjectEXT",
                 "EXTDisjointTimerQuery",
                 1,
@@ -549,13 +469,10 @@ webidl_cb!(fn cb_gl_ext_call(scope, global, args, mut rv) {
         }
         "EXTDisjointTimerQuery.queryCounterEXT" => {
             let q = arr_arg(scope, a_obj, 0);
-            let Some(qall) = st_obj(scope, st, ST_GLX_QALL) else {
-                return;
-            };
             if !glx_check_type(
                 scope,
                 q,
-                qall,
+                PRIV_GL_QALL,
                 "queryCounterEXT",
                 "EXTDisjointTimerQuery",
                 1,
@@ -567,8 +484,8 @@ webidl_cb!(fn cb_gl_ext_call(scope, global, args, mut rv) {
                 set_err(scope, xst, 1280);
                 return;
             }
-            if let Some(qact) = prop_obj(scope, xst, "qAct") {
-                ws_add(scope, qact, q);
+            if let Some(q_tok) = get_prop(scope, xst, "qTok") {
+                priv_set_val(scope, q, PRIV_GL_QACT, q_tok);
             }
         }
         "EXTDisjointTimerQuery.isQueryEXT" => {
@@ -577,13 +494,10 @@ webidl_cb!(fn cb_gl_ext_call(scope, global, args, mut rv) {
                 rv.set(v8::Boolean::new(scope, false).into());
                 return;
             }
-            let Some(qall) = st_obj(scope, st, ST_GLX_QALL) else {
-                return;
-            };
             if !glx_check_type(
                 scope,
                 q,
-                qall,
+                PRIV_GL_QALL,
                 "isQueryEXT",
                 "EXTDisjointTimerQuery",
                 1,
@@ -591,9 +505,9 @@ webidl_cb!(fn cb_gl_ext_call(scope, global, args, mut rv) {
             ) {
                 return;
             }
-            let has = prop_obj(scope, xst, "qAct")
-                .map(|qact| wm_has(scope, qact, q))
-                .unwrap_or(false);
+            let has = get_prop(scope, xst, "qTok")
+                .zip(priv_get_val(scope, q, PRIV_GL_QACT))
+                .is_some_and(|(tok, cur)| cur.strict_equals(tok));
             rv.set(v8::Boolean::new(scope, has).into());
         }
         "EXTDisjointTimerQuery.deleteQueryEXT" => {
@@ -601,13 +515,10 @@ webidl_cb!(fn cb_gl_ext_call(scope, global, args, mut rv) {
             if q.is_null() || q.is_undefined() {
                 return;
             }
-            let Some(qall) = st_obj(scope, st, ST_GLX_QALL) else {
-                return;
-            };
             if !glx_check_type(
                 scope,
                 q,
-                qall,
+                PRIV_GL_QALL,
                 "deleteQueryEXT",
                 "EXTDisjointTimerQuery",
                 1,
@@ -615,9 +526,8 @@ webidl_cb!(fn cb_gl_ext_call(scope, global, args, mut rv) {
             ) {
                 return;
             }
-            if let Some(qact) = prop_obj(scope, xst, "qAct") {
-                ws_delete(scope, qact, q);
-            }
+            let undef = v8::undefined(scope);
+            priv_set_val(scope, q, PRIV_GL_QACT, undef.into());
             if let Some(cur) = get_prop(scope, xst, "curQ") {
                 if cur.strict_equals(q) {
                     let nl = v8::null(scope);
@@ -647,16 +557,11 @@ webidl_cb!(fn cb_gl_ext_call(scope, global, args, mut rv) {
                 );
                 return;
             }
-            let compiled = st_obj(scope, st, ST_SH_COMPILED)
-                .map(|ws| wm_has(scope, ws, s))
-                .unwrap_or(false);
-            if compiled {
-                if let Some(src_map) = st_obj(scope, st, ST_SH_SRC) {
-                    if let Some(v) = wm_get(scope, src_map, s) {
-                        if !v.is_undefined() && !v.is_null() {
-                            rv.set(v);
-                            return;
-                        }
+            if priv_has_val(scope, s, PRIV_GL_SH_COMP) {
+                if let Some(v) = priv_get_val(scope, s, PRIV_GL_SH_SRC) {
+                    if !v.is_null() {
+                        rv.set(v);
+                        return;
                     }
                 }
             }
@@ -778,8 +683,8 @@ webidl_cb!(fn cb_gl_ext_call(scope, global, args, mut rv) {
             let fl = v8::Boolean::new(scope, false);
             set_prop(scope, xst, "lost", tr.into());
             set_prop(scope, xst, "lostPrevented", fl.into());
-            if let Some(c) = wm_get(scope, cmap, base) {
-                if !c.is_undefined() && !c.is_null() {
+            if let Some(c) = priv_get_val(scope, base, PRIV_GL_CANVAS) {
+                if !c.is_null() {
                     let pair = v8::Array::new(scope, 2);
                     pair.set_index(scope, 0, xst.into());
                     pair.set_index(scope, 1, c);
@@ -800,7 +705,8 @@ webidl_cb!(fn cb_gl_ext_call(scope, global, args, mut rv) {
                 return;
             }
             set_prop_bool(scope, xst, "restoring", true);
-            let c = wm_get(scope, cmap, base).unwrap_or_else(|| v8::undefined(scope).into());
+            let c = priv_get_val(scope, base, PRIV_GL_CANVAS)
+                .unwrap_or_else(|| v8::undefined(scope).into());
             let pair = v8::Array::new(scope, 2);
             pair.set_index(scope, 0, xst.into());
             pair.set_index(scope, 1, c);
@@ -821,9 +727,6 @@ webidl_cb!(fn cb_gl_ce_ctor(scope, global, args, mut rv) {
         );
         return;
     }
-    let Some(st) = get_state(scope, args.data()) else {
-        return;
-    };
     let type_v = args.get(0);
     let init_v = args.get(1);
     let init_obj = if init_v.is_object() {
@@ -853,63 +756,24 @@ webidl_cb!(fn cb_gl_ce_ctor(scope, global, args, mut rv) {
     } else {
         String::new()
     };
-    if let Some(sm_map) = st_obj(scope, st, ST_CE_SM) {
-        let sv = v8_str(scope, &sm);
-        wm_set(scope, sm_map, ev, sv.into());
-    }
+    let sv = v8_str(scope, &sm);
+    priv_set_val(scope, ev, PRIV_GL_CE_SM, sv.into());
     rv.set(ev);
 });
 
 webidl_cb!(fn cb_gl_ce_status_message(scope, args, mut rv) {
-    let Some(st) = get_state(scope, args.data()) else {
+    if let Some(v) = priv_get(scope, args.this(), PRIV_GL_CE_SM) {
+        rv.set(v);
         return;
-    };
-    if let Some(sm_map) = st_obj(scope, st, ST_CE_SM) {
-        if wm_has(scope, sm_map, args.this().into()) {
-            if let Some(v) = wm_get(scope, sm_map, args.this().into()) {
-                rv.set(v);
-                return;
-            }
-        }
     }
     rv.set(v8_str(scope, "").into());
 });
 
-pub(super) fn alloc_webgl_state<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
+pub(super) fn install_webgl_ext_and_event(
+    scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
-) -> Option<(Local<'s, v8::Array>, Local<'s, v8::Value>)> {
-    let st = v8::Array::new(scope, 13);
-    for idx in [
-        ST_CANVAS_MAP,
-        ST_BASE_OF,
-        ST_COLOR_SPACE,
-        ST_ATTRS,
-        ST_XR_PROMISE,
-        ST_XST,
-        ST_SH_SRC,
-        ST_CE_SM,
-        ST_SH_TYPE,
-    ] {
-        let wm = new_weak_map(scope, global)?;
-        st.set_index(scope, idx, wm.into());
-    }
-    for idx in [ST_GLX_VALL, ST_GLX_QALL, ST_SH_COMPILED] {
-        let ws = new_global_instance(scope, global, "WeakSet")?;
-        st.set_index(scope, idx, ws.into());
-    }
-    let protos = new_global_instance(scope, global, "Map")?;
-    st.set_index(scope, ST_OBJ_PROTOS, protos.into());
-    let slot = alloc_patch_slot(scope, global, st.into());
-    Some((st, slot))
-}
-
-pub(super) fn install_webgl_ext_and_event<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    slot: Local<'s, v8::Value>,
 ) {
-    if let Some(ext_fn) = make_native_fn(scope, cb_gl_ext_call, "", 5, Some(slot)) {
+    if let Some(ext_fn) = make_native_fn(scope, cb_gl_ext_call, "", 5, None) {
         let k = v8_str(scope, "__diting_glExtCall");
         let _ = global.define_own_property(
             scope,
@@ -919,21 +783,12 @@ pub(super) fn install_webgl_ext_and_event<'s>(
         );
     }
 
-    if let Some((ctor_obj, proto)) = build_iface(
-        scope,
-        global,
-        "WebGLContextEvent",
-        1,
-        cb_gl_ce_ctor,
-        Some(slot),
-    ) {
-        if let Some(getter) = make_native_fn(
-            scope,
-            cb_gl_ce_status_message,
-            "statusMessage",
-            0,
-            Some(slot),
-        ) {
+    if let Some((ctor_obj, proto)) =
+        build_iface(scope, global, "WebGLContextEvent", 1, cb_gl_ce_ctor, None)
+    {
+        if let Some(getter) =
+            make_native_fn(scope, cb_gl_ce_status_message, "statusMessage", 0, None)
+        {
             let desc = v8::Object::new(scope);
             let tr = v8::Boolean::new(scope, true);
             set_prop(scope, desc, "get", getter.into());

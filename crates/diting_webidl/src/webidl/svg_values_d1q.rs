@@ -7,14 +7,17 @@ use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
 use super::convert::new_dom_exception;
 use super::crypto_keys_d1p::{set_bool, set_str};
 use super::dom_shims_d1c::install_hidden_val;
-use super::finalize_window::{make_native_fn, new_weak_map, wm_get, wm_set, RawCb};
+use super::finalize_window::{make_native_fn, RawCb};
 use super::svg_lists_d1q::{len_list_set_tok, len_list_toks, num_list_set_tok, num_list_toks};
 
 pub(crate) use super::svg_geom_d1q::{
     install_svg_point_illegal_ctor, mk_svg_matrix, mk_svg_par, mk_svg_point, mk_svg_rect,
     mk_svg_transform, svg_point_store, xf_apply_matrix_val, xf_read_state, xf_set_state,
 };
-use super::v8_util::{as_arr, as_obj, prop_fn, prop_obj, prop_to_str, set_prop_f64, webidl_cb};
+use super::v8_util::{
+    as_arr, as_obj, priv_get_val_obj, priv_set_val, prop_fn, prop_obj, prop_to_str, set_prop_f64,
+    webidl_cb,
+};
 
 crate::webidl::v8_util::ext_refs!(=>
     cb_svg_len_unit_type_get, cb_svg_len_value_get, cb_svg_len_value_set, cb_svg_len_visu_get,
@@ -25,38 +28,28 @@ crate::webidl::v8_util::ext_refs!(=>
     cb_mk_svg_angle_attach, cb_svg_num_value_get, cb_svg_num_value_set, cb_mk_svg_number,
 );
 
-// ---------- Shared SVG WeakMap & descriptor helpers -------------------------
+// ---------- Shared SVG private-slot & descriptor helpers --------------------
 
-pub(crate) fn svg_wm<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-) -> Option<Local<'s, v8::Object>> {
-    prop_obj(scope, global, "__diting_svg_wm")
-}
+const PRIV_SVG_BAG: &[u8] = b"diting#svg_bag";
 
 pub(crate) fn svg_bag_get<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     key: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
-    let wm = svg_wm(scope, global)?;
-    wm_get(scope, wm, key)
-        .filter(|v| !v.is_undefined())
-        .and_then(as_obj)
+    priv_get_val_obj(scope, key, PRIV_SVG_BAG)
 }
 
 pub(crate) fn svg_bag_ensure<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     key: Local<'_, v8::Value>,
 ) -> Local<'s, v8::Object> {
-    if let Some(b) = svg_bag_get(scope, global, key) {
+    if let Some(b) = priv_get_val_obj(scope, key, PRIV_SVG_BAG) {
         return b;
     }
     let b = v8::Object::new(scope);
-    if let Some(wm) = svg_wm(scope, global) {
-        wm_set(scope, wm, key, b.into());
-    }
+    priv_set_val(scope, key, PRIV_SVG_BAG, b.into());
     b
 }
 
@@ -1120,10 +1113,6 @@ pub(crate) fn install_hidden_fn<'s>(
 }
 
 pub(crate) fn install_svg_values(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
-    if let Some(wm) = new_weak_map(scope, global) {
-        install_hidden_val(scope, global, "__diting_svg_wm", wm.into());
-    }
-
     if let Some((_, p)) = svg_proto(scope, global, "SVGLength") {
         svg_dacc(scope, p, "unitType", cb_svg_len_unit_type_get, None, None);
         svg_dacc(

@@ -7,19 +7,17 @@ use v8::{self, Local};
 use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
 use super::convert::{throw_dom_exception, throw_type_error};
 use super::dom_wrap_sel_d1h::{mk_ctor, mk_fn};
-use super::finalize_window::{wm_get, wm_set};
-use super::tail_dom_canvas::{alloc_patch_slot, new_wm};
 use super::v8_util::{
-    as_arr, as_obj, idx_arr, idx_f64, idx_obj, prop_arr, prop_obj, set_prop_bool, webidl_cb,
+    as_arr, as_obj, idx_arr, idx_f64, idx_obj, priv_get, priv_set, prop_arr, prop_obj,
+    set_prop_bool, webidl_cb,
 };
-use super::videoframe_d1j::vf_wm;
 
 crate::webidl::v8_util::ext_refs!(cb_p2d_ctor, cb_p2d_method);
 
 // =========================================================================
 // Path2D (path2d.js)
 // =========================================================================
-// State stored in WeakMap per Path2D instance as JS Array(8):
+// State stored in v8::Private slot per Path2D instance as JS Array(8):
 //  0: _subs (same Array also exposed as non-enumerable own `_subs` for canvas2d.js)
 //  1: _cur (Object {p, c} | Null)
 //  2: _cx (f64)
@@ -29,14 +27,13 @@ crate::webidl::v8_util::ext_refs!(cb_p2d_ctor, cb_p2d_method);
 //  6: _lc (Array [x, y] | Null)
 //  7: _lct (String "c" | "q" | Null)
 
+const PRIV_P2D_ST: &[u8] = b"diting#p2d_st";
+
 fn p2d_state<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    slot: i32,
     this: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Array>> {
-    let wm = vf_wm(scope, global, slot)?;
-    wm_get(scope, wm, this.into()).and_then(as_arr)
+    priv_get(scope, this, PRIV_P2D_ST).and_then(as_arr)
 }
 
 fn p2d_f64(scope: &mut v8::PinScope<'_, '_>, st: Local<'_, v8::Array>, idx: u32) -> f64 {
@@ -555,11 +552,7 @@ webidl_cb!(fn cb_p2d_ctor(scope, args, mut rv) {
         );
         return;
     }
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
-    let Some(wm) = vf_wm(scope, global, slot) else {
-        return;
-    };
     let this = args.this();
     let subs = v8::Array::new(scope, 0);
     let st = v8::Array::new(scope, 8);
@@ -573,7 +566,7 @@ webidl_cb!(fn cb_p2d_ctor(scope, args, mut rv) {
     st.set_index(scope, 5, z.into());
     st.set_index(scope, 6, nv.into());
     st.set_index(scope, 7, nv.into());
-    wm_set(scope, wm, this.into(), st.into());
+    priv_set(scope, this, PRIV_P2D_ST, st.into());
 
     // Keep `_subs` as non-enumerable own property for canvas2d.js compatibility
     if let Some(oc) = prop_obj(scope, global, "Object") {
@@ -604,8 +597,7 @@ webidl_cb!(fn cb_p2d_ctor(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_p2d_method(scope, args) {
-    let packed = args.data().int32_value(scope).unwrap_or(0);
-    let (slot, kind) = (packed >> 4, packed & 15);
+    let kind = args.data().int32_value(scope).unwrap_or(0);
     const P2D_ARITY: [(&str, u8); 10] = [
         ("moveTo", 2),
         ("lineTo", 2),
@@ -631,8 +623,7 @@ webidl_cb!(fn cb_p2d_method(scope, args) {
             return;
         }
     }
-    let global = scope.get_current_context().global(scope);
-    let Some(st) = p2d_state(scope, global, slot, args.this()) else {
+    let Some(st) = p2d_state(scope, args.this()) else {
         return;
     };
     let arg_f = |sc: &mut v8::PinScope<'_, '_>, idx: i32| -> Option<f64> {
@@ -915,11 +906,8 @@ pub fn install_path2d(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Ob
     if get_prop(scope, global, "Path2D").is_some_and(|v| !v.is_undefined()) {
         return;
     }
-    let wm = new_wm(scope, global).unwrap();
-    let slot = alloc_patch_slot(scope, global, wm.into());
-    let slot_v: Local<v8::Value> = v8::Integer::new(scope, slot).into();
-
-    let ctor = mk_ctor(scope, cb_p2d_ctor, "Path2D", 0, slot_v);
+    let undef: Local<v8::Value> = v8::undefined(scope).into();
+    let ctor = mk_ctor(scope, cb_p2d_ctor, "Path2D", 0, undef);
     let proto = prop_obj(scope, ctor.into(), "prototype").unwrap();
 
     let methods = [
@@ -935,7 +923,7 @@ pub fn install_path2d(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Ob
         ("addPath", 1, 9),
     ];
     for (name, len, kind) in methods {
-        let d: Local<v8::Value> = v8::Integer::new(scope, (slot << 4) | kind).into();
+        let d: Local<v8::Value> = v8::Integer::new(scope, kind).into();
         let f = mk_fn(scope, cb_p2d_method, name, len, d);
         set_prop(scope, proto, name, f.into());
     }

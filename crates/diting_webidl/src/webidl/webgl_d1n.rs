@@ -3,13 +3,11 @@
 
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
 use super::convert::throw_type_error;
-use super::dom_shims_d1c::install_hidden_val;
-use super::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot, wm_get, wm_set};
+use super::finalize_window::make_native_fn;
 use super::value_families::{call_method, is_instance_of_global, object_create};
 use super::webgl_ext_d1n::{
-    alloc_webgl_state, get_state, gl_base, gl_x_state, install_webgl_ext_and_event, st_obj, wm_has,
-    ws_add, ST_ATTRS, ST_BASE_OF, ST_CANVAS_MAP, ST_COLOR_SPACE, ST_SH_COMPILED, ST_SH_SRC,
-    ST_SH_TYPE, ST_XR_PROMISE,
+    gl_base, gl_x_state, install_webgl_ext_and_event, PRIV_GL_ATTRS, PRIV_GL_CANVAS, PRIV_GL_CS,
+    PRIV_GL_SH_COMP, PRIV_GL_SH_SRC, PRIV_GL_SH_TYPE, PRIV_GL_XR,
 };
 use super::webgl_tables_d1n::{
     GL_CONSTS1_EXTRA, GL_CONSTS2_EXTRA, GL_CONSTS_SHARED, GL_EXTS1, GL_EXTS2, GL_METHODS1,
@@ -127,7 +125,7 @@ fn set_has_str(
         .unwrap_or(false)
 }
 
-// cb_gl_method data: [state_slot, is_gl2_bool, op_int]
+// cb_gl_method data: ((is_gl2 as i32) << 4) | op
 // op:
 // 0: getParameter
 // 1: getExtension
@@ -136,31 +134,24 @@ fn set_has_str(
 // 4: readPixels
 // 5: shaderSource
 // 6: compileShader
+// 7: viewport
 webidl_cb!(fn cb_gl_method(scope, global, args, mut rv) {
-    let Some(cfg) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+    let packed = args.data().int32_value(scope).unwrap_or(-1);
+    if packed < 0 {
         return;
-    };
-    let Some(slot_v) = cfg.get_index(scope, 0) else {
-        return;
-    };
-    let is_gl2 = idx_bool(scope, cfg, 1);
-    let op = idx_i32(scope, cfg, 2).unwrap_or(-1);
-    let Some(st) = get_state(scope, slot_v) else {
-        return;
-    };
+    }
+    let is_gl2 = (packed >> 4) != 0;
+    let op = packed & 15;
 
     match op {
         0 => {
             // getParameter(pname)
-            let b = gl_base(scope, st, args.this().into());
-            let Some(cmap) = st_obj(scope, st, ST_CANVAS_MAP) else {
-                return;
-            };
-            if !wm_has(scope, cmap, b) {
+            let b = gl_base(scope, args.this().into());
+            if !priv_has_val(scope, b, PRIV_GL_CANVAS) {
                 throw_type_error(scope, "Illegal invocation");
                 return;
             }
-            let Some(xst) = gl_x_state(scope, global, st, b) else {
+            let Some(xst) = gl_x_state(scope, global, b) else {
                 return;
             };
             if prop_bool(scope, xst, "lost") {
@@ -241,11 +232,8 @@ webidl_cb!(fn cb_gl_method(scope, global, args, mut rv) {
                 throw_type_error(scope, &msg);
                 return;
             }
-            let b = gl_base(scope, st, args.this().into());
-            let Some(cmap) = st_obj(scope, st, ST_CANVAS_MAP) else {
-                return;
-            };
-            if !wm_has(scope, cmap, b) {
+            let b = gl_base(scope, args.this().into());
+            if !priv_has_val(scope, b, PRIV_GL_CANVAS) {
                 throw_type_error(scope, "Illegal invocation");
                 return;
             }
@@ -262,7 +250,7 @@ webidl_cb!(fn cb_gl_method(scope, global, args, mut rv) {
                 rv.set(v8::null(scope).into());
                 return;
             };
-            let Some(xst) = gl_x_state(scope, global, st, b) else {
+            let Some(xst) = gl_x_state(scope, global, b) else {
                 return;
             };
             if prop_bool(scope, xst, "lost") {
@@ -280,15 +268,12 @@ webidl_cb!(fn cb_gl_method(scope, global, args, mut rv) {
         }
         2 => {
             // getSupportedExtensions()
-            let b = gl_base(scope, st, args.this().into());
-            let Some(cmap) = st_obj(scope, st, ST_CANVAS_MAP) else {
-                return;
-            };
-            if !wm_has(scope, cmap, b) {
+            let b = gl_base(scope, args.this().into());
+            if !priv_has_val(scope, b, PRIV_GL_CANVAS) {
                 throw_type_error(scope, "Illegal invocation");
                 return;
             }
-            let Some(xst) = gl_x_state(scope, global, st, b) else {
+            let Some(xst) = gl_x_state(scope, global, b) else {
                 return;
             };
             if prop_bool(scope, xst, "lost") {
@@ -335,17 +320,14 @@ webidl_cb!(fn cb_gl_method(scope, global, args, mut rv) {
             // shaderSource(shader, source)
             let shader = args.get(0);
             let src = args.get(1).to_rust_string_lossy(scope);
-            if let Some(src_map) = st_obj(scope, st, ST_SH_SRC) {
-                let sv = v8_str(scope, &src);
-                wm_set(scope, src_map, shader, sv.into());
-            }
+            let sv = v8_str(scope, &src);
+            priv_set_val(scope, shader, PRIV_GL_SH_SRC, sv.into());
         }
         6 => {
             // compileShader(shader)
             let shader = args.get(0);
-            if let Some(comp) = st_obj(scope, st, ST_SH_COMPILED) {
-                ws_add(scope, comp, shader);
-            }
+            let tv = v8::Boolean::new(scope, true);
+            priv_set_val(scope, shader, PRIV_GL_SH_COMP, tv.into());
         }
         7 => {
             // viewport(x, y, width, height)
@@ -354,11 +336,8 @@ webidl_cb!(fn cb_gl_method(scope, global, args, mut rv) {
             } else {
                 "WebGLRenderingContext"
             };
-            let b = gl_base(scope, st, args.this().into());
-            let Some(cmap) = st_obj(scope, st, ST_CANVAS_MAP) else {
-                return;
-            };
-            if !wm_has(scope, cmap, b) {
+            let b = gl_base(scope, args.this().into());
+            if !priv_has_val(scope, b, PRIV_GL_CANVAS) {
                 throw_type_error(scope, "Illegal invocation");
                 return;
             }
@@ -377,7 +356,7 @@ webidl_cb!(fn cb_gl_method(scope, global, args, mut rv) {
                 };
                 *out = n.value();
             }
-            let Some(xst) = gl_x_state(scope, global, st, b) else {
+            let Some(xst) = gl_x_state(scope, global, b) else {
                 return;
             };
             if prop_bool(scope, xst, "lost") {
@@ -414,7 +393,7 @@ webidl_cb!(fn cb_gl_handle_creator(scope, global, args, mut rv) {
     rv.set(o.into());
 });
 
-// cb_gl_ret data: [state_slot, kind_int]
+// cb_gl_ret data: kind_int
 // 0: true
 // 1: 0
 // 2: null
@@ -426,13 +405,7 @@ webidl_cb!(fn cb_gl_handle_creator(scope, global, args, mut rv) {
 // 8: isContextLost
 // 9: getContextAttributes
 webidl_cb!(fn cb_gl_ret(scope, global, args, mut rv) {
-    let Some(cfg) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let Some(slot_v) = cfg.get_index(scope, 0) else {
-        return;
-    };
-    let kind = idx_i32(scope, cfg, 1).unwrap_or(-1);
+    let kind = args.data().int32_value(scope).unwrap_or(-1);
     match kind {
         0 => rv.set(v8::Boolean::new(scope, true).into()),
         1 => rv.set(v8::Integer::new(scope, 0).into()),
@@ -443,18 +416,12 @@ webidl_cb!(fn cb_gl_ret(scope, global, args, mut rv) {
         6 => rv.set(v8::Boolean::new(scope, false).into()),
         7 => {
             // getError
-            let Some(st) = get_state(scope, slot_v) else {
-                return;
-            };
-            let b = gl_base(scope, st, args.this().into());
-            let Some(cmap) = st_obj(scope, st, ST_CANVAS_MAP) else {
-                return;
-            };
-            if !wm_has(scope, cmap, b) {
+            let b = gl_base(scope, args.this().into());
+            if !priv_has_val(scope, b, PRIV_GL_CANVAS) {
                 throw_type_error(scope, "Illegal invocation");
                 return;
             }
-            let Some(xst) = gl_x_state(scope, global, st, b) else {
+            let Some(xst) = gl_x_state(scope, global, b) else {
                 return;
             };
             if prop_bool(scope, xst, "lost") {
@@ -467,18 +434,12 @@ webidl_cb!(fn cb_gl_ret(scope, global, args, mut rv) {
         }
         8 => {
             // isContextLost
-            let Some(st) = get_state(scope, slot_v) else {
-                return;
-            };
-            let b = gl_base(scope, st, args.this().into());
-            let Some(cmap) = st_obj(scope, st, ST_CANVAS_MAP) else {
-                return;
-            };
-            if !wm_has(scope, cmap, b) {
+            let b = gl_base(scope, args.this().into());
+            if !priv_has_val(scope, b, PRIV_GL_CANVAS) {
                 throw_type_error(scope, "Illegal invocation");
                 return;
             }
-            let Some(xst) = gl_x_state(scope, global, st, b) else {
+            let Some(xst) = gl_x_state(scope, global, b) else {
                 return;
             };
             let lost = prop_bool(scope, xst, "lost");
@@ -486,20 +447,12 @@ webidl_cb!(fn cb_gl_ret(scope, global, args, mut rv) {
         }
         9 => {
             // getContextAttributes
-            let Some(st) = get_state(scope, slot_v) else {
-                return;
-            };
-            let b = gl_base(scope, st, args.this().into());
-            let Some(cmap) = st_obj(scope, st, ST_CANVAS_MAP) else {
-                return;
-            };
-            if !wm_has(scope, cmap, b) {
+            let b = gl_base(scope, args.this().into());
+            if !priv_has_val(scope, b, PRIV_GL_CANVAS) {
                 throw_type_error(scope, "Illegal invocation");
                 return;
             }
-            let a = st_obj(scope, st, ST_ATTRS)
-                .and_then(|m| wm_get(scope, m, b))
-                .and_then(as_obj);
+            let a = priv_get_val_obj(scope, b, PRIV_GL_ATTRS);
             let not_false = |sc: &mut v8::PinScope<'_, '_>, k: &str| -> bool {
                 if let Some(obj) = a {
                     if let Some(v) = get_prop(sc, obj, k) {
@@ -554,13 +507,9 @@ webidl_cb!(fn cb_gl_ret(scope, global, args, mut rv) {
         10 => {
             // createShader(type)
             let o = gl_handle(scope, global, "WebGLShader");
-            if let Some(st) = get_state(scope, slot_v) {
-                if let Some(type_map) = st_obj(scope, st, ST_SH_TYPE) {
-                    let ty = args.get(0).uint32_value(scope).unwrap_or(0x8B31);
-                    let tv = v8::Integer::new_from_unsigned(scope, ty);
-                    wm_set(scope, type_map, o.into(), tv.into());
-                }
-            }
+            let ty = args.get(0).uint32_value(scope).unwrap_or(0x8B31);
+            let tv = v8::Integer::new_from_unsigned(scope, ty);
+            priv_set(scope, o, PRIV_GL_SH_TYPE, tv.into());
             rv.set(o.into());
         }
         11 => {
@@ -582,9 +531,7 @@ webidl_cb!(fn cb_gl_ret(scope, global, args, mut rv) {
                 0x8B80 => v8::Boolean::new(scope, false).into(),
                 0x8B81 | 0x91B1 => v8::Boolean::new(scope, true).into(),
                 0x8B4F => {
-                    let recorded = get_state(scope, slot_v)
-                        .and_then(|st| st_obj(scope, st, ST_SH_TYPE))
-                        .and_then(|tm| wm_get(scope, tm, args.get(0)))
+                    let recorded = priv_get_val(scope, args.get(0), PRIV_GL_SH_TYPE)
                         .filter(|v| v.is_number());
                     recorded.unwrap_or_else(|| v8::Integer::new(scope, 0x8B31).into())
                 }
@@ -597,39 +544,25 @@ webidl_cb!(fn cb_gl_ret(scope, global, args, mut rv) {
 });
 
 webidl_cb!(fn cb_gl_canvas_get(scope, args, mut rv) {
-    let Some(st) = get_state(scope, args.data()) else {
-        return;
-    };
-    let b = gl_base(scope, st, args.this().into());
-    let Some(cmap) = st_obj(scope, st, ST_CANVAS_MAP) else {
-        return;
-    };
-    if !wm_has(scope, cmap, b) {
+    let b = gl_base(scope, args.this().into());
+    if !priv_has_val(scope, b, PRIV_GL_CANVAS) {
         throw_type_error(scope, "Illegal invocation");
         return;
     }
-    if let Some(c) = wm_get(scope, cmap, b) {
-        if !c.is_undefined() {
-            rv.set(c);
-            return;
-        }
+    if let Some(c) = priv_get_val(scope, b, PRIV_GL_CANVAS) {
+        rv.set(c);
+        return;
     }
     rv.set(v8::null(scope).into());
 });
 
 webidl_cb!(fn cb_gl_buf_width_get(scope, args, mut rv) {
-    let Some(st) = get_state(scope, args.data()) else {
-        return;
-    };
-    let b = gl_base(scope, st, args.this().into());
-    let Some(cmap) = st_obj(scope, st, ST_CANVAS_MAP) else {
-        return;
-    };
-    if !wm_has(scope, cmap, b) {
+    let b = gl_base(scope, args.this().into());
+    if !priv_has_val(scope, b, PRIV_GL_CANVAS) {
         throw_type_error(scope, "Illegal invocation");
         return;
     }
-    if let Some(c) = wm_get(scope, cmap, b).and_then(as_obj) {
+    if let Some(c) = priv_get_val_obj(scope, b, PRIV_GL_CANVAS) {
         if let Some(w) = get_prop(scope, c, "width") {
             rv.set(w);
             return;
@@ -639,18 +572,12 @@ webidl_cb!(fn cb_gl_buf_width_get(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_gl_buf_height_get(scope, args, mut rv) {
-    let Some(st) = get_state(scope, args.data()) else {
-        return;
-    };
-    let b = gl_base(scope, st, args.this().into());
-    let Some(cmap) = st_obj(scope, st, ST_CANVAS_MAP) else {
-        return;
-    };
-    if !wm_has(scope, cmap, b) {
+    let b = gl_base(scope, args.this().into());
+    if !priv_has_val(scope, b, PRIV_GL_CANVAS) {
         throw_type_error(scope, "Illegal invocation");
         return;
     }
-    if let Some(c) = wm_get(scope, cmap, b).and_then(as_obj) {
+    if let Some(c) = priv_get_val_obj(scope, b, PRIV_GL_CANVAS) {
         if let Some(h) = get_prop(scope, c, "height") {
             rv.set(h);
             return;
@@ -660,47 +587,27 @@ webidl_cb!(fn cb_gl_buf_height_get(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_gl_buf_format_get(scope, args, mut rv) {
-    let Some(st) = get_state(scope, args.data()) else {
-        return;
-    };
-    let b = gl_base(scope, st, args.this().into());
-    let Some(cmap) = st_obj(scope, st, ST_CANVAS_MAP) else {
-        return;
-    };
-    if !wm_has(scope, cmap, b) {
+    let b = gl_base(scope, args.this().into());
+    if !priv_has_val(scope, b, PRIV_GL_CANVAS) {
         throw_type_error(scope, "Illegal invocation");
         return;
     }
     rv.set(v8::Integer::new(scope, 0x8058).into());
 });
 
-// data: [state_slot, prop_name]
+// data: prop_name string
 webidl_cb!(fn cb_gl_cs_get(scope, args, mut rv) {
-    let Some(cfg) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let Some(slot_v) = cfg.get_index(scope, 0) else {
-        return;
-    };
-    let name = idx_str_lossy(scope, cfg, 1).unwrap_or_default();
-    let Some(st) = get_state(scope, slot_v) else {
-        return;
-    };
-    let b = gl_base(scope, st, args.this().into());
-    let Some(cmap) = st_obj(scope, st, ST_CANVAS_MAP) else {
-        return;
-    };
-    if !wm_has(scope, cmap, b) {
+    let name = args.data().to_rust_string_lossy(scope);
+    let b = gl_base(scope, args.this().into());
+    if !priv_has_val(scope, b, PRIV_GL_CANVAS) {
         throw_type_error(scope, "Illegal invocation");
         return;
     }
-    if let Some(cs_map) = st_obj(scope, st, ST_COLOR_SPACE) {
-        if let Some(cs_obj) = wm_get(scope, cs_map, b).and_then(as_obj) {
-            if let Some(v) = get_prop(scope, cs_obj, &name) {
-                if v.boolean_value(scope) {
-                    rv.set(v);
-                    return;
-                }
+    if let Some(cs_obj) = priv_get_val_obj(scope, b, PRIV_GL_CS) {
+        if let Some(v) = get_prop(scope, cs_obj, &name) {
+            if v.boolean_value(scope) {
+                rv.set(v);
+                return;
             }
         }
     }
@@ -708,21 +615,9 @@ webidl_cb!(fn cb_gl_cs_get(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_gl_cs_set(scope, args) {
-    let Some(cfg) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let Some(slot_v) = cfg.get_index(scope, 0) else {
-        return;
-    };
-    let name = idx_str_lossy(scope, cfg, 1).unwrap_or_default();
-    let Some(st) = get_state(scope, slot_v) else {
-        return;
-    };
-    let b = gl_base(scope, st, args.this().into());
-    let Some(cmap) = st_obj(scope, st, ST_CANVAS_MAP) else {
-        return;
-    };
-    if !wm_has(scope, cmap, b) {
+    let name = args.data().to_rust_string_lossy(scope);
+    let b = gl_base(scope, args.this().into());
+    if !priv_has_val(scope, b, PRIV_GL_CANVAS) {
         throw_type_error(scope, "Illegal invocation");
         return;
     }
@@ -730,37 +625,22 @@ webidl_cb!(fn cb_gl_cs_set(scope, args) {
     if sv != "srgb" && sv != "display-p3" {
         return;
     }
-    let Some(cs_map) = st_obj(scope, st, ST_COLOR_SPACE) else {
-        return;
-    };
-    let cs_obj = match wm_get(scope, cs_map, b).and_then(as_obj) {
+    let cs_obj = match priv_get_val_obj(scope, b, PRIV_GL_CS) {
         Some(o) => o,
         None => {
             let o = v8::Object::new(scope);
-            wm_set(scope, cs_map, b, o.into());
+            priv_set_val(scope, b, PRIV_GL_CS, o.into());
             o
         }
     };
     set_prop_str(scope, cs_obj, &name, &sv);
 });
 
-// data: [state_slot, iface_name]
+// data: iface_name string
 webidl_cb!(fn cb_gl_make_xr(scope, global, args, mut rv) {
-    let Some(cfg) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let Some(slot_v) = cfg.get_index(scope, 0) else {
-        return;
-    };
-    let iface = idx_str_lossy(scope, cfg, 1).unwrap_or_default();
-    let Some(st) = get_state(scope, slot_v) else {
-        return;
-    };
-    let b = gl_base(scope, st, args.this().into());
-    let Some(cmap) = st_obj(scope, st, ST_CANVAS_MAP) else {
-        return;
-    };
-    if !wm_has(scope, cmap, b) {
+    let iface = args.data().to_rust_string_lossy(scope);
+    let b = gl_base(scope, args.this().into());
+    if !priv_has_val(scope, b, PRIV_GL_CANVAS) {
         if let Some(resolver) = v8::PromiseResolver::new(scope) {
             let msg =
                 format!("Failed to execute 'makeXRCompatible' on '{iface}': Illegal invocation");
@@ -771,11 +651,8 @@ webidl_cb!(fn cb_gl_make_xr(scope, global, args, mut rv) {
         }
         return;
     }
-    let Some(xr_map) = st_obj(scope, st, ST_XR_PROMISE) else {
-        return;
-    };
-    if let Some(pr) = wm_get(scope, xr_map, b) {
-        if !pr.is_undefined() && !pr.is_null() {
+    if let Some(pr) = priv_get_val(scope, b, PRIV_GL_XR) {
+        if !pr.is_null() {
             rv.set(pr);
             return;
         }
@@ -783,30 +660,18 @@ webidl_cb!(fn cb_gl_make_xr(scope, global, args, mut rv) {
     if let Some(pr_ctor) = prop_fn(scope, global, "Promise") {
         if let Some(noop) = make_native_fn(scope, super::v8_util::cb_noop, "", 0, None) {
             if let Some(pr) = pr_ctor.new_instance(scope, &[noop.into()]) {
-                wm_set(scope, xr_map, b, pr.into());
+                priv_set_val(scope, b, PRIV_GL_XR, pr.into());
                 rv.set(pr.into());
             }
         }
     }
 });
 
-// data: [state_slot, iface_name]
+// data: iface_name string
 webidl_cb!(fn cb_gl_tex_elem_sub(scope, global, args) {
-    let Some(cfg) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let Some(slot_v) = cfg.get_index(scope, 0) else {
-        return;
-    };
-    let iface = idx_str_lossy(scope, cfg, 1).unwrap_or_default();
-    let Some(st) = get_state(scope, slot_v) else {
-        return;
-    };
-    let b = gl_base(scope, st, args.this().into());
-    let Some(cmap) = st_obj(scope, st, ST_CANVAS_MAP) else {
-        return;
-    };
-    if !wm_has(scope, cmap, b) {
+    let iface = args.data().to_rust_string_lossy(scope);
+    let b = gl_base(scope, args.this().into());
+    if !priv_has_val(scope, b, PRIV_GL_CANVAS) {
         throw_type_error(scope, "Illegal invocation");
         return;
     }
@@ -866,33 +731,24 @@ webidl_cb!(fn cb_gl_tex_elem_sub(scope, global, args) {
 });
 
 use super::v8_util::{
-    as_arr, as_obj, def_acc_prop as def_accessor, idx_bool, idx_i32, idx_str_lossy, prop_arr,
-    prop_bool, prop_fn, prop_i32, prop_obj, prop_u32, set_prop_i32, set_prop_str, webidl_cb,
+    as_obj, def_acc_prop as def_accessor, idx_i32, priv_get_val, priv_get_val_obj, priv_has_val,
+    priv_set, priv_set_val, prop_arr, prop_bool, prop_fn, prop_i32, prop_obj, prop_u32,
+    set_prop_i32, set_prop_str, webidl_cb,
 };
 
 fn make_gl_method<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    slot: Local<'_, v8::Value>,
     is_gl2: bool,
     op: i32,
     name: &str,
     len: i32,
 ) -> Option<Local<'s, v8::Function>> {
-    let cfg = v8::Array::new(scope, 3);
-    cfg.set_index(scope, 0, slot);
-    let b = v8::Boolean::new(scope, is_gl2);
-    let ov = v8::Integer::new(scope, op);
-    cfg.set_index(scope, 1, b.into());
-    cfg.set_index(scope, 2, ov.into());
-    let cslot = alloc_patch_slot(scope, global, cfg.into());
-    make_native_fn(scope, cb_gl_method, name, len, Some(cslot))
+    let data: Local<v8::Value> = v8::Integer::new(scope, ((is_gl2 as i32) << 4) | op).into();
+    make_native_fn(scope, cb_gl_method, name, len, Some(data))
 }
 
 fn make_gl_ret_fn<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    slot: Local<'_, v8::Value>,
     m: &str,
 ) -> Option<Local<'s, v8::Function>> {
     let creator_cls = match m {
@@ -948,21 +804,13 @@ fn make_gl_ret_fn<'s>(
         _ => None,
     };
     if let Some(k) = kind {
-        let cfg = v8::Array::new(scope, 2);
-        cfg.set_index(scope, 0, slot);
-        let kv = v8::Integer::new(scope, k);
-        cfg.set_index(scope, 1, kv.into());
-        let cslot = alloc_patch_slot(scope, global, cfg.into());
-        return make_native_fn(scope, cb_gl_ret, m, 0, Some(cslot));
+        let kv: Local<v8::Value> = v8::Integer::new(scope, k).into();
+        return make_native_fn(scope, cb_gl_ret, m, 0, Some(kv));
     }
     make_native_fn(scope, super::v8_util::cb_noop, m, 0, None)
 }
 
 pub fn install_webgl(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    let Some((st, slot)) = alloc_webgl_state(scope, global) else {
-        return;
-    };
-
     type GlTarget = (
         &'static str,
         bool,
@@ -1008,34 +856,25 @@ pub fn install_webgl(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>
             );
         }
 
-        if let Some(f) = make_gl_method(scope, global, slot, is_gl2, 0, "getParameter", 1) {
+        if let Some(f) = make_gl_method(scope, is_gl2, 0, "getParameter", 1) {
             set_prop(scope, proto, "getParameter", f.into());
         }
-        if let Some(f) = make_gl_method(scope, global, slot, is_gl2, 1, "getExtension", 1) {
+        if let Some(f) = make_gl_method(scope, is_gl2, 1, "getExtension", 1) {
             set_prop(scope, proto, "getExtension", f.into());
         }
-        if let Some(f) = make_gl_method(scope, global, slot, is_gl2, 2, "getSupportedExtensions", 0)
-        {
+        if let Some(f) = make_gl_method(scope, is_gl2, 2, "getSupportedExtensions", 0) {
             set_prop(scope, proto, "getSupportedExtensions", f.into());
         }
-        if let Some(f) = make_gl_method(
-            scope,
-            global,
-            slot,
-            is_gl2,
-            3,
-            "getShaderPrecisionFormat",
-            0,
-        ) {
+        if let Some(f) = make_gl_method(scope, is_gl2, 3, "getShaderPrecisionFormat", 0) {
             set_prop(scope, proto, "getShaderPrecisionFormat", f.into());
         }
         if let Some(f) = make_native_fn(scope, super::v8_util::cb_noop, "bufferData", 0, None) {
             set_prop(scope, proto, "bufferData", f.into());
         }
-        if let Some(f) = make_gl_method(scope, global, slot, is_gl2, 4, "readPixels", 7) {
+        if let Some(f) = make_gl_method(scope, is_gl2, 4, "readPixels", 7) {
             set_prop(scope, proto, "readPixels", f.into());
         }
-        if let Some(f) = make_gl_method(scope, global, slot, is_gl2, 7, "viewport", 4) {
+        if let Some(f) = make_gl_method(scope, is_gl2, 7, "viewport", 4) {
             set_prop(scope, proto, "viewport", f.into());
         }
 
@@ -1044,51 +883,41 @@ pub fn install_webgl(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>
             if proto.has_own_property(scope, mk.into()).unwrap_or(false) {
                 continue;
             }
-            if let Some(f) = make_gl_ret_fn(scope, global, slot, m) {
+            if let Some(f) = make_gl_ret_fn(scope, m) {
                 set_prop(scope, proto, m, f.into());
             }
         }
 
-        if let Some(gf) = make_native_fn(scope, cb_gl_canvas_get, "", 0, Some(slot)) {
+        if let Some(gf) = make_native_fn(scope, cb_gl_canvas_get, "", 0, None) {
             def_accessor(scope, global, proto, "canvas", gf, None);
         }
-        if let Some(gf) = make_native_fn(scope, cb_gl_buf_width_get, "", 0, Some(slot)) {
+        if let Some(gf) = make_native_fn(scope, cb_gl_buf_width_get, "", 0, None) {
             def_accessor(scope, global, proto, "drawingBufferWidth", gf, None);
         }
-        if let Some(gf) = make_native_fn(scope, cb_gl_buf_height_get, "", 0, Some(slot)) {
+        if let Some(gf) = make_native_fn(scope, cb_gl_buf_height_get, "", 0, None) {
             def_accessor(scope, global, proto, "drawingBufferHeight", gf, None);
         }
 
         for cs_name in ["drawingBufferColorSpace", "unpackColorSpace"] {
-            let cfg = v8::Array::new(scope, 2);
-            cfg.set_index(scope, 0, slot);
-            let ns = v8_str(scope, cs_name);
-            cfg.set_index(scope, 1, ns.into());
-            let cslot = alloc_patch_slot(scope, global, cfg.into());
+            let ns: Local<v8::Value> = v8_str(scope, cs_name).into();
             let gn = format!("get {cs_name}");
             let sn = format!("set {cs_name}");
             if let (Some(gf), Some(sf)) = (
-                make_native_fn(scope, cb_gl_cs_get, &gn, 0, Some(cslot)),
-                make_native_fn(scope, cb_gl_cs_set, &sn, 1, Some(cslot)),
+                make_native_fn(scope, cb_gl_cs_get, &gn, 0, Some(ns)),
+                make_native_fn(scope, cb_gl_cs_set, &sn, 1, Some(ns)),
             ) {
                 def_accessor(scope, global, proto, cs_name, gf, Some(sf));
             }
         }
 
         {
-            let cfg = v8::Array::new(scope, 2);
-            cfg.set_index(scope, 0, slot);
-            let is = v8_str(scope, iface_name);
-            cfg.set_index(scope, 1, is.into());
-            let cslot = alloc_patch_slot(scope, global, cfg.into());
-            if let Some(f) =
-                make_native_fn(scope, cb_gl_make_xr, "makeXRCompatible", 0, Some(cslot))
-            {
+            let is: Local<v8::Value> = v8_str(scope, iface_name).into();
+            if let Some(f) = make_native_fn(scope, cb_gl_make_xr, "makeXRCompatible", 0, Some(is)) {
                 let k = v8_str(scope, "makeXRCompatible");
                 let _ =
                     proto.define_own_property(scope, k.into(), f.into(), PropertyAttribute::NONE);
             }
-            if let Some(gf) = make_native_fn(scope, cb_gl_buf_format_get, "", 0, Some(slot)) {
+            if let Some(gf) = make_native_fn(scope, cb_gl_buf_format_get, "", 0, None) {
                 def_accessor(scope, global, proto, "drawingBufferFormat", gf, None);
             }
             if let Some(f) = make_native_fn(
@@ -1096,7 +925,7 @@ pub fn install_webgl(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>
                 cb_gl_tex_elem_sub,
                 "texElementSubImage2D",
                 5,
-                Some(cslot),
+                Some(is),
             ) {
                 let k = v8_str(scope, "texElementSubImage2D");
                 let _ =
@@ -1104,25 +933,15 @@ pub fn install_webgl(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>
             }
         }
 
-        if let Some(f) = make_gl_method(scope, global, slot, is_gl2, 5, "shaderSource", 2) {
+        if let Some(f) = make_gl_method(scope, is_gl2, 5, "shaderSource", 2) {
             let k = v8_str(scope, "shaderSource");
             let _ = proto.define_own_property(scope, k.into(), f.into(), PropertyAttribute::NONE);
         }
-        if let Some(f) = make_gl_method(scope, global, slot, is_gl2, 6, "compileShader", 1) {
+        if let Some(f) = make_gl_method(scope, is_gl2, 6, "compileShader", 1) {
             let k = v8_str(scope, "compileShader");
             let _ = proto.define_own_property(scope, k.into(), f.into(), PropertyAttribute::NONE);
         }
     }
 
-    install_webgl_ext_and_event(scope, global, slot);
-
-    if let Some(attrs) = st_obj(scope, st, ST_ATTRS) {
-        install_hidden_val(scope, global, "_glAttrs", attrs.into());
-    }
-    if let Some(base_of) = st_obj(scope, st, ST_BASE_OF) {
-        install_hidden_val(scope, global, "_glBaseOf", base_of.into());
-    }
-    if let Some(cmap) = st_obj(scope, st, ST_CANVAS_MAP) {
-        install_hidden_val(scope, global, "_glCanvasMap", cmap.into());
-    }
+    install_webgl_ext_and_event(scope, global);
 }

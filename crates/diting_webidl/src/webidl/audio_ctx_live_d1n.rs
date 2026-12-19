@@ -7,7 +7,7 @@ use super::audio_ctx_d1n::{
 };
 use super::audio_nodes_d1n::{
     cb_ab_acc, cb_ab_ctor, cb_ab_method, cb_an_connect, ctx_bag, def_acc_on, def_non_enum,
-    make_audio_node, ST_AB_BAG, ST_AN_STATE, ST_CTX_BAG, ST_OAC_EV_BUF,
+    make_audio_node, ST_AB_BAG, ST_CTX_BAG, ST_OAC_EV_BUF,
 };
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
 use super::convert::{throw_dom_exception, throw_type_error};
@@ -548,16 +548,12 @@ pub(crate) fn install_audio_contexts<'s>(
     global: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Value>> {
     let state = v8::Array::new(scope, 4);
-    for idx in [ST_AN_STATE, ST_AB_BAG, ST_CTX_BAG, ST_OAC_EV_BUF] {
+    for idx in [ST_AB_BAG, ST_CTX_BAG, ST_OAC_EV_BUF] {
         let wm = new_weak_map(scope, global)?;
         state.set_index(scope, idx, wm.into());
     }
     let slot = alloc_patch_slot(scope, global, state.into());
 
-    if let Some(an_wm) = state.get_index(scope, ST_AN_STATE) {
-        let k = v8_str(scope, "__diting_anState");
-        let _ = global.define_own_property(scope, k.into(), an_wm, PropertyAttribute::DONT_ENUM);
-    }
     if let Some(cf) = make_native_fn(scope, cb_an_connect, "connect", 1, Some(slot)) {
         let k = v8_str(scope, "__diting_anConnect");
         let _ =

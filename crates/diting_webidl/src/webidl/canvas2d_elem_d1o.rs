@@ -10,8 +10,10 @@ use super::canvas2d_draw_d1o::{c2d_state, init_c2d_state, install_c2d_draw_metho
 use super::canvas2d_text_d1o::{
     cb_c2d_fill_text, cb_c2d_measure_text, cb_c2d_stroke_text, install_text_metrics,
 };
-use super::finalize_window::{make_native_fn, new_weak_map, wm_get, wm_set, RawCb};
+use super::canvas_font_d1m::PRIV_C2D_FONT;
+use super::finalize_window::{make_native_fn, RawCb};
 use super::value_families::{build_iface, seal_iface};
+use super::webgl_ext_d1n::{PRIV_GL_ATTRS, PRIV_GL_CANVAS};
 use super::webrtc_media_d1n::lift_slot;
 
 crate::webidl::v8_util::ext_refs!(=>
@@ -23,8 +25,8 @@ crate::webidl::v8_util::ext_refs!(=>
 use super::convert::throw_type_error as throw_type_err;
 
 use super::v8_util::{
-    as_fn, as_obj, idx_obj, prop_bool, prop_f64, prop_fn, prop_i32, prop_obj, prop_u32,
-    set_prop_bool, set_prop_str, webidl_cb,
+    as_fn, as_obj, idx_obj, priv_get_obj, priv_set, prop_bool, prop_f64, prop_fn, prop_i32,
+    prop_obj, prop_u32, set_prop_bool, set_prop_str, webidl_cb,
 };
 
 pub(super) use super::css_color::parse_canvas_color as parse_css_color;
@@ -125,13 +127,9 @@ webidl_cb!(fn cb_c2d_parse_color(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_c2d_font_acc(scope, global, args, mut rv) {
-    let Some(wm) = prop_obj(scope, global, "_dFontSlots") else {
-        return;
-    };
     if args.data().int32_value(scope).unwrap_or(0) == 0 {
         // get font
-        let s = wm_get(scope, wm, args.this().into())
-            .and_then(as_obj)
+        let s = priv_get_obj(scope, args.this(), PRIV_C2D_FONT)
             .and_then(|sp| get_prop(scope, sp, "serial"))
             .unwrap_or_else(|| v8_str(scope, "10px sans-serif").into());
         rv.set(s);
@@ -141,7 +139,7 @@ webidl_cb!(fn cb_c2d_font_acc(scope, global, args, mut rv) {
         if let Some(sp) = call_global(scope, global, "_ditingParseFont", &[v])
             .filter(|x| !x.is_null_or_undefined())
         {
-            wm_set(scope, wm, args.this().into(), sp);
+            priv_set(scope, args.this(), PRIV_C2D_FONT, sp);
         }
     }
 });
@@ -305,25 +303,18 @@ webidl_cb!(fn cb_canvas_get_context(scope, global, args, mut rv) {
             rv.set_null();
             return;
         };
-        if let Some(wm) = prop_obj(scope, global, "_glBaseOf") {
-            wm_set(scope, wm, gl_proxy.into(), base.into());
-        }
-        if let Some(wm) = prop_obj(scope, global, "_glCanvasMap") {
-            wm_set(scope, wm, base.into(), this.into());
-        }
-        if let Some(wm) = prop_obj(scope, global, "_glAttrs") {
-            let iw = prop_i32(scope, this, "width")
-                .unwrap_or(300)
-                .clamp(0, 16384);
-            let ih = prop_i32(scope, this, "height")
-                .unwrap_or(150)
-                .clamp(0, 16384);
-            let iwv = v8::Integer::new(scope, iw);
-            let ihv = v8::Integer::new(scope, ih);
-            set_prop(scope, attrs_out, "_initVpW", iwv.into());
-            set_prop(scope, attrs_out, "_initVpH", ihv.into());
-            wm_set(scope, wm, base.into(), attrs_out.into());
-        }
+        priv_set(scope, base, PRIV_GL_CANVAS, this.into());
+        let iw = prop_i32(scope, this, "width")
+            .unwrap_or(300)
+            .clamp(0, 16384);
+        let ih = prop_i32(scope, this, "height")
+            .unwrap_or(150)
+            .clamp(0, 16384);
+        let iwv = v8::Integer::new(scope, iw);
+        let ihv = v8::Integer::new(scope, ih);
+        set_prop(scope, attrs_out, "_initVpW", iwv.into());
+        set_prop(scope, attrs_out, "_initVpH", ihv.into());
+        priv_set(scope, base, PRIV_GL_ATTRS, attrs_out.into());
         let nv = v8_str(scope, ctx_norm);
         def_hidden_own(scope, this, "_ctxType", nv.into());
         def_hidden_own(scope, this, "_glCtx", gl_proxy.into());
@@ -674,10 +665,6 @@ pub fn install_offscreen_canvas2d(scope: &mut v8::PinScope<'_, '_>, global: Loca
 
 pub fn install_canvas2d(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     install_text_metrics(scope, global);
-
-    if let Some(c2d_wm) = new_weak_map(scope, global) {
-        super::dom_shims_d1c::install_hidden_val(scope, global, "__diting_c2d_wm", c2d_wm.into());
-    }
 
     if let Some((ctor, p)) = build_iface(
         scope,

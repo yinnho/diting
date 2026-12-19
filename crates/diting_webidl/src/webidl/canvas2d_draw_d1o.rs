@@ -13,11 +13,13 @@ use super::canvas2d_raster_d1o::{
     each_span, ensure_p2d, extract_subs, inv_pt, mk_mat_arr, mul_mat, read_mat, stamp_seg, tp_pt,
     write_mat, MAX_C2D_BYTES,
 };
+use super::canvas_api::PRIV_C2D_ATTR;
+use super::canvas_font_d1m::PRIV_C2D_FONT;
 use super::convert::{throw_dom_exception, throw_type_error};
 use super::finalize_window::make_native_fn;
 use super::v8_util::{
-    as_obj, prop_arr, prop_f64, prop_fn, prop_i32, prop_obj, prop_str_lossy, set_prop_f64,
-    webidl_cb,
+    as_obj, priv_get, priv_get_obj, priv_set, prop_arr, prop_f64, prop_fn, prop_i32, prop_obj,
+    prop_str_lossy, set_prop_f64, webidl_cb,
 };
 
 crate::webidl::v8_util::ext_refs!(=>
@@ -1139,40 +1141,33 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) {
                     set_prop(scope, snap, prop, v);
                 }
             }
-            if let Some(font_wm) = prop_obj(scope, global, "_dFontSlots") {
-                let fs = super::finalize_window::wm_get(scope, font_wm, this.into())
-                    .filter(|v| !v.is_undefined())
-                    .unwrap_or_else(|| v8::null(scope).into());
-                set_prop(scope, snap, "_fontSlot", fs);
-            }
-            if let Some(attr_wm) = prop_obj(scope, global, "__diting_c2d_attr_wm") {
-                if let Some(attr_st) =
-                    super::finalize_window::wm_get(scope, attr_wm, this.into()).and_then(as_obj)
-                {
-                    let cloned_attrs = v8::Object::new(scope);
-                    for &attr in super::canvas_api::STATE_ATTRS {
-                        if let Some(v) = get_prop(scope, attr_st, attr) {
-                            set_prop(scope, cloned_attrs, attr, v);
-                        }
+            let fs = priv_get(scope, this, PRIV_C2D_FONT)
+                .unwrap_or_else(|| v8::null(scope).into());
+            set_prop(scope, snap, "_fontSlot", fs);
+            if let Some(attr_st) = priv_get_obj(scope, this, PRIV_C2D_ATTR) {
+                let cloned_attrs = v8::Object::new(scope);
+                for &attr in super::canvas_api::STATE_ATTRS {
+                    if let Some(v) = get_prop(scope, attr_st, attr) {
+                        set_prop(scope, cloned_attrs, attr, v);
                     }
-                    if let Some(ld) = prop_arr(scope, attr_st, "lineDash") {
-                        let n = ld.length().min(16_384);
-                        let copy_ld = v8::Array::new(scope, n as i32);
-                        for i in 0..n {
-                            if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
-                                break;
-                            }
-                            if let Some(item) = ld.get_index(scope, i) {
-                                copy_ld.set_index(scope, i, item);
-                            }
-                        }
-                        set_prop(scope, cloned_attrs, "lineDash", copy_ld.into());
-                    }
-                    set_prop(scope, snap, "_attrs", cloned_attrs.into());
-                } else {
-                    let null_v: Local<v8::Value> = v8::null(scope).into();
-                    set_prop(scope, snap, "_attrs", null_v);
                 }
+                if let Some(ld) = prop_arr(scope, attr_st, "lineDash") {
+                    let n = ld.length().min(16_384);
+                    let copy_ld = v8::Array::new(scope, n as i32);
+                    for i in 0..n {
+                        if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
+                            break;
+                        }
+                        if let Some(item) = ld.get_index(scope, i) {
+                            copy_ld.set_index(scope, i, item);
+                        }
+                    }
+                    set_prop(scope, cloned_attrs, "lineDash", copy_ld.into());
+                }
+                set_prop(scope, snap, "_attrs", cloned_attrs.into());
+            } else {
+                let null_v: Local<v8::Value> = v8::null(scope).into();
+                set_prop(scope, snap, "_attrs", null_v);
             }
             let ma = mk_mat_arr(scope, m);
             set_prop(scope, snap, "_m", ma.into());
@@ -1203,51 +1198,40 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) {
                     set_prop(scope, this, prop, v);
                 }
             }
-            if let Some(font_wm) = prop_obj(scope, global, "_dFontSlots") {
-                if let Some(fs) = get_prop(scope, snap, "_fontSlot") {
-                    if fs.is_null_or_undefined() {
-                        let _ = call_method(scope, font_wm, "delete", &[this.into()]);
-                    } else {
-                        super::finalize_window::wm_set(scope, font_wm, this.into(), fs);
-                    }
+            if let Some(fs) = get_prop(scope, snap, "_fontSlot") {
+                if fs.is_null_or_undefined() {
+                    let undef = v8::undefined(scope);
+                    priv_set(scope, this, PRIV_C2D_FONT, undef.into());
+                } else {
+                    priv_set(scope, this, PRIV_C2D_FONT, fs);
                 }
             }
-            if let Some(attr_wm) = prop_obj(scope, global, "__diting_c2d_attr_wm") {
-                if let Some(saved_attrs) = get_prop(scope, snap, "_attrs") {
-                    if saved_attrs.is_null_or_undefined() {
-                        if let Some(cur_st) =
-                            super::finalize_window::wm_get(scope, attr_wm, this.into())
-                                .and_then(as_obj)
-                        {
-                            super::canvas_api::fill_state_defaults(scope, cur_st);
-                        }
-                    } else if let Some(saved_obj) = as_obj(saved_attrs) {
-                        let restored = v8::Object::new(scope);
-                        for &attr in super::canvas_api::STATE_ATTRS {
-                            if let Some(v) = get_prop(scope, saved_obj, attr) {
-                                set_prop(scope, restored, attr, v);
-                            }
-                        }
-                        if let Some(ld) = prop_arr(scope, saved_obj, "lineDash") {
-                            let n = ld.length().min(16_384);
-                            let copy_ld = v8::Array::new(scope, n as i32);
-                            for i in 0..n {
-                                if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
-                                    break;
-                                }
-                                if let Some(item) = ld.get_index(scope, i) {
-                                    copy_ld.set_index(scope, i, item);
-                                }
-                            }
-                            set_prop(scope, restored, "lineDash", copy_ld.into());
-                        }
-                        super::finalize_window::wm_set(
-                            scope,
-                            attr_wm,
-                            this.into(),
-                            restored.into(),
-                        );
+            if let Some(saved_attrs) = get_prop(scope, snap, "_attrs") {
+                if saved_attrs.is_null_or_undefined() {
+                    if let Some(cur_st) = priv_get_obj(scope, this, PRIV_C2D_ATTR) {
+                        super::canvas_api::fill_state_defaults(scope, cur_st);
                     }
+                } else if let Some(saved_obj) = as_obj(saved_attrs) {
+                    let restored = v8::Object::new(scope);
+                    for &attr in super::canvas_api::STATE_ATTRS {
+                        if let Some(v) = get_prop(scope, saved_obj, attr) {
+                            set_prop(scope, restored, attr, v);
+                        }
+                    }
+                    if let Some(ld) = prop_arr(scope, saved_obj, "lineDash") {
+                        let n = ld.length().min(16_384);
+                        let copy_ld = v8::Array::new(scope, n as i32);
+                        for i in 0..n {
+                            if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
+                                break;
+                            }
+                            if let Some(item) = ld.get_index(scope, i) {
+                                copy_ld.set_index(scope, i, item);
+                            }
+                        }
+                        set_prop(scope, restored, "lineDash", copy_ld.into());
+                    }
+                    priv_set(scope, this, PRIV_C2D_ATTR, restored.into());
                 }
             }
             if let Some(ma) = get_prop(scope, snap, "_m") {

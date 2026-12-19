@@ -6,7 +6,7 @@ use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, ReturnVal
 use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
 use super::crypto_keys_d1p::{set_bool, set_str};
 use super::dom_shims_d1c::install_hidden_val;
-use super::finalize_window::{make_native_fn, new_weak_map, wm_get, wm_set, RawCb};
+use super::finalize_window::{make_native_fn, RawCb};
 use super::svg_lists_d1q::{oor_list, parse_canonical_uint, reflect_get};
 use super::svg_values_d1q::{
     check_svg_iface, el_get_attr, el_rm_attr, el_set_attr, fmt_num, get_num,
@@ -15,7 +15,10 @@ use super::svg_values_d1q::{
     svg_point_store, svg_proto, svg_throw_dom, svg_throw_type, xf_apply_matrix_val, xf_read_state,
     xf_set_state,
 };
-use super::v8_util::{as_obj, idx_obj, prop_arr, prop_bool, prop_obj, prop_to_str, webidl_cb};
+use super::v8_util::{
+    as_obj, idx_obj, priv_get_obj, priv_get_val_obj, priv_set, priv_set_val, prop_arr, prop_bool,
+    prop_obj, prop_to_str, webidl_cb,
+};
 
 crate::webidl::v8_util::ext_refs!(=>
     cb_pl_px_get, cb_pl_px_has, cb_pl_px_own_keys, cb_pl_px_gopd, cb_pl_len_get, cb_pl_append,
@@ -28,20 +31,9 @@ crate::webidl::v8_util::ext_refs!(=>
 
 // ---------- SVGPointList (刀91) ---------------------------------------------
 
-fn pl_wms<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-) -> Option<(
-    Local<'s, v8::Object>,
-    Local<'s, v8::Object>,
-    Local<'s, v8::Object>,
-)> {
-    let arr = prop_arr(scope, global, "__diting_pl_wms")?;
-    let plst = idx_obj(scope, arr, 0)?;
-    let plelc = idx_obj(scope, arr, 1)?;
-    let store_wm = idx_obj(scope, arr, 2)?;
-    Some((plst, plelc, store_wm))
-}
+const PRIV_PL_ST: &[u8] = b"diting#pl_st";
+const PRIV_PL_ELC: &[u8] = b"diting#pl_elc";
+const PRIV_PL_STORE: &[u8] = b"diting#pl_store";
 
 fn pl_parse_stores<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -74,12 +66,9 @@ fn pl_parse_stores<'s>(
 
 fn pl_sync(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     st: Local<'_, v8::Object>,
 ) {
-    let Some((_, _, store_wm)) = pl_wms(scope, global) else {
-        return;
-    };
     let Some(el) = prop_obj(scope, st, "el") else {
         return;
     };
@@ -95,7 +84,7 @@ fn pl_sync(
         let undef = v8::undefined(scope);
         for i in 0..n {
             if let Some(s) = old_stores.get_index(scope, i) {
-                wm_set(scope, store_wm, s, undef.into());
+                priv_set_val(scope, s, PRIV_PL_STORE, undef.into());
             }
         }
     }
@@ -110,7 +99,7 @@ fn pl_sync(
     let m = new_stores.length();
     for i in 0..m {
         if let Some(s) = new_stores.get_index(scope, i) {
-            wm_set(scope, store_wm, s, st.into());
+            priv_set_val(scope, s, PRIV_PL_STORE, st.into());
         }
     }
     set_prop(scope, st, "stores", new_stores.into());
@@ -149,13 +138,7 @@ pub(crate) fn pl_item_flush(
     global: Local<'_, v8::Object>,
     store: Local<'_, v8::Object>,
 ) {
-    let Some((_, _, store_wm)) = pl_wms(scope, global) else {
-        return;
-    };
-    if let Some(st) = wm_get(scope, store_wm, store.into())
-        .filter(|v| !v.is_null_or_undefined())
-        .and_then(as_obj)
-    {
+    if let Some(st) = priv_get_obj(scope, store, PRIV_PL_STORE) {
         pl_sync(scope, global, st);
         pl_commit(scope, st);
     }
@@ -167,7 +150,6 @@ fn pl_mk<'s>(
     el: Local<'_, v8::Object>,
     ro: bool,
 ) -> Option<Local<'s, v8::Value>> {
-    let (plst, _, _) = pl_wms(scope, global)?;
     let st = v8::Object::new(scope);
     set_prop(scope, st, "el", el.into());
     set_bool(scope, st, "ro", ro);
@@ -177,6 +159,7 @@ fn pl_mk<'s>(
     set_prop(scope, st, "last", undef.into());
 
     let target = new_with_proto(scope, global, "SVGPointList");
+    priv_set(scope, target, PRIV_PL_ST, st.into());
     let handler = v8::Object::new(scope);
     for (tname, tcb) in [
         ("get", cb_pl_px_get as RawCb),
@@ -193,19 +176,15 @@ fn pl_mk<'s>(
         }
     }
     let px = super::dispatch::new_platform_proxy(scope, target, handler)?;
-    wm_set(scope, plst, px.into(), st.into());
     Some(px.into())
 }
 
 fn pl_st_of<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     self_val: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
-    let (plst, _, _) = pl_wms(scope, global)?;
-    let st = wm_get(scope, plst, self_val)
-        .filter(|v| !v.is_null_or_undefined())
-        .and_then(as_obj);
+    let st = priv_get_val_obj(scope, self_val, PRIV_PL_ST);
     if st.is_none() {
         svg_throw_type(scope, "Illegal invocation");
     }
@@ -413,13 +392,10 @@ webidl_cb!(fn cb_pl_append(scope, global, args, mut rv) {
         return;
     }
     pl_sync(scope, global, st);
-    let Some((_, _, store_wm)) = pl_wms(scope, global) else {
-        return;
-    };
     if let Some(stores) = prop_arr(scope, st, "stores") {
         let len = stores.length();
         stores.set_index(scope, len, store.into());
-        wm_set(scope, store_wm, store.into(), st.into());
+        priv_set(scope, store, PRIV_PL_STORE, st.into());
         pl_commit(scope, st);
         rv.set(mk_svg_point(scope, global, Some(store), false).into());
     }
@@ -433,14 +409,11 @@ webidl_cb!(fn cb_pl_clear(scope, global, args) {
         return;
     }
     pl_sync(scope, global, st);
-    let Some((_, _, store_wm)) = pl_wms(scope, global) else {
-        return;
-    };
     if let Some(stores) = prop_arr(scope, st, "stores") {
         let undef = v8::undefined(scope);
         for i in 0..stores.length() {
             if let Some(s) = stores.get_index(scope, i) {
-                wm_set(scope, store_wm, s, undef.into());
+                priv_set_val(scope, s, PRIV_PL_STORE, undef.into());
             }
         }
     }
@@ -487,20 +460,17 @@ webidl_cb!(fn cb_pl_initialize(scope, global, args, mut rv) {
         return;
     }
     pl_sync(scope, global, st);
-    let Some((_, _, store_wm)) = pl_wms(scope, global) else {
-        return;
-    };
     if let Some(old) = prop_arr(scope, st, "stores") {
         let undef = v8::undefined(scope);
         for i in 0..old.length() {
             if let Some(s) = old.get_index(scope, i) {
-                wm_set(scope, store_wm, s, undef.into());
+                priv_set_val(scope, s, PRIV_PL_STORE, undef.into());
             }
         }
     }
     let one = v8::Array::new(scope, 1);
     one.set_index(scope, 0, store.into());
-    wm_set(scope, store_wm, store.into(), st.into());
+    priv_set(scope, store, PRIV_PL_STORE, st.into());
     set_prop(scope, st, "stores", one.into());
     pl_commit(scope, st);
     rv.set(mk_svg_point(scope, global, Some(store), false).into());
@@ -523,9 +493,6 @@ webidl_cb!(fn cb_pl_insert_before(scope, global, args, mut rv) {
     let Some(raw_idx) = args.get(1).uint32_value(scope) else {
         return;
     };
-    let Some((_, _, store_wm)) = pl_wms(scope, global) else {
-        return;
-    };
     let Some(old) = prop_arr(scope, st, "stores") else {
         return;
     };
@@ -543,7 +510,7 @@ webidl_cb!(fn cb_pl_insert_before(scope, global, args, mut rv) {
             next.set_index(scope, i + 1, v);
         }
     }
-    wm_set(scope, store_wm, store.into(), st.into());
+    priv_set(scope, store, PRIV_PL_STORE, st.into());
     set_prop(scope, st, "stores", next.into());
     pl_commit(scope, st);
     rv.set(mk_svg_point(scope, global, Some(store), false).into());
@@ -561,9 +528,6 @@ webidl_cb!(fn cb_pl_remove_item(scope, global, args, mut rv) {
     }
     pl_sync(scope, global, st);
     let Some(idx) = args.get(0).uint32_value(scope) else {
-        return;
-    };
-    let Some((_, _, store_wm)) = pl_wms(scope, global) else {
         return;
     };
     let Some(old) = prop_arr(scope, st, "stores") else {
@@ -587,7 +551,7 @@ webidl_cb!(fn cb_pl_remove_item(scope, global, args, mut rv) {
     }
     if let Some(rm) = removed {
         let undef = v8::undefined(scope);
-        wm_set(scope, store_wm, rm.into(), undef.into());
+        priv_set(scope, rm, PRIV_PL_STORE, undef.into());
     }
     set_prop(scope, st, "stores", next.into());
     pl_commit(scope, st);
@@ -611,9 +575,6 @@ webidl_cb!(fn cb_pl_replace_item(scope, global, args, mut rv) {
     let Some(idx) = args.get(1).uint32_value(scope) else {
         return;
     };
-    let Some((_, _, store_wm)) = pl_wms(scope, global) else {
-        return;
-    };
     let Some(stores) = prop_arr(scope, st, "stores") else {
         return;
     };
@@ -624,10 +585,10 @@ webidl_cb!(fn cb_pl_replace_item(scope, global, args, mut rv) {
     }
     if let Some(old_s) = stores.get_index(scope, idx) {
         let undef = v8::undefined(scope);
-        wm_set(scope, store_wm, old_s, undef.into());
+        priv_set_val(scope, old_s, PRIV_PL_STORE, undef.into());
     }
     stores.set_index(scope, idx, store.into());
-    wm_set(scope, store_wm, store.into(), st.into());
+    priv_set(scope, store, PRIV_PL_STORE, st.into());
     pl_commit(scope, st);
     rv.set(mk_svg_point(scope, global, Some(store), false).into());
 });
@@ -647,17 +608,11 @@ fn poly_points_impl(info: *const FunctionCallbackInfo, ro: bool) {
     let Some(el) = check_svg_iface(scope, global, args.this().into(), &cn) else {
         return;
     };
-    let Some((_, plelc, _)) = pl_wms(scope, global) else {
-        return;
-    };
-    let cache = match wm_get(scope, plelc, el.into())
-        .filter(|v| !v.is_null_or_undefined())
-        .and_then(as_obj)
-    {
+    let cache = match priv_get_obj(scope, el, PRIV_PL_ELC) {
         Some(c) => c,
         None => {
             let c = v8::Object::new(scope);
-            wm_set(scope, plelc, el.into(), c.into());
+            priv_set(scope, el, PRIV_PL_ELC, c.into());
             c
         }
     };
@@ -1136,18 +1091,6 @@ pub(crate) fn install_svg_point_and_xf_lists(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) {
-    if let (Some(w0), Some(w1), Some(w2)) = (
-        new_weak_map(scope, global),
-        new_weak_map(scope, global),
-        new_weak_map(scope, global),
-    ) {
-        let arr = v8::Array::new(scope, 3);
-        arr.set_index(scope, 0, w0.into());
-        arr.set_index(scope, 1, w1.into());
-        arr.set_index(scope, 2, w2.into());
-        install_hidden_val(scope, global, "__diting_pl_wms", arr.into());
-    }
-
     if let Some((_, pl)) = svg_proto(scope, global, "SVGPointList") {
         svg_dacc(scope, pl, "length", cb_pl_len_get, None, None);
         svg_dacc(scope, pl, "numberOfItems", cb_pl_len_get, None, None);

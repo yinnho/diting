@@ -8,9 +8,8 @@ use super::audio_nodes_d1n::def_acc_on;
 use super::blob_form_d1e::{call_global, call_method, get_prop, v8_str};
 use super::canvas2d_draw_d1o::{c2d_set_pixel, c2d_state, js_round};
 use super::canvas2d_elem_d1o::{get_ops_obj, parse_css_color};
-use super::finalize_window::{
-    alloc_patch_slot, make_native_fn, new_weak_map, read_patch_slot, wm_get, wm_set,
-};
+use super::canvas_font_d1m::PRIV_C2D_FONT;
+use super::finalize_window::make_native_fn;
 use super::value_families::{build_iface, seal_iface};
 
 /// Request passed from `CanvasRenderingContext2D.prototype.measureText` to Layer 2's
@@ -65,9 +64,11 @@ crate::webidl::v8_util::ext_refs!(=>
 
 use super::convert::throw_type_error as throw_type_err;
 use super::v8_util::{
-    as_arr, as_obj, idx_obj, idx_u32, prop_arr, prop_bool, prop_f64, prop_i32, prop_obj,
-    prop_str_lossy, webidl_cb,
+    as_arr, as_obj, idx_obj, priv_get_obj, priv_get_val, priv_set, prop_arr, prop_bool, prop_f64,
+    prop_i32, prop_obj, prop_str_lossy, webidl_cb,
 };
+
+const PRIV_C2D_TM: &[u8] = b"diting#c2d_tm";
 
 #[inline]
 fn r4(n: f64) -> f64 {
@@ -100,20 +101,12 @@ fn has_descender_char(s: &str) -> bool {
 }
 
 webidl_cb!(fn cb_tm_get(scope, args, mut rv) {
-    let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        throw_type_err(scope, "Illegal invocation");
-        return;
-    };
-    let (Some(wm), Some(idx)) = (idx_obj(scope, pair, 0), idx_u32(scope, pair, 1)) else {
+    let Some(idx) = args.data().uint32_value(scope) else {
         throw_type_err(scope, "Illegal invocation");
         return;
     };
     let this_val: Local<v8::Value> = args.this().into();
-    if this_val.is_null_or_undefined() || !this_val.is_object() {
-        throw_type_err(scope, "Illegal invocation");
-        return;
-    }
-    let Some(arr) = wm_get(scope, wm, this_val).and_then(as_arr) else {
+    let Some(arr) = priv_get_val(scope, this_val, PRIV_C2D_TM).and_then(as_arr) else {
         throw_type_err(scope, "Illegal invocation");
         return;
     };
@@ -134,7 +127,6 @@ pub(super) fn mint_text_metrics<'s>(
     align: &str,
     vmet: Option<[i32; 2]>,
 ) -> Option<Local<'s, v8::Object>> {
-    let wm = prop_obj(scope, global, "__diting_tm_wm")?;
     let tm_proto =
         prop_obj(scope, global, "TextMetrics").and_then(|c| get_prop(scope, c, "prototype"))?;
     let oc = prop_obj(scope, global, "Object")?;
@@ -191,7 +183,7 @@ pub(super) fn mint_text_metrics<'s>(
         let nv = v8::Number::new(scope, n);
         arr.set_index(scope, i as u32, nv.into());
     }
-    wm_set(scope, wm, o.into(), arr.into());
+    priv_set(scope, o, PRIV_C2D_TM, arr.into());
     Some(o)
 }
 
@@ -381,9 +373,7 @@ webidl_cb!(pub(super) fn cb_c2d_measure_text(scope, args, mut rv) {
     t_v8.write_v2(scope, 0, &mut text_utf16, v8::WriteFlags::empty());
     let text_str = String::from_utf16_lossy(&text_utf16);
 
-    let fsp = prop_obj(scope, global, "_dFontSlots")
-        .and_then(|wm| wm_get(scope, wm, this.into()))
-        .and_then(as_obj);
+    let fsp = priv_get_obj(scope, this, PRIV_C2D_FONT);
 
     let (px, fl_joined, owned_fams, weight, weight_num, italic_tok, bold_tok, small_caps) =
         if let Some(sp) = fsp {
@@ -715,11 +705,6 @@ pub(super) fn install_text_metrics(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) {
-    let Some(wm) = new_weak_map(scope, global) else {
-        return;
-    };
-    super::dom_shims_d1c::install_hidden_val(scope, global, "__diting_tm_wm", wm.into());
-
     let _cb_d_0: v8::Local<v8::Value> = super::v8_util::istr(scope, b"TextMetrics").into();
     if let Some((ctor, p)) = build_iface(
         scope,
@@ -730,13 +715,9 @@ pub(super) fn install_text_metrics(
         Some(_cb_d_0),
     ) {
         for (i, &key) in TM_KEYS.iter().enumerate() {
-            let pair = v8::Array::new(scope, 2);
-            pair.set_index(scope, 0, wm.into());
-            let iv = v8::Integer::new(scope, i as i32);
-            pair.set_index(scope, 1, iv.into());
-            let slot = alloc_patch_slot(scope, global, pair.into());
+            let iv: Local<v8::Value> = v8::Integer::new(scope, i as i32).into();
             let gname = format!("get {key}");
-            if let Some(gf) = make_native_fn(scope, cb_tm_get, &gname, 0, Some(slot)) {
+            if let Some(gf) = make_native_fn(scope, cb_tm_get, &gname, 0, Some(iv)) {
                 def_acc_on(scope, global, p, key, gf, None);
             }
         }

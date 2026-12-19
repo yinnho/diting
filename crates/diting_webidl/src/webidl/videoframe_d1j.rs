@@ -8,11 +8,9 @@ use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
 use super::convert::{throw_dom_exception, throw_type_error};
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_ctor, mk_fn};
 use super::event_hooks_d1j::is_instance_of_ctor;
-use super::finalize_window::{wm_get, wm_set};
-use super::tail_dom_canvas::{alloc_patch_slot, new_wm};
 use super::v8_util::{
-    as_arr, as_obj, idx_arr, idx_bool, idx_f64, idx_i32, idx_obj, idx_str_lossy, idx_u32, prop_fn,
-    prop_obj, prop_u32, webidl_cb,
+    as_arr, as_obj, idx_arr, idx_bool, idx_f64, idx_i32, idx_obj, idx_str_lossy, idx_u32, priv_get,
+    priv_set, prop_fn, prop_obj, prop_u32, webidl_cb,
 };
 
 crate::webidl::v8_util::ext_refs!(=>
@@ -162,16 +160,13 @@ fn vf_ull(
     Some(n)
 }
 
-pub(super) use super::v8_util::read_slot_obj as vf_wm;
+const PRIV_VF_ST: &[u8] = b"diting#vf_st";
 
 fn vf_guard<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    slot: i32,
     this: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Array>> {
-    let wm = vf_wm(scope, global, slot)?;
-    let arr = wm_get(scope, wm, this.into()).and_then(as_arr);
+    let arr = priv_get(scope, this, PRIV_VF_ST).and_then(as_arr);
     if arr.is_none() {
         throw_type_error(scope, "Illegal invocation");
     }
@@ -243,11 +238,7 @@ webidl_cb!(fn cb_vf_ctor(scope, args, mut rv) {
         );
         return;
     }
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
-    let Some(wm) = vf_wm(scope, global, slot) else {
-        return;
-    };
 
     const SRC: &str = "Failed to construct 'VideoFrame': The provided value is not of type '(CSSImageValue or HTMLCanvasElement or HTMLImageElement or HTMLVideoElement or ImageBitmap or OffscreenCanvas or SVGImageElement or VideoFrame)'.";
     let image = args.get(0);
@@ -317,7 +308,7 @@ webidl_cb!(fn cb_vf_ctor(scope, args, mut rv) {
         let Some(img_obj) = as_obj(image) else {
             return;
         };
-        let Some(src_arr) = wm_get(scope, wm, img_obj.into()).and_then(as_arr) else {
+        let Some(src_arr) = priv_get(scope, img_obj, PRIV_VF_ST).and_then(as_arr) else {
             throw_type_error(scope, SRC);
             return;
         };
@@ -795,15 +786,14 @@ webidl_cb!(fn cb_vf_ctor(scope, args, mut rv) {
     rec.set_index(scope, 16, nv.into());
 
     let this = args.this();
-    wm_set(scope, wm, this.into(), rec.into());
+    priv_set(scope, this, PRIV_VF_ST, rec.into());
     rv.set(this.into());
 });
 
 webidl_cb!(fn cb_vf_getter(scope, args, mut rv) {
-    let packed = args.data().int32_value(scope).unwrap_or(0);
-    let (slot, kind) = (packed >> 4, packed & 15);
+    let kind = args.data().int32_value(scope).unwrap_or(0);
     let global = scope.get_current_context().global(scope);
-    let Some(rec) = vf_guard(scope, global, slot, args.this()) else {
+    let Some(rec) = vf_guard(scope, args.this()) else {
         return;
     };
     let closed = idx_bool(scope, rec, 13);
@@ -934,10 +924,9 @@ webidl_cb!(fn cb_vf_copy_then(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_vf_method(scope, args, mut rv) {
-    let packed = args.data().int32_value(scope).unwrap_or(0);
-    let (slot, kind) = (packed >> 3, packed & 7);
+    let kind = args.data().int32_value(scope).unwrap_or(0);
     let global = scope.get_current_context().global(scope);
-    let Some(rec) = vf_guard(scope, global, slot, args.this()) else {
+    let Some(rec) = vf_guard(scope, args.this()) else {
         return;
     };
     let closed = idx_bool(scope, rec, 13);
@@ -982,9 +971,6 @@ webidl_cb!(fn cb_vf_method(scope, args, mut rv) {
                 );
                 return;
             }
-            let Some(wm) = vf_wm(scope, global, slot) else {
-                return;
-            };
             let c = v8::Object::new(scope);
             if let Some(p) = prop_obj(scope, global, "VideoFrame")
                 .and_then(|ctor| get_prop(scope, ctor, "prototype"))
@@ -1003,7 +989,7 @@ webidl_cb!(fn cb_vf_method(scope, args, mut rv) {
             nrec.set_index(scope, 14, nv.into());
             nrec.set_index(scope, 15, nv.into());
             nrec.set_index(scope, 16, nv.into());
-            wm_set(scope, wm, c.into(), nrec.into());
+            priv_set(scope, c, PRIV_VF_ST, nrec.into());
             rv.set(c.into());
         }
         // 3: copyTo(dst)
@@ -1151,11 +1137,8 @@ webidl_cb!(fn cb_vf_method(scope, args, mut rv) {
 });
 
 pub fn install_videoframe(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
-    let wm = new_wm(scope, global).unwrap();
-    let slot = alloc_patch_slot(scope, global, wm.into());
-    let slot_v: Local<v8::Value> = v8::Integer::new(scope, slot).into();
-
-    let ctor = mk_ctor(scope, cb_vf_ctor, "VideoFrame", 2, slot_v);
+    let undef: Local<v8::Value> = v8::undefined(scope).into();
+    let ctor = mk_ctor(scope, cb_vf_ctor, "VideoFrame", 2, undef);
     let proto = prop_obj(scope, ctor.into(), "prototype").unwrap();
 
     let getters = [
@@ -1173,7 +1156,7 @@ pub fn install_videoframe(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8
         ("colorSpace", 13),
     ];
     for (name, kind) in getters {
-        let d: Local<v8::Value> = v8::Integer::new(scope, (slot << 4) | kind).into();
+        let d: Local<v8::Value> = v8::Integer::new(scope, kind).into();
         def_acc_data(scope, proto, name, cb_vf_getter, None, Some(d));
     }
 
@@ -1185,7 +1168,7 @@ pub fn install_videoframe(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8
         ("close", 0, 4),
     ];
     for (name, len, kind) in methods {
-        let d: Local<v8::Value> = v8::Integer::new(scope, (slot << 3) | kind).into();
+        let d: Local<v8::Value> = v8::Integer::new(scope, kind).into();
         let f = mk_fn(scope, cb_vf_method, name, len, d);
         set_prop(scope, proto, name, f.into());
     }
