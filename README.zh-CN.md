@@ -9,10 +9,12 @@
 **为 agent 而生的信息引擎。** 一个 Rust 二进制，零 Chromium、零 Docker。看、读、搜、操作、记忆。
 
 [![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-yinnho-diting-f2ffe989/badge.svg)](https://www.tensorblock.co/mcp/servers/github-yinnho-diting-f2ffe989)
+[![HOL Guard](https://hol.org/api/registry/badges/plugin?slug=yinnho%2Fditing&metric=release&format=svg)](https://hol.org/registry/plugins/yinnho%2Fditing?utm_source=hol_marketplace&utm_medium=plugins_badge&utm_campaign=plugins&utm_content=yinnho%2Fditing&ref=plugin-author-be99b4fc)
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/yinnho/diting)](https://github.com/yinnho/diting/releases/latest)
 [![Listed on Awesome WebMCP Sites](https://img.shields.io/badge/Listed_on-Awesome_WebMCP_Sites-0b6e4f)](https://github.com/LF3551/awesome-webmcp-sites)
+[![Awesome MCP Servers](https://img.shields.io/badge/Awesome_MCP_Servers-Listed-6366f1)](https://mcpservers.org/zh-CN/servers/yinnho/diting)
 [![skills.sh](https://skills.sh/b/yinnho/diting)](https://skills.sh/yinnho/diting)
 [![X](https://img.shields.io/badge/X-%40aginxbrowser-black?logo=x)](https://x.com/aginxbrowser)
 
