@@ -693,15 +693,10 @@ unsafe extern "C" fn cb_el_inner_text_get(info: *const FunctionCallbackInfo) {
             let nid = nid_val(tc, this);
             if !nid.is_null_or_undefined() {
                 let ni = nid.int32_value(tc).unwrap_or(0);
-                let ni_s = ni.to_string();
-                if let Some(ns) =
-                    crate::dom_host::with_dom_host_ref(tc, |h| h.dom_raw("inner_text", &ni_s, ""))
-                        .filter(|ns| !ns.is_empty() && ns != "null")
+                if let Some(txt) =
+                    crate::dom_host::with_dom_host_ref(tc, |h| h.inner_text(ni)).flatten()
                 {
-                    let nat = v8_text_str(tc, &ns);
-                    if let Some(parsed) = v8::json::parse(tc, nat) {
-                        return Some(parsed);
-                    }
+                    return Some(v8_text_str(tc, &txt).into());
                 }
             }
             if call_global(tc, global, "_innerTextDisplay", &[this.into()])

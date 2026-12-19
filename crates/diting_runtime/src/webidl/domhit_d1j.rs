@@ -487,37 +487,20 @@ webidl_cb!(pub(super) fn cb_hit_candidates(scope, args, mut rv) {
                 let nid_val = get_prop(scope, el, "_nid");
                 if nid_val.is_some_and(|v| !v.is_undefined()) {
                     let nid = nid_val.and_then(|v| v.int32_value(scope)).unwrap_or(0);
-                    if let Some(lgraw) =
-                        dom_raw_str(scope, global, "local_geom", &nid.to_string(), "")
+                    if let Some(g) =
+                        crate::dom_host::with_dom_host_ref(scope, |h| h.local_geom(nid)).flatten()
                     {
-                        if !lgraw.is_empty() && lgraw != "null" {
-                            let ls = v8_str(scope, &lgraw);
-                            let garr = {
-                                v8::tc_scope!(let tc, scope);
-                                v8::json::parse(tc, ls).and_then(as_arr)
-                            };
-                            if let Some(ga) = garr {
-                                if ga.length() == 10 {
-                                    let mut g = [0.0f64; 10];
-                                    for (gi, slot) in g.iter_mut().enumerate() {
-                                        *slot = idx_f64(scope, ga, gi as u32).unwrap_or(0.0);
-                                    }
-                                    if g[5] != 0.0 || g[6] != 0.0 {
-                                        let det = g[4] * g[7] - g[5] * g[6];
-                                        if det != 0.0 {
-                                            let lx =
-                                                (g[7] * (gx - g[8]) - g[6] * (gy - g[9])) / det;
-                                            let ly =
-                                                (g[4] * (gy - g[9]) - g[5] * (gx - g[8])) / det;
-                                            if lx < g[0]
-                                                || lx >= g[0] + g[2]
-                                                || ly < g[1]
-                                                || ly >= g[1] + g[3]
-                                            {
-                                                outside = true;
-                                            }
-                                        }
-                                    }
+                        if g[5] != 0.0 || g[6] != 0.0 {
+                            let det = g[4] * g[7] - g[5] * g[6];
+                            if det != 0.0 {
+                                let lx = (g[7] * (gx - g[8]) - g[6] * (gy - g[9])) / det;
+                                let ly = (g[4] * (gy - g[9]) - g[5] * (gx - g[8])) / det;
+                                if lx < g[0]
+                                    || lx >= g[0] + g[2]
+                                    || ly < g[1]
+                                    || ly >= g[1] + g[3]
+                                {
+                                    outside = true;
                                 }
                             }
                         }

@@ -790,26 +790,27 @@ fn query_box_arr<'s>(
         .filter(|v| !v.is_null_or_undefined())?
         .int32_value(tc)?;
     let in_iframe = iframe_doc_of_el(tc, global, el).is_some();
-    if !in_iframe && !local {
+    if !in_iframe {
+        if local {
+            let g = crate::dom_host::with_dom_host_ref(tc, |h| h.local_geom(nid)).flatten()?;
+            if !g[0].is_finite() {
+                return None;
+            }
+            return Some((g[0], g[1], g[2], g[3]));
+        }
         let r = crate::dom_host::with_dom_host_ref(tc, |h| h.layout_rect(nid)).flatten()?;
         if !r[0].is_finite() {
             return None;
         }
         return Some((r[0], r[1], r[2], r[3]));
     }
-    let (op, a2) = if in_iframe {
-        let (w, h) = iframe_vp_wh(tc, global, el, 0);
-        (
-            if local {
-                "iframe_local_geom"
-            } else {
-                "iframe_layout_rect"
-            },
-            format!("{w},{h}"),
-        )
+    let (w, h) = iframe_vp_wh(tc, global, el, 0);
+    let op = if local {
+        "iframe_local_geom"
     } else {
-        ("local_geom", String::new())
+        "iframe_layout_rect"
     };
+    let a2 = format!("{w},{h}");
     let arr = dom_raw_arr(tc, global, op, &nid.to_string(), &a2)?;
     if arr.length() < 4 {
         return None;

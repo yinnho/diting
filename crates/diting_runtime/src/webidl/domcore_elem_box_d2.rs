@@ -21,7 +21,7 @@ use super::domcore_node_d2::nid_i32;
 use super::finalize_window::{alloc_patch_slot, RawCb};
 use super::font_presence_d1l::{
     clean_f32_coord, clean_rect4, display_none_rust, font_box_wh, has_element_child_fast,
-    inline_px_rust, is_iframe_doc_fast, parse_f64_array_str, parse_rect4_str,
+    inline_px_rust, is_iframe_doc_fast, parse_rect4_str,
 };
 use super::svg_values_d1q::{svg_dacc, svg_dmth};
 
@@ -442,10 +442,8 @@ fn query_local_rect_fast(
     scope: &mut v8::PinScope<'_, '_>,
     nid: i32,
 ) -> Option<(f64, f64, f64, f64)> {
-    let raw =
-        crate::dom_host::with_dom_host(scope, |h| h.dom_raw("local_geom", &nid.to_string(), ""))?;
-    let a = parse_f64_array_str::<4>(&raw, false)?;
-    Some((a[0], a[1], a[2], a[3]))
+    let g = crate::dom_host::with_dom_host_ref(scope, |h| h.local_geom(nid)).flatten()?;
+    Some((g[0], g[1], g[2], g[3]))
 }
 
 pub(super) fn el_extent(

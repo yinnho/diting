@@ -190,6 +190,43 @@ pub struct DomNamedBatchItem {
     pub doc_matches: Vec<(i32, bool)>,
 }
 
+/// Options passed to [`DomHost::mo_observe`] without string packing.
+#[derive(Clone, Debug, Default)]
+pub struct DomMoObserve {
+    pub child_list: bool,
+    pub attributes: bool,
+    pub character_data: bool,
+    pub subtree: bool,
+    pub attribute_old_value: bool,
+    pub character_data_old_value: bool,
+    pub signal_only: bool,
+    pub attribute_filter: Option<Vec<String>>,
+}
+
+/// One queued MutationObserver record returned directly by [`DomHost`] with
+/// zero JSON serialization or `v8::json::parse`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DomMoRecord {
+    pub seq: u64,
+    pub kind: &'static str,
+    pub target: i32,
+    pub added: Vec<i32>,
+    pub removed: Vec<i32>,
+    pub attr_name: Option<String>,
+    pub attr_ns: Option<String>,
+    pub eff_old: Option<String>,
+    pub prev: Option<i32>,
+    pub next: Option<i32>,
+}
+
+/// One observer's drained batch from [`DomHost::mo_flush_drain`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DomMoBatch {
+    pub moid: u32,
+    pub signal_only: bool,
+    pub records: Vec<DomMoRecord>,
+}
+
 /// Direct Rust-side DOM & layout host installed on each browser realm.
 pub trait DomHost {
     // --- Pure integer / bool tree & state queries ---
@@ -361,6 +398,31 @@ pub trait DomHost {
     fn dom_custom_props_all_for(&self, nid: i32, arg2: &str) -> Vec<(String, String)>;
     fn registered_prop_info(&self, name: &str) -> Option<(String, bool, String)>;
     fn registered_prop_names(&self) -> Vec<String>;
+
+    // --- Typed hot geometry, text, slot, script-ctx & MutationObserver bridges (Wave 6C) ---
+    fn local_geom(&self, nid: i32) -> Option<[f64; 10]>;
+    fn inner_text(&self, nid: i32) -> Option<String>;
+    fn assigned_nodes(&self, nid: i32) -> Option<Vec<i32>>;
+    fn push_script_ctx(&self, base_url: &str, nonce: &str);
+    fn pop_script_ctx(&self);
+    fn register_script_ctx(&self, url: &str, base_url: &str, nonce: &str);
+    fn mo_new(&self) -> i32;
+    fn mo_observe(&self, moid: u32, target: u32, opts: DomMoObserve) -> i32;
+    fn mo_disconnect(&self, moid: u32) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    fn mo_notify(
+        &self,
+        kind: &str,
+        target: u32,
+        added: &[i32],
+        removed: &[i32],
+        attr_name: Option<&str>,
+        old_value: Option<&str>,
+        prev: i32,
+        next: i32,
+    ) -> bool;
+    fn mo_flush_drain(&self) -> Vec<DomMoBatch>;
+    fn mo_take_records(&self, moid: u32) -> Vec<DomMoRecord>;
 }
 
 /// Shared trait-object handle stored on each realm's `RealmSlots` and mirrored

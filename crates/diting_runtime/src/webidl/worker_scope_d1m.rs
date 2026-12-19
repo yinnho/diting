@@ -621,9 +621,7 @@ pub(super) fn build_worker_surface<'s>(
         .and_then(|v| v.number_value(scope))
         .filter(|n| n.is_finite() && *n > 0.0)
         .unwrap_or(0.0);
-    let clock_ms = prop_obj(scope, global, "_OPS")
-        .and_then(|ops| call_method(scope, ops, "op_clock_ms", &[]))
-        .and_then(|v| v.number_value(scope))
+    let clock_ms = Some(super::perf_api_d1n::clock_ms_now())
         .filter(|n| n.is_finite() && *n > 0.0)
         .unwrap_or(win_to + 1.0);
     let worker_to = (clock_ms - 0.05).max(win_to + 0.05);
@@ -953,9 +951,7 @@ webidl_cb!(pub(super) fn cb_surface_fn(scope, args, mut rv) {
             let to = prop_f64(scope, args.this(), "timeOrigin")
                 .filter(|n| n.is_finite())
                 .unwrap_or(0.0);
-            let clock_ms = prop_obj(scope, global, "_OPS")
-                .and_then(|ops| call_method(scope, ops, "op_clock_ms", &[]))
-                .and_then(|v| v.number_value(scope))
+            let clock_ms = Some(super::perf_api_d1n::clock_ms_now())
                 .filter(|n| n.is_finite())
                 .unwrap_or(to + 0.1);
             let ms = ((clock_ms - to).max(0.01) * 10.0).round() / 10.0;

@@ -284,13 +284,6 @@ fn mutate_live_node(state: &OpState, nid: i32, f: impl FnOnce(&DomTree, NodeId))
     }
 }
 
-#[diting_op]
-pub(super) fn op_set_live_value(state: &OpState, nid: i32, #[string] value: String) {
-    mutate_live_node(state, nid, |dom, id| {
-        dom.with_node_mut(id, |n| n.set_live_value(value));
-    });
-}
-
 /// Form control dirty checkedness (`-1` = unset, `0` = false, `1` = true).
 #[diting_op]
 pub(super) fn op_get_live_checked(state: &OpState, nid: i32) -> i32 {
@@ -457,62 +450,6 @@ pub(super) fn op_hit_test_point(
     }
 }
 
-fn child_id_list(state: &OpState, nid: i32, elements_only: bool) -> NodeIdList {
-    tree_node(
-        state,
-        nid,
-        || NodeIdList(Vec::new()),
-        |dom, _| {
-            let nid = NodeId::new(nid.max(0) as u32);
-            NodeIdList(
-                dom.children(nid)
-                    .into_iter()
-                    .filter(|id| {
-                        !elements_only || dom.get_node(*id).map(|n| n.is_element()).unwrap_or(false)
-                    })
-                    .map(|id| id.raw() as i32)
-                    .collect(),
-            )
-        },
-    )
-}
-
-#[diting_op]
-#[object]
-pub(super) fn op_element_children(
-    state: &OpState,
-    nid: i32,
-) -> Result<NodeIdList, deno_error::JsErrorBox> {
-    Ok(child_id_list(state, nid, true))
-}
-
-/// Zero-allocation element child/sibling queries (`childElementCount`,
-/// `firstElementChild`, `lastElementChild`, `hasElementChild`,
-/// `nextElementSibling`, `previousElementSibling`).
-/// `mode`: 0=count, 1=first, 2=last, 3=has_any (0|1), 4=next_sib, 5=prev_sib.
-#[diting_op]
-pub(super) fn op_element_nav(state: &OpState, nid: i32, mode: i32) -> i32 {
-    let default = if matches!(mode, 0 | 3) { 0 } else { -1 };
-    if nid < 0 {
-        return default;
-    }
-    let gs = state.borrow::<SharedState>().clone();
-    let gs = gs.borrow();
-    let Some(dom) = &gs.dom else {
-        return default;
-    };
-    let id = NodeId::new(nid as u32);
-    match mode {
-        0 => dom.child_element_count(id) as i32,
-        1 => dom.first_element_child(id).map_or(-1, |n| n.raw() as i32),
-        2 => dom.last_element_child(id).map_or(-1, |n| n.raw() as i32),
-        3 => i32::from(dom.has_element_child(id)),
-        4 => dom.next_element_sibling(id).map_or(-1, |n| n.raw() as i32),
-        5 => dom.prev_element_sibling(id).map_or(-1, |n| n.raw() as i32),
-        _ => default,
-    }
-}
-
 /// Attach a native shadow root to a host element (`Element.prototype.attachShadow`).
 /// Returns the root's node id, or -2 when the host already has a shadow root
 /// (JS maps that to the spec's NotSupportedError) and -1 for any other failure
@@ -537,24 +474,6 @@ pub(super) fn op_shadow_attach(state: &OpState, host_nid: u32, #[string] mode: S
     }
 }
 
-#[diting_op]
-#[string]
-pub(super) fn op_dom(
-    state: &OpState,
-    #[string] cmd: String,
-    #[string] arg1: String,
-    #[string] arg2: String,
-) -> String {
-    // Anti-panic boundary: a panic in a DOM op would unwind through deno_core
-    // into V8's FFI frame, where V8_Fatal calls abort(3) and takes the whole
-    // engine (and every CDP client) down. Catch it so one malformed selector or
-    // inconsistent tree node degrades to a null result for that single call.
-    // No per-call clone: on the happy path this is just a landing pad, so the
-    // hot DOM path (querySelector/getAttribute/...) pays nothing measurable.
-    let shared = state.borrow::<SharedState>().clone();
-    op_dom_shared_catch(&shared, cmd, arg1, arg2)
-}
-
 pub(super) fn op_dom_shared_catch(
     shared: &SharedState,
     cmd: String,
@@ -571,9 +490,6 @@ pub(super) fn op_dom_shared_catch(
 }
 
 pub(super) fn op_dom_inner(gs_rc: &SharedState, cmd: String, arg1: String, arg2: String) -> String {
-    if cmd == "font_table" {
-        return crate::font_tables::lookup(&arg1, &arg2);
-    }
     #[cfg(feature = "screenshot")]
     drop_layout_on_write(gs_rc, &cmd, &arg1, &arg2);
     let (arg1, arg2) = match dom_cmd_mut_state(gs_rc, &cmd, arg1, arg2) {
@@ -678,10 +594,7 @@ fn set_attr_layout_triage_ref(
 
 #[cfg(feature = "screenshot")]
 pub(super) fn drop_layout_on_write(gs: &SharedState, cmd: &str, arg1: &str, _arg2: &str) {
-    if matches!(
-        cmd,
-        "set_inner_html" | "set_html_unsafe" | "set_contextual_fragment"
-    ) {
+    if cmd == "set_contextual_fragment" {
         let gsr = gs.borrow();
         let connected = arg1
             .split(':')
@@ -738,20 +651,6 @@ pub(super) fn dom_cmd_mut_state(gs: &SharedState, cmd: &str, arg1: String, arg2:
             gs.media_type = media_type;
             gs.media_overrides.features = features;
             gs.drop_layout();
-        }
-        return Ok("ok".into());
-    }
-    // CSS animation clock, driven by the video pump. Negative/NaN rejected;
-    // t=0 (the pre-delay state) is a legal sample.
-    #[cfg(feature = "screenshot")]
-    if cmd == "set_css_time" {
-        let t = arg1.parse::<f64>().unwrap_or(f64::NAN);
-        if t.is_finite() && t >= 0.0 {
-            let mut gs = gs.borrow_mut();
-            if gs.css_time != Some(t) {
-                gs.css_time = Some(t);
-                gs.drop_paint_only();
-            }
         }
         return Ok("ok".into());
     }

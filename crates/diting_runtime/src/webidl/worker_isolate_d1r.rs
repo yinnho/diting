@@ -1063,9 +1063,7 @@ pub fn dress_dedicated_worker_global_scope(
     stamp_worker_priv_state(scope, wnav, "diting#wnav", wnav_state);
     set_prop(scope, global, "navigator", wnav.into());
 
-    let clock_ms = prop_obj(scope, global, "_OPS")
-        .and_then(|ops| call_method(scope, ops, "op_clock_ms", &[]))
-        .and_then(|v| v.number_value(scope))
+    let clock_ms = Some(super::perf_api_d1n::clock_ms_now())
         .filter(|n| n.is_finite() && *n > 0.0)
         .unwrap_or(init.parent_time_origin + 1.0);
     let bucket = (clock_ms * 5.0).floor() / 5.0;

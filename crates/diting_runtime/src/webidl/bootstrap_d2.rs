@@ -167,9 +167,7 @@ unsafe extern "C" fn cb_epoch_set(info: *const FunctionCallbackInfo) {
 fn is_dom_mutation_cmd(cmd: &str) -> bool {
     matches!(
         cmd,
-        "set_inner_html"
-            | "set_html_unsafe"
-            | "set_contextual_fragment"
+        "set_contextual_fragment"
             | "document_write_reset"
             | "ext_sheet_put"
             | "set_media_env"

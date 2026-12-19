@@ -4,7 +4,7 @@
 
 use v8::Local;
 
-use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
+use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
 use super::crypto_keys_d1p::{set_bool, set_str};
 use super::dom_shims_d1c::install_hidden_val;
 use super::finalize_window::{alloc_patch_slot, make_native_fn, RawCb};
@@ -86,15 +86,11 @@ webidl_cb!(pub(super) fn cb_template_content_get(scope, args, mut rv) {
     if !super::bootstrap_d2::check_dom_numeric_arg_val(scope, nid_in) {
         return;
     }
-    let ns = nid_in
-        .to_string(scope)
-        .map(|s| s.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    let nid_opt = super::v8_util::dom_raw_call(scope, "template_contents", &ns, "")
-        .and_then(|s| s.trim().parse::<f64>().ok())
-        .filter(|n| !n.is_nan() && *n >= 0.0);
-    if let Some(nid_f) = nid_opt {
-        let nid_i = nid_f as i32;
+    let nid_opt = nid_in
+        .int32_value(scope)
+        .and_then(|id| crate::dom_host::with_dom_host_ref(scope, |h| h.template_contents(id)))
+        .filter(|&id| id >= 0);
+    if let Some(nid_i) = nid_opt {
         let hit = crate::dom_wrapper::wrapper_get(scope, nid_i);
         let content = match hit {
             Some(c) => c,
@@ -157,36 +153,25 @@ fn slot_walk_depth<'s>(
     }
     let _ = seen.add(scope, el.into());
     let raw = crate::dom_wrapper::dom_node_nid(scope, el).and_then(|nid| {
-        let ns = nid.to_string();
-        super::v8_util::dom_parse_v8(scope, "assigned_nodes", &ns, "")
+        crate::dom_host::with_dom_host_ref(scope, |h| h.assigned_nodes(nid)).flatten()
     });
-    let mut kid_nids: Vec<Local<v8::Value>> = Vec::new();
-    match raw {
-        None => {}
-        Some(v) if v.is_null_or_undefined() => {}
-        Some(v) => {
-            if let Some(arr) = as_arr(v) {
-                if arr.length() > 0 {
-                    for i in 0..arr.length().min(100_000) {
-                        if let Some(kv) = arr.get_index(scope, i) {
-                            kid_nids.push(kv);
-                        }
+    let mut kid_nids: Vec<i32> = Vec::new();
+    if let Some(ids) = raw {
+        if !ids.is_empty() {
+            kid_nids.extend(ids.into_iter().take(100_000));
+        } else if flatten {
+            if let Some(cn) = prop_obj(scope, el, "childNodes") {
+                const MAX_SLOT_FALLBACK_KIDS: u32 = 100_000;
+                let len = prop_u32(scope, cn, "length")
+                    .unwrap_or(0)
+                    .min(MAX_SLOT_FALLBACK_KIDS);
+                for i in 0..len {
+                    if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
+                        break;
                     }
-                } else if flatten {
-                    if let Some(cn) = prop_obj(scope, el, "childNodes") {
-                        const MAX_SLOT_FALLBACK_KIDS: u32 = 100_000;
-                        let len = prop_u32(scope, cn, "length")
-                            .unwrap_or(0)
-                            .min(MAX_SLOT_FALLBACK_KIDS);
-                        for i in 0..len {
-                            if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
-                                break;
-                            }
-                            if let Some(co) = idx_obj(scope, cn, i) {
-                                if let Some(kn) = crate::dom_wrapper::dom_node_nid(scope, co) {
-                                    kid_nids.push(v8::Integer::new(scope, kn).into());
-                                }
-                            }
+                    if let Some(co) = idx_obj(scope, cn, i) {
+                        if let Some(kn) = crate::dom_wrapper::dom_node_nid(scope, co) {
+                            kid_nids.push(kn);
                         }
                     }
                 }
@@ -194,10 +179,8 @@ fn slot_walk_depth<'s>(
         }
     }
     for kn in kid_nids {
-        let Some(w) = call_global(scope, global, "_wrap", &[kn])
-            .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
-            .and_then(as_obj)
-        else {
+        let kn_v: Local<v8::Value> = v8::Integer::new(scope, kn).into();
+        let Some(w) = as_obj(super::domcore_node_d2::wrap_node(scope, global, kn_v)) else {
             continue;
         };
         let is_slot = flatten

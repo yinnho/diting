@@ -84,8 +84,6 @@ pub fn install_dom_op_tables(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
     let mut_cmds = make_string_set(
         scope,
         &[
-            "set_inner_html",
-            "set_html_unsafe",
             "set_contextual_fragment",
             "document_write_reset",
             "ext_sheet_put",
@@ -101,7 +99,6 @@ pub fn install_dom_op_tables(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
         scope,
         &[
             "create_document_fragment",
-            "create_document",
             "document_node_id",
             "document_title",
             "set_document_title",
@@ -129,7 +126,7 @@ pub fn install_dom_op_tables(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
             "add_css_transition",
         ],
     );
-    let num_a2 = make_string_set(scope, &["compare_order"]);
+    let num_a2 = make_string_set(scope, &[]);
     install_hidden_val(scope, global, "_DOM_MUTATION_COMMANDS", mut_cmds.into());
     install_hidden_val(scope, global, "_domStrA1", str_a1.into());
     install_hidden_val(scope, global, "_domNumA2", num_a2.into());

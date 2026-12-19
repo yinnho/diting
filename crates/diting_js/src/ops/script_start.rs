@@ -97,21 +97,6 @@ pub(crate) fn propagate_script_start_state(
     started.borrow_mut().extend(additions);
 }
 
-#[diting_op]
-pub(super) fn op_script_mark_started(state: &OpState, nid: u32) -> bool {
-    let shared = state.borrow::<SharedState>().clone();
-    let state = shared.borrow();
-    let Some(dom) = state.dom.as_ref() else {
-        return false;
-    };
-    let node_id = NodeId::new(nid);
-    if !node_is_script(dom, node_id) {
-        return false;
-    }
-    state.already_started_scripts.borrow_mut().insert(node_id);
-    true
-}
-
 /// The spec's prepare-a-script decision tree in one atomic crossing:
 /// type triage, the empty-script-consumes-no-slot rule, and the
 /// already-started claim. JS keeps only what is genuinely author-facing —

@@ -233,22 +233,29 @@ async fn wpt_phase9b_dynamic_import_blob_revoke_json_syntax_and_csp_nonce() {
     rt_csp.set_csp(csp);
     rt_csp
         .execute_script(
-            "<csp-nonce>",
+            "<csp-nonce-blocked>",
             r#"
         window.__cspRes = {};
-        const modUrl = "data:text/javascript,export%20const%20ok%20%3D%201%3B";
+        window.__modUrl = "data:text/javascript,export%20const%20ok%20%3D%201%3B";
         // Without active script nonce -> blocked by CSP.
-        const pBlocked = import(modUrl).then(() => "ok", () => "blocked");
-        // With active script nonce pushed -> allowed by CSP.
-        _OPS.op_dom("script_ctx_push", "https://example.test/app/index.html", "secret123");
-        const pAllowed = import(modUrl).then((m) => m.ok, (e) => "err:" + e.message);
-        _OPS.op_dom("script_ctx_pop", "", "");
-        Promise.all([pBlocked, pAllowed]).then(([b, a]) => {
+        window.__pBlocked = import(window.__modUrl).then(() => "ok", () => "blocked");
+        "#,
+        )
+        .expect("csp blocked script ok");
+    // With active script nonce pushed -> allowed by CSP.
+    rt_csp.push_script_ctx("https://example.test/app/index.html", "secret123");
+    rt_csp
+        .execute_script(
+            "<csp-nonce-allowed>",
+            r#"
+        window.__pAllowed = import(window.__modUrl).then((m) => m.ok, (e) => "err:" + e.message);
+        Promise.all([window.__pBlocked, window.__pAllowed]).then(([b, a]) => {
             window.__cspRes = { blocked: b, allowed: a };
         });
         "#,
         )
-        .expect("csp script ok");
+        .expect("csp allowed script ok");
+    rt_csp.pop_script_ctx();
 
     rt_csp.run_event_loop_until_idle(500).await;
     let res_csp = eval_json(&mut rt_csp, "out.c = window.__cspRes;");

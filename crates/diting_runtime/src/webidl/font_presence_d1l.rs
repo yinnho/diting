@@ -712,17 +712,20 @@ unsafe extern "C" fn cb_local_box(info: *const FunctionCallbackInfo) {
             let nid_v = get_prop(tc, el, "_nid").filter(|v| !v.is_null_or_undefined())?;
             let nid = nid_v.int32_value(tc).unwrap_or(0);
             let idoc = iframe_doc_impl(tc, global, el);
-            let raw = if idoc.is_some() {
+            let a = if idoc.is_some() {
                 let (w, h) = iframe_viewport_wh(tc, global, el);
-                crate::dom_host::with_dom_host(tc, |host| {
+                let raw = crate::dom_host::with_dom_host(tc, |host| {
                     host.dom_raw("iframe_local_geom", &nid.to_string(), &format!("{w},{h}"))
-                })
+                })?;
+                parse_f64_array_str::<10>(&raw, true)?
             } else {
-                crate::dom_host::with_dom_host(tc, |host| {
-                    host.dom_raw("local_geom", &nid.to_string(), "")
-                })
-            }?;
-            let a = parse_f64_array_str::<10>(&raw, true)?;
+                let g = crate::dom_host::with_dom_host_ref(tc, |host| host.local_geom(nid))
+                    .flatten()?;
+                if !g[0].is_finite() {
+                    return None;
+                }
+                g
+            };
             Some((a[0], a[1], a[2], a[3]))
         })()
     };

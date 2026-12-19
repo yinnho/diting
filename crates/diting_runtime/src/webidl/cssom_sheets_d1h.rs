@@ -70,7 +70,7 @@ webidl_cb!(fn cb_ext_sheets_map_set(scope, global, args) {
 pub(super) use super::v8_util::read_slot_obj;
 use super::v8_util::{
     as_arr, as_fn, as_obj, as_str, idx_i32, idx_obj, prop_arr, prop_bool, prop_fn, prop_i32,
-    prop_obj, prop_set, prop_str, set_prop_bool, set_prop_str, webidl_cb,
+    prop_obj, prop_str, set_prop_bool, set_prop_str, webidl_cb,
 };
 
 // ============================================================================
@@ -981,10 +981,7 @@ pub(super) fn call_dom_state_op<'s>(
     };
     if matches!(
         op_name,
-        "op_set_modal_dialog"
-            | "op_set_focus_visible"
-            | "op_set_active_node"
-            | "op_set_user_interacted"
+        "op_set_modal_dialog" | "op_set_active_node" | "op_set_user_interacted"
     ) {
         super::bootstrap_d2::bump_mutation_epoch(scope, global);
     }
@@ -1024,29 +1021,15 @@ webidl_cb!(fn cb_dispatch_event_state_hook(scope, global, args, mut rv) {
                             | "ScrollLock"
                     );
                     if !pure_mod {
-                        let neg1 = v8::Integer::new(scope, -1);
-                        let tr = v8::Boolean::new(scope, true);
-                        let fl = v8::Boolean::new(scope, false);
-                        let one = v8::Integer::new(scope, 1);
-                        let _ = call_dom_state_op(
-                            scope,
-                            global,
-                            "op_set_focus_visible",
-                            &[neg1.into(), tr.into(), fl.into(), one.into()],
-                        );
+                        let _ = crate::dom_host::with_dom_host_ref(scope, |h| {
+                            h.set_focus_visible(-1, true, false, 1)
+                        });
                     }
                 }
                 "pointerdown" | "mousedown" => {
-                    let neg1 = v8::Integer::new(scope, -1);
-                    let tr = v8::Boolean::new(scope, true);
-                    let fl = v8::Boolean::new(scope, false);
-                    let zero = v8::Integer::new(scope, 0);
-                    let _ = call_dom_state_op(
-                        scope,
-                        global,
-                        "op_set_focus_visible",
-                        &[neg1.into(), tr.into(), fl.into(), zero.into()],
-                    );
+                    let _ = crate::dom_host::with_dom_host_ref(scope, |h| {
+                        h.set_focus_visible(-1, true, false, 0)
+                    });
                     if let Some(nid) = prop_i32(scope, this, "_nid") {
                         let nv = v8::Integer::new(scope, nid);
                         let _ =
@@ -1198,11 +1181,6 @@ pub(super) fn install_css_and_state_hooks(
                 let _ = call_global(scope, global, "_markNative", &[wrapped_set.into()]);
             }
         }
-    }
-
-    if let Some(mut_set) = prop_set(scope, global, "_DOM_MUTATION_COMMANDS") {
-        let cm = v8_str(scope, "ce_mark");
-        let _ = mut_set.add(scope, cm.into());
     }
 
     wrap_proto_method(scope, global, "HTMLElement", "focus", 0, cb_elem_focus_hook);

@@ -1310,6 +1310,46 @@ mod tests {
         fn registered_prop_names(&self) -> Vec<String> {
             Vec::new()
         }
+        fn local_geom(&self, _: i32) -> Option<[f64; 10]> {
+            None
+        }
+        fn inner_text(&self, _: i32) -> Option<String> {
+            None
+        }
+        fn assigned_nodes(&self, _: i32) -> Option<Vec<i32>> {
+            None
+        }
+        fn push_script_ctx(&self, _: &str, _: &str) {}
+        fn pop_script_ctx(&self) {}
+        fn register_script_ctx(&self, _: &str, _: &str, _: &str) {}
+        fn mo_new(&self) -> i32 {
+            1
+        }
+        fn mo_observe(&self, _: u32, _: u32, _: crate::dom_host::DomMoObserve) -> i32 {
+            0
+        }
+        fn mo_disconnect(&self, _: u32) -> i32 {
+            0
+        }
+        fn mo_notify(
+            &self,
+            _: &str,
+            _: u32,
+            _: &[i32],
+            _: &[i32],
+            _: Option<&str>,
+            _: Option<&str>,
+            _: i32,
+            _: i32,
+        ) -> bool {
+            false
+        }
+        fn mo_flush_drain(&self) -> Vec<crate::dom_host::DomMoBatch> {
+            Vec::new()
+        }
+        fn mo_take_records(&self, _: u32) -> Vec<crate::dom_host::DomMoRecord> {
+            Vec::new()
+        }
     }
 
     #[test]

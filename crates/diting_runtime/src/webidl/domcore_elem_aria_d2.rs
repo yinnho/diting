@@ -254,39 +254,30 @@ webidl_cb!(pub(super) fn cb_shadow_root_get(scope, args, mut rv) {
         .filter(|v| v.boolean_value(scope))
         .and_then(as_obj);
     if sr_opt.is_none() {
-        let ns = nid_val(scope, this)
-            .to_string(scope)
-            .map(|s| s.to_rust_string_lossy(scope))
-            .unwrap_or_else(|| "undefined".to_string());
-        let got = super::v8_util::dom_raw_call(scope, "shadow_root_of", &ns, "")
-            .unwrap_or_else(|| "-1".to_string());
-        if got == "-1" {
+        let Some(host_nid) = crate::dom_wrapper::dom_node_nid(scope, this) else {
             rv.set_null();
             return;
-        }
-        let mut fields = got.split('|');
-        if let (Some(rn_str), Some(mode_str)) = (fields.next(), fields.next()) {
-            let del_f = fields.next() == Some("1");
-            let clon = fields.next() == Some("1");
-            let ser = fields.next() == Some("1");
-            let slot_a = fields.next().unwrap_or("named");
-            if let Ok(rn_i32) = rn_str.parse::<i32>() {
-                if let Some(sr) = super::dom_wrap_sel_d1h::mint_shadow_root(
-                    scope,
-                    global,
-                    rn_i32,
-                    this.into(),
-                    mode_str == "closed",
-                    slot_a == "manual",
-                    del_f,
-                    clon,
-                    ser,
-                ) {
-                    crate::dom_wrapper::wrapper_insert_strong(scope, rn_i32, sr);
-                    def_own_hidden(scope, this, "_shadowRoot", sr.into());
-                    sr_opt = Some(sr);
-                }
-            }
+        };
+        let Some(meta) =
+            crate::dom_host::with_dom_host_ref(scope, |h| h.shadow_root_meta(host_nid)).flatten()
+        else {
+            rv.set_null();
+            return;
+        };
+        if let Some(sr) = super::dom_wrap_sel_d1h::mint_shadow_root(
+            scope,
+            global,
+            meta.root_nid,
+            this.into(),
+            meta.is_closed,
+            meta.manual_slots,
+            meta.delegates_focus,
+            meta.clonable,
+            meta.serializable,
+        ) {
+            crate::dom_wrapper::wrapper_insert_strong(scope, meta.root_nid, sr);
+            def_own_hidden(scope, this, "_shadowRoot", sr.into());
+            sr_opt = Some(sr);
         }
     }
     if let Some(sr) = sr_opt {

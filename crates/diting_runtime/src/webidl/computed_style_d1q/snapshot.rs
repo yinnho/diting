@@ -263,13 +263,7 @@ pub(super) fn perspective_origin_local_wh(
     _global: Local<'_, v8::Object>,
     nid: i32,
 ) -> Option<(f64, f64)> {
-    let raw =
-        crate::dom_host::with_dom_host(scope, |h| h.dom_raw("local_geom", &nid.to_string(), ""))?;
-    let inner = raw.trim().strip_prefix('[')?.strip_suffix(']')?;
-    let mut parts = inner.split(',');
-    let _x = parts.next()?;
-    let _y = parts.next()?;
-    let w = parts.next()?.trim().parse::<f64>().ok()?;
-    let h = parts.next()?.trim().parse::<f64>().ok()?;
+    let g = crate::dom_host::with_dom_host_ref(scope, |h| h.local_geom(nid)).flatten()?;
+    let (w, h) = (g[2], g[3]);
     (w.is_finite() && h.is_finite()).then_some((w, h))
 }

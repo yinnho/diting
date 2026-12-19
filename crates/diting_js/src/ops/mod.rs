@@ -1,6 +1,6 @@
 //! ops hub：mod 声明 + 跨族/跨 crate 桩 + our_decls 注册表。
 //! 新 op 进对应族文件（state/script_start/dom*/layout_run/console/
-//! fetch_ops/storage/nav/timers/url_ops/svg 或既有子 mod），hub 只挂
+//! fetch_ops/storage/nav/timers/svg 或既有子 mod），hub 只挂
 //! 声明、桩和注册行——别再往这文件里写函数体（god-file 棘轮已退役 #75）。
 pub(crate) use cors::{combined_cors_header_value, cors_response_allows};
 pub(crate) use fetch_ops::{
@@ -124,26 +124,20 @@ pub fn our_decls() -> Vec<diting_runtime::op_reg::OpDecl> {
     let mut decls = vec![
         css::op_css_supports(),
         props::op_register_property(),
-        dom::op_dom(),
         compression::op_codec_create(),
         compression::op_codec_step(),
-        timers::op_clock_ms(),
         svg::op_svg_path_len(),
         svg::op_svg_path_point(),
         dom::op_shadow_attach(),
-        dom::op_element_children(),
-        dom::op_element_nav(),
         dom::op_ancestor_local_name(),
         dom::op_create_processing_instruction(),
         dom::op_create_doctype(),
         dom::op_get_live_value(),
-        dom::op_set_live_value(),
         dom::op_get_live_checked(),
         dom::op_set_live_checked(),
         dom::op_get_live_indeterminate(),
         dom::op_set_live_indeterminate(),
         dom_state::op_set_modal_dialog(),
-        dom_state::op_set_focus_visible(),
         dom_state::op_set_user_interacted(),
         dom_state::op_set_active_node(),
         dom_state::op_selector_normalize(),
@@ -155,15 +149,8 @@ pub fn our_decls() -> Vec<diting_runtime::op_reg::OpDecl> {
         xpath::op_xpath_eval(),
         console::op_console_msg(),
         console::op_dialog(),
-        script_start::op_script_mark_started(),
         script_start::op_script_prepare(),
         script_start::op_current_script_swap(),
-        mo::op_mo_new(),
-        mo::op_mo_observe(),
-        mo::op_mo_disconnect(),
-        mo::op_mo_notify(),
-        mo::op_mo_flush_drain(),
-        mo::op_mo_take_records(),
         script_start::op_script_async_clear(),
         script_start::op_script_async_cleared_q(),
         script_start::op_script_iorder_complete(),
@@ -242,9 +229,6 @@ pub fn our_decls() -> Vec<diting_runtime::op_reg::OpDecl> {
         op_subtle_mldsa_sign(),
         op_subtle_mldsa_verify(),
         op_random_bytes(),
-        url_ops::op_url_parse(),
-        url_ops::op_url_set(),
-        url_ops::op_url_resolve(),
         crate::import_map::op_add_import_map(),
         encoding::op_encoding_for_label(),
         encoding::op_text_decode(),
@@ -309,5 +293,4 @@ mod svg;
 #[cfg(test)]
 mod tests;
 mod timers;
-mod url_ops;
 mod xpath;

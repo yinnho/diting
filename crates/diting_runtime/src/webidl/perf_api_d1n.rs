@@ -45,16 +45,25 @@ fn perf_slot<'s>(
     call_global(scope, global, "__diting_liftSlot", &[this.into()]).and_then(as_obj)
 }
 
+/// Sub-ms wall clock quantized to 100µs steps (Chrome non-COI posture).
+/// Direct Rust call shared by Window, iframe, and Worker realms — zero `_OPS`.
+#[inline]
+pub(crate) fn clock_ms_now() -> f64 {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64()
+        * 1000.0;
+    (ms * 10.0).round() / 10.0
+}
+
 fn perf_now(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     st: Local<'_, v8::Array>,
     this: Local<'_, v8::Object>,
 ) -> f64 {
-    let clock_ms = prop_obj(scope, global, "_OPS")
-        .and_then(|ops| call_method(scope, ops, "op_clock_ms", &[]))
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0);
+    let clock_ms = clock_ms_now();
     let to = prop_f64(scope, this, "timeOrigin")
         .filter(|n| !n.is_nan())
         .unwrap_or(0.0);
@@ -229,21 +238,15 @@ fn rust_resources<'s>(
     let mut out = Vec::new();
     let raw_s = {
         v8::tc_scope!(let tc, scope);
-        let from_op = prop_obj(tc, global, "_OPS")
+        prop_obj(tc, global, "_OPS")
             .and_then(|ops| {
                 get_prop(tc, ops, "op_resource_timings_json")
                     .filter(|v| v.is_function())
                     .and_then(|_| call_method(tc, ops, "op_resource_timings_json", &[]))
             })
             .filter(|v| v.is_string() && v.boolean_value(tc))
-            .map(|v| v.to_rust_string_lossy(tc));
-        if let Some(s) = from_op {
-            s
-        } else {
-            super::v8_util::dom_raw_call(tc, "resource_timings", "", "")
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "[]".to_string())
-        }
+            .map(|v| v.to_rust_string_lossy(tc))
+            .unwrap_or_else(|| "[]".to_string())
     };
     let parsed = {
         v8::tc_scope!(let tc, scope);
@@ -986,9 +989,7 @@ pub(super) fn create_iframe_performance<'s>(
     let fv = v8::Boolean::new(scope, false);
     st.set_index(scope, ST_PERF_INIT, fv.into());
     let perf = inst?;
-    let clock_ms = prop_obj(scope, global, "_OPS")
-        .and_then(|ops| call_method(scope, ops, "op_clock_ms", &[]))
-        .and_then(|v| v.number_value(scope))
+    let clock_ms = Some(clock_ms_now())
         .filter(|n| n.is_finite() && *n > 0.0)
         .unwrap_or_else(|| now_epoch_ms(scope, global));
     if let Some(ps) = perf_slot(scope, global, perf) {

@@ -276,7 +276,6 @@ webidl_cb!(fn cb_input_acc(scope, global, args, mut rv) {
             if is_date_value_type(&itype) {
                 let raw_js = v8_str(scope, &raw_s);
                 let clean_s = sanitize_input_value_mode(scope, global, this, &itype, &raw_s);
-                let clean = v8_str(scope, &clean_s);
                 if let Some(dd) = prop_obj(scope, global, "_ns_dateDraft") {
                     if clean_s.is_empty() {
                         let _ = call_method(scope, dd, "set", &[this.into(), raw_js.into()]);
@@ -285,8 +284,10 @@ webidl_cb!(fn cb_input_acc(scope, global, args, mut rv) {
                     }
                 }
                 bump_mutation_epoch(scope, global);
-                if let Some(ops) = ops_obj(scope, global) {
-                    let _ = call_method(scope, ops, "op_set_live_value", &[nid, clean.into()]);
+                if let Some(nid_i) = nid.int32_value(scope) {
+                    let _ = crate::dom_host::with_dom_host_ref(scope, |h| {
+                        h.set_live_value(nid_i, &clean_s)
+                    });
                 }
                 let raw_len = raw_s.encode_utf16().count() as u32;
                 let lv = v8::Integer::new_from_unsigned(scope, raw_len);
@@ -316,9 +317,9 @@ webidl_cb!(fn cb_input_acc(scope, global, args, mut rv) {
                 });
             let shown = sanitize_input_value_mode(scope, global, this, &itype, &raw_s);
             bump_mutation_epoch(scope, global);
-            let shown_js = v8_str(scope, &shown);
-            if let Some(ops) = ops_obj(scope, global) {
-                let _ = call_method(scope, ops, "op_set_live_value", &[nid, shown_js.into()]);
+            if let Some(nid_i) = nid.int32_value(scope) {
+                let _ =
+                    crate::dom_host::with_dom_host_ref(scope, |h| h.set_live_value(nid_i, &shown));
             }
             let is_te = call_global(scope, global, "_ns_isTextEntry", &[this.into()])
                 .map(|x| x.boolean_value(scope))
@@ -714,9 +715,9 @@ webidl_cb!(fn cb_input_acc(scope, global, args, mut rv) {
                 .replace("\r\n", "\n")
                 .replace('\r', "\n");
             bump_mutation_epoch(scope, global);
-            let shown_js = v8_str(scope, &shown);
-            if let Some(ops) = ops_obj(scope, global) {
-                let _ = call_method(scope, ops, "op_set_live_value", &[nid, shown_js.into()]);
+            if let Some(nid_i) = nid.int32_value(scope) {
+                let _ =
+                    crate::dom_host::with_dom_host_ref(scope, |h| h.set_live_value(nid_i, &shown));
             }
             if shown != prev_val {
                 let len = shown.encode_utf16().count() as u32;

@@ -811,9 +811,7 @@ pub(crate) fn define_hidden_live_accessor<'s>(
 fn is_dom_mutation_cmd(cmd: &str) -> bool {
     matches!(
         cmd,
-        "set_inner_html"
-            | "set_html_unsafe"
-            | "set_contextual_fragment"
+        "set_contextual_fragment"
             | "document_write_reset"
             | "ext_sheet_put"
             | "set_media_env"
@@ -830,7 +828,6 @@ fn is_dom_str_a1_cmd(cmd: &str) -> bool {
     matches!(
         cmd,
         "create_document_fragment"
-            | "create_document"
             | "document_node_id"
             | "document_title"
             | "set_document_title"
@@ -905,9 +902,6 @@ pub(super) fn dom_parse_v8<'s>(
     a2: &str,
 ) -> Option<Local<'s, v8::Value>> {
     if !is_dom_str_a1_cmd(cmd) && !is_valid_dom_numeric_arg(a1) {
-        return None;
-    }
-    if cmd == "compare_order" && !is_valid_dom_numeric_arg(a2) {
         return None;
     }
     let raw = dom_raw_call(scope, cmd, a1, a2)?;

@@ -55,15 +55,16 @@ fn push_script_ctx(
     nonce: &str,
     referrer: Option<&str>,
 ) {
-    let _ = super::v8_util::dom_raw_call(scope, "script_ctx_push", base_url, nonce);
-    if let Some(rf) = referrer.filter(|r| !r.is_empty()) {
-        let payload = format!("{base_url}\x00{nonce}");
-        let _ = super::v8_util::dom_raw_call(scope, "script_ctx_reg", rf, &payload);
-    }
+    let _ = crate::dom_host::with_dom_host_ref(scope, |h| {
+        h.push_script_ctx(base_url, nonce);
+        if let Some(rf) = referrer.filter(|r| !r.is_empty()) {
+            h.register_script_ctx(rf, base_url, nonce);
+        }
+    });
 }
 
 fn pop_script_ctx(scope: &mut v8::PinScope<'_, '_>, _ops: Local<'_, v8::Object>) {
-    let _ = super::v8_util::dom_raw_call(scope, "script_ctx_pop", "", "");
+    let _ = crate::dom_host::with_dom_host_ref(scope, |h| h.pop_script_ctx());
 }
 
 fn doc_base_url_for_script(
@@ -961,7 +962,11 @@ webidl_cb!(fn cb_prepare_inserted_script(scope, args) {
                 && super::iframe_scripts_d1l::is_script_type_executable(scope, script)
             {
                 set_prop_bool(scope, script, "_ditingScriptStarted", true);
-                let _ = call_method(scope, ops, "op_script_mark_started", &[nid]);
+                if let Some(nid_i) = nid.int32_value(scope) {
+                    let _ = crate::dom_host::with_dom_host_ref(scope, |h| {
+                        h.mark_script_started(nid_i)
+                    });
+                }
                 let cb = mk_fn(scope, cb_sp_microtask_err, "", 0, script.into());
                 let z = v8::Integer::new(scope, 0);
                 let _ = call_global(scope, global, "setTimeout", &[cb.into(), z.into()]);
@@ -988,7 +993,9 @@ webidl_cb!(fn cb_prepare_inserted_script(scope, args) {
         {
             return;
         }
-        let _ = call_method(scope, ops, "op_script_mark_started", &[nid]);
+        if let Some(nid_i) = nid.int32_value(scope) {
+            let _ = crate::dom_host::with_dom_host_ref(scope, |h| h.mark_script_started(nid_i));
+        }
         attr_src_opt.clone()
     } else {
         if matches!(kind.as_str(), "inert" | "empty" | "claimed") {
@@ -997,7 +1004,11 @@ webidl_cb!(fn cb_prepare_inserted_script(scope, args) {
                 && !super::iframe_scripts_d1l::script_child_text_content(scope, script).is_empty()
             {
                 set_prop_bool(scope, script, "_ditingScriptStarted", true);
-                let _ = call_method(scope, ops, "op_script_mark_started", &[nid]);
+                if let Some(nid_i) = nid.int32_value(scope) {
+                    let _ = crate::dom_host::with_dom_host_ref(scope, |h| {
+                        h.mark_script_started(nid_i)
+                    });
+                }
             }
             return;
         }

@@ -549,7 +549,6 @@ fn on_demand_burst_cooldown_stays_active_across_cooldown_boundary() {
 #[cfg(feature = "screenshot")]
 #[test]
 fn on_demand_borrowed_layout_does_not_report_zero_rect_for_new_connected_node() {
-    use super::dom_style::dom_cmd_geometry;
     use super::layout_run::ensure_layout_run;
     use super::state::JsState;
 
@@ -596,18 +595,11 @@ fn on_demand_borrowed_layout_does_not_report_zero_rect_for_new_connected_node() 
     let body_id = dom.query_selector("body").unwrap().unwrap();
     dom.append_child(body_id, connected_new);
 
-    // Connected node absent from borrowed run must return "null" (allowing CSS/mock
+    // Connected node absent from borrowed run must return None (allowing CSS/mock
     // fallback) rather than fabricating a fake all-zero DOMRect or client/offset box.
     assert_eq!(
-        dom_cmd_geometry(
-            &gs,
-            &dom,
-            "layout_rect",
-            connected_new.raw().to_string(),
-            String::new()
-        )
-        .unwrap(),
-        "null"
+        super::dom_style::layout_rect_vals(&gs, &dom, connected_new),
+        None
     );
     assert_eq!(
         super::dom_style::client_offset_geom_vals(&gs, &dom, Some(connected_new), ""),
@@ -615,26 +607,12 @@ fn on_demand_borrowed_layout_does_not_report_zero_rect_for_new_connected_node() 
     );
     // Detached node and pre-existing display:none node still report exact all-zero geometry.
     assert_eq!(
-        dom_cmd_geometry(
-            &gs,
-            &dom,
-            "layout_rect",
-            detached_new.raw().to_string(),
-            String::new()
-        )
-        .unwrap(),
-        "[0,0,0,0]"
+        super::dom_style::layout_rect_vals(&gs, &dom, detached_new),
+        Some([0.0, 0.0, 0.0, 0.0])
     );
     assert_eq!(
-        dom_cmd_geometry(
-            &gs,
-            &dom,
-            "layout_rect",
-            hid_id.raw().to_string(),
-            String::new()
-        )
-        .unwrap(),
-        "[0,0,0,0]"
+        super::dom_style::layout_rect_vals(&gs, &dom, hid_id),
+        Some([0.0, 0.0, 0.0, 0.0])
     );
     assert_eq!(
         super::dom_style::client_offset_geom_vals(&gs, &dom, Some(hid_id), ""),

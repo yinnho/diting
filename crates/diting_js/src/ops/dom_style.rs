@@ -139,30 +139,6 @@ pub(crate) fn dom_cmd_sheets(
             }
             serde_json::Value::Object(obj).to_string()
         }
-        // Real per-request resource timings (#126): epoch-stamped fetch
-        // records from the navigation pipeline. The JS side converts them
-        // into the resource clock and merges with its own fetch/XHR
-        // entries; requests without a real measurement never appear.
-        "resource_timings" => {
-            let list = gs.resource_timings.borrow();
-            serde_json::to_string(
-                &list
-                    .iter()
-                    .map(|r| {
-                        serde_json::json!({
-                            "name": r.name,
-                            "initiatorType": r.initiator,
-                            "start": r.start_epoch_ms,
-                            "duration": r.duration_ms,
-                            "status": r.status,
-                            "bodySize": r.body_size,
-                            "renderBlocking": r.render_blocking,
-                        })
-                    })
-                    .collect::<Vec<_>>(),
-            )
-            .unwrap_or_else(|_| "[]".to_string())
-        }
         // clearResourceTimings(): the buffer spans BOTH faces (Rust-recorded
         // subresources + JS-recorded fetch/XHR), so the clear crosses too.
         "resource_timings_clear" => {
@@ -290,6 +266,47 @@ pub(super) fn layout_rect_vals(gs: &JsState, dom: &DomTree, nid: NodeId) -> Opti
     }
 }
 
+#[cfg(feature = "screenshot")]
+pub(super) fn local_geom_vals(gs: &JsState, dom: &DomTree, nid: NodeId) -> Option<[f64; 10]> {
+    if !gs.layout_policy.uses_real_layout() {
+        return None;
+    }
+    let epoch = dom.layout_epoch();
+    ensure_layout_run(gs, dom, epoch);
+    let mut geom = gs.layout_cache.borrow().as_ref().and_then(|(e, run)| {
+        if *e == epoch {
+            run.4.get(&nid).copied()
+        } else {
+            None
+        }
+    });
+    if geom.is_none() && !gs.layout_paint_ready.get() && is_svg_descendant(dom, nid) {
+        ensure_paint_layout_run(gs, dom, epoch);
+        geom = gs.layout_cache.borrow().as_ref().and_then(|(e, run)| {
+            if *e == epoch {
+                run.4.get(&nid).copied()
+            } else {
+                None
+            }
+        });
+    }
+    geom.map(|([x, y, w, h], [a, b, c, d, e, f])| {
+        let sh = *sticky_shifts(gs, dom).get(&nid).unwrap_or(&[0.0, 0.0]);
+        [
+            f64::from(x + sh[0]),
+            f64::from(y + sh[1]),
+            f64::from(w),
+            f64::from(h),
+            f64::from(a),
+            f64::from(b),
+            f64::from(c),
+            f64::from(d),
+            f64::from(e + sh[0]),
+            f64::from(f + sh[1]),
+        ]
+    })
+}
+
 /// `op_dom` family: layout geometry: rects, paint order, local geometry, event offsets.
 pub(crate) fn dom_cmd_geometry(
     gs: &JsState,
@@ -300,11 +317,6 @@ pub(crate) fn dom_cmd_geometry(
 ) -> DomCmd {
     Ok(match cmd {
         "text_rects" | "elem_rects" => text_geom::run(gs, dom, cmd, &arg1, &arg2),
-        #[cfg(feature = "screenshot")]
-        "layout_rect" => match parse_nid(&arg1).and_then(|nid| layout_rect_vals(gs, dom, nid)) {
-            Some(r) => fmt_f32_array(&r),
-            None => "null".into(),
-        },
         // Elements in paint order (ascending), from the same layout run as
         // `layout_rect`. Backs elementFromPoint: document order is not paint
         // order once positioned z-index siblings hoist out of it (obscura
@@ -341,54 +353,6 @@ pub(crate) fn dom_cmd_geometry(
             }
             s.push(']');
             s
-        }
-        // Per-element LOCAL geometry (blitz #663 family): the pre-map
-        // border box and the element's TOTAL accumulated paint map as
-        // "[x,y,w,h,a,b,c,d,e,f]", or "null" for a boxless element or a
-        // failed run. Backs offsetX/Y inverse mapping and exact-shape hit
-        // testing — the JS side rejects hit points that fall inside the
-        // element's axis-aligned bounding box but outside the true
-        // transformed shape.
-        #[cfg(feature = "screenshot")]
-        "local_geom" => {
-            if !gs.layout_policy.uses_real_layout() {
-                return Ok("null".into());
-            }
-            let nid = match parse_nid(&arg1) {
-                Some(id) => id,
-                None => return Ok("null".into()),
-            };
-            let epoch = dom.layout_epoch();
-            ensure_layout_run(gs, dom, epoch);
-            let mut geom = gs.layout_cache.borrow().as_ref().and_then(|(e, run)| {
-                if *e == epoch {
-                    run.4.get(&nid).copied()
-                } else {
-                    None
-                }
-            });
-            if geom.is_none() && !gs.layout_paint_ready.get() && is_svg_descendant(dom, nid) {
-                ensure_paint_layout_run(gs, dom, epoch);
-                geom = gs.layout_cache.borrow().as_ref().and_then(|(e, run)| {
-                    if *e == epoch {
-                        run.4.get(&nid).copied()
-                    } else {
-                        None
-                    }
-                });
-            }
-            match geom {
-                // Sticky v1: shift the border box and prepend the shift onto
-                // the TOTAL map's e/f (T·M — a document-space translate, the
-                // same fold the paint side composes into a bracket), so
-                // offset inverse-mapping and exact-shape hit tests land on
-                // the visual geometry.
-                Some(([x, y, w, h], [a, b, c, d, e, f])) => {
-                    let sh = *sticky_shifts(gs, dom).get(&nid).unwrap_or(&[0.0, 0.0]);
-                    fmt_f32_array(&[x + sh[0], y + sh[1], w, h, a, b, c, d, e + sh[0], f + sh[1]])
-                }
-                None => "null".into(),
-            }
         }
         // getBoundingClientRect / getClientRects inside a fabricated iframe
         // document (obscura #976): a sync-created contentDocument is an
@@ -671,19 +635,6 @@ pub(crate) fn dom_cmd_scroll_style(
                 "0".into()
             }
         }
-        // Whole-subtree innerText in one native walk. The JS getter keeps
-        // its per-node walker as a fallback for a cold/invalid node, but the
-        // fetch hot path no longer pays several bridge crossings per node.
-        #[cfg(feature = "screenshot")]
-        "inner_text" => {
-            let Some(nid) = parse_nid(&arg1) else {
-                return Ok("null".into());
-            };
-            match super::inner_text::inner_text_native(gs, dom, nid) {
-                Some(text) => serde_json::to_string(&text).unwrap_or_else(|_| "null".into()),
-                None => "null".into(),
-            }
-        }
         // innerText's cascade read. The walk only consults display,
         // white-space, and text-transform; the full computed-style table
         // is a hundred properties plus used geometry, and building it once
@@ -714,9 +665,9 @@ pub(crate) fn dom_cmd_scroll_style(
             super::mock_box::mock_offset_top(gs, dom, nid)
         }
         #[cfg(not(feature = "screenshot"))]
-        "inner_text_style" | "mock_box_width" | "mock_offset_top" | "layout_rect"
-        | "paint_order" | "local_geom" | "event_offset" | "iframe_layout_rect"
-        | "iframe_local_geom" | "iframe_host_geom" | "scrollbar_hit" => "null".into(),
+        "inner_text_style" | "mock_box_width" | "mock_offset_top" | "paint_order"
+        | "event_offset" | "iframe_layout_rect" | "iframe_local_geom" | "iframe_host_geom"
+        | "scrollbar_hit" => "null".into(),
         _ => return Err((arg1, arg2)),
     })
 }

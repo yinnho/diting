@@ -132,8 +132,9 @@ pub(super) fn sanitize_input_on_type_change(
     }
     let live_s = live.to_rust_string_lossy(scope);
     let clean = sanitize_input_value_mode(scope, global, el, new_type, &live_s);
-    let clean_js = v8_str(scope, &clean);
-    let _ = call_method(scope, ops, "op_set_live_value", &[nid, clean_js.into()]);
+    if let Some(nid_i) = nid.int32_value(scope) {
+        let _ = crate::dom_host::with_dom_host_ref(scope, |h| h.set_live_value(nid_i, &clean));
+    }
 }
 
 pub(super) fn cache_file_list<'s>(

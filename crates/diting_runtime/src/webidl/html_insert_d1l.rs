@@ -372,16 +372,11 @@ fn parse_html_nodes<'s>(
     };
     if let Some(cnid) = get_prop(scope, content, "_nid") {
         if super::bootstrap_d2::check_dom_numeric_arg_val(scope, cnid) {
-            let cmd = if safe {
-                "set_inner_html"
-            } else {
-                "set_html_unsafe"
-            };
-            let cnid_s = cnid
-                .to_string(scope)
-                .map(|s| s.to_rust_string_lossy(scope))
-                .unwrap_or_default();
-            let _ = super::v8_util::dom_raw_call(scope, cmd, &cnid_s, html);
+            if let Some(cnid_i) = cnid.int32_value(scope) {
+                let _ = crate::dom_host::with_dom_host_ref(scope, |h| {
+                    h.set_inner_html(cnid_i, html, !safe)
+                });
+            }
         }
     }
     if safe {

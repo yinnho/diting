@@ -1,5 +1,28 @@
-// URL op 面：parse/set/resolve + 部件写回 — split out of the god file (ratchet, #75).
-use diting_ops::diting_op;
+//! Pure-Rust WHATWG URL parse / set / resolve core for `diting_runtime`.
+//!
+//! Eliminates `_OPS.op_url_{parse,set,resolve}` round-trips and JSON
+//! stringify/parse overhead on every `new URL(...)`, URL setter, and
+//! `HTMLAnchorElement.href` resolution.
+
+use std::borrow::Cow;
+use v8::{self, Local};
+
+use super::blob_form_d1e::{set_prop, v8_str};
+
+/// Parsed WHATWG URL components matching the shape consumed by `url_doc_d1g`.
+pub(crate) struct UrlComponents {
+    pub(crate) href: String,
+    pub(crate) protocol: String,
+    pub(crate) username: String,
+    pub(crate) password: String,
+    pub(crate) host: String,
+    pub(crate) hostname: String,
+    pub(crate) port: String,
+    pub(crate) pathname: String,
+    pub(crate) search: String,
+    pub(crate) hash: String,
+    pub(crate) origin: String,
+}
 
 /// WHATWG URL §6 origin serialization: `blob:` only inherits its inner URL's
 /// origin when the inner scheme is `http` or `https` (otherwise `"null"`).
@@ -15,10 +38,7 @@ fn whatwg_url_origin(u: &url::Url) -> String {
     u.origin().ascii_serialization()
 }
 
-/// Serialize a parsed URL into the WHATWG IDL component shape consumed by the
-/// `URL` class in bootstrap.js. Getters read these fields directly so no op
-/// call happens per property access.
-pub(super) fn url_components(u: &url::Url) -> serde_json::Value {
+fn url_components(u: &url::Url) -> UrlComponents {
     let port = u.port().map(|p| p.to_string()).unwrap_or_default();
     let hostname = u.host_str().unwrap_or("").to_string();
     let host = if hostname.is_empty() {
@@ -37,59 +57,49 @@ pub(super) fn url_components(u: &url::Url) -> serde_json::Value {
         Some(f) if !f.is_empty() => format!("#{f}"),
         _ => String::new(),
     };
-    serde_json::json!({
-        "ok": true,
-        "href": u.as_str(),
-        "protocol": format!("{}:", u.scheme()),
-        "username": u.username(),
-        "password": u.password().unwrap_or(""),
-        "host": host,
-        "hostname": hostname,
-        "port": port,
-        "pathname": u.path(),
-        "search": search,
-        "hash": hash,
-        "origin": whatwg_url_origin(u),
-    })
+    UrlComponents {
+        href: u.as_str().to_string(),
+        protocol: format!("{}:", u.scheme()),
+        username: u.username().to_string(),
+        password: u.password().unwrap_or("").to_string(),
+        host,
+        hostname,
+        port,
+        pathname: u.path().to_string(),
+        search,
+        hash,
+        origin: whatwg_url_origin(u),
+    }
 }
 
-/// Parse `href` (optionally resolved against `base`) with the WHATWG-compliant
-/// `url` crate. Returns the component JSON, or `{"ok":false}` when the input is
-/// not a valid URL (the JS side turns that into a TypeError, per spec).
-#[diting_op]
-#[string]
-pub(super) fn op_url_parse(#[string] href: &str, #[string] base: &str) -> String {
-    // The url crate can panic on a few pathological inputs (internal range
-    // slicing); catch it so a bad URL never aborts the process.
+/// Parse `href` (optionally resolved against `base`) with the WHATWG `url`
+/// crate. Catches internal `url` panics on pathological inputs.
+pub(crate) fn parse_url(href: &str, base: &str) -> Option<UrlComponents> {
     std::panic::catch_unwind(|| {
         let parsed = if base.is_empty() {
             url::Url::parse(href)
         } else {
             url::Url::parse(base).and_then(|b| b.join(href))
         };
-        match parsed {
-            Ok(u) => url_components(&u).to_string(),
-            Err(_) => "{\"ok\":false}".to_string(),
-        }
+        parsed.ok().map(|u| url_components(&u))
     })
-    .unwrap_or_else(|_| "{\"ok\":false}".to_string())
+    .ok()
+    .flatten()
 }
 
-fn strip_ascii_tab_newline(s: &str) -> std::borrow::Cow<'_, str> {
+fn strip_ascii_tab_newline(s: &str) -> Cow<'_, str> {
     if s.bytes().any(|b| matches!(b, b'\t' | b'\n' | b'\r')) {
-        std::borrow::Cow::Owned(
+        Cow::Owned(
             s.chars()
                 .filter(|&c| !matches!(c, '\t' | '\n' | '\r'))
                 .collect(),
         )
     } else {
-        std::borrow::Cow::Borrowed(s)
+        Cow::Borrowed(s)
     }
 }
 
-/// Apply a WHATWG URL setter (`part` = href/protocol/username/password/host/
-/// hostname/port/pathname/search/hash) to `href` and return the new components.
-pub(super) fn url_set_inner(href: &str, part: &str, value: &str) -> Option<serde_json::Value> {
+fn url_set_inner(href: &str, part: &str, value: &str) -> Option<UrlComponents> {
     let mut u = url::Url::parse(href).ok()?;
     match part {
         "href" => {
@@ -109,8 +119,6 @@ pub(super) fn url_set_inner(href: &str, part: &str, value: &str) -> Option<serde
         "host" => {
             let clean = strip_ascii_tab_newline(value);
             if u.scheme() == "file" {
-                // WHATWG file-host state: stop at '/', '?', '#', '\\'; reject port
-                // (':'), normalize ASCII-case-insensitive "localhost" to empty host.
                 let cut = clean.split(['/', '?', '#', '\\']).next().unwrap_or(&clean);
                 if !cut.contains(':')
                     && url::quirks::set_hostname(&mut u, cut).is_ok()
@@ -184,39 +192,55 @@ pub(super) fn url_set_inner(href: &str, part: &str, value: &str) -> Option<serde
     Some(url_components(&u))
 }
 
-#[diting_op]
-#[string]
-pub(super) fn op_url_set(
-    #[string] href: &str,
-    #[string] part: &str,
-    #[string] value: &str,
-) -> String {
-    // Some url-crate setters panic on pathological inputs (the url-setters WPT
-    // tests exercise these). Catch the unwind and treat it as a no-op setter,
-    // returning the URL unchanged, which matches WHATWG "do nothing on invalid".
+/// Apply a WHATWG URL setter to `href`. On invalid inputs or panics inside the
+/// `url` crate, leaves `href` unchanged (matching WHATWG "do nothing on invalid").
+pub(crate) fn set_url_part(href: &str, part: &str, value: &str) -> Option<UrlComponents> {
     match std::panic::catch_unwind(|| url_set_inner(href, part, value)) {
-        Ok(Some(v)) => v.to_string(),
-        _ => match url::Url::parse(href) {
-            Ok(u) => url_components(&u).to_string(),
-            Err(_) => "{\"ok\":false}".to_string(),
-        },
+        Ok(Some(c)) => Some(c),
+        _ => url::Url::parse(href).ok().map(|u| url_components(&u)),
     }
 }
 
-/// Resolve `href` against optional `base` and return only the serialized
-/// absolute URL (no component breakdown). Used by the hot `a.href`/`area.href`
-/// getter, which only needs the resolved string, so it avoids building and
-/// re-parsing the full component JSON. Returns "" when the input is invalid.
-#[diting_op]
-#[string]
-pub(super) fn op_url_resolve(#[string] href: &str, #[string] base: &str) -> String {
+/// Resolve `href` against optional `base`, returning the serialized absolute URL.
+pub(crate) fn resolve_url(href: &str, base: &str) -> Option<String> {
     std::panic::catch_unwind(|| {
         let parsed = if base.is_empty() {
             url::Url::parse(href)
         } else {
             url::Url::parse(base).and_then(|b| b.join(href))
         };
-        parsed.map(|u| u.as_str().to_string()).unwrap_or_default()
+        parsed
+            .ok()
+            .map(|u| u.as_str().to_string())
+            .filter(|s| !s.is_empty())
     })
-    .unwrap_or_default()
+    .ok()
+    .flatten()
+}
+
+/// Materialize [`UrlComponents`] directly into a V8 object with zero JSON.
+pub(crate) fn components_to_v8<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    c: &UrlComponents,
+) -> Local<'s, v8::Object> {
+    let obj = v8::Object::new(scope);
+    let ok = v8::Boolean::new(scope, true);
+    set_prop(scope, obj, "ok", ok.into());
+    for (k, v) in [
+        ("href", c.href.as_str()),
+        ("protocol", c.protocol.as_str()),
+        ("username", c.username.as_str()),
+        ("password", c.password.as_str()),
+        ("host", c.host.as_str()),
+        ("hostname", c.hostname.as_str()),
+        ("port", c.port.as_str()),
+        ("pathname", c.pathname.as_str()),
+        ("search", c.search.as_str()),
+        ("hash", c.hash.as_str()),
+        ("origin", c.origin.as_str()),
+    ] {
+        let vs = v8_str(scope, v);
+        set_prop(scope, obj, k, vs.into());
+    }
+    obj
 }

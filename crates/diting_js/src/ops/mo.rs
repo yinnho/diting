@@ -14,10 +14,7 @@
 use std::cell::Cell;
 
 use diting_dom::NodeId;
-use diting_ops::diting_op;
-use diting_runtime::state::OpState;
-
-use super::SharedState;
+use diting_runtime::dom_host::{DomMoBatch, DomMoObserve, DomMoRecord};
 
 #[derive(Clone)]
 pub(crate) struct MoOptions {
@@ -77,100 +74,50 @@ impl MoRegistry {
     }
 }
 
-fn parse_csv_nids(csv: &str) -> Vec<NodeId> {
-    csv.split(',')
-        .filter_map(|p| p.trim().parse::<u32>().ok())
-        .map(NodeId::new)
-        .collect()
+fn into_dom_record(r: MoRecord) -> DomMoRecord {
+    DomMoRecord {
+        seq: r.seq,
+        kind: r.kind,
+        target: r.target.raw() as i32,
+        added: r.added.into_iter().map(|n| n.raw() as i32).collect(),
+        removed: r.removed.into_iter().map(|n| n.raw() as i32).collect(),
+        attr_name: r.attr_name,
+        attr_ns: r.attr_ns,
+        eff_old: r.eff_old,
+        prev: r.prev.map(|n| n.raw() as i32),
+        next: r.next.map(|n| n.raw() as i32),
+    }
 }
 
-fn record_json(r: &MoRecord) -> String {
-    let added: Vec<u32> = r.added.iter().map(|n| n.raw()).collect();
-    let removed: Vec<u32> = r.removed.iter().map(|n| n.raw()).collect();
-    serde_json::to_string(&serde_json::json!({
-        "seq": r.seq,
-        "type": r.kind,
-        "target": r.target.raw(),
-        "added": added,
-        "removed": removed,
-        "attr": r.attr_name,
-        "ns": r.attr_ns,
-        "old": r.eff_old,
-        "prev": r.prev.map(|n| n.raw()),
-        "next": r.next.map(|n| n.raw()),
-    }))
-    .unwrap_or_else(|_| "null".into())
-}
-
-#[diting_op]
-pub(super) fn op_mo_new(state: &OpState) -> i32 {
-    let shared = state.borrow::<SharedState>().clone();
-    let st = shared.borrow();
+pub(super) fn mo_new(st: &super::JsState) -> i32 {
     let reg = st.mo_registry.borrow();
     let id = reg.next_id.get();
     reg.next_id.set(id + 1);
     id as i32
 }
 
-/// Args after the target are the normalized options; `filter` is a csv of
-/// attribute local names (empty = no filter). Returns the live registration
-/// count so JS can mirror it as a fast-path gate cache (never read for
-/// semantics — Rust is the only matcher).
+/// Registers (or updates) one target on an observer and returns the live
+/// observer count so JS can mirror it as a fast-path gate cache (never read
+/// for semantics — Rust is the only matcher).
 const MAX_MO_OBSERVERS: usize = 2048;
 const MAX_MO_TARGETS_PER_OBSERVER: usize = 4096;
 const MAX_MO_QUEUE_PER_OBSERVER: usize = 16_384;
 const MAX_MO_FILTER_LEN: usize = 512;
 
-#[diting_op]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn op_mo_observe(
-    state: &OpState,
-    moid: u32,
-    target: u32,
-    child_list: bool,
-    attributes: bool,
-    character_data: bool,
-    subtree: bool,
-    attr_old: bool,
-    cd_old: bool,
-    #[string] filter: String,
-) -> i32 {
-    let shared = state.borrow::<SharedState>().clone();
-    let st = shared.borrow();
+pub(super) fn mo_observe(st: &super::JsState, moid: u32, target: u32, opts: DomMoObserve) -> i32 {
     let mut reg = st.mo_registry.borrow_mut();
-    let (signal_only, filter_body) = match filter.strip_prefix('\x02') {
-        Some(rest) => (true, rest),
-        None => (false, filter.as_str()),
-    };
-    let attribute_filter = if let Some(rest) = filter_body.strip_prefix('\x01') {
-        if rest.is_empty() {
-            Some(Vec::new())
-        } else {
-            Some(
-                rest.split('\0')
-                    .take(MAX_MO_FILTER_LEN)
-                    .map(|s| s.to_string())
-                    .collect(),
-            )
-        }
-    } else if filter_body.is_empty() {
-        None
-    } else {
-        Some(
-            filter_body
-                .split(',')
-                .take(MAX_MO_FILTER_LEN)
-                .map(|s| s.to_string())
-                .collect(),
-        )
-    };
+    let attribute_filter = opts.attribute_filter.map(|mut list| {
+        list.truncate(MAX_MO_FILTER_LEN);
+        list
+    });
+    let signal_only = opts.signal_only;
     let options = MoOptions {
-        child_list,
-        attributes,
-        character_data,
-        subtree,
-        attribute_old_value: attr_old,
-        character_data_old_value: cd_old,
+        child_list: opts.child_list,
+        attributes: opts.attributes,
+        character_data: opts.character_data,
+        subtree: opts.subtree,
+        attribute_old_value: opts.attribute_old_value,
+        character_data_old_value: opts.character_data_old_value,
         attribute_filter,
     };
     let entry = reg
@@ -217,69 +164,57 @@ pub(super) fn op_mo_observe(
 
 /// Drops registration AND queued records (Chrome empties the queue on
 /// disconnect: takeRecords returns [] and no late callback fires).
-#[diting_op]
-pub(super) fn op_mo_disconnect(state: &OpState, moid: u32) -> i32 {
-    let shared = state.borrow::<SharedState>().clone();
-    let st = shared.borrow();
+pub(super) fn mo_disconnect(st: &super::JsState, moid: u32) -> i32 {
     let mut reg = st.mo_registry.borrow_mut();
     reg.observers.retain(|(id, _)| *id != moid);
     st.has_mo.set(!reg.observers.is_empty());
     reg.observers.len() as i32
 }
 
-/// One mutation, matched and queued for every interested observer in one
-/// crossing. Returns whether anyone matched (the JS bridge arms the
-/// microtask flush only then).
-#[diting_op]
+/// One mutation, matched and queued for every interested observer directly
+/// from typed Rust slices (zero CSV serialization / `_OPS` overhead).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn op_mo_notify(
-    state: &OpState,
-    #[string] kind: String,
+pub(super) fn mo_notify(
+    st: &super::JsState,
+    kind: &str,
     target: u32,
-    #[string] added: String,
-    #[string] removed: String,
-    #[string] attr_name: String,
-    has_old: bool,
-    #[string] old_value: String,
+    added: &[i32],
+    removed: &[i32],
+    attr_name: Option<&str>,
+    old_value: Option<&str>,
     prev: i32,
     next: i32,
 ) -> bool {
-    let shared = state.borrow::<SharedState>().clone();
-    let st = shared.borrow();
+    let Some(dom) = st.dom.as_ref() else {
+        return false;
+    };
     let target = NodeId::new(target);
-    let added = if added.is_empty() {
-        Vec::new()
-    } else {
-        parse_csv_nids(&added)
-    };
-    let removed = if removed.is_empty() {
-        Vec::new()
-    } else {
-        parse_csv_nids(&removed)
-    };
-    let old = if has_old { Some(old_value) } else { None };
+    let added_ids: Vec<NodeId> = added
+        .iter()
+        .filter(|&&n| n >= 0)
+        .map(|&n| NodeId::new(n as u32))
+        .collect();
+    let removed_ids: Vec<NodeId> = removed
+        .iter()
+        .filter(|&&n| n >= 0)
+        .map(|&n| NodeId::new(n as u32))
+        .collect();
+    let old = old_value.map(str::to_string);
     let prev = (prev > 0).then(|| NodeId::new(prev as u32));
     let next = (next > 0).then(|| NodeId::new(next as u32));
-    let kind_static: &'static str = match kind.as_str() {
+    let kind_static: &'static str = match kind {
         "attributes" => "attributes",
         "characterData" => "characterData",
         _ => "childList",
     };
-    let Some(dom) = st.dom.as_ref() else {
-        return false;
-    };
     mo_emit(
-        &st,
+        st,
         dom,
         kind_static,
         target,
-        &added,
-        &removed,
-        if attr_name.is_empty() {
-            None
-        } else {
-            Some(&attr_name)
-        },
+        &added_ids,
+        &removed_ids,
+        attr_name.filter(|s| !s.is_empty()),
         old,
         prev,
         next,
@@ -450,9 +385,8 @@ pub(crate) fn mo_emit_with_ns(
     matched_any
 }
 
-fn flush_drain_reg(reg: &mut MoRegistry) -> String {
-    let mut out = String::from("[");
-    let mut first = true;
+fn flush_drain_reg(reg: &mut MoRegistry) -> Vec<DomMoBatch> {
+    let mut out = Vec::new();
     for (id, obs) in reg.observers.iter_mut() {
         obs.targets.retain(|t| !t.transient);
         if obs.signal_only {
@@ -460,43 +394,32 @@ fn flush_drain_reg(reg: &mut MoRegistry) -> String {
                 continue;
             }
             obs.dirty = false;
-            if !first {
-                out.push(',');
-            }
-            first = false;
-            out.push_str(&format!("{{\"m\":{id},\"s\":1}}"));
+            out.push(DomMoBatch {
+                moid: *id,
+                signal_only: true,
+                records: Vec::new(),
+            });
             continue;
         }
         if obs.queue.is_empty() {
             continue;
         }
-        let records = std::mem::take(&mut obs.queue);
-        if !first {
-            out.push(',');
-        }
-        first = false;
-        out.push_str(&format!(
-            "{{\"m\":{},\"r\":[{}]}}",
-            id,
-            records
-                .iter()
-                .map(record_json)
-                .collect::<Vec<_>>()
-                .join(",")
-        ));
+        let records = std::mem::take(&mut obs.queue)
+            .into_iter()
+            .map(into_dom_record)
+            .collect();
+        out.push(DomMoBatch {
+            moid: *id,
+            signal_only: false,
+            records,
+        });
     }
-    out.push(']');
     out
 }
 
 /// The microtask checkpoint drain: every observer's queue in registration
-/// order, as one JSON payload. JS builds the record objects (wrappers are
-/// author-facing) and invokes the callbacks.
-#[diting_op]
-#[string]
-pub(super) fn op_mo_flush_drain(state: &OpState) -> String {
-    let shared = state.borrow::<SharedState>().clone();
-    let st = shared.borrow();
+/// order as plain Rust DTOs (zero JSON serialization).
+pub(super) fn mo_flush_drain(st: &super::JsState) -> Vec<DomMoBatch> {
     let mut reg = st.mo_registry.borrow_mut();
     flush_drain_reg(&mut reg)
 }
@@ -534,29 +457,20 @@ pub(super) fn observer_geom_stamp(st: &super::JsState) -> String {
     }
 }
 
-/// takeRecords: synchronous drain of one observer's queue.
-#[diting_op]
-#[string]
-pub(super) fn op_mo_take_records(state: &OpState, moid: u32) -> String {
-    let shared = state.borrow::<SharedState>().clone();
-    let st = shared.borrow();
+/// takeRecords: synchronous drain of one observer's queue as plain Rust DTOs.
+pub(super) fn mo_take_records(st: &super::JsState, moid: u32) -> Vec<DomMoRecord> {
     let mut reg = st.mo_registry.borrow_mut();
     let Some((_, obs)) = reg.observers.iter_mut().find(|(id, _)| *id == moid) else {
-        return "[]".into();
+        return Vec::new();
     };
     if obs.signal_only {
         obs.dirty = false;
-        return "[]".into();
+        return Vec::new();
     }
-    let records = std::mem::take(&mut obs.queue);
-    format!(
-        "[{}]",
-        records
-            .iter()
-            .map(record_json)
-            .collect::<Vec<_>>()
-            .join(",")
-    )
+    std::mem::take(&mut obs.queue)
+        .into_iter()
+        .map(into_dom_record)
+        .collect()
 }
 
 #[cfg(test)]
@@ -666,13 +580,27 @@ mod tests {
             let mut reg = gs.mo_registry.borrow_mut();
             flush_drain_reg(&mut reg)
         };
-        assert_eq!(drained, r#"[{"m":1,"s":1},{"m":2,"s":1}]"#);
+        assert_eq!(
+            drained,
+            vec![
+                DomMoBatch {
+                    moid: 1,
+                    signal_only: true,
+                    records: Vec::new(),
+                },
+                DomMoBatch {
+                    moid: 2,
+                    signal_only: true,
+                    records: Vec::new(),
+                },
+            ]
+        );
         // Draining resets dirty flags so another drain is empty, and a fresh mutation fires again.
         let drained2 = {
             let mut reg = gs.mo_registry.borrow_mut();
             flush_drain_reg(&mut reg)
         };
-        assert_eq!(drained2, "[]");
+        assert!(drained2.is_empty());
         assert!(mo_emit(
             &gs,
             &dom,
@@ -689,7 +617,14 @@ mod tests {
             let mut reg = gs.mo_registry.borrow_mut();
             flush_drain_reg(&mut reg)
         };
-        assert_eq!(drained3, r#"[{"m":1,"s":1}]"#);
+        assert_eq!(
+            drained3,
+            vec![DomMoBatch {
+                moid: 1,
+                signal_only: true,
+                records: Vec::new(),
+            }]
+        );
     }
 
     #[cfg(feature = "screenshot")]

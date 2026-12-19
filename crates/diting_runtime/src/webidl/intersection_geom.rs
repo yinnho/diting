@@ -901,9 +901,7 @@ pub(super) fn query_local_geom_full(
     el: Local<v8::Object>,
 ) -> Option<[f64; 10]> {
     let nid = super::domcore_node_d2::nid_i32(scope, el)?;
-    let raw =
-        crate::dom_host::with_dom_host(scope, |h| h.dom_raw("local_geom", &nid.to_string(), ""))?;
-    super::font_presence_d1l::parse_f64_array_str(&raw, false)
+    crate::dom_host::with_dom_host_ref(scope, |h| h.local_geom(nid)).flatten()
 }
 
 fn svg_attr_wh(

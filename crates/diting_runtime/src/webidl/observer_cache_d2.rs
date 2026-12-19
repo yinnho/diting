@@ -113,6 +113,87 @@ pub(crate) fn mo_build_records_impl<'s>(
     out
 }
 
+/// Build JS `MutationRecord`s directly from Rust [`crate::dom_host::DomMoRecord`]s
+/// with zero JSON serialization or intermediate V8 payload objects.
+pub(crate) fn mo_build_records_typed<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    records: &[crate::dom_host::DomMoRecord],
+    cache: &mut HashMap<(u64, Option<String>), Local<'s, v8::Value>>,
+) -> Local<'s, v8::Array> {
+    let out = v8::Array::new(scope, records.len() as i32);
+    for (i, r) in records.iter().enumerate() {
+        let key = (r.seq, r.eff_old.clone());
+        let rec = if let Some(&hit) = cache.get(&key) {
+            hit
+        } else {
+            let init = v8::Object::new(scope);
+            let ty = v8_str(scope, r.kind);
+            set_prop(scope, init, "type", ty.into());
+            let tgt_nid: Local<v8::Value> = v8::Integer::new(scope, r.target).into();
+            let tgt = crate::webidl::domcore_node_d2::wrap_node(scope, global, tgt_nid);
+            let tgt_v = if !tgt.is_null_or_undefined() && tgt.boolean_value(scope) {
+                tgt
+            } else {
+                v8::null(scope).into()
+            };
+            set_prop(scope, init, "target", tgt_v);
+
+            for (nids, dst_k) in [(&r.added, "addedNodes"), (&r.removed, "removedNodes")] {
+                let wrapped = v8::Array::new(scope, 0);
+                let mut wi = 0u32;
+                for &nid in nids {
+                    let nv: Local<v8::Value> = v8::Integer::new(scope, nid).into();
+                    let w = crate::webidl::domcore_node_d2::wrap_node(scope, global, nv);
+                    if !w.is_null_or_undefined() && w.boolean_value(scope) {
+                        wrapped.set_index(scope, wi, w);
+                        wi += 1;
+                    }
+                }
+                let nl = call_global(scope, global, "__diting_mkNodeList", &[wrapped.into()])
+                    .unwrap_or(wrapped.into());
+                set_prop(scope, init, dst_k, nl);
+            }
+
+            let attr_v: Local<v8::Value> = match &r.attr_name {
+                Some(a) if !a.is_empty() => v8_str(scope, a).into(),
+                _ => v8::null(scope).into(),
+            };
+            set_prop(scope, init, "attributeName", attr_v);
+
+            let ns_v: Local<v8::Value> = match &r.attr_ns {
+                Some(ns) if !ns.is_empty() => v8_str(scope, ns).into(),
+                _ => v8::null(scope).into(),
+            };
+            set_prop(scope, init, "attributeNamespace", ns_v);
+
+            let old_out: Local<v8::Value> = match &r.eff_old {
+                Some(o) => v8_str(scope, o).into(),
+                None => v8::null(scope).into(),
+            };
+            set_prop(scope, init, "oldValue", old_out);
+
+            for (sib_opt, dst_k) in [(r.prev, "previousSibling"), (r.next, "nextSibling")] {
+                let sib: Local<v8::Value> = sib_opt
+                    .map(|nid| {
+                        let nv: Local<v8::Value> = v8::Integer::new(scope, nid).into();
+                        crate::webidl::domcore_node_d2::wrap_node(scope, global, nv)
+                    })
+                    .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
+                    .unwrap_or_else(|| v8::null(scope).into());
+                set_prop(scope, init, dst_k, sib);
+            }
+
+            let built = call_global(scope, global, "__diting_mkMutationRecord", &[init.into()])
+                .unwrap_or(init.into());
+            cache.insert(key, built);
+            built
+        };
+        out.set_index(scope, i as u32, rec);
+    }
+    out
+}
+
 fn priv_key<'s>(scope: &mut v8::PinScope<'s, '_>, name: &str) -> Local<'s, v8::Private> {
     let k = v8_str(scope, name);
     v8::Private::for_api(scope, Some(k))

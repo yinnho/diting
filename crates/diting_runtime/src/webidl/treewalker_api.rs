@@ -80,10 +80,14 @@ fn call_dom_walk<'s>(
     if !rnid.is_number() || !cnid.is_number() {
         return None;
     }
-    let rnid_s = rnid.to_string(scope)?.to_rust_string_lossy(scope);
-    let cnid_s = cnid.to_string(scope)?.to_rust_string_lossy(scope);
-    let raw = super::v8_util::dom_raw_call(scope, op, &rnid_s, &cnid_s)?;
-    let num: i32 = raw.trim().parse().ok()?;
+    let rnid_i = rnid.int32_value(scope)?;
+    let cnid_i = cnid.int32_value(scope)?;
+    let num = crate::dom_host::with_dom_host_ref(scope, |h| match op {
+        "next_in_subtree" => h.next_in_subtree(cnid_i, rnid_i),
+        "next_after_subtree" => h.next_after_subtree(cnid_i, rnid_i),
+        "prev_in_subtree" => h.prev_in_subtree(cnid_i, rnid_i),
+        _ => -1,
+    })?;
     if num < 0 {
         return None;
     }

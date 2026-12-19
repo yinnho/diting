@@ -5,7 +5,7 @@
 use v8::Local;
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
-use super::domcore_node_d2::{nid_val, ops_obj, wrap_elem, wrap_node};
+use super::domcore_node_d2::{nid_val, wrap_elem, wrap_node};
 use super::finalize_window::{make_native_fn, RawCb};
 use super::value_families::object_create;
 use crate::dom_host::with_dom_host_ref;
@@ -1238,18 +1238,16 @@ fn eval_live_spec_uncached<'s>(
         }
         "children" => {
             let nid = nid_val(scope, owner);
-            if nid.is_number() {
-                if let Some(ids) = ops_obj(scope, global)
-                    .and_then(|ops| call_method(scope, ops, "op_element_children", &[nid]))
-                    .and_then(as_arr)
+            if let Some(nid_i) = nid.is_number().then(|| nid.int32_value(scope)).flatten() {
+                if let Some(ids) =
+                    crate::dom_host::with_dom_host_ref(scope, |h| h.element_children(nid_i))
                 {
-                    for i in 0..ids.length() {
-                        if let Some(id_v) = ids.get_index(scope, i) {
-                            let w = wrap_elem(scope, global, id_v);
-                            if w.boolean_value(scope) {
-                                out.set_index(scope, oi, w);
-                                oi += 1;
-                            }
+                    for id in ids {
+                        let id_v: Local<v8::Value> = v8::Integer::new(scope, id).into();
+                        let w = wrap_elem(scope, global, id_v);
+                        if w.boolean_value(scope) {
+                            out.set_index(scope, oi, w);
+                            oi += 1;
                         }
                     }
                     return Some(out);

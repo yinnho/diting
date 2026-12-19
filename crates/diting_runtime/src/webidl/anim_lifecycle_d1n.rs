@@ -766,38 +766,31 @@ pub(super) fn animation_check_in(
                 .unwrap_or(0)
         };
         if !solo {
-            if let (Some(ops), Some(rnid)) =
-                (prop_obj(tc, global, "_OPS"), get_prop(tc, root, "_nid"))
-            {
-                let m3 = v8::Integer::new(tc, 3);
-                let has_elem_child = call_method(tc, ops, "op_element_nav", &[rnid, m3.into()])
-                    .and_then(|v| v.int32_value(tc))
-                    .unwrap_or(1)
-                    != 0;
+            if let Some(rnid_i) = get_prop(tc, root, "_nid").and_then(|v| v.int32_value(tc)) {
+                let has_elem_child =
+                    crate::dom_host::with_dom_host_ref(tc, |h| h.element_nav(rnid_i, 3))
+                        .unwrap_or(1)
+                        != 0;
                 if has_elem_child {
-                    if let Some(rnid_i) = rnid.int32_value(tc) {
-                        for sel in ["[class]", "[style]"] {
-                            if let Some(Ok(ids)) = crate::dom_host::with_dom_host_ref(tc, |h| {
-                                h.query_selector_all(rnid_i, sel)
-                            }) {
-                                for id in ids {
-                                    if wlen >= 128 {
-                                        break;
-                                    }
-                                    let nv = v8::Integer::new(tc, id);
-                                    if let Some(el) =
-                                        call_global(tc, global, "_wrapEl", &[nv.into()])
-                                    {
-                                        if !el.is_null_or_undefined() {
-                                            walk.set_index(tc, wlen, el);
-                                            wlen += 1;
-                                        }
+                    for sel in ["[class]", "[style]"] {
+                        if let Some(Ok(ids)) = crate::dom_host::with_dom_host_ref(tc, |h| {
+                            h.query_selector_all(rnid_i, sel)
+                        }) {
+                            for id in ids {
+                                if wlen >= 128 {
+                                    break;
+                                }
+                                let nv = v8::Integer::new(tc, id);
+                                if let Some(el) = call_global(tc, global, "_wrapEl", &[nv.into()]) {
+                                    if !el.is_null_or_undefined() {
+                                        walk.set_index(tc, wlen, el);
+                                        wlen += 1;
                                     }
                                 }
                             }
-                            if wlen >= 128 {
-                                break;
-                            }
+                        }
+                        if wlen >= 128 {
+                            break;
                         }
                     }
                 }

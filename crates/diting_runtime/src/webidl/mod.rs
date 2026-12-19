@@ -264,6 +264,7 @@ pub mod trusted_types_sinks_d2;
 pub mod typedom_math_d1m;
 pub mod uievent_api;
 pub mod uievent_defs;
+mod url_core;
 pub mod url_doc_d1g;
 pub(crate) mod v8_util;
 pub mod value_families;

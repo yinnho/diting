@@ -1434,7 +1434,6 @@ async fn round40_iframe_module_scripts_and_fast_element_nav_box_metrics() {
             plainWidthGt100: plainRect.width > 100,
             fpWidthPos: fpRect.width > 0 && fpRect.height > 0,
             hiddenZero: hiddenRect.width === 0 && hiddenRect.height === 0,
-            opPresent: typeof _OPS !== 'undefined' && typeof _OPS.op_element_nav === 'function',
         };
 
         // 2. Real `<script type="module">` execution inside an iframe (export, minified `}`+export,
@@ -1490,7 +1489,6 @@ async fn round40_iframe_module_scripts_and_fast_element_nav_box_metrics() {
     );
     assert_eq!(v["navCheck"]["fpWidthPos"], serde_json::json!(true), "{v}");
     assert_eq!(v["navCheck"]["hiddenZero"], serde_json::json!(true), "{v}");
-    assert_eq!(v["navCheck"]["opPresent"], serde_json::json!(true), "{v}");
     assert_eq!(v["errs"], serde_json::json!([]), "{v}");
     assert_eq!(v["modRes"]["sum"], serde_json::json!(42), "{v}");
     assert_eq!(v["modRes"]["tag"], serde_json::json!("dep-ok"), "{v}");

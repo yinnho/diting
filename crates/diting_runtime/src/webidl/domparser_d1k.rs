@@ -1118,8 +1118,8 @@ webidl_cb!(fn cb_dp_parse(scope, args, mut rv) {
         }
     }
 
-    let doc_nid = super::v8_util::dom_raw_call(scope, "create_document", "", "")
-        .and_then(|s| s.trim().parse::<i32>().ok())
+    let doc_nid = crate::dom_host::with_dom_host_ref(scope, |h| h.create_document())
+        .filter(|&id| id >= 0)
         .unwrap_or(0);
     let doc_node = if is_xml {
         super::dom_wrap_sel_d1h::mint_doc(scope, global, doc_nid)

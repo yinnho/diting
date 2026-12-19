@@ -8,7 +8,8 @@ use std::cell::Cell;
 use diting_dom::{NodeData, NodeId, ShadowRootMode};
 use diting_runtime::dom_host::{
     DomAttrRow, DomAttrWrite, DomBulkInsertResult, DomCeAttrRecord, DomHost, DomHtmlWrite,
-    DomIoStyleProps, DomNamedBatchItem, DomScanPayload, DomShadowRootMeta, DomWrapMeta,
+    DomIoStyleProps, DomMoBatch, DomMoObserve, DomMoRecord, DomNamedBatchItem, DomScanPayload,
+    DomShadowRootMeta, DomWrapMeta,
 };
 
 use super::SharedState;
@@ -1265,42 +1266,10 @@ impl DomHost for JsDomHost {
     }
 
     fn set_focus_visible(&self, nid: i32, focused: bool, visible: bool, was_kbd: i32) {
-        let explicit_false = was_kbd == -2;
-        let wk_opt = (was_kbd >= 0).then_some(was_kbd != 0);
         self.with_dom_or((), |gs, dom| {
-            if nid < 0 && focused {
-                if let Some(wk) = wk_opt {
-                    if wk {
-                        if let Some(cur) = dom.focused_node() {
-                            if !dom.is_focus_visible(cur) {
-                                Self::drop_layout_for_nid(gs, dom, cur);
-                                dom.set_focus_visible(Some(cur), true, Some(true));
-                                return;
-                            }
-                        }
-                    }
-                    dom.set_last_input_was_keyboard(wk);
-                }
-                return;
-            }
-            let target = if focused && nid >= 0 {
-                let id = NodeId::new(nid as u32);
-                if !dom.has_node(id) {
-                    return;
-                }
-                Some(id)
-            } else {
-                None
-            };
-            match target {
-                Some(id) => Self::drop_layout_for_nid(gs, dom, id),
-                None => {
-                    #[cfg(feature = "screenshot")]
-                    gs.drop_layout();
-                }
-            }
-            dom.set_focus_visible_ex(target, visible, wk_opt, explicit_false);
+            super::dom_state::set_focus_visible_impl(gs, dom, nid, focused, visible, was_kbd);
         });
+        self.bump_mutation_epoch();
     }
 
     // --- Typed Custom Elements state ---
@@ -1336,23 +1305,9 @@ impl DomHost for JsDomHost {
 
     fn ce_mark(&self, nid: i32, upgraded: bool, connected: bool, rid: Option<u32>) {
         self.with_nid_or(nid, (), |gs, dom, id| {
-            dom.set_custom_element_defined(id, upgraded);
-            let mut states = gs.ce_state.borrow_mut();
-            if !upgraded && !connected {
-                states.remove(&id);
-            } else {
-                let old = states.get(&id).copied().unwrap_or_default();
-                states.insert(
-                    id,
-                    super::state::CeNodeState {
-                        upgraded,
-                        connected,
-                        registry: rid.unwrap_or(old.registry),
-                    },
-                );
-            }
-            gs.has_ce.set(!states.is_empty());
+            super::dom_cmds::ce_mark_impl(gs, dom, id, upgraded, connected, rid);
         });
+        self.bump_mutation_epoch();
     }
 
     fn ce_bind(&self, nid: i32, rid: u32) {
@@ -1430,6 +1385,96 @@ impl DomHost for JsDomHost {
     fn registered_prop_names(&self) -> Vec<String> {
         let gs = self.shared.borrow();
         super::dom_style::registered_prop_names_impl(&gs)
+    }
+
+    fn local_geom(&self, nid: i32) -> Option<[f64; 10]> {
+        #[cfg(feature = "screenshot")]
+        {
+            self.with_nid_or(nid, None, super::dom_style::local_geom_vals)
+        }
+        #[cfg(not(feature = "screenshot"))]
+        {
+            let _ = nid;
+            None
+        }
+    }
+
+    fn inner_text(&self, nid: i32) -> Option<String> {
+        #[cfg(feature = "screenshot")]
+        {
+            self.with_nid_or(nid, None, super::inner_text::inner_text_native)
+        }
+        #[cfg(not(feature = "screenshot"))]
+        {
+            let _ = nid;
+            None
+        }
+    }
+
+    fn assigned_nodes(&self, nid: i32) -> Option<Vec<i32>> {
+        self.with_nid_or(nid, None, |_, dom, id| {
+            dom.assigned_nodes(id)
+                .map(|ids| ids.into_iter().map(|n| n.raw() as i32).collect())
+        })
+    }
+
+    fn push_script_ctx(&self, base_url: &str, nonce: &str) {
+        let gs = self.shared.borrow();
+        crate::module_loader::script_ctx_push(&gs.import_map, base_url, nonce);
+    }
+
+    fn pop_script_ctx(&self) {
+        let gs = self.shared.borrow();
+        crate::module_loader::script_ctx_pop(&gs.import_map);
+    }
+
+    fn register_script_ctx(&self, url: &str, base_url: &str, nonce: &str) {
+        let gs = self.shared.borrow();
+        crate::module_loader::script_ctx_reg(&gs.import_map, url, base_url, nonce);
+    }
+
+    fn mo_new(&self) -> i32 {
+        super::mo::mo_new(&self.shared.borrow())
+    }
+
+    fn mo_observe(&self, moid: u32, target: u32, opts: DomMoObserve) -> i32 {
+        super::mo::mo_observe(&self.shared.borrow(), moid, target, opts)
+    }
+
+    fn mo_disconnect(&self, moid: u32) -> i32 {
+        super::mo::mo_disconnect(&self.shared.borrow(), moid)
+    }
+
+    fn mo_notify(
+        &self,
+        kind: &str,
+        target: u32,
+        added: &[i32],
+        removed: &[i32],
+        attr_name: Option<&str>,
+        old_value: Option<&str>,
+        prev: i32,
+        next: i32,
+    ) -> bool {
+        super::mo::mo_notify(
+            &self.shared.borrow(),
+            kind,
+            target,
+            added,
+            removed,
+            attr_name,
+            old_value,
+            prev,
+            next,
+        )
+    }
+
+    fn mo_flush_drain(&self) -> Vec<DomMoBatch> {
+        super::mo::mo_flush_drain(&self.shared.borrow())
+    }
+
+    fn mo_take_records(&self, moid: u32) -> Vec<DomMoRecord> {
+        super::mo::mo_take_records(&self.shared.borrow(), moid)
     }
 }
 

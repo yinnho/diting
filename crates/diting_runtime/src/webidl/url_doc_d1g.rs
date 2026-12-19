@@ -59,112 +59,49 @@ use super::v8_util::{
 // 1. url_face.js
 // ============================================================================
 
-fn url_parse_from_strs<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    url_s: Local<'_, v8::String>,
-    base_s: Local<'_, v8::String>,
-) -> Option<Local<'s, v8::Object>> {
-    v8::tc_scope!(let tc, scope);
-    let ops = prop_obj(tc, global, "_OPS")?;
-    let raw = call_method(tc, ops, "op_url_parse", &[url_s.into(), base_s.into()]);
-    if tc.has_caught() {
-        tc.reset();
-        return None;
-    }
-    let raw_s = raw?.to_string(tc)?;
-    let parsed = v8::json::parse(tc, raw_s);
-    if tc.has_caught() {
-        tc.reset();
-        return None;
-    }
-    let obj = as_obj(parsed?)?;
-    if prop_bool(tc, obj, "ok") {
-        Some(obj)
-    } else {
-        None
-    }
-}
-
 fn url_parse_op<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     url: Local<'_, v8::Value>,
     base: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
-    let url_s = url.to_string(scope)?;
-    let url_usv = v8_str(scope, &url_s.to_rust_string_lossy(scope));
-    let base_usv = if base.is_undefined() {
-        v8_str(scope, "")
+    let url_s = url.to_string(scope)?.to_rust_string_lossy(scope);
+    let base_s = if base.is_undefined() {
+        String::new()
     } else {
-        let bs = base.to_string(scope)?;
-        v8_str(scope, &bs.to_rust_string_lossy(scope))
+        base.to_string(scope)?.to_rust_string_lossy(scope)
     };
-    url_parse_from_strs(scope, global, url_usv, base_usv)
+    let c = super::url_core::parse_url(&url_s, &base_s)?;
+    Some(super::url_core::components_to_v8(scope, &c))
 }
 
 fn url_set_op<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     href: Local<'_, v8::Value>,
     part: &str,
     value: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
-    let href_s = href.to_string(scope)?;
-    let part_s = v8_str(scope, part);
-    let val_s = value.to_string(scope)?;
-    let val_usv = v8_str(scope, &val_s.to_rust_string_lossy(scope));
-    v8::tc_scope!(let tc, scope);
-    let ops = prop_obj(tc, global, "_OPS")?;
-    let raw = call_method(
-        tc,
-        ops,
-        "op_url_set",
-        &[href_s.into(), part_s.into(), val_usv.into()],
-    );
-    if tc.has_caught() {
-        tc.reset();
-        return None;
-    }
-    let raw_s = raw?.to_string(tc)?;
-    let parsed = v8::json::parse(tc, raw_s);
-    if tc.has_caught() {
-        tc.reset();
-        return None;
-    }
-    let obj = as_obj(parsed?)?;
-    if prop_bool(tc, obj, "ok") {
-        Some(obj)
-    } else {
-        None
-    }
+    let href_s = href.to_string(scope)?.to_rust_string_lossy(scope);
+    let val_s = value.to_string(scope)?.to_rust_string_lossy(scope);
+    let c = super::url_core::set_url_part(&href_s, part, &val_s)?;
+    Some(super::url_core::components_to_v8(scope, &c))
 }
 
 fn url_resolve_op<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     href: Local<'_, v8::Value>,
     base: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Value>> {
-    let href_s = href.to_string(scope)?;
+    let href_s = href.to_string(scope)?.to_rust_string_lossy(scope);
     let base_s = if base.is_undefined() {
-        v8_str(scope, "")
+        String::new()
     } else {
-        base.to_string(scope)?
+        base.to_string(scope)?.to_rust_string_lossy(scope)
     };
-    v8::tc_scope!(let tc, scope);
-    let ops = prop_obj(tc, global, "_OPS")?;
-    let res = call_method(tc, ops, "op_url_resolve", &[href_s.into(), base_s.into()]);
-    if tc.has_caught() {
-        tc.reset();
-        return None;
-    }
-    let r = res?;
-    if r.boolean_value(tc) {
-        Some(r)
-    } else {
-        None
-    }
+    let resolved = super::url_core::resolve_url(&href_s, &base_s)?;
+    Some(v8_str(scope, &resolved).into())
 }
 
 webidl_cb!(fn cb_url_parse_op(scope, global, args, mut rv) {
@@ -269,27 +206,25 @@ webidl_cb!(fn cb_url_ctor(scope, args, mut rv) {
     else {
         return;
     };
-    let url_v = v8_str(scope, &url_str);
     let base_arg = args.get(1);
-    let base_v = if base_arg.is_undefined() {
-        v8_str(scope, "")
+    let base_str = if base_arg.is_undefined() {
+        String::new()
     } else {
         let Some(bs) = super::convert::usv_string(scope, base_arg, "Failed to construct 'URL'")
         else {
             return;
         };
-        let bv = v8_str(scope, &bs);
-        let emp = v8_str(scope, "");
-        if url_parse_from_strs(scope, global, bv, emp).is_none() {
+        if super::url_core::parse_url(&bs, "").is_none() {
             throw_type_error(scope, "Failed to construct 'URL': Invalid base URL");
             return;
         }
-        bv
+        bs
     };
-    let Some(c) = url_parse_from_strs(scope, global, url_v, base_v) else {
+    let Some(parsed) = super::url_core::parse_url(&url_str, &base_str) else {
         throw_type_error(scope, "Failed to construct 'URL': Invalid URL");
         return;
     };
+    let c = super::url_core::components_to_v8(scope, &parsed);
     let this = args.this();
     let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
     url_set_state(scope, global, wm_slot, this, c);
@@ -320,15 +255,14 @@ webidl_cb!(fn cb_url_href_set(scope, global, args) {
     ) else {
         return;
     };
-    let href_v = v8_str(scope, &href_str);
-    let emp = v8_str(scope, "");
-    let Some(new_c) = url_parse_from_strs(scope, global, href_v, emp) else {
+    let Some(parsed) = super::url_core::parse_url(&href_str, "") else {
         throw_type_error(
             scope,
             "Failed to set the 'href' property on 'URL': Invalid URL",
         );
         return;
     };
+    let new_c = super::url_core::components_to_v8(scope, &parsed);
     set_prop(scope, st, "c", new_c.into());
     url_refresh_sp(scope, st);
 });
@@ -496,8 +430,19 @@ webidl_cb!(fn cb_url_static_can_parse(scope, args, mut rv) {
         );
         return;
     }
-    let global = scope.get_current_context().global(scope);
-    let ok = url_parse_op(scope, global, args.get(0), args.get(1)).is_some();
+    let Some(url_s) = args.get(0).to_string(scope) else {
+        return;
+    };
+    let base_arg = args.get(1);
+    let base_s = if base_arg.is_undefined() {
+        String::new()
+    } else {
+        let Some(bs) = base_arg.to_string(scope) else {
+            return;
+        };
+        bs.to_rust_string_lossy(scope)
+    };
+    let ok = super::url_core::parse_url(&url_s.to_rust_string_lossy(scope), &base_s).is_some();
     rv.set_bool(ok);
 });
 

@@ -630,16 +630,9 @@ fn css_decl_push(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8::Object>) 
                     || call_method(scope, owner, "contains", &[ae])
                         .is_some_and(|v| v.boolean_value(scope));
                 if hidden_focus {
-                    if let Some(ops) = prop_obj(scope, global, "_OPS") {
-                        let neg1 = v8::Integer::new(scope, -1);
-                        let fl = v8::Boolean::new(scope, false);
-                        let _ = call_method(
-                            scope,
-                            ops,
-                            "op_set_focus_visible",
-                            &[neg1.into(), fl.into(), fl.into(), neg1.into()],
-                        );
-                    }
+                    let _ = crate::dom_host::with_dom_host_ref(scope, |h| {
+                        h.set_focus_visible(-1, false, false, -1)
+                    });
                     let sf = v8_str(scope, "set_focus");
                     let emp = v8_str(scope, "");
                     let _ = call_global(

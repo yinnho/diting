@@ -143,9 +143,9 @@ webidl_cb!(fn cb_hist_async_event(scope, global, args) {
 });
 
 use super::v8_util::{
-    as_arr, as_fn, as_obj, as_str, idx_i32, idx_obj, idx_str_lossy, prop_arr, prop_bool, prop_fn,
-    prop_i32, prop_map, prop_obj, prop_u32, read_slot_obj, set_prop_bool, set_prop_i32,
-    set_prop_str, webidl_cb,
+    as_arr, as_fn, as_obj, idx_i32, idx_obj, idx_str_lossy, prop_arr, prop_bool, prop_fn, prop_i32,
+    prop_map, prop_obj, prop_u32, read_slot_obj, set_prop_bool, set_prop_i32, set_prop_str,
+    webidl_cb,
 };
 
 // ============================================================================
@@ -776,12 +776,10 @@ webidl_cb!(fn cb_mo_ctor(scope, global, args) {
     let Some(wm) = read_slot_obj(scope, global, slot) else {
         return;
     };
-    let Some(ops) = prop_obj(scope, global, "_OPS") else {
+    let Some(moid_i) = crate::dom_host::with_dom_host_ref(scope, |h| h.mo_new()) else {
         return;
     };
-    let Some(moid) = call_method(scope, ops, "op_mo_new", &[]) else {
-        return;
-    };
+    let moid: Local<v8::Value> = v8::Integer::new(scope, moid_i).into();
     let this = args.this();
     let st = v8::Object::new(scope);
     set_prop(scope, st, "callback", args.get(0));
@@ -891,7 +889,7 @@ webidl_cb!(fn cb_mo_observe(scope, args) {
     }
     let subtree = opt_prop(scope, opts, "subtree").boolean_value(scope);
     const MAX_ATTR_FILTER: u32 = 65_536;
-    let filter_str = match af_arr {
+    let attribute_filter = match af_arr {
         Some(arr) => {
             let len = arr.length();
             if len > MAX_ATTR_FILTER {
@@ -910,9 +908,9 @@ webidl_cb!(fn cb_mo_observe(scope, args) {
                     parts_s.push(el.to_rust_string_lossy(scope));
                 }
             }
-            format!("\x01{}", parts_s.join("\0"))
+            Some(parts_s)
         }
-        None => String::new(),
+        None => None,
     };
     let Some(moid) = read_slot_obj(scope, global, slot)
         .and_then(|wm| wm_get(scope, wm, args.this().into()))
@@ -921,48 +919,36 @@ webidl_cb!(fn cb_mo_observe(scope, args) {
     else {
         return;
     };
+    let Some(moid_u) = moid.uint32_value(scope) else {
+        return;
+    };
+    let target_u = nid.uint32_value(scope).unwrap_or(0);
     let signal_only =
         super::intersection_api::observer_cache::mo_is_signal_only(scope, args.this());
-    let wire_filter = if signal_only {
-        format!("\x02{filter_str}")
-    } else {
-        filter_str
+    let mo_opts = crate::dom_host::DomMoObserve {
+        child_list,
+        attributes: eff_attrs,
+        character_data: eff_cd,
+        subtree,
+        attribute_old_value: aov,
+        character_data_old_value: cdov,
+        signal_only,
+        attribute_filter,
     };
-    if let Some(ops) = prop_obj(scope, global, "_OPS") {
-        let b_cl = v8::Boolean::new(scope, child_list);
-        let b_at = v8::Boolean::new(scope, eff_attrs);
-        let b_cd = v8::Boolean::new(scope, eff_cd);
-        let b_st = v8::Boolean::new(scope, subtree);
-        let b_ao = v8::Boolean::new(scope, aov);
-        let b_co = v8::Boolean::new(scope, cdov);
-        let fs_v = v8_str(scope, &wire_filter);
-        if let Some(cnt) = call_method(
-            scope,
-            ops,
-            "op_mo_observe",
-            &[
-                moid,
-                nid,
-                b_cl.into(),
-                b_at.into(),
-                b_cd.into(),
-                b_st.into(),
-                b_ao.into(),
-                b_co.into(),
-                fs_v.into(),
-            ],
-        ) {
-            if let Some(by_id) = prop_map(scope, global, "__moById") {
-                let _ = by_id.set(scope, moid, args.this().into());
-            }
-            super::intersection_api::observer_cache::mo_full_set_update(
-                scope,
-                global,
-                moid,
-                !signal_only,
-            );
-            set_prop(scope, global, "__moCount", cnt);
+    if let Some(cnt_i) =
+        crate::dom_host::with_dom_host_ref(scope, |h| h.mo_observe(moid_u, target_u, mo_opts))
+    {
+        if let Some(by_id) = prop_map(scope, global, "__moById") {
+            let _ = by_id.set(scope, moid, args.this().into());
         }
+        super::intersection_api::observer_cache::mo_full_set_update(
+            scope,
+            global,
+            moid,
+            !signal_only,
+        );
+        let cnt: Local<v8::Value> = v8::Integer::new(scope, cnt_i).into();
+        set_prop(scope, global, "__moCount", cnt);
     }
 });
 
@@ -979,8 +965,10 @@ webidl_cb!(fn cb_mo_disconnect(scope, global, args) {
         let _ = by_id.delete(scope, moid);
     }
     super::intersection_api::observer_cache::mo_full_set_update(scope, global, moid, false);
-    if let Some(ops) = prop_obj(scope, global, "_OPS") {
-        if let Some(cnt) = call_method(scope, ops, "op_mo_disconnect", &[moid]) {
+    if let Some(moid_u) = moid.uint32_value(scope) {
+        if let Some(cnt_i) = crate::dom_host::with_dom_host_ref(scope, |h| h.mo_disconnect(moid_u))
+        {
+            let cnt: Local<v8::Value> = v8::Integer::new(scope, cnt_i).into();
             set_prop(scope, global, "__moCount", cnt);
         }
     }
@@ -996,56 +984,49 @@ webidl_cb!(fn cb_mo_take_records(scope, global, args, mut rv) {
         rv.set(v8::Array::new(scope, 0).into());
         return;
     };
-    let raw = prop_obj(scope, global, "_OPS")
-        .and_then(|ops| call_method(scope, ops, "op_mo_take_records", &[moid]))
-        .and_then(as_str)
-        .unwrap_or_else(|| v8_str(scope, "[]"));
-    let payloads = v8::json::parse(scope, raw)
-        .and_then(as_arr)
-        .unwrap_or_else(|| v8::Array::new(scope, 0));
-    let cache = v8::Map::new(scope);
-    let recs = mo_build_records_impl(scope, global, payloads, cache);
+    let records = moid
+        .uint32_value(scope)
+        .and_then(|id| crate::dom_host::with_dom_host_ref(scope, |h| h.mo_take_records(id)))
+        .unwrap_or_default();
+    let mut cache = std::collections::HashMap::new();
+    let recs = super::intersection_api::observer_cache::mo_build_records_typed(
+        scope, global, &records, &mut cache,
+    );
     rv.set(recs.into());
 });
 
 webidl_cb!(fn cb_mo_flush(scope, global, args) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     set_prop_bool(scope, global, "__moFlushArmed", false);
-    let raw = prop_obj(scope, global, "_OPS")
-        .and_then(|ops| call_method(scope, ops, "op_mo_flush_drain", &[]))
-        .and_then(as_str)
-        .unwrap_or_else(|| v8_str(scope, "[]"));
-    let Some(batches) = v8::json::parse(scope, raw).and_then(as_arr) else {
+    let batches =
+        crate::dom_host::with_dom_host_ref(scope, |h| h.mo_flush_drain()).unwrap_or_default();
+    if batches.is_empty() {
         return;
-    };
+    }
     let Some(by_id) = prop_map(scope, global, "__moById") else {
         return;
     };
     let Some(wm) = read_slot_obj(scope, global, slot) else {
         return;
     };
-    let mut shared_cache: Option<Local<v8::Map>> = None;
-    for i in 0..batches.length() {
-        let Some(batch) = idx_obj(scope, batches, i) else {
-            continue;
-        };
-        let Some(m_id) = get_prop(scope, batch, "m") else {
-            continue;
-        };
+    let mut shared_cache = std::collections::HashMap::new();
+    for batch in &batches {
+        let m_id: Local<v8::Value> = v8::Integer::new(scope, batch.moid as i32).into();
         let Some(obs) = by_id.get(scope, m_id).and_then(as_obj) else {
             continue;
         };
-        let records = if prop_bool(scope, batch, "s") {
+        let records = if batch.signal_only {
             v8::Array::new(scope, 0)
         } else {
-            let Some(r_arr) = prop_arr(scope, batch, "r") else {
-                continue;
-            };
-            if r_arr.length() == 0 {
+            if batch.records.is_empty() {
                 continue;
             }
-            let cache = *shared_cache.get_or_insert_with(|| v8::Map::new(scope));
-            mo_build_records_impl(scope, global, r_arr, cache)
+            super::intersection_api::observer_cache::mo_build_records_typed(
+                scope,
+                global,
+                &batch.records,
+                &mut shared_cache,
+            )
         };
         let cb_opt = wm_get(scope, wm, obs.into())
             .and_then(as_obj)
@@ -1094,76 +1075,59 @@ webidl_cb!(fn cb_notify_mutation(scope, global, args) {
     if !count {
         return;
     }
-    let Some(ops) = prop_obj(scope, global, "_OPS") else {
-        return;
-    };
     let has_full = super::intersection_api::observer_cache::mo_has_full_observers(scope, global);
-    let (added_s, removed_s, has_old, old_s, prev_nid, next_nid) = if has_full {
-        let join_arr = |scope: &mut v8::PinScope<'_, '_>, v: Local<'_, v8::Value>| -> String {
+    let (added, removed, old_opt, prev_nid, next_nid) = if has_full {
+        let extract_nids = |scope: &mut v8::PinScope<'_, '_>, v: Local<'_, v8::Value>| -> Vec<i32> {
             let Some(arr) = as_arr(v) else {
-                return String::new();
+                return Vec::new();
             };
             let len = arr.length().min(65_536);
-            let mut items: Vec<String> = Vec::with_capacity((len as usize).min(1_024));
+            let mut items: Vec<i32> = Vec::with_capacity((len as usize).min(1_024));
             for i in 0..len {
                 if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
                     break;
                 }
                 if let Some(el) = arr.get_index(scope, i) {
-                    items.push(el.to_rust_string_lossy(scope));
+                    if let Some(n) = el.int32_value(scope) {
+                        if n >= 0 {
+                            items.push(n);
+                        }
+                    } else if let Ok(n) = el.to_rust_string_lossy(scope).trim().parse::<u32>() {
+                        items.push(n as i32);
+                    }
                 }
             }
-            items.join(",")
+            items
         };
         let old_v = args.get(5);
-        let ho = !old_v.is_null_or_undefined();
-        let os = if ho {
-            old_v.to_rust_string_lossy(scope)
-        } else {
-            String::new()
-        };
+        let old_opt = (!old_v.is_null_or_undefined()).then(|| old_v.to_rust_string_lossy(scope));
         (
-            join_arr(scope, args.get(2)),
-            join_arr(scope, args.get(3)),
-            ho,
-            os,
+            extract_nids(scope, args.get(2)),
+            extract_nids(scope, args.get(3)),
+            old_opt,
             args.get(6).int32_value(scope).unwrap_or(0),
             args.get(7).int32_value(scope).unwrap_or(0),
         )
     } else {
-        (String::new(), String::new(), false, String::new(), 0, 0)
+        (Vec::new(), Vec::new(), None, 0, 0)
     };
     let attr_v = args.get(4);
-    let attr_s = if attr_v.is_null_or_undefined() || !attr_v.boolean_value(scope) {
-        String::new()
-    } else {
-        attr_v.to_rust_string_lossy(scope)
-    };
-
-    let av = v8_str(scope, &added_s);
-    let rv = v8_str(scope, &removed_s);
-    let atv = v8_str(scope, &attr_s);
-    let hov = v8::Boolean::new(scope, has_old);
-    let osv = v8_str(scope, &old_s);
-    let pnv = v8::Integer::new(scope, prev_nid);
-    let nnv = v8::Integer::new(scope, next_nid);
-    let matched = call_method(
-        scope,
-        ops,
-        "op_mo_notify",
-        &[
-            args.get(0),
-            args.get(1),
-            av.into(),
-            rv.into(),
-            atv.into(),
-            hov.into(),
-            osv.into(),
-            pnv.into(),
-            nnv.into(),
-        ],
-    )
-    .map(|v| v.boolean_value(scope))
+    let attr_opt = (!attr_v.is_null_or_undefined() && attr_v.boolean_value(scope))
+        .then(|| attr_v.to_rust_string_lossy(scope));
+    let kind_s = args.get(0).to_rust_string_lossy(scope);
+    let target_u = args.get(1).uint32_value(scope).unwrap_or(0);
+    let matched = crate::dom_host::with_dom_host_ref(scope, |h| {
+        h.mo_notify(
+            &kind_s,
+            target_u,
+            &added,
+            &removed,
+            attr_opt.as_deref(),
+            old_opt.as_deref(),
+            prev_nid,
+            next_nid,
+        )
+    })
     .unwrap_or(false);
     if matched {
         let _ = call_global(scope, global, "__moArm", &[]);

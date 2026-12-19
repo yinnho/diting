@@ -41,53 +41,45 @@ pub(super) fn op_set_modal_dialog(state: &OpState, nid: i32, is_modal: bool) {
     }
 }
 
-#[diting_op]
-pub(super) fn op_set_focus_visible(
-    state: &OpState,
+pub(super) fn set_focus_visible_impl(
+    gs: &super::JsState,
+    dom: &diting_dom::DomTree,
     nid: i32,
     focused: bool,
     visible: bool,
     was_kbd: i32,
 ) {
     let explicit_false = was_kbd == -2;
-    let wk_opt = if was_kbd < 0 {
-        None
-    } else {
-        Some(was_kbd != 0)
-    };
-    let gs = state.borrow::<SharedState>().clone();
-    let gs = gs.borrow();
-    if let Some(dom) = &gs.dom {
-        // When `nid < 0 && focused`, update ONLY the keyboard modality flag
-        // without disturbing the currently focused element (e.g. keydown /
-        // pointerdown updates before focus changes).
-        if nid < 0 && focused {
-            if let Some(wk) = wk_opt {
-                if wk {
-                    if let Some(cur) = dom.focused_node() {
-                        if !dom.is_focus_visible(cur) {
-                            drop_layout_for_node(&gs, dom, Some(cur));
-                            dom.set_focus_visible(Some(cur), true, Some(true));
-                            return;
-                        }
+    let wk_opt = (was_kbd >= 0).then_some(was_kbd != 0);
+    // When `nid < 0 && focused`, update ONLY the keyboard modality flag
+    // without disturbing the currently focused element (e.g. keydown /
+    // pointerdown updates before focus changes).
+    if nid < 0 && focused {
+        if let Some(wk) = wk_opt {
+            if wk {
+                if let Some(cur) = dom.focused_node() {
+                    if !dom.is_focus_visible(cur) {
+                        drop_layout_for_node(gs, dom, Some(cur));
+                        dom.set_focus_visible(Some(cur), true, Some(true));
+                        return;
                     }
                 }
-                dom.set_last_input_was_keyboard(wk);
             }
+            dom.set_last_input_was_keyboard(wk);
+        }
+        return;
+    }
+    let target = if focused && nid >= 0 {
+        let id = NodeId::new(nid as u32);
+        if !dom.has_node(id) {
             return;
         }
-        let target = if focused && nid >= 0 {
-            let id = NodeId::new(nid as u32);
-            if !dom.has_node(id) {
-                return;
-            }
-            Some(id)
-        } else {
-            None
-        };
-        drop_layout_for_node(&gs, dom, target);
-        dom.set_focus_visible_ex(target, visible, wk_opt, explicit_false);
-    }
+        Some(id)
+    } else {
+        None
+    };
+    drop_layout_for_node(gs, dom, target);
+    dom.set_focus_visible_ex(target, visible, wk_opt, explicit_false);
 }
 
 #[diting_op]

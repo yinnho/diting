@@ -72,7 +72,7 @@ impl NsScope {
 webidl_cb!(fn cb_xml_build_tree(scope, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
-    let Some(ops) = read_slot_arr(scope, global, slot)
+    let Some(_ops) = read_slot_arr(scope, global, slot)
         .and_then(|a| a.get_index(scope, 0))
         .and_then(as_obj)
     else {
@@ -297,7 +297,7 @@ webidl_cb!(fn cb_xml_build_tree(scope, args, mut rv) {
             };
             set_prop_str(tc, el, "_lname", lname);
             if lname == "script" {
-                let _ = call_method(tc, ops, "op_script_mark_started", &[nid]);
+                let _ = crate::dom_host::with_dom_host_ref(tc, |h| h.mark_script_started(nid_i));
             }
             if let Some(p) = pfx {
                 set_prop_str(tc, el, "_pfx", p);

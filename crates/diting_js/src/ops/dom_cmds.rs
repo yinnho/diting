@@ -3,7 +3,7 @@
 use diting_dom::{DomTree, NodeData, NodeId, ShadowRootMode};
 
 use super::dom::{parse_nid, DomCmd};
-use super::node_order::{compare_node_order, node_child_index};
+use super::node_order::node_child_index;
 use super::script_start::mark_script_subtree_started;
 use super::state::CeNodeState;
 use super::JsState;
@@ -215,63 +215,6 @@ pub(crate) fn dom_cmd_tree(
     arg2: String,
 ) -> DomCmd {
     Ok(match cmd {
-        "next_in_subtree" => {
-            let root = NodeId::new(arg1.parse::<u32>().unwrap_or(0));
-            let current = NodeId::new(arg2.parse::<u32>().unwrap_or(0));
-            dom.next_in_subtree(root, current)
-                .map(|id| id.raw().to_string())
-                .unwrap_or("-1".into())
-        }
-        "next_after_subtree" => {
-            let root = NodeId::new(arg1.parse::<u32>().unwrap_or(0));
-            let current = NodeId::new(arg2.parse::<u32>().unwrap_or(0));
-            dom.next_after_subtree(root, current)
-                .map(|id| id.raw().to_string())
-                .unwrap_or("-1".into())
-        }
-        "prev_in_subtree" => {
-            let root = NodeId::new(arg1.parse::<u32>().unwrap_or(0));
-            let current = NodeId::new(arg2.parse::<u32>().unwrap_or(0));
-            dom.prev_in_subtree(root, current)
-                .map(|id| id.raw().to_string())
-                .unwrap_or("-1".into())
-        }
-        // The shadow root a host carries, as "root_index|mode" (or "-1").
-        // The JS shadowRoot getter consults this for roots the parser
-        // attached (declarative shadow DOM) — those never ran attachShadow,
-        // so the wrapper-side cache is cold.
-        "shadow_root_of" => {
-            let nid = arg1.parse::<u32>().unwrap_or(0);
-            match dom.shadow_root(NodeId::new(nid)) {
-                Some(root) => {
-                    let mode = match dom.shadow_root_info(root).map(|i| i.mode) {
-                        Some(ShadowRootMode::Closed) => "closed",
-                        _ => "open",
-                    };
-                    let flags = dom.shadow_root_flags(root);
-                    format!(
-                        "{}|{}|{}|{}|{}|{}",
-                        root.raw(),
-                        mode,
-                        u8::from(flags.delegates_focus),
-                        u8::from(flags.clonable),
-                        u8::from(flags.serializable),
-                        if flags.manual_slots {
-                            "manual"
-                        } else {
-                            "named"
-                        }
-                    )
-                }
-                None => "-1".into(),
-            }
-        }
-        "shadow_host_of" => {
-            let nid = arg1.parse::<u32>().unwrap_or(0);
-            dom.shadow_root_info(NodeId::new(nid))
-                .map(|i| i.host.raw().to_string())
-                .unwrap_or("-1".into())
-        }
         "set_shadow_flags" => {
             let nid = arg1.parse::<u32>().unwrap_or(0);
             let mut parts = arg2.split('|');
@@ -315,16 +258,6 @@ pub(crate) fn dom_cmd_tree(
             dom.assigned_slot_open(NodeId::new(nid))
                 .map(|id| id.raw().to_string())
                 .unwrap_or("-1".into())
-        }
-        "assigned_nodes" => {
-            let nid = arg1.parse::<u32>().unwrap_or(0);
-            match dom.assigned_nodes(NodeId::new(nid)) {
-                Some(ids) => {
-                    serde_json::to_string(&ids.iter().map(|id| id.raw()).collect::<Vec<_>>())
-                        .unwrap_or("[]".into())
-                }
-                None => "null".into(),
-            }
         }
         "assign_manual_slot" => {
             let slot_nid = arg1.parse::<u32>().unwrap_or(0);
@@ -524,21 +457,16 @@ pub(crate) fn dom_cmd_mutate(
     arg2: String,
 ) -> DomCmd {
     Ok(match cmd {
-        "set_inner_html" | "set_html_unsafe" | "set_contextual_fragment" => {
-            let allow_dsd = cmd == "set_html_unsafe";
-            let is_contextual = cmd == "set_contextual_fragment";
-            let (target_s, ctx_s) = if is_contextual {
-                arg1.split_once(':')
-                    .map_or((arg1.as_str(), None), |(t, c)| (t, Some(c)))
-            } else {
-                (arg1.as_str(), None)
-            };
+        "set_contextual_fragment" => {
+            let (target_s, ctx_s) = arg1
+                .split_once(':')
+                .map_or((arg1.as_str(), None), |(t, c)| (t, Some(c)));
             let target = match parse_nid(target_s) {
                 Some(id) => id,
                 None => return Ok("false".into()),
             };
-            let contextual_ctx = is_contextual.then(|| ctx_s.and_then(parse_nid));
-            let (nd, sc) = set_inner_html_impl(gs, dom, target, &arg2, allow_dsd, contextual_ctx);
+            let contextual_ctx = Some(ctx_s.and_then(parse_nid));
+            let (nd, sc) = set_inner_html_impl(gs, dom, target, &arg2, false, contextual_ctx);
             if nd.is_empty() && sc.is_empty() {
                 "true".into()
             } else {
@@ -822,6 +750,32 @@ pub(crate) fn set_element_text_fast_checked_impl(
     true
 }
 
+pub(crate) fn ce_mark_impl(
+    gs: &JsState,
+    dom: &DomTree,
+    id: NodeId,
+    upgraded: bool,
+    connected: bool,
+    rid: Option<u32>,
+) {
+    dom.set_custom_element_defined(id, upgraded);
+    let mut states = gs.ce_state.borrow_mut();
+    if !upgraded && !connected {
+        states.remove(&id);
+    } else {
+        let old = states.get(&id).copied().unwrap_or_default();
+        states.insert(
+            id,
+            CeNodeState {
+                upgraded,
+                connected,
+                registry: rid.unwrap_or(old.registry),
+            },
+        );
+    }
+    gs.has_ce.set(!states.is_empty());
+}
+
 /// `op_dom` family: node creation, cloning and structural predicates.
 pub(crate) fn dom_cmd_create(
     gs: &JsState,
@@ -831,48 +785,12 @@ pub(crate) fn dom_cmd_create(
     arg2: String,
 ) -> DomCmd {
     Ok(match cmd {
-        // DOMParser/createHTMLDocument synthesize real documents — their
-        // elements ARE connected in spec terms (the shadow-including root
-        // is a Document), unlike fragments. The CE adopt-document
-        // semantics keyed off this distinction.
-        "create_document" => dom.new_node(NodeData::Document).raw().to_string(),
-        "template_contents" => {
-            let nid = arg1.parse::<u32>().unwrap_or(0);
-            dom.template_contents(NodeId::new(nid))
-                .map(|id| id.raw().to_string())
-                .unwrap_or("-1".into())
-        }
         // Index of a node among its parent's children. Walks prev siblings in
         // Rust, avoiding the per-step JS->op round trips a Range comparison
         // would otherwise make.
         "node_index" => {
             let nid = arg1.parse::<u32>().unwrap_or(0);
             node_child_index(dom, NodeId::new(nid)).to_string()
-        }
-        "ce_mark" => {
-            if let Some(nid) = parse_nid(&arg1) {
-                let mut parts = arg2.split('\0');
-                let up = parts.next() == Some("1");
-                let conn = parts.next() == Some("1");
-                let rid = parts.next().and_then(|v| v.parse::<u32>().ok());
-                dom.set_custom_element_defined(nid, up);
-                let mut states = gs.ce_state.borrow_mut();
-                if !up && !conn {
-                    states.remove(&nid);
-                } else {
-                    let old = states.get(&nid).copied().unwrap_or_default();
-                    states.insert(
-                        nid,
-                        CeNodeState {
-                            upgraded: up,
-                            connected: conn,
-                            registry: rid.unwrap_or(old.registry),
-                        },
-                    );
-                }
-                gs.has_ce.set(!states.is_empty());
-            }
-            "true".into()
         }
         "ce_state_add" => {
             if let Some(nid) = parse_nid(&arg1) {
@@ -903,36 +821,6 @@ pub(crate) fn dom_cmd_create(
                 dom.set_custom_invalid(nid, arg2 == "1");
             }
             "true".into()
-        }
-        // Node removal recycles nothing by itself, but detached subtrees
-        // lose the connection half of every CE state they hold — the scan
-        // consumer drives those transitions through ce_mark.
-        "compare_order" => {
-            let a = NodeId::new(arg1.parse::<u32>().unwrap_or(0));
-            let b = NodeId::new(arg2.parse::<u32>().unwrap_or(0));
-            compare_node_order(dom, a, b).to_string()
-        }
-        // Root (topmost ancestor) of a node, in one op rather than an O(depth)
-        // walk of parentNode ops from JS.
-        "node_root" => {
-            let mut cur = NodeId::new(arg1.parse::<u32>().unwrap_or(0));
-            while let Some(p) = dom.get_node(cur).and_then(|x| x.parent) {
-                cur = p;
-            }
-            cur.raw().to_string()
-        }
-        "script_ctx_push" => {
-            crate::module_loader::script_ctx_push(&gs.import_map, &arg1, &arg2);
-            String::new()
-        }
-        "script_ctx_pop" => {
-            crate::module_loader::script_ctx_pop(&gs.import_map);
-            String::new()
-        }
-        "script_ctx_reg" => {
-            let (base, nonce) = arg2.split_once('\0').unwrap_or((&arg2, ""));
-            crate::module_loader::script_ctx_reg(&gs.import_map, &arg1, base, nonce);
-            String::new()
         }
         "script_ctx_sync_doc_base" => {
             crate::module_loader::script_ctx_set_doc_base(&gs.import_map, &arg1);

@@ -119,14 +119,14 @@ pub(super) fn rng_same(
 
 pub(super) fn rng_root_nid(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     n: Local<'_, v8::Object>,
 ) -> Option<i64> {
-    let nid = node_nid(scope, n);
+    let nid = i32::try_from(node_nid(scope, n)).ok()?;
     if nid < 0 {
         return None;
     }
-    call_op_dom_i32(scope, global, "node_root", nid, "")
+    crate::dom_host::with_dom_host_ref(scope, |h| i64::from(h.node_root(nid)))
 }
 
 pub(super) fn rng_ancestor_nids(
@@ -268,17 +268,10 @@ pub(super) fn rng_order(
     {
         return 0;
     }
-    let na_s = na
-        .to_string(scope)
-        .map(|s| s.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    let nb_s = nb
-        .to_string(scope)
-        .map(|s| s.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    super::v8_util::dom_raw_call(scope, "compare_order", &na_s, &nb_s)
-        .and_then(|s| s.trim().parse::<i32>().ok())
-        .unwrap_or(0)
+    let (Some(na_i), Some(nb_i)) = (na.int32_value(scope), nb.int32_value(scope)) else {
+        return 0;
+    };
+    crate::dom_host::with_dom_host_ref(scope, |h| h.compare_order(na_i, nb_i)).unwrap_or(0)
 }
 
 fn rng_cmp_slow(

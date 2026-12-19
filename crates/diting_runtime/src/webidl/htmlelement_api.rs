@@ -1119,7 +1119,9 @@ fn replace_html_child_outer_html(
         return;
     };
     let html_s = html_js.to_rust_string_lossy(scope);
-    if super::v8_util::dom_raw_call(scope, "set_inner_html", &eid.to_string(), &html_s).is_none() {
+    if crate::dom_host::with_dom_host_ref(scope, |h| h.set_inner_html(eid, &html_s, false))
+        .is_none()
+    {
         return;
     }
     if let Some(child_ids) = crate::dom_host::with_dom_host_ref(scope, |h| h.child_nids(eid)) {

@@ -1,6 +1,4 @@
 //! CSS 动画/过渡 + Web Animations + 动画时钟
-#[cfg(feature = "screenshot")]
-use super::super::*;
 use super::common::setup_runtime;
 
 #[tokio::test(flavor = "current_thread")]
@@ -36,28 +34,20 @@ async fn test_css_time_clock_and_animation_extent_reach_native_state() {
         "clock starts unset (static)"
     );
 
-    // The pump drives the clock through the same op the Page method uses.
-    async fn set_time(rt: &mut JsRuntime, t: &str) {
-        let script = format!(r#"() => __diting_domRaw('set_css_time', '{t}')"#);
-        rt.call_function_on_remote(&script, None, &[], true, true)
-            .await
-            .unwrap();
-    }
-    set_time(&mut rt, "0.75").await;
+    // The pump drives the clock directly on JsRuntime::set_css_time.
+    rt.set_css_time(0.75);
     assert_eq!(rt.with_state(|st| st.css_time), Some(0.75));
     // Non-finite and negative inputs are rejected; the last valid time
     // holds.
-    set_time(&mut rt, "-1").await;
-    set_time(&mut rt, "NaN").await;
-    set_time(&mut rt, "abc").await;
+    rt.set_css_time(-1.0);
+    rt.set_css_time(f64::NAN);
+    rt.set_css_time(f64::INFINITY);
     assert_eq!(rt.with_state(|st| st.css_time), Some(0.75));
 
     // The sampler answers to the clock end-to-end: getComputedStyle
     // opacity mid-animation reflects the eased stop.
-    let script = r#"() => {
-            __diting_domRaw('set_css_time', '1.5');
-            return getComputedStyle(document.querySelector('.b')).opacity;
-        }"#;
+    rt.set_css_time(1.5);
+    let script = r#"() => getComputedStyle(document.querySelector('.b')).opacity"#;
     let result = rt
         .call_function_on_remote(script, None, &[], true, true)
         .await

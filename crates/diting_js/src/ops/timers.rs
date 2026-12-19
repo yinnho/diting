@@ -1,5 +1,4 @@
-// 时间面：sleep body（async glue 消费）+ 时钟毫秒 — split out of the god file (ratchet, #75).
-use diting_ops::diting_op;
+// 时间面：sleep body（async glue 消费） — split out of the god file (ratchet, #75).
 
 /// Maximum single sleep duration passed to `tokio::time::sleep` (1 year).
 /// Clamping prevents `Instant::now() + Duration::from_millis(u64::MAX)` from
@@ -31,19 +30,4 @@ pub(crate) async fn op_sleep_body(millis: u64) {
         return;
     }
     tokio::time::sleep(std::time::Duration::from_millis(millis.min(MAX_SLEEP_MS))).await;
-}
-
-/// (#78) Sub-ms wall clock for performance.now(). Chrome coarsens the timer
-/// to 100µs (non-crossOriginIsolated) and reports floats; an integral
-/// Date.now()-based value is a timing-entropy tell on the jsvmp environment
-/// scan path. Quantized to 0.1ms steps — epoch-ms times ten stays well under
-/// 2^53, so the f64 rounding is exact (finer quantization would not be).
-#[diting_op]
-pub(super) fn op_clock_ms() -> f64 {
-    let ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs_f64()
-        * 1000.0;
-    (ms * 10.0).round() / 10.0
 }
