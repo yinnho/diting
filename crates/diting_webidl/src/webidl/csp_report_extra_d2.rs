@@ -192,7 +192,7 @@ pub(super) fn resolve_spv_target_arg<'s>(
         let nid = arg.number_value(scope).unwrap_or(0.0);
         if nid > 0.0 {
             let nv = v8::Number::new(scope, nid);
-            return call_global(scope, global, "_wrapEl", &[nv.into()]).and_then(as_obj);
+            return crate::webidl::dom_wrap_sel_d1h::wrap_el_val_fast(scope, global, nv.into());
         }
         return None;
     }

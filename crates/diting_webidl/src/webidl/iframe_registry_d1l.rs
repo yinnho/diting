@@ -30,7 +30,7 @@ crate::webidl::v8_util::ext_refs!(=>
 pub(super) use super::v8_util::read_slot_arr as ir_state;
 
 fn frame_id_of(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> String {
-    if let Some(nid) = get_prop(scope, el, "_nid").filter(|v| !v.is_null_or_undefined()) {
+    if let Some(nid) = crate::dom_wrapper::dom_node_nid_opt(scope, el) {
         format!("iframe-{}", nid.to_rust_string_lossy(scope))
     } else {
         String::new()
@@ -499,7 +499,7 @@ webidl_cb!(fn cb_register_iframes_in(scope, args) {
         if let Some(nid_v) = f_arr.get_index(scope, i) {
             let nid = nid_v.number_value(scope).unwrap_or(f64::NAN);
             let nv = v8::Number::new(scope, nid);
-            if let Some(f) = call_global(scope, global, "_wrapEl", &[nv.into()]).and_then(as_obj) {
+            if let Some(f) = crate::webidl::dom_wrap_sel_d1h::wrap_el_val_fast(scope, global, nv.into()) {
                 frames.push(f);
             }
         }
@@ -554,7 +554,7 @@ webidl_cb!(fn cb_prune_removed_frames(scope, args) {
             let Some(f) = idx_obj(scope, reg, i) else {
                 continue;
             };
-            let Some(nid) = get_prop(scope, f, "_nid") else {
+            let Some(nid) = crate::dom_wrapper::dom_node_nid_opt(scope, f) else {
                 continue;
             };
             if !gone.has(scope, nid).unwrap_or(false) {
@@ -697,8 +697,7 @@ pub(super) fn iframe_vp_wh(
     }
     if let Some(doc) = iframe_doc_of_el(scope, global, el) {
         if let Some(ifr) = prop_obj(scope, doc, "_iframeEl") {
-            if let Some(nid_v) = get_prop(scope, ifr, "_nid").filter(|v| !v.is_null_or_undefined())
-            {
+            if let Some(nid_v) = crate::dom_wrapper::dom_node_nid_opt(scope, ifr) {
                 let nid = nid_v.int32_value(scope).unwrap_or(0);
                 let parent_arg = if iframe_doc_of_el(scope, global, ifr).is_some() {
                     let (pw, ph) = iframe_vp_wh(scope, global, ifr, depth + 1);
@@ -772,9 +771,7 @@ fn query_box_arr<'s>(
     local: bool,
 ) -> Option<(f64, f64, f64, f64)> {
     v8::tc_scope!(let tc, scope);
-    let nid = get_prop(tc, el, "_nid")
-        .filter(|v| !v.is_null_or_undefined())?
-        .int32_value(tc)?;
+    let nid = crate::dom_wrapper::dom_node_nid_opt(tc, el)?.int32_value(tc)?;
     let in_iframe = iframe_doc_of_el(tc, global, el).is_some();
     if !in_iframe {
         if local {

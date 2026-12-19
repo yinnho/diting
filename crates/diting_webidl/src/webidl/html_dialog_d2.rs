@@ -313,7 +313,7 @@ fn sync_modal_dialog_flag(
     el: Local<'_, v8::Object>,
     is_modal: bool,
 ) {
-    let Some(nid) = prop_i32(scope, el, "_nid") else {
+    let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el) else {
         return;
     };
     let Some(ops) = prop_obj(scope, global, "_OPS") else {
@@ -574,7 +574,7 @@ fn clear_focus_without_blur(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, 
     let nl = v8::null(scope);
     set_prop(scope, global, "__diting_focused", nl.into());
     if let Some(el) = prev {
-        if let Some(nid) = get_prop(scope, el, "_nid").filter(|v| !v.is_undefined()) {
+        if let Some(nid) = crate::dom_wrapper::dom_node_nid_opt(scope, el) {
             let ns_s = nid.to_rust_string_lossy(scope);
             let _ = super::v8_util::dom_raw_call(scope, "set_focused", &ns_s, "0");
         }

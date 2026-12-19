@@ -442,7 +442,7 @@ fn get_scroll_xy(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>
     let nid = prop_obj(scope, global, "document")
         .and_then(|d| get_prop(scope, d, "documentElement"))
         .and_then(as_obj)
-        .and_then(|r| get_prop(scope, r, "_nid"))
+        .and_then(|r| crate::dom_wrapper::dom_node_nid_opt(scope, r))
         .filter(|v| !v.is_null_or_undefined())
         .and_then(|v| v.int32_value(scope))
         .unwrap_or(0);
@@ -587,7 +587,7 @@ webidl_cb!(fn cb_el_get_client_rects(scope, global, args, mut rv) {
             }
             cur = prop_obj(scope, p, "parentElement").filter(|next| !next.strict_equals(p.into()));
         }
-        if let Some(nid) = get_prop(scope, this, "_nid") {
+        if let Some(nid) = crate::dom_wrapper::dom_node_nid_opt(scope, this) {
             if !nid.is_null_or_undefined() {
                 if let Some(lines) = ask_rects(scope, global, "elem_rects", nid, "") {
                     if !lines.is_empty() {
@@ -740,7 +740,7 @@ fn walk_range_rects_depth<'s>(
         if collapsed && !is_sc {
             return;
         }
-        if let Some(nid) = get_prop(scope, n, "_nid") {
+        if let Some(nid) = crate::dom_wrapper::dom_node_nid_opt(scope, n) {
             let arg = format!("{from},{to}");
             if let Some(rects) = ask_rects(scope, global, "text_rects", nid, &arg) {
                 let fixed = nid.int32_value(scope).is_some_and(|id| {

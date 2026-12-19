@@ -7,7 +7,7 @@
 
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, ReturnValue};
 
-use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
+use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
 use super::computed_style_d1q::{
     cb_cs_lookup_fn, get_snapshot_obj, is_empty_computed_style, lookup_prop, normalize_pseudo_elt,
     refresh_rendered_for_ctx,
@@ -383,7 +383,7 @@ webidl_cb!(pub(super) fn cb_get_computed_style(scope, args, mut rv) {
                 .or_else(|| get_prop(scope, eo, "_style").filter(|v| v.boolean_value(scope)))
         })
         .and_then(as_obj)
-        .or_else(|| call_global(scope, global, "_newCssDecl", &[]).and_then(as_obj))
+        .or_else(|| super::css_decl_d1h::create_decl_raw(scope, global, None))
         .unwrap_or_else(|| v8::Object::new(scope));
 
     let snapshot = get_snapshot_obj(scope, global, el, pseudo_opt.as_deref());

@@ -17,7 +17,7 @@ use super::htmlelem_form_iframe_d2::{
 use super::svg_values_d1q::{el_get_attr, el_has_attr, svg_throw_dom, svg_throw_type};
 use super::v8_util::{
     as_arr, as_obj, idx_arr, idx_obj, idx_str_lossy, idx_u32, prop_arr, prop_bool, prop_fn,
-    prop_i32, prop_obj, prop_to_str, prop_u32, webidl_cb,
+    prop_obj, prop_to_str, prop_u32, webidl_cb,
 };
 
 // External refs (`cb_form_submit`, `cb_form_request_submit`, `cb_form_planned_nav`)
@@ -736,14 +736,14 @@ webidl_cb!(pub(crate) fn cb_form_request_submit(scope, args) {
             );
             return;
         }
-        let this_nid = prop_i32(scope, this, "_nid");
+        let this_nid = crate::dom_wrapper::dom_node_nid(scope, this);
         let owner_same = as_obj(sub)
             .and_then(|so| get_prop(scope, so, "form"))
             .is_some_and(|f| {
                 f.strict_equals(this.into())
                     || (this_nid.is_some()
                         && as_obj(f)
-                            .and_then(|fo| get_prop(scope, fo, "_nid"))
+                            .and_then(|fo| crate::dom_wrapper::dom_node_nid_opt(scope, fo))
                             .and_then(|v| v.int32_value(scope))
                             == this_nid)
             });

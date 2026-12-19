@@ -816,8 +816,7 @@ webidl_cb!(fn cb_eh_origin(scope, args) {
     else {
         return;
     };
-    let Some(nid) = get_prop(scope, target, "_nid")
-        .filter(|v| !v.is_undefined())
+    let Some(nid) = crate::dom_wrapper::dom_node_nid_opt(scope, target)
         .and_then(|v| v.int32_value(scope))
     else {
         return;

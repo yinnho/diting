@@ -656,6 +656,17 @@ pub fn dom_node_nid_val<'s>(
         .unwrap_or_else(|| v8::undefined(scope).into())
 }
 
+/// Fast `Option<Local<v8::Value>>` variant of [`dom_node_nid_val`]: returns
+/// `Some(Integer(nid))` when `obj` carries a numeric DOM node ID (via packed
+/// InternalField or fallback `_nid`), or `None` when absent.
+#[inline]
+pub fn dom_node_nid_opt<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    obj: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Value>> {
+    dom_node_nid(scope, obj).map(|nid| v8::Integer::new(scope, nid).into())
+}
+
 // ============================================================================
 // Private native allocators & Node.prototype._nid compatibility accessor
 // ============================================================================

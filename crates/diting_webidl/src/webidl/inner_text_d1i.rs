@@ -157,7 +157,7 @@ fn it_cascade_impl<'s>(
     el: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
     v8::tc_scope!(let tc, scope);
-    let nid = get_prop(tc, el, "_nid").filter(|v| !v.is_null_or_undefined())?;
+    let nid = crate::dom_wrapper::dom_node_nid_opt(tc, el)?;
     let nid_i = nid.int32_value(tc).unwrap_or(0);
     let ns = nid_i.to_string();
     let raw_s = super::v8_util::dom_raw_call(tc, "inner_text_style", &ns, "")?;

@@ -15,7 +15,7 @@ use super::htmlelem_core_d2::def_own_hidden;
 use super::svg_lists_d1q::reflect_get;
 use super::svg_values_d1q::{set_num, svg_dacc, svg_dmth, svg_throw_dom};
 use super::v8_util::{
-    as_arr, as_map, as_obj, idx_bool, idx_obj, idx_u32, prop_bool, prop_fn, prop_i32, prop_obj,
+    as_arr, as_map, as_obj, idx_bool, idx_obj, idx_u32, prop_bool, prop_fn, prop_obj,
     prop_str_lossy, prop_u32, webidl_cb,
 };
 use crate::dom_host::with_dom_host_ref;
@@ -152,7 +152,7 @@ webidl_cb!(fn cb_el_focus(scope, args) {
         with_dom_host_ref(scope, |h| h.focus_state()).unwrap_or((-1, false, true));
 
     if get_prop(scope, global, "__diting_focused").is_some_and(|v| v.strict_equals(this.into())) {
-        if let (Some(fv), Some(nid)) = (explicit_fv, prop_i32(scope, this, "_nid")) {
+        if let (Some(fv), Some(nid)) = (explicit_fv, crate::dom_wrapper::dom_node_nid(scope, this)) {
             let wk = if !fv { -2 } else { -1 };
             let _ = with_dom_host_ref(scope, |h| h.set_focus_visible(nid, true, fv, wk));
         }
@@ -173,7 +173,7 @@ webidl_cb!(fn cb_el_focus(scope, args) {
     // Set `:focus-visible` state BEFORE synchronously dispatching `focus` and
     // `focusin` so event listeners reading `getComputedStyle(el)` or
     // `el.matches(":focus-visible")` observe the updated state immediately.
-    if let Some(nid) = prop_i32(scope, this, "_nid") {
+    if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, this) {
         let visible = match explicit_fv {
             Some(v) => v,
             None => {

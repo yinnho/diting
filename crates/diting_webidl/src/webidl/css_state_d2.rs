@@ -12,7 +12,7 @@ use super::cssom_sheets_d1h::call_dom_state_op;
 use super::tail_dom_canvas::{alloc_patch_slot, read_patch_slot};
 use super::v8_util::{
     as_arr, as_fn, as_obj, idx_bool, idx_fn, idx_obj, idx_str, idx_u32, prop_bool, prop_f64,
-    prop_fn, prop_i32, prop_obj, prop_str_lossy, prop_u32, read_slot_arr, set_prop_bool, webidl_cb,
+    prop_fn, prop_obj, prop_str_lossy, prop_u32, read_slot_arr, set_prop_bool, webidl_cb,
     wrap_proto_method,
 };
 
@@ -38,7 +38,7 @@ fn set_user_interacted_el(
     el: Local<'_, v8::Object>,
     interacted: bool,
 ) {
-    let Some(nid) = prop_i32(scope, el, "_nid") else {
+    let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el) else {
         return;
     };
     let nv = v8::Integer::new(scope, nid);
@@ -215,7 +215,7 @@ pub(super) fn clear_modal_if_dialog(
         let fl = v8::Boolean::new(scope, false);
         set_prop(scope, node, "_dialogModal", fl.into());
         set_prop(scope, node, "_isModal", fl.into());
-        if let Some(nid) = prop_i32(scope, node, "_nid") {
+        if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, node) {
             let nv = v8::Integer::new(scope, nid);
             let _ = call_dom_state_op(
                 scope,
@@ -236,7 +236,7 @@ pub(super) fn clear_modal_if_dialog(
                 if let Some(dlg) = idx_obj(scope, list, i) {
                     set_prop(scope, dlg, "_dialogModal", fl.into());
                     set_prop(scope, dlg, "_isModal", fl.into());
-                    if let Some(nid) = prop_i32(scope, dlg, "_nid") {
+                    if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, dlg) {
                         let nv = v8::Integer::new(scope, nid);
                         let _ = call_dom_state_op(
                             scope,
@@ -281,7 +281,7 @@ pub(super) fn mark_link_explicitly_enabled(
     if let Some(ws) = ensure_link_enabled_ws(scope, global) {
         let _ = call_method(scope, ws, "add", &[el.into()]);
     }
-    if let Some(nid) = prop_i32(scope, el, "_nid") {
+    if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el) {
         let k = format!("\u{0}link_en:{nid}");
         let _ = super::v8_util::dom_raw_call(scope, "ext_sheet_put", &k, "1");
     }
@@ -302,7 +302,7 @@ pub(super) fn unclaim_link_nid(
     _global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
 ) {
-    if let Some(nid) = prop_i32(scope, el, "_nid") {
+    if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el) {
         let k = format!("\u{0}link_unclaim:{nid}");
         let _ = super::v8_util::dom_raw_call(scope, "ext_sheet_put", &k, "");
     }

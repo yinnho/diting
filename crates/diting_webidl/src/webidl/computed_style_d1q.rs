@@ -169,7 +169,7 @@ pub(super) fn is_empty_computed_style(
     if el.is_null_or_undefined() {
         return false;
     }
-    let Some(nid) = get_prop(scope, eo, "_nid").filter(|v| !v.is_null_or_undefined()) else {
+    let Some(nid) = crate::dom_wrapper::dom_node_nid_opt(scope, eo) else {
         return false;
     };
     let global = scope.get_current_context().global(scope);
@@ -842,8 +842,7 @@ fn lookup_prop_base(
 
     if kebab == "perspective-origin" {
         if let Some(el_o) = as_obj(el).filter(|_| !el.is_null_or_undefined()) {
-            if let Some(nid_v) = get_prop(scope, el_o, "_nid").filter(|v| !v.is_null_or_undefined())
-            {
+            if let Some(nid_v) = crate::dom_wrapper::dom_node_nid_opt(scope, el_o) {
                 let nid = nid_v.int32_value(scope).unwrap_or(0);
                 let geom_opt = perspective_origin_local_wh(scope, global, nid);
                 if let Some((w, h)) = geom_opt {

@@ -161,7 +161,7 @@ pub(crate) fn detach_style_sheet_obj(
     }
     let undef = v8::undefined(scope);
     set_prop(scope, el, "_sheetObj", undef.into());
-    if let Some(nid) = prop_i32(scope, el, "_nid") {
+    if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el) {
         let k = format!("\u{0}style:{nid}");
         let _ = super::v8_util::dom_raw_call(scope, "ext_sheet_put", &k, "");
     }
@@ -180,7 +180,7 @@ pub(super) fn detach_link_sheet_obj(
     }
     let undef = v8::undefined(scope);
     set_prop(scope, el, "_sheetObj", undef.into());
-    if let Some(nid) = prop_i32(scope, el, "_nid") {
+    if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el) {
         let k = format!("\u{0}link:{nid}");
         let _ = super::v8_util::dom_raw_call(scope, "ext_sheet_put", &k, "");
     }
@@ -584,8 +584,7 @@ webidl_cb!(fn cb_element_sheet(scope, global, args, mut rv) {
         if let Some(existing) = prop_obj(scope, el, "_sheetObj") {
             let is_edited = prop_bool(scope, existing, "_cssomEdited");
             if is_edited {
-                let active = get_prop(scope, el, "_nid")
-                    .filter(|v| !v.is_null_or_undefined())
+                let active = crate::dom_wrapper::dom_node_nid_opt(scope, el)
                     .is_some_and(|nid_v| {
                         let nid_s = nid_v.to_rust_string_lossy(scope);
                         let k = format!("\0style:{nid_s}");
@@ -712,8 +711,7 @@ webidl_cb!(fn cb_element_sheet(scope, global, args, mut rv) {
         if let Some(existing) = prop_obj(scope, el, "_sheetObj") {
             let is_edited = prop_bool(scope, existing, "_cssomEdited");
             if is_edited {
-                let active = get_prop(scope, el, "_nid")
-                    .filter(|v| !v.is_null_or_undefined())
+                let active = crate::dom_wrapper::dom_node_nid_opt(scope, el)
                     .is_some_and(|nid_v| {
                         let nid_s = nid_v.to_rust_string_lossy(scope);
                         let k = format!("\0link:{nid_s}");
@@ -991,7 +989,7 @@ webidl_cb!(fn cb_dispatch_event_state_hook(scope, global, args, mut rv) {
                     let _ = crate::dom_host::with_dom_host_ref(scope, |h| {
                         h.set_focus_visible(-1, true, false, 0)
                     });
-                    if let Some(nid) = prop_i32(scope, this, "_nid") {
+                    if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, this) {
                         let nv = v8::Integer::new(scope, nid);
                         let _ =
                             call_dom_state_op(scope, global, "op_set_active_node", &[nv.into()]);
@@ -1266,9 +1264,7 @@ pub(super) fn sheet_owner_ext_key(
     if tag != "style" && tag != "link" {
         return None;
     }
-    let nid_s = get_prop(scope, el, "_nid")
-        .filter(|v| !v.is_null_or_undefined())?
-        .to_rust_string_lossy(scope);
+    let nid_s = crate::dom_wrapper::dom_node_nid_opt(scope, el)?.to_rust_string_lossy(scope);
     Some(if tag == "style" {
         format!("\u{0000}style:{nid_s}")
     } else {

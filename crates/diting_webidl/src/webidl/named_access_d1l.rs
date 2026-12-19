@@ -65,7 +65,9 @@ fn build_live_fresh<'s>(
     for (nid, _) in named_query(scope, name, doc) {
         let nv = v8::Integer::new(scope, nid);
         if let Some(el) =
-            call_global(scope, global, "_wrapEl", &[nv.into()]).filter(|v| v.boolean_value(scope))
+            crate::webidl::dom_wrap_sel_d1h::wrap_el_val_fast(scope, global, nv.into())
+                .map::<Local<v8::Value>, _>(Into::into)
+                .filter(|v| v.boolean_value(scope))
         {
             els.set_index(scope, out_idx, el);
             out_idx += 1;
@@ -220,7 +222,7 @@ webidl_cb!(fn cb_named_get(scope, args, mut rv) {
     if matches.len() == 1 {
         let (nid, is_name) = matches[0];
         let nv = v8::Integer::new(scope, nid);
-        let Some(el) = call_global(scope, global, "_wrapEl", &[nv.into()])
+        let Some(el) = crate::webidl::dom_wrap_sel_d1h::wrap_el_val_fast(scope, global, nv.into()).map::<Local<v8::Value>, _>(Into::into)
             .filter(|v| v.boolean_value(scope))
             .and_then(as_obj)
         else {
@@ -361,7 +363,8 @@ fn doc_stamp_resolved<'s>(
     let value: Local<v8::Value> = if matches.len() == 1 {
         let (nid, is_name) = matches[0];
         let nv = v8::Integer::new(scope, nid);
-        let Some(el) = call_global(scope, global, "_wrapEl", &[nv.into()])
+        let Some(el) = crate::webidl::dom_wrap_sel_d1h::wrap_el_val_fast(scope, global, nv.into())
+            .map::<Local<v8::Value>, _>(Into::into)
             .filter(|v| v.boolean_value(scope))
             .and_then(as_obj)
         else {

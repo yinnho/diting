@@ -288,7 +288,7 @@ fn check_on_handler_receiver(
 ) -> bool {
     let ok = match mode {
         0 => {
-            get_prop(scope, this, "_nid").is_some_and(|v| v.is_number())
+            crate::dom_wrapper::dom_node_nid(scope, this).is_some()
                 && super::value_families::is_instance_of_global(
                     scope,
                     global,
@@ -303,7 +303,7 @@ fn check_on_handler_receiver(
                     global,
                     this.into(),
                     "Document",
-                ) && (get_prop(scope, this, "_nid").is_some_and(|v| v.is_number())
+                ) && (crate::dom_wrapper::dom_node_nid(scope, this).is_some()
                     || get_prop(scope, this, "_iframeEl")
                         .is_some_and(|v| !v.is_null_or_undefined())
                     || get_prop(scope, this, "_root").is_some_and(|v| !v.is_null_or_undefined())))

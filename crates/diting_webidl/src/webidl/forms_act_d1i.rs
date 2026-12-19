@@ -342,7 +342,7 @@ webidl_cb!(fn cb_fire_blur_family(scope, global, args) {
     let Some(el) = as_obj(args.get(0)) else {
         return;
     };
-    if let Some(nid) = get_prop(scope, el, "_nid").filter(|v| !v.is_undefined()) {
+    if let Some(nid) = crate::dom_wrapper::dom_node_nid_opt(scope, el) {
         let ns_s = nid.to_rust_string_lossy(scope);
         let _ = super::v8_util::dom_raw_call(scope, "set_focused", &ns_s, "0");
     }
@@ -996,7 +996,7 @@ webidl_cb!(
         let len = prop_u32(scope, els, "length").unwrap_or(0);
         let ops = prop_obj(scope, global, "_OPS");
         let clear_live = |sc: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>| {
-            if let (Some(o), Some(nid)) = (ops, get_prop(sc, obj, "_nid")) {
+            if let (Some(o), Some(nid)) = (ops, crate::dom_wrapper::dom_node_nid_opt(sc, obj)) {
                 if nid.is_number() {
                     let _ = call_method(sc, o, "op_clear_live_state", &[nid]);
                 }
@@ -1044,7 +1044,7 @@ webidl_cb!(
                 if ftype == "file" {
                     if let (Some(fi), Some(nid)) = (
                         prop_obj(scope, global, "_fileInputs"),
-                        get_prop(scope, f, "_nid"),
+                        crate::dom_wrapper::dom_node_nid_opt(scope, f),
                     ) {
                         let _ = fi.delete(scope, nid);
                     }
@@ -1058,7 +1058,7 @@ webidl_cb!(
                     let ck = v8_str(scope, "checked");
                     let def_checked = call_method(scope, f, "hasAttribute", &[ck.into()])
                         .is_some_and(|v| v.boolean_value(scope));
-                    if let (Some(o), Some(nid)) = (ops, get_prop(scope, f, "_nid")) {
+                    if let (Some(o), Some(nid)) = (ops, crate::dom_wrapper::dom_node_nid_opt(scope, f)) {
                         if nid.is_number() {
                             let bv = v8::Boolean::new(scope, def_checked);
                             let _ = call_method(scope, o, "op_set_live_checked", &[nid, bv.into()]);

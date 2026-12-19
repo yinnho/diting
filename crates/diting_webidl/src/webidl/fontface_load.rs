@@ -70,7 +70,7 @@ fn doc_nid_of_doc(scope: &mut v8::PinScope<'_, '_>, doc_val: Local<'_, v8::Value
     let Some(root) = prop_obj(scope, doc, "_root") else {
         return 0;
     };
-    get_prop(scope, root, "_nid")
+    crate::dom_wrapper::dom_node_nid_opt(scope, root)
         .and_then(|v| v.int32_value(scope))
         .filter(|&n| n > 0)
         .map(|n| n as u32)

@@ -44,7 +44,7 @@ webidl_cb!(fn cb_input_type_set_wrap(scope, args) {
         super::super::html_input_sanitize_d1n::clear_user_edit(scope, global, this);
         if let (Some(ops), Some(nid)) = (
             ops_obj(scope, global),
-            get_prop(scope, this, "_nid").filter(|v| v.is_number()),
+            crate::dom_wrapper::dom_node_nid_opt(scope, this),
         ) {
             let _ = call_method(scope, ops, "op_clear_live_state", &[nid]);
         }

@@ -6,8 +6,7 @@ use super::custom_elements_core_d1n::{ce_get, ce_set};
 use super::form_data_d1e::form_data_push_pair;
 use super::htmlelem_core_d2::def_own_hidden;
 use super::v8_util::{
-    as_obj, idx_arr, idx_obj, prop_arr, prop_bool, prop_f64, prop_i32, prop_obj, prop_str_lossy,
-    prop_u32,
+    as_obj, idx_arr, idx_obj, prop_arr, prop_bool, prop_i32, prop_obj, prop_str_lossy, prop_u32,
 };
 use super::value_families::call_method;
 use v8::Local;
@@ -40,7 +39,7 @@ pub(crate) fn dom_cmd_nid(
     cmd: &str,
     arg2: &str,
 ) {
-    let Some(nid_v) = get_prop(scope, el, "_nid").filter(|v| v.is_number()) else {
+    let Some(nid_v) = crate::dom_wrapper::dom_node_nid_opt(scope, el) else {
         return;
     };
     let nid = nid_v.number_value(scope).unwrap_or(-1.0) as i64;
@@ -429,7 +428,9 @@ pub(crate) fn adopt_node_impl<'s>(
     if let Some(old_d) = old_doc {
         if !old_d.strict_equals(new_doc.into()) {
             for el in nodes {
-                let nid = prop_f64(scope, el, "_nid").unwrap_or(-1.0) as i64;
+                let nid = crate::dom_wrapper::dom_node_nid(scope, el)
+                    .map(f64::from)
+                    .unwrap_or(-1.0) as i64;
                 if nid >= 0
                     && ce_get(scope, global, nid).0
                     && get_prop(scope, el, "adoptedCallback").is_some_and(|v| v.is_function())
@@ -456,7 +457,9 @@ pub(crate) fn connect_upgraded_ces_in_foreign_doc(
 ) {
     let nodes = walk_elements(scope, root, true);
     for el in nodes {
-        let nid = prop_f64(scope, el, "_nid").unwrap_or(-1.0) as i64;
+        let nid = crate::dom_wrapper::dom_node_nid(scope, el)
+            .map(f64::from)
+            .unwrap_or(-1.0) as i64;
         if nid < 0 {
             continue;
         }

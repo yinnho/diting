@@ -383,10 +383,11 @@ fn flush_slotchange_cb(
         let Some(nid_v) = arr.get_index(scope, i) else {
             continue;
         };
-        let Some(slot_obj) = call_global(scope, global, "_wrap", &[nid_v])
-            .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
+        let Some(slot_obj) = Some::<Local<v8::Value>>(
+            crate::webidl::dom_wrap_sel_d1h::wrap_val_fast(scope, global, nid_v),
+        )
+        .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok()) else {
             continue;
         };
         let init = v8::Object::new(scope);

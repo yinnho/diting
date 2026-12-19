@@ -450,9 +450,6 @@ fn wrap_nodes<'s>(
 ) -> Local<'s, v8::Array> {
     let global = scope.get_current_context().global(scope);
     let out = v8::Array::new(scope, 0);
-    let Some(wrap_fn) = global_fn(scope, global, "_wrap") else {
-        return out;
-    };
     let mk_attr_fn = global_fn(scope, global, "__diting_mkAttr");
     let lift_fn = global_fn(scope, global, "__diting_liftSlot");
     let nid_k = istr(scope, b"nid");
@@ -478,20 +475,17 @@ fn wrap_nodes<'s>(
             continue;
         }
         if let Some(nid) = it.get(scope, nid_k.into()).filter(|v| !v.is_undefined()) {
-            if let Some(n) = wrap_fn.call(scope, global.into(), &[nid]) {
-                if n.boolean_value(scope) {
-                    out.set_index(scope, dst, n);
-                    dst += 1;
-                }
+            let n = super::dom_wrap_sel_d1h::wrap_val_fast(scope, global, nid);
+            if n.boolean_value(scope) {
+                out.set_index(scope, dst, n);
+                dst += 1;
             }
             continue;
         }
         let Some(attr_nid) = it.get(scope, attr_k.into()).filter(|v| !v.is_undefined()) else {
             continue;
         };
-        let Some(owner_v) = wrap_fn.call(scope, global.into(), &[attr_nid]) else {
-            continue;
-        };
+        let owner_v = super::dom_wrap_sel_d1h::wrap_val_fast(scope, global, attr_nid);
         let Some(owner) = as_obj(owner_v) else {
             continue;
         };

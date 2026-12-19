@@ -293,7 +293,7 @@ fn adopted_sync_owner_shadow<'s>(
 ) {
     adopted_update_owner_host_attr(scope, state, owner, items);
     let (Some(hnid), Some(last_shadow_map)) = (
-        prop_u32(scope, host, "_nid"),
+        crate::dom_wrapper::dom_node_nid(scope, host).and_then(|n| u32::try_from(n).ok()),
         prop_map(scope, state, "lastShadowByHost"),
     ) else {
         return;
@@ -472,7 +472,9 @@ fn adopted_sync<'s>(
         if let Some(host) = adopted_is_shadow(scope, owner) {
             let sheets = adopted_owner_sheets(scope, owner);
             adopted_sync_owner_shadow(scope, global, state, owner, host, &sheets);
-            if let Some(hnid) = prop_u32(scope, host, "_nid") {
+            if let Some(hnid) =
+                crate::dom_wrapper::dom_node_nid(scope, host).and_then(|n| u32::try_from(n).ok())
+            {
                 active_hosts.insert(hnid);
             }
         }

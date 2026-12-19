@@ -24,18 +24,15 @@ use super::css_rules_keyframes_d1m::{
     reconstruct_box_shorthand, shorthand_longhands, split_bg_position_xy, split_css_important,
 };
 use super::dom_shims_d1c::install_hidden_val;
-use super::dom_wrap_sel_d1h::{mk_ctor, mk_fn};
-use super::tail_dom_canvas::alloc_patch_slot;
+use super::dom_wrap_sel_d1h::mk_ctor;
 
 crate::webidl::v8_util::ext_refs!(=>
-    cb_new_css_decl, cb_css_decl_ctor, cb_css_decl_set_property, cb_css_decl_remove_property,
+    cb_css_decl_ctor, cb_css_decl_set_property, cb_css_decl_remove_property,
     cb_css_decl_get_property_value, cb_css_decl_get_property_priority, cb_css_decl_csstext_get,
     cb_css_decl_csstext_set, cb_css_decl_length_get, cb_css_decl_item,
 );
 
-use super::v8_util::{
-    as_obj, prop_fn, prop_obj, prop_str, read_slot_obj, set_prop_bool, webidl_cb,
-};
+use super::v8_util::{as_obj, prop_fn, prop_obj, prop_str, webidl_cb};
 
 // ============================================================================
 // 1. Native Rust CSS declaration storage (`NativeArena<CssDeclState>`)
@@ -722,55 +719,36 @@ pub(super) fn create_rule_decl_fast<'s>(
     super::css_dom_d1e::wrap_style_proxy_direct(scope, global, raw)
 }
 
-webidl_cb!(fn cb_new_css_decl(scope, global, args, mut rv) {
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
-    let Some(ctrl) = read_slot_obj(scope, global, slot) else {
-        return;
-    };
-    let Ok(ctor) = get_prop(scope, global, "CSSStyleDeclaration")
-        .ok_or(())
-        .and_then(|v| Local::<v8::Function>::try_from(v).map_err(|_| ()))
-    else {
-        return;
-    };
-    let tr = v8::Boolean::new(scope, true);
-    let fl = v8::Boolean::new(scope, false);
-    set_prop(scope, ctrl, "mint", tr.into());
-    let inst = ctor.new_instance(scope, &[args.get(0)]);
-    set_prop(scope, ctrl, "mint", fl.into());
-    if let Some(o) = inst {
-        rv.set(o.into());
-    }
-});
-
-webidl_cb!(fn cb_css_decl_ctor(scope, global, args) {
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
-    let minted = read_slot_obj(scope, global, slot)
-        .and_then(|c| get_prop(scope, c, "mint"))
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(false);
-    if !minted {
-        throw_type_error(
-            scope,
-            "Failed to construct 'CSSStyleDeclaration': Illegal constructor",
-        );
-        return;
-    }
-    let this = args.this();
-    let _ = attach_decl_state(scope, this, CssDeclState::default());
-    let owner = args.get(0);
-    let owner_v: Local<v8::Value> = if owner.is_null_or_undefined() {
-        v8::null(scope).into()
-    } else {
-        owner
+/// Direct native Rust `CSSStyleDeclaration` allocator — constructs an instance
+/// inheriting `CSSStyleDeclaration.prototype` with a fresh `NativeArena<CssDeclState>`
+/// handle and optional owning element, bypassing JS constructor minting completely.
+pub(super) fn create_decl_raw<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    owner: Option<Local<'_, v8::Value>>,
+) -> Option<Local<'s, v8::Object>> {
+    let proto = css_decl_proto(scope, global)?;
+    let raw = v8::Object::with_prototype_and_properties(scope, proto.into(), &[], &[]);
+    let _ = attach_decl_state(scope, raw, CssDeclState::default());
+    let owner_v: Local<v8::Value> = match owner {
+        Some(v) if !v.is_null_or_undefined() => v,
+        _ => v8::null(scope).into(),
     };
     let pk_owner = decl_priv(scope, PRIV_DECL_OWNER);
-    let _ = this.set_private(scope, pk_owner, owner_v);
+    let _ = raw.set_private(scope, pk_owner, owner_v);
     if !owner_v.is_null() {
         let pk_last = decl_priv(scope, PRIV_DECL_LAST);
         let nl: Local<v8::Value> = v8::null(scope).into();
-        let _ = this.set_private(scope, pk_last, nl);
+        let _ = raw.set_private(scope, pk_last, nl);
     }
+    Some(raw)
+}
+
+webidl_cb!(fn cb_css_decl_ctor(scope, _args) {
+    throw_type_error(
+        scope,
+        "Failed to construct 'CSSStyleDeclaration': Illegal constructor",
+    );
 });
 
 fn require_css_decl<'s>(
@@ -1152,12 +1130,8 @@ webidl_cb!(fn cb_css_decl_item(scope, args, mut rv) {
 });
 
 pub fn install_css_style_decl(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    let ctrl = v8::Object::new(scope);
-    set_prop_bool(scope, ctrl, "mint", false);
-    let ctrl_slot = alloc_patch_slot(scope, global, ctrl.into());
-    let ctrl_v: Local<v8::Value> = v8::Integer::new(scope, ctrl_slot).into();
-
-    let ctor = mk_ctor(scope, cb_css_decl_ctor, "CSSStyleDeclaration", 0, ctrl_v);
+    let undef: Local<v8::Value> = v8::undefined(scope).into();
+    let ctor = mk_ctor(scope, cb_css_decl_ctor, "CSSStyleDeclaration", 0, undef);
     if let Some(proto) = prop_obj(scope, ctor.into(), "prototype") {
         let pk_proto = decl_priv(scope, PRIV_DECL_PROTO);
         let _ = global.set_private(scope, pk_proto, proto.into());
@@ -1187,13 +1161,5 @@ pub fn install_css_style_decl(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
         let _ = call_global(scope, global, "_markNativeProto", &[proto.into()]);
     }
 
-    let f_new = mk_fn(scope, cb_new_css_decl, "_newCssDecl", 1, ctrl_v);
-    let k = v8_str(scope, "__diting_newCssDecl");
-    let mut d = v8::PropertyDescriptor::new_from_value_writable(f_new.into(), true);
-    d.set_enumerable(false);
-    d.set_configurable(true);
-    let _ = global.define_property(scope, k.into(), &d);
-
     set_prop(scope, global, "CSSStyleDeclaration", ctor.into());
-    install_hidden_val(scope, global, "_newCssDecl", f_new.into());
 }

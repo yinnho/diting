@@ -270,7 +270,7 @@ fn raw_style_attr_fast(
     _global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
 ) -> Option<String> {
-    if let Some(nid_v) = get_prop(scope, el, "_nid").filter(|v| !v.is_null_or_undefined()) {
+    if let Some(nid_v) = crate::dom_wrapper::dom_node_nid_opt(scope, el) {
         if let Some(attr_opt) = nid_v.int32_value(scope).and_then(|id| {
             crate::dom_direct::with_dom_tree(scope, |h| h.get_attribute(id, "style"))
         }) {
@@ -383,7 +383,7 @@ pub(super) fn font_box_wh(
     let style_obj = match get_prop(tc, el, "_style").filter(|v| !v.is_undefined()) {
         Some(v) => Local::<v8::Object>::try_from(v).ok()?,
         None => {
-            if get_prop(tc, el, "_nid").is_some_and(|v| !v.is_null_or_undefined()) {
+            if crate::dom_wrapper::dom_node_nid(tc, el).is_some() {
                 let raw = raw_style_attr_fast(tc, global, el)?;
                 if !contains_ascii_ci(&raw, "display") && !contains_ascii_ci(&raw, "font") {
                     return None;
@@ -516,7 +516,7 @@ fn iframe_doc_impl<'s>(
     if !get_prop(scope, global, "__diting_iframeDocCount").is_some_and(|v| v.boolean_value(scope)) {
         return None;
     }
-    if let Some(nid) = get_prop(scope, el, "_nid").filter(|v| !v.is_null_or_undefined()) {
+    if let Some(nid) = crate::dom_wrapper::dom_node_nid_opt(scope, el) {
         let is_conn = nid
             .int32_value(scope)
             .and_then(|id| crate::dom_direct::with_dom_tree(scope, |h| h.is_connected(id)))
@@ -557,8 +557,7 @@ fn iframe_viewport_wh<'s>(
         if let Some(ifr) =
             get_prop(scope, doc, "_iframeEl").and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
-            if let Some(nid_v) = get_prop(scope, ifr, "_nid").filter(|v| !v.is_null_or_undefined())
-            {
+            if let Some(nid_v) = crate::dom_wrapper::dom_node_nid_opt(scope, ifr) {
                 let nid = nid_v.int32_value(scope).unwrap_or(0);
                 v8::tc_scope!(let tc, scope);
                 let wh_opt = crate::dom_host::with_dom_host(tc, |h| h.layout_rect(nid))
@@ -624,7 +623,7 @@ fn layout_box_impl<'s>(
     el: Local<'s, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
     v8::tc_scope!(let tc, scope);
-    let nid_v = get_prop(tc, el, "_nid").filter(|v| !v.is_null_or_undefined())?;
+    let nid_v = crate::dom_wrapper::dom_node_nid_opt(tc, el)?;
     let nid = nid_v.int32_value(tc).unwrap_or(0);
     let idoc = iframe_doc_impl(tc, global, el);
     let (a0, a1, a2, a3) = if idoc.is_none() {
@@ -672,7 +671,7 @@ webidl_cb!(fn cb_local_box(scope, global, args, mut rv) {
     let local_o = {
         v8::tc_scope!(let tc, scope);
         (|| -> Option<(f64, f64, f64, f64)> {
-            let nid_v = get_prop(tc, el, "_nid").filter(|v| !v.is_null_or_undefined())?;
+            let nid_v = crate::dom_wrapper::dom_node_nid_opt(tc, el)?;
             let nid = nid_v.int32_value(tc).unwrap_or(0);
             let idoc = iframe_doc_impl(tc, global, el);
             let a = if idoc.is_some() {
@@ -718,7 +717,7 @@ pub(super) fn is_iframe_doc_fast(
     if !get_prop(scope, global, "__diting_iframeDocCount").is_some_and(|v| v.boolean_value(scope)) {
         return false;
     }
-    if let Some(nid) = get_prop(scope, el, "_nid").filter(|v| !v.is_null_or_undefined()) {
+    if let Some(nid) = crate::dom_wrapper::dom_node_nid_opt(scope, el) {
         let is_conn = nid
             .int32_value(scope)
             .and_then(|id| crate::dom_direct::with_dom_tree(scope, |h| h.is_connected(id)))
@@ -851,7 +850,7 @@ pub(super) fn display_none_rust(
     el: Local<'_, v8::Object>,
 ) -> bool {
     v8::tc_scope!(let tc, scope);
-    let Some(nid_v) = get_prop(tc, el, "_nid").filter(|v| !v.is_null_or_undefined()) else {
+    let Some(nid_v) = crate::dom_wrapper::dom_node_nid_opt(tc, el) else {
         return false;
     };
     let nid = nid_v.int32_value(tc).unwrap_or(0);
@@ -880,7 +879,7 @@ webidl_cb!(fn cb_offset_parent(scope, args, mut rv) {
         rv.set_null();
         return;
     };
-    let Some(nid_v) = get_prop(tc, el, "_nid").filter(|v| !v.is_null_or_undefined()) else {
+    let Some(nid_v) = crate::dom_wrapper::dom_node_nid_opt(tc, el) else {
         rv.set_null();
         return;
     };
@@ -931,7 +930,7 @@ webidl_cb!(fn cb_offset_parent(scope, args, mut rv) {
             rv.set(p.into());
             return;
         }
-        let pnid = get_prop(tc, p, "_nid")
+        let pnid = crate::dom_wrapper::dom_node_nid_opt(tc, p)
             .and_then(|v| v.int32_value(tc))
             .unwrap_or(0);
         let dp = read_disp_pos(tc, pnid);

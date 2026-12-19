@@ -200,7 +200,7 @@ fn drain_iorder(
             continue;
         };
         let el = if get_prop(scope, global, "_wrapEl").is_some_and(|v| v.is_function()) {
-            call_global(scope, global, "_wrapEl", &[enid_v]).and_then(as_obj)
+            crate::webidl::dom_wrap_sel_d1h::wrap_el_val_fast(scope, global, enid_v)
         } else {
             None
         };
@@ -259,7 +259,7 @@ fn handle_script_error(
             .and_then(|s| s.get_index(scope, 0))
             .and_then(as_map)
         {
-            if let Some(nid) = get_prop(scope, script, "_nid") {
+            if let Some(nid) = crate::dom_wrapper::dom_node_nid_opt(scope, script) {
                 let entry = v8::Object::new(scope);
                 let tv = v8::Boolean::new(scope, true);
                 let uv = v8_str(scope, full_url);
@@ -292,7 +292,7 @@ fn handle_script_body(
     let (Some(map), Some(ops)) = (idx_map(scope, st, 0), idx_obj(scope, st, 1)) else {
         return;
     };
-    let nid = get_prop(scope, script, "_nid").unwrap_or_else(|| v8::undefined(scope).into());
+    let nid = crate::dom_wrapper::dom_node_nid_val(scope, script);
     let uv = v8_str(scope, full_url);
     if inorder {
         let entry = v8::Object::new(scope);
@@ -520,7 +520,7 @@ webidl_cb!(fn cb_sp_async_step(scope, args) {
                     scope, global, script, None,
                 ) {
                     if inorder {
-                        if let Some(nid) = get_prop(scope, script, "_nid") {
+                        if let Some(nid) = crate::dom_wrapper::dom_node_nid_opt(scope, script) {
                             drain_iorder(scope, global, slot, nid);
                         }
                     }
@@ -855,7 +855,7 @@ webidl_cb!(fn cb_sp_async_step(scope, args) {
                             .and_then(|s| s.get_index(scope, 0))
                             .and_then(as_map)
                         {
-                            if let Some(nid) = get_prop(scope, script, "_nid") {
+                            if let Some(nid) = crate::dom_wrapper::dom_node_nid_opt(scope, script) {
                                 let entry = v8::Object::new(scope);
                                 set_prop_bool(scope, entry, "module", true);
                                 let _ = map.set(scope, nid, entry.into());
@@ -938,7 +938,7 @@ webidl_cb!(fn cb_prepare_inserted_script(scope, args) {
     let Some(ops) = idx_obj(scope, st, 1) else {
         return;
     };
-    let nid = get_prop(scope, script, "_nid").unwrap_or_else(|| v8::undefined(scope).into());
+    let nid = crate::dom_wrapper::dom_node_nid_val(scope, script);
     if prop_bool(scope, script, "_ditingScriptStarted") {
         return;
     }

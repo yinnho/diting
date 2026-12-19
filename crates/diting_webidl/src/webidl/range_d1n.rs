@@ -40,8 +40,7 @@ pub(super) fn node_nid(scope: &mut v8::PinScope<'_, '_>, n: Local<'_, v8::Object
     if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, n) {
         return i64::from(nid);
     }
-    get_prop(scope, n, "_nid")
-        .filter(|v| v.is_number())
+    crate::dom_wrapper::dom_node_nid_opt(scope, n)
         .and_then(|v| v.integer_value(scope))
         .unwrap_or(-1)
 }
@@ -119,8 +118,8 @@ pub(super) fn rng_same(
         Local::<v8::Object>::try_from(b),
     ) {
         if let (Some(na), Some(nb)) = (
-            get_prop(scope, ao, "_nid").filter(|v| v.is_number()),
-            get_prop(scope, bo, "_nid").filter(|v| v.is_number()),
+            crate::dom_wrapper::dom_node_nid_opt(scope, ao),
+            crate::dom_wrapper::dom_node_nid_opt(scope, bo),
         ) {
             return na.strict_equals(nb);
         }
@@ -268,10 +267,10 @@ pub(super) fn rng_order(
     if let Some(c) = rng_cmp_same_tree(scope, global, a, 0, b, 0) {
         return c;
     }
-    let Some(na) = get_prop(scope, a, "_nid") else {
+    let Some(na) = crate::dom_wrapper::dom_node_nid_opt(scope, a) else {
         return 0;
     };
-    let Some(nb) = get_prop(scope, b, "_nid") else {
+    let Some(nb) = crate::dom_wrapper::dom_node_nid_opt(scope, b) else {
         return 0;
     };
     if !super::bootstrap_d2::check_dom_numeric_arg_val(scope, na)

@@ -12,7 +12,7 @@ use super::finalize_window::make_native_fn;
 use super::tail_dom_canvas::alloc_patch_slot;
 use super::v8_util::{
     as_arr, as_obj, idx_arr, idx_f64, idx_i32, idx_obj, idx_str_lossy, prop_arr, prop_bool,
-    prop_f64, prop_fn, prop_i32, prop_obj, prop_u32, read_slot_arr, webidl_cb,
+    prop_f64, prop_fn, prop_obj, prop_u32, read_slot_arr, webidl_cb,
 };
 
 fn dom_raw_str(
@@ -56,7 +56,7 @@ fn paint_rank_of(
     el: Local<'_, v8::Object>,
     rank: &HashMap<i32, i32>,
 ) -> i32 {
-    let nid = prop_i32(scope, el, "_nid").unwrap_or(0);
+    let nid = crate::dom_wrapper::dom_node_nid(scope, el).unwrap_or(0);
     if let Some(&v) = rank.get(&nid) {
         return v;
     }
@@ -67,7 +67,7 @@ fn paint_rank_of(
             break;
         }
         steps += 1;
-        let pnid = prop_i32(scope, p, "_nid").unwrap_or(0);
+        let pnid = crate::dom_wrapper::dom_node_nid(scope, p).unwrap_or(0);
         if let Some(&pv) = rank.get(&pnid) {
             return pv;
         }
@@ -347,7 +347,7 @@ webidl_cb!(pub(super) fn cb_hit_candidates(scope, args, mut rv) {
                         for i in 0..len {
                             if let Some(idv) = ids.get_index(scope, i) {
                                 if let Some(el) =
-                                    call_global(scope, global, "_wrapEl", &[idv]).and_then(as_obj)
+                                    crate::webidl::dom_wrap_sel_d1h::wrap_el_val_fast(scope, global, idv)
                                 {
                                     wrapped.push(el);
                                 }
@@ -484,7 +484,7 @@ webidl_cb!(pub(super) fn cb_hit_candidates(scope, args, mut rv) {
         if x >= rl && x < rr && y >= rt && y < rb {
             if let Some(el) = idx_obj(scope, entries, ei + 4) {
                 let mut outside = false;
-                let nid_val = get_prop(scope, el, "_nid");
+                let nid_val = crate::dom_wrapper::dom_node_nid_opt(scope, el);
                 if nid_val.is_some_and(|v| !v.is_undefined()) {
                     let nid = nid_val.and_then(|v| v.int32_value(scope)).unwrap_or(0);
                     if let Some(g) =

@@ -82,9 +82,7 @@ fn doc_nid_of_ffs(scope: &mut v8::PinScope<'_, '_>, st: Local<'_, v8::Object>) -
     let Some(root) = doc.get(scope, rk.into()).and_then(as_obj) else {
         return 0;
     };
-    let nk = istr(scope, b"_nid");
-    root.get(scope, nk.into())
-        .and_then(|v| v.int32_value(scope))
+    crate::dom_wrapper::dom_node_nid(scope, root)
         .filter(|&n| n > 0)
         .map(|n| n as u32)
         .unwrap_or(0)

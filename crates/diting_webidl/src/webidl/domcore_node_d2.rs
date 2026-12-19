@@ -588,7 +588,7 @@ pub(crate) fn wrap_node<'s>(
     if let Some(id) = nid.int32_value(scope) {
         return super::dom_wrap_sel_d1h::wrap_nid_fast(scope, global, id);
     }
-    call_global(scope, global, "_wrap", &[nid]).unwrap_or_else(|| v8::null(scope).into())
+    crate::webidl::dom_wrap_sel_d1h::wrap_val_fast(scope, global, nid)
 }
 
 pub(crate) fn wrap_elem<'s>(
@@ -599,7 +599,9 @@ pub(crate) fn wrap_elem<'s>(
     if let Some(id) = nid.int32_value(scope) {
         return super::dom_wrap_sel_d1h::wrap_nid_fast(scope, global, id);
     }
-    call_global(scope, global, "_wrapEl", &[nid]).unwrap_or_else(|| v8::null(scope).into())
+    crate::webidl::dom_wrap_sel_d1h::wrap_el_val_fast(scope, global, nid)
+        .map(Into::into)
+        .unwrap_or_else(|| v8::null(scope).into())
 }
 
 pub(crate) fn build_dom_root_ctor<'s>(

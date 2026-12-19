@@ -118,7 +118,7 @@ pub(super) fn sanitize_input_on_type_change(
     if !is_val_mode(old_type) || !is_val_mode(new_type) {
         return;
     }
-    let Some(nid) = get_prop(scope, el, "_nid").filter(|v| !v.is_null_or_undefined()) else {
+    let Some(nid) = crate::dom_wrapper::dom_node_nid_opt(scope, el) else {
         return;
     };
     let Some(ops) = ops_obj(scope, global) else {
@@ -449,9 +449,8 @@ pub(super) fn resolve_control_form_owner<'s>(
     // Only honor the `form` content attribute when `ctrl` is connected!
     // When disconnected, ignore the `form` attribute and associate with the
     // nearest ancestor `<form>` element.
-    let is_connected = if let Some(nid) = get_prop(scope, ctrl, "_nid")
-        .filter(|v| v.is_number())
-        .and_then(|v| v.int32_value(scope))
+    let is_connected = if let Some(nid) =
+        crate::dom_wrapper::dom_node_nid_opt(scope, ctrl).and_then(|v| v.int32_value(scope))
     {
         crate::dom_direct::with_dom_tree_ref(scope, |h| h.is_connected(nid)).unwrap_or(false)
     } else {
@@ -475,9 +474,8 @@ pub(super) fn resolve_control_form_owner<'s>(
         let is_html_form = |sc: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>| -> bool {
             // Query via `DomHost` using `_nid` so we NEVER invoke `HTMLFormElement` Proxy
             // named-property traps (which call `form.elements` -> `resolve_control_form_owner`!).
-            if let Some(enid) = get_prop(sc, el, "_nid")
-                .filter(|v| v.is_number())
-                .and_then(|v| v.int32_value(sc))
+            if let Some(enid) =
+                crate::dom_wrapper::dom_node_nid_opt(sc, el).and_then(|v| v.int32_value(sc))
             {
                 return crate::dom_direct::with_dom_tree_ref(sc, |h| {
                     h.namespace_uri(enid).as_deref() == Some("http://www.w3.org/1999/xhtml")
@@ -535,7 +533,7 @@ pub(super) fn resolve_control_form_owner<'s>(
         }
         return v8::null(scope).into();
     }
-    let Some(nid) = get_prop(scope, ctrl, "_nid") else {
+    let Some(nid) = crate::dom_wrapper::dom_node_nid_opt(scope, ctrl) else {
         return v8::null(scope).into();
     };
     let Some(ops) = ops_obj(scope, global) else {
@@ -546,7 +544,11 @@ pub(super) fn resolve_control_form_owner<'s>(
         .unwrap_or(-1);
     if a >= 0 {
         let av = v8::Integer::new(scope, a);
-        if let Some(w) = call_global(scope, global, "_wrap", &[av.into()]) {
+        if let Some(w) = Some::<Local<v8::Value>>(crate::webidl::dom_wrap_sel_d1h::wrap_val_fast(
+            scope,
+            global,
+            av.into(),
+        )) {
             return w;
         }
     }

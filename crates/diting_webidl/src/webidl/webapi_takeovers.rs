@@ -77,9 +77,11 @@ match tag {
                 Local::<v8::Object>::try_from(a),
                 Local::<v8::Object>::try_from(b),
             ) {
-                let nk = istr(scope, b"_nid");
-                match (ao.get(scope, nk.into()), bo.get(scope, nk.into())) {
-                    (Some(x), Some(y)) => x.strict_equals(y),
+                match (
+                    crate::dom_wrapper::dom_node_nid(scope, ao),
+                    crate::dom_wrapper::dom_node_nid(scope, bo),
+                ) {
+                    (Some(x), Some(y)) => x == y,
                     _ => false,
                 }
             } else {

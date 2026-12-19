@@ -170,7 +170,9 @@ fn prepare_styles_in(
             continue;
         }
         let nv = v8::Number::new(scope, nid as f64);
-        if let Some(el) = call_global(scope, global, "_wrapEl", &[nv.into()]).and_then(as_obj) {
+        if let Some(el) =
+            crate::webidl::dom_wrap_sel_d1h::wrap_el_val_fast(scope, global, nv.into())
+        {
             styles.push(el);
             seen.insert(nid);
         }
@@ -479,7 +481,7 @@ fn prepare_stylesheet_link(
     let Some(link) = as_obj(link_val) else {
         return;
     };
-    let Some(nid_v) = get_prop(scope, link, "_nid").filter(|v| !v.is_null_or_undefined()) else {
+    let Some(nid_v) = crate::dom_wrapper::dom_node_nid_opt(scope, link) else {
         return;
     };
     let Some(ops) = prop_obj(scope, global, "_OPS") else {
@@ -853,7 +855,9 @@ fn prepare_stylesheet_links_in(
             continue;
         }
         let nv = v8::Number::new(scope, nid as f64);
-        if let Some(el) = call_global(scope, global, "_wrapEl", &[nv.into()]).and_then(as_obj) {
+        if let Some(el) =
+            crate::webidl::dom_wrap_sel_d1h::wrap_el_val_fast(scope, global, nv.into())
+        {
             links.push(el);
             seen.insert(nid);
         }
@@ -903,9 +907,11 @@ pub(crate) fn prepare_inserted_subtree_direct(
             for i in 0..l_arr.length() {
                 if let Some(nv) = l_arr.get_index(scope, i) {
                     let num_v = v8::Number::new(scope, nv.number_value(scope).unwrap_or(0.0));
-                    if let Some(link) =
-                        call_global(scope, global, "_wrapEl", &[num_v.into()]).and_then(as_obj)
-                    {
+                    if let Some(link) = crate::webidl::dom_wrap_sel_d1h::wrap_el_val_fast(
+                        scope,
+                        global,
+                        num_v.into(),
+                    ) {
                         set_prop(scope, link, "_ditingLinkPending", tr.into());
                         pending_links.push(link);
                     }
@@ -927,9 +933,9 @@ pub(crate) fn prepare_inserted_subtree_direct(
                 let n = nv.number_value(scope).unwrap_or(0.0);
                 let num_v = v8::Number::new(scope, n);
                 if let Some(script) =
-                    call_global(scope, global, "_wrapEl", &[num_v.into()]).and_then(as_obj)
+                    crate::webidl::dom_wrap_sel_d1h::wrap_el_val_fast(scope, global, num_v.into())
                 {
-                    let snid = get_prop(scope, script, "_nid")
+                    let snid = crate::dom_wrapper::dom_node_nid_opt(scope, script)
                         .and_then(|v| v.integer_value(scope))
                         .unwrap_or(0);
                     if seen.insert(snid) {
@@ -949,9 +955,11 @@ pub(crate) fn prepare_inserted_subtree_direct(
                 for i in 0..f_arr.length() {
                     if let Some(nv) = f_arr.get_index(scope, i) {
                         let num_v = v8::Number::new(scope, nv.number_value(scope).unwrap_or(0.0));
-                        if let Some(fr) =
-                            call_global(scope, global, "_wrapEl", &[num_v.into()]).and_then(as_obj)
-                        {
+                        if let Some(fr) = crate::webidl::dom_wrap_sel_d1h::wrap_el_val_fast(
+                            scope,
+                            global,
+                            num_v.into(),
+                        ) {
                             set_prop(scope, fr, "_ditingIframePending", tr.into());
                             frames.push(fr);
                         }
@@ -1058,9 +1066,9 @@ webidl_cb!(fn cb_prepare_inserted_subtree(scope, args) {
         let n = nv.number_value(scope).unwrap_or(0.0);
         let num_v = v8::Number::new(scope, n);
         if let Some(script) =
-            call_global(scope, global, "_wrapEl", &[num_v.into()]).and_then(as_obj)
+            crate::webidl::dom_wrap_sel_d1h::wrap_el_val_fast(scope, global, num_v.into())
         {
-            let snid = get_prop(scope, script, "_nid")
+            let snid = crate::dom_wrapper::dom_node_nid_opt(scope, script)
                 .and_then(|v| v.integer_value(scope))
                 .unwrap_or(0);
             if seen.insert(snid) {
@@ -1107,7 +1115,7 @@ webidl_cb!(fn cb_prepare_initial_stylesheets(scope, global, _) {
     else {
         return;
     };
-    let nid = get_prop(scope, root, "_nid").unwrap_or_else(|| v8::undefined(scope).into());
+    let nid = crate::dom_wrapper::dom_node_nid_val(scope, root);
     let scan = call_global(scope, global, "_scanSubtree", &[nid])
         .and_then(as_obj)
         .filter(|o| get_prop(scope, *o, "s").is_some_and(|v| v.is_array()));
@@ -1131,7 +1139,7 @@ webidl_cb!(fn cb_prepare_initial_stylesheets(scope, global, _) {
 webidl_cb!(fn cb_fire_parser_script_event(scope, global, args) {
     let nid = args.get(0).number_value(scope).unwrap_or(0.0);
     let nv = v8::Number::new(scope, nid);
-    let Some(el) = call_global(scope, global, "_wrapEl", &[nv.into()]).and_then(as_obj) else {
+    let Some(el) = crate::webidl::dom_wrap_sel_d1h::wrap_el_val_fast(scope, global, nv.into()) else {
         return;
     };
     let ev_type = args.get(1).to_rust_string_lossy(scope);

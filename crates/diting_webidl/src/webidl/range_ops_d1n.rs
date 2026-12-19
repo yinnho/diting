@@ -424,7 +424,7 @@ webidl_cb!(pub(super) fn cb_range_method(scope, global, args, mut rv) {
             else {
                 return;
             };
-            if let Some(nid) = get_prop(scope, frag, "_nid") {
+            if let Some(nid) = crate::dom_wrapper::dom_node_nid_opt(scope, frag) {
                 let ctx_el = sc.and_then(|n| {
                     let nt = node_type(scope, n);
                     if nt == 1 {
@@ -436,7 +436,7 @@ webidl_cb!(pub(super) fn cb_range_method(scope, global, args, mut rv) {
                     }
                 });
                 let ctx_nid = ctx_el
-                    .and_then(|el| get_prop(scope, el, "_nid"))
+                    .and_then(|el| crate::dom_wrapper::dom_node_nid_opt(scope, el))
                     .and_then(|v| v.int32_value(scope));
                 let target_s = if let Some(cnid) = ctx_nid {
                     let fnid = nid.to_rust_string_lossy(scope);

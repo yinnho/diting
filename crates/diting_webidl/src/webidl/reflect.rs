@@ -209,10 +209,7 @@ fn illegal(scope: &mut v8::PinScope<'_, '_>) {
 }
 
 fn read_nid(scope: &mut v8::PinScope<'_, '_>, this: Local<v8::Object>) -> Option<u32> {
-    let key = istr(scope, b"_nid");
-    let v = this.get(scope, key.into())?;
-    let n = v.int32_value(scope)?;
-    u32::try_from(n).ok()
+    crate::dom_wrapper::dom_node_nid(scope, this).and_then(|n| u32::try_from(n).ok())
 }
 
 use super::blob_form_d1e::call_method;

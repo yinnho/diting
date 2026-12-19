@@ -281,7 +281,7 @@ webidl_cb!(fn cb_xml_build_tree(scope, args, mut rv) {
                 return;
             };
             let nid: Local<v8::Value> = v8::Integer::new(tc, nid_i).into();
-            let Some(el) = call_global(tc, global, "_wrapEl", &[nid]).and_then(as_obj) else {
+            let Some(el) = crate::webidl::dom_wrap_sel_d1h::wrap_el_val_fast(tc, global, nid) else {
                 rv.set_null();
                 return;
             };

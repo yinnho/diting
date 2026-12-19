@@ -37,7 +37,7 @@ pub(super) use super::v8_util::get_slot;
 pub(super) use super::v8_util::mk_i32_fn as mk_fn;
 
 pub(super) use super::blob_form_d1e::call_method;
-use super::v8_util::{as_arr, as_obj, idx_obj, prop_bool, prop_f64, prop_i32, prop_obj};
+use super::v8_util::{as_arr, as_obj, idx_obj, prop_bool, prop_i32, prop_obj};
 
 pub(super) fn get_state<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -186,7 +186,9 @@ pub(super) fn ce_set_upgraded(
     el: Local<v8::Object>,
     reg: Option<Local<v8::Object>>,
 ) {
-    let nid = prop_f64(scope, el, "_nid").unwrap_or(0.0) as i64;
+    let nid = crate::dom_wrapper::dom_node_nid(scope, el)
+        .map(f64::from)
+        .unwrap_or(0.0) as i64;
     let (_, conn) = ce_get(scope, global, nid);
     let rid = reg.map(|r| ce_registry_id(scope, global, slot, r));
     ce_set(scope, global, nid, true, conn, rid);
@@ -242,7 +244,7 @@ pub(super) fn ce_get_binding<'s>(
         .and_then(|od| get_prop(scope, od, "_customElementRegistry"))
         .filter(|v| v.is_object() && !v.is_null())
         .unwrap_or(win_ce);
-    let Some(nid_v) = get_prop(scope, nobj, "_nid").filter(|v| !v.is_null_or_undefined()) else {
+    let Some(nid_v) = crate::dom_wrapper::dom_node_nid_opt(scope, nobj) else {
         return fallback_ce;
     };
     let binds_ever = get_state(scope, slot)
@@ -285,7 +287,7 @@ pub(super) fn ce_bind(
     let Some(nobj) = as_obj(node) else {
         return;
     };
-    let Some(nid_v) = get_prop(scope, nobj, "_nid").filter(|v| !v.is_null_or_undefined()) else {
+    let Some(nid_v) = crate::dom_wrapper::dom_node_nid_opt(scope, nobj) else {
         return;
     };
     if let Some(st) = get_state(scope, slot) {
@@ -313,7 +315,9 @@ pub(super) fn upgrade_element(
     el: Local<v8::Object>,
     cls: Local<v8::Value>,
 ) {
-    let nid = prop_f64(scope, el, "_nid").unwrap_or(0.0) as i64;
+    let nid = crate::dom_wrapper::dom_node_nid(scope, el)
+        .map(f64::from)
+        .unwrap_or(0.0) as i64;
     if ce_get(scope, global, nid).0 || prop_bool(scope, el, "_ceFailed") {
         return;
     }
@@ -425,7 +429,9 @@ pub(super) fn ce_upgrade_from(
         return;
     };
     if cls.boolean_value(scope) {
-        let nid = prop_f64(scope, el, "_nid").unwrap_or(0.0) as i64;
+        let nid = crate::dom_wrapper::dom_node_nid(scope, el)
+            .map(f64::from)
+            .unwrap_or(0.0) as i64;
         if !ce_get(scope, global, nid).0 {
             let _ = call_method(scope, reg, "_upgradeElement", &[el.into(), cls]);
         }
@@ -475,7 +481,9 @@ pub(super) fn fire_disconnected(
     global: Local<v8::Object>,
     el: Local<v8::Object>,
 ) {
-    let nid = prop_f64(scope, el, "_nid").unwrap_or(0.0) as i64;
+    let nid = crate::dom_wrapper::dom_node_nid(scope, el)
+        .map(f64::from)
+        .unwrap_or(0.0) as i64;
     let (up, conn) = ce_get(scope, global, nid);
     if !conn {
         return;

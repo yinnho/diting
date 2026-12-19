@@ -756,7 +756,7 @@ pub(crate) fn perform_atomic_move_before<'s>(
         let tr = v8::Boolean::new(scope, true);
         for opt in saved_selected_opts {
             set_prop(scope, opt, "_selected", tr.into());
-            if let (Some(o), Some(onid)) = (ops, get_prop(scope, opt, "_nid")) {
+            if let (Some(o), Some(onid)) = (ops, crate::dom_wrapper::dom_node_nid_opt(scope, opt)) {
                 let _ = call_method(scope, o, "op_set_live_checked", &[onid, tr.into()]);
             }
         }

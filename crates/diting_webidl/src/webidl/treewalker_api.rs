@@ -44,9 +44,7 @@ fn call_dom_walk<'s>(
     root: Local<'s, v8::Object>,
     cur: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    let nk = istr(scope, b"_nid");
-    let raw_rnid = root.get(scope, nk.into())?;
-    let effective_root = if raw_rnid.is_number() {
+    let effective_root = if crate::dom_wrapper::dom_node_nid(scope, root).is_some() {
         root
     } else {
         let iframe_root = prop_node(scope, root, "_root")?;
@@ -60,13 +58,8 @@ fn call_dom_walk<'s>(
             _ => iframe_root,
         }
     };
-    let rnid = effective_root.get(scope, nk.into())?;
-    let cnid = cur.get(scope, nk.into())?;
-    if !rnid.is_number() || !cnid.is_number() {
-        return None;
-    }
-    let rnid_i = rnid.int32_value(scope)?;
-    let cnid_i = cnid.int32_value(scope)?;
+    let rnid_i = crate::dom_wrapper::dom_node_nid(scope, effective_root)?;
+    let cnid_i = crate::dom_wrapper::dom_node_nid(scope, cur)?;
     let num = crate::dom_direct::with_dom_tree_ref(scope, |h| match op {
         "next_in_subtree" => h.next_in_subtree(cnid_i, rnid_i),
         "next_after_subtree" => h.next_after_subtree(cnid_i, rnid_i),

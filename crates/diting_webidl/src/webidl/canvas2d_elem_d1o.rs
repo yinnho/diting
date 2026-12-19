@@ -520,7 +520,7 @@ webidl_cb!(fn cb_flush_canvas_bitmaps(scope, global, _, mut rv) {
         let Some(el) = idx_obj(scope, els, i) else {
             continue;
         };
-        let Some(nid) = get_prop(scope, el, "_nid").filter(|v| !v.is_undefined()) else {
+        let Some(nid) = crate::dom_wrapper::dom_node_nid_opt(scope, el) else {
             continue;
         };
         let Some(ctx) = prop_obj(scope, el, "_ctx") else {

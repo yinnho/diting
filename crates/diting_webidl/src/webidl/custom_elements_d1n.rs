@@ -28,7 +28,7 @@ use super::custom_elements_core_d1n::{
 };
 use super::v8_util::{
     as_arr, as_fn, as_obj, idx_bool, idx_f64, idx_fn, idx_obj, idx_str, prop_arr, prop_bool,
-    prop_f64, prop_fn, prop_i32, prop_obj, prop_str_lossy, prop_u32, webidl_cb,
+    prop_fn, prop_i32, prop_obj, prop_str_lossy, prop_u32, webidl_cb,
 };
 
 crate::webidl::v8_util::ext_refs!(=>
@@ -204,9 +204,9 @@ webidl_cb!(fn cb_cer_method(scope, args, mut rv) {
                 let scan_root_nid = prop_obj(tc, this, "_ownerDoc")
                     .and_then(|od| get_prop(tc, od, "_root"))
                     .and_then(as_obj)
-                    .and_then(|r| get_prop(tc, r, "_nid"))
+                    .and_then(|r| crate::dom_wrapper::dom_node_nid_opt(tc, r))
                     .or_else(|| {
-                        prop_obj(tc, global, "document").and_then(|doc| get_prop(tc, doc, "_nid"))
+                        prop_obj(tc, global, "document").and_then(|doc| crate::dom_wrapper::dom_node_nid_opt(tc, doc))
                     });
                 if let Some(doc_nid) = scan_root_nid {
                     let doc_nid_i = doc_nid.int32_value(tc).unwrap_or(-1);
@@ -216,7 +216,7 @@ webidl_cb!(fn cb_cer_method(scope, args, mut rv) {
                     .unwrap_or_default();
                     for nid_i in nids {
                         let nv: Local<v8::Value> = v8::Integer::new(tc, nid_i).into();
-                        let Some(el) = call_global(tc, global, "_wrapEl", &[nv])
+                        let Some(el) = crate::webidl::dom_wrap_sel_d1h::wrap_el_val_fast(tc, global, nv).map::<Local<v8::Value>, _>(Into::into)
                             .filter(|v| !v.is_null_or_undefined() && v.boolean_value(tc))
                             .and_then(as_obj)
                         else {
@@ -350,8 +350,7 @@ webidl_cb!(fn cb_cer_method(scope, args, mut rv) {
             let Some(reg) = prop_obj(scope, this, "_registry") else {
                 return;
             };
-            let Some(root_nid_i) = get_prop(scope, root, "_nid")
-                .filter(|v| v.is_number())
+            let Some(root_nid_i) = crate::dom_wrapper::dom_node_nid_opt(scope, root)
                 .and_then(|v| v.int32_value(scope))
             else {
                 return;
@@ -362,7 +361,7 @@ webidl_cb!(fn cb_cer_method(scope, args, mut rv) {
             .unwrap_or_default();
             for nid_i in nids {
                 let nv: Local<v8::Value> = v8::Integer::new(scope, nid_i).into();
-                let Some(el) = call_global(scope, global, "_wrapEl", &[nv])
+                let Some(el) = crate::webidl::dom_wrap_sel_d1h::wrap_el_val_fast(scope, global, nv).map::<Local<v8::Value>, _>(Into::into)
                     .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
                     .and_then(as_obj)
                 else {
@@ -410,7 +409,7 @@ webidl_cb!(fn cb_cer_method(scope, args, mut rv) {
                 let is_shadow = is_instance_of(sc, global, node.into(), "ShadowRoot");
                 let is_el = nt == 1;
                 if is_doc || is_shadow || is_el {
-                    let cur = get_prop(sc, node, "_nid")
+                    let cur = crate::dom_wrapper::dom_node_nid_opt(sc, node)
                         .and_then(|v| v.int32_value(sc))
                         .and_then(|ni| {
                             crate::dom_host::with_dom_host_ref(sc, |h| h.ce_bind_query(ni))
@@ -494,7 +493,7 @@ webidl_cb!(fn cb_ce_helper(scope, args, mut rv) {
                 .and_then(|s| get_prop(scope, s, "ce"))
                 .and_then(as_arr);
             if let Some(reactions) = scan_reactions {
-                let root_nid = prop_f64(scope, root, "_nid").unwrap_or(-1.0) as i64;
+                let root_nid = crate::dom_wrapper::dom_node_nid(scope, root).map(f64::from).unwrap_or(-1.0) as i64;
                 for i in 0..reactions.length() {
                     let Some(r) = reactions.get_index(scope, i) else {
                         continue;
@@ -511,7 +510,7 @@ webidl_cb!(fn cb_ce_helper(scope, args, mut rv) {
                     }
                     let nv = v8::Number::new(scope, nid as f64);
                     let Some(el) =
-                        call_global(scope, global, "_wrapEl", &[nv.into()]).and_then(as_obj)
+                        crate::webidl::dom_wrap_sel_d1h::wrap_el_val_fast(scope, global, nv.into())
                     else {
                         continue;
                     };
@@ -546,8 +545,7 @@ webidl_cb!(fn cb_ce_helper(scope, args, mut rv) {
                 return;
             }
 
-            if let Some(root_nid_i) = get_prop(scope, root, "_nid")
-                .filter(|v| v.is_number())
+            if let Some(root_nid_i) = crate::dom_wrapper::dom_node_nid_opt(scope, root)
                 .and_then(|v| v.int32_value(scope))
             {
                 let root_nid = i64::from(root_nid_i);
@@ -560,7 +558,7 @@ webidl_cb!(fn cb_ce_helper(scope, args, mut rv) {
                             continue;
                         }
                         let nv: Local<v8::Value> = v8::Integer::new(scope, nid_i).into();
-                        let Some(el) = call_global(scope, global, "_wrapEl", &[nv])
+                        let Some(el) = crate::webidl::dom_wrap_sel_d1h::wrap_el_val_fast(scope, global, nv).map::<Local<v8::Value>, _>(Into::into)
                             .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
                             .and_then(as_obj)
                         else {
@@ -640,7 +638,7 @@ webidl_cb!(fn cb_ce_helper(scope, args, mut rv) {
                 if !cls.boolean_value(scope) {
                     continue;
                 }
-                let nid = prop_f64(scope, el, "_nid").unwrap_or(0.0) as i64;
+                let nid = crate::dom_wrapper::dom_node_nid(scope, el).map(f64::from).unwrap_or(0.0) as i64;
                 let (up, conn) = ce_get(scope, global, nid);
                 if !up {
                     if let Some(ce) = ce_obj {
@@ -686,7 +684,7 @@ webidl_cb!(fn cb_ce_helper(scope, args, mut rv) {
                 };
                 let nv = v8::Number::new(scope, nid);
                 if let Some(el) =
-                    call_global(scope, global, "_wrapEl", &[nv.into()]).and_then(as_obj)
+                    crate::webidl::dom_wrap_sel_d1h::wrap_el_val_fast(scope, global, nv.into())
                 {
                     if ce_name_registered(scope, global, el) {
                         fire_disconnected(scope, global, el);
@@ -716,7 +714,7 @@ webidl_cb!(fn cb_ce_helper(scope, args, mut rv) {
                     };
                     let nv = v8::Number::new(scope, nid);
                     if let Some(el) =
-                        call_global(scope, global, "_wrapEl", &[nv.into()]).and_then(as_obj)
+                        crate::webidl::dom_wrap_sel_d1h::wrap_el_val_fast(scope, global, nv.into())
                     {
                         let nt = prop_i32(scope, el, "nodeType").unwrap_or(0);
                         if nt == 1 && ce_name_registered(scope, global, el) {
@@ -754,7 +752,7 @@ webidl_cb!(fn cb_ce_helper(scope, args, mut rv) {
         }
         5 => {
             let up = as_obj(args.get(0))
-                .and_then(|el| get_prop(scope, el, "_nid"))
+                .and_then(|el| crate::dom_wrapper::dom_node_nid_opt(scope, el))
                 .and_then(|v| v.number_value(scope))
                 .map(|n| ce_get(scope, global, n as i64).0)
                 .unwrap_or(false);

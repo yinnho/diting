@@ -202,7 +202,7 @@ fn parser_created(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>) -> bo
     let Some(idx) = global.get(scope, ik.into()).and_then(as_obj) else {
         return false;
     };
-    let Some(nid) = get_prop(scope, el, "_nid") else {
+    let Some(nid) = crate::dom_wrapper::dom_node_nid_opt(scope, el) else {
         return false;
     };
     if nid.is_null_or_undefined() {
@@ -462,10 +462,7 @@ match tag {
             }
             let global = scope.get_current_context().global(scope);
             let ok = istr(scope, b"_OPS");
-            let nk = istr(scope, b"_nid");
-            let nid = el
-                .get(scope, nk.into())
-                .unwrap_or_else(|| v8::undefined(scope).into());
+            let nid = crate::dom_wrapper::dom_node_nid_val(scope, el);
             let cleared = global
                 .get(scope, ok.into())
                 .and_then(as_obj)
@@ -817,10 +814,7 @@ webidl_cb!(pub(super) fn cb_hr_set(scope, args) {
         0 => {
             let global = scope.get_current_context().global(scope);
             let ok = istr(scope, b"_OPS");
-            let nk = istr(scope, b"_nid");
-            let nid = el
-                .get(scope, nk.into())
-                .unwrap_or_else(|| v8::undefined(scope).into());
+            let nid = crate::dom_wrapper::dom_node_nid_val(scope, el);
             if let Some(ops) = global.get(scope, ok.into()).and_then(as_obj) {
                 let _ = call_m(scope, ops, "op_script_async_clear", &[nid]);
             }

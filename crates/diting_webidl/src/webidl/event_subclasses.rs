@@ -871,7 +871,7 @@ fn pre_click_flip_allowing_disabled<'s>(
     let old_ind = super::blob_form_d1e::get_prop(scope, el, "indeterminate")
         .is_some_and(|v| v.boolean_value(scope));
     let ops = super::domcore_node_d2::ops_obj(scope, global)?;
-    let nid = super::blob_form_d1e::get_prop(scope, el, "_nid")?;
+    let nid = crate::dom_wrapper::dom_node_nid_opt(scope, el)?;
     let next_checked = if kind == ActKind::Radio {
         true
     } else {
@@ -1089,7 +1089,7 @@ pub(super) fn act_post_click(
                 {
                     if let (Some(ops), Some(nid)) = (
                         super::domcore_node_d2::ops_obj(scope, global),
-                        super::blob_form_d1e::get_prop(scope, act_el, "_nid"),
+                        crate::dom_wrapper::dom_node_nid_opt(scope, act_el),
                     ) {
                         let oc = super::blob_form_d1e::get_prop(scope, fo, "oldChecked")
                             .is_some_and(|v| v.boolean_value(scope));

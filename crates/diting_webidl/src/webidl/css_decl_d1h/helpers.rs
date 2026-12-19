@@ -2,9 +2,9 @@
 
 use v8::{self, Local};
 
-use super::super::blob_form_d1e::{call_global, call_method, get_prop, v8_str};
+use super::super::blob_form_d1e::{call_method, get_prop, v8_str};
 use super::super::css_rules_keyframes_d1m::{contains_var_ci, is_css_wide_keyword};
-use super::super::v8_util::{as_obj, prop_obj, prop_str_lossy, set_prop_str};
+use super::super::v8_util::{prop_obj, prop_str_lossy, set_prop_str};
 
 /// Logical property groups for CSSOM declaration ordering and shorthand merging
 /// (CSSOM §6.7.2 & CSS Logical Properties 1). Returns `(group_id, is_logical)`.
@@ -1284,9 +1284,7 @@ pub(crate) fn make_rule_decl<'s>(
     text: &str,
     parent_rule: Local<'s, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    let null_v = v8::null(scope);
-    let raw = call_global(scope, global, "__diting_newCssDecl", &[null_v.into()])?;
-    let raw_obj = as_obj(raw)?;
+    let raw_obj = super::create_decl_raw(scope, global, None)?;
     if let Some(cname) = prop_obj(scope, parent_rule, "constructor")
         .and_then(|c| get_prop(scope, c, "name"))
         .map(|v| v.to_rust_string_lossy(scope))
@@ -1328,8 +1326,7 @@ pub(crate) fn make_rule_decl<'s>(
             }
         }
     }
-    let proxied = call_global(scope, global, "_styleProxy", &[raw])?;
-    let obj = as_obj(proxied)?;
+    let obj = super::super::css_dom_d1e::wrap_style_proxy_direct(scope, global, raw_obj)?;
     set_prop_str(scope, obj, "cssText", text);
     // Install `_parentRule` AFTER populating initial `cssText` so parsing a
     // stylesheet's rules does not mark the parent sheet as `_cssomEdited`.

@@ -163,7 +163,7 @@ webidl_cb!(fn cb_input_acc(scope, global, args, mut rv) {
         2 => {
             // HTMLInputElement get value
             let itype = input_type(scope, this);
-            let nid = get_prop(scope, this, "_nid").unwrap_or_else(|| v8::undefined(scope).into());
+            let nid = crate::dom_wrapper::dom_node_nid_val(scope, this);
             if itype == "file" {
                 if let Some(fi) = prop_obj(scope, global, "_fileInputs") {
                     if let Some(fs) = fi.get(scope, nid).and_then(as_obj) {
@@ -232,7 +232,7 @@ webidl_cb!(fn cb_input_acc(scope, global, args, mut rv) {
                 }
             };
             let itype = input_type(scope, this);
-            let nid = get_prop(scope, this, "_nid").unwrap_or_else(|| v8::undefined(scope).into());
+            let nid = crate::dom_wrapper::dom_node_nid_val(scope, this);
             if itype == "file" {
                 if raw_s.is_empty() {
                     if let Some(fi) = prop_obj(scope, global, "_fileInputs") {
@@ -330,7 +330,7 @@ webidl_cb!(fn cb_input_acc(scope, global, args, mut rv) {
                 rv.set(v8::null(scope).into());
                 return;
             }
-            let nid = get_prop(scope, this, "_nid").unwrap_or_else(|| v8::undefined(scope).into());
+            let nid = crate::dom_wrapper::dom_node_nid_val(scope, this);
             if let Some(fl) = get_or_build_file_list(scope, global, this, nid) {
                 rv.set(fl);
             }
@@ -347,7 +347,7 @@ webidl_cb!(fn cb_input_acc(scope, global, args, mut rv) {
                 }
                 return;
             }
-            let nid = get_prop(scope, this, "_nid").unwrap_or_else(|| v8::undefined(scope).into());
+            let nid = crate::dom_wrapper::dom_node_nid_val(scope, this);
             let file_is_fn = get_prop(scope, global, "File").is_some_and(|x| x.is_function());
             let is_file = file_is_fn && is_instance_of_global(scope, global, v, "File");
             set_input_files_value(scope, global, this, nid, v, is_fl, is_file);
@@ -558,7 +558,7 @@ webidl_cb!(fn cb_input_acc(scope, global, args, mut rv) {
         10 => {
             if !is_checked_clean_after_reset(scope, this) {
                 let nid =
-                    get_prop(scope, this, "_nid").unwrap_or_else(|| v8::undefined(scope).into());
+                    crate::dom_wrapper::dom_node_nid_val(scope, this);
                 if let Some(ops) = ops_obj(scope, global) {
                     let c = call_method(scope, ops, "op_get_live_checked", &[nid])
                         .and_then(|v| v.int32_value(scope))
@@ -576,7 +576,7 @@ webidl_cb!(fn cb_input_acc(scope, global, args, mut rv) {
             rv.set(v8::Boolean::new(scope, has).into());
         }
         11 => {
-            let nid = get_prop(scope, this, "_nid").unwrap_or_else(|| v8::undefined(scope).into());
+            let nid = crate::dom_wrapper::dom_node_nid_val(scope, this);
             bump_mutation_epoch(scope, global);
             set_checked_clean_after_reset(scope, this, false);
             let checked = args.get(0).boolean_value(scope);
@@ -595,7 +595,7 @@ webidl_cb!(fn cb_input_acc(scope, global, args, mut rv) {
                         for m in super::form_validation_d1k::radio_group_members(scope, this) {
                             if !m.strict_equals(this.into()) {
                                 set_checked_clean_after_reset(scope, m, false);
-                                if let Some(mnid) = get_prop(scope, m, "_nid") {
+                                if let Some(mnid) = crate::dom_wrapper::dom_node_nid_opt(scope, m) {
                                     let _ = call_method(
                                         scope,
                                         ops,
@@ -610,7 +610,7 @@ webidl_cb!(fn cb_input_acc(scope, global, args, mut rv) {
             }
         }
         12 => {
-            let nid = get_prop(scope, this, "_nid").unwrap_or_else(|| v8::undefined(scope).into());
+            let nid = crate::dom_wrapper::dom_node_nid_val(scope, this);
             if let Some(ops) = ops_obj(scope, global) {
                 if let Some(v) = call_method(scope, ops, "op_get_live_indeterminate", &[nid]) {
                     rv.set(v);
@@ -618,7 +618,7 @@ webidl_cb!(fn cb_input_acc(scope, global, args, mut rv) {
             }
         }
         13 => {
-            let nid = get_prop(scope, this, "_nid").unwrap_or_else(|| v8::undefined(scope).into());
+            let nid = crate::dom_wrapper::dom_node_nid_val(scope, this);
             bump_mutation_epoch(scope, global);
             let bv = v8::Boolean::new(scope, args.get(0).boolean_value(scope));
             if let Some(ops) = ops_obj(scope, global) {
@@ -657,7 +657,7 @@ webidl_cb!(fn cb_input_acc(scope, global, args, mut rv) {
         }
         16 => {
             // textarea get value (API value: normalizes CRLF and CR to LF)
-            let nid = get_prop(scope, this, "_nid").unwrap_or_else(|| v8::undefined(scope).into());
+            let nid = crate::dom_wrapper::dom_node_nid_val(scope, this);
             let raw = if let Some(live) = ops_obj(scope, global)
                 .and_then(|ops| call_method(scope, ops, "op_get_live_value", &[nid]))
                 .filter(|v| !v.is_null() && !v.is_undefined())
@@ -686,7 +686,7 @@ webidl_cb!(fn cb_input_acc(scope, global, args, mut rv) {
                     .replace('\r', "\n")
             };
             clear_user_edit(scope, global, this);
-            let nid = get_prop(scope, this, "_nid").unwrap_or_else(|| v8::undefined(scope).into());
+            let nid = crate::dom_wrapper::dom_node_nid_val(scope, this);
             let prev_val = ops_obj(scope, global)
                 .and_then(|ops| call_method(scope, ops, "op_get_live_value", &[nid]))
                 .filter(|x| !x.is_null() && !x.is_undefined())

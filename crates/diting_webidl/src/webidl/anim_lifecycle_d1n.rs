@@ -371,7 +371,7 @@ webidl_cb!(fn cb_anim_iter_timer(scope, args) {
     let Some(tracked) = st_map(scope, state, ST_ANIM_TRACKED) else {
         return;
     };
-    let Some(nid) = get_prop(scope, el, "_nid") else {
+    let Some(nid) = crate::dom_wrapper::dom_node_nid_opt(scope, el) else {
         return;
     };
     let cur = tracked.get(scope, nid);
@@ -429,7 +429,7 @@ webidl_cb!(fn cb_anim_end_timer(scope, args) {
     let Some(tracked) = st_map(scope, state, ST_ANIM_TRACKED) else {
         return;
     };
-    let Some(nid) = get_prop(scope, el, "_nid") else {
+    let Some(nid) = crate::dom_wrapper::dom_node_nid_opt(scope, el) else {
         return;
     };
     let cur = tracked.get(scope, nid);
@@ -470,7 +470,7 @@ fn start_animation(
     set_prop(scope, entry, "iterTimer", null_v);
     if let (Some(tracked), Some(nid)) = (
         st_map(scope, state, ST_ANIM_TRACKED),
-        get_prop(scope, el, "_nid"),
+        crate::dom_wrapper::dom_node_nid_opt(scope, el),
     ) {
         let _ = tracked.set(scope, nid, entry.into());
     }
@@ -527,7 +527,7 @@ fn animation_check_one(
     let Some(tracked) = st_map(scope, state, ST_ANIM_TRACKED) else {
         return;
     };
-    let Some(nid) = get_prop(scope, el, "_nid") else {
+    let Some(nid) = crate::dom_wrapper::dom_node_nid_opt(scope, el) else {
         return;
     };
     let existing = tracked.get(scope, nid).and_then(as_obj);
@@ -757,7 +757,9 @@ pub(super) fn animation_check_in(
                 .unwrap_or(0)
         };
         if !solo {
-            if let Some(rnid_i) = get_prop(tc, root, "_nid").and_then(|v| v.int32_value(tc)) {
+            if let Some(rnid_i) =
+                crate::dom_wrapper::dom_node_nid_opt(tc, root).and_then(|v| v.int32_value(tc))
+            {
                 let has_elem_child =
                     crate::dom_direct::with_dom_tree_ref(tc, |h| h.element_nav(rnid_i, 3))
                         .unwrap_or(1)
@@ -772,7 +774,13 @@ pub(super) fn animation_check_in(
                                     break;
                                 }
                                 let nv = v8::Integer::new(tc, id);
-                                if let Some(el) = call_global(tc, global, "_wrapEl", &[nv.into()]) {
+                                if let Some(el) = crate::webidl::dom_wrap_sel_d1h::wrap_el_val_fast(
+                                    tc,
+                                    global,
+                                    nv.into(),
+                                )
+                                .map::<Local<v8::Value>, _>(Into::into)
+                                {
                                     if !el.is_null_or_undefined() {
                                         walk.set_index(tc, wlen, el);
                                         wlen += 1;

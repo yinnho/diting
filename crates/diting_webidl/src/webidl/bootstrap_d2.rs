@@ -22,7 +22,7 @@ use super::svg_values_d1q::svg_throw_type;
 use super::v8_util::webidl_cb;
 
 crate::webidl::v8_util::ext_refs!(=>
-    cb_epoch_now, cb_epoch_set, cb_dom_raw, cb_dom_checked, cb_fn_to_string,
+    cb_dom_raw, cb_dom_checked, cb_fn_to_string,
     cb_mark_native, cb_mark_native_proto, cb_def_fn, cb_hide_own_fn, cb_acc_fn, cb_acc_get,
     cb_acc_set, cb_acc_ro_fn, cb_acc_ro_get, cb_dom_deferred_fn, cb_window_has_instance,
     cb_report_error_or_reorder,
@@ -46,94 +46,29 @@ crate::webidl::v8_util::ext_refs!(=>
 
 const BS_SLOT_KEY: &str = "__diting_bs_slot";
 
-fn get_bs_state<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-) -> Option<Local<'s, v8::Array>> {
-    let slot_v = get_prop(scope, global, BS_SLOT_KEY)?;
-    read_patch_slot(scope, slot_v).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-}
-
 pub(crate) fn current_mutation_epoch(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
 ) -> f64 {
-    let host_ep =
-        crate::dom_host::with_dom_host_ref(scope, |h| h.mutation_epoch()).unwrap_or(0) as f64;
-    if let Some(st) = get_bs_state(scope, global) {
-        if let Some(n) = st
-            .get_index(scope, 1)
-            .and_then(|v| v.number_value(scope))
-            .filter(|n| !n.is_nan())
-        {
-            return n + host_ep;
-        }
+    if let Some(ep) = crate::dom_host::with_dom_host_ref(scope, |h| h.mutation_epoch()) {
+        return ep as f64;
     }
-    let fallback = get_prop(scope, global, "_ditingMutationEpoch")
-        .and_then(|v| v.number_value(scope))
-        .filter(|n| !n.is_nan())
-        .unwrap_or(0.0);
-    fallback
+    crate::realm_state::with_active_realm_ref(scope, |r| r.fallback_mutation_epoch.get())
+        .unwrap_or(0) as f64
 }
 
-pub(crate) fn bump_mutation_epoch(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
+pub(crate) fn bump_mutation_epoch(
+    scope: &mut v8::PinScope<'_, '_>,
+    _global: Local<'_, v8::Object>,
+) {
     if crate::dom_host::with_dom_host_ref(scope, |h| h.bump_mutation_epoch()).is_some() {
         return;
     }
-    if let Some(st) = get_bs_state(scope, global) {
-        let cur = st
-            .get_index(scope, 1)
-            .and_then(|v| v.number_value(scope))
-            .filter(|n| !n.is_nan())
-            .unwrap_or(0.0);
-        let nv = v8::Number::new(scope, cur + 1.0);
-        st.set_index(scope, 1, nv.into());
-    } else if let Some(cur_v) = get_prop(scope, global, "_ditingMutationEpoch") {
-        let cur = cur_v
-            .number_value(scope)
-            .filter(|n| !n.is_nan())
-            .unwrap_or(0.0);
-        let nv = v8::Number::new(scope, cur + 1.0);
-        set_prop(scope, global, "_ditingMutationEpoch", nv.into());
-    }
+    let _ = crate::realm_state::with_active_realm_ref(scope, |r| {
+        r.fallback_mutation_epoch
+            .set(r.fallback_mutation_epoch.get().wrapping_add(1));
+    });
 }
-
-webidl_cb!(fn cb_epoch_now(scope, args, mut rv) {
-    let host_ep = crate::dom_host::with_dom_host_ref(scope, |h| h.mutation_epoch());
-    if let Some(st) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
-        if let Some(ev) = st.get_index(scope, 1) {
-            if let (Some(h), Some(base)) = (host_ep, ev.number_value(scope).filter(|n| !n.is_nan()))
-            {
-                rv.set(v8::Number::new(scope, base + h as f64).into());
-                return;
-            }
-            rv.set(ev);
-            return;
-        }
-    }
-    rv.set(v8::Number::new(scope, host_ep.unwrap_or(0) as f64).into());
-});
-
-webidl_cb!(fn cb_epoch_set(scope, args) {
-    if let Some(st) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
-        let val = args.get(0);
-        if val.is_number() {
-            if let (Some(h), Some(want)) = (
-                crate::dom_host::with_dom_host_ref(scope, |h| h.mutation_epoch()),
-                val.number_value(scope),
-            ) {
-                let adj = v8::Number::new(scope, want - h as f64);
-                st.set_index(scope, 1, adj.into());
-                return;
-            }
-        }
-        st.set_index(scope, 1, val);
-    }
-});
 
 fn is_dom_mutation_cmd(cmd: &str) -> bool {
     matches!(
@@ -887,31 +822,6 @@ pub fn install_bootstrap(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
 
     // _OPS, _ditingEpochNow, _ditingMutationEpoch, _domRaw, __diting_domRaw, _dom
     install_hidden_val(scope, global, "_OPS", ops);
-    if let Some(en) = make_native_fn(scope, cb_epoch_now, "_ditingEpochNow", 0, Some(slot)) {
-        install_hidden_val(scope, global, "_ditingEpochNow", en.into());
-    }
-    if let (Some(eg), Some(es)) = (
-        make_native_fn(
-            scope,
-            cb_epoch_now,
-            "get _ditingMutationEpoch",
-            0,
-            Some(slot),
-        ),
-        make_native_fn(
-            scope,
-            cb_epoch_set,
-            "set _ditingMutationEpoch",
-            1,
-            Some(slot),
-        ),
-    ) {
-        let mut ed = PropertyDescriptor::new_from_get_set(eg.into(), es.into());
-        ed.set_enumerable(false);
-        ed.set_configurable(true);
-        let ek: Local<Name> = v8_str(scope, "_ditingMutationEpoch").into();
-        let _ = global.define_property(scope, ek, &ed);
-    }
     if let Some(dr) = make_native_fn(scope, cb_dom_raw, "_domRaw", 3, Some(slot)) {
         set_prop(scope, global, "__diting_domRaw", dr.into());
         install_hidden_val(scope, global, "_domRaw", dr.into());

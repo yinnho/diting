@@ -92,7 +92,7 @@ fn fire_trans_start(
     let Some(tracked) = st_map(scope, state, ST_TRANS_TRACKED) else {
         return;
     };
-    let Some(nid) = get_prop(scope, el, "_nid") else {
+    let Some(nid) = crate::dom_wrapper::dom_node_nid_opt(scope, el) else {
         return;
     };
     if !tracked
@@ -149,7 +149,7 @@ webidl_cb!(fn cb_trans_end_timer(scope, args) {
     let Some(tracked) = st_map(scope, state, ST_TRANS_TRACKED) else {
         return;
     };
-    let Some(nid) = get_prop(scope, el, "_nid") else {
+    let Some(nid) = crate::dom_wrapper::dom_node_nid_opt(scope, el) else {
         return;
     };
     if !tracked
@@ -187,7 +187,7 @@ fn arm_transition_events(
     let Some(tracked) = st_map(scope, state, ST_TRANS_TRACKED) else {
         return;
     };
-    let Some(nid) = get_prop(scope, el, "_nid") else {
+    let Some(nid) = crate::dom_wrapper::dom_node_nid_opt(scope, el) else {
         return;
     };
     let (tr, timers) = if let Some(existing) = tracked.get(scope, nid).and_then(as_obj) {
@@ -258,7 +258,7 @@ pub(super) fn transition_check_one(
     if prop_i32(scope, el, "nodeType") != Some(1) {
         return;
     }
-    let Some(nid) = get_prop(scope, el, "_nid").filter(|v| !v.is_null_or_undefined()) else {
+    let Some(nid) = crate::dom_wrapper::dom_node_nid_opt(scope, el) else {
         return;
     };
     if !node_in_document(scope, global, el.into()) {

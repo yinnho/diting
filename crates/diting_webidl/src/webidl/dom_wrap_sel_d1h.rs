@@ -727,7 +727,61 @@ pub(crate) fn wrap_nid_fast<'s>(
     {
         return wrap_impl(scope, global, state, nid_v);
     }
-    call_global(scope, global, "_wrap", &[nid_v]).unwrap_or_else(|| v8::null(scope).into())
+    v8::null(scope).into()
+}
+
+/// Direct Rust entry point to wrap an existing element node ID without
+/// crossing V8's `_wrapEl` callback trampoline.
+#[inline]
+pub(crate) fn wrap_el_nid_fast<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    nid_i32: i32,
+) -> Option<Local<'s, v8::Object>> {
+    if nid_i32 < 0 {
+        return None;
+    }
+    if let Some(hit) = wrapper_get_fast(scope, nid_i32) {
+        return Some(hit);
+    }
+    let ws_pk = wrap_state_priv_key(scope);
+    let state = global
+        .get_private(scope, ws_pk)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let meta = crate::dom_direct::with_dom_tree_ref(scope, |h| h.wrap_meta(nid_i32))?;
+    let n = wrap_elem_from_meta(scope, global, state, nid_i32, &meta)?;
+    wrapper_birth(scope, nid_i32, n);
+    Some(n)
+}
+
+/// Direct Rust entry point wrapping a V8 nid value (replaces `call_global(..., "_wrap", &[nid_v])`).
+#[inline]
+pub(crate) fn wrap_val_fast<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    nid_v: Local<'_, v8::Value>,
+) -> Local<'s, v8::Value> {
+    if is_invalid_nid(scope, nid_v) {
+        return v8::null(scope).into();
+    }
+    let Some(nid_i32) = nid_v.int32_value(scope).filter(|&n| n >= 0) else {
+        return v8::null(scope).into();
+    };
+    wrap_nid_fast(scope, global, nid_i32)
+}
+
+/// Direct Rust entry point wrapping a V8 element nid value (replaces `call_global(..., "_wrapEl", &[nid_v])`).
+#[inline]
+pub(crate) fn wrap_el_val_fast<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    nid_v: Local<'_, v8::Value>,
+) -> Option<Local<'s, v8::Object>> {
+    if is_invalid_nid(scope, nid_v) {
+        return None;
+    }
+    let nid_i32 = nid_v.int32_value(scope).filter(|&n| n >= 0)?;
+    wrap_el_nid_fast(scope, global, nid_i32)
 }
 
 /// Direct Rust entry point for brand-new HTML elements (`document.createElement`
@@ -775,9 +829,7 @@ pub(crate) fn wrap_new_html_elem_direct_ex<'s>(
         )
         .unwrap_or_else(|| v8::null(scope).into());
     }
-    let nid_v: Local<v8::Value> = v8::Integer::new(scope, nid_i32).into();
-    call_global(scope, global, "_wrapEl", &[nid_v, lower_v.into()])
-        .unwrap_or_else(|| v8::null(scope).into())
+    v8::null(scope).into()
 }
 
 #[inline]

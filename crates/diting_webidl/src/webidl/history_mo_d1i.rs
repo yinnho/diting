@@ -779,12 +779,11 @@ webidl_cb!(fn cb_mo_observe(scope, args) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let target_v = args.get(0);
     let target_nid = as_obj(target_v).and_then(|o| {
-        get_prop(scope, o, "_nid")
-            .filter(|v| v.is_number())
+        crate::dom_wrapper::dom_node_nid_opt(scope, o)
             .or_else(|| {
                 let root = prop_obj(scope, o, "_root")?;
                 if prop_bool(scope, root, "_isIframeDocRoot") {
-                    get_prop(scope, root, "_nid").filter(|v| v.is_number())
+                    crate::dom_wrapper::dom_node_nid_opt(scope, root)
                 } else {
                     None
                 }

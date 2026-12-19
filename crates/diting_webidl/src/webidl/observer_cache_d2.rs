@@ -55,7 +55,7 @@ pub(crate) fn mo_build_records_impl<'s>(
             let ty = get_prop(scope, p, "type").unwrap_or_else(|| v8::undefined(scope).into());
             set_prop(scope, init, "type", ty);
             let tgt = get_prop(scope, p, "target")
-                .and_then(|nid| call_global(scope, global, "_wrap", &[nid]))
+                .map(|nid| crate::webidl::dom_wrap_sel_d1h::wrap_val_fast(scope, global, nid))
                 .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
                 .unwrap_or_else(|| v8::null(scope).into());
             set_prop(scope, init, "target", tgt);
@@ -68,11 +68,11 @@ pub(crate) fn mo_build_records_impl<'s>(
                 {
                     for ai in 0..arr.length() {
                         if let Some(nid) = arr.get_index(scope, ai) {
-                            if let Some(w) = call_global(scope, global, "_wrap", &[nid]) {
-                                if !w.is_null_or_undefined() && w.boolean_value(scope) {
-                                    wrapped.set_index(scope, wi, w);
-                                    wi += 1;
-                                }
+                            let w =
+                                crate::webidl::dom_wrap_sel_d1h::wrap_val_fast(scope, global, nid);
+                            if !w.is_null_or_undefined() && w.boolean_value(scope) {
+                                wrapped.set_index(scope, wi, w);
+                                wi += 1;
                             }
                         }
                     }
@@ -99,7 +99,7 @@ pub(crate) fn mo_build_records_impl<'s>(
             for (src_k, dst_k) in [("prev", "previousSibling"), ("next", "nextSibling")] {
                 let sib = get_prop(scope, p, src_k)
                     .filter(|v| !v.is_null_or_undefined())
-                    .and_then(|nid| call_global(scope, global, "_wrap", &[nid]))
+                    .map(|nid| crate::webidl::dom_wrap_sel_d1h::wrap_val_fast(scope, global, nid))
                     .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
                     .unwrap_or_else(|| v8::null(scope).into());
                 set_prop(scope, init, dst_k, sib);

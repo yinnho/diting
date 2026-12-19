@@ -42,7 +42,7 @@ pub(crate) fn collect_form_associated_controls<'s>(
     selector: &str,
 ) -> Local<'s, v8::Array> {
     let form = super::dispatch::unwrap_platform_proxy(scope, form).unwrap_or(form);
-    let form_nid = prop_i32(scope, form, "_nid");
+    let form_nid = crate::dom_wrapper::dom_node_nid(scope, form);
     // Guard against re-entrant `_formNamedProxy` lookups on this form while
     // collecting its associated controls (e.g. `ShadowRoot.getElementById` or
     // custom element getters touching the form wrapper during traversal).
@@ -86,7 +86,7 @@ pub(crate) fn collect_form_associated_controls<'s>(
             true
         } else if let (Some(fnid), Ok(owner_obj)) = (form_nid, Local::<v8::Object>::try_from(owner))
         {
-            prop_i32(scope, owner_obj, "_nid") == Some(fnid)
+            crate::dom_wrapper::dom_node_nid(scope, owner_obj) == Some(fnid)
         } else {
             false
         };
@@ -343,8 +343,8 @@ impl Drop for FormPxGuard {
 }
 
 use super::v8_util::{
-    as_arr, as_obj, idx_obj, parse_array_index as parse_form_idx, prop_bool, prop_fn, prop_i32,
-    prop_obj, prop_str_lossy, prop_to_str, prop_u32, set_prop_str, webidl_cb,
+    as_arr, as_obj, idx_obj, parse_array_index as parse_form_idx, prop_bool, prop_fn, prop_obj,
+    prop_str_lossy, prop_to_str, prop_u32, set_prop_str, webidl_cb,
 };
 
 fn form_named_lookup<'s>(
@@ -385,11 +385,12 @@ fn form_named_lookup<'s>(
                 .filter(|v| !v.is_null_or_undefined() && v.is_object())
             {
                 if let Some(po) = as_obj(past) {
-                    let fnid = prop_i32(scope, target, "_nid");
+                    let fnid = crate::dom_wrapper::dom_node_nid(scope, target);
                     let pf = prop_obj(scope, po, "form");
                     let same = pf.is_some_and(|f| {
                         f.strict_equals(target.into())
-                            || (fnid.is_some() && prop_i32(scope, f, "_nid") == fnid)
+                            || (fnid.is_some()
+                                && crate::dom_wrapper::dom_node_nid(scope, f) == fnid)
                     });
                     if same {
                         return Some(past);
@@ -411,7 +412,7 @@ webidl_cb!(fn cb_form_px_get(scope, args, mut rv) {
     if prop.is_string() {
         let ks = prop.to_rust_string_lossy(scope);
         if let Some(idx) = parse_form_idx(&ks) {
-            let fnid = prop_i32(scope, target, "_nid");
+            let fnid = crate::dom_wrapper::dom_node_nid(scope, target);
             if let Some(_guard) = FormPxGuard::enter(fnid) {
                 if let Some(els) = prop_obj(scope, target, "elements") {
                     let len = prop_u32(scope, els, "length").unwrap_or(0);
@@ -429,7 +430,7 @@ webidl_cb!(fn cb_form_px_get(scope, args, mut rv) {
             .and_then(|k| target.has_own_property(scope, k.into()))
             .unwrap_or(false);
         if !has_own && !ks.starts_with('_') {
-            let fnid = prop_i32(scope, target, "_nid");
+            let fnid = crate::dom_wrapper::dom_node_nid(scope, target);
             if let Some(_guard) = FormPxGuard::enter(fnid) {
                 if let Some(ni) = form_named_lookup(scope, target, prop, true) {
                     rv.set(ni);
@@ -459,7 +460,7 @@ webidl_cb!(fn cb_form_px_has(scope, args, mut rv) {
         return;
     }
     let ks = prop.to_rust_string_lossy(scope);
-    let fnid = prop_i32(scope, target, "_nid");
+    let fnid = crate::dom_wrapper::dom_node_nid(scope, target);
     let Some(_guard) = FormPxGuard::enter(fnid) else {
         rv.set_bool(false);
         return;
@@ -486,7 +487,7 @@ webidl_cb!(fn cb_form_px_gopd(scope, args, mut rv) {
     let global = scope.get_current_context().global(scope);
     if prop.is_string() {
         let ks = prop.to_rust_string_lossy(scope);
-        let fnid = prop_i32(scope, target, "_nid");
+        let fnid = crate::dom_wrapper::dom_node_nid(scope, target);
         if let Some(idx) = parse_form_idx(&ks) {
             if let Some(_guard) = FormPxGuard::enter(fnid) {
                 if let Some(els) = prop_obj(scope, target, "elements") {
@@ -562,7 +563,7 @@ fn form_is_supported_prop(
         return false;
     }
     let ks = prop.to_rust_string_lossy(scope);
-    let fnid = prop_i32(scope, target, "_nid");
+    let fnid = crate::dom_wrapper::dom_node_nid(scope, target);
     if let Some(idx) = parse_form_idx(&ks) {
         let len = FormPxGuard::enter(fnid)
             .and_then(|_| get_prop(scope, target, "elements"))
@@ -668,7 +669,7 @@ webidl_cb!(fn cb_form_px_ownkeys(scope, args, mut rv) {
     let out = v8::Array::new(scope, 0);
     let mut n = 0u32;
     let mut seen = std::collections::HashSet::<String>::new();
-    let fnid = prop_i32(scope, target, "_nid");
+    let fnid = crate::dom_wrapper::dom_node_nid(scope, target);
     if let Some(_guard) = FormPxGuard::enter(fnid) {
         if let Some(els) = prop_obj(scope, target, "elements") {
             let len = prop_u32(scope, els, "length").unwrap_or(0);

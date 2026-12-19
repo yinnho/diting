@@ -697,9 +697,7 @@ fn mark_script_blocked(
 ) {
     set_prop_bool(scope, script, "_ditingScriptStarted", true);
     if let Some(nid_i) = crate::dom_wrapper::dom_node_nid_unwrapped(scope, script).or_else(|| {
-        get_prop(scope, script, "_nid")
-            .filter(|v| v.is_number())
-            .and_then(|v| v.int32_value(scope))
+        crate::dom_wrapper::dom_node_nid_opt(scope, script).and_then(|v| v.int32_value(scope))
     }) {
         let _ = crate::dom_host::with_dom_host_ref(scope, |h| h.mark_script_started(nid_i));
     }

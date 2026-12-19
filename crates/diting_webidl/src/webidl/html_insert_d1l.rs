@@ -364,7 +364,7 @@ fn parse_html_nodes<'s>(
     let Some(content) = prop_obj(scope, tpl, "content") else {
         return Vec::new();
     };
-    if let Some(cnid) = get_prop(scope, content, "_nid") {
+    if let Some(cnid) = crate::dom_wrapper::dom_node_nid_opt(scope, content) {
         if super::bootstrap_d2::check_dom_numeric_arg_val(scope, cnid) {
             if let Some(cnid_i) = cnid.int32_value(scope) {
                 let _ = crate::dom_host::with_dom_host_ref(scope, |h| {

@@ -945,10 +945,10 @@ webidl_cb!(fn cb_el_style_get(scope, args, mut rv) {
         return;
     }
     let global = scope.get_current_context().global(scope);
-    if let Some(decl) = call_global(scope, global, "_newCssDecl", &[this.into()]) {
-        if let Some(prox) = call_global(scope, global, "_styleProxy", &[decl]) {
-            def_own_hidden(scope, this, "_style", prox);
-            rv.set(prox);
+    if let Some(decl) = super::css_decl_d1h::create_decl_raw(scope, global, Some(this.into())) {
+        if let Some(prox) = super::css_dom_d1e::wrap_style_proxy_direct(scope, global, decl) {
+            def_own_hidden(scope, this, "_style", prox.into());
+            rv.set(prox.into());
         }
     }
 });

@@ -110,7 +110,7 @@ pub(super) fn root_scroll_xy(
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .and_then(|doc| get_prop(scope, doc, "documentElement"))
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|root| get_prop(scope, root, "_nid"))
+        .and_then(|root| crate::dom_wrapper::dom_node_nid_opt(scope, root))
         .filter(|v| !v.is_null_or_undefined())
         .and_then(|v| v.int32_value(scope))
         .unwrap_or(0);

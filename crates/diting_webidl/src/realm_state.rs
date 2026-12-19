@@ -7,7 +7,7 @@
 //! `DomHost`, and worker/worklet registries.
 
 use std::any::Any;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use diting_runtime::vm::{
@@ -33,6 +33,7 @@ pub struct WebidlRealmState {
     pub(crate) headers_iters: RefCell<NativeArena<HeadersIterState>>,
     pub(crate) urls: RefCell<NativeArena<UrlComponents>>,
     pub(crate) css_decls: RefCell<NativeArena<CssDeclState>>,
+    pub(crate) fallback_mutation_epoch: Cell<u64>,
     pub(crate) worker_modules: RefCell<Option<Rc<RefCell<WorkerModuleRegistry>>>>,
     pub(crate) worklets: RefCell<Option<Rc<RefCell<WorkletRegistry>>>>,
 }
@@ -53,6 +54,7 @@ impl WebidlRealmState {
             headers_iters: RefCell::new(NativeArena::new()),
             urls: RefCell::new(NativeArena::new()),
             css_decls: RefCell::new(NativeArena::new()),
+            fallback_mutation_epoch: Cell::new(0),
             worker_modules: RefCell::new(None),
             worklets: RefCell::new(None),
         }

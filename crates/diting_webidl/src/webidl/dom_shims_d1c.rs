@@ -323,10 +323,7 @@ webidl_cb!(fn cb_mirror_select_label(scope, args) {
     };
     let global = scope.get_current_context().global(scope);
     bump_mutation_epoch(scope, global);
-    let nid_i = crate::dom_wrapper::dom_node_nid_unwrapped(scope, sel).or_else(|| {
-        let nk = istr(scope, b"_nid");
-        sel.get(scope, nk.into()).and_then(|v| v.int32_value(scope))
-    });
+    let nid_i = crate::dom_wrapper::dom_node_nid(scope, sel);
     if let Some(nid_i) = nid_i {
         let _ = crate::dom_host::with_dom_host_ref(scope, |h| h.set_live_value(nid_i, &label));
     }
@@ -485,14 +482,9 @@ pub fn install_scan_bridge(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
 webidl_cb!(fn cb_hover_active_bridge(scope, args) {
     let is_active = args.data().int32_value(scope).unwrap_or(0) != 0;
     let cmd = if is_active { "set_active" } else { "set_hover" };
-    let nk = istr(scope, b"_nid");
     let nid_of = |sc: &mut v8::PinScope<'_, '_>, v: Local<v8::Value>| -> Option<String> {
         let o = as_obj(v)?;
-        let nid = o.get(sc, nk.into())?;
-        if nid.is_undefined() {
-            return None;
-        }
-        Some(nid.to_string(sc)?.to_rust_string_lossy(sc))
+        crate::dom_wrapper::dom_node_nid(sc, o).map(|n| n.to_string())
     };
     let call_pair = if let Some(nid) = nid_of(scope, args.get(1)) {
         Some((nid, "1"))

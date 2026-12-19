@@ -394,7 +394,7 @@ webidl_cb!(pub(super) fn cb_doc_impl_mth(scope, args, mut rv) {
                         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                         .and_then(|c| o.instance_of(scope, c))
                         .unwrap_or(false);
-                    is_inst && get_prop(scope, *o, "_nid").is_some_and(|v| v.is_number())
+                    is_inst && crate::dom_wrapper::dom_node_nid(scope, *o).is_some()
                 });
                 if valid_dt.is_none() {
                     super::convert::throw_type_error(

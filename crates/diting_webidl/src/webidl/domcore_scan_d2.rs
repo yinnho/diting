@@ -245,7 +245,7 @@ pub(crate) fn register_iframes_in_host(
             if let Some(nid_v) = f_arr.get_index(scope, i) {
                 let nv = v8::Number::new(scope, nid_v.number_value(scope).unwrap_or(f64::NAN));
                 if let Some(f) =
-                    call_global(scope, global, "_wrapEl", &[nv.into()]).and_then(as_obj)
+                    crate::webidl::dom_wrap_sel_d1h::wrap_el_val_fast(scope, global, nv.into())
                 {
                     frames.push(f);
                 }
@@ -310,7 +310,7 @@ fn prepare_iframe_inserted_scripts(
         let n = nv.number_value(scope).unwrap_or(0.0);
         let num_v = v8::Number::new(scope, n);
         if let Some(script) =
-            call_global(scope, global, "_wrapEl", &[num_v.into()]).and_then(as_obj)
+            crate::webidl::dom_wrap_sel_d1h::wrap_el_val_fast(scope, global, num_v.into())
         {
             super::iframe_scripts_d1l::prepare_iframe_dynamic_script(scope, global, script);
         }
