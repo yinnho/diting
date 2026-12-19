@@ -507,68 +507,9 @@ fn get_or_create_iframe_scope_proxy<'s>(
     if let Some(existing) = wm_get(scope, wm, win.into()).and_then(as_obj) {
         return Some(existing);
     }
-    let factory = match prop_fn(scope, global, "__diting_mkIframeScopeProxy") {
-        Some(f) => f,
-        None => {
-            let fc = prop_fn(scope, global, "Function")?;
-            let src = r#"
-                const objProto = Object.prototype;
-                const getOwnDesc = Object.getOwnPropertyDescriptor;
-                const proto = Object.getPrototypeOf(win);
-                return new Proxy(win, {
-                    has(t, k) {
-                        const d = getOwnDesc(t, k);
-                        if (d && !d.configurable) return true;
-                        if (k === 'eval') return false;
-                        if (typeof k === 'symbol' || k in objProto) {
-                            return d !== undefined;
-                        }
-                        if (!Reflect.has(t, k)) return false;
-                        if (k === 'addEventListener' || k === 'removeEventListener' || k === 'dispatchEvent' || k === 'localStorage' || k === 'sessionStorage') {
-                            return true;
-                        }
-                        return !(k in host) || Reflect.get(t, k, t) !== host[k];
-                    },
-                    get(t, k) {
-                        if (k === 'window' || k === 'self' || k === 'frames' || k === 'globalThis') {
-                            return et;
-                        }
-                        const v = Reflect.get(t, k, t);
-                        if (typeof v === 'function' && proto && (k in proto) && !(k in objProto)) {
-                            if (k === 'addEventListener' || k === 'removeEventListener' || k === 'dispatchEvent') {
-                                return v.bind(et);
-                            }
-                            return v.bind(t);
-                        }
-                        return v;
-                    },
-                    set(t, k, v) {
-                        return Reflect.set(t, k, v, t);
-                    }
-                });
-            "#;
-            let params: [Local<v8::Value>; 4] = [
-                v8_str(scope, "win").into(),
-                v8_str(scope, "host").into(),
-                v8_str(scope, "et").into(),
-                v8_str(scope, src).into(),
-            ];
-            let f = diting_runtime::vm::with_internal_codegen_allowed(scope, |s| {
-                fc.new_instance(s, &params)
-                    .and_then(|o| as_fn(Local::<v8::Value>::from(o)))
-            })?;
-            install_hidden_val(scope, global, "__diting_mkIframeScopeProxy", f.into());
-            f
-        }
-    };
     let win_et = event_target_for_iframe_win(scope, global, win);
-    let proxy = factory
-        .call(
-            scope,
-            global.into(),
-            &[win.into(), global.into(), win_et.into()],
-        )
-        .and_then(as_obj)?;
+    let proxy =
+        super::iframe_win_native_d1n::make_iframe_scope_proxy_native(scope, global, win, win_et)?;
     wm_set(scope, wm, win.into(), proxy.into());
     Some(proxy)
 }

@@ -8,9 +8,12 @@ use super::finalize_window::{
 };
 use super::iframe_doc_d1n::install_iframe_doc_and_xo;
 use super::iframe_nav_d1n::{make_frame_history, make_frame_location};
+use super::iframe_win_native_d1n::{
+    cb_aria_qsa, install_iframe_globals_native, make_iframe_doc_ctor_proxy, wrap_iframe_fn_native,
+};
 use super::v8_util::{
-    as_arr, as_fn, as_obj, idx_arr, idx_fn, idx_i32, idx_obj, idx_str_lossy, prop_arr, prop_fn,
-    prop_obj, set_prop_bool, set_prop_i32, set_prop_str, webidl_cb,
+    as_arr, as_obj, idx_fn, idx_i32, idx_obj, idx_str_lossy, prop_arr, prop_fn, prop_obj,
+    set_prop_bool, set_prop_i32, set_prop_str, webidl_cb,
 };
 use super::value_families::{build_iface, call_method, seal_iface};
 use v8::{Local, PropertyAttribute};
@@ -18,7 +21,7 @@ use v8::{Local, PropertyAttribute};
 crate::webidl::v8_util::ext_refs!(=>
     cb_iframe_win_ctor, cb_iframe_win_vp, cb_iframe_win_eval, cb_iframe_win_function,
     cb_iframe_win_forced_get, cb_iframe_win_on_get, cb_iframe_win_on_set, cb_iframe_win_method,
-    cb_post_msg_microtask, cb_iframe_blank_load, cb_iframe_blank_reset,
+    cb_post_msg_microtask, cb_iframe_blank_load, cb_iframe_blank_reset, cb_aria_qsa,
 );
 
 webidl_cb!(fn cb_iframe_win_vp(scope, global, args, mut rv) {
@@ -42,210 +45,6 @@ webidl_cb!(fn cb_iframe_win_vp(scope, global, args, mut rv) {
         }
     }
 });
-
-fn get_or_create_iframe_fn_wrapper<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-) -> Option<Local<'s, v8::Function>> {
-    if let Some(f) = prop_fn(scope, global, "__diting_wrapIframeFn") {
-        return Some(f);
-    }
-    let fc = prop_fn(scope, global, "Function")?;
-    let src = r#"
-        const hasOwn = Object.prototype.hasOwnProperty;
-        const getDesc = Object.getOwnPropertyDescriptor;
-        const defProp = Object.defineProperty;
-        const setProto = Object.setPrototypeOf;
-        const ownKeys = Reflect.ownKeys;
-        const hasProto = hasOwn.call(hostFn, 'prototype');
-        const isProxyCtor = hostFn === hostGlobal.Proxy;
-        let shadow;
-        if (hasProto) {
-            shadow = function() {};
-            const pd = getDesc(hostFn, 'prototype');
-            if (pd && 'value' in pd) {
-                try {
-                    defProp(shadow, 'prototype', {
-                        value: pd.value,
-                        writable: !!pd.writable,
-                        enumerable: false,
-                        configurable: false,
-                    });
-                } catch (_) {
-                    shadow.prototype = pd.value;
-                }
-            }
-        } else if (isProxyCtor) {
-            shadow = (function() {}).bind();
-        } else {
-            shadow = () => {};
-        }
-        const nd = getDesc(hostFn, 'name');
-        if (nd && 'value' in nd) {
-            try { defProp(shadow, 'name', { value: nd.value, writable: false, enumerable: false, configurable: true }); } catch (_) {}
-        }
-        const ld = getDesc(hostFn, 'length');
-        if (ld && 'value' in ld) {
-            try { defProp(shadow, 'length', { value: ld.value, writable: false, enumerable: false, configurable: true }); } catch (_) {}
-        }
-        // Mirror own static properties (e.g. Symbol.iterator / Symbol.toStringTag,
-        // Array.isArray, Object.defineProperty) onto `shadow` so own-property
-        // checks like core-js `hasOwn(Symbol, 'iterator')` succeed instead of
-        // minting a synthetic well-known symbol and mutating the shared parent
-        // `%MapIteratorPrototype%` / `%ArrayIteratorPrototype%`.
-        const keys = ownKeys(hostFn);
-        for (let i = 0; i < keys.length; i++) {
-            const k = keys[i];
-            if (k === 'prototype' || k === 'name' || k === 'length' || k === 'arguments' || k === 'caller') continue;
-            const d = getDesc(hostFn, k);
-            if (d) {
-                try { defProp(shadow, k, d); } catch (_) {}
-            }
-        }
-        setProto(shadow, hostFn);
-        let p;
-        const traps = {
-            apply(t, thisArg, argList) {
-                return Reflect.apply(hostFn, thisArg === win ? hostGlobal : thisArg, argList);
-            },
-        };
-        if (hasProto || isProxyCtor) {
-            traps.construct = function(t, argList, newTarget) {
-                return Reflect.construct(hostFn, argList, newTarget === p ? hostFn : newTarget);
-            };
-        }
-        p = new Proxy(shadow, traps);
-        let wm = hostGlobal.__diting_fnRealmWin;
-        if (!wm) {
-            wm = new WeakMap();
-            try { defProp(hostGlobal, '__diting_fnRealmWin', { value: wm, writable: true, enumerable: false, configurable: true }); } catch (_) {}
-        }
-        try { wm.set(p, win); wm.set(shadow, win); } catch (_) {}
-        return p;
-    "#;
-    let params: [Local<v8::Value>; 4] = [
-        v8_str(scope, "hostFn").into(),
-        v8_str(scope, "win").into(),
-        v8_str(scope, "hostGlobal").into(),
-        v8_str(scope, src).into(),
-    ];
-    let f = diting_runtime::vm::with_internal_codegen_allowed(scope, |s| {
-        fc.new_instance(s, &params)
-            .and_then(|o| as_fn(Local::<v8::Value>::from(o)))
-    })?;
-    install_hidden_val(scope, global, "__diting_wrapIframeFn", f.into());
-    Some(f)
-}
-
-fn get_or_create_iframe_globals_installer<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-) -> Option<Local<'s, v8::Function>> {
-    if let Some(f) = prop_fn(scope, global, "__diting_installIframeGlobals") {
-        return Some(f);
-    }
-    let fc = prop_fn(scope, global, "Function")?;
-    let src = r#"
-        const defProp = Object.defineProperty;
-        const hostTpl = hostGlobal.HTMLTemplateElement;
-        const hostHtmlEl = hostGlobal.HTMLElement;
-        if (hostTpl && hostTpl.prototype && hostHtmlEl && hostHtmlEl.prototype) {
-            const childProto = Object.create(hostHtmlEl.prototype);
-            const tkeys = Reflect.ownKeys(hostTpl.prototype);
-            for (let i = 0; i < tkeys.length; i++) {
-                const tk = tkeys[i];
-                if (tk === 'constructor') continue;
-                const td = Object.getOwnPropertyDescriptor(hostTpl.prototype, tk);
-                if (td) { try { defProp(childProto, tk, td); } catch (_) {} }
-            }
-            const childCtor = function HTMLTemplateElement() {
-                throw new TypeError('Illegal constructor');
-            };
-            try {
-                defProp(childCtor, '_isChildRealmCtor', { value: true, writable: false, enumerable: false, configurable: false });
-                defProp(childProto, 'constructor', { value: childCtor, writable: true, enumerable: false, configurable: true });
-                defProp(childCtor, 'prototype', { value: childProto, writable: false, enumerable: false, configurable: false });
-                defProp(win, 'HTMLTemplateElement', { value: childCtor, writable: true, enumerable: false, configurable: true });
-            } catch (_) {}
-            const doc = win.document;
-            if (doc && doc._root && typeof doc._root.querySelectorAll === 'function') {
-                const tpls = doc._root.querySelectorAll('template');
-                for (let i = 0; i < tpls.length; i++) {
-                    try { Object.setPrototypeOf(tpls[i], childProto); } catch (_) {}
-                }
-            }
-        }
-        const hostDomEx = hostGlobal.DOMException;
-        if (hostDomEx && hostDomEx.prototype) {
-            const childDomExProto = Object.create(Object.getPrototypeOf(hostDomEx.prototype));
-            const pkeys = Reflect.ownKeys(hostDomEx.prototype);
-            for (let i = 0; i < pkeys.length; i++) {
-                const pk = pkeys[i];
-                if (pk === 'constructor') continue;
-                const pd = Object.getOwnPropertyDescriptor(hostDomEx.prototype, pk);
-                if (pd) { try { defProp(childDomExProto, pk, pd); } catch (_) {} }
-            }
-            const childDomExCtor = function DOMException() {
-                if (!new.target) {
-                    throw new TypeError("Failed to construct 'DOMException': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
-                }
-                const inst = Reflect.construct(hostDomEx, arguments);
-                const p = new.target === childDomExCtor
-                    ? childDomExProto
-                    : ((new.target && new.target.prototype) || childDomExProto);
-                Object.setPrototypeOf(inst, p);
-                return inst;
-            };
-            const ckeys = Reflect.ownKeys(hostDomEx);
-            for (let i = 0; i < ckeys.length; i++) {
-                const ck = ckeys[i];
-                if (ck === 'prototype' || ck === 'name' || ck === 'length' || ck === 'arguments' || ck === 'caller') continue;
-                const cd = Object.getOwnPropertyDescriptor(hostDomEx, ck);
-                if (cd) { try { defProp(childDomExCtor, ck, cd); } catch (_) {} }
-            }
-            try {
-                defProp(childDomExCtor, 'length', { value: 0, writable: false, enumerable: false, configurable: true });
-                defProp(childDomExCtor, 'name', { value: 'DOMException', writable: false, enumerable: false, configurable: true });
-                defProp(childDomExCtor, '_isChildRealmCtor', { value: true, writable: false, enumerable: false, configurable: false });
-                defProp(childDomExProto, 'constructor', { value: childDomExCtor, writable: true, enumerable: false, configurable: true });
-                defProp(childDomExCtor, 'prototype', { value: childDomExProto, writable: false, enumerable: false, configurable: false });
-                defProp(win, 'DOMException', { value: childDomExCtor, writable: true, enumerable: false, configurable: true });
-            } catch (_) {}
-        }
-        for (let i = 0; i < fg.length; i++) {
-            const entry = fg[i];
-            const k = entry[0];
-            if (k in win) continue;
-            const d = entry[1];
-            if (d && typeof d.value === 'function') {
-                const wrapped = wrapFn(d.value, win, hostGlobal);
-                try {
-                    defProp(win, k, {
-                        value: wrapped,
-                        writable: !!d.writable,
-                        enumerable: !!d.enumerable,
-                        configurable: !!d.configurable,
-                    });
-                } catch (_) {}
-            } else if (d) {
-                try { defProp(win, k, d); } catch (_) {}
-            }
-        }
-    "#;
-    let params: [Local<v8::Value>; 5] = [
-        v8_str(scope, "win").into(),
-        v8_str(scope, "hostGlobal").into(),
-        v8_str(scope, "fg").into(),
-        v8_str(scope, "wrapFn").into(),
-        v8_str(scope, src).into(),
-    ];
-    let f = diting_runtime::vm::with_internal_codegen_allowed(scope, |s| {
-        fc.new_instance(s, &params)
-            .and_then(|o| as_fn(Local::<v8::Value>::from(o)))
-    })?;
-    install_hidden_val(scope, global, "__diting_installIframeGlobals", f.into());
-    Some(f)
-}
 
 pub(super) use super::iframe_proxy_d1n::{
     eval_code_in_iframe_window, exec_script_in_iframe_window, is_iframe_win_live,
@@ -591,34 +390,11 @@ webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
     }
 
     if let Some(oc) = obj_ctor {
-        let wrap_fn = get_or_create_iframe_fn_wrapper(scope, global);
         // Copy snapshot frame globals with per-iframe function/constructor
         // isolation so iframe realm patches (e.g. Symbol.hasInstance on
         // HTMLIFrameElement / Array) never mutate or recurse into host globals.
         if let Some(fg) = prop_arr(scope, global, "__diting_frame_globals") {
-            if let (Some(installer), Some(wf)) = (
-                get_or_create_iframe_globals_installer(scope, global),
-                wrap_fn,
-            ) {
-                let _ = installer.call(
-                    scope,
-                    global.into(),
-                    &[this.into(), global.into(), fg.into(), wf.into()],
-                );
-            } else {
-                for i in 0..fg.length() {
-                    if let Some(entry) = idx_arr(scope, fg, i) {
-                        if let (Some(k), Some(d)) =
-                            (entry.get_index(scope, 0), entry.get_index(scope, 1))
-                        {
-                            if !this.has(scope, k).unwrap_or(true) {
-                                let _ =
-                                    call_method(scope, oc, "defineProperty", &[this.into(), k, d]);
-                            }
-                        }
-                    }
-                }
-            }
+            install_iframe_globals_native(scope, global, this, fg);
         }
 
         // Forced own properties
@@ -781,13 +557,10 @@ webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
                                 desc_opt = Some(nd);
                             }
                         }
-                    } else if let (Some(wf), Some(val)) = (
-                        wrap_fn,
-                        get_prop(scope, md, "value").filter(|v| v.is_function()),
-                    ) {
-                        if let Some(wrapped) =
-                            wf.call(scope, global.into(), &[val, this.into(), global.into()])
-                        {
+                    } else if let Some(val_fn) =
+                        get_prop(scope, md, "value").and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                    {
+                        if let Some(wrapped) = wrap_iframe_fn_native(scope, global, val_fn, this) {
                             let nd = v8::Object::new(scope);
                             set_prop(scope, nd, "value", wrapped);
                             for attr in ["writable", "enumerable", "configurable"] {
@@ -814,35 +587,11 @@ webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
         }
     }
 
-    if let (Some(fc), Some(od)) = (
-        prop_fn(scope, global, "Function"),
-        get_prop(scope, global, "__diting_ownerDocs"),
-    ) {
-        let wrap_doc_ctor = prop_fn(scope, global, "__diting_mkIframeDocCtor")
-            .or_else(|| {
-                let p_c = v8_str(scope, "C");
-                let p_w = v8_str(scope, "w");
-                let p_od = v8_str(scope, "od");
-                let body = v8_str(
-                    scope,
-                    "const p = new Proxy(C, { construct(t, a, nt) { const n = Reflect.construct(t, a, nt === p ? t : nt); od.set(n, w.document); return n; } }); return p;",
-                );
-                let f = diting_runtime::vm::with_internal_codegen_allowed(scope, |s| {
-                    fc.new_instance(s, &[p_c.into(), p_w.into(), p_od.into(), body.into()])
-                        .and_then(|o| {
-                            as_fn(Local::<v8::Value>::from(o))
-                        })
-                })?;
-                install_hidden_val(scope, global, "__diting_mkIframeDocCtor", f.into());
-                Some(f)
-            });
-        if let Some(wf) = wrap_doc_ctor {
-            for cname in ["Text", "Comment"] {
-                if let Some(base_c) = get_prop(scope, global, cname) {
-                    if let Some(proxied) = wf.call(scope, global.into(), &[base_c, this.into(), od])
-                    {
-                        set_prop(scope, this, cname, proxied);
-                    }
+    if let Some(od) = get_prop(scope, global, "__diting_ownerDocs") {
+        for cname in ["Text", "Comment"] {
+            if let Some(base_c) = prop_obj(scope, global, cname) {
+                if let Some(proxied) = make_iframe_doc_ctor_proxy(scope, base_c, this, od) {
+                    set_prop(scope, this, cname, proxied);
                 }
             }
         }
@@ -1287,15 +1036,8 @@ pub fn install_iframe_realm(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
     if let Some(aqs) = make_native_fn(scope, super::v8_util::cb_ret_null, "", 2, None) {
         set_prop(scope, global, "__ariaQuerySelector", aqs.into());
     }
-    if let Some(fc) = prop_fn(scope, global, "Function") {
-        let body = v8_str(scope, "return async function*(root, selector) {};");
-        if let Some(maker) = diting_runtime::vm::with_internal_codegen_allowed(scope, |s| {
-            fc.new_instance(s, &[body.into()]).and_then(as_fn)
-        }) {
-            if let Some(gen_fn) = maker.call(scope, global.into(), &[]) {
-                set_prop(scope, global, "__ariaQuerySelectorAll", gen_fn);
-            }
-        }
+    if let Some(aqs_all) = make_native_fn(scope, cb_aria_qsa, "", 2, None) {
+        set_prop(scope, global, "__ariaQuerySelectorAll", aqs_all.into());
     }
 
     if let Some(bl) = make_native_fn(scope, cb_iframe_blank_load, "__iframeBlankLoad", 1, None) {

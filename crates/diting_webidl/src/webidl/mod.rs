@@ -179,6 +179,7 @@ pub mod iframe_registry_d1l;
 pub mod iframe_runner_d1l;
 pub mod iframe_scripts_d1l;
 pub mod iframe_win_d1n;
+mod iframe_win_native_d1n;
 pub mod inner_text_d1i;
 pub mod install;
 pub mod intersection_api;
