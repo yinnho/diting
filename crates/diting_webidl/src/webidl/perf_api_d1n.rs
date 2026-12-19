@@ -219,33 +219,16 @@ fn rust_resources<'s>(
     this: Local<'_, v8::Object>,
 ) -> Vec<Local<'s, v8::Object>> {
     let mut out = Vec::new();
-    let raw_s = {
-        v8::tc_scope!(let tc, scope);
-        prop_obj(tc, global, "_OPS")
-            .and_then(|ops| {
-                get_prop(tc, ops, "op_resource_timings_json")
-                    .filter(|v| v.is_function())
-                    .and_then(|_| call_method(tc, ops, "op_resource_timings_json", &[]))
-            })
-            .filter(|v| v.is_string() && v.boolean_value(tc))
-            .map(|v| v.to_rust_string_lossy(tc))
-            .unwrap_or_else(|| "[]".to_string())
-    };
-    let parsed = {
-        v8::tc_scope!(let tc, scope);
-        let sv = v8_str(tc, &raw_s);
-        v8::json::parse(tc, sv).and_then(as_arr)
-    };
-    let Some(arr) = parsed else {
+    let Some(records) = crate::dom_host::with_dom_host_ref(scope, |h| h.resource_timings()) else {
         return out;
     };
+    if records.is_empty() {
+        return out;
+    }
     let to = prop_f64(scope, this, "timeOrigin")
         .filter(|n| !n.is_nan())
         .unwrap_or(0.0);
-    for i in 0..arr.length() {
-        let Some(r) = idx_obj(scope, arr, i) else {
-            continue;
-        };
+    for r in &records {
         let rec = super::perf_rt_d2::build_rust_resource_rec(scope, r, to);
         if let Some(entry) = mint_resource(scope, global, st, rec) {
             out.push(entry);

@@ -1,91 +1,19 @@
 // DOM 命令 dispatch 脊柱：op_dom 分诊 + 写路径布局失效 + attachShadow — split out of the god file (ratchet, #75).
 
-use diting_dom::tree::Node as DomNode;
 #[cfg(feature = "screenshot")]
 use diting_dom::NodeData;
-use diting_dom::{AttachShadowError, DomTree, NodeId, ShadowRootMode};
+use diting_dom::NodeId;
 use diting_ops::diting_op;
 use diting_runtime::op_glue::{EncodeError, ToV8Object};
 use diting_runtime::state::OpState;
 
-use super::dom_cmds::{dom_cmd_attr_state, dom_cmd_create, dom_cmd_mutate, dom_cmd_tree};
+use super::dom_cmds::{dom_cmd_create, dom_cmd_mutate};
 #[cfg(feature = "screenshot")]
 use super::dom_style::{
     attr_write_is_layout_inert, hit_test_point_impl, style_write_is_paint_only,
 };
 use super::dom_style::{dom_cmd_geometry, dom_cmd_scroll_style, dom_cmd_sheets};
 use super::SharedState;
-
-/// First ancestor element with a given local name in one crossing (Phase 5
-/// 刀2): the form/select owner walks this replaces paid a parentNode edge
-/// read PLUS a localName read per hop in JS — the #225 boot-wedge hot loop.
-/// Same shape as the isConnected migration: the tree walks itself.
-#[diting_op]
-pub(super) fn op_ancestor_local_name(state: &OpState, nid: i32, #[string] local: String) -> i32 {
-    let gs = state.borrow::<SharedState>().clone();
-    let gs = gs.borrow();
-    let dom = match &gs.dom {
-        Some(d) => d,
-        None => return -1,
-    };
-    let mut cur = dom
-        .get_node(NodeId::new(nid.max(0) as u32))
-        .and_then(|n| n.parent);
-    while let Some(id) = cur {
-        let step = dom.with_node(id, |n| match &n.data {
-            diting_dom::NodeData::Element { name, .. } if name.local.as_ref() == local => {
-                (true, None)
-            }
-            _ => (false, n.parent),
-        });
-        match step {
-            Some((true, _)) => return id.raw() as i32,
-            Some((false, parent)) => cur = parent,
-            None => return -1,
-        }
-    }
-    -1
-}
-
-fn tree_node<R>(
-    state: &OpState,
-    nid: i32,
-    missing: impl FnOnce() -> R,
-    read: impl FnOnce(&DomTree, &DomNode) -> R,
-) -> R {
-    if nid < 0 {
-        return missing();
-    }
-    let gs = state.borrow::<SharedState>().clone();
-    let gs = gs.borrow();
-    let dom = match &gs.dom {
-        Some(d) => d,
-        None => return missing(),
-    };
-    dom.with_node(NodeId::new(nid as u32), |n| read(dom, n))
-        .unwrap_or_else(missing)
-}
-
-/// Nullable string return for form live-value reads: absent (null) and
-/// empty-valued ("") are different answers, and the op framework's string
-/// channel has no Option shape — the object channel constructs either side
-/// directly.
-pub(super) struct NullableStr(Option<String>);
-
-impl ToV8Object for NullableStr {
-    fn to_v8_object<'a, 'i>(
-        self,
-        scope: &mut v8::PinScope<'a, 'i>,
-    ) -> Result<v8::Local<'a, v8::Value>, EncodeError> {
-        match self.0 {
-            Some(s) => {
-                let v = v8::String::new(scope, &s).ok_or(EncodeError("str alloc"))?;
-                Ok(v.into())
-            }
-            None => Ok(v8::null(scope).into()),
-        }
-    }
-}
 
 pub(super) fn set_attribute_shared(
     gs: &SharedState,
@@ -170,72 +98,6 @@ pub(super) fn set_text_content_shared(gs: &SharedState, nid: i32, text: &str) ->
     super::dom_cmds::set_text_content_impl(&gs, dom, nid, text)
 }
 
-/// Form control dirty value (`NodeData::Element::live_value`), single-sourced
-/// in Rust so JS accessors, CSS selectors, and paint share one copy.
-#[diting_op]
-#[object]
-pub(super) fn op_get_live_value(
-    state: &OpState,
-    nid: i32,
-) -> Result<NullableStr, deno_error::JsErrorBox> {
-    Ok(tree_node(
-        state,
-        nid,
-        || NullableStr(None),
-        |_, n| NullableStr(n.live_value().map(str::to_string)),
-    ))
-}
-
-fn mutate_live_node(state: &OpState, nid: i32, f: impl FnOnce(&DomTree, NodeId)) {
-    let nid = NodeId::new(nid.max(0) as u32);
-    let gs = state.borrow::<SharedState>().clone();
-    let gs = gs.borrow();
-    if let Some(dom) = &gs.dom {
-        #[cfg(feature = "screenshot")]
-        if dom.is_connected(nid) {
-            gs.drop_layout();
-        } else {
-            gs.drop_iframe_layout();
-        }
-        f(dom, nid);
-        dom.note_live_change();
-    }
-}
-
-/// Form control dirty checkedness (`-1` = unset, `0` = false, `1` = true).
-#[diting_op]
-pub(super) fn op_get_live_checked(state: &OpState, nid: i32) -> i32 {
-    tree_node(
-        state,
-        nid,
-        || -1,
-        |_, n| match n.live_checked() {
-            None => -1,
-            Some(false) => 0,
-            Some(true) => 1,
-        },
-    )
-}
-
-#[diting_op]
-pub(super) fn op_set_live_checked(state: &OpState, nid: i32, checked: bool) {
-    mutate_live_node(state, nid, |dom, id| {
-        dom.with_node_mut(id, |n| n.set_live_checked(checked));
-    });
-}
-
-#[diting_op]
-pub(super) fn op_get_live_indeterminate(state: &OpState, nid: i32) -> bool {
-    tree_node(state, nid, || false, |_, n| n.live_indeterminate())
-}
-
-#[diting_op]
-pub(super) fn op_set_live_indeterminate(state: &OpState, nid: i32, indeterminate: bool) {
-    mutate_live_node(state, nid, |dom, id| {
-        dom.with_node_mut(id, |n| n.set_live_indeterminate(indeterminate));
-    });
-}
-
 pub(super) fn get_scroll_axis_shared(
     gs: &SharedState,
     nid: i32,
@@ -259,13 +121,18 @@ pub(super) fn get_scroll_axis_shared(
     dom.node_scroll(NodeId::new(nid.max(0) as u32))[usize::from(y_axis)] as f64
 }
 
-fn set_scroll_axis(state: &OpState, nid: i32, is_root: bool, val: f64, y_axis: bool) -> bool {
+pub(super) fn set_scroll_axis_shared(
+    gs: &SharedState,
+    nid: i32,
+    is_root: bool,
+    val: f64,
+    y_axis: bool,
+) -> bool {
     let nv = if val.is_finite() && val > 0.0 {
         val as f32
     } else {
         0.0
     };
-    let gs = state.borrow::<SharedState>().clone();
     #[cfg(feature = "screenshot")]
     if is_root {
         let mut gs = gs.borrow_mut();
@@ -295,19 +162,6 @@ fn set_scroll_axis(state: &OpState, nid: i32, is_root: bool, val: f64, y_axis: b
         dom.set_node_scroll(id, nv, cur[1]);
     }
     true
-}
-
-/// Single-source scroll offsets: viewport root lives in `SharedState::scroll_offset`
-/// (screenshot) or `DomTree::scroll_offsets`, and element scrollers live in
-/// `DomTree::scroll_offsets`. No JS `_scrollLeft`/`_scrollTop` mirror exists.
-#[diting_op]
-pub(super) fn op_set_scroll_x(state: &OpState, nid: i32, is_root: bool, x: f64) -> bool {
-    set_scroll_axis(state, nid, is_root, x, false)
-}
-
-#[diting_op]
-pub(super) fn op_set_scroll_y(state: &OpState, nid: i32, is_root: bool, y: f64) -> bool {
-    set_scroll_axis(state, nid, is_root, y, true)
 }
 
 pub(super) struct NodeIdList(Vec<i32>);
@@ -368,30 +222,6 @@ pub(super) fn op_hit_test_point(
     }
 }
 
-/// Attach a native shadow root to a host element (`Element.prototype.attachShadow`).
-/// Returns the root's node id, or -2 when the host already has a shadow root
-/// (JS maps that to the spec's NotSupportedError) and -1 for any other failure
-/// (missing DOM, non-element host, bad mode).
-#[diting_op]
-pub(super) fn op_shadow_attach(state: &OpState, host_nid: u32, #[string] mode: String) -> i32 {
-    let gs = state.borrow::<SharedState>().clone();
-    let gs = gs.borrow();
-    let dom = match &gs.dom {
-        Some(d) => d,
-        None => return -1,
-    };
-    let mode = match mode.as_str() {
-        "open" => ShadowRootMode::Open,
-        "closed" => ShadowRootMode::Closed,
-        _ => return -1,
-    };
-    match dom.attach_shadow_root(NodeId::new(host_nid), mode) {
-        Ok(root) => root.raw() as i32,
-        Err(AttachShadowError::HostAlreadyHasShadowRoot) => -2,
-        Err(_) => -1,
-    }
-}
-
 pub(super) fn op_dom_shared_catch(
     shared: &SharedState,
     cmd: String,
@@ -435,9 +265,7 @@ pub(super) fn op_dom_inner(gs_rc: &SharedState, cmd: String, arg1: String, arg2:
         None => return "null".to_string(),
     };
 
-    dom_cmd_tree(&gs, dom, &cmd, arg1, arg2)
-        .or_else(|(arg1, arg2)| dom_cmd_attr_state(&gs, dom, &cmd, arg1, arg2))
-        .or_else(|(arg1, arg2)| dom_cmd_mutate(&gs, dom, &cmd, arg1, arg2))
+    dom_cmd_mutate(&gs, dom, &cmd, arg1, arg2)
         .or_else(|(arg1, arg2)| dom_cmd_create(&gs, dom, &cmd, arg1, arg2))
         .or_else(|(arg1, arg2)| dom_cmd_sheets(&gs, dom, &cmd, arg1, arg2))
         .or_else(|(arg1, arg2)| dom_cmd_geometry(&gs, dom, &cmd, arg1, arg2))

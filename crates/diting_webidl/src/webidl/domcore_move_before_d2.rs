@@ -8,8 +8,7 @@ use v8::{
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::domcore_node_d2::{
-    foreign_doc_state, has_proto_fast, is_native_shadow_root, nid_val, ops_obj, wrap_node,
-    FOREIGN_DOC_NONE,
+    foreign_doc_state, has_proto_fast, is_native_shadow_root, nid_val, wrap_node, FOREIGN_DOC_NONE,
 };
 use super::domcore_node_tree_d2::collect_array_like;
 use super::finalize_window::make_native_fn;
@@ -752,12 +751,13 @@ pub(crate) fn perform_atomic_move_before<'s>(
         }
     }
     if !saved_selected_opts.is_empty() {
-        let ops = ops_obj(scope, global);
         let tr = v8::Boolean::new(scope, true);
         for opt in saved_selected_opts {
             set_prop(scope, opt, "_selected", tr.into());
-            if let (Some(o), Some(onid)) = (ops, crate::dom_wrapper::dom_node_nid_opt(scope, opt)) {
-                let _ = call_method(scope, o, "op_set_live_checked", &[onid, tr.into()]);
+            if let Some(onid) = crate::dom_wrapper::dom_node_nid(scope, opt) {
+                crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
+                    d.set_live_checked(onid, true)
+                });
             }
         }
     }

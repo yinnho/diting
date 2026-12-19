@@ -652,8 +652,8 @@ fn css_decl_push(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8::Object>) 
                     || call_method(scope, owner, "contains", &[ae])
                         .is_some_and(|v| v.boolean_value(scope));
                 if hidden_focus {
-                    let _ = crate::dom_host::with_dom_host_ref(scope, |h| {
-                        h.set_focus_visible(-1, false, false, -1)
+                    crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| {
+                        d.set_focus_visible(-1, false, false, -1)
                     });
                     let sf = v8_str(scope, "set_focus");
                     let emp = v8_str(scope, "");

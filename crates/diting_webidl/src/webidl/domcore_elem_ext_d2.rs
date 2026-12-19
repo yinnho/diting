@@ -7,7 +7,7 @@ use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str}
 use super::crypto_keys_d1p::{set_bool, set_str};
 use super::domcore_elem_box_d2::install_element_box_and_mutators;
 use super::domcore_elem_query_d2::install_element_aria_and_shadow;
-use super::domcore_node_d2::{nid_i32, nid_val};
+use super::domcore_node_d2::nid_i32;
 use super::finalize_window::{
     alloc_patch_slot, make_native_fn, new_weak_map, read_patch_slot, wm_get, wm_set, RawCb,
 };
@@ -18,7 +18,6 @@ use super::v8_util::{
     as_arr, as_map, as_obj, idx_bool, idx_obj, idx_u32, prop_bool, prop_fn, prop_obj,
     prop_str_lossy, prop_u32, webidl_cb,
 };
-use crate::dom_host::with_dom_host_ref;
 
 crate::webidl::v8_util::ext_refs!(=>
     cb_el_click, cb_el_focus, cb_el_blur, cb_popover_get, cb_popover_set, cb_show_popover,
@@ -149,12 +148,14 @@ webidl_cb!(fn cb_el_focus(scope, args) {
         None
     };
     let prev_state: (i32, bool, bool) =
-        with_dom_host_ref(scope, |h| h.focus_state()).unwrap_or((-1, false, true));
+        crate::dom_direct::with_dom_tree_ref(scope, |d| d.focus_state()).unwrap_or((-1, false, true));
 
     if get_prop(scope, global, "__diting_focused").is_some_and(|v| v.strict_equals(this.into())) {
         if let (Some(fv), Some(nid)) = (explicit_fv, crate::dom_wrapper::dom_node_nid(scope, this)) {
             let wk = if !fv { -2 } else { -1 };
-            let _ = with_dom_host_ref(scope, |h| h.set_focus_visible(nid, true, fv, wk));
+            crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
+                d.set_focus_visible(nid, true, fv, wk)
+            });
         }
         return;
     }
@@ -165,15 +166,11 @@ webidl_cb!(fn cb_el_focus(scope, args) {
     }
     set_prop(scope, global, "__diting_focused", this.into());
     set_prop(scope, global, "__diting_click_target", this.into());
-    let nid_s = nid_val(scope, this)
-        .to_string(scope)
-        .map(|s| s.to_rust_string_lossy(scope))
-        .unwrap_or_else(|| "undefined".to_string());
-    let _ = super::bootstrap_d2::dom_raw_direct(scope, "set_focused", &nid_s, "1");
-    // Set `:focus-visible` state BEFORE synchronously dispatching `focus` and
-    // `focusin` so event listeners reading `getComputedStyle(el)` or
-    // `el.matches(":focus-visible")` observe the updated state immediately.
     if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, this) {
+        crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| d.set_focused(nid, true));
+        // Set `:focus-visible` state BEFORE synchronously dispatching `focus` and
+        // `focusin` so event listeners reading `getComputedStyle(el)` or
+        // `el.matches(":focus-visible")` observe the updated state immediately.
         let visible = match explicit_fv {
             Some(v) => v,
             None => {
@@ -185,7 +182,9 @@ webidl_cb!(fn cb_el_focus(scope, args) {
             }
         };
         let wk = if explicit_fv == Some(false) { -2 } else { -1 };
-        let _ = with_dom_host_ref(scope, |h| h.set_focus_visible(nid, true, visible, wk));
+        crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
+            d.set_focus_visible(nid, true, visible, wk)
+        });
     }
 
     if call_global(scope, global, "_ns_isTextEntry", &[this.into()])
@@ -412,7 +411,7 @@ fn sync_popover_open(
     open: bool,
 ) {
     if let Some(nid_i) = nid_i32(scope, el) {
-        let _ = with_dom_host_ref(scope, |h| h.set_popover_open(nid_i, open));
+        crate::dom_direct::mutate_dom_and_invalidate(scope, |d| d.set_popover_open(nid_i, open));
     }
     super::bootstrap_d2::bump_mutation_epoch(scope, global);
 }

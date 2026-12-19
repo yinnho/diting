@@ -574,9 +574,10 @@ fn clear_focus_without_blur(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, 
     let nl = v8::null(scope);
     set_prop(scope, global, "__diting_focused", nl.into());
     if let Some(el) = prev {
-        if let Some(nid) = crate::dom_wrapper::dom_node_nid_opt(scope, el) {
-            let ns_s = nid.to_rust_string_lossy(scope);
-            let _ = super::v8_util::dom_raw_call(scope, "set_focused", &ns_s, "0");
+        if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el) {
+            crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| {
+                d.set_focused(nid, false)
+            });
         }
     }
 }

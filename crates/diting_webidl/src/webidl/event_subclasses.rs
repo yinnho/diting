@@ -870,15 +870,13 @@ fn pre_click_flip_allowing_disabled<'s>(
         .is_some_and(|v| v.boolean_value(scope));
     let old_ind = super::blob_form_d1e::get_prop(scope, el, "indeterminate")
         .is_some_and(|v| v.boolean_value(scope));
-    let ops = super::domcore_node_d2::ops_obj(scope, global)?;
-    let nid = crate::dom_wrapper::dom_node_nid_opt(scope, el)?;
+    let nid = crate::dom_wrapper::dom_node_nid(scope, el)?;
     let next_checked = if kind == ActKind::Radio {
         true
     } else {
         !old_checked
     };
-    let bv = v8::Boolean::new(scope, next_checked);
-    let _ = super::blob_form_d1e::call_method(scope, ops, "op_set_live_checked", &[nid, bv.into()]);
+    crate::dom_direct::mutate_dom_and_invalidate(scope, |d| d.set_live_checked(nid, next_checked));
     let st = v8::Object::new(scope);
     let ty_s = super::blob_form_d1e::v8_str(scope, kind.as_str());
     let oc_v = v8::Boolean::new(scope, old_checked);
@@ -1087,19 +1085,12 @@ pub(super) fn act_post_click(
                 if super::blob_form_d1e::get_prop(scope, fo, "disabledPre")
                     .is_some_and(|v| v.boolean_value(scope))
                 {
-                    if let (Some(ops), Some(nid)) = (
-                        super::domcore_node_d2::ops_obj(scope, global),
-                        crate::dom_wrapper::dom_node_nid_opt(scope, act_el),
-                    ) {
+                    if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, act_el) {
                         let oc = super::blob_form_d1e::get_prop(scope, fo, "oldChecked")
                             .is_some_and(|v| v.boolean_value(scope));
-                        let bv = v8::Boolean::new(scope, oc);
-                        let _ = super::blob_form_d1e::call_method(
-                            scope,
-                            ops,
-                            "op_set_live_checked",
-                            &[nid, bv.into()],
-                        );
+                        crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
+                            d.set_live_checked(nid, oc)
+                        });
                     }
                     return None;
                 }

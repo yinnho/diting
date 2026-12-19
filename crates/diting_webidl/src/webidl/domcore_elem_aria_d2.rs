@@ -7,7 +7,6 @@ use v8::{Local, Name};
 use super::blob_form_d1e::{call_method, get_prop, v8_str};
 use super::dom_shims_d1c::install_hidden_val;
 use super::domcore_elem_query_d2::cb_resolve_inline_handler;
-use super::domcore_node_d2::{nid_val, ops_obj};
 use super::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot};
 use super::htmlelem_core_d2::{def_own_hidden, push_hide_list};
 use super::svg_values_d1q::{svg_dacc, svg_dmth, svg_throw_dom, svg_throw_type};
@@ -166,15 +165,11 @@ webidl_cb!(pub(super) fn cb_attach_shadow(scope, args, mut rv) {
         );
         return;
     }
-    let Some(ops) = ops_obj(scope, global) else {
+    let Some(nid_i) = crate::dom_wrapper::dom_node_nid(scope, this).filter(|&n| n >= 0) else {
         return;
     };
-    let nid = nid_val(scope, this);
-    let mv = v8_str(scope, &mode_s);
-    let Some(rn_v) = call_method(scope, ops, "op_shadow_attach", &[nid, mv.into()]) else {
-        return;
-    };
-    let rn = rn_v.int32_value(scope).unwrap_or(-1);
+    let rn = crate::dom_direct::with_dom_tree_ref(scope, |d| d.shadow_attach(nid_i as u32, &mode_s))
+        .unwrap_or(-1);
     if rn == -2 {
         svg_throw_dom(
             scope,
@@ -222,16 +217,10 @@ webidl_cb!(pub(super) fn cb_attach_shadow(scope, args, mut rv) {
     ) else {
         return;
     };
-    {
-        let rn_s = rn.to_string();
-        let fl_s = format!(
-            "{}|{}|{}|{}",
-            u8::from(del_f),
-            u8::from(clon),
-            u8::from(ser),
-            u8::from(man)
-        );
-        let _ = super::v8_util::dom_raw_call(scope, "set_shadow_flags", &rn_s, &fl_s);
+    if rn >= 0 {
+        let _ = crate::dom_direct::with_dom_tree_ref(scope, |d| {
+            d.set_shadow_flags(rn as u32, del_f, clon, ser, man);
+        });
     }
     crate::dom_wrapper::wrapper_insert_strong(scope, rn, shadow);
     let main_doc = get_prop(scope, global, "document");

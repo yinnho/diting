@@ -242,18 +242,19 @@ pub(super) fn refresh_rendered(
     if !need_layout {
         arg2_str.push_str("|style_only");
     }
-    if let Some(txt) =
-        crate::dom_host::with_dom_host(scope, |h| h.computed_style_json(nid as i32, &arg2_str))
+    if let Some(Some(entries)) =
+        crate::dom_host::with_dom_host(scope, |h| h.computed_style_entries(nid as i32, &arg2_str))
     {
-        if !txt.is_empty() && txt != "null" {
-            v8::tc_scope!(let tc, scope);
-            let raw_js = v8_str(tc, &txt);
-            if let Some(parsed) = v8::json::parse(tc, raw_js) {
-                set_prop(tc, snapshot, "rendered", parsed);
-            }
-            if tc.has_caught() {
-                tc.reset();
-            }
+        v8::tc_scope!(let tc, scope);
+        let obj = v8::Object::new(tc);
+        for (k, v) in entries {
+            let ks = v8_str(tc, &k);
+            let vs = v8_str(tc, &v);
+            let _ = obj.set(tc, ks.into(), vs.into());
+        }
+        set_prop(tc, snapshot, "rendered", obj.into());
+        if tc.has_caught() {
+            tc.reset();
         }
     }
 }

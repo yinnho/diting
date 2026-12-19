@@ -127,20 +127,8 @@ pub fn our_decls() -> Vec<diting_runtime::op_reg::OpDecl> {
         compression::op_codec_step(),
         svg::op_svg_path_len(),
         svg::op_svg_path_point(),
-        dom::op_shadow_attach(),
-        dom::op_ancestor_local_name(),
-        dom::op_get_live_value(),
-        dom::op_get_live_checked(),
-        dom::op_set_live_checked(),
-        dom::op_get_live_indeterminate(),
-        dom::op_set_live_indeterminate(),
         dom_state::op_set_modal_dialog(),
-        dom_state::op_set_user_interacted(),
-        dom_state::op_set_active_node(),
-        dom_state::op_selector_normalize(),
         webmcp::op_set_tool_active(),
-        dom::op_set_scroll_x(),
-        dom::op_set_scroll_y(),
         dom::op_hit_test_point(),
         xpath::op_xpath_prefixes(),
         xpath::op_xpath_eval(),
@@ -254,8 +242,6 @@ pub fn our_decls() -> Vec<diting_runtime::op_reg::OpDecl> {
         security_ops::op_csp_check_policy(),
         security_ops::op_csp_doc_report_only_check(),
         security_ops::op_sri_verify(),
-        perf_ops::op_resource_timings_json(),
-        perf_ops::op_clear_live_state(),
     ];
     // The async four ride the hand glue (promise stub + OpDriver spawn).
     decls.extend(crate::async_glue::all_decls());
@@ -280,7 +266,6 @@ mod layout_run;
 #[cfg(feature = "screenshot")]
 mod mock_box;
 mod nav;
-mod perf_ops;
 mod script_start;
 mod scrollbar_items;
 mod security_ops;

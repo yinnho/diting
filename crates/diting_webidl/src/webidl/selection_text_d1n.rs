@@ -988,11 +988,11 @@ pub(crate) fn adjust_ranges_for_pre_remove(
             if super::range_ops_d1n::is_shadow_including_descendant(scope, focused, child) {
                 let nl: Local<v8::Value> = v8::null(scope).into();
                 set_prop(scope, global, "__diting_focused", nl);
-                let ns = super::domcore_node_d2::nid_val(scope, focused)
-                    .to_string(scope)
-                    .map(|s| s.to_rust_string_lossy(scope))
-                    .unwrap_or_else(|| "0".to_string());
-                let _ = super::v8_util::dom_raw_call(scope, "set_focused", &ns, "0");
+                if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, focused) {
+                    crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| {
+                        d.set_focused(nid, false)
+                    });
+                }
             }
         }
         if super::events_handlers_d1g::has_active_pointer_captures(scope, global) {

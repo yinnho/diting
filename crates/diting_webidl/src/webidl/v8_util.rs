@@ -916,10 +916,6 @@ fn is_dom_mutation_cmd(cmd: &str) -> bool {
             | "ext_sheet_put"
             | "set_media_env"
             | "set_viewport"
-            | "set_focused"
-            | "set_hover"
-            | "set_active"
-            | "set_css_target"
     )
 }
 
@@ -947,11 +943,9 @@ fn is_dom_str_a1_cmd(cmd: &str) -> bool {
             | "named_prime"
             | "ce_query"
             | "ce_registry_alloc"
-            | "shadow_including_elements"
             | "document_write"
             | "document_write_reset"
             | "set_contextual_fragment"
-            | "set_css_target"
             | "add_css_transition"
     )
 }

@@ -39,15 +39,17 @@ pub(crate) fn dom_cmd_nid(
     cmd: &str,
     arg2: &str,
 ) {
-    let Some(nid_v) = crate::dom_wrapper::dom_node_nid_opt(scope, el) else {
+    let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el).filter(|&n| n >= 0) else {
         return;
     };
-    let nid = nid_v.number_value(scope).unwrap_or(-1.0) as i64;
-    if nid < 0 {
-        return;
-    }
-    let nid_s = nid.to_string();
-    let _ = super::v8_util::dom_raw_call(scope, cmd, &nid_s, arg2);
+    let _ = crate::dom_direct::with_dom_tree_ref(scope, |d| match cmd {
+        "ce_state_add" => d.ce_state_add(nid, arg2.to_string()),
+        "ce_state_del" => d.ce_state_del(nid, arg2),
+        "ce_state_clear" => d.ce_state_clear(nid),
+        "ce_face_mark" => d.ce_face_mark(nid, arg2 == "1"),
+        "ce_validity_mark" => d.ce_validity_mark(nid, arg2 == "1"),
+        _ => {}
+    });
 }
 
 pub(crate) fn face_mark_if_needed(

@@ -70,39 +70,6 @@ pub(crate) fn bump_mutation_epoch(
     });
 }
 
-fn is_dom_mutation_cmd(cmd: &str) -> bool {
-    matches!(
-        cmd,
-        "set_contextual_fragment"
-            | "document_write_reset"
-            | "ext_sheet_put"
-            | "set_media_env"
-            | "set_viewport"
-            | "set_focused"
-            | "set_hover"
-            | "set_active"
-            | "set_css_target"
-    )
-}
-
-/// Direct Rust-to-Rust `DomHost::dom_raw` entry point for cold `op_dom`
-/// sub-commands, bumping the mutation epoch when `cmd` mutates layout/DOM
-/// state — zero V8 `global._domRaw` lookup or `Function::call`.
-pub(crate) fn dom_raw_direct(
-    scope: &mut v8::PinScope<'_, '_>,
-    cmd: &str,
-    a1: &str,
-    a2: &str,
-) -> Option<String> {
-    let mut_cmd = is_dom_mutation_cmd(cmd);
-    crate::dom_host::with_dom_host_ref(scope, |h| {
-        if mut_cmd {
-            h.bump_mutation_epoch();
-        }
-        h.dom_raw(cmd, a1, a2)
-    })
-}
-
 fn dom_raw_exec<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,

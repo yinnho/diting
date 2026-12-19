@@ -321,7 +321,7 @@ fn hist_sync_css_target(
         .map(|v| v.to_rust_string_lossy(tc))
     {
         let stripped = hash.strip_prefix('#').unwrap_or(&hash);
-        let _ = super::v8_util::dom_raw_call(tc, "set_css_target", stripped, "");
+        crate::dom_direct::mutate_dom_and_invalidate_epoch(tc, |d| d.set_css_target(stripped));
     }
     if tc.has_caught() {
         tc.reset();

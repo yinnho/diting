@@ -11,8 +11,8 @@ use super::dom_wrap_sel_d1h::mk_fn;
 use super::finalize_window::make_native_fn;
 use super::tail_dom_canvas::alloc_patch_slot;
 use super::v8_util::{
-    as_arr, as_obj, idx_arr, idx_f64, idx_i32, idx_obj, idx_str_lossy, prop_arr, prop_bool,
-    prop_f64, prop_fn, prop_obj, prop_u32, read_slot_arr, webidl_cb,
+    as_arr, as_obj, idx_f64, idx_i32, idx_obj, prop_arr, prop_bool, prop_f64, prop_fn, prop_obj,
+    prop_u32, read_slot_arr, webidl_cb,
 };
 
 fn dom_raw_str(
@@ -89,34 +89,14 @@ fn hit_universe<'s>(
             out.push(el);
         }
     }
-    let Some(raw) = dom_raw_str(scope, global, "shadow_hosts", "", "") else {
-        return out;
-    };
-    if raw.is_empty() || raw == "null" {
-        return out;
-    }
-    let rs = v8_str(scope, &raw);
-    let table = {
-        v8::tc_scope!(let tc, scope);
-        v8::json::parse(tc, rs).and_then(as_arr)
-    };
-    let Some(table) = table else {
-        return out;
-    };
-    let tlen = table.length();
-    if tlen == 0 {
+    let hosts =
+        crate::dom_direct::with_dom_tree_ref(scope, |d| d.shadow_hosts()).unwrap_or_default();
+    if hosts.is_empty() {
         return out;
     }
-    let mut by_host: HashMap<i32, (i32, String)> = HashMap::with_capacity(tlen as usize);
-    for i in 0..tlen {
-        if let Some(row) = idx_arr(scope, table, i) {
-            let host = idx_i32(scope, row, 0);
-            let root = idx_i32(scope, row, 1);
-            let mode = idx_str_lossy(scope, row, 2).unwrap_or_else(|| "open".to_string());
-            if let (Some(h), Some(r)) = (host, root) {
-                by_host.insert(h, (r, mode));
-            }
-        }
+    let mut by_host: HashMap<i32, (i32, bool)> = HashMap::with_capacity(hosts.len());
+    for (h, r, is_closed) in hosts {
+        by_host.insert(h as i32, (r as i32, is_closed));
     }
     let star = v8_str(scope, "*");
     let mut oi = 0usize;
@@ -124,7 +104,7 @@ fn hit_universe<'s>(
         let cur = out[oi];
         oi += 1;
         let nid = crate::dom_wrapper::dom_node_nid(scope, cur).unwrap_or(0);
-        let Some((root_nid, mode)) = by_host.get(&nid).cloned() else {
+        let Some(&(root_nid, is_closed)) = by_host.get(&nid) else {
             continue;
         };
         let mut root = crate::dom_wrapper::wrapper_get(scope, root_nid);
@@ -134,7 +114,7 @@ fn hit_universe<'s>(
                 global,
                 root_nid,
                 cur.into(),
-                mode == "closed",
+                is_closed,
                 false,
                 false,
                 false,

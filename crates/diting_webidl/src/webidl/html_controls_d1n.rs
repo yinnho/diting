@@ -89,8 +89,6 @@ pub(super) fn input_type(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Obj
 
 use super::bootstrap_d2::bump_mutation_epoch;
 
-pub(super) use super::domcore_node_d2::ops_obj;
-
 pub(super) fn is_valid_input_type(raw: &str) -> bool {
     matches!(
         raw,
@@ -202,15 +200,16 @@ webidl_cb!(fn cb_input_acc(scope, global, args, mut rv) {
                 }
                 return;
             }
-            if let Some(ops) = ops_obj(scope, global) {
-                if let Some(live) = call_method(scope, ops, "op_get_live_value", &[nid]) {
-                    if !live.is_null() {
-                        let live_s = live.to_rust_string_lossy(scope);
-                        let clean = sanitize_input_value_mode(scope, global, this, &itype, &live_s);
-                        rv.set(v8_str(scope, &clean).into());
-                        return;
-                    }
-                }
+            if let Some(live_s) = nid
+                .int32_value(scope)
+                .and_then(|nid_i| {
+                    crate::dom_direct::with_dom_tree_ref(scope, |d| d.get_live_value(nid_i))
+                })
+                .flatten()
+            {
+                let clean = sanitize_input_value_mode(scope, global, this, &itype, &live_s);
+                rv.set(v8_str(scope, &clean).into());
+                return;
             }
             let raw_attr = if !attr.is_null() && !attr.is_undefined() {
                 attr.to_rust_string_lossy(scope)
@@ -270,8 +269,8 @@ webidl_cb!(fn cb_input_acc(scope, global, args, mut rv) {
                 }
                 bump_mutation_epoch(scope, global);
                 if let Some(nid_i) = nid.int32_value(scope) {
-                    let _ = crate::dom_host::with_dom_host_ref(scope, |h| {
-                        h.set_live_value(nid_i, &clean_s)
+                    crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
+                        d.set_live_value(nid_i, &clean_s)
                     });
                 }
                 let raw_len = raw_s.encode_utf16().count() as u32;
@@ -285,13 +284,13 @@ webidl_cb!(fn cb_input_acc(scope, global, args, mut rv) {
                 let _ = call_global(scope, global, "_ns_mirrorSelection", &[this.into()]);
                 return;
             }
-            let prev_val = ops_obj(scope, global)
-                .and_then(|ops| call_method(scope, ops, "op_get_live_value", &[nid]))
-                .filter(|x| !x.is_null())
-                .map(|x| {
-                    let s = x.to_rust_string_lossy(scope);
-                    sanitize_input_value_mode(scope, global, this, &itype, &s)
+            let prev_val = nid
+                .int32_value(scope)
+                .and_then(|nid_i| {
+                    crate::dom_direct::with_dom_tree_ref(scope, |d| d.get_live_value(nid_i))
                 })
+                .flatten()
+                .map(|s| sanitize_input_value_mode(scope, global, this, &itype, &s))
                 .unwrap_or_else(|| {
                     let vk = v8_str(scope, "value");
                     let raw_attr = call_method(scope, this, "getAttribute", &[vk.into()])
@@ -303,8 +302,9 @@ webidl_cb!(fn cb_input_acc(scope, global, args, mut rv) {
             let shown = sanitize_input_value_mode(scope, global, this, &itype, &raw_s);
             bump_mutation_epoch(scope, global);
             if let Some(nid_i) = nid.int32_value(scope) {
-                let _ =
-                    crate::dom_host::with_dom_host_ref(scope, |h| h.set_live_value(nid_i, &shown));
+                crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
+                    d.set_live_value(nid_i, &shown)
+                });
             }
             let is_te = call_global(scope, global, "_ns_isTextEntry", &[this.into()])
                 .map(|x| x.boolean_value(scope))
@@ -557,12 +557,11 @@ webidl_cb!(fn cb_input_acc(scope, global, args, mut rv) {
         }
         10 => {
             if !is_checked_clean_after_reset(scope, this) {
-                let nid =
-                    crate::dom_wrapper::dom_node_nid_val(scope, this);
-                if let Some(ops) = ops_obj(scope, global) {
-                    let c = call_method(scope, ops, "op_get_live_checked", &[nid])
-                        .and_then(|v| v.int32_value(scope))
-                        .unwrap_or(-1);
+                if let Some(nid_i) = crate::dom_wrapper::dom_node_nid(scope, this) {
+                    let c = crate::dom_direct::with_dom_tree_ref(scope, |d| {
+                        d.get_live_checked(nid_i)
+                    })
+                    .unwrap_or(-1);
                     if c >= 0 {
                         rv.set(v8::Boolean::new(scope, c == 1).into());
                         return;
@@ -576,33 +575,30 @@ webidl_cb!(fn cb_input_acc(scope, global, args, mut rv) {
             rv.set(v8::Boolean::new(scope, has).into());
         }
         11 => {
-            let nid = crate::dom_wrapper::dom_node_nid_val(scope, this);
+            let nid_opt = crate::dom_wrapper::dom_node_nid(scope, this);
             bump_mutation_epoch(scope, global);
             set_checked_clean_after_reset(scope, this, false);
             let checked = args.get(0).boolean_value(scope);
-            let bv = v8::Boolean::new(scope, checked);
-            if let Some(ops) = ops_obj(scope, global) {
-                let _ = call_method(scope, ops, "op_set_live_checked", &[nid, bv.into()]);
-                if checked {
-                    let tk = v8_str(scope, "type");
-                    let is_radio = call_method(scope, this, "getAttribute", &[tk.into()])
-                        .is_some_and(|v| {
-                            !v.is_null_or_undefined()
-                                && v.to_rust_string_lossy(scope).eq_ignore_ascii_case("radio")
-                        });
-                    if is_radio {
-                        let fl = v8::Boolean::new(scope, false);
-                        for m in super::form_validation_d1k::radio_group_members(scope, this) {
-                            if !m.strict_equals(this.into()) {
-                                set_checked_clean_after_reset(scope, m, false);
-                                if let Some(mnid) = crate::dom_wrapper::dom_node_nid_opt(scope, m) {
-                                    let _ = call_method(
-                                        scope,
-                                        ops,
-                                        "op_set_live_checked",
-                                        &[mnid, fl.into()],
-                                    );
-                                }
+            if let Some(nid_i) = nid_opt {
+                crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
+                    d.set_live_checked(nid_i, checked)
+                });
+            }
+            if checked {
+                let tk = v8_str(scope, "type");
+                let is_radio = call_method(scope, this, "getAttribute", &[tk.into()])
+                    .is_some_and(|v| {
+                        !v.is_null_or_undefined()
+                            && v.to_rust_string_lossy(scope).eq_ignore_ascii_case("radio")
+                    });
+                if is_radio {
+                    for m in super::form_validation_d1k::radio_group_members(scope, this) {
+                        if !m.strict_equals(this.into()) {
+                            set_checked_clean_after_reset(scope, m, false);
+                            if let Some(mnid) = crate::dom_wrapper::dom_node_nid(scope, m) {
+                                crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
+                                    d.set_live_checked(mnid, false)
+                                });
                             }
                         }
                     }
@@ -610,19 +606,22 @@ webidl_cb!(fn cb_input_acc(scope, global, args, mut rv) {
             }
         }
         12 => {
-            let nid = crate::dom_wrapper::dom_node_nid_val(scope, this);
-            if let Some(ops) = ops_obj(scope, global) {
-                if let Some(v) = call_method(scope, ops, "op_get_live_indeterminate", &[nid]) {
-                    rv.set(v);
-                }
-            }
+            let ind = crate::dom_wrapper::dom_node_nid(scope, this)
+                .and_then(|nid_i| {
+                    crate::dom_direct::with_dom_tree_ref(scope, |d| {
+                        d.get_live_indeterminate(nid_i)
+                    })
+                })
+                .unwrap_or(false);
+            rv.set_bool(ind);
         }
         13 => {
-            let nid = crate::dom_wrapper::dom_node_nid_val(scope, this);
             bump_mutation_epoch(scope, global);
-            let bv = v8::Boolean::new(scope, args.get(0).boolean_value(scope));
-            if let Some(ops) = ops_obj(scope, global) {
-                let _ = call_method(scope, ops, "op_set_live_indeterminate", &[nid, bv.into()]);
+            let b = args.get(0).boolean_value(scope);
+            if let Some(nid_i) = crate::dom_wrapper::dom_node_nid(scope, this) {
+                crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
+                    d.set_live_indeterminate(nid_i, b)
+                });
             }
         }
         14 => {
@@ -657,12 +656,13 @@ webidl_cb!(fn cb_input_acc(scope, global, args, mut rv) {
         }
         16 => {
             // textarea get value (API value: normalizes CRLF and CR to LF)
-            let nid = crate::dom_wrapper::dom_node_nid_val(scope, this);
-            let raw = if let Some(live) = ops_obj(scope, global)
-                .and_then(|ops| call_method(scope, ops, "op_get_live_value", &[nid]))
-                .filter(|v| !v.is_null() && !v.is_undefined())
+            let raw = if let Some(live) = crate::dom_wrapper::dom_node_nid(scope, this)
+                .and_then(|nid_i| {
+                    crate::dom_direct::with_dom_tree_ref(scope, |d| d.get_live_value(nid_i))
+                })
+                .flatten()
             {
-                live.to_rust_string_lossy(scope)
+                live
             } else {
                 get_prop(scope, this, "defaultValue")
                     .filter(|v| !v.is_null_or_undefined())
@@ -686,11 +686,12 @@ webidl_cb!(fn cb_input_acc(scope, global, args, mut rv) {
                     .replace('\r', "\n")
             };
             clear_user_edit(scope, global, this);
-            let nid = crate::dom_wrapper::dom_node_nid_val(scope, this);
-            let prev_val = ops_obj(scope, global)
-                .and_then(|ops| call_method(scope, ops, "op_get_live_value", &[nid]))
-                .filter(|x| !x.is_null() && !x.is_undefined())
-                .map(|x| x.to_rust_string_lossy(scope))
+            let nid_opt = crate::dom_wrapper::dom_node_nid(scope, this);
+            let prev_val = nid_opt
+                .and_then(|nid_i| {
+                    crate::dom_direct::with_dom_tree_ref(scope, |d| d.get_live_value(nid_i))
+                })
+                .flatten()
                 .unwrap_or_else(|| {
                     get_prop(scope, this, "defaultValue")
                         .filter(|x| !x.is_null_or_undefined())
@@ -700,9 +701,10 @@ webidl_cb!(fn cb_input_acc(scope, global, args, mut rv) {
                 .replace("\r\n", "\n")
                 .replace('\r', "\n");
             bump_mutation_epoch(scope, global);
-            if let Some(nid_i) = nid.int32_value(scope) {
-                let _ =
-                    crate::dom_host::with_dom_host_ref(scope, |h| h.set_live_value(nid_i, &shown));
+            if let Some(nid_i) = nid_opt {
+                crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
+                    d.set_live_value(nid_i, &shown)
+                });
             }
             if shown != prev_val {
                 let len = shown.encode_utf16().count() as u32;

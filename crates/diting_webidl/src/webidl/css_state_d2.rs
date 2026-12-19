@@ -34,21 +34,16 @@ fn is_form_control_el(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object
 
 fn set_user_interacted_el(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
     interacted: bool,
 ) {
     let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el) else {
         return;
     };
-    let nv = v8::Integer::new(scope, nid);
-    let bv = v8::Boolean::new(scope, interacted);
-    let _ = call_dom_state_op(
-        scope,
-        global,
-        "op_set_user_interacted",
-        &[nv.into(), bv.into()],
-    );
+    crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| {
+        d.set_user_interacted(nid, interacted)
+    });
 }
 
 fn set_form_controls_interacted(

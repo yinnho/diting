@@ -8,7 +8,7 @@ use std::cell::Cell;
 use diting_dom::NodeId;
 use diting_webidl::dom_host::{
     DomAttrWrite, DomBulkInsertResult, DomCeAttrRecord, DomHost, DomHtmlWrite, DomIoStyleProps,
-    DomMoBatch, DomMoObserve, DomMoRecord, DomNamedBatchItem, DomScanPayload,
+    DomMoBatch, DomMoObserve, DomMoRecord, DomNamedBatchItem, DomResourceTiming, DomScanPayload,
 };
 
 use super::SharedState;
@@ -113,6 +113,24 @@ impl DomHost for JsDomHost {
 
     fn scroll_y(&self, nid: i32, is_root: bool) -> f64 {
         super::dom::get_scroll_axis_shared(&self.shared, nid, is_root, true)
+    }
+
+    fn set_scroll_axis(&self, nid: i32, is_root: bool, y_axis: bool, val: f64) -> bool {
+        super::dom::set_scroll_axis_shared(&self.shared, nid, is_root, val, y_axis)
+    }
+
+    fn invalidate_layout(&self, connected: bool) {
+        #[cfg(feature = "screenshot")]
+        {
+            let gs = self.shared.borrow();
+            if connected {
+                gs.drop_layout();
+            } else {
+                gs.drop_iframe_layout();
+            }
+        }
+        #[cfg(not(feature = "screenshot"))]
+        let _ = connected;
     }
 
     fn mutation_epoch(&self) -> u64 {
@@ -273,18 +291,44 @@ impl DomHost for JsDomHost {
         }
     }
 
-    fn computed_style_json(&self, nid: i32, arg2: &str) -> String {
+    fn computed_style_entries(&self, nid: i32, arg2: &str) -> Option<Vec<(String, String)>> {
         #[cfg(feature = "screenshot")]
         {
-            self.with_nid_or(nid, "null".to_string(), |gs, dom, id| {
-                super::dom_style_snap::computed_style_snapshot_json(gs, dom, id, arg2)
+            self.with_nid_or(nid, None, |gs, dom, id| {
+                super::dom_style_snap::computed_style_snapshot_entries(gs, dom, id, arg2)
             })
         }
         #[cfg(not(feature = "screenshot"))]
         {
             let _ = (nid, arg2);
-            "null".to_string()
+            None
         }
+    }
+
+    fn resource_timings(&self) -> Vec<DomResourceTiming> {
+        let gs = self.shared.borrow();
+        let list = gs.resource_timings.borrow();
+        list.iter()
+            .map(|r| DomResourceTiming {
+                name: r.name.clone(),
+                initiator: r.initiator.to_string(),
+                start_epoch_ms: r.start_epoch_ms,
+                duration_ms: r.duration_ms,
+                status: r.status,
+                body_size: r.body_size,
+                encoded_body_size: r.encoded_body_size,
+                render_blocking: r.render_blocking,
+                content_type: r.content_type.clone(),
+                content_encoding: r.content_encoding.clone(),
+                next_hop_protocol: r.next_hop_protocol.clone(),
+                from_cache: r.from_cache,
+                tao_passed: r.tao_passed,
+                redirect_start_ms: r.redirect_start_ms,
+                redirect_end_ms: r.redirect_end_ms,
+                server_timing: r.server_timing.clone(),
+                is_opaque_no_cors: r.is_opaque_no_cors,
+            })
+            .collect()
     }
 
     fn io_style_props(&self, nid: i32) -> Option<DomIoStyleProps> {
@@ -458,20 +502,6 @@ impl DomHost for JsDomHost {
     }
 
     // --- Typed Shadow / Tree / Subtree / Order queries (Wave 5C-1) ---
-    fn shadow_including_elements(&self, root_nid: i32, filter: &str) -> Vec<i32> {
-        self.with_dom_or(Vec::new(), |_, dom| {
-            let root = if root_nid < 0 {
-                dom.document()
-            } else {
-                NodeId::new(root_nid as u32)
-            };
-            super::dom_scan::shadow_including_elements_filtered(dom, root, filter)
-                .into_iter()
-                .map(|id| id.raw() as i32)
-                .collect()
-        })
-    }
-
     // --- Typed Attributes / Cloning / Template / Doctype / HTML ---
     fn clone_node(&self, nid: i32, deep: bool) -> i32 {
         self.with_nid_or(nid, -1, |gs, dom, source| {
@@ -628,39 +658,6 @@ impl DomHost for JsDomHost {
         })
     }
 
-    // --- Typed Live / Popover / Focus state ---
-    fn set_live_value(&self, nid: i32, value: &str) {
-        self.with_nid_or(nid, (), |gs, dom, id| {
-            Self::drop_layout_for_nid(gs, dom, id);
-            dom.with_node_mut(id, |n| n.set_live_value(value.to_string()));
-            dom.note_live_change();
-        });
-    }
-
-    fn set_popover_open(&self, nid: i32, open: bool) {
-        self.with_nid_or(nid, (), |gs, dom, id| {
-            Self::drop_layout_for_nid(gs, dom, id);
-            dom.set_popover_open(id, open);
-            dom.note_live_change();
-        });
-    }
-
-    fn focus_state(&self) -> (i32, bool, bool) {
-        self.with_dom_or((-1, false, true), |_, dom| {
-            let focused = dom.focused_node();
-            let fid = focused.map_or(-1, |n| n.index() as i32);
-            let vis = focused.is_some_and(|n| dom.is_focus_visible(n));
-            (fid, vis, dom.last_input_was_keyboard())
-        })
-    }
-
-    fn set_focus_visible(&self, nid: i32, focused: bool, visible: bool, was_kbd: i32) {
-        self.with_dom_or((), |gs, dom| {
-            super::dom_state::set_focus_visible_impl(gs, dom, nid, focused, visible, was_kbd);
-        });
-        self.bump_mutation_epoch();
-    }
-
     // --- Typed Custom Elements state ---
     fn ce_registry_alloc(&self) -> u32 {
         let gs = self.shared.borrow();
@@ -798,13 +795,6 @@ impl DomHost for JsDomHost {
             let _ = nid;
             None
         }
-    }
-
-    fn assigned_nodes(&self, nid: i32) -> Option<Vec<i32>> {
-        self.with_nid_or(nid, None, |_, dom, id| {
-            dom.assigned_nodes(id)
-                .map(|ids| ids.into_iter().map(|n| n.raw() as i32).collect())
-        })
     }
 
     fn push_script_ctx(&self, base_url: &str, nonce: &str) {

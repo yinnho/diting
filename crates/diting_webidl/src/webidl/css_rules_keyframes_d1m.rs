@@ -1094,26 +1094,13 @@ pub(super) fn parse_import_layer_name_strict(rest: &str) -> Option<String> {
     }
 }
 
-/// Validate & normalize a CSS selector via Rust `op_selector_normalize`.
+/// Validate & normalize a CSS selector directly via `diting_dom::selector`.
 pub(super) fn validate_and_norm_selector_via_op(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    _scope: &mut v8::PinScope<'_, '_>,
+    _global: Local<'_, v8::Object>,
     raw: &str,
 ) -> Option<String> {
-    let Some(ops) = prop_obj(scope, global, "_OPS") else {
-        return super::css_rules_parse_d1m::is_valid_selector_text(raw)
-            .then(|| super::css_rules_parse_d1m::norm_selector(raw));
-    };
-    let sv = v8_str(scope, raw);
-    v8::tc_scope!(let tc, scope);
-    let res = call_method(tc, ops, "op_selector_normalize", &[sv.into()]);
-    if tc.has_caught() {
-        tc.reset();
-        return None;
-    }
-    res.filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(tc))
-        .filter(|s| !s.is_empty())
+    diting_dom::selector::parse_and_serialize_cssom_selector(raw).filter(|s| !s.is_empty())
 }
 
 /// Sync indexed properties `0..kids.length()` on a `CSSKeyframesRule` instance

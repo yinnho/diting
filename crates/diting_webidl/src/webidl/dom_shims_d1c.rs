@@ -66,10 +66,6 @@ pub fn install_dom_op_tables(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
             "ext_sheet_put",
             "set_media_env",
             "set_viewport",
-            "set_focused",
-            "set_hover",
-            "set_active",
-            "set_css_target",
         ],
     );
     let str_a1 = make_string_set(
@@ -95,11 +91,9 @@ pub fn install_dom_op_tables(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
             "named_prime",
             "ce_query",
             "ce_registry_alloc",
-            "shadow_including_elements",
             "document_write",
             "document_write_reset",
             "set_contextual_fragment",
-            "set_css_target",
             "add_css_transition",
         ],
     );
@@ -325,7 +319,7 @@ webidl_cb!(fn cb_mirror_select_label(scope, args) {
     bump_mutation_epoch(scope, global);
     let nid_i = crate::dom_wrapper::dom_node_nid(scope, sel);
     if let Some(nid_i) = nid_i {
-        let _ = crate::dom_host::with_dom_host_ref(scope, |h| h.set_live_value(nid_i, &label));
+        crate::dom_direct::mutate_dom_and_invalidate(scope, |d| d.set_live_value(nid_i, &label));
     }
 });
 
@@ -481,20 +475,25 @@ pub fn install_scan_bridge(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
 
 webidl_cb!(fn cb_hover_active_bridge(scope, args) {
     let is_active = args.data().int32_value(scope).unwrap_or(0) != 0;
-    let cmd = if is_active { "set_active" } else { "set_hover" };
-    let nid_of = |sc: &mut v8::PinScope<'_, '_>, v: Local<v8::Value>| -> Option<String> {
+    let nid_of = |sc: &mut v8::PinScope<'_, '_>, v: Local<v8::Value>| -> Option<i32> {
         let o = as_obj(v)?;
-        crate::dom_wrapper::dom_node_nid(sc, o).map(|n| n.to_string())
+        crate::dom_wrapper::dom_node_nid(sc, o)
     };
     let call_pair = if let Some(nid) = nid_of(scope, args.get(1)) {
-        Some((nid, "1"))
+        Some((nid, true))
     } else {
-        nid_of(scope, args.get(0)).map(|nid| (nid, "0"))
+        nid_of(scope, args.get(0)).map(|nid| (nid, false))
     };
-    let Some((nid, flag)) = call_pair else {
+    let Some((nid, on)) = call_pair else {
         return;
     };
-    let _ = super::bootstrap_d2::dom_raw_direct(scope, cmd, &nid, flag);
+    crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| {
+        if is_active {
+            d.set_active_flag(nid, on)
+        } else {
+            d.set_hover(nid, on)
+        }
+    });
 });
 
 pub fn install_hover_bridges(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {

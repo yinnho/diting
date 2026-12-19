@@ -3,7 +3,6 @@
 
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
 use super::convert::{throw_dom_exception, throw_type_error};
-use super::html_controls_d1n::ops_obj;
 use super::v8_util::{
     as_fn, as_obj, idx_obj, prop_bool, prop_i32, prop_obj, prop_str, prop_str_lossy, prop_u32,
     set_prop_bool, set_prop_str, webidl_cb,
@@ -220,14 +219,10 @@ pub(crate) fn sync_option_selected_attr(
     if get_prop(scope, el, "_selected").is_some_and(|v| !v.is_undefined()) {
         return;
     }
-    let nid = crate::dom_wrapper::dom_node_nid_val(scope, el);
-    let ops = ops_obj(scope, global);
-    let sel_parent = ops
-        .and_then(|o| {
-            let sk = v8_str(scope, "select");
-            call_method(scope, o, "op_ancestor_local_name", &[nid, sk.into()])
+    let sel_parent = crate::dom_wrapper::dom_node_nid(scope, el)
+        .and_then(|nid_i| {
+            crate::dom_direct::with_dom_tree_ref(scope, |d| d.ancestor_local_name(nid_i, "select"))
         })
-        .and_then(|a| a.int32_value(scope))
         .filter(|&a| a >= 0)
         .map(|a| crate::webidl::dom_wrap_sel_d1h::wrap_nid_fast(scope, global, a))
         .and_then(as_obj);
@@ -292,13 +287,14 @@ pub(crate) fn select_ask_for_reset(
         .copied()
         .filter(|&o| option_raw_selected(scope, o))
         .collect();
-    let ops = ops_obj(scope, global);
     if sel.len() > 1 {
         let sk = v8_str(scope, "_selected");
         for &o in &sel[..sel.len() - 1] {
             let _ = call_global(scope, global, "__def", &[o.into(), sk.into(), fl.into()]);
-            if let (Some(op), Some(nid)) = (ops, crate::dom_wrapper::dom_node_nid_opt(scope, o)) {
-                let _ = call_method(scope, op, "op_set_live_checked", &[nid, fl.into()]);
+            if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, o) {
+                crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
+                    d.set_live_checked(nid, false)
+                });
             }
         }
     } else if sel.is_empty() && select_display_size(scope, select_el) <= 1 {
@@ -311,10 +307,10 @@ pub(crate) fn select_ask_for_reset(
                 "__def",
                 &[first_en.into(), sk.into(), tr.into()],
             );
-            if let (Some(op), Some(nid)) =
-                (ops, crate::dom_wrapper::dom_node_nid_opt(scope, first_en))
-            {
-                let _ = call_method(scope, op, "op_set_live_checked", &[nid, tr.into()]);
+            if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, first_en) {
+                crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
+                    d.set_live_checked(nid, true)
+                });
             }
         }
     }
@@ -343,11 +339,12 @@ pub(crate) fn sync_select_multiple_removed(
         let fl = v8::Boolean::new(scope, false);
         set_prop(scope, el, "_selEmpty", fl.into());
         let sk = v8_str(scope, "_selected");
-        let ops = ops_obj(scope, global);
         for &o in &sel[1..] {
             let _ = call_global(scope, global, "__def", &[o.into(), sk.into(), fl.into()]);
-            if let (Some(op), Some(nid)) = (ops, crate::dom_wrapper::dom_node_nid_opt(scope, o)) {
-                let _ = call_method(scope, op, "op_set_live_checked", &[nid, fl.into()]);
+            if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, o) {
+                crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
+                    d.set_live_checked(nid, false)
+                });
             }
         }
         let _ = call_global(scope, global, "_mirrorSelectLabel", &[el.into()]);
@@ -413,16 +410,14 @@ pub(crate) fn maybe_ask_select_reset(
             if !mult {
                 let fl = v8::Boolean::new(scope, false);
                 let sk = v8_str(scope, "_selected");
-                let ops = ops_obj(scope, global);
                 for o in eval_select_options(scope, select_el) {
                     if !o.strict_equals(ins.into()) {
                         let _ =
                             call_global(scope, global, "__def", &[o.into(), sk.into(), fl.into()]);
-                        if let (Some(op), Some(nid)) =
-                            (ops, crate::dom_wrapper::dom_node_nid_opt(scope, o))
-                        {
-                            let _ =
-                                call_method(scope, op, "op_set_live_checked", &[nid, fl.into()]);
+                        if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, o) {
+                            crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
+                                d.set_live_checked(nid, false)
+                            });
                         }
                     }
                 }
@@ -458,20 +453,14 @@ fn sync_select_after_add(
             {
                 let len = prop_u32(scope, sibs, "length").unwrap_or(0);
                 let fl = v8::Boolean::new(scope, false);
-                let ops = ops_obj(scope, global);
                 for i in 0..len {
                     if let Some(s) = idx_obj(scope, sibs, i) {
                         if !s.strict_equals(item_obj.into()) {
                             set_prop(scope, s, "_selected", fl.into());
-                            if let (Some(o), Some(snid)) =
-                                (ops, crate::dom_wrapper::dom_node_nid_opt(scope, s))
-                            {
-                                let _ = call_method(
-                                    scope,
-                                    o,
-                                    "op_set_live_checked",
-                                    &[snid, fl.into()],
-                                );
+                            if let Some(snid) = crate::dom_wrapper::dom_node_nid(scope, s) {
+                                crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
+                                    d.set_live_checked(snid, false)
+                                });
                             }
                         }
                     }
@@ -626,7 +615,6 @@ webidl_cb!(pub(super) fn cb_select_opt_acc(scope, global, args, mut rv) {
             let mut matched = false;
             if let Some(opts) = prop_obj(scope, this, "options") {
                 let len = prop_u32(scope, opts, "length").unwrap_or(0);
-                let ops = ops_obj(scope, global);
                 for i in 0..len {
                     if let Some(opt) = idx_obj(scope, opts, i) {
                         let sel = target_idx >= 0 && (target_idx as u32) == i;
@@ -635,8 +623,10 @@ webidl_cb!(pub(super) fn cb_select_opt_acc(scope, global, args, mut rv) {
                         }
                         let bv = v8::Boolean::new(scope, sel);
                         set_prop(scope, opt, "_selected", bv.into());
-                        if let (Some(o), Some(nid)) = (ops, crate::dom_wrapper::dom_node_nid_opt(scope, opt)) {
-                            let _ = call_method(scope, o, "op_set_live_checked", &[nid, bv.into()]);
+                        if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, opt) {
+                            crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
+                                d.set_live_checked(nid, sel)
+                            });
                         }
                     }
                 }
@@ -683,7 +673,6 @@ webidl_cb!(pub(super) fn cb_select_opt_acc(scope, global, args, mut rv) {
             };
             let wanted = wanted_js.to_rust_string_lossy(scope);
             let opts = eval_select_options(scope, this);
-            let ops = ops_obj(scope, global);
             let sk = v8_str(scope, "_selected");
             let mut matched = false;
             for opt in opts {
@@ -694,8 +683,10 @@ webidl_cb!(pub(super) fn cb_select_opt_acc(scope, global, args, mut rv) {
                 }
                 let bv = v8::Boolean::new(scope, sel);
                 let _ = call_global(scope, global, "__def", &[opt.into(), sk.into(), bv.into()]);
-                if let (Some(o), Some(nid)) = (ops, crate::dom_wrapper::dom_node_nid_opt(scope, opt)) {
-                    let _ = call_method(scope, o, "op_set_live_checked", &[nid, bv.into()]);
+                if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, opt) {
+                    crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
+                        d.set_live_checked(nid, sel)
+                    });
                 }
             }
             set_prop_bool(scope, this, "_selEmpty", !matched);
@@ -732,13 +723,12 @@ webidl_cb!(pub(super) fn cb_select_opt_acc(scope, global, args, mut rv) {
             // select's single/multiple rules (duplicate `<option selected>` in a
             // single-select only selects the winning option; display size <= 1
             // defaults to the first enabled option when none explicitly selected).
-            let nid = crate::dom_wrapper::dom_node_nid_val(scope, this);
-            let sel_parent = ops_obj(scope, global)
-                .and_then(|o| {
-                    let sk = v8_str(scope, "select");
-                    call_method(scope, o, "op_ancestor_local_name", &[nid, sk.into()])
+            let sel_parent = crate::dom_wrapper::dom_node_nid(scope, this)
+                .and_then(|nid_i| {
+                    crate::dom_direct::with_dom_tree_ref(scope, |d| {
+                        d.ancestor_local_name(nid_i, "select")
+                    })
                 })
-                .and_then(|a| a.int32_value(scope))
                 .filter(|&a| a >= 0)
                 .map(|a| crate::webidl::dom_wrap_sel_d1h::wrap_nid_fast(scope, global, a))
                 .and_then(as_obj);
@@ -751,14 +741,13 @@ webidl_cb!(pub(super) fn cb_select_opt_acc(scope, global, args, mut rv) {
         }
         12 => {
             let v = args.get(0).boolean_value(scope);
-            let nid = crate::dom_wrapper::dom_node_nid_val(scope, this);
-            let ops = ops_obj(scope, global);
-            let sel_parent = ops
-                .and_then(|o| {
-                    let sk = v8_str(scope, "select");
-                    call_method(scope, o, "op_ancestor_local_name", &[nid, sk.into()])
+            let nid_opt = crate::dom_wrapper::dom_node_nid(scope, this);
+            let sel_parent = nid_opt
+                .and_then(|nid_i| {
+                    crate::dom_direct::with_dom_tree_ref(scope, |d| {
+                        d.ancestor_local_name(nid_i, "select")
+                    })
                 })
-                .and_then(|a| a.int32_value(scope))
                 .filter(|&a| a >= 0)
                 .map(|a| crate::webidl::dom_wrap_sel_d1h::wrap_nid_fast(scope, global, a))
                 .and_then(as_obj);
@@ -779,15 +768,10 @@ webidl_cb!(pub(super) fn cb_select_opt_acc(scope, global, args, mut rv) {
                                 if let Some(s) = idx_obj(scope, sibs, i) {
                                     if !s.strict_equals(this.into()) {
                                         set_prop(scope, s, "_selected", fl.into());
-                                        if let (Some(o), Some(snid)) =
-                                            (ops, crate::dom_wrapper::dom_node_nid_opt(scope, s))
-                                        {
-                                            let _ = call_method(
-                                                scope,
-                                                o,
-                                                "op_set_live_checked",
-                                                &[snid, fl.into()],
-                                            );
+                                        if let Some(snid) = crate::dom_wrapper::dom_node_nid(scope, s) {
+                                            crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
+                                                d.set_live_checked(snid, false)
+                                            });
                                         }
                                     }
                                 }
@@ -799,8 +783,10 @@ webidl_cb!(pub(super) fn cb_select_opt_acc(scope, global, args, mut rv) {
             let sk = v8_str(scope, "_selected");
             let bv = v8::Boolean::new(scope, v);
             let _ = call_global(scope, global, "__def", &[this.into(), sk.into(), bv.into()]);
-            if let Some(o) = ops {
-                let _ = call_method(scope, o, "op_set_live_checked", &[nid, bv.into()]);
+            if let Some(nid_i) = nid_opt {
+                crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
+                    d.set_live_checked(nid_i, v)
+                });
             }
             if let Some(p) = sel_parent {
                 if v {
@@ -1325,8 +1311,8 @@ webidl_cb!(pub(super) fn cb_option_factory(scope, args, mut rv) {
         let sk = v8_str(scope, "_initSelected");
         let tr = v8::Boolean::new(scope, true);
         let _ = call_global(scope, global, "__def", &[opt.into(), sk.into(), tr.into()]);
-        if let (Some(o), Some(nid)) = (ops_obj(scope, global), crate::dom_wrapper::dom_node_nid_opt(scope, opt)) {
-            let _ = call_method(scope, o, "op_set_live_checked", &[nid, tr.into()]);
+        if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, opt) {
+            crate::dom_direct::mutate_dom_and_invalidate(scope, |d| d.set_live_checked(nid, true));
         }
     } else if def_sel {
         // HTML §4.10.10: `new Option(text, val, true)` sets `defaultSelected`
@@ -1335,8 +1321,10 @@ webidl_cb!(pub(super) fn cb_option_factory(scope, args, mut rv) {
         let sk = v8_str(scope, "_initSelected");
         let fl = v8::Boolean::new(scope, false);
         let _ = call_global(scope, global, "__def", &[opt.into(), sk.into(), fl.into()]);
-        if let (Some(o), Some(nid)) = (ops_obj(scope, global), crate::dom_wrapper::dom_node_nid_opt(scope, opt)) {
-            let _ = call_method(scope, o, "op_set_live_checked", &[nid, fl.into()]);
+        if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, opt) {
+            crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
+                d.set_live_checked(nid, false)
+            });
         }
     }
     rv.set(opt.into());

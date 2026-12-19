@@ -1284,8 +1284,8 @@ webidl_cb!(pub(super) fn cb_elem_blur_hook(scope, global, args) {
         .and_then(|d| get_prop(scope, d, "activeElement"))
         .is_some_and(|ae| ae.strict_equals(this.into()));
     if !still_active {
-        let _ = crate::dom_host::with_dom_host_ref(scope, |h| {
-            h.set_focus_visible(-1, false, false, -1)
+        crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| {
+            d.set_focus_visible(-1, false, false, -1)
         });
     }
 });

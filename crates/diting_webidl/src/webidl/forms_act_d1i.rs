@@ -342,9 +342,8 @@ webidl_cb!(fn cb_fire_blur_family(scope, global, args) {
     let Some(el) = as_obj(args.get(0)) else {
         return;
     };
-    if let Some(nid) = crate::dom_wrapper::dom_node_nid_opt(scope, el) {
-        let ns_s = nid.to_rust_string_lossy(scope);
-        let _ = super::v8_util::dom_raw_call(scope, "set_focused", &ns_s, "0");
+    if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el) {
+        crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| d.set_focused(nid, false));
     }
     let rel: Local<v8::Value> = if args.length() >= 2 && !args.get(1).is_undefined() {
         args.get(1)
@@ -994,12 +993,9 @@ webidl_cb!(
             return;
         };
         let len = prop_u32(scope, els, "length").unwrap_or(0);
-        let ops = prop_obj(scope, global, "_OPS");
         let clear_live = |sc: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>| {
-            if let (Some(o), Some(nid)) = (ops, crate::dom_wrapper::dom_node_nid_opt(sc, obj)) {
-                if nid.is_number() {
-                    let _ = call_method(sc, o, "op_clear_live_state", &[nid]);
-                }
+            if let Some(nid) = crate::dom_wrapper::dom_node_nid(sc, obj) {
+                crate::dom_direct::mutate_dom_and_invalidate(sc, |d| d.clear_live_state(nid));
             }
         };
         let sel_k = v8_str(scope, "_selected");
@@ -1058,11 +1054,10 @@ webidl_cb!(
                     let ck = v8_str(scope, "checked");
                     let def_checked = call_method(scope, f, "hasAttribute", &[ck.into()])
                         .is_some_and(|v| v.boolean_value(scope));
-                    if let (Some(o), Some(nid)) = (ops, crate::dom_wrapper::dom_node_nid_opt(scope, f)) {
-                        if nid.is_number() {
-                            let bv = v8::Boolean::new(scope, def_checked);
-                            let _ = call_method(scope, o, "op_set_live_checked", &[nid, bv.into()]);
-                        }
+                    if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, f) {
+                        crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
+                            d.set_live_checked(nid, def_checked)
+                        });
                     }
                     super::html_input_sanitize_d1n::set_checked_clean_after_reset(scope, f, true);
                 }

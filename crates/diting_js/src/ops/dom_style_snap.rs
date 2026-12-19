@@ -462,7 +462,7 @@ fn select_target_style<'a>(
 
 #[cfg(feature = "screenshot")]
 #[allow(clippy::too_many_arguments)]
-fn serialize_computed_style_snapshot(
+fn collect_computed_style_entries(
     gs: &JsState,
     dom: &DomTree,
     nid: NodeId,
@@ -473,7 +473,7 @@ fn serialize_computed_style_snapshot(
     epoch: u64,
     viewport: (f32, f32),
     inputs: LayoutInputs,
-) -> String {
+) -> Vec<(String, String)> {
     let (target, z, has_zoom, inv_z) = select_target_style(s, pseudo_kind);
     let tag = if pseudo_kind == 0 { cssom_tag } else { None };
     let cb_uz = inputs.cb.map(|v| v * inv_z);
@@ -518,26 +518,25 @@ fn serialize_computed_style_snapshot(
         None
     };
 
-    let mut out = String::with_capacity(4096);
-    out.push('{');
-    let mut first = true;
+    let mut out: Vec<(String, String)> =
+        Vec::with_capacity(cssom_value::COMPUTED_STYLE_PROPS.len() + 8);
     let mut emitted_cond: u16 = 0;
 
     for &prop in cssom_value::COMPUTED_STYLE_PROPS {
         if pseudo_kind == 0 {
             if prop == "transform-origin" {
                 if let Some(origin) = used.as_ref().and_then(|u| u.transform_origin.as_deref()) {
-                    push_json_kv(&mut out, &mut first, prop, origin);
+                    out.push((prop.to_string(), origin.to_string()));
                     continue;
                 }
             } else if prop == "grid-template-rows" {
                 if let Some((rows, _)) = grid_tracks.as_ref() {
-                    push_json_kv(&mut out, &mut first, prop, rows);
+                    out.push((prop.to_string(), rows.clone()));
                     continue;
                 }
             } else if prop == "grid-template-columns" {
                 if let Some((_, cols)) = grid_tracks.as_ref() {
-                    push_json_kv(&mut out, &mut first, prop, cols);
+                    out.push((prop.to_string(), cols.clone()));
                     continue;
                 }
             }
@@ -546,12 +545,12 @@ fn serialize_computed_style_snapshot(
             if let Some(bit) = cond_prop_bit(prop) {
                 emitted_cond |= bit;
             }
-            push_json_kv(&mut out, &mut first, prop, &v);
+            out.push((prop.to_string(), v));
         }
     }
 
     if pseudo_kind == 0 && has_zoom {
-        push_json_kv(&mut out, &mut first, "_zoom_accum", &z.to_string());
+        out.push(("_zoom_accum".to_string(), z.to_string()));
     }
 
     if pseudo_kind == 0 {
@@ -569,7 +568,7 @@ fn serialize_computed_style_snapshot(
                         if let Some(v) =
                             resolve_custom_prop_value(&target.custom, p, &fctx, is_iframe_node)
                         {
-                            push_json_kv(&mut out, &mut first, p, &v);
+                            out.push((p.to_string(), v));
                         }
                     }
                     None => {
@@ -584,7 +583,7 @@ fn serialize_computed_style_snapshot(
                                     is_iframe_node,
                                 ) {
                                     if emitted_tr.insert(p.clone()) {
-                                        push_json_kv(&mut out, &mut first, &p, &v);
+                                        out.push((p, v));
                                     }
                                 }
                             }
@@ -592,7 +591,7 @@ fn serialize_computed_style_snapshot(
                         if tr.behavior_allow_discrete && target.custom.len() <= 64 {
                             for (k, v) in target.custom.iter() {
                                 if !emitted_tr.contains(k.as_str()) {
-                                    push_json_kv(&mut out, &mut first, k, v);
+                                    out.push((k.clone(), v.clone()));
                                 }
                             }
                         }
@@ -602,10 +601,10 @@ fn serialize_computed_style_snapshot(
             }
         }
         if let Some(used) = used {
-            push_json_kv(&mut out, &mut first, "left", &used.left);
-            push_json_kv(&mut out, &mut first, "top", &used.top);
-            push_json_kv(&mut out, &mut first, "right", &used.right);
-            push_json_kv(&mut out, &mut first, "bottom", &used.bottom);
+            out.push(("left".to_string(), used.left));
+            out.push(("top".to_string(), used.top));
+            out.push(("right".to_string(), used.right));
+            out.push(("bottom".to_string(), used.bottom));
         }
         populate_unmodeled_var_props(
             gs,
@@ -615,23 +614,21 @@ fn serialize_computed_style_snapshot(
             is_iframe_node,
             emitted_cond,
             &mut out,
-            &mut first,
         );
     }
-    out.push('}');
     out
 }
 
-/// Cascaded computed values for one element as a single JSON object.
-/// Omits bulk inherited `--*` custom properties (resolved lazily via
-/// `op_dom_custom_prop` / `op_dom_custom_props_all`).
+/// Cascaded computed values for one element as typed `(property, value)` pairs
+/// (zero JSON serialization/parsing). Omits bulk inherited `--*` custom
+/// properties (resolved lazily via `dom_custom_prop_for` / `dom_custom_props_all_for`).
 #[cfg(feature = "screenshot")]
-pub(super) fn computed_style_snapshot_json(
+pub(super) fn computed_style_snapshot_entries(
     gs: &JsState,
     dom: &DomTree,
     nid: NodeId,
     arg2: &str,
-) -> String {
+) -> Option<Vec<(String, String)>> {
     let (pseudo_kind, vp_override, style_only) = parse_pseudo_vp_and_mode(arg2);
     let cssom_tag = if pseudo_kind == 0 {
         cssom_ua_tag(dom, nid)
@@ -646,9 +643,7 @@ pub(super) fn computed_style_snapshot_json(
             .unwrap_or((300.0, 150.0));
         let run = super::layout_run::iframe_layout_run(gs, dom, tree_root, vw, vh);
         let (rects, _, styles, _, local_geom, _, _) = &*run;
-        let Some(s) = styles.get(&nid) else {
-            return "null".into();
-        };
+        let s = styles.get(&nid)?;
         let inputs = compute_layout_inputs(
             dom,
             rects,
@@ -659,7 +654,7 @@ pub(super) fn computed_style_snapshot_json(
             pseudo_kind,
             (vw, vh),
         );
-        return serialize_computed_style_snapshot(
+        return Some(collect_computed_style_entries(
             gs,
             dom,
             nid,
@@ -670,7 +665,7 @@ pub(super) fn computed_style_snapshot_json(
             epoch,
             (vw, vh),
             inputs,
-        );
+        ));
     }
 
     let vp = gs.viewport;
@@ -691,7 +686,7 @@ pub(super) fn computed_style_snapshot_json(
                         pseudo_kind,
                         vp,
                     );
-                    return serialize_computed_style_snapshot(
+                    return Some(collect_computed_style_entries(
                         gs,
                         dom,
                         nid,
@@ -702,7 +697,7 @@ pub(super) fn computed_style_snapshot_json(
                         epoch,
                         vp,
                         inputs,
-                    );
+                    ));
                 }
             }
         }
@@ -719,7 +714,7 @@ pub(super) fn computed_style_snapshot_json(
                     placed: None,
                     sticky_port: vp,
                 };
-                return serialize_computed_style_snapshot(
+                return Some(collect_computed_style_entries(
                     gs,
                     dom,
                     nid,
@@ -730,11 +725,26 @@ pub(super) fn computed_style_snapshot_json(
                     epoch,
                     vp,
                     inputs,
-                );
+                ));
             }
         }
     }
-    "null".into()
+    None
+}
+
+#[cfg(all(test, feature = "screenshot"))]
+fn computed_style_snapshot_json(gs: &JsState, dom: &DomTree, nid: NodeId, arg2: &str) -> String {
+    let Some(entries) = computed_style_snapshot_entries(gs, dom, nid, arg2) else {
+        return "null".into();
+    };
+    let mut out = String::with_capacity(4096);
+    out.push('{');
+    let mut first = true;
+    for (k, v) in entries {
+        push_json_kv(&mut out, &mut first, &k, &v);
+    }
+    out.push('}');
+    out
 }
 
 /// Parse `computed_style_prop` `arg2`:

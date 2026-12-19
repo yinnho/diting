@@ -118,23 +118,16 @@ pub(super) fn sanitize_input_on_type_change(
     if !is_val_mode(old_type) || !is_val_mode(new_type) {
         return;
     }
-    let Some(nid) = crate::dom_wrapper::dom_node_nid_opt(scope, el) else {
+    let Some(nid_i) = crate::dom_wrapper::dom_node_nid(scope, el) else {
         return;
     };
-    let Some(ops) = ops_obj(scope, global) else {
+    let Some(live_s) =
+        crate::dom_direct::with_dom_tree_ref(scope, |d| d.get_live_value(nid_i)).flatten()
+    else {
         return;
     };
-    let Some(live) = call_method(scope, ops, "op_get_live_value", &[nid]) else {
-        return;
-    };
-    if live.is_null() {
-        return;
-    }
-    let live_s = live.to_rust_string_lossy(scope);
     let clean = sanitize_input_value_mode(scope, global, el, new_type, &live_s);
-    if let Some(nid_i) = nid.int32_value(scope) {
-        let _ = crate::dom_host::with_dom_host_ref(scope, |h| h.set_live_value(nid_i, &clean));
-    }
+    crate::dom_direct::mutate_dom_and_invalidate(scope, |d| d.set_live_value(nid_i, &clean));
 }
 
 pub(super) fn cache_file_list<'s>(
@@ -412,8 +405,6 @@ pub(super) fn length_bad_input_message(
     }
 }
 
-use super::domcore_node_d2::ops_obj;
-
 pub(super) fn resolve_control_form_owner<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
@@ -533,14 +524,10 @@ pub(super) fn resolve_control_form_owner<'s>(
         }
         return v8::null(scope).into();
     }
-    let Some(nid) = crate::dom_wrapper::dom_node_nid_opt(scope, ctrl) else {
+    let Some(nid_i) = crate::dom_wrapper::dom_node_nid(scope, ctrl) else {
         return v8::null(scope).into();
     };
-    let Some(ops) = ops_obj(scope, global) else {
-        return v8::null(scope).into();
-    };
-    let a = call_method(scope, ops, "op_ancestor_local_name", &[nid, fk.into()])
-        .and_then(|v| v.int32_value(scope))
+    let a = crate::dom_direct::with_dom_tree_ref(scope, |d| d.ancestor_local_name(nid_i, "form"))
         .unwrap_or(-1);
     if a >= 0 {
         let av = v8::Integer::new(scope, a);

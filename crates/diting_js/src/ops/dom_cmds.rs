@@ -1,6 +1,6 @@
 // dom_cmd 六族：document/query/tree/attr_state/mutate/create — split out of the god file (ratchet, #75).
 
-use diting_dom::{DomTree, NodeData, NodeId, ShadowRootMode};
+use diting_dom::{DomTree, NodeData, NodeId};
 
 use super::dom::{parse_nid, DomCmd};
 use super::script_start::mark_script_subtree_started;
@@ -203,162 +203,6 @@ pub(crate) fn document_base_url_impl(gs: &JsState, dom: &DomTree) -> String {
             .then(|| u.to_string())
     });
     folded.unwrap_or(doc_url)
-}
-
-/// `op_dom` family: node identity and tree/shadow navigation.
-pub(crate) fn dom_cmd_tree(
-    _gs: &JsState,
-    dom: &DomTree,
-    cmd: &str,
-    arg1: String,
-    arg2: String,
-) -> DomCmd {
-    Ok(match cmd {
-        "set_shadow_flags" => {
-            let nid = arg1.parse::<u32>().unwrap_or(0);
-            let mut parts = arg2.split('|');
-            let flags = diting_dom::ShadowRootFlags {
-                delegates_focus: parts.next() == Some("1"),
-                clonable: parts.next() == Some("1"),
-                serializable: parts.next() == Some("1"),
-                manual_slots: parts.next() == Some("1"),
-            };
-            dom.set_shadow_root_flags(NodeId::new(nid), flags);
-            "true".into()
-        }
-        // Every shadow root in the tree as JSON [[host, root, mode], ...].
-        // #95's hit-test pierce consumes the whole table in one call — the
-        // engine's own registry, so closed roots are indistinguishable from
-        // open ones here and page JS cannot forge entries.
-        "shadow_hosts" => {
-            let mut hosts: Vec<(usize, usize, &str)> = dom
-                .shadow_hosts()
-                .into_iter()
-                .map(|(host, root, mode)| {
-                    let m = if matches!(mode, ShadowRootMode::Closed) {
-                        "closed"
-                    } else {
-                        "open"
-                    };
-                    (host.raw() as usize, root.raw() as usize, m)
-                })
-                .collect();
-            hosts.sort();
-            serde_json::to_string(&hosts).unwrap_or_else(|_| "[]".to_string())
-        }
-        "assigned_slot" => {
-            let nid = arg1.parse::<u32>().unwrap_or(0);
-            dom.assigned_slot(NodeId::new(nid))
-                .map(|id| id.raw().to_string())
-                .unwrap_or("-1".into())
-        }
-        "assigned_slot_open" => {
-            let nid = arg1.parse::<u32>().unwrap_or(0);
-            dom.assigned_slot_open(NodeId::new(nid))
-                .map(|id| id.raw().to_string())
-                .unwrap_or("-1".into())
-        }
-        "assign_manual_slot" => {
-            let slot_nid = arg1.parse::<u32>().unwrap_or(0);
-            let nodes: Vec<NodeId> = arg2
-                .split(',')
-                .filter_map(|p| p.trim().parse::<u32>().ok())
-                .map(NodeId::new)
-                .collect();
-            let changed = dom.assign_manual_slot(NodeId::new(slot_nid), &nodes);
-            serde_json::to_string(&changed.into_iter().map(|id| id.raw()).collect::<Vec<_>>())
-                .unwrap_or("[]".into())
-        }
-        _ => return Err((arg1, arg2)),
-    })
-}
-
-/// `op_dom` family: attributes and live form/interaction state.
-pub(crate) fn dom_cmd_attr_state(
-    _gs: &JsState,
-    dom: &DomTree,
-    cmd: &str,
-    arg1: String,
-    arg2: String,
-) -> DomCmd {
-    Ok(match cmd {
-        // Focus mirror (blitz#839): the bootstrap's focus()/blur() keep the
-        // JS-side __diting_focused global for activeElement, and this op
-        // mirrors the same fact into the tree so :focus/:focus-within/
-        // :focus-visible selectors match on the next style run. arg2 "0"
-        // clears (the JS side passes the node it is blurring; a blur when
-        // some OTHER node holds focus must not steal it away).
-        "set_focused" => {
-            let node_id = match parse_nid(&arg1) {
-                Some(id) => id,
-                None => return Ok("false".into()),
-            };
-            if arg2 == "1" {
-                dom.set_focused_node(Some(node_id));
-            } else if dom.focused_node() == Some(node_id) {
-                dom.set_focused_node(None);
-            }
-            "true".into()
-        }
-        // Hover/active mirrors (#152): the interaction layer's hover
-        // transitions and press/release builders keep JS-side markers and
-        // mirror the same facts into the tree so :hover/:active match on
-        // the next style run. Same identity guard as set_focused's clear
-        // arm — a stale blur/clear for a node that no longer holds the
-        // state must not steal it.
-        "set_hover" => {
-            let node_id = match parse_nid(&arg1) {
-                Some(id) => id,
-                None => return Ok("false".into()),
-            };
-            if arg2 == "1" {
-                dom.set_hovered_node(Some(node_id));
-            } else if dom.hovered_node() == Some(node_id) {
-                dom.set_hovered_node(None);
-            }
-            "true".into()
-        }
-        "set_active" => {
-            let node_id = match parse_nid(&arg1) {
-                Some(id) => id,
-                None => return Ok("false".into()),
-            };
-            if arg2 == "1" {
-                dom.set_active_node(Some(node_id));
-            } else if dom.active_node() == Some(node_id) {
-                dom.set_active_node(None);
-            }
-            "true".into()
-        }
-        // Fragment for :target. arg1 is location.hash without the leading
-        // '#', still percent-encoded; the tree decodes it. Empty clears.
-        "set_css_target" => {
-            dom.set_css_target(&arg1);
-            "true".into()
-        }
-        // Selection mirror (caret batch): the bootstrap's selection APIs
-        // keep (start, end) in WeakMaps for JS reads; this op mirrors the
-        // same record into the tree so paint can resolve the caret at
-        // collect time. arg2 is "start,end" — the JS numbers verbatim;
-        // paint clamps to the value's char count (UTF-16 vs chars diverge
-        // on astral text, accepted).
-        "set_selection" => {
-            let node_id = match parse_nid(&arg1) {
-                Some(id) => id,
-                None => return Ok("false".into()),
-            };
-            let Some((start, end)) = arg2.split_once(',') else {
-                return Ok("false".into());
-            };
-            let (Ok(start), Ok(end)) = (start.trim().parse::<usize>(), end.trim().parse::<usize>())
-            else {
-                return Ok("false".into());
-            };
-            dom.set_selection(Some((node_id, start, end)));
-            "true".into()
-        }
-        _ => return Err((arg1, arg2)),
-    })
 }
 
 pub(crate) fn set_inner_html_impl(
@@ -775,52 +619,14 @@ pub(crate) fn ce_mark_impl(
     gs.has_ce.set(!states.is_empty());
 }
 
-/// `op_dom` family: node creation, cloning and structural predicates.
 pub(crate) fn dom_cmd_create(
     gs: &JsState,
-    dom: &DomTree,
+    _dom: &DomTree,
     cmd: &str,
     arg1: String,
     arg2: String,
 ) -> DomCmd {
     Ok(match cmd {
-        // Index of a node among its parent's children. Walks prev siblings in
-        // Rust, avoiding the per-step JS->op round trips a Range comparison
-        // would otherwise make.
-        "node_index" => {
-            let nid = arg1.parse::<u32>().unwrap_or(0);
-            dom.child_index(NodeId::new(nid)).to_string()
-        }
-        "ce_state_add" => {
-            if let Some(nid) = parse_nid(&arg1) {
-                dom.add_custom_state(nid, arg2);
-            }
-            "true".into()
-        }
-        "ce_state_del" => {
-            if let Some(nid) = parse_nid(&arg1) {
-                dom.delete_custom_state(nid, &arg2);
-            }
-            "true".into()
-        }
-        "ce_state_clear" => {
-            if let Some(nid) = parse_nid(&arg1) {
-                dom.clear_custom_states(nid);
-            }
-            "true".into()
-        }
-        "ce_face_mark" => {
-            if let Some(nid) = parse_nid(&arg1) {
-                dom.set_form_associated(nid, arg2 == "1");
-            }
-            "true".into()
-        }
-        "ce_validity_mark" => {
-            if let Some(nid) = parse_nid(&arg1) {
-                dom.set_custom_invalid(nid, arg2 == "1");
-            }
-            "true".into()
-        }
         "script_ctx_sync_doc_base" => {
             crate::module_loader::script_ctx_set_doc_base(&gs.import_map, &arg1);
             String::new()

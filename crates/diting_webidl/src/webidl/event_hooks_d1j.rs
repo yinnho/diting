@@ -549,13 +549,11 @@ webidl_cb!(fn cb_eh_parent(scope, args, mut rv) {
     if let Some(nid) = super::domcore_node_d2::nid_i32(scope, tobj) {
         let nt = prop_i32(scope, tobj, "nodeType").unwrap_or(0);
         if nt == 1 || nt == 3 {
-            let ns = nid.to_string();
-            if let Some(slot_nid) = super::v8_util::dom_raw_call(scope, "assigned_slot", &ns, "")
-                .and_then(|s| s.parse::<i32>().ok())
-                .filter(|&id| id >= 0)
+            if let Some(slot_nid) =
+                crate::dom_direct::with_dom_tree_ref(scope, |d| d.assigned_slot(nid))
+                    .filter(|&id| id >= 0)
             {
-                let sv = v8::Integer::new(scope, slot_nid);
-                let slot_obj = super::domcore_node_d2::wrap_node(scope, global, sv.into());
+                let slot_obj = super::dom_wrap_sel_d1h::wrap_nid_fast(scope, global, slot_nid);
                 if !slot_obj.is_null_or_undefined() && slot_obj.boolean_value(scope) {
                     rv.set(slot_obj);
                     return;

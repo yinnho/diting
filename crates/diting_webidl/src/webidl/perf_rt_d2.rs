@@ -9,8 +9,8 @@ use super::dom_shims_d1c::install_hidden_val;
 use super::fetch_helpers_d1j::decode_base64_clean;
 use super::finalize_window::make_native_fn;
 use super::v8_util::{
-    as_arr, as_obj, idx_obj, prop_arr, prop_bool, prop_f64, prop_fn, prop_i32, prop_obj, prop_str,
-    prop_str_lossy, prop_u32, set_prop_bool, set_prop_f64, set_prop_i32, set_prop_str, webidl_cb,
+    as_arr, as_obj, idx_obj, prop_arr, prop_fn, prop_obj, prop_str, prop_str_lossy, prop_u32,
+    set_prop_bool, set_prop_f64, set_prop_i32, set_prop_str, webidl_cb,
 };
 
 crate::webidl::v8_util::ext_refs!(cb_record_fetch_timing_ex);
@@ -932,26 +932,29 @@ webidl_cb!(
     }
 );
 
-/// Convert a Rust `ResourceTimingRecord` JSON object (from `op_resource_timings_json`)
-/// into a `PerformanceResourceTiming` internal `rec` object with full TAO, sizes,
+/// Convert a typed Rust [`crate::dom_host::DomResourceTiming`] record into a
+/// `PerformanceResourceTiming` internal `rec` object with full TAO, sizes,
 /// content-type/encoding, protocol, deliveryType, redirect, and Server-Timing fields.
 pub(super) fn build_rust_resource_rec<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    r: Local<'_, v8::Object>,
+    r: &crate::dom_host::DomResourceTiming,
     to: f64,
 ) -> Local<'s, v8::Object> {
     let rec = v8::Object::new(scope);
-    let name = prop_str(scope, r, "name").unwrap_or_default();
-    set_prop_str(scope, rec, "name", &name);
+    let name = &r.name;
+    set_prop_str(scope, rec, "name", name);
 
-    let start_epoch = prop_f64(scope, r, "start")
-        .filter(|n| n.is_finite())
-        .unwrap_or(0.0);
+    let start_epoch = if r.start_epoch_ms.is_finite() {
+        r.start_epoch_ms
+    } else {
+        0.0
+    };
     let start_t = (start_epoch - to).max(0.0);
-    let dur_n = prop_f64(scope, r, "duration")
-        .filter(|n| n.is_finite())
-        .unwrap_or(0.0)
-        .max(0.0);
+    let dur_n = if r.duration_ms.is_finite() {
+        r.duration_ms.max(0.0)
+    } else {
+        0.0
+    };
     let end_t = start_t + dur_n;
     let st_v = v8::Number::new(scope, start_t);
     let dv = v8::Number::new(scope, dur_n);
@@ -960,42 +963,33 @@ pub(super) fn build_rust_resource_rec<'s>(
     set_prop(scope, rec, "duration", dv.into());
     set_prop(scope, rec, "responseEnd", ev.into());
 
-    let init = get_prop(scope, r, "initiatorType")
-        .filter(|v| v.is_string() && v.boolean_value(scope))
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_else(|| "other".to_string());
-    set_prop_str(scope, rec, "initiatorType", &init);
+    let init = if r.initiator.is_empty() {
+        "other"
+    } else {
+        r.initiator.as_str()
+    };
+    set_prop_str(scope, rec, "initiatorType", init);
 
     let global = scope.get_current_context().global(scope);
-    let init_url_s = prop_str(scope, r, "initiatorUrl")
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            if init == "css" {
-                find_css_initiator_href(scope, global, &name)
-            } else {
-                None
-            }
-        })
-        .unwrap_or_else(|| {
-            let (_, page_href) = page_origin_and_href(scope, global);
-            if !page_href.is_empty() && page_href != "about:blank" {
-                page_href
-            } else {
-                String::new()
-            }
-        });
+    let init_url_s = if init == "css" {
+        find_css_initiator_href(scope, global, name)
+    } else {
+        None
+    }
+    .unwrap_or_else(|| {
+        let (_, page_href) = page_origin_and_href(scope, global);
+        if !page_href.is_empty() && page_href != "about:blank" {
+            page_href
+        } else {
+            String::new()
+        }
+    });
     set_prop_str(scope, rec, "initiatorUrl", &init_url_s);
+    set_prop_bool(scope, rec, "renderBlocking", r.render_blocking);
 
-    let rb = prop_bool(scope, r, "renderBlocking");
-    set_prop_bool(scope, rec, "renderBlocking", rb);
-
-    let tao_passed = get_prop(scope, r, "taoPassed")
-        .filter(|v| v.is_boolean())
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(true);
-    let is_opaque = prop_bool(scope, r, "isOpaqueNoCors");
-    let from_cache = prop_bool(scope, r, "fromCache");
-    let raw_status = prop_i32(scope, r, "status").unwrap_or(0);
+    let is_opaque = r.is_opaque_no_cors;
+    let from_cache = r.from_cache;
+    let raw_status = i32::from(r.status);
     let exposed_status = if is_opaque { 0 } else { raw_status };
     set_prop_i32(scope, rec, "responseStatus", exposed_status);
 
@@ -1006,25 +1000,16 @@ pub(super) fn build_rust_resource_rec<'s>(
     let tao_passed = if raw_status == 0 && !matches!(scheme.as_str(), "data" | "blob") {
         false
     } else {
-        tao_passed
+        r.tao_passed
     };
     let z = v8::Number::new(scope, 0.0);
     let emp = v8_str(scope, "");
 
-    let decoded = if is_opaque {
-        0
-    } else {
-        prop_f64(scope, r, "bodySize")
-            .filter(|n| n.is_finite() && *n >= 0.0)
-            .unwrap_or(0.0) as usize
-    };
+    let decoded = if is_opaque { 0 } else { r.body_size };
     let encoded = if is_opaque {
         0
     } else {
-        prop_f64(scope, r, "encodedBodySize")
-            .filter(|n| n.is_finite() && *n >= 0.0)
-            .map(|n| n as usize)
-            .unwrap_or(decoded)
+        r.encoded_body_size.unwrap_or(decoded)
     };
 
     if !tao_passed {
@@ -1066,12 +1051,16 @@ pub(super) fn build_rust_resource_rec<'s>(
         set_prop(scope, rec, "encodedBodySize", ebs.into());
         set_prop(scope, rec, "decodedBodySize", dbs.into());
 
-        let rstart_epoch = prop_f64(scope, r, "redirectStart")
-            .filter(|n| n.is_finite() && *n > 0.0)
-            .unwrap_or(0.0);
-        let rend_epoch = prop_f64(scope, r, "redirectEnd")
-            .filter(|n| n.is_finite() && *n > 0.0)
-            .unwrap_or(0.0);
+        let rstart_epoch = if r.redirect_start_ms.is_finite() && r.redirect_start_ms > 0.0 {
+            r.redirect_start_ms
+        } else {
+            0.0
+        };
+        let rend_epoch = if r.redirect_end_ms.is_finite() && r.redirect_end_ms > 0.0 {
+            r.redirect_end_ms
+        } else {
+            0.0
+        };
         let (rs, re, fs) = if rstart_epoch > 0.0 && rend_epoch >= rstart_epoch {
             let s0 = (rstart_epoch - to).max(0.0);
             let e0 = (rend_epoch - to).max(s0);
@@ -1096,40 +1085,33 @@ pub(super) fn build_rust_resource_rec<'s>(
         set_prop(scope, rec, "finalResponseHeadersStart", fs_v.into());
         set_prop(scope, rec, "firstInterimResponseStart", z.into());
 
-        let proto = prop_str(scope, r, "nextHopProtocol").unwrap_or_else(|| {
-            if matches!(scheme.as_str(), "http" | "https") && raw_status > 0 {
-                "http/1.1".to_string()
-            } else {
-                String::new()
-            }
-        });
-        set_prop_str(scope, rec, "nextHopProtocol", &proto);
+        let proto = if !r.next_hop_protocol.is_empty() {
+            r.next_hop_protocol.as_str()
+        } else if matches!(scheme.as_str(), "http" | "https") && raw_status > 0 {
+            "http/1.1"
+        } else {
+            ""
+        };
+        set_prop_str(scope, rec, "nextHopProtocol", proto);
 
         let ct = if is_opaque {
             String::new()
         } else {
-            get_prop(scope, r, "contentType")
-                .filter(|v| v.is_string())
-                .map(|v| minimize_content_type(&v.to_rust_string_lossy(scope)))
-                .unwrap_or_default()
+            minimize_content_type(&r.content_type)
         };
         set_prop_str(scope, rec, "contentType", &ct);
 
         let ce = if is_opaque {
             String::new()
         } else {
-            get_prop(scope, r, "contentEncoding")
-                .filter(|v| v.is_string())
-                .map(|v| normalize_content_encoding(&v.to_rust_string_lossy(scope)))
-                .unwrap_or_default()
+            normalize_content_encoding(&r.content_encoding)
         };
         set_prop_str(scope, rec, "contentEncoding", &ce);
 
         let deliv = if from_cache { "cache" } else { "" };
         set_prop_str(scope, rec, "deliveryType", deliv);
 
-        let st_hdr = prop_str(scope, r, "serverTiming").unwrap_or_default();
-        let st_arr = server_timing_to_v8(scope, &st_hdr);
+        let st_arr = server_timing_to_v8(scope, &r.server_timing);
         set_prop(scope, rec, "serverTiming", st_arr.into());
     }
     rec

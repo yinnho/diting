@@ -213,14 +213,12 @@ webidl_cb!(pub(super) fn cb_const_get(scope, args, mut rv) {
             }
             super::domcore_node_d2::nid_i32(scope, args.this())
                 .and_then(|nid| {
-                    let ns = nid.to_string();
-                    let raw = super::v8_util::dom_raw_call(scope, "assigned_slot_open", &ns, "")?;
-                    let slot_nid = raw.parse::<i32>().ok()?;
+                    let slot_nid =
+                        crate::dom_direct::with_dom_tree_ref(scope, |d| d.assigned_slot_open(nid))?;
                     if slot_nid < 0 {
                         return None;
                     }
-                    let sv = v8::Integer::new(scope, slot_nid);
-                    let w = super::domcore_node_d2::wrap_node(scope, global, sv.into());
+                    let w = super::dom_wrap_sel_d1h::wrap_nid_fast(scope, global, slot_nid);
                     (!w.is_null_or_undefined() && w.boolean_value(scope)).then_some(w)
                 })
                 .unwrap_or_else(|| v8::null(scope).into())

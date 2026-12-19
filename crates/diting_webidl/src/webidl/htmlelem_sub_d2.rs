@@ -153,7 +153,7 @@ fn slot_walk_depth<'s>(
     }
     let _ = seen.add(scope, el.into());
     let raw = crate::dom_wrapper::dom_node_nid(scope, el).and_then(|nid| {
-        crate::dom_host::with_dom_host_ref(scope, |h| h.assigned_nodes(nid)).flatten()
+        crate::dom_direct::with_dom_tree_ref(scope, |d| d.assigned_nodes(nid)).flatten()
     });
     let mut kid_nids: Vec<i32> = Vec::new();
     if let Some(ids) = raw {
@@ -242,17 +242,20 @@ webidl_cb!(pub(super) fn cb_slot_assigned_elements(scope, args, mut rv) {
                 );
                 return;
             };
-            nids.push(nid.to_string());
+            nids.push(nid);
         }
-        let Some(slot_nid) = crate::dom_wrapper::dom_node_nid(scope, this) else {
+        let Some(slot_nid) = crate::dom_wrapper::dom_node_nid(scope, this).filter(|&n| n >= 0)
+        else {
             return;
         };
-        let slot_s = slot_nid.to_string();
-        let csv = nids.join(",");
-        if let Some(changed) =
-            super::v8_util::dom_parse_v8(scope, "assign_manual_slot", &slot_s, &csv)
-        {
-            super::domcore_sub_d2::enqueue_slotchange_nids(scope, global, changed);
+        if let Some(changed) = crate::dom_direct::with_dom_tree_ref(scope, |d| {
+            d.assign_manual_slot(slot_nid as u32, &nids)
+        }) {
+            let arr = v8::Array::new(scope, changed.len() as i32);
+            for (i, id) in changed.into_iter().enumerate() {
+                arr.set_index(scope, i as u32, v8::Integer::new(scope, id as i32).into());
+            }
+            super::domcore_sub_d2::enqueue_slotchange_nids(scope, global, arr.into());
         }
         return;
     }

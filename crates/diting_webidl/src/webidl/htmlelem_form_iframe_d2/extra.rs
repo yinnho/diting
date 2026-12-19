@@ -8,7 +8,6 @@
 use v8::Local;
 
 use super::super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
-use super::super::domcore_node_d2::ops_obj;
 use super::super::finalize_window::{alloc_patch_slot, read_patch_slot, RawCb};
 use super::super::svg_values_d1q::{el_get_attr, svg_proto};
 use super::super::v8_util::{as_fn, as_obj, idx_obj, prop_obj, prop_u32, webidl_cb};
@@ -42,11 +41,8 @@ webidl_cb!(fn cb_input_type_set_wrap(scope, args) {
     let new_ty = input_type_lower(scope, this);
     if (old_ty != "file" && new_ty == "file") || (old_ty == "file" && new_ty != "file") {
         super::super::html_input_sanitize_d1n::clear_user_edit(scope, global, this);
-        if let (Some(ops), Some(nid)) = (
-            ops_obj(scope, global),
-            crate::dom_wrapper::dom_node_nid_opt(scope, this),
-        ) {
-            let _ = call_method(scope, ops, "op_clear_live_state", &[nid]);
+        if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, this) {
+            crate::dom_direct::mutate_dom_and_invalidate(scope, |d| d.clear_live_state(nid));
         }
     }
     if new_ty == "color" && old_ty != "color" {

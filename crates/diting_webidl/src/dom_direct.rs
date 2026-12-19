@@ -10,7 +10,7 @@ use std::sync::OnceLock;
 
 use diting_dom::diting_html5ever::{self, LocalName, Namespace, QualName};
 use diting_dom::tree::Node;
-use diting_dom::{DomTree, NodeData, NodeId, ShadowRootMode};
+use diting_dom::{AttachShadowError, DomTree, NodeData, NodeId, ShadowRootFlags, ShadowRootMode};
 
 use crate::dom_host::{DomAttrRow, DomHost, DomShadowRootMeta, DomWrapMeta};
 
@@ -738,6 +738,403 @@ impl<'a> DirectDom<'a> {
         }
         -1
     }
+    // --- Wave 10B: Direct live form, focus, shadow, CE-state & selector state ---
+
+    pub(crate) fn ancestor_local_name(self, nid: i32, local: &str) -> i32 {
+        if nid < 0 {
+            return -1;
+        }
+        let mut cur = self
+            .0
+            .with_node(NodeId::new(nid as u32), |n| n.parent)
+            .flatten();
+        while let Some(id) = cur {
+            let step = self.0.with_node(id, |n| match &n.data {
+                NodeData::Element { name, .. } if name.local.as_str() == local => (true, None),
+                _ => (false, n.parent),
+            });
+            match step {
+                Some((true, _)) => return id.raw() as i32,
+                Some((false, parent)) => cur = parent,
+                None => return -1,
+            }
+        }
+        -1
+    }
+
+    #[inline]
+    pub(crate) fn get_live_value(self, nid: i32) -> Option<String> {
+        self.with_node_or(nid, None, |n| n.live_value().map(str::to_string))
+    }
+
+    pub(crate) fn set_live_value(self, nid: i32, value: &str) -> Option<bool> {
+        if nid < 0 {
+            return None;
+        }
+        let id = NodeId::new(nid as u32);
+        let conn = self.0.is_connected(id);
+        self.0
+            .with_node_mut(id, |n| n.set_live_value(value.to_string()));
+        self.0.note_live_change();
+        Some(conn)
+    }
+
+    #[inline]
+    pub(crate) fn get_live_checked(self, nid: i32) -> i32 {
+        self.with_node_or(nid, -1, |n| match n.live_checked() {
+            None => -1,
+            Some(false) => 0,
+            Some(true) => 1,
+        })
+    }
+
+    pub(crate) fn set_live_checked(self, nid: i32, checked: bool) -> Option<bool> {
+        if nid < 0 {
+            return None;
+        }
+        let id = NodeId::new(nid as u32);
+        let conn = self.0.is_connected(id);
+        self.0.with_node_mut(id, |n| n.set_live_checked(checked));
+        self.0.note_live_change();
+        Some(conn)
+    }
+
+    #[inline]
+    pub(crate) fn get_live_indeterminate(self, nid: i32) -> bool {
+        self.with_node_or(nid, false, |n| n.live_indeterminate())
+    }
+
+    pub(crate) fn set_live_indeterminate(self, nid: i32, indeterminate: bool) -> Option<bool> {
+        if nid < 0 {
+            return None;
+        }
+        let id = NodeId::new(nid as u32);
+        let conn = self.0.is_connected(id);
+        self.0
+            .with_node_mut(id, |n| n.set_live_indeterminate(indeterminate));
+        self.0.note_live_change();
+        Some(conn)
+    }
+
+    pub(crate) fn clear_live_state(self, nid: i32) -> Option<bool> {
+        if nid < 0 {
+            return None;
+        }
+        let id = NodeId::new(nid as u32);
+        let conn = self.0.is_connected(id);
+        self.0.with_node_mut(id, |n| {
+            if let NodeData::Element {
+                live_value,
+                live_checked,
+                ..
+            } = &mut n.data
+            {
+                *live_value = None;
+                *live_checked = None;
+            }
+        });
+        self.0.note_live_change();
+        Some(conn)
+    }
+
+    pub(crate) fn set_popover_open(self, nid: i32, open: bool) -> Option<bool> {
+        if nid < 0 {
+            return None;
+        }
+        let id = NodeId::new(nid as u32);
+        let conn = self.0.is_connected(id);
+        self.0.set_popover_open(id, open);
+        self.0.note_live_change();
+        Some(conn)
+    }
+
+    pub(crate) fn focus_state(self) -> (i32, bool, bool) {
+        let focused = self.0.focused_node();
+        let fid = focused.map_or(-1, |n| n.index() as i32);
+        let vis = focused.is_some_and(|n| self.0.is_focus_visible(n));
+        (fid, vis, self.0.last_input_was_keyboard())
+    }
+
+    pub(crate) fn set_focus_visible(
+        self,
+        nid: i32,
+        focused: bool,
+        visible: bool,
+        was_kbd: i32,
+    ) -> Option<bool> {
+        let explicit_false = was_kbd == -2;
+        let wk_opt = (was_kbd >= 0).then_some(was_kbd != 0);
+        if nid < 0 && focused {
+            if let Some(wk) = wk_opt {
+                if wk {
+                    if let Some(cur) = self.0.focused_node() {
+                        if !self.0.is_focus_visible(cur) {
+                            let conn = self.0.is_connected(cur);
+                            self.0.set_focus_visible(Some(cur), true, Some(true));
+                            return Some(conn);
+                        }
+                    }
+                }
+                self.0.set_last_input_was_keyboard(wk);
+            }
+            return None;
+        }
+        let target = if focused && nid >= 0 {
+            let id = NodeId::new(nid as u32);
+            if !self.0.has_node(id) {
+                return None;
+            }
+            Some(id)
+        } else {
+            None
+        };
+        let conn = target.is_none_or(|id| self.0.is_connected(id));
+        self.0
+            .set_focus_visible_ex(target, visible, wk_opt, explicit_false);
+        Some(conn)
+    }
+
+    pub(crate) fn set_focused(self, nid: i32, on: bool) -> Option<bool> {
+        if nid < 0 {
+            return None;
+        }
+        let id = NodeId::new(nid as u32);
+        let conn = self.0.is_connected(id);
+        if on {
+            self.0.set_focused_node(Some(id));
+        } else if self.0.focused_node() == Some(id) {
+            self.0.set_focused_node(None);
+        }
+        Some(conn)
+    }
+
+    pub(crate) fn set_hover(self, nid: i32, on: bool) -> Option<bool> {
+        if nid < 0 {
+            return None;
+        }
+        let id = NodeId::new(nid as u32);
+        let conn = self.0.is_connected(id);
+        if on {
+            self.0.set_hovered_node(Some(id));
+        } else if self.0.hovered_node() == Some(id) {
+            self.0.set_hovered_node(None);
+        }
+        Some(conn)
+    }
+
+    pub(crate) fn set_active_flag(self, nid: i32, on: bool) -> Option<bool> {
+        if nid < 0 {
+            return None;
+        }
+        let id = NodeId::new(nid as u32);
+        let conn = self.0.is_connected(id);
+        if on {
+            self.0.set_active_node(Some(id));
+        } else if self.0.active_node() == Some(id) {
+            self.0.set_active_node(None);
+        }
+        Some(conn)
+    }
+
+    pub(crate) fn set_active_node(self, nid: i32) -> Option<bool> {
+        let target = if nid >= 0 {
+            let id = NodeId::new(nid as u32);
+            if !self.0.has_node(id) {
+                return None;
+            }
+            Some(id)
+        } else {
+            None
+        };
+        let conn = target.is_none_or(|id| self.0.is_connected(id));
+        self.0.set_active_node(target);
+        Some(conn)
+    }
+
+    pub(crate) fn set_user_interacted(self, nid: i32, interacted: bool) -> Option<bool> {
+        if nid < 0 {
+            return None;
+        }
+        let id = NodeId::new(nid as u32);
+        if interacted && !self.0.has_node(id) {
+            return None;
+        }
+        let conn = self.0.is_connected(id);
+        self.0.set_user_interacted(id, interacted);
+        Some(conn)
+    }
+
+    pub(crate) fn set_css_target(self, fragment: &str) -> Option<bool> {
+        self.0.set_css_target(fragment);
+        Some(true)
+    }
+
+    pub(crate) fn set_selection(self, nid: i32, start: usize, end: usize) {
+        if nid >= 0 {
+            self.0
+                .set_selection(Some((NodeId::new(nid as u32), start, end)));
+        }
+    }
+
+    pub(crate) fn shadow_attach(self, host_nid: u32, mode: &str) -> i32 {
+        let mode = match mode {
+            "open" => ShadowRootMode::Open,
+            "closed" => ShadowRootMode::Closed,
+            _ => return -1,
+        };
+        match self.0.attach_shadow_root(NodeId::new(host_nid), mode) {
+            Ok(root) => root.raw() as i32,
+            Err(AttachShadowError::HostAlreadyHasShadowRoot) => -2,
+            Err(_) => -1,
+        }
+    }
+
+    pub(crate) fn set_shadow_flags(
+        self,
+        nid: u32,
+        delegates_focus: bool,
+        clonable: bool,
+        serializable: bool,
+        manual_slots: bool,
+    ) {
+        self.0.set_shadow_root_flags(
+            NodeId::new(nid),
+            ShadowRootFlags {
+                delegates_focus,
+                clonable,
+                serializable,
+                manual_slots,
+            },
+        );
+    }
+
+    pub(crate) fn shadow_hosts(self) -> Vec<(u32, u32, bool)> {
+        let mut hosts: Vec<(u32, u32, bool)> = self
+            .0
+            .shadow_hosts()
+            .into_iter()
+            .map(|(host, root, mode)| {
+                (
+                    host.raw(),
+                    root.raw(),
+                    matches!(mode, ShadowRootMode::Closed),
+                )
+            })
+            .collect();
+        hosts.sort();
+        hosts
+    }
+
+    #[inline]
+    pub(crate) fn assigned_slot(self, nid: i32) -> i32 {
+        if nid < 0 {
+            return -1;
+        }
+        self.0
+            .assigned_slot(NodeId::new(nid as u32))
+            .map_or(-1, |id| id.raw() as i32)
+    }
+
+    #[inline]
+    pub(crate) fn assigned_slot_open(self, nid: i32) -> i32 {
+        if nid < 0 {
+            return -1;
+        }
+        self.0
+            .assigned_slot_open(NodeId::new(nid as u32))
+            .map_or(-1, |id| id.raw() as i32)
+    }
+
+    pub(crate) fn assigned_nodes(self, nid: i32) -> Option<Vec<i32>> {
+        if nid < 0 {
+            return None;
+        }
+        self.0
+            .assigned_nodes(NodeId::new(nid as u32))
+            .map(|ids| ids.into_iter().map(|n| n.raw() as i32).collect())
+    }
+
+    pub(crate) fn assign_manual_slot(self, slot_nid: u32, nodes: &[u32]) -> Vec<u32> {
+        let ids: Vec<NodeId> = nodes.iter().copied().map(NodeId::new).collect();
+        self.0
+            .assign_manual_slot(NodeId::new(slot_nid), &ids)
+            .into_iter()
+            .map(|id| id.raw())
+            .collect()
+    }
+
+    pub(crate) fn shadow_including_elements(self, root_nid: i32, filter: &str) -> Vec<i32> {
+        const HTML_NS: &str = "http://www.w3.org/1999/xhtml";
+        let root = if root_nid < 0 {
+            self.0.document()
+        } else {
+            NodeId::new(root_nid as u32)
+        };
+        let mut out = Vec::new();
+        let mut stack = vec![root];
+        let mut seen = std::collections::HashSet::new();
+        while let Some(nid) = stack.pop() {
+            if !seen.insert(nid) {
+                continue;
+            }
+            let matches = self
+                .0
+                .with_node(nid, |node| match &node.data {
+                    NodeData::Element { name, .. } => {
+                        if filter.is_empty() {
+                            true
+                        } else if filter == "*" {
+                            name.ns.as_str() == HTML_NS && name.local.contains('-')
+                        } else {
+                            name.ns.as_str() == HTML_NS && name.local.as_str() == filter
+                        }
+                    }
+                    _ => false,
+                })
+                .unwrap_or(false);
+            if matches {
+                out.push(nid.raw() as i32);
+            }
+            let children = self.0.children(nid);
+            for &child in children.iter().rev() {
+                stack.push(child);
+            }
+            if let Some(shadow_root) = self.0.shadow_root(nid) {
+                stack.push(shadow_root);
+            }
+        }
+        out
+    }
+
+    pub(crate) fn ce_state_add(self, nid: i32, state: String) {
+        if nid >= 0 {
+            self.0.add_custom_state(NodeId::new(nid as u32), state);
+        }
+    }
+
+    pub(crate) fn ce_state_del(self, nid: i32, state: &str) {
+        if nid >= 0 {
+            self.0.delete_custom_state(NodeId::new(nid as u32), state);
+        }
+    }
+
+    pub(crate) fn ce_state_clear(self, nid: i32) {
+        if nid >= 0 {
+            self.0.clear_custom_states(NodeId::new(nid as u32));
+        }
+    }
+
+    pub(crate) fn ce_face_mark(self, nid: i32, on: bool) {
+        if nid >= 0 {
+            self.0.set_form_associated(NodeId::new(nid as u32), on);
+        }
+    }
+
+    pub(crate) fn ce_validity_mark(self, nid: i32, invalid: bool) {
+        if nid >= 0 {
+            self.0.set_custom_invalid(NodeId::new(nid as u32), invalid);
+        }
+    }
 }
 
 static KNOWN_HTML_LOCAL_NAMES: OnceLock<[LocalName; 111]> = OnceLock::new();
@@ -824,4 +1221,31 @@ pub(crate) fn with_dom_tree_and_host<R>(
     let dom = st.dom_tree.borrow().clone()?;
     let host = st.dom_host.borrow().clone()?;
     Some(f(DirectDom(&dom), host.as_ref()))
+}
+
+/// Run a direct [`DomTree`] state mutation and, if it returned `Some(connected)`,
+/// notify the host's layout cache invalidator (`invalidate_layout(connected)`).
+#[inline]
+pub(crate) fn mutate_dom_and_invalidate(
+    scope: &v8::PinScope<'_, '_>,
+    f: impl FnOnce(DirectDom<'_>) -> Option<bool>,
+) {
+    if let Some(Some(conn)) = with_dom_tree_ref(scope, f) {
+        let _ = crate::dom_host::with_dom_host_ref(scope, |h| h.invalidate_layout(conn));
+    }
+}
+
+/// Same as [`mutate_dom_and_invalidate`], and also bumps the realm mutation epoch.
+#[inline]
+pub(crate) fn mutate_dom_and_invalidate_epoch(
+    scope: &v8::PinScope<'_, '_>,
+    f: impl FnOnce(DirectDom<'_>) -> Option<bool>,
+) {
+    let conn = with_dom_tree_ref(scope, f).flatten();
+    let _ = crate::dom_host::with_dom_host_ref(scope, |h| {
+        if let Some(c) = conn {
+            h.invalidate_layout(c);
+        }
+        h.bump_mutation_epoch();
+    });
 }

@@ -14,7 +14,7 @@ use super::domcore_elem_box_d2::{
     el_extent, el_scroll_extent, is_native_scroll_container, is_viewport_root,
     query_client_offset_geom, root_scroller, viewport_bar, win_dim,
 };
-use super::domcore_node_d2::{nid_val, ops_obj};
+use super::domcore_node_d2::nid_val;
 use super::font_presence_d1l::is_iframe_doc_fast;
 use super::htmlelem_core_d2::def_own_hidden;
 use super::intersection_geom::{
@@ -360,21 +360,14 @@ webidl_cb!(pub(super) fn cb_el_scroll_pos_set(scope, args) {
     if let Some(mx) = scroll_max(scope, global, this, is_vp, is_x) {
         nv = nv.min(mx);
     }
-    let nid = nid_val(scope, this);
-    if nid.is_null_or_undefined() {
+    let Some(nid_i) = crate::dom_wrapper::dom_node_nid(scope, this) else {
         return;
-    }
-    let op = if is_x {
-        "op_set_scroll_x"
-    } else {
-        "op_set_scroll_y"
     };
     let is_main_vp = is_vp && !is_iframe_doc_fast(scope, global, this);
-    let ir = v8::Boolean::new(scope, is_main_vp);
-    let nv_js = v8::Number::new(scope, nv);
-    let changed = ops_obj(scope, global)
-        .and_then(|ops| call_method(scope, ops, op, &[nid, ir.into(), nv_js.into()]))
-        .is_some_and(|r| r.boolean_value(scope));
+    let changed = crate::dom_host::with_dom_host_ref(scope, |h| {
+        h.set_scroll_axis(nid_i, is_main_vp, !is_x, nv)
+    })
+    .unwrap_or(false);
     let suppress = get_prop(scope, this, "_scrollSuppress").is_some_and(|x| x.boolean_value(scope));
     if !suppress {
         cancel_smooth_scroll(scope, this);

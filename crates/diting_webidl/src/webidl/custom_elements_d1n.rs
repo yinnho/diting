@@ -210,8 +210,8 @@ webidl_cb!(fn cb_cer_method(scope, args, mut rv) {
                     });
                 if let Some(doc_nid) = scan_root_nid {
                     let doc_nid_i = doc_nid.int32_value(tc).unwrap_or(-1);
-                    let nids = crate::dom_host::with_dom_host_ref(tc, |h| {
-                        h.shadow_including_elements(doc_nid_i, &want_name)
+                    let nids = crate::dom_direct::with_dom_tree_ref(tc, |d| {
+                        d.shadow_including_elements(doc_nid_i, &want_name)
                     })
                     .unwrap_or_default();
                     for nid_i in nids {
@@ -355,8 +355,8 @@ webidl_cb!(fn cb_cer_method(scope, args, mut rv) {
             else {
                 return;
             };
-            let nids = crate::dom_host::with_dom_host_ref(scope, |h| {
-                h.shadow_including_elements(root_nid_i, "*")
+            let nids = crate::dom_direct::with_dom_tree_ref(scope, |d| {
+                d.shadow_including_elements(root_nid_i, "*")
             })
             .unwrap_or_default();
             for nid_i in nids {
@@ -549,8 +549,8 @@ webidl_cb!(fn cb_ce_helper(scope, args, mut rv) {
                 .and_then(|v| v.int32_value(scope))
             {
                 let root_nid = i64::from(root_nid_i);
-                if let Some(nids) = crate::dom_host::with_dom_host_ref(scope, |h| {
-                    h.shadow_including_elements(root_nid_i, "*")
+                if let Some(nids) = crate::dom_direct::with_dom_tree_ref(scope, |d| {
+                    d.shadow_including_elements(root_nid_i, "*")
                 }) {
                     for nid_i in nids {
                         let nid = i64::from(nid_i);

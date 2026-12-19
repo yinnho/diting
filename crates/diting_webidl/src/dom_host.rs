@@ -224,15 +224,39 @@ pub struct DomMoBatch {
     pub records: Vec<DomMoRecord>,
 }
 
+/// Typed Rust-recorded resource timing entry (replaces `op_resource_timings_json`).
+#[derive(Clone, Debug, Default)]
+pub struct DomResourceTiming {
+    pub name: String,
+    pub initiator: String,
+    pub start_epoch_ms: f64,
+    pub duration_ms: f64,
+    pub status: u16,
+    pub body_size: usize,
+    pub encoded_body_size: Option<usize>,
+    pub render_blocking: bool,
+    pub content_type: String,
+    pub content_encoding: String,
+    pub next_hop_protocol: String,
+    pub from_cache: bool,
+    pub tao_passed: bool,
+    pub redirect_start_ms: f64,
+    pub redirect_end_ms: f64,
+    pub server_timing: String,
+    pub is_opaque_no_cors: bool,
+}
+
 /// Direct Rust-side stateful DOM, layout, style, Custom Elements, and
 /// MutationObserver host installed on each browser realm.
 ///
 /// Pure `DomTree` reads, traversals, node allocations, selector queries, and
 /// HTML serialization bypass this trait completely via [`crate::dom_direct`].
 pub trait DomHost {
-    // --- Stateful scroll, mutation-epoch & MO guard ---
+    // --- Stateful scroll, layout invalidation, mutation-epoch & MO guard ---
     fn scroll_x(&self, nid: i32, is_root: bool) -> f64;
     fn scroll_y(&self, nid: i32, is_root: bool) -> f64;
+    fn set_scroll_axis(&self, nid: i32, is_root: bool, y_axis: bool, val: f64) -> bool;
+    fn invalidate_layout(&self, connected: bool);
     fn mutation_epoch(&self) -> u64;
     fn bump_mutation_epoch(&self);
     fn has_mutation_observers(&self) -> bool;
@@ -265,7 +289,8 @@ pub trait DomHost {
 
     // --- Style & geometry fast paths (zero JSON) ---
     fn computed_style_prop(&self, nid: i32, arg2: &str) -> String;
-    fn computed_style_json(&self, nid: i32, arg2: &str) -> String;
+    fn computed_style_entries(&self, nid: i32, arg2: &str) -> Option<Vec<(String, String)>>;
+    fn resource_timings(&self) -> Vec<DomResourceTiming>;
     fn io_style_props(&self, nid: i32) -> Option<DomIoStyleProps>;
     fn layout_rect(&self, nid: i32) -> Option<[f64; 4]>;
     fn client_offset_geom(&self, nid: i32, arg2: &str) -> Option<[f64; 6]>;
@@ -280,8 +305,7 @@ pub trait DomHost {
         false
     }
 
-    // --- Stateful shadow/clone/HTML write/document metadata ---
-    fn shadow_including_elements(&self, root_nid: i32, filter: &str) -> Vec<i32>;
+    // --- Stateful clone/HTML write/document metadata ---
     fn clone_node(&self, nid: i32, deep: bool) -> i32;
     fn set_inner_html(&self, nid: i32, html: &str, allow_dsd: bool) -> DomHtmlWrite;
     fn document_referrer(&self) -> String;
@@ -300,12 +324,6 @@ pub trait DomHost {
     fn named_prime(&self) -> (Vec<String>, Vec<String>);
     fn named_resolve_batch(&self, names: &[String]) -> Vec<DomNamedBatchItem>;
 
-    // --- Typed Live / Popover / Focus state ---
-    fn set_live_value(&self, nid: i32, value: &str);
-    fn set_popover_open(&self, nid: i32, open: bool);
-    fn focus_state(&self) -> (i32, bool, bool);
-    fn set_focus_visible(&self, nid: i32, focused: bool, visible: bool, was_kbd: i32);
-
     // --- Typed Custom Elements state ---
     fn ce_registry_alloc(&self) -> u32;
     fn ce_define_observed(&self, rid: u32, name: &str, observed: &[String]);
@@ -323,10 +341,9 @@ pub trait DomHost {
     fn registered_prop_info(&self, name: &str) -> Option<(String, bool, String)>;
     fn registered_prop_names(&self) -> Vec<String>;
 
-    // --- Typed hot geometry, text, slot, script-ctx & MutationObserver bridges (Wave 6C) ---
+    // --- Typed hot geometry, text, script-ctx & MutationObserver bridges (Wave 6C) ---
     fn local_geom(&self, nid: i32) -> Option<[f64; 10]>;
     fn inner_text(&self, nid: i32) -> Option<String>;
-    fn assigned_nodes(&self, nid: i32) -> Option<Vec<i32>>;
     fn push_script_ctx(&self, base_url: &str, nonce: &str);
     fn pop_script_ctx(&self);
     fn register_script_ctx(&self, url: &str, base_url: &str, nonce: &str);

@@ -503,8 +503,7 @@ pub(super) fn populate_unmodeled_var_props(
     custom: &diting_css::CustomProps,
     is_iframe_node: bool,
     emitted_cond: u16,
-    out: &mut String,
-    first: &mut bool,
+    out: &mut Vec<(String, String)>,
 ) {
     let mut normal_unmodeled: HashMap<Cow<'_, str>, Cow<'_, str>> = HashMap::new();
     let mut important_unmodeled: HashMap<Cow<'_, str>, Cow<'_, str>> = HashMap::new();
@@ -614,7 +613,7 @@ pub(super) fn populate_unmodeled_var_props(
             raw_val
         };
         if let Some(norm) = normalize_unmodeled_var_value(&prop, &resolved) {
-            push_json_kv(out, first, &prop, &norm);
+            out.push((prop.into_owned(), norm));
         }
     }
 }

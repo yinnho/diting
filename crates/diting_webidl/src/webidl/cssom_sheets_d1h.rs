@@ -938,10 +938,7 @@ pub(super) fn call_dom_state_op<'s>(
             r
         }
     };
-    if matches!(
-        op_name,
-        "op_set_modal_dialog" | "op_set_active_node" | "op_set_user_interacted"
-    ) {
+    if matches!(op_name, "op_set_modal_dialog") {
         super::bootstrap_d2::bump_mutation_epoch(scope, global);
     }
     res
@@ -980,24 +977,25 @@ webidl_cb!(fn cb_dispatch_event_state_hook(scope, global, args, mut rv) {
                             | "ScrollLock"
                     );
                     if !pure_mod {
-                        let _ = crate::dom_host::with_dom_host_ref(scope, |h| {
-                            h.set_focus_visible(-1, true, false, 1)
+                        crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
+                            d.set_focus_visible(-1, true, false, 1)
                         });
                     }
                 }
                 "pointerdown" | "mousedown" => {
-                    let _ = crate::dom_host::with_dom_host_ref(scope, |h| {
-                        h.set_focus_visible(-1, true, false, 0)
+                    crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
+                        d.set_focus_visible(-1, true, false, 0)
                     });
                     if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, this) {
-                        let nv = v8::Integer::new(scope, nid);
-                        let _ =
-                            call_dom_state_op(scope, global, "op_set_active_node", &[nv.into()]);
+                        crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| {
+                            d.set_active_node(nid)
+                        });
                     }
                 }
                 "pointerup" | "mouseup" | "pointercancel" => {
-                    let neg1 = v8::Integer::new(scope, -1);
-                    let _ = call_dom_state_op(scope, global, "op_set_active_node", &[neg1.into()]);
+                    crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| {
+                        d.set_active_node(-1)
+                    });
                 }
                 _ => {}
             }

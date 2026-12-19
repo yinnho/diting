@@ -1245,18 +1245,19 @@ webidl_cb!(fn cb_ns_mirror_selection(scope, global, args) {
     let s = get_prop(tc, state, "start")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .and_then(|wm| wm_get(tc, wm, el.into()))
-        .filter(|v| !v.is_null_or_undefined())
-        .map(|v| v.to_rust_string_lossy(tc))
-        .unwrap_or_else(|| "0".to_string());
+        .and_then(|v| v.uint32_value(tc))
+        .unwrap_or(0) as usize;
     let e = get_prop(tc, state, "end")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .and_then(|wm| wm_get(tc, wm, el.into()))
-        .filter(|v| !v.is_null_or_undefined())
-        .map(|v| v.to_rust_string_lossy(tc))
-        .unwrap_or_else(|| "0".to_string());
-    let nid_s = nid.to_rust_string_lossy(tc);
-    let val_s = format!("{s},{e}");
-    let _ = super::bootstrap_d2::dom_raw_direct(tc, "set_selection", &nid_s, &val_s);
+        .and_then(|v| v.uint32_value(tc))
+        .unwrap_or(0) as usize;
+    if let Some(nid_i) = nid.int32_value(tc).filter(|&n| n >= 0) {
+        crate::dom_direct::mutate_dom_and_invalidate(tc, |d| {
+            d.set_selection(nid_i, s, e);
+            Some(true)
+        });
+    }
     if tc.has_caught() {
         tc.reset();
     }
