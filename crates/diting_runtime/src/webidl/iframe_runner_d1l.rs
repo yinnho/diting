@@ -234,6 +234,27 @@ fn is_valid_mod_param_ident(s: &str) -> bool {
     )
 }
 
+const PRIV_ASYNC_FN_CTOR: &str = "diting:async_fn_ctor";
+
+pub(super) fn bake_async_fn_ctor(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
+    let k = v8_str(scope, PRIV_ASYNC_FN_CTOR);
+    let pk = v8::Private::for_api(scope, Some(k));
+    if global.get_private(scope, pk).and_then(as_fn).is_some() {
+        return;
+    }
+    v8::tc_scope!(let tc, scope);
+    let expr = v8_str(tc, "(async function(){}).constructor");
+    if let Some(f) = v8::Script::compile(tc, expr, None)
+        .and_then(|s| s.run(tc))
+        .and_then(as_fn)
+    {
+        let _ = global.set_private(tc, pk, f.into());
+    }
+    if tc.has_caught() {
+        tc.reset();
+    }
+}
+
 pub(super) fn resolve_iframe_module_url(spec: &str, base_url: &str) -> String {
     if spec.starts_with("http://")
         || spec.starts_with("https://")
@@ -291,11 +312,17 @@ pub(super) fn eval_module_in_frame<'s>(
     let body = format!("\"use strict\";\n{transformed}\nreturn __exports;");
 
     let async_ctor = {
-        v8::tc_scope!(let tc, scope);
-        let expr = v8_str(tc, "(async function(){}).constructor");
-        v8::Script::compile(tc, expr, None)
-            .and_then(|s| s.run(tc))
-            .and_then(as_fn)
+        let k = v8_str(scope, PRIV_ASYNC_FN_CTOR);
+        let pk = v8::Private::for_api(scope, Some(k));
+        global.get_private(scope, pk).and_then(as_fn).or_else(|| {
+            v8::tc_scope!(let tc, scope);
+            let expr = v8_str(tc, "(async function(){}).constructor");
+            let f = v8::Script::compile(tc, expr, None)
+                .and_then(|s| s.run(tc))
+                .and_then(as_fn)?;
+            let _ = global.set_private(tc, pk, f.into());
+            Some(f)
+        })
     }?;
 
     // Collect standard iframe realm bindings plus any user-defined own enumerable

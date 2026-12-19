@@ -18,8 +18,8 @@ use super::css_rules_keyframes_d1m::{
 };
 use super::dom_shims_d1c::install_hidden_val;
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_ctor, mk_fn};
-use super::finalize_window::{wm_get, wm_set, RawCb};
-use super::tail_dom_canvas::{alloc_patch_slot, define_method_on, new_wm};
+use super::finalize_window::RawCb;
+use super::tail_dom_canvas::{alloc_patch_slot, define_method_on};
 
 pub(crate) fn css_decl_d1h_external_refs() -> [RawCb; 10] {
     [
@@ -71,12 +71,7 @@ fn own_string_entries<'s>(
     out
 }
 
-fn normalize_css_prop_name(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    raw_k: &str,
-    from_css_block: bool,
-) -> String {
+fn normalize_css_prop_name(raw_k: &str, from_css_block: bool) -> String {
     let t = raw_k.trim();
     if t.is_empty() {
         return String::new();
@@ -99,11 +94,7 @@ fn normalize_css_prop_name(
     {
         return t.to_ascii_lowercase();
     }
-    let ks = v8_str(scope, t);
-    call_global(scope, global, "_cssCamelToKebab", &[ks.into()])
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_else(|| t.to_ascii_lowercase())
+    super::css_dom_d1e::camel_to_kebab(t)
 }
 
 fn ensure_priorities<'s>(
@@ -141,7 +132,7 @@ fn decl_rule_kind(scope: &mut v8::PinScope<'_, '_>, raw: Local<'_, v8::Object>) 
 fn clear_owning_var_shorthands(
     scope: &mut v8::PinScope<'_, '_>,
     props: Local<'_, v8::Object>,
-    priorities: Local<'_, v8::Object>,
+    priorities: Option<Local<'_, v8::Object>>,
     key: &str,
     is_important: bool,
     respect_existing_important: bool,
@@ -153,13 +144,15 @@ fn clear_owning_var_shorthands(
             .filter(|v| v.is_string())
             .map(|v| v.to_rust_string_lossy(scope))
         {
-            let sh_imp = get_prio_flag(scope, Some(priorities), sh);
+            let sh_imp = get_prio_flag(scope, priorities, sh);
             if respect_existing_important && sh_imp && !is_important {
                 return false;
             }
             if contains_var_ci(&sv) {
                 let _ = props.delete(scope, shv.into());
-                let _ = priorities.delete(scope, shv.into());
+                if let Some(p) = priorities {
+                    let _ = p.delete(scope, shv.into());
+                }
             }
         }
     }
@@ -198,10 +191,11 @@ fn needs_logical_group_move(
 /// Set one property/priority slot into `props`/`priorities`, returning whether
 /// the stored value, priority, or logical declaration order changed.
 #[allow(clippy::too_many_arguments)]
-fn set_one_decl_slot(
-    scope: &mut v8::PinScope<'_, '_>,
+fn set_one_decl_slot<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    raw: Local<'_, v8::Object>,
     props: Local<'_, v8::Object>,
-    priorities: Local<'_, v8::Object>,
+    priorities: &mut Option<Local<'s, v8::Object>>,
     key: &str,
     val: Local<'_, v8::Value>,
     val_str: &str,
@@ -212,7 +206,7 @@ fn set_one_decl_slot(
     if !clear_owning_var_shorthands(
         scope,
         props,
-        priorities,
+        *priorities,
         key,
         is_important,
         respect_existing_important,
@@ -220,7 +214,7 @@ fn set_one_decl_slot(
         return false;
     }
     let kv = v8_str(scope, key);
-    let was_imp = get_prio_flag(scope, Some(priorities), key);
+    let was_imp = get_prio_flag(scope, *priorities, key);
     if respect_existing_important && was_imp && !is_important {
         return false;
     }
@@ -239,29 +233,126 @@ fn set_one_decl_slot(
     }
     let _ = props.set(scope, kv.into(), val);
     if is_important {
+        let p = *priorities.get_or_insert_with(|| ensure_priorities(scope, raw));
         let imp = v8_str(scope, "important");
-        let _ = priorities.set(scope, kv.into(), imp.into());
-    } else {
-        let _ = priorities.delete(scope, kv.into());
+        let _ = p.set(scope, kv.into(), imp.into());
+    } else if let Some(p) = *priorities {
+        let _ = p.delete(scope, kv.into());
     }
     true
 }
 
-fn parse_css_into(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+#[allow(clippy::too_many_arguments)]
+fn try_expand_shorthand<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    raw: Local<'_, v8::Object>,
     props: Local<'_, v8::Object>,
-    priorities: Local<'_, v8::Object>,
-    text_val: Local<'_, v8::Value>,
+    priorities: &mut Option<Local<'s, v8::Object>>,
+    k_str: &str,
+    val_trim: &str,
+    is_important: bool,
+    from_block: bool,
+) -> Option<bool> {
+    if contains_var_ci(val_trim) {
+        return None;
+    }
+    let clear_and_set_pairs = |sc: &mut v8::PinScope<'s, '_>,
+                               prios: &mut Option<Local<'s, v8::Object>>,
+                               pairs: &[(&str, &str)]|
+     -> bool {
+        if !from_block {
+            let kv = v8_str(sc, k_str);
+            let _ = props.delete(sc, kv.into());
+            if let Some(p) = *prios {
+                let _ = p.delete(sc, kv.into());
+            }
+        }
+        let mut ch = false;
+        for &(lh, lv) in pairs {
+            let lvv = v8_str(sc, lv);
+            ch |= set_one_decl_slot(
+                sc,
+                raw,
+                props,
+                prios,
+                lh,
+                lvv.into(),
+                lv,
+                is_important,
+                from_block,
+                from_block,
+            );
+        }
+        ch
+    };
+    if k_str == "overflow" {
+        return Some(
+            canonicalize_overflow_shorthand(val_trim).is_some_and(|(ox, oy)| {
+                clear_and_set_pairs(
+                    scope,
+                    priorities,
+                    &[("overflow-x", &ox), ("overflow-y", &oy)],
+                )
+            }),
+        );
+    }
+    if k_str == "background-position" {
+        return Some(split_bg_position_xy(val_trim).is_some_and(|(bx, by)| {
+            clear_and_set_pairs(
+                scope,
+                priorities,
+                &[
+                    ("background-position-x", &bx),
+                    ("background-position-y", &by),
+                ],
+            )
+        }));
+    }
+    if k_str == "flex" {
+        return Some(
+            canonicalize_flex_shorthand(val_trim).is_some_and(|(g, s, b)| {
+                clear_and_set_pairs(
+                    scope,
+                    priorities,
+                    &[("flex-grow", &g), ("flex-shrink", &s), ("flex-basis", &b)],
+                )
+            }),
+        );
+    }
+    if let Some(expanded) = expand_box_shorthand(k_str, val_trim) {
+        let Some(pairs) = expanded else {
+            return Some(false);
+        };
+        let _ =
+            clear_owning_var_shorthands(scope, props, *priorities, k_str, is_important, from_block);
+        let refs: Vec<(&str, &str)> = pairs.iter().map(|(lh, lv)| (*lh, lv.as_str())).collect();
+        return Some(clear_and_set_pairs(scope, priorities, &refs));
+    }
+    None
+}
+
+fn parse_css_str_into(
+    scope: &mut v8::PinScope<'_, '_>,
+    raw: Local<'_, v8::Object>,
+    props: Local<'_, v8::Object>,
+    text: &str,
     rule_kind: Option<&str>,
+    is_fresh: bool,
 ) {
-    clear_own_props(scope, props);
-    clear_own_props(scope, priorities);
-    if text_val.is_null_or_undefined() || !text_val.boolean_value(scope) {
+    let mut priorities = if is_fresh {
+        None
+    } else {
+        clear_own_props(scope, props);
+        let p = prop_obj(scope, raw, "_priorities");
+        if let Some(po) = p {
+            clear_own_props(scope, po);
+        }
+        p
+    };
+    if text.is_empty() {
         return;
     }
-    let text = text_val.to_rust_string_lossy(scope);
-    for decl in super::css_rules_parse_d1m::split_css_decls(&text) {
+    for decl in super::css_rules_parse_d1m::split_css_decls(text) {
         if let Some(colon) = decl.find(':') {
             if colon > 0 {
                 let raw_k = decl[..colon].trim();
@@ -274,7 +365,7 @@ fn parse_css_into(
                     continue;
                 }
                 let raw_after_colon = &decl[colon + 1..];
-                let k_str = normalize_css_prop_name(scope, global, raw_k, true);
+                let k_str = normalize_css_prop_name(raw_k, true);
                 if k_str.is_empty()
                     || !helpers::is_known_css_property(&k_str, rule_kind)
                     || !helpers::prop_allowed_in_rule_kind(rule_kind, &k_str)
@@ -299,133 +390,19 @@ fn parse_css_into(
                     }
                     (rv, imp)
                 };
-                if k_str == "overflow" && !contains_var_ci(raw_v) {
-                    if let Some((ox, oy)) = canonicalize_overflow_shorthand(raw_v) {
-                        let oxv = v8_str(scope, &ox);
-                        let oyv = v8_str(scope, &oy);
-                        let _ = set_one_decl_slot(
-                            scope,
-                            props,
-                            priorities,
-                            "overflow-x",
-                            oxv.into(),
-                            &ox,
-                            is_important,
-                            true,
-                            true,
-                        );
-                        let _ = set_one_decl_slot(
-                            scope,
-                            props,
-                            priorities,
-                            "overflow-y",
-                            oyv.into(),
-                            &oy,
-                            is_important,
-                            true,
-                            true,
-                        );
-                    }
+                if try_expand_shorthand(
+                    scope,
+                    raw,
+                    props,
+                    &mut priorities,
+                    &k_str,
+                    raw_v,
+                    is_important,
+                    true,
+                )
+                .is_some()
+                {
                     continue;
-                }
-                if k_str == "background-position" && !contains_var_ci(raw_v) {
-                    if let Some((bx, by)) = split_bg_position_xy(raw_v) {
-                        let bxv = v8_str(scope, &bx);
-                        let byv = v8_str(scope, &by);
-                        let _ = set_one_decl_slot(
-                            scope,
-                            props,
-                            priorities,
-                            "background-position-x",
-                            bxv.into(),
-                            &bx,
-                            is_important,
-                            true,
-                            true,
-                        );
-                        let _ = set_one_decl_slot(
-                            scope,
-                            props,
-                            priorities,
-                            "background-position-y",
-                            byv.into(),
-                            &by,
-                            is_important,
-                            true,
-                            true,
-                        );
-                    }
-                    continue;
-                }
-                if k_str == "flex" && !contains_var_ci(raw_v) {
-                    if let Some((g, s, b)) = canonicalize_flex_shorthand(raw_v) {
-                        let gv = v8_str(scope, &g);
-                        let sv = v8_str(scope, &s);
-                        let bv = v8_str(scope, &b);
-                        let _ = set_one_decl_slot(
-                            scope,
-                            props,
-                            priorities,
-                            "flex-grow",
-                            gv.into(),
-                            &g,
-                            is_important,
-                            true,
-                            true,
-                        );
-                        let _ = set_one_decl_slot(
-                            scope,
-                            props,
-                            priorities,
-                            "flex-shrink",
-                            sv.into(),
-                            &s,
-                            is_important,
-                            true,
-                            true,
-                        );
-                        let _ = set_one_decl_slot(
-                            scope,
-                            props,
-                            priorities,
-                            "flex-basis",
-                            bv.into(),
-                            &b,
-                            is_important,
-                            true,
-                            true,
-                        );
-                    }
-                    continue;
-                }
-                if !contains_var_ci(raw_v) {
-                    if let Some(expanded) = expand_box_shorthand(&k_str, raw_v) {
-                        if let Some(pairs) = expanded {
-                            let _ = clear_owning_var_shorthands(
-                                scope,
-                                props,
-                                priorities,
-                                &k_str,
-                                is_important,
-                                true,
-                            );
-                            for (lh, lv) in pairs {
-                                let lvv = v8_str(scope, &lv);
-                                let _ = set_one_decl_slot(
-                                    scope,
-                                    props,
-                                    priorities,
-                                    lh,
-                                    lvv.into(),
-                                    &lv,
-                                    is_important,
-                                    true,
-                                    true,
-                                );
-                            }
-                        }
-                        continue;
-                    }
                 }
                 let Some(mut canon_v) = canonicalize_css_decl_value(&k_str, raw_v) else {
                     continue;
@@ -436,13 +413,8 @@ fn parse_css_into(
                 {
                     canon_v = raw_v.trim().to_string();
                 }
-                let kv = v8_str(scope, &k_str);
-                let vv = v8_str(scope, &canon_v);
-                let accepted =
-                    call_global(scope, global, "_cssDeclAccepted", &[kv.into(), vv.into()])
-                        .map(|v| v.boolean_value(scope))
-                        .unwrap_or(false);
-                if accepted {
+                if super::css_dom_d1e::css_decl_accepted_rust(&k_str, &canon_v) {
+                    let vv = v8_str(scope, &canon_v);
                     let clear_lhs: &[&str] = if k_str == "background" {
                         &[
                             "background-color",
@@ -463,15 +435,18 @@ fn parse_css_into(
                     };
                     for &lh in clear_lhs {
                         let lhk = v8_str(scope, lh);
-                        if !get_prio_flag(scope, Some(priorities), lh) || is_important {
+                        if !get_prio_flag(scope, priorities, lh) || is_important {
                             let _ = props.delete(scope, lhk.into());
-                            let _ = priorities.delete(scope, lhk.into());
+                            if let Some(p) = priorities {
+                                let _ = p.delete(scope, lhk.into());
+                            }
                         }
                     }
                     let _ = set_one_decl_slot(
                         scope,
+                        raw,
                         props,
-                        priorities,
+                        &mut priorities,
                         &k_str,
                         vv.into(),
                         &canon_v,
@@ -485,59 +460,135 @@ fn parse_css_into(
     }
 }
 
-fn decl_slot_state<'s>(
+fn parse_css_into(
+    scope: &mut v8::PinScope<'_, '_>,
+    raw: Local<'_, v8::Object>,
+    props: Local<'_, v8::Object>,
+    text_val: Local<'_, v8::Value>,
+    rule_kind: Option<&str>,
+) {
+    if text_val.is_null_or_undefined() || !text_val.boolean_value(scope) {
+        parse_css_str_into(scope, raw, props, "", rule_kind, false);
+        return;
+    }
+    let text = text_val.to_rust_string_lossy(scope);
+    parse_css_str_into(scope, raw, props, &text, rule_kind, false);
+}
+
+const PRIV_DECL_OWNER: &str = "diting:css_decl_owner";
+const PRIV_DECL_LAST: &str = "diting:css_decl_last";
+const PRIV_DECL_PROTO: &str = "diting:css_decl_proto";
+const PRIV_DECL_CSSTEXT: &str = "diting:decl_csstext_cache";
+
+fn decl_priv<'s>(scope: &mut v8::PinScope<'s, '_>, name: &str) -> Local<'s, v8::Private> {
+    let k = v8_str(scope, name);
+    v8::Private::for_api(scope, Some(k))
+}
+
+pub(super) fn css_decl_proto<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
-    this: Local<'s, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    let raw = super::dispatch::unwrap_platform_proxy(scope, this)?;
-    let wm = prop_obj(scope, global, "__diting_cssDeclWm")?;
-    wm_get(scope, wm, raw.into()).and_then(as_obj)
+    let pk = decl_priv(scope, PRIV_DECL_PROTO);
+    global.get_private(scope, pk).and_then(as_obj)
+}
+
+pub(super) fn has_decl_state(scope: &mut v8::PinScope<'_, '_>, raw: Local<'_, v8::Object>) -> bool {
+    let pk = decl_priv(scope, PRIV_DECL_OWNER);
+    raw.has_private(scope, pk) == Some(true)
+}
+
+pub(super) fn decl_has_owner(scope: &mut v8::PinScope<'_, '_>, raw: Local<'_, v8::Object>) -> bool {
+    let pk = decl_priv(scope, PRIV_DECL_OWNER);
+    raw.get_private(scope, pk)
+        .is_some_and(|v| v.is_object() && !v.is_null())
+}
+
+fn decl_owner_obj<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    raw: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    let pk = decl_priv(scope, PRIV_DECL_OWNER);
+    raw.get_private(scope, pk)
+        .filter(|v| v.is_object() && !v.is_null())
+        .and_then(as_obj)
 }
 
 pub(super) fn css_decl_pull(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8::Object>) {
     let Some(raw) = super::dispatch::unwrap_platform_proxy(scope, this) else {
         return;
     };
-    let global = scope.get_current_context().global(scope);
-    let Some(st) = decl_slot_state(scope, global, raw) else {
+    let Some(owner) = decl_owner_obj(scope, raw) else {
         return;
     };
-    let Some(owner) = get_prop(scope, st, "owner")
-        .filter(|v| !v.is_null_or_undefined())
-        .and_then(as_obj)
-    else {
-        return;
-    };
+    let pk_last = decl_priv(scope, PRIV_DECL_LAST);
+    let last_v = raw.get_private(scope, pk_last);
+    if let Some((nid, _)) = crate::dom_wrapper::dom_node_nid_and_brand(scope, owner) {
+        if nid >= 0 {
+            if let Some(attr_opt) =
+                crate::dom_host::with_dom_host_ref(scope, |h| h.get_attribute(nid, "style"))
+            {
+                let unchanged = match (&attr_opt, last_v) {
+                    (None, None) => true,
+                    (None, Some(lv)) => lv.is_null_or_undefined(),
+                    (Some(cur), Some(lv)) if lv.is_string() => {
+                        let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 256];
+                        Local::<v8::String>::try_from(lv)
+                            .ok()
+                            .is_some_and(|ls| ls.to_rust_cow_lossy(scope, &mut buf) == cur.as_str())
+                    }
+                    _ => false,
+                };
+                if unchanged {
+                    return;
+                }
+                if let Some(props) = prop_obj(scope, raw, "_props") {
+                    let rk = decl_rule_kind(scope, raw);
+                    parse_css_str_into(
+                        scope,
+                        raw,
+                        props,
+                        attr_opt.as_deref().unwrap_or(""),
+                        rk.as_deref(),
+                        false,
+                    );
+                }
+                let next_last: Local<v8::Value> = match attr_opt {
+                    Some(s) => v8_str(scope, &s).into(),
+                    None => v8::null(scope).into(),
+                };
+                let _ = raw.set_private(scope, pk_last, next_last);
+                return;
+            }
+        }
+    }
     let sk = v8_str(scope, "style");
     let Some(attr) = call_method(scope, owner, "getAttribute", &[sk.into()]) else {
         return;
     };
-    if let Some(last) = get_prop(scope, st, "last") {
+    if let Some(last) = last_v {
         if attr.strict_equals(last) {
             return;
         }
     }
     if let Some(props) = prop_obj(scope, raw, "_props") {
-        let priorities = ensure_priorities(scope, raw);
         let rk = decl_rule_kind(scope, raw);
-        parse_css_into(scope, global, props, priorities, attr, rk.as_deref());
+        parse_css_into(scope, raw, props, attr, rk.as_deref());
     }
-    set_prop(scope, st, "last", attr);
+    let _ = raw.set_private(scope, pk_last, attr);
+}
+
+fn decl_csstext_priv<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
+    decl_priv(scope, PRIV_DECL_CSSTEXT)
 }
 
 fn css_decl_push(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8::Object>) {
     let Some(raw) = super::dispatch::unwrap_platform_proxy(scope, this) else {
         return;
     };
-    let global = scope.get_current_context().global(scope);
-    let Some(st) = decl_slot_state(scope, global, raw) else {
-        return;
-    };
-    let Some(owner) = get_prop(scope, st, "owner")
-        .filter(|v| !v.is_null_or_undefined())
-        .and_then(as_obj)
-    else {
+    let pk = decl_csstext_priv(scope);
+    let _ = raw.delete_private(scope, pk);
+    let Some(owner) = decl_owner_obj(scope, raw) else {
         if let Some(rule) = get_prop(scope, raw, "_parentRule")
             .filter(|v| !v.is_null_or_undefined())
             .and_then(as_obj)
@@ -553,13 +604,15 @@ fn css_decl_push(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8::Object>) 
         }
         return;
     };
+    let global = scope.get_current_context().global(scope);
     let Some(props) = prop_obj(scope, raw, "_props") else {
         return;
     };
     let priorities = prop_obj(scope, raw, "_priorities");
     let text = serialize_css_props(scope, props, priorities);
     let tv = v8_str(scope, &text);
-    set_prop(scope, st, "last", tv.into());
+    let pk_last = decl_priv(scope, PRIV_DECL_LAST);
+    let _ = raw.set_private(scope, pk_last, tv.into());
     let sk = v8_str(scope, "style");
     // CSSOM §6.7.2: updating the style attribute ALWAYS writes `setAttribute("style", text)`
     // (including `""`), never removing the attribute.
@@ -601,6 +654,58 @@ fn css_decl_push(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8::Object>) 
     }
 }
 
+pub(super) fn create_rule_decl_fast<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    text: &str,
+    parent_rule: Local<'_, v8::Object>,
+    rule_kind: &str,
+) -> Option<Local<'s, v8::Object>> {
+    let proto = css_decl_proto(scope, global)?;
+    let raw = v8::Object::with_prototype_and_properties(scope, proto.into(), &[], &[]);
+    let props = v8::Object::new(scope);
+    let pk = v8_str(scope, "_props");
+    let _ = raw.define_own_property(
+        scope,
+        pk.into(),
+        props.into(),
+        v8::PropertyAttribute::DONT_ENUM,
+    );
+    let pk_owner = decl_priv(scope, PRIV_DECL_OWNER);
+    let nl: Local<v8::Value> = v8::null(scope).into();
+    let _ = raw.set_private(scope, pk_owner, nl);
+    let rk_opt = (!rule_kind.is_empty()).then_some(rule_kind);
+    if let Some(rk) = rk_opt {
+        let rkv = v8_str(scope, rk);
+        let rkk = v8_str(scope, "_ruleKind");
+        let _ = raw.define_own_property(
+            scope,
+            rkk.into(),
+            rkv.into(),
+            v8::PropertyAttribute::DONT_ENUM,
+        );
+        if rk == "font-face" {
+            let tag = v8::Symbol::get_to_string_tag(scope);
+            let tv = v8_str(scope, "CSSFontFaceDescriptors");
+            let mut td = v8::PropertyDescriptor::new_from_value_writable(tv.into(), false);
+            td.set_enumerable(false);
+            td.set_configurable(true);
+            let _ = raw.define_property(scope, tag.into(), &td);
+        }
+    }
+    if !text.is_empty() {
+        parse_css_str_into(scope, raw, props, text, rk_opt, true);
+    }
+    let prk = v8_str(scope, "_parentRule");
+    let _ = raw.define_own_property(
+        scope,
+        prk.into(),
+        parent_rule.into(),
+        v8::PropertyAttribute::DONT_ENUM,
+    );
+    super::css_dom_d1e::wrap_style_proxy_direct(scope, global, raw)
+}
+
 webidl_cb!(fn cb_new_css_decl(scope, global, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(ctrl) = read_slot_obj(scope, global, slot) else {
@@ -638,31 +743,25 @@ webidl_cb!(fn cb_css_decl_ctor(scope, global, args) {
     let this = args.this();
     let props = v8::Object::new(scope);
     let pk = v8_str(scope, "_props");
-    let mut pd = v8::PropertyDescriptor::new_from_value_writable(props.into(), true);
-    pd.set_enumerable(false);
-    pd.set_configurable(true);
-    let _ = this.define_property(scope, pk.into(), &pd);
-    let prios = v8::Object::new(scope);
-    let prk = v8_str(scope, "_priorities");
-    let mut prd = v8::PropertyDescriptor::new_from_value_writable(prios.into(), true);
-    prd.set_enumerable(false);
-    prd.set_configurable(true);
-    let _ = this.define_property(scope, prk.into(), &prd);
-
-    if let Some(wm) = prop_obj(scope, global, "__diting_cssDeclWm") {
-        let st = v8::Object::new(scope);
-        let owner = args.get(0);
-        let owner_v: Local<v8::Value> = if owner.is_null_or_undefined() {
-            v8::null(scope).into()
-        } else {
-            owner
-        };
-        let null_v = v8::null(scope);
-        set_prop(scope, st, "owner", owner_v);
-        set_prop(scope, st, "last", null_v.into());
-        wm_set(scope, wm, this.into(), st.into());
+    let _ = this.define_own_property(
+        scope,
+        pk.into(),
+        props.into(),
+        v8::PropertyAttribute::DONT_ENUM,
+    );
+    let owner = args.get(0);
+    let owner_v: Local<v8::Value> = if owner.is_null_or_undefined() {
+        v8::null(scope).into()
+    } else {
+        owner
+    };
+    let pk_owner = decl_priv(scope, PRIV_DECL_OWNER);
+    let _ = this.set_private(scope, pk_owner, owner_v);
+    if !owner_v.is_null() {
+        let pk_last = decl_priv(scope, PRIV_DECL_LAST);
+        let nl: Local<v8::Value> = v8::null(scope).into();
+        let _ = this.set_private(scope, pk_last, nl);
     }
-    let _ = call_global(scope, global, "__hideOwn", &[this.into()]);
 });
 
 fn require_css_decl<'s>(
@@ -674,7 +773,7 @@ fn require_css_decl<'s>(
         super::convert::illegal_invocation(scope);
         return None;
     };
-    if decl_slot_state(scope, global, raw).is_none()
+    if !has_decl_state(scope, raw)
         && !super::value_families::is_instance_of_global(
             scope,
             global,
@@ -686,6 +785,158 @@ fn require_css_decl<'s>(
         return None;
     }
     Some(raw)
+}
+
+pub(super) fn set_property_direct(
+    scope: &mut v8::PinScope<'_, '_>,
+    _global: Local<'_, v8::Object>,
+    raw: Local<'_, v8::Object>,
+    name_raw: &str,
+    val: Local<'_, v8::Value>,
+) {
+    set_property_core(scope, raw, name_raw, val, None);
+}
+
+fn set_property_core(
+    scope: &mut v8::PinScope<'_, '_>,
+    raw: Local<'_, v8::Object>,
+    name_raw: &str,
+    val: Local<'_, v8::Value>,
+    prio_arg: Option<Local<'_, v8::Value>>,
+) {
+    css_decl_pull(scope, raw);
+    let Some(props) = prop_obj(scope, raw, "_props") else {
+        return;
+    };
+    let mut priorities = prop_obj(scope, raw, "_priorities");
+    let k_str = normalize_css_prop_name(name_raw, false);
+    let rk = decl_rule_kind(scope, raw);
+    if k_str.is_empty()
+        || !helpers::is_known_css_property(&k_str, rk.as_deref())
+        || !helpers::prop_allowed_in_rule_kind(rk.as_deref(), &k_str)
+    {
+        return;
+    }
+    // WebIDL `[LegacyNullToEmptyString] DOMString value`:
+    // `null` -> `""` (removes property), while `undefined` -> `"undefined"`
+    // (invalid no-op for standard properties; literal `"undefined"` for `--*`).
+    let is_empty_remove =
+        val.is_null() || (val.is_string() && val.to_rust_string_lossy(scope).is_empty());
+    let mut changed = false;
+    if is_empty_remove {
+        if k_str == "all" {
+            if let Some(pkeys) =
+                props.get_own_property_names(scope, v8::GetPropertyNamesArgs::default())
+            {
+                for i in 0..pkeys.length() {
+                    if let Some(pk) = pkeys.get_index(scope, i) {
+                        let ks = pk.to_rust_string_lossy(scope);
+                        if !ks.starts_with("--") {
+                            let _ = props.delete(scope, pk);
+                            if let Some(p) = priorities {
+                                let _ = p.delete(scope, pk);
+                            }
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        } else {
+            let mut del_keys: Vec<&str> = vec![k_str.as_str()];
+            if let Some(lhs) = shorthand_longhands(&k_str) {
+                del_keys.extend_from_slice(lhs);
+            }
+            for dk in del_keys {
+                let dkv = v8_str(scope, dk);
+                if props.has_own_property(scope, dkv.into()).unwrap_or(false) {
+                    let _ = props.delete(scope, dkv.into());
+                    if let Some(p) = priorities {
+                        let _ = p.delete(scope, dkv.into());
+                    }
+                    changed = true;
+                }
+            }
+        }
+    } else {
+        // CSSOM §6.7.2: priority must be "" or ASCII case-insensitive "important",
+        // otherwise setProperty returns without modifying the declaration.
+        let is_important = match prio_arg {
+            None => false,
+            Some(pa) if pa.is_undefined() || pa.is_null() => false,
+            Some(pa) => {
+                let p_str = pa.to_rust_string_lossy(scope);
+                if p_str.is_empty() {
+                    false
+                } else if p_str.eq_ignore_ascii_case("important") {
+                    true
+                } else {
+                    return;
+                }
+            }
+        };
+        let Some(v_js) = val.to_string(scope) else {
+            return;
+        };
+        let v_str = v_js.to_rust_string_lossy(scope);
+        // CSSOM §6.7.2: `!important` in the value argument of setProperty is invalid
+        // for standard properties and must be ignored.
+        if !k_str.starts_with("--") && split_css_important(&v_str).1 {
+            return;
+        }
+        if let Some(sh_changed) = try_expand_shorthand(
+            scope,
+            raw,
+            props,
+            &mut priorities,
+            &k_str,
+            v_str.trim(),
+            is_important,
+            false,
+        ) {
+            changed |= sh_changed;
+        } else {
+            let Some(canon_str) = canonicalize_css_decl_value(&k_str, &v_str) else {
+                return;
+            };
+            let final_str = if k_str == "font-family" {
+                let Some(ff) = super::css_dom_d1e::canon_font_family(&canon_str) else {
+                    return;
+                };
+                ff
+            } else {
+                canon_str
+            };
+            if super::css_dom_d1e::css_decl_accepted_rust(&k_str, &final_str) {
+                if contains_var_ci(&final_str) {
+                    if let Some(lhs) = shorthand_longhands(&k_str) {
+                        for &lh in lhs {
+                            let lhk = v8_str(scope, lh);
+                            let _ = props.delete(scope, lhk.into());
+                            if let Some(p) = priorities {
+                                let _ = p.delete(scope, lhk.into());
+                            }
+                        }
+                    }
+                }
+                let cv = v8_str(scope, &final_str);
+                changed |= set_one_decl_slot(
+                    scope,
+                    raw,
+                    props,
+                    &mut priorities,
+                    &k_str,
+                    cv.into(),
+                    &final_str,
+                    is_important,
+                    false,
+                    false,
+                );
+            }
+        }
+    }
+    if changed {
+        css_decl_push(scope, raw);
+    }
 }
 
 webidl_cb!(fn cb_css_decl_set_property(scope, args) {
@@ -703,253 +954,8 @@ webidl_cb!(fn cb_css_decl_set_property(scope, args) {
     let Some(raw) = require_css_decl(scope, global, this) else {
         return;
     };
-    css_decl_pull(scope, raw);
-    let Some(props) = prop_obj(scope, raw, "_props") else {
-        return;
-    };
-    let priorities = ensure_priorities(scope, raw);
     let name_raw = args.get(0).to_rust_string_lossy(scope);
-    let k_str = normalize_css_prop_name(scope, global, &name_raw, false);
-    let rk = decl_rule_kind(scope, raw);
-    if k_str.is_empty()
-        || !helpers::is_known_css_property(&k_str, rk.as_deref())
-        || !helpers::prop_allowed_in_rule_kind(rk.as_deref(), &k_str)
-    {
-        return;
-    }
-    let kv = v8_str(scope, &k_str);
-    let val = args.get(1);
-    // WebIDL `[LegacyNullToEmptyString] DOMString value`:
-    // `null` -> `""` (removes property), while `undefined` -> `"undefined"`
-    // (invalid no-op for standard properties; literal `"undefined"` for `--*`).
-    let is_empty_remove =
-        val.is_null() || (val.is_string() && val.to_rust_string_lossy(scope).is_empty());
-    let mut changed = false;
-    if is_empty_remove {
-        if k_str == "all" {
-            if let Some(pkeys) =
-                props.get_own_property_names(scope, v8::GetPropertyNamesArgs::default())
-            {
-                for i in 0..pkeys.length() {
-                    if let Some(pk) = pkeys.get_index(scope, i) {
-                        let ks = pk.to_rust_string_lossy(scope);
-                        if !ks.starts_with("--") {
-                            let _ = props.delete(scope, pk);
-                            let _ = priorities.delete(scope, pk);
-                            changed = true;
-                        }
-                    }
-                }
-            }
-        } else {
-            let mut del_keys: Vec<&str> = vec![k_str.as_str()];
-            if let Some(lhs) = shorthand_longhands(&k_str) {
-                del_keys.extend_from_slice(lhs);
-            }
-            for dk in del_keys {
-                let dkv = v8_str(scope, dk);
-                if props.has_own_property(scope, dkv.into()).unwrap_or(false) {
-                    let _ = props.delete(scope, dkv.into());
-                    let _ = priorities.delete(scope, dkv.into());
-                    changed = true;
-                }
-            }
-        }
-    } else {
-        // CSSOM §6.7.2: priority must be "" or ASCII case-insensitive "important",
-        // otherwise setProperty returns without modifying the declaration.
-        let prio_arg = args.get(2);
-        let is_important = if prio_arg.is_undefined() || prio_arg.is_null() {
-            false
-        } else {
-            let p_str = prio_arg.to_rust_string_lossy(scope);
-            if p_str.is_empty() {
-                false
-            } else if p_str.eq_ignore_ascii_case("important") {
-                true
-            } else {
-                return;
-            }
-        };
-        let Some(v_js) = val.to_string(scope) else {
-            return;
-        };
-        let v_str = v_js.to_rust_string_lossy(scope);
-        // CSSOM §6.7.2: `!important` in the value argument of setProperty is invalid
-        // for standard properties and must be ignored.
-        if !k_str.starts_with("--") && split_css_important(&v_str).1 {
-            return;
-        }
-        if k_str == "overflow" && !contains_var_ci(&v_str) {
-            let Some((ox, oy)) = canonicalize_overflow_shorthand(v_str.trim()) else {
-                return;
-            };
-            let _ = props.delete(scope, kv.into());
-            let _ = priorities.delete(scope, kv.into());
-            let oxv = v8_str(scope, &ox);
-            let oyv = v8_str(scope, &oy);
-            changed |= set_one_decl_slot(
-                scope,
-                props,
-                priorities,
-                "overflow-x",
-                oxv.into(),
-                &ox,
-                is_important,
-                false,
-                false,
-            );
-            changed |= set_one_decl_slot(
-                scope,
-                props,
-                priorities,
-                "overflow-y",
-                oyv.into(),
-                &oy,
-                is_important,
-                false,
-                false,
-            );
-        } else if k_str == "background-position" && !contains_var_ci(&v_str) {
-            let Some((bx, by)) = split_bg_position_xy(v_str.trim()) else {
-                return;
-            };
-            let _ = props.delete(scope, kv.into());
-            let _ = priorities.delete(scope, kv.into());
-            let bxv = v8_str(scope, &bx);
-            let byv = v8_str(scope, &by);
-            changed |= set_one_decl_slot(
-                scope,
-                props,
-                priorities,
-                "background-position-x",
-                bxv.into(),
-                &bx,
-                is_important,
-                false,
-                false,
-            );
-            changed |= set_one_decl_slot(
-                scope,
-                props,
-                priorities,
-                "background-position-y",
-                byv.into(),
-                &by,
-                is_important,
-                false,
-                false,
-            );
-        } else if k_str == "flex" && !contains_var_ci(&v_str) {
-            let Some((g, s, b)) = canonicalize_flex_shorthand(v_str.trim()) else {
-                return;
-            };
-            let _ = props.delete(scope, kv.into());
-            let _ = priorities.delete(scope, kv.into());
-            let gv = v8_str(scope, &g);
-            let sv = v8_str(scope, &s);
-            let bv = v8_str(scope, &b);
-            changed |= set_one_decl_slot(
-                scope,
-                props,
-                priorities,
-                "flex-grow",
-                gv.into(),
-                &g,
-                is_important,
-                false,
-                false,
-            );
-            changed |= set_one_decl_slot(
-                scope,
-                props,
-                priorities,
-                "flex-shrink",
-                sv.into(),
-                &s,
-                is_important,
-                false,
-                false,
-            );
-            changed |= set_one_decl_slot(
-                scope,
-                props,
-                priorities,
-                "flex-basis",
-                bv.into(),
-                &b,
-                is_important,
-                false,
-                false,
-            );
-        } else if !contains_var_ci(&v_str) && expand_box_shorthand(&k_str, v_str.trim()).is_some() {
-            let Some(Some(pairs)) = expand_box_shorthand(&k_str, v_str.trim()) else {
-                return;
-            };
-            let _ =
-                clear_owning_var_shorthands(scope, props, priorities, &k_str, is_important, false);
-            let _ = props.delete(scope, kv.into());
-            let _ = priorities.delete(scope, kv.into());
-            for (lh, lv) in pairs {
-                let lvv = v8_str(scope, &lv);
-                changed |= set_one_decl_slot(
-                    scope,
-                    props,
-                    priorities,
-                    lh,
-                    lvv.into(),
-                    &lv,
-                    is_important,
-                    false,
-                    false,
-                );
-            }
-        } else {
-            let Some(canon_str) = canonicalize_css_decl_value(&k_str, &v_str) else {
-                return;
-            };
-            let vv = v8_str(scope, &canon_str);
-            let c_val: Option<Local<v8::Value>> = if k_str == "font-family" {
-                call_global(scope, global, "_cssFontFamilyCanon", &[vv.into()])
-            } else {
-                Some(vv.into())
-            };
-            if let Some(cv) = c_val {
-                if !cv.is_null() {
-                    let accepted =
-                        call_global(scope, global, "_cssDeclAccepted", &[kv.into(), vv.into()])
-                            .map(|v| v.boolean_value(scope))
-                            .unwrap_or(false);
-                    if accepted {
-                        if contains_var_ci(&canon_str) {
-                            if let Some(lhs) = shorthand_longhands(&k_str) {
-                                for &lh in lhs {
-                                    let lhk = v8_str(scope, lh);
-                                    let _ = props.delete(scope, lhk.into());
-                                    let _ = priorities.delete(scope, lhk.into());
-                                }
-                            }
-                        }
-                        let cv_str = cv.to_rust_string_lossy(scope);
-                        changed |= set_one_decl_slot(
-                            scope,
-                            props,
-                            priorities,
-                            &k_str,
-                            cv,
-                            &cv_str,
-                            is_important,
-                            false,
-                            false,
-                        );
-                    }
-                }
-            }
-        }
-    }
-    if changed {
-        css_decl_push(scope, raw);
-    }
+    set_property_core(scope, raw, &name_raw, args.get(1), Some(args.get(2)));
 });
 
 webidl_cb!(fn cb_css_decl_remove_property(scope, args, mut rv) {
@@ -973,7 +979,7 @@ webidl_cb!(fn cb_css_decl_remove_property(scope, args, mut rv) {
         return;
     };
     let name_raw = args.get(0).to_rust_string_lossy(scope);
-    let k_str = normalize_css_prop_name(scope, global, &name_raw, false);
+    let k_str = normalize_css_prop_name(&name_raw, false);
     if k_str.is_empty() {
         rv.set(v8_str(scope, "").into());
         return;
@@ -1158,6 +1164,29 @@ fn read_decl_prop_value(
     String::new()
 }
 
+pub(super) fn get_property_value_direct<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    _global: Local<'_, v8::Object>,
+    raw_decl: Local<'_, v8::Object>,
+    name_raw: &str,
+) -> Local<'s, v8::String> {
+    css_decl_pull(scope, raw_decl);
+    let Some(props) = prop_obj(scope, raw_decl, "_props") else {
+        return v8::String::empty(scope);
+    };
+    let k_str = normalize_css_prop_name(name_raw, false);
+    if k_str.is_empty() {
+        return v8::String::empty(scope);
+    }
+    let prios = prop_obj(scope, raw_decl, "_priorities");
+    let raw = read_decl_prop_value(scope, props, prios, &k_str);
+    if raw.is_empty() {
+        return v8::String::empty(scope);
+    }
+    let formatted = format_css_color_read_value(&k_str, &raw);
+    v8_str(scope, &formatted)
+}
+
 webidl_cb!(fn cb_css_decl_get_property_value(scope, args, mut rv) {
     if !super::finalize_ladders::check_min_args(
         scope,
@@ -1183,17 +1212,21 @@ webidl_cb!(fn cb_css_decl_get_property_value(scope, args, mut rv) {
                 }
             }
         }
-        rv.set(v8_str(scope, "").into());
+        rv.set(v8::String::empty(scope).into());
         return;
     };
     let name_raw = args.get(0).to_rust_string_lossy(scope);
-    let k_str = normalize_css_prop_name(scope, global, &name_raw, false);
+    let k_str = normalize_css_prop_name(&name_raw, false);
     if k_str.is_empty() {
-        rv.set(v8_str(scope, "").into());
+        rv.set(v8::String::empty(scope).into());
         return;
     }
     let prios = prop_obj(scope, raw_decl, "_priorities");
     let raw = read_decl_prop_value(scope, props, prios, &k_str);
+    if raw.is_empty() {
+        rv.set(v8::String::empty(scope).into());
+        return;
+    }
     let formatted = format_css_color_read_value(&k_str, &raw);
     let out = v8_str(scope, &formatted);
     rv.set(out.into());
@@ -1217,7 +1250,7 @@ webidl_cb!(fn cb_css_decl_get_property_priority(scope, args, mut rv) {
     let out_str = prop_obj(scope, raw, "_priorities")
         .and_then(|prios| {
             let name_raw = args.get(0).to_rust_string_lossy(scope);
-            let k_str = normalize_css_prop_name(scope, global, &name_raw, false);
+            let k_str = normalize_css_prop_name(&name_raw, false);
             if let Some(lhs) = shorthand_longhands(&k_str) {
                 if lhs.iter().all(|lh| get_prio_flag(scope, Some(prios), lh)) {
                     return Some("important".to_string());
@@ -1240,11 +1273,23 @@ webidl_cb!(fn cb_css_decl_csstext_get(scope, global, args, mut rv) {
         return;
     };
     css_decl_pull(scope, raw);
+    let is_rule_decl = !decl_has_owner(scope, raw);
+    if is_rule_decl {
+        let pk = decl_csstext_priv(scope);
+        if let Some(cached) = raw.get_private(scope, pk).filter(|v| v.is_string()) {
+            rv.set(cached);
+            return;
+        }
+    }
     let prios = prop_obj(scope, raw, "_priorities");
     let text = prop_obj(scope, raw, "_props")
         .map(|p| serialize_css_props(scope, p, prios))
         .unwrap_or_default();
     let out = v8_str(scope, &text);
+    if is_rule_decl {
+        let pk = decl_csstext_priv(scope);
+        let _ = raw.set_private(scope, pk, out.into());
+    }
     rv.set(out.into());
 });
 
@@ -1254,9 +1299,8 @@ webidl_cb!(fn cb_css_decl_csstext_set(scope, global, args) {
         return;
     };
     if let Some(props) = prop_obj(scope, raw, "_props") {
-        let priorities = ensure_priorities(scope, raw);
         let rk = decl_rule_kind(scope, raw);
-        parse_css_into(scope, global, props, priorities, args.get(0), rk.as_deref());
+        parse_css_into(scope, raw, props, args.get(0), rk.as_deref());
     }
     css_decl_push(scope, raw);
 });
@@ -1310,11 +1354,6 @@ webidl_cb!(fn cb_css_decl_item(scope, args, mut rv) {
 });
 
 pub fn install_css_style_decl(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    let Some(wm) = new_wm(scope, global) else {
-        return;
-    };
-    install_hidden_val(scope, global, "__diting_cssDeclWm", wm.into());
-
     let ctrl = v8::Object::new(scope);
     set_prop_bool(scope, ctrl, "mint", false);
     let ctrl_slot = alloc_patch_slot(scope, global, ctrl.into());
@@ -1322,6 +1361,8 @@ pub fn install_css_style_decl(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
 
     let ctor = mk_ctor(scope, cb_css_decl_ctor, "CSSStyleDeclaration", 0, ctrl_v);
     if let Some(proto) = prop_obj(scope, ctor.into(), "prototype") {
+        let pk_proto = decl_priv(scope, PRIV_DECL_PROTO);
+        let _ = global.set_private(scope, pk_proto, proto.into());
         define_method_on(
             scope,
             proto,

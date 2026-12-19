@@ -396,6 +396,31 @@ pub(super) fn op_csp_tt_policy_check(
     csp.check_tt_policy_create(ctx, actual_name, is_dup)
 }
 
+fn decode_b64_fast(s: &str) -> Result<Vec<u8>, base64::DecodeError> {
+    if s.bytes().any(|b| b.is_ascii_whitespace()) {
+        let cleaned: String = s.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        BASE64.decode(cleaned)
+    } else {
+        BASE64.decode(s)
+    }
+}
+
+fn decode_opt_body_bytes(v: &serde_json::Value) -> Vec<u8> {
+    match v
+        .get("bodyBase64")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        Some(b64) => decode_b64_fast(b64).unwrap_or_default(),
+        None => v
+            .get("body")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .as_bytes()
+            .to_vec(),
+    }
+}
+
 #[diting_op]
 #[string]
 pub(super) fn op_csp_check_policy(
@@ -443,20 +468,7 @@ pub(super) fn op_csp_check_policy(
                 }
             }
         }
-        let body_bytes: Vec<u8> = if let Some(b64) = v
-            .get("bodyBase64")
-            .and_then(|x| x.as_str())
-            .filter(|s| !s.is_empty())
-        {
-            let cleaned: String = b64.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-            BASE64.decode(cleaned).unwrap_or_default()
-        } else {
-            v.get("body")
-                .and_then(|x| x.as_str())
-                .unwrap_or("")
-                .as_bytes()
-                .to_vec()
-        };
+        let body_bytes = decode_opt_body_bytes(&v);
         let status = v.get("status").and_then(|x| x.as_u64()).unwrap_or(200) as u16;
         let url = v.get("url").and_then(|x| x.as_str()).unwrap_or("");
         let integrity = v.get("integrity").and_then(|x| x.as_str()).unwrap_or("");
@@ -684,6 +696,15 @@ pub(super) fn op_csp_doc_report_only_check(
         }
         return String::new();
     }
+    if kind == "__doc_sec_flags__" {
+        let csp = gs.csp.borrow();
+        let (e, r) = csp.integrity_policy_headers();
+        let f =
+            u8::from(!csp.is_empty() || !gs.csp_report_only_headers.borrow().0.trim().is_empty())
+                | (u8::from(!csp.report_hash_targets().is_empty()) << 1)
+                | (u8::from(!e.is_empty() || !r.is_empty()) << 2);
+        return if f == 0 { String::new() } else { f.to_string() };
+    }
     if kind == "__doc_integrity_policy__" {
         let csp = gs.csp.borrow();
         let (enforce, report_only) = csp.integrity_policy_headers();
@@ -712,21 +733,10 @@ pub(super) fn op_csp_doc_report_only_check(
         };
         let sub_url = v.get("url").and_then(|x| x.as_str()).unwrap_or("");
         let is_opaque = v.get("isOpaque").and_then(|x| x.as_bool()).unwrap_or(false);
-        let body_bytes: Vec<u8> = if is_opaque {
+        let body_bytes = if is_opaque {
             Vec::new()
-        } else if let Some(b64) = v
-            .get("bodyBase64")
-            .and_then(|x| x.as_str())
-            .filter(|s| !s.is_empty())
-        {
-            let cleaned: String = b64.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-            BASE64.decode(cleaned).unwrap_or_default()
         } else {
-            v.get("body")
-                .and_then(|x| x.as_str())
-                .unwrap_or("")
-                .as_bytes()
-                .to_vec()
+            decode_opt_body_bytes(&v)
         };
         let (ep_hdr, rt_hdr) = csp.reporting_headers();
         let doc_url_str = gs.document.url();
@@ -1478,11 +1488,7 @@ pub(super) fn op_sri_verify(
         return true;
     }
     if is_base64 {
-        let cleaned: String = payload
-            .chars()
-            .filter(|c| !c.is_ascii_whitespace())
-            .collect();
-        let Ok(bytes) = BASE64.decode(cleaned) else {
+        let Ok(bytes) = decode_b64_fast(&payload) else {
             return false;
         };
         verify_subresource_integrity(&bytes, &integrity)

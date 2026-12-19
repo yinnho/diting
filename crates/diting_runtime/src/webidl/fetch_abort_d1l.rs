@@ -371,8 +371,8 @@ webidl_cb!(pub(super) fn cb_fetch_step(scope, args, mut rv) {
                     throw_type_error(scope, "Failed to fetch: Subresource Integrity check failed");
                     return;
                 }
-                let (payload_v, is_b64) = if let Some(b64) =
-                    get_prop(scope, parsed, "bodyBase64").filter(|v| v.is_string())
+                let (payload_v, is_b64) = if let Some(b64) = get_prop(scope, parsed, "bodyBase64")
+                    .filter(|v| v.is_string() && v.boolean_value(scope))
                 {
                     (b64, true)
                 } else {

@@ -401,7 +401,18 @@ fn start_fetch_attempt(
         Ok(Some(p))
     } else {
         let m = v8_str(scope, "GET");
-        let h = v8_str(scope, r#"{"__diting_preload_dest":"script"}"#);
+        let fallback_cs = idx_str(scope, fctx, 8).unwrap_or_default();
+        let need_b64 = !fallback_cs.is_empty()
+            && !fallback_cs.eq_ignore_ascii_case("utf-8")
+            && !fallback_cs.eq_ignore_ascii_case("utf8");
+        let h = v8_str(
+            scope,
+            if need_b64 {
+                r#"{"__diting_preload_dest":"script","__diting_require_b64":"1"}"#
+            } else {
+                r#"{"__diting_preload_dest":"script"}"#
+            },
+        );
         let b = v8_str(scope, "");
         let mode = v8_str(scope, mode_s);
         let cred = v8_str(scope, cred_s);
@@ -766,8 +777,8 @@ webidl_cb!(fn cb_sp_async_step(scope, args) {
                     handle_script_error(scope, global, slot, script, &full_url, inorder, err);
                     return;
                 }
-                let (payload_v, is_b64) = if let Some(b64) =
-                    get_prop(scope, parsed, "bodyBase64").filter(|v| v.is_string())
+                let (payload_v, is_b64) = if let Some(b64) = get_prop(scope, parsed, "bodyBase64")
+                    .filter(|v| v.is_string() && v.boolean_value(scope))
                 {
                     (b64, true)
                 } else {
@@ -1078,27 +1089,29 @@ webidl_cb!(fn cb_prepare_inserted_script(scope, args) {
         };
         // CSP3 `script-src-elem` / `script-src` / `default-src` check
         // (non-parser-inserted so `'strict-dynamic'` propagates trust).
-        let kv = v8_str(scope, "script-dynamic");
-        let uv_csp = v8_str(scope, &full_url);
-        let nv_csp = v8_str(scope, &nonce_s);
-        let csp_ok = call_method(
-            scope,
-            ops,
-            "op_csp_allows_url",
-            &[kv.into(), uv_csp.into(), nv_csp.into()],
-        )
-        .is_none_or(|v| v.boolean_value(scope));
-        super::csp_report_d2::flush_csp_violations(scope, global);
-        if !csp_ok {
-            if inorder {
-                let em = v8_str(scope, "Blocked by Content-Security-Policy");
-                let err = v8::Exception::error(scope, em);
-                handle_script_error(scope, global, slot, script, &full_url, true, err);
-            } else {
-                let cb = mk_fn(scope, cb_sp_microtask_err, "", 0, script.into());
-                let _ = call_global(scope, global, "queueMicrotask", &[cb.into()]);
+        if !no_csp_fast && super::csp_report_d2::doc_has_csp_fast(scope, ops) {
+            let kv = v8_str(scope, "script-dynamic");
+            let uv_csp = v8_str(scope, &full_url);
+            let nv_csp = v8_str(scope, &nonce_s);
+            let csp_ok = call_method(
+                scope,
+                ops,
+                "op_csp_allows_url",
+                &[kv.into(), uv_csp.into(), nv_csp.into()],
+            )
+            .is_none_or(|v| v.boolean_value(scope));
+            super::csp_report_d2::flush_csp_violations(scope, global);
+            if !csp_ok {
+                if inorder {
+                    let em = v8_str(scope, "Blocked by Content-Security-Policy");
+                    let err = v8::Exception::error(scope, em);
+                    handle_script_error(scope, global, slot, script, &full_url, true, err);
+                } else {
+                    let cb = mk_fn(scope, cb_sp_microtask_err, "", 0, script.into());
+                    let _ = call_global(scope, global, "queueMicrotask", &[cb.into()]);
+                }
+                return;
             }
-            return;
         }
         let page_origin = {
             v8::tc_scope!(let tc, scope);

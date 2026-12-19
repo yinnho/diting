@@ -1,21 +1,26 @@
 //! `CSSCounterStyleRule`, `CSSStyleSheet`, `CSSRuleList`, `MediaList`, and
 //! installer for `css_rules_d1m.rs` (Phase D1m-2).
 
-use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
+use super::blob_form_d1e::{get_prop, set_prop, v8_str};
 use super::convert::{throw_dom_exception, throw_type_error};
 use super::css_rules_d1m::{
-    alloc_slot, as_rule_list, build_rule, call_method, cb_rule_get, cb_rule_set, detach_rule_tree,
-    get_rec, get_wm, make_media_list, mk_fn, normalize_media_query, notify_sheet_changed,
-    pack_data, parse_rule_list, set_sheet_rules, sync_rule_list_wrapper, unpack_op, unpack_slot,
-    wm_get, ST_MEDIALIST_WM, ST_RULELIST_REV_WM, ST_RULELIST_WM, ST_RULES_WM,
+    alloc_slot, as_rule_list, build_rule, call_method, cb_rule_get, cb_rule_set, css_priv,
+    detach_rule_tree, get_rec, get_wm, make_media_list, mk_fn, normalize_media_query,
+    notify_sheet_changed, pack_data, parse_rule_list, set_sheet_rules, sync_rule_list_wrapper_from,
+    unpack_op, unpack_slot, wm_get, PRIV_RULELIST_BACKING, ST_MEDIALIST_WM, ST_RULELIST_REV_WM,
+    ST_RULELIST_WM, ST_RULES_WM,
 };
 use super::css_rules_keyframes_d1m::{cb_kf_length_get, cb_rule_method};
 use super::css_rules_parse_d1m::{
     cs_validate_descriptor, is_cs_ident, parse_media_query_list, scan_css, split_top,
 };
+use super::cssom_sheets_d1h::{
+    cache_append_sheet_rule, cache_invalidate_sheet, cache_store_sheet, sheet_owner_ext_key,
+    sheet_priv, sync_sheet_cascade_notify, sync_sheet_cascade_notify_flags,
+};
 use super::v8_util::{
-    as_arr, as_obj, idx_obj, idx_str_lossy, prop_arr, prop_bool, prop_fn, prop_i32, prop_obj,
-    prop_str_lossy, prop_u32, set_prop_i32, set_prop_str, webidl_cb,
+    as_arr, as_obj, idx_obj, idx_str_lossy, prop_arr, prop_bool, prop_fn, prop_obj, prop_str_lossy,
+    prop_u32, set_prop_i32, set_prop_str, webidl_cb,
 };
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
 
@@ -169,6 +174,8 @@ webidl_cb!(pub(super) fn cb_cs_set(scope, args) {
     }
 });
 
+const PRIV_HAS_IMP_NS: &str = "diting:sheet_has_imp_ns";
+
 fn serialize_sheet_for_cascade(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<v8::Object>,
@@ -282,6 +289,7 @@ webidl_cb!(pub(super) fn cb_sheet_method(scope, args, mut rv) {
 
     match op {
         0 => {
+            cache_invalidate_sheet(scope, this);
             if let Some(parent_sh) = get_prop(scope, this, "parentStyleSheet")
                 .filter(|v| v.is_object() && !v.is_null())
                 .and_then(as_obj)
@@ -297,47 +305,23 @@ webidl_cb!(pub(super) fn cb_sheet_method(scope, args, mut rv) {
                     let _ = call_method(scope, parent_sh, "_cssomChanged", &[]);
                 }
             }
-            if get_prop(scope, global, "__adoptedResync")
-                .map(|v| v.is_function())
-                .unwrap_or(false)
-            {
-                let _ = call_global(scope, global, "__adoptedResync", &[this.into()]);
-            }
-            if get_prop(scope, global, "__diting_cssomBump")
-                .map(|v| v.is_function())
-                .unwrap_or(false)
-            {
-                let _ = call_global(scope, global, "__diting_cssomBump", &[]);
-            }
-            if let Some(el) = prop_obj(scope, this, "ownerNode") {
-                let nt = prop_i32(scope, el, "nodeType").unwrap_or(0);
-                let tag = get_prop(scope, el, "tagName")
-                    .map(|v| v.to_rust_string_lossy(scope).to_ascii_lowercase())
-                    .unwrap_or_default();
-                let nid = get_prop(scope, el, "_nid").filter(|v| !v.is_null_or_undefined());
-                if nt == 1 && (tag == "style" || tag == "link") {
-                    if let Some(nid_v) = nid {
-                        let nid_s = nid_v.to_rust_string_lossy(scope);
-                        let is_disabled = prop_bool(scope, this, "disabled");
-                        let is_edited = prop_bool(scope, this, "_cssomEdited");
-                        let payload = if is_disabled {
-                            "\u{0002}".to_string()
-                        } else if is_edited {
-                            format!(
-                                "\u{0002}{}",
-                                serialize_sheet_for_cascade(scope, global, slot, this, 0)
-                            )
-                        } else {
-                            String::new()
-                        };
-                        let key = if tag == "style" {
-                            format!("\u{0000}style:{nid_s}")
-                        } else {
-                            format!("\u{0000}link:{nid_s}")
-                        };
-                        let _ =
-                            super::v8_util::dom_raw_call(scope, "ext_sheet_put", &key, &payload);
-                    }
+            sync_sheet_cascade_notify(scope, global, this);
+            if let Some(key) = sheet_owner_ext_key(scope, this) {
+                let is_disabled = prop_bool(scope, this, "disabled");
+                let is_edited = prop_bool(scope, this, "_cssomEdited");
+                let payload = if is_disabled {
+                    "\u{0002}".to_string()
+                } else if is_edited {
+                    format!(
+                        "\u{0002}{}",
+                        serialize_sheet_for_cascade(scope, global, slot, this, 0)
+                    )
+                } else {
+                    String::new()
+                };
+                let _ = super::v8_util::dom_raw_call(scope, "ext_sheet_put", &key, &payload);
+                if is_edited && !is_disabled {
+                    cache_store_sheet(scope, this, payload);
                 }
             }
         }
@@ -404,98 +388,165 @@ webidl_cb!(pub(super) fn cb_sheet_method(scope, args, mut rv) {
                 );
                 return;
             }
-            let mut kinds = Vec::with_capacity(len as usize);
-            let mut last_import: Option<u32> = None;
-            let mut last_namespace: Option<u32> = None;
-            for i in 0..len {
-                let k = rules
-                    .get_index(scope, i)
-                    .and_then(|x| get_rec(scope, global, slot, x))
-                    .and_then(|d| get_prop(scope, d, "kind"))
-                    .map(|v| v.to_rust_string_lossy(scope))
-                    .unwrap_or_default();
-                if k == "import" {
-                    last_import = Some(i);
-                } else if k == "namespace" {
-                    last_namespace = Some(i);
+            let imp_ns_pk = sheet_priv(scope, PRIV_HAS_IMP_NS);
+            let known_imp_ns = this
+                .get_private(scope, imp_ns_pk)
+                .filter(|v| v.is_boolean())
+                .map(|v| v.boolean_value(scope));
+            let need_kind_scan = new_kind == "import"
+                || new_kind == "namespace"
+                || (idx < len && known_imp_ns.unwrap_or(true));
+            if need_kind_scan {
+                let mut kinds = Vec::with_capacity(len as usize);
+                let mut last_import: Option<u32> = None;
+                let mut last_namespace: Option<u32> = None;
+                for i in 0..len {
+                    let k = rules
+                        .get_index(scope, i)
+                        .and_then(|x| get_rec(scope, global, slot, x))
+                        .and_then(|d| get_prop(scope, d, "kind"))
+                        .map(|v| v.to_rust_string_lossy(scope))
+                        .unwrap_or_default();
+                    if k == "import" {
+                        last_import = Some(i);
+                    } else if k == "namespace" {
+                        last_namespace = Some(i);
+                    }
+                    kinds.push(k);
                 }
-                kinds.push(k);
-            }
-            if new_kind == "namespace"
-                && kinds
-                    .iter()
-                    .any(|k| k != "import" && k != "namespace" && k != "charset")
-            {
-                throw_dom_exception(
-                    scope,
-                    "Failed to execute 'insertRule' on 'CSSStyleSheet': Failed to insert the rule.",
-                    "InvalidStateError",
-                );
-                return;
+                let has_any = last_import.is_some() || last_namespace.is_some();
+                let _ = this.set_private(scope, imp_ns_pk, v8::Boolean::new(scope, has_any).into());
+                if new_kind == "namespace"
+                    && kinds
+                        .iter()
+                        .any(|k| k != "import" && k != "namespace" && k != "charset")
+                {
+                    throw_dom_exception(
+                        scope,
+                        "Failed to execute 'insertRule' on 'CSSStyleSheet': Failed to insert the rule.",
+                        "InvalidStateError",
+                    );
+                    return;
+                }
+                let bad_import = new_kind == "import"
+                    && kinds[..idx as usize]
+                        .iter()
+                        .any(|k| k != "import" && k != "layerstmt" && k != "charset");
+                let bad_before_import = new_kind != "import"
+                    && new_kind != "layerstmt"
+                    && last_import.is_some_and(|li| li >= idx);
+                let bad_before_namespace = new_kind != "import"
+                    && new_kind != "namespace"
+                    && new_kind != "layerstmt"
+                    && last_namespace.is_some_and(|ln| ln >= idx);
+                if bad_import || bad_before_import || bad_before_namespace {
+                    throw_dom_exception(
+                        scope,
+                        "Failed to execute 'insertRule' on 'CSSStyleSheet': Failed to insert the rule.",
+                        "HierarchyRequestError",
+                    );
+                    return;
+                }
+            } else if len == 0 && known_imp_ns.is_none() {
+                let _ = this.set_private(scope, imp_ns_pk, v8::Boolean::new(scope, false).into());
             }
             if new_kind == "style" {
                 let sel = get_rec(scope, global, slot, rule.into())
                     .and_then(|d| get_prop(scope, d, "selector"))
                     .map(|v| v.to_rust_string_lossy(scope))
                     .unwrap_or_default();
-                let mut declared_ns = Vec::new();
-                for i in 0..len {
-                    if let Some(d) = rules
-                        .get_index(scope, i)
-                        .and_then(|x| get_rec(scope, global, slot, x))
-                    {
-                        if get_prop(scope, d, "kind")
-                            .is_some_and(|v| v.to_rust_string_lossy(scope) == "namespace")
+                if sel.contains('|') {
+                    let mut declared_ns = Vec::new();
+                    for i in 0..len {
+                        if let Some(d) = rules
+                            .get_index(scope, i)
+                            .and_then(|x| get_rec(scope, global, slot, x))
                         {
-                            let p = prop_str_lossy(scope, d, "prefix").unwrap_or_default();
-                            if !p.is_empty() {
-                                declared_ns.push(p);
+                            if get_prop(scope, d, "kind")
+                                .is_some_and(|v| v.to_rust_string_lossy(scope) == "namespace")
+                            {
+                                let p = prop_str_lossy(scope, d, "prefix").unwrap_or_default();
+                                if !p.is_empty() {
+                                    declared_ns.push(p);
+                                }
                             }
                         }
                     }
-                }
-                if has_undeclared_ns_prefix(&sel, &declared_ns) {
-                    throw_dom_exception(
-                        scope,
-                        &format!(
-                            "Failed to execute 'insertRule' on 'CSSStyleSheet': Failed to parse the rule '{text}'."
-                        ),
-                        "SyntaxError",
-                    );
-                    return;
+                    if has_undeclared_ns_prefix(&sel, &declared_ns) {
+                        throw_dom_exception(
+                            scope,
+                            &format!(
+                                "Failed to execute 'insertRule' on 'CSSStyleSheet': Failed to parse the rule '{text}'."
+                            ),
+                            "SyntaxError",
+                        );
+                        return;
+                    }
                 }
             }
-            let bad_import = new_kind == "import"
-                && kinds[..idx as usize]
-                    .iter()
-                    .any(|k| k != "import" && k != "layerstmt" && k != "charset");
-            let bad_before_import = new_kind != "import"
-                && new_kind != "layerstmt"
-                && last_import.is_some_and(|li| li >= idx);
-            let bad_before_namespace = new_kind != "import"
-                && new_kind != "namespace"
-                && new_kind != "layerstmt"
-                && last_namespace.is_some_and(|ln| ln >= idx);
-            if bad_import || bad_before_import || bad_before_namespace {
-                throw_dom_exception(
-                    scope,
-                    "Failed to execute 'insertRule' on 'CSSStyleSheet': Failed to insert the rule.",
-                    "HierarchyRequestError",
-                );
-                return;
+            if new_kind == "import" || new_kind == "namespace" {
+                let _ = this.set_private(scope, imp_ns_pk, v8::Boolean::new(scope, true).into());
             }
             let iv = v8::Integer::new_from_unsigned(scope, idx);
-            let zv = v8::Integer::new(scope, 0);
-            let _ = call_method(
-                scope,
-                rules.into(),
-                "splice",
-                &[iv.into(), zv.into(), rule.into()],
-            );
-            sync_rule_list_wrapper(scope, global, slot, rules);
+            if idx == len {
+                let _ = rules.set_index(scope, len, rule.into());
+            } else {
+                let zv = v8::Integer::new(scope, 0);
+                let _ = call_method(
+                    scope,
+                    rules.into(),
+                    "splice",
+                    &[iv.into(), zv.into(), rule.into()],
+                );
+            }
+            sync_rule_list_wrapper_from(scope, global, slot, rules, idx);
             let tr = v8::Boolean::new(scope, true);
             super::dom_shims_d1c::install_hidden_val(scope, this, "_cssomEdited", tr.into());
-            let _ = call_method(scope, this, "_cssomChanged", &[]);
+            let can_append_fast = idx == len
+                && new_kind != "import"
+                && !prop_bool(scope, this, "disabled")
+                && get_prop(scope, this, "parentStyleSheet")
+                    .is_none_or(|v| v.is_null_or_undefined());
+            if can_append_fast {
+                if let Some(key) = sheet_owner_ext_key(scope, this) {
+                    let rule_css = get_prop(scope, rule, "cssText")
+                        .map(|v| v.to_rust_string_lossy(scope))
+                        .unwrap_or_default();
+                    let has_anim_or_trans = rule_css
+                        .as_bytes()
+                        .windows(9)
+                        .any(|w| w.eq_ignore_ascii_case(b"animation"))
+                        || rule_css
+                            .as_bytes()
+                            .windows(10)
+                            .any(|w| w.eq_ignore_ascii_case(b"transition"));
+                    if has_anim_or_trans {
+                        sync_sheet_cascade_notify_flags(scope, global, this, false, true);
+                    }
+                    let appended = cache_append_sheet_rule(scope, this, &rule_css);
+                    let payload = match appended {
+                        Some(p) => p,
+                        None if len == 0 => {
+                            let p = format!("\u{0002}{rule_css}");
+                            cache_store_sheet(scope, this, p.clone());
+                            p
+                        }
+                        None => {
+                            let p = format!(
+                                "\u{0002}{}",
+                                serialize_sheet_for_cascade(scope, global, slot, this, 0)
+                            );
+                            cache_store_sheet(scope, this, p.clone());
+                            p
+                        }
+                    };
+                    let _ = super::v8_util::dom_raw_call(scope, "ext_sheet_put", &key, &payload);
+                } else {
+                    sync_sheet_cascade_notify(scope, global, this);
+                }
+            } else {
+                let _ = call_method(scope, this, "_cssomChanged", &[]);
+            }
             rv.set(iv.into());
         }
         2 => {
@@ -561,7 +612,7 @@ webidl_cb!(pub(super) fn cb_sheet_method(scope, args, mut rv) {
             if let Some(r) = removed {
                 detach_rule_tree(scope, global, slot, r, 0);
             }
-            sync_rule_list_wrapper(scope, global, slot, rules);
+            sync_rule_list_wrapper_from(scope, global, slot, rules, idx);
             let tr = v8::Boolean::new(scope, true);
             super::dom_shims_d1c::install_hidden_val(scope, this, "_cssomEdited", tr.into());
             let _ = call_method(scope, this, "_cssomChanged", &[]);
@@ -637,6 +688,8 @@ webidl_cb!(pub(super) fn cb_sheet_method(scope, args, mut rv) {
                 }
             }
             set_sheet_rules(scope, global, slot, this, filtered);
+            let imp_ns_pk = sheet_priv(scope, PRIV_HAS_IMP_NS);
+            let _ = this.delete_private(scope, imp_ns_pk);
             let tr = v8::Boolean::new(scope, true);
             super::dom_shims_d1c::install_hidden_val(scope, this, "_cssomEdited", tr.into());
             let _ = call_method(scope, this, "_cssomChanged", &[]);
@@ -708,12 +761,16 @@ webidl_cb!(pub(super) fn cb_list_op(scope, args, mut rv) {
     }
 
     let global = scope.get_current_context().global(scope);
-    let Some(wm) = get_wm(scope, global, slot, ST_RULELIST_WM) else {
-        return;
-    };
-    let Some(arr) =
-        wm_get(scope, wm, this.into()).and_then(|o| as_arr(Local::<v8::Value>::from(o)))
-    else {
+    let pk_back = css_priv(scope, PRIV_RULELIST_BACKING);
+    let arr_opt = this
+        .get_private(scope, pk_back)
+        .and_then(as_arr)
+        .or_else(|| {
+            get_wm(scope, global, slot, ST_RULELIST_WM)
+                .and_then(|wm| wm_get(scope, wm, this.into()))
+                .and_then(|o| as_arr(Local::<v8::Value>::from(o)))
+        });
+    let Some(arr) = arr_opt else {
         throw_type_error(scope, "Illegal invocation");
         return;
     };

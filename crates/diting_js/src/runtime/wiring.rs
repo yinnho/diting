@@ -679,6 +679,288 @@ impl JsRuntime {
         });
     }
 
+    /// True when the document has any enforced or report-only CSP policy.
+    pub fn has_csp(&self) -> bool {
+        let gs = self.state.borrow();
+        let has =
+            !gs.csp.borrow().is_empty() || !gs.csp_report_only_headers.borrow().0.trim().is_empty();
+        has
+    }
+
+    /// True when the document's CSP policy list has queued violations waiting
+    /// to be flushed to JS `SecurityPolicyViolationEvent` / ReportingObserver.
+    pub fn has_csp_violations(&self) -> bool {
+        let gs = self.state.borrow();
+        let has = gs.csp.borrow().has_pending_violations();
+        has
+    }
+
+    /// Push a script execution context `(base_url, nonce)` directly onto the
+    /// Rust import-map context stack without compiling JS or entering V8.
+    pub fn push_script_ctx(&self, base_url: &str, nonce: &str) {
+        let gs = self.state.borrow();
+        crate::module_loader::script_ctx_push(&gs.import_map, base_url, nonce);
+    }
+
+    /// Register a script URL's `(base_url, nonce)` context directly in Rust.
+    pub fn register_script_ctx(&self, url: &str, base_url: &str, nonce: &str) {
+        let gs = self.state.borrow();
+        crate::module_loader::script_ctx_reg(&gs.import_map, url, base_url, nonce);
+    }
+
+    /// Pop the top script execution context directly in Rust without V8.
+    pub fn pop_script_ctx(&self) {
+        let gs = self.state.borrow();
+        crate::module_loader::script_ctx_pop(&gs.import_map);
+    }
+
+    /// Install parser script order globals (`__parserScriptOrder`,
+    /// `__parserScriptIdx`, `__parserNonExecScripts`, `__parserScriptCeiling`)
+    /// and stamp `_ditingPrepDoc = document` on each parser script wrapper
+    /// directly via V8 without compiling JS.
+    pub fn init_parser_script_order(&mut self, order: &[u32], non_exec: &[u32]) {
+        self.runtime.with_scope(|scope| {
+            v8::tc_scope!(let tc, scope);
+            let g = tc.get_current_context().global(tc);
+            let arr = v8::Array::new(tc, order.len() as i32);
+            let idx_map = v8::Map::new(tc);
+            for (i, &nid) in order.iter().enumerate() {
+                let nv: v8::Local<v8::Value> = v8::Integer::new_from_unsigned(tc, nid).into();
+                let iv: v8::Local<v8::Value> = v8::Integer::new_from_unsigned(tc, i as u32).into();
+                let _ = arr.set_index(tc, i as u32, nv);
+                let _ = idx_map.set(tc, nv, iv);
+            }
+            let ne_set = v8::Set::new(tc);
+            for &nid in non_exec {
+                let nv: v8::Local<v8::Value> = v8::Integer::new_from_unsigned(tc, nid).into();
+                let _ = ne_set.add(tc, nv);
+            }
+            let set_g = |s: &mut v8::PinScope<'_, '_>, name: &str, val: v8::Local<v8::Value>| {
+                if let Some(k) = v8::String::new(s, name) {
+                    let _ = g.set(s, k.into(), val);
+                }
+            };
+            set_g(tc, "__parserScriptOrder", arr.into());
+            set_g(tc, "__parserScriptIdx", idx_map.into());
+            set_g(tc, "__parserNonExecScripts", ne_set.into());
+            let neg1: v8::Local<v8::Value> = v8::Integer::new(tc, -1).into();
+            set_g(tc, "__parserScriptCeiling", neg1);
+
+            let wrap_fn = v8::String::new(tc, "_wrapEl")
+                .and_then(|k| g.get(tc, k.into()))
+                .and_then(|v| v.try_cast::<v8::Function>().ok());
+            let doc_v = v8::String::new(tc, "document").and_then(|k| g.get(tc, k.into()));
+            if let (Some(wrap_el), Some(doc), Some(pk)) =
+                (wrap_fn, doc_v, v8::String::new(tc, "_ditingPrepDoc"))
+            {
+                for &nid in order {
+                    let nv: v8::Local<v8::Value> = v8::Integer::new_from_unsigned(tc, nid).into();
+                    if let Some(el) = wrap_el
+                        .call(tc, g.into(), &[nv])
+                        .and_then(|v| v.try_cast::<v8::Object>().ok())
+                    {
+                        let has = el.get(tc, pk.into()).is_some_and(|v| v.boolean_value(tc));
+                        if !has {
+                            let _ = el.set(tc, pk.into(), doc);
+                        }
+                    }
+                }
+            }
+            if tc.has_caught() {
+                tc.reset();
+            }
+        });
+    }
+
+    /// Mark parser-inserted `<script>` elements as already started in Rust
+    /// `JsState::already_started_scripts` and on their V8 wrappers without
+    /// compiling JS (O(delta) instead of O(N²)).
+    pub fn mark_parser_scripts_started(&mut self, nids: &[u32]) {
+        if nids.is_empty() {
+            return;
+        }
+        {
+            let gs = self.state.borrow();
+            let mut started = gs.already_started_scripts.borrow_mut();
+            if let Some(dom) = gs.dom.as_ref() {
+                for &nid in nids {
+                    let node_id = diting_dom::NodeId::new(nid);
+                    let is_script = dom.get_node(node_id).is_some_and(|n| {
+                        n.as_element()
+                            .is_some_and(|e| e.local.as_str().eq_ignore_ascii_case("script"))
+                    });
+                    if is_script {
+                        started.insert(node_id);
+                    }
+                }
+            } else {
+                started.extend(nids.iter().copied().map(diting_dom::NodeId::new));
+            }
+        }
+        self.runtime.with_scope(|scope| {
+            v8::tc_scope!(let tc, scope);
+            let g = tc.get_current_context().global(tc);
+            let wrap_fn = v8::String::new(tc, "_wrapEl")
+                .and_then(|k| g.get(tc, k.into()))
+                .and_then(|v| v.try_cast::<v8::Function>().ok());
+            let Some(wrap_el) = wrap_fn else { return };
+            let Some(sk) = v8::String::new(tc, "_ditingScriptStarted") else {
+                return;
+            };
+            let tr: v8::Local<v8::Value> = v8::Boolean::new(tc, true).into();
+            for &nid in nids {
+                let nv: v8::Local<v8::Value> = v8::Integer::new_from_unsigned(tc, nid).into();
+                if let Some(el) = wrap_el
+                    .call(tc, g.into(), &[nv])
+                    .and_then(|v| v.try_cast::<v8::Object>().ok())
+                {
+                    let _ = el.set(tc, sk.into(), tr);
+                }
+            }
+            if tc.has_caught() {
+                tc.reset();
+            }
+        });
+    }
+
+    /// Flush queued CSP violations to JS `SecurityPolicyViolationEvent` /
+    /// ReportingObserver without compiling JS.
+    pub fn flush_csp_violations(&mut self, nid: Option<u32>, line: u32, col: u32) {
+        self.runtime.with_scope(|scope| {
+            v8::tc_scope!(let tc, scope);
+            let g = tc.get_current_context().global(tc);
+            if let Some(f) = v8::String::new(tc, "__diting_flushCspViolations")
+                .and_then(|k| g.get(tc, k.into()))
+                .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
+            {
+                if let Some(n) = nid {
+                    let nv: v8::Local<v8::Value> = v8::Integer::new_from_unsigned(tc, n).into();
+                    let lv: v8::Local<v8::Value> = v8::Integer::new_from_unsigned(tc, line).into();
+                    let cv: v8::Local<v8::Value> = v8::Integer::new_from_unsigned(tc, col).into();
+                    let _ = f.call(tc, g.into(), &[nv, lv, cv]);
+                } else {
+                    let _ = f.call(tc, g.into(), &[]);
+                }
+            }
+            if tc.has_caught() {
+                tc.reset();
+            }
+        });
+    }
+
+    /// Sweep parser-inserted style/handler CSP checks up to `nid` natively.
+    pub fn sweep_parser_csp(&mut self, nid: u32) {
+        self.runtime.with_scope(|scope| {
+            v8::tc_scope!(let tc, scope);
+            let g = tc.get_current_context().global(tc);
+            if let Some(f) = v8::String::new(tc, "__diting_flushCspViolations")
+                .and_then(|k| g.get(tc, k.into()))
+                .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
+            {
+                let _ = f.call(tc, g.into(), &[]);
+            }
+            if let Some(f) = v8::String::new(tc, "__diting_sweepParserCsp")
+                .and_then(|k| g.get(tc, k.into()))
+                .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
+            {
+                let nv: v8::Local<v8::Value> = v8::Integer::new_from_unsigned(tc, nid).into();
+                let _ = f.call(tc, g.into(), &[nv]);
+            }
+            if tc.has_caught() {
+                tc.reset();
+            }
+        });
+    }
+
+    /// True if `__diting_parserStylePosInit` has already been initialized on this realm.
+    pub fn is_parser_style_pos_inited(&mut self) -> bool {
+        self.runtime.with_scope(|scope| {
+            let g = scope.get_current_context().global(scope);
+            v8::String::new(scope, "__diting_parserStylePosInit")
+                .and_then(|k| g.get(scope, k.into()))
+                .is_some_and(|v| v.boolean_value(scope))
+        })
+    }
+
+    /// Populate `__diting_parserStylePos`, `__diting_parserStyledNids`, and
+    /// `__diting_parserStylePosInit` natively without compiling JS.
+    pub fn init_parser_style_positions(
+        &mut self,
+        positions: &[(u32, u32, u32)],
+        styled_nids: &[u32],
+    ) {
+        self.runtime.with_scope(|scope| {
+            v8::tc_scope!(let tc, scope);
+            let g = tc.get_current_context().global(tc);
+            let Some(init_k) = v8::String::new(tc, "__diting_parserStylePosInit") else {
+                return;
+            };
+            if g.get(tc, init_k.into())
+                .is_some_and(|v| v.boolean_value(tc))
+            {
+                return;
+            }
+            let _ = g.set(tc, init_k.into(), v8::Boolean::new(tc, true).into());
+            let pos_obj = v8::Object::new(tc);
+            for &(snid, line, col) in positions {
+                if let Some(sk) = v8::String::new(tc, &snid.to_string()) {
+                    let pair = v8::Array::new(tc, 2);
+                    let _ = pair.set_index(tc, 0, v8::Integer::new_from_unsigned(tc, line).into());
+                    let _ = pair.set_index(tc, 1, v8::Integer::new_from_unsigned(tc, col).into());
+                    let _ = pos_obj.set(tc, sk.into(), pair.into());
+                }
+            }
+            let styled_set = v8::Set::new(tc);
+            for &nid in styled_nids {
+                let _ = styled_set.add(tc, v8::Integer::new_from_unsigned(tc, nid).into());
+            }
+            if let Some(k) = v8::String::new(tc, "__diting_parserStylePos") {
+                let _ = g.set(tc, k.into(), pos_obj.into());
+            }
+            if let Some(k) = v8::String::new(tc, "__diting_parserStyledNids") {
+                let _ = g.set(tc, k.into(), styled_set.into());
+            }
+            if let Some(f) = v8::String::new(tc, "__diting_flushCspViolations")
+                .and_then(|k| g.get(tc, k.into()))
+                .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
+            {
+                let _ = f.call(tc, g.into(), &[]);
+            }
+            if tc.has_caught() {
+                tc.reset();
+            }
+        });
+    }
+
+    /// Dispatch a trusted `load`/`error` event on a parser `<script>` natively
+    /// without compiling JS.
+    pub fn fire_parser_script_event(&mut self, nid: u32, event_name: &str, flush_csp: bool) {
+        self.runtime.with_scope(|scope| {
+            v8::tc_scope!(let tc, scope);
+            let g = tc.get_current_context().global(tc);
+            if flush_csp {
+                if let Some(f) = v8::String::new(tc, "__diting_flushCspViolations")
+                    .and_then(|k| g.get(tc, k.into()))
+                    .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
+                {
+                    let _ = f.call(tc, g.into(), &[]);
+                }
+            }
+            if let Some(f) = v8::String::new(tc, "__fireParserScriptEvent")
+                .and_then(|k| g.get(tc, k.into()))
+                .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
+            {
+                if let Some(ev_v) = v8::String::new(tc, event_name) {
+                    let nv: v8::Local<v8::Value> = v8::Integer::new_from_unsigned(tc, nid).into();
+                    let _ = f.call(tc, g.into(), &[nv, ev_v.into()]);
+                }
+            }
+            if tc.has_caught() {
+                tc.reset();
+            }
+        });
+    }
+
     pub fn export_markdown_styles(
         &self,
     ) -> Option<std::collections::HashMap<diting_dom::NodeId, MarkdownStyle>> {

@@ -21,17 +21,16 @@ use super::fetch_intercept::{
     maybe_intercept_redirect_hop, prune_redirect_headers, RedirectInterceptState,
 };
 use super::fetch_ops::fetch_ops_preload::{
-    attach_hop_headers_to_req, build_fetch_walk_json, build_terminal_walk_json,
-    check_manual_redirect_gate, decode_buffered_wire_body, has_non_identity_encoding,
-    lookup_shared_http_cache, parse_referrer_policy_header, populate_browser_hop_headers,
-    read_live_response_body, store_terminal_fetch_caches, tao_hop_allows, FetchWalkJsonInput,
-    InFlightEntryGuard,
+    attach_hop_headers_to_req, build_stream_walk_json, build_terminal_walk_json,
+    check_manual_redirect_gate, decode_and_encode_walk_body, decode_buffered_wire_body,
+    has_non_identity_encoding, lookup_shared_http_cache, parse_referrer_policy_header,
+    populate_browser_hop_headers, read_live_response_body, store_terminal_fetch_caches,
+    tao_hop_allows, InFlightEntryGuard,
 };
 use super::http_cache::{
     apply_request_cache_headers, effective_cache_mode, CacheLookup, HttpCacheEntry,
 };
 use super::{select_request_client, FetchCredentials, FETCH_REDIRECT_LIMIT};
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use url::Url;
 
 /// op_fetch_url's terminal response. The manual redirect walk yields a live
@@ -94,6 +93,7 @@ pub(crate) struct FetchWalkDeps {
     pub(crate) http_cache: std::sync::Arc<std::sync::Mutex<super::http_cache::HttpCache>>,
     pub(crate) force_preflight: bool,
     pub(crate) is_stream_upload: bool,
+    pub(crate) require_b64: bool,
 }
 
 impl FetchWalkDeps {
@@ -1305,33 +1305,28 @@ pub(crate) async fn fetch_url_walk(
                 .and_then(|v| diting_net::parse_content_length_all_str(v))
                 .unwrap_or(0);
             return Ok(FetchWalkOutcome {
-                json: build_fetch_walk_json(&FetchWalkJsonInput {
+                json: build_stream_walk_json(
                     status,
-                    status_text: wire_meta.status_text.as_deref(),
-                    body: "",
-                    body_base64: "",
-                    url: &url,
-                    final_url: &current_url,
-                    redirected: redirects_followed > 0,
-                    redirect_chain: &redirect_chain,
-                    headers: &resp_headers,
-                    response_type: None,
-                    cors_tainted: response_is_cors_tainted,
+                    wire_meta.status_text.as_deref(),
+                    &url,
+                    &current_url,
+                    redirects_followed,
+                    &redirect_chain,
+                    &resp_headers,
+                    response_is_cors_tainted,
                     cors_exposed,
-                    next_hop_protocol: &wire_meta.next_hop_protocol,
+                    &wire_meta.next_hop_protocol,
                     from_cache,
                     revalidated_304,
-                    encoded_body_size: enc_sz,
-                    content_encoding: &content_encoding,
-                    redirect_count: redirects_followed,
+                    enc_sz,
+                    &content_encoding,
                     redirect_start_ms,
                     redirect_end_ms,
                     response_start_ms,
                     tao_passed,
                     is_opaque_no_cors,
-                    server_timing: &server_timing,
-                    body_decode_error: None,
-                }),
+                    &server_timing,
+                ),
                 network: None,
             });
         }
@@ -1427,11 +1422,13 @@ pub(crate) async fn fetch_url_walk(
             &wire_meta.next_hop_protocol,
         );
     }
-    let stored_text = diting_net::decode_devtools_body(
+    let (stored_text, resp_body_base64, omit_b64) = decode_and_encode_walk_body(
+        deps.require_b64,
+        &deps.mode,
+        &deps.intercept_resource_type,
+        &resp_headers,
         &resp_bytes,
-        resp_headers.get("content-type").map(|s| s.as_str()),
     );
-    let resp_body_base64 = BASE64.encode(&resp_bytes);
     let event_request_headers = wire_request_headers
         .as_ref()
         .filter(|m| !m.is_empty())
@@ -1466,12 +1463,15 @@ pub(crate) async fn fetch_url_walk(
         .await;
     }
     let body_text = stored_text.unwrap_or_default();
+    let b64_opt = (!omit_b64).then_some(resp_body_base64.as_str());
     let out_json = build_terminal_walk_json(
         manual_redirect_hit,
         status,
         wire_meta.status_text.as_deref(),
         &body_text,
-        &resp_body_base64,
+        b64_opt,
+        omit_b64,
+        resp_bytes.len(),
         &url,
         &current_url,
         redirects_followed,

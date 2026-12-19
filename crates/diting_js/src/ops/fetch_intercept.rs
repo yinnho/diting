@@ -811,7 +811,13 @@ pub(crate) async fn run_post_walk_intercept(
     }
     // 2. Response-stage pause (`requestStage: "Response"`).
     if let Some(ev) = outcome.network.as_mut() {
-        let raw_body = BASE64.decode(&ev.resp_body_base64).unwrap_or_default();
+        let raw_body = if !ev.resp_body_base64.is_empty() {
+            BASE64.decode(&ev.resp_body_base64).unwrap_or_default()
+        } else if let Some(t) = &ev.stored_text {
+            t.as_bytes().to_vec()
+        } else {
+            Vec::new()
+        };
         let (resolve_tx, resolve_rx) = tokio::sync::oneshot::channel();
         let mut pause_hdrs = ev.request_headers.clone();
         if let Some(wid) = worker_wid {
@@ -906,6 +912,9 @@ pub(crate) async fn run_post_walk_intercept(
                                 "bodyBase64".to_string(),
                                 serde_json::json!(ev.resp_body_base64),
                             );
+                            if let Some(t) = &ev.stored_text {
+                                obj.insert("body".to_string(), serde_json::json!(t));
+                            }
                         }
                         outcome.json = jv.to_string();
                     }

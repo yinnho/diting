@@ -16,6 +16,8 @@ use crate::webidl::worker_d1m::call_method;
 use v8::{Local, PropertyAttribute};
 
 const PRIV_OPS_FETCH_HOOKED: &str = "diting:ops_fetch_sec_hooked";
+const PRIV_BAKED_OPS_FETCH_HOOK: &str = "diting:baked_ops_fetch_hook";
+const PRIV_BAKED_EXTRA_CSP_HOOK: &str = "diting:baked_extra_csp_dom_hook";
 
 pub(super) const FETCH_HOOK_REFS: [RawCb; 1] = [cb_fetch_sec_wrap];
 
@@ -794,7 +796,8 @@ ops.op_fetch_url = function op_fetch_url(url, method, headersJson, body, origin,
   let verifyManualCors = false;
   let pageOriginStr = String(origin || (globalThis.location && globalThis.location.origin) || '');
   let credsStr = String(creds || 'same-origin');
-  if (integrity && typeof ops.op_csp_check_policy === 'function') {
+  const integrityHasEd25519 = !!integrity && /ed25519-/i.test(integrity);
+  if (integrityHasEd25519 && typeof ops.op_csp_check_policy === 'function') {
     const acceptSig = ops.op_csp_check_policy(integrity, '', '__sri_accept_signature__', '');
     if (acceptSig) {
       try {
@@ -829,10 +832,22 @@ ops.op_fetch_url = function op_fetch_url(url, method, headersJson, body, origin,
 
   return p.then(async (raw) => {
     if (typeof raw !== 'string' || !raw) return raw;
-    const hasDigestOrSig = /unencoded-digest|signature-input/i.test(raw);
-    const hasRedirect = raw.includes('"redirected":true');
-    const docHasCsp = typeof ops.op_csp_get_serialized === 'function' && !!ops.op_csp_get_serialized();
-    const needsInspect = verifyManualCors || modeStr === 'navigate' || !!integrity || isScriptDest || hasDigestOrSig || (hasRedirect && docHasCsp);
+    const bodyPos = raw.indexOf(',"body":');
+    const hdrPos = bodyPos > 0 ? raw.indexOf('"headers":') : -1;
+    const scanSlice = (bodyPos > 0 && hdrPos >= 0 && hdrPos < bodyPos) ? raw.slice(0, bodyPos) : raw;
+    const hasDigestOrSig = /unencoded-digest|signature-input/i.test(scanSlice);
+    const hasRedirect = scanSlice.includes('"redirected":true');
+    let secFlags = 0;
+    if (typeof ops.op_csp_doc_report_only_check === 'function') {
+      const fRaw = ops.op_csp_doc_report_only_check('__doc_sec_flags__', '');
+      if (fRaw) secFlags = Number(fRaw) | 0;
+    } else if (typeof ops.op_csp_get_serialized === 'function' && ops.op_csp_get_serialized()) {
+      secFlags = 3;
+    }
+    const docHasCsp = (secFlags & 1) !== 0;
+    const docHasReportHash = (secFlags & 2) !== 0;
+    const scriptNeedsOpaqueSri = isScriptDest && !!integrity && !!(elemMeta && !elemMeta.hasCors);
+    const needsInspect = verifyManualCors || modeStr === 'navigate' || integrityHasEd25519 || scriptNeedsOpaqueSri || (isScriptDest && docHasReportHash) || hasDigestOrSig || (hasRedirect && docHasCsp);
     if (!needsInspect) return raw;
 
     let parsed;
@@ -877,19 +892,9 @@ ops.op_fetch_url = function op_fetch_url(url, method, headersJson, body, origin,
         if (!okRedir) {
           if (modeStr === 'navigate') {
             const blkUrl = 'https://csp-blocked-' + (++blockedFrameSeq) + '.invalid/';
-            return JSON.stringify({
-              status: 200,
-              url: blkUrl,
-              final_url: blkUrl,
-              headers: { 'content-type': 'text/html' },
-              body: '',
-            });
+            return JSON.stringify({ status: 200, url: blkUrl, final_url: blkUrl, headers: { 'content-type': 'text/html' }, body: '' });
           }
-          return JSON.stringify({
-            blocked: true,
-            status: 499,
-            error: 'Blocked redirected fetch by Content-Security-Policy',
-          });
+          return JSON.stringify({ blocked: true, status: 499, error: 'Blocked redirected fetch by Content-Security-Policy' });
         }
       }
     }
@@ -952,13 +957,7 @@ ops.op_fetch_url = function op_fetch_url(url, method, headersJson, body, origin,
         );
         if (subOk === 'BLOCK') {
           const blkUrl = 'https://csp-blocked-' + (++blockedFrameSeq) + '.invalid/';
-          return JSON.stringify({
-            status: 200,
-            url: blkUrl,
-            final_url: blkUrl,
-            headers: { 'content-type': 'text/html' },
-            body: '',
-          });
+          return JSON.stringify({ status: 200, url: blkUrl, final_url: blkUrl, headers: { 'content-type': 'text/html' }, body: '' });
         }
         rec.requiredCsp = reqIframeCsp.requiredCsp;
         if (subOk === 'ENFORCE_REQUIRED') {
@@ -976,19 +975,20 @@ ops.op_fetch_url = function op_fetch_url(url, method, headersJson, body, origin,
       getHeaderCi(hdrs, 'unencoded-digest') || getHeaderCi(hdrs, 'signature-input')
     );
 
-    if (respHasDigestOrSig || integrity) {
+    if (respHasDigestOrSig || integrityHasEd25519) {
       if (typeof parsed.streamId === 'number') {
         if (await drainStreamIfNeeded(parsed)) modified = true;
       }
       const isOpaque = Boolean(parsed.isOpaqueNoCors)
         || (Boolean(parsed.corsTainted) && modeStr === 'no-cors')
         || (Boolean(parsed.corsTainted) && elemMeta && !elemMeta.hasCors);
+      const needBodyForDigest = Boolean(getHeaderCi(hdrs, 'unencoded-digest'));
       if (typeof ops.op_csp_check_policy === 'function') {
         const sriErr = ops.op_csp_check_policy(
           JSON.stringify({
             headers: hdrs,
-            bodyBase64: parsed.bodyBase64 || '',
-            body: parsed.body || '',
+            bodyBase64: needBodyForDigest ? (parsed.bodyBase64 || '') : '',
+            body: needBodyForDigest ? (parsed.body || '') : '',
             status: status,
             url: parsed.final_url || parsed.url || urlStr,
             integrity: integrity,
@@ -998,13 +998,7 @@ ops.op_fetch_url = function op_fetch_url(url, method, headersJson, body, origin,
           '__sri_check_response__',
           ''
         );
-        if (sriErr) {
-          return JSON.stringify({
-            blocked: true,
-            status: 499,
-            error: sriErr,
-          });
-        }
+        if (sriErr) return JSON.stringify({ blocked: true, status: 499, error: sriErr });
       }
     }
 
@@ -1019,20 +1013,21 @@ ops.op_fetch_url = function op_fetch_url(url, method, headersJson, body, origin,
     }
 
     // CSP3 `'report-sha256'` / `'report-sha384'` / `'report-sha512'` (`csp-hash` reports)
-    if (isScriptDest && status >= 200 && status <= 299
+    if (isScriptDest && docHasReportHash && status >= 200 && status <= 299
         && typeof ops.op_csp_doc_report_only_check === 'function') {
       const isOpaque = Boolean(parsed.isOpaqueNoCors)
         || (Boolean(parsed.corsTainted) && modeStr === 'no-cors')
         || (Boolean(parsed.corsTainted) && elemMeta && !elemMeta.hasCors);
       let sriPasses = true;
-      if (integrity) {
+      const trimInteg = integrity ? integrity.trim() : '';
+      if (trimInteg) {
         if (isOpaque && typeof ops.op_csp_check_policy === 'function'
-            && ops.op_csp_check_policy(integrity, '', '__sri_has_valid_metadata__', '')) {
+            && ops.op_csp_check_policy(trimInteg, '', '__sri_has_valid_metadata__', '')) {
           sriPasses = false;
         } else if (typeof ops.op_sri_verify === 'function') {
           const payload = parsed.bodyBase64 || parsed.body || '';
           const isB64 = Boolean(parsed.bodyBase64);
-          if (!ops.op_sri_verify(payload, isB64, integrity)) {
+          if (!ops.op_sri_verify(payload, isB64, trimInteg)) {
             sriPasses = false;
           }
         }
@@ -1053,17 +1048,8 @@ ops.op_fetch_url = function op_fetch_url(url, method, headersJson, body, origin,
             const ua = (globalThis.navigator && globalThis.navigator.userAgent) || '';
             for (const item of posts) {
               postJsonReport(item.endpoint, [{
-                age: 0,
-                type: 'csp-hash',
-                url: item.docUrl,
-                user_agent: ua,
-                body: {
-                  documentURL: item.docUrl,
-                  subresourceURL: item.subresourceUrl,
-                  hash: item.hash,
-                  type: 'subresource',
-                  destination: 'script',
-                },
+                age: 0, type: 'csp-hash', url: item.docUrl, user_agent: ua,
+                body: { documentURL: item.docUrl, subresourceURL: item.subresourceUrl, hash: item.hash, type: 'subresource', destination: 'script' },
               }]);
             }
           } catch (_) {}
@@ -1075,6 +1061,38 @@ ops.op_fetch_url = function op_fetch_url(url, method, headersJson, body, origin,
   });
 };
 "#;
+
+const HOOK_BLOBS: [(&str, &str); 2] = [
+    (PRIV_BAKED_OPS_FETCH_HOOK, OPS_FETCH_HOOK_JS),
+    (
+        PRIV_BAKED_EXTRA_CSP_HOOK,
+        super::iframe_csp::EXTRA_CSP_DOM_HOOK_JS,
+    ),
+];
+
+/// Pre-compile the fetch/CSP hook installers into snapshot-serializable private
+/// functions on `global` so live realms call them with zero `Script::compile`.
+pub(crate) fn bake_ops_fetch_hooks(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) {
+    v8::tc_scope!(let tc, scope);
+    for (priv_name, src) in HOOK_BLOBS {
+        if get_priv(tc, global, priv_name).and_then(as_fn).is_some() {
+            continue;
+        }
+        let code = v8_str(tc, &format!("(function(){{\n{src}\n}})"));
+        if let Some(f) = v8::Script::compile(tc, code, None)
+            .and_then(|s| s.run(tc))
+            .and_then(as_fn)
+        {
+            set_priv(tc, global, priv_name, f.into());
+        }
+        if tc.has_caught() {
+            tc.reset();
+        }
+    }
+}
 
 /// Lazily install the `_OPS.op_fetch_url` security interceptor once per isolate
 /// (works in Window, DedicatedWorker, and SharedWorker isolates).
@@ -1094,11 +1112,14 @@ pub(crate) fn ensure_ops_fetch_hooked(
     let tv = v8::Boolean::new(scope, true);
     set_priv(scope, global, PRIV_OPS_FETCH_HOOKED, tv.into());
     v8::tc_scope!(let tc, scope);
-    for src in [OPS_FETCH_HOOK_JS, super::iframe_csp::EXTRA_CSP_DOM_HOOK_JS] {
-        let wrapped = format!("(function(){{\n{src}\n}})();");
-        let code = v8_str(tc, &wrapped);
-        if let Some(script) = v8::Script::compile(tc, code, None) {
-            let _ = script.run(tc);
+    for (priv_name, src) in HOOK_BLOBS {
+        if let Some(f) = get_priv(tc, global, priv_name).and_then(as_fn) {
+            let _ = f.call(tc, global.into(), &[]);
+        } else {
+            let code = v8_str(tc, &format!("(function(){{\n{src}\n}})();"));
+            if let Some(script) = v8::Script::compile(tc, code, None) {
+                let _ = script.run(tc);
+            }
         }
         if tc.has_caught() {
             tc.reset();

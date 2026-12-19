@@ -91,9 +91,9 @@ pub(crate) fn has_non_identity_encoding(content_encoding: &str) -> bool {
     })
 }
 
-fn read_bounded<R: Read>(mut reader: R, limit: usize) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    let mut buf = [0u8; 8192];
+fn read_bounded<R: Read>(mut reader: R, limit: usize, cap_hint: usize) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(cap_hint.min(limit).min(256 * 1024));
+    let mut buf = [0u8; 32768];
     loop {
         let n = reader
             .read(&mut buf)
@@ -135,42 +135,41 @@ pub(crate) fn decompress_wire_body(
     if tokens.is_empty() || raw.is_empty() {
         return Ok(raw.to_vec());
     }
-    let mut cur = raw.to_vec();
+    let mut owned: Option<Vec<u8>> = None;
     for enc in tokens.iter().rev() {
-        cur = match enc.as_str() {
+        let src: &[u8] = owned.as_deref().unwrap_or(raw);
+        let hint = src.len().saturating_mul(3);
+        let next = match enc.as_str() {
             "gzip" | "x-gzip" => {
-                let dec = flate2::read::MultiGzDecoder::new(cur.as_slice());
-                read_bounded(dec, body_limit)?
+                let dec = flate2::read::MultiGzDecoder::new(src);
+                read_bounded(dec, body_limit, hint)?
             }
             "deflate" => {
-                let zlib_res =
-                    read_bounded(flate2::read::ZlibDecoder::new(cur.as_slice()), body_limit);
+                let zlib_res = read_bounded(flate2::read::ZlibDecoder::new(src), body_limit, hint);
                 match zlib_res {
                     Ok(decoded) => decoded,
                     Err(zerr) => {
                         if zerr.contains("exceeded limit") {
                             return Err(zerr);
                         }
-                        read_bounded(
-                            flate2::read::DeflateDecoder::new(cur.as_slice()),
-                            body_limit,
-                        )?
+                        read_bounded(flate2::read::DeflateDecoder::new(src), body_limit, hint)?
                     }
                 }
             }
             "br" => {
-                let dec = brotli::Decompressor::new(cur.as_slice(), 4096);
-                read_bounded(dec, body_limit)?
+                let dec = brotli::Decompressor::new(src, 32768);
+                read_bounded(dec, body_limit, hint)?
             }
             "zstd" => {
-                let dec = zstd::stream::read::Decoder::new(cur.as_slice())
+                let dec = zstd::stream::read::Decoder::new(src)
                     .map_err(|e| format!("Content-Encoding zstd init error: {e}"))?;
-                read_bounded(dec, body_limit)?
+                read_bounded(dec, body_limit, hint)?
             }
             _ => break,
         };
+        owned = Some(next);
     }
-    Ok(cur)
+    Ok(owned.unwrap_or_else(|| raw.to_vec()))
 }
 
 /// Decompress a buffered response body when needed. Hard safety rejections
@@ -200,11 +199,87 @@ pub(crate) fn decode_buffered_wire_body(
     }
 }
 
+/// True when `body` already holds the exact byte-for-byte UTF-8 representation
+/// of `raw_bytes` and no consumer requires an eager `bodyBase64` copy.
+pub(crate) fn should_omit_body_base64(
+    require_b64: bool,
+    mode: &str,
+    fetch_rt: &str,
+    content_type: Option<&str>,
+    stored_text: Option<&str>,
+    raw_bytes: &[u8],
+) -> bool {
+    if require_b64 || mode == "navigate" || matches!(fetch_rt, "Image" | "Font" | "Media") {
+        return false;
+    }
+    if let Some(ct) = content_type {
+        let essence = ct.split(';').next().unwrap_or(ct).trim();
+        if essence
+            .get(..6)
+            .is_some_and(|p| p.eq_ignore_ascii_case("image/"))
+            || essence
+                .get(..5)
+                .is_some_and(|p| p.eq_ignore_ascii_case("font/"))
+        {
+            return false;
+        }
+    }
+    stored_text.is_some_and(|t| t.as_bytes() == raw_bytes)
+}
+
+/// Encode `resp_bytes` as base64 only when `should_omit_body_base64` is false.
+/// Returns `(resp_body_base64, omitted_exact_utf8)`.
+/// Decode devtools text + optionally base64-encode a response body for
+/// `fetch_url_walk` without double-encoding exact UTF-8 payloads.
+pub(crate) fn decode_and_encode_walk_body(
+    require_b64: bool,
+    mode: &str,
+    fetch_rt: &str,
+    resp_headers: &HashMap<String, String>,
+    resp_bytes: &[u8],
+) -> (Option<String>, String, bool) {
+    let ct = resp_headers.get("content-type").map(String::as_str);
+    let stored_text = diting_net::decode_devtools_body(resp_bytes, ct);
+    let (resp_body_base64, omit_b64) = encode_optional_body_base64(
+        require_b64,
+        mode,
+        fetch_rt,
+        ct,
+        stored_text.as_deref(),
+        resp_bytes,
+    );
+    (stored_text, resp_body_base64, omit_b64)
+}
+
+pub(crate) fn encode_optional_body_base64(
+    require_b64: bool,
+    mode: &str,
+    fetch_rt: &str,
+    content_type: Option<&str>,
+    stored_text: Option<&str>,
+    resp_bytes: &[u8],
+) -> (String, bool) {
+    if should_omit_body_base64(
+        require_b64,
+        mode,
+        fetch_rt,
+        content_type,
+        stored_text,
+        resp_bytes,
+    ) {
+        (String::new(), true)
+    } else {
+        (BASE64.encode(resp_bytes), false)
+    }
+}
+
 pub(crate) struct FetchWalkJsonInput<'a> {
     pub(crate) status: u16,
     pub(crate) status_text: Option<&'a str>,
     pub(crate) body: &'a str,
-    pub(crate) body_base64: &'a str,
+    pub(crate) body_base64: Option<&'a str>,
+    pub(crate) body_is_exact_utf8: bool,
+    pub(crate) decoded_body_size: usize,
     pub(crate) url: &'a str,
     pub(crate) final_url: &'a str,
     pub(crate) redirected: bool,
@@ -228,60 +303,92 @@ pub(crate) struct FetchWalkJsonInput<'a> {
     pub(crate) body_decode_error: Option<&'a str>,
 }
 
+/// Wire JSON shape serialized directly without an intermediate `serde_json::Map`.
+/// Small metadata fields + `headers` are emitted BEFORE `body`/`bodyBase64` so
+/// JS interceptors can inspect headers/redirects in the leading prefix without
+/// scanning multi-megabyte script/JSON bodies.
+#[derive(serde::Serialize)]
+struct FetchWalkJsonEnvelope<'a> {
+    status: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status_text: Option<&'a str>,
+    url: &'a str,
+    final_url: &'a str,
+    redirected: bool,
+    redirect_chain: &'a [String],
+    headers: &'a HashMap<String, String>,
+    #[serde(rename = "responseType", skip_serializing_if = "Option::is_none")]
+    response_type: Option<&'a str>,
+    #[serde(rename = "corsTainted")]
+    cors_tainted: bool,
+    #[serde(rename = "corsExposed")]
+    cors_exposed: bool,
+    #[serde(rename = "nextHopProtocol")]
+    next_hop_protocol: &'a str,
+    #[serde(rename = "fromCache")]
+    from_cache: bool,
+    #[serde(rename = "revalidated304", skip_serializing_if = "Option::is_none")]
+    revalidated_304: Option<bool>,
+    #[serde(rename = "encodedBodySize")]
+    encoded_body_size: usize,
+    #[serde(rename = "decodedBodySize")]
+    decoded_body_size: usize,
+    #[serde(rename = "contentEncoding")]
+    content_encoding: &'a str,
+    #[serde(rename = "redirectCount")]
+    redirect_count: usize,
+    #[serde(rename = "redirectStartMs")]
+    redirect_start_ms: f64,
+    #[serde(rename = "redirectEndMs")]
+    redirect_end_ms: f64,
+    #[serde(rename = "responseStartMs")]
+    response_start_ms: f64,
+    #[serde(rename = "taoPassed")]
+    tao_passed: bool,
+    #[serde(rename = "isOpaqueNoCors")]
+    is_opaque_no_cors: bool,
+    #[serde(rename = "serverTiming")]
+    server_timing: &'a str,
+    #[serde(rename = "bodyDecodeError", skip_serializing_if = "Option::is_none")]
+    body_decode_error: Option<&'a str>,
+    #[serde(rename = "bodyIsExactUtf8", skip_serializing_if = "Option::is_none")]
+    body_is_exact_utf8: Option<bool>,
+    body: &'a str,
+    #[serde(rename = "bodyBase64", skip_serializing_if = "Option::is_none")]
+    body_base64: Option<&'a str>,
+}
+
 pub(crate) fn build_fetch_walk_json(i: &FetchWalkJsonInput<'_>) -> String {
-    let mut map = serde_json::Map::new();
-    map.insert("status".into(), serde_json::json!(i.status));
-    if let Some(st) = i.status_text {
-        map.insert("status_text".into(), serde_json::json!(st));
-    }
-    map.insert("body".into(), serde_json::json!(i.body));
-    map.insert("bodyBase64".into(), serde_json::json!(i.body_base64));
-    map.insert("url".into(), serde_json::json!(i.url));
-    map.insert("final_url".into(), serde_json::json!(i.final_url));
-    map.insert("redirected".into(), serde_json::json!(i.redirected));
-    map.insert("redirect_chain".into(), serde_json::json!(i.redirect_chain));
-    map.insert("headers".into(), serde_json::json!(i.headers));
-    if let Some(rt) = i.response_type {
-        map.insert("responseType".into(), serde_json::json!(rt));
-    }
-    map.insert("corsTainted".into(), serde_json::json!(i.cors_tainted));
-    map.insert("corsExposed".into(), serde_json::json!(i.cors_exposed));
-    map.insert(
-        "nextHopProtocol".into(),
-        serde_json::json!(i.next_hop_protocol),
-    );
-    map.insert("fromCache".into(), serde_json::json!(i.from_cache));
-    if i.revalidated_304 {
-        map.insert("revalidated304".into(), serde_json::json!(true));
-    }
-    map.insert(
-        "encodedBodySize".into(),
-        serde_json::json!(i.encoded_body_size),
-    );
-    map.insert(
-        "contentEncoding".into(),
-        serde_json::json!(i.content_encoding),
-    );
-    map.insert("redirectCount".into(), serde_json::json!(i.redirect_count));
-    map.insert(
-        "redirectStartMs".into(),
-        serde_json::json!(i.redirect_start_ms),
-    );
-    map.insert("redirectEndMs".into(), serde_json::json!(i.redirect_end_ms));
-    map.insert(
-        "responseStartMs".into(),
-        serde_json::json!(i.response_start_ms),
-    );
-    map.insert("taoPassed".into(), serde_json::json!(i.tao_passed));
-    map.insert(
-        "isOpaqueNoCors".into(),
-        serde_json::json!(i.is_opaque_no_cors),
-    );
-    map.insert("serverTiming".into(), serde_json::json!(i.server_timing));
-    if let Some(de) = i.body_decode_error {
-        map.insert("bodyDecodeError".into(), serde_json::json!(de));
-    }
-    serde_json::Value::Object(map).to_string()
+    let env = FetchWalkJsonEnvelope {
+        status: i.status,
+        status_text: i.status_text,
+        url: i.url,
+        final_url: i.final_url,
+        redirected: i.redirected,
+        redirect_chain: i.redirect_chain,
+        headers: i.headers,
+        response_type: i.response_type,
+        cors_tainted: i.cors_tainted,
+        cors_exposed: i.cors_exposed,
+        next_hop_protocol: i.next_hop_protocol,
+        from_cache: i.from_cache,
+        revalidated_304: i.revalidated_304.then_some(true),
+        encoded_body_size: i.encoded_body_size,
+        decoded_body_size: i.decoded_body_size,
+        content_encoding: i.content_encoding,
+        redirect_count: i.redirect_count,
+        redirect_start_ms: i.redirect_start_ms,
+        redirect_end_ms: i.redirect_end_ms,
+        response_start_ms: i.response_start_ms,
+        tao_passed: i.tao_passed,
+        is_opaque_no_cors: i.is_opaque_no_cors,
+        server_timing: i.server_timing,
+        body_decode_error: i.body_decode_error,
+        body_is_exact_utf8: i.body_is_exact_utf8.then_some(true),
+        body: i.body,
+        body_base64: i.body_base64,
+    };
+    serde_json::to_string(&env).unwrap_or_else(|_| "{}".to_string())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -296,6 +403,7 @@ pub(super) async fn serve_document_script_preload(
     callbacks: &Option<Arc<diting_net::CallbackRegistry>>,
     started_unix: f64,
     settle_key: &str,
+    require_b64: bool,
 ) -> Option<String> {
     let outcome = {
         let ready = preload.rx.wait_for(|v| v.is_some()).await.ok()?;
@@ -393,11 +501,16 @@ pub(super) async fn serve_document_script_preload(
         }
     }
 
-    let stored_text = diting_net::decode_devtools_body(
+    let ct = resp_headers.get("content-type").map(String::as_str);
+    let stored_text = diting_net::decode_devtools_body(&resp.body, ct);
+    let (resp_body_base64, omit_b64) = encode_optional_body_base64(
+        require_b64,
+        mode,
+        "Script",
+        ct,
+        stored_text.as_deref(),
         &resp.body,
-        resp_headers.get("content-type").map(String::as_str),
     );
-    let resp_body_base64 = BASE64.encode(&resp.body);
     let ev = FetchNetworkEvent {
         url: url.to_string(),
         method: method.to_string(),
@@ -453,7 +566,9 @@ pub(super) async fn serve_document_script_preload(
         status: resp.status,
         status_text: None,
         body: &stored_text.unwrap_or_default(),
-        body_base64: &resp_body_base64,
+        body_base64: (!omit_b64).then_some(resp_body_base64.as_str()),
+        body_is_exact_utf8: omit_b64,
+        decoded_body_size: resp.body.len(),
         url,
         final_url: &final_url,
         redirected: !resp.redirected_from.is_empty(),
@@ -925,6 +1040,60 @@ pub(crate) fn store_terminal_fetch_caches(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_stream_walk_json(
+    status: u16,
+    status_text: Option<&str>,
+    url: &str,
+    current_url: &str,
+    redirects_followed: usize,
+    redirect_chain: &[String],
+    resp_headers: &HashMap<String, String>,
+    response_is_cors_tainted: bool,
+    cors_exposed: bool,
+    next_hop_protocol: &str,
+    from_cache: bool,
+    revalidated_304: bool,
+    enc_sz: usize,
+    content_encoding: &str,
+    redirect_start_ms: f64,
+    redirect_end_ms: f64,
+    response_start_ms: f64,
+    tao_passed: bool,
+    is_opaque_no_cors: bool,
+    server_timing: &str,
+) -> String {
+    build_fetch_walk_json(&FetchWalkJsonInput {
+        status,
+        status_text,
+        body: "",
+        body_base64: Some(""),
+        body_is_exact_utf8: false,
+        decoded_body_size: 0,
+        url,
+        final_url: current_url,
+        redirected: redirects_followed > 0,
+        redirect_chain,
+        headers: resp_headers,
+        response_type: None,
+        cors_tainted: response_is_cors_tainted,
+        cors_exposed,
+        next_hop_protocol,
+        from_cache,
+        revalidated_304,
+        encoded_body_size: enc_sz,
+        content_encoding,
+        redirect_count: redirects_followed,
+        redirect_start_ms,
+        redirect_end_ms,
+        response_start_ms,
+        tao_passed,
+        is_opaque_no_cors,
+        server_timing,
+        body_decode_error: None,
+    })
+}
+
 /// Build the terminal JSON envelope for a completed `fetch_url_walk` response,
 /// applying `redirect: "manual"` `opaqueredirect` filtering when needed.
 #[allow(clippy::too_many_arguments)]
@@ -933,7 +1102,9 @@ pub(crate) fn build_terminal_walk_json(
     status: u16,
     status_text: Option<&str>,
     body_text: &str,
-    resp_body_base64: &str,
+    resp_body_base64: Option<&str>,
+    body_is_exact_utf8: bool,
+    decoded_body_size: usize,
     url: &str,
     current_url: &str,
     redirects_followed: usize,
@@ -964,9 +1135,15 @@ pub(crate) fn build_terminal_walk_json(
         },
         body: if manual_redirect_hit { "" } else { body_text },
         body_base64: if manual_redirect_hit {
-            ""
+            Some("")
         } else {
             resp_body_base64
+        },
+        body_is_exact_utf8: !manual_redirect_hit && body_is_exact_utf8,
+        decoded_body_size: if manual_redirect_hit {
+            0
+        } else {
+            decoded_body_size
         },
         url: if manual_redirect_hit {
             current_url

@@ -217,17 +217,45 @@ impl Page {
             doc_url,
         } = *tail;
         let t_scripts = std::time::Instant::now();
-        if let Some(js) = &mut self.js {
-            let _ = js.execute_script(
-                "<iframe-load>",
-                "(function() { var rq = [document], seen = new Set(), frames = []; while (rq.length && seen.size < 128) { var r = rq.shift(); if (!r || !r.querySelectorAll || seen.has(r)) continue; seen.add(r); var fs = r.querySelectorAll('iframe[src],iframe[srcdoc],frame[src]'); for (var i = 0; i < fs.length; i++) frames.push(fs[i]); var all = r.querySelectorAll('*'); for (var j = 0; j < all.length && j < 4000; j++) { var sr = all[j]._shadowRoot || all[j].shadowRoot; if (sr && !seen.has(sr)) rq.push(sr); } } for (var k = 0; k < frames.length; k++) { var f = frames[k]; if (f.tagName === 'IFRAME' && f.hasAttribute('srcdoc')) { globalThis.__diting_loadIframeSrc(f, 'about:srcdoc'); continue; } var src = f.getAttribute('src'); if (src && src !== 'about:blank') globalThis.__diting_loadIframeSrc(f, src); } })()",
-            );
-            if !self.fetch_parser_media {
-                let boot_hook = format!(
-                    "(function(){{ var _run = function(){{ Promise.resolve().then(function(){{ {} }}); }}; if (document && typeof document.addEventListener === 'function') {{ document.addEventListener('DOMContentLoaded', _run, {{ once: true }}); }} else {{ _run(); }} }})();",
-                    super::load::PARSER_SUBRESOURCE_BOOT_JS
-                );
-                let _ = js.execute_script("<subresource-boot-hook>", &boot_hook);
+        let (has_frames, has_shadow) = self
+            .js
+            .as_ref()
+            .and_then(|js| {
+                js.with_dom(|dom| {
+                    let has_sr = !dom.shadow_roots().is_empty();
+                    let mut found_frame = false;
+                    if !has_sr {
+                        for nid in dom.descendants(dom.document()) {
+                            let Some(node) = dom.get_node(nid) else {
+                                continue;
+                            };
+                            let Some(el) = node.as_element() else {
+                                continue;
+                            };
+                            let tag = el.local.as_str();
+                            if (tag.eq_ignore_ascii_case("iframe")
+                                && (node.get_attribute("src").is_some()
+                                    || node.get_attribute("srcdoc").is_some()))
+                                || (tag.eq_ignore_ascii_case("frame")
+                                    && node.get_attribute("src").is_some())
+                            {
+                                found_frame = true;
+                                break;
+                            }
+                        }
+                    }
+                    (found_frame, has_sr)
+                })
+            })
+            .unwrap_or((false, false));
+        if has_shadow || has_frames {
+            if let Some(js) = &mut self.js {
+                let iframe_js = if has_shadow {
+                    "(function() { var rq = [document], seen = new Set(), frames = []; while (rq.length && seen.size < 128) { var r = rq.shift(); if (!r || !r.querySelectorAll || seen.has(r)) continue; seen.add(r); var fs = r.querySelectorAll('iframe[src],iframe[srcdoc],frame[src]'); for (var i = 0; i < fs.length; i++) frames.push(fs[i]); var all = r.querySelectorAll('*'); for (var j = 0; j < all.length && j < 4000; j++) { var sr = all[j]._shadowRoot || all[j].shadowRoot; if (sr && !seen.has(sr)) rq.push(sr); } } for (var k = 0; k < frames.length; k++) { var f = frames[k]; if (f.tagName === 'IFRAME' && f.hasAttribute('srcdoc')) { globalThis.__diting_loadIframeSrc(f, 'about:srcdoc'); continue; } var src = f.getAttribute('src'); if (src && src !== 'about:blank') globalThis.__diting_loadIframeSrc(f, src); } })()"
+                } else {
+                    "(function() { var fs = document.querySelectorAll('iframe[src],iframe[srcdoc],frame[src]'); for (var k = 0; k < fs.length; k++) { var f = fs[k]; if (f.tagName === 'IFRAME' && f.hasAttribute('srcdoc')) { globalThis.__diting_loadIframeSrc(f, 'about:srcdoc'); continue; } var src = f.getAttribute('src'); if (src && src !== 'about:blank') globalThis.__diting_loadIframeSrc(f, src); } })()"
+                };
+                let _ = js.execute_script("<iframe-load>", iframe_js);
             }
         }
 
@@ -280,10 +308,8 @@ impl Page {
         }
 
         if let Some(js) = &mut self.js {
-            if let Ok(new_title) = js.evaluate("document.title") {
-                if let Some(t) = new_title.as_str() {
-                    self.document.set_title(t);
-                }
+            if let Some(t) = js.document_title() {
+                self.document.set_title(&t);
             }
         }
 
@@ -344,5 +370,77 @@ impl Page {
 
         log_nav_timing(t_netidle.elapsed().as_micros());
         Ok(())
+    }
+
+    /// Boot parser-discovered subresources (`<img>`, `<audio>`, `<video>`,
+    /// `<track>`, `<embed>`, `<object>`, `<svg><image>`, `<input type="image">`)
+    /// right after `DOMContentLoaded` only when at least one candidate element
+    /// exists in the live DOM (or any shadow root), avoiding both a JS compile
+    /// on media-free pages and a 4,000-node `querySelectorAll('*')` scan when no
+    /// shadow roots exist.
+    pub(super) fn boot_parser_subresources_if_needed(&mut self) {
+        let is_http = self
+            .url
+            .as_ref()
+            .is_some_and(|u| matches!(u.scheme(), "http" | "https"));
+        if !is_http {
+            return;
+        }
+        let scan_root = |dom: &diting_dom::DomTree, root: diting_dom::NodeId| -> bool {
+            for nid in dom.descendants(root) {
+                let Some(node) = dom.get_node(nid) else {
+                    continue;
+                };
+                let Some(el) = node.as_element() else {
+                    continue;
+                };
+                let tag = el.local.as_str();
+                if tag.eq_ignore_ascii_case("img")
+                    || tag.eq_ignore_ascii_case("audio")
+                    || tag.eq_ignore_ascii_case("video")
+                    || tag.eq_ignore_ascii_case("track")
+                    || tag.eq_ignore_ascii_case("embed")
+                    || tag.eq_ignore_ascii_case("object")
+                    || tag.eq_ignore_ascii_case("image")
+                    || (tag.eq_ignore_ascii_case("input")
+                        && node
+                            .get_attribute("type")
+                            .is_some_and(|t| t.trim().eq_ignore_ascii_case("image")))
+                {
+                    return true;
+                }
+            }
+            false
+        };
+        let (has_media, has_shadow) = self
+            .js
+            .as_ref()
+            .and_then(|js| {
+                js.with_dom(|dom| {
+                    let srs = dom.shadow_roots();
+                    let has_sr = !srs.is_empty();
+                    let mut found = scan_root(dom, dom.document());
+                    if !found && has_sr {
+                        for sr in srs {
+                            if scan_root(dom, sr) {
+                                found = true;
+                                break;
+                            }
+                        }
+                    }
+                    (found, has_sr)
+                })
+            })
+            .unwrap_or((false, false));
+        if !has_media {
+            return;
+        }
+        if let Some(js) = &mut self.js {
+            js.set_global_i32("__diting_subresNoShadow", if has_shadow { 0 } else { 1 });
+            let _ = js.execute_script(
+                "<subresource-boot-hook>",
+                super::load::PARSER_SUBRESOURCE_BOOT_JS,
+            );
+        }
     }
 }

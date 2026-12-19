@@ -94,19 +94,7 @@ impl Page {
         let (url, mut method, body) = self.take_pending_navigation()?;
         if method == "GET" {
             if let Some(js) = self.js.as_mut() {
-                let mode = js
-                    .evaluate(
-                        "(function(){\
-                            var rl=!!globalThis.__diting_nav_reload;globalThis.__diting_nav_reload=false;\
-                            var rp=!!globalThis.__diting_nav_replace;globalThis.__diting_nav_replace=false;\
-                            var ep=!!globalThis.__diting_nav_explicit_push;globalThis.__diting_nav_explicit_push=false;\
-                            return rl?'reload':(rp?'replace':(ep?'push':''));\
-                        })()",
-                    )
-                    .ok()
-                    .and_then(|v| v.as_str().map(str::to_string))
-                    .unwrap_or_default();
-                match mode.as_str() {
+                match js.take_nav_mode() {
                     "reload" => method = "GET_RELOAD".to_string(),
                     "replace" => method = "GET_REPLACE".to_string(),
                     "push" => method = "GET_PUSH".to_string(),

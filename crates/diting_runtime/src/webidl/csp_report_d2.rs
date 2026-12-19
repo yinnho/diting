@@ -558,12 +558,68 @@ pub(crate) fn flush_csp_violations_with_target(
     flush_csp_violations_ex(scope, global, target_override, 0, 0);
 }
 
+fn sanitize_source_file_for_report(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let Ok(mut u) = url::Url::parse(raw) else {
+        return String::new();
+    };
+    let scheme = u.scheme().to_ascii_lowercase();
+    if !matches!(scheme.as_str(), "http" | "https" | "ws" | "wss") {
+        return scheme;
+    }
+    u.set_query(None);
+    u.set_fragment(None);
+    let _ = u.set_username("");
+    let _ = u.set_password(None);
+    u.to_string()
+}
+
+fn capture_lazy_callsite(scope: &mut v8::PinScope<'_, '_>) -> Option<(String, u32, u32)> {
+    let framed = format_callsite_sample(scope, "");
+    let after = framed.strip_prefix('\0')?;
+    let mut parts = after.splitn(4, '\0');
+    let file = sanitize_source_file_for_report(parts.next().unwrap_or(""));
+    let line = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    let col = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    if file.is_empty() && line == 0 && col == 0 {
+        None
+    } else {
+        Some((file, line, col))
+    }
+}
+
 fn flush_csp_violations_ex(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     target_override: Option<Local<'_, v8::Object>>,
     line_override: u32,
     col_override: u32,
+) {
+    flush_csp_violations_inner(
+        scope,
+        global,
+        target_override,
+        line_override,
+        col_override,
+        false,
+    );
+}
+
+fn flush_csp_violations_inner(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    target_override: Option<Local<'_, v8::Object>>,
+    line_override: u32,
+    col_override: u32,
+    allow_lazy_callsite: bool,
 ) {
     extra::ensure_ops_fetch_hooked(scope, global);
     v8::tc_scope!(let tc, scope);
@@ -601,6 +657,7 @@ fn flush_csp_violations_ex(
         .or_else(|| prop_obj(tc, global, "document"))
         .or_else(|| prop_obj(tc, global, "self"))
         .unwrap_or(global);
+    let mut lazy_cs: Option<Option<(String, u32, u32)>> = None;
     for i in 0..parsed.length() {
         let Some(v) = idx_obj(tc, parsed, i) else {
             continue;
@@ -614,6 +671,22 @@ fn flush_csp_violations_ex(
                 let doc_u = str_prop(tc, v, "documentURI");
                 if !doc_u.is_empty() {
                     set_prop_str(tc, v, "sourceFile", &doc_u);
+                }
+            }
+        } else if allow_lazy_callsite
+            && str_prop(tc, v, "sourceFile").is_empty()
+            && u32_prop(tc, v, "lineNumber") == 0
+        {
+            let cs = lazy_cs.get_or_insert_with(|| capture_lazy_callsite(tc));
+            if let Some((ref sf, ln, cl)) = *cs {
+                if !sf.is_empty() {
+                    set_prop_str(tc, v, "sourceFile", sf);
+                }
+                if ln > 0 {
+                    let lv = v8::Integer::new_from_unsigned(tc, ln);
+                    let cv = v8::Integer::new_from_unsigned(tc, cl);
+                    set_prop(tc, v, "lineNumber", lv.into());
+                    set_prop(tc, v, "columnNumber", cv.into());
                 }
             }
         }
@@ -631,6 +704,29 @@ fn flush_csp_violations_ex(
     }
 }
 
+/// Fast zero-allocation check whether the current document has any CSP policy
+/// (enforced or report-only). Falls back to `true` when the op is unavailable.
+pub(crate) fn doc_has_csp_fast(
+    scope: &mut v8::PinScope<'_, '_>,
+    ops: Local<'_, v8::Object>,
+) -> bool {
+    let Some(f) = super::v8_util::prop_fn(scope, ops, "op_csp_doc_report_only_check") else {
+        return true;
+    };
+    let k = v8_str(scope, "__doc_sec_flags__");
+    let e = v8_str(scope, "");
+    let Some(res) = f.call(scope, ops.into(), &[k.into(), e.into()]) else {
+        return true;
+    };
+    let Ok(s) = Local::<v8::String>::try_from(res) else {
+        return true;
+    };
+    if s.length() == 0 {
+        return false;
+    }
+    (s.to_rust_string_lossy(scope).parse::<u32>().unwrap_or(1) & 1) != 0
+}
+
 pub(crate) fn check_eval_csp(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -642,10 +738,20 @@ pub(crate) fn check_eval_csp(
     let Some(ops) = prop_obj(tc, global, "_OPS") else {
         return true;
     };
-    let framed = format_callsite_sample(tc, sample);
+    if !doc_has_csp_fast(tc, ops) {
+        if tc.has_caught() {
+            tc.reset();
+        }
+        return true;
+    }
+    let s_v = if sample.starts_with('\0') {
+        let framed = format_callsite_sample(tc, sample);
+        v8_str(tc, &framed)
+    } else {
+        v8_str(tc, sample)
+    };
     let w_v = v8::Boolean::new(tc, is_wasm);
     let t_v = v8::Boolean::new(tc, is_trusted_script);
-    let s_v = v8_str(tc, &framed);
     let allowed = call_method(
         tc,
         ops,
@@ -656,7 +762,7 @@ pub(crate) fn check_eval_csp(
     if tc.has_caught() {
         tc.reset();
     }
-    flush_csp_violations(tc, global);
+    flush_csp_violations_inner(tc, global, None, 0, 0, true);
     allowed
 }
 
@@ -681,10 +787,17 @@ pub(crate) fn check_element_csp_target(
     let Some(ops) = prop_obj(scope, global, "_OPS") else {
         return true;
     };
-    let framed = format_callsite_sample(scope, nonce_or_sample);
+    if !doc_has_csp_fast(scope, ops) {
+        return true;
+    }
+    let sv = if nonce_or_sample.starts_with('\0') {
+        let framed = format_callsite_sample(scope, nonce_or_sample);
+        v8_str(scope, &framed)
+    } else {
+        v8_str(scope, nonce_or_sample)
+    };
     let kv = v8_str(scope, kind);
     let uv = v8_str(scope, url);
-    let sv = v8_str(scope, &framed);
     let allowed = call_method(
         scope,
         ops,
@@ -692,7 +805,7 @@ pub(crate) fn check_element_csp_target(
         &[kv.into(), uv.into(), sv.into()],
     )
     .is_none_or(|v| v.boolean_value(scope));
-    flush_csp_violations_with_target(scope, global, target_override);
+    flush_csp_violations_inner(scope, global, target_override, 0, 0, true);
     allowed
 }
 
@@ -1269,4 +1382,6 @@ pub fn install_csp_report(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8
     }
     extra::install_csp_extra_wrappers(scope, global);
     extra::sync_reporting_frame_globals(scope, global);
+    extra::bake_ops_fetch_hooks(scope, global);
+    super::iframe_runner_d1l::bake_async_fn_ctor(scope, global);
 }

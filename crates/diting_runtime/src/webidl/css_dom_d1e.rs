@@ -101,7 +101,7 @@ const CSS_PROPERTY_NAMES: &[&str] = &[
     "whiteSpace","width","willChange","wordBreak","wordSpacing","wordWrap","writingMode","zIndex","zoom",
 ];
 
-fn camel_to_kebab(s: &str) -> String {
+pub(super) fn camel_to_kebab(s: &str) -> String {
     if s.starts_with("--") {
         return s.to_string();
     }
@@ -369,9 +369,150 @@ fn css_length_value_ok(v: &str, allow_negative: bool) -> bool {
     })
 }
 
+pub(super) fn fast_simple_canonical_selector(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty()
+        || !t.is_ascii()
+        || t.bytes().any(|b| {
+            matches!(
+                b,
+                b'[' | b']'
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b'~'
+                    | b'|'
+                    | b'&'
+                    | b'\\'
+                    | b'"'
+                    | b'\''
+                    | b'/'
+                    | b'\t'
+                    | b'\n'
+                    | b'\r'
+            )
+        })
+    {
+        return None;
+    }
+    let is_ident = |s: &str| -> bool {
+        let b = s.as_bytes();
+        if b.is_empty() {
+            return false;
+        }
+        let start = if b[0] == b'-' {
+            if b.len() < 2 || !(b[1].is_ascii_alphabetic() || b[1] == b'_') {
+                return false;
+            }
+            2
+        } else if b[0].is_ascii_alphabetic() || b[0] == b'_' {
+            1
+        } else {
+            return false;
+        };
+        b[start..]
+            .iter()
+            .all(|&c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+    };
+    let is_compound = |comp: &str| -> bool {
+        if comp.is_empty() {
+            return false;
+        }
+        let bytes = comp.as_bytes();
+        let mut i = 0;
+        if bytes[i].is_ascii_lowercase() {
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_lowercase() || bytes[i].is_ascii_digit()) {
+                i += 1;
+            }
+        }
+        while i < bytes.len() {
+            match bytes[i] {
+                b'.' | b'#' => {
+                    i += 1;
+                    let s = i;
+                    while i < bytes.len()
+                        && (bytes[i].is_ascii_alphanumeric()
+                            || bytes[i] == b'-'
+                            || bytes[i] == b'_')
+                    {
+                        i += 1;
+                    }
+                    if !is_ident(&comp[s..i]) {
+                        return false;
+                    }
+                }
+                b':' => {
+                    i += 1;
+                    let s = i;
+                    while i < bytes.len() && (bytes[i].is_ascii_lowercase() || bytes[i] == b'-') {
+                        i += 1;
+                    }
+                    if !matches!(
+                        &comp[s..i],
+                        "hover"
+                            | "focus"
+                            | "active"
+                            | "visited"
+                            | "link"
+                            | "disabled"
+                            | "enabled"
+                            | "checked"
+                            | "first-child"
+                            | "last-child"
+                            | "empty"
+                            | "root"
+                    ) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        i == bytes.len()
+    };
+    let mut out = String::with_capacity(t.len());
+    for (ci, part) in t.split(',').enumerate() {
+        if ci > 0 {
+            out.push_str(", ");
+        }
+        let p = part.trim();
+        if p.is_empty() {
+            return None;
+        }
+        for (gi, seg) in p.split('>').enumerate() {
+            if gi > 0 {
+                out.push_str(" > ");
+            }
+            let s = seg.trim();
+            if s.is_empty() {
+                return None;
+            }
+            for (wi, word) in s.split_ascii_whitespace().enumerate() {
+                if !is_compound(word) {
+                    return None;
+                }
+                if wi > 0 {
+                    out.push(' ');
+                }
+                out.push_str(word);
+            }
+        }
+    }
+    Some(out)
+}
+
+pub(super) fn css_decl_accepted_rust(name: &str, value: &str) -> bool {
+    if name.is_empty() || name.starts_with("--") || !is_css_length_prop(name) {
+        return true;
+    }
+    css_length_value_ok(value, !is_non_negative_css_length_prop(name))
+}
+
 webidl_cb!(fn cb_css_decl_accepted(scope, args, mut rv) {
     let name_v = args.get(0);
-if !name_v.boolean_value(scope) {
+    if !name_v.boolean_value(scope) {
         rv.set(v8::Boolean::new(scope, true).into());
         return;
     }
@@ -451,6 +592,9 @@ fn sp_is_css_idl_attr(
     if ps == "cssFloat" {
         return Some("float".to_string());
     }
+    if CSS_PROPERTY_NAMES.binary_search(&ps).is_ok() {
+        return Some(ps.to_string());
+    }
     let psk = istr(scope, b"_CSS_PROP_SET");
     if let Some(pset) = global.get(scope, psk.into()).and_then(as_set) {
         if pset.has(scope, p) == Some(true) {
@@ -483,6 +627,16 @@ fn sp_is_css_idl_attr(
     None
 }
 
+fn is_csp_cssom_wrapped(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) -> bool {
+    let Some(proto) = super::css_decl_d1h::css_decl_proto(scope, global) else {
+        return false;
+    };
+    let k = istr(scope, b"__ditingCspCssomWrapped");
+    proto
+        .get(scope, k.into())
+        .is_some_and(|v| v.boolean_value(scope))
+}
+
 fn get_prop_str(
     scope: &mut v8::PinScope<'_, '_>,
     obj: Local<v8::Object>,
@@ -500,7 +654,25 @@ webidl_cb!(fn cb_sp_get(scope, args, mut rv) {
         return;
     };
     let p = args.get(1);
-if p.is_symbol() || t.has(scope, p) == Some(true) {
+    if p.is_symbol() {
+        if let Some(v) = t.get(scope, p) {
+            rv.set(v);
+        }
+        return;
+    }
+    if let Ok(p_str) = Local::<v8::String>::try_from(p) {
+        let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 128];
+        let ps = p_str.to_rust_cow_lossy(scope, &mut buf);
+        if CSS_PROPERTY_NAMES.binary_search(&ps.as_ref()).is_ok()
+            && super::css_decl_d1h::has_decl_state(scope, t)
+        {
+            let global = scope.get_current_context().global(scope);
+            let out = super::css_decl_d1h::get_property_value_direct(scope, global, t, &ps);
+            rv.set(out.into());
+            return;
+        }
+    }
+    if t.has(scope, p) == Some(true) {
         if let Some(v) = t.get(scope, p) {
             rv.set(v);
         }
@@ -532,6 +704,11 @@ if p.is_symbol() || t.has(scope, p) == Some(true) {
         rv.set(v8::undefined(scope).into());
         return;
     };
+    if super::css_decl_d1h::has_decl_state(scope, t) {
+        let out = super::css_decl_d1h::get_property_value_direct(scope, global, t, &css_key);
+        rv.set(out.into());
+        return;
+    }
     let gk = istr(scope, b"getPropertyValue");
     if let Some(gf) = t.get(scope, gk.into()).and_then(as_fn) {
         let ckv = v8::String::new(scope, &css_key).unwrap();
@@ -547,10 +724,36 @@ webidl_cb!(fn cb_sp_set(scope, args, mut rv) {
     };
     let p = args.get(1);
     let v = args.get(2);
-if p.is_symbol() {
+    if p.is_symbol() {
         t.set(scope, p, v);
         rv.set(v8::Boolean::new(scope, true).into());
         return;
+    }
+    if let Ok(p_str) = Local::<v8::String>::try_from(p) {
+        let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 128];
+        let ps = p_str.to_rust_cow_lossy(scope, &mut buf);
+        if ps.as_ref() == "cssText" {
+            t.set(scope, p, v);
+            rv.set(v8::Boolean::new(scope, true).into());
+            return;
+        }
+        if CSS_PROPERTY_NAMES.binary_search(&ps.as_ref()).is_ok()
+            && super::css_decl_d1h::has_decl_state(scope, t)
+        {
+            let global = scope.get_current_context().global(scope);
+            if !super::css_decl_d1h::decl_has_owner(scope, t)
+                || !is_csp_cssom_wrapped(scope, global)
+            {
+                super::css_decl_d1h::set_property_direct(scope, global, t, &ps, v);
+            } else {
+                let spk = istr(scope, b"setProperty");
+                if let Some(sf) = t.get(scope, spk.into()).and_then(as_fn) {
+                    let _ = sf.call(scope, t.into(), &[p, v]);
+                }
+            }
+            rv.set(v8::Boolean::new(scope, true).into());
+            return;
+        }
     }
     let ps = p.to_rust_string_lossy(scope);
     if ps == "cssText" {
@@ -589,6 +792,14 @@ if p.is_symbol() {
         rv.set(v8::Boolean::new(scope, true).into());
         return;
     };
+    if super::css_decl_d1h::has_decl_state(scope, t)
+        && (!super::css_decl_d1h::decl_has_owner(scope, t)
+            || !is_csp_cssom_wrapped(scope, global))
+    {
+        super::css_decl_d1h::set_property_direct(scope, global, t, &css_key, v);
+        rv.set(v8::Boolean::new(scope, true).into());
+        return;
+    }
     let spk = istr(scope, b"setProperty");
     if let Some(sf) = t.get(scope, spk.into()).and_then(as_fn) {
         let ckv = v8::String::new(scope, &css_key).unwrap();
@@ -806,6 +1017,19 @@ if !p.is_string() {
     }
 });
 
+const PRIV_STYLE_PROXY_HANDLER: &str = "diting:style_proxy_handler";
+
+pub(super) fn wrap_style_proxy_direct<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    decl: Local<'s, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    let k = istr(scope, PRIV_STYLE_PROXY_HANDLER.as_bytes());
+    let pk = v8::Private::for_api(scope, Some(k));
+    let handler = global.get_private(scope, pk).and_then(as_obj)?;
+    super::dispatch::new_platform_proxy(scope, decl, handler).map(Into::into)
+}
+
 webidl_cb!(fn cb_style_proxy(scope, args, mut rv) {
     let Some(decl) = as_obj(args.get(0)) else {
         return;
@@ -862,6 +1086,11 @@ pub fn install_dataset_style(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
             handler.set(scope, k.into(), f.into());
         }
     }
+    let pk_h = {
+        let k = istr(scope, PRIV_STYLE_PROXY_HANDLER.as_bytes());
+        v8::Private::for_api(scope, Some(k))
+    };
+    let _ = global.set_private(scope, pk_h, handler.into());
     let h_slot = alloc_patch_slot(scope, global, handler.into());
     let hsmi = v8::Integer::new(scope, h_slot);
     if let Some(sp) = make_native_fn(scope, cb_style_proxy, "_styleProxy", 1, Some(hsmi.into())) {
@@ -1033,7 +1262,7 @@ fn is_css_ident(s: &str) -> bool {
     re.is_match(s)
 }
 
-fn canon_font_family(v: &str) -> Option<String> {
+pub(super) fn canon_font_family(v: &str) -> Option<String> {
     static RE_FUNC: OnceLock<Regex> = OnceLock::new();
     let fn_re = RE_FUNC.get_or_init(|| Regex::new(r"(?i)var\(|env\(|attr\(").unwrap());
     if fn_re.is_match(v) {

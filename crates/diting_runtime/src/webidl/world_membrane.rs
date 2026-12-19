@@ -1067,22 +1067,30 @@ webidl_cb!(fn cb_iso_worlds_get(scope, global, _, mut rv) {
         return;
     };
     v8::tc_scope!(let tc, scope);
-    let src = v8_str(tc, MEMBRANE_JS);
-    let proxy = v8::Script::compile(tc, src, None)
-        .and_then(|s| s.run(tc))
+    let fac_sym = priv_sym(tc, "__diting_membrane_factory");
+    let factory = global
+        .get_private(tc, fac_sym)
         .and_then(as_fn)
-        .and_then(|factory| {
-            let undef = v8::undefined(tc);
-            factory.call(
-                tc,
-                undef.into(),
-                &[
-                    ev_fields_fn.into(),
-                    ev_set_target_fn.into(),
-                    entry_gs_fn.into(),
-                ],
-            )
+        .or_else(|| {
+            let src = v8_str(tc, MEMBRANE_JS);
+            let f = v8::Script::compile(tc, src, None)
+                .and_then(|s| s.run(tc))
+                .and_then(as_fn)?;
+            let _ = global.set_private(tc, fac_sym, f.into());
+            Some(f)
         });
+    let proxy = factory.and_then(|factory| {
+        let undef = v8::undefined(tc);
+        factory.call(
+            tc,
+            undef.into(),
+            &[
+                ev_fields_fn.into(),
+                ev_set_target_fn.into(),
+                entry_gs_fn.into(),
+            ],
+        )
+    });
     if tc.has_caught() {
         tc.reset();
     }
@@ -1103,6 +1111,22 @@ pub(crate) fn install_world_membrane(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) {
+    {
+        v8::tc_scope!(let tc, scope);
+        let fac_sym = priv_sym(tc, "__diting_membrane_factory");
+        if global.get_private(tc, fac_sym).and_then(as_fn).is_none() {
+            let src = v8_str(tc, MEMBRANE_JS);
+            if let Some(f) = v8::Script::compile(tc, src, None)
+                .and_then(|s| s.run(tc))
+                .and_then(as_fn)
+            {
+                let _ = global.set_private(tc, fac_sym, f.into());
+            }
+        }
+        if tc.has_caught() {
+            tc.reset();
+        }
+    }
     if let (Some(gf), Some(sf)) = (
         make_native_fn(scope, cb_iso_worlds_get, "", 0, None),
         make_native_fn(scope, cb_iso_worlds_set, "", 1, None),

@@ -690,7 +690,17 @@ pub(crate) async fn op_fetch_url_body(
         take_header_ci(&mut custom_headers, "__diting_stream_upload").as_deref() == Some("1");
     let preload_dest = take_header_ci(&mut custom_headers, "__diting_preload_dest");
     let custom_rt = take_header_ci(&mut custom_headers, "__diting_resource_type");
+    let require_b64_hdr =
+        take_header_ci(&mut custom_headers, "__diting_require_b64").as_deref() == Some("1");
     let fetch_rt = custom_rt.as_deref().unwrap_or("Fetch");
+    let sec_fetch_dest_b64 = custom_headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("sec-fetch-dest")
+            && matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "image" | "font" | "audio" | "video" | "iframe" | "frame" | "document"
+            )
+    });
+    let require_b64 = require_b64_hdr || sec_fetch_dest_b64;
     let rt_sec_fetch_dest = super::fetch_stream::resource_type_sec_fetch_dest(fetch_rt);
     if let Some(dest) = rt_sec_fetch_dest {
         if !custom_headers
@@ -840,6 +850,7 @@ pub(crate) async fn op_fetch_url_body(
                     &callbacks,
                     started_unix,
                     &settle_key,
+                    require_b64,
                 )
                 .await
                 {
@@ -887,6 +898,7 @@ pub(crate) async fn op_fetch_url_body(
         http_cache,
         force_preflight,
         is_stream_upload,
+        require_b64,
     };
 
     let mut outcome = match fetch_url_walk(&mut deps).await {
@@ -1195,6 +1207,7 @@ pub(super) fn op_fetch_url_sync(
     take_header_ci(&mut custom_headers, "__diting_stream_upload");
     take_header_ci(&mut custom_headers, "__diting_preload_dest");
     take_header_ci(&mut custom_headers, "__diting_resource_type");
+    take_header_ci(&mut custom_headers, "__diting_require_b64");
     take_header_ci(&mut custom_headers, "__diting_sw_hop");
     let worker_wid = custom_headers
         .iter()
@@ -1272,6 +1285,7 @@ pub(super) fn op_fetch_url_sync(
         http_cache,
         force_preflight,
         is_stream_upload: false,
+        require_b64: true,
     };
 
     let (tx, rx) = std::sync::mpsc::channel();

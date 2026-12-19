@@ -2,13 +2,88 @@
 //! module error reporting, synchronous trusted script event dispatch, and
 //! arrival-order async module execution.
 
+use std::collections::{HashMap, HashSet, VecDeque};
+
 use url::Url;
 
 use super::super::load::subresource_allowed;
 use super::super::scripts_security::{
-    module_eval_budget_ms, resolve_module_specifier, PrefetchedModule,
+    module_eval_budget_ms, normalize_newlines, open_tag_has_duplicate_or_unsafe_attr,
+    resolve_module_specifier, scan_raw_html_tags, PrefetchedModule,
 };
 use super::super::Page;
+
+/// Per-navigation cache shared across classic script execution: avoids cloning
+/// and rescanning the full raw HTML for every inline `<script>` and drives the
+/// incremental pure-Rust parser CSP sweep.
+#[derive(Default)]
+pub(in crate::page) struct ParserClassicSweepCtx {
+    pub(in crate::page) raw_html_loaded: bool,
+    pub(in crate::page) raw_html: Option<String>,
+    pub(in crate::page) inline_script_meta_inited: bool,
+    pub(in crate::page) inline_script_meta: HashMap<u32, (bool, u32, u32)>,
+    pub(in crate::page) style_pos: HashMap<u32, (u32, u32)>,
+    pub(in crate::page) parser_styled_nids: HashSet<u32>,
+    pub(in crate::page) swept_nids: HashSet<u32>,
+    pub(in crate::page) done_link_nids: Vec<u32>,
+    pub(in crate::page) checked_style_urls: HashSet<String>,
+    pub(in crate::page) style_pos_inited: bool,
+}
+
+impl ParserClassicSweepCtx {
+    pub(in crate::page) fn raw_html_ref(
+        &mut self,
+        loader: impl FnOnce() -> Option<String>,
+    ) -> Option<&str> {
+        if !self.raw_html_loaded {
+            self.raw_html_loaded = true;
+            self.raw_html = loader();
+        }
+        self.raw_html.as_deref()
+    }
+
+    pub(in crate::page) fn ensure_inline_script_meta(
+        &mut self,
+        dom: &diting_dom::DomTree,
+        loader: impl FnOnce() -> Option<String>,
+    ) {
+        if self.inline_script_meta_inited {
+            return;
+        }
+        self.inline_script_meta_inited = true;
+        let Some(html) = self.raw_html_ref(loader) else {
+            return;
+        };
+        let mut by_body: HashMap<String, VecDeque<(bool, u32, u32)>> = HashMap::new();
+        for (open_attrs, body, line, col) in scan_raw_html_tags(html, "script") {
+            let unsafe_attr = open_tag_has_duplicate_or_unsafe_attr(open_attrs);
+            by_body
+                .entry(normalize_newlines(body).into_owned())
+                .or_default()
+                .push_back((unsafe_attr, line, col));
+        }
+        if by_body.is_empty() {
+            return;
+        }
+        for cand in dom.descendants(dom.document()) {
+            let Some(node) = dom.get_node(cand) else {
+                continue;
+            };
+            let Some(el) = node.as_element() else {
+                continue;
+            };
+            if el.local.as_str().eq_ignore_ascii_case("script")
+                && node.get_attribute("src").is_none()
+            {
+                let tc = dom.text_content(cand);
+                let norm = normalize_newlines(&tc);
+                if let Some(entry) = by_body.get_mut(norm.as_ref()).and_then(VecDeque::pop_front) {
+                    self.inline_script_meta.insert(cand.raw(), entry);
+                }
+            }
+        }
+    }
+}
 
 /// WHATWG Encoding §4.2 "UTF-8 decode": strip ONLY a leading UTF-8 BOM
 /// (`0xEF 0xBB 0xBF`) — never sniff UTF-16 BOMs or honor HTTP `charset=` —
@@ -222,11 +297,9 @@ pub(super) struct AsyncModuleSpec {
 
 impl Page {
     pub(super) fn script_moved_from_prep_doc(&mut self, nid: u32) -> bool {
-        self.js.as_mut().is_some_and(|js| {
-            let code = format!("(function(){{var e=typeof _wrapEl==='function'?_wrapEl({nid}):null;return !!(e&&(e._ditingMovedDoc||(e._ditingPrepDoc&&e.ownerDocument&&e.ownerDocument!==e._ditingPrepDoc)));}})()");
-            js.evaluate(&code)
-                .is_ok_and(|v| v == serde_json::Value::Bool(true))
-        })
+        self.js
+            .as_mut()
+            .is_some_and(|js| js.script_moved_from_prep_doc(nid))
     }
 
     pub(super) fn set_script_ctx(
@@ -237,32 +310,17 @@ impl Page {
         rfr: Option<&str>,
     ) {
         // op: 0 = pop, 1 = push (+ optional reg), 2 = reg only
-        let Some(js) = &mut self.js else { return };
-        let j = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into());
-        let src = if op == 0 {
-            "globalThis._OPS&&_OPS.op_dom('script_ctx_pop','','');".to_string()
+        let Some(js) = &self.js else { return };
+        if op == 0 {
+            js.pop_script_ctx();
         } else {
-            let mut s = if op == 1 {
-                format!(
-                    "globalThis._OPS&&_OPS.op_dom('script_ctx_push',{},{});",
-                    j(base),
-                    j(nonce.unwrap_or(""))
-                )
-            } else {
-                String::new()
-            };
-            if let Some(r) = rfr.filter(|x| !x.is_empty()) {
-                let p = format!("{base}\0{}", nonce.unwrap_or(""));
-                s.push_str(&format!(
-                    "globalThis._OPS&&_OPS.op_dom('script_ctx_reg',{},{});",
-                    j(r),
-                    j(&p)
-                ));
+            let nonce_s = nonce.unwrap_or("");
+            if op == 1 {
+                js.push_script_ctx(base, nonce_s);
             }
-            s
-        };
-        if !src.is_empty() {
-            let _ = js.execute_script("<script-ctx>", &src);
+            if let Some(r) = rfr.filter(|x| !x.is_empty()) {
+                js.register_script_ctx(r, base, nonce_s);
+            }
         }
     }
 
@@ -270,16 +328,8 @@ impl Page {
     /// `<script>` element (HTML §4.12.1.1 step 7).
     pub(super) fn dispatch_parser_script_event_sync(&mut self, nid: u32, event_name: &str) {
         if let Some(js) = &mut self.js {
-            let _ = js.execute_script(
-                "<script-event-sync>",
-                &format!(
-                    "globalThis.__diting_flushCspViolations&&__diting_flushCspViolations();\
-                     (function(){{var el=typeof _wrapEl==='function'?_wrapEl({nid}):null;\
-                     if(!el)return;var ev=new Event('{event_name}');\
-                     if(typeof __diting_markTrusted==='function')__diting_markTrusted(ev);\
-                     el.dispatchEvent(ev);}})();"
-                ),
-            );
+            let flush = js.has_csp_violations();
+            js.fire_parser_script_event(nid, event_name, flush);
         }
     }
 

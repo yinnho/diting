@@ -3,7 +3,7 @@
 //! page/mod.rs (ARCHITECTURE.md P2 batch 3); behavior unchanged. This
 //! module names the fetch policy and the eval budget a script run uses.
 
-mod helpers;
+pub(super) mod helpers;
 
 use std::collections::{HashMap, HashSet};
 
@@ -110,6 +110,7 @@ impl Page {
         dropped
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_classic_with_ctx(
         &mut self,
         idx: usize,
@@ -118,6 +119,7 @@ impl Page {
         deadline_ms: u64,
         fetched: &mut HashMap<usize, (String, String, diting_net::Response)>,
         intercept_ids: &HashMap<usize, String>,
+        sweep_ctx: &mut helpers::ParserClassicSweepCtx,
     ) {
         if self.script_moved_from_prep_doc(script.nid) {
             return;
@@ -147,6 +149,7 @@ impl Page {
             sec,
             fetched,
             intercept_ids,
+            sweep_ctx,
         );
         self.set_script_ctx(0, "", None, None);
     }
@@ -708,24 +711,7 @@ impl Page {
             // #120: hand bootstrap.js the document-order parser script list.
             // The ceiling starts at -1 (nothing hidden) and each classic
             // script's prologue bumps it to its own index.
-            if let (Ok(order), Ok(non_exec)) = (
-                serde_json::to_string(&parser_order),
-                serde_json::to_string(&non_exec_script_nids),
-            ) {
-                let _ = js.execute_script(
-                    "<parser-order>",
-                    &format!(
-                        "globalThis.__parserScriptOrder={o};\
-                         globalThis.__parserScriptIdx=new Map(globalThis.__parserScriptOrder.map(function(n,i){{return[n,i];}}));\
-                         globalThis.__parserNonExecScripts=new Set({ne});\
-                         globalThis.__parserScriptCeiling=-1;\
-                         globalThis.__fireParserScriptEvent=function(nid,ty){{var el=typeof _wrapEl==='function'?_wrapEl(nid):null;if(!el)return;var ev=new Event(ty);if(typeof __diting_markTrusted==='function')__diting_markTrusted(ev);el.dispatchEvent(ev);}};\
-                         if(typeof _wrapEl==='function'){{for(var __pi=0;__pi<globalThis.__parserScriptOrder.length;__pi++){{var __se=_wrapEl(globalThis.__parserScriptOrder[__pi]);if(__se&&!__se._ditingPrepDoc)__se._ditingPrepDoc=document;}}}}",
-                        o = order,
-                        ne = non_exec
-                    ),
-                );
-            }
+            js.init_parser_script_order(&parser_order, &non_exec_script_nids);
         }
 
         // #79: execution gets its own budget, armed AFTER the fetch phase.
@@ -747,6 +733,11 @@ impl Page {
                 classic_exec_ms + wd_grace_ms,
             ))
         });
+
+        let non_exec_set: std::collections::HashSet<u32> =
+            non_exec_script_nids.iter().copied().collect();
+        let mut marked_ceiling: usize = 0;
+        let mut sweep_ctx = helpers::ParserClassicSweepCtx::default();
 
         for (step_pos, &i) in sync_classic_indices.iter().enumerate() {
             let script = &all_to_execute[i];
@@ -797,13 +788,19 @@ impl Page {
             }
             let ceiling = parser_idx.get(&script.nid).map(|x| *x as i64).unwrap_or(-1);
             if ceiling > 0 {
-                if let Some(js) = &mut self.js {
-                    let _ = js.execute_script(
-                        "<mark-parser-started>",
-                        &format!(
-                            "if(typeof _wrapEl==='function'&&globalThis.__parserScriptOrder){{for(var __mi=0;__mi<{ceiling};__mi++){{var __mn=globalThis.__parserScriptOrder[__mi];if(globalThis.__parserNonExecScripts&&globalThis.__parserNonExecScripts.has(__mn))continue;var __me=_wrapEl(__mn);if(__me&&!__me._ditingScriptStarted){{__me._ditingScriptStarted=true;try{{if(globalThis._OPS&&_OPS.op_script_mark_started)_OPS.op_script_mark_started(__mn);}}catch(_){{}}}}}}}}"
-                        ),
-                    );
+                let ceil_u = (ceiling as usize).min(parser_order.len());
+                if ceil_u > marked_ceiling {
+                    let delta: Vec<u32> = parser_order[marked_ceiling..ceil_u]
+                        .iter()
+                        .copied()
+                        .filter(|nid| !non_exec_set.contains(nid))
+                        .collect();
+                    marked_ceiling = ceil_u;
+                    if !delta.is_empty() {
+                        if let Some(js) = &mut self.js {
+                            js.mark_parser_scripts_started(&delta);
+                        }
+                    }
                 }
             }
             self.run_classic_with_ctx(
@@ -813,6 +810,7 @@ impl Page {
                 script_deadline_ms,
                 &mut fetched,
                 &intercept_ids,
+                &mut sweep_ctx,
             );
         }
         super::scripts_security::flush_deferred_meta_csp(
@@ -1297,6 +1295,7 @@ impl Page {
                 script_deadline_ms,
                 &mut fetched,
                 &intercept_ids,
+                &mut sweep_ctx,
             );
         }
 
@@ -1317,6 +1316,7 @@ impl Page {
                         script_deadline_ms,
                         &mut fetched,
                         &intercept_ids,
+                        &mut sweep_ctx,
                     );
                 }
                 PostParseItem::Module(m_idx) => {
@@ -1396,6 +1396,10 @@ impl Page {
         }
 
         if let Some(js) = &mut self.js {
+            if !sweep_ctx.done_link_nids.is_empty() {
+                js.finalize_parser_csp_sweep(&sweep_ctx.done_link_nids);
+                sweep_ctx.done_link_nids.clear();
+            }
             js.clear_pending_module_preloads();
             let dcl_wd = js.arm_watchdog(std::time::Duration::from_secs(5));
             js.set_ready_state("interactive");
@@ -1406,6 +1410,9 @@ impl Page {
                 false,
             );
             js.disarm_watchdog(dcl_wd);
+        }
+        if !self.fetch_parser_media {
+            self.boot_parser_subresources_if_needed();
         }
 
         if wait_until == crate::lifecycle::WaitUntil::DomContentLoaded {
@@ -1432,6 +1439,7 @@ impl Page {
                 script_deadline_ms,
                 &mut fetched,
                 &intercept_ids,
+                &mut sweep_ctx,
             );
         }
 

@@ -799,13 +799,21 @@ webidl_cb!(fn cb_record_fetch_timing(scope, global, args) {
 
     let mut body_size = 0usize;
     if let Some(p) = parsed {
-        if let Some(b64) = get_prop(scope, p, "bodyBase64").filter(|v| v.boolean_value(scope)) {
+        if let Some(ds) = get_prop(scope, p, "decodedBodySize")
+            .filter(|v| v.is_number())
+            .and_then(|v| v.number_value(scope))
+            .filter(|n| n.is_finite() && *n >= 0.0)
+        {
+            body_size = ds as usize;
+        } else if let Some(b64) =
+            get_prop(scope, p, "bodyBase64").filter(|v| v.boolean_value(scope))
+        {
             let s = b64.to_rust_string_lossy(scope);
             if !s.is_empty() {
                 body_size = decode_base64_clean(&s).len();
             }
         } else if let Some(b) = get_prop(scope, p, "body").filter(|v| v.is_string()) {
-            body_size = b.to_rust_string_lossy(scope).encode_utf16().count();
+            body_size = b.to_rust_string_lossy(scope).len();
         }
     }
     let mut xfer = 0usize;

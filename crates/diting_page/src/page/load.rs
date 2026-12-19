@@ -596,7 +596,7 @@ pub(super) const PARSER_SUBRESOURCE_BOOT_JS: &str = r#"(function(){
     var root = rq.shift();
     if (!root || !root.querySelectorAll || seen.has(root)) continue;
     seen.add(root);
-    var all = root.querySelectorAll('*');
+    var all = root.querySelectorAll(globalThis.__diting_subresNoShadow ? 'img,input[type="image"],audio,video,track,embed,object,image' : '*');
     for (var j = 0; j < all.length && j < 4000 && items.length < 64; j++) {
       var el = all[j];
       var sr = el._shadowRoot || el.shadowRoot;

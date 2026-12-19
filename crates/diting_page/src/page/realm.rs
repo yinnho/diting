@@ -285,37 +285,16 @@ impl Page {
 
     /// Capture the live realm's `sessionStorage` into `self.session_storage`
     /// before the realm is dropped (navigation teardown or target switch).
-    /// Runs one synchronous round-trip reading `location.origin` + every entry.
+    /// Runs natively without compiling JS; fast-paths when empty.
     pub(super) fn snapshot_session_storage(&mut self) {
-        let js = match self.js.as_mut() {
-            Some(js) => js,
-            None => return,
+        let Some(js) = self.js.as_mut() else {
+            return;
         };
-        let expr = "(function(){ var o={}; var ks=Object.keys(sessionStorage); for (var i=0;i<ks.length;i++){ o[ks[i]]=sessionStorage.getItem(ks[i]); } return { origin: location.origin, entries: o }; })()";
-        let val = match js.evaluate(expr) {
-            Ok(v) => v,
-            Err(_) => return,
-        };
-        let mut map = match val {
-            serde_json::Value::Object(m) => m,
-            _ => return,
-        };
-        let entries = map.remove("entries");
-        let origin = match map.get("origin").and_then(|v| v.as_str()) {
-            Some(s) => s.to_string(),
-            None => return,
-        };
-        let entries = match entries {
-            Some(serde_json::Value::Object(e)) => e,
-            _ => return,
-        };
-        let mut store = std::collections::HashMap::new();
-        for (k, v) in entries {
-            if let Some(s) = v.as_str() {
-                store.insert(k, s.to_string());
+        if let Some((origin, store)) = js.snapshot_session_storage() {
+            if !store.is_empty() {
+                self.session_storage = Some((origin, store));
             }
         }
-        self.session_storage = Some((origin, store));
     }
 
     /// Re-seed `sessionStorage` into the freshly rebuilt realm if its origin
@@ -326,27 +305,13 @@ impl Page {
         let Some((origin, entries)) = self.session_storage.take() else {
             return;
         };
-        let js = match self.js.as_mut() {
-            Some(js) => js,
-            None => return,
-        };
-        let new_origin = match js.evaluate("location.origin") {
-            Ok(serde_json::Value::String(s)) => s,
-            _ => return,
-        };
-        if new_origin != origin {
+        if entries.is_empty() {
             return;
         }
-        let mut seed = String::from("(function(){");
-        for (k, v) in &entries {
-            seed.push_str("sessionStorage.setItem(");
-            seed.push_str(&serde_json::to_string(k).unwrap_or_else(|_| "null".to_string()));
-            seed.push(',');
-            seed.push_str(&serde_json::to_string(v).unwrap_or_else(|_| "null".to_string()));
-            seed.push_str(");");
-        }
-        seed.push_str("})()");
-        let _ = js.evaluate(&seed);
+        let Some(js) = self.js.as_mut() else {
+            return;
+        };
+        js.restore_session_storage(&origin, &entries);
     }
 
     pub fn suspend_js(&mut self) {

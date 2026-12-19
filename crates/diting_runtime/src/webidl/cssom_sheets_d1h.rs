@@ -12,8 +12,8 @@ use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str}
 use super::convert::{throw_dom_exception, throw_type_error};
 use super::dom_shims_d1c::install_hidden_val;
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_ctor, mk_fn};
-use super::finalize_window::{wm_get, wm_set, RawCb};
-use super::tail_dom_canvas::{alloc_patch_slot, new_wm, read_patch_slot};
+use super::finalize_window::RawCb;
+use super::tail_dom_canvas::{alloc_patch_slot, read_patch_slot};
 
 pub(crate) fn cssom_sheets_d1h_external_refs() -> [RawCb; 32] {
     [
@@ -77,22 +77,24 @@ use super::v8_util::{
 // 2. cssom_sheets.js
 // ============================================================================
 
+const PRIV_SS_STATE: &str = "diting:ss_state";
+
 fn ss_state<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    slot: i32,
+    _global: Local<'_, v8::Object>,
+    _slot: i32,
     this: Local<'_, v8::Object>,
     create: bool,
 ) -> Option<Local<'s, v8::Object>> {
-    let wm = read_slot_obj(scope, global, slot)?;
-    if let Some(st) = wm_get(scope, wm, this.into()).and_then(as_obj) {
+    let pk = sheet_priv(scope, PRIV_SS_STATE);
+    if let Some(st) = this.get_private(scope, pk).and_then(as_obj) {
         return Some(st);
     }
     if !create {
         return None;
     }
     let st = v8::Object::new(scope);
-    wm_set(scope, wm, this.into(), st.into());
+    let _ = this.set_private(scope, pk, st.into());
     Some(st)
 }
 
@@ -146,16 +148,8 @@ pub(super) fn set_sheet_import_links(
     href: Local<'_, v8::Value>,
     media: Local<'_, v8::Value>,
 ) {
-    let Some(wm) = prop_obj(scope, global, "__diting_ssWm") else {
+    let Some(st) = ss_state(scope, global, 0, sheet, true) else {
         return;
-    };
-    let st = match wm_get(scope, wm, sheet.into()).and_then(as_obj) {
-        Some(s) => s,
-        None => {
-            let s = v8::Object::new(scope);
-            wm_set(scope, wm, sheet.into(), s.into());
-            s
-        }
     };
     let null_v = v8::null(scope);
     let tp = v8_str(scope, "text/css");
@@ -173,10 +167,8 @@ pub(super) fn clear_sheet_import_links(
     sheet: Local<'_, v8::Object>,
 ) {
     let null_v = v8::null(scope);
-    if let Some(wm) = prop_obj(scope, global, "__diting_ssWm") {
-        if let Some(st) = wm_get(scope, wm, sheet.into()).and_then(as_obj) {
-            set_prop(scope, st, "parentStyleSheet", null_v.into());
-        }
+    if let Some(st) = ss_state(scope, global, 0, sheet, false) {
+        set_prop(scope, st, "parentStyleSheet", null_v.into());
     }
     if let Some(cs) =
         call_global(scope, global, "__diting_liftSlot", &[sheet.into()]).and_then(as_obj)
@@ -191,12 +183,10 @@ pub(crate) fn detach_style_sheet_obj(
     el: Local<'_, v8::Object>,
 ) {
     if let Some(sh) = prop_obj(scope, el, "_sheetObj") {
-        if let Some(wm) = prop_obj(scope, global, "__diting_ssWm") {
-            if let Some(st) = wm_get(scope, wm, sh.into()).and_then(as_obj) {
-                let null_v = v8::null(scope);
-                set_prop(scope, st, "ownerNode", null_v.into());
-                set_prop(scope, st, "parentStyleSheet", null_v.into());
-            }
+        if let Some(st) = ss_state(scope, global, 0, sh, false) {
+            let null_v = v8::null(scope);
+            set_prop(scope, st, "ownerNode", null_v.into());
+            set_prop(scope, st, "parentStyleSheet", null_v.into());
         }
         clear_sheet_import_links(scope, global, sh);
     }
@@ -214,11 +204,9 @@ pub(super) fn detach_link_sheet_obj(
     el: Local<'_, v8::Object>,
 ) {
     if let Some(sh) = prop_obj(scope, el, "_sheetObj") {
-        if let Some(wm) = prop_obj(scope, global, "__diting_ssWm") {
-            if let Some(st) = wm_get(scope, wm, sh.into()).and_then(as_obj) {
-                let null_v = v8::null(scope);
-                set_prop(scope, st, "ownerNode", null_v.into());
-            }
+        if let Some(st) = ss_state(scope, global, 0, sh, false) {
+            let null_v = v8::null(scope);
+            set_prop(scope, st, "ownerNode", null_v.into());
         }
     }
     let undef = v8::undefined(scope);
@@ -822,12 +810,7 @@ webidl_cb!(fn cb_doc_adopted_set(scope, global, args) {
 });
 
 pub fn install_cssom_sheets(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    let Some(wm) = new_wm(scope, global) else {
-        return;
-    };
-    install_hidden_val(scope, global, "__diting_ssWm", wm.into());
-    let wm_slot = alloc_patch_slot(scope, global, wm.into());
-    let wm_v: Local<v8::Value> = v8::Integer::new(scope, wm_slot).into();
+    let wm_v: Local<v8::Value> = v8::Integer::new(scope, 0).into();
     install_hidden_val(scope, global, "__diting_ssWmSlot", wm_v);
 
     let ss_ctor = mk_ctor(scope, cb_stylesheet_ctor, "StyleSheet", 0, wm_v);
@@ -1014,14 +997,19 @@ webidl_cb!(fn cb_dispatch_event_state_hook(scope, global, args, mut rv) {
     let Some(orig) = read_patch_slot(scope, global, slot).and_then(as_fn) else {
         return;
     };
-    let mut dispatch_etype = String::new();
+    let mut is_reset = false;
     let ev = args.get(0);
     if let Some(ev_obj) = as_obj(ev) {
-        if !ev.is_null() {
-            let etype = prop_str(scope, ev_obj, "type").unwrap_or_default();
-            super::css_state_d2::on_dispatch_event_pre(scope, global, this, &etype);
-            dispatch_etype = etype.clone();
-            match etype.as_str() {
+        if let Some(tv) = get_prop(scope, ev_obj, "type").and_then(as_str) {
+            let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 64];
+            let etype = tv.to_rust_cow_lossy(scope, &mut buf);
+            match etype.as_ref() {
+                "input" | "change" | "blur" | "focusout" | "submit" => {
+                    super::css_state_d2::on_dispatch_event_pre(scope, global, this, &etype);
+                }
+                "reset" => {
+                    is_reset = true;
+                }
                 "keydown" => {
                     let key = prop_str(scope, ev_obj, "key").unwrap_or_default();
                     let pure_mod = matches!(
@@ -1073,14 +1061,21 @@ webidl_cb!(fn cb_dispatch_event_state_hook(scope, global, args, mut rv) {
             }
         }
     }
-    let mut argv = Vec::with_capacity(args.length() as usize);
-    for i in 0..args.length() {
-        argv.push(args.get(i));
-    }
-    if let Some(res) = orig.call(scope, this.into(), &argv) {
-        if !dispatch_etype.is_empty() {
+    let res = if args.length() == 1 {
+        orig.call(scope, this.into(), &[ev])
+    } else if args.length() == 0 {
+        orig.call(scope, this.into(), &[])
+    } else {
+        let mut argv = Vec::with_capacity(args.length() as usize);
+        for i in 0..args.length() {
+            argv.push(args.get(i));
+        }
+        orig.call(scope, this.into(), &argv)
+    };
+    if let Some(res) = res {
+        if is_reset {
             let ok = res.boolean_value(scope);
-            super::css_state_d2::on_dispatch_event_post(scope, global, this, &dispatch_etype, ok);
+            super::css_state_d2::on_dispatch_event_post(scope, global, this, "reset", ok);
         }
         rv.set(res);
     }
@@ -1264,4 +1259,131 @@ pub(super) fn install_css_and_state_hooks(
         }
     }
     super::css_state_d2::install_phase9a_state_hooks(scope, global);
+}
+
+const PRIV_CASCADE_ID: &str = "diting:sheet_cascade_id";
+
+std::thread_local! {
+    static CASCADE_CACHE: std::cell::RefCell<(u64, std::collections::HashMap<u64, String>)> =
+        std::cell::RefCell::new((1, std::collections::HashMap::new()));
+}
+
+pub(super) fn sheet_priv<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    name: &str,
+) -> Local<'s, v8::Private> {
+    let k = v8_str(scope, name);
+    v8::Private::for_api(scope, Some(k))
+}
+
+fn sheet_cascade_id(scope: &mut v8::PinScope<'_, '_>, sheet: Local<'_, v8::Object>) -> Option<u64> {
+    let pk = sheet_priv(scope, PRIV_CASCADE_ID);
+    sheet
+        .get_private(scope, pk)
+        .filter(|v| v.is_number())
+        .and_then(|v| v.number_value(scope))
+        .filter(|n| *n >= 1.0)
+        .map(|n| n as u64)
+}
+
+pub(super) fn cache_invalidate_sheet(
+    scope: &mut v8::PinScope<'_, '_>,
+    sheet: Local<'_, v8::Object>,
+) {
+    if let Some(id) = sheet_cascade_id(scope, sheet) {
+        CASCADE_CACHE.with(|c| {
+            c.borrow_mut().1.remove(&id);
+        });
+    }
+}
+
+pub(super) fn cache_store_sheet(
+    scope: &mut v8::PinScope<'_, '_>,
+    sheet: Local<'_, v8::Object>,
+    payload: String,
+) {
+    let existing = sheet_cascade_id(scope, sheet);
+    let id = CASCADE_CACHE.with(|c| {
+        let mut guard = c.borrow_mut();
+        if guard.1.len() >= 512 {
+            guard.1.clear();
+        }
+        let id = existing.unwrap_or_else(|| {
+            let n = guard.0;
+            guard.0 = n.wrapping_add(1).max(1);
+            n
+        });
+        guard.1.insert(id, payload);
+        id
+    });
+    if existing.is_none() {
+        let pk = sheet_priv(scope, PRIV_CASCADE_ID);
+        let v = v8::Number::new(scope, id as f64);
+        let _ = sheet.set_private(scope, pk, v.into());
+    }
+}
+
+pub(super) fn cache_append_sheet_rule(
+    scope: &mut v8::PinScope<'_, '_>,
+    sheet: Local<'_, v8::Object>,
+    rule_css: &str,
+) -> Option<String> {
+    let id = sheet_cascade_id(scope, sheet)?;
+    CASCADE_CACHE.with(|c| {
+        let mut guard = c.borrow_mut();
+        let buf = guard.1.get_mut(&id)?;
+        if buf.len() > 1 {
+            buf.push('\n');
+        }
+        buf.push_str(rule_css);
+        Some(buf.clone())
+    })
+}
+
+pub(super) fn sheet_owner_ext_key(
+    scope: &mut v8::PinScope<'_, '_>,
+    sheet: Local<'_, v8::Object>,
+) -> Option<String> {
+    let el = prop_obj(scope, sheet, "ownerNode")?;
+    if prop_i32(scope, el, "nodeType").unwrap_or(0) != 1 {
+        return None;
+    }
+    let tag = get_prop(scope, el, "tagName")
+        .map(|v| v.to_rust_string_lossy(scope).to_ascii_lowercase())
+        .unwrap_or_default();
+    if tag != "style" && tag != "link" {
+        return None;
+    }
+    let nid_s = get_prop(scope, el, "_nid")
+        .filter(|v| !v.is_null_or_undefined())?
+        .to_rust_string_lossy(scope);
+    Some(if tag == "style" {
+        format!("\u{0000}style:{nid_s}")
+    } else {
+        format!("\u{0000}link:{nid_s}")
+    })
+}
+
+pub(super) fn sync_sheet_cascade_notify_flags(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    sheet: Local<'_, v8::Object>,
+    check_adopted: bool,
+    bump_anim: bool,
+) {
+    if check_adopted && get_prop(scope, global, "__adoptedResync").is_some_and(|v| v.is_function())
+    {
+        let _ = call_global(scope, global, "__adoptedResync", &[sheet.into()]);
+    }
+    if bump_anim && get_prop(scope, global, "__diting_cssomBump").is_some_and(|v| v.is_function()) {
+        let _ = call_global(scope, global, "__diting_cssomBump", &[]);
+    }
+}
+
+pub(super) fn sync_sheet_cascade_notify(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    sheet: Local<'_, v8::Object>,
+) {
+    sync_sheet_cascade_notify_flags(scope, global, sheet, true, true);
 }

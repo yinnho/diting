@@ -840,10 +840,18 @@ pub(super) fn send_sync_xhr(
                 set_prop(tc, bag, "responseHeaders", rh.into());
                 // Decode body using the raw Content-Type even if unexposed, matching XHR spec.
                 let ct = header_ci(tc, raw_rh, "content-type").unwrap_or_default();
-                let b64 = get_prop(tc, p, "bodyBase64")
-                    .filter(|v| v.boolean_value(tc))
-                    .unwrap_or_else(|| emp.into());
-                let bytes = call_global(tc, global, "_base64ToUint8Array", &[b64]).and_then(as_obj);
+                let bytes = if let Some(b64) =
+                    get_prop(tc, p, "bodyBase64").filter(|v| v.boolean_value(tc))
+                {
+                    call_global(tc, global, "_base64ToUint8Array", &[b64]).and_then(as_obj)
+                } else if let Some(body_v) =
+                    get_prop(tc, p, "body").filter(|v| v.is_string() && v.boolean_value(tc))
+                {
+                    let s = body_v.to_rust_string_lossy(tc);
+                    Some(super::v8_util::uint8_array_from_slice(tc, s.as_bytes()).into())
+                } else {
+                    call_global(tc, global, "_base64ToUint8Array", &[emp.into()]).and_then(as_obj)
+                };
                 if let Some(bo) = bytes.filter(|_| !tc.has_caught()) {
                     let text = super::xhr_helpers_d1n::decode_xhr_bytes_with_bom_and_charset(
                         tc,

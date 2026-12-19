@@ -332,7 +332,7 @@ impl Page {
             // Keep the live document intact; undo any `__virtualUrl` preview
             // set by `location.assign` before the attachment response arrived.
             if let Some(js) = self.js.as_mut() {
-                let _ = js.evaluate("globalThis.__virtualUrl = null;");
+                js.set_global_null("__virtualUrl");
             }
             self.lifecycle = LifecycleState::Loaded;
             return Ok(());
@@ -343,7 +343,7 @@ impl Page {
                 row.failure = Some(diting_net::NetFailure::Aborted);
             }
             if let Some(js) = self.js.as_mut() {
-                let _ = js.evaluate("globalThis.__virtualUrl = null;");
+                js.set_global_null("__virtualUrl");
             }
             self.lifecycle = LifecycleState::Loaded;
             return Err(PageError::from(diting_net::NetError::Transport {
@@ -734,20 +734,10 @@ impl Page {
             .map(|u| u.to_string())
             .collect();
         let doc_url_for_css = response.url.clone();
-        let js_prev_url = self.js.as_mut().and_then(|js| {
-            js.evaluate(
-                "(function(){\
-                    var h=typeof globalThis.__diting_history==='function'?globalThis.__diting_history():null;\
-                    if(!h||!h.stack||!h.stack[h.index])return '';\
-                    var e=h.stack[h.index];\
-                    return e&&!e.cross&&typeof e.url==='string'?e.url:'';\
-                })()",
-            )
-            .ok()
-            .and_then(|v| v.as_str().map(str::to_string))
-            .filter(|s| !s.is_empty() && s != "about:blank")
-            .and_then(|s| Url::parse(&s).ok())
-        });
+        let js_prev_url = self
+            .js
+            .as_mut()
+            .and_then(|js| js.current_history_url().and_then(|s| Url::parse(&s).ok()));
         let prev_url_opt = js_prev_url
             .filter(|u| {
                 method == "GET_RELOAD"

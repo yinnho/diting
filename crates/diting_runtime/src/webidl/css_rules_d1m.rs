@@ -105,15 +105,6 @@ pub(super) fn wm_get<'s>(
     as_obj(val)
 }
 
-fn wm_has(scope: &mut v8::PinScope<'_, '_>, wm: Local<v8::Object>, key: Local<v8::Value>) -> bool {
-    let Some(f) = prop_fn(scope, wm, "has") else {
-        return false;
-    };
-    f.call(scope, wm.into(), &[key])
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(false)
-}
-
 fn wm_set(
     scope: &mut v8::PinScope<'_, '_>,
     wm: Local<v8::Object>,
@@ -125,12 +116,28 @@ fn wm_set(
     }
 }
 
+const PRIV_RULE_REC: &str = "diting:css_rule_rec";
+const PRIV_RULELIST_REV: &str = "diting:css_rulelist_rev";
+pub(super) const PRIV_RULELIST_BACKING: &str = "diting:css_rulelist_backing";
+const PRIV_LIST_ITEM_FN: &str = "diting:css_list_item_fn";
+
+pub(super) fn css_priv<'s>(scope: &mut v8::PinScope<'s, '_>, name: &str) -> Local<'s, v8::Private> {
+    let k = v8_str(scope, name);
+    v8::Private::for_api(scope, Some(k))
+}
+
 pub(super) fn get_rec<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     slot: i32,
     rule: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
+    if let Some(ro) = as_obj(rule) {
+        let pk = css_priv(scope, PRIV_RULE_REC);
+        if let Some(d) = ro.get_private(scope, pk).and_then(as_obj) {
+            return Some(d);
+        }
+    }
     let wm = get_wm(scope, global, slot, ST_RULES_WM)?;
     wm_get(scope, wm, rule)
 }
@@ -146,6 +153,35 @@ pub(super) fn make_decl<'s>(
     super::css_decl_d1h::helpers::make_rule_decl(scope, global, text, parent_rule)
 }
 
+fn make_decl_kind<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    text: &str,
+    parent_rule: Local<'_, v8::Object>,
+    rule_kind: &str,
+) -> Option<Local<'s, v8::Object>> {
+    super::css_decl_d1h::create_rule_decl_fast(scope, global, text, parent_rule, rule_kind)
+}
+
+fn ensure_rule_style<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    rule: Local<'_, v8::Object>,
+    d: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    if let Some(st) = prop_obj(scope, d, "style") {
+        return Some(st);
+    }
+    let raw_v = get_prop(scope, d, "rawStyle").filter(|v| v.is_string())?;
+    let raw_s = raw_v.to_rust_string_lossy(scope);
+    let rk = prop_str_lossy(scope, d, "ruleKind").unwrap_or_else(|| "style-ext".to_string());
+    let st = make_decl_kind(scope, global, &raw_s, rule, &rk)?;
+    set_prop(scope, d, "style", st.into());
+    let rsk = v8_str(scope, "rawStyle");
+    let _ = d.delete(scope, rsk.into());
+    Some(st)
+}
+
 fn decl_text(scope: &mut v8::PinScope<'_, '_>, style: Local<v8::Object>) -> String {
     let raw = prop_str_lossy(scope, style, "cssText").unwrap_or_default();
     quote_urls(&raw)
@@ -153,26 +189,34 @@ fn decl_text(scope: &mut v8::PinScope<'_, '_>, style: Local<v8::Object>) -> Stri
 
 fn attach_list_item<'s>(
     scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
     arr: Local<'s, v8::Array>,
     slot: i32,
 ) -> Local<'s, v8::Array> {
-    let f = mk_fn(scope, cb_list_op, "item", 1, pack_data(slot, 0));
+    let pk = css_priv(scope, PRIV_LIST_ITEM_FN);
+    let f_val: Local<v8::Value> =
+        if let Some(cached) = global.get_private(scope, pk).filter(|v| v.is_function()) {
+            cached
+        } else {
+            let f = mk_fn(scope, cb_list_op, "item", 1, pack_data(slot, 0));
+            let _ = global.set_private(scope, pk, f.into());
+            f.into()
+        };
     let k = v8_str(scope, "item");
-    let mut desc = v8::PropertyDescriptor::new_from_value_writable(f.into(), true);
-    desc.set_configurable(true);
-    desc.set_enumerable(false);
-    let _ = arr.define_property(scope, k.into(), &desc);
+    let _ = arr.define_own_property(scope, k.into(), f_val, v8::PropertyAttribute::DONT_ENUM);
     arr
 }
 
-fn sync_rule_list_obj(
+fn sync_rule_list_obj_from(
     scope: &mut v8::PinScope<'_, '_>,
     o: Local<'_, v8::Object>,
     rules: Local<'_, v8::Array>,
+    start_idx: u32,
 ) {
     let new_len = rules.length();
     let old_len = prop_u32(scope, rules.into(), "_rlSyncedLen").unwrap_or(0);
-    for i in 0..new_len {
+    let from = start_idx.min(old_len);
+    for i in from..new_len {
         if let Some(el) = rules.get_index(scope, i) {
             let _ = o.set_index(scope, i, el);
         }
@@ -180,14 +224,36 @@ fn sync_rule_list_obj(
     for j in new_len..old_len {
         let _ = o.delete_index(scope, j);
     }
-    let lv = v8::Integer::new_from_unsigned(scope, new_len);
-    let lk = v8_str(scope, "_rlSyncedLen");
-    let _ = rules.define_own_property(
-        scope,
-        lk.into(),
-        lv.into(),
-        v8::PropertyAttribute::DONT_ENUM,
-    );
+    if old_len != new_len {
+        let lv = v8::Integer::new_from_unsigned(scope, new_len);
+        let lk = v8_str(scope, "_rlSyncedLen");
+        let _ = rules.define_own_property(
+            scope,
+            lk.into(),
+            lv.into(),
+            v8::PropertyAttribute::DONT_ENUM,
+        );
+    }
+}
+
+pub(super) fn sync_rule_list_wrapper_from(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    slot: i32,
+    rules: Local<'_, v8::Array>,
+    start_idx: u32,
+) {
+    let pk = css_priv(scope, PRIV_RULELIST_REV);
+    if let Some(o) = rules.get_private(scope, pk).and_then(as_obj) {
+        sync_rule_list_obj_from(scope, o, rules, start_idx);
+        return;
+    }
+    if let Some(rev_wm) = get_wm(scope, global, slot, ST_RULELIST_REV_WM) {
+        if let Some(o) = wm_get(scope, rev_wm, rules.into()) {
+            let _ = rules.set_private(scope, pk, o.into());
+            sync_rule_list_obj_from(scope, o, rules, start_idx);
+        }
+    }
 }
 
 pub(super) fn sync_rule_list_wrapper(
@@ -196,11 +262,7 @@ pub(super) fn sync_rule_list_wrapper(
     slot: i32,
     rules: Local<'_, v8::Array>,
 ) {
-    if let Some(rev_wm) = get_wm(scope, global, slot, ST_RULELIST_REV_WM) {
-        if let Some(o) = wm_get(scope, rev_wm, rules.into()) {
-            sync_rule_list_obj(scope, o, rules);
-        }
-    }
+    sync_rule_list_wrapper_from(scope, global, slot, rules, 0);
 }
 
 pub(super) fn as_rule_list<'s>(
@@ -209,9 +271,21 @@ pub(super) fn as_rule_list<'s>(
     slot: i32,
     rules: Local<'s, v8::Array>,
 ) -> Local<'s, v8::Value> {
+    let pk = css_priv(scope, PRIV_RULELIST_REV);
+    if let Some(existing) = rules.get_private(scope, pk).and_then(as_obj) {
+        let old_len = prop_u32(scope, rules.into(), "_rlSyncedLen").unwrap_or(u32::MAX);
+        if old_len != rules.length() {
+            sync_rule_list_obj_from(scope, existing, rules, 0);
+        }
+        return existing.into();
+    }
     if let Some(rev_wm) = get_wm(scope, global, slot, ST_RULELIST_REV_WM) {
         if let Some(existing) = wm_get(scope, rev_wm, rules.into()) {
-            sync_rule_list_obj(scope, existing, rules);
+            let _ = rules.set_private(scope, pk, existing.into());
+            let old_len = prop_u32(scope, rules.into(), "_rlSyncedLen").unwrap_or(u32::MAX);
+            if old_len != rules.length() {
+                sync_rule_list_obj_from(scope, existing, rules, 0);
+            }
             return existing.into();
         }
     }
@@ -222,29 +296,25 @@ pub(super) fn as_rule_list<'s>(
         return rules.into();
     };
     let o = v8::Object::with_prototype_and_properties(scope, proto, &[], &[]);
-    if let Some(rl_wm) = get_wm(scope, global, slot, ST_RULELIST_WM) {
-        wm_set(scope, rl_wm, o.into(), rules.into());
-    }
-    if let Some(rev_wm) = get_wm(scope, global, slot, ST_RULELIST_REV_WM) {
-        wm_set(scope, rev_wm, rules.into(), o.into());
-    }
-    sync_rule_list_obj(scope, o, rules);
+    let pk_back = css_priv(scope, PRIV_RULELIST_BACKING);
+    let _ = o.set_private(scope, pk_back, rules.into());
+    let _ = rules.set_private(scope, pk, o.into());
+    sync_rule_list_obj_from(scope, o, rules, 0);
     o.into()
 }
 
 pub(super) fn mk_rule<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'s, v8::Object>,
-    slot: i32,
+    _slot: i32,
     cls_name: &str,
     data: Local<'s, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
     let ctor = prop_obj(scope, global, cls_name).or_else(|| prop_obj(scope, global, "CSSRule"))?;
     let proto = get_prop(scope, ctor, "prototype")?;
     let r = v8::Object::with_prototype_and_properties(scope, proto, &[], &[]);
-    if let Some(wm) = get_wm(scope, global, slot, ST_RULES_WM) {
-        wm_set(scope, wm, r.into(), data.into());
-    }
+    let pk = css_priv(scope, PRIV_RULE_REC);
+    let _ = r.set_private(scope, pk, data.into());
     Some(r)
 }
 
@@ -303,7 +373,9 @@ fn build_rule_rec<'s>(
         if !is_valid_selector_text(&item.head) {
             return None;
         }
-        let sel = match validate_and_norm_selector_via_op(scope, global, &item.head) {
+        let sel = match super::css_dom_d1e::fast_simple_canonical_selector(&item.head)
+            .or_else(|| validate_and_norm_selector_via_op(scope, global, &item.head))
+        {
             Some(s) => s,
             None => {
                 let in_style_ctx = is_in_style_ctx(scope, global, slot, parent);
@@ -316,7 +388,7 @@ fn build_rule_rec<'s>(
         let data = v8::Object::new(scope);
         let kind_v = v8_str(scope, "style");
         let sel_v = v8_str(scope, &sel);
-        let kids = attach_list_item(scope, v8::Array::new(scope, 0), slot);
+        let kids = attach_list_item(scope, global, v8::Array::new(scope, 0), slot);
         set_prop(scope, data, "kind", kind_v.into());
         set_prop(scope, data, "selector", sel_v.into());
         set_prop(scope, data, "parent", parent);
@@ -332,9 +404,16 @@ fn build_rule_rec<'s>(
             .map(|x| x.head.as_str())
             .collect::<Vec<_>>()
             .join("; ");
-        if let Some(st) = make_decl(scope, global, &own_str, r) {
-            set_prop(scope, data, "style", st.into());
-        }
+        let is_constructed = as_obj(sheet)
+            .and_then(|s| get_prop(scope, s, "_constructed"))
+            .is_some_and(|v| v.boolean_value(scope));
+        set_prop_str(scope, data, "rawStyle", &own_str);
+        set_prop_str(
+            scope,
+            data,
+            "ruleKind",
+            if is_constructed { "style" } else { "style-ext" },
+        );
         let mut idx = 0u32;
         let mut pending: Vec<String> = Vec::new();
         for x in &inner[first_block..] {
@@ -350,7 +429,7 @@ fn build_rule_rec<'s>(
                 set_prop(scope, nd_data, "parent", r.into());
                 set_prop(scope, nd_data, "sheet", sheet);
                 if let Some(nr) = mk_rule(scope, global, slot, "CSSNestedDeclarations", nd_data) {
-                    if let Some(st) = make_decl(scope, global, &joined, nr) {
+                    if let Some(st) = make_decl_kind(scope, global, &joined, nr, "") {
                         set_prop(scope, nd_data, "style", st.into());
                     }
                     kids.set_index(scope, idx, nr.into());
@@ -478,7 +557,7 @@ fn build_rule_rec<'s>(
         let kv = v8_str(scope, &name);
         let cv = v8_str(scope, &cond);
         let nv = v8_str(scope, layer_name);
-        let kids = attach_list_item(scope, v8::Array::new(scope, 0), slot);
+        let kids = attach_list_item(scope, global, v8::Array::new(scope, 0), slot);
         set_prop(scope, data, "kind", kv.into());
         set_prop(scope, data, "cond", cv.into());
         set_prop(scope, data, "name", nv.into());
@@ -501,7 +580,7 @@ fn build_rule_rec<'s>(
                 set_prop(sc, nd_data, "parent", r.into());
                 set_prop(sc, nd_data, "sheet", sheet);
                 if let Some(nr) = mk_rule(sc, global, slot, "CSSNestedDeclarations", nd_data) {
-                    if let Some(st) = make_decl(sc, global, &joined, nr) {
+                    if let Some(st) = make_decl_kind(sc, global, &joined, nr, "") {
                         set_prop(sc, nd_data, "style", st.into());
                     }
                     kids.set_index(sc, *idx_ref, nr.into());
@@ -531,7 +610,7 @@ fn build_rule_rec<'s>(
             .map(|x| x.head.as_str())
             .collect::<Vec<_>>()
             .join("; ");
-        let kids = attach_list_item(scope, v8::Array::new(scope, 0), slot);
+        let kids = attach_list_item(scope, global, v8::Array::new(scope, 0), slot);
         let data = v8::Object::new(scope);
         let kv = v8_str(scope, "page");
         let pv = v8_str(scope, &rest);
@@ -541,7 +620,7 @@ fn build_rule_rec<'s>(
         set_prop(scope, data, "sheet", sheet);
         set_prop(scope, data, "children", kids.into());
         let r = mk_rule(scope, global, slot, "CSSPageRule", data)?;
-        if let Some(st) = make_decl(scope, global, &decl_str, r) {
+        if let Some(st) = make_decl_kind(scope, global, &decl_str, r, "page") {
             set_prop(scope, data, "style", st.into());
         }
         let mut idx = 0u32;
@@ -564,7 +643,7 @@ fn build_rule_rec<'s>(
                         .map(|y| y.head)
                         .collect::<Vec<_>>()
                         .join("; ");
-                    if let Some(mst) = make_decl(scope, global, &m_decl_str, mr) {
+                    if let Some(mst) = make_decl_kind(scope, global, &m_decl_str, mr, "") {
                         set_prop(scope, m_data, "style", mst.into());
                     }
                     kids.set_index(scope, idx, mr.into());
@@ -619,7 +698,14 @@ fn build_rule_rec<'s>(
         set_prop(scope, data, "parent", parent);
         set_prop(scope, data, "sheet", sheet);
         let r = mk_rule(scope, global, slot, cls, data)?;
-        if let Some(st) = make_decl(scope, global, &decl_str, r) {
+        let decl_rk = match name.as_str() {
+            "font-face" => "font-face",
+            "property" => "property",
+            "counter-style" => "counter-style",
+            "font-palette-values" => "font-palette-values",
+            _ => "",
+        };
+        if let Some(st) = make_decl_kind(scope, global, &decl_str, r, decl_rk) {
             set_prop(scope, data, "style", st.into());
         }
         return Some(r);
@@ -630,7 +716,7 @@ fn build_rule_rec<'s>(
         let data = v8::Object::new(scope);
         let kv = v8_str(scope, "keyframes");
         let nv = v8_str(scope, kf_name);
-        let kids = attach_list_item(scope, v8::Array::new(scope, 0), slot);
+        let kids = attach_list_item(scope, global, v8::Array::new(scope, 0), slot);
         set_prop(scope, data, "kind", kv.into());
         set_prop(scope, data, "name", nv.into());
         set_prop(scope, data, "parent", parent);
@@ -730,7 +816,8 @@ fn serialize_rule_depth(
             .unwrap_or_default(),
         "style" => {
             let sel = prop_str_lossy(scope, d, "selector").unwrap_or_default();
-            let own = prop_obj(scope, d, "style")
+            let own = as_obj(rule)
+                .and_then(|ro| ensure_rule_style(scope, global, ro, d))
                 .map(|s| decl_text(scope, s))
                 .unwrap_or_default();
             let (klen, kids) = ser_kids(scope, global, slot, d, depth);
@@ -989,7 +1076,7 @@ pub(super) fn parse_rule_list<'s>(
     text: &str,
     sheet: Local<'s, v8::Value>,
 ) -> Local<'s, v8::Array> {
-    let out = attach_list_item(scope, v8::Array::new(scope, 0), slot);
+    let out = attach_list_item(scope, global, v8::Array::new(scope, 0), slot);
     let null_v = v8::null(scope);
     let mut idx = 0u32;
     for it in &scan_css(text) {
@@ -1023,7 +1110,7 @@ pub(super) fn set_sheet_rules(
         }
         dst.set_index(scope, i, r);
     }
-    attach_list_item(scope, dst, slot);
+    attach_list_item(scope, global, dst, slot);
     sync_rule_list_wrapper(scope, global, slot, dst);
 }
 
@@ -1106,9 +1193,7 @@ webidl_cb!(pub(super) fn cb_rule_get(scope, args, mut rv) {
         }
         2 => {
             let p = get_prop(scope, d, "parent").unwrap_or_else(|| v8::null(scope).into());
-            let has_p = get_wm(scope, global, slot, ST_RULES_WM)
-                .map(|wm| !p.is_null_or_undefined() && wm_has(scope, wm, p))
-                .unwrap_or(false);
+            let has_p = !p.is_null_or_undefined() && get_rec(scope, global, slot, p).is_some();
             if has_p {
                 rv.set(p);
             } else {
@@ -1135,7 +1220,9 @@ webidl_cb!(pub(super) fn cb_rule_get(scope, args, mut rv) {
             }
         }
         6 => {
-            if let Some(v) = get_prop(scope, d, "style") {
+            if let Some(v) = ensure_rule_style(scope, global, this, d) {
+                rv.set(v.into());
+            } else if let Some(v) = get_prop(scope, d, "style") {
                 rv.set(v);
             }
         }

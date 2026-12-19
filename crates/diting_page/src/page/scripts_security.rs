@@ -708,7 +708,7 @@ fn contains_unsafe_nonce_marker(s: &str) -> bool {
     low.contains("<script") || low.contains("<style") || low.contains("<link")
 }
 
-fn open_tag_has_duplicate_or_unsafe_attr(open_attrs: &str) -> bool {
+pub(super) fn open_tag_has_duplicate_or_unsafe_attr(open_attrs: &str) -> bool {
     if contains_unsafe_nonce_marker(open_attrs) {
         return true;
     }
@@ -765,26 +765,33 @@ fn open_tag_has_duplicate_or_unsafe_attr(open_attrs: &str) -> bool {
     false
 }
 
-fn line_col_at(html: &str, byte_idx: usize) -> (u32, u32) {
-    let mut line: u32 = 1;
-    let mut col: u32 = 1;
-    for &b in html.as_bytes().iter().take(byte_idx.min(html.len())) {
+fn advance_line_col(html: &str, from: usize, to: usize, line: &mut u32, col: &mut u32) {
+    let end = to.min(html.len());
+    if end <= from {
+        return;
+    }
+    for &b in &html.as_bytes()[from..end] {
         if b == b'\n' {
-            line += 1;
-            col = 1;
+            *line += 1;
+            *col = 1;
         } else if b != b'\r' {
-            col += 1;
+            *col += 1;
         }
     }
-    (line, col)
 }
 
-fn scan_raw_html_tags<'a>(html: &'a str, tag: &str) -> Vec<(&'a str, &'a str, u32, u32)> {
+pub(super) fn scan_raw_html_tags<'a>(
+    html: &'a str,
+    tag: &str,
+) -> Vec<(&'a str, &'a str, u32, u32)> {
     let bytes = html.as_bytes();
     let len = bytes.len();
     let tlen = tag.len();
     let mut out = Vec::new();
     let mut i = 0;
+    let mut lc_pos: usize = 0;
+    let mut lc_line: u32 = 1;
+    let mut lc_col: u32 = 1;
     while i + tlen + 1 < len {
         if bytes[i] == b'<' {
             if bytes.get(i..i + 4) == Some(b"<!--") {
@@ -819,7 +826,9 @@ fn scan_raw_html_tags<'a>(html: &'a str, tag: &str) -> Vec<(&'a str, &'a str, u3
                     if j < len {
                         let open_attrs = &html[after..j];
                         let body_start = j + 1;
-                        let (line, col) = line_col_at(html, body_start);
+                        advance_line_col(html, lc_pos, body_start, &mut lc_line, &mut lc_col);
+                        lc_pos = body_start;
+                        let (line, col) = (lc_line, lc_col);
                         // Find matching closing `</tag` (ASCII CI).
                         let mut k = body_start;
                         let mut close_pos = None;
@@ -851,7 +860,7 @@ fn scan_raw_html_tags<'a>(html: &'a str, tag: &str) -> Vec<(&'a str, &'a str, u3
     out
 }
 
-fn normalize_newlines(s: &str) -> std::borrow::Cow<'_, str> {
+pub(super) fn normalize_newlines(s: &str) -> std::borrow::Cow<'_, str> {
     if s.contains('\r') {
         std::borrow::Cow::Owned(s.replace("\r\n", "\n").replace('\r', "\n"))
     } else {
@@ -897,88 +906,89 @@ impl Page {
             .map(super::net::RetainedResponseBody::to_utf8_text)
     }
 
-    fn init_parser_style_positions(&mut self, raw_html: Option<&str>) {
+    fn init_parser_style_positions(
+        &mut self,
+        sweep_ctx: &mut super::scripts::helpers::ParserClassicSweepCtx,
+    ) {
+        if sweep_ctx.style_pos_inited {
+            return;
+        }
+        let needs_init = self
+            .js
+            .as_mut()
+            .is_some_and(|js| js.has_csp() && !js.is_parser_style_pos_inited());
+        if !needs_init {
+            return;
+        }
+        sweep_ctx.style_pos_inited = true;
+        let raw_html = sweep_ctx
+            .raw_html_ref(|| self.document_raw_html())
+            .map(str::to_string);
         let Some(js) = &mut self.js else {
             return;
         };
-        let mut map_entries = String::new();
-        let mut styled_nids = String::new();
-        if let Some((styles_str, styled_str)) = js.with_dom(|dom| {
-            let mut m_entries = String::new();
-            let mut s_nids = String::new();
-            for nid in dom.descendants(dom.document()) {
-                let Some(node) = dom.get_node(nid) else {
-                    continue;
-                };
-                if node.get_attribute("style").is_some() {
-                    if !s_nids.is_empty() {
-                        s_nids.push(',');
+        let (positions, styled_nids) = js
+            .with_dom(|dom| {
+                let mut positions: Vec<(u32, u32, u32)> = Vec::new();
+                let mut s_nids: Vec<u32> = Vec::new();
+                for nid in dom.descendants(dom.document()) {
+                    let Some(node) = dom.get_node(nid) else {
+                        continue;
+                    };
+                    if node.get_attribute("style").is_some() {
+                        s_nids.push(nid.raw());
                     }
-                    s_nids.push_str(&nid.raw().to_string());
                 }
-            }
-            if let Some(html) = raw_html {
-                let raw_styles = scan_raw_html_tags(html, "style");
-                if !raw_styles.is_empty() {
-                    let dom_styles: Vec<(u32, String)> = dom
-                        .descendants(dom.document())
-                        .into_iter()
-                        .filter_map(|nid| {
-                            let node = dom.get_node(nid)?;
-                            let el = node.as_element()?;
-                            if !el.local.as_str().eq_ignore_ascii_case("style") {
-                                return None;
-                            }
-                            Some((nid.raw(), dom.text_content(nid)))
-                        })
-                        .collect();
-                    let mut used = vec![false; raw_styles.len()];
-                    for (snid, stxt) in dom_styles {
-                        let norm_txt = normalize_newlines(&stxt);
-                        let pos = raw_styles
-                            .iter()
-                            .enumerate()
-                            .find(|(ri, (_, body, _, _))| {
-                                !used[*ri] && normalize_newlines(body) == norm_txt
+                if let Some(html) = raw_html.as_deref() {
+                    let raw_styles = scan_raw_html_tags(html, "style");
+                    if !raw_styles.is_empty() {
+                        let dom_styles: Vec<(u32, String)> = dom
+                            .descendants(dom.document())
+                            .into_iter()
+                            .filter_map(|nid| {
+                                let node = dom.get_node(nid)?;
+                                let el = node.as_element()?;
+                                if !el.local.as_str().eq_ignore_ascii_case("style") {
+                                    return None;
+                                }
+                                Some((nid.raw(), dom.text_content(nid)))
                             })
-                            .map(|(ri, (_, _, l, c))| {
-                                used[ri] = true;
-                                (*l, *c)
-                            });
-                        if let Some((l, c)) = pos {
-                            if !m_entries.is_empty() {
-                                m_entries.push(',');
+                            .collect();
+                        let mut used = vec![false; raw_styles.len()];
+                        for (snid, stxt) in dom_styles {
+                            let norm_txt = normalize_newlines(&stxt);
+                            let pos = raw_styles
+                                .iter()
+                                .enumerate()
+                                .find(|(ri, (_, body, _, _))| {
+                                    !used[*ri] && normalize_newlines(body) == norm_txt
+                                })
+                                .map(|(ri, (_, _, l, c))| {
+                                    used[ri] = true;
+                                    (*l, *c)
+                                });
+                            if let Some((l, c)) = pos {
+                                positions.push((snid, l, c));
                             }
-                            m_entries.push_str(&format!("\"{snid}\":[{l},{c}]"));
                         }
                     }
                 }
-            }
-            (m_entries, s_nids)
-        }) {
-            map_entries = styles_str;
-            styled_nids = styled_str;
+                (positions, s_nids)
+            })
+            .unwrap_or_default();
+        for &(snid, l, c) in &positions {
+            sweep_ctx.style_pos.insert(snid, (l, c));
         }
-        let init_js = format!(
-            "if(!globalThis.__diting_parserStylePosInit){{\
-               globalThis.__diting_parserStylePosInit=true;\
-               globalThis.__diting_parserStylePos={{{map_entries}}};\
-               globalThis.__diting_parserStyledNids=new Set([{styled_nids}]);\
-               globalThis.__diting_flushCspViolations&&__diting_flushCspViolations();\
-             }}"
-        );
-        let _ = js.execute_script("<csp-parser-init>", &init_js);
+        sweep_ctx
+            .parser_styled_nids
+            .extend(styled_nids.iter().copied());
+        js.init_parser_style_positions(&positions, &styled_nids);
     }
 
     pub(super) fn fire_parser_script_event(&mut self, nid: u32, event_name: &str) {
         if let Some(js) = &mut self.js {
-            let _ = js.execute_script(
-                "<script-event>",
-                &format!(
-                    "globalThis.__diting_flushCspViolations&&__diting_flushCspViolations();\
-                     globalThis.__fireParserScriptEvent&&__fireParserScriptEvent({nid},'{event_name}');"
-                ),
-            );
+            let flush = js.has_csp_violations();
+            js.fire_parser_script_event(nid, event_name, flush);
         }
     }
 
@@ -994,25 +1004,24 @@ impl Page {
         sec: ClassicScriptSecurity<'_>,
         fetched: &mut HashMap<usize, (String, String, diting_net::Response)>,
         intercept_ids: &HashMap<usize, String>,
+        sweep_ctx: &mut super::scripts::helpers::ParserClassicSweepCtx,
     ) {
-        let raw_html = self.document_raw_html();
-        self.init_parser_style_positions(raw_html.as_deref());
+        self.init_parser_style_positions(sweep_ctx);
         if ceiling > 0 || nid > 0 {
             if let Some(js) = &mut self.js {
-                let sweep = if nid > 0 {
-                    format!(
-                        "globalThis.__diting_flushCspViolations&&__diting_flushCspViolations();\
-                         globalThis.__diting_sweepParserCsp&&__diting_sweepParserCsp({nid});"
-                    )
-                } else {
-                    String::new()
-                };
-                let set_ceil = if ceiling > 0 {
-                    format!("globalThis.__parserScriptCeiling={ceiling};")
-                } else {
-                    String::new()
-                };
-                let _ = js.execute_script("<csp-parser-sweep>", &format!("{set_ceil}{sweep}"));
+                if ceiling > 0 {
+                    js.set_global_i32("__parserScriptCeiling", ceiling as i32);
+                }
+                if nid > 0 && js.has_csp() {
+                    js.sweep_parser_csp_incremental(
+                        nid,
+                        &sweep_ctx.style_pos,
+                        &sweep_ctx.parser_styled_nids,
+                        &mut sweep_ctx.swept_nids,
+                        &mut sweep_ctx.done_link_nids,
+                        &mut sweep_ctx.checked_style_urls,
+                    );
+                }
             }
         }
         if is_external {
@@ -1111,7 +1120,10 @@ impl Page {
                     self.fire_parser_script_event(nid, "error");
                     return;
                 }
-                if sec.nonce.is_some() {
+                if sec.nonce.is_some() && self.js.as_ref().is_some_and(|js| js.has_csp()) {
+                    let raw_html = sweep_ctx
+                        .raw_html_ref(|| self.document_raw_html())
+                        .map(str::to_string);
                     let non_nonceable = self
                         .js
                         .as_ref()
@@ -1186,23 +1198,12 @@ impl Page {
                 }
                 if let Some(js) = &mut self.js {
                     js.set_current_script(nid);
-                    let _ = js.execute_script(
-                        "<current-script>",
-                        &format!("globalThis.__parserScriptCeiling={ceiling};"),
-                    );
+                    js.set_global_i32("__parserScriptCeiling", ceiling as i32);
                     let script_t0 = std::time::Instant::now();
                     if let Err(e) = js.execute_script_guarded(&url, &code) {
                         tracing::warn!("Script error ({}): {}", url, e);
                         let msg = e.strip_prefix("JS error: ").unwrap_or(&e);
-                        if let (Ok(m), Ok(s)) = (
-                            serde_json::to_string(msg),
-                            serde_json::to_string(url.as_str()),
-                        ) {
-                            let _ = js.execute_script(
-                                "<window-error>",
-                                &format!("globalThis.__diting_reportUncaught({m}, {s}, 0, null);"),
-                            );
-                        }
+                        js.report_uncaught_error(msg, url.as_str());
                     }
                     let exec_ms = script_t0.elapsed().as_millis();
                     if exec_ms >= 100 {
@@ -1218,72 +1219,47 @@ impl Page {
             }
         } else if !inline_code.is_empty() {
             let doc_url = self.url_string();
+            if !sweep_ctx.inline_script_meta_inited {
+                let raw_loader = || self.document_raw_html();
+                if !sweep_ctx.raw_html_loaded {
+                    sweep_ctx.raw_html_loaded = true;
+                    sweep_ctx.raw_html = raw_loader();
+                }
+                if let Some(js) = &self.js {
+                    js.with_dom(|dom| {
+                        sweep_ctx.ensure_inline_script_meta(dom, || None);
+                    });
+                }
+            }
             if let Some(js) = &mut self.js {
-                let norm_code = normalize_newlines(inline_code);
-                let occ_idx = js
-                    .with_dom(|dom| {
-                        let mut count = 0usize;
-                        for cand in dom.descendants(dom.document()) {
-                            if cand.raw() == nid {
-                                break;
-                            }
-                            let Some(node) = dom.get_node(cand) else {
-                                continue;
-                            };
-                            let Some(el) = node.as_element() else {
-                                continue;
-                            };
-                            if el.local.as_str().eq_ignore_ascii_case("script")
-                                && node.get_attribute("src").is_none()
-                                && normalize_newlines(&dom.text_content(cand)) == norm_code
-                            {
-                                count += 1;
-                            }
-                        }
-                        count
-                    })
-                    .unwrap_or(0);
-                let html_match = raw_html.as_deref().and_then(|html| {
-                    let mut seen = 0usize;
-                    for (open_attrs, body, line, col) in scan_raw_html_tags(html, "script") {
-                        if normalize_newlines(body) == norm_code {
-                            if seen == occ_idx {
-                                return Some((
-                                    open_tag_has_duplicate_or_unsafe_attr(open_attrs),
-                                    line,
-                                    col,
-                                ));
-                            }
-                            seen += 1;
-                        }
-                    }
-                    None
-                });
-                let (tag_non_nonceable, html_line, html_col) = html_match.unwrap_or((false, 0, 0));
-                let dom_non_nonceable = js
-                    .with_dom(|dom| dom_node_has_unsafe_nonce_attr(dom, nid))
-                    .unwrap_or(false);
+                let has_csp = js.has_csp();
+                let (tag_unsafe, html_line, html_col) = sweep_ctx
+                    .inline_script_meta
+                    .get(&nid)
+                    .copied()
+                    .unwrap_or((false, 0, 0));
+                let tag_non_nonceable = has_csp && tag_unsafe;
+                let dom_non_nonceable = has_csp
+                    && js
+                        .with_dom(|dom| dom_node_has_unsafe_nonce_attr(dom, nid))
+                        .unwrap_or(false);
                 let eff_nonce = if tag_non_nonceable || dom_non_nonceable {
                     None
                 } else {
                     sec.nonce
                 };
-                if !js.csp_allows_inline_script(inline_code, eff_nonce) {
-                    tracing::info!("Blocked inline script [nid {}] by CSP", nid);
-                    let _ = js.execute_script(
-                        "<csp-flush>",
-                        &format!(
-                            "globalThis.__diting_flushCspViolations&&__diting_flushCspViolations({nid},{html_line},{html_col});"
-                        ),
-                    );
-                    return;
+                if has_csp {
+                    if !js.csp_allows_inline_script(inline_code, eff_nonce) {
+                        tracing::info!("Blocked inline script [nid {}] by CSP", nid);
+                        if js.has_csp_violations() {
+                            js.flush_csp_violations(Some(nid), html_line, html_col);
+                        }
+                        return;
+                    }
+                    if js.has_csp_violations() {
+                        js.flush_csp_violations(Some(nid), html_line, html_col);
+                    }
                 }
-                let _ = js.execute_script(
-                    "<csp-flush>",
-                    &format!(
-                        "globalThis.__diting_flushCspViolations&&__diting_flushCspViolations({nid},{html_line},{html_col});"
-                    ),
-                );
                 let (sig_attr, dom_integrity) = js
                     .with_dom(|dom| {
                         let node = dom.get_node(diting_dom::NodeId(nid))?;
@@ -1313,10 +1289,7 @@ impl Page {
                     nid
                 );
                 js.set_current_script(nid);
-                let _ = js.execute_script(
-                    "<current-script>",
-                    &format!("globalThis.__parserScriptCeiling={ceiling};"),
-                );
+                js.set_global_i32("__parserScriptCeiling", ceiling as i32);
                 let inline_t0 = std::time::Instant::now();
                 let exec_source: std::borrow::Cow<'_, str> = if html_line > 1
                     || (html_line == 1
@@ -1344,20 +1317,8 @@ impl Page {
                 let script_name_buf;
                 let exec_name = if let Some(n) = pushed_nonce {
                     script_name_buf = format!("{doc_url}#inline-{nid}");
-                    if let (Ok(bj), Ok(nj), Ok(rj), Ok(pj)) = (
-                        serde_json::to_string(doc_url.as_str()),
-                        serde_json::to_string(n),
-                        serde_json::to_string(script_name_buf.as_str()),
-                        serde_json::to_string(&format!("{doc_url}\0{n}")),
-                    ) {
-                        let _ = js.execute_script(
-                            "<script-ctx>",
-                            &format!(
-                                "globalThis._OPS&&(_OPS.op_dom('script_ctx_push',{bj},{nj}),\
-                                 _OPS.op_dom('script_ctx_reg',{rj},{pj}));"
-                            ),
-                        );
-                    }
+                    js.push_script_ctx(&doc_url, n);
+                    js.register_script_ctx(&script_name_buf, &doc_url, n);
                     script_name_buf.as_str()
                 } else {
                     "<inline>"
@@ -1365,21 +1326,10 @@ impl Page {
                 if let Err(e) = js.execute_script_guarded(exec_name, &exec_source) {
                     tracing::warn!("Inline script error: {}", e);
                     let msg = e.strip_prefix("JS error: ").unwrap_or(&e);
-                    if let (Ok(m), Ok(s)) = (
-                        serde_json::to_string(msg),
-                        serde_json::to_string(doc_url.as_str()),
-                    ) {
-                        let _ = js.execute_script(
-                            "<window-error>",
-                            &format!("globalThis.__diting_reportUncaught({m}, {s}, 0, null);"),
-                        );
-                    }
+                    js.report_uncaught_error(msg, doc_url.as_str());
                 }
                 if pushed_nonce.is_some() {
-                    let _ = js.execute_script(
-                        "<script-ctx>",
-                        "globalThis._OPS&&_OPS.op_dom('script_ctx_pop','','');",
-                    );
+                    js.pop_script_ctx();
                 }
                 let inline_ms = inline_t0.elapsed().as_millis();
                 if inline_ms >= 100 {
