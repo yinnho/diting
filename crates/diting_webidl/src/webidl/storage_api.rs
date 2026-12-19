@@ -7,8 +7,7 @@ use super::convert::{
 use super::dom_shims_d1c::install_hidden_val;
 use super::finalize::obj_helpers;
 use super::finalize_window::{
-    alloc_patch_slot, define_accessor, make_native_fn, new_weak_map, read_patch_slot, wm_get,
-    wm_set, RawCb,
+    alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, RawCb,
 };
 use super::storage_partition_d1p::{
     check_win_storage_access, storage_backing_owner, storage_ctx_array, storage_notify,
@@ -21,6 +20,9 @@ use super::value_families::{
 use v8::{Local, Name};
 
 const STORAGE_QUOTA_BYTES: usize = 5 * 1024 * 1024;
+const PRIV_STOR_BACKING: &[u8] = b"diting#stor_backing";
+const PRIV_STOR_EV: &[u8] = b"diting#stor_ev";
+const PRIV_STOR_WIN_CACHE: &[u8] = b"diting#stor_win_cache";
 
 crate::webidl::v8_util::ext_refs!(=>
     cb_storage_illegal_ctor, cb_storage_len_get, cb_storage_clear, cb_storage_get_item,
@@ -321,11 +323,9 @@ fn storage_clear_inner(scope: &mut v8::PinScope<'_, '_>, backing: Local<v8::Arra
 
 fn lookup_storage_backing<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    data_slot: Local<'_, v8::Value>,
     this: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Array>> {
-    let wm = as_obj(read_patch_slot(scope, data_slot)?)?;
-    as_arr(wm_get(scope, wm, this.into())?)
+    priv_get(scope, this, PRIV_STOR_BACKING).and_then(as_arr)
 }
 
 webidl_cb!(fn cb_storage_illegal_ctor(scope, args) {
@@ -338,7 +338,7 @@ webidl_cb!(fn cb_storage_illegal_ctor(scope, args) {
 });
 
 webidl_cb!(fn cb_storage_len_get(scope, args, mut rv) {
-    let Some(backing) = lookup_storage_backing(scope, args.data(), args.this()) else {
+    let Some(backing) = lookup_storage_backing(scope, args.this()) else {
         illegal_invocation(scope);
         return;
     };
@@ -351,7 +351,7 @@ webidl_cb!(fn cb_storage_len_get(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_storage_clear(scope, args) {
-    let Some(backing) = lookup_storage_backing(scope, args.data(), args.this()) else {
+    let Some(backing) = lookup_storage_backing(scope, args.this()) else {
         illegal_invocation(scope);
         return;
     };
@@ -359,7 +359,7 @@ webidl_cb!(fn cb_storage_clear(scope, args) {
 });
 
 webidl_cb!(fn cb_storage_get_item(scope, args, mut rv) {
-    let Some(backing) = lookup_storage_backing(scope, args.data(), args.this()) else {
+    let Some(backing) = lookup_storage_backing(scope, args.this()) else {
         illegal_invocation(scope);
         return;
     };
@@ -374,7 +374,7 @@ webidl_cb!(fn cb_storage_get_item(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_storage_key(scope, args, mut rv) {
-    let Some(backing) = lookup_storage_backing(scope, args.data(), args.this()) else {
+    let Some(backing) = lookup_storage_backing(scope, args.this()) else {
         illegal_invocation(scope);
         return;
     };
@@ -402,7 +402,7 @@ webidl_cb!(fn cb_storage_key(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_storage_remove_item(scope, args) {
-    let Some(backing) = lookup_storage_backing(scope, args.data(), args.this()) else {
+    let Some(backing) = lookup_storage_backing(scope, args.this()) else {
         illegal_invocation(scope);
         return;
     };
@@ -417,7 +417,7 @@ webidl_cb!(fn cb_storage_remove_item(scope, args) {
 });
 
 webidl_cb!(fn cb_storage_set_item(scope, args) {
-    let Some(backing) = lookup_storage_backing(scope, args.data(), args.this()) else {
+    let Some(backing) = lookup_storage_backing(scope, args.this()) else {
         illegal_invocation(scope);
         return;
     };
@@ -437,7 +437,8 @@ webidl_cb!(fn cb_storage_set_item(scope, args) {
 // --- Storage Proxy traps ---
 
 use super::v8_util::{
-    as_arr, as_map, as_obj, idx_map, idx_obj, idx_str, idx_u32, istr, reflect_call, webidl_cb,
+    as_arr, as_map, as_obj, idx_map, idx_obj, idx_str, istr, priv_get, priv_has_val, priv_set,
+    priv_set_val, reflect_call, webidl_cb,
 };
 
 fn is_named_storage_prop(
@@ -673,14 +674,8 @@ webidl_cb!(fn cb_storage_proxy_ownkeys(scope, args, mut rv) {
 
 // --- StorageEvent ---
 
-fn is_storage_obj(
-    scope: &mut v8::PinScope<'_, '_>,
-    storage_wm: Local<v8::Object>,
-    v: Local<v8::Value>,
-) -> bool {
-    (v.is_object() || v.is_function())
-        && !v.is_null()
-        && wm_get(scope, storage_wm, v).is_some_and(|x| !x.is_undefined())
+fn is_storage_obj(scope: &mut v8::PinScope<'_, '_>, v: Local<v8::Value>) -> bool {
+    priv_has_val(scope, v, PRIV_STOR_BACKING)
 }
 
 webidl_cb!(fn cb_storage_ev_ctor(scope, args, mut rv) {
@@ -688,12 +683,6 @@ webidl_cb!(fn cb_storage_ev_ctor(scope, args, mut rv) {
     if !require_new(scope, &args, CTX) || !require_args(scope, args.length(), 1, CTX) {
         return;
     }
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let (Some(ev_wm), Some(storage_wm)) = (idx_obj(scope, data, 0), idx_obj(scope, data, 1)) else {
-        return;
-    };
     let Some(type_s) = dom_string(scope, args.get(0), CTX) else {
         return;
     };
@@ -743,7 +732,7 @@ webidl_cb!(fn cb_storage_ev_ctor(scope, args, mut rv) {
             return;
         };
         if !raw_a.is_null_or_undefined() {
-            if !is_storage_obj(scope, storage_wm, raw_a) {
+            if !is_storage_obj(scope, raw_a) {
                 fail(
                     scope,
                     "Failed to convert value to 'Storage'.",
@@ -772,21 +761,13 @@ webidl_cb!(fn cb_storage_ev_ctor(scope, args, mut rv) {
     vals.set_index(scope, 2, new_v);
     vals.set_index(scope, 3, url_v);
     vals.set_index(scope, 4, area_v);
-    wm_set(scope, ev_wm, self_v, vals.into());
+    priv_set_val(scope, self_v, PRIV_STOR_EV, vals.into());
     rv.set(self_v);
 });
 
 webidl_cb!(fn cb_storage_ev_get(scope, args, mut rv) {
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(ev_wm) = idx_obj(scope, data, 0) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let idx = idx_u32(scope, data, 1).unwrap_or(0);
-    let Some(vals) = wm_get(scope, ev_wm, args.this().into()).and_then(as_arr) else {
+    let idx = args.data().uint32_value(scope).unwrap_or(0);
+    let Some(vals) = priv_get(scope, args.this(), PRIV_STOR_EV).and_then(as_arr) else {
         illegal_invocation(scope);
         return;
     };
@@ -796,16 +777,8 @@ webidl_cb!(fn cb_storage_ev_get(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_storage_ev_init(scope, args) {
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let (Some(ev_wm), Some(storage_wm)) = (idx_obj(scope, data, 0), idx_obj(scope, data, 1)) else {
-        illegal_invocation(scope);
-        return;
-    };
     let this = args.this();
-    let Some(vals) = wm_get(scope, ev_wm, this.into()).and_then(as_arr) else {
+    let Some(vals) = priv_get(scope, this, PRIV_STOR_EV).and_then(as_arr) else {
         illegal_invocation(scope);
         return;
     };
@@ -842,7 +815,7 @@ webidl_cb!(fn cb_storage_ev_init(scope, args) {
         null_v
     } else {
         let raw = args.get(7);
-        if !is_storage_obj(scope, storage_wm, raw) {
+        if !is_storage_obj(scope, raw) {
             fail(scope, "parameter 8 is not of type 'Storage'.", Some(CTX));
             return;
         }
@@ -863,7 +836,6 @@ fn create_storage_proxy<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     proto: Local<'_, v8::Object>,
-    storage_wm: Local<'_, v8::Object>,
     persistent: bool,
     owner_win: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
@@ -873,6 +845,7 @@ fn create_storage_proxy<'s>(
     backing.set_index(scope, 0, v8::Boolean::new(scope, persistent).into());
     backing.set_index(scope, 1, data.into());
     backing.set_index(scope, 2, owner_win.into());
+    priv_set(scope, target, PRIV_STOR_BACKING, backing.into());
     let hide_k = istr(scope, b"__ditingWinSlotHide");
     let post_snapshot = global
         .has_own_property(scope, hide_k.into())
@@ -900,9 +873,7 @@ fn create_storage_proxy<'s>(
         }
     }
     let proxy = super::dispatch::new_platform_proxy(scope, target, handler)?;
-    let proxy_obj: Local<v8::Object> = proxy.into();
-    wm_set(scope, storage_wm, proxy_obj.into(), backing.into());
-    Some(proxy_obj)
+    Some(proxy.into())
 }
 
 webidl_cb!(fn cb_win_storage_get(scope, global, args, mut rv) {
@@ -947,22 +918,18 @@ webidl_cb!(fn cb_win_storage_get(scope, global, args, mut rv) {
     let Some(ctx) = storage_ctx_array(scope, global) else {
         return;
     };
-    let (Some(sp), Some(storage_wm), Some(win_cache_wm)) = (
-        idx_obj(scope, ctx, 0),
-        idx_obj(scope, ctx, 1),
-        idx_obj(scope, ctx, 4),
-    ) else {
+    let Some(sp) = idx_obj(scope, ctx, 0) else {
         return;
     };
 
     let cache_tag = win_storage_identity(scope, global, target_win)
         .map(|(_, sk)| sk)
         .unwrap_or_else(|| "about:blank".to_string());
-    let cache_entry = match wm_get(scope, win_cache_wm, target_win.into()).and_then(as_arr) {
+    let cache_entry = match priv_get(scope, target_win, PRIV_STOR_WIN_CACHE).and_then(as_arr) {
         Some(arr) => arr,
         None => {
             let arr = v8::Array::new(scope, 4);
-            wm_set(scope, win_cache_wm, target_win.into(), arr.into());
+            priv_set(scope, target_win, PRIV_STOR_WIN_CACHE, arr.into());
             arr
         }
     };
@@ -983,8 +950,7 @@ webidl_cb!(fn cb_win_storage_get(scope, global, args, mut rv) {
         }
     }
 
-    if let Some(proxy) = create_storage_proxy(scope, global, sp, storage_wm, persistent, target_win)
-    {
+    if let Some(proxy) = create_storage_proxy(scope, global, sp, persistent, target_win) {
         let tag_v = v8::String::new(scope, &cache_tag).unwrap();
         cache_entry.set_index(scope, tag_idx, tag_v.into());
         cache_entry.set_index(scope, proxy_idx, proxy.into());
@@ -1015,91 +981,62 @@ pub fn install_storage_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
         return;
     };
     // --- Storage + StorageEvent + localStorage / sessionStorage ---
-    if let (Some(storage_wm), Some(ev_wm), Some(win_cache_wm)) = (
-        new_weak_map(scope, global),
-        new_weak_map(scope, global),
-        new_weak_map(scope, global),
+    if let Some((ctor_obj, sp)) =
+        build_iface(scope, global, "Storage", 0, cb_storage_illegal_ctor, None)
+    {
+        if let Some(gf) = make_native_fn(scope, cb_storage_len_get, "get length", 0, None) {
+            let lk: Local<Name> = istr(scope, b"length").into();
+            define_accessor(scope, &h, sp, lk, Some(gf), None, true, true);
+        }
+        define_method_on(scope, sp, "clear", 0, cb_storage_clear, None);
+        define_method_on(scope, sp, "getItem", 1, cb_storage_get_item, None);
+        define_method_on(scope, sp, "key", 1, cb_storage_key, None);
+        define_method_on(scope, sp, "removeItem", 1, cb_storage_remove_item, None);
+        define_method_on(scope, sp, "setItem", 2, cb_storage_set_item, None);
+        seal_iface(scope, ctor_obj, sp);
+
+        let local_areas = v8::Map::new(scope);
+        let sess_areas = v8::Map::new(scope);
+        let local_epochs = v8::Map::new(scope);
+        let nul: Local<v8::Value> = v8::null(scope).into();
+        let ctx = v8::Array::new(scope, 6);
+        ctx.set_index(scope, 0, sp.into());
+        ctx.set_index(scope, 1, nul);
+        ctx.set_index(scope, 2, local_areas.into());
+        ctx.set_index(scope, 3, sess_areas.into());
+        ctx.set_index(scope, 4, nul);
+        ctx.set_index(scope, 5, local_epochs.into());
+        install_hidden_val(scope, global, "__diting_storageCtx", ctx.into());
+
+        install_window_storage_accessors(scope, global, global);
+    }
+
+    if let Some((ctor_obj, ep)) = build_sub_iface(
+        scope,
+        global,
+        "StorageEvent",
+        1,
+        "Event",
+        cb_storage_ev_ctor,
+        None,
     ) {
-        let swm_slot = alloc_patch_slot(scope, global, storage_wm.into());
-        if let Some((ctor_obj, sp)) =
-            build_iface(scope, global, "Storage", 0, cb_storage_illegal_ctor, None)
+        for (i, field) in ["key", "oldValue", "newValue", "url", "storageArea"]
+            .iter()
+            .enumerate()
         {
-            if let Some(gf) =
-                make_native_fn(scope, cb_storage_len_get, "get length", 0, Some(swm_slot))
-            {
-                let lk: Local<Name> = istr(scope, b"length").into();
-                define_accessor(scope, &h, sp, lk, Some(gf), None, true, true);
-            }
-            define_method_on(scope, sp, "clear", 0, cb_storage_clear, Some(swm_slot));
-            define_method_on(scope, sp, "getItem", 1, cb_storage_get_item, Some(swm_slot));
-            define_method_on(scope, sp, "key", 1, cb_storage_key, Some(swm_slot));
-            define_method_on(
+            let iv: Local<v8::Value> = v8::Integer::new(scope, i as i32).into();
+            if let Some(gf) = make_native_fn(
                 scope,
-                sp,
-                "removeItem",
-                1,
-                cb_storage_remove_item,
-                Some(swm_slot),
-            );
-            define_method_on(scope, sp, "setItem", 2, cb_storage_set_item, Some(swm_slot));
-            seal_iface(scope, ctor_obj, sp);
-
-            let local_areas = v8::Map::new(scope);
-            let sess_areas = v8::Map::new(scope);
-            let local_epochs = v8::Map::new(scope);
-            let ctx = v8::Array::new(scope, 6);
-            ctx.set_index(scope, 0, sp.into());
-            ctx.set_index(scope, 1, storage_wm.into());
-            ctx.set_index(scope, 2, local_areas.into());
-            ctx.set_index(scope, 3, sess_areas.into());
-            ctx.set_index(scope, 4, win_cache_wm.into());
-            ctx.set_index(scope, 5, local_epochs.into());
-            install_hidden_val(scope, global, "__diting_storageCtx", ctx.into());
-
-            install_window_storage_accessors(scope, global, global);
-        }
-
-        let ev_pair = v8::Array::new(scope, 2);
-        ev_pair.set_index(scope, 0, ev_wm.into());
-        ev_pair.set_index(scope, 1, storage_wm.into());
-        let ev_pair_slot = alloc_patch_slot(scope, global, ev_pair.into());
-        if let Some((ctor_obj, ep)) = build_sub_iface(
-            scope,
-            global,
-            "StorageEvent",
-            1,
-            "Event",
-            cb_storage_ev_ctor,
-            Some(ev_pair_slot),
-        ) {
-            for (i, field) in ["key", "oldValue", "newValue", "url", "storageArea"]
-                .iter()
-                .enumerate()
-            {
-                let pair = v8::Array::new(scope, 2);
-                pair.set_index(scope, 0, ev_wm.into());
-                pair.set_index(scope, 1, v8::Integer::new(scope, i as i32).into());
-                let slot = alloc_patch_slot(scope, global, pair.into());
-                if let Some(gf) = make_native_fn(
-                    scope,
-                    cb_storage_ev_get,
-                    &format!("get {field}"),
-                    0,
-                    Some(slot),
-                ) {
-                    let fk: Local<Name> = v8::String::new(scope, field).unwrap().into();
-                    define_accessor(scope, &h, ep, fk, Some(gf), None, true, true);
-                }
+                cb_storage_ev_get,
+                &format!("get {field}"),
+                0,
+                Some(iv),
+            ) {
+                let fk: Local<Name> = v8::String::new(scope, field).unwrap().into();
+                define_accessor(scope, &h, ep, fk, Some(gf), None, true, true);
             }
-            define_method_on(
-                scope,
-                ep,
-                "initStorageEvent",
-                1,
-                cb_storage_ev_init,
-                Some(ev_pair_slot),
-            );
-            seal_iface(scope, ctor_obj, ep);
         }
+        define_method_on(scope, ep, "initStorageEvent", 1, cb_storage_ev_init, None);
+        seal_iface(scope, ctor_obj, ep);
     }
 }

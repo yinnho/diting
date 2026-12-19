@@ -519,12 +519,12 @@ webidl_cb!(fn cb_eh_parent(scope, args, mut rv) {
     let ev = args.get(1);
     let orig_target = args.get(2);
 
-    if let Some(hop) = prop_obj(scope, global, "__diting_etParents") {
-        if let Some(p) = call_method(scope, hop, "get", &[target]) {
-            if p.boolean_value(scope) {
-                rv.set(p);
-                return;
-            }
+    if let Some(p) =
+        super::v8_util::priv_get_val(scope, target, super::idb_keys_d1p::PRIV_ET_PARENT)
+    {
+        if p.boolean_value(scope) {
+            rv.set(p);
+            return;
         }
     }
     let Some(arr) = read_arr(scope, global, slot) else {

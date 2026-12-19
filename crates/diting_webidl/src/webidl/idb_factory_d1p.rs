@@ -3,13 +3,12 @@
 use v8::{Local, PropertyAttribute};
 
 use super::blob_form_d1e::{get_prop, set_prop, v8_str};
-use super::finalize_window::{wm_get, wm_set};
 use super::idb_cursor_d1p::install_idb_cursors;
 use super::idb_db_index_d1p::install_idb_db_and_index;
 use super::idb_keys_d1p::{
-    cb_idb_illegal_ctor, def_pub_method, idb_argc, idb_cmp, idb_err, idb_st, idb_valid_key_checked,
-    idb_wm, install_idb_state, js_to_string, mint_proto_obj, throw_idb_ex, throw_type_err,
-    IDB_KEYERR, MAP_REGISTRY, WM_DB, WM_FA, WM_RQ, WM_TX,
+    cb_idb_illegal_ctor, def_pub_method, idb_argc, idb_cmp, idb_err, idb_get_obj, idb_has, idb_set,
+    idb_st, idb_valid_key_checked, install_idb_state, js_to_string, mint_proto_obj, throw_idb_ex,
+    throw_type_err, IDB_KEYERR, MAP_REGISTRY, WM_DB, WM_FA, WM_RQ, WM_TX,
 };
 use super::idb_range_d1p::{
     enqueue_mt, idb_drain, idb_err_event, idb_fire, idb_live_conns, idb_new_event, idb_park,
@@ -203,10 +202,7 @@ fn start_upgrade_impl(
     let Some(vtx) = idb_new_tx(scope, global, rec, db, &[], "versionchange", "default") else {
         return;
     };
-    let Some(vt) = idb_wm(scope, global, WM_TX)
-        .and_then(|wm| wm_get(scope, wm, vtx.into()))
-        .and_then(as_obj)
-    else {
+    let Some(vt) = idb_get_obj(scope, WM_TX, vtx.into()) else {
         return;
     };
     set_prop(scope, d, "vtx", vtx.into());
@@ -292,9 +288,7 @@ webidl_cb!(fn cb_fa_open_mt(scope, args) {
     let nm = nm_v.to_rust_string_lossy(scope);
     let (Some(rec), Some(rs)) = (
         idb_record(scope, global, &nm),
-        idb_wm(scope, global, WM_RQ)
-            .and_then(|wm| wm_get(scope, wm, req.into()))
-            .and_then(as_obj),
+        idb_get_obj(scope, WM_RQ, req.into()),
     ) else {
         return;
     };
@@ -328,10 +322,7 @@ webidl_cb!(fn cb_fa_open_mt(scope, args) {
         return;
     }
 
-    let (Some(db), Some(db_wm)) = (
-        mint_idb_et(scope, global, "IDBDatabase"),
-        idb_wm(scope, global, WM_DB),
-    ) else {
+    let Some(db) = mint_idb_et(scope, global, "IDBDatabase") else {
         return;
     };
     let d = v8::Object::new(scope);
@@ -342,7 +333,7 @@ webidl_cb!(fn cb_fa_open_mt(scope, args) {
     set_prop_bool(scope, d, "closed", false);
     set_prop(scope, d, "vtx", nul.into());
     set_prop(scope, d, "h", h.into());
-    wm_set(scope, db_wm, db.into(), d.into());
+    idb_set(scope, WM_DB, db, d.into());
 
     if tv > current {
         let up_ctx = v8::Array::new(scope, 7);
@@ -386,13 +377,10 @@ webidl_cb!(fn cb_fa_open_mt(scope, args) {
 
 fn factory_gate(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     self_val: Local<'_, v8::Value>,
 ) -> bool {
-    if idb_wm(scope, global, WM_FA)
-        .and_then(|wm| wm_get(scope, wm, self_val))
-        .is_none_or(|v| v.is_undefined())
-    {
+    if !idb_has(scope, WM_FA, self_val) {
         throw_type_err(scope, "Illegal invocation");
         return false;
     }
@@ -457,9 +445,7 @@ webidl_cb!(fn cb_fa_delete_mt(scope, args) {
     let nm = nm_v.to_rust_string_lossy(scope);
     let (Some(rec), Some(rs)) = (
         idb_record(scope, global, &nm),
-        idb_wm(scope, global, WM_RQ)
-            .and_then(|wm| wm_get(scope, wm, req.into()))
-            .and_then(as_obj),
+        idb_get_obj(scope, WM_RQ, req.into()),
     ) else {
         return;
     };
@@ -545,10 +531,7 @@ webidl_cb!(fn cb_fa_delete_db(scope, global, args, mut rv) {
 });
 
 webidl_cb!(fn cb_fa_databases(scope, global, args, mut rv) {
-    if idb_wm(scope, global, WM_FA)
-        .and_then(|wm| wm_get(scope, wm, args.this().into()))
-        .is_none_or(|v| v.is_undefined())
-    {
+    if !idb_has(scope, WM_FA, args.this().into()) {
         if let Some(res) = v8::PromiseResolver::new(scope) {
             let msg = v8_str(scope, "Illegal invocation");
             let err = v8::Exception::type_error(scope, msg);
@@ -661,12 +644,9 @@ pub fn install_indexeddb(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
         );
         seal_iface(scope, fa_ctor, fa_p);
 
-        if let (Some(factory), Some(fa_wm)) = (
-            mint_proto_obj(scope, global, "IDBFactory"),
-            idb_wm(scope, global, WM_FA),
-        ) {
+        if let Some(factory) = mint_proto_obj(scope, global, "IDBFactory") {
             let tru = v8::Boolean::new(scope, true);
-            wm_set(scope, fa_wm, factory.into(), tru.into());
+            idb_set(scope, WM_FA, factory, tru.into());
             set_prop(scope, global, "indexedDB", factory.into());
         }
     }

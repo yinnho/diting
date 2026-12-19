@@ -4,15 +4,15 @@ use v8::{Local, PropertyAttribute, ReturnValue};
 
 use super::audio_nodes_d1n::def_acc_on;
 use super::blob_form_d1e::{get_prop, set_prop, v8_str};
-use super::finalize_window::{make_native_fn, wm_get, RawCb};
+use super::finalize_window::{make_native_fn, RawCb};
 use super::idb_cursor_d1p::{
     idb_check_unique, idb_list, idb_open_cursor, idb_query_args, idb_rows,
 };
 use super::idb_keys_d1p::{
     cb_idb_illegal_ctor, def_pub_method, idb_argc, idb_brand, idb_can_inject, idb_clone_key,
-    idb_enc, idb_enum, idb_extract_checked, idb_inject, idb_str_list, idb_valid_key_checked,
-    idb_valid_path, idb_wm, js_to_string, js_to_v8_string, throw_idb_err, throw_idb_ex, IDB_DIRS,
-    IDB_KEYERR, WM_IX, WM_OS, WM_TX,
+    idb_enc, idb_enum, idb_extract_checked, idb_get_obj, idb_inject, idb_str_list,
+    idb_valid_key_checked, idb_valid_path, js_to_string, js_to_v8_string, throw_idb_err,
+    throw_idb_ex, IDB_DIRS, IDB_KEYERR, WM_IX, WM_OS, WM_TX,
 };
 use super::idb_range_d1p::{has_array_cycle, idb_clone, idb_in_range, idb_mk_record, idb_to_range};
 use super::idb_tx_d1p::{idb_index_inst, idb_new_req, idb_queue, idb_snap, push_meta_undo};
@@ -45,9 +45,7 @@ fn idb_os<'s>(
 )> {
     let s = idb_brand(scope, global, WM_OS, self_val)?;
     let tx = prop_obj(scope, s, "tx")?;
-    let t = idb_wm(scope, global, WM_TX)
-        .and_then(|wm| wm_get(scope, wm, tx.into()))
-        .and_then(as_obj)?;
+    let t = idb_get_obj(scope, WM_TX, tx.into())?;
     if prop_bool(scope, s, "deleted") {
         throw_idb_ex(
             scope,
@@ -95,10 +93,7 @@ webidl_cb!(fn cb_os_name_set(scope, global, args) {
     let (Some(tx), Some(srec)) = (get_prop(scope, s, "tx"), prop_obj(scope, s, "srec")) else {
         return;
     };
-    let Some(t) = idb_wm(scope, global, WM_TX)
-        .and_then(|wm| wm_get(scope, wm, tx))
-        .and_then(as_obj)
-    else {
+    let Some(t) = idb_get_obj(scope, WM_TX, tx) else {
         return;
     };
     if !get_prop(scope, t, "mode").is_some_and(|v| v.to_rust_string_lossy(scope) == "versionchange")
@@ -788,8 +783,7 @@ webidl_cb!(fn cb_os_index(scope, args, mut rv) {
         return;
     }
     let tx_done = get_prop(scope, s, "tx")
-        .and_then(|tx| idb_wm(scope, global, WM_TX).and_then(|wm| wm_get(scope, wm, tx)))
-        .and_then(as_obj)
+        .and_then(|tx| idb_get_obj(scope, WM_TX, tx))
         .is_some_and(|t| {
             prop_bool(scope, t, "done")
                 || prop_bool(scope, t, "aborted")
@@ -864,10 +858,7 @@ webidl_cb!(fn cb_os_create_index(scope, args, mut rv) {
     let Some(s) = idb_brand(scope, global, WM_OS, args.this().into()) else {
         return;
     };
-    let Some(t) = get_prop(scope, s, "tx")
-        .and_then(|tx| idb_wm(scope, global, WM_TX).and_then(|wm| wm_get(scope, wm, tx)))
-        .and_then(as_obj)
-    else {
+    let Some(t) = get_prop(scope, s, "tx").and_then(|tx| idb_get_obj(scope, WM_TX, tx)) else {
         return;
     };
     if !get_prop(scope, t, "mode").is_some_and(|v| v.to_rust_string_lossy(scope) == "versionchange")
@@ -1001,9 +992,7 @@ webidl_cb!(fn cb_os_create_index(scope, args, mut rv) {
     let _ = ixs.set(scope, nv.into(), irec.into());
 
     let inst_opt = idb_index_inst(scope, global, args.this(), irec);
-    let ix_bag = inst_opt
-        .and_then(|inst| idb_wm(scope, global, WM_IX).and_then(|wm| wm_get(scope, wm, inst.into())))
-        .and_then(as_obj);
+    let ix_bag = inst_opt.and_then(|inst| idb_get_obj(scope, WM_IX, inst.into()));
     if let Some(bag) = ix_bag {
         set_prop_bool(scope, bag, "createdInTx", true);
     }
@@ -1038,10 +1027,7 @@ webidl_cb!(fn cb_os_delete_index(scope, args) {
     let Some(s) = idb_brand(scope, global, WM_OS, args.this().into()) else {
         return;
     };
-    let Some(t) = get_prop(scope, s, "tx")
-        .and_then(|tx| idb_wm(scope, global, WM_TX).and_then(|wm| wm_get(scope, wm, tx)))
-        .and_then(as_obj)
-    else {
+    let Some(t) = get_prop(scope, s, "tx").and_then(|tx| idb_get_obj(scope, WM_TX, tx)) else {
         return;
     };
     if !get_prop(scope, t, "mode").is_some_and(|v| v.to_rust_string_lossy(scope) == "versionchange")
@@ -1105,8 +1091,7 @@ webidl_cb!(fn cb_os_delete_index(scope, args) {
     let ix_bag = prop_map(scope, s, "ixs")
         .and_then(|m| m.get(scope, irec))
         .filter(|v| !v.is_undefined())
-        .and_then(|inst| idb_wm(scope, global, WM_IX).and_then(|wm| wm_get(scope, wm, inst)))
-        .and_then(as_obj);
+        .and_then(|inst| idb_get_obj(scope, WM_IX, inst));
     if let Some(bag) = ix_bag {
         set_prop_bool(scope, bag, "deleted", true);
     }

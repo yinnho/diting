@@ -4,11 +4,11 @@ use v8::{Local, PropertyAttribute};
 
 use super::audio_nodes_d1n::def_acc_on;
 use super::blob_form_d1e::{get_prop, set_prop, v8_str};
-use super::finalize_window::{make_native_fn, wm_get, RawCb};
+use super::finalize_window::{make_native_fn, RawCb};
 use super::idb_cursor_d1p::{idb_idx_rows, idb_list, idb_open_cursor, idb_query_args};
 use super::idb_keys_d1p::{
-    cb_idb_illegal_ctor, def_pub_method, idb_argc, idb_brand, idb_clone_key, idb_enum,
-    idb_str_list, idb_valid_path, idb_wm, inherit_iface, install_idb_handlers, js_to_string,
+    cb_idb_illegal_ctor, def_pub_method, idb_argc, idb_brand, idb_clone_key, idb_enum, idb_get_obj,
+    idb_str_list, idb_valid_path, inherit_iface, install_idb_handlers, js_to_string,
     js_to_v8_string, throw_idb_err, throw_idb_ex, throw_type_err, IDB_DIRS, WM_DB, WM_IX, WM_OS,
     WM_TX,
 };
@@ -97,11 +97,7 @@ fn idb_need_vtx<'s>(
     let vtx = get_prop(scope, d, "vtx")
         .filter(|v| !v.is_null_or_undefined())
         .and_then(as_obj);
-    let vt = vtx.and_then(|tx| {
-        idb_wm(scope, global, WM_TX)
-            .and_then(|wm| wm_get(scope, wm, tx.into()))
-            .and_then(as_obj)
-    });
+    let vt = vtx.and_then(|tx| idb_get_obj(scope, WM_TX, tx.into()));
     match (vtx, vt) {
         (Some(tx), Some(t)) if !prop_bool(scope, t, "done") && !prop_bool(scope, t, "aborted") => {
             if prop_bool(scope, t, "committing") {
@@ -247,10 +243,7 @@ webidl_cb!(fn cb_db_create_store(scope, global, args, mut rv) {
         let _ = sc.add(scope, nv.into());
     }
     if let Some(inst) = idb_store_inst(scope, global, vtx, srec) {
-        if let Some(os_bag) = idb_wm(scope, global, WM_OS)
-            .and_then(|wm| wm_get(scope, wm, inst.into()))
-            .and_then(as_obj)
-        {
+        if let Some(os_bag) = idb_get_obj(scope, WM_OS, inst.into()) {
             set_prop_bool(scope, os_bag, "createdInTx", true);
             let uctx = v8::Array::new(scope, 2);
             uctx.set_index(scope, 0, v8::Integer::new(scope, 1).into());
@@ -298,8 +291,7 @@ webidl_cb!(fn cb_db_delete_store(scope, global, args) {
     if let Some(os_bag) = prop_map(scope, vt, "stores")
         .and_then(|m| m.get(scope, srec))
         .filter(|v| !v.is_undefined())
-        .and_then(|inst| idb_wm(scope, global, WM_OS).and_then(|wm| wm_get(scope, wm, inst)))
-        .and_then(as_obj)
+        .and_then(|inst| idb_get_obj(scope, WM_OS, inst))
     {
         set_prop_bool(scope, os_bag, "deleted", true);
         mark_os_indexes_deleted(scope, global, os_bag, true, false);
@@ -318,10 +310,7 @@ webidl_cb!(fn cb_db_transaction(scope, global, args, mut rv) {
         return;
     }
     if let Some(vtx) = get_prop(scope, d, "vtx").filter(|v| !v.is_null_or_undefined()) {
-        let vtx_open = idb_wm(scope, global, WM_TX)
-            .and_then(|wm| wm_get(scope, wm, vtx))
-            .and_then(as_obj)
-            .is_some_and(|t| !prop_bool(scope, t, "done"));
+        let vtx_open = idb_get_obj(scope, WM_TX, vtx).is_some_and(|t| !prop_bool(scope, t, "done"));
         if vtx_open {
             throw_idb_ex(
                 scope,
@@ -476,13 +465,9 @@ fn idb_ix<'s>(
 ) -> Option<IdbIndexCtx<'s>> {
     let x = idb_brand(scope, global, WM_IX, self_val)?;
     let store = prop_obj(scope, x, "store")?;
-    let os = idb_wm(scope, global, WM_OS)
-        .and_then(|wm| wm_get(scope, wm, store.into()))
-        .and_then(as_obj)?;
+    let os = idb_get_obj(scope, WM_OS, store.into())?;
     let tx = prop_obj(scope, os, "tx")?;
-    let t = idb_wm(scope, global, WM_TX)
-        .and_then(|wm| wm_get(scope, wm, tx.into()))
-        .and_then(as_obj)?;
+    let t = idb_get_obj(scope, WM_TX, tx.into())?;
     if prop_bool(scope, x, "deleted") || prop_bool(scope, os, "deleted") {
         throw_idb_ex(
             scope,
@@ -532,16 +517,10 @@ webidl_cb!(fn cb_ix_name_set(scope, global, args) {
     else {
         return;
     };
-    let Some(os) = idb_wm(scope, global, WM_OS)
-        .and_then(|wm| wm_get(scope, wm, store))
-        .and_then(as_obj)
-    else {
+    let Some(os) = idb_get_obj(scope, WM_OS, store) else {
         return;
     };
-    let Some(t) = get_prop(scope, os, "tx")
-        .and_then(|tx| idb_wm(scope, global, WM_TX).and_then(|wm| wm_get(scope, wm, tx)))
-        .and_then(as_obj)
-    else {
+    let Some(t) = get_prop(scope, os, "tx").and_then(|tx| idb_get_obj(scope, WM_TX, tx)) else {
         return;
     };
     if !get_prop(scope, t, "mode").is_some_and(|v| v.to_rust_string_lossy(scope) == "versionchange")

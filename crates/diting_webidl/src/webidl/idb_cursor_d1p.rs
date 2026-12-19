@@ -5,12 +5,12 @@ use v8::{Local, PropertyAttribute};
 
 use super::audio_nodes_d1n::def_acc_on;
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
-use super::finalize_window::{make_native_fn, wm_get, wm_set};
+use super::finalize_window::make_native_fn;
 use super::idb_keys_d1p::{
     cb_idb_illegal_ctor, def_pub_method, idb_argc, idb_brand, idb_clone_key, idb_cmp, idb_enc,
-    idb_enum, idb_extract, idb_extract_checked, idb_valid_key, idb_valid_key_checked, idb_wm,
-    inherit_iface, mint_proto_obj, throw_idb_err, throw_idb_ex, throw_type_err, IDB_DIRS,
-    IDB_KEYERR, WM_CU, WM_KR, WM_RQ, WM_TX,
+    idb_enum, idb_extract, idb_extract_checked, idb_get_obj, idb_has, idb_set, idb_valid_key,
+    idb_valid_key_checked, inherit_iface, mint_proto_obj, throw_idb_err, throw_idb_ex,
+    throw_type_err, IDB_DIRS, IDB_KEYERR, WM_CU, WM_KR, WM_RQ, WM_TX,
 };
 use super::idb_range_d1p::{idb_clone, idb_in_range, idb_to_range};
 use super::idb_tx_d1p::{idb_new_req, idb_queue, idb_snap};
@@ -278,9 +278,7 @@ pub(super) fn idb_query_args<'s>(
     let mut n_opt: Option<u32> = None;
     let mut dir = "next".to_string();
 
-    let is_kr = as_obj(a0)
-        .and_then(|o| idb_wm(scope, global, WM_KR).and_then(|wm| wm_get(scope, wm, o.into())))
-        .is_some_and(|v| !v.is_undefined());
+    let is_kr = idb_has(scope, WM_KR, a0);
     let is_opts = !a0.is_null_or_undefined()
         && a0.is_object()
         && !is_kr
@@ -484,9 +482,7 @@ webidl_cb!(fn cb_idb_cursor_step_mt(scope, args, mut rv) {
                 rv.set_null();
                 return;
             };
-            if let Some(wm) = idb_wm(scope, global, WM_CU) {
-                wm_set(scope, wm, c.into(), cs.into());
-            }
+            idb_set(scope, WM_CU, c, cs.into());
             set_prop(scope, cs, "cur", c.into());
             c
         }
@@ -510,10 +506,7 @@ fn idb_cursor_step(
     let tru = v8::Boolean::new(scope, true);
     set_prop(scope, cs, "got", fls.into());
     set_prop(scope, cs, "pending", tru.into());
-    if let Some(rs) = idb_wm(scope, global, WM_RQ)
-        .and_then(|wm| wm_get(scope, wm, req.into()))
-        .and_then(as_obj)
-    {
+    if let Some(rs) = idb_get_obj(scope, WM_RQ, req.into()) {
         set_prop(scope, rs, "done", fls.into());
     }
     let ctx = v8::Array::new(scope, 4);
@@ -602,9 +595,7 @@ fn idb_cursor_gate<'s>(
 ) -> Option<(Local<'s, v8::Object>, Local<'s, v8::Object>)> {
     let cs = idb_brand(scope, global, WM_CU, self_val)?;
     let tx = prop_obj(scope, cs, "tx")?;
-    let t = idb_wm(scope, global, WM_TX)
-        .and_then(|wm| wm_get(scope, wm, tx.into()))
-        .and_then(as_obj)?;
+    let t = idb_get_obj(scope, WM_TX, tx.into())?;
     if prop_bool(scope, t, "done")
         || prop_bool(scope, t, "aborted")
         || prop_bool(scope, t, "committing")

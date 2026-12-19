@@ -6,9 +6,7 @@ use v8::{Local, Name, PropertyAttribute};
 use super::audio_nodes_d1n::def_acc_on;
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::dom_shims_d1c::install_hidden_val;
-use super::finalize_window::{
-    alloc_patch_slot, make_native_fn, new_weak_map, read_patch_slot, wm_get, RawCb,
-};
+use super::finalize_window::{make_native_fn, RawCb};
 
 crate::webidl::v8_util::ext_refs!(=>
     cb_idb_illegal_ctor, cb_strlist_item, cb_strlist_contains, cb_strlist_iter,
@@ -16,7 +14,7 @@ crate::webidl::v8_util::ext_refs!(=>
     cb_idb_on_acc,
 );
 
-// Indices inside the `__diting_idb_st` Array:
+// Private-slot tags for IndexedDB interfaces & EventTarget parent hops:
 pub(super) const WM_RQ: u32 = 0;
 pub(super) const WM_TX: u32 = 1;
 pub(super) const WM_DB: u32 = 2;
@@ -27,8 +25,24 @@ pub(super) const WM_KR: u32 = 6;
 pub(super) const WM_RC: u32 = 7;
 pub(super) const WM_FA: u32 = 8;
 pub(super) const WM_PARENTS: u32 = 9;
-pub(super) const MAP_REGISTRY: u32 = 10;
-pub(super) const RX_IDENT: u32 = 11;
+// Indices inside the `__diting_idb_st` Array:
+pub(super) const MAP_REGISTRY: u32 = 0;
+pub(super) const RX_IDENT: u32 = 1;
+
+pub(super) const PRIV_ET_PARENT: &[u8] = b"diting#et_parent";
+
+const IDB_PRIV_KEYS: [&[u8]; 10] = [
+    b"diting#idb_rq",
+    b"diting#idb_tx",
+    b"diting#idb_db",
+    b"diting#idb_os",
+    b"diting#idb_ix",
+    b"diting#idb_cu",
+    b"diting#idb_kr",
+    b"diting#idb_rc",
+    b"diting#idb_fa",
+    PRIV_ET_PARENT,
+];
 
 pub(super) const IDB_KEYERR: &str = "The parameter is not a valid key.";
 pub(super) const IDB_DIRS: [&str; 4] = ["next", "nextunique", "prev", "prevunique"];
@@ -40,20 +54,43 @@ pub(super) fn idb_st<'s>(
     prop_arr(scope, global, "__diting_idb_st")
 }
 
-pub(super) fn idb_wm<'s>(
+#[inline]
+pub(super) fn idb_get_obj<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    idx: u32,
+    slot_idx: u32,
+    key: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
-    idb_st(scope, global)?
-        .get_index(scope, idx)
-        .and_then(as_obj)
+    let pk = *IDB_PRIV_KEYS.get(slot_idx as usize)?;
+    priv_get_val_obj(scope, key, pk)
+}
+
+#[inline]
+pub(super) fn idb_has(
+    scope: &mut v8::PinScope<'_, '_>,
+    slot_idx: u32,
+    key: Local<'_, v8::Value>,
+) -> bool {
+    IDB_PRIV_KEYS
+        .get(slot_idx as usize)
+        .is_some_and(|pk| priv_has_val(scope, key, pk))
+}
+
+#[inline]
+pub(super) fn idb_set(
+    scope: &mut v8::PinScope<'_, '_>,
+    slot_idx: u32,
+    key: Local<'_, v8::Object>,
+    val: Local<'_, v8::Value>,
+) {
+    if let Some(&pk) = IDB_PRIV_KEYS.get(slot_idx as usize) {
+        priv_set(scope, key, pk, val);
+    }
 }
 
 pub(super) use super::convert::throw_type_error as throw_type_err;
 use super::v8_util::{
-    as_arr, as_fn, as_map, as_obj, idx_arr, idx_bool, idx_i32, idx_str_lossy, idx_u32, prop_arr,
-    prop_bool, prop_fn, prop_obj, prop_set, set_prop_str, webidl_cb,
+    as_arr, as_fn, as_map, as_obj, idx_arr, idx_i32, priv_get_val_obj, priv_has_val, priv_set,
+    prop_arr, prop_bool, prop_fn, prop_obj, prop_set, set_prop_str, webidl_cb,
 };
 
 pub(super) fn idb_err<'s>(
@@ -135,19 +172,11 @@ pub(super) fn idb_argc(
 
 pub(super) fn idb_brand<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     wm_idx: u32,
     self_val: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
-    if self_val.is_null_or_undefined() || (!self_val.is_object() && !self_val.is_function()) {
-        throw_type_err(scope, "Illegal invocation");
-        return None;
-    }
-    let Some(wm) = idb_wm(scope, global, wm_idx) else {
-        throw_type_err(scope, "Illegal invocation");
-        return None;
-    };
-    let Some(s) = wm_get(scope, wm, self_val).and_then(as_obj) else {
+    let Some(s) = idb_get_obj(scope, wm_idx, self_val) else {
         throw_type_err(scope, "Illegal invocation");
         return None;
     };
@@ -256,12 +285,13 @@ webidl_cb!(pub(super) fn cb_idb_illegal_ctor(scope, args) {
 });
 
 webidl_cb!(pub(super) fn cb_idb_on_acc(scope, global, args, mut rv) {
-    let Some(cfg) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+    let spec = args.data().to_rust_string_lossy(scope);
+    let mut parts = spec.splitn(3, '\0');
+    let wm_idx = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    let is_set = parts.next() == Some("1");
+    let Some(ev_type) = parts.next() else {
         return;
     };
-    let wm_idx = idx_u32(scope, cfg, 0).unwrap_or(0);
-    let ev_type = idx_str_lossy(scope, cfg, 1).unwrap_or_default();
-    let is_set = idx_bool(scope, cfg, 2);
     let Some(st) = idb_brand(scope, global, wm_idx, args.this().into()) else {
         return;
     };
@@ -276,9 +306,9 @@ webidl_cb!(pub(super) fn cb_idb_on_acc(scope, global, args, mut rv) {
         } else {
             v8::null(scope).into()
         };
-        set_prop(scope, h, &ev_type, store_v);
+        set_prop(scope, h, ev_type, store_v);
     } else {
-        let cur = get_prop(scope, h, &ev_type).filter(|v| v.is_function());
+        let cur = get_prop(scope, h, ev_type).filter(|v| v.is_function());
         match cur {
             Some(f) => rv.set(f),
             None => rv.set_null(),
@@ -294,28 +324,15 @@ pub(super) fn install_idb_handlers(
     types: &[&str],
 ) {
     for &ty in types {
-        let g_cfg = v8::Array::new(scope, 3);
-        let wi = v8::Integer::new_from_unsigned(scope, wm_idx);
-        let tv = v8_str(scope, ty);
-        let fls = v8::Boolean::new(scope, false);
-        let tru = v8::Boolean::new(scope, true);
-        g_cfg.set_index(scope, 0, wi.into());
-        g_cfg.set_index(scope, 1, tv.into());
-        g_cfg.set_index(scope, 2, fls.into());
-        let g_slot = alloc_patch_slot(scope, global, g_cfg.into());
-
-        let s_cfg = v8::Array::new(scope, 3);
-        s_cfg.set_index(scope, 0, wi.into());
-        s_cfg.set_index(scope, 1, tv.into());
-        s_cfg.set_index(scope, 2, tru.into());
-        let s_slot = alloc_patch_slot(scope, global, s_cfg.into());
+        let g_data: Local<v8::Value> = v8_str(scope, &format!("{wm_idx}\00\0{ty}")).into();
+        let s_data: Local<v8::Value> = v8_str(scope, &format!("{wm_idx}\01\0{ty}")).into();
 
         let prop = format!("on{ty}");
         let gname = format!("get {prop}");
         let sname = format!("set {prop}");
         if let (Some(gf), Some(sf)) = (
-            make_native_fn(scope, cb_idb_on_acc, &gname, 0, Some(g_slot)),
-            make_native_fn(scope, cb_idb_on_acc, &sname, 1, Some(s_slot)),
+            make_native_fn(scope, cb_idb_on_acc, &gname, 0, Some(g_data)),
+            make_native_fn(scope, cb_idb_on_acc, &sname, 1, Some(s_data)),
         ) {
             def_acc_on(scope, global, proto, &prop, gf, Some(sf));
         }
@@ -954,7 +971,7 @@ pub(super) fn idb_inject(
 
 fn eval_strlist_view<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     desc: Local<'_, v8::Array>,
 ) -> Vec<Local<'s, v8::String>> {
     let kind = idx_i32(scope, desc, 0).unwrap_or(-1);
@@ -971,10 +988,7 @@ fn eval_strlist_view<'s>(
     };
     match kind {
         0 => {
-            if let Some(t) = idb_wm(scope, global, WM_TX)
-                .and_then(|wm| wm_get(scope, wm, owner))
-                .and_then(as_obj)
-            {
+            if let Some(t) = idb_get_obj(scope, WM_TX, owner) {
                 if let Some(fs) = prop_arr(scope, t, "finalScope") {
                     for i in 0..fs.length() {
                         if let Some(k) = fs.get_index(scope, i) {
@@ -1010,10 +1024,7 @@ fn eval_strlist_view<'s>(
             }
         }
         1 => {
-            if let Some(d) = idb_wm(scope, global, WM_DB)
-                .and_then(|wm| wm_get(scope, wm, owner))
-                .and_then(as_obj)
-            {
+            if let Some(d) = idb_get_obj(scope, WM_DB, owner) {
                 if let Some(fs) = prop_arr(scope, d, "finalStores") {
                     for i in 0..fs.length() {
                         if let Some(k) = fs.get_index(scope, i) {
@@ -1036,10 +1047,7 @@ fn eval_strlist_view<'s>(
             }
         }
         2 => {
-            if let Some(s) = idb_wm(scope, global, WM_OS)
-                .and_then(|wm| wm_get(scope, wm, owner))
-                .and_then(as_obj)
-            {
+            if let Some(s) = idb_get_obj(scope, WM_OS, owner) {
                 if !prop_bool(scope, s, "deleted") {
                     if let Some(ixs) = prop_obj(scope, s, "srec")
                         .and_then(|sr| get_prop(scope, sr, "indexes"))
@@ -1347,12 +1355,7 @@ pub(super) fn idb_str_list<'s>(
 }
 
 pub(super) fn install_idb_state(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
-    let st = v8::Array::new(scope, 12);
-    for i in 0..=9 {
-        if let Some(wm) = new_weak_map(scope, global) {
-            st.set_index(scope, i, wm.into());
-        }
-    }
+    let st = v8::Array::new(scope, 2);
     let reg_map = v8::Map::new(scope);
     st.set_index(scope, MAP_REGISTRY, reg_map.into());
 
@@ -1362,9 +1365,6 @@ pub(super) fn install_idb_state(scope: &mut v8::PinScope<'_, '_>, global: Local<
     }
     install_hidden_val(scope, global, "__diting_idb_st", st.into());
 
-    if let Some(parents) = st.get_index(scope, WM_PARENTS) {
-        install_hidden_val(scope, global, "__diting_etParents", parents);
-    }
     let err_tap = v8::Object::new(scope);
     let z = v8::Integer::new(scope, 0);
     let nul = v8::null(scope);

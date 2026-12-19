@@ -4,11 +4,11 @@ use v8::{Local, PropertyAttribute};
 
 use super::audio_nodes_d1n::def_acc_on;
 use super::blob_form_d1e::{get_prop, set_prop, v8_str};
-use super::finalize_window::{make_native_fn, wm_get, wm_set, RawCb};
+use super::finalize_window::{make_native_fn, RawCb};
 use super::idb_keys_d1p::{
-    cb_idb_illegal_ctor, def_pub_method, idb_argc, idb_brand, idb_err, idb_str_list, idb_wm,
-    inherit_iface, install_idb_handlers, js_to_v8_string, mint_proto_obj, throw_idb_err,
-    throw_idb_ex, WM_IX, WM_OS, WM_PARENTS, WM_RQ, WM_TX,
+    cb_idb_illegal_ctor, def_pub_method, idb_argc, idb_brand, idb_err, idb_get_obj, idb_set,
+    idb_str_list, inherit_iface, install_idb_handlers, js_to_v8_string, mint_proto_obj,
+    throw_idb_err, throw_idb_ex, WM_IX, WM_OS, WM_PARENTS, WM_RQ, WM_TX,
 };
 use super::idb_range_d1p::{enqueue_mt, idb_err_event, idb_fire, idb_new_event, mint_idb_et};
 use super::v8_util::{
@@ -35,7 +35,6 @@ pub(super) fn idb_new_req<'s>(
     tx_opt: Option<Local<'_, v8::Object>>,
 ) -> Option<Local<'s, v8::Object>> {
     let r = mint_idb_et(scope, global, cls_name)?;
-    let wm = idb_wm(scope, global, WM_RQ)?;
     let rs = v8::Object::new(scope);
     let fls = v8::Boolean::new(scope, false);
     let undef = v8::undefined(scope);
@@ -56,11 +55,9 @@ pub(super) fn idb_new_req<'s>(
     set_prop(scope, rs, "source", src_v);
     set_prop(scope, rs, "tx", tx_v);
     set_prop(scope, rs, "h", h.into());
-    wm_set(scope, wm, r.into(), rs.into());
+    idb_set(scope, WM_RQ, r, rs.into());
     if let Some(tx) = tx_opt {
-        if let Some(parents) = idb_wm(scope, global, WM_PARENTS) {
-            wm_set(scope, parents, r.into(), tx.into());
-        }
+        idb_set(scope, WM_PARENTS, r, tx.into());
     }
     Some(r)
 }
@@ -76,20 +73,13 @@ webidl_cb!(fn cb_idb_queue_mt(scope, args) {
         return;
     };
     let global = scope.get_current_context().global(scope);
-    let Some(rs) = idb_wm(scope, global, WM_RQ)
-        .and_then(|wm| wm_get(scope, wm, req.into()))
-        .and_then(as_obj)
-    else {
+    let Some(rs) = idb_get_obj(scope, WM_RQ, req.into()) else {
         return;
     };
     let tx_opt = get_prop(scope, rs, "tx")
         .filter(|v| !v.is_null_or_undefined())
         .and_then(as_obj);
-    let t_opt = tx_opt.and_then(|tx| {
-        idb_wm(scope, global, WM_TX)
-            .and_then(|wm| wm_get(scope, wm, tx.into()))
-            .and_then(as_obj)
-    });
+    let t_opt = tx_opt.and_then(|tx| idb_get_obj(scope, WM_TX, tx.into()));
 
     let aborted = t_opt.is_some_and(|t| prop_bool(scope, t, "aborted"));
     let mut err_opt: Option<Local<v8::Value>> = None;
@@ -181,7 +171,7 @@ fn idb_tx_overlaps(
 
 fn idb_tx_blocked(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     tx: Local<'_, v8::Object>,
     t: Local<'_, v8::Object>,
 ) -> bool {
@@ -191,9 +181,6 @@ fn idb_tx_blocked(
     let Some(q) = prop_arr(scope, rec, "activeTx") else {
         return false;
     };
-    let Some(wm) = idb_wm(scope, global, WM_TX) else {
-        return false;
-    };
     for i in 0..q.length() {
         let Some(other_tx) = idx_obj(scope, q, i) else {
             continue;
@@ -201,7 +188,7 @@ fn idb_tx_blocked(
         if other_tx.strict_equals(tx.into()) {
             break;
         }
-        let Some(ot) = wm_get(scope, wm, other_tx.into()).and_then(as_obj) else {
+        let Some(ot) = idb_get_obj(scope, WM_TX, other_tx.into()) else {
             continue;
         };
         let done = prop_bool(scope, ot, "done");
@@ -235,14 +222,11 @@ fn idb_tx_release(
         }
     }
     set_prop(scope, rec, "activeTx", kept.into());
-    let Some(wm) = idb_wm(scope, global, WM_TX) else {
-        return;
-    };
     for i in 0..kept.length() {
         let Some(tx2) = idx_obj(scope, kept, i) else {
             continue;
         };
-        let Some(t2) = wm_get(scope, wm, tx2.into()).and_then(as_obj) else {
+        let Some(t2) = idb_get_obj(scope, WM_TX, tx2.into()) else {
             continue;
         };
         if idb_tx_blocked(scope, global, tx2, t2) {
@@ -272,18 +256,12 @@ pub(super) fn idb_queue(
     let ctx = v8::Array::new(scope, 2);
     ctx.set_index(scope, 0, req.into());
     ctx.set_index(scope, 1, produce.into());
-    if let Some(rs) = idb_wm(scope, global, WM_RQ)
-        .and_then(|wm| wm_get(scope, wm, req.into()))
-        .and_then(as_obj)
-    {
+    if let Some(rs) = idb_get_obj(scope, WM_RQ, req.into()) {
         if let Some(tx) = get_prop(scope, rs, "tx")
             .filter(|v| !v.is_null_or_undefined())
             .and_then(as_obj)
         {
-            if let Some(t) = idb_wm(scope, global, WM_TX)
-                .and_then(|wm| wm_get(scope, wm, tx.into()))
-                .and_then(as_obj)
-            {
+            if let Some(t) = idb_get_obj(scope, WM_TX, tx.into()) {
                 if let Some(live) = prop_set(scope, t, "live") {
                     let _ = live.add(scope, req.into());
                 }
@@ -304,10 +282,7 @@ webidl_cb!(fn cb_idb_complete_mt(scope, args) {
         return;
     };
     let global = scope.get_current_context().global(scope);
-    let Some(t) = idb_wm(scope, global, WM_TX)
-        .and_then(|wm| wm_get(scope, wm, tx.into()))
-        .and_then(as_obj)
-    else {
+    let Some(t) = idb_get_obj(scope, WM_TX, tx.into()) else {
         return;
     };
     set_prop_bool(scope, t, "completeQueued", false);
@@ -340,10 +315,7 @@ pub(super) fn idb_maybe_complete(
     global: Local<'_, v8::Object>,
     tx: Local<'_, v8::Object>,
 ) {
-    let Some(t) = idb_wm(scope, global, WM_TX)
-        .and_then(|wm| wm_get(scope, wm, tx.into()))
-        .and_then(as_obj)
-    else {
+    let Some(t) = idb_get_obj(scope, WM_TX, tx.into()) else {
         return;
     };
     let done = prop_bool(scope, t, "done");
@@ -382,10 +354,7 @@ webidl_cb!(fn cb_idb_abort_mt(scope, args) {
         return;
     };
     let global = scope.get_current_context().global(scope);
-    let Some(t) = idb_wm(scope, global, WM_TX)
-        .and_then(|wm| wm_get(scope, wm, tx.into()))
-        .and_then(as_obj)
-    else {
+    let Some(t) = idb_get_obj(scope, WM_TX, tx.into()) else {
         return;
     };
     set_prop_bool(scope, t, "done", true);
@@ -402,14 +371,11 @@ webidl_cb!(fn cb_idb_abort_mt(scope, args) {
 
 pub(super) fn idb_abort(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     tx: Local<'_, v8::Object>,
     error: Option<Local<'_, v8::Value>>,
 ) {
-    let Some(t) = idb_wm(scope, global, WM_TX)
-        .and_then(|wm| wm_get(scope, wm, tx.into()))
-        .and_then(as_obj)
-    else {
+    let Some(t) = idb_get_obj(scope, WM_TX, tx.into()) else {
         return;
     };
     if prop_bool(scope, t, "done") || prop_bool(scope, t, "aborted") {
@@ -534,7 +500,7 @@ webidl_cb!(fn cb_idb_snap_undo(scope, args) {
 
 pub(super) fn mark_os_indexes_deleted(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     os: Local<'_, v8::Object>,
     deleted: bool,
     skip_created_in_tx: bool,
@@ -542,16 +508,12 @@ pub(super) fn mark_os_indexes_deleted(
     let Some(ixs) = prop_map(scope, os, "ixs") else {
         return;
     };
-    let Some(ix_wm) = idb_wm(scope, global, WM_IX) else {
-        return;
-    };
     let arr = ixs.as_array(scope);
     let mut i = 1u32;
     while i < arr.length() {
         if let Some(ix_bag) = arr
             .get_index(scope, i)
-            .and_then(|inst| wm_get(scope, ix_wm, inst))
-            .and_then(as_obj)
+            .and_then(|inst| idb_get_obj(scope, WM_IX, inst))
         {
             if !skip_created_in_tx || !prop_bool(scope, ix_bag, "createdInTx") {
                 set_prop_bool(scope, ix_bag, "deleted", deleted);
@@ -644,7 +606,6 @@ pub(super) fn idb_new_tx<'s>(
     durability: &str,
 ) -> Option<Local<'s, v8::Object>> {
     let tx = mint_idb_et(scope, global, "IDBTransaction")?;
-    let wm = idb_wm(scope, global, WM_TX)?;
     let t = v8::Object::new(scope);
     let sc = v8::Set::new(scope);
     for &nv in names {
@@ -679,10 +640,8 @@ pub(super) fn idb_new_tx<'s>(
     set_prop(scope, t, "onDone", nul.into());
     set_prop(scope, t, "h", h.into());
 
-    wm_set(scope, wm, tx.into(), t.into());
-    if let Some(parents) = idb_wm(scope, global, WM_PARENTS) {
-        wm_set(scope, parents, tx.into(), db.into());
-    }
+    idb_set(scope, WM_TX, tx, t.into());
+    idb_set(scope, WM_PARENTS, tx, db.into());
     let active_tx = prop_arr(scope, rec, "activeTx");
     let active_tx = match active_tx {
         Some(a) => a,
@@ -703,9 +662,7 @@ pub(super) fn idb_store_inst<'s>(
     tx: Local<'_, v8::Object>,
     srec: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    let t = idb_wm(scope, global, WM_TX)
-        .and_then(|wm| wm_get(scope, wm, tx.into()))
-        .and_then(as_obj)?;
+    let t = idb_get_obj(scope, WM_TX, tx.into())?;
     let stores = prop_map(scope, t, "stores")?;
     if let Some(existing) = stores
         .get(scope, srec.into())
@@ -715,7 +672,6 @@ pub(super) fn idb_store_inst<'s>(
         return Some(existing);
     }
     let s = mint_proto_obj(scope, global, "IDBObjectStore")?;
-    let wm = idb_wm(scope, global, WM_OS)?;
     let os = v8::Object::new(scope);
     let ixs = v8::Map::new(scope);
     let fls = v8::Boolean::new(scope, false);
@@ -731,7 +687,7 @@ pub(super) fn idb_store_inst<'s>(
     set_prop(scope, os, "ixs", ixs.into());
     set_prop(scope, os, "deleted", fls.into());
     set_prop(scope, os, "createdInTx", fls.into());
-    wm_set(scope, wm, s.into(), os.into());
+    idb_set(scope, WM_OS, s, os.into());
     let _ = stores.set(scope, srec.into(), s.into());
     Some(s)
 }
@@ -742,9 +698,7 @@ pub(super) fn idb_index_inst<'s>(
     store: Local<'_, v8::Object>,
     irec: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    let os = idb_wm(scope, global, WM_OS)
-        .and_then(|wm| wm_get(scope, wm, store.into()))
-        .and_then(as_obj)?;
+    let os = idb_get_obj(scope, WM_OS, store.into())?;
     let ixs = prop_map(scope, os, "ixs")?;
     if let Some(existing) = ixs
         .get(scope, irec.into())
@@ -754,7 +708,6 @@ pub(super) fn idb_index_inst<'s>(
         return Some(existing);
     }
     let x = mint_proto_obj(scope, global, "IDBIndex")?;
-    let wm = idb_wm(scope, global, WM_IX)?;
     let ix = v8::Object::new(scope);
     let fls = v8::Boolean::new(scope, false);
     set_prop(scope, ix, "store", store.into());
@@ -768,7 +721,7 @@ pub(super) fn idb_index_inst<'s>(
     }
     set_prop(scope, ix, "deleted", fls.into());
     set_prop(scope, ix, "createdInTx", fls.into());
-    wm_set(scope, wm, x.into(), ix.into());
+    idb_set(scope, WM_IX, x, ix.into());
     let _ = ixs.set(scope, irec.into(), x.into());
     Some(x)
 }

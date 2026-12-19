@@ -5,11 +5,11 @@ use v8::{Local, PropertyAttribute};
 
 use super::audio_nodes_d1n::def_acc_on;
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
-use super::finalize_window::{alloc_patch_slot, make_native_fn, wm_get, wm_set, RawCb};
+use super::finalize_window::{alloc_patch_slot, make_native_fn, RawCb};
 use super::idb_keys_d1p::{
-    cb_idb_illegal_ctor, def_pub_method, idb_argc, idb_brand, idb_clone_key, idb_cmp, idb_st,
-    idb_valid_key_checked, idb_wm, mint_proto_obj, throw_idb_ex, IDB_KEYERR, MAP_REGISTRY, WM_KR,
-    WM_RC,
+    cb_idb_illegal_ctor, def_pub_method, idb_argc, idb_brand, idb_clone_key, idb_cmp, idb_get_obj,
+    idb_has, idb_set, idb_st, idb_valid_key_checked, mint_proto_obj, throw_idb_ex, IDB_KEYERR,
+    MAP_REGISTRY, WM_KR, WM_RC,
 };
 use super::v8_util::{
     as_arr, as_fn, as_map, as_obj, as_str, idx_arr, idx_bool, idx_f64, idx_obj, prop_arr,
@@ -39,7 +39,6 @@ pub(super) fn idb_new_range<'s>(
     has_hi: bool,
 ) -> Option<Local<'s, v8::Object>> {
     let r = mint_proto_obj(scope, global, "IDBKeyRange")?;
-    let wm = idb_wm(scope, global, WM_KR)?;
     let s = v8::Object::new(scope);
     set_prop(scope, s, "lo", lo);
     set_prop(scope, s, "hi", hi);
@@ -51,23 +50,20 @@ pub(super) fn idb_new_range<'s>(
     set_prop(scope, s, "hiOpen", hi_b.into());
     set_prop(scope, s, "hasLo", hlo_b.into());
     set_prop(scope, s, "hasHi", hhi_b.into());
-    wm_set(scope, wm, r.into(), s.into());
+    idb_set(scope, WM_KR, r, s.into());
     Some(r)
 }
 
 pub(super) fn idb_in_range(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     r_opt: Option<Local<'_, v8::Object>>,
     k: Local<'_, v8::Value>,
 ) -> bool {
     let Some(r) = r_opt else {
         return true;
     };
-    let Some(s) = idb_wm(scope, global, WM_KR)
-        .and_then(|wm| wm_get(scope, wm, r.into()))
-        .and_then(as_obj)
-    else {
+    let Some(s) = idb_get_obj(scope, WM_KR, r.into()) else {
         return true;
     };
     if prop_bool(scope, s, "hasLo") {
@@ -105,10 +101,8 @@ pub(super) fn idb_to_range<'s>(
         return Ok(None);
     }
     if let Some(qo) = as_obj(q) {
-        if let Some(wm) = idb_wm(scope, global, WM_KR) {
-            if wm_get(scope, wm, qo.into()).is_some_and(|v| !v.is_undefined()) {
-                return Ok(Some(qo));
-            }
+        if idb_has(scope, WM_KR, qo.into()) {
+            return Ok(Some(qo));
         }
     }
     let mut seen = Vec::new();
@@ -301,12 +295,11 @@ pub(super) fn idb_mk_record<'s>(
     value: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
     let r = mint_proto_obj(scope, global, "IDBRecord")?;
-    let wm = idb_wm(scope, global, WM_RC)?;
     let s = v8::Object::new(scope);
     set_prop(scope, s, "key", key);
     set_prop(scope, s, "pk", pk);
     set_prop(scope, s, "value", value);
-    wm_set(scope, wm, r.into(), s.into());
+    idb_set(scope, WM_RC, r, s.into());
     Some(r)
 }
 
