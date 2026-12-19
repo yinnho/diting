@@ -967,12 +967,9 @@ webidl_cb!(fn cb_prepare_inserted_script(scope, args) {
             return;
         }
     }
-    let raw_prep = call_method(scope, ops, "op_script_prepare", &[nid])
-        .filter(|v| v.boolean_value(scope))
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_else(|| "{}".to_string());
-    let prep_s = v8_str(scope, &raw_prep);
-    let Some(prep) = v8::json::parse(scope, prep_s).and_then(as_obj) else {
+    let Some(prep) = call_method(scope, ops, "op_script_prepare", &[nid])
+        .and_then(|v| super::v8_util::as_obj_or_parse_json(scope, v))
+    else {
         return;
     };
     let kind = get_prop(scope, prep, "kind")

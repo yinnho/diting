@@ -1315,6 +1315,25 @@ impl Page {
         }
     }
 
+    /// Demand paint-triggered CSS `background-image: url(...)` resources
+    /// through the page's JS realm natively (so active Service Worker
+    /// `FetchEvent` interception, CDP `Fetch.enable`, extra headers, blocked
+    /// URLs, offline mode, and `Network.getResponseBody` all apply), storing
+    /// decoded bodies into the band image table. Returns `(loaded_any, root_bg_url)`.
+    #[cfg(feature = "screenshot")]
+    pub async fn load_demanded_css_background_images(&mut self) -> (bool, Option<String>) {
+        let Some(js) = &mut self.js else {
+            return (false, None);
+        };
+        let (items, root_bg_url) = js.demand_css_bg_images().await;
+        let mut loaded_any = false;
+        for (url, bytes) in items {
+            self.store_band_image(url, bytes);
+            loaded_any = true;
+        }
+        (loaded_any, root_bg_url)
+    }
+
     /// Fetch paint-demanded CSS `background-image` URLs through the page's
     /// interceptable subresource transport and record correlated `Network.*`
     /// rows (success or failure).

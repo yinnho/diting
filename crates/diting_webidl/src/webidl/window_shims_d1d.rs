@@ -860,9 +860,7 @@ fn call_dialog<'s>(
         let ms = v8::String::new(tc, &arg_str).unwrap();
         let ds = v8::String::new(tc, &default_str).unwrap();
         let raw = f.call(tc, ops.into(), &[ks.into(), ms.into(), ds.into()])?;
-        let s = raw.to_string(tc)?;
-        let v = v8::json::parse(tc, s)?;
-        as_obj(v)
+        super::v8_util::as_obj_or_parse_json(tc, raw)
     })();
     if tc.has_caught() {
         tc.reset();

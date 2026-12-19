@@ -514,9 +514,7 @@ webidl_cb!(fn cb_td_decode(scope, args, mut rv) {
     let Some(raw) = raw_opt else {
         return;
     };
-    let rs = raw.to_rust_string_lossy(scope);
-    let rsv = v8_str(scope, &rs);
-    let Some(parsed) = v8::json::parse(scope, rsv).and_then(as_obj) else {
+    let Some(parsed) = super::v8_util::as_obj_or_parse_json(scope, raw) else {
         return;
     };
     let ok = prop_bool(scope, parsed, "ok");

@@ -283,77 +283,39 @@ impl WebFontRegistry {
     }
 
     #[cfg(feature = "screenshot")]
-    pub(crate) fn sync_doc_faces(&mut self, doc_nid: u32, json: &str) {
+    pub(crate) fn sync_doc_faces(
+        &mut self,
+        doc_nid: u32,
+        incoming: Vec<diting_webidl::layout_host::DomSyncedFontFace>,
+    ) {
         if !self.per_doc.contains_key(&doc_nid) && self.per_doc.len() >= MAX_FONT_DOCS {
             return;
         }
-        let Ok(serde_json::Value::Array(arr)) = serde_json::from_str::<serde_json::Value>(json)
-        else {
-            return;
-        };
-        let mut faces = Vec::with_capacity(arr.len().min(MAX_SYNCED_FACES_PER_DOC));
-        for item in arr.into_iter().take(MAX_SYNCED_FACES_PER_DOC) {
-            let Some(obj) = item.as_object() else {
-                continue;
-            };
-            let status = obj.get("status").and_then(|v| v.as_str()).unwrap_or("");
-            if status != "loaded" {
-                continue;
-            }
-            let Some(id) = obj.get("id").and_then(|v| v.as_u64()) else {
-                continue;
-            };
-            let css_key = obj
-                .get("cssKey")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string());
-            let family = obj
-                .get("family")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let weight = obj
-                .get("weight")
-                .and_then(|v| v.as_str())
-                .unwrap_or("normal")
-                .to_string();
-            let stretch = obj
-                .get("stretch")
-                .and_then(|v| v.as_str())
-                .unwrap_or("normal")
-                .to_string();
-            let style = obj
-                .get("style")
-                .and_then(|v| v.as_str())
-                .unwrap_or("normal")
-                .to_string();
-            let unicode_range = obj
-                .get("unicodeRange")
-                .and_then(|v| v.as_str())
-                .unwrap_or("U+0-10FFFF")
-                .to_string();
-            let is_manual = obj
-                .get("isManual")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
-            faces.push(SyncedFace {
-                id,
-                css_key,
-                family,
-                weight,
-                stretch,
-                style,
-                unicode_range,
-                is_manual,
-            });
-        }
+        let faces: Vec<SyncedFace> = incoming
+            .into_iter()
+            .take(MAX_SYNCED_FACES_PER_DOC)
+            .map(|f| SyncedFace {
+                id: f.id,
+                css_key: f.css_key.filter(|s| !s.is_empty()),
+                family: f.family,
+                weight: f.weight,
+                stretch: f.stretch,
+                style: f.style,
+                unicode_range: f.unicode_range,
+                is_manual: f.is_manual,
+            })
+            .collect();
         self.per_doc.insert(doc_nid, faces);
         self.sync_gen = self.sync_gen.wrapping_add(1);
     }
 
     #[cfg(not(feature = "screenshot"))]
-    pub(crate) fn sync_doc_faces(&mut self, _doc_nid: u32, _json: &str) {}
+    pub(crate) fn sync_doc_faces(
+        &mut self,
+        _doc_nid: u32,
+        _incoming: Vec<diting_webidl::layout_host::DomSyncedFontFace>,
+    ) {
+    }
 }
 
 #[cfg(feature = "screenshot")]
@@ -839,8 +801,12 @@ pub(crate) fn font_validate_impl(gs: &JsState, id: u64, payload: &str) -> bool {
     gs.web_fonts.borrow_mut().validate_and_store(id, payload)
 }
 
-pub(crate) fn font_sync_impl(gs: &JsState, doc_nid: u32, payload: &str) {
-    gs.web_fonts.borrow_mut().sync_doc_faces(doc_nid, payload);
+pub(crate) fn font_sync_impl(
+    gs: &JsState,
+    doc_nid: u32,
+    faces: Vec<diting_webidl::layout_host::DomSyncedFontFace>,
+) {
+    gs.web_fonts.borrow_mut().sync_doc_faces(doc_nid, faces);
     #[cfg(feature = "screenshot")]
     {
         if doc_nid == 0 {
@@ -941,7 +907,7 @@ mod tests {
 
         // sync_doc_faces bumps sync_gen so layout_faces_cache refreshes immediately.
         let gen_before = gs.web_fonts.borrow().sync_gen;
-        gs.web_fonts.borrow_mut().sync_doc_faces(0, "[]");
+        gs.web_fonts.borrow_mut().sync_doc_faces(0, Vec::new());
         assert_ne!(gs.web_fonts.borrow().sync_gen, gen_before);
 
         // release_layout_quiet clears parse caches cleanly.

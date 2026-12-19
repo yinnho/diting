@@ -7079,8 +7079,7 @@ async fn round53_sw_isolation_and_eventsource_cors_enforcement() {
     ));
     assert!(
         p.evaluate("_OPS.op_sw_list_regs()")
-            .as_str()
-            .unwrap_or("")
+            .to_string()
             .contains("victim-secret-sw"),
         "same-origin SW must be visible on origin B"
     );
@@ -7091,7 +7090,7 @@ async fn round53_sw_isolation_and_eventsource_cors_enforcement() {
         .unwrap();
     assert_eq!(
         p.evaluate("_OPS.op_sw_list_regs()"),
-        "[]",
+        serde_json::json!([]),
         "cross-origin A must not read origin B's SW registrations"
     );
     p.evaluate(&format!(
@@ -7130,7 +7129,7 @@ async fn round53_sw_isolation_and_eventsource_cors_enforcement() {
         .await
         .unwrap();
     let list_b = p.evaluate("_OPS.op_sw_list_regs()");
-    let list_b_str = list_b.as_str().unwrap_or("");
+    let list_b_str = list_b.to_string();
     assert!(list_b_str.contains("victim-secret-sw"));
     assert!(!list_b_str.contains("PWNED"));
 }

@@ -632,17 +632,13 @@ pub(crate) fn navigate_form_submit(
         pair.set_index(scope, 1, vv.into());
         pairs_arr.set_index(scope, idx as u32, pair.into());
     }
-    let pairs_json = v8::json::stringify(scope, pairs_arr.into())
-        .map(|s| s.to_rust_string_lossy(scope))
-        .unwrap_or_else(|| "[]".to_string());
-    let pj_v = v8_str(scope, &pairs_json);
     let ac_v = v8_str(scope, &accept_cs);
     let de_v = v8_str(scope, &doc_enc);
     let encoded = call_method(
         scope,
         ops,
         "op_form_urlencode_pairs",
-        &[pj_v.into(), ac_v.into(), de_v.into()],
+        &[pairs_arr.into(), ac_v.into(), de_v.into()],
     )
     .map(|v| v.to_rust_string_lossy(scope))
     .unwrap_or_default();

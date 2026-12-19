@@ -38,7 +38,7 @@ mod compression;
 mod css;
 mod curve448;
 mod ecdsa;
-mod ed25519;
+pub(crate) mod ed25519;
 mod encoding;
 mod fetch_gate;
 mod fetch_intercept;

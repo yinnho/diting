@@ -483,12 +483,9 @@ fn prepare_stylesheet_link(
     let Some(ops) = prop_obj(scope, global, "_OPS") else {
         return;
     };
-    let prep_raw = call_method(scope, ops, "op_sheet_prepare", &[nid_v])
-        .filter(|v| !v.is_null_or_undefined())
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_else(|| "{}".to_string());
-    let ps = v8_str(scope, if prep_raw.is_empty() { "{}" } else { &prep_raw });
-    let Some(prep) = v8::json::parse(scope, ps).and_then(as_obj) else {
+    let Some(prep) = call_method(scope, ops, "op_sheet_prepare", &[nid_v])
+        .and_then(|v| super::v8_util::as_obj_or_parse_json(scope, v))
+    else {
         return;
     };
     let kind = get_prop(scope, prep, "kind")

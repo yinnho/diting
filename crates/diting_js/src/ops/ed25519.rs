@@ -45,6 +45,21 @@ pub(crate) fn op_subtle_ed25519_sign(
 }
 
 /// Verify strictly (rejecting small-order public keys and R points per WebCrypto
+/// CFRG / BoringSSL); malformed keys or signatures return `false`.
+pub fn verify_ed25519(public: &[u8], signature: &[u8], data: &[u8]) -> bool {
+    let Ok(pk) = <[u8; 32]>::try_from(public) else {
+        return false;
+    };
+    let Ok(vk) = VerifyingKey::from_bytes(&pk) else {
+        return false;
+    };
+    let Ok(sig) = ed25519_dalek::Signature::from_slice(signature) else {
+        return false;
+    };
+    vk.verify_strict(data, &sig).is_ok()
+}
+
+/// Verify strictly (rejecting small-order public keys and R points per WebCrypto
 /// CFRG / BoringSSL); malformed keys or signatures return `false`, not errors.
 #[diting_op]
 pub(crate) fn op_subtle_ed25519_verify(
@@ -52,16 +67,7 @@ pub(crate) fn op_subtle_ed25519_verify(
     #[buffer] signature: &[u8],
     #[buffer] data: &[u8],
 ) -> Result<bool, deno_error::JsErrorBox> {
-    let Ok(pk) = <[u8; 32]>::try_from(public) else {
-        return Ok(false);
-    };
-    let Ok(vk) = VerifyingKey::from_bytes(&pk) else {
-        return Ok(false);
-    };
-    let Ok(sig) = ed25519_dalek::Signature::from_slice(signature) else {
-        return Ok(false);
-    };
-    Ok(vk.verify_strict(data, &sig).is_ok())
+    Ok(verify_ed25519(public, signature, data))
 }
 
 /// X25519 public key (32 bytes) derived from a 32-byte private key (RFC 7748).

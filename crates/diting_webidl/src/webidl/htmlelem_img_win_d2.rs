@@ -33,16 +33,15 @@ fn dims_from_b64(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     b64: &str,
-) -> String {
+) -> Option<(f64, f64)> {
     v8::tc_scope!(let tc, scope);
-    let Some(ops) = prop_obj(tc, global, "_OPS") else {
-        return "{}".to_string();
-    };
+    let ops = prop_obj(tc, global, "_OPS")?;
     let bv = v8_str(tc, b64);
-    call_method(tc, ops, "op_image_info", &[bv.into()])
-        .and_then(|v| v.to_string(tc))
-        .map(|s| s.to_rust_string_lossy(tc))
-        .unwrap_or_else(|| "{}".to_string())
+    let raw = call_method(tc, ops, "op_image_info", &[bv.into()])?;
+    let d_obj = super::v8_util::as_obj_or_parse_json(tc, raw)?;
+    let dw = get_num(tc, d_obj, "width").filter(|&w| w > 0.0)?;
+    let dh = get_num(tc, d_obj, "height").unwrap_or(0.0);
+    Some((dw, dh))
 }
 
 fn img_succeed(
@@ -50,26 +49,12 @@ fn img_succeed(
     global: Local<'_, v8::Object>,
     img: Local<'_, v8::Object>,
     st: Local<'_, v8::Object>,
-    dims_json: &str,
+    dims: Option<(f64, f64)>,
 ) {
     set_bool(scope, st, "complete", true);
-    {
-        v8::tc_scope!(let tc, scope);
-        let ds = v8_str(
-            tc,
-            if dims_json.is_empty() {
-                "{}"
-            } else {
-                dims_json
-            },
-        );
-        if let Some(d_obj) = v8::json::parse(tc, ds).and_then(as_obj) {
-            if let Some(dw) = get_num(tc, d_obj, "width").filter(|&w| w > 0.0) {
-                let dh = get_num(tc, d_obj, "height").unwrap_or(0.0);
-                set_num(tc, st, "naturalWidth", dw);
-                set_num(tc, st, "naturalHeight", dh);
-            }
-        }
+    if let Some((dw, dh)) = dims {
+        set_num(scope, st, "naturalWidth", dw);
+        set_num(scope, st, "naturalHeight", dh);
     }
     let nw = get_num(scope, img, "naturalWidth")
         .filter(|&v| v != 0.0 && !v.is_nan())
@@ -116,8 +101,8 @@ webidl_cb!(pub(super) fn cb_img_timer_data_blob(scope, args) {
     let global = scope.get_current_context().global(scope);
     if !is_blob {
         let b64 = full_url.split_once(',').map(|(_, p)| p).unwrap_or("");
-        let dj = dims_from_b64(scope, global, b64);
-        img_succeed(scope, global, img, st, &dj);
+        let dims = dims_from_b64(scope, global, b64);
+        img_succeed(scope, global, img, st, dims);
         return;
     }
     let Some(u8a) = prop_obj(scope, global, "__blobObjs")
@@ -131,8 +116,8 @@ webidl_cb!(pub(super) fn cb_img_timer_data_blob(scope, args) {
     };
     let mut bytes = vec![0u8; u8a.byte_length()];
     u8a.copy_contents(&mut bytes);
-    let dj = dims_from_b64(scope, global, &base64_encode_u8(&bytes));
-    img_succeed(scope, global, img, st, &dj);
+    let dims = dims_from_b64(scope, global, &base64_encode_u8(&bytes));
+    img_succeed(scope, global, img, st, dims);
 });
 
 // ctx = [img, st, fullUrl, pageOrigin, start_t, isCors, seq]
@@ -266,8 +251,8 @@ webidl_cb!(pub(super) fn cb_img_fetch_ok(scope, args) {
         );
     }
     if ok {
-        let dj = dims_from_b64(scope, global, &body_b64);
-        img_succeed(scope, global, img, st, &dj);
+        let dims = dims_from_b64(scope, global, &body_b64);
+        img_succeed(scope, global, img, st, dims);
     } else {
         img_fail(scope, global, img, st);
     }

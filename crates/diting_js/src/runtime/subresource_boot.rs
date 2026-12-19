@@ -1,0 +1,961 @@
+//! Native V8 subresource boot and paint-demanded CSS background-image loader
+//! (Phase E3 / F1).
+//!
+//! Replaces the former `PARSER_SUBRESOURCE_BOOT_JS` (200L in `diting_page`)
+//! and `BG_LOAD_JS` (127L in `diting-browser`) with direct V8 C++ API calls
+//! and native Rust callbacks — zero JS script compilation, zero outer
+//! `_OPS.op_` references, and zero JSON header round-trips.
+
+use v8::Local;
+
+use super::JsRuntime;
+
+const MAX_SUBRES_ROOTS: usize = 128;
+const MAX_SUBRES_SCAN_PER_ROOT: u32 = 4000;
+const MAX_SUBRES_ITEMS: usize = 64;
+
+const FLAG_IS_IMG: u32 = 1 << 0;
+const FLAG_IS_MEDIA: u32 = 1 << 1;
+const FLAG_IS_POSTER: u32 = 1 << 2;
+const FLAG_IS_CORS: u32 = 1 << 3;
+
+#[inline]
+fn s_key<'s>(scope: &mut v8::PinScope<'s, '_>, name: &str) -> Local<'s, v8::String> {
+    v8::String::new_from_utf8(scope, name.as_bytes(), v8::NewStringType::Internalized)
+        .unwrap_or_else(|| v8::String::empty(scope))
+}
+
+#[inline]
+pub(super) fn s_val<'s>(scope: &mut v8::PinScope<'s, '_>, val: &str) -> Local<'s, v8::String> {
+    v8::String::new(scope, val).unwrap_or_else(|| v8::String::empty(scope))
+}
+
+#[inline]
+pub(super) fn get_prop<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    obj: Local<'_, v8::Object>,
+    key: &str,
+) -> Option<Local<'s, v8::Value>> {
+    let k = s_key(scope, key);
+    obj.get(scope, k.into())
+}
+
+#[inline]
+pub(super) fn set_prop(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<'_, v8::Object>,
+    key: &str,
+    val: Local<'_, v8::Value>,
+) {
+    let k = s_key(scope, key);
+    let _ = obj.set(scope, k.into(), val);
+}
+
+#[inline]
+pub(super) fn get_obj<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    obj: Local<'_, v8::Object>,
+    key: &str,
+) -> Option<Local<'s, v8::Object>> {
+    get_prop(scope, obj, key).and_then(|v| Local::<v8::Object>::try_from(v).ok())
+}
+
+#[inline]
+pub(super) fn get_fn<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    obj: Local<'_, v8::Object>,
+    key: &str,
+) -> Option<Local<'s, v8::Function>> {
+    get_prop(scope, obj, key).and_then(|v| Local::<v8::Function>::try_from(v).ok())
+}
+
+#[inline]
+pub(super) fn get_str_opt(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<'_, v8::Object>,
+    key: &str,
+) -> Option<String> {
+    let v = get_prop(scope, obj, key)?;
+    if v.is_null_or_undefined() {
+        return None;
+    }
+    Some(v.to_rust_string_lossy(scope))
+}
+
+#[inline]
+fn get_bool(scope: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>, key: &str) -> bool {
+    get_prop(scope, obj, key).is_some_and(|v| v.boolean_value(scope))
+}
+
+#[inline]
+pub(super) fn call_method<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    recv: Local<'_, v8::Object>,
+    method: &str,
+    args: &[Local<'_, v8::Value>],
+) -> Option<Local<'s, v8::Value>> {
+    let f = get_fn(scope, recv, method)?;
+    f.call(scope, recv.into(), args)
+}
+
+#[inline]
+fn el_get_attr(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+    attr: &str,
+) -> Option<String> {
+    let av = s_val(scope, attr);
+    let v = call_method(scope, el, "getAttribute", &[av.into()])?;
+    if v.is_null_or_undefined() {
+        return None;
+    }
+    Some(v.to_rust_string_lossy(scope))
+}
+
+#[inline]
+fn el_has_attr(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>, attr: &str) -> bool {
+    let av = s_val(scope, attr);
+    call_method(scope, el, "hasAttribute", &[av.into()]).is_some_and(|v| v.boolean_value(scope))
+}
+
+#[inline]
+pub(super) fn as_obj_or_parse_json<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    val: Local<'_, v8::Value>,
+) -> Option<Local<'s, v8::Object>> {
+    if let Ok(obj) = Local::<v8::Object>::try_from(val) {
+        return Some(Local::new(scope, obj));
+    }
+    let s = Local::<v8::String>::try_from(val).ok()?;
+    v8::tc_scope!(let tc, scope);
+    let parsed = v8::json::parse(tc, s);
+    if tc.has_caught() {
+        tc.reset();
+        return None;
+    }
+    parsed.and_then(|v| Local::<v8::Object>::try_from(v).ok())
+}
+
+fn dispatch_simple_event(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    target: Local<'_, v8::Object>,
+    name: &str,
+) {
+    v8::tc_scope!(let tc, scope);
+    if let Some(ev_ctor) = get_fn(tc, global, "Event") {
+        let nv = s_val(tc, name);
+        if let Some(ev) = ev_ctor.new_instance(tc, &[nv.into()]) {
+            let _ = call_method(tc, target, "dispatchEvent", &[ev.into()]);
+        }
+    }
+    if tc.has_caught() {
+        tc.reset();
+    }
+}
+
+fn schedule_microtask_event(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    target: Local<'_, v8::Object>,
+    ev_name: &str,
+) {
+    let Some(promise_ctor) = get_obj(scope, global, "Promise") else {
+        return;
+    };
+    let Some(resolved) = call_method(scope, promise_ctor, "resolve", &[])
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let data = v8::Array::new(scope, 2);
+    data.set_index(scope, 0, target.into());
+    let nv = s_val(scope, ev_name);
+    data.set_index(scope, 1, nv.into());
+    if let Some(cb) = v8::Function::builder(cb_dispatch_ev)
+        .data(data.into())
+        .build(scope)
+    {
+        let _ = call_method(scope, resolved, "then", &[cb.into()]);
+    }
+}
+
+fn cb_dispatch_ev(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments<'_>,
+    _rv: v8::ReturnValue<'_>,
+) {
+    let Ok(data) = Local::<v8::Array>::try_from(args.data()) else {
+        return;
+    };
+    let Some(target) = data
+        .get_index(scope, 0)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let Some(name) = data
+        .get_index(scope, 1)
+        .map(|v| v.to_rust_string_lossy(scope))
+    else {
+        return;
+    };
+    let global = scope.get_current_context().global(scope);
+    dispatch_simple_event(scope, global, target, &name);
+}
+
+fn check_element_csp(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    kind: &str,
+    url: &str,
+) -> bool {
+    let Some(chk) = get_fn(scope, global, "__diting_checkElementCsp") else {
+        return true;
+    };
+    v8::tc_scope!(let tc, scope);
+    let kv = s_val(tc, kind);
+    let uv = s_val(tc, url);
+    let res = chk.call(tc, global.into(), &[kv.into(), uv.into()]);
+    if tc.has_caught() {
+        tc.reset();
+        return true;
+    }
+    res.is_none_or(|v| v.boolean_value(tc))
+}
+
+fn resolve_subres_url(raw: &str, base: Option<&url::Url>) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let low = s.get(..11).unwrap_or(s).to_ascii_lowercase();
+    if low.starts_with("javascript:") || low.starts_with("about:") {
+        return None;
+    }
+    let u = match base {
+        Some(b) => b.join(s).ok()?,
+        None => url::Url::parse(s).ok()?,
+    };
+    if matches!(u.scheme(), "javascript" | "about") {
+        return None;
+    }
+    Some(u.into())
+}
+
+fn first_srcset_url(srcset: &str) -> Option<&str> {
+    for part in srcset.split(',') {
+        let tok = part.split_whitespace().next().unwrap_or("");
+        if !tok.is_empty() {
+            return Some(tok);
+        }
+    }
+    None
+}
+
+fn pick_img_url(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    img: Local<'_, v8::Object>,
+) -> Option<String> {
+    if let Some(parent) = get_obj(scope, img, "parentNode") {
+        let ptag = get_str_opt(scope, parent, "tagName")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if ptag == "picture" {
+            if let Some(ch) = get_obj(scope, parent, "children") {
+                let len = get_prop(scope, ch, "length")
+                    .and_then(|v| v.uint32_value(scope))
+                    .unwrap_or(0);
+                let match_media = get_fn(scope, global, "matchMedia");
+                for i in 0..len {
+                    let Some(c) = ch
+                        .get_index(scope, i)
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    else {
+                        continue;
+                    };
+                    if c.same_value(img.into()) {
+                        break;
+                    }
+                    let ctag = get_str_opt(scope, c, "tagName")
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    if ctag != "source" {
+                        continue;
+                    }
+                    if let Some(m) = el_get_attr(scope, c, "media").filter(|s| !s.trim().is_empty())
+                    {
+                        if let Some(mm) = match_media {
+                            v8::tc_scope!(let tc, scope);
+                            let mv = s_val(tc, &m);
+                            let matched = mm
+                                .call(tc, global.into(), &[mv.into()])
+                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                                .map(|o| get_bool(tc, o, "matches"));
+                            if tc.has_caught() {
+                                tc.reset();
+                            } else if matched == Some(false) {
+                                continue;
+                            }
+                        }
+                    }
+                    if let Some(ss) = el_get_attr(scope, c, "srcset") {
+                        if let Some(u) = first_srcset_url(&ss) {
+                            return Some(u.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(ss) = el_get_attr(scope, img, "srcset") {
+        if let Some(u) = first_srcset_url(&ss) {
+            return Some(u.to_string());
+        }
+    }
+    el_get_attr(scope, img, "src")
+}
+
+struct SubresItem<'s> {
+    el: Local<'s, v8::Object>,
+    err_target: Local<'s, v8::Object>,
+    url: String,
+    init: &'static str,
+    csp: &'static str,
+    rt: &'static str,
+    dest: &'static str,
+    flags: u32,
+    csp_only: bool,
+}
+
+// ctx = [el, errTgt, url, init, csp, rt, dest, pageOrigin, mode, cred, t0, flags]
+fn cb_subres_start(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments<'_>,
+    mut rv: v8::ReturnValue<'_>,
+) {
+    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+        return;
+    };
+    let global = scope.get_current_context().global(scope);
+    let Some(ops) = get_obj(scope, global, "_OPS") else {
+        return;
+    };
+    let Some(url_v) = ctx.get_index(scope, 2) else {
+        return;
+    };
+    let Some(rt_v) = ctx.get_index(scope, 5) else {
+        return;
+    };
+    let Some(dest_v) = ctx.get_index(scope, 6) else {
+        return;
+    };
+    let Some(origin_v) = ctx.get_index(scope, 7) else {
+        return;
+    };
+    let Some(mode_v) = ctx.get_index(scope, 8) else {
+        return;
+    };
+    let Some(cred_v) = ctx.get_index(scope, 9) else {
+        return;
+    };
+    let hdr_obj = v8::Object::new(scope);
+    set_prop(scope, hdr_obj, "__diting_resource_type", rt_v);
+    set_prop(scope, hdr_obj, "Sec-Fetch-Dest", dest_v);
+    let get_v = s_val(scope, "GET");
+    let empty_v = s_val(scope, "");
+    let ref_v = s_val(scope, "\0about:client");
+    if let Some(p) = call_method(
+        scope,
+        ops,
+        "op_fetch_url",
+        &[
+            url_v,
+            get_v.into(),
+            hdr_obj.into(),
+            empty_v.into(),
+            origin_v,
+            mode_v,
+            cred_v,
+            ref_v.into(),
+        ],
+    ) {
+        rv.set(p);
+    }
+}
+
+fn cb_subres_done(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments<'_>,
+    _rv: v8::ReturnValue<'_>,
+) {
+    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+        return;
+    };
+    let Some(el) = ctx
+        .get_index(scope, 0)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let Some(err_tgt) = ctx
+        .get_index(scope, 1)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let url = ctx
+        .get_index(scope, 2)
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let init_v = ctx
+        .get_index(scope, 3)
+        .unwrap_or_else(|| s_val(scope, "").into());
+    let csp = ctx
+        .get_index(scope, 4)
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let page_origin = ctx
+        .get_index(scope, 7)
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let t0_v = ctx
+        .get_index(scope, 10)
+        .unwrap_or_else(|| v8::Number::new(scope, 0.0).into());
+    let flags = ctx
+        .get_index(scope, 11)
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(0);
+    let is_img = (flags & FLAG_IS_IMG) != 0;
+    let is_media = (flags & FLAG_IS_MEDIA) != 0;
+    let is_poster = (flags & FLAG_IS_POSTER) != 0;
+    let is_cors = (flags & FLAG_IS_CORS) != 0;
+
+    let global = scope.get_current_context().global(scope);
+    let parsed_opt = as_obj_or_parse_json(scope, args.get(0));
+    if let Some(parsed) = parsed_opt {
+        if let Some(final_url) = get_str_opt(scope, parsed, "url") {
+            if !final_url.is_empty() && final_url != url {
+                let redir_kind = format!("{csp}:redirect");
+                if !check_element_csp(scope, global, &redir_kind, &final_url) {
+                    if !is_poster {
+                        dispatch_simple_event(scope, global, err_tgt, "error");
+                    }
+                    return;
+                }
+            }
+        }
+    }
+    let ok = parsed_opt
+        .and_then(|p| get_prop(scope, p, "status"))
+        .and_then(|v| v.int32_value(scope))
+        .is_some_and(|st| (200..=299).contains(&st));
+    if let Some(parsed) = parsed_opt {
+        if !is_cors {
+            if let Ok(u) = url::Url::parse(&url) {
+                let u_orig = u.origin().ascii_serialization();
+                if u_orig != page_origin {
+                    let tv = v8::Boolean::new(scope, true);
+                    set_prop(scope, parsed, "isOpaqueNoCors", tv.into());
+                }
+            }
+        }
+    }
+    if let Some(rec_fn) = get_fn(scope, global, "__recordFetchTiming") {
+        v8::tc_scope!(let tc, scope);
+        let url_v = s_val(tc, &url);
+        let parsed_v: Local<v8::Value> = parsed_opt
+            .map(|p| Local::new(tc, p).into())
+            .unwrap_or_else(|| v8::null(tc).into());
+        let _ = rec_fn.call(tc, global.into(), &[t0_v, url_v.into(), init_v, parsed_v]);
+        if tc.has_caught() {
+            tc.reset();
+        }
+    }
+    if is_img {
+        if let Some(img_map) = get_obj(scope, global, "__diting_imgState") {
+            if let Some(st) = call_method(scope, img_map, "get", &[el.into()])
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let ok_v = v8::Boolean::new(scope, ok);
+                set_prop(scope, st, "complete", ok_v.into());
+                if ok {
+                    if let Some(b64_v) = parsed_opt
+                        .and_then(|p| get_prop(scope, p, "bodyBase64"))
+                        .filter(|v| v.is_string() && v.boolean_value(scope))
+                    {
+                        if let Some(ops) = get_obj(scope, global, "_OPS") {
+                            v8::tc_scope!(let tc, scope);
+                            if let Some(info) = call_method(tc, ops, "op_image_info", &[b64_v])
+                                .and_then(|v| as_obj_or_parse_json(tc, v))
+                            {
+                                let w = get_prop(tc, info, "width")
+                                    .and_then(|v| v.number_value(tc))
+                                    .unwrap_or(0.0);
+                                if w > 0.0 {
+                                    let h = get_prop(tc, info, "height")
+                                        .and_then(|v| v.number_value(tc))
+                                        .unwrap_or(0.0);
+                                    let wv = v8::Number::new(tc, w);
+                                    let hv = v8::Number::new(tc, h);
+                                    set_prop(tc, st, "naturalWidth", wv.into());
+                                    set_prop(tc, st, "naturalHeight", hv.into());
+                                }
+                            }
+                            if tc.has_caught() {
+                                tc.reset();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !is_poster {
+        if ok {
+            let ev_name = if is_media { "loadeddata" } else { "load" };
+            dispatch_simple_event(scope, global, el, ev_name);
+        } else {
+            dispatch_simple_event(scope, global, err_tgt, "error");
+        }
+    }
+}
+
+fn cb_subres_fail(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments<'_>,
+    _rv: v8::ReturnValue<'_>,
+) {
+    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+        return;
+    };
+    let flags = ctx
+        .get_index(scope, 11)
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(0);
+    if (flags & FLAG_IS_POSTER) != 0 {
+        return;
+    }
+    let Some(err_tgt) = ctx
+        .get_index(scope, 1)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let global = scope.get_current_context().global(scope);
+    dispatch_simple_event(scope, global, err_tgt, "error");
+}
+
+impl JsRuntime {
+    /// Boot parser-discovered subresources (`<img>`/`<picture><source>`/`srcset`,
+    /// `<input type="image">`, `<audio>`, `<video>`/`poster`, `<track>`, `<embed>`,
+    /// `<object>`, `<svg><image>`) natively via V8 APIs with zero JS compilation.
+    pub fn boot_parser_subresources(&mut self, has_shadow: bool) {
+        self.recover_heap_limit();
+        self.runtime.with_scope(|scope| {
+            v8::tc_scope!(let tc, scope);
+            let global = tc.get_current_context().global(tc);
+            let Some(loc) = get_obj(tc, global, "location") else {
+                return;
+            };
+            let proto = get_str_opt(tc, loc, "protocol").unwrap_or_default();
+            if proto != "http:" && proto != "https:" {
+                return;
+            }
+            let Some(ops) = get_obj(tc, global, "_OPS") else {
+                return;
+            };
+            if get_fn(tc, ops, "op_fetch_url").is_none() {
+                return;
+            }
+            let Some(doc) = get_obj(tc, global, "document") else {
+                return;
+            };
+            let page_origin = get_str_opt(tc, loc, "origin").unwrap_or_default();
+            let base_href = get_str_opt(tc, doc, "baseURI")
+                .filter(|s| !s.is_empty())
+                .or_else(|| get_str_opt(tc, loc, "href"))
+                .unwrap_or_default();
+            let base_parsed = url::Url::parse(&base_href).ok();
+
+            let selector = if has_shadow {
+                "*"
+            } else {
+                r#"img,input[type="image"],audio,video,track,embed,object,image"#
+            };
+            let sel_v = s_val(tc, selector);
+
+            let mut roots: std::collections::VecDeque<Local<'_, v8::Object>> =
+                std::collections::VecDeque::new();
+            roots.push_back(doc);
+            let seen = v8::Set::new(tc);
+            let mut items: Vec<SubresItem<'_>> = Vec::new();
+
+            while let Some(root) = roots.pop_front() {
+                if seen.size() >= MAX_SUBRES_ROOTS || items.len() >= MAX_SUBRES_ITEMS {
+                    break;
+                }
+                if seen.has(tc, root.into()).unwrap_or(false) {
+                    continue;
+                }
+                let _ = seen.add(tc, root.into());
+                let Some(all_obj) = call_method(tc, root, "querySelectorAll", &[sel_v.into()])
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                else {
+                    if tc.has_caught() {
+                        tc.reset();
+                    }
+                    continue;
+                };
+                let all_len = get_prop(tc, all_obj, "length")
+                    .and_then(|v| v.uint32_value(tc))
+                    .unwrap_or(0)
+                    .min(MAX_SUBRES_SCAN_PER_ROOT);
+
+                for j in 0..all_len {
+                    if items.len() >= MAX_SUBRES_ITEMS {
+                        break;
+                    }
+                    let Some(el) = all_obj
+                        .get_index(tc, j)
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    else {
+                        continue;
+                    };
+                    if has_shadow {
+                        if let Some(sr) =
+                            get_obj(tc, el, "_shadowRoot").or_else(|| get_obj(tc, el, "shadowRoot"))
+                        {
+                            if !seen.has(tc, sr.into()).unwrap_or(false) {
+                                roots.push_back(sr);
+                            }
+                        }
+                    }
+                    if get_bool(tc, el, "_ditingRtBooted") {
+                        continue;
+                    }
+                    let tag = get_str_opt(tc, el, "tagName")
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    let ns = get_str_opt(tc, el, "namespaceURI").unwrap_or_default();
+
+                    if tag == "img" && ns != "http://www.w3.org/2000/svg" {
+                        let loading = el_get_attr(tc, el, "loading")
+                            .unwrap_or_default()
+                            .trim()
+                            .to_ascii_lowercase();
+                        if loading == "lazy" {
+                            continue;
+                        }
+                        if let Some(raw) = pick_img_url(tc, global, el) {
+                            if let Some(u) = resolve_subres_url(&raw, base_parsed.as_ref()) {
+                                items.push(SubresItem {
+                                    el,
+                                    err_target: el,
+                                    url: u,
+                                    init: "img",
+                                    csp: "img",
+                                    rt: "Image",
+                                    dest: "image",
+                                    flags: FLAG_IS_IMG,
+                                    csp_only: false,
+                                });
+                            }
+                        }
+                    } else if tag == "input"
+                        && el_get_attr(tc, el, "type")
+                            .unwrap_or_default()
+                            .trim()
+                            .eq_ignore_ascii_case("image")
+                    {
+                        if let Some(raw) = el_get_attr(tc, el, "src") {
+                            if let Some(u) = resolve_subres_url(&raw, base_parsed.as_ref()) {
+                                items.push(SubresItem {
+                                    el,
+                                    err_target: el,
+                                    url: u,
+                                    init: "input",
+                                    csp: "img",
+                                    rt: "Image",
+                                    dest: "image",
+                                    flags: 0,
+                                    csp_only: false,
+                                });
+                            }
+                        }
+                    } else if tag == "audio" {
+                        let own_src = el_get_attr(tc, el, "src").filter(|s| !s.is_empty());
+                        let mut asrc: Option<Local<'_, v8::Object>> = None;
+                        let au = if own_src.is_some() {
+                            own_src.clone()
+                        } else {
+                            let qv = s_val(tc, "source[src]");
+                            asrc = call_method(tc, el, "querySelector", &[qv.into()])
+                                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+                            asrc.filter(|s| !get_bool(tc, *s, "_ditingRtBooted"))
+                                .and_then(|s| el_get_attr(tc, s, "src"))
+                        };
+                        if let Some(raw) = au {
+                            if let Some(u) = resolve_subres_url(&raw, base_parsed.as_ref()) {
+                                let err_target = if own_src.is_none() {
+                                    asrc.unwrap_or(el)
+                                } else {
+                                    el
+                                };
+                                items.push(SubresItem {
+                                    el,
+                                    err_target,
+                                    url: u,
+                                    init: "audio",
+                                    csp: "media",
+                                    rt: "Media",
+                                    dest: "audio",
+                                    flags: FLAG_IS_MEDIA,
+                                    csp_only: false,
+                                });
+                            }
+                        }
+                    } else if tag == "video" {
+                        if let Some(raw_p) = el_get_attr(tc, el, "poster") {
+                            if let Some(pu) = resolve_subres_url(&raw_p, base_parsed.as_ref()) {
+                                items.push(SubresItem {
+                                    el,
+                                    err_target: el,
+                                    url: pu,
+                                    init: "video",
+                                    csp: "img",
+                                    rt: "Image",
+                                    dest: "image",
+                                    flags: FLAG_IS_POSTER,
+                                    csp_only: false,
+                                });
+                            }
+                        }
+                        let own_src = el_get_attr(tc, el, "src").filter(|s| !s.is_empty());
+                        let mut vsrc: Option<Local<'_, v8::Object>> = None;
+                        let vu = if own_src.is_some() {
+                            own_src.clone()
+                        } else {
+                            let qv = s_val(tc, "source[src]");
+                            vsrc = call_method(tc, el, "querySelector", &[qv.into()])
+                                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+                            vsrc.filter(|s| !get_bool(tc, *s, "_ditingRtBooted"))
+                                .and_then(|s| el_get_attr(tc, s, "src"))
+                        };
+                        if let Some(raw) = vu {
+                            if let Some(u) = resolve_subres_url(&raw, base_parsed.as_ref()) {
+                                let v_preload = el_get_attr(tc, el, "preload")
+                                    .unwrap_or_default()
+                                    .trim()
+                                    .to_ascii_lowercase();
+                                let v_has_handler = el_has_attr(tc, el, "onloadeddata")
+                                    || el_has_attr(tc, el, "oncanplay")
+                                    || el_has_attr(tc, el, "onloadedmetadata")
+                                    || el_has_attr(tc, el, "onerror")
+                                    || get_fn(tc, el, "onloadeddata").is_some()
+                                    || get_fn(tc, el, "onerror").is_some()
+                                    || vsrc.is_some_and(|s| {
+                                        el_has_attr(tc, s, "onerror")
+                                            || get_fn(tc, s, "onerror").is_some()
+                                    });
+                                let v_auto_fetch = el_has_attr(tc, el, "autoplay")
+                                    || v_preload == "auto"
+                                    || v_has_handler;
+                                let err_target = if own_src.is_none() {
+                                    vsrc.unwrap_or(el)
+                                } else {
+                                    el
+                                };
+                                items.push(SubresItem {
+                                    el,
+                                    err_target,
+                                    url: u,
+                                    init: "video",
+                                    csp: "media",
+                                    rt: "Media",
+                                    dest: "video",
+                                    flags: FLAG_IS_MEDIA,
+                                    csp_only: !v_auto_fetch,
+                                });
+                            }
+                        }
+                    } else if tag == "track" {
+                        if let Some(raw) = el_get_attr(tc, el, "src") {
+                            if let Some(u) = resolve_subres_url(&raw, base_parsed.as_ref()) {
+                                items.push(SubresItem {
+                                    el,
+                                    err_target: el,
+                                    url: u,
+                                    init: "track",
+                                    csp: "media",
+                                    rt: "Other",
+                                    dest: "track",
+                                    flags: 0,
+                                    csp_only: false,
+                                });
+                            }
+                        }
+                    } else if tag == "embed" {
+                        if let Some(raw) = el_get_attr(tc, el, "src") {
+                            if let Some(u) = resolve_subres_url(&raw, base_parsed.as_ref()) {
+                                items.push(SubresItem {
+                                    el,
+                                    err_target: el,
+                                    url: u,
+                                    init: "embed",
+                                    csp: "object",
+                                    rt: "Other",
+                                    dest: "embed",
+                                    flags: 0,
+                                    csp_only: false,
+                                });
+                            }
+                        }
+                    } else if tag == "object" {
+                        if let Some(raw) = el_get_attr(tc, el, "data") {
+                            if let Some(u) = resolve_subres_url(&raw, base_parsed.as_ref()) {
+                                items.push(SubresItem {
+                                    el,
+                                    err_target: el,
+                                    url: u,
+                                    init: "object",
+                                    csp: "object",
+                                    rt: "Other",
+                                    dest: "object",
+                                    flags: 0,
+                                    csp_only: false,
+                                });
+                            }
+                        }
+                    } else if tag == "image" && ns == "http://www.w3.org/2000/svg" {
+                        let raw = el_get_attr(tc, el, "href")
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| el_get_attr(tc, el, "xlink:href"));
+                        if let Some(raw) = raw {
+                            if let Some(u) = resolve_subres_url(&raw, base_parsed.as_ref()) {
+                                items.push(SubresItem {
+                                    el,
+                                    err_target: el,
+                                    url: u,
+                                    init: "image",
+                                    csp: "img",
+                                    rt: "Image",
+                                    dest: "image",
+                                    flags: 0,
+                                    csp_only: false,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
+            let tv = v8::Boolean::new(tc, true);
+            let promise_ctor = get_obj(tc, global, "Promise");
+            let perf_obj = get_obj(tc, global, "performance");
+
+            for it in items {
+                set_prop(tc, it.el, "_ditingRtBooted", tv.into());
+                if !it.err_target.same_value(it.el.into()) {
+                    set_prop(tc, it.err_target, "_ditingRtBooted", tv.into());
+                }
+                let is_img = (it.flags & FLAG_IS_IMG) != 0;
+                let is_media = (it.flags & FLAG_IS_MEDIA) != 0;
+                let is_poster = (it.flags & FLAG_IS_POSTER) != 0;
+
+                if !check_element_csp(tc, global, it.csp, &it.url) {
+                    if !is_poster {
+                        schedule_microtask_event(tc, global, it.err_target, "error");
+                    }
+                    continue;
+                }
+                if it.csp_only {
+                    continue;
+                }
+                let scheme_low = it.url.get(..6).unwrap_or(&it.url).to_ascii_lowercase();
+                if scheme_low.starts_with("data:") || scheme_low.starts_with("blob:") {
+                    if is_img {
+                        if let Some(img_map) = get_obj(tc, global, "__diting_imgState") {
+                            if let Some(st) = call_method(tc, img_map, "get", &[it.el.into()])
+                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                            {
+                                set_prop(tc, st, "complete", tv.into());
+                            }
+                        }
+                    }
+                    if !is_poster {
+                        let ev0 = if is_media { "loadeddata" } else { "load" };
+                        schedule_microtask_event(tc, global, it.el, ev0);
+                    }
+                    continue;
+                }
+                if !scheme_low.starts_with("http:") && !scheme_low.starts_with("https:") {
+                    continue;
+                }
+                let co = el_get_attr(tc, it.el, "crossorigin");
+                let is_cors = co.is_some();
+                let mode = if is_cors { "cors" } else { "no-cors" };
+                let cred = match co.as_deref() {
+                    Some(v) if v.trim().eq_ignore_ascii_case("use-credentials") => "include",
+                    Some(_) => "same-origin",
+                    None => "include",
+                };
+                let t0 = perf_obj
+                    .and_then(|p| call_method(tc, p, "now", &[]))
+                    .and_then(|v| v.number_value(tc))
+                    .unwrap_or(0.0);
+                let flags = it.flags | if is_cors { FLAG_IS_CORS } else { 0 };
+
+                let ctx = v8::Array::new(tc, 12);
+                ctx.set_index(tc, 0, it.el.into());
+                ctx.set_index(tc, 1, it.err_target.into());
+                let uv = s_val(tc, &it.url);
+                ctx.set_index(tc, 2, uv.into());
+                let iv = s_val(tc, it.init);
+                ctx.set_index(tc, 3, iv.into());
+                let cv = s_val(tc, it.csp);
+                ctx.set_index(tc, 4, cv.into());
+                let rtv = s_val(tc, it.rt);
+                ctx.set_index(tc, 5, rtv.into());
+                let dv = s_val(tc, it.dest);
+                ctx.set_index(tc, 6, dv.into());
+                let ov = s_val(tc, &page_origin);
+                ctx.set_index(tc, 7, ov.into());
+                let mv = s_val(tc, mode);
+                ctx.set_index(tc, 8, mv.into());
+                let crv = s_val(tc, cred);
+                ctx.set_index(tc, 9, crv.into());
+                let t0v = v8::Number::new(tc, t0);
+                ctx.set_index(tc, 10, t0v.into());
+                let flv = v8::Integer::new_from_unsigned(tc, flags);
+                ctx.set_index(tc, 11, flv.into());
+
+                if let Some(p_ctor) = promise_ctor {
+                    if let (Some(p0), Some(cb_start), Some(cb_done), Some(cb_fail)) = (
+                        call_method(tc, p_ctor, "resolve", &[])
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+                        v8::Function::builder(cb_subres_start)
+                            .data(ctx.into())
+                            .build(tc),
+                        v8::Function::builder(cb_subres_done)
+                            .data(ctx.into())
+                            .build(tc),
+                        v8::Function::builder(cb_subres_fail)
+                            .data(ctx.into())
+                            .build(tc),
+                    ) {
+                        if let Some(p1) = call_method(tc, p0, "then", &[cb_start.into()])
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        {
+                            let _ = call_method(tc, p1, "then", &[cb_done.into(), cb_fail.into()]);
+                        }
+                    }
+                }
+            }
+            if tc.has_caught() {
+                tc.reset();
+            }
+        });
+    }
+}

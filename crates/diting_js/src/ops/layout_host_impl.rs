@@ -153,8 +153,8 @@ impl LayoutStyleHost for JsLayoutStyleHost {
         super::fonts::font_validate_impl(&self.shared.borrow(), id, payload)
     }
 
-    fn font_sync(&self, doc_nid: u32, payload: &str) {
-        super::fonts::font_sync_impl(&self.shared.borrow(), doc_nid, payload);
+    fn font_sync(&self, doc_nid: u32, faces: Vec<diting_webidl::layout_host::DomSyncedFontFace>) {
+        super::fonts::font_sync_impl(&self.shared.borrow(), doc_nid, faces);
     }
 
     fn font_css_rules(&self, doc_nid: u32) -> Vec<DomFontCssRule> {

@@ -431,11 +431,7 @@ impl Page {
             return;
         }
         if let Some(js) = &mut self.js {
-            js.set_global_i32("__diting_subresNoShadow", if has_shadow { 0 } else { 1 });
-            let _ = js.execute_script(
-                "<subresource-boot-hook>",
-                super::load::PARSER_SUBRESOURCE_BOOT_JS,
-            );
+            js.boot_parser_subresources(has_shadow);
         }
     }
 }

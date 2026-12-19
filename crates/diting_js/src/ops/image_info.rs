@@ -3,23 +3,44 @@
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use diting_ops::diting_op;
+use diting_runtime::op_glue::{v8_set_u32, EncodeError, ToV8Object};
 
 const MAX_IMAGE_INFO_B64_BYTES: usize = 64 * 1024 * 1024;
 
+pub(crate) struct ImageDims {
+    width: u32,
+    height: u32,
+}
+
+impl ToV8Object for ImageDims {
+    fn to_v8_object<'a, 'i>(
+        self,
+        scope: &mut v8::PinScope<'a, 'i>,
+    ) -> Result<v8::Local<'a, v8::Value>, EncodeError> {
+        let obj = v8::Object::new(scope);
+        v8_set_u32(scope, obj, "width", self.width);
+        v8_set_u32(scope, obj, "height", self.height);
+        Ok(obj.into())
+    }
+}
+
 /// `op_image_info(body_base64)` — the dimensions op backing the Image
-/// shim's `naturalWidth/naturalHeight`. Returns `{"width":w,"height":h}`;
+/// shim's `naturalWidth/naturalHeight`. Returns `{ width: w, height: h }`;
 /// unparsable input yields 0×0 and the JS side keeps its old fallback, so
 /// the load/error contract (#41: transport status decides) is untouched —
 /// this only fills in real numbers when they're available.
 #[diting_op]
-#[string]
-pub(crate) fn op_image_info(#[string] body_base64: String) -> String {
+#[object]
+pub(crate) fn op_image_info(#[string] body_base64: String) -> ImageDims {
     if body_base64.len() > MAX_IMAGE_INFO_B64_BYTES {
-        return r#"{"width":0,"height":0}"#.to_string();
+        return ImageDims {
+            width: 0,
+            height: 0,
+        };
     }
     let bytes = BASE64.decode(body_base64.as_bytes()).unwrap_or_default();
-    let (w, h) = image_header_dimensions(&bytes).unwrap_or((0, 0));
-    serde_json::json!({ "width": w, "height": h }).to_string()
+    let (width, height) = image_header_dimensions(&bytes).unwrap_or((0, 0));
+    ImageDims { width, height }
 }
 
 /// Natural dimensions from an image header alone — PNG IHDR, GIF logical

@@ -363,7 +363,6 @@ fn parse_ed25519_tokens(attr: &str, expected_len: usize) -> Vec<Vec<u8>> {
 ///   `ed25519-...` public key that verifies at least one signature over the
 ///   exact UTF-8 bytes of `inline_code`.
 fn verify_inline_ed25519_signatures(
-    js: &mut diting_js::runtime::JsRuntime,
     inline_code: &str,
     sig_attr: Option<&str>,
     integrity_attr: Option<&str>,
@@ -383,31 +382,15 @@ fn verify_inline_ed25519_signatures(
         return false;
     }
 
-    use base64::Engine as _;
-    let eng = &base64::engine::general_purpose::STANDARD;
-    let msg_b64 = serde_json::to_string(&eng.encode(inline_code.as_bytes()))
-        .unwrap_or_else(|_| "\"\"".to_string());
-    let pks_json =
-        serde_json::to_string(&pubkeys.iter().map(|k| eng.encode(k)).collect::<Vec<_>>())
-            .unwrap_or_else(|_| "[]".to_string());
-    let sigs_json = serde_json::to_string(&sigs.iter().map(|s| eng.encode(s)).collect::<Vec<_>>())
-        .unwrap_or_else(|_| "[]".to_string());
-
-    let script = format!(
-        "(function(){{\
-           if(!globalThis._OPS||typeof _OPS.op_subtle_ed25519_verify!=='function')return false;\
-           var dec=function(b){{var s=atob(b),u=new Uint8Array(s.length);for(var i=0;i<s.length;i++)u[i]=s.charCodeAt(i);return u;}};\
-           var msg=dec({msg_b64});\
-           var pks={pks_json}.map(dec);\
-           var sigs={sigs_json}.map(dec);\
-           for(var i=0;i<pks.length;i++)for(var j=0;j<sigs.length;j++){{\
-             if(_OPS.op_subtle_ed25519_verify(pks[i],sigs[j],msg))return true;\
-           }}\
-           return false;\
-         }})()"
-    );
-    js.evaluate(&script)
-        .is_ok_and(|v| v == serde_json::Value::Bool(true))
+    let msg = inline_code.as_bytes();
+    for pk in &pubkeys {
+        for sig in &sigs {
+            if diting_js::verify_ed25519(pk, sig, msg) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Validate Fetch CORP (`Cross-Origin-Resource-Policy`) and W3C Subresource Integrity
@@ -1272,7 +1255,6 @@ impl Page {
                     .unwrap_or((None, None));
                 let eff_integrity = sec.integrity.or(dom_integrity.as_deref());
                 if !verify_inline_ed25519_signatures(
-                    js,
                     inline_code,
                     sig_attr.as_deref(),
                     eff_integrity,

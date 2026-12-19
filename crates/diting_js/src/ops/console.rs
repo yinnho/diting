@@ -1,8 +1,32 @@
 // console 消息上抛 CDP + alert/confirm/prompt 对话框 — split out of the god file (ratchet, #75).
 use diting_ops::diting_op;
+use diting_runtime::op_glue::{v8_set_bool, v8_set_str, v8_set_val, EncodeError, ToV8Object};
 use diting_runtime::state::OpState;
 
 use super::{JsState, SharedState};
+
+pub(super) struct DialogReply {
+    accept: bool,
+    value: Option<String>,
+}
+
+impl ToV8Object for DialogReply {
+    fn to_v8_object<'a, 'i>(
+        self,
+        scope: &mut v8::PinScope<'a, 'i>,
+    ) -> Result<v8::Local<'a, v8::Value>, EncodeError> {
+        let obj = v8::Object::new(scope);
+        v8_set_bool(scope, obj, "accept", self.accept);
+        match self.value {
+            Some(v) => v8_set_str(scope, obj, "value", &v),
+            None => {
+                let n = v8::null(scope);
+                v8_set_val(scope, obj, "value", n.into());
+            }
+        }
+        Ok(obj.into())
+    }
+}
 
 const MAX_PENDING_CONSOLE_CALLS: usize = 2048;
 
@@ -40,13 +64,13 @@ pub(super) fn op_console_msg(state: &OpState, #[string] level: &str, #[string] m
 /// `{"accept":bool,"value":string|null}`; value is only meaningful for
 /// prompt, where the JS wrapper falls back to the call's default argument.
 #[diting_op]
-#[string]
+#[object]
 pub(super) fn op_dialog(
     state: &OpState,
     #[string] kind: &str,
     #[string] message: &str,
     #[string] default_prompt: &str,
-) -> String {
+) -> DialogReply {
     let shared = state.borrow::<SharedState>().clone();
     let (intercept_tx, dialog_url, fallback_accept, fallback_prompt) = {
         let gs = shared.borrow();
@@ -108,18 +132,13 @@ pub(super) fn op_dialog(
             _ => (true, None),
         }
     };
-    let mut payload = serde_json::json!({ "dialog": kind, "message": message });
-    if kind == "confirm" || kind == "prompt" {
-        payload["answer"] = serde_json::Value::Bool(accept);
-        if kind == "prompt" {
-            payload["value"] = value.clone().into();
-        }
-    }
+    let payload =
+        crate::cdp_log::format_dialog_console_payload(kind, message, accept, value.as_deref());
     push_pending_console_call(
         &mut shared.borrow_mut(),
         "dialog".to_string(),
-        payload.to_string(),
+        payload,
         dialog_url,
     );
-    serde_json::json!({ "accept": accept, "value": value }).to_string()
+    DialogReply { accept, value }
 }

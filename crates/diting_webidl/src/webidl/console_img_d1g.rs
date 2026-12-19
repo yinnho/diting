@@ -907,9 +907,7 @@ webidl_cb!(fn cb_create_image_bitmap(scope, args, mut rv) {
                                         let bv = v8_str(tc, &b64);
                                         call_method(tc, ops, "op_image_info", &[bv.into()])
                                     })
-                                    .and_then(|v| v.to_string(tc))
-                                    .and_then(|s| v8::json::parse(tc, s))
-                                    .and_then(as_obj)
+                                    .and_then(|v| super::v8_util::as_obj_or_parse_json(tc, v))
                                     .and_then(|d| {
                                         let w = get_prop(tc, d, "width")?.number_value(tc)?;
                                         let h = get_prop(tc, d, "height")?.number_value(tc)?;

@@ -440,12 +440,7 @@ pub(crate) fn load_iframe_request_impl(
                                 &[bv.into(), ctv.into(), pev.into()],
                             )
                         })
-                        .and_then(|v| v.to_string(scope))
-                        .and_then(|s| {
-                            v8::tc_scope!(let tc, scope);
-                            v8::json::parse(tc, s)
-                        })
-                        .and_then(as_obj);
+                        .and_then(|v| super::v8_util::as_obj_or_parse_json(scope, v));
                     if let Some(dobj) = decoded_obj {
                         let txt = prop_str_lossy(scope, dobj, "text").unwrap_or_default();
                         let cs = get_prop(scope, dobj, "charset")
@@ -893,12 +888,7 @@ webidl_cb!(pub(super) fn cb_iframe_fetch_ok(scope, global, args) {
                         &[bv.into(), ctv.into(), pev.into()],
                     )
                 })
-                .and_then(|v| v.to_string(scope))
-                .and_then(|s| {
-                    v8::tc_scope!(let tc, scope);
-                    v8::json::parse(tc, s)
-                })
-                .and_then(as_obj);
+                .and_then(|v| super::v8_util::as_obj_or_parse_json(scope, v));
             if let Some(dobj) = decoded_obj {
                 let txt = prop_str_lossy(scope, dobj, "text").unwrap_or_default();
                 let cs = get_prop(scope, dobj, "charset")

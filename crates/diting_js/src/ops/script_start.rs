@@ -2,9 +2,109 @@
 
 use diting_dom::NodeId;
 use diting_ops::diting_op;
+use diting_runtime::op_glue::{v8_set_bool, v8_set_str, v8_set_val, EncodeError, ToV8Object};
 use diting_runtime::state::OpState;
 
 use super::SharedState;
+
+pub(super) struct ScriptPrepVerdict {
+    kind: String,
+    src: Option<String>,
+    has_src_field: bool,
+    code: Option<String>,
+    inorder: Option<bool>,
+    nonce: Option<String>,
+    integrity: Option<String>,
+}
+
+impl ScriptPrepVerdict {
+    fn simple(kind: &str) -> Self {
+        Self {
+            kind: kind.to_string(),
+            src: None,
+            has_src_field: false,
+            code: None,
+            inorder: None,
+            nonce: None,
+            integrity: None,
+        }
+    }
+}
+
+impl ToV8Object for ScriptPrepVerdict {
+    fn to_v8_object<'a, 'i>(
+        self,
+        scope: &mut v8::PinScope<'a, 'i>,
+    ) -> Result<v8::Local<'a, v8::Value>, EncodeError> {
+        let obj = v8::Object::new(scope);
+        v8_set_str(scope, obj, "kind", &self.kind);
+        if self.has_src_field {
+            match self.src {
+                Some(s) => v8_set_str(scope, obj, "src", &s),
+                None => {
+                    let n = v8::null(scope);
+                    v8_set_val(scope, obj, "src", n.into());
+                }
+            }
+        }
+        if let Some(code) = self.code {
+            v8_set_str(scope, obj, "code", &code);
+        }
+        if let Some(inorder) = self.inorder {
+            v8_set_bool(scope, obj, "inorder", inorder);
+        }
+        if let Some(nonce) = self.nonce {
+            v8_set_str(scope, obj, "nonce", &nonce);
+        }
+        if let Some(integrity) = self.integrity {
+            v8_set_str(scope, obj, "integrity", &integrity);
+        }
+        Ok(obj.into())
+    }
+}
+
+pub(super) struct SheetPrepVerdict {
+    kind: String,
+    href: Option<String>,
+    as_dest: Option<String>,
+    nonce: Option<String>,
+    integrity: Option<String>,
+}
+
+impl SheetPrepVerdict {
+    fn simple(kind: &str) -> Self {
+        Self {
+            kind: kind.to_string(),
+            href: None,
+            as_dest: None,
+            nonce: None,
+            integrity: None,
+        }
+    }
+}
+
+impl ToV8Object for SheetPrepVerdict {
+    fn to_v8_object<'a, 'i>(
+        self,
+        scope: &mut v8::PinScope<'a, 'i>,
+    ) -> Result<v8::Local<'a, v8::Value>, EncodeError> {
+        let obj = v8::Object::new(scope);
+        v8_set_str(scope, obj, "kind", &self.kind);
+        if let Some(href) = self.href {
+            v8_set_str(scope, obj, "href", &href);
+        }
+        if let Some(as_dest) = self.as_dest {
+            v8_set_str(scope, obj, "as", &as_dest);
+        }
+        if let Some(nonce) = self.nonce {
+            v8_set_str(scope, obj, "nonce", &nonce);
+        }
+        if let Some(integrity) = self.integrity {
+            v8_set_str(scope, obj, "integrity", &integrity);
+        }
+        Ok(obj.into())
+    }
+}
 
 /// The spec's prepare-a-script decision tree in one atomic crossing:
 /// type triage, the empty-script-consumes-no-slot rule, and the
@@ -20,16 +120,16 @@ use super::SharedState;
 /// trim and lowercase, matching script_prep.js byte for byte on every
 /// realistic input.
 #[diting_op]
-#[string]
-pub(super) fn op_script_prepare(state: &OpState, nid: u32) -> String {
+#[object]
+pub(super) fn op_script_prepare(state: &OpState, nid: u32) -> ScriptPrepVerdict {
     let shared = state.borrow::<SharedState>().clone();
     let state = shared.borrow();
     let Some(dom) = state.dom.as_ref() else {
-        return r#"{"kind":"inert"}"#.into();
+        return ScriptPrepVerdict::simple("inert");
     };
     let node_id = NodeId::new(nid);
     if !diting_webidl::DomCore::node_is_script(dom, node_id) {
-        return r#"{"kind":"inert"}"#.into();
+        return ScriptPrepVerdict::simple("inert");
     }
     let attr = |name: &str| {
         dom.with_node(node_id, |n| n.get_attribute(name).map(|s| s.to_string()))
@@ -55,18 +155,18 @@ pub(super) fn op_script_prepare(state: &OpState, nid: u32) -> String {
     let is_module = classified == "module";
     let is_classic = classified == "classic";
     if is_classic && attr("nomodule").is_some() {
-        return r#"{"kind":"inert"}"#.into();
+        return ScriptPrepVerdict::simple("inert");
     }
     let executable = is_importmap || is_module || is_classic;
     if !executable {
-        return r#"{"kind":"inert"}"#.into();
+        return ScriptPrepVerdict::simple("inert");
     }
     // The empty exemption applies to importmaps exactly as to classic
     // scripts — Chrome truth (scriptlife importmap-empty-then-fill-move):
     // an empty insertion claims nothing, so filling the text and moving
     // the element still registers.
     if src_attr.is_none() && code.is_empty() {
-        return r#"{"kind":"empty"}"#.into();
+        return ScriptPrepVerdict::simple("empty");
     }
     if !state
         .dom_core
@@ -74,7 +174,7 @@ pub(super) fn op_script_prepare(state: &OpState, nid: u32) -> String {
         .borrow_mut()
         .insert(node_id)
     {
-        return r#"{"kind":"claimed"}"#.into();
+        return ScriptPrepVerdict::simple("claimed");
     }
     // … and the non-empty insertion DOES claim — Chrome truth
     // (importmap-move-reregister = [1,0]): a moved importmap never
@@ -82,12 +182,15 @@ pub(super) fn op_script_prepare(state: &OpState, nid: u32) -> String {
     // trail it as the pre-migration JS had it (dead-code evidence: the
     // importmap branch returned ahead of try_start).
     if is_importmap {
-        return serde_json::json!({
-            "kind": "importmap",
-            "src": src_attr,
-            "code": code,
-        })
-        .to_string();
+        return ScriptPrepVerdict {
+            kind: "importmap".to_string(),
+            src: src_attr,
+            has_src_field: true,
+            code: Some(code),
+            inorder: None,
+            nonce: None,
+            integrity: None,
+        };
     }
     let flavor = if is_module { "module" } else { "classic" };
     let shape = if src_attr.is_some() { "src" } else { "inline" };
@@ -105,15 +208,15 @@ pub(super) fn op_script_prepare(state: &OpState, nid: u32) -> String {
     if inorder {
         state.script_iorder.borrow_mut().push_back(node_id);
     }
-    serde_json::json!({
-        "kind": format!("{}-{}", flavor, shape),
-        "src": src_attr,
-        "code": code,
-        "inorder": inorder,
-        "nonce": attr("nonce").unwrap_or_default(),
-        "integrity": attr("integrity").unwrap_or_default(),
-    })
-    .to_string()
+    ScriptPrepVerdict {
+        kind: format!("{flavor}-{shape}"),
+        src: src_attr,
+        has_src_field: true,
+        code: Some(code),
+        inorder: Some(inorder),
+        nonce: Some(attr("nonce").unwrap_or_default()),
+        integrity: Some(attr("integrity").unwrap_or_default()),
+    }
 }
 
 /// The async IDL setter mirror: any set clears the spec's force-async flag.
@@ -194,12 +297,12 @@ pub(super) fn op_current_script_swap(state: &OpState, nid: i32) -> i32 {
 ///   JS keeps what is author-facing — URL resolution against the live
 ///   base, the fetch itself, and the load/error events.
 #[diting_op]
-#[string]
-pub(super) fn op_sheet_prepare(state: &OpState, nid: u32) -> String {
+#[object]
+pub(super) fn op_sheet_prepare(state: &OpState, nid: u32) -> SheetPrepVerdict {
     let shared = state.borrow::<SharedState>().clone();
     let state = shared.borrow();
     let Some(dom) = state.dom.as_ref() else {
-        return r#"{"kind":"inert"}"#.into();
+        return SheetPrepVerdict::simple("inert");
     };
     let node_id = NodeId::new(nid);
     let attrs = dom.with_node(node_id, |n| {
@@ -216,7 +319,7 @@ pub(super) fn op_sheet_prepare(state: &OpState, nid: u32) -> String {
         None
     });
     let Some(Some(attrs)) = attrs else {
-        return r#"{"kind":"inert"}"#.into();
+        return SheetPrepVerdict::simple("inert");
     };
     let get = |n: &str| {
         attrs
@@ -237,28 +340,27 @@ pub(super) fn op_sheet_prepare(state: &OpState, nid: u32) -> String {
         "inert"
     };
     if kind == "inert" {
-        return r#"{"kind":"inert"}"#.into();
+        return SheetPrepVerdict::simple("inert");
     }
     let href = get("href");
     if href.is_empty() {
-        return r#"{"kind":"nohref"}"#.into();
+        return SheetPrepVerdict::simple("nohref");
     }
     {
         let mut claims = state.sheet_link_claims.borrow_mut();
         if claims.get(&node_id).is_some_and(|u| *u == href) {
-            return r#"{"kind":"claimed"}"#.into();
+            return SheetPrepVerdict::simple("claimed");
         }
         claims.insert(node_id, href.to_string());
     }
     let as_dest = get("as").to_ascii_lowercase();
-    serde_json::json!({
-        "kind": kind,
-        "href": href,
-        "as": as_dest,
-        "nonce": get("nonce"),
-        "integrity": get("integrity"),
-    })
-    .to_string()
+    SheetPrepVerdict {
+        kind: kind.to_string(),
+        href: Some(href.to_string()),
+        as_dest: Some(as_dest),
+        nonce: Some(get("nonce").to_string()),
+        integrity: Some(get("integrity").to_string()),
+    }
 }
 
 /// Reset sheet-load claims after re-insertion — a re-inserted link restarts

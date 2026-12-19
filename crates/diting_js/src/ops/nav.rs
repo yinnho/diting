@@ -75,25 +75,47 @@ pub(super) fn op_sw_state_flags(state: &OpState) -> i32 {
     bypass | has_regs
 }
 
+pub(super) struct SwRegList(Vec<(String, String, String)>);
+
+impl diting_runtime::op_glue::ToV8Object for SwRegList {
+    fn to_v8_object<'a, 'i>(
+        self,
+        scope: &mut v8::PinScope<'a, 'i>,
+    ) -> Result<v8::Local<'a, v8::Value>, diting_runtime::op_glue::EncodeError> {
+        let out = v8::Array::new(scope, self.0.len() as i32);
+        for (i, (sc, su, cd)) in self.0.into_iter().enumerate() {
+            let tup = v8::Array::new(scope, 3);
+            let s0 = v8::String::new(scope, &sc).unwrap_or_else(|| v8::String::empty(scope));
+            let s1 = v8::String::new(scope, &su).unwrap_or_else(|| v8::String::empty(scope));
+            let s2 = v8::String::new(scope, &cd).unwrap_or_else(|| v8::String::empty(scope));
+            tup.set_index(scope, 0, s0.into());
+            tup.set_index(scope, 1, s1.into());
+            tup.set_index(scope, 2, s2.into());
+            out.set_index(scope, i as u32, tup.into());
+        }
+        Ok(out.into())
+    }
+}
+
 #[diting_op]
-#[string]
-pub(super) fn op_sw_list_regs(state: &OpState) -> String {
+#[object]
+pub(super) fn op_sw_list_regs(state: &OpState) -> SwRegList {
     let gs = state.borrow::<SharedState>();
     let gs = gs.borrow();
     let doc_url = gs.document.url();
     let regs = gs.sw_registrations.borrow();
-    let tuples: Vec<(&str, &str, &str)> = regs
+    let tuples: Vec<(String, String, String)> = regs
         .iter()
         .filter(|r| sw_origin_matches_doc(&doc_url, &r.scope_url))
         .map(|r| {
             (
-                r.scope_url.as_str(),
-                r.script_url.as_str(),
-                r.script_code.as_str(),
+                r.scope_url.clone(),
+                r.script_url.clone(),
+                r.script_code.clone(),
             )
         })
         .collect();
-    serde_json::to_string(&tuples).unwrap_or_else(|_| "[]".to_string())
+    SwRegList(tuples)
 }
 
 #[diting_op]

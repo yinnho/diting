@@ -60,8 +60,7 @@ fn doc_nid_of_doc(scope: &mut v8::PinScope<'_, '_>, doc_val: Local<'_, v8::Value
 
 pub(super) fn sync_ffs_native(scope: &mut v8::PinScope<'_, '_>, ffs_st: Local<'_, v8::Object>) {
     v8::tc_scope!(let tc, scope);
-    let out = v8::Array::new(tc, 0);
-    let mut out_len = 0u32;
+    let mut faces: Vec<crate::layout_host::DomSyncedFontFace> = Vec::new();
 
     let mut push_face =
         |tc: &mut v8::PinScope<'_, '_>, f: Local<'_, v8::Value>, is_manual: bool| {
@@ -77,32 +76,41 @@ pub(super) fn sync_ffs_native(scope: &mut v8::PinScope<'_, '_>, ffs_st: Local<'_
             let Some(d) = prop_obj(tc, fst, "desc") else {
                 return;
             };
-            let row = v8::Object::new(tc);
-            if let Some(id) = get_prop(tc, fst, "id") {
-                set_prop(tc, row, "id", id);
-            }
-            let css_key: Local<v8::Value> = if is_manual {
-                v8_str(tc, "").into()
+            let Some(id) = get_prop(tc, fst, "id")
+                .and_then(|v| v.number_value(tc))
+                .filter(|n| n.is_finite() && *n >= 0.0)
+                .map(|n| n as u64)
+            else {
+                return;
+            };
+            let css_key = if is_manual {
+                None
             } else {
                 get_prop(tc, fst, "cssKey")
                     .filter(|v| v.boolean_value(tc))
-                    .unwrap_or_else(|| v8_str(tc, "").into())
+                    .map(|v| v.to_rust_string_lossy(tc))
+                    .filter(|s| !s.is_empty())
             };
-            set_prop(tc, row, "cssKey", css_key);
-            if let Some(fam) = get_prop(tc, fst, "family") {
-                set_prop(tc, row, "family", fam);
-            }
-            for k in ["weight", "stretch", "style", "unicodeRange"] {
-                if let Some(v) = get_prop(tc, d, k) {
-                    set_prop(tc, row, k, v);
-                }
-            }
-            let mv = v8::Boolean::new(tc, is_manual);
-            set_prop(tc, row, "isManual", mv.into());
-            let lv = istr(tc, b"loaded");
-            set_prop(tc, row, "status", lv.into());
-            out.set_index(tc, out_len, row.into());
-            out_len += 1;
+            let family = get_prop(tc, fst, "family")
+                .filter(|v| !v.is_null_or_undefined())
+                .map(|v| v.to_rust_string_lossy(tc))
+                .unwrap_or_default();
+            let desc_str = |tc: &mut v8::PinScope<'_, '_>, key: &str, default: &str| -> String {
+                get_prop(tc, d, key)
+                    .filter(|v| !v.is_null_or_undefined())
+                    .map(|v| v.to_rust_string_lossy(tc))
+                    .unwrap_or_else(|| default.to_string())
+            };
+            faces.push(crate::layout_host::DomSyncedFontFace {
+                id,
+                css_key,
+                family,
+                weight: desc_str(tc, "weight", "normal"),
+                stretch: desc_str(tc, "stretch", "normal"),
+                style: desc_str(tc, "style", "normal"),
+                unicode_range: desc_str(tc, "unicodeRange", "U+0-10FFFF"),
+                is_manual,
+            });
         };
 
     if let Some(css_list) = get_prop(tc, ffs_st, "cssList").and_then(as_arr) {
@@ -132,10 +140,7 @@ pub(super) fn sync_ffs_native(scope: &mut v8::PinScope<'_, '_>, ffs_st: Local<'_
     let doc_nid = get_prop(tc, ffs_st, "doc")
         .map(|d| doc_nid_of_doc(tc, d))
         .unwrap_or(0);
-    if let Some(json_s) = v8::json::stringify(tc, out.into()) {
-        let payload = json_s.to_rust_string_lossy(tc);
-        let _ = crate::layout_host::with_layout_host_ref(tc, |h| h.font_sync(doc_nid, &payload));
-    }
+    let _ = crate::layout_host::with_layout_host_ref(tc, |h| h.font_sync(doc_nid, faces));
     if tc.has_caught() {
         tc.reset();
     }

@@ -1166,13 +1166,17 @@ fn maybe_hydrate_from_host<'s>(
     if (flags & 2) == 0 {
         return;
     }
-    let Some(json_s) = call_method(scope, ops, "op_sw_list_regs", &[])
-        .filter(|v| v.is_string())
-        .and_then(|v| v.to_string(scope))
-    else {
+    let Some(raw) = call_method(scope, ops, "op_sw_list_regs", &[]) else {
         return;
     };
-    let Some(arr) = v8::json::parse(scope, json_s).and_then(as_arr) else {
+    let arr = if let Some(a) = as_arr(raw) {
+        a
+    } else if let Some(json_s) = raw.is_string().then(|| raw.to_string(scope)).flatten() {
+        let Some(a) = v8::json::parse(scope, json_s).and_then(as_arr) else {
+            return;
+        };
+        a
+    } else {
         return;
     };
     let Some(regs) = idx_map(scope, st, ST_REGS) else {

@@ -63,6 +63,9 @@ pub use wiring::MarkdownStyle;
 mod persona;
 // ES module fetch and evaluation. The raw script entry stays in this file.
 mod module_eval;
+// Native V8 parser subresource boot & paint-demanded CSS background-image loader.
+mod css_bg_load;
+mod subresource_boot;
 
 mod snapshot_blob {
     include!(concat!(env!("OUT_DIR"), "/snapshot_blob.rs"));
@@ -173,6 +176,8 @@ pub struct JsRuntime {
     /// `adjust_external_memory`, so [`Self::sync_external_memory`] reports
     /// exact signed deltas without underflowing V8's external-memory counter.
     external_memory_bytes: std::cell::Cell<u64>,
+    /// Already-demanded CSS `background-image` absolute URLs for this realm.
+    pub(super) css_bg_seen: std::collections::HashSet<String>,
 }
 
 /// #332 leak-degrade: terminate and bounded-join Dedicated Worker threads up to
@@ -640,6 +645,7 @@ impl JsRuntime {
             module_evaluations: HashMap::new(),
             module_loader,
             external_memory_bytes: std::cell::Cell::new(0),
+            css_bg_seen: std::collections::HashSet::new(),
         }
     }
 

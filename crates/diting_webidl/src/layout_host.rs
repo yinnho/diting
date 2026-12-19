@@ -173,6 +173,20 @@ pub struct DomShadowRootMeta {
     pub manual_slots: bool,
 }
 
+/// One loaded `FontFace` descriptor synced from `document.fonts` into the
+/// native web-font registry without JSON serialization.
+#[derive(Clone, Debug, Default)]
+pub struct DomSyncedFontFace {
+    pub id: u64,
+    pub css_key: Option<String>,
+    pub family: String,
+    pub weight: String,
+    pub stretch: String,
+    pub style: String,
+    pub unicode_range: String,
+    pub is_manual: bool,
+}
+
 /// Typed outcome of `set_inner_html` / `set_html_unsafe` without JSON.
 #[derive(Clone, Debug, Default)]
 pub struct DomHtmlWrite {
@@ -368,7 +382,7 @@ pub trait LayoutStyleHost {
 
     // --- Web fonts (`FontFace` / `FontFaceSet`) ---
     fn font_validate(&self, id: u64, payload: &str) -> bool;
-    fn font_sync(&self, doc_nid: u32, payload: &str);
+    fn font_sync(&self, doc_nid: u32, faces: Vec<DomSyncedFontFace>);
     fn font_css_rules(&self, doc_nid: u32) -> Vec<DomFontCssRule>;
 }
 

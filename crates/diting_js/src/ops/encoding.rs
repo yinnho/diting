@@ -3,9 +3,112 @@
 use super::state::SharedState;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use diting_ops::diting_op;
+use diting_runtime::op_glue::{v8_set_bool, v8_set_str, EncodeError, FromV8Arg, ToV8Object};
 use diting_runtime::state::OpState;
 
 const MAX_STREAM_TEXT_DECODERS: usize = 1024;
+
+pub(crate) struct TextDecodeReply {
+    ok: bool,
+    v: Option<String>,
+}
+
+impl TextDecodeReply {
+    fn err() -> Self {
+        Self { ok: false, v: None }
+    }
+
+    fn from_opt(opt: Option<String>) -> Self {
+        match opt {
+            Some(s) => Self {
+                ok: true,
+                v: Some(s),
+            },
+            None => Self::err(),
+        }
+    }
+}
+
+impl ToV8Object for TextDecodeReply {
+    fn to_v8_object<'a, 'i>(
+        self,
+        scope: &mut v8::PinScope<'a, 'i>,
+    ) -> Result<v8::Local<'a, v8::Value>, EncodeError> {
+        let obj = v8::Object::new(scope);
+        v8_set_bool(scope, obj, "ok", self.ok);
+        if let Some(s) = self.v {
+            v8_set_str(scope, obj, "v", &s);
+        }
+        Ok(obj.into())
+    }
+}
+
+pub(crate) struct FormPairsArg(Vec<(String, String)>);
+
+fn decode_pairs_arr(
+    scope: &mut v8::PinScope<'_, '_>,
+    arr: v8::Local<'_, v8::Array>,
+) -> Vec<(String, String)> {
+    let len = arr.length();
+    let mut out = Vec::with_capacity(len as usize);
+    for i in 0..len {
+        let Some(item) = arr.get_index(scope, i) else {
+            continue;
+        };
+        let Ok(pair) = v8::Local::<v8::Array>::try_from(item) else {
+            continue;
+        };
+        let k = pair
+            .get_index(scope, 0)
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        let v = pair
+            .get_index(scope, 1)
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        out.push((k, v));
+    }
+    out
+}
+
+impl FromV8Arg for FormPairsArg {
+    fn from_v8_arg(scope: &mut v8::PinScope<'_, '_>, val: v8::Local<'_, v8::Value>) -> Self {
+        if let Ok(arr) = v8::Local::<v8::Array>::try_from(val) {
+            return Self(decode_pairs_arr(scope, arr));
+        }
+        if let Ok(s) = v8::Local::<v8::String>::try_from(val) {
+            v8::tc_scope!(let tc, scope);
+            if let Some(parsed) = v8::json::parse(tc, s) {
+                if let Ok(arr) = v8::Local::<v8::Array>::try_from(parsed) {
+                    return Self(decode_pairs_arr(tc, arr));
+                }
+            }
+            if tc.has_caught() {
+                tc.reset();
+            }
+        }
+        Self(Vec::new())
+    }
+}
+
+pub(crate) struct DecodedIframeDoc {
+    text: String,
+    charset: String,
+    plain: bool,
+}
+
+impl ToV8Object for DecodedIframeDoc {
+    fn to_v8_object<'a, 'i>(
+        self,
+        scope: &mut v8::PinScope<'a, 'i>,
+    ) -> Result<v8::Local<'a, v8::Value>, EncodeError> {
+        let obj = v8::Object::new(scope);
+        v8_set_str(scope, obj, "text", &self.text);
+        v8_set_str(scope, obj, "charset", &self.charset);
+        v8_set_bool(scope, obj, "plain", self.plain);
+        Ok(obj.into())
+    }
+}
 
 /// Canonical (lowercased) WHATWG name for a TextDecoder label, or "" if the
 /// label is unknown (the JS constructor turns "" into a RangeError).
@@ -16,20 +119,19 @@ pub(crate) fn op_encoding_for_label(#[string] label: &str) -> String {
 }
 
 /// Decode bytes with a legacy/explicit encoding via encoding_rs. Returns
-/// {"ok":true,"v":<string>} or {"ok":false} (unknown label, or a fatal decode
-/// error). The UTF-8 non-fatal common case is handled in JS without this op.
+/// `{ ok: true, v: <string> }` or `{ ok: false }` (unknown label, or a fatal
+/// decode error). The UTF-8 non-fatal common case is handled in JS without this op.
 #[diting_op]
-#[string]
+#[object]
 pub(crate) fn op_text_decode(
     #[string] label: &str,
     #[buffer] bytes: &[u8],
     fatal: bool,
     ignore_bom: bool,
-) -> String {
-    match diting_net::decode_with_label(label, bytes, fatal, ignore_bom) {
-        Some(s) => serde_json::json!({ "ok": true, "v": s }).to_string(),
-        None => "{\"ok\":false}".to_string(),
-    }
+) -> TextDecodeReply {
+    TextDecodeReply::from_opt(diting_net::decode_with_label(
+        label, bytes, fatal, ignore_bom,
+    ))
 }
 
 /// Re-encode a URL query component using a non-UTF-8 document encoding override
@@ -51,7 +153,7 @@ pub(crate) fn op_url_encode_query(
 /// Stateful WHATWG streaming `TextDecoder.decode(bytes, { stream })` backed by
 /// `encoding_rs::Decoder` stored per decoder ID in `OpGlobalState`.
 #[diting_op]
-#[string]
+#[object]
 pub(crate) fn op_text_decoder_stream(
     state: &OpState,
     id: u32,
@@ -60,9 +162,9 @@ pub(crate) fn op_text_decoder_stream(
     fatal: bool,
     ignore_bom: bool,
     stream: bool,
-) -> String {
+) -> TextDecodeReply {
     let Some(gs_rc) = state.try_borrow::<SharedState>().cloned() else {
-        return "{\"ok\":false}".to_string();
+        return TextDecodeReply::err();
     };
     let gs = gs_rc.borrow();
     let mut map = gs.text_decoders.borrow_mut();
@@ -70,7 +172,7 @@ pub(crate) fn op_text_decoder_stream(
         Some(existing) => existing,
         None => match diting_net::StreamTextDecoder::new(label, ignore_bom) {
             Some(d) => d,
-            None => return "{\"ok\":false}".to_string(),
+            None => return TextDecodeReply::err(),
         },
     };
     let result = dec.decode(bytes, fatal, !stream);
@@ -82,10 +184,7 @@ pub(crate) fn op_text_decoder_stream(
         }
         map.insert(id, dec);
     }
-    match result {
-        Some(s) => serde_json::json!({ "ok": true, "v": s }).to_string(),
-        None => "{\"ok\":false}".to_string(),
-    }
+    TextDecodeReply::from_opt(result)
 }
 
 /// Serialize HTML `<form>` pairs as `application/x-www-form-urlencoded` using
@@ -93,26 +192,29 @@ pub(crate) fn op_text_decoder_stream(
 #[diting_op]
 #[string]
 pub(crate) fn op_form_urlencode_pairs(
-    #[string] pairs_json: &str,
+    #[from_v8] pairs: FormPairsArg,
     #[string] accept_charset: &str,
     #[string] doc_encoding: &str,
 ) -> String {
-    let pairs: Vec<(String, String)> = serde_json::from_str(pairs_json).unwrap_or_default();
-    diting_net::form_urlencode_pairs(&pairs, accept_charset, doc_encoding)
+    diting_net::form_urlencode_pairs(&pairs.0, accept_charset, doc_encoding)
 }
 
 /// Decode raw iframe HTTP response bytes (base64) with WHATWG charset detection
-/// and single-BOM stripping, returning JSON `{text, charset, plain}`.
+/// and single-BOM stripping, returning `{ text, charset, plain }`.
 #[diting_op]
-#[string]
+#[object]
 pub(crate) fn op_decode_iframe_doc(
     #[string] b64: &str,
     #[string] content_type: &str,
     #[string] parent_encoding: &str,
-) -> String {
+) -> DecodedIframeDoc {
     let bytes = BASE64.decode(b64).unwrap_or_default();
     let ct_opt = (!content_type.is_empty()).then_some(content_type);
     let pe_opt = (!parent_encoding.is_empty()).then_some(parent_encoding);
     let (text, charset, plain) = diting_net::decode_iframe_document(&bytes, ct_opt, pe_opt);
-    serde_json::json!({ "text": text, "charset": charset, "plain": plain }).to_string()
+    DecodedIframeDoc {
+        text,
+        charset: charset.to_string(),
+        plain,
+    }
 }

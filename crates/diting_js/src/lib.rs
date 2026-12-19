@@ -18,6 +18,7 @@ pub use diting_runtime::ModuleId;
 pub use diting_webidl::{Document, NavActivation};
 pub use import_map::ImportMap;
 pub use layout_policy::LayoutPolicy;
+pub use ops::ed25519::verify_ed25519;
 pub use runtime::{
     cancel_current_shared_isolate_termination, enter_shared_isolate_scope, MarkdownStyle,
     SharedIsolateScope,
@@ -31,6 +32,7 @@ pub use worker_thread::{set_worker_cpu_profiler_active, stop_and_harvest_worker_
 pub mod snapshot_sources {
     include!(concat!(env!("OUT_DIR"), "/snapshot_sources_ascii.rs"));
 }
+pub(crate) mod cdp_log;
 pub(crate) mod font_metrics;
 mod font_metrics_cache;
 mod font_metrics_consts;
