@@ -801,14 +801,11 @@ if !p.is_string() {
     sp_pull(scope, t);
     let ps = p.to_rust_string_lossy(scope);
     let kebab = camel_to_kebab(&ps);
-    let pk = istr(scope, b"_props");
-    if let Some(props) = t.get(scope, pk.into()).and_then(as_obj) {
-        if let Some(kk) = v8::String::new(scope, &kebab) {
-            if props.has(scope, kk.into()) == Some(true) {
-                rv.set(v8::Boolean::new(scope, true).into());
-                return;
-            }
-        }
+    if super::css_decl_d1h::with_decl_state(scope, t, |st| st.contains_key(&kebab))
+        .unwrap_or(false)
+    {
+        rv.set(v8::Boolean::new(scope, true).into());
+        return;
     }
     let global = scope.get_current_context().global(scope);
     let psk = istr(scope, b"_CSS_PROP_SET");
@@ -871,23 +868,17 @@ webidl_cb!(fn cb_sp_own_keys(scope, args, mut rv) {
             }
         }
     }
-    let pk = istr(scope, b"_props");
-    if let Some(props) = t.get(scope, pk.into()).and_then(as_obj) {
-        if let Some(pkeys) =
-            props.get_own_property_names(scope, v8::GetPropertyNamesArgs::default())
-        {
-            let pk_len = pkeys.length().min(MAX_CSS_OWN_KEYS);
-            for i in 0..pk_len {
-                if (i & 1023) == 1023 && scope.is_execution_terminating() {
-                    return;
-                }
-                if let Some(k) = pkeys.get_index(scope, i) {
-                    let camel = kebab_to_camel(&k.to_rust_string_lossy(scope));
-                    if seen.insert(camel.clone()) {
-                        names.push(camel);
-                    }
-                }
-            }
+    let extra_keys: Vec<String> = super::css_decl_d1h::with_decl_state(scope, t, |st| {
+        st.entries
+            .iter()
+            .take(MAX_CSS_OWN_KEYS as usize)
+            .map(|(k, _, _)| kebab_to_camel(k))
+            .collect()
+    })
+    .unwrap_or_default();
+    for camel in extra_keys {
+        if seen.insert(camel.clone()) {
+            names.push(camel);
         }
     }
     let out = v8::Array::new(scope, names.len() as i32);
@@ -954,13 +945,7 @@ if !p.is_string() {
         }
     }
     let kebab = camel_to_kebab(&ps);
-    let pk = istr(scope, b"_props");
-    let in_props = t
-        .get(scope, pk.into())
-        .and_then(as_obj)
-        .map(|pr| {
-            v8::String::new(scope, &kebab).is_some_and(|kk| pr.has(scope, kk.into()) == Some(true))
-        })
+    let in_props = super::css_decl_d1h::with_decl_state(scope, t, |st| st.contains_key(&kebab))
         .unwrap_or(false);
     let psk = istr(scope, b"_CSS_PROP_SET");
     let in_set = global

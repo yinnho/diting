@@ -18,6 +18,7 @@ use diting_runtime::vm::{
 use crate::arena::NativeArena;
 use crate::dom_host::DomHostHandle;
 use crate::dom_wrapper::DomWrapperTable;
+use crate::webidl::css_decl_d1h::CssDeclState;
 use crate::webidl::headers_api::{HeadersIterState, HeadersState};
 use crate::webidl::url_core::UrlComponents;
 use crate::webidl::worker_module_v8_d1m::WorkerModuleRegistry;
@@ -31,6 +32,7 @@ pub struct WebidlRealmState {
     pub(crate) headers: RefCell<NativeArena<HeadersState>>,
     pub(crate) headers_iters: RefCell<NativeArena<HeadersIterState>>,
     pub(crate) urls: RefCell<NativeArena<UrlComponents>>,
+    pub(crate) css_decls: RefCell<NativeArena<CssDeclState>>,
     pub(crate) worker_modules: RefCell<Option<Rc<RefCell<WorkerModuleRegistry>>>>,
     pub(crate) worklets: RefCell<Option<Rc<RefCell<WorkletRegistry>>>>,
 }
@@ -50,6 +52,7 @@ impl WebidlRealmState {
             headers: RefCell::new(NativeArena::new()),
             headers_iters: RefCell::new(NativeArena::new()),
             urls: RefCell::new(NativeArena::new()),
+            css_decls: RefCell::new(NativeArena::new()),
             worker_modules: RefCell::new(None),
             worklets: RefCell::new(None),
         }
@@ -68,6 +71,7 @@ impl WebidlRealmState {
         self.headers.borrow_mut().clear();
         self.headers_iters.borrow_mut().clear();
         self.urls.borrow_mut().clear();
+        self.css_decls.borrow_mut().clear();
         self.dom_tree.borrow_mut().take();
         self.dom_host.borrow_mut().take();
     }
@@ -96,6 +100,7 @@ impl RealmAttachment for WebidlRealmState {
         self.headers.borrow_mut().drain_gc();
         self.headers_iters.borrow_mut().drain_gc();
         self.urls.borrow_mut().drain_gc();
+        self.css_decls.borrow_mut().drain_gc();
     }
 
     fn clear_with_scope(&self, scope: &mut v8::PinScope<'_, '_, ()>) {

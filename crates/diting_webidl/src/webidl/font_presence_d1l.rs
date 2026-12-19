@@ -392,20 +392,35 @@ pub(super) fn font_box_wh(
             get_prop(tc, el, "style").and_then(|v| Local::<v8::Object>::try_from(v).ok())?
         }
     };
-    let props =
-        get_prop(tc, style_obj, "_props").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    if get_prop(tc, props, "display").is_some_and(|v| v.to_rust_string_lossy(tc) == "none") {
+    super::css_decl_d1h::css_decl_pull(tc, style_obj);
+    let (is_disp_none, fam_raw, has_explicit_size, fs_raw) =
+        super::css_decl_d1h::with_decl_state(tc, style_obj, |st| {
+            if st.get("display") == Some("none") {
+                return Some((true, String::new(), false, String::new()));
+            }
+            // Check `font-family` BEFORE checking child elements so non-font-probe
+            // containers never even query the DOM tree.
+            let fam = st
+                .get("font-family")
+                .filter(|s| !s.is_empty())
+                .or_else(|| st.get("fontFamily").filter(|s| !s.is_empty()))?;
+            let explicit_size = ["width", "height", "min-width", "min-height"]
+                .iter()
+                .any(|k| st.get(k).is_some_and(|v| !v.is_empty()));
+            let fs = st
+                .get("font-size")
+                .filter(|s| !s.is_empty())
+                .or_else(|| st.get("fontSize").filter(|s| !s.is_empty()))
+                .unwrap_or("")
+                .to_string();
+            Some((false, fam.to_string(), explicit_size, fs))
+        })
+        .flatten()?;
+    if is_disp_none {
         return Some((0.0, 0.0));
     }
-    // Check `font-family` BEFORE checking child elements so non-font-probe
-    // containers never even query the DOM tree.
-    let fam_v = get_prop(tc, props, "font-family")
-        .filter(|v| v.boolean_value(tc))
-        .or_else(|| get_prop(tc, props, "fontFamily").filter(|v| v.boolean_value(tc)))?;
-    for k in ["width", "height", "min-width", "min-height"] {
-        if get_prop(tc, props, k).is_some_and(|v| v.boolean_value(tc)) {
-            return None;
-        }
+    if has_explicit_size {
+        return None;
     }
     if has_element_child_fast(tc, global, el) {
         return None;
@@ -418,16 +433,10 @@ pub(super) fn font_box_wh(
     if trimmed.is_empty() {
         return None;
     }
-    let fs_raw = get_prop(tc, props, "font-size")
-        .filter(|v| v.boolean_value(tc))
-        .or_else(|| get_prop(tc, props, "fontSize").filter(|v| v.boolean_value(tc)))
-        .map(|v| v.to_rust_string_lossy(tc))
-        .unwrap_or_default();
     let mut font_size = parse_js_float_prefix(&fs_raw);
     if !font_size.is_finite() || font_size == 0.0 {
         font_size = 16.0;
     }
-    let fam_raw = fam_v.to_rust_string_lossy(tc);
     let plat = font_platform(tc, global);
     let mut chosen: Option<f64> = None;
     let mut generic: Option<&str> = None;
