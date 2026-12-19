@@ -6,7 +6,6 @@
 //! - `webgl_ext.js` (and `tools/webplatform/gen/gen_webgl_ext.py`)
 //! - `svg_filters.js` (and `tools/webplatform/gen/gen_svg_filters.py`)
 
-use std::sync::OnceLock;
 use v8::{self, Local};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
@@ -95,18 +94,12 @@ pub struct SvgFilterIfaceSpec {
     pub members: &'static [SvgFilterMember],
 }
 
-/// Process-static table host registered by Layer 2 (`diting_js::webapi::extras_gen`).
+/// Process-static table host holding Chrome-captured canvas/WebGL/SVG filter tables.
 #[derive(Clone, Copy)]
 pub struct ExtrasHost {
     pub canvas_blanks: &'static [CanvasBlankConst],
     pub webgl_exts: &'static [WebGlExtSpec],
     pub svg_filters: &'static [SvgFilterIfaceSpec],
-}
-
-static EXTRAS_HOST: OnceLock<ExtrasHost> = OnceLock::new();
-
-pub fn register_extras_host(host: ExtrasHost) {
-    let _ = EXTRAS_HOST.set(host);
 }
 
 crate::webidl::v8_util::ext_refs!(=>
@@ -188,7 +181,7 @@ fn lookup_blank_const(
     canvas: Local<'_, v8::Object>,
     fmt: &str,
 ) -> Option<&'static str> {
-    let host = EXTRAS_HOST.get()?;
+    let host = &crate::webapi::extras_gen::EXTRAS_HOST;
     let w = get_prop(scope, canvas, "width")?.to_rust_string_lossy(scope);
     let h = get_prop(scope, canvas, "height")?.to_rust_string_lossy(scope);
     let dims = format!("{w}x{h}");
@@ -315,9 +308,7 @@ webidl_cb!(fn cb_gl_ext_method(scope, global, args, mut rv) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let ext_idx = (packed >> 10) as usize;
     let mem_idx = (packed & 0x3FF) as usize;
-    let Some(host) = EXTRAS_HOST.get() else {
-        return;
-    };
+    let host = &crate::webapi::extras_gen::EXTRAS_HOST;
     let Some(spec) = host.webgl_exts.get(ext_idx) else {
         return;
     };
@@ -395,10 +386,7 @@ webidl_cb!(fn cb_gl_ext_get(scope, global, args, mut rv) {
         rv.set(v8::null(scope).into());
         return;
     };
-    let Some(host) = EXTRAS_HOST.get() else {
-        rv.set(v8::null(scope).into());
-        return;
-    };
+    let host = &crate::webapi::extras_gen::EXTRAS_HOST;
     let name_arg = args.get(0);
     let name_str = name_arg.to_rust_string_lossy(scope);
     let Some((ext_idx, spec)) = host
@@ -809,9 +797,7 @@ webidl_cb!(fn cb_svg_filter_get(scope, global, args, mut rv) {
     let state_slot = packed >> 14;
     let iface_idx = ((packed >> 6) & 0xFF) as usize;
     let mem_idx = (packed & 0x3F) as usize;
-    let Some(host) = EXTRAS_HOST.get() else {
-        return;
-    };
+    let host = &crate::webapi::extras_gen::EXTRAS_HOST;
     let Some(ispec) = host.svg_filters.get(iface_idx) else {
         return;
     };
@@ -853,9 +839,7 @@ webidl_cb!(fn cb_svg_filter_plain_get(scope, global, args, mut rv) {
     let state_slot = packed >> 14;
     let iface_idx = ((packed >> 6) & 0xFF) as usize;
     let mem_idx = (packed & 0x3F) as usize;
-    let Some(host) = EXTRAS_HOST.get() else {
-        return;
-    };
+    let host = &crate::webapi::extras_gen::EXTRAS_HOST;
     let Some(ispec) = host.svg_filters.get(iface_idx) else {
         return;
     };
@@ -911,9 +895,7 @@ webidl_cb!(fn cb_svg_filter_plain_set(scope, global, args) {
     let state_slot = packed >> 14;
     let iface_idx = ((packed >> 6) & 0xFF) as usize;
     let mem_idx = (packed & 0x3F) as usize;
-    let Some(host) = EXTRAS_HOST.get() else {
-        return;
-    };
+    let host = &crate::webapi::extras_gen::EXTRAS_HOST;
     let Some(ispec) = host.svg_filters.get(iface_idx) else {
         return;
     };
@@ -989,9 +971,7 @@ fn def_marked_acc<'s>(
 }
 
 pub fn install_svg_filters(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    let Some(host) = EXTRAS_HOST.get() else {
-        return;
-    };
+    let host = &crate::webapi::extras_gen::EXTRAS_HOST;
     let Some(view_wm) = new_wm(scope, global) else {
         return;
     };

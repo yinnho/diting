@@ -3,7 +3,7 @@
 // Mode: hybrid | Interfaces: 483 (native=2, patch=481) | Proto: 2429 | Statics: 157 | Promise stubs: 206 | Defaults: 24
 
 #[allow(unused_imports)]
-use diting_webidl::webidl::{
+use crate::webidl::{
     attr_flags, CtorKind, IfaceDesc, IfaceFlags, MemberDesc, MemberHandler, MemberKey, StubReturn,
     WebIdlRegistry, WellKnownSymbol, WindowEntry,
 };

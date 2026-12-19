@@ -12,16 +12,7 @@
 use super::desc::WellKnownSymbol;
 use super::v8_util::{as_arr, as_fn, as_obj, istr, webidl_cb};
 use std::collections::HashSet;
-use std::sync::OnceLock;
 use v8::{Local, Name, PropertyAttribute};
-
-static WINDOW_ORDER: OnceLock<&'static [&'static str]> = OnceLock::new();
-
-/// Register the Chrome 157 `Window` own-property order table (called at both
-/// snapshot bake and snapshot restore alongside `register_embedder_registry`).
-pub fn register_window_order(order: &'static [&'static str]) {
-    let _ = WINDOW_ORDER.set(order);
-}
 
 #[derive(Clone, Copy)]
 pub enum SymAddVal {
@@ -798,10 +789,13 @@ webidl_cb!(
     /// per-page init (`diting_init.js`) invokes the Rust window-order pass directly.
     pub(crate) fn cb_reorder_window(scope, args) {
         let freeze = args.get(0).boolean_value(scope);
-        if let Some(order) = WINDOW_ORDER.get().copied() {
-            let global = scope.get_current_context().global(scope);
-            apply_window_order(scope, global, order, freeze);
-        }
+        let global = scope.get_current_context().global(scope);
+        apply_window_order(
+            scope,
+            global,
+            crate::webapi::finalize_gen::WINDOW_ORDER,
+            freeze,
+        );
     }
 );
 

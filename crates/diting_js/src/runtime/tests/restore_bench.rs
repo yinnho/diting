@@ -6,13 +6,10 @@
 fn geometry_restore_payoff() {
     super::super::v8_flags_before_first_isolate();
     diting_runtime::snapshot::ensure_script_consts(crate::snapshot_sources::SNAPSHOT_SRC_ASCII);
-    diting_webidl::webidl::register_embedder_registry(&crate::webapi::tables_gen::REGISTRY);
-    diting_webidl::webidl::register_window_order(crate::webapi::finalize_gen::WINDOW_ORDER);
-    diting_webidl::webidl::register_extras_host(crate::webapi::extras_gen::EXTRAS_HOST);
+    diting_webidl::init_runtime();
     diting_webidl::webidl::register_font_metrics_host(diting_webidl::webidl::FontMetricsHost {
         measure: crate::font_metrics::measure_text_host,
     });
-    crate::webapi::reflect::register();
     for _ in 0..3 {
         let _ = diting_runtime::vm::Vm::from_snapshot(super::super::SNAPSHOT).unwrap();
     }

@@ -1,14 +1,5 @@
-//! Native Rust WebIDL platform layer (Layer 2 of `docs/WEBIDL-NATIVE-REFACTOR.md`).
-//!
-//! `tables_gen.rs` is generated directly from Chrome 157 truth + WebIDL by
-//! `tools/webplatform/gen/gen_webidl_rust.py` and verified by
-//! `tools/webplatform/check_fresh.sh`.
-
-pub mod extras_gen;
-pub mod finalize_gen;
-pub mod reflect;
-pub mod reflect_gen;
-pub mod tables_gen;
+//! Integration tests verifying Chrome 157 native WebIDL tables
+//! (tables now live directly in `diting_webidl::webapi`, Phase B1).
 
 #[cfg(test)]
 mod tests {

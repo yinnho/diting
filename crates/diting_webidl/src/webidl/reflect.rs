@@ -1,19 +1,15 @@
 //! Native HTML reflected-attribute binding engine (Layer 1 of
-//! `docs/WEBIDL-NATIVE-REFACTOR.md`, Phase B4).
+//! `docs/WEBIDL-NATIVE-REFACTOR.md`, Phase B4 / B1).
 //!
-//! Replaces legacy `crates/diting_runtime/src/native/{reflect,reflect_table}.rs`.
-//! Brand checks and attribute reads go straight through [`ReflectHost`] into
-//! `diting_js::webapi::reflect` (`OpState -> DomTree`), eliminating all JS
-//! `tagName`/`getAttribute`/`hasAttribute` round-trips on reads while preserving
-//! JS mutation-hook side effects (`MutationObserver`, custom elements, id/name
-//! registries, stylesheet links) on writes until Phase D moves `setAttribute`
-//! into Rust.
+//! Brand checks and attribute reads go straight through `dom_direct`
+//! (`DomTree`) against static `crate::webapi::reflect_gen::SPECS`, eliminating
+//! both JS `tagName`/`getAttribute`/`hasAttribute` round-trips and cross-crate
+//! reverse-registration bridges.
 
 use super::finalize::{obj_helpers, ObjHelpers};
 use super::finalize_window::{define_accessor, make_native_fn};
 use super::reflect_elem_specs::{find_elem_spec, ELEM_REFLECT_SPECS};
 use super::v8_util::{as_obj, as_str, istr, webidl_cb};
-use std::sync::OnceLock;
 use v8::{Local, Name, PropertyAttribute};
 
 #[allow(dead_code)]
@@ -126,19 +122,6 @@ pub struct ReflectIfacePlan {
     pub iface: &'static str,
     pub entries: &'static [ReflectEntry],
     pub order: &'static [&'static str],
-}
-
-/// Host bridge registered by `diting_js::webapi::reflect` (and at snapshot bake
-/// time by `build.rs`) so `diting_webidl` stays dependency-pure (R1).
-pub struct ReflectHost {
-    pub specs: &'static [ReflectSpec],
-}
-
-static REFLECT_HOST: OnceLock<ReflectHost> = OnceLock::new();
-
-/// Register the embedder's reflection spec table.
-pub fn register_reflect_host(host: ReflectHost) {
-    let _ = REFLECT_HOST.set(host);
 }
 
 #[inline]
@@ -606,12 +589,8 @@ fn reflect_eval_set(
 }
 
 webidl_cb!(fn cb_reflect_get(scope, args, mut rv) {
-    let Some(host) = REFLECT_HOST.get() else {
-        illegal(scope);
-        return;
-    };
     let idx = args.data().int32_value(scope).unwrap_or(0) as usize;
-    let Some(spec) = host.specs.get(idx) else {
+    let Some(spec) = crate::webapi::reflect_gen::SPECS.get(idx) else {
         illegal(scope);
         return;
     };
@@ -633,12 +612,8 @@ webidl_cb!(fn cb_reflect_get(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_reflect_set(scope, args) {
-    let Some(host) = REFLECT_HOST.get() else {
-        illegal(scope);
-        return;
-    };
     let idx = args.data().int32_value(scope).unwrap_or(0) as usize;
-    let Some(spec) = host.specs.get(idx) else {
+    let Some(spec) = crate::webapi::reflect_gen::SPECS.get(idx) else {
         illegal(scope);
         return;
     };
@@ -757,9 +732,6 @@ webidl_cb!(fn cb_reflect_install_one(scope, args, mut rv) {
             return;
         }};
     }
-    let Some(host) = REFLECT_HOST.get() else {
-        fail!();
-    };
     let Some(proto) = as_obj(args.get(0)) else {
         fail!();
     };
@@ -768,8 +740,7 @@ webidl_cb!(fn cb_reflect_install_one(scope, args, mut rv) {
     if std::env::var("DITING_REFLECT_OFF").is_ok() {
         fail!();
     }
-    let Some(idx) = host
-        .specs
+    let Some(idx) = crate::webapi::reflect_gen::SPECS
         .iter()
         .position(|s| s.iface == iface && s.member == member)
     else {

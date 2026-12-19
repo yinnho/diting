@@ -14,6 +14,7 @@ pub mod media_probe;
 pub(crate) mod native;
 pub mod realm_state;
 pub mod vm_bridge;
+pub mod webapi;
 pub mod webidl;
 pub mod webmcp;
 pub mod worker_bridge;

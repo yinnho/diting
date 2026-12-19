@@ -385,17 +385,16 @@ pub use event_hooks_d1j::install_event_hooks;
 pub use event_subclasses::install_event_subclasses;
 pub use events_handlers_d1g::{install_on_handlers_belt, install_pointer_touch};
 pub use extras_api_d1i::{
-    install_canvas_face, install_svg_filters, install_webgl_ext, register_extras_host,
-    CanvasBlankConst, ExtrasHost, SvgFilterIfaceSpec, SvgFilterKind, SvgFilterMember,
-    WebGlExtMember, WebGlExtSpec,
+    install_canvas_face, install_svg_filters, install_webgl_ext, CanvasBlankConst, ExtrasHost,
+    SvgFilterIfaceSpec, SvgFilterKind, SvgFilterMember, WebGlExtMember, WebGlExtSpec,
 };
 pub use fetch_d1l::install_fetch;
 pub use fetch_helpers_d1j::install_fetch_helpers;
 pub use fetchapi_api::install_fetchapi_api;
 pub use finalize::{
     apply_mixin_fix, apply_shape_fix, apply_sym_fix, apply_version_prune, apply_window_order,
-    install_reorder_window_fn, register_window_order, ShapeIfaceSpec, ShapeKind, ShapeMemberSpec,
-    SurfaceFinalize, SymAddSpec, SymAddVal, SymIfaceSpec,
+    install_reorder_window_fn, ShapeIfaceSpec, ShapeKind, ShapeMemberSpec, SurfaceFinalize,
+    SymAddSpec, SymAddVal, SymIfaceSpec,
 };
 pub use finalize_ladders::apply_ctor_ladders;
 pub use finalize_patches::{
@@ -445,10 +444,10 @@ pub use perf_api_d1n::install_performance;
 pub use plugins_d1h::install_plugins;
 pub use prelude_bridge::install_prelude_bridge;
 pub use reflect::{
-    install_reflect_fn, register_reflect_host, ConstGetterVal, ReflectEntry, ReflectHost,
-    ReflectIfacePlan, ReflectKind, ReflectSpec, WrapConv,
+    install_reflect_fn, ConstGetterVal, ReflectEntry, ReflectIfacePlan, ReflectKind, ReflectSpec,
+    WrapConv,
 };
-pub use registry::{register_embedder_registry, register_segment, SEG_BUILTIN, SEG_EMBEDDER};
+pub use registry::{register_segment, SEG_BUILTIN, SEG_EMBEDDER};
 pub use runtime_shims::{
     install_btoa_atob, install_error_face, install_idle_callbacks, install_lift_slot,
     install_network_information, install_node_filter, install_raf, install_secure_context,

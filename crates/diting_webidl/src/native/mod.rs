@@ -34,6 +34,10 @@ pub(crate) fn external_refs() -> Vec<v8::ExternalReference> {
 /// `install_faces`, so the bake and a fresh VM see the identical object.
 pub(crate) fn install(scope: &mut v8::PinScope<'_, '_>, global: v8::Local<v8::Object>) {
     crate::webidl::register_segment(crate::webidl::SEG_BUILTIN, &builtin_registry::REGISTRY);
+    crate::webidl::register_segment(
+        crate::webidl::SEG_EMBEDDER,
+        &crate::webapi::tables_gen::REGISTRY,
+    );
     crate::webidl::install_all(scope, global);
     matrix::install(scope, global);
     quad::install(scope, global);

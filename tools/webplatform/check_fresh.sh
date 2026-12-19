@@ -27,17 +27,17 @@ fail=0
 # files remain; canvas_face, webgl_ext, and svg_filters live in extras_gen.rs).
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 python3 $WP/gen/gen_webidl_rust.py "$tmp/tables_gen.rs" >/dev/null
-diff -q "$tmp/tables_gen.rs" crates/diting_js/src/webapi/tables_gen.rs >/dev/null \
-  || { echo "FAIL: crates/diting_js/src/webapi/tables_gen.rs is stale vs gen_webidl_rust.py" >&2; fail=1; }
+diff -q "$tmp/tables_gen.rs" crates/diting_webidl/src/webapi/tables_gen.rs >/dev/null \
+  || { echo "FAIL: crates/diting_webidl/src/webapi/tables_gen.rs is stale vs gen_webidl_rust.py" >&2; fail=1; }
 python3 $WP/gen/gen_webidl_rust.py --finalize "$tmp/finalize_gen.rs" >/dev/null
-diff -q "$tmp/finalize_gen.rs" crates/diting_js/src/webapi/finalize_gen.rs >/dev/null \
-  || { echo "FAIL: crates/diting_js/src/webapi/finalize_gen.rs is stale vs gen_webidl_rust.py" >&2; fail=1; }
+diff -q "$tmp/finalize_gen.rs" crates/diting_webidl/src/webapi/finalize_gen.rs >/dev/null \
+  || { echo "FAIL: crates/diting_webidl/src/webapi/finalize_gen.rs is stale vs gen_webidl_rust.py" >&2; fail=1; }
 python3 $WP/gen/gen_webidl_rust.py --reflect "$tmp/reflect_gen.rs" >/dev/null
-diff -q "$tmp/reflect_gen.rs" crates/diting_js/src/webapi/reflect_gen.rs >/dev/null \
-  || { echo "FAIL: crates/diting_js/src/webapi/reflect_gen.rs is stale vs gen_webidl_rust.py" >&2; fail=1; }
+diff -q "$tmp/reflect_gen.rs" crates/diting_webidl/src/webapi/reflect_gen.rs >/dev/null \
+  || { echo "FAIL: crates/diting_webidl/src/webapi/reflect_gen.rs is stale vs gen_webidl_rust.py" >&2; fail=1; }
 python3 $WP/gen/gen_webidl_rust.py --extras "$tmp/extras_gen.rs" >/dev/null
-diff -q "$tmp/extras_gen.rs" crates/diting_js/src/webapi/extras_gen.rs >/dev/null \
-  || { echo "FAIL: crates/diting_js/src/webapi/extras_gen.rs is stale vs gen_webidl_rust.py" >&2; fail=1; }
+diff -q "$tmp/extras_gen.rs" crates/diting_webidl/src/webapi/extras_gen.rs >/dev/null \
+  || { echo "FAIL: crates/diting_webidl/src/webapi/extras_gen.rs is stale vs gen_webidl_rust.py" >&2; fail=1; }
 # 3c. font metrics artifact v2 is validated structurally here. Full truth
 # regeneration is the separate font-truth lane because the 145 corpus lives in
 # diting-webplatform-truth, not in ordinary source checkouts.

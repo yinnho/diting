@@ -50,12 +50,6 @@ pub fn register_segment(segment: u8, reg: &'static WebIdlRegistry) {
     }
 }
 
-/// Convenience helper for embedders (`diting_js`) registering the platform table.
-pub fn register_embedder_registry(reg: &'static WebIdlRegistry) {
-    crate::init_runtime();
-    register_segment(SEG_EMBEDDER, reg);
-}
-
 #[inline]
 pub(crate) fn encode_ref(segment: u8, local_idx: u32) -> i32 {
     debug_assert!((segment as usize) < MAX_SEGMENTS);
@@ -73,6 +67,8 @@ pub(crate) fn decode_ref(raw: i32) -> (u8, u32) {
 pub(crate) fn get_segment(segment: u8) -> Option<&'static WebIdlRegistry> {
     if segment == SEG_BUILTIN && SEGMENTS[SEG_BUILTIN as usize].get().is_none() {
         register_segment(SEG_BUILTIN, &crate::native::builtin_registry::REGISTRY);
+    } else if segment == SEG_EMBEDDER && SEGMENTS[SEG_EMBEDDER as usize].get().is_none() {
+        register_segment(SEG_EMBEDDER, &crate::webapi::tables_gen::REGISTRY);
     }
     SEGMENTS.get(segment as usize)?.get().copied()
 }

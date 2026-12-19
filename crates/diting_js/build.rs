@@ -1,20 +1,5 @@
 use std::path::PathBuf;
 
-// Generated Chrome 157 WebIDL static registries (Phase B: native GPU/GPUAdapter +
-// 481 patch-missing interfaces + sym/shape/window-order finalization tables).
-mod webapi_tables {
-    include!("src/webapi/tables_gen.rs");
-}
-mod webapi_finalize {
-    include!("src/webapi/finalize_gen.rs");
-}
-mod webapi_reflect {
-    include!("src/webapi/reflect_gen.rs");
-}
-mod webapi_extras {
-    include!("src/webapi/extras_gen.rs");
-}
-
 // Phase B–D2b complete: 236/236 JS files retired (0 snapshot JS scripts remain!).
 // All bootstrap, DOM core, HTML/SVG/CSSOM, Web APIs, and Chrome 157 surface
 // finalization run directly in native Rust via the post-prelude snapshot hook below.
@@ -39,10 +24,6 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     emit_rerun_recursive(std::path::Path::new("../diting_runtime/src"));
     emit_rerun_recursive(std::path::Path::new("../diting_webidl/src"));
-    println!("cargo:rerun-if-changed=src/webapi/tables_gen.rs");
-    println!("cargo:rerun-if-changed=src/webapi/finalize_gen.rs");
-    println!("cargo:rerun-if-changed=src/webapi/reflect_gen.rs");
-    println!("cargo:rerun-if-changed=src/webapi/extras_gen.rs");
     println!("cargo:rerun-if-env-changed=DITING_REFLECT_OFF");
 
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
@@ -65,12 +46,6 @@ fn main() {
         .collect();
 
     diting_webidl::init_runtime();
-    diting_webidl::webidl::register_embedder_registry(&webapi_tables::REGISTRY);
-    diting_webidl::webidl::register_window_order(webapi_finalize::WINDOW_ORDER);
-    diting_webidl::webidl::register_extras_host(webapi_extras::EXTRAS_HOST);
-    diting_webidl::webidl::register_reflect_host(diting_webidl::webidl::ReflectHost {
-        specs: webapi_reflect::SPECS,
-    });
     let hooks: &[(&str, diting_runtime::SnapshotHook)] = &[("", |cs, global| {
         diting_webidl::webidl::install_bootstrap(cs, global);
         diting_webidl::webidl::install_shallow_clone(cs, global);
@@ -214,7 +189,11 @@ fn main() {
         diting_webidl::webidl::install_domsmall_api(cs, global);
         diting_webidl::webidl::install_webmcp_submit_event(cs, global);
         diting_webidl::webidl::install_htmlmedia_api(cs, global);
-        diting_webidl::webidl::install_htmlreflect_api(cs, global, webapi_reflect::PLAN);
+        diting_webidl::webidl::install_htmlreflect_api(
+            cs,
+            global,
+            diting_webidl::webapi::reflect_gen::PLAN,
+        );
         diting_webidl::webidl::install_crypto_subtle(cs, global);
         diting_webidl::webidl::install_ed25519(cs, global);
         diting_webidl::webidl::install_xhr(cs, global);
@@ -223,7 +202,11 @@ fn main() {
         diting_webidl::webidl::apply_window_faces(cs, global);
         diting_webidl::webidl::install_message_port(cs, global);
         diting_webidl::webidl::install_fetch_probe(cs, global);
-        diting_webidl::webidl::apply_global_surface(cs, global, &webapi_finalize::SURFACE);
+        diting_webidl::webidl::apply_global_surface(
+            cs,
+            global,
+            &diting_webidl::webapi::finalize_gen::SURFACE,
+        );
         diting_webidl::webidl::install_media_late(cs, global);
         diting_webidl::webidl::install_canvas_face(cs, global);
         diting_runtime::v8::V8::set_flags_from_string("--allow-natives-syntax");
@@ -250,7 +233,7 @@ fn main() {
         diting_webidl::webidl::install_tail_members(cs, global);
         diting_webidl::webidl::install_svg_tags(cs, global);
         diting_webidl::webidl::install_svg_filters(cs, global);
-        let fin = &webapi_finalize::FINALIZE;
+        let fin = &diting_webidl::webapi::finalize_gen::FINALIZE;
         diting_webidl::webidl::apply_ctor_ladders(cs, global);
         diting_webidl::webidl::apply_lift_own(cs, global, fin.lift_rw, fin.lift_ro);
         diting_webidl::webidl::install_offscreen_canvas2d(cs, global);
@@ -263,7 +246,7 @@ fn main() {
             cs,
             global,
             diting_webidl::webidl::SEG_EMBEDDER,
-            &webapi_tables::REGISTRY,
+            &diting_webidl::webapi::tables_gen::REGISTRY,
         );
         diting_webidl::webidl::install_text_cue(cs, global);
         diting_webidl::webidl::install_opfs(cs, global);
