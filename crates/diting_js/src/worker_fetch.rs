@@ -30,9 +30,9 @@ impl Drop for SyncImportThreadGuard {
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use diting_net::ResourceType;
-use diting_runtime::webidl::script_prep_d1l::decode_data_text_url_rust;
-use diting_runtime::webidl::worker_threaded_d1r::SyncImportFetcher;
-use diting_runtime::worker_bridge::WorkerSpawnSpec;
+use diting_webidl::webidl::script_prep_d1l::decode_data_text_url_rust;
+use diting_webidl::webidl::worker_threaded_d1r::SyncImportFetcher;
+use diting_webidl::worker_bridge::WorkerSpawnSpec;
 
 use crate::module_loader::is_javascript_mime_essence;
 use crate::ops::{
@@ -702,9 +702,7 @@ pub(crate) fn build_sync_import_fetcher(
 mod tests {
     use super::{is_url_blocked, resolve_top_level_worker_script};
     use crate::worker_thread::{JsWorkerSupervisor, ParentEnvSnapshot};
-    use diting_runtime::worker_bridge::{
-        SharedOriginContext, WorkerNavigatorInit, WorkerSpawnSpec,
-    };
+    use diting_webidl::worker_bridge::{SharedOriginContext, WorkerNavigatorInit, WorkerSpawnSpec};
     use std::sync::atomic::AtomicU64;
     use std::sync::Arc;
 
@@ -730,7 +728,7 @@ mod tests {
         let env = ParentEnvSnapshot::default();
         // Exceeds default 64 MiB * 2 + 1024? Use a small custom limit check or test
         // blob size cap directly without allocating 130 MiB in unit tests.
-        let big_blob = diting_runtime::worker_bridge::SharedBlobEntry {
+        let big_blob = diting_webidl::worker_bridge::SharedBlobEntry {
             bytes: Arc::from(vec![b'a'; 64 * 1024 * 1024 + 16]),
             mime: "text/javascript".to_string(),
             origin: "https://a.test".to_string(),

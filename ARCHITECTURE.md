@@ -110,8 +110,12 @@ The workspace has three ownership classes.
 - `diting_js` — Web-platform runtime integration: ops, realm bootstrap, timers,
   fetch/XHR, DOM bindings, module loading, watchdog interaction.
 - `diting_page` — page/browser context orchestration and the high-level `Page`.
-- `diting_runtime` — owned V8 runtime substrate: isolate/vm loop, op settlement,
-  promise table, snapshots, module machinery.
+- `diting_runtime` — owned pure V8 runtime substrate: isolate/vm loop, op
+  settlement, promise table, snapshots, module machinery (zero DOM/CSS/WebIDL).
+- `diting_webidl` — native Rust WebIDL bindings, DOM/CSSOM wrappers, Web APIs,
+  and worker wire sitting above `diting_runtime`, `diting_dom`, and `diting_css`
+  (pure Rust + single V8 archive; zero BoringSSL/C/tokio so `diting_js/build.rs`
+  stays cross-compile safe).
 - `diting_ops` — op macro support used by the runtime layer.
 
 ### Vendored crates
@@ -160,8 +164,11 @@ browser engine or duplicate session business logic.
 A runtime concern has one owner. Examples already legislated by the audit:
 
 - `diting_page::Page` owns document-start script groups.
-- `diting_runtime` owns V8 loop/op-settlement semantics.
-- `diting_js` owns web-platform integration atop that substrate.
+- `diting_runtime` owns pure V8 loop/op-settlement/snapshot substrate semantics.
+- `diting_webidl` owns native WebIDL interfaces and DOM/CSSOM wrappers above
+  `diting_runtime`, `diting_dom`, and `diting_css`.
+- `diting_js` owns web-platform runtime integration (ops, network/fetch/WS,
+  realm bootstrap, watchdog) atop that substrate.
 - Network policy belongs in `diting_net`, not in protocol faces.
 - Authoring output ownership belongs in `diting_authoring`, not in acquisition
   route handlers.

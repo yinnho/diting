@@ -1,0 +1,202 @@
+//! Per-realm WebIDL state (`WebidlRealmState`) attached to `diting_runtime::Vm`
+//! via [`diting_runtime::RealmAttachment`].
+//!
+//! Keeps a single fast thread-local mirror (`ACTIVE_WEBIDL_REALM`) swapped on
+//! `ActiveRealmGuard::enter`/`Drop`, giving hot DOM/CSS/WebIDL callbacks
+//! zero-`Rc`-clone, zero-vtable direct access to `DomTree`, `DomWrapperTable`,
+//! `DomHost`, and worker/worklet registries.
+
+use std::any::Any;
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use diting_runtime::vm::{
+    get_or_init_realm_attachment, realm_attachment_from_context, realm_attachment_from_scope,
+    RealmAttachment, Vm,
+};
+
+use crate::dom_host::DomHostHandle;
+use crate::dom_wrapper::DomWrapperTable;
+use crate::webidl::worker_module_v8_d1m::WorkerModuleRegistry;
+use crate::webidl::worklet_d2::WorkletRegistry;
+
+/// All WebIDL/DOM per-realm state owned by one browsing-context `Vm`.
+pub struct WebidlRealmState {
+    pub(crate) dom_tree: RefCell<Option<diting_dom::DomTree>>,
+    pub(crate) dom_host: RefCell<Option<DomHostHandle>>,
+    pub(crate) dom_wrappers: Rc<RefCell<DomWrapperTable>>,
+    pub(crate) worker_modules: RefCell<Option<Rc<RefCell<WorkerModuleRegistry>>>>,
+    pub(crate) worklets: RefCell<Option<Rc<RefCell<WorkletRegistry>>>>,
+}
+
+impl Default for WebidlRealmState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WebidlRealmState {
+    pub fn new() -> Self {
+        Self {
+            dom_tree: RefCell::new(None),
+            dom_host: RefCell::new(None),
+            dom_wrappers: Rc::new(RefCell::new(DomWrapperTable::new())),
+            worker_modules: RefCell::new(None),
+            worklets: RefCell::new(None),
+        }
+    }
+
+    pub fn set_dom_host(&self, host: DomHostHandle) {
+        *self.dom_host.borrow_mut() = Some(host);
+    }
+
+    pub fn set_dom_tree(&self, dom: Option<diting_dom::DomTree>) {
+        *self.dom_tree.borrow_mut() = dom;
+    }
+
+    fn clear_common(&self) {
+        self.dom_wrappers.borrow_mut().clear();
+        self.dom_tree.borrow_mut().take();
+        self.dom_host.borrow_mut().take();
+    }
+}
+
+thread_local! {
+    static ACTIVE_WEBIDL_REALM: RefCell<Option<(usize, Rc<WebidlRealmState>)>> =
+        const { RefCell::new(None) };
+}
+
+impl RealmAttachment for WebidlRealmState {
+    fn activate(self: Rc<Self>, isolate_addr: usize) {
+        ACTIVE_WEBIDL_REALM.with(|cell| {
+            *cell.borrow_mut() = Some((isolate_addr, self));
+        });
+    }
+
+    fn deactivate(&self) {
+        ACTIVE_WEBIDL_REALM.with(|cell| {
+            let _ = cell.borrow_mut().take();
+        });
+    }
+
+    fn drain_gc(&self) {
+        crate::dom_wrapper::drain_pending_gc_for_state(self);
+    }
+
+    fn clear_with_scope(&self, scope: &mut v8::PinScope<'_, '_, ()>) {
+        if let Some(reg) = self.worker_modules.borrow_mut().take() {
+            reg.borrow_mut().clear_with_scope(scope);
+        }
+        if let Some(reg) = self.worklets.borrow_mut().take() {
+            reg.borrow_mut().clear_with_scope(scope);
+        }
+        self.clear_common();
+    }
+
+    fn clear_globals(&self) {
+        if let Some(reg) = self.worker_modules.borrow_mut().take() {
+            reg.borrow_mut().clear();
+        }
+        if let Some(reg) = self.worklets.borrow_mut().take() {
+            reg.borrow_mut().clear();
+        }
+        self.clear_common();
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// Downcast an `Rc<dyn RealmAttachment>` into `Rc<WebidlRealmState>`.
+#[inline]
+fn downcast_rc(att: Rc<dyn RealmAttachment>) -> Option<Rc<WebidlRealmState>> {
+    let any_rc: Rc<dyn Any> = att;
+    Rc::downcast::<WebidlRealmState>(any_rc).ok()
+}
+
+/// Zero-`Rc`-clone fast borrow of the active realm's [`WebidlRealmState`] keyed
+/// by isolate address (safe inside V8 Fast API callbacks).
+#[inline]
+pub(crate) fn with_active_realm_addr<R>(
+    addr: usize,
+    f: impl FnOnce(&WebidlRealmState) -> R,
+) -> Option<R> {
+    ACTIVE_WEBIDL_REALM.with(|cell| {
+        let guard = cell.borrow();
+        let (cached_addr, st) = guard.as_ref()?;
+        (*cached_addr == addr).then(|| f(st))
+    })
+}
+
+/// Zero-`Rc`-clone fast borrow of the active realm's [`WebidlRealmState`].
+#[inline]
+pub(crate) fn with_active_realm_ref<R>(
+    scope: &v8::Isolate,
+    f: impl FnOnce(&WebidlRealmState) -> R,
+) -> Option<R> {
+    let addr = scope as *const v8::Isolate as usize;
+    with_active_realm_addr(addr, f)
+}
+
+/// Clone the active realm's [`WebidlRealmState`] from TLS if it matches `scope`.
+#[inline]
+pub(crate) fn active_realm_fast(scope: &v8::Isolate) -> Option<Rc<WebidlRealmState>> {
+    let addr = scope as *const v8::Isolate as usize;
+    ACTIVE_WEBIDL_REALM.with(|cell| {
+        let guard = cell.borrow();
+        let (cached_addr, st) = guard.as_ref()?;
+        (*cached_addr == addr).then(|| st.clone())
+    })
+}
+
+/// Recover [`WebidlRealmState`] from an entered `PinScope` (fast TLS first,
+/// then `Context::get_slot::<RealmSlots>()`).
+#[inline]
+pub(crate) fn realm_from_scope(scope: &v8::PinScope<'_, '_>) -> Option<Rc<WebidlRealmState>> {
+    if let Some(st) = active_realm_fast(scope) {
+        return Some(st);
+    }
+    realm_attachment_from_scope(scope).and_then(downcast_rc)
+}
+
+/// Recover [`WebidlRealmState`] from a `v8::Context`.
+#[inline]
+pub(crate) fn realm_from_context(ctx: v8::Local<'_, v8::Context>) -> Option<Rc<WebidlRealmState>> {
+    realm_attachment_from_context(ctx).and_then(downcast_rc)
+}
+
+/// Recover or lazily attach a [`WebidlRealmState`] to the active realm.
+pub(crate) fn ensure_realm_from_scope(
+    scope: &v8::PinScope<'_, '_>,
+) -> Option<Rc<WebidlRealmState>> {
+    if let Some(st) = active_realm_fast(scope) {
+        return Some(st);
+    }
+    get_or_init_realm_attachment(scope, || Rc::new(WebidlRealmState::new())).and_then(downcast_rc)
+}
+
+/// Ensure `vm` has a [`WebidlRealmState`] attached and return its handle.
+pub fn attach_realm_state(vm: &mut Vm) -> Rc<WebidlRealmState> {
+    if let Some(att) = vm.realm_attachment() {
+        if let Some(st) = downcast_rc(att) {
+            return st;
+        }
+    }
+    let st = Rc::new(WebidlRealmState::new());
+    vm.set_realm_attachment(st.clone());
+    st
+}
+
+/// Install a [`DomHostHandle`] on `vm` (auto-attaching [`WebidlRealmState`]).
+pub fn set_dom_host(vm: &mut Vm, host: DomHostHandle) {
+    let st = attach_realm_state(vm);
+    st.set_dom_host(host);
+}
+
+/// Install or clear the live [`diting_dom::DomTree`] directly on `vm` so hot
+/// WebIDL callbacks read/mutate `DomTree` without `&dyn DomHost` vtable calls.
+pub fn set_dom_tree(vm: &mut Vm, dom: Option<diting_dom::DomTree>) {
+    let st = attach_realm_state(vm);
+    st.set_dom_tree(dom);
+}

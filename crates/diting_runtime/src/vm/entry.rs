@@ -25,24 +25,6 @@ pub enum LifecycleTarget {
     Window,
 }
 
-/// Native snapshot of timer-wheel, macrotask, fetch, iframe, and `readyState`
-/// signals for settle/readiness polling with zero JS script compilation.
-#[derive(Clone, Copy, Debug)]
-pub struct SettleStateSnapshot {
-    /// `0` = `"loading"`, `1` = `"interactive"`, `2` = `"complete"`.
-    pub ready_state_stage: u8,
-    pub quiet_now: bool,
-    pub quiet_within_window: bool,
-    pub heap_len: u32,
-    pub intervals: u32,
-    pub armed_in_ms: Option<f64>,
-    pub pending_iframe_loads: bool,
-    pub inflight_fetches: u64,
-    pub mt_depth: f64,
-    pub mt_armed: bool,
-    pub mt_qlen: u32,
-}
-
 pub(super) enum LoadStep {
     Pending,
     Progressed,
@@ -451,127 +433,12 @@ pub(super) fn document_charset_in(scope: &mut v8::PinScope<'_, '_>) -> Option<St
 }
 
 impl Vm {
-    /// Increment/decrement the macrotask drain's host-wait counter natively
-    /// (zero JS script compilation).
-    pub fn set_mt_host_wait(&mut self, on: bool) {
-        self.with_scope(|scope| {
-            let global = scope.get_current_context().global(scope);
-            crate::webidl::timer_belt_d1n::set_mt_host_wait_native(scope, global, on);
-        });
-    }
-
-    /// Put this realm's timer wheel on background budget `level` (0 foreground,
-    /// 1 1Hz, 2 1-min chained timers) natively without compiling JS.
-    pub fn set_timer_background(&mut self, level: u8) {
-        self.with_scope(|scope| {
-            v8::tc_scope!(let tc, scope);
-            let global = tc.get_current_context().global(tc);
-            crate::webidl::timer_belt_d1n::set_timer_background_native(tc, global, level);
-            if tc.has_caught() {
-                tc.reset();
-            }
-        });
-    }
-
-    /// Recover leaked macrotask depth, stalled MessagePorts, and overdue timer
-    /// wheel entries natively without compiling JS.
-    pub fn recover_mt_termination(&mut self) {
+    /// Run a closure inside this VM's V8 scope while holding `ActiveJsGuard`
+    /// so the watchdog recognizes JS execution is active.
+    pub fn with_active_js_scope<R>(&mut self, f: impl FnOnce(&mut v8::PinScope<'_, '_>) -> R) -> R {
         let active_js = self.active_js.clone();
         let _active = ActiveJsGuard::new(&active_js);
-        self.with_scope(|scope| {
-            v8::tc_scope!(let tc, scope);
-            let global = tc.get_current_context().global(tc);
-            crate::webidl::timer_belt_d1n::recover_mt_termination_native(tc, global);
-            if tc.has_caught() {
-                tc.reset();
-            }
-        });
-    }
-
-    /// True if the macrotask chain, timer wheel, or fetch ring has stalled
-    /// (native equivalent of `__diting_mt_stalled() || __diting_wheel_stalled() || __diting_fetch_stalled()`).
-    pub fn is_event_loop_stalled(&mut self) -> bool {
-        self.with_scope(|scope| {
-            v8::tc_scope!(let tc, scope);
-            let global = tc.get_current_context().global(tc);
-            let stalled = crate::webidl::timer_belt_d1n::is_event_loop_stalled_native(tc, global);
-            if tc.has_caught() {
-                tc.reset();
-                return false;
-            }
-            stalled
-        })
-    }
-
-    /// JSON diagnostic dump of macrotask/wheel/fetch-ring state (`__diting_mt_dump`).
-    pub fn mt_dump(&mut self) -> Option<String> {
-        self.with_scope(|scope| {
-            v8::tc_scope!(let tc, scope);
-            let global = tc.get_current_context().global(tc);
-            let out = crate::webidl::timer_belt_d1n::mt_dump_native(tc, global);
-            if tc.has_caught() {
-                tc.reset();
-                return None;
-            }
-            out
-        })
-    }
-
-    /// Queued macrotask count (`__MT_STATE().qlen`) without compiling JS.
-    pub fn macrotask_backlog(&mut self) -> u64 {
-        self.with_scope(|scope| {
-            let global = scope.get_current_context().global(scope);
-            crate::webidl::timer_belt_d1n::macrotask_backlog_native(scope, global)
-        })
-    }
-
-    /// In-flight fetch map size (`__inflightFetches.size`) without compiling JS.
-    pub fn inflight_fetches(&mut self) -> u64 {
-        self.with_scope(|scope| {
-            let global = scope.get_current_context().global(scope);
-            crate::webidl::async_shims_d1d::inflight_fetches_native(scope, global)
-        })
-    }
-
-    /// True when no inflight fetches, iframes, macrotasks, or timers within
-    /// `window_ms` are pending (native `__diting_settle_quiet`).
-    pub fn settle_quiet(&mut self, window_ms: u64) -> bool {
-        self.with_scope(|scope| {
-            v8::tc_scope!(let tc, scope);
-            let global = tc.get_current_context().global(tc);
-            let q =
-                crate::webidl::async_shims_d1d::settle_quiet_native(tc, global, window_ms as f64);
-            if tc.has_caught() {
-                tc.reset();
-                return false;
-            }
-            q
-        })
-    }
-
-    /// True when `__diting_inflightIframes > 0` (zero JS compilation).
-    pub fn has_pending_iframe_loads(&mut self) -> bool {
-        self.with_scope(|scope| {
-            let global = scope.get_current_context().global(scope);
-            crate::webidl::async_shims_d1d::pending_iframe_loads_native(scope, global)
-        })
-    }
-
-    /// Single-crossing native snapshot of settle/readiness signals.
-    pub fn probe_settle_state(&mut self, soon_window_ms: u64) -> SettleStateSnapshot {
-        self.with_scope(|scope| {
-            v8::tc_scope!(let tc, scope);
-            let global = tc.get_current_context().global(tc);
-            let snap = crate::webidl::async_shims_d1d::probe_settle_state_native(
-                tc,
-                global,
-                soon_window_ms as f64,
-            );
-            if tc.has_caught() {
-                tc.reset();
-            }
-            snap
-        })
+        self.with_scope(f)
     }
 
     /// Assign `globalThis.__documentReadyState__ = state` natively (fires the

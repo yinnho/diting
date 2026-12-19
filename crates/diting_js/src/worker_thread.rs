@@ -9,6 +9,7 @@
 //!   and CDP `Fetch.enable` request interception back to the owning `JsRuntime`;
 //! - Bounded `#332` `150 ms` total join deadline on `JsRuntime` drop.
 
+use diting_webidl::VmWebidlExt;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -21,13 +22,13 @@ use std::time::{Duration, Instant};
 
 use diting_net::{CallbackRegistry, CookieJar, HttpClient};
 use diting_runtime::vm::{LoopError, Vm};
-use diting_runtime::webidl::worker_threaded_d1r::{
+use diting_webidl::webidl::worker_threaded_d1r::{
     close_dedicated_worker_scope_ports_and_children, dispatch_dedicated_worker_inbound_message,
     dress_dedicated_worker_global_scope, eval_dedicated_classic_top_level,
     poll_realm_worker_bridges, report_dedicated_worker_exception, start_dedicated_worker_cdp_eval,
     WorkerGlobalInit,
 };
-use diting_runtime::worker_bridge::{
+use diting_webidl::worker_bridge::{
     RealmBridgeState, RealmWaker, SharedOriginContext, ThreadedWorkerControl, WorkerHost,
     WorkerHostSlot, WorkerInboundCmd, WorkerOutboundEvent, WorkerSpawnSpec,
 };
@@ -85,10 +86,10 @@ fn send_bootstrap_error(
 ) -> bool {
     let ev = WorkerOutboundEvent::BootstrapError;
     let ev_bytes = ev.approx_bytes();
-    if !diting_runtime::worker_bridge::try_reserve_bytes(
+    if !diting_webidl::worker_bridge::try_reserve_bytes(
         &ctrl.outbound_bytes,
         ev_bytes,
-        diting_runtime::worker_bridge::MAX_CHANNEL_BYTES,
+        diting_webidl::worker_bridge::MAX_CHANNEL_BYTES,
     ) {
         return false;
     }
@@ -97,7 +98,7 @@ fn send_bootstrap_error(
         true
     } else {
         ctrl.dec_pending_out_event();
-        diting_runtime::worker_bridge::release_bytes(&ctrl.outbound_bytes, ev_bytes);
+        diting_webidl::worker_bridge::release_bytes(&ctrl.outbound_bytes, ev_bytes);
         false
     }
 }
@@ -702,10 +703,10 @@ impl WorkerHost for JsWorkerSupervisorHandle {
         let inbound_bytes = Arc::new(AtomicUsize::new(0));
         let outbound_bytes = Arc::new(AtomicUsize::new(0));
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<WorkerInboundCmd>(
-            diting_runtime::worker_bridge::MAX_CHANNEL_MESSAGES,
+            diting_webidl::worker_bridge::MAX_CHANNEL_MESSAGES,
         );
         let (evt_tx, evt_rx) = mpsc::sync_channel::<WorkerOutboundEvent>(
-            diting_runtime::worker_bridge::MAX_CHANNEL_MESSAGES,
+            diting_webidl::worker_bridge::MAX_CHANNEL_MESSAGES,
         );
         let worker_notify = Arc::new(tokio::sync::Notify::new());
         let isolate_slot: Arc<Mutex<Option<IsolateHandle>>> = Arc::new(Mutex::new(None));
@@ -958,15 +959,15 @@ fn run_dedicated_worker_thread(
             diting_runtime::snapshot::ensure_script_consts(
                 crate::snapshot_sources::SNAPSHOT_SRC_ASCII,
             );
-            diting_runtime::webidl::register_embedder_registry(
+            diting_webidl::webidl::register_embedder_registry(
                 &crate::webapi::tables_gen::REGISTRY,
             );
-            diting_runtime::webidl::register_window_order(
+            diting_webidl::webidl::register_window_order(
                 crate::webapi::finalize_gen::WINDOW_ORDER,
             );
-            diting_runtime::webidl::register_extras_host(crate::webapi::extras_gen::EXTRAS_HOST);
-            diting_runtime::webidl::register_font_metrics_host(
-                diting_runtime::webidl::FontMetricsHost {
+            diting_webidl::webidl::register_extras_host(crate::webapi::extras_gen::EXTRAS_HOST);
+            diting_webidl::webidl::register_font_metrics_host(
+                diting_webidl::webidl::FontMetricsHost {
                     measure: crate::font_metrics::measure_text_host,
                 },
             );
@@ -1054,7 +1055,7 @@ fn run_dedicated_worker_thread(
 
         vm.with_scope(|scope| {
             let g = scope.get_current_context().global(scope);
-            diting_runtime::webidl::run_diting_init(scope, g, false);
+            diting_webidl::webidl::run_diting_init(scope, g, false);
         });
 
         if !spec.parent_is_secure_context {
@@ -1271,7 +1272,7 @@ fn run_dedicated_worker_thread(
                         let cmd_bytes = cmd.approx_bytes();
                         ctrl.worker_busy.store(true, Ordering::SeqCst);
                         ctrl.pending_cmds.fetch_sub(1, Ordering::SeqCst);
-                        diting_runtime::worker_bridge::release_bytes(
+                        diting_webidl::worker_bridge::release_bytes(
                             &ctrl.inbound_bytes,
                             cmd_bytes,
                         );

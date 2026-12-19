@@ -62,6 +62,7 @@ diting_html5ever = { path = "../diting_html5ever" }
 # serde_v8 surface op_glue used (buffer args, object returns) since the
 # v8 152 bump.
 diting_runtime = { path = "../diting_runtime" }
+diting_webidl = { path = "../diting_webidl" }
 # Our op glue generator — replaces #[op2] one op family at a time (claim
 # step 4; docs/diting_runtime认领计划_20261017.md).
 diting_ops = { path = "../diting_ops" }
@@ -127,8 +128,10 @@ v8 = { version = "=152.2.0", default-features = false, features = ["v8_enable_po
 
 [build-dependencies]
 # 10d host flip: the snapshot is baked by OUR runtime crate (container
-# format + creator), not deno_core's.
+# format + creator), not deno_core's. `diting_webidl` is pure Rust + single V8
+# (zero BoringSSL/C/tokio), safe in `[build-dependencies]` across all 5 legs.
 diting_runtime = { path = "../diting_runtime" }
+diting_webidl = { path = "../diting_webidl" }
 
 [dev-dependencies]
 # Test-only decode oracle for the hand-rolled canvas PNG encoder (#117).

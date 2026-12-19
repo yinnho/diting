@@ -213,7 +213,7 @@ fn block_display(display: &str) -> bool {
     )
 }
 
-use diting_runtime::webidl::inner_text_d1i::is_block_tag as block_tag;
+use diting_webidl::webidl::inner_text_d1i::is_block_tag as block_tag;
 
 fn norm_decl(v: &str) -> String {
     v.trim()

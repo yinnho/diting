@@ -3,7 +3,7 @@
 // `svg-filters-truth-157.json` — DO NOT EDIT.
 
 #[allow(unused_imports)]
-use diting_runtime::webidl::{
+use diting_webidl::webidl::{
     CanvasBlankConst, ExtrasHost, SvgFilterIfaceSpec, SvgFilterKind, SvgFilterMember,
     WebGlExtMember, WebGlExtSpec,
 };

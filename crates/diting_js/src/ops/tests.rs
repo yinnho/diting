@@ -8,7 +8,7 @@ use super::cors::{
 use super::crypto_secret::{pbkdf2_derive, PBKDF2_MAX_ITERATIONS, PBKDF2_MAX_OUTPUT_BYTES};
 use super::image_info::image_header_dimensions;
 use super::{validate_fetch_url, FetchCredentials};
-use diting_runtime::media_probe::probe_media_header as video_header_meta;
+use diting_webidl::media_probe::probe_media_header as video_header_meta;
 
 /// Header-only dimension parsing for the four formats op_image_info
 /// serves. Byte layouts pinned against the spec tables: PNG IHDR (BE

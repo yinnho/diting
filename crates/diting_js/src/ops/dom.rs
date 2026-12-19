@@ -95,7 +95,7 @@ pub(super) fn create_known_html_element_shared(gs: &SharedState, tag_id: u8) -> 
     }
     let table = KNOWN_HTML_LOCAL_NAMES.get_or_init(|| {
         std::array::from_fn(|i| {
-            let lower = diting_runtime::dom_wrapper::html_tag_pair((i + 1) as u8)
+            let lower = diting_webidl::dom_wrapper::html_tag_pair((i + 1) as u8)
                 .map(|(lo, _)| lo)
                 .unwrap_or("");
             diting_html5ever::LocalName::from(lower)

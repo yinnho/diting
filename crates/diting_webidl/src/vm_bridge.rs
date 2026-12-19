@@ -1,0 +1,146 @@
+//! Native WebIDL helper methods bridged onto [`diting_runtime::Vm`].
+//!
+//! Keeps timer-wheel, macrotask, settle-readiness, and iframe-load probes in
+//! `diting_webidl` so `diting_runtime` remains a pure V8 substrate.
+
+use diting_runtime::Vm;
+
+/// Native snapshot of timer-wheel, macrotask, fetch, iframe, and `readyState`
+/// signals for settle/readiness polling with zero JS script compilation.
+#[derive(Clone, Copy, Debug)]
+pub struct SettleStateSnapshot {
+    /// `0` = `"loading"`, `1` = `"interactive"`, `2` = `"complete"`.
+    pub ready_state_stage: u8,
+    pub quiet_now: bool,
+    pub quiet_within_window: bool,
+    pub heap_len: u32,
+    pub intervals: u32,
+    pub armed_in_ms: Option<f64>,
+    pub pending_iframe_loads: bool,
+    pub inflight_fetches: u64,
+    pub mt_depth: f64,
+    pub mt_armed: bool,
+    pub mt_qlen: u32,
+}
+
+/// Web-platform extension methods on [`diting_runtime::Vm`].
+pub trait VmWebidlExt {
+    fn set_mt_host_wait(&mut self, on: bool);
+    fn set_timer_background(&mut self, level: u8);
+    fn recover_mt_termination(&mut self);
+    fn is_event_loop_stalled(&mut self) -> bool;
+    fn mt_dump(&mut self) -> Option<String>;
+    fn macrotask_backlog(&mut self) -> u64;
+    fn inflight_fetches(&mut self) -> u64;
+    fn settle_quiet(&mut self, window_ms: u64) -> bool;
+    fn has_pending_iframe_loads(&mut self) -> bool;
+    fn probe_settle_state(&mut self, soon_window_ms: u64) -> SettleStateSnapshot;
+}
+
+impl VmWebidlExt for Vm {
+    fn set_mt_host_wait(&mut self, on: bool) {
+        self.with_scope(|scope| {
+            let global = scope.get_current_context().global(scope);
+            crate::webidl::timer_belt_d1n::set_mt_host_wait_native(scope, global, on);
+        });
+    }
+
+    fn set_timer_background(&mut self, level: u8) {
+        self.with_scope(|scope| {
+            v8::tc_scope!(let tc, scope);
+            let global = tc.get_current_context().global(tc);
+            crate::webidl::timer_belt_d1n::set_timer_background_native(tc, global, level);
+            if tc.has_caught() {
+                tc.reset();
+            }
+        });
+    }
+
+    fn recover_mt_termination(&mut self) {
+        self.with_active_js_scope(|scope| {
+            v8::tc_scope!(let tc, scope);
+            let global = tc.get_current_context().global(tc);
+            crate::webidl::timer_belt_d1n::recover_mt_termination_native(tc, global);
+            if tc.has_caught() {
+                tc.reset();
+            }
+        });
+    }
+
+    fn is_event_loop_stalled(&mut self) -> bool {
+        self.with_scope(|scope| {
+            v8::tc_scope!(let tc, scope);
+            let global = tc.get_current_context().global(tc);
+            let stalled = crate::webidl::timer_belt_d1n::is_event_loop_stalled_native(tc, global);
+            if tc.has_caught() {
+                tc.reset();
+                return false;
+            }
+            stalled
+        })
+    }
+
+    fn mt_dump(&mut self) -> Option<String> {
+        self.with_scope(|scope| {
+            v8::tc_scope!(let tc, scope);
+            let global = tc.get_current_context().global(tc);
+            let out = crate::webidl::timer_belt_d1n::mt_dump_native(tc, global);
+            if tc.has_caught() {
+                tc.reset();
+                return None;
+            }
+            out
+        })
+    }
+
+    fn macrotask_backlog(&mut self) -> u64 {
+        self.with_scope(|scope| {
+            let global = scope.get_current_context().global(scope);
+            crate::webidl::timer_belt_d1n::macrotask_backlog_native(scope, global)
+        })
+    }
+
+    fn inflight_fetches(&mut self) -> u64 {
+        self.with_scope(|scope| {
+            let global = scope.get_current_context().global(scope);
+            crate::webidl::async_shims_d1d::inflight_fetches_native(scope, global)
+        })
+    }
+
+    fn settle_quiet(&mut self, window_ms: u64) -> bool {
+        self.with_scope(|scope| {
+            v8::tc_scope!(let tc, scope);
+            let global = tc.get_current_context().global(tc);
+            let q =
+                crate::webidl::async_shims_d1d::settle_quiet_native(tc, global, window_ms as f64);
+            if tc.has_caught() {
+                tc.reset();
+                return false;
+            }
+            q
+        })
+    }
+
+    fn has_pending_iframe_loads(&mut self) -> bool {
+        self.with_scope(|scope| {
+            let global = scope.get_current_context().global(scope);
+            crate::webidl::async_shims_d1d::pending_iframe_loads_native(scope, global)
+        })
+    }
+
+    fn probe_settle_state(&mut self, soon_window_ms: u64) -> SettleStateSnapshot {
+        self.with_scope(|scope| {
+            v8::tc_scope!(let tc, scope);
+            let global = tc.get_current_context().global(tc);
+            let snap = crate::webidl::async_shims_d1d::probe_settle_state_native(
+                tc,
+                global,
+                soon_window_ms as f64,
+            );
+            if tc.has_caught() {
+                tc.reset();
+            }
+            snap
+        })
+    }
+}

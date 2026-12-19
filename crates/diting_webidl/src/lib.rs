@@ -1,0 +1,54 @@
+//! # diting_webidl — Native Rust WebIDL bindings, DOM/CSSOM wrappers, and Web APIs
+//!
+//! Sits ABOVE `diting_runtime`, `diting_dom`, and `diting_css` (and BELOW
+//! `diting_js`). Pure Rust + single V8 archive (zero BoringSSL / C / tokio /
+//! `diting_net` / `diting_env` dependencies) so `diting_js/build.rs` can depend
+//! on it safely in `[build-dependencies]` across all release targets.
+
+pub mod dom_host;
+pub mod dom_wrapper;
+pub mod media_probe;
+pub(crate) mod native;
+pub mod realm_state;
+pub mod vm_bridge;
+pub mod webidl;
+pub mod webmcp;
+pub mod worker_bridge;
+pub mod worker_wire;
+
+pub use realm_state::{attach_realm_state, set_dom_host, set_dom_tree, WebidlRealmState};
+pub use vm_bridge::{SettleStateSnapshot, VmWebidlExt};
+
+fn collect_external_references() -> Vec<v8::ExternalReference> {
+    let mut v = Vec::new();
+    v.extend(native::external_refs());
+    v.extend(webidl::external_refs());
+    v
+}
+
+/// Register `diting_webidl`'s snapshot external references and runtime hooks
+/// (native Segment-0 faces, Trusted Types / CSP codegen gates, worker module
+/// interceptors) into `diting_runtime`.
+///
+/// Idempotent — must be called once per process before baking or restoring any
+/// WebIDL-enabled V8 snapshot.
+pub fn init_runtime() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        diting_runtime::snapshot::register_external_references(collect_external_references);
+        diting_runtime::register_runtime_hooks(diting_runtime::RuntimeHooks {
+            install_native_faces: Some(native::install),
+            evaluate_codegen_from_strings: Some(
+                webidl::trusted_types_d2::evaluate_codegen_from_strings,
+            ),
+            evaluate_wasm_codegen: Some(webidl::trusted_types_d2::evaluate_wasm_codegen),
+            try_worker_dynamic_import: Some(
+                webidl::worker_module_v8_d1m::try_worker_dynamic_import,
+            ),
+            check_worker_csp: Some(webidl::worker_csp_d1m::check_worker_csp_rust),
+            try_init_worker_import_meta: Some(
+                webidl::worker_module_v8_d1m::try_init_worker_import_meta,
+            ),
+        });
+    });
+}

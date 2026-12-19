@@ -1,0 +1,1072 @@
+//! Prototype sink wrappers for W3C Trusted Types, `Function` family code-like
+//! wrappers, `SharedWorker`, `javascript:` URLs, and HTML §2.6.9 nonce hiding.
+
+#[path = "trusted_types_sinks_ext_d2.rs"]
+pub(super) mod ext;
+
+use super::blob_form_d1e::{get_prop, set_prop, v8_str};
+use super::convert::throw_type_error;
+use super::domcore_node_d2::nid_val;
+use super::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot, RawCb};
+use super::html_insert_d1l::{read_tt_kind, read_tt_val_v8_str};
+use super::trusted_types_d2::{
+    check_element_attribute_tt, check_iframe_tt_sink, find_owner_iframe_csp, get_crypto_nonce_slot,
+    get_trusted_type_compliant_string, get_trusted_type_compliant_string_ex, is_script_element,
+    is_skip_attr_tt_check, priv_key, set_crypto_nonce_slot, tt_sink_flags, with_skip_attr_tt_check,
+    PRIV_SCRIPT_TAINTED, PRIV_SCRIPT_TEXT, PRIV_SVG_SCRIPT_HREF,
+};
+use super::v8_util::{
+    as_arr, as_fn, as_obj, idx_bool, idx_fn, idx_i32, idx_str_lossy, prop_bool, prop_fn, prop_i32,
+    prop_obj, prop_str, webidl_cb,
+};
+use super::worker_d1m::call_method;
+use v8::{Local, PropertyAttribute};
+
+crate::webidl::v8_util::ext_refs!(=>
+    cb_tt_setter_wrap, cb_tt_method_wrap, cb_tt_attr_setter_wrap, cb_tt_attr_node_wrap,
+    cb_tt_svg_href_get_wrap, cb_tt_svg_baseval_wrap, cb_tt_js_url_wrap, cb_tt_fn_ctor_wrap,
+    cb_tt_shared_worker_wrap, cb_nonce_get_wrap, cb_nonce_set_wrap, cb_clone_node_nonce_wrap,
+    ext::EXT_REFS[0], ext::EXT_REFS[1], ext::EXT_REFS[2], ext::EXT_REFS[3], ext::EXT_REFS[4],
+    ext::EXT_REFS[5], ext::EXT_REFS[6], ext::EXT_REFS[7], ext::EXT_REFS[8], ext::EXT_REFS[9],
+    ext::EXT_REFS[10],
+);
+
+webidl_cb!(fn cb_tt_setter_wrap(scope, global, args) {
+    let Some(cfg) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+        return;
+    };
+    let Some(orig) = idx_fn(scope, cfg, 0) else {
+        return;
+    };
+    let this = args.this();
+    if is_skip_attr_tt_check() {
+        let _ = orig.call(scope, this.into(), &[args.get(0)]);
+        return;
+    }
+    let script_only = idx_bool(scope, cfg, 4);
+    if script_only && !is_script_element(scope, this) {
+        let _ = orig.call(scope, this.into(), &[args.get(0)]);
+        return;
+    }
+    let kind = idx_i32(scope, cfg, 1).unwrap_or(0);
+    let sink = idx_str_lossy(scope, cfg, 2).unwrap_or_default();
+    let legacy_null = idx_bool(scope, cfg, 3);
+    let save_script_text = idx_bool(scope, cfg, 5);
+
+    let val_arg = args.get(0);
+    let iframe_ctx = find_owner_iframe_csp(scope, global, this);
+    let is_expected_tt = as_obj(val_arg).is_some_and(|o| read_tt_kind(scope, o) == Some(kind));
+    if iframe_ctx.is_none() && !is_expected_tt && tt_sink_flags(scope, global) == 0 {
+        if save_script_text || (kind == 0 && is_script_element(scope, this)) {
+            let pk = priv_key(scope, PRIV_SCRIPT_TEXT);
+            let _ = this.delete_private(scope, pk);
+            let tpk = priv_key(scope, PRIV_SCRIPT_TAINTED);
+            let tv = v8::Boolean::new(scope, true);
+            let _ = this.set_private(scope, tpk, tv.into());
+        }
+        if orig.call(scope, this.into(), &[val_arg]).is_none() {
+            return;
+        }
+        if kind == 0 && ext::is_doc_head(scope, global, this) {
+            ext::scan_head_meta_csp(scope, global, this);
+        }
+        return;
+    }
+    let Some((compliant, _)) = (if let Some((iframe_csp, doc, win)) = iframe_ctx {
+        check_iframe_tt_sink(
+            scope,
+            global,
+            iframe_csp,
+            doc,
+            win,
+            kind,
+            val_arg,
+            &sink,
+            legacy_null,
+        )
+    } else {
+        get_trusted_type_compliant_string_ex(scope, global, kind, val_arg, &sink, legacy_null)
+    }) else {
+        return;
+    };
+    if save_script_text {
+        let pk = priv_key(scope, PRIV_SCRIPT_TEXT);
+        let _ = this.set_private(scope, pk, compliant.into());
+        let tpk = priv_key(scope, PRIV_SCRIPT_TAINTED);
+        let _ = this.delete_private(scope, tpk);
+    } else if kind == 0 && is_script_element(scope, this) {
+        let pk = priv_key(scope, PRIV_SCRIPT_TEXT);
+        let _ = this.delete_private(scope, pk);
+        let tpk = priv_key(scope, PRIV_SCRIPT_TAINTED);
+        let tv = v8::Boolean::new(scope, true);
+        let _ = this.set_private(scope, tpk, tv.into());
+    }
+    let ok =
+        with_skip_attr_tt_check(|| orig.call(scope, this.into(), &[compliant.into()])).is_some();
+    if !ok {
+        return;
+    }
+    if kind == 0 && ext::is_doc_head(scope, global, this) {
+        ext::scan_head_meta_csp(scope, global, this);
+    }
+});
+
+webidl_cb!(fn cb_tt_method_wrap(scope, global, args, mut rv) {
+    let Some(cfg) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+        return;
+    };
+    let Some(orig) = idx_fn(scope, cfg, 0) else {
+        return;
+    };
+    let arg_idx = idx_i32(scope, cfg, 1).unwrap_or(0);
+    let kind = idx_i32(scope, cfg, 2).unwrap_or(0);
+    let sink = idx_str_lossy(scope, cfg, 3).unwrap_or_default();
+
+    let mut fwd: Vec<Local<v8::Value>> = (0..args.length()).map(|i| args.get(i)).collect();
+    if is_skip_attr_tt_check() {
+        if let Some(res) = orig.call(scope, args.this().into(), &fwd) {
+            rv.set(res);
+        }
+        return;
+    }
+    if args.length() > arg_idx {
+        let Some((compliant, _)) = (if let Some((iframe_csp, doc, win)) =
+            find_owner_iframe_csp(scope, global, args.this())
+        {
+            check_iframe_tt_sink(
+                scope,
+                global,
+                iframe_csp,
+                doc,
+                win,
+                kind,
+                args.get(arg_idx),
+                &sink,
+                false,
+            )
+        } else {
+            get_trusted_type_compliant_string(scope, global, kind, args.get(arg_idx), &sink)
+        }) else {
+            return;
+        };
+        fwd[arg_idx as usize] = compliant.into();
+    }
+    if let Some(res) = with_skip_attr_tt_check(|| orig.call(scope, args.this().into(), &fwd)) {
+        if sink == "Element insertAdjacentHTML" && ext::is_doc_head(scope, global, args.this()) {
+            ext::scan_head_meta_csp(scope, global, args.this());
+        }
+        rv.set(res);
+    }
+});
+
+webidl_cb!(fn cb_tt_attr_setter_wrap(scope, global, args) {
+    let Some(orig) = read_patch_slot(scope, args.data()).and_then(as_fn) else {
+        return;
+    };
+    let this = args.this();
+    // `Attr.prototype.value` is typed as WebIDL `DOMString` (not a Trusted Type
+    // union), so Trusted Type objects stringify first and still consult the
+    // default policy per W3C Trusted Types §4.1.1.
+    let Some(val_s) = args.get(0).to_string(scope) else {
+        return;
+    };
+    let mut val: Local<v8::Value> = val_s.into();
+    if let Some(owner) = prop_obj(scope, this, "ownerElement") {
+        let attr_local = get_prop(scope, this, "localName")
+            .or_else(|| get_prop(scope, this, "name"))
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        let attr_ns = prop_str(scope, this, "namespaceURI");
+        let Some(checked) =
+            check_element_attribute_tt(scope, global, owner, &attr_local, attr_ns.as_deref(), val)
+        else {
+            return;
+        };
+        val = checked.into();
+    }
+    with_skip_attr_tt_check(|| {
+        let _ = orig.call(scope, this.into(), &[val]);
+    });
+});
+
+webidl_cb!(fn cb_tt_attr_node_wrap(scope, global, args, mut rv) {
+    let Some(cfg) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+        return;
+    };
+    let Some(orig) = idx_fn(scope, cfg, 0) else {
+        return;
+    };
+    let is_nnm = idx_bool(scope, cfg, 1);
+    let this = args.this();
+    let owner_opt = if is_nnm {
+        ext::lookup_nnm_owner(scope, global, this).or_else(|| {
+            get_prop(scope, this, "_owner")
+                .or_else(|| get_prop(scope, this, "_el"))
+                .and_then(as_obj)
+        })
+    } else {
+        Some(this)
+    };
+    if let (Some(owner), Ok(attr)) = (owner_opt, Local::<v8::Object>::try_from(args.get(0))) {
+        let attr_local = get_prop(scope, attr, "localName")
+            .or_else(|| get_prop(scope, attr, "name"))
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        let attr_ns = prop_str(scope, attr, "namespaceURI");
+        let cur_val = get_prop(scope, attr, "value").unwrap_or_else(|| v8_str(scope, "").into());
+        let Some(checked) = check_element_attribute_tt(
+            scope,
+            global,
+            owner,
+            &attr_local,
+            attr_ns.as_deref(),
+            cur_val,
+        ) else {
+            return;
+        };
+        if checked.to_rust_string_lossy(scope) != cur_val.to_rust_string_lossy(scope) {
+            with_skip_attr_tt_check(|| {
+                set_prop(scope, attr, "value", checked.into());
+            });
+        }
+    }
+    let fwd: Vec<Local<v8::Value>> = (0..args.length()).map(|i| args.get(i)).collect();
+    if let Some(res) = with_skip_attr_tt_check(|| orig.call(scope, this.into(), &fwd)) {
+        rv.set(res);
+    }
+});
+
+webidl_cb!(fn cb_tt_svg_href_get_wrap(scope, args, mut rv) {
+    let Some(orig) = read_patch_slot(scope, args.data()).and_then(as_fn) else {
+        return;
+    };
+    let Some(res) = orig.call(scope, args.this().into(), &[]) else {
+        return;
+    };
+    if let Some(anim_str) = as_obj(res) {
+        let pk = priv_key(scope, PRIV_SVG_SCRIPT_HREF);
+        let tv = v8::Boolean::new(scope, true);
+        let _ = anim_str.set_private(scope, pk, tv.into());
+    }
+    rv.set(res);
+});
+
+webidl_cb!(fn cb_tt_svg_baseval_wrap(scope, global, args) {
+    let Some(orig) = read_patch_slot(scope, args.data()).and_then(as_fn) else {
+        return;
+    };
+    let this = args.this();
+    let pk = priv_key(scope, PRIV_SVG_SCRIPT_HREF);
+    let mut val = args.get(0);
+    if this.has_private(scope, pk) == Some(true) {
+        let Some((compliant, _)) =
+            get_trusted_type_compliant_string(scope, global, 2, val, "SVGScriptElement href")
+        else {
+            return;
+        };
+        val = compliant.into();
+    }
+    with_skip_attr_tt_check(|| {
+        let _ = orig.call(scope, this.into(), &[val]);
+    });
+});
+
+webidl_cb!(fn cb_tt_js_url_wrap(scope, global, args, mut rv) {
+    let Some(cfg) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+        return;
+    };
+    let Some(orig) = idx_fn(scope, cfg, 0) else {
+        return;
+    };
+    let _sink = idx_str_lossy(scope, cfg, 1).unwrap_or_default();
+    let is_iframe_src = idx_bool(scope, cfg, 2);
+    let is_immediate_nav = idx_bool(scope, cfg, 3);
+
+    let this = args.this();
+    let arg0 = args.get(0);
+    if let Some(s) = arg0.to_string(scope) {
+        let raw = s.to_rust_string_lossy(scope);
+        let trimmed = raw.trim_start_matches(|c: char| c <= '\u{0020}');
+        let low = trimmed.to_ascii_lowercase();
+        if low.starts_with("javascript:") && is_immediate_nav && !is_iframe_src {
+            super::js_nav_d2::schedule_js_url_nav_current(scope, global, trimmed);
+            return;
+        } else if is_iframe_src
+            && !trimmed.is_empty()
+            && low != "about:blank"
+            && low != "about:srcdoc"
+            && !low.starts_with("javascript:")
+            && prop_bool(scope, this, "isConnected")
+            && !super::csp_report_d2::check_element_csp(scope, global, "frame", trimmed, "")
+        {
+            let sk = v8_str(scope, "src");
+            super::domcore_elem_attr_d2::set_element_attr_native(
+                scope,
+                global,
+                this,
+                sk.into(),
+                arg0,
+            );
+            let k = v8_str(scope, "_iframeBlocked");
+            let tv = v8::Boolean::new(scope, true);
+            let _ =
+                this.define_own_property(scope, k.into(), tv.into(), PropertyAttribute::DONT_ENUM);
+            return;
+        }
+    }
+    if let Some(res) = with_skip_attr_tt_check(|| orig.call(scope, this.into(), &[arg0])) {
+        rv.set(res);
+    }
+});
+
+webidl_cb!(fn cb_tt_fn_ctor_wrap(scope, args, mut rv) {
+    let Some(orig) = read_patch_slot(scope, args.data()).and_then(as_fn) else {
+        return;
+    };
+    let argc = args.length();
+    let mut all_trusted = true;
+    let mut call_args: Vec<Local<v8::Value>> = Vec::with_capacity(argc as usize);
+    for i in 0..argc {
+        let a = args.get(i);
+        let is_ts = as_obj(a).is_some_and(|o| read_tt_kind(scope, o) == Some(1));
+        if is_ts {
+            if let Some(o) = as_obj(a) {
+                call_args.push(read_tt_val_v8_str(scope, o).into());
+                continue;
+            }
+        }
+        all_trusted = false;
+        call_args.push(a);
+    }
+    if call_args.len() == 13
+        && call_args[10].is_string()
+        && call_args[11].is_string()
+        && call_args[12].is_string()
+        && call_args[10].to_rust_string_lossy(scope) == "__scope"
+        && call_args[11].to_rust_string_lossy(scope) == "__win"
+    {
+        let body_s = call_args[12].to_rust_string_lossy(scope);
+        if let Some(patched) = crate::webidl::csp_report_d2::hoist_iframe_lexical_decls(&body_s) {
+            call_args[12] = v8_str(scope, &patched).into();
+        }
+    }
+    let mut invoke = |s: &mut v8::PinScope<'_, '_>| {
+        if args.is_construct_call() {
+            let nt = args.new_target();
+            let global = s.get_current_context().global(s);
+            let rk = v8_str(s, "Reflect");
+            let ck = v8_str(s, "construct");
+            if let Some(reflect) = global.get(s, rk.into()).and_then(as_obj) {
+                if let Some(cf) = reflect.get(s, ck.into()).and_then(as_fn) {
+                    let arr = v8::Array::new(s, call_args.len() as i32);
+                    for (idx, v) in call_args.iter().enumerate() {
+                        arr.set_index(s, idx as u32, *v);
+                    }
+                    if let Some(v) = cf.call(s, reflect.into(), &[orig.into(), arr.into(), nt]) {
+                        rv.set(v);
+                    }
+                    return;
+                }
+            }
+            if let Some(v) = orig.new_instance(s, &call_args) {
+                rv.set(v.into());
+            }
+        } else if let Some(v) = orig.call(s, args.this().into(), &call_args) {
+            rv.set(v);
+        }
+    };
+    diting_runtime::vm::with_in_function_ctor(scope, |s| {
+        if all_trusted {
+            diting_runtime::vm::with_trusted_function_args(s, invoke);
+        } else {
+            invoke(s);
+        }
+    });
+});
+
+webidl_cb!(fn cb_tt_shared_worker_wrap(scope, global, args, mut rv) {
+    let Some(orig) = read_patch_slot(scope, args.data()).and_then(as_fn) else {
+        return;
+    };
+    if !args.is_construct_call() {
+        throw_type_error(
+            scope,
+            "Failed to construct 'SharedWorker': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
+        );
+        return;
+    }
+    if args.length() < 1 {
+        throw_type_error(
+            scope,
+            "Failed to construct 'SharedWorker': 1 argument required, but only 0 present.",
+        );
+        return;
+    }
+    let Some((url_s, _)) = get_trusted_type_compliant_string(
+        scope,
+        global,
+        2,
+        args.get(0),
+        "SharedWorker constructor",
+    ) else {
+        return;
+    };
+    let mut fwd: Vec<Local<v8::Value>> = Vec::with_capacity(args.length() as usize);
+    fwd.push(url_s.into());
+    for i in 1..args.length() {
+        fwd.push(args.get(i));
+    }
+    if let Some(inst) = orig.new_instance(scope, &fwd) {
+        rv.set(inst.into());
+    }
+});
+
+// ---- Nonce hiding wrappers (HTML §2.6.9) ----
+
+webidl_cb!(fn cb_nonce_get_wrap(scope, args, mut rv) {
+    let this = args.this();
+    let Some(orig) = read_patch_slot(scope, args.data()).and_then(as_fn) else {
+        return;
+    };
+    let Some(orig_v) = orig.call(scope, this.into(), &[]) else {
+        return;
+    };
+    if let Some(slot_s) = get_crypto_nonce_slot(scope, this) {
+        rv.set(slot_s.into());
+        return;
+    }
+    if orig_v.is_string() && !orig_v.to_rust_string_lossy(scope).is_empty() {
+        set_crypto_nonce_slot(scope, this, orig_v);
+        rv.set(orig_v);
+        return;
+    }
+    if let Some(nid_i) = nid_val(scope, this).int32_value(scope) {
+        if let Some(raw_s) = crate::dom_host::with_dom_host_ref(scope, |h| {
+            h.get_attribute(nid_i, "nonce")
+        })
+        .flatten()
+        .filter(|s| !s.is_empty())
+        {
+            let raw: Local<v8::Value> = v8_str(scope, &raw_s).into();
+            set_crypto_nonce_slot(scope, this, raw);
+            rv.set(raw);
+            return;
+        }
+    }
+    rv.set(orig_v);
+});
+
+webidl_cb!(fn cb_nonce_set_wrap(scope, args) {
+    let this = args.this();
+    let Some(orig) = read_patch_slot(scope, args.data()).and_then(as_fn) else {
+        return;
+    };
+    let val = args.get(0);
+    if orig.call(scope, this.into(), &[val]).is_none() {
+        return;
+    }
+    if let Some(s) = val.to_string(scope) {
+        set_crypto_nonce_slot(scope, this, s.into());
+    }
+});
+
+webidl_cb!(fn cb_clone_node_nonce_wrap(scope, args, mut rv) {
+    let this = args.this();
+    let Some(orig) = read_patch_slot(scope, args.data()).and_then(as_fn) else {
+        return;
+    };
+    let fwd: Vec<Local<v8::Value>> = (0..args.length()).map(|i| args.get(i)).collect();
+    let Some(cloned) = orig.call(scope, this.into(), &fwd) else {
+        return;
+    };
+    if let Some(cloned_obj) = as_obj(cloned) {
+        if let Some(n) = get_crypto_nonce_slot(scope, this) {
+            set_crypto_nonce_slot(scope, cloned_obj, n.into());
+        } else if prop_i32(scope, this, "nodeType") == Some(1) {
+            if let Some(nid_i) = nid_val(scope, this).int32_value(scope) {
+                if let Some(raw_s) = crate::dom_host::with_dom_host_ref(scope, |h| {
+                    h.get_attribute(nid_i, "nonce")
+                })
+                .flatten()
+                .filter(|s| !s.is_empty())
+                {
+                    let raw: Local<v8::Value> = v8_str(scope, &raw_s).into();
+                    set_crypto_nonce_slot(scope, cloned_obj, raw);
+                }
+            }
+        }
+    }
+    rv.set(cloned);
+});
+
+// ---- Snapshot installation helpers ----
+
+pub(super) fn get_proto_obj<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    ctor_name: &str,
+) -> Option<Local<'s, v8::Object>> {
+    prop_obj(scope, global, ctor_name)
+        .and_then(|c| get_prop(scope, c, "prototype"))
+        .and_then(as_obj)
+}
+
+#[allow(clippy::too_many_arguments)] // Shared descriptor wrapper takes V8 scope, target, prop metadata, callback, and optional Fast API CFunction
+pub(super) fn wrap_own_desc_fn<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    global: Local<'_, v8::Object>,
+    obj: Local<'_, v8::Object>,
+    prop_name: &str,
+    field: &str,
+    copy_fields: &[&str],
+    label: &str,
+    arity_override: Option<i32>,
+    cb: RawCb,
+    fast_cf: Option<&'static super::finalize_window::SyncCFunction>,
+    tag: Option<i32>,
+    build_data: impl FnOnce(&mut v8::PinScope<'s, 'i>, Local<'s, v8::Function>) -> Local<'s, v8::Value>,
+) {
+    let Some(oc) = prop_obj(scope, global, "Object") else {
+        return;
+    };
+    let pk = v8_str(scope, prop_name);
+    let Some(desc) = call_method(
+        scope,
+        oc,
+        "getOwnPropertyDescriptor",
+        &[obj.into(), pk.into()],
+    )
+    .and_then(as_obj) else {
+        return;
+    };
+    let Some(orig_fn) = prop_fn(scope, desc, field) else {
+        return;
+    };
+    let arity =
+        arity_override.unwrap_or_else(|| prop_i32(scope, orig_fn.into(), "length").unwrap_or(1));
+    let data = build_data(scope, orig_fn);
+    let slot = alloc_patch_slot(scope, global, data);
+    let cb_data: Local<v8::Value> = match tag {
+        Some(t) => {
+            let slot_i = slot.int32_value(scope).unwrap_or(0);
+            v8::Integer::new(scope, (t << 20) | (slot_i & 0xF_FFFF)).into()
+        }
+        None => slot,
+    };
+    let wrapped = if let Some(cf) = fast_cf {
+        super::finalize_window::make_native_fn_fast(
+            scope,
+            cb,
+            cf.as_slice(),
+            label,
+            arity,
+            Some(cb_data),
+        )
+    } else {
+        make_native_fn(scope, cb, label, arity, Some(cb_data))
+    };
+    let Some(wrapped) = wrapped else {
+        return;
+    };
+    let new_desc = v8::Object::new(scope);
+    for &k in copy_fields {
+        if let Some(v) = get_prop(scope, desc, k) {
+            set_prop(scope, new_desc, k, v);
+        }
+    }
+    set_prop(scope, new_desc, field, wrapped.into());
+    let _ = call_method(
+        scope,
+        oc,
+        "defineProperty",
+        &[obj.into(), pk.into(), new_desc.into()],
+    );
+}
+
+pub(super) fn wrap_accessor_setter<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    global: Local<'_, v8::Object>,
+    obj: Local<'_, v8::Object>,
+    prop_name: &str,
+    cb: RawCb,
+    build_data: impl FnOnce(&mut v8::PinScope<'s, 'i>, Local<'s, v8::Function>) -> Local<'s, v8::Value>,
+) {
+    wrap_own_desc_fn(
+        scope,
+        global,
+        obj,
+        prop_name,
+        "set",
+        &["get", "enumerable", "configurable"],
+        &format!("set {prop_name}"),
+        Some(1),
+        cb,
+        None,
+        None,
+        build_data,
+    );
+}
+
+pub(super) fn wrap_accessor_getter(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    obj: Local<'_, v8::Object>,
+    prop_name: &str,
+    cb: RawCb,
+) {
+    wrap_own_desc_fn(
+        scope,
+        global,
+        obj,
+        prop_name,
+        "get",
+        &["set", "enumerable", "configurable"],
+        &format!("get {prop_name}"),
+        Some(0),
+        cb,
+        None,
+        None,
+        |_, orig| orig.into(),
+    );
+}
+
+pub(super) fn wrap_method<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    global: Local<'_, v8::Object>,
+    obj: Local<'_, v8::Object>,
+    method_name: &str,
+    cb: RawCb,
+    build_data: impl FnOnce(&mut v8::PinScope<'s, 'i>, Local<'s, v8::Function>) -> Local<'s, v8::Value>,
+) {
+    wrap_own_desc_fn(
+        scope,
+        global,
+        obj,
+        method_name,
+        "value",
+        &["writable", "enumerable", "configurable"],
+        method_name,
+        None,
+        cb,
+        None,
+        None,
+        build_data,
+    );
+}
+
+fn wrap_js_url_cfg<'s>(
+    s: &mut v8::PinScope<'s, '_>,
+    orig: Local<'s, v8::Function>,
+    sink: &str,
+    is_iframe: bool,
+    is_nav: bool,
+) -> Local<'s, v8::Value> {
+    let sink_v = v8_str(s, sink);
+    let if_v = v8::Boolean::new(s, is_iframe);
+    let nv = v8::Boolean::new(s, is_nav);
+    let a = v8::Array::new(s, 4);
+    a.set_index(s, 0, orig.into());
+    a.set_index(s, 1, sink_v.into());
+    a.set_index(s, 2, if_v.into());
+    a.set_index(s, 3, nv.into());
+    a.into()
+}
+
+fn wrap_function_ctor_family(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
+    let mut targets: Vec<(Option<&str>, Local<v8::Function>, Local<v8::Object>)> = Vec::new();
+    if let Some(fctor) = prop_fn(scope, global, "Function") {
+        if let Some(fproto) = prop_obj(scope, fctor.into(), "prototype") {
+            targets.push((Some("Function"), fctor, fproto));
+        }
+    }
+    for expr in [
+        "(async function(){})",
+        "(function*(){})",
+        "(async function*(){})",
+    ] {
+        let Some(src) = v8::String::new(scope, expr) else {
+            continue;
+        };
+        let Some(script) = v8::Script::compile(scope, src, None) else {
+            continue;
+        };
+        let Some(fn_obj) = script.run(scope).and_then(as_obj) else {
+            continue;
+        };
+        let Some(proto) = fn_obj.get_prototype(scope).and_then(as_obj) else {
+            continue;
+        };
+        let Some(ctor) = prop_fn(scope, proto, "constructor") else {
+            continue;
+        };
+        targets.push((None, ctor, proto));
+    }
+
+    let mut wrapped_function_ctor: Option<Local<v8::Object>> = None;
+    for (global_key, orig_ctor, proto) in targets {
+        let cname =
+            prop_str(scope, orig_ctor.into(), "name").unwrap_or_else(|| "Function".to_string());
+        let slot = alloc_patch_slot(scope, global, orig_ctor.into());
+        let name_v = v8_str(scope, &cname);
+        let tmpl = v8::FunctionTemplate::builder_raw(cb_tt_fn_ctor_wrap)
+            .data(slot)
+            .length(1)
+            .build(scope);
+        tmpl.set_class_name(name_v);
+        let Some(wrapped) = tmpl.get_function(scope) else {
+            continue;
+        };
+        wrapped.set_name(name_v);
+        let wobj: Local<v8::Object> = wrapped.into();
+        if global_key.is_none() {
+            if let Some(wf) = wrapped_function_ctor {
+                let _ = wobj.set_prototype(scope, wf.into());
+            }
+        }
+        let pk = v8_str(scope, "prototype");
+        let _ = wobj.define_own_property(
+            scope,
+            pk.into(),
+            proto.into(),
+            PropertyAttribute::READ_ONLY
+                | PropertyAttribute::DONT_ENUM
+                | PropertyAttribute::DONT_DELETE,
+        );
+        let ck = v8_str(scope, "constructor");
+        let c_attr = if global_key.is_some() {
+            PropertyAttribute::DONT_ENUM
+        } else {
+            PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_ENUM
+        };
+        let _ = proto.define_own_property(scope, ck.into(), wobj.into(), c_attr);
+        if let Some(gk) = global_key {
+            let k = v8_str(scope, gk);
+            let _ = global.define_own_property(
+                scope,
+                k.into(),
+                wobj.into(),
+                PropertyAttribute::DONT_ENUM,
+            );
+            if gk == "Function" {
+                wrapped_function_ctor = Some(wobj);
+            }
+        }
+    }
+}
+
+pub fn install_trusted_types_sinks(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) {
+    ext::ensure_html_script_text_accessors(scope, global);
+    let setter_specs: &[(&str, &str, i32, &str, bool, bool, bool)] = &[
+        (
+            "Element",
+            "innerHTML",
+            0,
+            "Element innerHTML",
+            true,
+            false,
+            false,
+        ),
+        (
+            "Element",
+            "outerHTML",
+            0,
+            "Element outerHTML",
+            true,
+            false,
+            false,
+        ),
+        (
+            "ShadowRoot",
+            "innerHTML",
+            0,
+            "ShadowRoot innerHTML",
+            true,
+            false,
+            false,
+        ),
+        (
+            "HTMLIFrameElement",
+            "srcdoc",
+            0,
+            "HTMLIFrameElement srcdoc",
+            false,
+            false,
+            false,
+        ),
+        (
+            "HTMLScriptElement",
+            "src",
+            2,
+            "HTMLScriptElement src",
+            false,
+            false,
+            false,
+        ),
+        (
+            "HTMLScriptElement",
+            "text",
+            1,
+            "HTMLScriptElement text",
+            false,
+            false,
+            true,
+        ),
+        (
+            "HTMLScriptElement",
+            "textContent",
+            1,
+            "HTMLScriptElement textContent",
+            true,
+            false,
+            true,
+        ),
+        (
+            "HTMLScriptElement",
+            "innerText",
+            1,
+            "HTMLScriptElement innerText",
+            true,
+            false,
+            true,
+        ),
+    ];
+    for &(iface, prop, kind, sink, legacy_null, script_only, save_text) in setter_specs {
+        if let Some(proto) = get_proto_obj(scope, global, iface) {
+            wrap_accessor_setter(scope, global, proto, prop, cb_tt_setter_wrap, |s, orig| {
+                let kv = v8::Integer::new(s, kind);
+                let sv = v8_str(s, sink);
+                let lnv = v8::Boolean::new(s, legacy_null);
+                let sov = v8::Boolean::new(s, script_only);
+                let stv = v8::Boolean::new(s, save_text);
+                let a = v8::Array::new(s, 6);
+                a.set_index(s, 0, orig.into());
+                a.set_index(s, 1, kv.into());
+                a.set_index(s, 2, sv.into());
+                a.set_index(s, 3, lnv.into());
+                a.set_index(s, 4, sov.into());
+                a.set_index(s, 5, stv.into());
+                a.into()
+            });
+        }
+    }
+
+    let method_specs: &[(&str, bool, &str, i32, i32, &str)] = &[
+        (
+            "Element",
+            true,
+            "insertAdjacentHTML",
+            1,
+            0,
+            "Element insertAdjacentHTML",
+        ),
+        (
+            "Element",
+            true,
+            "setHTMLUnsafe",
+            0,
+            0,
+            "Element setHTMLUnsafe",
+        ),
+        (
+            "ShadowRoot",
+            true,
+            "setHTMLUnsafe",
+            0,
+            0,
+            "ShadowRoot setHTMLUnsafe",
+        ),
+        (
+            "Document",
+            false,
+            "parseHTMLUnsafe",
+            0,
+            0,
+            "Document parseHTMLUnsafe",
+        ),
+        (
+            "DOMParser",
+            true,
+            "parseFromString",
+            0,
+            0,
+            "DOMParser parseFromString",
+        ),
+        (
+            "Range",
+            true,
+            "createContextualFragment",
+            0,
+            0,
+            "Range createContextualFragment",
+        ),
+    ];
+    for &(iface, on_proto, method, arg_idx, kind, sink) in method_specs {
+        let target = if on_proto {
+            get_proto_obj(scope, global, iface)
+        } else {
+            prop_obj(scope, global, iface)
+        };
+        if let Some(obj) = target {
+            wrap_method(scope, global, obj, method, cb_tt_method_wrap, |s, orig| {
+                let av = v8::Integer::new(s, arg_idx);
+                let kv = v8::Integer::new(s, kind);
+                let sv = v8_str(s, sink);
+                let a = v8::Array::new(s, 4);
+                a.set_index(s, 0, orig.into());
+                a.set_index(s, 1, av.into());
+                a.set_index(s, 2, kv.into());
+                a.set_index(s, 3, sv.into());
+                a.into()
+            });
+        }
+    }
+
+    if let Some(attr_p) = get_proto_obj(scope, global, "Attr") {
+        for prop in ["value", "textContent", "nodeValue"] {
+            wrap_accessor_setter(
+                scope,
+                global,
+                attr_p,
+                prop,
+                cb_tt_attr_setter_wrap,
+                |_, o| o.into(),
+            );
+        }
+    }
+    for (iface, methods, is_nnm) in [
+        (
+            "Element",
+            &["setAttributeNode", "setAttributeNodeNS"][..],
+            false,
+        ),
+        (
+            "NamedNodeMap",
+            &["setNamedItem", "setNamedItemNS"][..],
+            true,
+        ),
+    ] {
+        if let Some(p) = get_proto_obj(scope, global, iface) {
+            for &m in methods {
+                wrap_method(scope, global, p, m, cb_tt_attr_node_wrap, |s, orig| {
+                    let bv = v8::Boolean::new(s, is_nnm);
+                    let a = v8::Array::new(s, 2);
+                    a.set_index(s, 0, orig.into());
+                    a.set_index(s, 1, bv.into());
+                    a.into()
+                });
+            }
+        }
+    }
+
+    if let Some(svg_sp) = get_proto_obj(scope, global, "SVGScriptElement") {
+        wrap_accessor_getter(scope, global, svg_sp, "href", cb_tt_svg_href_get_wrap);
+    }
+    if let Some(svg_as) = get_proto_obj(scope, global, "SVGAnimatedString") {
+        wrap_accessor_setter(
+            scope,
+            global,
+            svg_as,
+            "baseVal",
+            cb_tt_svg_baseval_wrap,
+            |_, o| o.into(),
+        );
+    }
+
+    if let Some(loc_p) = get_proto_obj(scope, global, "Location") {
+        wrap_accessor_setter(
+            scope,
+            global,
+            loc_p,
+            "href",
+            cb_tt_js_url_wrap,
+            |s, orig| wrap_js_url_cfg(s, orig, "Location href", false, true),
+        );
+        for m in ["assign", "replace"] {
+            wrap_method(scope, global, loc_p, m, cb_tt_js_url_wrap, |s, orig| {
+                wrap_js_url_cfg(s, orig, &format!("Location {m}"), false, true)
+            });
+        }
+    }
+    if let Some(loc_obj) = prop_obj(scope, global, "location") {
+        wrap_accessor_setter(
+            scope,
+            global,
+            loc_obj,
+            "href",
+            cb_tt_js_url_wrap,
+            |s, orig| wrap_js_url_cfg(s, orig, "Location href", false, true),
+        );
+    }
+    if let Some(if_p) = get_proto_obj(scope, global, "HTMLIFrameElement") {
+        wrap_accessor_setter(scope, global, if_p, "src", cb_tt_js_url_wrap, |s, orig| {
+            wrap_js_url_cfg(s, orig, "HTMLIFrameElement src", true, false)
+        });
+    }
+
+    if let Some(sw_ctor) = prop_fn(scope, global, "SharedWorker") {
+        if let Some(sw_proto) = prop_obj(scope, sw_ctor.into(), "prototype") {
+            let slot = alloc_patch_slot(scope, global, sw_ctor.into());
+            let name_v = v8_str(scope, "SharedWorker");
+            let tmpl = v8::FunctionTemplate::builder_raw(cb_tt_shared_worker_wrap)
+                .data(slot)
+                .length(1)
+                .build(scope);
+            tmpl.set_class_name(name_v);
+            if let Some(wrapped) = tmpl.get_function(scope) {
+                wrapped.set_name(name_v);
+                let wobj: Local<v8::Object> = wrapped.into();
+                let pk = v8_str(scope, "prototype");
+                let _ = wobj.define_own_property(
+                    scope,
+                    pk.into(),
+                    sw_proto.into(),
+                    PropertyAttribute::READ_ONLY
+                        | PropertyAttribute::DONT_ENUM
+                        | PropertyAttribute::DONT_DELETE,
+                );
+                let ck = v8_str(scope, "constructor");
+                let _ = sw_proto.define_own_property(
+                    scope,
+                    ck.into(),
+                    wobj.into(),
+                    PropertyAttribute::DONT_ENUM,
+                );
+                let _ = global.define_own_property(
+                    scope,
+                    name_v.into(),
+                    wobj.into(),
+                    PropertyAttribute::DONT_ENUM,
+                );
+            }
+        }
+    }
+
+    wrap_function_ctor_family(scope, global);
+
+    for iface in ["HTMLElement", "SVGElement", "MathMLElement"] {
+        if let Some(proto) = get_proto_obj(scope, global, iface) {
+            wrap_accessor_getter(scope, global, proto, "nonce", cb_nonce_get_wrap);
+            wrap_accessor_setter(scope, global, proto, "nonce", cb_nonce_set_wrap, |_, o| {
+                o.into()
+            });
+        }
+    }
+    if let Some(node_p) = get_proto_obj(scope, global, "Node") {
+        wrap_method(
+            scope,
+            global,
+            node_p,
+            "cloneNode",
+            cb_clone_node_nonce_wrap,
+            |_, o| o.into(),
+        );
+    }
+    ext::install_trusted_types_sinks_ext(scope, global);
+    super::worklet_d2::install_worklets(scope, global);
+    super::js_nav_d2::install_js_nav(scope, global);
+}

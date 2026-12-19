@@ -27,21 +27,25 @@ use crate::settle::SettleQueue;
 use crate::snapshot::SnapshotError;
 
 mod bake;
-pub(crate) mod code_cache;
+pub mod code_cache;
 mod entry;
 mod shared_isolate;
 use bake::install_faces;
 pub use bake::{create_snapshot, create_snapshot_with_hooks, SnapshotHook};
 pub use code_cache::{stats as code_cache_stats, CodeCacheStats};
+pub use entry::LifecycleTarget;
 use entry::{
     deliver_batch, drive_side_es_modules_batch, eval_string_impl, execute_script_impl,
     read_rejection_handler,
 };
-pub use entry::{LifecycleTarget, SettleStateSnapshot};
-pub use shared_isolate::SharedIsolate;
+pub use shared_isolate::{
+    active_op_state_fast, get_or_init_realm_attachment, inherit_realm_slots,
+    realm_attachment_from_context, realm_attachment_from_scope, with_op_state, RealmAttachment,
+    SharedIsolate,
+};
 pub(crate) use shared_isolate::{
-    active_dom_host_fast, active_dom_wrappers_fast, active_op_state_fast, active_realm_slots,
-    realm_slots_from_scope, ActiveRealmGuard, ActiveRealmSlot, RealmSlots, RejectionState,
+    active_realm_slots, realm_slots_from_scope, ActiveRealmGuard, ActiveRealmSlot, RealmSlots,
+    RejectionState,
 };
 use std::cell::{Cell, RefCell};
 use std::future::Future;
@@ -186,7 +190,7 @@ pub(super) struct InFunctionCtorSlot(pub(super) InFunctionCtor);
 /// [`v8::MicrotaskQueue`] (falling back to the isolate's default queue if the
 /// context has been detached) and clear V8's kept-objects list so `WeakRef`
 /// targets cannot pin closed or idle contexts.
-pub(crate) fn perform_current_microtask_checkpoint(scope: &mut v8::PinScope<'_, '_>) {
+pub fn perform_current_microtask_checkpoint(scope: &mut v8::PinScope<'_, '_>) {
     let context = scope.get_current_context();
     if let Some(mq) = context.get_microtask_queue() {
         mq.perform_checkpoint(scope);
@@ -196,7 +200,7 @@ pub(crate) fn perform_current_microtask_checkpoint(scope: &mut v8::PinScope<'_, 
     scope.clear_kept_objects();
 }
 
-pub(crate) fn with_internal_codegen_allowed<'s, 'i, R>(
+pub fn with_internal_codegen_allowed<'s, 'i, R>(
     scope: &mut v8::PinScope<'s, 'i>,
     f: impl FnOnce(&mut v8::PinScope<'s, 'i>) -> R,
 ) -> R {
@@ -204,7 +208,7 @@ pub(crate) fn with_internal_codegen_allowed<'s, 'i, R>(
     f(scope)
 }
 
-pub(crate) fn with_trusted_function_args<'s, 'i, R>(
+pub fn with_trusted_function_args<'s, 'i, R>(
     scope: &mut v8::PinScope<'s, 'i>,
     f: impl FnOnce(&mut v8::PinScope<'s, 'i>) -> R,
 ) -> R {
@@ -212,7 +216,7 @@ pub(crate) fn with_trusted_function_args<'s, 'i, R>(
     f(scope)
 }
 
-pub(crate) fn with_in_function_ctor<'s, 'i, R>(
+pub fn with_in_function_ctor<'s, 'i, R>(
     scope: &mut v8::PinScope<'s, 'i>,
     f: impl FnOnce(&mut v8::PinScope<'s, 'i>) -> R,
 ) -> R {
@@ -226,13 +230,13 @@ pub(crate) fn is_internal_codegen_bypass(scope: &v8::Isolate) -> bool {
         .is_some_and(|s| s.0.get() > 0)
 }
 
-pub(crate) fn is_trusted_function_args(scope: &v8::Isolate) -> bool {
+pub fn is_trusted_function_args(scope: &v8::Isolate) -> bool {
     scope
         .get_slot::<TrustedFunctionArgsSlot>()
         .is_some_and(|s| s.0.get() > 0)
 }
 
-pub(crate) fn is_in_function_ctor(scope: &v8::Isolate) -> bool {
+pub fn is_in_function_ctor(scope: &v8::Isolate) -> bool {
     scope
         .get_slot::<InFunctionCtorSlot>()
         .is_some_and(|s| s.0.get() > 0)
@@ -249,7 +253,14 @@ pub(super) fn modify_code_generation_callback<'s>(
             modified_source: None,
         };
     }
-    crate::webidl::trusted_types_d2::evaluate_codegen_from_strings(scope, source, is_code_like)
+    if let Some(hook) = crate::hooks::runtime_hooks().and_then(|h| h.evaluate_codegen_from_strings)
+    {
+        return hook(scope, source, is_code_like);
+    }
+    v8::ModifyCodeGenerationFromStringsResult {
+        codegen_allowed: true,
+        modified_source: None,
+    }
 }
 
 pub(super) unsafe extern "C" fn allow_wasm_code_generation_callback(
@@ -260,7 +271,10 @@ pub(super) unsafe extern "C" fn allow_wasm_code_generation_callback(
     if is_internal_codegen_bypass(scope) {
         return true;
     }
-    crate::webidl::trusted_types_d2::evaluate_wasm_codegen(scope, source)
+    if let Some(hook) = crate::hooks::runtime_hooks().and_then(|h| h.evaluate_wasm_codegen) {
+        return hook(scope, source);
+    }
+    true
 }
 
 /// The raw V8 promise-reject callback (installed once per [`SharedIsolate`]).
@@ -840,10 +854,16 @@ impl Vm {
         state
     }
 
-    /// Install a direct Rust-to-Rust [`crate::dom_host::DomHost`] on this
-    /// realm so hot WebIDL DOM/style callbacks bypass the `_OPS` V8 trampoline.
-    pub fn set_dom_host(&mut self, host: crate::dom_host::DomHostHandle) {
-        *self.realm_slots.dom_host.borrow_mut() = Some(host);
+    /// Install an embedder [`RealmAttachment`] (e.g. `diting_webidl`'s realm
+    /// state) on this `Vm` so it follows `ActiveRealmGuard` enter/leave, GC
+    /// drains, and context teardown automatically.
+    pub fn set_realm_attachment(&mut self, attachment: Rc<dyn RealmAttachment>) {
+        *self.realm_slots.attachment.borrow_mut() = Some(attachment);
+    }
+
+    /// Return the currently installed [`RealmAttachment`], if any.
+    pub fn realm_attachment(&self) -> Option<Rc<dyn RealmAttachment>> {
+        self.realm_slots.attachment.borrow().clone()
     }
 
     /// Raw isolate access under the enter/exit discipline — the host's
@@ -1035,7 +1055,9 @@ impl Vm {
     /// (`DITING_REALM_SHRINK`, #276).
     pub fn shrink_heap(&mut self) {
         self.shared.borrow_mut().shrink_heap();
-        crate::dom_wrapper::drain_pending_gc_for_realm(&self.realm_slots);
+        if let Some(att) = self.realm_slots.attachment.borrow().clone() {
+            att.drain_gc();
+        }
     }
 
     /// Report a net change (in bytes) in embedder-owned memory associated with
@@ -1173,7 +1195,9 @@ impl Vm {
         };
         let delivered = delivered?;
         rej_res?;
-        crate::dom_wrapper::drain_pending_gc_for_realm(&self.realm_slots);
+        if let Some(att) = self.realm_slots.attachment.borrow().clone() {
+            att.drain_gc();
+        }
         let pending_rejections = {
             let st = self.realm_slots.rejections.borrow();
             !st.pending.is_empty() || !st.pending_handled.is_empty()

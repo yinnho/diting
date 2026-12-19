@@ -85,12 +85,23 @@ pub fn ensure_script_consts(buffers: &[&'static [u8]]) {
     register_script_consts(&consts);
 }
 
+static EXTRA_EXT_REFS_PROVIDER: std::sync::OnceLock<fn() -> Vec<v8::ExternalReference>> =
+    std::sync::OnceLock::new();
+
+/// Register an embedder-provided external-reference table (e.g. `diting_webidl`'s
+/// native callbacks + Fast API functions) that must match between snapshot bake
+/// and restore. Idempotent: the first registration wins.
+pub fn register_external_references(provider: fn() -> Vec<v8::ExternalReference>) {
+    let _ = EXTRA_EXT_REFS_PROVIDER.set(provider);
+}
+
 pub(crate) fn external_references() -> Cow<'static, [v8::ExternalReference]> {
     let mut v = vec![v8::ExternalReference {
         function: crate::vm::spawn_callback,
     }];
-    v.extend(crate::native::external_refs());
-    v.extend(crate::webidl::external_refs());
+    if let Some(provider) = EXTRA_EXT_REFS_PROVIDER.get() {
+        v.extend(provider());
+    }
     if let Some(srcs) = SCRIPT_CONSTS.get() {
         v.extend(srcs.iter().map(|a| v8::ExternalReference {
             pointer: *a as *mut std::ffi::c_void,

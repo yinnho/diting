@@ -790,10 +790,10 @@ fn native_dom_wrapper_internal_fields_zero_own_nid_and_ctors() {
                 "probe node {i} must have >= 2 internal fields"
             );
             assert!(
-                diting_runtime::dom_wrapper::is_dom_wrapper_unwrapped(scope, raw_target),
+                diting_webidl::dom_wrapper::is_dom_wrapper_unwrapped(scope, raw_target),
                 "probe node {i} must carry native DOM brand in InternalField(1)"
             );
-            let field_nid = diting_runtime::dom_wrapper::dom_node_nid(scope, obj).unwrap();
+            let field_nid = diting_webidl::dom_wrapper::dom_node_nid(scope, obj).unwrap();
             let getter_nid = obj
                 .get(scope, nk.into())
                 .unwrap()
@@ -807,10 +807,10 @@ fn native_dom_wrapper_internal_fields_zero_own_nid_and_ctors() {
         let ak = v8::String::new(scope, "__probeAttr").unwrap();
         let attr: v8::Local<v8::Object> = global.get(scope, ak.into()).unwrap().try_into().unwrap();
         assert!(attr.internal_field_count() >= 2);
-        assert!(diting_runtime::dom_wrapper::is_dom_wrapper_unwrapped(
+        assert!(diting_webidl::dom_wrapper::is_dom_wrapper_unwrapped(
             scope, attr
         ));
-        assert_eq!(diting_runtime::dom_wrapper::dom_node_nid(scope, attr), None);
+        assert_eq!(diting_webidl::dom_wrapper::dom_node_nid(scope, attr), None);
     });
 }
 

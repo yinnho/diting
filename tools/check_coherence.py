@@ -29,7 +29,7 @@ if build not in cft["builds"].get(str(major), []):
 if T["tls_profile"] != "chrome%d" % major:
     errs.append("tls_profile %r != chrome%d" % (T["tls_profile"], major))
 # 3. Full-build table (Phase D1e: moved from ua_helpers.js to dom_ua_d1e.rs)
-_rs_ua = os.path.join(ROOT, "crates/diting_runtime/src/webidl/dom_ua_d1e.rs")
+_rs_ua = os.path.join(ROOT, "crates/diting_webidl/src/webidl/dom_ua_d1e.rs")
 _js_dir = os.path.join(ROOT, "crates/diting_js/js")
 js = "\n".join(open(os.path.join(_js_dir, fn), encoding="utf8").read()
                for fn in sorted(os.listdir(_js_dir)) if fn.endswith(".js"))

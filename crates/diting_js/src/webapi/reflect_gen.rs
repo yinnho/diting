@@ -2,7 +2,7 @@
 // `tools/webplatform/chrome/htmlreflect-truth-157.json` + `reflect_classify.py` — DO NOT EDIT.
 
 #[allow(unused_imports)]
-use diting_runtime::webidl::{
+use diting_webidl::webidl::{
     ConstGetterVal, ReflectEntry, ReflectIfacePlan, ReflectKind, ReflectSpec, WrapConv,
 };
 

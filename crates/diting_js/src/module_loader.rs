@@ -228,7 +228,7 @@ pub struct DitingModuleLoader {
     pub(crate) import_map: Rc<RefCell<ImportMap>>,
     /// Lossless cross-Isolate `blob:` URL registry shared across the main Page
     /// Isolate and all Dedicated/Nested Worker Isolates (`v0.15.0`).
-    pub blob_store: diting_runtime::worker_bridge::SharedBlobRegistry,
+    pub blob_store: diting_webidl::worker_bridge::SharedBlobRegistry,
     /// The page's context `HttpClient` (handles both plain and stealth pages,
     /// cookies, redirects, and auto-proxy routing). `None` only in standalone
     /// `JsRuntime` unit tests with no owning page.
@@ -242,7 +242,7 @@ pub struct DitingModuleLoader {
     /// Synchronous `blob:` snapshots captured at `resolve()` time so immediate
     /// `URL.revokeObjectURL(u)` after `import(u)` still resolves per Fetch/HTML spec.
     blob_snapshots:
-        RefCell<HashMap<String, VecDeque<Option<diting_runtime::worker_bridge::SharedBlobEntry>>>>,
+        RefCell<HashMap<String, VecDeque<Option<diting_webidl::worker_bridge::SharedBlobEntry>>>>,
     /// Active script nonces captured synchronously at `resolve()` time for `load_with_type`.
     pending_import_nonces: RefCell<HashMap<String, VecDeque<Option<String>>>>,
 }
@@ -263,7 +263,7 @@ impl DitingModuleLoader {
 
     pub fn with_proxy(base_url: &str, proxy_url: Option<String>) -> Self {
         let import_map = Rc::new(RefCell::new(ImportMap::default()));
-        let blob_store = diting_runtime::worker_bridge::SharedBlobRegistry::new();
+        let blob_store = diting_webidl::worker_bridge::SharedBlobRegistry::new();
         Self::with_proxy_and_import_map(base_url, proxy_url, import_map, blob_store)
     }
 
@@ -271,7 +271,7 @@ impl DitingModuleLoader {
         base_url: &str,
         proxy_url: Option<String>,
         import_map: Rc<RefCell<ImportMap>>,
-        blob_store: diting_runtime::worker_bridge::SharedBlobRegistry,
+        blob_store: diting_webidl::worker_bridge::SharedBlobRegistry,
     ) -> Self {
         DitingModuleLoader {
             base_url: base_url.to_string(),
@@ -422,7 +422,7 @@ impl DitingModuleLoader {
     fn take_blob_snapshot(
         &self,
         url: &str,
-    ) -> Option<Option<diting_runtime::worker_bridge::SharedBlobEntry>> {
+    ) -> Option<Option<diting_webidl::worker_bridge::SharedBlobEntry>> {
         let mut snaps = self.blob_snapshots.borrow_mut();
         let out = snaps.get_mut(url).and_then(VecDeque::pop_front);
         if snaps.get(url).is_some_and(VecDeque::is_empty) {
@@ -776,8 +776,8 @@ fn blob_module_source(
     url: &str,
     base_url: &str,
     partition_key: &str,
-    blob_store: &diting_runtime::worker_bridge::SharedBlobRegistry,
-    snapped: Option<Option<diting_runtime::worker_bridge::SharedBlobEntry>>,
+    blob_store: &diting_webidl::worker_bridge::SharedBlobRegistry,
+    snapped: Option<Option<diting_webidl::worker_bridge::SharedBlobEntry>>,
     module_type: RequestedModuleType,
 ) -> Result<ModuleSource, ModuleLoaderError> {
     let entry_opt = match snapped {

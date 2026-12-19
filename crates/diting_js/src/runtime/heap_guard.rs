@@ -159,7 +159,7 @@ fn rearm_heap_limit_guard(
             // thread while the isolate is alive; `with_op_state` only reads
             // rusty_v8's Rust-side isolate annex slots (no V8 C++ re-entry).
             let iso_ref = unsafe { v8::Isolate::ref_from_raw_isolate_ptr(&raw_isolate) };
-            let credited = diting_runtime::webidl::with_op_state(iso_ref, |op_state| {
+            let credited = diting_webidl::webidl::with_op_state(iso_ref, |op_state| {
                 let Ok(st) = op_state.try_borrow() else {
                     return false;
                 };

@@ -147,8 +147,11 @@ pub(super) fn install_faces(isolate: &mut v8::OwnedIsolate, context: &v8::Global
         v8::Function::new_raw(cs, spawn_callback).expect("__diting_spawn template builds");
     spawn_fn.set_name(spawn_name);
     global.set(cs, spawn_name.into(), spawn_fn.into());
-    // Native (Rust-backed) interfaces - pilot of the Moli-direction layer.
-    crate::native::install(cs, global);
+    // Native (Rust-backed) interfaces supplied by upper layers (e.g. diting_webidl).
+    if let Some(install_native) = crate::hooks::runtime_hooks().and_then(|h| h.install_native_faces)
+    {
+        install_native(cs, global);
+    }
 }
 
 /// Snapshot bake hook invoked right after a named script completes.

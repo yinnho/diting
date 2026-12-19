@@ -1423,7 +1423,7 @@ fn snapshot_bakes_static_diting_init_before_runtime_init() {
         .unwrap();
     vm1.with_scope(|scope| {
         let g = scope.get_current_context().global(scope);
-        diting_runtime::webidl::run_diting_init(scope, g, true);
+        diting_webidl::webidl::run_diting_init(scope, g, true);
     });
 
     let post = vm1
@@ -1457,7 +1457,7 @@ fn snapshot_bakes_static_diting_init_before_runtime_init() {
     let mut vm2 = diting_runtime::vm::Vm::new_in_shared_isolate(shared);
     vm2.with_scope(|scope| {
         let g = scope.get_current_context().global(scope);
-        diting_runtime::webidl::run_diting_init(scope, g, false);
+        diting_webidl::webidl::run_diting_init(scope, g, false);
     });
     let sib = vm2
         .eval_string(

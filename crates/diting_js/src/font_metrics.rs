@@ -840,12 +840,12 @@ fn vertical(tbl: &FontTbl, px: f64) -> [i32; 2] {
     ]
 }
 
-/// Host entry registered into `diting_runtime::webidl::register_font_metrics_host`.
+/// Host entry registered into `diting_webidl::webidl::register_font_metrics_host`.
 pub(crate) fn measure_text_host(
-    req: &mut diting_runtime::webidl::FontMeasureReq<'_>,
-) -> diting_runtime::webidl::FontMeasureOut {
+    req: &mut diting_webidl::webidl::FontMeasureReq<'_>,
+) -> diting_webidl::webidl::FontMeasureOut {
     if !req.px.is_finite() || req.px <= 0.0 {
-        return diting_runtime::webidl::FontMeasureOut {
+        return diting_webidl::webidl::FontMeasureOut {
             width: 0.0,
             vmet: None,
         };
@@ -939,5 +939,5 @@ pub(crate) fn measure_text_host(
         raw_w
     };
     let vmet = Some(vertical(&ftbl, req.px));
-    diting_runtime::webidl::FontMeasureOut { width, vmet }
+    diting_webidl::webidl::FontMeasureOut { width, vmet }
 }

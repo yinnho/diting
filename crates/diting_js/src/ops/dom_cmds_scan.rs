@@ -521,7 +521,7 @@ pub(super) fn append_fragment_bulk_shared(
     shared: &SharedState,
     parent: i32,
     frag: i32,
-) -> Option<diting_runtime::dom_host::DomBulkInsertResult> {
+) -> Option<diting_webidl::dom_host::DomBulkInsertResult> {
     if parent < 0 || frag < 0 || parent == frag {
         return None;
     }
@@ -579,7 +579,7 @@ pub(super) fn append_fragment_bulk_shared(
                 anc = view.get(a).and_then(|n| n.parent);
             }
             let Some(first_kid) = fnode.first_child else {
-                return Some(diting_runtime::dom_host::DomBulkInsertResult {
+                return Some(diting_webidl::dom_host::DomBulkInsertResult {
                     conn: parent_conn,
                     promote_nids: Vec::new(),
                     nd: Vec::new(),
@@ -686,7 +686,7 @@ pub(super) fn append_fragment_bulk_shared(
         } else {
             Vec::new()
         };
-        Some(diting_runtime::dom_host::DomBulkInsertResult {
+        Some(diting_webidl::dom_host::DomBulkInsertResult {
             conn: parent_conn,
             promote_nids,
             nd: nd_touched,

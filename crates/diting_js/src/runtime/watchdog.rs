@@ -7,6 +7,7 @@
 //! sustained-duty busy accounting lives here too — same family, the
 //! defenses against a realm burning a core. The one-shot thread that
 //! kills a single `execute_script` past its timeout lives here too.
+use diting_webidl::VmWebidlExt;
 use v8::{self, IsolateHandle};
 
 /// Handle to an armed V8 execution watchdog (see [`JsRuntime::arm_watchdog`]).

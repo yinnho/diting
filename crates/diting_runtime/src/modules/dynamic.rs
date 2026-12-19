@@ -47,13 +47,10 @@ pub fn import_module_dynamically<'s, 'i>(
     specifier: v8::Local<'s, v8::String>,
     import_attributes: v8::Local<'s, v8::FixedArray>,
 ) -> Option<v8::Local<'s, v8::Promise>> {
-    if let Some(p) = crate::webidl::worker_module_v8_d1m::try_worker_dynamic_import(
-        scope,
-        resource_name,
-        specifier,
-        import_attributes,
-    ) {
-        return Some(p);
+    if let Some(hook) = crate::hooks::runtime_hooks().and_then(|h| h.try_worker_dynamic_import) {
+        if let Some(p) = hook(scope, resource_name, specifier, import_attributes) {
+            return Some(p);
+        }
     }
     let Some(map) = module_map_from_scope(scope) else {
         let resolver = v8::PromiseResolver::new(scope)?;
@@ -96,19 +93,16 @@ pub fn import_module_dynamically<'s, 'i>(
     };
 
     let global = scope.get_current_context().global(scope);
-    if !crate::webidl::worker_csp_d1m::check_worker_csp_rust(
-        scope,
-        global,
-        "script-elem",
-        resolved_spec.as_str(),
-    ) {
-        let text = format!(
-            "Failed to fetch dynamically imported module: {resolved_spec} (violates Content Security Policy)"
-        );
-        if let Some(msg) = safe_module_v8_str(scope, &text) {
-            let _ = resolver.reject(scope, v8::Exception::type_error(scope, msg));
+    if let Some(check_csp) = crate::hooks::runtime_hooks().and_then(|h| h.check_worker_csp) {
+        if !check_csp(scope, global, "script-elem", resolved_spec.as_str()) {
+            let text = format!(
+                "Failed to fetch dynamically imported module: {resolved_spec} (violates Content Security Policy)"
+            );
+            if let Some(msg) = safe_module_v8_str(scope, &text) {
+                let _ = resolver.reject(scope, v8::Exception::type_error(scope, msg));
+            }
+            return Some(promise);
         }
-        return Some(promise);
     }
 
     // Fast path: the module is already in the map.

@@ -7,7 +7,7 @@ use super::reflect_gen;
 use crate::ops::SharedState;
 use diting_dom::NodeId;
 use diting_runtime::v8;
-use diting_runtime::webidl::{self, ReflectHost};
+use diting_webidl::webidl::{self, ReflectHost};
 
 /// Register the Chrome 157 HTML reflection spec table and direct `DomTree`
 /// readers with `diting_runtime::webidl` (called at snapshot restore alongside

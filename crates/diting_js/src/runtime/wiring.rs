@@ -7,6 +7,7 @@
 use super::JsRuntime;
 use crate::ops::JsState;
 use diting_dom::DomTree;
+use diting_webidl::VmWebidlExt;
 
 impl JsRuntime {
     pub fn set_cookie_jar(&self, jar: std::sync::Arc<diting_net::CookieJar>) {

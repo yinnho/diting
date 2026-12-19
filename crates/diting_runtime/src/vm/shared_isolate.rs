@@ -12,14 +12,13 @@
 //! Window realms inside one V8 Isolate with zero cross-talk and deterministic
 //! memory reclamation.
 
+use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::dom_host::DomHostHandle;
-use crate::dom_wrapper::DomWrapperTable;
 use crate::driver::OpDriver;
 use crate::foreground::ForegroundEntry;
 use crate::inspector::InspectorBridge;
@@ -28,8 +27,6 @@ use crate::modules::eval::PendingEvalTable;
 use crate::modules::map::{initialize_import_meta_object_callback, ModuleMap};
 use crate::snapshot::{self, SnapshotError};
 use crate::state::OpState;
-use crate::webidl::worker_module_v8_d1m::WorkerModuleRegistry;
-use crate::webidl::worklet_d2::WorkletRegistry;
 
 use super::{
     allow_wasm_code_generation_callback, ensure_v8, modify_code_generation_callback,
@@ -70,6 +67,26 @@ impl RejectionState {
 /// on [`SharedIsolate`].
 static NEXT_REALM_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Per-realm embedder attachment (e.g. `diting_webidl::WebidlRealmState`),
+/// kept type-erased inside `diting_runtime` so the V8 substrate stays free of
+/// WebIDL, DOM, or CSS crate dependencies.
+pub trait RealmAttachment: Any {
+    /// Install this attachment as the active realm state for `isolate_addr` on
+    /// the current thread (called by `ActiveRealmGuard::enter` and on restore).
+    fn activate(self: Rc<Self>, isolate_addr: usize);
+    /// Clear the current thread's active realm state (called when exiting to a
+    /// bare realm or outer non-entered scope).
+    fn deactivate(&self);
+    /// Drain pending GC weak-callback queues (e.g. DOM wrapper finalizers).
+    fn drain_gc(&self);
+    /// Clear all `v8::Global`-bearing child contexts while the isolate is entered.
+    fn clear_with_scope(&self, scope: &mut v8::PinScope<'_, '_, ()>);
+    /// Clear all `v8::Global`-bearing tables without entering V8.
+    fn clear_globals(&self);
+    /// Downcast entry point for the concrete embedder state.
+    fn as_any(&self) -> &dyn Any;
+}
+
 /// Per-Context (`Vm`) slot bundle attached to every `v8::Context` (and its
 /// child popup / module-worker / AudioWorklet contexts) via
 /// `Context::set_slot::<RealmSlots>`, AND pushed into the Isolate's
@@ -86,12 +103,9 @@ pub(crate) struct RealmSlots {
     pub(crate) driver: Rc<RefCell<OpDriver>>,
     pub(crate) rejections: Rc<RefCell<RejectionState>>,
     pub(crate) op_state: RefCell<Option<Rc<RefCell<OpState>>>>,
-    pub(crate) dom_host: RefCell<Option<DomHostHandle>>,
-    pub(crate) dom_wrappers: Rc<RefCell<DomWrapperTable>>,
+    pub(crate) attachment: RefCell<Option<Rc<dyn RealmAttachment>>>,
     pub(crate) modules: RefCell<Option<Rc<ModuleMap>>>,
     pub(crate) pending_eval: Rc<RefCell<PendingEvalTable>>,
-    pub(crate) worker_modules: RefCell<Option<Rc<RefCell<WorkerModuleRegistry>>>>,
-    pub(crate) worklets: RefCell<Option<Rc<RefCell<WorkletRegistry>>>>,
 }
 
 impl RealmSlots {
@@ -102,23 +116,18 @@ impl RealmSlots {
             driver: Rc::new(RefCell::new(OpDriver::new())),
             rejections: Rc::new(RefCell::new(RejectionState::default())),
             op_state: RefCell::new(None),
-            dom_host: RefCell::new(None),
-            dom_wrappers: Rc::new(RefCell::new(DomWrapperTable::new())),
+            attachment: RefCell::new(None),
             modules: RefCell::new(None),
             pending_eval: Rc::new(RefCell::new(PendingEvalTable::default())),
-            worker_modules: RefCell::new(None),
-            worklets: RefCell::new(None),
         }
     }
 
     /// Clear all child contexts' `ContextAnnex` slots and every `v8::Global`-
     /// bearing table inside this realm bundle while the isolate is entered.
     pub(crate) fn clear_with_scope(&self, scope: &mut v8::PinScope<'_, '_, ()>) {
-        if let Some(reg) = self.worker_modules.borrow_mut().take() {
-            reg.borrow_mut().clear_with_scope(scope);
-        }
-        if let Some(reg) = self.worklets.borrow_mut().take() {
-            reg.borrow_mut().clear_with_scope(scope);
+        if let Some(att) = self.attachment.borrow_mut().take() {
+            att.clear_with_scope(scope);
+            att.deactivate();
         }
         self.clear_non_context_tables();
     }
@@ -126,141 +135,50 @@ impl RealmSlots {
     /// Clear every Rust-side and `v8::Global`-bearing table without entering
     /// V8 (used on #332 wedged teardown or before snapshot blob serialization).
     pub(crate) fn clear_globals(&self) {
-        if let Some(reg) = self.worker_modules.borrow_mut().take() {
-            reg.borrow_mut().clear();
-        }
-        if let Some(reg) = self.worklets.borrow_mut().take() {
-            reg.borrow_mut().clear();
+        if let Some(att) = self.attachment.borrow_mut().take() {
+            att.clear_globals();
+            att.deactivate();
         }
         self.clear_non_context_tables();
     }
 
-    /// Zero-`Rc`-clone fast borrow of the active realm's `DomWrapperTable` for
-    /// short, non-reentrant leaf operations (never re-entering JS or tearing
-    /// down a realm).
-    #[inline]
-    pub(crate) fn with_active_dom_wrappers_addr<R>(
-        addr: usize,
-        f: impl FnOnce(&RefCell<DomWrapperTable>) -> R,
-    ) -> Option<R> {
-        ACTIVE_DOM_WRAPPERS.with(|cell| {
-            let guard = cell.borrow();
-            let (cached_addr, tbl) = guard.as_ref()?;
-            (*cached_addr == addr).then(|| f(tbl))
-        })
-    }
-
-    #[inline]
-    pub(crate) fn with_active_dom_wrappers_ref<R>(
-        scope: &v8::Isolate,
-        f: impl FnOnce(&RefCell<DomWrapperTable>) -> R,
-    ) -> Option<R> {
-        let addr = scope as *const v8::Isolate as usize;
-        Self::with_active_dom_wrappers_addr(addr, f)
-    }
-
-    /// Zero-`Rc`-clone fast borrow of the active realm's `DomHost` keyed by
-    /// isolate address (safe to call from V8 Fast API callbacks without opening
-    /// a `CallbackScope`).
-    #[inline]
-    pub(crate) fn with_active_dom_host_addr<R>(
-        addr: usize,
-        f: impl FnOnce(&dyn crate::dom_host::DomHost) -> R,
-    ) -> Option<R> {
-        ACTIVE_DOM_HOST.with(|cell| {
-            let guard = cell.borrow();
-            let (cached_addr, host) = guard.as_ref()?;
-            (*cached_addr == addr).then(|| f(host.as_ref()))
-        })
-    }
-
-    /// Zero-`Rc`-clone fast borrow of the active realm's `DomHost` for short,
-    /// non-reentrant leaf queries/mutations (never invoking JS or re-entering V8).
-    #[inline]
-    pub(crate) fn with_active_dom_host_ref<R>(
-        scope: &v8::Isolate,
-        f: impl FnOnce(&dyn crate::dom_host::DomHost) -> R,
-    ) -> Option<R> {
-        let addr = scope as *const v8::Isolate as usize;
-        Self::with_active_dom_host_addr(addr, f)
-    }
-
     fn clear_non_context_tables(&self) {
         self.rejections.borrow_mut().clear();
-        self.dom_wrappers.borrow_mut().clear();
         if let Some(map) = self.modules.borrow_mut().take() {
             map.clear_globals();
         }
         self.pending_eval.borrow_mut().clear();
         *self.driver.borrow_mut() = OpDriver::new();
         self.op_state.borrow_mut().take();
-        self.dom_host.borrow_mut().take();
         ACTIVE_OP_STATE.with(|cell| {
             let _ = cell.borrow_mut().take();
         });
-        ACTIVE_DOM_HOST.with(|cell| {
-            let _ = cell.borrow_mut().take();
-        });
-        ACTIVE_DOM_WRAPPERS.with(|cell| {
-            let _ = cell.borrow_mut().take();
+        ACTIVE_ATTACHMENT.with(|cell| {
+            if let Some((_, att)) = cell.borrow_mut().take() {
+                att.deactivate();
+            }
         });
     }
 }
 
 thread_local! {
     /// Fast thread-local mirror of `(isolate_ptr, active_realm.op_state)`
-    /// updated on `ActiveRealmGuard::enter`/`Drop`. Lets `webidl::with_op_state`
+    /// updated on `ActiveRealmGuard::enter`/`Drop`. Lets `with_op_state`
     /// resolve the active realm's `OpState` in a single pointer compare + `Rc`
     /// clone without touching V8's `Isolate::get_slot` or `RealmSlots`'s `RefCell`.
     static ACTIVE_OP_STATE: RefCell<Option<(usize, Rc<RefCell<OpState>>)>> =
         const { RefCell::new(None) };
-    /// Fast thread-local mirror of `(isolate_ptr, active_realm.dom_host)` so
-    /// hot WebIDL callbacks invoke `DomHost` methods with a single pointer
-    /// compare + `Rc` clone (zero `OpState` borrow or V8 slot lookup).
-    static ACTIVE_DOM_HOST: RefCell<Option<(usize, DomHostHandle)>> =
-        const { RefCell::new(None) };
-    /// Fast thread-local mirror of `(isolate_ptr, active_realm.dom_wrappers)`
-    /// so DOM wrapper lookups hit a single pointer compare + `Vec` index.
-    static ACTIVE_DOM_WRAPPERS: RefCell<Option<(usize, Rc<RefCell<DomWrapperTable>>)>> =
+    /// Fast thread-local mirror of `(isolate_ptr, active_realm.attachment)` so
+    /// nested `ActiveRealmGuard` enters cleanly save and restore the embedder's
+    /// thread-local active state without heap allocation.
+    static ACTIVE_ATTACHMENT: RefCell<Option<(usize, Rc<dyn RealmAttachment>)>> =
         const { RefCell::new(None) };
 }
 
-/// Fast path for [`crate::dom_wrapper`] realm table lookups.
+/// Fast path for [`with_op_state`]: matches `scope` against the thread-local
+/// active realm cache before falling back to V8 isolate slots.
 #[inline]
-pub(crate) fn active_dom_wrappers_fast(
-    scope: &v8::Isolate,
-) -> Option<Rc<RefCell<DomWrapperTable>>> {
-    let addr = scope as *const v8::Isolate as usize;
-    ACTIVE_DOM_WRAPPERS.with(|cell| {
-        let guard = cell.borrow();
-        let (cached_addr, tbl) = guard.as_ref()?;
-        if *cached_addr == addr {
-            Some(tbl.clone())
-        } else {
-            None
-        }
-    })
-}
-
-/// Fast path for [`crate::dom_host::with_dom_host`].
-#[inline]
-pub(crate) fn active_dom_host_fast(scope: &v8::Isolate) -> Option<DomHostHandle> {
-    let addr = scope as *const v8::Isolate as usize;
-    ACTIVE_DOM_HOST.with(|cell| {
-        let guard = cell.borrow();
-        let (cached_addr, host) = guard.as_ref()?;
-        if *cached_addr == addr {
-            Some(host.clone())
-        } else {
-            None
-        }
-    })
-}
-
-/// Fast path for [`crate::webidl::with_op_state`]: matches `scope` against the
-/// thread-local active realm cache before falling back to V8 isolate slots.
-#[inline]
-pub(crate) fn active_op_state_fast(scope: &v8::Isolate) -> Option<Rc<RefCell<OpState>>> {
+pub fn active_op_state_fast(scope: &v8::Isolate) -> Option<Rc<RefCell<OpState>>> {
     let addr = scope as *const v8::Isolate as usize;
     ACTIVE_OP_STATE.with(|cell| {
         let guard = cell.borrow();
@@ -271,6 +189,65 @@ pub(crate) fn active_op_state_fast(scope: &v8::Isolate) -> Option<Rc<RefCell<OpS
             None
         }
     })
+}
+
+/// Borrow the active realm's [`OpState`] cell from any V8 callback scope.
+#[inline]
+pub fn with_op_state<R>(
+    scope: &v8::Isolate,
+    f: impl FnOnce(&Rc<RefCell<OpState>>) -> R,
+) -> Option<R> {
+    let slot = active_op_state_fast(scope)
+        .or_else(|| active_realm_slots(scope).and_then(|realm| realm.op_state.borrow().clone()))?;
+    Some(f(&slot))
+}
+
+/// Copy the parent context's [`RealmSlots`] onto a child context (popup,
+/// module worker, AudioWorklet) so cross-context callbacks resolve the same
+/// realm bundle.
+pub fn inherit_realm_slots(parent: v8::Local<'_, v8::Context>, child: v8::Local<'_, v8::Context>) {
+    if let Some(parent_slots) = parent.get_slot::<RealmSlots>() {
+        child.set_slot(parent_slots);
+    }
+}
+
+/// Read the [`RealmAttachment`] installed on `ctx`, if any.
+#[inline]
+pub fn realm_attachment_from_context(
+    ctx: v8::Local<'_, v8::Context>,
+) -> Option<Rc<dyn RealmAttachment>> {
+    ctx.get_slot::<RealmSlots>()
+        .and_then(|s| s.attachment.borrow().clone())
+}
+
+/// Read the active realm's [`RealmAttachment`] from an entered `PinScope`.
+#[inline]
+pub fn realm_attachment_from_scope(
+    scope: &v8::PinScope<'_, '_>,
+) -> Option<Rc<dyn RealmAttachment>> {
+    realm_slots_from_scope(scope).and_then(|s| s.attachment.borrow().clone())
+}
+
+/// Read or lazily initialize the active realm's [`RealmAttachment`]. When
+/// newly initialized on an active isolate, also activates it on the current
+/// thread so subsequent fast-path TLS lookups hit immediately.
+pub fn get_or_init_realm_attachment(
+    scope: &v8::PinScope<'_, '_>,
+    init: impl FnOnce() -> Rc<dyn RealmAttachment>,
+) -> Option<Rc<dyn RealmAttachment>> {
+    let slots = realm_slots_from_scope(scope)?;
+    if let Some(existing) = slots.attachment.borrow().clone() {
+        return Some(existing);
+    }
+    let att = init();
+    *slots.attachment.borrow_mut() = Some(att.clone());
+    let iso: &v8::Isolate = scope;
+    let addr = iso as *const v8::Isolate as usize;
+    ACTIVE_ATTACHMENT.with(|cell| {
+        *cell.borrow_mut() = Some((addr, att.clone()));
+    });
+    att.clone().activate(addr);
+    Some(att)
 }
 
 /// Isolate-level slot pointing at the currently entered `Vm`'s [`RealmSlots`].
@@ -307,8 +284,7 @@ pub(crate) struct ActiveRealmGuard {
     isolate_mut: *mut v8::Isolate,
     cancel_termination_on_exit: bool,
     prev_op_state: Option<(usize, Rc<RefCell<OpState>>)>,
-    prev_dom_host: Option<(usize, DomHostHandle)>,
-    prev_dom_wrappers: Option<(usize, Rc<RefCell<DomWrapperTable>>)>,
+    prev_attachment: Option<(usize, Rc<dyn RealmAttachment>)>,
 }
 
 impl ActiveRealmGuard {
@@ -332,18 +308,23 @@ impl ActiveRealmGuard {
             .borrow()
             .as_ref()
             .map(|st| (isolate as usize, st.clone()));
-        let next_dom_host = realm
-            .dom_host
+        let next_attachment = realm
+            .attachment
             .borrow()
             .as_ref()
-            .map(|h| (isolate as usize, h.clone()));
-        let next_dom_wrappers = Some((isolate as usize, realm.dom_wrappers.clone()));
+            .map(|a| (isolate as usize, a.clone()));
         let prev_op_state =
             ACTIVE_OP_STATE.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), next_op_state));
-        let prev_dom_host =
-            ACTIVE_DOM_HOST.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), next_dom_host));
-        let prev_dom_wrappers = ACTIVE_DOM_WRAPPERS
-            .with(|cell| std::mem::replace(&mut *cell.borrow_mut(), next_dom_wrappers));
+        let prev_attachment = ACTIVE_ATTACHMENT
+            .with(|cell| std::mem::replace(&mut *cell.borrow_mut(), next_attachment.clone()));
+        match next_attachment {
+            Some((addr, att)) => att.activate(addr),
+            None => {
+                if let Some((_, ref prev_att)) = prev_attachment {
+                    prev_att.deactivate();
+                }
+            }
+        }
         Self {
             slot: slot.clone(),
             prev,
@@ -352,8 +333,7 @@ impl ActiveRealmGuard {
             isolate_mut: isolate,
             cancel_termination_on_exit,
             prev_op_state,
-            prev_dom_host,
-            prev_dom_wrappers,
+            prev_attachment,
         }
     }
 
@@ -389,14 +369,17 @@ impl Drop for ActiveRealmGuard {
         ACTIVE_OP_STATE.with(|cell| {
             *cell.borrow_mut() = prev_op_state;
         });
-        let prev_dom_host = self.prev_dom_host.take();
-        ACTIVE_DOM_HOST.with(|cell| {
-            *cell.borrow_mut() = prev_dom_host;
-        });
-        let prev_dom_wrappers = self.prev_dom_wrappers.take();
-        ACTIVE_DOM_WRAPPERS.with(|cell| {
-            *cell.borrow_mut() = prev_dom_wrappers;
-        });
+        let prev_attachment = self.prev_attachment.take();
+        let exited = ACTIVE_ATTACHMENT
+            .with(|cell| std::mem::replace(&mut *cell.borrow_mut(), prev_attachment.clone()));
+        match prev_attachment {
+            Some((addr, att)) => att.activate(addr),
+            None => {
+                if let Some((_, att)) = exited {
+                    att.deactivate();
+                }
+            }
+        }
     }
 }
 
@@ -997,7 +980,7 @@ mod tests {
             .try_borrow::<TagState>()
             .map(|t| t.0.clone())
             .unwrap_or_default();
-        let from_with_op_state = crate::webidl::with_op_state(scope, |st| {
+        let from_with_op_state = super::with_op_state(scope, |st| {
             st.borrow()
                 .try_borrow::<TagState>()
                 .map(|t| t.0.clone())

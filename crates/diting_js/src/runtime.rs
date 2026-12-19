@@ -273,10 +273,10 @@ pub(crate) fn v8_flags_before_first_isolate() {
 pub(crate) fn ensure_embedder_initialized() {
     v8_flags_before_first_isolate();
     diting_runtime::snapshot::ensure_script_consts(crate::snapshot_sources::SNAPSHOT_SRC_ASCII);
-    diting_runtime::webidl::register_embedder_registry(&crate::webapi::tables_gen::REGISTRY);
-    diting_runtime::webidl::register_window_order(crate::webapi::finalize_gen::WINDOW_ORDER);
-    diting_runtime::webidl::register_extras_host(crate::webapi::extras_gen::EXTRAS_HOST);
-    diting_runtime::webidl::register_font_metrics_host(diting_runtime::webidl::FontMetricsHost {
+    diting_webidl::webidl::register_embedder_registry(&crate::webapi::tables_gen::REGISTRY);
+    diting_webidl::webidl::register_window_order(crate::webapi::finalize_gen::WINDOW_ORDER);
+    diting_webidl::webidl::register_extras_host(crate::webapi::extras_gen::EXTRAS_HOST);
+    diting_webidl::webidl::register_font_metrics_host(diting_webidl::webidl::FontMetricsHost {
         measure: crate::font_metrics::measure_text_host,
     });
     crate::webapi::reflect::register();
@@ -422,7 +422,7 @@ impl JsRuntime {
         let state = Rc::new(RefCell::new(JsState::new()));
         let state_clone = state.clone();
         let import_map = state.borrow().import_map.clone();
-        let origin_ctx = diting_runtime::worker_bridge::SharedOriginContext::new();
+        let origin_ctx = diting_webidl::worker_bridge::SharedOriginContext::new();
         let bridge_waker_notify = std::sync::Arc::new(tokio::sync::Notify::new());
         let worker_supervisor = crate::worker_thread::JsWorkerSupervisor::new_shared(
             origin_ctx.clone(),
@@ -475,15 +475,17 @@ impl JsRuntime {
             let mut ost = op_state.borrow_mut();
             ost.put(state_clone);
             ost.put(crate::ops::FetchSettlements::default());
-            let realm_bridge = diting_runtime::worker_bridge::RealmBridgeState::new(origin_ctx);
+            let realm_bridge = diting_webidl::worker_bridge::RealmBridgeState::new(origin_ctx);
             let notify_cl = bridge_waker_notify.clone();
             realm_bridge.set_waker(std::sync::Arc::new(move || notify_cl.notify_one()));
             ost.put(realm_bridge);
-            let host_slot: diting_runtime::worker_bridge::WorkerHostSlot =
-                worker_supervisor.clone();
+            let host_slot: diting_webidl::worker_bridge::WorkerHostSlot = worker_supervisor.clone();
             ost.put(host_slot);
         }
-        runtime.set_dom_host(Rc::new(crate::ops::JsDomHost::new(state.clone())));
+        diting_webidl::set_dom_host(
+            &mut runtime,
+            Rc::new(crate::ops::JsDomHost::new(state.clone())),
+        );
 
         runtime.install_modules(module_loader.clone());
         let ops_ms = t_ops.elapsed().as_micros();
@@ -491,8 +493,8 @@ impl JsRuntime {
         let t_init = std::time::Instant::now();
         runtime.with_scope(|scope| {
             let g = scope.get_current_context().global(scope);
-            diting_runtime::webidl::run_diting_init(scope, g, true);
-            diting_runtime::webidl::install_wasm_compile_streaming(scope, g);
+            diting_webidl::webidl::run_diting_init(scope, g, true);
+            diting_webidl::webidl::install_wasm_compile_streaming(scope, g);
         });
         let init_ms = t_init.elapsed().as_micros();
 
@@ -692,7 +694,7 @@ impl JsRuntime {
             }
             let poll_t0 = std::time::Instant::now();
             let _ = self.runtime.with_scope(|scope| {
-                diting_runtime::webidl::worker_threaded_d1r::poll_realm_worker_bridges(scope)
+                diting_webidl::webidl::worker_threaded_d1r::poll_realm_worker_bridges(scope)
             });
             let poll_result = self.runtime.poll_event_loop(cx);
             self.v8_active_ns
@@ -719,9 +721,7 @@ impl JsRuntime {
                 Ok(_) if stop.as_mut().is_some_and(|f| f(self)) => std::task::Poll::Ready(Ok(true)),
                 Ok(activity) if activity.idle() => {
                     let late_bridged = self.runtime.with_scope(|scope| {
-                        diting_runtime::webidl::worker_threaded_d1r::poll_realm_worker_bridges(
-                            scope,
-                        )
+                        diting_webidl::webidl::worker_threaded_d1r::poll_realm_worker_bridges(scope)
                     });
                     if late_bridged > 0 {
                         cx.waker().wake_by_ref();

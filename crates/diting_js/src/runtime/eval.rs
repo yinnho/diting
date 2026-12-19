@@ -4,6 +4,8 @@
 //! bounds that with the V8 watchdog. `v8_to_json` is the shared conversion
 //! the remote-object path also uses.
 
+use diting_webidl::VmWebidlExt;
+
 /// Snapshot of JS runtime readiness signals owned by `diting_js`, keeping
 /// internal realm globals (`__diting_settle_quiet`, `__MT_STATE`,
 /// `__diting_inflightIframes`) encapsulated inside the engine runtime.

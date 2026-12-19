@@ -401,7 +401,7 @@ fn compile_module_with_cache<'s>(
 /// Scripts shorter than [`MIN_SCRIPT_BYTES`] bypass the cache with zero
 /// overhead. Syntax errors or termination leave the caller's `tc_scope`
 /// untouched and return `None` without polluting the cache.
-pub(crate) fn compile_classic_cached<'s>(
+pub fn compile_classic_cached<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     source_str: &str,
     code_v8: v8::Local<'s, v8::String>,
@@ -412,7 +412,7 @@ pub(crate) fn compile_classic_cached<'s>(
 
 /// Convenience wrapper for callers that only hold a `v8::Local<v8::String>`:
 /// avoids allocating a Rust `String` completely when `utf8_length < 4096`.
-pub(crate) fn compile_classic_v8_str_cached<'s>(
+pub fn compile_classic_v8_str_cached<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     code_v8: v8::Local<'s, v8::String>,
     origin: Option<&v8::ScriptOrigin>,
@@ -425,7 +425,7 @@ pub(crate) fn compile_classic_v8_str_cached<'s>(
 }
 
 /// Compile an ES module using the process-wide V8 bytecode cache.
-pub(crate) fn compile_module_cached<'s>(
+pub fn compile_module_cached<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     source_str: &str,
     code_v8: v8::Local<'s, v8::String>,

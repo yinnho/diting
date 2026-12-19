@@ -52,28 +52,21 @@
 //! - terminate 打断一切 catch——停泊态就是中断现场，cancel 后下一轮
 //!   poll 自动重投，无需特殊处理。
 
-pub mod dom_host;
-pub mod dom_wrapper;
 pub mod driver;
 pub mod foreground;
+pub mod hooks;
 pub mod inspector;
-pub mod media_probe;
 pub mod modules;
 pub mod op_glue;
 pub mod op_reg;
 pub mod settle;
-pub use v8;
-
-pub(crate) mod native;
 pub mod snapshot;
 pub mod state;
+pub use v8;
 pub mod vm;
-pub mod webidl;
-pub mod webmcp;
-pub mod worker_bridge;
-pub mod worker_wire;
 
 pub use driver::{AfterTicks, OpDriver};
+pub use hooks::{register_runtime_hooks, RuntimeHooks};
 pub use modules::{
     ModuleEvalError, ModuleId, ModuleLoadResponse, ModuleLoader, ModuleLoaderError, ModuleSource,
     RequestedModuleType,
@@ -82,7 +75,7 @@ pub use settle::{SettleQueue, Stats};
 pub use snapshot::{SnapshotError, SIDECAR_VERSION};
 pub use vm::{
     create_snapshot, create_snapshot_with_hooks, spawn_async_op, AsyncOpOutcome, LoopActivity,
-    LoopError, SharedIsolate, SnapshotHook, Triplet, Vm,
+    LoopError, RealmAttachment, SharedIsolate, SnapshotHook, Triplet, Vm,
 };
 
 /// Live-isolate count (the foreground registry's length) — the realm

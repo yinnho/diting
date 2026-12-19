@@ -859,6 +859,7 @@ dependencies = [
  "diting_png",
  "diting_runtime",
  "diting_socks",
+ "diting_webidl",
  "diting_wire_h2",
  "diting_xpath",
  "ecdsa",
@@ -995,8 +996,6 @@ version = "0.1.0"
 dependencies = [
  "deno_error",
  "diting_ops",
- "diting_urlpattern",
- "regex",
  "serde_json",
  "url",
  "v8",
@@ -1052,6 +1051,21 @@ dependencies = [
  "serde_json",
  "unic-ucd-ident",
  "url",
+]
+
+[[package]]
+name = "diting_webidl"
+version = "0.16.4"
+dependencies = [
+ "deno_error",
+ "diting_dom",
+ "diting_ops",
+ "diting_runtime",
+ "diting_urlpattern",
+ "regex",
+ "serde_json",
+ "url",
+ "v8",
 ]
 
 [[package]]

@@ -13,7 +13,7 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 real = json.load(open(os.path.join(ROOT, "tools/webplatform/chrome/cft-builds.json")))["builds"]
 # (刀19 / Phase D1e) the table lives in native Rust (dom_ua_d1e.rs: DITING_FULL_BUILD),
 # with fallback scan of crates/diting_js/js/*.js.
-_rs_path = os.path.join(ROOT, "crates/diting_runtime/src/webidl/dom_ua_d1e.rs")
+_rs_path = os.path.join(ROOT, "crates/diting_webidl/src/webidl/dom_ua_d1e.rs")
 table = {}
 if os.path.exists(_rs_path):
     rs_src = open(_rs_path, encoding="utf8").read()

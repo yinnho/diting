@@ -1019,7 +1019,7 @@ pub(super) fn implicit_root_viewport_vals(gs: &JsState, dom: &DomTree) -> Option
 #[cfg(feature = "screenshot")]
 pub(super) fn style_property_map(style: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
-    for decl in diting_runtime::webidl::css_rules_parse_d1m::split_css_decls(style) {
+    for decl in diting_webidl::webidl::css_rules_parse_d1m::split_css_decls(style) {
         let (n, v) = decl.split_once(':').unwrap_or((decl.as_str(), ""));
         let n = n.trim().to_ascii_lowercase();
         if !n.is_empty() {

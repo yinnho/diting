@@ -14,7 +14,7 @@
 use std::cell::Cell;
 
 use diting_dom::NodeId;
-use diting_runtime::dom_host::{DomMoBatch, DomMoObserve, DomMoRecord};
+use diting_webidl::dom_host::{DomMoBatch, DomMoObserve, DomMoRecord};
 
 #[derive(Clone)]
 pub(crate) struct MoOptions {

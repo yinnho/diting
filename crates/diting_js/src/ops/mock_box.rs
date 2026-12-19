@@ -40,7 +40,7 @@ pub(super) fn inline_display_override(dom: &DomTree, nid: NodeId) -> Option<Stri
         return None;
     }
     let mut chosen: Option<(String, bool)> = None;
-    for decl in diting_runtime::webidl::css_rules_parse_d1m::split_css_decls(&raw) {
+    for decl in diting_webidl::webidl::css_rules_parse_d1m::split_css_decls(&raw) {
         let Some((lhs, rhs)) = decl.split_once(':') else {
             continue;
         };

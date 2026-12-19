@@ -4,6 +4,8 @@
 //! helpers built on the same discipline. The raw `run_event_loop` primitive
 //! stays in runtime.rs.
 
+use diting_webidl::VmWebidlExt;
+
 impl super::JsRuntime {
     /// Drive the event loop for at most `budget_ms`, bounded against BOTH async
     /// idle (tokio timeout) and synchronous hangs (V8 watchdog). A microtask

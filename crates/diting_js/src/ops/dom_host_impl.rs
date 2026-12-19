@@ -1,4 +1,4 @@
-//! Concrete [`diting_runtime::dom_host::DomHost`] implementation backed by
+//! Concrete [`diting_webidl::dom_host::DomHost`] implementation backed by
 //! [`SharedState`], allowing hot `diting_runtime::webidl` callbacks to call
 //! directly into Rust DOM / style / layout logic without traversing
 //! `global._OPS` + `v8::Function::Call`.
@@ -6,7 +6,7 @@
 use std::cell::Cell;
 
 use diting_dom::{NodeData, NodeId, ShadowRootMode};
-use diting_runtime::dom_host::{
+use diting_webidl::dom_host::{
     DomAttrRow, DomAttrWrite, DomBulkInsertResult, DomCeAttrRecord, DomHost, DomHtmlWrite,
     DomIoStyleProps, DomMoBatch, DomMoObserve, DomMoRecord, DomNamedBatchItem, DomScanPayload,
     DomShadowRootMeta, DomWrapMeta,
