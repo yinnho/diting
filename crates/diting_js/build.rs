@@ -70,8 +70,6 @@ fn main() {
     diting_webidl::webidl::register_extras_host(webapi_extras::EXTRAS_HOST);
     diting_webidl::webidl::register_reflect_host(diting_webidl::webidl::ReflectHost {
         specs: webapi_reflect::SPECS,
-        read_tag_and_attr: |_, _, _| None,
-        read_tag: |_, _| None,
     });
     let hooks: &[(&str, diting_runtime::SnapshotHook)] = &[("", |cs, global| {
         diting_webidl::webidl::install_bootstrap(cs, global);

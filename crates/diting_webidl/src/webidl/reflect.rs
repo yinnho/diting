@@ -128,51 +128,71 @@ pub struct ReflectIfacePlan {
     pub order: &'static [&'static str],
 }
 
-/// Direct `DomTree` reader returning `(lowercase_html_tag, Option<attr_value>)`
-/// for HTML element `nid`.
-pub type TagAttrReadFn = fn(&v8::Isolate, u32, &str) -> Option<(String, Option<String>)>;
-
-/// Direct `DomTree` reader returning `lowercase_html_tag` for HTML element `nid`.
-pub type TagReadFn = fn(&v8::Isolate, u32) -> Option<String>;
-
 /// Host bridge registered by `diting_js::webapi::reflect` (and at snapshot bake
-/// time by `build.rs`) so `diting_runtime` stays dependency-pure (R1).
+/// time by `build.rs`) so `diting_webidl` stays dependency-pure (R1).
 pub struct ReflectHost {
     pub specs: &'static [ReflectSpec],
-    /// Returns `None` if `nid` is missing, not an element, or not in the HTML namespace.
-    pub read_tag_and_attr: TagAttrReadFn,
-    /// Returns `None` if `nid` is missing, not an element, or not in the HTML namespace.
-    pub read_tag: TagReadFn,
 }
 
 static REFLECT_HOST: OnceLock<ReflectHost> = OnceLock::new();
 
-/// Register the embedder's reflection spec table and direct `DomTree` accessors.
+/// Register the embedder's reflection spec table.
 pub fn register_reflect_host(host: ReflectHost) {
     let _ = REFLECT_HOST.set(host);
 }
 
-/// Direct `DomTree` pre-insertion probe: given `(parent_nid, node_nid)`, returns
-/// `Some((is_host_including_inclusive_ancestor, node_type))` when both nodes
-/// live in the active realm's `DomTree`, or `None` to fall back to JS walking.
-pub type PreInsertProbeFn = fn(&v8::Isolate, u32, u32) -> Option<(bool, u8)>;
-
-static PRE_INSERT_PROBE: OnceLock<PreInsertProbeFn> = OnceLock::new();
-
-/// Register the embedder's direct `DomTree` pre-insertion validator so DOM
-/// tree mutators (`appendChild`/`insertBefore`/`replaceChild`/`moveBefore`)
-/// skip per-step JS `parentNode` / `nodeType` getter round-trips.
-pub fn register_dom_pre_insert_probe(f: PreInsertProbeFn) {
-    let _ = PRE_INSERT_PROBE.set(f);
-}
-
 #[inline]
 pub(crate) fn probe_dom_pre_insert(
-    scope: &v8::Isolate,
+    scope: &v8::PinScope<'_, '_>,
     parent_nid: u32,
     node_nid: u32,
 ) -> Option<(bool, u8)> {
-    (PRE_INSERT_PROBE.get()?)(scope, parent_nid, node_nid)
+    crate::dom_direct::with_dom_tree_ref(scope, |dom| {
+        let p = diting_dom::NodeId::new(parent_nid);
+        let n = diting_dom::NodeId::new(node_nid);
+        dom.0.with_node(p, |_| ())?;
+        let node_type = dom.0.with_node(n, |node| match &node.data {
+            diting_dom::NodeData::Element { .. } => 1u8,
+            diting_dom::NodeData::Text { .. } => 3,
+            diting_dom::NodeData::ProcessingInstruction { .. } => 7,
+            diting_dom::NodeData::Comment { .. } => 8,
+            diting_dom::NodeData::Document => 9,
+            diting_dom::NodeData::Doctype { .. } => 10,
+            diting_dom::NodeData::DocumentFragment => 11,
+        })?;
+        let is_ancestor = dom.0.is_host_including_inclusive_ancestor(p, n);
+        Some((is_ancestor, node_type))
+    })?
+}
+
+fn dom_read_tag_and_attr(
+    scope: &v8::PinScope<'_, '_>,
+    nid: u32,
+    attr: &str,
+) -> Option<(String, Option<String>)> {
+    crate::dom_direct::with_dom_tree_ref(scope, |dom| {
+        dom.0.with_node(diting_dom::NodeId::new(nid), |n| {
+            let name = n.as_element()?;
+            if name.ns != diting_dom::diting_html5ever::ns!(html) {
+                return None;
+            }
+            let tag = (*name.local).to_ascii_lowercase();
+            let val = n.get_attribute(attr).map(str::to_string);
+            Some((tag, val))
+        })?
+    })?
+}
+
+fn dom_read_tag(scope: &v8::PinScope<'_, '_>, nid: u32) -> Option<String> {
+    crate::dom_direct::with_dom_tree_ref(scope, |dom| {
+        dom.0.with_node(diting_dom::NodeId::new(nid), |n| {
+            let name = n.as_element()?;
+            if name.ns != diting_dom::diting_html5ever::ns!(html) {
+                return None;
+            }
+            Some((*name.local).to_ascii_lowercase())
+        })?
+    })?
 }
 
 crate::webidl::v8_util::ext_refs!(=>
@@ -600,7 +620,7 @@ webidl_cb!(fn cb_reflect_get(scope, args, mut rv) {
         illegal(scope);
         return;
     };
-    let Some((tag, attr)) = (host.read_tag_and_attr)(scope, nid, spec.attr) else {
+    let Some((tag, attr)) = dom_read_tag_and_attr(scope, nid, spec.attr) else {
         illegal(scope);
         return;
     };
@@ -627,7 +647,7 @@ webidl_cb!(fn cb_reflect_set(scope, args) {
         illegal(scope);
         return;
     };
-    let Some(tag) = (host.read_tag)(scope, nid) else {
+    let Some(tag) = dom_read_tag(scope, nid) else {
         illegal(scope);
         return;
     };

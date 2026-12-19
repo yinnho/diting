@@ -281,8 +281,6 @@ pub mod webgl_d1n;
 pub mod webgl_ext_d1n;
 pub mod webgl_tables_d1n;
 pub mod webmcp_api;
-pub mod webmcp_form_js;
-pub mod webmcp_js;
 pub mod webrtc_media_d1n;
 pub mod webrtc_pc_d1n;
 pub mod webrtc_sats_d1n;
@@ -444,9 +442,8 @@ pub use perf_api_d1n::install_performance;
 pub use plugins_d1h::install_plugins;
 pub use prelude_bridge::install_prelude_bridge;
 pub use reflect::{
-    install_reflect_fn, register_dom_pre_insert_probe, register_reflect_host, ConstGetterVal,
-    PreInsertProbeFn, ReflectEntry, ReflectHost, ReflectIfacePlan, ReflectKind, ReflectSpec,
-    WrapConv,
+    install_reflect_fn, register_reflect_host, ConstGetterVal, ReflectEntry, ReflectHost,
+    ReflectIfacePlan, ReflectKind, ReflectSpec, WrapConv,
 };
 pub use registry::{register_embedder_registry, register_segment, SEG_BUILTIN, SEG_EMBEDDER};
 pub use runtime_shims::{

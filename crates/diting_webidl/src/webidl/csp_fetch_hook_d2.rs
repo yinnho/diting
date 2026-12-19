@@ -6,1092 +6,967 @@
 //! - CSP3 Embedded Enforcement (`Sec-Required-CSP`, `Allow-CSP-From`, subsumption)
 //! - Per-iframe response header capture (`CSP`, `Integrity-Policy`, `Reporting-Endpoints`)
 
+#[path = "csp_fetch_hook_async_d2.rs"]
+mod fetch_async;
+
+use std::collections::HashMap;
+
 use crate::webidl::blob_form_d1e::{get_prop, set_prop, v8_str};
 use crate::webidl::csp_report_d2::{get_priv, set_priv};
 use crate::webidl::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot, RawCb};
 use crate::webidl::v8_util::{
-    as_arr, as_fn, as_obj, prop_map, prop_obj, prop_str, set_prop_str, webidl_cb,
+    as_arr, as_fn, as_obj, cb_noop, idx_fn, idx_map, idx_obj, promise_resolve, prop_arr, prop_bool,
+    prop_fn, prop_map, prop_obj, prop_str, prop_u32, set_prop_bool, set_prop_str, webidl_cb,
 };
 use crate::webidl::worker_d1m::call_method;
 use v8::{Local, PropertyAttribute};
 
-const PRIV_OPS_FETCH_HOOKED: &str = "diting:ops_fetch_sec_hooked";
-const PRIV_BAKED_OPS_FETCH_HOOK: &str = "diting:baked_ops_fetch_hook";
-const PRIV_BAKED_EXTRA_CSP_HOOK: &str = "diting:baked_extra_csp_dom_hook";
-
-pub(super) const FETCH_HOOK_REFS: [RawCb; 1] = [cb_fetch_sec_wrap];
-
-const OPS_FETCH_HOOK_JS: &str = r#"
-const ops = globalThis._OPS;
-if (!ops || typeof ops.op_fetch_url !== 'function' || ops.__ditingSecFetchHooked) return;
-Object.defineProperty(ops, '__ditingSecFetchHooked', { value: true, configurable: true });
-const origOpFetch = ops.op_fetch_url.bind(ops);
-Object.defineProperty(globalThis, '__diting_origOpFetch', { value: origOpFetch, configurable: true });
-
-const pendingFetchInteg = globalThis.__diting_pendingFetchInteg || new Map();
-const pendingElemMeta = globalThis.__diting_pendingElemMeta || new Map();
-const iframeRespHeaders = globalThis.__diting_iframeRespHeaders || new Map();
-const pendingIframeCsp = globalThis.__diting_pendingIframeCsp || new Map();
-let blockedFrameSeq = 0;
-if (!globalThis.__diting_pendingFetchInteg) {
-  Object.defineProperty(globalThis, '__diting_pendingFetchInteg', { value: pendingFetchInteg, configurable: true });
-}
-if (!globalThis.__diting_pendingElemMeta) {
-  Object.defineProperty(globalThis, '__diting_pendingElemMeta', { value: pendingElemMeta, configurable: true });
-}
-if (!globalThis.__diting_iframeRespHeaders) {
-  Object.defineProperty(globalThis, '__diting_iframeRespHeaders', { value: iframeRespHeaders, configurable: true });
-}
-if (!globalThis.__diting_pendingIframeCsp) {
-  Object.defineProperty(globalThis, '__diting_pendingIframeCsp', { value: pendingIframeCsp, configurable: true });
-}
-
-function sendIframeNetReport(doc, win, v) {
-  try {
-    if (!v || v._netReported) return;
-    v._netReported = true;
-    const ic = (doc && doc.__diting_iframeCsp) || (win && win.__diting_iframeCsp) || null;
-    const rawBase = String((ic && ic.docUrl) || v.documentURI || '').replace(/^blob:/i, '');
-    const base = /^https?:/i.test(rawBase)
-      ? rawBase
-      : String((globalThis.location && globalThis.location.href) || '').replace(/^blob:/i, '');
-    if (v.reportTo && ic && ic.ep) {
-      const epUrl = parseReportingEndpoints(ic.ep, base)[v.reportTo];
-      if (epUrl) {
-        const ua = (globalThis.navigator && globalThis.navigator.userAgent) || '';
-        postJsonReport(epUrl, [{
-          age: 0, type: 'csp-violation', url: v.documentURI || base, user_agent: ua,
-          body: {
-            documentURL: v.documentURI || '', referrer: v.referrer || '',
-            blockedURL: v.blockedURI || '', effectiveDirective: v.effectiveDirective || '',
-            originalPolicy: v.originalPolicy || '', sourceFile: v.sourceFile || '',
-            sample: v.sample || '', disposition: v.disposition || 'enforce',
-            statusCode: typeof v.statusCode === 'number' ? v.statusCode : 200,
-            lineNumber: typeof v.lineNumber === 'number' ? v.lineNumber : 0,
-            columnNumber: typeof v.columnNumber === 'number' ? v.columnNumber : 0,
-          },
-        }]);
-        return;
-      }
-    }
-    if (Array.isArray(v.reportUris) && v.reportUris.length > 0 && base) {
-      const inner = {
-        'document-uri': v.documentURI || '', referrer: v.referrer || '',
-        'violated-directive': v.violatedDirective || '', 'effective-directive': v.effectiveDirective || '',
-        'original-policy': v.originalPolicy || '', disposition: v.disposition || 'enforce',
-        'blocked-uri': v.blockedURI || '', 'status-code': typeof v.statusCode === 'number' ? v.statusCode : 200,
-        'script-sample': v.sample || '',
-      };
-      if (v.urlHash) inner['url-hash'] = v.urlHash;
-      if (v.evalHash) inner['eval-hash'] = v.evalHash;
-      const payload = JSON.stringify({ 'csp-report': inner });
-      const hdrs = JSON.stringify({ 'Content-Type': 'application/csp-report' });
-      const orig = (globalThis.location && globalThis.location.origin) || '';
-      for (const rawUri of v.reportUris) {
-        try {
-          const u = new URL(String(rawUri), base).href;
-          if (/^https?:/i.test(u)) {
-            const p = origOpFetch(u, 'POST', hdrs, payload, orig, 'no-cors', 'same-origin', '\0about:client');
-            if (p && typeof p.catch === 'function') p.catch(() => {});
-          }
-        } catch (_) {}
-      }
-    }
-  } catch (_) {}
-}
-
-function dispatchIframeSpv(doc, win, targetEl, v) {
-  try {
-    const Ctor = globalThis.SecurityPolicyViolationEvent;
-    if (typeof Ctor !== 'function') return;
-    const init = {
-      bubbles: true, composed: true,
-      documentURI: v.documentURI || '', referrer: v.referrer || '',
-      blockedURI: v.blockedURI || '', violatedDirective: v.violatedDirective || '',
-      effectiveDirective: v.effectiveDirective || '', originalPolicy: v.originalPolicy || '',
-      disposition: v.disposition || 'enforce', sourceFile: v.sourceFile || '',
-      statusCode: typeof v.statusCode === 'number' ? v.statusCode : 200,
-      lineNumber: typeof v.lineNumber === 'number' ? v.lineNumber : 0,
-      columnNumber: typeof v.columnNumber === 'number' ? v.columnNumber : 0,
-      sample: v.sample || '',
-    };
-    const ev = new Ctor('securitypolicyviolation', init);
-    try {
-      Object.defineProperty(ev, 'urlHash', { value: v.urlHash || '', enumerable: true, configurable: true });
-      Object.defineProperty(ev, 'evalHash', { value: v.evalHash || '', enumerable: true, configurable: true });
-    } catch (_) {}
-    const tgt = (targetEl && typeof targetEl.dispatchEvent === 'function')
-      ? targetEl : (doc && typeof doc.dispatchEvent === 'function' ? doc : win);
-    if (tgt && typeof tgt.dispatchEvent === 'function') tgt.dispatchEvent(ev);
-    sendIframeNetReport(doc, win, v);
-  } catch (_) {}
-}
-Object.defineProperty(globalThis, '__diting_dispatchIframeSpv', { value: dispatchIframeSpv, configurable: true });
-Object.defineProperty(globalThis, '__diting_queueIframeSpvs', {
-  value: function queueIframeSpvs(doc, win, targetEl, violations) {
-    if (!Array.isArray(violations) || !violations.length) return;
-    for (const v of violations) {
-      queueMicrotask(() => dispatchIframeSpv(doc, win, targetEl || doc, v));
-    }
-  },
-  configurable: true,
-});
-
-function evalIframeCspAction(iframeCsp, doc, win, targetEl, payload) {
-  if (!iframeCsp || typeof ops.op_csp_check_policy !== 'function') return { blocked: false, violations: [] };
-  if (!iframeCsp.csp && !iframeCsp.cspRo && (!iframeCsp.metaPolicies || iframeCsp.metaPolicies.length === 0)) {
-    return { blocked: false, violations: [] };
-  }
-  const req = Object.assign({
-    csp: iframeCsp.csp || '',
-    cspRo: iframeCsp.cspRo || '',
-    metaPolicies: iframeCsp.metaPolicies || [],
-    docUrl: iframeCsp.docUrl || (doc && (doc._url || doc.URL)) || '',
-  }, payload);
-  const raw = ops.op_csp_check_policy(JSON.stringify(req), '', '__csp_check_iframe__', '');
-  if (!raw) return { blocked: false, violations: [] };
-  if (raw === '1') return { blocked: true, violations: [] };
-  try {
-    const res = JSON.parse(raw);
-    return {
-      blocked: Boolean(res && res.blocked),
-      ttEnforced: Boolean(res && res.ttEnforced),
-      ttReportOnly: Boolean(res && res.ttReportOnly),
-      violations: Array.isArray(res && res.violations) ? res.violations : [],
-    };
-  } catch (_) {
-    return { blocked: false, violations: [] };
-  }
-}
-Object.defineProperty(globalThis, '__diting_evalIframeCspAction', { value: evalIframeCspAction, configurable: true });
-
-function decodeLocalDataOrBlob(urlStr) {
-  if (urlStr.startsWith('data:')) {
-    const comma = urlStr.indexOf(',');
-    if (comma < 0) return null;
-    const meta = urlStr.slice(5, comma);
-    const dataPart = urlStr.slice(comma + 1);
-    const isB64 = /;base64$/i.test(meta);
-    const mime = (isB64 ? meta.slice(0, -7) : meta).trim() || 'text/plain;charset=US-ASCII';
-    try {
-      if (isB64) {
-        const clean = dataPart.replace(/\s+/g, '');
-        const bin = atob(clean);
-        const u8 = new Uint8Array(bin.length);
-        for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
-        const text = new TextDecoder().decode(u8);
-        return { status: 200, url: urlStr, final_url: urlStr, headers: { 'content-type': mime }, body: text, bodyBase64: clean };
-      } else {
-        const text = decodeURIComponent(dataPart);
-        const u8 = new TextEncoder().encode(text);
-        return { status: 200, url: urlStr, final_url: urlStr, headers: { 'content-type': mime }, body: text, bodyBase64: bytesToBase64(u8) };
-      }
-    } catch (_) {
-      return null;
-    }
-  }
-  if (urlStr.startsWith('blob:')) {
-    const store = globalThis.__blobObjs;
-    const blob = store && store[urlStr];
-    if (!blob || !blob._bytes) return null;
-    try {
-      const u8 = blob._bytes;
-      const text = new TextDecoder().decode(u8);
-      return {
-        status: 200,
-        url: urlStr,
-        final_url: urlStr,
-        headers: { 'content-type': blob.type || 'application/octet-stream' },
-        body: text,
-        bodyBase64: bytesToBase64(u8),
-      };
-    } catch (_) {
-      return null;
-    }
-  }
-  return null;
-}
-
-if (typeof globalThis._runSrcdocScripts === 'function' && !globalThis._runSrcdocScripts.__ditingCspWrapped) {
-  const origRunSrcdoc = globalThis._runSrcdocScripts;
-  const wrappedRunSrcdoc = function _runSrcdocScripts(el, seq) {
-    try {
-      const doc = el && el._iframeDoc;
-      const win = el && el._iframeWin;
-      if (doc && win) {
-        const docUrl = String(doc._url || doc.URL || '');
-        const isLocal = !docUrl || docUrl === 'about:blank' || docUrl === 'about:srcdoc'
-          || docUrl.startsWith('blob:') || docUrl.startsWith('data:');
-        let rec = docUrl ? iframeRespHeaders.get(docUrl) : null;
-        let csp = (rec && rec.csp) || '';
-        let cspRo = (rec && rec.cspRo) || '';
-        let requiredCsp = (rec && rec.requiredCsp) || '';
-        let ep = (rec && rec.ep) || '';
-        let rt = (rec && rec.rt) || '';
-        let ipEnf = (rec && rec.ipEnf) || '';
-        let ipRo = (rec && rec.ipRo) || '';
-
-        let effectiveDocUrl = docUrl;
-        if (isLocal) {
-          const pwin = el._parentWin;
-          const pcsp = pwin && pwin.__diting_iframeCsp;
-          if (pcsp && pcsp.docUrl && /^https?:/i.test(pcsp.docUrl)) {
-            effectiveDocUrl = pcsp.docUrl;
-          } else if (globalThis.location && /^https?:/i.test(globalThis.location.href || '')) {
-            effectiveDocUrl = globalThis.location.href;
-          }
-          if (pcsp) {
-            if (pcsp.csp) csp = csp ? (csp + ', ' + pcsp.csp) : pcsp.csp;
-            if (pcsp.cspRo) cspRo = cspRo ? (cspRo + ', ' + pcsp.cspRo) : pcsp.cspRo;
-            if (!requiredCsp && pcsp.requiredCsp) requiredCsp = pcsp.requiredCsp;
-            if (!ep && pcsp.ep) ep = pcsp.ep;
-            if (!rt && pcsp.rt) rt = pcsp.rt;
-          } else if (typeof ops.op_csp_get_serialized === 'function') {
-            const topRaw = String(ops.op_csp_get_serialized() || '');
-            if (topRaw) {
-              let topObj = null;
-              try { topObj = JSON.parse(topRaw); } catch (_) {}
-              const tc = topObj && typeof topObj === 'object' ? (topObj.csp || '') : topRaw;
-              const tro = topObj && typeof topObj === 'object' ? (topObj.cspRo || '') : '';
-              if (tc) csp = csp ? (csp + ', ' + tc) : tc;
-              if (tro) cspRo = cspRo ? (cspRo + ', ' + tro) : tro;
-              if (topObj && !ep && topObj.ep) ep = topObj.ep;
-              if (topObj && !rt && topObj.rt) rt = topObj.rt;
-            }
-          }
-          const activeReq = el.__diting_activeRequiredCsp || '';
-          if (activeReq) {
-            csp = csp ? (csp + ', ' + activeReq) : activeReq;
-            if (!requiredCsp) requiredCsp = activeReq;
-          }
-        }
-
-        const metaPolicies = [];
-        const seenMeta = new Set();
-        const pushMeta = (c) => {
-          const t = String(c || '').trim();
-          if (t && !seenMeta.has(t)) { seenMeta.add(t); metaPolicies.push(t); }
-        };
-        if (rec && Array.isArray(rec.rawMetaPolicies)) {
-          for (const mp of rec.rawMetaPolicies) pushMeta(mp);
-        }
-        if (docUrl === 'about:srcdoc' && typeof globalThis.__diting_parseRawMetaCsp === 'function') {
-          const sdRaw = el && el.getAttribute && el.getAttribute('srcdoc');
-          if (sdRaw) {
-            for (const mp of globalThis.__diting_parseRawMetaCsp(sdRaw)) pushMeta(mp);
-          }
-        }
-        const root = doc._root;
-        if (root && typeof root.querySelectorAll === 'function') {
-          const metas = root.querySelectorAll('meta');
-          for (let i = 0; i < metas.length; i++) {
-            const m = metas[i];
-            const he = String((m.getAttribute && m.getAttribute('http-equiv')) || '').trim().toLowerCase();
-            if (he === 'content-security-policy') {
-              pushMeta(m.getAttribute && m.getAttribute('content'));
-            }
-          }
-        }
-
-        const iframeCsp = {
-          docUrl: effectiveDocUrl || docUrl || (globalThis.location && globalThis.location.href) || '',
-          isLocal,
-          csp,
-          cspRo,
-          metaPolicies,
-          requiredCsp,
-          ep,
-          rt,
-          ipEnf,
-          ipRo,
-        };
-        try {
-          Object.defineProperty(doc, '__diting_iframeCsp', { value: iframeCsp, writable: true, configurable: true });
-          Object.defineProperty(win, '__diting_iframeCsp', { value: iframeCsp, writable: true, configurable: true });
-        } catch (_) {
-          doc.__diting_iframeCsp = iframeCsp;
-          win.__diting_iframeCsp = iframeCsp;
-        }
-        // Attach per-iframe `Document` metadata, non-configurable `win.name`,
-        // `win.location` setter, and named-frame getter on parent window.
-        try {
-          if (typeof globalThis.Document === 'function') {
-            const docCtor = (win.Document && win.Document !== globalThis.Document)
-              ? win.Document : Object.create(globalThis.Document);
-            Object.defineProperty(docCtor, '__diting_iframeCsp', { value: iframeCsp, writable: true, configurable: true });
-            Object.defineProperty(docCtor, '__diting_iframeDoc', { value: doc, writable: true, configurable: true });
-            Object.defineProperty(docCtor, '__diting_iframeWin', { value: win, writable: true, configurable: true });
-            Object.defineProperty(docCtor, 'parseHTMLUnsafe', {
-              value: function parseHTMLUnsafe(html) { return globalThis.Document.parseHTMLUnsafe.call(docCtor, html); },
-              writable: true, configurable: true,
-            });
-            if (win.Document !== docCtor) {
-              try { Object.defineProperty(win, 'Document', { value: docCtor, writable: true, configurable: true }); }
-              catch (_) { win.Document = docCtor; }
-            }
-          }
-        } catch (_) {}
-        try {
-          const fname = String((el.getAttribute && el.getAttribute('name')) || '');
-          const nd = Object.getOwnPropertyDescriptor(win, 'name');
-          if (!nd || nd.configurable) {
-            Object.defineProperty(win, 'name', {
-              value: String(win.name || fname), writable: true, enumerable: true, configurable: false,
-            });
-          }
-          const ld = Object.getOwnPropertyDescriptor(win, 'location');
-          if (ld && ld.configurable && 'value' in ld && ld.value && typeof ld.value === 'object') {
-            let locObj = ld.value;
-            Object.defineProperty(win, 'location', {
-              get() { return locObj; },
-              set(v) { if (v && typeof v === 'object' && v._iframeEl) { locObj = v; return; } locObj.href = v; },
-              enumerable: true, configurable: true,
-            });
-          }
-          if (fname) {
-            const pwin = el._parentWin || globalThis;
-            const pd = Object.getOwnPropertyDescriptor(pwin, fname);
-            if (!pd || (pd.configurable && pd.get && pd.get._ditingNamedFrame)) {
-              const g = function() { return el.isConnected ? el.contentWindow : undefined; };
-              g._ditingNamedFrame = true;
-              Object.defineProperty(pwin, fname, { get: g, configurable: true });
-            }
-          }
-        } catch (_) {}
-        // Stamp iframe CSP metadata onto the iframe's native isolated TrustedTypePolicyFactory.
-        try {
-          const ftt = win.trustedTypes;
-          if (ftt && ftt !== globalThis.trustedTypes) {
-            Object.defineProperty(ftt, '__diting_iframeCsp', { value: iframeCsp, writable: true, configurable: true });
-            Object.defineProperty(ftt, '__diting_iframeDoc', { value: doc, writable: true, configurable: true });
-            Object.defineProperty(ftt, '__diting_iframeWin', { value: win, writable: true, configurable: true });
-          }
-        } catch (_) {}
-        if (docUrl && !isLocal && !iframeRespHeaders.has(docUrl)) {
-          iframeRespHeaders.set(docUrl, iframeCsp);
-        }
-
-        const hasPolicies = Boolean(csp || cspRo || metaPolicies.length > 0);
-        if (hasPolicies) {
-          // Wrap iframe `win.eval` to enforce iframe `script-src` / `'unsafe-eval'`.
-          if (typeof win.eval === 'function' && !win.eval.__ditingCspWrapped) {
-            const origIframeEval = win.eval;
-            const wrappedEval = function eval(code) {
-              if (globalThis.__diting_inJsUrlEval) {
-                return origIframeEval.apply(this, arguments);
-              }
-              if (typeof code === 'string') {
-                const evRes = evalIframeCspAction(iframeCsp, doc, win, null, {
-                  kind: 'eval',
-                  isInline: false,
-                  inlineCode: code,
-                });
-                for (const v of evRes.violations) {
-                  queueMicrotask(() => dispatchIframeSpv(doc, win, doc, v));
-                }
-                if (evRes.blocked) {
-                  let cw = win;
-                  try { if (el && el.contentWindow) cw = el.contentWindow; } catch (_) {}
-                  const ErrCtor = (cw && typeof cw.EvalError === 'function') ? cw.EvalError : EvalError;
-                  const err = new ErrCtor("Refused to evaluate a string as JavaScript because 'unsafe-eval' is not an allowed source of script in the following Content Security Policy directive.");
-                  if (ErrCtor && ErrCtor.prototype && Object.getPrototypeOf(err) !== ErrCtor.prototype) Object.setPrototypeOf(err, ErrCtor.prototype);
-                  if (ErrCtor && err.constructor !== ErrCtor) Object.defineProperty(err, 'constructor', { value: ErrCtor, writable: true, configurable: true });
-                  throw err;
-                }
-              }
-              const prevWrapped = globalThis.__diting_inWrappedIframeEval;
-              globalThis.__diting_inWrappedIframeEval = true;
-              try {
-                return origIframeEval.apply(this, arguments);
-              } finally {
-                globalThis.__diting_inWrappedIframeEval = prevWrapped;
-              }
-            };
-            wrappedEval.__ditingCspWrapped = true;
-            try { win.eval = wrappedEval; } catch (_) {}
-          }
-
-          // Wrap iframe `win.WebSocket` to enforce iframe `connect-src`.
-          if (typeof globalThis.WebSocket === 'function' && (!win.WebSocket || !win.WebSocket.__ditingCspWrapped)) {
-            const OrigWS = win.WebSocket || globalThis.WebSocket;
-            const WrappedWS = function WebSocket(url, protocols) {
-              if (!(this instanceof WrappedWS)) {
-                throw new TypeError("Failed to construct 'WebSocket': Please use the 'new' operator.");
-              }
-              let resolved = String(url || '');
-              try {
-                const base = iframeCsp.docUrl || (globalThis.location && globalThis.location.href) || '';
-                resolved = new URL(resolved, base.replace(/^http/i, 'ws')).href;
-              } catch (_) {}
-              const chk = evalIframeCspAction(iframeCsp, doc, win, doc, {
-                kind: 'connect',
-                targetUrl: resolved,
-                isInline: false,
-              });
-              for (const v of chk.violations) {
-                queueMicrotask(() => dispatchIframeSpv(doc, win, doc, v));
-              }
-              if (chk.blocked) {
-                throw new DOMException("Refused to connect to '" + resolved + "' because it violates the document's Content Security Policy.", 'SecurityError');
-              }
-              return arguments.length > 1 ? new OrigWS(url, protocols) : new OrigWS(url);
-            };
-            WrappedWS.prototype = OrigWS.prototype;
-            WrappedWS.CONNECTING = 0; WrappedWS.OPEN = 1; WrappedWS.CLOSING = 2; WrappedWS.CLOSED = 3;
-            WrappedWS.__ditingCspWrapped = true;
-            try { win.WebSocket = WrappedWS; } catch (_) {}
-          }
-
-          // Enforce HTTP CSP `sandbox` without `allow-scripts`.
-          const sandboxBlocks = csp && evalIframeCspAction(iframeCsp, doc, win, doc, { kind: 'sandbox-check' }).blocked;
-          if (sandboxBlocks && root && typeof root.querySelectorAll === 'function') {
-            const scripts = root.querySelectorAll('script');
-            for (let i = 0; i < scripts.length; i++) scripts[i]._ditingIframeScriptStarted = true;
-          }
-
-          // Enforce CSP on parser-inserted `<script>` and `<style>` elements in the iframe.
-          const deferredSpvs = [];
-          const deferredErrs = [];
-          const baseUri = String(
-            (doc.baseURI && /^https?:/i.test(doc.baseURI) ? doc.baseURI : '')
-            || iframeCsp.docUrl
-            || (globalThis.location && globalThis.location.href)
-            || ''
-          );
-          if (!sandboxBlocks && root && typeof root.querySelectorAll === 'function') {
-            const scripts = root.querySelectorAll('script');
-            for (let i = 0; i < scripts.length; i++) {
-              const s = scripts[i];
-              if (s._ditingIframeScriptStarted) continue;
-              const ty = String((s.getAttribute && s.getAttribute('type')) || '').trim().toLowerCase();
-              if (ty && ty !== 'text/javascript' && ty !== 'module' && ty !== 'application/javascript' && ty !== 'application/ecmascript' && ty !== 'importmap') {
-                continue;
-              }
-              const rawSrcAttr = String(
-                (s.getAttribute && s.getAttribute('src'))
-                || (s.getAttribute && s.getAttribute('href'))
-                || (s.getAttributeNS && s.getAttributeNS('http://www.w3.org/1999/xlink', 'href'))
-                || ''
-              );
-              const rawSrcTrimmed = rawSrcAttr.trim();
-              const nonce = String(s.nonce || (s.getAttribute && s.getAttribute('nonce')) || '');
-              const integ = String((s.getAttribute && s.getAttribute('integrity')) || '');
-              if (rawSrcTrimmed) {
-                let resolved = rawSrcTrimmed;
-                try { resolved = new URL(rawSrcTrimmed, baseUri).href; } catch (_) {}
-                const chk = evalIframeCspAction(iframeCsp, doc, win, s, {
-                  kind: 'script',
-                  targetUrl: resolved,
-                  rawSrc: rawSrcAttr,
-                  nonce: nonce,
-                  integrity: integ,
-                  isInline: false,
-                });
-                for (const v of chk.violations) deferredSpvs.push([s, v]);
-                if (chk.blocked) {
-                  s._ditingIframeScriptStarted = true;
-                  deferredErrs.push(s);
-                }
-              } else {
-                const txt = String(s.textContent || '');
-                if (!txt) continue;
-                const chk = evalIframeCspAction(iframeCsp, doc, win, s, {
-                  kind: 'script',
-                  isInline: true,
-                  inlineCode: txt,
-                  nonce: nonce,
-                });
-                for (const v of chk.violations) deferredSpvs.push([s, v]);
-                if (chk.blocked) {
-                  s._ditingIframeScriptStarted = true;
-                }
-              }
-            }
-            const styles = root.querySelectorAll('style');
-            for (let i = 0; i < styles.length; i++) {
-              const st = styles[i];
-              const txt = String(st.textContent || '');
-              if (!txt) continue;
-              const nonce = String(st.nonce || (st.getAttribute && st.getAttribute('nonce')) || '');
-              const chk = evalIframeCspAction(iframeCsp, doc, win, st, {
-                kind: 'style',
-                isInline: true,
-                inlineCode: txt,
-                nonce: nonce,
-              });
-              for (const v of chk.violations) deferredSpvs.push([st, v]);
-              if (chk.blocked) {
-                try { st.textContent = ''; } catch (_) {}
-              }
-            }
-          }
-          for (const [, v] of deferredSpvs) sendIframeNetReport(doc, win, v);
-          if ((deferredSpvs.length > 0 || deferredErrs.length > 0) && typeof doc.addEventListener === 'function') {
-            doc.addEventListener('DOMContentLoaded', function _ditingFlushIframeSpvs() {
-              for (const s of deferredErrs) {
-                try { s.dispatchEvent(new Event('error')); } catch (_) {}
-              }
-              for (const [tgt, v] of deferredSpvs) {
-                dispatchIframeSpv(doc, win, tgt, v);
-              }
-            }, { once: true });
-          }
-        }
-      }
-    } catch (_) {}
-    return origRunSrcdoc.apply(this, arguments);
-  };
-  wrappedRunSrcdoc.__ditingCspWrapped = true;
-  globalThis._runSrcdocScripts = wrappedRunSrcdoc;
-}
-
-function popQueue(map, key) {
-  const q = map.get(key);
-  if (!q || q.length === 0) return null;
-  const item = q.shift();
-  if (q.length === 0) map.delete(key);
-  return item;
-}
-
-function getHeaderCi(hdrs, name) {
-  if (!hdrs || typeof hdrs !== 'object') return '';
-  const low = name.toLowerCase();
-  for (const k of Object.keys(hdrs)) {
-    if (k.toLowerCase() === low) return String(hdrs[k] || '');
-  }
-  return '';
-}
-
-function parseReportingEndpoints(epHdr, baseUrl) {
-  const out = Object.create(null);
-  if (!epHdr) return out;
-  const re = /([!#$%&'*+\-.^_`|~0-9A-Za-z]+)\s*=\s*"([^"]*)"/g;
-  let m;
-  while ((m = re.exec(epHdr)) !== null) {
-    try {
-      out[m[1]] = new URL(m[2], baseUrl).href;
-    } catch (_) {}
-  }
-  return out;
-}
-
-function postJsonReport(epUrl, payloadObj) {
-  try {
-    const u = String(epUrl || '');
-    if (!u) return;
-    const origFetch = globalThis.fetch;
-    if (typeof origFetch !== 'function') return;
-    const body = JSON.stringify(payloadObj);
-    const hdrs = JSON.stringify({ 'Content-Type': 'application/reports+json' });
-    const orig = (globalThis.location && globalThis.location.origin) || '';
-    const p = origOpFetch(u, 'POST', hdrs, body, orig, 'no-cors', 'same-origin', '\0about:client');
-    if (p && typeof p.catch === 'function') p.catch(() => {});
-  } catch (_) {}
-}
-
-function bytesToBase64(bytes) {
-  let bin = '';
-  const chunk = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunk) {
-    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
-  }
-  return btoa(bin);
-}
-
-async function drainStreamIfNeeded(parsed) {
-  if (typeof parsed.streamId !== 'number') return false;
-  const sid = String(parsed.streamId);
-  const chunks = [];
-  let total = 0;
-  while (true) {
-    const raw = await origOpFetch(sid, '__DITING_STREAM_READ', '{}', '', '', '', '', '');
-    let msg;
-    try { msg = JSON.parse(raw); } catch (_) { break; }
-    if (!msg || msg.error || msg.aborted) break;
-    if (msg.bodyBase64) {
-      const u8 = globalThis._base64ToUint8Array
-        ? globalThis._base64ToUint8Array(msg.bodyBase64)
-        : Uint8Array.from(atob(msg.bodyBase64), c => c.charCodeAt(0));
-      chunks.push(u8);
-      total += u8.byteLength;
-    }
-    if (msg.done) break;
-  }
-  const full = new Uint8Array(total);
-  let off = 0;
-  for (const c of chunks) {
-    full.set(c, off);
-    off += c.byteLength;
-  }
-  parsed.bodyBase64 = bytesToBase64(full);
-  try {
-    parsed.body = new TextDecoder().decode(full);
-  } catch (_) {
-    parsed.body = '';
-  }
-  delete parsed.streamId;
-  return true;
-}
-
-function emitIntegrityViolation(docUrl, blockedUrl, dest, reportOnly, endpoints, epHdr) {
-  if (typeof globalThis.__diting_pushIntegrityReport === 'function') {
-    globalThis.__diting_pushIntegrityReport(docUrl, blockedUrl, dest, !!reportOnly);
-  }
-  if (!endpoints || endpoints.length === 0 || !epHdr) return;
-  const epMap = parseReportingEndpoints(epHdr, docUrl);
-  const ua = (globalThis.navigator && globalThis.navigator.userAgent) || '';
-  for (const name of endpoints) {
-    const epUrl = epMap[name];
-    if (!epUrl) continue;
-    postJsonReport(epUrl, [{
-      age: 0,
-      type: 'integrity-violation',
-      url: docUrl,
-      user_agent: ua,
-      body: {
-        documentURL: docUrl,
-        blockedURL: blockedUrl,
-        destination: dest,
-        reportOnly: !!reportOnly,
-      },
-    }]);
-  }
-}
-
-ops.op_fetch_url = function op_fetch_url(url, method, headersJson, body, origin, mode, creds, refPack) {
-  if (method === '__DITING_STREAM_READ' || method === '__DITING_STREAM_ABORT') {
-    return origOpFetch(url, method, headersJson, body, origin, mode, creds, refPack);
-  }
-  const urlStr = String(url || '');
-  const modeStr = String(mode || '');
-  let hdrStr = String(headersJson || '{}');
-  let isScriptDest = hdrStr.includes('"__diting_preload_dest":"script"');
-  let elemMeta = null;
-  let integrity = '';
-  let reqIframeCsp = null;
-
-  if (modeStr === 'navigate') {
-    reqIframeCsp = popQueue(pendingIframeCsp, urlStr);
-    if (reqIframeCsp && reqIframeCsp.requiredCsp) {
-      try {
-        const hObj = JSON.parse(hdrStr || '{}');
-        hObj['Sec-Required-CSP'] = reqIframeCsp.requiredCsp;
-        hdrStr = JSON.stringify(hObj);
-      } catch (_) {}
-    }
-  } else {
-    const fetchInteg = popQueue(pendingFetchInteg, urlStr);
-    if (fetchInteg !== null) {
-      integrity = fetchInteg;
-    } else {
-      elemMeta = popQueue(pendingElemMeta, urlStr);
-      if (elemMeta) {
-        integrity = elemMeta.integrity || '';
-        if (elemMeta.dest === 'script') isScriptDest = true;
-      }
-    }
-  }
-
-  // Per-iframe CSP enforcement for dynamically inserted `<script>` / `<link>` subresources.
-  if (elemMeta && (elemMeta.dest === 'script' || elemMeta.dest === 'style')) {
-    const oDoc = elemMeta.ownerDoc || null;
-    const oWin = elemMeta.ownerWin || null;
-    const iframeCsp = (oDoc && oDoc.__diting_iframeCsp)
-      || (elemMeta.ownerDocUrl ? iframeRespHeaders.get(elemMeta.ownerDocUrl) : null);
-    if (iframeCsp && (iframeCsp.csp || iframeCsp.cspRo || (iframeCsp.metaPolicies && iframeCsp.metaPolicies.length))) {
-      const chk = evalIframeCspAction(iframeCsp, oDoc, oWin, elemMeta.el || oDoc, {
-        kind: elemMeta.dest === 'script' ? 'script-dynamic' : 'style',
-        targetUrl: urlStr,
-        rawSrc: elemMeta.rawSrc || urlStr,
-        nonce: elemMeta.nonce || '',
-        integrity: integrity,
-        isInline: false,
-      });
-      for (const v of chk.violations) {
-        queueMicrotask(() => dispatchIframeSpv(oDoc, oWin, elemMeta.el || oDoc, v));
-      }
-      if (chk.blocked) {
-        return Promise.resolve(JSON.stringify({
-          blocked: true,
-          status: 499,
-          error: 'Blocked by iframe CSP',
-        }));
-      }
-    }
-  }
-
-  // Decode local `data:` and `blob:` subresource URLs (e.g. dynamic `<script>` inside iframes).
-  if (modeStr !== 'navigate' && (urlStr.startsWith('data:') || urlStr.startsWith('blob:'))) {
-    const localResp = decodeLocalDataOrBlob(urlStr);
-    if (localResp) {
-      return Promise.resolve(JSON.stringify(localResp));
-    }
-  }
-
-  // W3C Integrity-Policy pre-fetch enforcement & reporting for <script> and <link rel="stylesheet">.
-  if (elemMeta && (elemMeta.dest === 'script' || elemMeta.dest === 'style')) {
-    let ipEnf = '';
-    let ipRo = '';
-    let epHdr = '';
-    let docUrl = elemMeta.ownerDocUrl || (globalThis.location && globalThis.location.href) || '';
-    const oDocIp = elemMeta.ownerDoc || null;
-    const iframeMeta = (oDocIp && oDocIp.__diting_iframeCsp)
-      || (elemMeta.ownerDocUrl ? iframeRespHeaders.get(elemMeta.ownerDocUrl) : null);
-    if (iframeMeta) {
-      ipEnf = iframeMeta.ipEnf || '';
-      ipRo = iframeMeta.ipRo || '';
-      epHdr = iframeMeta.ep || '';
-      docUrl = iframeMeta.docUrl || docUrl;
-    } else if (typeof ops.op_csp_doc_report_only_check === 'function') {
-      const docIpRaw = ops.op_csp_doc_report_only_check('__doc_integrity_policy__', '');
-      if (docIpRaw) {
-        try {
-          const d = JSON.parse(docIpRaw);
-          ipEnf = d.enforce || '';
-          ipRo = d.reportOnly || '';
-          epHdr = d.ep || '';
-          if (d.docUrl) docUrl = d.docUrl;
-        } catch (_) {}
-      }
-    }
-    if ((ipEnf || ipRo) && typeof ops.op_csp_check_policy === 'function') {
-      const resRaw = ops.op_csp_check_policy(
-        JSON.stringify({
-          enforce: ipEnf,
-          reportOnly: ipRo,
-          dest: elemMeta.dest,
-          url: urlStr,
-          hasCors: !!elemMeta.hasCors,
-          integrity: integrity,
-        }),
-        '',
-        '__integrity_policy_check__',
-        ''
-      );
-      if (resRaw) {
-        try {
-          const res = JSON.parse(resRaw);
-          if (res.enfViolated) {
-            emitIntegrityViolation(docUrl, urlStr, elemMeta.dest, false, res.enfEndpoints, epHdr);
-          }
-          if (res.roViolated) {
-            emitIntegrityViolation(docUrl, urlStr, elemMeta.dest, true, res.roEndpoints, epHdr);
-          }
-          if (res.blocked) {
-            return Promise.resolve(JSON.stringify({
-              blocked: true,
-              status: 499,
-              error: 'Blocked by Integrity-Policy',
-            }));
-          }
-        } catch (_) {}
-      }
-    }
-  }
-
-  // Inject RFC 9421 Accept-Signature request header when integrity contains ed25519 keys.
-  // Per WICG Signature-based SRI, Accept-Signature is appended after CORS preflight and
-  // must NOT itself trigger a CORS preflight on simple cross-origin GET requests.
-  let wireMode = mode;
-  let verifyManualCors = false;
-  let pageOriginStr = String(origin || (globalThis.location && globalThis.location.origin) || '');
-  let credsStr = String(creds || 'same-origin');
-  const integrityHasEd25519 = !!integrity && /ed25519-/i.test(integrity);
-  if (integrityHasEd25519 && typeof ops.op_csp_check_policy === 'function') {
-    const acceptSig = ops.op_csp_check_policy(integrity, '', '__sri_accept_signature__', '');
-    if (acceptSig) {
-      try {
-        const hObj = JSON.parse(hdrStr || '{}');
-        const userKeys = Object.keys(hObj).filter(k => !k.startsWith('__diting_') && k.toLowerCase() !== 'origin');
-        let hasExisting = false;
-        for (const k of Object.keys(hObj)) {
-          if (k.toLowerCase() === 'accept-signature') { hasExisting = true; break; }
-        }
-        if (!hasExisting) {
-          hObj['Accept-Signature'] = acceptSig;
-          let isCross = false;
-          try {
-            const targetOrigin = new URL(urlStr, (globalThis.location && globalThis.location.href) || undefined).origin;
-            if (pageOriginStr && targetOrigin && targetOrigin !== pageOriginStr) isCross = true;
-          } catch (_) {}
-          if (isCross && modeStr === 'cors' && String(method || 'GET').toUpperCase() === 'GET' && userKeys.length === 0) {
-            if (pageOriginStr && !Object.keys(hObj).some(k => k.toLowerCase() === 'origin')) {
-              hObj['Origin'] = pageOriginStr;
-            }
-            wireMode = 'no-cors';
-            verifyManualCors = true;
-          }
-          hdrStr = JSON.stringify(hObj);
-        }
-      } catch (_) {}
-    }
-  }
-
-  const p = origOpFetch(url, method, hdrStr, body, origin, wireMode, creds, refPack);
-  if (!p || typeof p.then !== 'function') return p;
-
-  return p.then(async (raw) => {
-    if (typeof raw !== 'string' || !raw) return raw;
-    const bodyPos = raw.indexOf(',"body":');
-    const hdrPos = bodyPos > 0 ? raw.indexOf('"headers":') : -1;
-    const scanSlice = (bodyPos > 0 && hdrPos >= 0 && hdrPos < bodyPos) ? raw.slice(0, bodyPos) : raw;
-    const hasDigestOrSig = /unencoded-digest|signature-input/i.test(scanSlice);
-    const hasRedirect = scanSlice.includes('"redirected":true');
-    let secFlags = 0;
-    if (typeof ops.op_csp_doc_report_only_check === 'function') {
-      const fRaw = ops.op_csp_doc_report_only_check('__doc_sec_flags__', '');
-      if (fRaw) secFlags = Number(fRaw) | 0;
-    } else if (typeof ops.op_csp_get_serialized === 'function' && ops.op_csp_get_serialized()) {
-      secFlags = 3;
-    }
-    const docHasCsp = (secFlags & 1) !== 0;
-    const docHasReportHash = (secFlags & 2) !== 0;
-    const scriptNeedsOpaqueSri = isScriptDest && !!integrity && !!(elemMeta && !elemMeta.hasCors);
-    const needsInspect = verifyManualCors || modeStr === 'navigate' || integrityHasEd25519 || scriptNeedsOpaqueSri || (isScriptDest && docHasReportHash) || hasDigestOrSig || (hasRedirect && docHasCsp);
-    if (!needsInspect) return raw;
-
-    let parsed;
-    try { parsed = JSON.parse(raw); } catch (_) { return raw; }
-    if (!parsed || typeof parsed !== 'object') return raw;
-
-    // Post-redirect CSP checks run BEFORE CORS blocking (Fetch / CSP3 §4.2).
-    // Check EVERY hop in `parsed.redirect_chain` (catches A -> B -> A swap-origin redirects).
-    const finRedirUrl = parsed.final_url || parsed.url || '';
-    const isWindowRealm = typeof globalThis.document === 'object' && globalThis.document !== null;
-    if (isWindowRealm && parsed.redirected && docHasCsp
-        && !hdrStr.includes('application/csp-report') && !hdrStr.includes('application/reports+json')
-        && typeof ops.op_csp_check_element === 'function') {
-      const rawChain = Array.isArray(parsed.redirect_chain) ? parsed.redirect_chain : [];
-      const hops = rawChain.length > 0
-        ? rawChain.filter((u, idx) => u && !(idx === 0 && u === urlStr))
-        : (finRedirUrl && finRedirUrl !== urlStr ? [finRedirUrl] : []);
-      if (finRedirUrl && finRedirUrl !== urlStr && !hops.includes(finRedirUrl)) hops.push(finRedirUrl);
-      const redirKind = modeStr === 'navigate'
-        ? 'frame:redirect'
-        : (elemMeta && elemMeta.dest === 'img'
-            ? 'img:redirect'
-            : (elemMeta && elemMeta.dest === 'style'
-                ? 'style:redirect'
-                : (((elemMeta && elemMeta.dest === 'script') || isScriptDest)
-                    ? 'script:redirect'
-                    : 'connect:redirect')));
-      if (redirKind && hops.length > 0) {
-        const extraArg = redirKind === 'frame:redirect' ? '' : ('__orig_url__' + urlStr);
-        let okRedir = true;
-        for (let hi = 0; hi < hops.length; hi++) {
-          const hopUrl = String(hops[hi] || '');
-          if (!hopUrl) continue;
-          if (!ops.op_csp_check_element(redirKind, hopUrl, extraArg)) {
-            okRedir = false;
-            break;
-          }
-        }
-        if (typeof globalThis.__diting_flushCspViolations === 'function') {
-          globalThis.__diting_flushCspViolations();
-        }
-        if (!okRedir) {
-          if (modeStr === 'navigate') {
-            const blkUrl = 'https://csp-blocked-' + (++blockedFrameSeq) + '.invalid/';
-            return JSON.stringify({ status: 200, url: blkUrl, final_url: blkUrl, headers: { 'content-type': 'text/html' }, body: '' });
-          }
-          return JSON.stringify({ blocked: true, status: 499, error: 'Blocked redirected fetch by Content-Security-Policy' });
-        }
-      }
-    }
-
-    if (parsed.blocked || parsed.corsBlocked) return raw;
-    let modified = false;
-
-    if (verifyManualCors) {
-      const chdrs = parsed.headers || {};
-      const acao = getHeaderCi(chdrs, 'access-control-allow-origin').trim();
-      const acac = getHeaderCi(chdrs, 'access-control-allow-credentials').trim();
-      const credInc = credsStr === 'include';
-      const corsOk = credInc
-        ? (acao === pageOriginStr && acac === 'true')
-        : (acao === '*' || (pageOriginStr && acao === pageOriginStr));
-      if (!corsOk) {
-        return JSON.stringify({
-          blocked: true,
-          status: 499,
-          error: 'CORS check failed for Accept-Signature request',
-        });
-      }
-      parsed.isOpaqueNoCors = false;
-      parsed.corsTainted = false;
-      modified = true;
-    }
-
-    if (modeStr === 'navigate') {
-      const hdrs = parsed.headers || {};
-      const finUrl = parsed.final_url || parsed.url || urlStr;
-      const rec = {
-        docUrl: finUrl,
-        csp: getHeaderCi(hdrs, 'content-security-policy'),
-        cspRo: getHeaderCi(hdrs, 'content-security-policy-report-only'),
-        ep: getHeaderCi(hdrs, 'reporting-endpoints'),
-        rt: getHeaderCi(hdrs, 'report-to'),
-        ipEnf: getHeaderCi(hdrs, 'integrity-policy'),
-        ipRo: getHeaderCi(hdrs, 'integrity-policy-report-only'),
-        allowCspFrom: getHeaderCi(hdrs, 'allow-csp-from'),
-        rawMetaPolicies: (typeof globalThis.__diting_parseRawMetaCsp === 'function' && typeof parsed.body === 'string')
-          ? globalThis.__diting_parseRawMetaCsp(parsed.body)
-          : [],
-      };
-      if (iframeRespHeaders.size >= 256) iframeRespHeaders.clear();
-      iframeRespHeaders.set(finUrl, rec);
-      if (urlStr !== finUrl) iframeRespHeaders.set(urlStr, rec);
-
-      if (reqIframeCsp && reqIframeCsp.requiredCsp && typeof ops.op_csp_check_policy === 'function') {
-        const subOk = ops.op_csp_check_policy(
-          JSON.stringify({
-            requiredCsp: reqIframeCsp.requiredCsp,
-            returnedCsp: rec.csp,
-            allowCspFrom: rec.allowCspFrom,
-            embedderOrigin: reqIframeCsp.embedderOrigin || '',
-            targetUrl: finUrl,
-          }),
-          '',
-          '__csp_embedded_check__',
-          ''
-        );
-        if (subOk === 'BLOCK') {
-          const blkUrl = 'https://csp-blocked-' + (++blockedFrameSeq) + '.invalid/';
-          return JSON.stringify({ status: 200, url: blkUrl, final_url: blkUrl, headers: { 'content-type': 'text/html' }, body: '' });
-        }
-        rec.requiredCsp = reqIframeCsp.requiredCsp;
-        if (subOk === 'ENFORCE_REQUIRED') {
-          rec.csp = rec.csp
-            ? (rec.csp + ', ' + reqIframeCsp.requiredCsp)
-            : reqIframeCsp.requiredCsp;
-        }
-      }
-      return modified ? JSON.stringify(parsed) : raw;
-    }
-
-    const status = typeof parsed.status === 'number' ? parsed.status : 0;
-    const hdrs = parsed.headers || {};
-    const respHasDigestOrSig = Boolean(
-      getHeaderCi(hdrs, 'unencoded-digest') || getHeaderCi(hdrs, 'signature-input')
-    );
-
-    if (respHasDigestOrSig || integrityHasEd25519) {
-      if (typeof parsed.streamId === 'number') {
-        if (await drainStreamIfNeeded(parsed)) modified = true;
-      }
-      const isOpaque = Boolean(parsed.isOpaqueNoCors)
-        || (Boolean(parsed.corsTainted) && modeStr === 'no-cors')
-        || (Boolean(parsed.corsTainted) && elemMeta && !elemMeta.hasCors);
-      const needBodyForDigest = Boolean(getHeaderCi(hdrs, 'unencoded-digest'));
-      if (typeof ops.op_csp_check_policy === 'function') {
-        const sriErr = ops.op_csp_check_policy(
-          JSON.stringify({
-            headers: hdrs,
-            bodyBase64: needBodyForDigest ? (parsed.bodyBase64 || '') : '',
-            body: needBodyForDigest ? (parsed.body || '') : '',
-            status: status,
-            url: parsed.final_url || parsed.url || urlStr,
-            integrity: integrity,
-            isCorsOrSameOrigin: !isOpaque,
-          }),
-          '',
-          '__sri_check_response__',
-          ''
-        );
-        if (sriErr) return JSON.stringify({ blocked: true, status: 499, error: sriErr });
-      }
-    }
-
-    // Dynamic <script> with unknown-algorithm-only integrity on no-cors cross-origin:
-    // per W3C SRI §3.5, unknown algorithms do not fail opaque responses.
-    if (isScriptDest && integrity && parsed.corsTainted && elemMeta && !elemMeta.hasCors) {
-      if (typeof ops.op_csp_check_policy === 'function'
-          && !ops.op_csp_check_policy(integrity, '', '__sri_has_valid_metadata__', '')) {
-        parsed.corsTainted = false;
-        modified = true;
-      }
-    }
-
-    // CSP3 `'report-sha256'` / `'report-sha384'` / `'report-sha512'` (`csp-hash` reports)
-    if (isScriptDest && docHasReportHash && status >= 200 && status <= 299
-        && typeof ops.op_csp_doc_report_only_check === 'function') {
-      const isOpaque = Boolean(parsed.isOpaqueNoCors)
-        || (Boolean(parsed.corsTainted) && modeStr === 'no-cors')
-        || (Boolean(parsed.corsTainted) && elemMeta && !elemMeta.hasCors);
-      let sriPasses = true;
-      const trimInteg = integrity ? integrity.trim() : '';
-      if (trimInteg) {
-        if (isOpaque && typeof ops.op_csp_check_policy === 'function'
-            && ops.op_csp_check_policy(trimInteg, '', '__sri_has_valid_metadata__', '')) {
-          sriPasses = false;
-        } else if (typeof ops.op_sri_verify === 'function') {
-          const payload = parsed.bodyBase64 || parsed.body || '';
-          const isB64 = Boolean(parsed.bodyBase64);
-          if (!ops.op_sri_verify(payload, isB64, trimInteg)) {
-            sriPasses = false;
-          }
-        }
-      }
-      if (sriPasses) {
-        const rhRaw = ops.op_csp_doc_report_only_check(
-          '__doc_report_hash__',
-          JSON.stringify({
-            url: parsed.final_url || parsed.url || urlStr,
-            bodyBase64: parsed.bodyBase64 || '',
-            body: parsed.body || '',
-            isOpaque: isOpaque,
-          })
-        );
-        if (rhRaw) {
-          try {
-            const posts = JSON.parse(rhRaw);
-            const ua = (globalThis.navigator && globalThis.navigator.userAgent) || '';
-            for (const item of posts) {
-              postJsonReport(item.endpoint, [{
-                age: 0, type: 'csp-hash', url: item.docUrl, user_agent: ua,
-                body: { documentURL: item.docUrl, subresourceURL: item.subresourceUrl, hash: item.hash, type: 'subresource', destination: 'script' },
-              }]);
-            }
-          } catch (_) {}
-        }
-      }
-    }
-
-    return modified ? JSON.stringify(parsed) : raw;
-  });
+use fetch_async::{
+    blocked_resp_json, cb_drain_stream_step, cb_fetch_post_resp, cb_prefetch_blocked_or_err,
+    cb_prefetch_fetch_then, decode_local_data_or_blob_json, emit_integrity_violation,
+    IntegrityViol, CTX_CREDS, CTX_ELEM_META, CTX_FLAGS, CTX_HDR_STR, CTX_IFRAME_HDRS,
+    CTX_INTEGRITY, CTX_MODE, CTX_OPS, CTX_ORIG_FETCH, CTX_PAGE_ORIGIN, CTX_REQ_IFRAME_CSP, CTX_URL,
+    FLAG_INTEGRITY_HAS_ED25519, FLAG_IS_SCRIPT_DEST, FLAG_VERIFY_MANUAL_CORS,
 };
-"#;
+pub(super) use fetch_async::{
+    cb_op_fetch_url_sync_wrap, cb_parse_raw_meta_csp, cb_scan_prefetch_subtree,
+    extract_raw_meta_csp,
+};
 
-const HOOK_BLOBS: [(&str, &str); 2] = [
-    (PRIV_BAKED_OPS_FETCH_HOOK, OPS_FETCH_HOOK_JS),
-    (
-        PRIV_BAKED_EXTRA_CSP_HOOK,
-        super::iframe_csp::EXTRA_CSP_DOM_HOOK_JS,
-    ),
+const PRIV_OPS_FETCH_HOOKED: &str = "diting:ops_fetch_sec_hooked";
+
+pub(super) const FETCH_HOOK_REFS: [RawCb; 10] = [
+    cb_fetch_sec_wrap,
+    cb_op_fetch_url_wrap,
+    cb_fetch_post_resp,
+    cb_drain_stream_step,
+    cb_parse_raw_meta_csp,
+    cb_op_fetch_url_sync_wrap,
+    cb_prefetch_blocked_or_err,
+    cb_prefetch_fetch_then,
+    cb_scan_prefetch_subtree,
+    cb_eval_iframe_csp_action,
 ];
 
-/// Pre-compile the fetch/CSP hook installers into snapshot-serializable private
-/// functions on `global` so live realms call them with zero `Script::compile`.
-pub(crate) fn bake_ops_fetch_hooks(
+// ============================================================================
+// Shared pure-Rust / V8 helpers (reused by `csp_iframe_d2`, `csp_dom_hook_d2`,
+// and `csp_fetch_hook_async_d2`)
+// ============================================================================
+
+pub(super) fn mk_rt_fn<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    cb: RawCb,
+    data: Local<'s, v8::Value>,
+    len: i32,
+) -> Option<Local<'s, v8::Function>> {
+    v8::Function::builder_raw(cb)
+        .data(data)
+        .length(len)
+        .constructor_behavior(v8::ConstructorBehavior::Throw)
+        .build(scope)
+}
+
+pub(super) fn def_hidden_ro(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    obj: Local<'_, v8::Object>,
+    name: &str,
+    val: Local<'_, v8::Value>,
 ) {
-    v8::tc_scope!(let tc, scope);
-    for (priv_name, src) in HOOK_BLOBS {
-        if get_priv(tc, global, priv_name).and_then(as_fn).is_some() {
-            continue;
-        }
-        let code = v8_str(tc, &format!("(function(){{\n{src}\n}})"));
-        if let Some(f) = v8::Script::compile(tc, code, None)
-            .and_then(|s| s.run(tc))
-            .and_then(as_fn)
-        {
-            set_priv(tc, global, priv_name, f.into());
-        }
-        if tc.has_caught() {
-            tc.reset();
+    let k = v8_str(scope, name);
+    let _ = obj.define_own_property(
+        scope,
+        k.into(),
+        val,
+        PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_ENUM,
+    );
+}
+
+pub(super) fn def_hidden_rw(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<'_, v8::Object>,
+    name: &str,
+    val: Local<'_, v8::Value>,
+) {
+    let k = v8_str(scope, name);
+    let _ = obj.define_own_property(scope, k.into(), val, PropertyAttribute::DONT_ENUM);
+}
+
+pub(super) fn val_or_empty_str(
+    scope: &mut v8::PinScope<'_, '_>,
+    val: Local<'_, v8::Value>,
+) -> String {
+    if !val.boolean_value(scope) {
+        return String::new();
+    }
+    val.to_string(scope)
+        .map(|s| s.to_rust_string_lossy(scope))
+        .unwrap_or_default()
+}
+
+pub(super) fn truthy_str(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<'_, v8::Object>,
+    key: &str,
+) -> String {
+    get_prop(scope, obj, key)
+        .map(|v| val_or_empty_str(scope, v))
+        .unwrap_or_default()
+}
+
+pub(super) fn elem_attr_str(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+    name: &str,
+) -> String {
+    let k = v8_str(scope, name);
+    call_method(scope, el, "getAttribute", &[k.into()])
+        .map(|v| val_or_empty_str(scope, v))
+        .unwrap_or_default()
+}
+
+pub(super) fn elem_has_attr(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+    name: &str,
+) -> bool {
+    let k = v8_str(scope, name);
+    call_method(scope, el, "hasAttribute", &[k.into()]).is_some_and(|v| v.boolean_value(scope))
+}
+
+pub(super) fn elem_tag_lower(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+) -> String {
+    let ln = truthy_str(scope, el, "localName");
+    if !ln.is_empty() {
+        ln.to_ascii_lowercase()
+    } else {
+        truthy_str(scope, el, "tagName").to_ascii_lowercase()
+    }
+}
+
+pub(super) fn nonce_of(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> String {
+    let n = truthy_str(scope, el, "nonce");
+    if !n.is_empty() {
+        n
+    } else {
+        elem_attr_str(scope, el, "nonce")
+    }
+}
+
+pub(super) fn qsa_objs<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    root: Local<'_, v8::Object>,
+    sel: &str,
+) -> Vec<Local<'s, v8::Object>> {
+    let sv = v8_str(scope, sel);
+    let Some(nl) = call_method(scope, root, "querySelectorAll", &[sv.into()]).and_then(as_obj)
+    else {
+        return Vec::new();
+    };
+    let len = prop_u32(scope, nl, "length").unwrap_or(0);
+    let mut out = Vec::with_capacity(len as usize);
+    for i in 0..len {
+        if let Some(el) = nl.get_index(scope, i).and_then(as_obj) {
+            out.push(el);
         }
     }
+    out
+}
+
+pub(super) fn parse_json_obj<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    raw: &str,
+) -> Option<Local<'s, v8::Object>> {
+    v8::tc_scope!(let tc, scope);
+    let s = v8_str(tc, raw);
+    let parsed = v8::json::parse(tc, s).and_then(as_obj);
+    if tc.has_caught() {
+        tc.reset();
+        None
+    } else {
+        parsed
+    }
+}
+
+pub(super) fn op_check_el(
+    scope: &mut v8::PinScope<'_, '_>,
+    ops: Local<'_, v8::Object>,
+    kind: &str,
+    url: &str,
+    extra: &str,
+) -> bool {
+    let (kv, uv, ev) = (
+        v8_str(scope, kind),
+        v8_str(scope, url),
+        v8_str(scope, extra),
+    );
+    call_method(
+        scope,
+        ops,
+        "op_csp_check_element",
+        &[kv.into(), uv.into(), ev.into()],
+    )
+    .is_some_and(|v| v.boolean_value(scope))
+}
+
+pub(super) fn call_policy_op(
+    scope: &mut v8::PinScope<'_, '_>,
+    ops: Local<'_, v8::Object>,
+    arg0: Local<'_, v8::Value>,
+    kind: &str,
+) -> Option<String> {
+    let chk = prop_fn(scope, ops, "op_csp_check_policy")?;
+    let (emp, kv) = (v8_str(scope, ""), v8_str(scope, kind));
+    chk.call(
+        scope,
+        ops.into(),
+        &[arg0, emp.into(), kv.into(), emp.into()],
+    )
+    .filter(|v| v.boolean_value(scope))
+    .and_then(|v| v.to_string(scope))
+    .map(|s| s.to_rust_string_lossy(scope))
+}
+
+pub(super) fn dispatch_simple_event(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    ev_type: &str,
+) {
+    v8::tc_scope!(let tc, scope);
+    if let Some(ctor) = prop_fn(tc, global, "Event") {
+        let ty = v8_str(tc, ev_type);
+        if let Some(ev) = ctor.new_instance(tc, &[ty.into()]) {
+            let _ = call_method(tc, el, "dispatchEvent", &[ev.into()]);
+        }
+    }
+    if tc.has_caught() {
+        tc.reset();
+    }
+}
+
+pub(super) fn is_http_url(s: &str) -> bool {
+    (s.len() >= 5 && s.as_bytes()[..5].eq_ignore_ascii_case(b"http:"))
+        || (s.len() >= 6 && s.as_bytes()[..6].eq_ignore_ascii_case(b"https:"))
+}
+
+pub(super) fn resolve_url_str(raw: &str, base: &str) -> String {
+    if !base.is_empty() {
+        if let Ok(u) = url::Url::parse(base).and_then(|b| b.join(raw)) {
+            return u.to_string();
+        }
+    }
+    url::Url::parse(raw)
+        .map(|u| u.to_string())
+        .unwrap_or_else(|_| raw.to_string())
+}
+
+pub(super) fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let (hb, nb) = (haystack.as_bytes(), needle.as_bytes());
+    nb.is_empty()
+        || (hb.len() >= nb.len() && hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb)))
+}
+
+pub(super) fn get_header_ci(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    hdrs: Local<'_, v8::Object>,
+    name: &str,
+) -> String {
+    let Some(keys) = prop_obj(scope, global, "Object")
+        .and_then(|oc| call_method(scope, oc, "keys", &[hdrs.into()]))
+        .and_then(as_arr)
+    else {
+        return String::new();
+    };
+    for i in 0..keys.length() {
+        if let Some(kv) = keys.get_index(scope, i) {
+            if kv.to_rust_string_lossy(scope).eq_ignore_ascii_case(name) {
+                return hdrs
+                    .get(scope, kv)
+                    .map(|v| val_or_empty_str(scope, v))
+                    .unwrap_or_default();
+            }
+        }
+    }
+    String::new()
+}
+
+fn is_rfc8941_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+pub(super) fn parse_reporting_endpoints(ep_hdr: &str, base_url: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let bytes = ep_hdr.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        if !is_rfc8941_tchar(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < len && is_rfc8941_tchar(bytes[i]) {
+            i += 1;
+        }
+        let name = &ep_hdr[start..i];
+        let mut j = i;
+        while j < len && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j < len && bytes[j] == b'=' {
+            j += 1;
+            while j < len && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < len && bytes[j] == b'"' {
+                j += 1;
+                let vstart = j;
+                while j < len && bytes[j] != b'"' {
+                    j += 1;
+                }
+                if j < len && bytes[j] == b'"' {
+                    let raw_u = &ep_hdr[vstart..j];
+                    let resolved = url::Url::parse(raw_u)
+                        .ok()
+                        .or_else(|| {
+                            url::Url::parse(base_url)
+                                .ok()
+                                .and_then(|b| b.join(raw_u).ok())
+                        })
+                        .map(|u| u.to_string());
+                    if let Some(u) = resolved {
+                        out.insert(name.to_string(), u);
+                    }
+                    i = j + 1;
+                }
+            }
+        }
+    }
+    out
+}
+
+pub(super) struct SimpleFetchReq<'a> {
+    pub(super) url: &'a str,
+    pub(super) method: &'a str,
+    pub(super) hdrs: &'a str,
+    pub(super) mode: &'a str,
+}
+
+pub(super) fn call_orig_fetch_simple<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    orig_op: Local<'_, v8::Function>,
+    req: &SimpleFetchReq<'_>,
+    body: Local<'_, v8::Value>,
+) -> Option<Local<'s, v8::Value>> {
+    let orig = prop_obj(scope, global, "location")
+        .map(|l| truthy_str(scope, l, "origin"))
+        .unwrap_or_default();
+    let (uv, mv, hv, ov, mdv, cv, rp) = (
+        v8_str(scope, req.url),
+        v8_str(scope, req.method),
+        v8_str(scope, req.hdrs),
+        v8_str(scope, &orig),
+        v8_str(scope, req.mode),
+        v8_str(scope, "same-origin"),
+        v8_str(scope, "\0about:client"),
+    );
+    orig_op.call(
+        scope,
+        v8::undefined(scope).into(),
+        &[
+            uv.into(),
+            mv.into(),
+            hv.into(),
+            body,
+            ov.into(),
+            mdv.into(),
+            cv.into(),
+            rp.into(),
+        ],
+    )
+}
+
+pub(super) fn post_json_report(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    ep_url: &str,
+    payload_val: Local<'_, v8::Value>,
+) {
+    if ep_url.is_empty() {
+        return;
+    }
+    v8::tc_scope!(let tc, scope);
+    if prop_fn(tc, global, "fetch").is_none() {
+        return;
+    }
+    let Some(orig_op) = prop_fn(tc, global, "__diting_origOpFetch") else {
+        return;
+    };
+    if let Some(body) = v8::json::stringify(tc, payload_val) {
+        let req = SimpleFetchReq {
+            url: ep_url,
+            method: "POST",
+            hdrs: r#"{"Content-Type":"application/reports+json"}"#,
+            mode: "no-cors",
+        };
+        if let Some(p) =
+            call_orig_fetch_simple(tc, global, orig_op, &req, body.into()).and_then(as_obj)
+        {
+            let undef: Local<v8::Value> = v8::undefined(tc).into();
+            if let Some(noop) = mk_rt_fn(tc, cb_noop, undef, 0) {
+                let _ = call_method(tc, p, "catch", &[noop.into()]);
+            }
+        }
+    }
+    if tc.has_caught() {
+        tc.reset();
+    }
+}
+
+fn pop_map_queue<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    map: Local<'_, v8::Map>,
+    key: &str,
+) -> Option<Local<'s, v8::Value>> {
+    let kv = v8_str(scope, key);
+    let q = map.get(scope, kv.into()).and_then(as_arr)?;
+    if q.length() == 0 {
+        return None;
+    }
+    let item = call_method(scope, q.into(), "shift", &[])?;
+    if q.length() == 0 {
+        let _ = map.delete(scope, kv.into());
+    }
+    Some(item)
+}
+
+fn ensure_global_map<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    name: &str,
+) -> Local<'s, v8::Map> {
+    if let Some(m) = prop_map(scope, global, name) {
+        return m;
+    }
+    let m = v8::Map::new(scope);
+    def_hidden_ro(scope, global, name, m.into());
+    m
+}
+
+// ============================================================================
+// Native `ops.op_fetch_url` security wrapper
+// ============================================================================
+
+// `hook_cfg`: [0] ops, [1] orig_fetch_raw, [2] pendingFetchInteg,
+//             [3] pendingElemMeta, [4] iframeRespHeaders, [5] pendingIframeCsp
+webidl_cb!(fn cb_op_fetch_url_wrap(scope, global, args, mut rv) {
+    let Some(cfg) = as_arr(args.data()) else {
+        return;
+    };
+    let (
+        Some(ops),
+        Some(orig_fetch),
+        Some(pending_fetch_integ),
+        Some(pending_elem_meta),
+        Some(iframe_resp_headers),
+        Some(pending_iframe_csp),
+    ) = (
+        idx_obj(scope, cfg, 0),
+        idx_fn(scope, cfg, 1),
+        idx_map(scope, cfg, 2),
+        idx_map(scope, cfg, 3),
+        idx_map(scope, cfg, 4),
+        idx_map(scope, cfg, 5),
+    )
+    else {
+        return;
+    };
+
+    let (url_arg, method_arg, hdr_arg, body_arg) =
+        (args.get(0), args.get(1), args.get(2), args.get(3));
+    let (origin_arg, mode_arg, creds_arg, ref_pack_arg) =
+        (args.get(4), args.get(5), args.get(6), args.get(7));
+
+    if method_arg.is_string() {
+        let ms = method_arg.to_rust_string_lossy(scope);
+        if ms == "__DITING_STREAM_READ" || ms == "__DITING_STREAM_ABORT" {
+            if let Some(res) = orig_fetch.call(
+                scope,
+                ops.into(),
+                &[url_arg, method_arg, hdr_arg, body_arg, origin_arg, mode_arg, creds_arg, ref_pack_arg],
+            ) {
+                rv.set(res);
+            }
+            return;
+        }
+    }
+
+    let url_str = val_or_empty_str(scope, url_arg);
+    let mode_str = val_or_empty_str(scope, mode_arg);
+    let mut hdr_str = {
+        let s = val_or_empty_str(scope, hdr_arg);
+        if s.is_empty() { "{}".to_string() } else { s }
+    };
+    let mut is_script_dest = hdr_str.contains("\"__diting_preload_dest\":\"script\"");
+    let mut elem_meta: Option<Local<v8::Object>> = None;
+    let mut integrity = String::new();
+    let mut req_iframe_csp: Option<Local<v8::Object>> = None;
+
+    if mode_str == "navigate" {
+        req_iframe_csp = pop_map_queue(scope, pending_iframe_csp, &url_str).and_then(as_obj);
+        if let Some(ric) = req_iframe_csp {
+            let req_csp = truthy_str(scope, ric, "requiredCsp");
+            if !req_csp.is_empty() {
+                if let Some(hobj) = parse_json_obj(scope, &hdr_str) {
+                    set_prop_str(scope, hobj, "Sec-Required-CSP", &req_csp);
+                    if let Some(s) = v8::json::stringify(scope, hobj.into()) {
+                        hdr_str = s.to_rust_string_lossy(scope);
+                    }
+                }
+            }
+        }
+    } else if let Some(fi) = pop_map_queue(scope, pending_fetch_integ, &url_str) {
+        integrity = val_or_empty_str(scope, fi);
+    } else if let Some(em) = pop_map_queue(scope, pending_elem_meta, &url_str).and_then(as_obj) {
+        integrity = truthy_str(scope, em, "integrity");
+        if truthy_str(scope, em, "dest") == "script" {
+            is_script_dest = true;
+        }
+        elem_meta = Some(em);
+    }
+
+    let em_dest = elem_meta.map(|em| truthy_str(scope, em, "dest")).unwrap_or_default();
+    let is_script_or_style = em_dest == "script" || em_dest == "style";
+
+    // Per-iframe CSP enforcement for dynamically inserted `<script>` / `<link>` subresources.
+    if let Some(em) = elem_meta.filter(|_| is_script_or_style) {
+        let (o_doc, o_win) = (prop_obj(scope, em, "ownerDoc"), prop_obj(scope, em, "ownerWin"));
+        let o_doc_url = truthy_str(scope, em, "ownerDocUrl");
+        let iframe_csp = o_doc
+            .and_then(|d| prop_obj(scope, d, "__diting_iframeCsp"))
+            .or_else(|| {
+                if o_doc_url.is_empty() {
+                    return None;
+                }
+                let k = v8_str(scope, &o_doc_url);
+                iframe_resp_headers.get(scope, k.into()).and_then(as_obj)
+            });
+        if let Some(ic) = iframe_csp {
+            let has_ic = !truthy_str(scope, ic, "csp").is_empty()
+                || !truthy_str(scope, ic, "cspRo").is_empty()
+                || prop_arr(scope, ic, "metaPolicies").is_some_and(|a| a.length() > 0);
+            if has_ic {
+                let raw_src = {
+                    let r = truthy_str(scope, em, "rawSrc");
+                    if !r.is_empty() { r } else { url_str.clone() }
+                };
+                let payload = v8::Object::new(scope);
+                set_prop_str(scope, payload, "kind", if em_dest == "script" { "script-dynamic" } else { "style" });
+                set_prop_str(scope, payload, "targetUrl", &url_str);
+                set_prop_str(scope, payload, "rawSrc", &raw_src);
+                let em_nonce = truthy_str(scope, em, "nonce");
+                set_prop_str(scope, payload, "nonce", &em_nonce);
+                set_prop_str(scope, payload, "integrity", &integrity);
+                set_prop_bool(scope, payload, "isInline", false);
+                let chk = eval_iframe_csp_action(
+                    scope, global, ops, Some(ic), o_doc, payload.into(),
+                );
+                let null_v: Local<v8::Value> = v8::null(scope).into();
+                let doc_v = o_doc.map(Into::into).unwrap_or(null_v);
+                let win_v = o_win.map(Into::into).unwrap_or(null_v);
+                let tgt_v = prop_obj(scope, em, "el").map(Into::into).unwrap_or(doc_v);
+                super::iframe_csp::queue_iframe_spvs(scope, global, doc_v, win_v, tgt_v, chk.violations);
+                if chk.blocked {
+                    if let Some(p) = blocked_resp_json(scope, "Blocked by iframe CSP")
+                        .and_then(|bj| promise_resolve(scope, global, bj))
+                    {
+                        rv.set(p);
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    // Decode local `data:` and `blob:` subresource URLs.
+    if mode_str != "navigate" && (url_str.starts_with("data:") || url_str.starts_with("blob:")) {
+        if let Some(p) = decode_local_data_or_blob_json(scope, global, &url_str)
+            .and_then(|j| promise_resolve(scope, global, j))
+        {
+            rv.set(p);
+            return;
+        }
+    }
+
+    // W3C Integrity-Policy pre-fetch enforcement & reporting for <script> and <link rel="stylesheet">.
+    if let Some(em) = elem_meta.filter(|_| is_script_or_style) {
+        let (mut ip_enf, mut ip_ro, mut ep_hdr) = (String::new(), String::new(), String::new());
+        let o_doc_url = truthy_str(scope, em, "ownerDocUrl");
+        let mut doc_url = if !o_doc_url.is_empty() {
+            o_doc_url.clone()
+        } else {
+            prop_obj(scope, global, "location")
+                .map(|l| truthy_str(scope, l, "href"))
+                .unwrap_or_default()
+        };
+        let iframe_meta = prop_obj(scope, em, "ownerDoc")
+            .and_then(|d| prop_obj(scope, d, "__diting_iframeCsp"))
+            .or_else(|| {
+                if o_doc_url.is_empty() {
+                    return None;
+                }
+                let k = v8_str(scope, &o_doc_url);
+                iframe_resp_headers.get(scope, k.into()).and_then(as_obj)
+            });
+        if let Some(im) = iframe_meta {
+            ip_enf = truthy_str(scope, im, "ipEnf");
+            ip_ro = truthy_str(scope, im, "ipRo");
+            ep_hdr = truthy_str(scope, im, "ep");
+            let im_du = truthy_str(scope, im, "docUrl");
+            if !im_du.is_empty() {
+                doc_url = im_du;
+            }
+        } else if let Some(ro_fn) = prop_fn(scope, ops, "op_csp_doc_report_only_check") {
+            let (k, e) = (v8_str(scope, "__doc_integrity_policy__"), v8_str(scope, ""));
+            if let Some(d) = ro_fn
+                .call(scope, ops.into(), &[k.into(), e.into()])
+                .filter(|v| v.boolean_value(scope))
+                .and_then(|v| v.to_string(scope))
+                .map(|s| s.to_rust_string_lossy(scope))
+                .and_then(|raw| parse_json_obj(scope, &raw))
+            {
+                ip_enf = truthy_str(scope, d, "enforce");
+                ip_ro = truthy_str(scope, d, "reportOnly");
+                ep_hdr = truthy_str(scope, d, "ep");
+                let du = truthy_str(scope, d, "docUrl");
+                if !du.is_empty() {
+                    doc_url = du;
+                }
+            }
+        }
+        if !ip_enf.is_empty() || !ip_ro.is_empty() {
+            let req = v8::Object::new(scope);
+            set_prop_str(scope, req, "enforce", &ip_enf);
+            set_prop_str(scope, req, "reportOnly", &ip_ro);
+            set_prop_str(scope, req, "dest", &em_dest);
+            set_prop_str(scope, req, "url", &url_str);
+            let has_cors = prop_bool(scope, em, "hasCors");
+            set_prop_bool(scope, req, "hasCors", has_cors);
+            set_prop_str(scope, req, "integrity", &integrity);
+            if let Some(res) = v8::json::stringify(scope, req.into())
+                .and_then(|rj| call_policy_op(scope, ops, rj.into(), "__integrity_policy_check__"))
+                .and_then(|raw| parse_json_obj(scope, &raw))
+            {
+                if prop_bool(scope, res, "enfViolated") {
+                    let v = IntegrityViol {
+                        doc_url: &doc_url,
+                        blocked_url: &url_str,
+                        dest: &em_dest,
+                        report_only: false,
+                        ep_hdr: &ep_hdr,
+                    };
+                    let eps = prop_arr(scope, res, "enfEndpoints");
+                    emit_integrity_violation(scope, global, &v, eps);
+                }
+                if prop_bool(scope, res, "roViolated") {
+                    let v = IntegrityViol {
+                        doc_url: &doc_url,
+                        blocked_url: &url_str,
+                        dest: &em_dest,
+                        report_only: true,
+                        ep_hdr: &ep_hdr,
+                    };
+                    let eps = prop_arr(scope, res, "roEndpoints");
+                    emit_integrity_violation(scope, global, &v, eps);
+                }
+                if prop_bool(scope, res, "blocked") {
+                    if let Some(p) = blocked_resp_json(scope, "Blocked by Integrity-Policy")
+                        .and_then(|bj| promise_resolve(scope, global, bj))
+                    {
+                        rv.set(p);
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    // Inject RFC 9421 Accept-Signature request header when integrity contains ed25519 keys.
+    let mut wire_mode = mode_arg;
+    let mut verify_manual_cors = false;
+    let page_origin_str = {
+        let o = val_or_empty_str(scope, origin_arg);
+        if !o.is_empty() {
+            o
+        } else {
+            prop_obj(scope, global, "location")
+                .map(|l| truthy_str(scope, l, "origin"))
+                .unwrap_or_default()
+        }
+    };
+    let creds_str = {
+        let c = val_or_empty_str(scope, creds_arg);
+        if !c.is_empty() { c } else { "same-origin".to_string() }
+    };
+    let integrity_has_ed25519 = !integrity.is_empty() && contains_ascii_ci(&integrity, "ed25519-");
+    if integrity_has_ed25519 {
+        let iv = v8_str(scope, &integrity);
+        if let Some(accept_sig) = call_policy_op(scope, ops, iv.into(), "__sri_accept_signature__") {
+            if let Some(hobj) = parse_json_obj(scope, &hdr_str) {
+                let keys: Vec<String> = prop_obj(scope, global, "Object")
+                    .and_then(|oc| call_method(scope, oc, "keys", &[hobj.into()]))
+                    .and_then(as_arr)
+                    .map(|ka| {
+                        (0..ka.length())
+                            .filter_map(|i| ka.get_index(scope, i))
+                            .map(|v| v.to_rust_string_lossy(scope))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !keys.iter().any(|k| k.eq_ignore_ascii_case("accept-signature")) {
+                    set_prop_str(scope, hobj, "Accept-Signature", &accept_sig);
+                    let user_keys_empty = !keys
+                        .iter()
+                        .any(|k| !k.starts_with("__diting_") && !k.eq_ignore_ascii_case("origin"));
+                    let base = prop_obj(scope, global, "location")
+                        .map(|l| truthy_str(scope, l, "href"))
+                        .unwrap_or_default();
+                    let target_origin = url::Url::parse(&resolve_url_str(&url_str, &base))
+                        .ok()
+                        .map(|u| u.origin().ascii_serialization())
+                        .unwrap_or_default();
+                    let is_cross = !page_origin_str.is_empty()
+                        && !target_origin.is_empty()
+                        && target_origin != page_origin_str;
+                    let method_s = val_or_empty_str(scope, method_arg);
+                    let is_get = method_s.is_empty() || method_s.eq_ignore_ascii_case("GET");
+                    if is_cross && mode_str == "cors" && is_get && user_keys_empty {
+                        if !page_origin_str.is_empty()
+                            && !keys.iter().any(|k| k.eq_ignore_ascii_case("origin"))
+                        {
+                            set_prop_str(scope, hobj, "Origin", &page_origin_str);
+                        }
+                        wire_mode = v8_str(scope, "no-cors").into();
+                        verify_manual_cors = true;
+                    }
+                    if let Some(s) = v8::json::stringify(scope, hobj.into()) {
+                        hdr_str = s.to_rust_string_lossy(scope);
+                    }
+                }
+            }
+        }
+    }
+
+    let hdr_v8 = v8_str(scope, &hdr_str);
+    let Some(p_val) = orig_fetch.call(
+        scope,
+        ops.into(),
+        &[url_arg, method_arg, hdr_v8.into(), body_arg, origin_arg, wire_mode, creds_arg, ref_pack_arg],
+    ) else {
+        return;
+    };
+    let Some(p_obj) = as_obj(p_val).filter(|o| prop_fn(scope, *o, "then").is_some()) else {
+        rv.set(p_val);
+        return;
+    };
+
+    let flags = (if is_script_dest { FLAG_IS_SCRIPT_DEST } else { 0 })
+        | (if verify_manual_cors { FLAG_VERIFY_MANUAL_CORS } else { 0 })
+        | (if integrity_has_ed25519 { FLAG_INTEGRITY_HAS_ED25519 } else { 0 });
+    let ctx = v8::Array::new(scope, 12);
+    let null_v: Local<v8::Value> = v8::null(scope).into();
+    let (uv, mv, iv, pov, cv) = (
+        v8_str(scope, &url_str),
+        v8_str(scope, &mode_str),
+        v8_str(scope, &integrity),
+        v8_str(scope, &page_origin_str),
+        v8_str(scope, &creds_str),
+    );
+    ctx.set_index(scope, CTX_OPS, ops.into());
+    ctx.set_index(scope, CTX_ORIG_FETCH, orig_fetch.into());
+    ctx.set_index(scope, CTX_IFRAME_HDRS, iframe_resp_headers.into());
+    ctx.set_index(scope, CTX_URL, uv.into());
+    ctx.set_index(scope, CTX_MODE, mv.into());
+    ctx.set_index(scope, CTX_HDR_STR, hdr_v8.into());
+    ctx.set_index(scope, CTX_INTEGRITY, iv.into());
+    ctx.set_index(scope, CTX_PAGE_ORIGIN, pov.into());
+    ctx.set_index(scope, CTX_CREDS, cv.into());
+    ctx.set_index(scope, CTX_FLAGS, v8::Integer::new(scope, flags).into());
+    ctx.set_index(scope, CTX_ELEM_META, elem_meta.map(Into::into).unwrap_or(null_v));
+    ctx.set_index(scope, CTX_REQ_IFRAME_CSP, req_iframe_csp.map(Into::into).unwrap_or(null_v));
+
+    if let Some(then_cb) = mk_rt_fn(scope, cb_fetch_post_resp, ctx.into(), 1) {
+        if let Some(chained) = call_method(scope, p_obj, "then", &[then_cb.into()]) {
+            rv.set(chained);
+            return;
+        }
+    }
+    rv.set(p_val);
+});
+
+pub(super) struct IframeCspActionRes<'s> {
+    pub(super) blocked: bool,
+    pub(super) tt_enforced: bool,
+    pub(super) tt_report_only: bool,
+    pub(super) violations: Local<'s, v8::Array>,
+}
+
+pub(super) fn eval_iframe_csp_action<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    ops: Local<'_, v8::Object>,
+    iframe_csp_opt: Option<Local<'_, v8::Object>>,
+    doc_opt: Option<Local<'_, v8::Object>>,
+    payload: Local<'_, v8::Value>,
+) -> IframeCspActionRes<'s> {
+    let empty_res = |s: &mut v8::PinScope<'s, '_>, blocked: bool| IframeCspActionRes {
+        blocked,
+        tt_enforced: false,
+        tt_report_only: false,
+        violations: v8::Array::new(s, 0),
+    };
+    let Some(ic) = iframe_csp_opt else {
+        return empty_res(scope, false);
+    };
+    let (csp, csp_ro, meta_arr) = (
+        truthy_str(scope, ic, "csp"),
+        truthy_str(scope, ic, "cspRo"),
+        prop_arr(scope, ic, "metaPolicies"),
+    );
+    if csp.is_empty() && csp_ro.is_empty() && !meta_arr.is_some_and(|a| a.length() > 0) {
+        return empty_res(scope, false);
+    }
+    let doc_url = [
+        truthy_str(scope, ic, "docUrl"),
+        doc_opt
+            .map(|d| truthy_str(scope, d, "_url"))
+            .unwrap_or_default(),
+        doc_opt
+            .map(|d| truthy_str(scope, d, "URL"))
+            .unwrap_or_default(),
+    ]
+    .into_iter()
+    .find(|s| !s.is_empty())
+    .unwrap_or_default();
+
+    let req = v8::Object::new(scope);
+    set_prop_str(scope, req, "csp", &csp);
+    set_prop_str(scope, req, "cspRo", &csp_ro);
+    let mp_val: Local<v8::Value> = meta_arr
+        .map(Into::into)
+        .unwrap_or_else(|| v8::Array::new(scope, 0).into());
+    set_prop(scope, req, "metaPolicies", mp_val);
+    set_prop_str(scope, req, "docUrl", &doc_url);
+    if payload.is_object() && !payload.is_null() {
+        if let Some(oc) = prop_obj(scope, global, "Object") {
+            let _ = call_method(scope, oc, "assign", &[req.into(), payload]);
+        }
+    }
+    let Some(raw_s) = v8::json::stringify(scope, req.into())
+        .and_then(|j| call_policy_op(scope, ops, j.into(), "__csp_check_iframe__"))
+    else {
+        return empty_res(scope, false);
+    };
+    if raw_s == "1" {
+        return empty_res(scope, true);
+    }
+    let Some(res) = parse_json_obj(scope, &raw_s) else {
+        return empty_res(scope, false);
+    };
+    IframeCspActionRes {
+        blocked: prop_bool(scope, res, "blocked"),
+        tt_enforced: prop_bool(scope, res, "ttEnforced"),
+        tt_report_only: prop_bool(scope, res, "ttReportOnly"),
+        violations: prop_arr(scope, res, "violations").unwrap_or_else(|| v8::Array::new(scope, 0)),
+    }
+}
+
+webidl_cb!(pub(super) fn cb_eval_iframe_csp_action(scope, global, args, mut rv) {
+    let Some(ops) = as_obj(args.data()) else {
+        return;
+    };
+    let res = eval_iframe_csp_action(
+        scope, global, ops, as_obj(args.get(0)), as_obj(args.get(1)), args.get(4),
+    );
+    let obj = v8::Object::new(scope);
+    set_prop_bool(scope, obj, "blocked", res.blocked);
+    set_prop_bool(scope, obj, "ttEnforced", res.tt_enforced);
+    set_prop_bool(scope, obj, "ttReportOnly", res.tt_report_only);
+    set_prop(scope, obj, "violations", res.violations.into());
+    rv.set(obj.into());
+});
+
+fn install_ops_fetch_hook<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    ops: Local<'s, v8::Object>,
+) {
+    if prop_bool(scope, ops, "__ditingSecFetchHooked") {
+        return;
+    }
+    let Some(orig_fetch_raw) = prop_fn(scope, ops, "op_fetch_url") else {
+        return;
+    };
+    let tv = v8::Boolean::new(scope, true);
+    def_hidden_ro(scope, ops, "__ditingSecFetchHooked", tv.into());
+    let bound_orig = call_method(scope, orig_fetch_raw.into(), "bind", &[ops.into()])
+        .and_then(as_fn)
+        .unwrap_or(orig_fetch_raw);
+    def_hidden_ro(scope, global, "__diting_origOpFetch", bound_orig.into());
+
+    let pending_fetch_integ = ensure_global_map(scope, global, "__diting_pendingFetchInteg");
+    let pending_elem_meta = ensure_global_map(scope, global, "__diting_pendingElemMeta");
+    let iframe_resp_headers = ensure_global_map(scope, global, "__diting_iframeRespHeaders");
+    let pending_iframe_csp = ensure_global_map(scope, global, "__diting_pendingIframeCsp");
+
+    super::iframe_csp::install_iframe_csp_hooks(scope, global, ops, iframe_resp_headers);
+
+    let cfg = v8::Array::new(scope, 6);
+    cfg.set_index(scope, 0, ops.into());
+    cfg.set_index(scope, 1, orig_fetch_raw.into());
+    cfg.set_index(scope, 2, pending_fetch_integ.into());
+    cfg.set_index(scope, 3, pending_elem_meta.into());
+    cfg.set_index(scope, 4, iframe_resp_headers.into());
+    cfg.set_index(scope, 5, pending_iframe_csp.into());
+    if let Some(w) = make_native_fn(
+        scope,
+        cb_op_fetch_url_wrap,
+        "op_fetch_url",
+        8,
+        Some(cfg.into()),
+    ) {
+        set_prop(scope, ops, "op_fetch_url", w.into());
+    }
+}
+
+/// No-op hook retained for caller compatibility (`csp_report_d2.rs`): all
+/// fetch/iframe/DOM security hooks are pure native Rust V8 callbacks installed
+/// directly in [`ensure_ops_fetch_hooked`] with zero `v8::Script::compile`.
+pub(crate) fn bake_ops_fetch_hooks(
+    _scope: &mut v8::PinScope<'_, '_>,
+    _global: Local<'_, v8::Object>,
+) {
 }
 
 /// Lazily install the `_OPS.op_fetch_url` security interceptor once per isolate
@@ -1111,16 +986,16 @@ pub(crate) fn ensure_ops_fetch_hooked(
     }
     let tv = v8::Boolean::new(scope, true);
     set_priv(scope, global, PRIV_OPS_FETCH_HOOKED, tv.into());
-    v8::tc_scope!(let tc, scope);
-    for (priv_name, src) in HOOK_BLOBS {
-        if let Some(f) = get_priv(tc, global, priv_name).and_then(as_fn) {
-            let _ = f.call(tc, global.into(), &[]);
-        } else {
-            let code = v8_str(tc, &format!("(function(){{\n{src}\n}})();"));
-            if let Some(script) = v8::Script::compile(tc, code, None) {
-                let _ = script.run(tc);
-            }
+    {
+        v8::tc_scope!(let tc, scope);
+        install_ops_fetch_hook(tc, global, ops);
+        if tc.has_caught() {
+            tc.reset();
         }
+    }
+    {
+        v8::tc_scope!(let tc, scope);
+        super::dom_hook::install_extra_csp_dom_hooks(tc, global, ops);
         if tc.has_caught() {
             tc.reset();
         }
@@ -1187,16 +1062,7 @@ fn resolve_elem_url(
         .map(|v| v.to_rust_string_lossy(scope))
         .filter(|s| !s.is_empty() && s != "about:blank")
         .unwrap_or_else(|| owner_doc_url.clone());
-    let resolved = url::Url::parse(raw)
-        .ok()
-        .or_else(|| {
-            url::Url::parse(&base_uri)
-                .ok()
-                .and_then(|b| b.join(raw).ok())
-        })
-        .map(|u| u.to_string())
-        .unwrap_or_else(|| raw.to_string());
-    (resolved, owner_doc_url)
+    (resolve_url_str(raw, &base_uri), owner_doc_url)
 }
 
 /// Record pending `<script>` / `<link rel="stylesheet">` integrity & metadata
@@ -1209,57 +1075,41 @@ pub(crate) fn record_inserted_subresource_meta(
     let Some(el) = as_obj(node) else {
         return;
     };
-    let tag = get_prop(scope, el, "localName")
-        .or_else(|| get_prop(scope, el, "tagName"))
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    if tag.eq_ignore_ascii_case("iframe") {
+    let tag = elem_tag_lower(scope, el);
+    if tag == "iframe" {
         ensure_ops_fetch_hooked(scope, global);
         return;
     }
-    let is_script = tag.eq_ignore_ascii_case("script");
-    let is_link = tag.eq_ignore_ascii_case("link");
-    if !is_script && !is_link {
+    let is_script = tag == "script";
+    if !is_script && tag != "link" {
         return;
     }
-    let attr_str = |s: &mut v8::PinScope<'_, '_>, name: &str| -> String {
-        let k = v8_str(s, name);
-        call_method(s, el, "getAttribute", &[k.into()])
-            .filter(|v| v.is_string())
-            .map(|v| v.to_rust_string_lossy(s))
-            .unwrap_or_default()
-    };
-    let has_attr = |s: &mut v8::PinScope<'_, '_>, name: &str| -> bool {
-        let k = v8_str(s, name);
-        call_method(s, el, "hasAttribute", &[k.into()]).is_some_and(|v| v.boolean_value(s))
-    };
     let (dest, raw_url) = if is_script {
-        let raw = attr_str(scope, "src");
+        let raw = elem_attr_str(scope, el, "src");
         if raw.trim().is_empty() {
             return;
         }
         ("script", raw)
     } else {
-        let rel = attr_str(scope, "rel");
-        let is_sheet = rel
+        let rel = elem_attr_str(scope, el, "rel");
+        if !rel
             .split_ascii_whitespace()
-            .any(|t| t.eq_ignore_ascii_case("stylesheet"));
-        if !is_sheet {
+            .any(|t| t.eq_ignore_ascii_case("stylesheet"))
+        {
             return;
         }
-        let raw = attr_str(scope, "href");
+        let raw = elem_attr_str(scope, el, "href");
         if raw.trim().is_empty() {
             return;
         }
         ("style", raw)
     };
     ensure_ops_fetch_hooked(scope, global);
-    let integrity = attr_str(scope, "integrity");
+    let integrity = elem_attr_str(scope, el, "integrity");
     let nonce = prop_str(scope, el, "nonce")
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| attr_str(scope, "nonce"));
-    let has_cors = has_attr(scope, "crossorigin");
+        .unwrap_or_else(|| elem_attr_str(scope, el, "nonce"));
+    let has_cors = elem_has_attr(scope, el, "crossorigin");
     let (resolved, owner_doc_url) = resolve_elem_url(scope, global, el, raw_url.trim());
     if is_script {
         if let Some(ops) = prop_obj(scope, global, "_OPS") {
@@ -1277,18 +1127,12 @@ pub(crate) fn record_inserted_subresource_meta(
         }
     }
     let meta = v8::Object::new(scope);
-    let dv = v8_str(scope, dest);
-    let iv = v8_str(scope, &integrity);
-    let nv = v8_str(scope, &nonce);
-    let rv = v8_str(scope, raw_url.trim());
-    let cv = v8::Boolean::new(scope, has_cors);
-    let ov = v8_str(scope, &owner_doc_url);
-    set_prop(scope, meta, "dest", dv.into());
-    set_prop(scope, meta, "integrity", iv.into());
-    set_prop(scope, meta, "nonce", nv.into());
-    set_prop(scope, meta, "rawSrc", rv.into());
-    set_prop(scope, meta, "hasCors", cv.into());
-    set_prop(scope, meta, "ownerDocUrl", ov.into());
+    set_prop_str(scope, meta, "dest", dest);
+    set_prop_str(scope, meta, "integrity", &integrity);
+    set_prop_str(scope, meta, "nonce", &nonce);
+    set_prop_str(scope, meta, "rawSrc", raw_url.trim());
+    set_prop_bool(scope, meta, "hasCors", has_cors);
+    set_prop_str(scope, meta, "ownerDocUrl", &owner_doc_url);
     set_prop(scope, meta, "el", el.into());
     if let Some(od) = prop_obj(scope, el, "ownerDocument") {
         set_prop(scope, meta, "ownerDoc", od.into());
@@ -1338,17 +1182,10 @@ pub(crate) fn record_pending_iframe_csp(
     raw_url: &str,
 ) {
     ensure_ops_fetch_hooked(scope, global);
-    let csp_k = v8_str(scope, "csp");
-    let child_attr = call_method(scope, el, "getAttribute", &[csp_k.into()])
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let child_attr = elem_attr_str(scope, el, "csp");
     let parent_req = prop_obj(scope, el, "ownerDocument")
-        .and_then(|d| get_prop(scope, d, "__diting_iframeCsp"))
-        .and_then(as_obj)
-        .and_then(|c| get_prop(scope, c, "requiredCsp"))
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope))
+        .and_then(|d| prop_obj(scope, d, "__diting_iframeCsp"))
+        .and_then(|c| prop_str(scope, c, "requiredCsp"))
         .unwrap_or_default();
     let (resolved, owner_doc_url) = resolve_elem_url(scope, global, el, raw_url);
     let effective = if child_attr.is_empty() && parent_req.is_empty() {
@@ -1357,34 +1194,16 @@ pub(crate) fn record_pending_iframe_csp(
         prop_obj(scope, global, "_OPS")
             .and_then(|ops| {
                 let pobj = v8::Object::new(scope);
-                let pr = v8_str(scope, &parent_req);
-                let ca = v8_str(scope, &child_attr);
-                let tu = v8_str(scope, &resolved);
-                set_prop(scope, pobj, "parentReq", pr.into());
-                set_prop(scope, pobj, "childAttr", ca.into());
-                set_prop(scope, pobj, "targetUrl", tu.into());
+                set_prop_str(scope, pobj, "parentReq", &parent_req);
+                set_prop_str(scope, pobj, "childAttr", &child_attr);
+                set_prop_str(scope, pobj, "targetUrl", &resolved);
                 let pv = v8::json::stringify(scope, pobj.into())?;
-                let emp = v8_str(scope, "");
-                let kind = v8_str(scope, "__csp_validate_required__");
-                call_method(
-                    scope,
-                    ops,
-                    "op_csp_check_policy",
-                    &[pv.into(), emp.into(), kind.into(), emp.into()],
-                )
+                call_policy_op(scope, ops, pv.into(), "__csp_validate_required__")
             })
-            .filter(|v| v.is_string())
-            .map(|v| v.to_rust_string_lossy(scope))
             .unwrap_or_default()
     };
-    let active_k = v8_str(scope, "__diting_activeRequiredCsp");
     let eff_v = v8_str(scope, &effective);
-    let _ = el.define_own_property(
-        scope,
-        active_k.into(),
-        eff_v.into(),
-        PropertyAttribute::DONT_ENUM,
-    );
+    def_hidden_rw(scope, el, "__diting_activeRequiredCsp", eff_v.into());
     let low = resolved.to_ascii_lowercase();
     if !(low.starts_with("http://") || low.starts_with("https://")) {
         return;
@@ -1395,10 +1214,8 @@ pub(crate) fn record_pending_iframe_csp(
         .map(|u| u.origin().ascii_serialization())
         .unwrap_or_default();
     let rec = v8::Object::new(scope);
-    let rv = v8_str(scope, &effective);
-    let ov = v8_str(scope, &embedder_origin);
-    set_prop(scope, rec, "requiredCsp", rv.into());
-    set_prop(scope, rec, "embedderOrigin", ov.into());
+    set_prop_str(scope, rec, "requiredCsp", &effective);
+    set_prop_str(scope, rec, "embedderOrigin", &embedder_origin);
     push_map_queue(
         scope,
         global,
@@ -1416,52 +1233,23 @@ webidl_cb!(fn cb_fetch_sec_wrap(scope, global, args, mut rv) {
 
     // Extract optional `integrity` from `init` or `Request` input.
     if args.length() >= 1 {
-        let input = args.get(0);
-        let init = args.get(1);
+        let (input, init) = (args.get(0), args.get(1));
         let integ_opt = as_obj(init)
-            .and_then(|o| get_prop(scope, o, "integrity"))
-            .filter(|v| v.is_string())
-            .or_else(|| {
-                as_obj(input)
-                    .and_then(|o| get_prop(scope, o, "integrity"))
-                    .filter(|v| v.is_string())
-            })
-            .map(|v| v.to_rust_string_lossy(scope))
+            .and_then(|o| prop_str(scope, o, "integrity"))
+            .or_else(|| as_obj(input).and_then(|o| prop_str(scope, o, "integrity")))
             .filter(|s| !s.trim().is_empty());
         if let Some(integ) = integ_opt {
             let raw_u = as_obj(input)
-                .and_then(|o| get_prop(scope, o, "url"))
-                .filter(|v| v.is_string())
-                .map(|v| v.to_rust_string_lossy(scope))
-                .or_else(|| {
-                    input
-                        .to_string(scope)
-                        .map(|s| s.to_rust_string_lossy(scope))
-                })
+                .and_then(|o| prop_str(scope, o, "url"))
+                .or_else(|| input.to_string(scope).map(|s| s.to_rust_string_lossy(scope)))
                 .unwrap_or_default();
             let base = prop_obj(scope, global, "location")
-                .and_then(|l| get_prop(scope, l, "href"))
-                .filter(|v| v.is_string())
-                .map(|v| v.to_rust_string_lossy(scope))
+                .and_then(|l| prop_str(scope, l, "href"))
                 .unwrap_or_default();
-            let resolved = url::Url::parse(&raw_u)
-                .ok()
-                .or_else(|| {
-                    url::Url::parse(&base)
-                        .ok()
-                        .and_then(|b| b.join(&raw_u).ok())
-                })
-                .map(|u| u.to_string())
-                .unwrap_or(raw_u);
+            let resolved = resolve_url_str(&raw_u, &base);
             if resolved.starts_with("http://") || resolved.starts_with("https://") {
                 let iv = v8_str(scope, &integ);
-                push_map_queue(
-                    scope,
-                    global,
-                    "__diting_pendingFetchInteg",
-                    &resolved,
-                    iv.into(),
-                );
+                push_map_queue(scope, global, "__diting_pendingFetchInteg", &resolved, iv.into());
             }
         }
     }

@@ -4,6 +4,8 @@
 //! (preserving JS callsite, covering `data:`/`blob:` images, and preventing
 //! duplicate parser subresource-boot reports).
 
+#[path = "csp_dom_hook_d2.rs"]
+mod dom_hook;
 #[path = "csp_fetch_hook_d2.rs"]
 mod fetch_hook;
 #[path = "csp_iframe_d2.rs"]
@@ -38,7 +40,7 @@ const MAX_SENT_REPORT_KEYS: usize = 512;
 
 const IV_BODY_FIELDS: [&str; 4] = ["documentURL", "blockedURL", "destination", "reportOnly"];
 
-pub(super) const EXT_REFS: [RawCb; 14] = [
+pub(super) const EXT_REFS: [RawCb; 46] = [
     cb_csp_iframe_cdoc_get,
     cb_csp_iframe_cwin_get,
     cb_csp_iframe_src_set,
@@ -53,6 +55,38 @@ pub(super) const EXT_REFS: [RawCb; 14] = [
     cb_nav_server_timing_get,
     cb_nav_st_to_json,
     fetch_hook::FETCH_HOOK_REFS[0],
+    fetch_hook::FETCH_HOOK_REFS[1],
+    fetch_hook::FETCH_HOOK_REFS[2],
+    fetch_hook::FETCH_HOOK_REFS[3],
+    fetch_hook::FETCH_HOOK_REFS[4],
+    fetch_hook::FETCH_HOOK_REFS[5],
+    fetch_hook::FETCH_HOOK_REFS[6],
+    fetch_hook::FETCH_HOOK_REFS[7],
+    fetch_hook::FETCH_HOOK_REFS[8],
+    fetch_hook::FETCH_HOOK_REFS[9],
+    iframe_csp::IFRAME_HOOK_REFS[0],
+    iframe_csp::IFRAME_HOOK_REFS[1],
+    iframe_csp::IFRAME_HOOK_REFS[2],
+    iframe_csp::IFRAME_HOOK_REFS[3],
+    iframe_csp::IFRAME_HOOK_REFS[4],
+    iframe_csp::IFRAME_HOOK_REFS[5],
+    iframe_csp::IFRAME_HOOK_REFS[6],
+    iframe_csp::IFRAME_HOOK_REFS[7],
+    iframe_csp::IFRAME_HOOK_REFS[8],
+    iframe_csp::IFRAME_HOOK_REFS[9],
+    iframe_csp::IFRAME_HOOK_REFS[10],
+    dom_hook::DOM_HOOK_REFS[0],
+    dom_hook::DOM_HOOK_REFS[1],
+    dom_hook::DOM_HOOK_REFS[2],
+    dom_hook::DOM_HOOK_REFS[3],
+    dom_hook::DOM_HOOK_REFS[4],
+    dom_hook::DOM_HOOK_REFS[5],
+    dom_hook::DOM_HOOK_REFS[6],
+    dom_hook::DOM_HOOK_REFS[7],
+    dom_hook::DOM_HOOK_REFS[8],
+    dom_hook::DOM_HOOK_REFS[9],
+    dom_hook::DOM_HOOK_REFS[10],
+    dom_hook::DOM_HOOK_REFS[11],
 ];
 
 pub(super) fn iv_array_to_plain_obj<'s>(

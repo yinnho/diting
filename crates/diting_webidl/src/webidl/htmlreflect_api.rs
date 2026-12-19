@@ -8,12 +8,11 @@
 
 use super::convert::dom_string;
 use super::finalize::{obj_helpers, ObjHelpers};
-use super::finalize_window::{
-    alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, wm_get, wm_set,
-};
+use super::finalize_window::{alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot};
 use super::htmlelement_api::{get_own_desc, has_own, reseat_proto};
 use super::htmlreflect_impl::{
-    call_m, cb_hr_call, cb_hr_get, cb_hr_set, ctx_obj, impl_call_tag, impl_get_tag, impl_set_tag,
+    call_m, cb_hr_call, cb_hr_get, cb_hr_set, hr_priv, impl_call_tag, impl_get_tag, impl_set_tag,
+    PRIV_HR_TC_GET, PRIV_HR_TC_SET, PRIV_HR_TOK,
 };
 use super::reflect::{
     install_host_reflector, ConstGetterVal, ReflectEntry, ReflectIfacePlan, WrapConv,
@@ -26,7 +25,7 @@ crate::webidl::v8_util::ext_refs!(=>
 );
 
 use super::v8_util::{
-    as_arr, as_fn, as_map, as_obj, idx_arr, idx_fn, idx_i32, idx_str_lossy, istr, new_wm, webidl_cb,
+    as_arr, as_fn, as_map, as_obj, idx_fn, idx_i32, idx_str_lossy, istr, webidl_cb,
 };
 
 use super::v8_util::get_proto;
@@ -85,29 +84,25 @@ webidl_cb!(fn cb_del_fn(scope, args, mut rv) {
     }
 });
 
-// data: [hrctx, attr_str, supported_arr_or_null]
+// data: [attr_str, supported_arr_or_null]
 webidl_cb!(fn cb_tok_get(scope, args, mut rv) {
     let Some(arr) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
-    let Some(hrctx) = idx_arr(scope, arr, 0) else {
-        return;
-    };
-    let Some(attr_v) = arr.get_index(scope, 1) else {
+    let Some(attr_v) = arr.get_index(scope, 0) else {
         return;
     };
     let sup_v = arr
-        .get_index(scope, 2)
+        .get_index(scope, 1)
         .unwrap_or_else(|| v8::null(scope).into());
-    let Some(wm) = ctx_obj(scope, hrctx, 0) else {
-        return;
-    };
     let el = args.this();
-    let map = match wm_get(scope, wm, el.into()).and_then(as_map) {
+    let el_raw = super::dispatch::unwrap_platform_proxy(scope, el).unwrap_or(el);
+    let pk = hr_priv(scope, PRIV_HR_TOK);
+    let map = match el_raw.get_private(scope, pk).and_then(as_map) {
         Some(m) => m,
         None => {
             let m = v8::Map::new(scope);
-            wm_set(scope, wm, el.into(), m.into());
+            let _ = el_raw.set_private(scope, pk, m.into());
             m
         }
     };
@@ -339,28 +334,17 @@ pub fn install_htmlreflect_api(
     push_hide_list(scope, global, "__diting_reflect_fallback");
     let mut native_len = 0u32;
 
-    let (Some(wm_tok), Some(wm_ref), Some(wm_out), Some(wm_trk)) = (
-        new_wm(scope, global),
-        new_wm(scope, global),
-        new_wm(scope, global),
-        new_wm(scope, global),
-    ) else {
-        return;
-    };
-    let hrctx = v8::Array::new(scope, 6);
-    hrctx.set_index(scope, 0, wm_tok.into());
-    hrctx.set_index(scope, 1, wm_ref.into());
-    hrctx.set_index(scope, 2, wm_out.into());
-    hrctx.set_index(scope, 3, wm_trk.into());
     if let Some(np) = get_proto(scope, global, "Node") {
         if let Some(d) = get_own_desc(scope, &h, np, "textContent") {
             let gk = istr(scope, b"get");
             let sk = istr(scope, b"set");
             if let Some(g) = d.get(scope, gk.into()) {
-                hrctx.set_index(scope, 4, g);
+                let pk = hr_priv(scope, PRIV_HR_TC_GET);
+                let _ = global.set_private(scope, pk, g);
             }
             if let Some(s) = d.get(scope, sk.into()) {
-                hrctx.set_index(scope, 5, s);
+                let pk = hr_priv(scope, PRIV_HR_TC_SET);
+                let _ = global.set_private(scope, pk, s);
             }
         }
     }
@@ -417,10 +401,9 @@ pub fn install_htmlreflect_api(
                             .unwrap_or(false),
                     };
                     if can_set {
-                        let gdata = v8::Array::new(scope, 3);
+                        let gdata = v8::Array::new(scope, 2);
                         let av = v8::String::new(scope, attr).unwrap();
-                        gdata.set_index(scope, 0, hrctx.into());
-                        gdata.set_index(scope, 1, av.into());
+                        gdata.set_index(scope, 0, av.into());
                         let sup_v: Local<v8::Value> = match supported {
                             None => v8::null(scope).into(),
                             Some(list) => {
@@ -432,7 +415,7 @@ pub fn install_htmlreflect_api(
                                 sa.into()
                             }
                         };
-                        gdata.set_index(scope, 2, sup_v);
+                        gdata.set_index(scope, 1, sup_v);
                         let gslot = alloc_patch_slot(scope, global, gdata.into());
 
                         let sdata = v8::Array::new(scope, 2);
@@ -516,19 +499,10 @@ pub fn install_htmlreflect_api(
                                 WrapConv::None,
                             ))
                     {
-                        let p = v8::Array::new(scope, 2);
                         let tv: Local<v8::Value> =
                             v8::Integer::new(scope, impl_get_tag(key)).into();
-                        p.set_index(scope, 0, tv);
-                        p.set_index(scope, 1, hrctx.into());
-                        let gslot = alloc_patch_slot(scope, global, p.into());
-                        let g = make_native_fn(
-                            scope,
-                            cb_hr_get,
-                            &format!("get {member}"),
-                            0,
-                            Some(gslot),
-                        );
+                        let g =
+                            make_native_fn(scope, cb_hr_get, &format!("get {member}"), 0, Some(tv));
                         let k: Local<Name> = v8::String::new(scope, member).unwrap().into();
                         define_accessor(scope, &h, proto, k, g, None, true, true);
                     }
@@ -549,33 +523,24 @@ pub fn install_htmlreflect_api(
                             || !delegate_prop(
                                 scope, global, &h, proto, obj_proto, ip.iface, member, wrap,
                             )) {
-                        let gp = v8::Array::new(scope, 2);
                         let gtv: Local<v8::Value> =
                             v8::Integer::new(scope, impl_get_tag(key)).into();
-                        gp.set_index(scope, 0, gtv);
-                        gp.set_index(scope, 1, hrctx.into());
-                        let gslot = alloc_patch_slot(scope, global, gp.into());
-
-                        let sp = v8::Array::new(scope, 2);
                         let stv: Local<v8::Value> =
                             v8::Integer::new(scope, impl_set_tag(key)).into();
-                        sp.set_index(scope, 0, stv);
-                        sp.set_index(scope, 1, hrctx.into());
-                        let sslot = alloc_patch_slot(scope, global, sp.into());
 
                         let g = make_native_fn(
                             scope,
                             cb_hr_get,
                             &format!("get {member}"),
                             0,
-                            Some(gslot),
+                            Some(gtv),
                         );
                         let s = make_native_fn(
                             scope,
                             cb_hr_set,
                             &format!("set {member}"),
                             1,
-                            Some(sslot),
+                            Some(stv),
                         );
                         let k: Local<Name> = v8::String::new(scope, member).unwrap().into();
                         define_accessor(scope, &h, proto, k, g, s, true, true);

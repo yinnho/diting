@@ -3,7 +3,6 @@
 
 use super::blob_form_d1e::get_prop;
 use super::convert::{dom_string, fail, throw_dom_exception, unsigned_long};
-use super::finalize_window::{read_patch_slot, wm_get, wm_set};
 use super::reflect::{parse_int_attr, to_int32};
 use super::value_families::{is_instance_of_global, require_args};
 use v8::Local;
@@ -11,11 +10,35 @@ use v8::Local;
 crate::webidl::v8_util::ext_refs!(pub(super) EXTERNAL_REFS => cb_hr_get, cb_hr_set, cb_hr_call);
 
 use super::v8_util::{
-    as_arr, as_fn, as_map, as_obj, get_proto, idx_arr, idx_fn, idx_i32, idx_obj, istr, prop_bool,
-    prop_fn, prop_obj, set_prop_bool, webidl_cb,
+    as_fn, as_map, as_obj, get_proto, idx_obj, istr, prop_bool, prop_fn, prop_obj, set_prop_bool,
+    webidl_cb,
 };
 
 use super::v8_util::object_create;
+
+pub(super) const PRIV_HR_TOK: &[u8] = b"diting:hr_tok";
+const PRIV_HR_REF: &[u8] = b"diting:hr_ref";
+const PRIV_HR_OUT: &[u8] = b"diting:hr_out";
+const PRIV_HR_TRK: &[u8] = b"diting:hr_trk";
+pub(super) const PRIV_HR_TC_GET: &[u8] = b"diting:hr_tc_get";
+pub(super) const PRIV_HR_TC_SET: &[u8] = b"diting:hr_tc_set";
+
+pub(super) fn hr_priv<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    name: &'static [u8],
+) -> Local<'s, v8::Private> {
+    let k = istr(scope, name);
+    v8::Private::for_api(scope, Some(k))
+}
+
+fn tc_fn<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    name: &'static [u8],
+) -> Option<Local<'s, v8::Function>> {
+    let global = scope.get_current_context().global(scope);
+    let pk = hr_priv(scope, name);
+    global.get_private(scope, pk).and_then(as_fn)
+}
 
 pub(super) fn call_m<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -74,16 +97,6 @@ fn remove_attr(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>, attr: &s
     } else {
         let _ = call_m(scope, el, "removeAttribute", &[ak.into()]);
     }
-}
-
-pub(super) use super::v8_util::ctx_obj;
-
-fn ctx_fn<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    hrctx: Local<v8::Array>,
-    idx: u32,
-) -> Option<Local<'s, v8::Function>> {
-    idx_fn(scope, hrctx, idx)
 }
 
 /// Chrome 157 leading-float parser.
@@ -221,18 +234,17 @@ fn parser_created(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>) -> bo
 
 fn ref_get<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    hrctx: Local<v8::Array>,
     el: Local<v8::Object>,
     key: &str,
     attr: &str,
 ) -> Local<'s, v8::Value> {
-    if let Some(wm) = ctx_obj(scope, hrctx, 1) {
-        if let Some(map) = wm_get(scope, wm, el.into()).and_then(as_map) {
-            let kk = v8::String::new(scope, key).unwrap();
-            if map.has(scope, kk.into()) == Some(true) {
-                if let Some(v) = map.get(scope, kk.into()) {
-                    return v;
-                }
+    let el_raw = super::dispatch::unwrap_platform_proxy(scope, el).unwrap_or(el);
+    let pk = hr_priv(scope, PRIV_HR_REF);
+    if let Some(map) = el_raw.get_private(scope, pk).and_then(as_map) {
+        let kk = v8::String::new(scope, key).unwrap();
+        if map.has(scope, kk.into()) == Some(true) {
+            if let Some(v) = map.get(scope, kk.into()) {
+                return v;
             }
         }
     }
@@ -245,7 +257,6 @@ fn ref_get<'s>(
 #[allow(clippy::too_many_arguments)]
 fn ref_set(
     scope: &mut v8::PinScope<'_, '_>,
-    hrctx: Local<v8::Array>,
     el: Local<v8::Object>,
     key: &str,
     attr: &str,
@@ -259,14 +270,13 @@ fn ref_set(
         fail(scope, "Failed to convert value to 'Element'.", Some(&pre));
         return;
     }
-    let Some(wm) = ctx_obj(scope, hrctx, 1) else {
-        return;
-    };
-    let map = match wm_get(scope, wm, el.into()).and_then(as_map) {
+    let el_raw = super::dispatch::unwrap_platform_proxy(scope, el).unwrap_or(el);
+    let pk = hr_priv(scope, PRIV_HR_REF);
+    let map = match el_raw.get_private(scope, pk).and_then(as_map) {
         Some(m) => m,
         None => {
             let m = v8::Map::new(scope);
-            wm_set(scope, wm, el.into(), m.into());
+            let _ = el_raw.set_private(scope, pk, m.into());
             m
         }
     };
@@ -282,11 +292,11 @@ fn ref_set(
 
 fn out_st<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    hrctx: Local<v8::Array>,
     el: Local<v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    let wm = ctx_obj(scope, hrctx, 2)?;
-    if let Some(s) = wm_get(scope, wm, el.into()).and_then(as_obj) {
+    let el_raw = super::dispatch::unwrap_platform_proxy(scope, el).unwrap_or(el);
+    let pk = hr_priv(scope, PRIV_HR_OUT);
+    if let Some(s) = el_raw.get_private(scope, pk).and_then(as_obj) {
         return Some(s);
     }
     let s = v8::Object::new(scope);
@@ -296,7 +306,7 @@ fn out_st<'s>(
     let ev: Local<v8::Value> = v8::String::empty(scope).into();
     s.set(scope, ok.into(), fv);
     s.set(scope, dk.into(), ev);
-    wm_set(scope, wm, el.into(), s.into());
+    let _ = el_raw.set_private(scope, pk, s.into());
     Some(s)
 }
 
@@ -446,13 +456,7 @@ pub(super) fn impl_call_tag(key: &str) -> i32 {
 }
 
 webidl_cb!(pub(super) fn cb_hr_get(scope, args, mut rv) {
-    let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let tag = idx_i32(scope, pair, 0).unwrap_or(-1);
-    let Some(hrctx) = idx_arr(scope, pair, 1) else {
-        return;
-    };
+    let tag = args.data().int32_value(scope).unwrap_or(-1);
     let el = args.this();
 match tag {
         0 => {
@@ -473,7 +477,7 @@ match tag {
             rv.set(v8::Boolean::new(scope, res).into());
         }
         1 => {
-            if let Some(gf) = ctx_fn(scope, hrctx, 4) {
+            if let Some(gf) = tc_fn(scope, PRIV_HR_TC_GET) {
                 if let Some(v) = gf.call(scope, el.into(), &[]) {
                     rv.set(v);
                 }
@@ -584,8 +588,8 @@ match tag {
             let n = img_dim(scope, el, "height");
             rv.set(v8::Number::new(scope, n).into());
         }
-        10 => rv.set(ref_get(scope, hrctx, el, "popover", "popovertarget")),
-        11 => rv.set(ref_get(scope, hrctx, el, "command", "commandfor")),
+        10 => rv.set(ref_get(scope, el, "popover", "popovertarget")),
+        11 => rv.set(ref_get(scope, el, "command", "commandfor")),
         12 => {
             let ok = istr(scope, b"options");
             let lk = istr(scope, b"length");
@@ -653,7 +657,7 @@ match tag {
             rv.set(v8::Integer::new_from_unsigned(scope, len).into());
         }
         16 => {
-            let Some(s) = out_st(scope, hrctx, el) else {
+            let Some(s) = out_st(scope, el) else {
                 return;
             };
             let ok = istr(scope, b"override");
@@ -665,7 +669,7 @@ match tag {
                 if let Some(v) = s.get(scope, dk.into()) {
                     rv.set(v);
                 }
-            } else if let Some(gf) = ctx_fn(scope, hrctx, 4) {
+            } else if let Some(gf) = tc_fn(scope, PRIV_HR_TC_GET) {
                 if let Some(v) = gf.call(scope, el.into(), &[]) {
                     rv.set(v);
                 }
@@ -779,10 +783,9 @@ match tag {
         }
         29 => rv.set(v8::Integer::new(scope, 0).into()),
         30 => {
-            let Some(wm) = ctx_obj(scope, hrctx, 3) else {
-                return;
-            };
-            if let Some(t) = wm_get(scope, wm, el.into()) {
+            let el_raw = super::dispatch::unwrap_platform_proxy(scope, el).unwrap_or(el);
+            let pk = hr_priv(scope, PRIV_HR_TRK);
+            if let Some(t) = el_raw.get_private(scope, pk) {
                 if !t.is_undefined() {
                     rv.set(t);
                     return;
@@ -791,7 +794,7 @@ match tag {
             let global = scope.get_current_context().global(scope);
             if let Some(tp) = get_proto(scope, global, "TextTrack") {
                 if let Some(t) = object_create(scope, tp) {
-                    wm_set(scope, wm, el.into(), t.into());
+                    let _ = el_raw.set_private(scope, pk, t.into());
                     rv.set(t.into());
                 }
             }
@@ -801,13 +804,7 @@ match tag {
 });
 
 webidl_cb!(pub(super) fn cb_hr_set(scope, args) {
-    let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let tag = idx_i32(scope, pair, 0).unwrap_or(-1);
-    let Some(hrctx) = idx_arr(scope, pair, 1) else {
-        return;
-    };
+    let tag = args.data().int32_value(scope).unwrap_or(-1);
     let el = args.this();
     let v = args.get(0);
     match tag {
@@ -834,7 +831,7 @@ webidl_cb!(pub(super) fn cb_hr_set(scope, args) {
             let Some(s) = dom_string(scope, v, &pre) else {
                 return;
             };
-            if let Some(sf) = ctx_fn(scope, hrctx, 5) {
+            if let Some(sf) = tc_fn(scope, PRIV_HR_TC_SET) {
                 let sv = v8::String::new(scope, &s).unwrap();
                 let _ = sf.call(scope, el.into(), &[sv.into()]);
             }
@@ -848,7 +845,7 @@ webidl_cb!(pub(super) fn cb_hr_set(scope, args) {
                 };
                 s.into()
             };
-            if let Some(sf) = ctx_fn(scope, hrctx, 5) {
+            if let Some(sf) = tc_fn(scope, PRIV_HR_TC_SET) {
                 let _ = sf.call(scope, el.into(), &[sv]);
             }
         }
@@ -863,7 +860,7 @@ webidl_cb!(pub(super) fn cb_hr_set(scope, args) {
                 };
                 s.into()
             };
-            if let Some(sf) = ctx_fn(scope, hrctx, 5) {
+            if let Some(sf) = tc_fn(scope, PRIV_HR_TC_SET) {
                 let _ = sf.call(scope, el.into(), &[sv]);
             }
         }
@@ -903,7 +900,6 @@ webidl_cb!(pub(super) fn cb_hr_set(scope, args) {
         9 => set_ulong_attr(scope, el, "height", v, "height", "HTMLInputElement"),
         10 => ref_set(
             scope,
-            hrctx,
             el,
             "popover",
             "popovertarget",
@@ -913,7 +909,6 @@ webidl_cb!(pub(super) fn cb_hr_set(scope, args) {
         ),
         11 => ref_set(
             scope,
-            hrctx,
             el,
             "popover",
             "popovertarget",
@@ -923,7 +918,6 @@ webidl_cb!(pub(super) fn cb_hr_set(scope, args) {
         ),
         12 => ref_set(
             scope,
-            hrctx,
             el,
             "command",
             "commandfor",
@@ -977,7 +971,7 @@ webidl_cb!(pub(super) fn cb_hr_set(scope, args) {
             }
         }
         15 => {
-            let Some(s) = out_st(scope, hrctx, el) else {
+            let Some(s) = out_st(scope, el) else {
                 return;
             };
             let Some(val) = dom_string(
@@ -994,7 +988,7 @@ webidl_cb!(pub(super) fn cb_hr_set(scope, args) {
                 .map(|x| x.boolean_value(scope))
                 .unwrap_or(false)
             {
-                if let Some(gf) = ctx_fn(scope, hrctx, 4) {
+                if let Some(gf) = tc_fn(scope, PRIV_HR_TC_GET) {
                     if let Some(cur) = gf.call(scope, el.into(), &[]) {
                         s.set(scope, dk.into(), cur);
                     }
@@ -1002,13 +996,13 @@ webidl_cb!(pub(super) fn cb_hr_set(scope, args) {
                 let tv: Local<v8::Value> = v8::Boolean::new(scope, true).into();
                 s.set(scope, ok.into(), tv);
             }
-            if let Some(sf) = ctx_fn(scope, hrctx, 5) {
+            if let Some(sf) = tc_fn(scope, PRIV_HR_TC_SET) {
                 let sv = v8::String::new(scope, &val).unwrap();
                 let _ = sf.call(scope, el.into(), &[sv.into()]);
             }
         }
         16 => {
-            let Some(s) = out_st(scope, hrctx, el) else {
+            let Some(s) = out_st(scope, el) else {
                 return;
             };
             let Some(val) = dom_string(
@@ -1037,7 +1031,7 @@ webidl_cb!(pub(super) fn cb_hr_set(scope, args) {
                     .map(|x| x.boolean_value(scope))
                     .unwrap_or(false)
             {
-                if let Some(sf) = ctx_fn(scope, hrctx, 5) {
+                if let Some(sf) = tc_fn(scope, PRIV_HR_TC_SET) {
                     let _ = sf.call(scope, el.into(), &[sv.into()]);
                 }
             }

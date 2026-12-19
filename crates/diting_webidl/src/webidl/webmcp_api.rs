@@ -1,53 +1,193 @@
-//! Native shell of the WebMCP imperative API: the `ModelContext` interface and
-//! the `Document.prototype.modelContext` getter. `ToolActivatedEvent` and
-//! `ToolCancelEvent` come from the declarative table in `event_subclasses.rs`.
+//! Pure native V8 implementation of the WebMCP imperative and declarative APIs:
+//! `ModelContext`, `Tool`, `Document.prototype.modelContext`,
+//! `SubmitEvent.prototype.{agentInvoked, respondWith}`, and the frozen
+//! `globalThis.__diting_webmcp` DevTools bridge.
 //!
-//! The members are native functions (so they stringify and brand-check like
-//! every other platform method) that trampoline into the realm's script
-//! registry in `webmcp_js.rs`; the pure algorithms (tool-name grammar, origin
-//! trustworthiness) are `crate::webmcp`.
+//! `ToolActivatedEvent` and `ToolCancelEvent` come from `event_subclasses.rs`;
+//! pure algorithms live in `crate::webmcp`. Imperative registry & execution
+//! live in `webmcp_core_d2.rs`; declarative `<form toolname>` discovery &
+//! execution live in `webmcp_forms_d2.rs`.
 
-use super::blob_form_d1e::{call_method, get_prop, v8_str};
-use super::convert::throw_type_error;
+#[path = "webmcp_core_d2.rs"]
+mod core_d2;
+#[path = "webmcp_forms_d2.rs"]
+mod forms_d2;
+
+use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
+use super::convert::{throw_range_error, throw_type_error};
+use super::dispatch::unwrap_platform_proxy;
 use super::domcore_node_d2::{nid_val, ops_obj};
+use super::event_hooks_d1j::is_instance_of_ctor;
 use super::finalize::{get_proto, obj_helpers};
-use super::finalize_window::{alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot};
+use super::finalize_window::{define_accessor, make_native_fn, RawCb};
 use super::notification_api::call_event_state_trusted;
-use super::v8_util::{as_arr, as_fn, as_obj, istr, prop_obj, webidl_cb};
+use super::v8_util::{
+    as_arr, as_obj, as_str, cb_noop, get_priv_bool, get_priv_val, idx_arr, idx_fn, idx_i32,
+    idx_obj, istr, prop_bool, prop_fn, prop_i32, prop_obj, prop_u32, set_priv_bool, set_priv_val,
+    set_prop_bool, set_prop_str, webidl_cb,
+};
 use super::value_families::{build_iface, build_sub_iface, define_method_on, seal_iface};
-use super::webmcp_form_js::WEBMCP_FORMS_JS;
-use super::webmcp_js::WEBMCP_HELPERS_JS;
-use crate::webmcp::{normalize_secure_origin, validate_tool_name};
 use v8::{IntegrityLevel, Local, Name, PropertyAttribute};
 
-const MAX_WEBMCP_EMIT_BYTES: usize = 2 * 1024 * 1024;
+type Scope<'s, 'i> = v8::PinScope<'s, 'i>;
+type Obj<'a> = Local<'a, v8::Object>;
+type Val<'a> = Local<'a, v8::Value>;
+type Arr<'a> = Local<'a, v8::Array>;
+type FnL<'a> = Local<'a, v8::Function>;
 
-pub(crate) fn stamp_document_brand(scope: &mut v8::PinScope<'_, '_>, doc: Local<'_, v8::Object>) {
-    let k = v8::String::new_from_one_byte(
-        scope,
-        b"diting:document_brand",
-        v8::NewStringType::Internalized,
-    )
-    .unwrap();
-    let pk = v8::Private::for_api(scope, Some(k));
-    let bt = v8::Boolean::new(scope, true);
-    let _ = doc.set_private(scope, pk, bt.into());
+const MAX_WEBMCP_EMIT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_TOOLS_PER_DOC: usize = 256;
+const MAX_TOOL_META_BYTES: usize = 64 * 1024;
+const WHAT_EXECUTE: &str = "Failed to execute 'executeTool' on 'ModelContext'";
+
+const PRIV_DOC_BRAND: &str = "diting:document_brand";
+const PRIV_CTORS: &str = "diting:webmcp_ctors";
+const PRIV_REALM: &str = "diting:webmcp_realm";
+const PRIV_MC_STATE: &str = "diting:webmcp_mc_state";
+const PRIV_DOC_MC: &str = "diting:webmcp_doc_mc";
+const PRIV_TOOL_DATA: &str = "diting:webmcp_tool_data";
+const PRIV_SUBMIT_EX: &str = "diting:webmcp_submit_ex";
+
+const CTOR_MC: u32 = 0;
+const CTOR_TOOL: u32 = 1;
+const CTOR_ET: u32 = 2;
+const CTOR_ET_DISPATCH: u32 = 3;
+const CTOR_ABORT_SIG: u32 = 4;
+const CTOR_SUBMIT_EV: u32 = 5;
+const CTOR_ABORT_CTRL: u32 = 6;
+const CTOR_SET_TIMEOUT: u32 = 7;
+
+// Lazy realm state array (`global[PRIV_REALM]`, len 4)
+const REALM_LIVE: u32 = 0;
+const REALM_CDP_SEQ: u32 = 1;
+const REALM_CDP_LAST: u32 = 2;
+const REALM_CDP_INV: u32 = 3;
+
+// Per-document state array (`mc[PRIV_MC_STATE]`, len 12)
+const ST_MC: u32 = 0;
+const ST_DOC: u32 = 1;
+const ST_WIN: u32 = 2;
+const ST_TOOLS: u32 = 3;
+const ST_ON_TOOLCHANGE: u32 = 4;
+const ST_ON_TOOLACTIVATED: u32 = 5;
+const ST_ON_TOOLCANCEL: u32 = 6;
+const ST_OUTGOING: u32 = 7;
+const ST_INCOMING: u32 = 8;
+const ST_FLAGS: u32 = 9;
+const ST_DECLARED: u32 = 10;
+const ST_PENDING: u32 = 11;
+
+const FLAG_UNLOADED: i32 = 1 << 0;
+const FLAG_DETACHED: i32 = 1 << 1;
+const FLAG_ELIGIBLE: i32 = 1 << 2;
+
+// Tool record array (len 13)
+const REC_STATE: u32 = 0;
+const REC_NAME: u32 = 1;
+const REC_DESCRIPTION: u32 = 2;
+const REC_TITLE: u32 = 3;
+const REC_ANNOTATIONS: u32 = 4;
+const REC_EXECUTE: u32 = 5;
+const REC_SCHEMA: u32 = 6;
+const REC_OUTPUT_SCHEMA: u32 = 7;
+const REC_EXPOSED: u32 = 8;
+const REC_FORM: u32 = 9;
+const REC_SIG: u32 = 10;
+const REC_IS_DECL: u32 = 11;
+const REC_CDP_SENT: u32 = 12;
+
+// Tool wrapper data array (`tool[PRIV_TOOL_DATA]`, len 3)
+const TD_REC: u32 = 0;
+const TD_OWNER: u32 = 1;
+const TD_ORIGIN: u32 = 2;
+
+// Shared slots of declarative form execution state (`ExState`)
+const EX_FLAGS: u32 = 4;
+const EX_RESPOND: u32 = 5;
+const EX_FLAG_RESPONDED: i32 = 1 << 2;
+const EX_FLAG_CLOSED: i32 = 1 << 4;
+
+const CONTROL_TAGS: &[&str] = &[
+    "input", "select", "textarea", "button", "output", "meter", "progress",
+];
+const KNOWN_TYPES: &[&str] = &[
+    "text",
+    "search",
+    "tel",
+    "url",
+    "email",
+    "password",
+    "number",
+    "range",
+    "date",
+    "datetime-local",
+    "month",
+    "week",
+    "time",
+    "color",
+    "checkbox",
+    "radio",
+    "hidden",
+    "submit",
+    "reset",
+    "button",
+    "image",
+    "file",
+];
+
+crate::webidl::v8_util::ext_refs!(=>
+    cb_doc_mc_get,
+    cb_mc_handler_get,
+    cb_mc_handler_set,
+    cb_tool_getter,
+    cb_submit_event_agent_invoked,
+    cb_submit_event_respond_with,
+    cb_cdp_tools,
+    cb_cdp_flush_unannounced,
+    cb_cdp_invoke,
+    cb_cdp_cancel,
+    cb_cdp_on_unload,
+    core_d2::cb_mc_wait_for_tools_until,
+    core_d2::cb_mc_register_tool,
+    core_d2::cb_mc_get_tools,
+    core_d2::cb_mc_execute_tool,
+    core_d2::cb_reg_early_abort,
+    core_d2::cb_reg_microtask,
+    core_d2::cb_reg_abort_unregister,
+    core_d2::cb_get_tools_microtask,
+    core_d2::cb_inv_on_abort,
+    core_d2::cb_inv_cancel_later,
+    core_d2::cb_inv_fulfilled,
+    core_d2::cb_inv_rejected,
+    forms_d2::cb_decl_iframe_load,
+    forms_d2::cb_decl_mo,
+    forms_d2::cb_decl_toolcancel_later,
+    forms_d2::cb_decl_submit_cap,
+    forms_d2::cb_decl_submit_shadow,
+    forms_d2::cb_decl_outcome,
+    forms_d2::cb_decl_respond_ok,
+    forms_d2::cb_decl_respond_err,
+    forms_d2::cb_decl_reset,
+    forms_d2::cb_decl_abort,
+    forms_d2::cb_decl_autosubmit,
+);
+
+// ============================================================================
+// Document branding & shared V8 / realm / frame / event helpers
+// ============================================================================
+
+pub(crate) fn stamp_document_brand(scope: &mut Scope<'_, '_>, doc: Obj<'_>) {
+    if let Some(raw) = unwrap_platform_proxy(scope, doc) {
+        set_priv_bool(scope, raw, PRIV_DOC_BRAND, true);
+    }
 }
 
-fn is_branded_document(scope: &mut v8::PinScope<'_, '_>, val: Local<'_, v8::Value>) -> bool {
+fn is_branded_document(scope: &mut Scope<'_, '_>, val: Val<'_>) -> bool {
     let Some(obj) = as_obj(val) else {
         return false;
     };
-    let k = v8::String::new_from_one_byte(
-        scope,
-        b"diting:document_brand",
-        v8::NewStringType::Internalized,
-    )
-    .unwrap();
-    let pk = v8::Private::for_api(scope, Some(k));
-    if obj
-        .get_private(scope, pk)
-        .is_some_and(|v| v.boolean_value(scope))
+    if unwrap_platform_proxy(scope, obj)
+        .is_some_and(|raw| get_priv_bool(scope, raw, PRIV_DOC_BRAND))
     {
         return true;
     }
@@ -55,12 +195,7 @@ fn is_branded_document(scope: &mut v8::PinScope<'_, '_>, val: Local<'_, v8::Valu
     get_prop(scope, global, "document").is_some_and(|d| d.strict_equals(val))
 }
 
-fn install_frozen_hidden(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    name: &str,
-    val: Local<'_, v8::Value>,
-) {
+fn install_frozen_hidden(scope: &mut Scope<'_, '_>, global: Obj<'_>, name: &str, val: Val<'_>) {
     if let Some(obj) = as_obj(val) {
         let _ = obj.set_integrity_level(scope, IntegrityLevel::Frozen);
     }
@@ -71,166 +206,997 @@ fn install_frozen_hidden(
     let _ = global.define_own_property(scope, k.into(), val, attrs);
 }
 
-crate::webidl::v8_util::ext_refs!(=>
-    cb_mc_call, cb_doc_mc_get, cb_name_ok, cb_norm_origin, cb_trust, cb_emit,
-    cb_set_tool_active,
-);
+#[inline]
+fn ctors_arr<'s>(s: &mut Scope<'s, '_>, g: Obj<'_>) -> Option<Arr<'s>> {
+    get_priv_val(s, g, PRIV_CTORS).and_then(as_arr)
+}
 
-webidl_cb!(
-    /// Calls the script function stored in the data slot with the receiver and
-    /// arguments of this native call; a pending exception simply propagates.
-    fn cb_mc_call(scope, args, mut rv) {
-        let Some(f) = read_patch_slot(scope, args.data())
-            .and_then(as_arr)
-            .and_then(|a| a.get_index(scope, 0))
-            .and_then(as_fn)
-        else {
-            return;
-        };
-        let argv: Vec<Local<v8::Value>> = (0..args.length()).map(|i| args.get(i)).collect();
-        if let Some(out) = f.call(scope, args.this().into(), &argv) {
-            rv.set(out);
+#[inline]
+fn mk_cb<'s>(
+    s: &mut Scope<'s, '_>,
+    cb: RawCb,
+    arity: i32,
+    data: Option<Val<'_>>,
+) -> Option<FnL<'s>> {
+    let d = data.map(|v| Local::new(s, v));
+    make_native_fn(s, cb, "", arity, d)
+}
+
+#[inline]
+fn flag_has(s: &mut Scope<'_, '_>, arr: Arr<'_>, slot: u32, flag: i32) -> bool {
+    (idx_i32(s, arr, slot).unwrap_or(0) & flag) != 0
+}
+
+#[inline]
+fn flag_set(s: &mut Scope<'_, '_>, arr: Arr<'_>, slot: u32, flag: i32, on: bool) {
+    let cur = idx_i32(s, arr, slot).unwrap_or(0);
+    let next = if on { cur | flag } else { cur & !flag };
+    arr.set_index(s, slot, v8::Integer::new(s, next).into());
+}
+
+fn get_realm<'s>(s: &mut Scope<'s, '_>, g: Obj<'_>) -> Option<Arr<'s>> {
+    get_priv_val(s, g, PRIV_REALM).and_then(as_arr)
+}
+
+fn get_or_init_realm<'s>(s: &mut Scope<'s, '_>, g: Obj<'_>) -> Arr<'s> {
+    if let Some(r) = get_realm(s, g) {
+        return r;
+    }
+    let elems: [Val<'s>; 4] = [
+        v8::Set::new(s).into(),
+        v8::Number::new(s, 0.0).into(),
+        v8::null(s).into(),
+        v8::Map::new(s).into(),
+    ];
+    let realm = v8::Array::new_with_elements(s, &elems);
+    set_priv_val(s, g, PRIV_REALM, realm.into());
+    realm
+}
+
+fn state_of_mc<'s>(s: &mut Scope<'s, '_>, val: Val<'_>) -> Option<Arr<'s>> {
+    let obj = unwrap_platform_proxy(s, as_obj(val)?)?;
+    get_priv_val(s, obj, PRIV_MC_STATE).and_then(as_arr)
+}
+
+fn need_mc_state<'s>(s: &mut Scope<'s, '_>, val: Val<'_>) -> Option<Arr<'s>> {
+    state_of_mc(s, val).or_else(|| fail_type(s, "Illegal invocation"))
+}
+
+fn state_of_doc<'s>(s: &mut Scope<'s, '_>, doc: Obj<'_>) -> Option<Arr<'s>> {
+    let obj = unwrap_platform_proxy(s, doc)?;
+    let mc = get_priv_val(s, obj, PRIV_DOC_MC).and_then(as_obj)?;
+    state_of_mc(s, mc.into())
+}
+
+fn tool_data_of<'s>(s: &mut Scope<'s, '_>, val: Val<'_>) -> Option<Arr<'s>> {
+    let obj = unwrap_platform_proxy(s, as_obj(val)?)?;
+    get_priv_val(s, obj, PRIV_TOOL_DATA).and_then(as_arr)
+}
+
+fn need_tool_data<'s>(s: &mut Scope<'s, '_>, val: Val<'_>) -> Option<Arr<'s>> {
+    tool_data_of(s, val).or_else(|| fail_type(s, "Illegal invocation"))
+}
+
+fn fail_type<T>(s: &mut Scope<'_, '_>, msg: &str) -> Option<T> {
+    throw_type_error(s, msg);
+    None
+}
+
+fn fail_range<T>(s: &mut Scope<'_, '_>, msg: &str) -> Option<T> {
+    throw_range_error(s, msg);
+    None
+}
+
+fn direct_win_of_doc<'s>(s: &mut Scope<'s, '_>, doc: Obj<'_>) -> Option<Obj<'s>> {
+    prop_obj(s, doc, "_win")
+        .or_else(|| prop_obj(s, doc, "defaultView"))
+        .or_else(|| prop_obj(s, doc, "_iframeEl").and_then(|fe| prop_obj(s, fe, "_iframeWin")))
+}
+
+fn win_of_doc<'s>(s: &mut Scope<'s, '_>, doc: Obj<'_>) -> Option<Obj<'s>> {
+    if let Some(w) = direct_win_of_doc(s, doc).filter(|w| prop_fn(s, *w, "DOMException").is_some())
+    {
+        return Some(w);
+    }
+    let cd = prop_obj(s, doc, "_creatorDoc").filter(|c| !c.strict_equals(doc.into()))?;
+    direct_win_of_doc(s, cd).filter(|w| prop_fn(s, *w, "DOMException").is_some())
+}
+
+fn realm_of<'s>(s: &mut Scope<'s, '_>, g: Obj<'_>, st: Option<Arr<'_>>) -> Obj<'s> {
+    if let Some(st_arr) = st {
+        v8::tc_scope!(let tc, s);
+        let found = idx_obj(tc, st_arr, ST_WIN)
+            .filter(|w| prop_fn(tc, *w, "DOMException").is_some())
+            .or_else(|| idx_obj(tc, st_arr, ST_DOC).and_then(|d| win_of_doc(tc, d)));
+        if tc.has_caught() {
+            tc.reset();
+        } else if let Some(w) = found {
+            return w;
         }
     }
-);
+    Local::new(s, g)
+}
 
-webidl_cb!(fn cb_doc_mc_get(scope, args, mut rv) {
+fn dex<'s>(
+    s: &mut Scope<'s, '_>,
+    g: Obj<'_>,
+    msg: &str,
+    name: &str,
+    st: Option<Arr<'_>>,
+) -> Val<'s> {
+    let realm = realm_of(s, g, st);
+    let ctor = prop_fn(s, realm, "DOMException").or_else(|| prop_fn(s, g, "DOMException"));
+    let (m, n) = (v8_str(s, msg), v8_str(s, name));
+    if let Some(obj) = ctor.and_then(|c| c.new_instance(s, &[m.into(), n.into()])) {
+        return obj.into();
+    }
+    let fb = v8_str(s, &format!("{name}: {msg}"));
+    v8::Exception::error(s, fb)
+}
+
+fn fail_dex<T>(
+    s: &mut Scope<'_, '_>,
+    g: Obj<'_>,
+    msg: &str,
+    name: &str,
+    st: Option<Arr<'_>>,
+) -> Option<T> {
+    let exc = dex(s, g, msg, name, st);
+    s.throw_exception(exc);
+    None
+}
+
+fn is_dom_exception_for_realm(
+    s: &mut Scope<'_, '_>,
+    g: Obj<'_>,
+    st: Option<Arr<'_>>,
+    err: Val<'_>,
+) -> bool {
+    if prop_obj(s, g, "DOMException").is_some_and(|c| is_instance_of_ctor(s, err, c)) {
+        return true;
+    }
+    let r = realm_of(s, g, st);
+    !r.strict_equals(g.into())
+        && prop_obj(s, r, "DOMException").is_some_and(|c| is_instance_of_ctor(s, err, c))
+}
+
+fn later(s: &mut Scope<'_, '_>, g: Obj<'_>, cb: RawCb, data: Option<Val<'_>>) {
+    let Some(f) = mk_cb(s, cb, 0, data) else {
+        return;
+    };
+    let st_fn = ctors_arr(s, g)
+        .and_then(|c| idx_fn(s, c, CTOR_SET_TIMEOUT))
+        .or_else(|| prop_fn(s, g, "setTimeout"));
+    if let Some(tf) = st_fn {
+        let (u, z): (Val, Val) = (v8::undefined(s).into(), v8::Integer::new(s, 0).into());
+        let _ = tf.call(s, u, &[f.into(), z]);
+    }
+}
+
+fn schedule_microtask<'s>(
+    s: &mut Scope<'s, '_>,
+    cb: RawCb,
+    data: Option<Val<'_>>,
+) -> Option<Local<'s, v8::Promise>> {
+    let resolver = v8::PromiseResolver::new(s)?;
+    let u: Val = v8::undefined(s).into();
+    let _ = resolver.resolve(s, u);
+    let f = mk_cb(s, cb, 0, data)?;
+    resolver.get_promise(s).then(s, f)
+}
+
+fn attach_noop_catch(s: &mut Scope<'_, '_>, val: Val<'_>) {
+    if let Ok(p) = Local::<v8::Promise>::try_from(val) {
+        if let (Some(ok), Some(err)) = (mk_cb(s, cb_noop, 0, None), mk_cb(s, cb_noop, 0, None)) {
+            let _ = p.then2(s, ok, err);
+        }
+    }
+}
+
+fn promise_resolve_val<'s>(s: &mut Scope<'s, '_>, val: Val<'_>) -> Option<Local<'s, v8::Promise>> {
+    if let Ok(p) = Local::<v8::Promise>::try_from(Local::new(s, val)) {
+        return Some(p);
+    }
+    let r = v8::PromiseResolver::new(s)?;
+    let _ = r.resolve(s, val);
+    Some(r.get_promise(s))
+}
+
+fn p_resolve_noop(s: &mut Scope<'_, '_>, val: Val<'_>) {
+    if let Some(p) = promise_resolve_val(s, val) {
+        attach_noop_catch(s, p.into());
+    }
+}
+
+fn add_ev_once(s: &mut Scope<'_, '_>, target: Obj<'_>, ty: &str, cb: FnL<'_>) {
+    let opts = v8::Object::new(s);
+    set_prop_bool(s, opts, "once", true);
+    let (t, cb_l) = (v8_str(s, ty), Local::new(s, cb));
+    let _ = call_method(
+        s,
+        target,
+        "addEventListener",
+        &[t.into(), cb_l.into(), opts.into()],
+    );
+}
+
+fn rm_ev_tc(s: &mut Scope<'_, '_>, target: Obj<'_>, ty: &str, cb: FnL<'_>, capture: bool) {
+    v8::tc_scope!(let tc, s);
+    let (t, cb_l) = (v8_str(tc, ty), Local::new(tc, cb));
+    if capture {
+        let cap = v8::Boolean::new(tc, true);
+        let _ = call_method(
+            tc,
+            target,
+            "removeEventListener",
+            &[t.into(), cb_l.into(), cap.into()],
+        );
+    } else {
+        let _ = call_method(tc, target, "removeEventListener", &[t.into(), cb_l.into()]);
+    }
+    if tc.has_caught() {
+        tc.reset();
+    }
+}
+
+/// Ships one DevTools event (`{method, params}`) through the console drain.
+fn emit_cdp_event(s: &mut Scope<'_, '_>, g: Obj<'_>, method: &str, params: Obj<'_>) {
+    v8::tc_scope!(let tc, s);
+    let env = v8::Object::new(tc);
+    set_prop_str(tc, env, "method", method);
+    set_prop(tc, env, "params", params.into());
+    if let Some(json_s) = v8::json::stringify(tc, env.into()) {
+        let payload = json_s.to_rust_string_lossy(tc);
+        if payload.len() <= MAX_WEBMCP_EMIT_BYTES {
+            if let Some(ops) = prop_obj(tc, g, "_OPS") {
+                let body = format!("\0__diting_cdp_ev__:{payload}");
+                let (lvl, txt) = (istr(tc, b"debug"), v8_str(tc, &body));
+                let _ = call_method(tc, ops, "op_console_msg", &[lvl.into(), txt.into()]);
+            }
+        }
+    }
+    if tc.has_caught() {
+        tc.reset();
+    }
+}
+
+/// Flips `:tool-form-active` (form) or `:tool-submit-active` (submit button).
+fn set_tool_active(s: &mut Scope<'_, '_>, g: Obj<'_>, el: Obj<'_>, submit: bool, on: bool) {
+    let nid = nid_val(s, el);
+    if !nid.is_number() {
+        return;
+    }
+    if let Some(ops) = ops_obj(s, g) {
+        let (sub_v, on_v) = (v8::Boolean::new(s, submit), v8::Boolean::new(s, on));
+        let _ = call_method(
+            s,
+            ops,
+            "op_set_tool_active",
+            &[nid, sub_v.into(), on_v.into()],
+        );
+    }
+    super::bootstrap_d2::bump_mutation_epoch(s, g);
+}
+
+fn fire_event(
+    s: &mut Scope<'_, '_>,
+    g: Obj<'_>,
+    st: Arr<'_>,
+    ctor_name: &str,
+    ev_type: &str,
+    tool_name: Option<Val<'_>>,
+) {
+    let (Some(mc), Some(ev_ctor)) = (idx_obj(s, st, ST_MC), prop_fn(s, g, ctor_name)) else {
+        return;
+    };
+    let ty_s = v8_str(s, ev_type);
+    let ev_opt = if let Some(tn) = tool_name {
+        let init = v8::Object::new(s);
+        set_prop(s, init, "toolName", tn);
+        ev_ctor.new_instance(s, &[ty_s.into(), init.into()])
+    } else {
+        ev_ctor.new_instance(s, &[ty_s.into()])
+    };
+    let Some(ev) = ev_opt else {
+        return;
+    };
+    call_event_state_trusted(s, g, ev.into());
+    let dispatch = ctors_arr(s, g)
+        .and_then(|c| idx_fn(s, c, CTOR_ET_DISPATCH))
+        .or_else(|| {
+            get_proto(s, g, "EventTarget").and_then(|(_, p)| prop_fn(s, p, "dispatchEvent"))
+        });
+    if let Some(df) = dispatch {
+        let _ = df.call(s, mc.into(), &[ev.into()]);
+    }
+}
+
+// ============================================================================
+// Frame, origin, Permissions-Policy, liveness, and DOM form-query helpers
+// ============================================================================
+
+fn frame_el_of<'s>(s: &mut Scope<'s, '_>, doc: Obj<'_>) -> Option<Obj<'s>> {
+    v8::tc_scope!(let tc, s);
+    let res = prop_obj(tc, doc, "_iframeEl").or_else(|| {
+        let w = prop_obj(tc, doc, "defaultView")?;
+        prop_obj(tc, w, "_frameEl").or_else(|| prop_obj(tc, w, "frameElement"))
+    });
+    if tc.has_caught() {
+        tc.reset();
+        return None;
+    }
+    res
+}
+
+fn window_origin_str(
+    s: &mut Scope<'_, '_>,
+    g: Obj<'_>,
+    doc_opt: Option<Obj<'_>>,
+) -> Option<String> {
+    v8::tc_scope!(let tc, s);
+    let g_loc = Local::new(tc, g);
+    let w = doc_opt
+        .and_then(|d| frame_el_of(tc, d))
+        .and_then(|f| prop_obj(tc, f, "_iframeWin"))
+        .or_else(|| doc_opt.and_then(|d| prop_obj(tc, d, "defaultView")))
+        .unwrap_or(g_loc);
+    let out = get_prop(tc, w, "origin")
+        .and_then(|v| v.to_string(tc))
+        .map(|st| st.to_rust_string_lossy(tc));
+    if tc.has_caught() {
+        tc.reset();
+        return None;
+    }
+    out
+}
+
+fn origin_of_opt(s: &mut Scope<'_, '_>, g: Obj<'_>, doc_opt: Option<Obj<'_>>) -> String {
+    if window_origin_str(s, g, doc_opt).as_deref() == Some("null") {
+        return "null".to_string();
+    }
+    if let Some(doc) = doc_opt {
+        v8::tc_scope!(let tc, s);
+        let url_orig = get_prop(tc, doc, "URL")
+            .and_then(|v| v.to_string(tc))
+            .map(|st| st.to_rust_string_lossy(tc))
+            .filter(|u| {
+                (u.len() >= 5 && u[..5].eq_ignore_ascii_case("http:"))
+                    || (u.len() >= 6 && u[..6].eq_ignore_ascii_case("https:"))
+            })
+            .and_then(|u| url::Url::parse(&u).ok())
+            .map(|p| p.origin().ascii_serialization());
+        if tc.has_caught() {
+            tc.reset();
+        } else if let Some(o) = url_orig {
+            return o;
+        }
+    }
+    window_origin_str(s, g, doc_opt).unwrap_or_else(|| "null".to_string())
+}
+
+fn origin_of(s: &mut Scope<'_, '_>, g: Obj<'_>, doc: Obj<'_>) -> String {
+    origin_of_opt(s, g, Some(doc))
+}
+
+fn policy_ok_inner(s: &mut Scope<'_, '_>, g: Obj<'_>, doc: Obj<'_>, depth: u8) -> bool {
+    let Some(fe) = frame_el_of(s, doc) else {
+        return true;
+    };
+    let parent = prop_obj(s, fe, "ownerDocument");
+    if !policy_ok_depth(s, g, parent, depth + 1) {
+        return false;
+    }
+    let me = origin_of(s, g, doc);
+    let allow = get_attr(s, fe, "allow").unwrap_or_default();
+    for part in allow.split(';') {
+        let tokens: Vec<&str> = part.split_whitespace().collect();
+        if tokens.first().copied() != Some("tools") {
+            continue;
+        }
+        if tokens.len() == 1 {
+            return true;
+        }
+        return tokens[1..].iter().any(|&tok| {
+            tok == "*"
+                || tok == "'src'"
+                || (tok == "'self'" && origin_of_opt(s, g, parent) == me)
+                || tok.strip_suffix('/').unwrap_or(tok) == me
+        });
+    }
+    origin_of_opt(s, g, parent) == me
+}
+
+fn policy_ok_depth(s: &mut Scope<'_, '_>, g: Obj<'_>, doc_opt: Option<Obj<'_>>, depth: u8) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    let Some(doc) = doc_opt else {
+        return true;
+    };
+    v8::tc_scope!(let tc, s);
+    let res = policy_ok_inner(tc, g, doc, depth);
+    if tc.has_caught() {
+        tc.reset();
+        return false;
+    }
+    res
+}
+
+fn policy_ok(s: &mut Scope<'_, '_>, g: Obj<'_>, doc: Obj<'_>) -> bool {
+    policy_ok_depth(s, g, Some(doc), 0)
+}
+
+fn top_of_inner<'s>(s: &mut Scope<'s, '_>, g: Obj<'_>, doc: Obj<'_>) -> Option<Obj<'s>> {
+    let g_loc = Local::new(s, g);
+    if let Some(fe) = frame_el_of(s, doc) {
+        let mut cur = prop_obj(s, fe, "ownerDocument");
+        for _ in 0..64 {
+            let c = cur?;
+            if let Some(pfe) = frame_el_of(s, c) {
+                cur = prop_obj(s, pfe, "ownerDocument");
+            } else {
+                let dv = prop_obj(s, c, "defaultView").unwrap_or(g_loc);
+                return prop_obj(s, dv, "top")
+                    .or_else(|| prop_obj(s, c, "defaultView"))
+                    .or(Some(g_loc));
+            }
+        }
+    }
+    let dv = prop_obj(s, doc, "defaultView").unwrap_or(g_loc);
+    prop_obj(s, dv, "top")
+}
+
+fn top_of<'s>(s: &mut Scope<'s, '_>, g: Obj<'_>, doc: Obj<'_>) -> Option<Obj<'s>> {
+    v8::tc_scope!(let tc, s);
+    let res = top_of_inner(tc, g, doc);
+    if tc.has_caught() {
+        tc.reset();
+        return None;
+    }
+    res
+}
+
+fn active(s: &mut Scope<'_, '_>, doc: Obj<'_>) -> bool {
+    v8::tc_scope!(let tc, s);
+    let res = if state_of_doc(tc, doc).is_some_and(|st| flag_has(tc, st, ST_FLAGS, FLAG_UNLOADED)) {
+        false
+    } else if let Some(fe) = frame_el_of(tc, doc) {
+        !get_prop(tc, fe, "isConnected").is_some_and(|v| v.is_false())
+            && !get_prop(tc, fe, "_iframeDoc")
+                .is_some_and(|id| id.boolean_value(tc) && !id.strict_equals(doc.into()))
+    } else {
+        prop_obj(tc, doc, "defaultView").is_some_and(|w| !prop_bool(tc, w, "closed"))
+    };
+    if tc.has_caught() {
+        tc.reset();
+        return false;
+    }
+    res
+}
+
+fn same_tree(s: &mut Scope<'_, '_>, g: Obj<'_>, a: Obj<'_>, b: Obj<'_>) -> bool {
+    let (Some(ta), Some(tb)) = (top_of(s, g, a), top_of(s, g, b)) else {
+        return false;
+    };
+    ta.strict_equals(tb.into())
+}
+
+fn frame_id_inner(s: &mut Scope<'_, '_>, g: Obj<'_>, doc: Obj<'_>) -> Option<String> {
+    let Some(w) = prop_obj(s, doc, "defaultView") else {
+        return Some(String::new());
+    };
+    if get_prop(s, w, "top").is_some_and(|t| t.strict_equals(w.into())) {
+        return Some(String::new());
+    }
+    let list_fn = prop_fn(s, g, "__diting_listFrames")?;
+    let find_fn = prop_fn(s, g, "__diting_findIframeById")?;
+    let list = as_arr(list_fn.call(s, g.into(), &[])?)?;
+    for i in 0..list.length() {
+        let Some(fid_v) = idx_obj(s, list, i).and_then(|f| get_prop(s, f, "frameId")) else {
+            continue;
+        };
+        let Some(el) = find_fn.call(s, g.into(), &[fid_v]).and_then(as_obj) else {
+            continue;
+        };
+        let ew = prop_obj(s, el, "_iframeWin").or_else(|| prop_obj(s, el, "contentWindow"));
+        if ew.is_some_and(|x| x.strict_equals(w.into())) {
+            return Some(fid_v.to_rust_string_lossy(s));
+        }
+    }
+    None
+}
+
+fn frame_id_of(s: &mut Scope<'_, '_>, g: Obj<'_>, doc: Obj<'_>) -> Option<String> {
+    v8::tc_scope!(let tc, s);
+    let res = frame_id_inner(tc, g, doc);
+    if tc.has_caught() {
+        tc.reset();
+        return None;
+    }
+    res
+}
+
+#[inline]
+fn is_js_ws(c: char) -> bool {
+    c.is_whitespace() || c == '\u{FEFF}'
+}
+
+fn norm_ws(s: &str) -> String {
+    s.split(is_js_ws)
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn get_attr_v8<'s>(
+    s: &mut Scope<'s, '_>,
+    el: Obj<'_>,
+    name: &str,
+) -> Option<Local<'s, v8::String>> {
+    let k = v8_str(s, name);
+    let v = call_method(s, el, "getAttribute", &[k.into()])?;
+    (!v.is_null_or_undefined())
+        .then(|| v.to_string(s))
+        .flatten()
+}
+
+fn get_attr(s: &mut Scope<'_, '_>, el: Obj<'_>, name: &str) -> Option<String> {
+    get_attr_v8(s, el, name).map(|st| st.to_rust_string_lossy(s))
+}
+
+fn has_attr(s: &mut Scope<'_, '_>, el: Obj<'_>, name: &str) -> bool {
+    let k = v8_str(s, name);
+    call_method(s, el, "hasAttribute", &[k.into()]).is_some_and(|v| v.boolean_value(s))
+}
+
+fn local_name_of(s: &mut Scope<'_, '_>, el: Obj<'_>) -> String {
+    get_prop(s, el, "localName")
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(s))
+        .unwrap_or_default()
+}
+
+fn collect_objs<'s>(s: &mut Scope<'s, '_>, list: Obj<'_>) -> Vec<Obj<'s>> {
+    let len = prop_u32(s, list, "length").unwrap_or(0).min(65_536);
+    (0..len).filter_map(|i| idx_obj(s, list, i)).collect()
+}
+
+fn qsa_objs<'s>(s: &mut Scope<'s, '_>, root: Obj<'_>, sel: &str) -> Vec<Obj<'s>> {
+    v8::tc_scope!(let tc, s);
+    let sv = v8_str(tc, sel);
+    let out = call_method(tc, root, "querySelectorAll", &[sv.into()])
+        .and_then(as_obj)
+        .map(|list| collect_objs(tc, list))
+        .unwrap_or_default();
+    if tc.has_caught() {
+        tc.reset();
+    }
+    out
+}
+
+fn control_val(s: &mut Scope<'_, '_>, c: Obj<'_>) -> String {
+    get_prop(s, c, "value")
+        .filter(|v| !v.is_undefined())
+        .map(|v| v.to_rust_string_lossy(s))
+        .unwrap_or_default()
+}
+
+fn compile_pattern<'s>(s: &mut Scope<'s, '_>, g: Obj<'_>, pat: &str) -> Option<Obj<'s>> {
+    let re_ctor = prop_fn(s, g, "RegExp")?;
+    let anchored = v8_str(s, &format!("^(?:{pat})$"));
+    for flag in ["v", "u"] {
+        v8::tc_scope!(let tc, s);
+        let flg = v8_str(tc, flag);
+        if let Some(re) = re_ctor.new_instance(tc, &[anchored.into(), flg.into()]) {
+            if !tc.has_caught() {
+                return Some(re);
+            }
+        }
+        if tc.has_caught() {
+            tc.reset();
+        }
+    }
+    None
+}
+
+fn parse_num_attr(s: &mut Scope<'_, '_>, raw: Option<&str>) -> Option<f64> {
+    let st = raw.filter(|x| !x.trim_matches(is_js_ws).is_empty())?;
+    let n = v8_str(s, st).number_value(s)?;
+    n.is_finite().then_some(n)
+}
+
+fn controls_of<'s>(s: &mut Scope<'s, '_>, form: Obj<'_>) -> Vec<Obj<'s>> {
+    let mut els = {
+        v8::tc_scope!(let tc, s);
+        let list = prop_obj(tc, form, "elements")
+            .map(|e| collect_objs(tc, e))
+            .unwrap_or_default();
+        if tc.has_caught() {
+            tc.reset();
+        }
+        list
+    };
+    if els.is_empty() {
+        els = qsa_objs(s, form, "input, select, textarea");
+    }
+    els.into_iter()
+        .filter(|c| {
+            matches!(
+                local_name_of(s, *c).as_str(),
+                "input" | "select" | "textarea"
+            )
+        })
+        .collect()
+}
+
+fn label_nodes<'s>(s: &mut Scope<'s, '_>, c: Obj<'_>) -> Vec<Obj<'s>> {
+    {
+        v8::tc_scope!(let tc, s);
+        if let Some(labels) = prop_obj(tc, c, "labels") {
+            let res = collect_objs(tc, labels);
+            if !tc.has_caught() {
+                return res;
+            }
+        }
+        if tc.has_caught() {
+            tc.reset();
+        }
+    }
+    let mut out = Vec::new();
+    let cid = get_prop(s, c, "id")
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(s))
+        .unwrap_or_default();
+    if !cid.is_empty() {
+        if let Some(doc) = prop_obj(s, c, "ownerDocument") {
+            for l in qsa_objs(s, doc, "label") {
+                if get_attr(s, l, "for").as_deref() == Some(cid.as_str()) {
+                    out.push(l);
+                }
+            }
+        }
+    }
+    let lbl = istr(s, b"label");
+    if let Some(anc) = call_method(s, c, "closest", &[lbl.into()]).and_then(as_obj) {
+        if !out.iter().any(|x| x.strict_equals(anc.into())) && !has_attr(s, anc, "for") {
+            out.push(anc);
+        }
+    }
+    out
+}
+
+fn text_of_label(s: &mut Scope<'_, '_>, n: Obj<'_>, depth: u8) -> String {
+    if depth > 64 {
+        return String::new();
+    }
+    let Some(cn) = prop_obj(s, n, "childNodes") else {
+        return String::new();
+    };
+    let mut out = String::new();
+    for k in collect_objs(s, cn) {
+        let nt = prop_i32(s, k, "nodeType").unwrap_or(0);
+        if nt == 3 {
+            if let Some(nv) = get_prop(s, k, "nodeValue").filter(|v| !v.is_null_or_undefined()) {
+                out.push_str(&nv.to_rust_string_lossy(s));
+            }
+        } else if nt == 1 && !CONTROL_TAGS.contains(&local_name_of(s, k).as_str()) {
+            out.push(' ');
+            out.push_str(&text_of_label(s, k, depth + 1));
+            out.push(' ');
+        }
+    }
+    out
+}
+
+fn label_text(s: &mut Scope<'_, '_>, c: Obj<'_>) -> String {
+    label_nodes(s, c)
+        .into_iter()
+        .map(|l| norm_ws(&text_of_label(s, l, 0)))
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn describe_of(s: &mut Scope<'_, '_>, c: Obj<'_>) -> Option<String> {
+    if let Some(a) = get_attr(s, c, "toolparamdescription") {
+        return Some(a);
+    }
+    let l = label_text(s, c);
+    if !l.is_empty() {
+        return Some(l);
+    }
+    get_attr(s, c, "aria-description")
+}
+
+fn eligible(s: &mut Scope<'_, '_>, doc: Obj<'_>) -> bool {
+    v8::tc_scope!(let tc, s);
+    let res = if let Some(w) = prop_obj(tc, doc, "defaultView") {
+        if let Some(fe) = prop_obj(tc, w, "frameElement") {
+            let sb = get_attr(tc, fe, "sandbox").or_else(|| {
+                get_prop(tc, fe, "sandbox")
+                    .filter(|v| !v.is_undefined())
+                    .and_then(|v| v.to_string(tc))
+                    .map(|st| st.to_rust_string_lossy(tc))
+                    .filter(|st| !st.is_empty())
+            });
+            !sb.is_some_and(|st| !st.split(is_js_ws).any(|tok| tok == "allow-scripts"))
+        } else {
+            true
+        }
+    } else {
+        false
+    };
+    if tc.has_caught() {
+        tc.reset();
+        return false;
+    }
+    res
+}
+
+fn type_of(s: &mut Scope<'_, '_>, c: Obj<'_>) -> String {
+    let raw = get_attr(s, c, "type").unwrap_or_else(|| "text".to_string());
+    let t = raw.trim().to_ascii_lowercase();
+    if KNOWN_TYPES.contains(&t.as_str()) {
+        t
+    } else {
+        "text".to_string()
+    }
+}
+
+fn submitter_of<'s>(s: &mut Scope<'s, '_>, form: Obj<'_>) -> Option<Obj<'s>> {
+    let els = prop_obj(s, form, "elements")
+        .map(|e| collect_objs(s, e))
+        .unwrap_or_default();
+    for c in els {
+        if has_attr(s, c, "disabled") {
+            continue;
+        }
+        let ln = local_name_of(s, c);
+        if ln == "button" {
+            let t = get_attr(s, c, "type").unwrap_or_else(|| "submit".to_string());
+            if t.eq_ignore_ascii_case("submit") {
+                return Some(c);
+            }
+        } else if ln == "input" && matches!(type_of(s, c).as_str(), "submit" | "image") {
+            return Some(c);
+        }
+    }
+    None
+}
+
+fn coerce_str(s: &mut Scope<'_, '_>, g: Obj<'_>, v: Val<'_>, what: &str) -> Option<String> {
+    if v.is_string() {
+        return Some(v.to_rust_string_lossy(s));
+    }
+    if v.is_number() || v.is_boolean() || v.is_big_int() {
+        return v.to_string(s).map(|st| st.to_rust_string_lossy(s));
+    }
+    if v.is_null_or_undefined() {
+        return Some(String::new());
+    }
+    let msg = format!("{WHAT_EXECUTE}: '{what}' must be a primitive value.");
+    fail_dex(s, g, &msg, "OperationError", None)
+}
+
+fn coerce_bool(s: &mut Scope<'_, '_>, g: Obj<'_>, v: Val<'_>, what: &str) -> Option<bool> {
+    if v.is_boolean() {
+        return Some(v.boolean_value(s));
+    }
+    if v.is_number() {
+        return Some(v.number_value(s) != Some(0.0));
+    }
+    if v.is_string() {
+        let low = v
+            .to_rust_string_lossy(s)
+            .trim_matches(is_js_ws)
+            .to_ascii_lowercase();
+        return Some(!matches!(low.as_str(), "" | "false" | "0" | "no" | "off"));
+    }
+    if v.is_null_or_undefined() {
+        return Some(false);
+    }
+    let msg = format!("{WHAT_EXECUTE}: '{what}' must be a boolean.");
+    fail_dex(s, g, &msg, "OperationError", None)
+}
+
+fn coerce_list(s: &mut Scope<'_, '_>, g: Obj<'_>, v: Val<'_>, what: &str) -> Option<Vec<String>> {
+    if let Some(arr) = as_arr(v) {
+        let mut out = Vec::with_capacity(arr.length() as usize);
+        for i in 0..arr.length() {
+            let item = arr
+                .get_index(s, i)
+                .unwrap_or_else(|| v8::undefined(s).into());
+            out.push(coerce_str(s, g, item, what)?);
+        }
+        return Some(out);
+    }
+    Some(vec![coerce_str(s, g, v, what)?])
+}
+
+// ============================================================================
+// Document.modelContext, ModelContext on*, Tool getters, SubmitEvent, CDP
+// ============================================================================
+
+webidl_cb!(fn cb_doc_mc_get(scope, global, args, mut rv) {
     let this = args.this();
     if !is_branded_document(scope, this.into()) {
         throw_type_error(scope, "Illegal invocation");
         return;
     }
-    let Some(f) = read_patch_slot(scope, args.data())
-        .and_then(as_arr)
-        .and_then(|a| a.get_index(scope, 0))
-        .and_then(as_fn)
-    else {
+    if get_prop(scope, global, "isSecureContext").is_some_and(|v| v.is_false()) {
+        rv.set_undefined();
+        return;
+    }
+    if let Some(mc) = core_d2::for_doc(scope, global, this) {
+        rv.set(mc.into());
+    }
+});
+
+fn handler_slot_for(tag: i32) -> Option<u32> {
+    match tag {
+        0 => Some(ST_ON_TOOLCHANGE),
+        1 => Some(ST_ON_TOOLACTIVATED),
+        2 => Some(ST_ON_TOOLCANCEL),
+        _ => None,
+    }
+}
+
+webidl_cb!(fn cb_mc_handler_get(scope, args, mut rv) {
+    let Some(st) = need_mc_state(scope, args.this().into()) else {
         return;
     };
-    if let Some(out) = f.call(scope, this.into(), &[]) {
-        rv.set(out);
+    let val = handler_slot_for(args.data().int32_value(scope).unwrap_or(-1))
+        .and_then(|slot| st.get_index(scope, slot))
+        .filter(|v| v.is_function())
+        .unwrap_or_else(|| v8::null(scope).into());
+    rv.set(val);
+});
+
+webidl_cb!(fn cb_mc_handler_set(scope, args) {
+    let Some(st) = need_mc_state(scope, args.this().into()) else {
+        return;
+    };
+    if let Some(slot) = handler_slot_for(args.data().int32_value(scope).unwrap_or(-1)) {
+        let v = args.get(0);
+        let stored: Val = if v.is_function() { v } else { v8::null(scope).into() };
+        st.set_index(scope, slot, stored);
     }
 });
 
-webidl_cb!(fn cb_name_ok(scope, args, mut rv) {
-    let name = args.get(0).to_rust_string_lossy(scope);
-    rv.set(v8::Boolean::new(scope, validate_tool_name(&name).is_ok()).into());
+webidl_cb!(fn cb_tool_getter(scope, global, args, mut rv) {
+    let Some(td) = need_tool_data(scope, args.this().into()) else {
+        return;
+    };
+    let Some(rec) = idx_arr(scope, td, TD_REC) else {
+        rv.set_null();
+        return;
+    };
+    let null_v: Val = v8::null(scope).into();
+    let val = match args.data().int32_value(scope).unwrap_or(-1) {
+        0 => rec.get_index(scope, REC_NAME).unwrap_or(null_v),
+        1 => rec.get_index(scope, REC_TITLE).unwrap_or(null_v),
+        2 => rec.get_index(scope, REC_DESCRIPTION).unwrap_or(null_v),
+        3 => rec
+            .get_index(scope, REC_SCHEMA)
+            .and_then(as_str)
+            .and_then(|s| v8::json::parse(scope, s))
+            .unwrap_or(null_v),
+        4 => rec
+            .get_index(scope, REC_OUTPUT_SCHEMA)
+            .and_then(as_str)
+            .and_then(|s| v8::json::parse(scope, s))
+            .unwrap_or(null_v),
+        5 => idx_arr(scope, td, TD_OWNER)
+            .filter(|o| idx_obj(scope, *o, ST_DOC).is_some_and(|d| active(scope, d)))
+            .map(|o| core_d2::win_face_of(scope, global, o))
+            .unwrap_or(null_v),
+        6 => td.get_index(scope, TD_ORIGIN).unwrap_or(null_v),
+        7 => idx_obj(scope, rec, REC_ANNOTATIONS)
+            .map(|ann| core_d2::clone_annotations(scope, ann).into())
+            .unwrap_or(null_v),
+        _ => v8::undefined(scope).into(),
+    };
+    rv.set(val);
 });
 
-webidl_cb!(fn cb_norm_origin(scope, args, mut rv) {
-    let raw = args.get(0).to_rust_string_lossy(scope);
-    match normalize_secure_origin(&raw) {
-        Some(o) => rv.set(v8::String::new(scope, &o).unwrap().into()),
-        None => rv.set(v8::null(scope).into()),
-    }
-});
-
-webidl_cb!(fn cb_trust(scope, global, args) {
-    call_event_state_trusted(scope, global, args.get(0));
-});
-
-webidl_cb!(
-    /// Ships one DevTools event (a JSON `{method, params}` string) to the bridge
-    /// through the console drain, the channel every page-raised CDP event rides.
-    fn cb_emit(scope, args) {
-        let payload = args.get(0).to_rust_string_lossy(scope);
-        if payload.len() > MAX_WEBMCP_EMIT_BYTES {
-            return;
-        }
-        let body = format!("\0__diting_cdp_ev__:{payload}");
-        let global = scope.get_current_context().global(scope);
-        let Some(ops) = prop_obj(scope, global, "_OPS") else {
-            return;
-        };
-        let level = v8_str(scope, "debug");
-        let text = v8_str(scope, &body);
-        let _ = call_method(scope, ops, "op_console_msg", &[level.into(), text.into()]);
-    }
-);
-
-webidl_cb!(
-    /// `setActive(element, submit, on)`: flips the `:tool-form-active` (form) or
-    /// `:tool-submit-active` (submit button) state the selector engine reads.
-    fn cb_set_tool_active(scope, args) {
-        let Some(el) = as_obj(args.get(0)) else {
-            return;
-        };
-        let nid = nid_val(scope, el);
-        if !nid.is_number() {
-            return;
-        }
-        let global = scope.get_current_context().global(scope);
-        if let Some(ops) = ops_obj(scope, global) {
-            let submit = v8::Boolean::new(scope, args.get(1).boolean_value(scope));
-            let on = v8::Boolean::new(scope, args.get(2).boolean_value(scope));
-            let _ = call_method(
-                scope,
-                ops,
-                "op_set_tool_active",
-                &[nid, submit.into(), on.into()],
-            );
-        }
-        super::bootstrap_d2::bump_mutation_epoch(scope, global);
-    }
-);
-
-fn helper_slot<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<v8::Object>,
-    f: Local<v8::Value>,
-) -> Local<'s, v8::Value> {
-    let arr = v8::Array::new(scope, 1);
-    arr.set_index(scope, 0, f);
-    alloc_patch_slot(scope, global, arr.into())
+fn is_submit_event(s: &mut Scope<'_, '_>, g: Obj<'_>, val: Val<'_>) -> bool {
+    ctors_arr(s, g)
+        .and_then(|a| idx_obj(s, a, CTOR_SUBMIT_EV))
+        .is_some_and(|c| is_instance_of_ctor(s, val, c))
+        || prop_obj(s, g, "SubmitEvent").is_some_and(|c| is_instance_of_ctor(s, val, c))
 }
 
-fn get_obj<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    obj: Local<v8::Object>,
-    key: &str,
-) -> Option<Local<'s, v8::Object>> {
-    let k = v8::String::new(scope, key)?;
-    as_obj(obj.get(scope, k.into())?)
+fn get_submit_ex<'s>(s: &mut Scope<'s, '_>, this: Obj<'_>) -> Option<Arr<'s>> {
+    let obj = unwrap_platform_proxy(s, this)?;
+    get_priv_val(s, obj, PRIV_SUBMIT_EX).and_then(as_arr)
 }
 
-fn build_helpers<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<v8::Object>,
-) -> Option<Local<'s, v8::Object>> {
-    let src = v8::String::new(scope, WEBMCP_HELPERS_JS)?;
-    let script = v8::Script::compile(scope, src, None)?;
-    let factory = as_fn(script.run(scope)?)?;
-    let name_ok = make_native_fn(scope, cb_name_ok, "nameOk", 1, None)?;
-    let norm = make_native_fn(scope, cb_norm_origin, "normOrigin", 1, None)?;
-    let trust = make_native_fn(scope, cb_trust, "trust", 1, None)?;
-    let emit = make_native_fn(scope, cb_emit, "emit", 1, None)?;
-    let set_active = make_native_fn(scope, cb_set_tool_active, "setActive", 3, None)?;
-    let forms_src = v8::String::new(scope, WEBMCP_FORMS_JS)?;
-    let forms_script = v8::Script::compile(scope, forms_src, None)?;
-    let forms_factory = forms_script.run(scope)?;
-    let undef: Local<v8::Value> = v8::undefined(scope).into();
-    let out = factory.call(
-        scope,
-        undef,
-        &[
-            global.into(),
-            name_ok.into(),
-            norm.into(),
-            trust.into(),
-            emit.into(),
-            set_active.into(),
-            forms_factory,
-        ],
-    )?;
-    as_obj(out)
-}
+webidl_cb!(fn cb_submit_event_agent_invoked(scope, global, args, mut rv) {
+    let this = args.this();
+    if !is_submit_event(scope, global, this.into()) {
+        throw_type_error(scope, "Illegal invocation");
+        return;
+    }
+    rv.set_bool(get_submit_ex(scope, this).is_some());
+});
 
-/// Installs `ModelContext` and `document.modelContext`.
-pub fn install_webmcp(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
+webidl_cb!(fn cb_submit_event_respond_with(scope, global, args) {
+    const WHAT: &str = "Failed to execute 'respondWith' on 'SubmitEvent'";
+    let this = args.this();
+    if !is_submit_event(scope, global, this.into()) {
+        throw_type_error(scope, "Illegal invocation");
+        return;
+    }
+    if args.length() < 1 {
+        throw_type_error(
+            scope,
+            &format!("{WHAT}: 1 argument required, but only 0 present."),
+        );
+        return;
+    }
+    let Some(ex) = get_submit_ex(scope, this) else {
+        let msg = format!("{WHAT}: the submission was not invoked by an agent.");
+        fail_dex::<()>(scope, global, &msg, "InvalidStateError", None);
+        return;
+    };
+    let bad_state = if prop_i32(scope, this, "eventPhase") == Some(0)
+        || flag_has(scope, ex, EX_FLAGS, EX_FLAG_CLOSED)
+    {
+        Some("the event is no longer being dispatched.")
+    } else if !prop_bool(scope, this, "defaultPrevented") {
+        Some("preventDefault() must be called first.")
+    } else if ex
+        .get_index(scope, EX_RESPOND)
+        .is_some_and(|v| !v.is_null_or_undefined())
+    {
+        Some("respondWith() was already called.")
+    } else {
+        None
+    };
+    if let Some(reason) = bad_state {
+        fail_dex::<()>(scope, global, &format!("{WHAT}: {reason}"), "InvalidStateError", None);
+        return;
+    }
+    if let Some(prom) = promise_resolve_val(scope, args.get(0)) {
+        attach_noop_catch(scope, prom.into());
+        ex.set_index(scope, EX_RESPOND, prom.into());
+        flag_set(scope, ex, EX_FLAGS, EX_FLAG_RESPONDED, true);
+    }
+});
+
+webidl_cb!(fn cb_cdp_tools(scope, global, _, mut rv) {
+    rv.set(core_d2::cdp_tools(scope, global, false).into());
+});
+
+webidl_cb!(fn cb_cdp_flush_unannounced(scope, global, _, mut rv) {
+    rv.set(core_d2::cdp_tools(scope, global, true).into());
+});
+
+webidl_cb!(fn cb_cdp_invoke(scope, global, args, mut rv) {
+    if let Some(id) = core_d2::cdp_invoke(scope, global, args.get(0), args.get(1), args.get(2)) {
+        rv.set(id);
+    }
+});
+
+webidl_cb!(fn cb_cdp_cancel(scope, global, args, mut rv) {
+    rv.set_bool(core_d2::cdp_cancel(scope, global, args.get(0)));
+});
+
+webidl_cb!(fn cb_cdp_on_unload(scope, global, args) {
+    if let Some(doc) = as_obj(args.get(0)) {
+        let is_detach = args.get(1).boolean_value(scope);
+        core_d2::on_unload_doc(scope, global, doc, is_detach);
+    }
+});
+
+// ============================================================================
+// Snapshot-time installation (pure native callbacks, zero compiled JS)
+// ============================================================================
+
+/// Installs `ModelContext`, `Tool`, `document.modelContext`, and the frozen
+/// `globalThis.__diting_webmcp` DevTools bridge.
+pub fn install_webmcp(scope: &mut Scope<'_, '_>, global: Obj<'_>) {
     let Some(h) = obj_helpers(scope, global) else {
-        return;
-    };
-    let Some(api) = build_helpers(scope, global) else {
         return;
     };
     let Some((ctor_obj, proto)) = build_sub_iface(
@@ -244,146 +1210,144 @@ pub fn install_webmcp(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object
     ) else {
         return;
     };
-    // DevTools face of the registry, frozen and non-writable/non-configurable so page JS cannot hijack it.
-    if let Some(cdp) = api.get(scope, istr(scope, b"cdp").into()) {
-        install_frozen_hidden(scope, global, "__diting_webmcp", cdp);
-    }
-    let ck = istr(scope, b"ctor");
-    api.set(scope, ck.into(), ctor_obj.into());
-
-    for (name, len) in [
-        ("registerTool", 1),
-        ("waitForToolsUntil", 1),
-        ("getTools", 0),
-        ("executeTool", 1),
+    for (name, len, cb) in [
+        ("registerTool", 1, core_d2::cb_mc_register_tool as RawCb),
+        ("waitForToolsUntil", 1, core_d2::cb_mc_wait_for_tools_until),
+        ("getTools", 0, core_d2::cb_mc_get_tools),
+        ("executeTool", 1, core_d2::cb_mc_execute_tool),
     ] {
-        let k = v8::String::new(scope, name).unwrap();
-        let Some(f) = api.get(scope, k.into()) else {
-            continue;
-        };
-        let slot = helper_slot(scope, global, f);
-        define_method_on(scope, proto, name, len, cb_mc_call, Some(slot));
+        define_method_on(scope, proto, name, len, cb, None);
     }
-    if let Some(handlers) = get_obj(scope, api, "handlers") {
-        for ty in ["toolchange", "toolactivated", "toolcancel"] {
-            let Some(pair) = get_obj(scope, handlers, ty) else {
-                continue;
-            };
-            let mut fns = [None, None];
-            for (i, (member, prefix, len)) in [("get", "get", 0), ("set", "set", 1)]
-                .into_iter()
-                .enumerate()
-            {
-                let mk = v8::String::new(scope, member).unwrap();
-                let Some(f) = pair.get(scope, mk.into()) else {
-                    continue;
-                };
-                let slot = helper_slot(scope, global, f);
-                let fname = format!("{prefix} on{ty}");
-                fns[i] = make_native_fn(scope, cb_mc_call, &fname, len, Some(slot));
-            }
-            let key: Local<Name> = v8::String::new(scope, &format!("on{ty}")).unwrap().into();
-            define_accessor(scope, &h, proto, key, fns[0], fns[1], true, true);
-        }
+    for (tag, ty) in [(0, "toolchange"), (1, "toolactivated"), (2, "toolcancel")] {
+        let tv: Val = v8::Integer::new(scope, tag).into();
+        let gf = make_native_fn(
+            scope,
+            cb_mc_handler_get,
+            &format!("get on{ty}"),
+            0,
+            Some(tv),
+        );
+        let sf = make_native_fn(
+            scope,
+            cb_mc_handler_set,
+            &format!("set on{ty}"),
+            1,
+            Some(tv),
+        );
+        let key: Local<Name> = v8_str(scope, &format!("on{ty}")).into();
+        define_accessor(scope, &h, proto, key, gf, sf, true, true);
     }
     seal_iface(scope, ctor_obj, proto);
 
-    // `[Exposed=Window, SecureContext] interface Tool`.
-    if let Some((tool_ctor, tool_proto)) = build_iface(
+    let tool_ctor_opt = build_iface(
         scope,
         global,
         "Tool",
         0,
         super::dispatch::cb_illegal_ctor,
         None,
-    ) {
-        let tk = istr(scope, b"toolCtor");
-        api.set(scope, tk.into(), tool_ctor.into());
-        if let Some(tgetters) = get_obj(scope, api, "toolGetters") {
-            for attr in [
-                "name",
-                "title",
-                "description",
-                "inputSchema",
-                "outputSchema",
-                "source",
-                "origin",
-                "annotations",
-            ] {
-                let ak = v8::String::new(scope, attr).unwrap();
-                let Some(f) = tgetters.get(scope, ak.into()) else {
-                    continue;
-                };
-                let slot = helper_slot(scope, global, f);
-                let fname = format!("get {attr}");
-                let getter = make_native_fn(scope, cb_mc_call, &fname, 0, Some(slot));
-                let key: Local<Name> = ak.into();
-                define_accessor(scope, &h, tool_proto, key, getter, None, true, true);
-            }
+    )
+    .map(|(tool_ctor, tool_proto)| {
+        for (tag, attr) in [
+            "name",
+            "title",
+            "description",
+            "inputSchema",
+            "outputSchema",
+            "source",
+            "origin",
+            "annotations",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let tv: Val = v8::Integer::new(scope, tag as i32).into();
+            let gf = make_native_fn(scope, cb_tool_getter, &format!("get {attr}"), 0, Some(tv));
+            let key: Local<Name> = v8_str(scope, attr).into();
+            define_accessor(scope, &h, tool_proto, key, gf, None, true, true);
         }
         seal_iface(scope, tool_ctor, tool_proto);
-    }
+        tool_ctor
+    });
 
-    // `SubmitEvent` is (re)defined later in the install order; its two members
-    // are attached by `install_webmcp_submit_event` once it exists.
-    if let Some(se) = get_obj(scope, api, "submitEvent") {
-        install_frozen_hidden(scope, global, "__diting_webmcp_submit", se.into());
-    }
+    let undef: Val = v8::undefined(scope).into();
+    let et_dispatch = get_proto(scope, global, "EventTarget")
+        .and_then(|(_, p)| get_prop(scope, p, "dispatchEvent"))
+        .unwrap_or(undef);
+    let ctors_elems: [Val; 8] = [
+        ctor_obj.into(),
+        tool_ctor_opt.map_or(undef, Into::into),
+        get_prop(scope, global, "EventTarget").unwrap_or(undef),
+        et_dispatch,
+        get_prop(scope, global, "AbortSignal").unwrap_or(undef),
+        undef,
+        get_prop(scope, global, "AbortController").unwrap_or(undef),
+        get_prop(scope, global, "setTimeout").unwrap_or(undef),
+    ];
+    let ctors = v8::Array::new_with_elements(scope, &ctors_elems);
+    set_priv_val(scope, global, PRIV_CTORS, ctors.into());
 
-    // `Document.prototype.modelContext`.
-    let Some((_, doc_proto)) = get_proto(scope, global, "Document") else {
-        return;
-    };
-    let dk = istr(scope, b"docGetter");
-    if let Some(f) = api.get(scope, dk.into()) {
-        let slot = helper_slot(scope, global, f);
-        let getter = make_native_fn(scope, cb_doc_mc_get, "get modelContext", 0, Some(slot));
+    let cdp = v8::Object::new(scope);
+    for (name, len, cb) in [
+        ("tools", 0, cb_cdp_tools as RawCb),
+        ("flushUnannounced", 0, cb_cdp_flush_unannounced),
+        ("invoke", 3, cb_cdp_invoke),
+        ("cancel", 1, cb_cdp_cancel),
+        ("onUnload", 2, cb_cdp_on_unload),
+    ] {
+        define_method_on(scope, cdp, name, len, cb, None);
+    }
+    install_frozen_hidden(scope, global, "__diting_webmcp", cdp.into());
+
+    if let Some((_, doc_proto)) = get_proto(scope, global, "Document") {
+        let gf = make_native_fn(scope, cb_doc_mc_get, "get modelContext", 0, None);
         let key: Local<Name> = istr(scope, b"modelContext").into();
-        define_accessor(scope, &h, doc_proto, key, getter, None, true, true);
+        define_accessor(scope, &h, doc_proto, key, gf, None, true, true);
     }
 }
 
 /// Adds `SubmitEvent.prototype.agentInvoked` and `respondWith()`; runs after
 /// the install step that defines `SubmitEvent`.
-pub fn install_webmcp_submit_event(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    let Some(h) = obj_helpers(scope, global) else {
+pub fn install_webmcp_submit_event(scope: &mut Scope<'_, '_>, global: Obj<'_>) {
+    let (Some(h), Some((se_ctor, se_proto))) = (
+        obj_helpers(scope, global),
+        get_proto(scope, global, "SubmitEvent"),
+    ) else {
         return;
     };
-    let Some(se) = get_obj(scope, global, "__diting_webmcp_submit") else {
-        return;
-    };
-    let Some((_, se_proto)) = get_proto(scope, global, "SubmitEvent") else {
-        return;
-    };
-    let get_k = istr(scope, b"agentInvoked");
-    if let Some(f) = se.get(scope, get_k.into()) {
-        let slot = helper_slot(scope, global, f);
-        let getter = make_native_fn(scope, cb_mc_call, "get agentInvoked", 0, Some(slot));
-        let key: Local<Name> = istr(scope, b"agentInvoked").into();
-        define_accessor(scope, &h, se_proto, key, getter, None, true, true);
+    if let Some(ctors) = ctors_arr(scope, global) {
+        ctors.set_index(scope, CTOR_SUBMIT_EV, se_ctor.into());
     }
-    let rk = istr(scope, b"respondWith");
-    if let Some(f) = se.get(scope, rk.into()) {
-        let slot = helper_slot(scope, global, f);
-        define_method_on(scope, se_proto, "respondWith", 1, cb_mc_call, Some(slot));
-    }
+    let gf = make_native_fn(
+        scope,
+        cb_submit_event_agent_invoked,
+        "get agentInvoked",
+        0,
+        None,
+    );
+    let key: Local<Name> = istr(scope, b"agentInvoked").into();
+    define_accessor(scope, &h, se_proto, key, gf, None, true, true);
+    define_method_on(
+        scope,
+        se_proto,
+        "respondWith",
+        1,
+        cb_submit_event_respond_with,
+        None,
+    );
 }
 
 /// Notifies the WebMCP registry that an iframe document is being unloaded
 /// (navigated away or detached) so its tools are cleared and in-flight
 /// invocations are canceled/rejected.
 pub(super) fn on_iframe_doc_unload(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    doc: Local<'_, v8::Object>,
+    scope: &mut Scope<'_, '_>,
+    global: Obj<'_>,
+    doc: Obj<'_>,
     is_detach: bool,
 ) {
     v8::tc_scope!(let tc, scope);
-    let Some(wm) = prop_obj(tc, global, "__diting_webmcp") else {
-        return;
-    };
-    let det = v8::Boolean::new(tc, is_detach);
-    let _ = call_method(tc, wm, "onUnload", &[doc.into(), det.into()]);
+    core_d2::on_unload_doc(tc, global, doc, is_detach);
     if tc.has_caught() {
         tc.reset();
     }
